@@ -30,15 +30,19 @@ pub(crate) enum Commit {
     Full,
 }
 
-/// The form. Its drafts and its error belong to it: submitting sends the
-/// command, and only a refusal leaves something behind.
+/// The form owns its draft and error. Only a successful save of the current
+/// draft clears the fields.
 pub(crate) fn account_form(store: Store, commit: Commit) -> impl IntoElement {
     let name = signal(String::new());
     let address = signal(String::new());
     let error = signal(None::<Message>);
     let busy = signal(false);
+    let draft_revision = stored(0_u64);
     // What the error says is about the input before this edit.
-    let clear_error = move || error.set(None);
+    let edited = move || {
+        draft_revision.with(|revision| *revision = revision.wrapping_add(1));
+        error.set(None);
+    };
     let submit = move || {
         if busy.get_untracked() {
             return;
@@ -46,15 +50,21 @@ pub(crate) fn account_form(store: Store, commit: Commit) -> impl IntoElement {
         busy.set(true);
         error.set(None);
         let (display_name, address_input) = (name.get_untracked(), address.get_untracked());
+        let submitted_revision = draft_revision.get();
         spawn(async move {
-            match store.add_account(&display_name, &address_input).await {
-                Ok(()) => {
-                    name.set(String::new());
-                    address.set(String::new());
+            let result = store.add_account(&display_name, &address_input).await;
+            batch(|| {
+                if draft_revision.get() == submitted_revision {
+                    match result {
+                        Ok(()) => {
+                            name.set(String::new());
+                            address.set(String::new());
+                        }
+                        Err(message) => error.set(Some(message)),
+                    }
                 }
-                Err(message) => error.set(Some(message)),
-            }
-            busy.set(false);
+                busy.set(false);
+            });
         });
     };
     let add = ui::button(Variant::Primary, tr("accounts.form.add"))
@@ -67,14 +77,14 @@ pub(crate) fn account_form(store: Store, commit: Commit) -> impl IntoElement {
             ui::text_field("accounts.form.name", name)
                 .optional()
                 .placeholder("accounts.form.name_placeholder")
-                .on_edit(clear_error)
+                .on_edit(edited)
                 .on_submit(submit),
         )
         .child(
             ui::text_field("accounts.form.address", address)
                 .email()
                 .placeholder("accounts.form.address_placeholder")
-                .on_edit(clear_error)
+                .on_edit(edited)
                 .on_submit(submit),
         )
         .child(when(

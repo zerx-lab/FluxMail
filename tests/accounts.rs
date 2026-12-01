@@ -136,10 +136,15 @@ fn the_settings_list_the_accounts_and_the_form_clears() {
     assert!(app.screen().shows("Grace"));
     assert!(!app.screen().shows(EMPTY));
 
-    add(&mut app, "", "ada@example.org");
+    // A blank name keeps the account nameless while giving both fields text to clear.
+    add(&mut app, " ", "ada@example.org");
 
-    assert_eq!(app.screen().input_text(DISPLAY_NAME).unwrap(), Some(""));
-    assert_eq!(app.screen().input_text(ADDRESS).unwrap(), Some(""));
+    // The row follows the account event. The form clears on the separate command reply.
+    app.wait_until("the account form cleared", GONE, |screen| {
+        screen.input_text(DISPLAY_NAME) == Ok(Some(""))
+            && screen.input_text(ADDRESS) == Ok(Some(""))
+    })
+    .unwrap();
     // A nameless account is listed by its address, shown once: the row's
     // title, with no detail line repeating it.
     assert_eq!(app.screen().count("text:ada@example.org").unwrap(), 1);
@@ -152,9 +157,17 @@ fn a_duplicate_address_is_refused_whatever_its_case() {
     let mut app = start(dir.path());
     settings_with(&mut app, "Grace", "grace@example.org");
 
-    submit(&mut app, "", "GRACE@example.org");
+    submit(&mut app, "Duplicate", "GRACE@example.org");
 
     app.wait_for("That address is already added.").unwrap();
+    assert_eq!(
+        app.screen().input_text(DISPLAY_NAME).unwrap(),
+        Some("Duplicate")
+    );
+    assert_eq!(
+        app.screen().input_text(ADDRESS).unwrap(),
+        Some("GRACE@example.org")
+    );
     assert_eq!(app.screen().count(ANY_REMOVE).unwrap(), 1);
 }
 

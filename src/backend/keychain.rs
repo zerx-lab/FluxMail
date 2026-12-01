@@ -179,25 +179,40 @@ mod tests {
     fn each_kind_of_secret_has_its_own_slot_and_passwords_keep_the_old_name() {
         let keychain = Keychain::new(mock_store);
         let account = AccountId::new(7);
-        let slots = [
-            SecretSlot::Password(account),
-            SecretSlot::OAuthRefresh(account),
-            SecretSlot::PrivateKey(KeyId::new(7)),
-        ];
-        for (n, slot) in slots.into_iter().enumerate() {
-            keychain.set(slot, &format!("secret {n}")).unwrap();
-        }
-        for (n, slot) in slots.into_iter().enumerate() {
-            assert_eq!(keychain.get(slot).unwrap(), Some(format!("secret {n}")));
-        }
+        let password = SecretSlot::Password(account);
+        let refresh = SecretSlot::OAuthRefresh(account);
+        let private_key = SecretSlot::PrivateKey(KeyId::new(7));
+        // Seed the existing username directly, as it was stored before slots.
+        Entry::new_in_store(&keychain.store().unwrap(), SERVICE, "7")
+            .unwrap()
+            .set_password("old password")
+            .unwrap();
+        keychain.set(refresh, "refresh token").unwrap();
+        keychain.set(private_key, "private key").unwrap();
 
-        assert_eq!(user(slots[0]), "7");
-        assert_eq!(user(slots[1]), "oauth-7");
-        assert_eq!(user(slots[2]), "key-7");
+        assert_eq!(
+            keychain.get(password).unwrap().as_deref(),
+            Some("old password")
+        );
+        assert_eq!(
+            keychain.get(refresh).unwrap().as_deref(),
+            Some("refresh token")
+        );
+        assert_eq!(
+            keychain.get(private_key).unwrap().as_deref(),
+            Some("private key")
+        );
 
-        keychain.delete(slots[1]).unwrap();
-        assert_eq!(keychain.get(slots[1]).unwrap(), None);
-        assert!(keychain.get(slots[0]).unwrap().is_some());
+        keychain.delete(refresh).unwrap();
+        assert_eq!(keychain.get(refresh).unwrap(), None);
+        assert_eq!(
+            keychain.get(password).unwrap().as_deref(),
+            Some("old password")
+        );
+        assert_eq!(
+            keychain.get(private_key).unwrap().as_deref(),
+            Some("private key")
+        );
     }
 
     #[test]

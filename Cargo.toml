@@ -135,7 +135,20 @@ fluxmail-engine.workspace = true
 fluxmail-store-sqlite.workspace = true
 fluxmail-imap.workspace = true
 fluxmail-autoconfig.workspace = true
+fluxmail-smtp.workspace = true
+fluxmail-pop3.workspace = true
+fluxmail-sieve.workspace = true
+fluxmail-oauth.workspace = true
+fluxmail-crypto.workspace = true
+fluxmail-graph.workspace = true
+fluxmail-jmap.workspace = true
+fluxmail-dkim.workspace = true
+ureq.workspace = true
 keyring-core = "1.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rcgen.workspace = true
+rustls.workspace = true
 
 [dev-dependencies]
 nsh-engine = { version = "0.7.2", default-features = false }

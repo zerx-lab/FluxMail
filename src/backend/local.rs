@@ -1,17 +1,25 @@
-//! The in-process engine over a SQLite file in the app's data directory, the
-//! system keychain, and the network's IMAP servers.
+//! The in-process engine over SQLite, the system keychain and native mail transports.
 
 use std::{path::PathBuf, rc::Rc, sync::Arc};
 
 use async_channel::Receiver;
 use fluxmail_autoconfig::Autoconfig;
+use fluxmail_crypto::Cryptography;
 use fluxmail_engine::{Engine, EngineOptions, Services, SystemClock};
+use fluxmail_graph::GraphConnector;
 use fluxmail_imap::ImapConnector;
+use fluxmail_jmap::JmapConnector;
+use fluxmail_pop3::Pop3Connector;
 use fluxmail_proto::{Command, Event, Failure, FailureKind, Query, Response};
+use fluxmail_sieve::ManageSieveConnector;
+use fluxmail_smtp::SmtpSubmitter;
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::prelude::{blocking, data_dir};
 
-use super::{Backend, BoxFuture, SharedBackend, keychain::Keychain};
+use super::{
+    Backend, BoxFuture, SharedBackend, keychain::Keychain, oauth::NativeAuthorizer,
+    unsubscribe::OneClickHttp,
+};
 
 /// The database's file name inside the app's data directory.
 const DATABASE_FILE: &str = "fluxmail.sqlite";
@@ -51,6 +59,17 @@ impl LocalBackend {
                     storage: Box::new(storage),
                     secrets: Box::new(Keychain::system()),
                     connector: Box::new(ImapConnector::new()),
+                    pop3: Box::new(Pop3Connector::new()),
+                    jmap: Box::new(JmapConnector::new()),
+                    graph: Box::new(GraphConnector::new()),
+                    submitter: Box::new(SmtpSubmitter::new()),
+                    sieve: Box::new(ManageSieveConnector::new()),
+                    authorizer: Box::new(NativeAuthorizer::new()),
+                    crypto: Box::new(Cryptography::new(Arc::new(SystemClock))),
+                    unsubscribe_http: Box::new(OneClickHttp),
+                    list_verifier: Box::new(fluxmail_dkim::DkimListVerifier::new(Arc::new(
+                        SystemClock,
+                    ))),
                     discovery: Box::new(Autoconfig::new()),
                     clock: Box::new(SystemClock),
                 },

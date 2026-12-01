@@ -17,6 +17,12 @@ mod local;
 mod keychain;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod oauth;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod unsubscribe;
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use local::open_default;
 
 #[cfg(target_arch = "wasm32")]
