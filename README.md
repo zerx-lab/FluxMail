@@ -1,17 +1,22 @@
 # FluxMail
 
-An app written in Rust: its UI is `src/lib.rs`, and `nsh.json` names the root component (`"root": "App"`).
+A cross-platform mail client on NSH, written in Rust. The UI (`src/`) speaks a transport-neutral protocol
+(`crates/fluxmail-proto`) to a mail engine (`crates/fluxmail-engine`); native builds run the engine in-process over a
+SQLite database (`crates/fluxmail-store-sqlite`). The web build needs a remote engine and is not available yet.
+See `AGENTS.md` for the architecture and `DESIGN.md` for the design system.
 
 ```sh
-nsh run                      # this machine's backend; --target ios, android, web, macos, linux or windows
+cargo lint                   # clippy on every crate and target, warnings are errors
+cargo nt                     # all tests through cargo-nextest
+nsh run                      # this machine's backend; --target ios, android, macos, linux or windows
 nsh check                    # cargo check of the crate, then type checks App.test.tsx
 nsh test                     # cargo test, then App.test.tsx: the root tested from TypeScript, headless; --target to run it on a platform
 nsh test nsh.json --trace    # headless: what the root mounts, and the time of each commit
-nsh package --target web     # or ios, android, macos, linux, windows
+nsh package --target android # or ios, macos, linux, windows
 ```
 
-`nsh run` and `nsh package` mount the root on every platform, the browser included, without QuickJS: the app is Rust
-and native code from start to end (in the browser, with NSH's page script). Rust edits rebuild and restart the app.
+`nsh run` and `nsh package` mount the root without QuickJS: the app is Rust and native code from start to end. Rust
+edits rebuild and restart the app.
 
 ```sh
 cargo run
