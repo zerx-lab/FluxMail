@@ -84,7 +84,9 @@ impl Engine {
     // A sender list stays valid whatever panicked while it was held, so a
     // poisoned lock is recovered rather than reported.
     fn subscribers(&self) -> MutexGuard<'_, Vec<Sender<Event>>> {
-        self.subscribers.lock().unwrap_or_else(PoisonError::into_inner)
+        self.subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn publish(&self, event: &Event) {
@@ -137,7 +139,10 @@ mod tests {
 
         fn insert_account(&mut self, account: &NewAccount) -> Result<Account, StorageError> {
             let taken = self.accounts.iter().any(|existing| {
-                existing.address.as_str().eq_ignore_ascii_case(account.address.as_str())
+                existing
+                    .address
+                    .as_str()
+                    .eq_ignore_ascii_case(account.address.as_str())
             });
             if taken {
                 return Err(StorageError::Duplicate);
@@ -186,12 +191,17 @@ mod tests {
         let engine = engine();
         let events = engine.subscribe();
 
-        engine.execute(add("  Ada Lovelace ", "ada@example.com")).unwrap();
+        engine
+            .execute(add("  Ada Lovelace ", "ada@example.com"))
+            .unwrap();
 
         let stored = accounts(&engine);
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].display_name, "Ada Lovelace");
-        assert_eq!(events.try_recv().unwrap(), Event::AccountAdded(stored[0].clone()));
+        assert_eq!(
+            events.try_recv().unwrap(),
+            Event::AccountAdded(stored[0].clone())
+        );
         assert!(events.try_recv().is_err());
     }
 
@@ -216,10 +226,14 @@ mod tests {
         engine.execute(add(&longest, "ok@example.com")).unwrap();
 
         let too_long = "名".repeat(Engine::MAX_DISPLAY_NAME_CHARS + 1);
-        let error = engine.execute(add(&too_long, "long@example.com")).unwrap_err();
+        let error = engine
+            .execute(add(&too_long, "long@example.com"))
+            .unwrap_err();
         assert!(matches!(error, Error::DisplayNameTooLong));
 
-        let error = engine.execute(add("Eve\r\nBcc: x", "eve@example.com")).unwrap_err();
+        let error = engine
+            .execute(add("Eve\r\nBcc: x", "eve@example.com"))
+            .unwrap_err();
         assert!(matches!(error, Error::DisplayNameControlCharacters));
         assert_eq!(Failure::from(error).kind, FailureKind::InvalidInput);
 

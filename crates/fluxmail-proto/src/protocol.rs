@@ -64,14 +64,24 @@ mod tests {
             display_name: "Ada".to_owned(),
             address: EmailAddress::parse("ada@example.com").unwrap(),
         }));
-        round_trip(&Command::RemoveAccount { id: AccountId::new(7) });
+        round_trip(&Command::RemoveAccount {
+            id: AccountId::new(7),
+        });
         round_trip(&Event::AccountAdded(account()));
-        round_trip(&Event::AccountRemoved { id: AccountId::new(7) });
+        round_trip(&Event::AccountRemoved {
+            id: AccountId::new(7),
+        });
     }
 
     #[test]
     fn wire_format_is_adjacently_tagged() {
-        let json = serde_json::to_value(Command::RemoveAccount { id: AccountId::new(7) }).unwrap();
-        assert_eq!(json, serde_json::json!({ "type": "remove_account", "data": { "id": 7 } }));
+        let json = serde_json::to_value(Command::RemoveAccount {
+            id: AccountId::new(7),
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "type": "remove_account", "data": { "id": 7 } })
+        );
     }
 }

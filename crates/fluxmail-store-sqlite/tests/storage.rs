@@ -19,8 +19,12 @@ fn new_account(display_name: &str, address: &str) -> NewAccount {
 #[test]
 fn accounts_round_trip_in_insertion_order() {
     let mut storage = SqliteStorage::open_in_memory().unwrap();
-    let ada = storage.insert_account(&new_account("Ada", "ada@example.com")).unwrap();
-    let bob = storage.insert_account(&new_account("", "bob@example.com")).unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let bob = storage
+        .insert_account(&new_account("", "bob@example.com"))
+        .unwrap();
 
     assert_eq!(storage.accounts().unwrap(), vec![ada.clone(), bob]);
     assert!(storage.delete_account(ada.id).unwrap());
@@ -31,9 +35,13 @@ fn accounts_round_trip_in_insertion_order() {
 #[test]
 fn addresses_are_unique_regardless_of_case() {
     let mut storage = SqliteStorage::open_in_memory().unwrap();
-    storage.insert_account(&new_account("", "ada@example.com")).unwrap();
+    storage
+        .insert_account(&new_account("", "ada@example.com"))
+        .unwrap();
 
-    let error = storage.insert_account(&new_account("", "ADA@example.com")).unwrap_err();
+    let error = storage
+        .insert_account(&new_account("", "ADA@example.com"))
+        .unwrap_err();
     assert!(matches!(error, StorageError::Duplicate));
 }
 
@@ -43,7 +51,9 @@ fn data_survives_reopening_and_migrations_are_idempotent() {
     let path = dir.path().join("nested").join("fluxmail.sqlite");
     {
         let mut storage = SqliteStorage::open(&path).unwrap();
-        storage.insert_account(&new_account("Ada", "ada@example.com")).unwrap();
+        storage
+            .insert_account(&new_account("Ada", "ada@example.com"))
+            .unwrap();
     }
     let storage = SqliteStorage::open(&path).unwrap();
     let accounts = storage.accounts().unwrap();
@@ -93,7 +103,10 @@ fn engine_over_sqlite_applies_commands_and_publishes_events() {
     let Response::Accounts(accounts) = engine.query(Query::Accounts).unwrap();
     assert_eq!(accounts.len(), 1);
     assert_eq!(accounts[0].display_name, "Ada");
-    assert_eq!(events.try_recv().unwrap(), Event::AccountAdded(accounts[0].clone()));
+    assert_eq!(
+        events.try_recv().unwrap(),
+        Event::AccountAdded(accounts[0].clone())
+    );
 
     let duplicate = engine
         .execute(Command::AddAccount(new_account("", "Ada@Example.com")))

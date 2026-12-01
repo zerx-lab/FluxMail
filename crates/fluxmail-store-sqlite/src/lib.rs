@@ -76,14 +76,20 @@ impl SqliteStorage {
 
 fn migrate(connection: &mut Connection) -> Result<(), OpenError> {
     let current: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let supported = (1_i64..).zip(MIGRATIONS).last().map_or(0, |(version, _)| version);
+    let supported = (1_i64..)
+        .zip(MIGRATIONS)
+        .last()
+        .map_or(0, |(version, _)| version);
     if current > supported {
         return Err(OpenError::TooNew {
             found: current,
             supported,
         });
     }
-    for (version, step) in (1_i64..).zip(MIGRATIONS).skip_while(|(version, _)| *version <= current) {
+    for (version, step) in (1_i64..)
+        .zip(MIGRATIONS)
+        .skip_while(|(version, _)| *version <= current)
+    {
         let transaction = connection.transaction()?;
         transaction.execute_batch(step)?;
         transaction.pragma_update(None, "user_version", version)?;
@@ -121,12 +127,15 @@ impl Storage for SqliteStorage {
     fn insert_account(&mut self, account: &NewAccount) -> Result<Account, StorageError> {
         let mut statement = self
             .connection
-            .prepare_cached("INSERT INTO accounts (display_name, address) VALUES (?1, ?2) RETURNING id")
+            .prepare_cached(
+                "INSERT INTO accounts (display_name, address) VALUES (?1, ?2) RETURNING id",
+            )
             .map_err(StorageError::backend)?;
         let id = statement
-            .query_row(params![account.display_name, account.address.as_str()], |row| {
-                row.get::<_, i64>(0)
-            })
+            .query_row(
+                params![account.display_name, account.address.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
             .map_err(|error| {
                 if is_unique_violation(&error) {
                     StorageError::Duplicate
