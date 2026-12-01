@@ -17,6 +17,7 @@ publish = false
 fluxmail-proto = { path = "crates/fluxmail-proto" }
 fluxmail-engine = { path = "crates/fluxmail-engine" }
 fluxmail-store-sqlite = { path = "crates/fluxmail-store-sqlite" }
+fluxmail-imap = { path = "crates/fluxmail-imap" }
 async-channel = "2.5"
 rusqlite = { version = "0.38", features = ["bundled"] }
 sea-orm-sync = { version = "2.0.4", default-features = false, features = ["sync", "rusqlite", "macros", "schema-sync", "entity-registry", "sqlite-use-returning-for-3_35"] }
@@ -24,6 +25,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 thiserror = "2"
+imap = { version = "=3.0.0-alpha.15", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+imap-proto = "0.16"
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 log = "0.4"
 mail-parser = { version = "1", features = ["full_encoding"] }
 
@@ -86,6 +92,7 @@ env_logger = "0.11"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 fluxmail-engine.workspace = true
 fluxmail-store-sqlite.workspace = true
+fluxmail-imap.workspace = true
 
 [dev-dependencies]
 nsh-engine = { version = "0.7.2", default-features = false }
