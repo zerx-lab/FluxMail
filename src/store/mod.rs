@@ -1,0 +1,180 @@
+//! The app's shared mail state, and the only owner of it.
+//!
+//! The [`Store`] turns a [`Backend`](crate::backend::Backend)'s answers and
+//! events into signals. Its signals are private: pages read through its
+//! methods and change state only by sending commands. A command never edits
+//! the lists itself; the engine's events are the single path that does, so
+//! every client of one engine converges on what the engine holds.
+
+mod message;
+
+use async_channel::{Receiver, Sender};
+use fluxmail_proto::{
+    Account, AccountId, Command, EmailAddress, Event, Failure, FailureKind, NewAccount, Query,
+    Response,
+};
+use nsh_core::prelude::*;
+
+pub(crate) use message::failure as describe;
+
+use crate::backend::{BoxFuture, SharedBackend};
+
+/// How far the store got in reaching its backend.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Load {
+    Loading,
+    Ready,
+    /// The backend did not open or did not answer; [`Store::retry`] tries again.
+    Failed(Failure),
+}
+
+/// Opens the backend: called again for every retry.
+type Open = fn() -> BoxFuture<Result<SharedBackend, Failure>>;
+
+/// A `Copy` handle to the app's state. [`provide_context`] it once, at the
+/// root; pages take it with [`use_store`].
+#[derive(Clone, Copy)]
+pub(crate) struct Store {
+    open: Open,
+    load: Signal<Load>,
+    accounts: Signal<Vec<Account>>,
+    backend: Stored<Option<SharedBackend>>,
+    /// Retry requests for the task that follows the backend. The task, not
+    /// the page that asked, owns the retry: the page goes away as soon as
+    /// the store says it is loading again.
+    requests: Stored<Sender<()>>,
+}
+
+/// The store the root provided.
+#[expect(
+    clippy::expect_used,
+    reason = "the root component provides the store before it builds any page"
+)]
+pub(crate) fn use_store() -> Store {
+    use_context::<Store>().expect("the root component provides the Store")
+}
+
+impl Store {
+    /// A store that opens its backend with `open` on the engine thread's
+    /// executor and keeps following it until the current owner ends.
+    pub(crate) fn start(open: Open) -> Self {
+        let (requests, retries) = async_channel::bounded(1);
+        let store = Self {
+            open,
+            load: signal(Load::Loading),
+            accounts: signal(Vec::new()),
+            backend: stored(None),
+            requests: stored(requests),
+        };
+        spawn(store.run(retries));
+        store
+    }
+
+    /// Where the store stands (tracked where it is read).
+    pub(crate) fn load(self) -> Load {
+        self.load.get()
+    }
+
+    /// The accounts, in the order they were added (tracked where it is read).
+    pub(crate) fn accounts(self) -> Vec<Account> {
+        self.accounts.get()
+    }
+
+    /// Opens the backend again after [`Load::Failed`]; any other state keeps
+    /// what it has.
+    pub(crate) fn retry(self) {
+        if matches!(self.load.get_untracked(), Load::Failed(_)) {
+            self.requests.with(|requests| match requests.try_send(()) {
+                // Full: a retry is already waiting. Closed: the store's task
+                // ended with its owner, so there is nothing to retry.
+                Ok(()) | Err(_) => {}
+            });
+        }
+    }
+
+    /// Asks the engine to add an account. `Err` is a message for the person
+    /// who typed the input. `Ok` means the engine accepted it: the account
+    /// shows up in [`accounts`](Self::accounts) when its event arrives.
+    pub(crate) async fn add_account(
+        self,
+        display_name: &str,
+        address: &str,
+    ) -> Result<(), String> {
+        let address = EmailAddress::parse(address).map_err(message::address_error)?;
+        let account = NewAccount {
+            display_name: display_name.trim().to_owned(),
+            address,
+        };
+        self.send(Command::AddAccount(account)).await
+    }
+
+    /// Asks the engine to remove an account; see [`add_account`](Self::add_account).
+    pub(crate) async fn remove_account(self, id: AccountId) -> Result<(), String> {
+        self.send(Command::RemoveAccount { id }).await
+    }
+
+    async fn send(self, command: Command) -> Result<(), String> {
+        let Some(backend) = self.backend.get() else {
+            return Err(message::NOT_READY.to_owned());
+        };
+        backend
+            .send(command)
+            .await
+            .map_err(|failure| message::failure(&failure))
+    }
+
+    /// Follows the backend: one session after another, the next one when the
+    /// person asks to retry a failed one. It runs for as long as the store's
+    /// owner lives.
+    async fn run(self, retries: Receiver<()>) {
+        loop {
+            let failure = self.session().await;
+            self.backend.replace(None);
+            self.load.set(Load::Failed(failure));
+            if retries.recv().await.is_err() {
+                return;
+            }
+            self.load.set(Load::Loading);
+        }
+    }
+
+    /// One connection: opens the backend, loads the accounts, then applies
+    /// events until the backend stops. Returns why it ended.
+    async fn session(self) -> Failure {
+        let backend = match (self.open)().await {
+            Ok(backend) => backend,
+            Err(failure) => return failure,
+        };
+        // Subscribe before the snapshot, so nothing that changes in between
+        // is lost. Events the snapshot already contains replay harmlessly:
+        // `apply` is idempotent and later events win.
+        let events = backend.subscribe();
+        match backend.request(Query::Accounts).await {
+            Ok(Response::Accounts(accounts)) => self.accounts.set(accounts),
+            Err(failure) => return failure,
+        }
+        self.backend.replace(Some(backend));
+        self.load.set(Load::Ready);
+        while let Ok(event) = events.recv().await {
+            self.apply(event);
+        }
+        Failure::new(
+            FailureKind::Unavailable,
+            "the mail engine stopped sending events",
+        )
+    }
+
+    fn apply(self, event: Event) {
+        match event {
+            Event::AccountAdded(account) => self.accounts.update(|accounts| {
+                match accounts.iter_mut().find(|known| known.id == account.id) {
+                    Some(known) => *known = account,
+                    None => accounts.push(account),
+                }
+            }),
+            Event::AccountRemoved { id } => self
+                .accounts
+                .update(|accounts| accounts.retain(|known| known.id != id)),
+        }
+    }
+}

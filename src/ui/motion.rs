@@ -1,0 +1,50 @@
+//! Motion tokens: how long things take, how they ease, how far they move.
+//! Components take every duration, curve and distance from here.
+
+use nsh_core::prelude::*;
+
+/// A hover wash or a color change.
+pub(crate) const INSTANT_MS: f32 = 120.0;
+
+/// A press, or a small thing appearing.
+pub(crate) const FAST_MS: f32 = 180.0;
+
+/// Content arriving: a list row.
+pub(crate) const SLOW_MS: f32 = 360.0;
+
+/// The soft settle: presses and small arrivals decelerate onto their rest.
+pub(crate) const SOFT_SETTLE: [f32; 4] = [0.22, 1.0, 0.36, 1.0];
+
+/// How far a small label or message rises as it appears.
+pub(crate) const RISE_SM: f32 = 4.0;
+
+/// How far a list row rises as it appears.
+pub(crate) const RISE_MD: f32 = 8.0;
+
+/// A pressed control's scale.
+pub(crate) const PRESS_SCALE: f32 = 0.97;
+
+/// The pause between neighbouring rows of an entering list.
+const WAVE_STEP_MS: f32 = 50.0;
+
+/// Rows past this one enter together with it, so a long list never waits.
+const WAVE_ROWS: u16 = 10;
+
+/// Rises `distance` points while fading in, over `duration_ms` after
+/// `delay_ms`.
+pub(crate) fn rise_in(distance: f32, duration_ms: f32, delay_ms: f32) -> MotionSpec {
+    let [x1, y1, x2, y2] = SOFT_SETTLE;
+    MotionSpec::new(
+        KeyframeTiming::new(duration_ms)
+            .easing(Easing::Bezier(x1, y1, x2, y2))
+            .delay(delay_ms),
+    )
+    .values(MotionChannel::Opacity, [0.0, 1.0])
+    .values(MotionChannel::TranslateY, [distance, 0.0])
+}
+
+/// The delay of the row at `index` in a list entering as a wave.
+pub(crate) fn wave_delay_ms(index: usize) -> f32 {
+    let step = u16::try_from(index).map_or(WAVE_ROWS, |index| index.min(WAVE_ROWS));
+    f32::from(step) * WAVE_STEP_MS
+}
