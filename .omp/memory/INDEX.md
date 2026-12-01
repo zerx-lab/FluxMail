@@ -8,7 +8,8 @@
 - [split-view-no-widths](entries/split-view-no-widths.md) · gotcha · nsh_base 0.7.2 的 split_view 不暴露列宽 prop/事件,宽度无法记住;桌面三栏改用受控 dock_area(ui::columns),窗口位置用 window().restore_bounds(true)
 - [nav-page-opaque-backdrop](entries/nav-page-opaque-backdrop.md) · gotcha · NSH 0.7.2 在 macOS/Windows 给每个 nav_page(ViewKind::Screen)垫一层窗口色不透明底,会盖住窗口玻璃;桌面主窗口表面不要用 nav_stack/nav_page
 - [netease-imap-id](entries/netease-imap-id.md) · gotcha · 网易 163/126/yeah 登录后不发 IMAP ID 命令就拒绝 SELECT(Unsafe Login);fluxmail-imap 在服务器声明 ID 时登录后立即发送
-- [imap-crate-quirks](entries/imap-crate-quirks.md) · gotcha · imap 3.0.0-alpha.15 遇畸形应答会 panic(catch_unwind 转 Unreachable);不能登录前 STARTTLS;IDLE 失败后 Handle::drop 会阻塞,失败一律当 Unreachable;imap-proto 引号名保留转义需 unquote
+- [imap-wire-gotchas](entries/imap-wire-gotchas.md) · gotcha · fluxmail-imap 是自写协议层(不再用 imap crate);COMPRESS 启用时 OK 之后已缓冲字节须交给解压层;非 ASCII 的 LOGIN 凭据必须用 literal;STORE 先清后设,UNCHANGEDSINCE 拒绝见 [MODIFIED]
 - [engine-workers-start-early](entries/engine-workers-start-early.md) · gotcha · Engine::new 立即为已配置账户启动同步线程,早于任何 subscribe;消费方须先 subscribe 再查 SyncStates/Mailboxes 快照,否则漏掉首轮事件
 - [seaorm-sync-storage](entries/seaorm-sync-storage.md) · decision · 存储选 sea-orm-sync 而非 async sea-orm(Storage 同步、跑在引擎线程);坑:连接 !Send、读不了 u64、STRICT 表 u16 需显式 column_type、schema sync 不发现类型漂移
 - [engine-test-barriers](entries/engine-test-barriers.md) · gotcha · 引擎测试:SetFlags 只发 PushFlags,不产生 Syncing/Idle 事件,等 Idle 会挂住;用 FakeServer 的 Call 日志观察,以 Sync+等 Idle 作屏障;正文请求只在邮箱边界被服务
+- [fts-trigram-search](entries/fts-trigram-search.md) · gotcha · message_search 是 FTS5 trigram 虚拟表:<3 字符查询返回空,存储层改走转义 % _ \ 的 LIKE;SeaORM schema sync 不认识虚拟表,只能手写迁移并在实体一致性测试中排除
