@@ -2,7 +2,7 @@
 id: android-package-env
 kind: gotcha
 summary: 本机 nsh package --target android 跑不通:缺 armv7-linux-androideabi target,NDK 30 缺 darwin-x86_64 的 aarch64-linux-android26-clang;ring 交叉检查需 CC_aarch64_linux_android 指向 NDK 28 clang
-anchors: [nsh.json, crates/fluxmail-imap/Cargo.toml]
+anchors: [nsh.json, crates/fluxmail-net/Cargo.toml]
 verified: 2026-12-01
 ttl_days: 90
 ---

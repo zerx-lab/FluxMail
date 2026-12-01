@@ -15,19 +15,23 @@ UI 页面 (src/pages) ─▶ store (src/store,私有 signal) ─▶ dyn Backend 
                                                          └─ 远程后端(未实现):WebSocket 传同一套 proto 枚举
 Engine (crates/fluxmail-engine) ─┬▶ dyn Storage   ─▶ SqliteStorage (crates/fluxmail-store-sqlite)
                                  ├▶ dyn Secrets   ─▶ Keychain (src/backend/keychain.rs,系统钥匙串)
-                                 ├▶ dyn Connector ─▶ ImapConnector (crates/fluxmail-imap)
-                                 └▶ dyn Discovery ─▶ Autoconfig (crates/fluxmail-autoconfig)
-每个已配置账户:同步线程(`crates/fluxmail-engine/src/worker.rs`)持有 IMAP 会话,定时 / 按 Sync 命令同步,同步间隙代引擎拉正文;服务器支持 IDLE 时另有 idle 线程(`crates/fluxmail-engine/src/idle.rs`)用第二个连接守着收件箱,来信即触发该邮箱同步
+                                 ├▶ 账户驱动：IMAP、POP3、JMAP 或 Microsoft Graph
+                                 └▶ 宿主服务：SMTP、ManageSieve、OAuth、加密、退订与服务器发现
+每个已配置账户有独立 worker。worker 通过 Driver 同步，轮次间处理正文、附件和搜索请求。支持推送的驱动可开启独立监听连接。
 Engine::subscribe() ─▶ async_channel<Event> ─▶ store 在 nsh `spawn` 中应用事件
 ```
 
 |crate / 目录|职责|依赖限制|
 |---|---|---|
-|`crates/fluxmail-proto`|ID、值类型(`EmailAddress` 校验)、`Query`/`Response`/`Command`/`Event`、`Failure`;serde 邻接标签 JSON 即线协议|只依赖 serde/thiserror;**必须能编译到 wasm32**(不用线程、socket、文件系统)|
-|`crates/fluxmail-engine`|`Engine`:校验、执行命令、按应用顺序广播事件;同步线程与同步轮次(`worker.rs`)、IDLE 线程;mail-parser 解析头与正文;`Storage`/`Secrets`/`Connector`/`Discovery` trait 与 `Services`、`EngineOptions`|**禁止**依赖 `nsh-*`;永不编译到 wasm(只跑在原生 app 与未来的服务端,浏览器无法直连 IMAP);网络、密码、发现都经 trait,单测用 `testing.rs` 的假实现|
+|`crates/fluxmail-proto`|跨传输的 ID、配置、邮件值类型和 `Query`/`Response`/`Command`/`Event`。二进制内容在 JSON 中用 base64|**必须能编译到 wasm32**，不能依赖线程、socket 或文件系统|
+|`crates/fluxmail-engine`|按账户运行驱动。通过存储、钥匙串、连接器等 trait 实现同步、队列、MIME、账户服务，按应用顺序广播事件|禁止依赖 NSH 或具体协议 crate。阻塞调用移到工作线程，持存储锁时不得访问网络或钥匙串|
 |`crates/fluxmail-store-sqlite`|`Storage` 的 SQLite 实现,经 SeaORM(`sea-orm-sync`,rusqlite 驱动;连接 `!Send`,跑在专属 `fluxmail-sqlite` 线程)。实体在 `src/entity/` 是代码侧的表结构;`migrate.rs` 的 `MIGRATIONS` 按 `PRAGMA user_version` 只增迁移,拒绝更新版本的库,迁移前 `quick_check` + `VACUUM INTO` 备份;debug 构建迁移后再跑 SeaORM schema sync(只增),release 只跑迁移;原始正文在 `message_bodies` 表|`rusqlite` 版本必须与 `sea-orm-sync` 所用一致(`libsqlite3-sys` 只能有一份),bundled|
-|`crates/fluxmail-imap`|`Connector` 的 IMAP 实现:TLS / STARTTLS(rustls + ring + webpki-roots)、PLAIN/LOGIN、`ID`、modified UTF-7|`imap` 3.0.0-alpha.15;禁止 aws-lc-rs(移动端交叉编译)|
-|`crates/fluxmail-autoconfig`|`Discovery` 实现:内置服务商预设 → `autoconfig.<域>` → `.well-known` → Thunderbird ISPDB|ureq(rustls/ring)+ roxmltree;只接受 SSL / STARTTLS 与密码认证|
+|`crates/fluxmail-net`|TCP 连接、TLS、超时和中断，供行协议共用|rustls + ring + webpki-roots。移动端避免 aws-lc|
+|`crates/fluxmail-imap`、`fluxmail-pop3`|自行解析 IMAP 与 POP3 协议。IMAP 按能力协商增量同步和扩展。POP3 用 UIDL 跟踪下载|只在完成 TLS 或 STARTTLS/STLS 后发送凭据|
+|`crates/fluxmail-jmap`、`fluxmail-graph`|用不透明远端 ID 和状态串同步，原生接口提交邮件|实现引擎的 `StoreConnector` 与 `StoreSession`|
+|`crates/fluxmail-smtp`、`fluxmail-sieve`|SMTP 投递与服务器规则管理|通过引擎的 `Submitter`、`SieveConnector` 注入|
+|`crates/fluxmail-oauth`、`fluxmail-crypto`|PKCE 和本地回调、刷新令牌，以及 OpenPGP、S/MIME、Autocrypt|凭据和私钥经 `Secrets` 存储|
+|`crates/fluxmail-autoconfig`|服务商预设、Mozilla autoconfig 与 ISPDB、JMAP 探测、DNS SRV/MX 和 Microsoft Autodiscover|验证端点与传输安全，区分密码与 OAuth 登录|
 |`src/backend/`|`Backend` trait(非 Send 的 boxed future + 事件 receiver);`local.rs` 仅原生,组装 `Services`;`keychain.rs` 是 `Secrets` 的系统钥匙串实现(各平台 keyring-core 存储)|唯一认识引擎实现的 app 层|
 |`src/store/`|跨页共享状态唯一所有者;事件是修改列表的唯一路径(命令不做乐观更新)|只经 `Backend`|
 |`src/ui/`|主题/动效 token、styled 控件|只用 `nsh_base` 行为 + `theme()`|

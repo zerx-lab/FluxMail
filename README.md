@@ -28,6 +28,30 @@ Windows. Install the backend's development libraries before building.
 The `nsh` commands build the app's runners from the NSH crates `Cargo.toml` depends on: crates.io's at the version of
 the `nsh` you run (keep the `nsh-*` dependencies at that version when you upgrade `nsh`), or an NSH checkout's by path.
 
+## Mail protocols and sign-in
+
+The native engine provides IMAP, POP3, JMAP and Microsoft Graph through `fluxmail-proto`.
+IMAP and POP3 accounts send through SMTP. JMAP and Graph use their own submission APIs.
+The engine also exposes server filters through ManageSieve and supports OpenPGP and S/MIME.
+The desktop and mobile screens currently expose a subset of the engine's operations.
+
+OAuth uses an application registration for each provider. Set `FLUXMAIL_OAUTH_CLIENTS` to a JSON
+object containing the registrations available to your installation. Debug builds also support an
+ignored `oauth.local.json` at the repository root. The environment variable takes precedence.
+Provider keys are `google`, `microsoft` and `yahoo`. Each entry has a `client_id`. Google and Yahoo
+also require `client_secret`, and Microsoft accepts an optional `tenant`. A missing registration
+affects only sign-in through that provider. Keep the configuration outside source control.
+
+Discovery can send a domain to a DNS-over-HTTPS resolver and the full email address to Microsoft
+Autodiscover. Microsoft discovery runs after the domain-based lookups.
+One-click unsubscribe verifies the original message's DKIM signature over both unsubscribe headers.
+The native verifier looks up the signing domain's public key using DNS-over-HTTPS. Ordinary list URLs
+and mailto options remain available when verification fails.
+
+If submission loses its connection before the server's answer reaches the client, the outbox keeps
+the message for manual review. Retrying it can deliver another copy. After SMTP confirms acceptance,
+recovery resumes filing the sent copy.
+
 ## Title bar, theme, languages and window glass
 
 On the desktops the window hides the system's title bar and the app draws its own: each column of the mail window
