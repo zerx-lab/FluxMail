@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
+use fluxmail_engine as engine;
 use fluxmail_engine::{
-    AutocryptPeer, BodyState, Connector, DirtyMessage, Discovery, DiscoveryError, DsnNotify,
-    DsnRequest, DsnReturn, Engine, EngineOptions, Envelope, Login, MailSession, MailboxRecord,
-    MailboxStatus, MailboxUpdate, MessageText, NewKey, NewMessage, NewOutbox, OpId, OpKind,
-    Relocation, RemoteError, RemoteErrorKind, SecretSlot, Secrets, SecretsError, Services, Storage,
-    StorageError, StoredMailbox, SystemClock, ThreadLinks,
+    AutocryptPeer, BodyState, DirtyMessage, DsnNotify, DsnRequest, DsnReturn, Engine, EngineOptions,
+    Envelope, MailboxRecord, MailboxStatus, MailboxUpdate, MessageText, NewKey, NewMessage, NewOutbox,
+    OpId, OpKind, Relocation, SecretSlot, Secrets, SecretsError, Services, Storage, StorageError,
+    StoredMailbox, SystemClock, ThreadLinks,
 };
 use fluxmail_proto::{
     Account, AccountId, Auth, Command, ComposeId, Correspondent, CryptoScheme, EmailAddress,
@@ -22,6 +22,12 @@ use fluxmail_proto::{
 };
 use fluxmail_store_sqlite::{OpenError, SchemaMode, SqliteStorage};
 use rusqlite::Connection;
+
+// Share the engine unit tests' adapters for unexpected service calls.
+#[path = "../../fluxmail-engine/src/testing/unused.rs"]
+mod unused;
+
+use unused::UnusedService;
 
 fn new_account(display_name: &str, address: &str) -> NewAccount {
     NewAccount {
@@ -386,16 +392,25 @@ fn server_settings_round_trip_and_are_replaced() {
         .unwrap();
 
     let first = settings("example.com", Security::Tls, Security::StartTls);
-    let updated = storage
+    let (updated, identity) = storage
         .set_account_settings(ada.id, &first)
         .unwrap()
         .unwrap();
     assert_eq!(updated.settings, Some(first.clone()));
     assert_eq!(updated.id, ada.id);
     assert_eq!(updated.display_name, "Ada");
+    let identity = identity.unwrap();
+    assert_eq!(identity.account, ada.id);
+    assert_eq!(identity.address, ada.address);
+    assert!(identity.is_default);
 
     let second = settings("example.org", Security::StartTls, Security::Tls);
-    storage.set_account_settings(ada.id, &second).unwrap();
+    let (_, new_identity) = storage
+        .set_account_settings(ada.id, &second)
+        .unwrap()
+        .unwrap();
+    assert_eq!(new_identity, None);
+    assert_eq!(storage.identities(Some(ada.id)).unwrap(), [identity]);
     assert_eq!(
         storage.account(ada.id).unwrap().unwrap().settings,
         Some(second.clone())
@@ -414,6 +429,36 @@ fn server_settings_round_trip_and_are_replaced() {
         storage.accounts().unwrap().first().unwrap().settings,
         Some(second)
     );
+}
+
+#[test]
+fn rejecting_an_initial_identity_rolls_back_the_account_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_initial_identity BEFORE INSERT ON identities
+             BEGIN SELECT RAISE(ABORT, 'identity write failed'); END;",
+        )
+        .unwrap();
+    let ada = new_account("Ada", "ada@example.com");
+
+    assert!(matches!(
+        storage.insert_account_with_identity(&ada),
+        Err(StorageError::Backend(_))
+    ));
+    assert!(storage.accounts().unwrap().is_empty());
+
+    let bare = storage.insert_account(&ada).unwrap();
+    let settings = settings("example.com", Security::Tls, Security::Tls);
+    assert!(matches!(
+        storage.set_account_settings(bare.id, &settings),
+        Err(StorageError::Backend(_))
+    ));
+    assert_eq!(storage.account(bare.id).unwrap(), Some(bare));
+    assert!(storage.identities(None).unwrap().is_empty());
 }
 
 #[test]
@@ -1512,35 +1557,24 @@ impl Secrets for MemorySecrets {
     }
 }
 
-struct Offline;
-
-impl Connector for Offline {
-    fn connect(
-        &self,
-        _server: &Endpoint,
-        _login: &Login<'_>,
-    ) -> Result<Box<dyn MailSession>, RemoteError> {
-        Err(RemoteError::new(RemoteErrorKind::Unreachable, "offline"))
-    }
-}
-
-struct NoDiscovery;
-
-impl Discovery for NoDiscovery {
-    fn discover(&self, _address: &EmailAddress) -> Result<Option<ServerSettings>, DiscoveryError> {
-        Ok(None)
-    }
-}
-
 #[test]
 fn engine_over_sqlite_applies_commands_and_publishes_events() {
     let engine = Engine::new(
         Services {
             storage: Box::new(SqliteStorage::open_in_memory().unwrap()),
             secrets: Box::new(MemorySecrets(Mutex::new(HashMap::new()))),
-            connector: Box::new(Offline),
-            discovery: Box::new(NoDiscovery),
+            connector: Box::new(UnusedService),
+            discovery: Box::new(UnusedService),
             clock: Box::new(SystemClock),
+            pop3: Box::new(UnusedService),
+            jmap: Box::new(UnusedService),
+            graph: Box::new(UnusedService),
+            submitter: Box::new(UnusedService),
+            authorizer: Box::new(UnusedService),
+            sieve: Box::new(UnusedService),
+            crypto: Box::new(UnusedService),
+            unsubscribe_http: Box::new(UnusedService),
+            list_verifier: Box::new(UnusedService),
         },
         EngineOptions::default(),
     );
@@ -1558,13 +1592,32 @@ fn engine_over_sqlite_applies_commands_and_publishes_events() {
         events.try_recv().unwrap(),
         Event::AccountAdded(accounts[0].clone())
     );
+    let id = accounts[0].id;
+    let Event::IdentitiesChanged {
+        account,
+        identities,
+    } = events.try_recv().unwrap()
+    else {
+        panic!("the initial identity is announced after the account");
+    };
+    assert_eq!(account, id);
+    let [identity] = identities.as_slice() else {
+        panic!("a new account has one identity");
+    };
+    assert_eq!(identity.name, "Ada");
+    assert_eq!(identity.address, accounts[0].address);
+    assert!(identity.is_default);
+    assert_eq!(
+        engine.query(Query::Identities).unwrap(),
+        Response::Identities(identities)
+    );
 
     let duplicate = engine
         .execute(Command::AddAccount(new_account("", "Ada@Example.com")))
         .unwrap_err();
     assert_eq!(Failure::from(duplicate).kind, FailureKind::Conflict);
+    assert!(events.try_recv().is_err());
 
-    let id = accounts[0].id;
     engine.execute(Command::RemoveAccount { id }).unwrap();
     assert_eq!(events.try_recv().unwrap(), Event::AccountRemoved { id });
     assert!(events.try_recv().is_err());
@@ -2635,6 +2688,8 @@ fn queued_operations_keep_their_order_payload_and_failures_across_restarts() {
         assert!(storage.fail_op(first.id, "timed out").unwrap());
         assert!(storage.fail_op(first.id, "refused").unwrap());
         assert!(!storage.fail_op(OpId(9_999), "x").unwrap());
+        assert!(storage.replace_op_payload(first.id, b"move remainder".to_vec()).unwrap());
+        assert!(!storage.replace_op_payload(OpId(9_999), Vec::new()).unwrap());
     }
 
     let mut storage = SqliteStorage::open(&path).unwrap();
@@ -2643,7 +2698,7 @@ fn queued_operations_keep_their_order_payload_and_failures_across_restarts() {
         queue.iter().map(|op| op.id).collect::<Vec<_>>(),
         [first.id, second.id]
     );
-    assert_eq!(queue[0].payload, b"move 1");
+    assert_eq!(queue[0].payload, b"move remainder");
     assert_eq!(queue[0].attempts, 2);
     assert_eq!(queue[0].failure.as_deref(), Some("refused"));
     assert_eq!(queue[1].payload, [0, 255, 7]);
@@ -3417,7 +3472,7 @@ fn corpus() -> Corpus {
         .insert_messages(
             inbox,
             vec![NewMessage {
-                keywords: strings(&["$work"]),
+                keywords: strings(&["$work", "$Junk"]),
                 ..make(
                     3,
                     400,
@@ -3653,6 +3708,15 @@ fn column_filters_combine_with_text_and_scope() {
         }),
         [m4]
     );
+    for alias in ["$junk", "$JUNK"] {
+        assert_eq!(
+            all(SearchCriteria {
+                keyword: Some(alias.to_owned()),
+                ..SearchCriteria::default()
+            }),
+            [m4]
+        );
+    }
     assert!(
         all(SearchCriteria {
             keyword: Some("$wor".to_owned()),
@@ -3960,6 +4024,7 @@ fn queued(account: AccountId, compose: u64, subject: &str, queued_at: i64) -> Ne
         replaces: None,
         reply_of: None,
         forward_of: None,
+        receipt_for: None,
         queued_at,
     }
 }
@@ -4135,6 +4200,39 @@ fn outbox_states_count_attempts_and_keep_the_failure() {
         storage.outbox_raw(id).unwrap().unwrap(),
         b"Subject: Hi\r\n\r\nbody\r\n"
     );
+}
+
+#[test]
+fn outbox_acceptance_and_receipt_origin_survive_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let original = MessageId::new(11);
+    let id = {
+        let mut storage = SqliteStorage::open(&path).unwrap();
+        let account = storage
+            .insert_account(&new_account("Ada", "ada@example.com"))
+            .unwrap();
+        let id = storage
+            .enqueue_outbox(NewOutbox {
+                receipt_for: Some(original),
+                ..queued(account.id, 1, "receipt", 0)
+            })
+            .unwrap()
+            .item.id;
+        storage
+            .set_outbox_progress(id, Some(&OutboxState::Working), Some(&engine::OutboxPhase::Submitting))
+            .unwrap();
+        storage
+            .set_outbox_progress(id, None, Some(&engine::OutboxPhase::Submitted))
+            .unwrap();
+        id
+    };
+    let storage = SqliteStorage::open(&path).unwrap();
+    let entry = storage.outbox_entry(id).unwrap().unwrap();
+    assert_eq!(entry.phase, engine::OutboxPhase::Submitted);
+    assert_eq!(entry.receipt_for, Some(original));
+    assert_eq!(entry.item.state, OutboxState::Working);
+    assert_eq!(entry.attempts, 1);
 }
 
 fn new_key(scheme: CryptoScheme, fingerprint: &str, addresses: &[&str]) -> NewKey {

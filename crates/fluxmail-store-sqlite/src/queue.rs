@@ -68,6 +68,19 @@ pub(crate) fn list(
         .collect()
 }
 
+pub(crate) fn replace_payload(
+    db: &impl ConnectionTrait,
+    id: OpId,
+    payload: Vec<u8>,
+) -> Result<bool, StorageError> {
+    let changed = exec(
+        db,
+        "UPDATE queued_ops SET payload = ? WHERE id = ?",
+        vec![payload.into(), id.0.into()],
+    )?;
+    Ok(changed > 0)
+}
+
 pub(crate) fn fail(
     db: &impl ConnectionTrait,
     id: OpId,

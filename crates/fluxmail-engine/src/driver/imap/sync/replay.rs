@@ -93,6 +93,7 @@ impl Round<'_> {
             Op::Copy { items, to } => self.replay_copy(items, *to),
             Op::Delete { items } => self.replay_delete(items),
             Op::Expunge { mailbox, up_to } => self.replay_expunge(*mailbox, *up_to),
+            Op::StoreExpunge { .. } => Err(refused("an object store operation cannot run on IMAP")),
             Op::CreateMailbox {
                 mailbox,
                 parent,
@@ -421,6 +422,7 @@ impl Round<'_> {
             Op::Copy { items, to } => self.undo_copies(items, *to),
             Op::Delete { items } => self.refetch(items),
             Op::Expunge { mailbox, .. } => self.forget_mailbox(*mailbox),
+            Op::StoreExpunge { .. } => Ok(()),
             Op::CreateMailbox { mailbox, .. } => {
                 for (index, (entry, dependent)) in later.iter().enumerate() {
                     if !dependent.needs(*mailbox) || !taken_back.insert(entry.id) {

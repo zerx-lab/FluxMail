@@ -182,11 +182,7 @@ pub fn build_copy(outgoing: &Outgoing<'_>) -> Vec<u8> {
 /// including `MIME-Version`, each ended by CRLF; see the
 /// [module docs](self).
 pub fn headers(outgoing: &Outgoing<'_>) -> Vec<u8> {
-    let mut out = Vec::new();
-    top(outgoing, false)
-        .body(MimePart::raw(Vec::<u8>::new()))
-        .serialize(&mut out);
-    out
+    top_headers(outgoing, false, outgoing.autocrypt.as_deref())
 }
 
 /// The MIME entity of the message: its content with its own `Content-*`
@@ -420,15 +416,42 @@ fn push_field(fields: &mut String, name: &str, value: &str) {
 }
 
 fn render(outgoing: &Outgoing<'_>, with_bcc: bool) -> Vec<u8> {
+    render_protected(outgoing, with_bcc, outgoing.autocrypt.as_deref(), None)
+}
+
+/// Renders with a resolved Autocrypt value and, when supplied, a protected MIME entity.
+pub(crate) fn render_protected(
+    outgoing: &Outgoing<'_>,
+    with_bcc: bool,
+    autocrypt: Option<&str>,
+    protected: Option<Vec<u8>>,
+) -> Vec<u8> {
+    if let Some(entity) = protected {
+        let mut message = top_headers(outgoing, with_bcc, autocrypt);
+        message.extend_from_slice(&entity);
+        return message;
+    }
     let mut out = Vec::new();
-    top(outgoing, with_bcc)
+    top(outgoing, with_bcc, autocrypt)
         .body(content(outgoing))
         .serialize(&mut out);
     out
 }
 
+fn top_headers(outgoing: &Outgoing<'_>, with_bcc: bool, autocrypt: Option<&str>) -> Vec<u8> {
+    let mut out = Vec::new();
+    top(outgoing, with_bcc, autocrypt)
+        .body(MimePart::raw(Vec::<u8>::new()))
+        .serialize(&mut out);
+    out
+}
+
 /// The builder with every top-level header field of `outgoing`.
-fn top<'b>(outgoing: &'b Outgoing<'_>, with_bcc: bool) -> MessageBuilder<'b> {
+fn top<'b>(
+    outgoing: &'b Outgoing<'_>,
+    with_bcc: bool,
+    autocrypt: Option<&str>,
+) -> MessageBuilder<'b> {
     let mut builder = MessageBuilder::new()
         .date(Date::new(outgoing.date))
         .header("From", mailbox(&outgoing.from));
@@ -457,7 +480,7 @@ fn top<'b>(outgoing: &'b Outgoing<'_>, with_bcc: bool) -> MessageBuilder<'b> {
     if outgoing.request_receipt {
         builder = builder.header("Disposition-Notification-To", mailbox(&outgoing.from));
     }
-    if let Some(autocrypt) = &outgoing.autocrypt {
+    if let Some(autocrypt) = autocrypt {
         // The header writer folds at the spaces; a fold the caller made is
         // kept as one.
         let unfolded: String = autocrypt

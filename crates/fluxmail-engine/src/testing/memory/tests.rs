@@ -1,0 +1,319 @@
+use fluxmail_proto::{EmailAddress, MessageFlags, MessageId};
+
+use super::{
+    AccountId, MailboxId, MailboxRole, MemoryStorage, MessageScope, MessageText, NewAccount,
+    NewMessage, PartId, Relocation, SearchCriteria, SearchScope, Storage, ThreadLinks,
+};
+use crate::testing::person;
+
+fn account(storage: &mut MemoryStorage, address: &str) -> AccountId {
+    storage
+        .insert_account(&NewAccount {
+            display_name: String::new(),
+            address: EmailAddress::parse(address).unwrap(),
+        })
+        .unwrap()
+        .id
+}
+
+fn inbox(storage: &MemoryStorage, account: AccountId) -> MailboxId {
+    storage.seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1)
+}
+
+#[test]
+fn bridging_threads_merges_across_folders_but_keeps_accounts_separate() {
+    let mut store = MemoryStorage::default();
+    let owner = account(&mut store, "owner@example.com");
+    let other = account(&mut store, "other@example.com");
+    let incoming = inbox(&store, owner);
+    let elsewhere = inbox(&store, other);
+    let sent = store.seed_mailbox(owner, "Sent", MailboxRole::Sent, 1);
+    let named = |uid, subject: &str, message_id: &str, date, flags| NewMessage {
+        uid,
+        subject: subject.into(),
+        date,
+        flags,
+        links: ThreadLinks {
+            message_id: Some(message_id.into()),
+            ..ThreadLinks::default()
+        },
+        ..NewMessage::default()
+    };
+    let seen = MessageFlags {
+        seen: true,
+        ..MessageFlags::default()
+    };
+    let root = store
+        .insert_messages(
+            incoming,
+            vec![named(1, "Root", "root@example.com", 10, seen)],
+        )
+        .unwrap()
+        .added
+        .remove(0);
+    let reply = store
+        .insert_messages(
+            sent,
+            vec![named(
+                1,
+                "Reply",
+                "reply@example.com",
+                20,
+                MessageFlags {
+                    flagged: true,
+                    ..seen
+                },
+            )],
+        )
+        .unwrap()
+        .added
+        .remove(0);
+    let foreign = store
+        .insert_messages(
+            elsewhere,
+            vec![named(1, "Foreign", "root@example.com", 40, seen)],
+        )
+        .unwrap()
+        .added
+        .remove(0);
+    let singleton = store.seed_message(incoming, 2, "Unrelated", 30);
+    let mut bridge = named(
+        3,
+        "Bridge",
+        "bridge@example.com",
+        30,
+        MessageFlags::default(),
+    );
+    bridge.links.in_reply_to = vec!["reply@example.com".into()];
+    bridge.links.references = vec!["root@example.com".into()];
+
+    let inserted = store.insert_messages(incoming, vec![bridge]).unwrap();
+    let linked = &inserted.added[0];
+    assert_eq!(linked.thread, root.thread);
+    assert_eq!(
+        inserted
+            .rethreaded
+            .iter()
+            .map(|message| (message.id, message.thread))
+            .collect::<Vec<_>>(),
+        [(reply.id, root.thread)]
+    );
+    assert_eq!(
+        store
+            .thread(root.thread)
+            .unwrap()
+            .iter()
+            .map(|message| message.id)
+            .collect::<Vec<_>>(),
+        [root.id, reply.id, linked.id]
+    );
+    assert!(store.thread(reply.thread).unwrap().is_empty());
+    assert_eq!(store.thread(foreign.thread).unwrap(), [foreign]);
+
+    let scope = MessageScope::Mailbox(incoming);
+    let page = store.threads(scope, None, 1).unwrap();
+    assert_eq!(
+        (
+            &page[0].latest,
+            page[0].count,
+            page[0].unread,
+            page[0].flagged
+        ),
+        (linked, 2, 1, false)
+    );
+    let next = store.threads(scope, Some(page[0].id), 1).unwrap();
+    assert_eq!(next[0].latest, singleton);
+    assert!(
+        store
+            .threads(scope, Some(next[0].id), 1)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn search_combines_scopes_recipients_body_date_and_flags_before_limiting() {
+    let mut store = MemoryStorage::default();
+    let owner = account(&mut store, "owner@example.com");
+    let other = account(&mut store, "other@example.com");
+    let incoming = inbox(&store, owner);
+    let foreign = inbox(&store, other);
+    let archive = store.seed_mailbox(owner, "Archive", MailboxRole::Archive, 1);
+    let message = |uid, date, seen| NewMessage {
+        uid,
+        date,
+        subject: "Budget 100%_draft".into(),
+        from: Some(person(Some("Ada Lovelace"), "ada@example.com")),
+        to: vec![person(None, "owner@example.com")],
+        cc: vec![person(None, "assistant@example.com")],
+        bcc: vec![person(Some("Blind reviewer"), "review@example.com")],
+        flags: MessageFlags {
+            seen,
+            flagged: true,
+            ..MessageFlags::default()
+        },
+        has_attachments: true,
+        ..NewMessage::default()
+    };
+    let within = store
+        .insert_messages(
+            incoming,
+            vec![
+                message(1, 10, false),
+                message(2, 10, false),
+                message(3, 20, false),
+                message(4, 11, true),
+            ],
+        )
+        .unwrap()
+        .added;
+    let archived = store
+        .insert_messages(archive, vec![message(1, 15, false)])
+        .unwrap()
+        .added
+        .remove(0);
+    let abroad = store
+        .insert_messages(foreign, vec![message(1, 19, false)])
+        .unwrap()
+        .added
+        .remove(0);
+    let text = MessageText {
+        text: "Costs in the annex".into(),
+        preview: "Costs".into(),
+        has_attachments: true,
+    };
+    let headers_only = store
+        .insert_messages(incoming, vec![message(5, 18, false)])
+        .unwrap()
+        .added
+        .remove(0);
+    for row in within.iter().chain([&archived, &abroad]) {
+        store.set_message_text(row.id, &text).unwrap();
+    }
+    let criteria = SearchCriteria {
+        text: Some("ANNEX".into()),
+        from: Some(" ada LOVE ".into()),
+        to: Some("blind REVIEWER".into()),
+        subject: Some("%_draft".into()),
+        body: Some("Costs".into()),
+        since: Some(10),
+        before: Some(20),
+        unread: Some(true),
+        flagged: Some(true),
+        has_attachments: Some(true),
+        ..SearchCriteria::default()
+    };
+    let matching = |scope, limit| {
+        store
+            .search(scope, &criteria, limit)
+            .unwrap()
+            .into_iter()
+            .map(|msg| msg.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        matching(SearchScope::All, 10),
+        [abroad.id, archived.id, within[1].id, within[0].id]
+    );
+    assert_eq!(
+        matching(SearchScope::Account(owner), 2),
+        [archived.id, within[1].id]
+    );
+    assert_eq!(
+        matching(SearchScope::Mailbox(incoming), 10),
+        [within[1].id, within[0].id]
+    );
+    assert!(!matching(SearchScope::All, 10).contains(&headers_only.id));
+}
+
+#[test]
+fn settling_a_move_preserves_content_and_drops_the_pending_row_on_uid_collision() {
+    let mut store = MemoryStorage::default();
+    let owner = account(&mut store, "owner@example.com");
+    let incoming = inbox(&store, owner);
+    let archive = store.seed_mailbox(owner, "Archive", MailboxRole::Archive, 1);
+    let moved = store.seed_message(incoming, 7, "Moved", 7);
+    let collides = store.seed_message(incoming, 8, "Duplicate", 8);
+    let existing = store.seed_message(archive, 4, "Server copy", 8);
+    let part = PartId("2.1".into());
+    store
+        .set_message_body(moved.id, b"raw message".to_vec(), "preview".into())
+        .unwrap();
+    store.set_message_structure(moved.id, vec![1, 2]).unwrap();
+    store
+        .set_message_part(moved.id, &part, vec![0, 42])
+        .unwrap();
+    store
+        .move_messages(&[moved.id, collides.id], archive, true)
+        .unwrap();
+
+    let uid = |id: MessageId, uid| Relocation {
+        id,
+        mailbox: archive,
+        uid: Some(uid),
+        remote_id: None,
+    };
+    let settled = store
+        .relocate_messages(&[uid(moved.id, 9), uid(collides.id, 4)])
+        .unwrap();
+    assert_eq!(settled.dropped, [collides.id]);
+    assert_eq!(
+        settled
+            .moved
+            .iter()
+            .map(|message| (message.id, message.thread))
+            .collect::<Vec<_>>(),
+        [(moved.id, moved.thread)]
+    );
+    assert_eq!(store.message_location(moved.id).unwrap().unwrap().uid, 9);
+    assert_eq!(store.message_location(collides.id).unwrap(), None);
+    assert_eq!(store.message_location(existing.id).unwrap().unwrap().uid, 4);
+    assert_eq!(
+        store.message_body(moved.id).unwrap().as_deref(),
+        Some(b"raw message".as_slice())
+    );
+    assert_eq!(store.message_structure(moved.id).unwrap(), Some(vec![1, 2]));
+    assert_eq!(
+        store.message_part(moved.id, &part).unwrap(),
+        Some(vec![0, 42])
+    );
+    assert!(store.listing(incoming).is_empty());
+}
+
+#[test]
+fn remote_id_collision_keeps_the_existing_message_instead_of_the_pending_copy() {
+    let mut store = MemoryStorage::default();
+    let owner = account(&mut store, "owner@example.com");
+    let incoming = inbox(&store, owner);
+    let archive = store.seed_mailbox(owner, "Archive", MailboxRole::Archive, 1);
+    let original = store.seed_message(incoming, 7, "Original", 7);
+    let (_, copy) = store
+        .copy_messages(&[original.id], archive, true)
+        .unwrap()
+        .remove(0);
+    let existing = store
+        .insert_messages(
+            archive,
+            vec![NewMessage {
+                remote_id: Some("server-id".into()),
+                subject: "Existing server row".into(),
+                ..NewMessage::default()
+            }],
+        )
+        .unwrap()
+        .added
+        .remove(0);
+
+    let settled = store
+        .relocate_messages(&[Relocation {
+            id: copy.id,
+            mailbox: archive,
+            uid: None,
+            remote_id: Some("server-id".into()),
+        }])
+        .unwrap();
+    assert_eq!(settled.dropped, [copy.id]);
+    assert!(settled.moved.is_empty());
+    assert_eq!(store.listing(archive), [existing]);
+    assert_eq!(store.listing(incoming), [original]);
+}

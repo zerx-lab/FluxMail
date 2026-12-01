@@ -18,9 +18,10 @@ use std::time::{Duration, Instant};
 use fluxmail_proto::{AccountId, Failure, FailureKind, MailboxId, SyncState};
 
 use crate::driver::{self, Driver, Job, Reply, Request, Scope, Serve};
+use crate::engine::{authorize, outgoing};
 use crate::idle;
 use crate::shared::{Control, Ctx, Shared, Signals};
-use crate::{Error, RemoteErrorKind};
+use crate::{AuthError, AuthErrorKind, Error, RemoteErrorKind};
 
 type Connection = Option<Box<dyn Driver>>;
 
@@ -91,6 +92,8 @@ struct Pending {
     mailboxes: Vec<MailboxId>,
     /// Requests a lost connection left unanswered.
     requests: Vec<Job>,
+    /// A read interrupted by rejection of a live OAuth access token.
+    oauth_request: Option<Job>,
     end: Option<End>,
 }
 
@@ -228,6 +231,26 @@ impl Worker<'_> {
         if self.pending.end.is_some() || self.signals.is_stopped() {
             return;
         }
+        if full {
+            let pending = &mut self.pending;
+            let inbox = self.inbox;
+            match outgoing::drain(&self.ctx, || {
+                while pending.end.is_none() {
+                    let Ok(control) = inbox.try_recv() else { break };
+                    if let Some(job) = pending.note(control) {
+                        pending.requests.push(job);
+                    }
+                }
+                pending.end.is_none() && !self.ctx.signals.is_stopped()
+            }) {
+                Ok(changed) => pending.push |= changed,
+                Err(Error::SyncStopped) => return,
+                Err(error) => log::warn!("account {account}: outbox processing failed: {error}"),
+            }
+        }
+        if self.pending.end.is_some() || self.signals.is_stopped() {
+            return;
+        }
         self.serve_deferred();
         match outcome {
             Ok(()) => {
@@ -289,9 +312,48 @@ impl Worker<'_> {
                 self.ctx.account
             );
             self.hang_up();
-            return self.attempt(scope);
+            let outcome = self.attempt(scope);
+            return self.resume_oauth(outcome);
         }
-        outcome
+        self.resume_oauth(outcome)
+    }
+
+    /// Reauthenticates a live OAuth session once. A whole sync round can
+    /// contain writes, so resume only the interrupted read, when there is one.
+    fn resume_oauth(&mut self, outcome: Result<(), Error>) -> Result<(), Error> {
+        let request = self.pending.oauth_request.take();
+        if self.pending.end.is_some() || self.signals.is_stopped() {
+            if let Some(job) = request {
+                reply(job, Err(Error::SyncStopped));
+            }
+            return outcome;
+        }
+        let expired = request.is_some()
+            || self.driver.is_some()
+                && is_rejected(&outcome)
+                && authorize::forget_access(&self.ctx)?;
+        if !expired {
+            return outcome;
+        }
+        let reconnected = self.reopen_oauth();
+        if let Some(job) = request {
+            let result = reconnected.and_then(|()| self.dispatch(&job.request));
+            reply(job, result);
+        } else {
+            reconnected?;
+        }
+        Err(AuthError::new(
+            AuthErrorKind::Unreachable,
+            "the sync round was interrupted when the mail server rejected its OAuth access token",
+        )
+        .into())
+    }
+
+    fn reopen_oauth(&mut self) -> Result<(), Error> {
+        self.signals.clear_idler();
+        self.listening = false;
+        self.hang_up();
+        connected(&self.ctx, &mut self.driver).map(|_| ())
     }
 
     fn attempt(&mut self, scope: &Scope) -> Result<(), Error> {
@@ -371,6 +433,14 @@ impl Worker<'_> {
         }
         let reused = self.driver.is_some();
         let result = self.dispatch(request);
+        if self.driver.is_some()
+            && is_rejected(&result)
+            && !self.signals.is_stopped()
+            && authorize::forget_access(&self.ctx)?
+        {
+            self.reopen_oauth()?;
+            return self.dispatch(request);
+        }
         if reused && is_unreachable(&result) && !self.signals.is_stopped() {
             log::info!(
                 "account {}: the connection was lost; logging in again",
@@ -409,6 +479,19 @@ fn interlude(
             Ok(None) => serve.serve(ctx, &job.request),
             Err(error) => Err(error),
         };
+        if is_rejected(&result) {
+            match authorize::forget_access(ctx) {
+                Ok(true) => {
+                    pending.oauth_request = Some(job);
+                    return ControlFlow::Break(());
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    reply(job, Err(error));
+                    continue;
+                }
+            }
+        }
         if is_unreachable(&result) {
             // The round's next call finds the connection lost and logs in
             // again; the request waits for that.
@@ -432,6 +515,10 @@ fn reply(job: Job, result: Result<Reply, Error>) {
 
 fn is_unreachable<T>(result: &Result<T, Error>) -> bool {
     matches!(result, Err(Error::Remote(remote)) if remote.kind == RemoteErrorKind::Unreachable)
+}
+
+fn is_rejected<T>(result: &Result<T, Error>) -> bool {
+    matches!(result, Err(Error::Remote(remote)) if remote.kind == RemoteErrorKind::Rejected)
 }
 
 enum Wake {
@@ -487,3 +574,6 @@ fn connected<'s>(
 fn stored(ctx: &Ctx<'_>, request: &Request) -> Result<Option<Reply>, Error> {
     driver::stored_reply(&*ctx.lock()?, request)
 }
+
+#[cfg(test)]
+mod oauth_tests;

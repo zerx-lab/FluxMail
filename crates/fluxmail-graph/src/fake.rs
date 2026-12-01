@@ -148,6 +148,8 @@ pub(crate) struct State {
     pub(crate) throttle: Option<(u32, u32)>,
     /// Answer every request of a batch with 429 and this `Retry-After`.
     pub(crate) throttle_batched: Option<u32>,
+    /// Apply the next copy normally, then omit its subresponse.
+    pub(crate) omit_copy_answer: bool,
     /// A move gives the message a new id, as Graph does without the
     /// stable-id preference.
     pub(crate) renumber_on_move: bool,
@@ -174,6 +176,7 @@ impl State {
             violations: Vec::new(),
             throttle: None,
             throttle_batched: None,
+            omit_copy_answer: false,
             renumber_on_move: false,
             hold: None,
             sent_mail: Vec::new(),
@@ -574,6 +577,11 @@ fn batch(state: &mut State, body: &[u8]) -> Response {
             "application/json",
             &serde_json::to_vec(&request["body"]).unwrap(),
         );
+        if path.ends_with("/copy") && (200..300).contains(&status)
+            && std::mem::take(&mut state.omit_copy_answer)
+        {
+            continue;
+        }
         let body = serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
         responses.push(json!({"id": id, "status": status, "body": body}));
     }

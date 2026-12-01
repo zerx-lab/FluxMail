@@ -21,7 +21,7 @@ use std::collections::HashSet;
 use fluxmail_proto::{AccountId, MailboxId, MessageId};
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, MessageLocation, OpKind, QueuedOp, Storage, StorageError, Uid};
+use crate::{Error, MessageLocation, OpId, OpKind, QueuedOp, Storage, StorageError, Uid};
 
 /// Where a message was on its server when a change to it was queued, and
 /// what it looked like then, so a refused change can be taken back.
@@ -31,10 +31,16 @@ pub(crate) struct Origin {
     pub(crate) mailbox: MailboxId,
     pub(crate) uid: Uid,
     pub(crate) remote_id: Option<String>,
+    /// The folder's opaque server id, which can outlive its optimistic removal.
+    #[serde(default)]
+    pub(crate) mailbox_remote: Option<String>,
     /// The message was unread: moving it moves the mailboxes' unread counts.
     pub(crate) unread: bool,
     /// Its keywords as stored then.
     pub(crate) keywords: Vec<String>,
+    /// Flags before the placement changed. Old queue entries only hold `unread`.
+    #[serde(default)]
+    pub(crate) flags: Option<fluxmail_proto::MessageFlags>,
 }
 
 impl Origin {
@@ -45,8 +51,10 @@ impl Origin {
             mailbox: location.mailbox,
             uid: location.uid,
             remote_id: location.remote_id.clone(),
+            mailbox_remote: location.remote_id.as_ref().map(|_| location.remote.clone()),
             unread: !location.flags.seen,
             keywords: location.keywords.clone(),
+            flags: Some(location.flags),
         }
     }
 }
@@ -57,6 +65,28 @@ pub(crate) struct Copied {
     pub(crate) origin: Origin,
     /// The copy as stored: pending until the server has made it.
     pub(crate) copy: MessageId,
+    #[serde(default)]
+    pub(crate) phase: CopyPhase,
+}
+
+impl Copied {
+    pub(crate) fn new(origin: Origin, copy: MessageId) -> Self {
+        Self {
+            origin,
+            copy,
+            phase: CopyPhase::Ready,
+        }
+    }
+}
+
+/// Only Graph's non-idempotent copy needs a durable send boundary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CopyPhase {
+    #[default]
+    Ready,
+    Started,
+    Uncertain,
 }
 
 /// A queued change, with what a driver needs to carry it out or take it
@@ -81,6 +111,14 @@ pub(crate) enum Op {
     /// change was queued: those with a uid up to `up_to`. Kind
     /// [`OpKind::Expunge`].
     Expunge { mailbox: MailboxId, up_to: Uid },
+    /// Empty an object-store mailbox. The first online attempt freezes the
+    /// remote id set before any deletion. `known` holds messages cached at
+    /// command time, including messages with a recent or skewed date.
+    StoreExpunge {
+        mailbox: MailboxId,
+        known: Vec<String>,
+        snapshot: Option<Vec<String>>,
+    },
     /// Create the mailbox that storage already shows under a placeholder
     /// server name, named `name` under `parent`. Kind
     /// [`OpKind::CreateMailbox`].
@@ -115,7 +153,7 @@ impl Op {
             Self::Move { .. } => OpKind::Move,
             Self::Copy { .. } => OpKind::Copy,
             Self::Delete { .. } => OpKind::Delete,
-            Self::Expunge { .. } => OpKind::Expunge,
+            Self::Expunge { .. } | Self::StoreExpunge { .. } => OpKind::Expunge,
             Self::CreateMailbox { .. } => OpKind::CreateMailbox,
             Self::RenameMailbox { .. } => OpKind::RenameMailbox,
             Self::DeleteMailbox { .. } => OpKind::DeleteMailbox,
@@ -132,6 +170,15 @@ impl Op {
     ) -> Result<QueuedOp, Error> {
         let payload = serde_json::to_vec(self).map_err(StorageError::backend)?;
         Ok(storage.enqueue_op(account, self.kind(), payload, now)?)
+    }
+
+    /// Checkpoints progress without moving this operation behind later ones.
+    pub(crate) fn checkpoint(&self, storage: &mut dyn Storage, id: OpId) -> Result<(), Error> {
+        let payload = serde_json::to_vec(self).map_err(StorageError::backend)?;
+        if !storage.replace_op_payload(id, payload)? {
+            return Err(Error::SyncStopped);
+        }
+        Ok(())
     }
 
     /// The operation a queue entry holds; `None` for one this engine cannot
@@ -157,6 +204,7 @@ impl Op {
             }
             Self::Copy { items, .. } => items
                 .iter()
+                .filter(|copied| copied.phase != CopyPhase::Uncertain)
                 .flat_map(|copied| [copied.origin.id, copied.copy])
                 .collect(),
             _ => Vec::new(),
@@ -179,7 +227,10 @@ impl Op {
                 mailbox: subscribed,
                 ..
             } => *subscribed == mailbox,
-            Self::Delete { .. } | Self::Expunge { .. } | Self::DeleteMailbox { .. } => false,
+            Self::Delete { .. }
+            | Self::Expunge { .. }
+            | Self::StoreExpunge { .. }
+            | Self::DeleteMailbox { .. } => false,
         }
     }
 }
@@ -274,8 +325,10 @@ mod tests {
             mailbox: MailboxId::new(1),
             uid: 10,
             remote_id: None,
+            mailbox_remote: None,
             unread: true,
             keywords: vec!["work".to_owned()],
+            flags: None,
         }
     }
 
@@ -289,10 +342,7 @@ mod tests {
                 remove_keywords: Vec::new(),
             },
             Op::Copy {
-                items: vec![Copied {
-                    origin: origin(1),
-                    copy: MessageId::new(9),
-                }],
+                items: vec![Copied::new(origin(1), MessageId::new(9))],
                 to: MailboxId::new(2),
             },
             Op::Delete {
@@ -353,10 +403,7 @@ mod tests {
     #[test]
     fn a_copy_busies_the_source_and_the_copy_alike() {
         let op = Op::Copy {
-            items: vec![Copied {
-                origin: origin(1),
-                copy: MessageId::new(9),
-            }],
+            items: vec![Copied::new(origin(1), MessageId::new(9))],
             to: MailboxId::new(2),
         };
         assert_eq!(op.places(), [MessageId::new(1), MessageId::new(9)]);

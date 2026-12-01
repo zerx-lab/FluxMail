@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use fluxmail_proto::{AccountId, Event, FlagChange, MailboxId, MailboxRole, MessageId};
 
 use super::Engine;
+use super::flags::KeywordRules;
 use super::place::{
     Placed, announce_mailboxes, by_account, by_mailbox, place, placement_of, role_mailbox, upsert,
 };
@@ -109,10 +110,10 @@ impl Engine {
             let Some(origin) = origins.get(source) else {
                 continue;
             };
-            groups.entry(origin.mailbox).or_default().push(Copied {
-                origin: origin.clone(),
-                copy: copy.id,
-            });
+            groups
+                .entry(origin.mailbox)
+                .or_default()
+                .push(Copied::new(origin.clone(), copy.id));
         }
         let now = self.shared.clock.now();
         for (_, items) in groups {
@@ -121,8 +122,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Deletes the messages: those not in a Trash mailbox move there; those
-    /// in one, and all of them with `permanently`, are deleted for good.
+    /// Deletes the messages: those outside Trash move there if it exists,
+    /// unless they were requested to be deleted for good.
     pub(super) fn delete_messages(
         &self,
         messages: Vec<MessageId>,
@@ -131,16 +132,28 @@ impl Engine {
         let mut storage = self.shared.lock()?;
         let placed = place(&*storage, messages)?;
         for (account, group) in by_account(placed) {
-            let roles: HashMap<MailboxId, MailboxRole> = storage
-                .mailboxes(Some(account))?
+            if permanently {
+                self.erase(&mut storage, account, group)?;
+                continue;
+            }
+            let mailboxes = storage.mailboxes(Some(account))?;
+            let Some(trash) = mailboxes
+                .iter()
+                .find(|row| row.mailbox.role == MailboxRole::Trash && row.mailbox.selectable)
+                .map(|row| row.mailbox.id)
+            else {
+                self.erase(&mut storage, account, group)?;
+                continue;
+            };
+            let trash_folders: HashSet<MailboxId> = mailboxes
                 .into_iter()
-                .map(|stored| (stored.mailbox.id, stored.mailbox.role))
+                .filter(|row| row.mailbox.role == MailboxRole::Trash)
+                .map(|row| row.mailbox.id)
                 .collect();
-            let (gone, kept): (Vec<Placed>, Vec<Placed>) = group.into_iter().partition(|message| {
-                permanently || roles.get(&message.location.mailbox) == Some(&MailboxRole::Trash)
-            });
+            let (gone, kept): (Vec<Placed>, Vec<Placed>) = group
+                .into_iter()
+                .partition(|message| trash_folders.contains(&message.location.mailbox));
             if !kept.is_empty() {
-                let trash = role_mailbox(&*storage, account, MailboxRole::Trash)?;
                 self.move_placed(&mut storage, kept, trash, &FlagChange::default())?;
             }
             self.erase(&mut storage, account, gone)?;
@@ -204,6 +217,9 @@ impl Engine {
         }
         ensure_settled(&**storage, account, &moving)?;
         let placement = placement_of(&**storage, account)?;
+        let rules = (!retag.add_keywords.is_empty() || !retag.remove_keywords.is_empty())
+            .then(|| KeywordRules::of(&**storage, account))
+            .transpose()?;
         let ids: Vec<MessageId> = moving.iter().map(|message| message.id).collect();
         let origins: Vec<Origin> = moving
             .iter()
@@ -223,10 +239,10 @@ impl Engine {
         }
         let relocated = storage.move_messages(&ids, to, placement == Placement::Pending)?;
         let mut upserted = relocated.moved;
-        if !retag.add_keywords.is_empty() || !retag.remove_keywords.is_empty() {
+        if let Some(rules) = rules {
             let changes: Vec<(MessageId, Vec<String>)> = upserted
                 .iter()
-                .map(|summary| (summary.id, retag.apply_keywords(&summary.keywords)))
+                .map(|summary| (summary.id, rules.apply(retag, &summary.keywords)))
                 .collect();
             // The move carries the keywords to the server: not dirty.
             for summary in storage.set_keywords(&changes, false)? {

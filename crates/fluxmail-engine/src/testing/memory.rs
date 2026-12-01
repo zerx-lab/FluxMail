@@ -17,8 +17,8 @@ use super::locked;
 use crate::{
     AutocryptPeer, BodyState, DirtyMessage, HeldKey, Inserted, MailboxRecord, MailboxStatus,
     MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText, NewKey, NewMessage,
-    NewOutbox, OpId, OpKind, OutboxEntry, QueuedOp, Relocated, Relocation, Storage, StorageError,
-    StoredMailbox, ThreadLinks, Uid,
+    NewOutbox, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Storage,
+    StorageError, StoredMailbox, ThreadLinks, Uid,
 };
 
 #[derive(Clone, Default)]
@@ -340,29 +340,41 @@ impl StorageData {
         }
     }
 
-    /// Whether `id`'s account has a default identity among `others`.
-    fn ensure_default_identity(&mut self, account: AccountId) {
-        if self
-            .identities
-            .iter()
-            .any(|identity| identity.account == account)
-        {
-            return;
+    fn insert_account(&mut self, account: &NewAccount) -> Result<Account, StorageError> {
+        let taken = self.accounts.iter().any(|existing| {
+            existing
+                .address
+                .as_str()
+                .eq_ignore_ascii_case(account.address.as_str())
+        });
+        if taken {
+            return Err(StorageError::Duplicate);
         }
-        let Some(owner) = self.accounts.iter().find(|stored| stored.id == account) else {
-            return;
+        self.last_account += 1;
+        let stored = Account {
+            id: AccountId::new(self.last_account),
+            display_name: account.display_name.clone(),
+            address: account.address.clone(),
+            settings: None,
         };
+        self.accounts.push(stored.clone());
+        self.writes += 1;
+        Ok(stored)
+    }
+
+    fn insert_default_identity(&mut self, account: &Account) -> Identity {
         self.last_identity += 1;
         let identity = Identity {
             id: IdentityId::new(self.last_identity),
-            account,
-            name: owner.display_name.clone(),
-            address: owner.address.clone(),
+            account: account.id,
+            name: account.display_name.clone(),
+            address: account.address.clone(),
             reply_to: None,
             signature: String::new(),
             is_default: true,
         };
-        self.identities.push(identity);
+        self.identities.push(identity.clone());
+        identity
     }
 }
 
@@ -463,33 +475,24 @@ impl Storage for MemoryStorage {
     }
 
     fn insert_account(&mut self, account: &NewAccount) -> Result<Account, StorageError> {
+        locked(&self.0).insert_account(account)
+    }
+
+    fn insert_account_with_identity(
+        &mut self,
+        account: &NewAccount,
+    ) -> Result<(Account, Identity), StorageError> {
         let mut data = locked(&self.0);
-        let taken = data.accounts.iter().any(|existing| {
-            existing
-                .address
-                .as_str()
-                .eq_ignore_ascii_case(account.address.as_str())
-        });
-        if taken {
-            return Err(StorageError::Duplicate);
-        }
-        data.last_account += 1;
-        let stored = Account {
-            id: AccountId::new(data.last_account),
-            display_name: account.display_name.clone(),
-            address: account.address.clone(),
-            settings: None,
-        };
-        data.accounts.push(stored.clone());
-        data.writes += 1;
-        Ok(stored)
+        let account = data.insert_account(account)?;
+        let identity = data.insert_default_identity(&account);
+        Ok((account, identity))
     }
 
     fn set_account_settings(
         &mut self,
         id: AccountId,
         settings: &ServerSettings,
-    ) -> Result<Option<Account>, StorageError> {
+    ) -> Result<Option<(Account, Option<Identity>)>, StorageError> {
         let mut data = locked(&self.0);
         if std::mem::take(&mut data.fail_settings_write) {
             return Err(StorageError::backend(io::Error::other(
@@ -501,9 +504,13 @@ impl Storage for MemoryStorage {
         };
         account.settings = Some(settings.clone());
         let account = account.clone();
-        data.ensure_default_identity(id);
+        let identity = (!data
+            .identities
+            .iter()
+            .any(|identity| identity.account == id))
+        .then(|| data.insert_default_identity(&account));
         data.writes += 1;
-        Ok(Some(account))
+        Ok(Some((account, identity)))
     }
 
     fn delete_account(&mut self, id: AccountId) -> Result<bool, StorageError> {
@@ -1140,6 +1147,12 @@ impl Storage for MemoryStorage {
             }))
     }
 
+    fn message_links(&self, id: MessageId) -> Result<Option<ThreadLinks>, StorageError> {
+        Ok(locked(&self.0)
+            .location(id)
+            .map(|(message, _)| message.links.clone()))
+    }
+
     fn move_messages(
         &mut self,
         ids: &[MessageId],
@@ -1703,6 +1716,16 @@ impl Storage for MemoryStorage {
             .collect())
     }
 
+    fn replace_op_payload(&mut self, id: OpId, payload: Vec<u8>) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(op) = data.ops.iter_mut().find(|op| op.id == id) else {
+            return Ok(false);
+        };
+        op.payload = payload;
+        data.writes += 1;
+        Ok(true)
+    }
+
     fn fail_op(&mut self, id: OpId, failure: &str) -> Result<bool, StorageError> {
         let mut data = locked(&self.0);
         let Some(op) = data.ops.iter_mut().find(|op| op.id == id) else {
@@ -1864,6 +1887,8 @@ impl Storage for MemoryStorage {
             replaces: new.replaces,
             reply_of: new.reply_of,
             forward_of: new.forward_of,
+            receipt_for: new.receipt_for,
+            phase: OutboxPhase::Ready,
             attempts: 0,
         };
         data.outbox.push(OutboxRow {
@@ -1902,24 +1927,30 @@ impl Storage for MemoryStorage {
             .map(|row| row.raw.clone()))
     }
 
-    fn set_outbox_state(
+    fn set_outbox_progress(
         &mut self,
         id: OutboxId,
-        state: &OutboxState,
+        state: Option<&OutboxState>,
+        phase: Option<&OutboxPhase>,
     ) -> Result<Option<OutboxEntry>, StorageError> {
         let mut data = locked(&self.0);
         let Some(row) = data.outbox.iter_mut().find(|row| row.entry.item.id == id) else {
             return Ok(None);
         };
-        if row.entry.item.state == *state {
-            return Ok(Some(row.entry.clone()));
+        let mut changed = false;
+        if let Some(state) = state.filter(|state| **state != row.entry.item.state) {
+            row.entry.item.state = state.clone();
+            if *state == OutboxState::Working {
+                row.entry.attempts += 1;
+            }
+            changed = true;
         }
-        row.entry.item.state = state.clone();
-        if *state == OutboxState::Working {
-            row.entry.attempts += 1;
+        if let Some(phase) = phase.filter(|phase| **phase != row.entry.phase) {
+            row.entry.phase = phase.clone();
+            changed = true;
         }
         let entry = row.entry.clone();
-        data.writes += 1;
+        data.writes += usize::from(changed);
         Ok(Some(entry))
     }
 
@@ -2079,3 +2110,6 @@ fn forget_key(data: &mut StorageData, id: KeyId) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

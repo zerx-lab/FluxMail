@@ -1,38 +1,105 @@
-//! The JMAP driver seam: an account whose mail lives behind a JMAP server
-//! (see [`Placement::Direct`](super::Placement)).
-//!
-//! Not implemented yet: the functions below are where it plugs in, with the
-//! signatures [`super`] calls them by.
+//! JMAP accounts, including their account-wide EventSource stream.
 
-use fluxmail_proto::{AccountId, JmapSettings};
+use fluxmail_proto::{AccountId, JmapSettings, ServerSettings};
 
-use super::Driver;
-use crate::Error;
-use crate::shared::{Ctx, Shared};
+use super::credentials;
+use super::store::StoreDriver;
+use super::{Driver, Placement};
+use crate::idle::IdleStop;
+use crate::shared::{Control, Ctx, Shared};
+use crate::{Error, IdleOutcome, Login, StoreSession};
 
-/// Opens a session with the account's JMAP server.
-pub(super) fn connect(_ctx: &Ctx<'_>, _settings: &JmapSettings) -> Result<Box<dyn Driver>, Error> {
-    Err(unsupported())
+/// Opens the account's worker session.
+pub(super) fn connect(ctx: &Ctx<'_>, settings: &JmapSettings) -> Result<Box<dyn Driver>, Error> {
+    let session = open(ctx.shared, ctx.account, settings, None)?;
+    Ok(Box::new(StoreDriver::new(
+        session,
+        Placement::Direct,
+        Some(listen),
+    )))
 }
 
-/// See [`super::validate`].
+/// Checks the session endpoint and credentials before sign-in.
 pub(super) fn validate<'a>(
-    _settings: &'a JmapSettings,
-    _secret: Option<&'a str>,
+    settings: &'a JmapSettings,
+    secret: Option<&'a str>,
 ) -> Result<Option<&'a str>, Error> {
-    Err(unsupported())
+    credentials::check_username(&settings.username)?;
+    let endpoint = settings.session_url.as_str();
+    let authority = endpoint
+        .get(..8)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("https://"))
+        .and_then(|_| endpoint.get(8..))
+        .and_then(|rest| rest.split(['/', '?', '#']).next());
+    if endpoint
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+        || authority.is_none_or(|host| host.is_empty() || host.contains(['@', '\\']))
+    {
+        return Err(Error::InvalidHost);
+    }
+    credentials::kept(settings.auth, secret)
 }
 
-/// See [`super::verify`].
+/// Proves the credentials work before they are stored.
 pub(super) fn verify(
-    _shared: &Shared,
-    _account: AccountId,
-    _settings: &JmapSettings,
-    _supplied: Option<&str>,
+    shared: &Shared,
+    account: AccountId,
+    settings: &JmapSettings,
+    supplied: Option<&str>,
 ) -> Result<(), Error> {
-    Err(unsupported())
+    open(shared, account, settings, supplied)?.close();
+    Ok(())
 }
 
-fn unsupported() -> Error {
-    Error::Pending("JMAP accounts")
+fn open(
+    shared: &Shared,
+    account: AccountId,
+    settings: &JmapSettings,
+    supplied: Option<&str>,
+) -> Result<Box<dyn StoreSession>, Error> {
+    let secret = credentials::resolve(shared, account, settings.auth, supplied)?;
+    let login = Login {
+        username: &settings.username,
+        credential: secret.credential(),
+    };
+    Ok(shared.jmap.connect(&settings.session_url, &login)?)
+}
+
+fn listen(ctx: &Ctx<'_>, stop: &IdleStop) -> Result<(), Error> {
+    let account = ctx
+        .lock()?
+        .account(ctx.account)?
+        .ok_or(Error::AccountNotFound(ctx.account))?;
+    let Some(ServerSettings::Jmap(settings)) = account.settings else {
+        return Err(Error::SyncStopped);
+    };
+    if stop.is_stopped() {
+        return Ok(());
+    }
+    let mut session = open(ctx.shared, ctx.account, &settings, None)?;
+    let result = if session.features().push && stop.attach(session.interrupter()) {
+        wait_for_changes(ctx, stop, session.as_mut())
+    } else {
+        Ok(())
+    };
+    stop.detach();
+    session.close();
+    if stop.is_stopped() { Ok(()) } else { result }
+}
+
+fn wait_for_changes(
+    ctx: &Ctx<'_>,
+    stop: &IdleStop,
+    session: &mut dyn StoreSession,
+) -> Result<(), Error> {
+    while !stop.is_stopped() {
+        if session.wait(ctx.shared.options.idle_timeout)? == IdleOutcome::Changed
+            && !stop.is_stopped()
+            && !ctx.shared.send(ctx.account, Control::Sync)
+        {
+            break;
+        }
+    }
+    Ok(())
 }

@@ -1,0 +1,138 @@
+use super::{Pending, Worker};
+use crate::driver::{Between, Driver, Reply, Request, Scope, Serve};
+use crate::shared::{Ctx, Shared, Signals};
+use crate::testing::{Fixture, imap_settings, manual_sync};
+use crate::{
+    AuthError, AuthErrorKind, Authorizer, Error, PendingGrant, Refreshed, RemoteError,
+    RemoteErrorKind, SecretSlot, Secrets, Storage, Token, TokenPurpose,
+};
+use fluxmail_proto::{Auth, MailboxRole, OAuthProvider, Quota, QuotaResource, ServerSettings};
+use std::sync::{Arc, mpsc};
+
+struct Expired;
+
+impl Serve for Expired {
+    fn serve(&mut self, _: &Ctx<'_>, _: &Request) -> Result<Reply, Error> {
+        Err(RemoteError::new(RemoteErrorKind::Rejected, "session token expired").into())
+    }
+}
+
+impl Driver for Expired {
+    fn sync(&mut self, ctx: &Ctx<'_>, _: &Scope, _: &mut Between<'_>) -> Result<(), Error> {
+        self.serve(ctx, &Request::Quota).map(drop)
+    }
+
+    fn listener(&self) -> Option<crate::driver::Listen> {
+        None
+    }
+
+    fn hang_up(&mut self) {}
+}
+
+struct Provider;
+
+impl Authorizer for Provider {
+    fn begin(
+        &self,
+        _: OAuthProvider,
+        _: TokenPurpose,
+        _: Option<&str>,
+    ) -> Result<Box<dyn PendingGrant>, AuthError> {
+        Err(AuthError::new(
+            AuthErrorKind::NotConfigured,
+            "no interactive sign-in",
+        ))
+    }
+
+    fn refresh(
+        &self,
+        provider: OAuthProvider,
+        purpose: TokenPurpose,
+        refresh: &str,
+    ) -> Result<Refreshed, AuthError> {
+        if (provider, purpose) != (OAuthProvider::Google, TokenPurpose::Mail) {
+            return Err(AuthError::new(
+                AuthErrorKind::Invalid,
+                "expected a Google mail refresh",
+            ));
+        }
+        let token = match refresh {
+            "initial" => "expired",
+            "after-first-refresh" => "fresh",
+            _ => return Err(AuthError::new(AuthErrorKind::Denied, "unexpected refresh")),
+        };
+        Ok(Refreshed {
+            token: Token {
+                access_token: token.into(),
+                expires_at: i64::MAX,
+            },
+            refresh_token: Some(
+                if refresh == "initial" {
+                    "after-first-refresh"
+                } else {
+                    "after-second-refresh"
+                }
+                .into(),
+            ),
+        })
+    }
+}
+
+#[test]
+fn a_rejected_live_oauth_read_evicts_the_cached_token_and_reconnects_once() {
+    let fx = Fixture::new();
+    let account = fx.account("user@example.com").id;
+    let mut settings = imap_settings();
+    settings.auth = Auth::OAuth2(OAuthProvider::Google);
+    fx.storage
+        .clone()
+        .set_account_settings(account, &ServerSettings::Imap(settings))
+        .unwrap();
+    fx.secrets
+        .set(SecretSlot::OAuthRefresh(account), "google\ninitial")
+        .unwrap();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.offer(|features| features.quota = true);
+    let quota = Quota {
+        root: "account".into(),
+        resource: QuotaResource::Messages,
+        used: 3,
+        limit: 50,
+    };
+    fx.server.set_quotas(vec![quota.clone()]);
+    fx.server.set_bearer("fresh");
+    let mut services = fx.services();
+    services.authorizer = Box::new(Provider);
+    let shared = Arc::new(Shared::new(services, manual_sync(10)));
+    crate::engine::authorize::resolve_token(
+        &shared,
+        account,
+        OAuthProvider::Google,
+        TokenPurpose::Mail,
+    )
+    .unwrap();
+    let signals = Arc::new(Signals::default());
+    let (_send, inbox) = mpsc::channel();
+    let mut worker = Worker {
+        ctx: Ctx {
+            shared: &shared,
+            account,
+            signals: &signals,
+        },
+        shared: &shared,
+        signals: &signals,
+        inbox: &inbox,
+        driver: Some(Box::new(Expired)),
+        pending: Pending::default(),
+        rounds: 0,
+        failed: false,
+        next_poll: None,
+        listening: false,
+        index_due: false,
+    };
+    assert_eq!(
+        worker.answer(&Request::Quota).unwrap().quotas().unwrap(),
+        [quota]
+    );
+    assert_eq!(fx.server.connects(), 1);
+}

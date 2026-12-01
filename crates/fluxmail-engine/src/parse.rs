@@ -15,6 +15,7 @@
 use std::sync::LazyLock;
 
 use fluxmail_proto::{Attachment, Correspondent, MessageBody, MessageId, PartId, Unsubscribe};
+use http::{Uri, uri::Scheme};
 use mail_parser::{
     AddressList, DateTime, HeaderForm, HeaderName, Headers, Message, MessageParser, MessagePart,
     MessageRef, PartKind, PartRole,
@@ -104,6 +105,102 @@ pub fn listing(block: &[u8]) -> Listing {
     }
 }
 
+/// Outer message metadata used for cryptographic verification and Autocrypt.
+#[derive(Default)]
+pub(crate) struct SecurityHeaders {
+    pub sender: Option<String>,
+    pub date: Option<i64>,
+    pub autocrypt: Option<String>,
+    pub protected: bool,
+}
+
+pub(crate) fn security_headers(raw: &[u8]) -> SecurityHeaders {
+    let Some(message) = PARSER.parse_headers(raw) else {
+        return SecurityHeaders::default();
+    };
+    let headers = message.headers();
+    let mut from = headers.all_from().flat_map(correspondents);
+    let sender = from
+        .next()
+        .filter(|_| from.next().is_none())
+        .map(|from| from.address);
+    let mut autocrypt = headers
+        .iter()
+        .filter(|header| header.name() == HeaderName::Autocrypt);
+    let autocrypt = autocrypt
+        .next()
+        .filter(|_| autocrypt.next().is_none())
+        .map(|header| unfolded(header.raw_value()));
+    let date = message
+        .date()
+        .filter(DateTime::is_valid)
+        .map(|date| date.to_timestamp());
+    let protected = message.content_type().is_some_and(|kind| {
+        protected_type(
+            kind.ctype(),
+            kind.subtype().unwrap_or_default(),
+            kind.attribute("protocol"),
+        )
+    });
+    SecurityHeaders {
+        sender,
+        date,
+        autocrypt,
+        protected,
+    }
+}
+
+/// Whether the top-level MIME wrapper must be downloaded whole to open its content.
+pub(crate) fn protected_type(media: &str, subtype: &str, protocol: Option<&str>) -> bool {
+    let protocol_matches =
+        |expected: &str| protocol.is_some_and(|value| value.eq_ignore_ascii_case(expected));
+    if media.eq_ignore_ascii_case("multipart") {
+        if subtype.eq_ignore_ascii_case("encrypted") {
+            return protocol_matches("application/pgp-encrypted");
+        }
+        if subtype.eq_ignore_ascii_case("signed") {
+            return protocol_matches("application/pgp-signature")
+                || protocol_matches("application/pkcs7-signature")
+                || protocol_matches("application/x-pkcs7-signature");
+        }
+    }
+    media.eq_ignore_ascii_case("application")
+        && (subtype.eq_ignore_ascii_case("pkcs7-mime")
+            || subtype.eq_ignore_ascii_case("x-pkcs7-mime"))
+}
+
+/// Whether decoded plain text contains a complete inline OpenPGP block.
+pub(crate) fn inline_openpgp(text: Option<&str>) -> bool {
+    let Some(text) = text else {
+        return false;
+    };
+    [
+        ("-----BEGIN PGP MESSAGE-----", "-----END PGP MESSAGE-----"),
+        (
+            "-----BEGIN PGP SIGNED MESSAGE-----",
+            "-----END PGP SIGNATURE-----",
+        ),
+    ]
+    .into_iter()
+    .any(|(begin, end)| {
+        text.split_once(begin)
+            .is_some_and(|(_, tail)| tail.contains(end))
+    })
+}
+
+/// IMAP keywords are ASCII case-insensitive. Keep the first spelling of
+/// each keyword and sort by spelling for storage.
+pub(crate) fn imap_keywords(names: &[String]) -> Vec<String> {
+    let mut keywords: Vec<String> = Vec::new();
+    for name in names {
+        if !keywords.iter().any(|held| held.eq_ignore_ascii_case(name)) {
+            keywords.push(name.clone());
+        }
+    }
+    keywords.sort_unstable();
+    keywords
+}
+
 /// The listing entry of a message the server reported: its subject, first
 /// sender, recipients, date and the headers that thread it, decoded from
 /// the header block, with the flags, keywords and conversation the server
@@ -113,16 +210,18 @@ pub fn listing(block: &[u8]) -> Listing {
 /// The date falls back to when the server received the message, else to 0.
 pub(crate) fn envelope(remote: &RemoteMessage) -> NewMessage {
     let listing = listing(&remote.header);
-    let mut keywords = remote.keywords.clone();
-    keywords.extend(
-        remote
-            .gmail_labels
-            .iter()
-            .filter(|label| !label.starts_with('\\'))
-            .cloned(),
-    );
-    keywords.sort_unstable();
-    keywords.dedup();
+    let mut keywords = imap_keywords(&remote.keywords);
+    if !remote.gmail_labels.is_empty() {
+        keywords.extend(
+            remote
+                .gmail_labels
+                .iter()
+                .filter(|label| !label.starts_with('\\'))
+                .cloned(),
+        );
+        keywords.sort_unstable();
+        keywords.dedup();
+    }
     NewMessage {
         uid: remote.uid,
         subject: listing.subject,
@@ -756,14 +855,25 @@ fn ids(list: Option<mail_parser::TextList<'_>>) -> Vec<String> {
     })
 }
 
+/// Reads the outer list opt-out options. `one_click` is a syntax candidate
+/// until the verifier authenticates the complete original message.
+pub(crate) fn list_unsubscribe(raw: &[u8]) -> Option<Unsubscribe> {
+    unsubscribe(&PARSER.parse_headers(raw)?.headers())
+}
+
 /// The way out of a mailing list that `List-Unsubscribe` offers.
 fn unsubscribe(headers: &Headers<'_>) -> Option<Unsubscribe> {
-    let value = unfolded(headers.get(HeaderName::ListUnsubscribe)?.raw_value());
+    let mut lists = headers
+        .iter()
+        .filter(|header| header.name() == HeaderName::ListUnsubscribe);
+    let value = unfolded(lists.next()?.raw_value());
     let mut https = None;
     let mut http = None;
     let mut mail = None;
+    let mut https_count = 0;
     for target in angle_targets(&value) {
         if has_scheme(&target, "https:") {
+            https_count += 1;
             https.get_or_insert(target);
         } else if has_scheme(&target, "http:") {
             http.get_or_insert(target);
@@ -774,14 +884,17 @@ fn unsubscribe(headers: &Headers<'_>) -> Option<Unsubscribe> {
             mail = Some(address.to_owned());
         }
     }
-    let one_click = https.is_some()
-        && headers
-            .get(HeaderName::ListUnsubscribePost)
-            .is_some_and(|post| {
-                unfolded(post.raw_value())
-                    .to_ascii_lowercase()
-                    .contains("list-unsubscribe=one-click")
-            });
+    let mut posts = headers
+        .iter()
+        .filter(|header| header.name() == HeaderName::ListUnsubscribePost);
+    let one_click = https_count == 1
+        && http.is_none()
+        && lists.next().is_none()
+        && https.as_deref().is_some_and(is_https_endpoint)
+        && posts.next().is_some_and(|post| {
+            unfolded(post.raw_value()).eq_ignore_ascii_case("List-Unsubscribe=One-Click")
+        })
+        && posts.next().is_none();
     let url = https.or(http);
     (url.is_some() || mail.is_some()).then_some(Unsubscribe {
         one_click,
@@ -790,14 +903,57 @@ fn unsubscribe(headers: &Headers<'_>) -> Option<Unsubscribe> {
     })
 }
 
+fn is_https_endpoint(target: &str) -> bool {
+    !target.contains('#')
+        && target.parse::<Uri>().is_ok_and(|uri| {
+            uri.scheme() == Some(&Scheme::HTTPS)
+                && uri.authority().is_some_and(|authority| {
+                    !authority.host().is_empty() && !authority.as_str().contains('@')
+                })
+        })
+}
+
 /// The targets between `<` and `>` of a `List-*` header value, white space
 /// inside them removed (RFC 2369 section 2).
 fn angle_targets(value: &str) -> impl Iterator<Item = String> + '_ {
-    value.split('<').skip(1).filter_map(|rest| {
-        let (inside, _) = rest.split_once('>')?;
-        let target: String = inside.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let mut rest = Some(value);
+    std::iter::from_fn(move || {
+        let start = without_cfws(rest.take()?)?.strip_prefix('<')?;
+        let (inside, tail) = start.split_once('>')?;
+        if inside.contains('<') {
+            return None;
+        }
+        rest = without_cfws(tail).and_then(|tail| tail.strip_prefix(','));
+        let target: String = inside
+            .chars()
+            .filter(|ch| !matches!(ch, ' ' | '\t'))
+            .collect();
         (!target.is_empty()).then_some(target)
     })
+}
+
+fn without_cfws(mut value: &str) -> Option<&str> {
+    loop {
+        value = value.trim_start_matches([' ', '\t']);
+        let Some(comment) = value.strip_prefix('(') else {
+            return Some(value);
+        };
+        let mut depth = 1;
+        let mut escaped = false;
+        let end = comment.bytes().position(|byte| {
+            if std::mem::take(&mut escaped) {
+                return false;
+            }
+            match byte {
+                b'\\' => escaped = true,
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        })?;
+        value = comment.get(end + 1..)?;
+    }
 }
 
 fn has_scheme(target: &str, scheme: &str) -> bool {
@@ -1087,6 +1243,18 @@ mod tests {
     }
 
     #[test]
+    fn imap_envelopes_deduplicate_flags_without_folding_gmail_label_names() {
+        let mut remote = remote(b"Subject: Tagged\r\n\r\n", None);
+        remote.keywords = ["$junk", "$Junk", "work", "WORK"].map(str::to_owned).into();
+        remote.gmail_labels = ["Work Review", "work review"].map(str::to_owned).into();
+
+        assert_eq!(
+            envelope(&remote).keywords,
+            ["$junk", "Work Review", "work", "work review"]
+        );
+    }
+
+    #[test]
     fn envelope_decodes_gbk_and_utf8_subjects() {
         let gbk = b"Subject: =?GBK?B?suLK1NPKvP4gxOO6ww==?=\r\n\
             From: =?GB2312?B?1cXI/Q==?= <zhang@example.cn>\r\n\r\n";
@@ -1212,7 +1380,7 @@ mod tests {
             header.push_str("\r\n");
             listing(header.as_bytes()).unsubscribe
         };
-        let one_click = Some("List-Unsubscribe=One-Click");
+        let one_click = "List-Unsubscribe=One-Click";
 
         // A page alone: open it.
         assert_eq!(
@@ -1225,11 +1393,46 @@ mod tests {
         );
         // One-click needs the post header and an https target.
         assert_eq!(
-            read("<https://a.example/u>", one_click).map(|u| u.one_click),
+            read("<https://a.example/u>", Some(one_click)).map(|u| u.one_click),
             Some(true)
         );
         assert_eq!(
-            read("<http://a.example/u>", one_click),
+            read(
+                "(see <https://ignored.example/u>) <https://a.example/u>, (fallback) <mailto:leave@a.example>",
+                Some(one_click),
+            ),
+            Some(Unsubscribe {
+                one_click: true,
+                url: Some("https://a.example/u".into()),
+                mailto: Some("leave@a.example".into()),
+            })
+        );
+        for (list, post) in [
+            ("<https://a.example/u>", "junk List-Unsubscribe=One-Click"),
+            ("<https://a.example/u>", "List-Unsubscribe=One-Click; x=y"),
+            ("<https://a.example/u>, <https://b.example/u>", one_click),
+            ("<https://a.example/u>, <http://a.example/u>", one_click),
+            ("<https:opaque>", one_click),
+            ("<https://user@a.example/u>", one_click),
+        ] {
+            assert_eq!(
+                read(list, Some(post)).map(|options| options.one_click),
+                Some(false)
+            );
+        }
+        for duplicate in [
+            "List-Unsubscribe: <https://b.example/u>",
+            "List-Unsubscribe-Post: List-Unsubscribe=One-Click",
+        ] {
+            let raw = format!(
+                "List-Unsubscribe: <https://a.example/u>\r\n\
+                 List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\
+                 {duplicate}\r\n\r\n"
+            );
+            assert!(list_unsubscribe(raw.as_bytes()).is_some_and(|options| !options.one_click));
+        }
+        assert_eq!(
+            read("<http://a.example/u>", Some(one_click)),
             Some(Unsubscribe {
                 one_click: false,
                 url: Some("http://a.example/u".to_owned()),
@@ -1237,7 +1440,7 @@ mod tests {
             })
         );
         assert_eq!(
-            read("<mailto:stop@a.example>", one_click),
+            read("<mailto:stop@a.example>", Some(one_click)),
             Some(Unsubscribe {
                 one_click: false,
                 url: None,
@@ -1263,7 +1466,7 @@ mod tests {
             Some("https://a.example/u".to_owned())
         );
         // Nothing usable.
-        assert_eq!(read("<ftp://a.example/u>", one_click), None);
+        assert_eq!(read("<ftp://a.example/u>", Some(one_click)), None);
         assert_eq!(read("<mailto:>", None), None);
         assert_eq!(read("not in brackets", None), None);
         assert_eq!(listing(b"Subject: x\r\n\r\n").unsubscribe, None);

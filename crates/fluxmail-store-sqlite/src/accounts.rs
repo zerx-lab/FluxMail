@@ -1,15 +1,15 @@
 //! Account operations of the [`Storage`](fluxmail_engine::Storage) impl.
 
 use fluxmail_engine::StorageError;
-use fluxmail_proto::{Account, AccountId, NewAccount, ServerSettings};
+use fluxmail_proto::{Account, AccountId, Identity, IdentityId, NewAccount, ServerSettings};
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
     QueryOrder, Set,
 };
 
-use crate::convert;
-use crate::db::{backend, duplicate_or_backend, exec, write};
+use crate::convert::{self, Refused};
+use crate::db::{backend, column, duplicate_or_backend, query, write};
 use crate::entity::account;
 
 pub(crate) fn list(db: &impl ConnectionTrait) -> Result<Vec<Account>, StorageError> {
@@ -49,13 +49,26 @@ pub(crate) fn insert(db: &impl ConnectionTrait, new: &NewAccount) -> Result<Acco
     })
 }
 
+pub(crate) fn insert_with_identity(
+    db: &DatabaseConnection,
+    new: &NewAccount,
+) -> Result<(Account, Identity), StorageError> {
+    write(db, |txn| {
+        let account = insert(txn, new)?;
+        let identity = ensure_default_identity(txn, &account)?.ok_or_else(|| {
+            StorageError::backend(Refused("the initial identity was not stored"))
+        })?;
+        Ok((account, identity))
+    })
+}
+
 /// Replaces the settings; an account without identities gets its default
 /// one, made of its display name and address.
 pub(crate) fn set_settings(
     db: &DatabaseConnection,
     id: AccountId,
     settings: &ServerSettings,
-) -> Result<Option<Account>, StorageError> {
+) -> Result<Option<(Account, Option<Identity>)>, StorageError> {
     write(db, |txn| {
         let updated = account::Entity::update_many()
             .set(account::ActiveModel {
@@ -69,18 +82,41 @@ pub(crate) fn set_settings(
             .next()
             .map(convert::account)
             .transpose()?;
-        if updated.is_some() {
-            exec(
-                txn,
-                "INSERT INTO identities (account_id, name, address, reply_to, signature, is_default)
-                 SELECT id, display_name, address, NULL, '', 1 FROM accounts
-                 WHERE id = ?1
-                   AND NOT EXISTS (SELECT 1 FROM identities WHERE account_id = ?1)",
-                vec![id.get().into()],
-            )?;
-        }
-        Ok(updated)
+        let Some(account) = updated else {
+            return Ok(None);
+        };
+        let identity = ensure_default_identity(txn, &account)?;
+        Ok(Some((account, identity)))
     })
+}
+
+fn ensure_default_identity(
+    db: &impl ConnectionTrait,
+    account: &Account,
+) -> Result<Option<Identity>, StorageError> {
+    let Some(row) = query(
+        db,
+        "INSERT INTO identities (account_id, name, address, reply_to, signature, is_default)
+         SELECT id, display_name, address, NULL, '', 1 FROM accounts
+         WHERE id = ?1
+           AND NOT EXISTS (SELECT 1 FROM identities WHERE account_id = ?1)
+         RETURNING id",
+        vec![account.id.get().into()],
+    )?
+    .into_iter()
+    .next()
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Identity {
+        id: IdentityId::new(column(&row, "id")?),
+        account: account.id,
+        name: account.display_name.clone(),
+        address: account.address.clone(),
+        reply_to: None,
+        signature: String::new(),
+        is_default: true,
+    }))
 }
 
 pub(crate) fn delete(db: &impl ConnectionTrait, id: AccountId) -> Result<bool, StorageError> {

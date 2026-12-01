@@ -34,8 +34,8 @@ use std::path::{Path, PathBuf};
 use fluxmail_engine::{
     AutocryptPeer, BodyState, DirtyMessage, HeldKey, Inserted, MailboxRecord, MailboxStatus,
     MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText, NewKey, NewMessage,
-    NewOutbox, OpId, OpKind, OutboxEntry, QueuedOp, Relocated, Relocation, Storage, StorageError,
-    StoredMailbox, ThreadLinks, Uid,
+    NewOutbox, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Storage,
+    StorageError, StoredMailbox, ThreadLinks, Uid,
 };
 use fluxmail_proto::{
     Account, AccountId, CryptoScheme, Failure, FailureKind, Identity, IdentityFields, IdentityId,
@@ -164,11 +164,20 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| accounts::insert(db, &account))
     }
 
+    fn insert_account_with_identity(
+        &mut self,
+        account: &NewAccount,
+    ) -> Result<(Account, Identity), StorageError> {
+        let account = account.clone();
+        self.worker
+            .run(move |db| accounts::insert_with_identity(db, &account))
+    }
+
     fn set_account_settings(
         &mut self,
         id: AccountId,
         settings: &ServerSettings,
-    ) -> Result<Option<Account>, StorageError> {
+    ) -> Result<Option<(Account, Option<Identity>)>, StorageError> {
         let settings = settings.clone();
         self.worker
             .run(move |db| accounts::set_settings(db, id, &settings))
@@ -390,6 +399,10 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| messages::location(db, id))
     }
 
+    fn message_links(&self, id: MessageId) -> Result<Option<ThreadLinks>, StorageError> {
+        self.worker.run(move |db| messages::links(db, id))
+    }
+
     fn summaries(&self, ids: &[MessageId]) -> Result<Vec<MessageSummary>, StorageError> {
         let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
         self.worker
@@ -570,6 +583,10 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| queue::list(db, account))
     }
 
+    fn replace_op_payload(&mut self, id: OpId, payload: Vec<u8>) -> Result<bool, StorageError> {
+        self.worker.run(move |db| queue::replace_payload(db, id, payload))
+    }
+
     fn fail_op(&mut self, id: OpId, failure: &str) -> Result<bool, StorageError> {
         let failure = failure.to_owned();
         self.worker.run(move |db| queue::fail(db, id, &failure))
@@ -631,13 +648,16 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| outbox::raw(db, id))
     }
 
-    fn set_outbox_state(
+    fn set_outbox_progress(
         &mut self,
         id: OutboxId,
-        state: &OutboxState,
+        state: Option<&OutboxState>,
+        phase: Option<&OutboxPhase>,
     ) -> Result<Option<OutboxEntry>, StorageError> {
-        let state = state.clone();
-        self.worker.run(move |db| outbox::set_state(db, id, &state))
+        let state = state.cloned();
+        let phase = phase.cloned();
+        self.worker
+            .run(move |db| outbox::set_progress(db, id, state.as_ref(), phase.as_ref()))
     }
 
     fn delete_outbox(&mut self, id: OutboxId) -> Result<bool, StorageError> {

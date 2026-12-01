@@ -9,6 +9,7 @@ use fluxmail_proto::{Event, MailboxId, MessageBody, MessageId, MessageSummary, P
 
 use super::structure;
 use crate::driver::{Reply, Request, text_of};
+use crate::engine::keys;
 use crate::shared::Ctx;
 use crate::{
     BodyPart, Error, MailSession, MessageLocation, NewMessage, RemoteError, RemoteErrorKind, Uid,
@@ -46,6 +47,30 @@ fn unsupported(message: impl Into<String>) -> Error {
     Error::Remote(RemoteError::new(RemoteErrorKind::Protocol, message))
 }
 
+/// Selects the mailbox only for a UID that still belongs to this message.
+fn enter_message(
+    session: &mut dyn MailSession,
+    ctx: &Ctx<'_>,
+    id: MessageId,
+    location: &MessageLocation,
+) -> Result<(), Error> {
+    let uid_validity = session.enter(&location.remote)?;
+    let storage = ctx.lock()?;
+    let mailbox = storage
+        .mailbox(location.mailbox)?
+        .ok_or(Error::MessageGone(id))?;
+    if mailbox.uid_validity != Some(uid_validity)
+        || !storage.message_location(id)?.is_some_and(|current| {
+            current.mailbox == location.mailbox
+                && current.remote == location.remote
+                && current.uid == location.uid
+        })
+    {
+        return Err(Error::MessageGone(id));
+    }
+    Ok(())
+}
+
 /// The message's content: downloaded whole when it is light or its files
 /// are, else only its text, the files left on the server until asked for.
 fn body(
@@ -54,12 +79,23 @@ fn body(
     id: MessageId,
     location: &MessageLocation,
 ) -> Result<MessageBody, Error> {
-    session.enter(&location.remote)?;
+    enter_message(session, ctx, id, location)?;
     let limit = u64::from(ctx.shared.options.whole_message_bytes);
     if size_of(ctx, id)? < limit {
         return whole(session, ctx, id, location).map(|(body, _raw)| body);
     }
     let root = structure_of(session, ctx, id, location)?;
+    if let Some((media, subtype)) = root.mime_type.split_once('/')
+        && parse::protected_type(
+            media,
+            subtype,
+            root.params
+                .iter()
+                .find_map(|(name, value)| (name == "protocol").then_some(value.as_str())),
+        )
+    {
+        return whole(session, ctx, id, location).map(|(body, _raw)| body);
+    }
     let wanted = parse::body_sections(&structure::structure(&root, &|_| false));
     if structure::weight(&root, &wanted) < limit {
         return whole(session, ctx, id, location).map(|(body, _raw)| body);
@@ -74,7 +110,7 @@ fn source(
     id: MessageId,
     location: &MessageLocation,
 ) -> Result<Vec<u8>, Error> {
-    session.enter(&location.remote)?;
+    enter_message(session, ctx, id, location)?;
     whole(session, ctx, id, location).map(|(_body, raw)| raw)
 }
 
@@ -141,6 +177,7 @@ fn text_only(
         .next()
         .ok_or(Error::MessageGone(id))?
         .header;
+    keys::received_headers(ctx.shared, ctx.account, &header)?;
     let shape = structure::structure(root, &|section| fetched.contains_key(section));
     let body = parse::body_from_structure(id, &header, &shape, |section| {
         fetched.get(section).map(Vec::as_slice)
@@ -182,7 +219,7 @@ fn fetch_part(
     location: &MessageLocation,
     part: &PartId,
 ) -> Result<Vec<u8>, Error> {
-    session.enter(&location.remote)?;
+    enter_message(session, ctx, id, location)?;
     let root = structure_of(session, ctx, id, location)?;
     let found = structure::find(&root, &part.0)
         .ok_or_else(|| unsupported(format!("message {id} has no part {}", part.0)))?;

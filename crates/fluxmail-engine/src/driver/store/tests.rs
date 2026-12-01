@@ -1,0 +1,982 @@
+use std::collections::VecDeque;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use fluxmail_proto::{AccountId, MailboxRole, MessageFlags, PartId, Quota, SearchCriteria};
+
+use super::*;
+use crate::ops::Origin;
+use crate::shared::Shared;
+use crate::testing::{Fixture, manual_sync};
+use crate::{
+    Delta, Envelope, IdleOutcome, Interrupt, Login, RemoteFolder, RemoteItem, StoreConnector,
+    StoreFeatures,
+};
+
+pub(crate) enum Action {
+    Folders(Vec<RemoteFolder>),
+    Delta(&'static str, Option<&'static str>, Delta),
+    Older(&'static str, &'static str, Vec<RemoteItem>),
+    Search(&'static str, SearchCriteria, Vec<RemoteItem>),
+    Raw(&'static str, Vec<u8>),
+    Flags(Vec<(String, MessageFlags, Vec<String>)>),
+    Move(
+        &'static str,
+        &'static str,
+        &'static str,
+        Result<&'static str, RemoteError>,
+    ),
+    Copy(
+        &'static str,
+        &'static str,
+        Result<&'static str, RemoteError>,
+    ),
+    Destroy(Vec<&'static str>, Result<(), RemoteError>),
+    Changed,
+    Wait {
+        entered: SyncSender<()>,
+        cancelled: Receiver<()>,
+    },
+    Closed(SyncSender<()>),
+    Quotas(Vec<Quota>),
+    Submit {
+        raw: Vec<u8>,
+        envelope: Envelope,
+        sent_folder: Option<String>,
+        result: Result<(), RemoteError>,
+    },
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Script {
+    actions: Arc<Mutex<VecDeque<Action>>>,
+    features: StoreFeatures,
+    cancel: Option<Arc<Cancel>>,
+}
+
+impl Script {
+    pub(crate) fn new(actions: impl IntoIterator<Item = Action>) -> Self {
+        Self {
+            actions: Arc::new(Mutex::new(actions.into_iter().collect())),
+            features: StoreFeatures::default(),
+            cancel: None,
+        }
+    }
+
+    fn next(&self) -> Option<Action> {
+        self.actions.lock().unwrap().pop_front()
+    }
+
+    pub(crate) fn assert_done(&self) {
+        assert!(self.actions.lock().unwrap().is_empty());
+    }
+}
+
+struct Cancel(SyncSender<()>);
+
+impl Interrupt for Cancel {
+    fn interrupt(&self) {
+        let _sent = self.0.try_send(());
+    }
+}
+
+impl StoreConnector for Script {
+    fn connect(
+        &self,
+        _endpoint: &str,
+        _login: &Login<'_>,
+    ) -> Result<Box<dyn StoreSession>, RemoteError> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl StoreSession for Script {
+    fn features(&self) -> StoreFeatures {
+        self.features
+    }
+
+    #[expect(clippy::panic_in_result_fn, reason = "Unexpected folder calls fail the test")]
+    fn folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError> {
+        let Some(Action::Folders(folders)) = self.next() else {
+            panic!("expected folders")
+        };
+        Ok(folders)
+    }
+
+    #[expect(clippy::panic_in_result_fn, reason = "Assert the scripted delta request")]
+    fn changes(
+        &mut self,
+        folder: &str,
+        state: Option<&str>,
+        _limit: u32,
+    ) -> Result<Delta, RemoteError> {
+        let Some(Action::Delta(expected_folder, expected_state, result)) = self.next() else {
+            panic!("unexpected delta for {folder} from {state:?}")
+        };
+        assert_eq!((folder, state), (expected_folder, expected_state));
+        Ok(result)
+    }
+
+    #[expect(clippy::panic_in_result_fn, reason = "Assert the scripted pagination request")]
+    fn older(
+        &mut self,
+        folder: &str,
+        oldest: &str,
+        _count: u32,
+    ) -> Result<Vec<RemoteItem>, RemoteError> {
+        let Some(Action::Older(expected_folder, expected_oldest, result)) = self.next() else {
+            panic!("expected older")
+        };
+        assert_eq!((folder, oldest), (expected_folder, expected_oldest));
+        Ok(result)
+    }
+
+    #[expect(clippy::panic_in_result_fn, reason = "Assert the scripted message fetch")]
+    fn fetch_raw(&mut self, id: &str) -> Result<Option<Vec<u8>>, RemoteError> {
+        let Some(Action::Raw(expected, raw)) = self.next() else {
+            panic!("expected raw")
+        };
+        assert_eq!(id, expected);
+        Ok(Some(raw))
+    }
+
+    #[expect(clippy::panic_in_result_fn, reason = "Unexpected attachment fetches fail the test")]
+    fn fetch_part(&mut self, _id: &str, _part: &str) -> Result<Option<Vec<u8>>, RemoteError> {
+        panic!("unexpected server attachment request")
+    }
+
+    #[expect(clippy::panic_in_result_fn, reason = "Assert the scripted flag changes")]
+    fn set_flags(
+        &mut self,
+        changes: &[(String, MessageFlags, Vec<String>)],
+    ) -> Result<(), RemoteError> {
+        let Some(Action::Flags(expected)) = self.next() else {
+            panic!("expected flags")
+        };
+        assert_eq!(changes, expected);
+        Ok(())
+    }
+
+    #[expect(clippy::panic_in_result_fn, reason = "Assert the scripted move request")]
+    fn move_items(
+        &mut self,
+        ids: &[String],
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<(String, String)>, RemoteError> {
+        let Some(Action::Move(id, expected_from, expected_to, result)) = self.next() else {
+            panic!("expected move")
+        };
+        assert_eq!(
+            (ids, from, to),
+            ([id.to_owned()].as_slice(), expected_from, expected_to)
+        );
+        result.map(|new| vec![(id.to_owned(), new.to_owned())])
+    }
+
+    #[expect(clippy::panic_in_result_fn, reason = "Assert the scripted copy request")]
+    fn copy_items(
+        &mut self,
+        ids: &[String],
+        to: &str,
+    ) -> Result<Vec<(String, String)>, RemoteError> {
+        let Some(Action::Copy(id, expected_to, result)) = self.next() else {
+            panic!("expected copy")
+        };
+        assert_eq!((ids, to), ([id.to_owned()].as_slice(), expected_to));
+        result.map(|new| vec![(id.to_owned(), new.to_owned())])
+    }
+
+    #[expect(clippy::panic_in_result_fn, reason = "Assert the scripted deletion request")]
+    fn destroy(&mut self, ids: &[String]) -> Result<(), RemoteError> {
+        let Some(Action::Destroy(expected, result)) = self.next() else {
+            panic!("expected delete")
+        };
+        assert_eq!(ids, expected);
+        result
+    }
+
+    #[expect(clippy::panic_in_result_fn, reason = "Unexpected folder creation fails the test")]
+    fn create_folder(&mut self, _parent: Option<&str>, _name: &str) -> Result<String, RemoteError> {
+        panic!("unexpected folder creation")
+    }
+
+    #[expect(clippy::panic_in_result_fn, reason = "Unexpected folder renames fail the test")]
+    fn rename_folder(
+        &mut self,
+        _id: &str,
+        _parent: Option<&str>,
+        _name: &str,
+    ) -> Result<(), RemoteError> {
+        panic!("unexpected folder rename")
+    }
+
+    #[expect(clippy::panic_in_result_fn, reason = "Unexpected folder deletions fail the test")]
+    fn delete_folder(&mut self, _id: &str) -> Result<(), RemoteError> {
+        panic!("unexpected folder deletion")
+    }
+
+    #[expect(clippy::panic_in_result_fn, reason = "Unexpected subscription changes fail the test")]
+    fn set_subscribed(&mut self, _id: &str, _subscribed: bool) -> Result<(), RemoteError> {
+        panic!("unexpected folder subscription")
+    }
+
+    #[expect(clippy::panic_in_result_fn, reason = "Unexpected appends fail the test")]
+    fn append(
+        &mut self,
+        _folder: &str,
+        _raw: &[u8],
+        _flags: MessageFlags,
+    ) -> Result<String, RemoteError> {
+        panic!("unexpected append")
+    }
+
+    #[expect(clippy::panic_in_result_fn, reason = "Assert the scripted submission request")]
+    fn submit(
+        &mut self,
+        raw: &[u8],
+        envelope: &Envelope,
+        sent_folder: Option<&str>,
+    ) -> Result<(), RemoteError> {
+        let Some(Action::Submit {
+            raw: expected,
+            envelope: expected_envelope,
+            sent_folder: expected_folder,
+            result,
+        }) = self.next()
+        else {
+            panic!("expected submission")
+        };
+        assert_eq!(raw, expected);
+        assert_eq!(*envelope, expected_envelope);
+        assert_eq!(sent_folder, expected_folder.as_deref());
+        result
+    }
+
+    #[expect(clippy::panic_in_result_fn, reason = "Assert the scripted search request")]
+    fn search(
+        &mut self,
+        folder: Option<&str>,
+        criteria: &SearchCriteria,
+        _limit: u32,
+    ) -> Result<Vec<RemoteItem>, RemoteError> {
+        let Some(Action::Search(expected_folder, expected_criteria, result)) = self.next() else {
+            panic!("expected search")
+        };
+        assert_eq!(
+            (folder, criteria),
+            (Some(expected_folder), &expected_criteria)
+        );
+        Ok(result)
+    }
+
+    #[expect(clippy::panic_in_result_fn, reason = "Unexpected quota calls fail the test")]
+    fn quota(&mut self) -> Result<Vec<Quota>, RemoteError> {
+        let Some(Action::Quotas(quotas)) = self.next() else {
+            panic!("expected quota query")
+        };
+        Ok(quotas)
+    }
+
+    #[expect(clippy::panic_in_result_fn, reason = "Unexpected push waits fail the test")]
+    fn wait(&mut self, _timeout: Duration) -> Result<IdleOutcome, RemoteError> {
+        match self.next() {
+            Some(Action::Changed) => Ok(IdleOutcome::Changed),
+            Some(Action::Wait { entered, cancelled }) => {
+                entered.send(()).unwrap();
+                cancelled.recv_timeout(Duration::from_secs(3)).unwrap();
+                Err(RemoteError::new(
+                    RemoteErrorKind::Unreachable,
+                    "interrupted",
+                ))
+            }
+            _ => panic!("unexpected wait"),
+        }
+    }
+
+    fn interrupter(&self) -> Option<Arc<dyn Interrupt>> {
+        self.cancel
+            .clone()
+            .map(|handle| handle as Arc<dyn Interrupt>)
+    }
+
+    fn close(&mut self) {
+        let mut actions = self.actions.lock().unwrap();
+        if matches!(actions.front(), Some(Action::Closed(_)))
+            && let Some(Action::Closed(done)) = actions.pop_front()
+        {
+            done.send(()).unwrap();
+        }
+    }
+}
+
+struct Rig {
+    fixture: Fixture,
+    shared: Shared,
+    signals: Signals,
+    account: AccountId,
+    placement: Placement,
+}
+
+impl Rig {
+    fn new(placement: Placement) -> Self {
+        let fx = Fixture::new();
+        let account = fx.account("ada@example.com").id;
+        Self {
+            shared: Shared::new(fx.services(), manual_sync(3)),
+            fixture: fx,
+            signals: Signals::default(),
+            account,
+            placement,
+        }
+    }
+
+    fn restart(&mut self) {
+        self.shared = Shared::new(self.fixture.services(), manual_sync(3));
+        self.signals = Signals::default();
+    }
+
+    fn ctx(&self) -> Ctx<'_> {
+        Ctx {
+            shared: &self.shared,
+            account: self.account,
+            signals: &self.signals,
+        }
+    }
+
+    fn run(&self, script: &Script, scope: &Scope) -> Result<(), Error> {
+        self.driver(script)
+            .sync(&self.ctx(), scope, &mut |_| ControlFlow::Continue(()))
+    }
+
+    fn driver(&self, script: &Script) -> StoreDriver {
+        StoreDriver::new(Box::new(script.clone()), self.placement, None)
+    }
+
+    fn mailbox(&self, remote: &str) -> StoredMailbox {
+        self.shared
+            .lock()
+            .unwrap()
+            .mailboxes(Some(self.account))
+            .unwrap()
+            .into_iter()
+            .find(|mailbox| mailbox.remote == remote)
+            .unwrap()
+    }
+
+    fn message(&self, mailbox: MailboxId, remote: &str) -> MessageId {
+        self.shared
+            .lock()
+            .unwrap()
+            .refs_by_remote(mailbox, &[remote.to_owned()])
+            .unwrap()
+            .first()
+            .unwrap()
+            .id
+    }
+
+    fn queue(&self, op: Op) {
+        op.enqueue(&mut *self.shared.lock().unwrap(), self.account, 1000)
+            .unwrap();
+    }
+}
+
+const FULL: Scope = Scope::Full { flag_check: false };
+const RAW: &[u8] = b"Subject: test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhello\r\n--x\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=one.bin\r\nContent-Transfer-Encoding: base64\r\n\r\nAQID\r\n--x--\r\n";
+
+fn folder(id: &str, name: &str, parent: Option<&str>, total: u32) -> RemoteFolder {
+    RemoteFolder {
+        id: id.to_owned(),
+        parent: parent.map(str::to_owned),
+        name: name.to_owned(),
+        role: None,
+        total,
+        unread: total,
+        subscribed: true,
+    }
+}
+
+fn item(id: &str, date: i64) -> RemoteItem {
+    RemoteItem {
+        id: id.to_owned(),
+        folders: vec![],
+        thread: None,
+        message_id: None,
+        in_reply_to: vec![],
+        references: vec![],
+        subject: id.to_owned(),
+        from: None,
+        to: vec![],
+        cc: vec![],
+        date,
+        size: 1,
+        flags: MessageFlags::default(),
+        keywords: vec![],
+        has_attachments: false,
+        preview: None,
+    }
+}
+
+fn delta(items: Vec<RemoteItem>, state: &str, more: bool, reset: bool) -> Delta {
+    Delta {
+        upserted: items,
+        removed: vec![],
+        state: state.to_owned(),
+        more,
+        reset,
+    }
+}
+
+#[test]
+fn reset_resumes_at_checkpoint_and_keeps_matching_mime_and_dirty_flags() {
+    let rig = Rig::new(Placement::Pending);
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 3)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(
+                vec![item("keep", 30), item("dirty", 20), item("gone", 10)],
+                "initial",
+                false,
+                false,
+            ),
+        ),
+        Action::Delta(
+            "in",
+            Some("initial"),
+            delta(vec![item("new", 40)], "next", true, true),
+        ),
+        Action::Delta(
+            "in",
+            Some("next"),
+            delta(vec![item("keep", 30)], "final", false, false),
+        ),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let keep = rig.message(inbox, "keep");
+    let dirty = rig.message(inbox, "dirty");
+    let gone = rig.message(inbox, "gone");
+    rig.shared
+        .lock()
+        .unwrap()
+        .set_message_body(keep, RAW.to_vec(), "cached".to_owned())
+        .unwrap();
+    let mut before = 0;
+    rig.driver(&script)
+        .sync(&rig.ctx(), &Scope::Only(vec![inbox]), &mut |_| {
+            before += 1;
+            if before == 1 {
+                rig.shared
+                    .lock()
+                    .unwrap()
+                    .set_flags(&[(dirty, crate::testing::seen())], true)
+                    .unwrap();
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        })
+        .unwrap();
+    assert!(
+        rig.shared
+            .lock()
+            .unwrap()
+            .message_location(gone)
+            .unwrap()
+            .is_some()
+    );
+    // A resumed round pushes the dirty flag, then must still preserve the
+    // previously protected row from the reset's old candidate list.
+    script
+        .actions
+        .lock()
+        .unwrap()
+        .push_front(Action::Flags(vec![(
+            "dirty".to_owned(),
+            crate::testing::seen(),
+            vec![],
+        )]));
+    rig.run(&script, &Scope::Only(vec![inbox])).unwrap();
+    let storage = rig.shared.lock().unwrap();
+    assert_eq!(
+        storage
+            .mailbox(inbox)
+            .unwrap()
+            .unwrap()
+            .sync_state
+            .as_deref(),
+        Some("final")
+    );
+    assert_eq!(storage.message_body(keep).unwrap().as_deref(), Some(RAW));
+    assert!(storage.message_location(dirty).unwrap().unwrap().flags.seen);
+    assert!(storage.message_location(gone).unwrap().is_none());
+    script.assert_done();
+}
+
+#[test]
+fn search_older_and_mime_parts_are_available_through_store_requests() {
+    let rig = Rig::new(Placement::Direct);
+    let criteria = SearchCriteria {
+        subject: Some("hit".to_owned()),
+        ..SearchCriteria::default()
+    };
+    let script = Script::new([
+        Action::Folders(vec![
+            folder("root", "Inbox", None, 2),
+            folder("child", "Work", Some("root"), 0),
+        ]),
+        Action::Delta(
+            "root",
+            None,
+            delta(vec![item("new", 30)], "i", false, false),
+        ),
+        Action::Delta("child", None, delta(vec![], "c", false, false)),
+        Action::Older("root", "new", vec![item("old", 20)]),
+        Action::Search("root", criteria.clone(), vec![item("hit", 10)]),
+        Action::Raw("hit", RAW.to_vec()),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("root").mailbox;
+    assert_eq!(inbox.role, MailboxRole::Inbox);
+    assert_eq!(rig.mailbox("child").mailbox.path, ["Inbox", "Work"]);
+    let mut driver = rig.driver(&script);
+    let ctx = rig.ctx();
+    driver
+        .serve(
+            &ctx,
+            &Request::Older {
+                mailbox: inbox.id,
+                count: 3,
+            },
+        )
+        .unwrap();
+    assert!(!rig.mailbox("root").has_older);
+    let old = rig.message(inbox.id, "old");
+    assert!(
+        rig.shared
+            .lock()
+            .unwrap()
+            .message_location(old)
+            .unwrap()
+            .is_some()
+    );
+    let found = driver
+        .serve(
+            &ctx,
+            &Request::Search {
+                mailboxes: vec![inbox.id],
+                criteria,
+                limit: 3,
+            },
+        )
+        .unwrap()
+        .found()
+        .unwrap();
+    let hit = found.first().unwrap().id;
+    let location = rig
+        .shared
+        .lock()
+        .unwrap()
+        .message_location(hit)
+        .unwrap()
+        .unwrap();
+    let body = driver
+        .serve(
+            &ctx,
+            &Request::Body {
+                id: hit,
+                location: location.clone(),
+            },
+        )
+        .unwrap()
+        .body()
+        .unwrap();
+    let part = body.attachments.first().unwrap().part.clone();
+    assert_eq!(part, PartId("2".to_owned()));
+    let request = Request::Part {
+        id: hit,
+        location,
+        part,
+    };
+    let reply = crate::driver::stored_reply(&*rig.shared.lock().unwrap(), &request)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.part().unwrap(), [1, 2, 3]);
+    assert!(
+        matches!(driver.serve(&ctx, &Request::Quota), Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Protocol)
+    );
+    script.assert_done();
+}
+
+#[test]
+fn graph_settles_copy_and_a_refused_move_restores_original() {
+    let rig = Rig::new(Placement::Pending);
+    let script = Script::new([
+        Action::Folders(vec![
+            folder("from", "Inbox", None, 2),
+            folder("to", "Other", None, 0),
+        ]),
+        Action::Delta(
+            "from",
+            None,
+            delta(vec![item("a", 20), item("b", 10)], "f", false, false),
+        ),
+        Action::Delta("to", None, delta(vec![], "t", false, false)),
+        Action::Copy("a", "to", Ok("server-copy")),
+        Action::Move(
+            "b",
+            "from",
+            "to",
+            Err(RemoteError::new(RemoteErrorKind::Protocol, "read only")),
+        ),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let from = rig.mailbox("from").mailbox.id;
+    let to = rig.mailbox("to").mailbox.id;
+    let a = rig.message(from, "a");
+    let b = rig.message(from, "b");
+    let (copied, moving, copy_id) = {
+        let mut storage = rig.shared.lock().unwrap();
+        let copied = Origin::of(a, &storage.message_location(a).unwrap().unwrap());
+        let moving = Origin::of(b, &storage.message_location(b).unwrap().unwrap());
+        let copy_id = storage
+            .copy_messages(&[a], to, true)
+            .unwrap()
+            .first()
+            .unwrap()
+            .1
+            .id;
+        storage.move_messages(&[b], to, true).unwrap();
+        (copied, moving, copy_id)
+    };
+    rig.queue(Op::Copy {
+        to,
+        items: vec![ops::Copied::new(copied, copy_id)],
+    });
+    rig.queue(Op::Move {
+        items: vec![moving],
+        to,
+        add_keywords: vec![],
+        remove_keywords: vec![],
+    });
+    assert!(
+        matches!(rig.run(&script, &Scope::Only(vec![])), Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Protocol)
+    );
+    assert_eq!(rig.message(to, "server-copy"), copy_id);
+    assert_eq!(rig.message(from, "b"), b);
+    assert!(
+        rig.shared
+            .lock()
+            .unwrap()
+            .queued_ops(rig.account)
+            .unwrap()
+            .is_empty()
+    );
+    script.assert_done();
+}
+
+#[test]
+fn graph_copy_with_lost_response_is_never_replayed_after_restart() {
+    let mut rig = Rig::new(Placement::Pending);
+    let script = Script::new([
+        Action::Folders(vec![
+            folder("from", "Inbox", None, 3),
+            folder("to", "Other", None, 0),
+        ]),
+        Action::Delta(
+            "from",
+            None,
+            delta(
+                vec![item("lost", 30), item("other", 20), item("move", 10)],
+                "f",
+                false,
+                false,
+            ),
+        ),
+        Action::Delta("to", None, delta(vec![], "t", false, false)),
+        Action::Copy(
+            "lost",
+            "to",
+            Err(RemoteError::new(
+                RemoteErrorKind::Unreachable,
+                "response lost",
+            )),
+        ),
+        Action::Copy("other", "to", Ok("confirmed")),
+        Action::Move("move", "from", "to", Ok("moved")),
+        Action::Delta(
+            "to",
+            Some("t"),
+            delta(vec![item("committed", 30)], "updated", false, false),
+        ),
+        Action::Raw("committed", RAW.to_vec()),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let from = rig.mailbox("from").mailbox.id;
+    let to = rig.mailbox("to").mailbox.id;
+    let source = rig.message(from, "lost");
+    let other = rig.message(from, "other");
+    let moving = rig.message(from, "move");
+    let (copies, provisional, moved) = {
+        let mut storage = rig.shared.lock().unwrap();
+        let copies = storage
+            .copy_messages(&[other, source], to, true)
+            .unwrap()
+            .into_iter()
+            .map(|(id, summary)| {
+                let origin = Origin::of(id, &storage.message_location(id).unwrap().unwrap());
+                ops::Copied::new(origin, summary.id)
+            })
+            .collect::<Vec<_>>();
+        let provisional = copies.last().unwrap().copy;
+        let moved = Origin::of(moving, &storage.message_location(moving).unwrap().unwrap());
+        storage.move_messages(&[moving], to, true).unwrap();
+        (copies, provisional, moved)
+    };
+    rig.queue(Op::Copy { to, items: copies });
+    rig.queue(Op::Move {
+        items: vec![moved],
+        to,
+        add_keywords: vec![],
+        remove_keywords: vec![],
+    });
+    assert!(
+        matches!(rig.run(&script, &Scope::Only(vec![])), Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Unreachable)
+    );
+    {
+        let storage = rig.shared.lock().unwrap();
+        let queue = storage.queued_ops(rig.account).unwrap();
+        let copy = queue.first().and_then(Op::decode).unwrap();
+        assert!(
+            matches!(copy, Op::Copy { items, .. } if items.last().unwrap().phase == ops::CopyPhase::Started)
+        );
+    }
+
+    rig.restart();
+    let error = rig.run(&script, &Scope::Only(vec![to])).unwrap_err();
+    assert!(matches!(error, Error::CopyOutcomeUnknown(id) if id == source));
+    assert_eq!(
+        fluxmail_proto::Failure::from(error).kind,
+        fluxmail_proto::FailureKind::Conflict
+    );
+    let committed = rig.message(to, "committed");
+    assert_eq!(rig.message(to, "moved"), moving);
+    {
+        let storage = rig.shared.lock().unwrap();
+        assert!(storage.message_location(provisional).unwrap().is_none());
+        assert!(!ops::busy(&*storage, rig.account).unwrap().contains(&source));
+        let queue = storage.queued_ops(rig.account).unwrap();
+        let entry = queue.first().unwrap();
+        assert!(
+            entry
+                .failure
+                .as_deref()
+                .unwrap()
+                .contains("may have copied")
+        );
+        assert!(
+            matches!(Op::decode(entry), Some(Op::Copy { items, .. }) if items.len() == 1 && items.first().unwrap().phase == ops::CopyPhase::Uncertain)
+        );
+    }
+    rig.restart();
+    assert!(
+        matches!(rig.run(&script, &Scope::Only(vec![])), Err(Error::CopyOutcomeUnknown(id)) if id == source)
+    );
+    let location = rig
+        .shared
+        .lock()
+        .unwrap()
+        .message_location(committed)
+        .unwrap()
+        .unwrap();
+    let raw = rig
+        .driver(&script)
+        .serve(
+            &rig.ctx(),
+            &Request::Source {
+                id: committed,
+                location,
+            },
+        )
+        .unwrap()
+        .source()
+        .unwrap();
+    assert_eq!(raw, RAW);
+    script.assert_done();
+}
+
+#[test]
+fn object_expunge_reuses_its_durable_snapshot_after_reconnect() {
+    let rig = Rig::new(Placement::Direct);
+    let criteria = SearchCriteria {
+        before: Some(1000),
+        ..SearchCriteria::default()
+    };
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 1)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(vec![item("known", 20)], "f", false, false),
+        ),
+        Action::Search("in", criteria, vec![item("old", 10)]),
+        Action::Destroy(
+            vec!["known", "old"],
+            Err(RemoteError::new(RemoteErrorKind::Unreachable, "offline")),
+        ),
+        Action::Destroy(vec!["known", "old"], Ok(())),
+        Action::Folders(vec![folder("in", "Inbox", None, 1)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(vec![item("late", 1010)], "new", false, false),
+        ),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    rig.queue(Op::StoreExpunge {
+        mailbox: inbox,
+        known: vec!["known".to_owned()],
+        snapshot: None,
+    });
+    rig.shared.lock().unwrap().clear_mailbox(inbox).unwrap();
+    assert!(
+        matches!(rig.run(&script, &Scope::Only(vec![])), Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Unreachable)
+    );
+    rig.run(&script, &Scope::Only(vec![])).unwrap();
+    let late = rig.message(inbox, "late");
+    assert!(
+        rig.shared
+            .lock()
+            .unwrap()
+            .message_location(late)
+            .unwrap()
+            .is_some()
+    );
+    script.assert_done();
+}
+
+#[test]
+fn jmap_event_source_requests_a_full_sync_and_shutdown_interrupts_the_wait() {
+    use fluxmail_proto::{Auth, JmapSettings, ServerSettings};
+
+    let fixture = Fixture::new();
+    let account = fixture.configured_account("ada@example.com").id;
+    fixture
+        .storage
+        .clone()
+        .set_account_settings(
+            account,
+            &ServerSettings::Jmap(JmapSettings {
+                session_url: "https://mail.example.com/.well-known/jmap".to_owned(),
+                username: "ada@example.com".to_owned(),
+                auth: Auth::Password,
+            }),
+        )
+        .unwrap();
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (cancel_tx, cancel_rx) = mpsc::sync_channel(1);
+    let (closed_tx, closed_rx) = mpsc::sync_channel(1);
+    let mut script = Script::new([
+        Action::Changed,
+        Action::Wait {
+            entered: entered_tx,
+            cancelled: cancel_rx,
+        },
+        Action::Closed(closed_tx),
+    ]);
+    script.features.push = true;
+    script.cancel = Some(Arc::new(Cancel(cancel_tx)));
+    let mut services = fixture.services();
+    services.jmap = Box::new(script.clone());
+    let shared = Arc::new(Shared::new(services, manual_sync(3)));
+    let (inbox, signals) = shared.attach_worker(account);
+    let ctx = Ctx {
+        shared: &shared,
+        account,
+        signals: &signals,
+    };
+    let mut driver = crate::driver::connect(&ctx).unwrap();
+    let listen = driver.listener().unwrap();
+    driver.hang_up();
+    assert!(crate::idle::start(&shared, account, &signals, listen));
+    let timeout = Duration::from_secs(3);
+    assert!(matches!(
+        inbox.recv_timeout(timeout).unwrap(),
+        crate::shared::Control::Sync
+    ));
+    entered_rx.recv_timeout(timeout).unwrap();
+    signals.stop();
+    closed_rx.recv_timeout(timeout).unwrap();
+    script.assert_done();
+}
+
+#[test]
+fn quota_enabled_session_returns_server_limits() {
+    let rig = Rig::new(Placement::Direct);
+    let quota = Quota {
+        root: "account".to_owned(),
+        resource: fluxmail_proto::QuotaResource::Storage,
+        used: 20,
+        limit: 100,
+    };
+    let mut script = Script::new([Action::Quotas(vec![quota.clone()])]);
+    script.features.quota = true;
+    let quotas = rig
+        .driver(&script)
+        .serve(&rig.ctx(), &Request::Quota)
+        .unwrap()
+        .quotas()
+        .unwrap();
+    assert_eq!(quotas, [quota]);
+    script.assert_done();
+}
+
+#[test]
+fn jmap_copy_has_its_final_id_and_permanent_delete_removes_both_memberships() {
+    let rig = Rig::new(Placement::Direct);
+    let script = Script::new([
+        Action::Folders(vec![
+            folder("in", "Inbox", None, 1),
+            folder("other", "Other", None, 0),
+        ]),
+        Action::Delta("in", None, delta(vec![item("mail", 20)], "i", false, false)),
+        Action::Delta("other", None, delta(vec![], "o", false, false)),
+        Action::Copy("mail", "other", Ok("mail")),
+        Action::Destroy(vec!["mail"], Ok(())),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let from = rig.mailbox("in").mailbox.id;
+    let to = rig.mailbox("other").mailbox.id;
+    let id = rig.message(from, "mail");
+    let (origin, copy) = {
+        let mut storage = rig.shared.lock().unwrap();
+        let origin = Origin::of(id, &storage.message_location(id).unwrap().unwrap());
+        let copies = storage.copy_messages(&[id], to, false).unwrap();
+        (origin, copies.first().unwrap().1.id)
+    };
+    rig.queue(Op::Copy {
+        to,
+        items: vec![ops::Copied::new(origin.clone(), copy)],
+    });
+    assert_eq!(rig.message(to, "mail"), copy);
+    rig.run(&script, &Scope::Only(vec![])).unwrap();
+    assert_eq!(rig.message(to, "mail"), copy);
+    rig.queue(Op::Delete {
+        items: vec![origin],
+    });
+    rig.shared.lock().unwrap().delete_messages(&[id]).unwrap();
+    rig.run(&script, &Scope::Only(vec![])).unwrap();
+    assert!(
+        rig.shared
+            .lock()
+            .unwrap()
+            .message_location(copy)
+            .unwrap()
+            .is_none()
+    );
+    script.assert_done();
+}

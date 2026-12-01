@@ -6,13 +6,6 @@
 //! driver owns its connection, its protocol's way of syncing and the replay
 //! of the operations the engine queued for the server (see [`crate::ops`]).
 //!
-//! | settings | driver | state |
-//! |---|---|---|
-//! | `Imap` | [`imap`] | complete |
-//! | `Pop3` | `pop3` | seam: [`Error::Pending`] |
-//! | `Jmap` | `jmap` | seam: [`Error::Pending`] |
-//! | `Graph` | `graph` | seam: [`Error::Pending`] |
-//!
 //! Adding a protocol means filling the `connect`, `validate` and `verify`
 //! functions of its file here, and the [`Driver`] it returns; the matches in
 //! this module are the only places that name a protocol.
@@ -29,11 +22,12 @@ use crate::idle::IdleStop;
 use crate::shared::{Ctx, Shared};
 use crate::{Error, MessageLocation, MessageText, RemoteError, RemoteErrorKind, Storage, parse};
 
-mod credentials;
+pub(crate) mod credentials;
 mod graph;
 pub(crate) mod imap;
 mod jmap;
 mod pop3;
+pub(crate) mod store;
 
 /// What a round covers.
 pub(crate) enum Scope {

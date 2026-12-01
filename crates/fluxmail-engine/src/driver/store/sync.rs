@@ -1,0 +1,384 @@
+//! Folder discovery and checkpointed object deltas.
+
+use std::collections::{BTreeSet, HashMap};
+use std::ops::ControlFlow;
+
+use fluxmail_proto::{MessageId, MessageSummary};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    Protected, Round, Step, announce_mailboxes, announce_removals, announce_upserts, protocol,
+};
+use crate::ops::{self, Op};
+use crate::shared::Locked;
+use crate::{
+    Delta, Error, MailboxRecord, NewMessage, RemoteError, RemoteErrorKind, RemoteFolder,
+    RemoteItem, StorageError, StoredMailbox, ThreadLinks, Uid, roles,
+};
+
+// Distinguish a locally wrapped reset checkpoint from an opaque server state.
+const RESET: &str = "\u{1}reset:";
+
+#[derive(Deserialize, Serialize)]
+struct Reset {
+    state: String,
+    stale: BTreeSet<MessageId>,
+}
+
+impl Round<'_, '_, '_> {
+    pub(super) fn store_folders(&self, folders: Vec<RemoteFolder>) -> Result<(), Error> {
+        let account = self.ctx.account;
+        let mut storage = self.ctx.lock()?;
+        let existing = storage.mailboxes(Some(account))?;
+        let queued = ops::queued(&mut *storage, account)?;
+        let by_remote: HashMap<_, _> = folders
+            .iter()
+            .map(|folder| (folder.id.as_str(), folder))
+            .collect();
+        let mut records = Vec::with_capacity(folders.len());
+        for folder in &folders {
+            if queued
+                .iter()
+                .any(|(_, op)| matches!(op, Op::DeleteMailbox { remote } if remote == &folder.id))
+            {
+                continue;
+            }
+            let parent = folder.parent.clone();
+            let path = folder_path(folder, &by_remote)?;
+            let mut record = MailboxRecord {
+                role: folder.role.unwrap_or_else(|| roles::by_name(&path)),
+                remote: folder.id.clone(),
+                path,
+                selectable: true,
+                subscribed: folder.subscribed,
+                parent_remote: parent,
+            };
+            if let Some(stored) = existing.iter().find(|stored| stored.remote == folder.id) {
+                for (_, op) in &queued {
+                    match op {
+                        Op::RenameMailbox { mailbox, .. } if *mailbox == stored.mailbox.id => {
+                            record.path.clone_from(&stored.mailbox.path);
+                            record.parent_remote.clone_from(&stored.parent_remote);
+                        }
+                        Op::Subscribe { mailbox, .. } if *mailbox == stored.mailbox.id => {
+                            record.subscribed = stored.mailbox.subscribed;
+                        }
+                        _ => {}
+                    }
+                }
+                // An optimistic rename changes descendants' paths as well.
+                if queued.iter().any(|(_, op)| match op {
+                    Op::RenameMailbox { mailbox, .. } => existing
+                        .iter()
+                        .find(|candidate| candidate.mailbox.id == *mailbox)
+                        .is_some_and(|parent| {
+                            stored.mailbox.path.starts_with(&parent.mailbox.path)
+                        }),
+                    _ => false,
+                }) {
+                    record.path.clone_from(&stored.mailbox.path);
+                }
+            }
+            records.push(record);
+        }
+        records.extend(
+            existing
+                .into_iter()
+                .filter(|stored| ops::is_placeholder(&stored.remote))
+                .map(|stored| MailboxRecord {
+                    remote: stored.remote,
+                    path: stored.mailbox.path,
+                    role: stored.mailbox.role,
+                    subscribed: stored.mailbox.subscribed,
+                    selectable: stored.mailbox.selectable,
+                    parent_remote: stored.parent_remote,
+                }),
+        );
+        let replaced = storage.replace_mailboxes(account, &records)?;
+        announce_removals(&storage, replaced.removed);
+        let mut changed = replaced.changed;
+        for stored in replaced.stored {
+            let Some(folder) = by_remote.get(stored.remote.as_str()) else {
+                continue;
+            };
+            let id = stored.mailbox.id;
+            let optimistic = queued.iter().any(|(_, op)| match op {
+                Op::Move { items, to, .. } => {
+                    *to == id || items.iter().any(|item| item.mailbox == id)
+                }
+                Op::Copy { to, .. } => *to == id,
+                Op::Delete { items } => items.iter().any(|item| item.mailbox == id),
+                Op::Expunge { mailbox, .. } | Op::StoreExpunge { mailbox, .. } => *mailbox == id,
+                _ => false,
+            });
+            if !optimistic {
+                changed |= storage.set_mailbox_counts(
+                    id,
+                    folder.total,
+                    folder.unread.min(folder.total),
+                )?;
+            }
+        }
+        if changed {
+            announce_mailboxes(&storage, account)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn sync_folder(&mut self, stored: StoredMailbox) -> Step {
+        let mailbox = stored.mailbox.id;
+        let limit = self.ctx.shared.options.sync_window.max(1);
+        self.ctx.signals.mailbox_started(mailbox);
+        let mut state = stored.sync_state.clone();
+        let mut reset = state
+            .as_deref()
+            .and_then(|state| state.strip_prefix(RESET))
+            .map(serde_json::from_str::<Reset>)
+            .transpose()
+            .map_err(StorageError::backend)?;
+        if let Some(reset) = &reset {
+            state = Some(reset.state.clone());
+        }
+        loop {
+            if self.pause() {
+                return Ok(ControlFlow::Break(()));
+            }
+            let fresh = state.is_none();
+            let response = self
+                .driver
+                .session
+                .changes(&stored.remote, state.as_deref(), limit);
+            let Some(delta) = self.accept(response)? else {
+                return Ok(ControlFlow::Continue(()));
+            };
+            if delta.more && !delta.reset && state.as_deref() == Some(delta.state.as_str()) {
+                self.refusal.get_or_insert_with(|| {
+                    RemoteError::new(
+                        RemoteErrorKind::Protocol,
+                        "the server did not advance the folder delta",
+                    )
+                });
+                return Ok(ControlFlow::Continue(()));
+            }
+            let mut storage = self.ctx.lock()?;
+            if storage.mailbox(mailbox)?.is_none() {
+                return Ok(ControlFlow::Continue(()));
+            }
+            let protected = Protected::of(&*storage, &stored)?;
+            if protected.emptying {
+                return Ok(ControlFlow::Continue(()));
+            }
+            if delta.reset {
+                reset = Some(Reset {
+                    state: String::new(),
+                    stale: storage
+                        .refs_in(mailbox, 1..=Uid::MAX)?
+                        .into_iter()
+                        .filter(|item| !item.dirty && !protected.busy.contains(&item.id))
+                        .map(|item| item.id)
+                        .collect(),
+                });
+            }
+            let more = delta.more;
+            state = Some(apply_delta(
+                &mut storage,
+                &stored,
+                &protected,
+                delta,
+                &mut reset,
+                fresh,
+                limit,
+            )?);
+            if !more {
+                return Ok(ControlFlow::Continue(()));
+            }
+        }
+    }
+}
+
+fn folder_path(
+    folder: &RemoteFolder,
+    all: &HashMap<&str, &RemoteFolder>,
+) -> Result<Vec<String>, Error> {
+    let mut path = vec![folder.name.clone()];
+    let mut seen = BTreeSet::from([folder.id.as_str()]);
+    let mut next = folder.parent.as_deref();
+    while let Some(parent) = next.and_then(|id| all.get(id)) {
+        if !seen.insert(parent.id.as_str()) {
+            return Err(protocol(format!(
+                "cyclic parent chain of folder {}",
+                folder.id
+            )));
+        }
+        path.push(parent.name.clone());
+        next = parent.parent.as_deref();
+    }
+    path.reverse();
+    Ok(path)
+}
+
+fn apply_delta(
+    storage: &mut Locked<'_>,
+    stored: &StoredMailbox,
+    protected: &Protected,
+    delta: Delta,
+    reset: &mut Option<Reset>,
+    fresh: bool,
+    limit: u32,
+) -> Result<String, Error> {
+    let mailbox = stored.mailbox.id;
+    let page_size = u32::try_from(delta.upserted.len()).unwrap_or(u32::MAX);
+    let (hits, updated) = store_items(storage, stored, protected, delta.upserted)?;
+    let gone = if delta.removed.is_empty() {
+        Vec::new()
+    } else {
+        storage.refs_by_remote(mailbox, &delta.removed)?
+    };
+    let mut removed: Vec<_> = gone
+        .into_iter()
+        .filter(|item| !protected.busy.contains(&item.id))
+        .map(|item| item.id)
+        .collect();
+    if let Some(rebuilding) = reset {
+        for id in hits.into_iter().chain(removed.iter().copied()) {
+            rebuilding.stale.remove(&id);
+        }
+        if !delta.more && !rebuilding.stale.is_empty() {
+            removed.extend(
+                storage
+                    .refs_in(mailbox, 1..=Uid::MAX)?
+                    .into_iter()
+                    .filter(|item| {
+                        rebuilding.stale.contains(&item.id)
+                            && !item.dirty
+                            && !protected.busy.contains(&item.id)
+                    })
+                    .map(|item| item.id),
+            );
+        }
+    }
+    if !removed.is_empty() {
+        storage.delete_messages(&removed)?;
+        announce_removals(storage, removed);
+    }
+    announce_upserts(storage, updated);
+    if fresh || delta.reset {
+        storage.set_mailbox_has_older(
+            mailbox,
+            stored.mailbox.total > limit || (!delta.more && page_size >= limit),
+        )?;
+    }
+    let checkpoint = if let Some(rebuilding) = reset.as_mut().filter(|_| delta.more) {
+        rebuilding.state.clone_from(&delta.state);
+        let encoded = serde_json::to_string(rebuilding).map_err(StorageError::backend)?;
+        format!("{RESET}{encoded}")
+    } else {
+        *reset = None;
+        delta.state.clone()
+    };
+    storage.set_mailbox_sync_state(mailbox, Some(&checkpoint))?;
+    Ok(delta.state)
+}
+
+/// Store new items, keep local flag changes, and return the ids hit plus
+/// summaries that actually changed, including those that changed thread.
+pub(super) fn store_items(
+    storage: &mut Locked<'_>,
+    stored: &StoredMailbox,
+    protected: &Protected,
+    mut items: Vec<RemoteItem>,
+) -> Result<(Vec<MessageId>, Vec<MessageSummary>), Error> {
+    if items.is_empty() || protected.emptying {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mailbox = stored.mailbox.id;
+    items.retain(|item| !protected.hidden.contains(&item.id));
+    let remote: Vec<_> = items.iter().map(|item| item.id.clone()).collect();
+    let known: HashMap<_, _> = storage
+        .refs_by_remote(mailbox, &remote)?
+        .into_iter()
+        .filter_map(|entry| Some((entry.remote_id.clone()?, entry)))
+        .collect();
+    let mut hits = Vec::with_capacity(items.len());
+    let mut statuses = Vec::new();
+    let mut keywords = Vec::new();
+    let mut missing = Vec::new();
+    for mut item in items {
+        let Some(entry) = known.get(&item.id) else {
+            missing.push(new_message(item));
+            continue;
+        };
+        hits.push(entry.id);
+        if entry.dirty || protected.busy.contains(&entry.id) {
+            continue;
+        }
+        if entry.flags != item.flags {
+            statuses.push((entry.id, item.flags));
+        }
+        item.keywords.sort_unstable();
+        item.keywords.dedup();
+        if entry.keywords != item.keywords {
+            keywords.push((entry.id, item.keywords));
+        }
+    }
+    let mut changed = BTreeSet::new();
+    if !statuses.is_empty() {
+        changed.extend(
+            storage
+                .set_flags(&statuses, false)?
+                .into_iter()
+                .map(|item| item.id),
+        );
+    }
+    if !keywords.is_empty() {
+        changed.extend(
+            storage
+                .set_keywords(&keywords, false)?
+                .into_iter()
+                .map(|item| item.id),
+        );
+    }
+    if !missing.is_empty() {
+        let inserted = storage.insert_messages(mailbox, missing)?;
+        hits.extend(inserted.added.iter().map(|item| item.id));
+        changed.extend(
+            inserted
+                .added
+                .into_iter()
+                .chain(inserted.rethreaded)
+                .map(|item| item.id),
+        );
+    }
+    let changed: Vec<_> = changed.into_iter().collect();
+    Ok((
+        hits,
+        if changed.is_empty() {
+            Vec::new()
+        } else {
+            storage.summaries(&changed)?
+        },
+    ))
+}
+
+fn new_message(item: RemoteItem) -> NewMessage {
+    NewMessage {
+        remote_id: Some(item.id),
+        subject: item.subject,
+        from: item.from,
+        to: item.to,
+        cc: item.cc,
+        date: item.date,
+        flags: item.flags,
+        keywords: item.keywords,
+        has_attachments: item.has_attachments,
+        preview: item.preview,
+        size: item.size,
+        links: ThreadLinks {
+            message_id: item.message_id,
+            in_reply_to: item.in_reply_to,
+            references: item.references,
+            server_thread: item.thread,
+        },
+        ..NewMessage::default()
+    }
+}

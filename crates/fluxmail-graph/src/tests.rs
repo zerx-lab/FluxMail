@@ -842,6 +842,21 @@ fn copies_get_new_ids_and_the_originals_stay() {
 }
 
 #[test]
+fn an_omitted_copy_answer_can_hide_a_committed_copy() {
+    let fake = FakeGraph::start();
+    let original = add(&fake, INBOX, "copy me", T0);
+    let mut session = open(&fake);
+    fake.state().omit_copy_answer = true;
+
+    let error = session.copy_items(&[original], TRASH).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    let folder = session.changes(TRASH, None, 10).unwrap();
+    assert_eq!(folder.upserted.first().unwrap().subject, "copy me");
+    assert_eq!(folder.upserted.len(), 1);
+    assert_clean(&fake);
+}
+
+#[test]
 fn destroying_removes_for_good_and_tolerates_what_is_gone() {
     let fake = FakeGraph::start();
     let a = add(&fake, INBOX, "a", T0);

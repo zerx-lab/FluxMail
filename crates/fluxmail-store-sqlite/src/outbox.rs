@@ -2,7 +2,7 @@
 //! MIME they go out as.
 
 use fluxmail_engine::{
-    DsnNotify, DsnRequest, DsnReturn, Envelope, NewOutbox, OutboxEntry, StorageError,
+    DsnNotify, DsnRequest, DsnReturn, Envelope, NewOutbox, OutboxEntry, OutboxPhase, StorageError,
 };
 use fluxmail_proto::{AccountId, ComposeId, MessageId, OutboxId, OutboxItem, OutboxState};
 use sea_orm::{
@@ -15,13 +15,16 @@ use crate::convert::{Refused, decode, encode};
 use crate::db::{backend, write};
 use crate::entity::{account, outbox};
 
-/// The envelope as the database keeps it: the engine's type has no
-/// serialization of its own.
+/// The envelope and engine-only checkpoints, kept together in one JSON value.
 #[derive(Serialize, Deserialize)]
 struct EnvelopeRow {
     from: String,
     recipients: Vec<String>,
     dsn: Option<DsnRow>,
+    #[serde(default)]
+    receipt_for: Option<MessageId>,
+    #[serde(default)]
+    phase: OutboxPhase,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -49,11 +52,13 @@ enum ReturnRow {
     Headers,
 }
 
-fn envelope_text(envelope: &Envelope) -> Result<String, StorageError> {
+fn envelope_text(new: &NewOutbox) -> Result<String, StorageError> {
     encode(&EnvelopeRow {
-        from: envelope.from.clone(),
-        recipients: envelope.recipients.clone(),
-        dsn: envelope.dsn.as_ref().map(|dsn| DsnRow {
+        from: new.envelope.from.clone(),
+        recipients: new.envelope.recipients.clone(),
+        receipt_for: new.receipt_for,
+        phase: OutboxPhase::Ready,
+        dsn: new.envelope.dsn.as_ref().map(|dsn| DsnRow {
             notify: match dsn.notify {
                 DsnNotify::Never => NotifyRow::Never,
                 DsnNotify::On {
@@ -75,31 +80,32 @@ fn envelope_text(envelope: &Envelope) -> Result<String, StorageError> {
     })
 }
 
-fn envelope(text: &str) -> Result<Envelope, StorageError> {
-    let row: EnvelopeRow = decode(text)?;
-    Ok(Envelope {
-        from: row.from,
-        recipients: row.recipients,
-        dsn: row.dsn.map(|dsn| DsnRequest {
-            notify: match dsn.notify {
-                NotifyRow::Never => DsnNotify::Never,
-                NotifyRow::On {
-                    success,
-                    failure,
-                    delay,
-                } => DsnNotify::On {
-                    success,
-                    failure,
-                    delay,
+impl EnvelopeRow {
+    fn into_envelope(self) -> Envelope {
+        Envelope {
+            from: self.from,
+            recipients: self.recipients,
+            dsn: self.dsn.map(|dsn| DsnRequest {
+                notify: match dsn.notify {
+                    NotifyRow::Never => DsnNotify::Never,
+                    NotifyRow::On {
+                        success,
+                        failure,
+                        delay,
+                    } => DsnNotify::On {
+                        success,
+                        failure,
+                        delay,
+                    },
                 },
-            },
-            ret: dsn.ret.map(|ret| match ret {
-                ReturnRow::Full => DsnReturn::Full,
-                ReturnRow::Headers => DsnReturn::Headers,
+                ret: dsn.ret.map(|ret| match ret {
+                    ReturnRow::Full => DsnReturn::Full,
+                    ReturnRow::Headers => DsnReturn::Headers,
+                }),
+                envelope_id: dsn.envelope_id,
             }),
-            envelope_id: dsn.envelope_id,
-        }),
-    })
+        }
+    }
 }
 
 /// A client's compose id is any `u64`; the database keeps the same 64 bits
@@ -132,6 +138,7 @@ struct Row {
 
 impl Row {
     fn into_entry(self) -> Result<OutboxEntry, StorageError> {
+        let envelope: EnvelopeRow = decode(&self.envelope)?;
         Ok(OutboxEntry {
             item: OutboxItem {
                 id: OutboxId::new(self.id),
@@ -143,7 +150,9 @@ impl Row {
                 queued_at: self.queued_at,
                 state: decode(&self.state)?,
             },
-            envelope: envelope(&self.envelope)?,
+            receipt_for: envelope.receipt_for,
+            phase: envelope.phase.clone(),
+            envelope: envelope.into_envelope(),
             replaces: self.replaces.map(MessageId::new),
             reply_of: self.reply_of.map(MessageId::new),
             forward_of: self.forward_of.map(MessageId::new),
@@ -183,13 +192,14 @@ pub(crate) fn enqueue(
         if known.is_none() {
             return Err(StorageError::backend(Refused("no such account")));
         }
+        let envelope = envelope_text(&new)?;
         let row = outbox::ActiveModel {
             compose: Set(compose_to_db(new.compose)),
             account_id: Set(new.account.get()),
             kind: Set(encode(&new.kind)?),
             subject: Set(new.subject),
             recipients: Set(encode(&new.to)?),
-            envelope: Set(envelope_text(&new.envelope)?),
+            envelope: Set(envelope),
             replaces: Set(new.replaces.map(MessageId::get)),
             reply_of: Set(new.reply_of.map(MessageId::get)),
             forward_of: Set(new.forward_of.map(MessageId::get)),
@@ -265,10 +275,11 @@ pub(crate) fn raw(
         .map_err(backend)
 }
 
-pub(crate) fn set_state(
+pub(crate) fn set_progress(
     db: &DatabaseConnection,
     id: OutboxId,
-    state: &OutboxState,
+    state: Option<&OutboxState>,
+    phase: Option<&OutboxPhase>,
 ) -> Result<Option<OutboxEntry>, StorageError> {
     write(db, |txn| {
         let Some(row) = select()
@@ -279,14 +290,26 @@ pub(crate) fn set_state(
         else {
             return Ok(None);
         };
-        let text = encode(state)?;
-        if row.state == text {
+        let state_text = state.map(encode).transpose()?.filter(|text| *text != row.state);
+        let mut envelope_text = None;
+        if let Some(phase) = phase {
+            let mut envelope: EnvelopeRow = decode(&row.envelope)?;
+            if *phase != envelope.phase {
+                envelope.phase = phase.clone();
+                envelope_text = Some(encode(&envelope)?);
+            }
+        }
+        if state_text.is_none() && envelope_text.is_none() {
             return row.into_entry().map(Some);
         }
-        let attempts = row.attempts + u32::from(matches!(state, OutboxState::Working));
+        let attempted = state_text.is_some() && state == Some(&OutboxState::Working);
+        let attempts = row.attempts + u32::from(attempted);
+        let state = state_text.unwrap_or(row.state);
+        let envelope = envelope_text.unwrap_or(row.envelope);
         outbox::Entity::update_many()
             .set(outbox::ActiveModel {
-                state: Set(text.clone()),
+                state: Set(state.clone()),
+                envelope: Set(envelope.clone()),
                 attempts: Set(attempts),
                 ..Default::default()
             })
@@ -294,7 +317,8 @@ pub(crate) fn set_state(
             .exec(txn)
             .map_err(backend)?;
         Row {
-            state: text,
+            state,
+            envelope,
             attempts,
             ..row
         }

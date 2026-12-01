@@ -153,3 +153,28 @@ fn stopping_a_worker_stops_its_signals_and_tells_its_thread() {
     assert_eq!(queued(&inbox), ["stop"]);
     assert!(!shared.request_mailbox(account, MailboxId::new(1)));
 }
+
+#[test]
+fn stopping_interrupts_only_the_current_session_and_refuses_late_connections() {
+    #[derive(Default)]
+    struct Connection(AtomicBool);
+    impl crate::Interrupt for Connection {
+        fn interrupt(&self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let signals = Signals::default();
+    let previous = Arc::new(Connection::default());
+    signals.set_session_interrupt(Some(previous.clone()));
+    signals.set_session_interrupt(None);
+    let active = Arc::new(Connection::default());
+    signals.set_session_interrupt(Some(active.clone()));
+    signals.stop();
+    let late = Arc::new(Connection::default());
+    signals.set_session_interrupt(Some(late.clone()));
+
+    assert!(!previous.0.load(Ordering::Acquire));
+    assert!(active.0.load(Ordering::Acquire));
+    assert!(late.0.load(Ordering::Acquire));
+}

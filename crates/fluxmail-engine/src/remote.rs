@@ -135,19 +135,17 @@ pub trait MailSession: Send {
     fn store_flags(&mut self, updates: &[FlagUpdate]) -> Result<Vec<Uid>, RemoteError>;
 
     /// Moves messages of the selected mailbox to mailbox `to` (a server
-    /// name): `MOVE` (RFC 6851) when offered, else copy, mark deleted and
-    /// expunge (only those messages with UIDPLUS, else everything marked
-    /// deleted in the mailbox). Returns the `(old uid, new uid)` pairs the
-    /// server reported (UIDPLUS); empty when it did not.
+    /// name). Uses MOVE when offered, or COPY followed by UID EXPUNGE.
+    /// When neither can target these messages exactly, refuses before
+    /// copying. Returns the `(old uid, new uid)` pairs reported by the server.
     fn move_messages(&mut self, uids: &[Uid], to: &str) -> Result<Vec<(Uid, Uid)>, RemoteError>;
 
     /// Copies messages of the selected mailbox to mailbox `to`. Returns the
     /// `(old uid, new uid)` pairs the server reported (UIDPLUS).
     fn copy_messages(&mut self, uids: &[Uid], to: &str) -> Result<Vec<(Uid, Uid)>, RemoteError>;
 
-    /// Removes messages of the selected mailbox for good: marks them
-    /// `\Deleted` and expunges them (only those with UIDPLUS, else everything
-    /// marked deleted in the mailbox).
+    /// Removes exactly these UIDs for good. Refuses before marking any
+    /// message deleted when the server lacks targeted expunge.
     fn expunge(&mut self, uids: &[Uid]) -> Result<(), RemoteError>;
 
     /// Stores a message in mailbox `remote` (a server name) with `flags`,

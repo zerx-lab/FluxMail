@@ -4,10 +4,10 @@ use std::time::Duration;
 
 use async_channel::Receiver;
 use fluxmail_proto::{
-    Account, AccountId, AccountSync, Auth, Command, EmailAddress, Endpoint, Event, Failure,
-    FailureKind, FlagChange, ImapSettings, JmapSettings, Mailbox, MailboxRole, MessageBody,
-    MessageId, MessageScope, MessageSummary, NewAccount, OAuthProvider, Pop3Settings, Query,
-    Response, ServerSettings, SyncState,
+    Account, AccountId, AccountSync, Command, EmailAddress, Endpoint, Event, Failure, FailureKind,
+    FlagChange, ImapSettings, Mailbox, MailboxRole, MessageBody, MessageId, MessageScope,
+    MessageSummary, NewAccount, Query, Quota, QuotaResource, Response, Search, SearchCriteria,
+    SearchScope, ServerSettings, SyncState,
 };
 
 use super::Engine;
@@ -174,6 +174,11 @@ fn adding_an_account_stores_it_and_notifies_subscribers() {
         events.try_recv().unwrap(),
         Event::AccountAdded(stored[0].clone())
     );
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        Event::IdentitiesChanged { account, identities }
+            if account == stored[0].id && identities.iter().any(|identity| identity.is_default)
+    ));
     assert!(events.try_recv().is_err());
     assert_eq!(sync_states(&engine), [SyncState::NotConfigured]);
 }
@@ -226,7 +231,20 @@ fn dropped_subscribers_are_pruned_and_others_keep_receiving() {
     engine.execute(add("", "bob@example.com")).unwrap();
 
     assert_eq!(engine.shared.subscriber_count(), 1);
-    assert_eq!(kept.len(), 2);
+    for stored in accounts(&engine) {
+        assert_eq!(
+            kept.try_recv().unwrap(),
+            Event::AccountAdded(stored.clone())
+        );
+        assert!(matches!(
+            kept.try_recv().unwrap(),
+            Event::IdentitiesChanged { account, identities }
+                if account == stored.id
+                    && matches!(identities.as_slice(), [identity]
+                        if identity.is_default && identity.address == stored.address)
+        ));
+    }
+    assert!(kept.try_recv().is_err());
 }
 
 #[test]
@@ -298,92 +316,6 @@ fn invalid_settings_are_refused_before_any_login() {
     assert_eq!(fx.secrets.password(id), None);
     assert_eq!(accounts(&engine)[0].settings, None);
     assert!(events.try_recv().is_err());
-}
-
-#[test]
-fn settings_the_engine_cannot_sign_in_with_yet_are_pending_without_a_login() {
-    let fx = Fixture::new();
-    let engine = engine(&fx);
-    let id = fx.account("ada@example.com").id;
-    let events = engine.subscribe();
-    let imap = imap_settings();
-    let refused = [
-        (
-            "OAuth 2.0 over IMAP",
-            ServerSettings::Imap(ImapSettings {
-                auth: Auth::OAuth2(OAuthProvider::Google),
-                ..imap.clone()
-            }),
-        ),
-        (
-            "POP3",
-            ServerSettings::Pop3(Pop3Settings {
-                incoming: imap.incoming.clone(),
-                outgoing: imap.outgoing.clone(),
-                username: imap.username.clone(),
-                auth: Auth::Password,
-                leave_on_server: true,
-            }),
-        ),
-        (
-            "JMAP",
-            ServerSettings::Jmap(JmapSettings {
-                session_url: "https://api.example.com/jmap/session".to_owned(),
-                username: imap.username.clone(),
-                auth: Auth::Token,
-            }),
-        ),
-        ("Graph", ServerSettings::Graph),
-    ];
-
-    for (why, settings) in refused {
-        let error = engine
-            .execute(Command::ConfigureAccount {
-                id,
-                settings,
-                secret: Some(PASSWORD.to_owned()),
-            })
-            .unwrap_err();
-        assert!(matches!(error, Error::Pending(_)), "{why}: {error:?}");
-    }
-    assert_eq!(fx.server.connects(), 0);
-    assert_eq!(fx.secrets.password(id), None);
-    assert_eq!(accounts(&engine)[0].settings, None);
-    assert!(events.try_recv().is_err());
-}
-
-#[test]
-fn a_worker_of_an_account_the_engine_cannot_sign_in_yet_fails_without_connecting() {
-    let fx = Fixture::new();
-    let id = fx.account("ada@example.com").id;
-    let imap = imap_settings();
-    fx.storage
-        .clone()
-        .set_account_settings(
-            id,
-            &ServerSettings::Pop3(Pop3Settings {
-                incoming: imap.incoming,
-                outgoing: imap.outgoing,
-                username: imap.username,
-                auth: Auth::Password,
-                leave_on_server: true,
-            }),
-        )
-        .unwrap();
-    fx.secrets.put_password(id, PASSWORD);
-
-    let (_engine, events) = start(&fx, manual_sync(50));
-    let seen_events = wait_for(&events, is_failure(FailureKind::Unavailable));
-
-    let Some(Event::SyncStateChanged(AccountSync {
-        state: SyncState::Failed(failure),
-        ..
-    })) = seen_events.last()
-    else {
-        panic!("{seen_events:?}");
-    };
-    assert!(failure.message.contains("not implemented yet"), "{failure}");
-    assert_eq!(fx.server.connects(), 0);
 }
 
 #[test]
@@ -467,6 +399,7 @@ fn a_failed_settings_write_puts_the_previous_password_back() {
     assert_eq!(fx.secrets.password(id).as_deref(), Some("the old one"));
 
     assert_eq!(accounts(&engine)[0].settings, None);
+    assert!(fx.storage.identities(Some(id)).unwrap().is_empty());
     assert_eq!(sync_states(&engine), [SyncState::NotConfigured]);
     assert!(events.try_recv().is_err());
 }
@@ -565,9 +498,13 @@ fn configuring_keeps_the_password_announces_and_starts_syncing() {
     let configured = accounts(&engine).remove(0);
     assert_eq!(configured.settings, Some(settings()));
     assert_eq!(fx.secrets.password(id).as_deref(), Some(PASSWORD));
-    assert_eq!(seen_events[0], Event::AccountUpdated(configured));
+    assert!(matches!(
+        seen_events.first(),
+        Some(Event::IdentitiesChanged { account, .. }) if *account == id
+    ));
+    assert_eq!(seen_events[1], Event::AccountUpdated(configured));
     assert_eq!(
-        seen_events[1],
+        seen_events[2],
         Event::sync_state(id, SyncState::Syncing),
         "{seen_events:?}"
     );
@@ -603,10 +540,45 @@ fn reconfiguring_logs_in_again_with_the_new_password_on_the_same_worker() {
     let seen_events = wait_for(&events, is_idle);
 
     assert_eq!(fx.secrets.password(id).as_deref(), Some("rotated"));
-    assert!(matches!(seen_events[0], Event::AccountUpdated(_)));
+    assert!(
+        seen_events
+            .iter()
+            .any(|event| matches!(event, Event::AccountUpdated(_)))
+    );
+    assert!(
+        !seen_events
+            .iter()
+            .any(|event| matches!(event, Event::IdentitiesChanged { .. }))
+    );
     // The verification login and the worker's new session.
     assert_eq!(fx.server.connects(), 3);
     assert_eq!(sync_states(&engine), [SyncState::Idle]);
+}
+
+#[test]
+fn quota_query_reports_the_inbox_root_and_unavailable_extension() {
+    let fx = Fixture::new();
+    let quotas = vec![Quota {
+        root: "whole-account".into(),
+        resource: QuotaResource::Storage,
+        used: 1024,
+        limit: 8192,
+    }];
+    fx.server.offer(|features| features.quota = true);
+    fx.server.set_quotas(quotas.clone());
+    let (engine, _, account) = synced(&fx, &[]);
+    assert_eq!(
+        engine.query(Query::Quota { account }).unwrap(),
+        Response::Quota(quotas)
+    );
+
+    let fx = Fixture::new();
+    fx.server.offer(|features| features.quota = false);
+    let (engine, _, account) = synced(&fx, &[]);
+    assert!(matches!(
+        engine.query(Query::Quota { account }),
+        Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Protocol
+    ));
 }
 
 #[test]
@@ -885,7 +857,7 @@ fn answered_and_forwarded_are_kept_here_and_keywords_reach_the_server() {
     pending(&events);
     engine
         .execute(change(FlagChange {
-            add_keywords: vec!["$Junk".to_owned()],
+            add_keywords: ["$Junk", "$junk"].map(str::to_owned).into(),
             seen: Some(true),
             ..FlagChange::default()
         }))
@@ -907,9 +879,36 @@ fn answered_and_forwarded_are_kept_here_and_keywords_reach_the_server() {
     );
     assert!(fx.storage.dirty_ids(id).is_empty());
 
+    let hits = engine
+        .query(Query::Search(Search {
+            scope: SearchScope::Account(id),
+            criteria: SearchCriteria {
+                keyword: Some("$jUnK".to_owned()),
+                ..SearchCriteria::default()
+            },
+            remote: false,
+            limit: 10,
+        }))
+        .unwrap();
+    assert!(matches!(
+        hits, Response::Search(hits) if matches!(hits.as_slice(), [hit] if hit.id == message)
+    ));
+
     engine
         .execute(change(FlagChange {
-            remove_keywords: vec!["$Junk".to_owned()],
+            add_keywords: vec!["$jUnK".to_owned()],
+            ..FlagChange::default()
+        }))
+        .unwrap();
+    assert!(
+        pending(&events).is_empty(),
+        "a spelling alias changes nothing"
+    );
+    assert!(fx.storage.dirty_ids(id).is_empty());
+
+    engine
+        .execute(change(FlagChange {
+            remove_keywords: vec!["$junk".to_owned()],
             ..FlagChange::default()
         }))
         .unwrap();
@@ -1390,3 +1389,5 @@ fn no_listener_starts_unless_it_is_wanted_and_the_server_offers_idle() {
         );
     }
 }
+
+mod imap;

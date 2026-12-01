@@ -264,18 +264,33 @@ impl FlagChange {
         }
     }
 
-    /// `keywords` (sorted, without duplicates) with this change applied,
-    /// sorted and without duplicates. A keyword both added and removed is
-    /// removed.
+    /// Applies the change and sorts the result. `$Junk` and `$NotJunk`
+    /// match in any ASCII case. Other names match exactly.
     pub fn apply_keywords(&self, keywords: &[String]) -> Vec<String> {
-        let mut changed: Vec<String> = keywords
-            .iter()
-            .chain(&self.add_keywords)
-            .filter(|keyword| !self.remove_keywords.contains(keyword))
-            .cloned()
-            .collect();
+        self.apply_keywords_with(keywords, |left, right| {
+            left == right
+                || ((left.eq_ignore_ascii_case("$Junk") || left.eq_ignore_ascii_case("$NotJunk"))
+                    && left.eq_ignore_ascii_case(right))
+        })
+    }
+
+    /// Applies the change using the server's keyword equality. Removal wins
+    /// over addition. Equivalent names keep the first spelling already held,
+    /// or the first one added. The result is sorted by spelling.
+    pub fn apply_keywords_with(
+        &self,
+        keywords: &[String],
+        matches: impl Fn(&str, &str) -> bool,
+    ) -> Vec<String> {
+        let mut changed: Vec<String> = Vec::new();
+        for keyword in keywords.iter().chain(&self.add_keywords) {
+            if !self.remove_keywords.iter().any(|name| matches(name, keyword))
+                && !changed.iter().any(|name| matches(name, keyword))
+            {
+                changed.push(keyword.clone());
+            }
+        }
         changed.sort_unstable();
-        changed.dedup();
         changed
     }
 
@@ -351,16 +366,23 @@ mod tests {
     }
 
     #[test]
-    fn keyword_changes_keep_the_list_sorted_and_unique() {
+    fn keyword_changes_fold_junk_aliases_and_keep_opaque_spellings() {
         let change = FlagChange {
-            add_keywords: vec!["$label2".to_owned(), "$Junk".to_owned()],
-            remove_keywords: vec!["$NotJunk".to_owned(), "$label2".to_owned()],
+            add_keywords: ["$JUNK", "$label2", "$LABEL2", "work", "$notjunk"]
+                .map(str::to_owned)
+                .into(),
+            remove_keywords: ["$NotJunk", "$LABEL2"].map(str::to_owned).into(),
             ..FlagChange::default()
         };
-        let keywords = vec!["$Junk".to_owned(), "$NotJunk".to_owned(), "work".to_owned()];
+        let keywords = ["$junk", "$Junk", "$NOTJUNK", "Work"].map(str::to_owned);
         assert_eq!(
             change.apply_keywords(&keywords),
-            vec!["$Junk".to_owned(), "work".to_owned()]
+            ["$junk", "$label2", "Work", "work"]
         );
+        let remove = FlagChange {
+            remove_keywords: vec!["$Junk".to_owned()],
+            ..FlagChange::default()
+        };
+        assert!(remove.apply_keywords(&["$junk".to_owned()]).is_empty());
     }
 }

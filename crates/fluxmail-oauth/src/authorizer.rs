@@ -283,7 +283,7 @@ impl PendingGrant for Pending {
         match self.loopback.wait(timeout) {
             Arrival::Cancelled => Err(cancelled()),
             Arrival::TimedOut => Err(AuthError::new(
-                AuthErrorKind::Denied,
+                AuthErrorKind::TimedOut,
                 "timed out waiting for the browser to return to the app",
             )),
             Arrival::Answer(answer) => {

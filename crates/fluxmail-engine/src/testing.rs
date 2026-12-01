@@ -14,6 +14,7 @@ use fluxmail_proto::{
     MessageFlags, NewAccount, Security, ServerSettings,
 };
 
+use crate as engine;
 use crate::{
     Clock, Connector, Credential, Discovery, DiscoveryError, EngineOptions, IdleOutcome, Interrupt,
     Login, MailSession, MailboxStatus, RemoteError, RemoteErrorKind, RemoteMailbox, RemoteMessage,
@@ -27,8 +28,10 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 // ---------------------------------------------------------------- storage
 
 mod memory;
+mod unused;
 
 pub(crate) use memory::MemoryStorage;
+use unused::UnusedService;
 
 // ---------------------------------------------------------------- secrets
 
@@ -82,22 +85,25 @@ impl Secrets for MemorySecrets {
 
 // -------------------------------------------------------------- discovery
 
-#[derive(Clone)]
-pub(crate) struct FakeDiscovery(Arc<Mutex<Result<Option<ServerSettings>, String>>>);
+#[derive(Clone, Default)]
+pub(crate) struct FakeDiscovery(Option<Arc<Result<Option<ServerSettings>, String>>>);
 
 impl FakeDiscovery {
     pub(crate) fn answering(settings: Option<ServerSettings>) -> Self {
-        Self(Arc::new(Mutex::new(Ok(settings))))
+        Self(Some(Arc::new(Ok(settings))))
     }
 
     pub(crate) fn failing(message: &str) -> Self {
-        Self(Arc::new(Mutex::new(Err(message.to_owned()))))
+        Self(Some(Arc::new(Err(message.to_owned()))))
     }
 }
 
 impl Discovery for FakeDiscovery {
     fn discover(&self, _address: &EmailAddress) -> Result<Option<ServerSettings>, DiscoveryError> {
-        locked(&self.0).clone().map_err(DiscoveryError::new)
+        match &self.0 {
+            Some(answer) => answer.as_ref().clone().map_err(DiscoveryError::new),
+            None => unused::unexpected("Discovery::discover"),
+        }
     }
 }
 
@@ -1816,7 +1822,7 @@ pub(crate) fn seen() -> MessageFlags {
     }
 }
 
-/// Every service of an engine, as fakes the test keeps handles to.
+/// Handles to the engine's configured test services.
 pub(crate) struct Fixture {
     pub(crate) storage: MemoryStorage,
     pub(crate) secrets: MemorySecrets,
@@ -1831,7 +1837,7 @@ impl Fixture {
             storage: MemoryStorage::default(),
             secrets: MemorySecrets::default(),
             server: FakeServer::new(PASSWORD),
-            discovery: FakeDiscovery::answering(None),
+            discovery: FakeDiscovery::default(),
             clock: FakeClock::at(1_764_547_200),
         }
     }
@@ -1843,6 +1849,15 @@ impl Fixture {
             connector: Box::new(self.server.connector()),
             discovery: Box::new(self.discovery.clone()),
             clock: Box::new(self.clock.clone()),
+            pop3: Box::new(UnusedService),
+            jmap: Box::new(UnusedService),
+            graph: Box::new(UnusedService),
+            submitter: Box::new(UnusedService),
+            authorizer: Box::new(UnusedService),
+            sieve: Box::new(UnusedService),
+            crypto: Box::new(UnusedService),
+            unsubscribe_http: Box::new(UnusedService),
+            list_verifier: Box::new(UnusedService),
         }
     }
 
@@ -1867,6 +1882,7 @@ impl Fixture {
             .set_account_settings(account.id, &settings())
             .unwrap()
             .unwrap()
+            .0
     }
 }
 

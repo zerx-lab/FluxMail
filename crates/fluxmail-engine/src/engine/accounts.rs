@@ -1,9 +1,9 @@
 //! Commands on accounts: add, configure, remove and sync.
 
-use fluxmail_proto::{AccountId, Event, NewAccount, ServerSettings};
+use fluxmail_proto::{AccountId, Auth, Event, NewAccount, ServerSettings};
 
-use super::Engine;
-use crate::{Error, SecretSlot, StorageError, driver};
+use super::{Engine, authorize, keys, outgoing};
+use crate::{AuthError, AuthErrorKind, Error, SecretSlot, StorageError, driver};
 
 impl Engine {
     pub(super) fn add_account(&self, account: NewAccount) -> Result<(), Error> {
@@ -14,9 +14,14 @@ impl Engine {
         // The storage lock is held until the events are out, so subscribers
         // receive events in the order the changes were applied.
         let mut storage = self.shared.lock()?;
-        match storage.insert_account(&account) {
-            Ok(stored) => {
+        match storage.insert_account_with_identity(&account) {
+            Ok((stored, identity)) => {
+                let account = stored.id;
                 storage.publish(Event::AccountAdded(stored));
+                storage.publish(Event::IdentitiesChanged {
+                    account,
+                    identities: vec![identity],
+                });
                 Ok(())
             }
             Err(StorageError::Duplicate) => Err(Error::AccountExists(account.address)),
@@ -30,6 +35,13 @@ impl Engine {
         settings: &ServerSettings,
         secret: Option<&str>,
     ) -> Result<(), Error> {
+        if settings.auth() == Auth::Token && !matches!(settings, ServerSettings::Jmap(_)) {
+            return Err(AuthError::new(
+                AuthErrorKind::Invalid,
+                "API tokens require a JMAP account",
+            )
+            .into());
+        }
         let kept = driver::validate(settings, secret)?;
         // One configuration at a time: the password and the settings of
         // concurrent calls must not interleave.
@@ -44,6 +56,9 @@ impl Engine {
         let Some(password) = kept else {
             return self.keep_settings(id, settings);
         };
+        if self.shared.lock()?.account(id)?.is_none() {
+            return Err(Error::AccountNotFound(id));
+        }
         let slot = SecretSlot::Password(id);
         let previous = self.shared.secrets.get(slot)?;
         self.shared.secrets.set(slot, password)?;
@@ -84,32 +99,67 @@ impl Engine {
     /// log in again. `false` when the account no longer exists.
     fn store_settings(&self, id: AccountId, settings: &ServerSettings) -> Result<bool, Error> {
         let mut storage = self.shared.lock()?;
-        let Some(account) = storage.set_account_settings(id, settings)? else {
+        let Some((account, identity)) = storage.set_account_settings(id, settings)? else {
             return Ok(false);
         };
+        if let Some(identity) = identity {
+            storage.publish(Event::IdentitiesChanged {
+                account: id,
+                identities: vec![identity],
+            });
+        }
         storage.publish(Event::AccountUpdated(account));
         self.shared.reconnect(id);
         Ok(true)
     }
 
     pub(super) fn remove_account(&self, id: AccountId) -> Result<(), Error> {
-        let mut storage = self.shared.lock()?;
-        let account = storage.account(id)?.ok_or(Error::AccountNotFound(id))?;
-        if !storage.delete_account(id)? {
-            return Err(Error::AccountNotFound(id));
-        }
-        self.shared.stop_worker(id);
-        storage.publish(Event::AccountRemoved { id });
-        drop(storage);
-        // Secrets exist only once settings were accepted.
-        if account.settings.is_some() {
-            for slot in [SecretSlot::Password(id), SecretSlot::OAuthRefresh(id)] {
-                if let Err(error) = self.shared.secrets.delete(slot) {
-                    log::warn!("cannot forget a secret of removed account {id}: {error}");
+        let shared = &self.shared;
+        let _keys = shared.key_changes.lock().map_err(|_| Error::Poisoned)?;
+        authorize::remove_with_grant(shared, id, || {
+            let mut storage = shared.lock()?;
+            let account = storage.account(id)?.ok_or(Error::AccountNotFound(id))?;
+            let private: Vec<_> = storage
+                .keys()?
+                .into_iter()
+                .filter(|key| key.account == Some(id) && key.secret)
+                .map(|key| SecretSlot::PrivateKey(key.id))
+                .collect();
+            let had_outbox = !storage.outbox(Some(id))?.is_empty();
+            if !storage.delete_account(id)? {
+                return Err(Error::AccountNotFound(id));
+            }
+            self.shared.stop_worker(id);
+            storage.publish(Event::AccountRemoved { id });
+            let events = (|| {
+                if !private.is_empty() {
+                    keys::announce_keys(&storage)?;
+                }
+                if had_outbox {
+                    outgoing::announce_outbox(&storage)?;
+                }
+                Ok(())
+            })();
+            drop(storage);
+
+            for slot in private {
+                keys::forget_secret(shared, slot);
+            }
+            if account.settings.is_some() {
+                keys::forget_secret(shared, SecretSlot::Password(id));
+                keys::forget_secret(shared, SecretSlot::OAuthRefresh(id));
+            } else {
+                let slot = SecretSlot::OAuthRefresh(id);
+                match shared.secrets.get(slot) {
+                    Ok(Some(_)) => keys::forget_secret(shared, slot),
+                    Ok(None) => {}
+                    Err(error) => {
+                        log::warn!("cannot look up OAuth grant of removed account {id}: {error}")
+                    }
                 }
             }
-        }
-        Ok(())
+            Ok(events)
+        })?
     }
 
     pub(super) fn sync(&self, account: Option<AccountId>) -> Result<(), Error> {

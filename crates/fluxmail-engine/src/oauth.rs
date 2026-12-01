@@ -152,10 +152,12 @@ impl AuthError {
 /// What an [`AuthError`] means for the account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuthErrorKind {
-    /// No access was granted: the person refused, cancelled or never
-    /// answered, or the provider no longer honours the refresh token
-    /// (`invalid_grant`). Only a new sign-in helps.
+    /// No access was granted: the person refused or cancelled, or the
+    /// provider no longer honours the refresh token (`invalid_grant`).
+    /// Only a new sign-in helps.
     Denied,
+    /// The browser did not redirect within this wait. The grant is still pending.
+    TimedOut,
     /// The provider could not be reached: DNS, TCP, TLS, a timeout or a 5xx
     /// answer. Retrying later may help.
     Unreachable,

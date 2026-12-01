@@ -12,6 +12,8 @@ pub const REFERENCED: i64 = 1;
 /// The server's conversation id (Gmail `X-GM-THRID`, JMAP `threadId`, Graph
 /// `conversationId`).
 pub const SERVER_THREAD: i64 = 2;
+/// The ordered RFC 5322 In-Reply-To and References lists, encoded as JSON.
+pub const ORDERED_HEADERS: i64 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(table_name = "message_links")]

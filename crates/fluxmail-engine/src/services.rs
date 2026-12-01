@@ -1,12 +1,34 @@
 use std::time::Duration;
 
-use crate::{Clock, Connector, Discovery, Secrets, Storage};
+use crate::{
+    Authorizer, Clock, Connector, Crypto, Discovery, PopConnector, RemoteError, Secrets,
+    SieveConnector, Storage, StoreConnector, Submitter,
+};
+
+/// Posts an RFC 8058 one-click unsubscribe request to an HTTPS endpoint.
+pub trait UnsubscribeHttp: Send + Sync {
+    fn post_one_click(&self, url: &str) -> Result<(), RemoteError>;
+}
+
+/// Checks whether a DKIM signature authenticates the one-click list headers.
+pub trait ListVerifier: Send + Sync {
+    fn permits_one_click(&self, raw: &[u8]) -> Result<bool, RemoteError>;
+}
 
 /// What an [`Engine`](crate::Engine) is built from: the host chooses each.
 pub struct Services {
     pub storage: Box<dyn Storage>,
     pub secrets: Box<dyn Secrets>,
     pub connector: Box<dyn Connector>,
+    pub pop3: Box<dyn PopConnector>,
+    pub jmap: Box<dyn StoreConnector>,
+    pub graph: Box<dyn StoreConnector>,
+    pub submitter: Box<dyn Submitter>,
+    pub sieve: Box<dyn SieveConnector>,
+    pub authorizer: Box<dyn Authorizer>,
+    pub crypto: Box<dyn Crypto>,
+    pub unsubscribe_http: Box<dyn UnsubscribeHttp>,
+    pub list_verifier: Box<dyn ListVerifier>,
     pub discovery: Box<dyn Discovery>,
     pub clock: Box<dyn Clock>,
 }

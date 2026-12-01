@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use fluxmail_engine::{Envelope, RemoteError};
+use fluxmail_engine::{Envelope, RemoteError, RemoteErrorKind};
 use fluxmail_proto::MessageFlags;
 use mail_parser::MessageParser;
 use serde_json::{Value, json};
@@ -135,8 +135,18 @@ impl GraphSession {
             })
             .collect();
         let mut placed = Vec::with_capacity(ids.len());
-        for (id, answer) in ids.iter().zip(self.http.batch(&calls)?) {
-            let Id { id: new } = answer.ok()?.json()?;
+        let answers = self.http.batch(&calls).map_err(|error| {
+            // A batch-level error can hide a copy that was already made.
+            if action == "copy" && error.kind == RemoteErrorKind::Protocol {
+                uncertain_copy(error)
+            } else {
+                error
+            }
+        })?;
+        for (id, answer) in ids.iter().zip(answers) {
+            let Id { id: new } = answer.ok()?.json().map_err(|error| {
+                if action == "copy" { uncertain_copy(error) } else { error }
+            })?;
             placed.push((id.clone(), new));
         }
         Ok(placed)
@@ -201,6 +211,10 @@ impl GraphSession {
             .ok()?;
         Ok(())
     }
+}
+
+fn uncertain_copy(error: RemoteError) -> RemoteError {
+    RemoteError::new(RemoteErrorKind::Unreachable, format!("Microsoft Graph's copy result is unknown: {error}"))
 }
 
 #[cfg(test)]

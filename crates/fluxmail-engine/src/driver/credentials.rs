@@ -8,15 +8,16 @@ use std::borrow::Cow;
 
 use fluxmail_proto::{AccountId, Auth, Endpoint};
 
+use crate::engine::authorize::resolve_token;
 use crate::shared::Shared;
-use crate::{Credential, Error, SecretSlot};
+use crate::{AuthError, AuthErrorKind, Credential, Error, SecretSlot, TokenPurpose};
 
-/// The secret of one login: owned when it came from the secret store,
-/// borrowed when it was just given. Token and OAuth 2.0 sign-in add a
-/// `Bearer` variant here and offer it from [`resolve`].
+/// A login secret, borrowed when supplied directly and owned otherwise.
 pub(crate) enum Secret<'a> {
     /// A password or app password.
     Password(Cow<'a, str>),
+    /// A static API token or an OAuth 2.0 access token.
+    Bearer(Cow<'a, str>),
 }
 
 impl Secret<'_> {
@@ -24,6 +25,7 @@ impl Secret<'_> {
     pub(crate) fn credential(&self) -> Credential<'_> {
         match self {
             Self::Password(password) => Credential::Password(password),
+            Self::Bearer(token) => Credential::Bearer(token),
         }
     }
 }
@@ -37,17 +39,46 @@ pub(crate) fn resolve<'a>(
     auth: Auth,
     supplied: Option<&'a str>,
 ) -> Result<Secret<'a>, Error> {
+    resolve_for(shared, account, auth, supplied, TokenPurpose::Mail)
+}
+
+/// Resolves a credential for a particular OAuth resource.
+pub(crate) fn resolve_for<'a>(
+    shared: &Shared,
+    account: AccountId,
+    auth: Auth,
+    supplied: Option<&'a str>,
+    purpose: TokenPurpose,
+) -> Result<Secret<'a>, Error> {
     match auth {
-        Auth::Password => match supplied {
-            Some(password) => Ok(Secret::Password(Cow::Borrowed(password))),
-            None => shared
-                .secrets
-                .get(SecretSlot::Password(account))?
-                .map(|password| Secret::Password(Cow::Owned(password)))
-                .ok_or(Error::PasswordMissing(account)),
-        },
-        Auth::Token => Err(Error::Pending("token sign-in")),
-        Auth::OAuth2(_) => Err(Error::Pending("OAuth 2.0 sign-in")),
+        Auth::Password | Auth::Token => {
+            let value = match supplied {
+                Some(value) => Cow::Borrowed(value),
+                None => shared
+                    .secrets
+                    .get(SecretSlot::Password(account))?
+                    .map(Cow::Owned)
+                    .ok_or_else(|| match auth {
+                        Auth::Token => AuthError::new(
+                            AuthErrorKind::Denied,
+                            format!("no API token is kept for account {account}"),
+                        )
+                        .into(),
+                        _ => Error::PasswordMissing(account),
+                    })?,
+            };
+            if auth == Auth::Token {
+                validate_token(&value)?;
+                Ok(Secret::Bearer(value))
+            } else {
+                Ok(Secret::Password(value))
+            }
+        }
+        Auth::OAuth2(provider) => {
+            reject_oauth_secret(supplied)?;
+            resolve_token(shared, account, provider, purpose)
+                .map(|token| Secret::Bearer(Cow::Owned(token)))
+        }
     }
 }
 
@@ -59,9 +90,41 @@ pub(crate) fn kept(auth: Auth, secret: Option<&str>) -> Result<Option<&str>, Err
             Some(password) if !password.is_empty() => Ok(Some(password)),
             _ => Err(Error::EmptyPassword),
         },
-        Auth::Token => Err(Error::Pending("token sign-in")),
-        Auth::OAuth2(_) => Err(Error::Pending("OAuth 2.0 sign-in")),
+        Auth::Token => {
+            let token = secret.ok_or(Error::EmptyToken)?;
+            validate_token(token)?;
+            Ok(Some(token))
+        }
+        Auth::OAuth2(_) => {
+            reject_oauth_secret(secret)?;
+            Ok(None)
+        }
     }
+}
+
+fn validate_token(token: &str) -> Result<(), Error> {
+    if token.is_empty() {
+        return Err(Error::EmptyToken);
+    }
+    if token.bytes().any(|byte| !byte.is_ascii_graphic()) {
+        return Err(AuthError::new(
+            AuthErrorKind::Invalid,
+            "the API token contains invalid characters",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn reject_oauth_secret(secret: Option<&str>) -> Result<(), Error> {
+    if secret.is_some() {
+        return Err(AuthError::new(
+            AuthErrorKind::Invalid,
+            "OAuth sign-in does not accept a supplied secret",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// A server host is one token and its port a real one.

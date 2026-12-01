@@ -1879,12 +1879,14 @@ version = "0.1.0"
 dependencies = [
  "async-channel",
  "fluxmail-proto",
+ "http",
  "log",
  "mail-builder",
  "mail-parser",
  "percent-encoding",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
 ]
 

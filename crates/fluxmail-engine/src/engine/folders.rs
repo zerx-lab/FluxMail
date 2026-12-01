@@ -241,9 +241,34 @@ impl Engine {
         if !stored.mailbox.selectable {
             return Err(Error::MailboxUnusable(id));
         }
-        let placement = placement_of(&*storage, account)?;
+        let settings = storage
+            .account(account)?
+            .ok_or(Error::AccountNotFound(account))?
+            .settings
+            .ok_or(Error::AccountNotConfigured(account))?;
+        let placement = driver::placement(&settings);
         let queued = placement != Placement::Local && !ops::is_placeholder(&stored.remote);
-        if queued {
+        if queued && driver::parent_by_id(&settings) {
+            let known: Vec<_> = storage
+                .refs_in(id, 1..=crate::Uid::MAX)?
+                .into_iter()
+                .filter_map(|message| message.remote_id)
+                .collect();
+            let (known, snapshot) = if stored.sync_state.is_some()
+                && usize::try_from(stored.mailbox.total) == Ok(known.len())
+            {
+                // The cache covers the folder, so freeze the selection now.
+                (Vec::new(), Some(known))
+            } else {
+                (known, None)
+            };
+            Op::StoreExpunge {
+                mailbox: id,
+                known,
+                snapshot,
+            }
+            .enqueue(&mut *storage, account, self.shared.clock.now())?;
+        } else if queued {
             // What the server holds now: the newest message stored, or what
             // the last status said it would number next.
             let newest = storage

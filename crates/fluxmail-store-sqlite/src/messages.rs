@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::RangeInclusive;
 
 use fluxmail_engine::{
-    DirtyMessage, Inserted, MessageLocation, MessageRef, NewMessage, StorageError, Uid,
+    DirtyMessage, Inserted, MessageLocation, MessageRef, NewMessage, StorageError, ThreadLinks, Uid,
 };
 use fluxmail_proto::{AccountId, MailboxId, MessageFlags, MessageId, MessageScope, MessageSummary};
 use sea_orm::sea_query::{Expr, ExprTrait, Query};
@@ -22,6 +22,46 @@ use crate::convert::{
 use crate::db::{CHUNK, backend, exec, id_values, placeholders, write};
 use crate::entity::{mailbox, message, message_body, message_link};
 use crate::uids;
+
+/// The original header identifiers without downloading a message.
+pub(crate) fn links(
+    db: &impl ConnectionTrait,
+    id: MessageId,
+) -> Result<Option<ThreadLinks>, StorageError> {
+    use message_link::Column;
+
+    let mut links = ThreadLinks::default();
+    let rows = message_link::Entity::find()
+        .select_only()
+        .columns([Column::Kind, Column::Link])
+        .filter(Column::MessageId.eq(id.get()))
+        .filter(Column::Kind.ne(message_link::REFERENCED))
+        .into_tuple::<(i64, String)>()
+        .all(db)
+        .map_err(backend)?;
+    if rows.is_empty()
+        && message::Entity::find_by_id(id.get())
+            .select_only()
+            .column(message::Column::Id)
+            .into_tuple::<i64>()
+            .one(db)
+            .map_err(backend)?
+            .is_none()
+    {
+        return Ok(None);
+    }
+    for (kind, value) in rows {
+        match kind {
+            message_link::OWN => links.message_id = Some(value),
+            message_link::SERVER_THREAD => links.server_thread = Some(value),
+            message_link::ORDERED_HEADERS => {
+                (links.in_reply_to, links.references) = decode(&value)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(links))
+}
 
 /// The columns of a list row: the message's and its mailbox's account.
 pub(crate) fn summary_select() -> Select<message::Entity> {
@@ -542,17 +582,21 @@ fn store_links(
     account: i64,
     stored: &[(i64, NewMessage)],
 ) -> Result<(), StorageError> {
-    let mut rows: Vec<(i64, i64, &str)> = Vec::new();
+    let mut rows = Vec::new();
     for (id, new) in stored {
         let links = &new.links;
         if let Some(own) = &links.message_id {
-            rows.push((*id, message_link::OWN, own));
+            rows.push((*id, message_link::OWN, std::borrow::Cow::Borrowed(own.as_str())));
         }
         for named in links.in_reply_to.iter().chain(&links.references) {
-            rows.push((*id, message_link::REFERENCED, named));
+            rows.push((*id, message_link::REFERENCED, std::borrow::Cow::Borrowed(named.as_str())));
         }
         if let Some(thread) = &links.server_thread {
-            rows.push((*id, message_link::SERVER_THREAD, thread));
+            rows.push((*id, message_link::SERVER_THREAD, std::borrow::Cow::Borrowed(thread.as_str())));
+        }
+        if !links.in_reply_to.is_empty() || !links.references.is_empty() {
+            let headers = encode(&(&links.in_reply_to, &links.references))?;
+            rows.push((*id, message_link::ORDERED_HEADERS, std::borrow::Cow::Owned(headers)));
         }
     }
     for chunk in rows.chunks(CHUNK / 2) {
@@ -560,7 +604,7 @@ fn store_links(
         for (id, kind, link) in chunk {
             values.push((*id).into());
             values.push((*kind).into());
-            values.push((*link).into());
+            values.push(link.as_ref().into());
             values.push(account.into());
         }
         let tuples = vec!["(?, ?, ?, ?)"; chunk.len()].join(",");

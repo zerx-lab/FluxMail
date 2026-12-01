@@ -7,9 +7,10 @@ use fluxmail_proto::{
     MessageSummary, PartId, Quota, Search, SearchScope, ThreadId, ThreadSummary,
 };
 
-use super::Engine;
+use super::{Engine, keys, outgoing};
 use crate::driver::{self, Reply, Request};
 use crate::ops;
+use crate::parse;
 use crate::{Error, MessageLocation};
 
 impl Engine {
@@ -50,8 +51,71 @@ impl Engine {
     /// The message's content: from storage when its raw bytes are kept,
     /// else from the server through the account's worker.
     pub(super) fn message_body(&self, id: MessageId) -> Result<MessageBody, Error> {
-        self.ask_message(id, |id, location| Request::Body { id, location })?
-            .body()
+        let (account, cached) = {
+            let storage = self.shared.lock()?;
+            let location = storage
+                .message_location(id)?
+                .ok_or(Error::MessageNotFound(id))?;
+            (location.account, storage.message_body(id)?)
+        };
+        let mut body = if let Some(raw) = cached {
+            self.received_body(account, &raw, parse::body(id, &raw))?
+        } else {
+            let mut body = self
+                .ask_message(id, |id, location| Request::Body { id, location })?
+                .body()?;
+            let raw = self.shared.lock()?.message_body(id)?;
+            if let Some(raw) = raw {
+                self.received_body(account, &raw, body)?
+            } else {
+                let inline = parse::inline_openpgp(body.text.as_deref());
+                if inline
+                    || body
+                        .unsubscribe
+                        .as_ref()
+                        .is_some_and(|options| options.one_click)
+                {
+                    match self.message_source(id) {
+                        Ok(source) => {
+                            // Use the exact list headers from the verified source.
+                            body.unsubscribe = parse::list_unsubscribe(&source.raw);
+                            self.received_body(account, &source.raw, body)?
+                        }
+                        Err(error) if inline => return Err(error),
+                        Err(_) => {
+                            if let Some(options) = &mut body.unsubscribe {
+                                options.one_click = false;
+                            }
+                            body
+                        }
+                    }
+                } else {
+                    body
+                }
+            }
+        };
+        if body.receipt_to.is_some() && !outgoing::receipt_pending(&*self.shared.lock()?, id)? {
+            body.receipt_to = None;
+        }
+        Ok(body)
+    }
+
+    fn received_body(
+        &self,
+        account: AccountId,
+        raw: &[u8],
+        mut body: MessageBody,
+    ) -> Result<MessageBody, Error> {
+        if let Some(options) = &mut body.unsubscribe
+            && options.one_click
+        {
+            options.one_click = self
+                .shared
+                .list_verifier
+                .permits_one_click(raw)
+                .unwrap_or(false);
+        }
+        keys::received_body(&self.shared, account, raw, body)
     }
 
     /// The message's raw RFC 5322 bytes.
@@ -67,6 +131,17 @@ impl Engine {
 
     /// One part of the message, decoded.
     pub(super) fn attachment(&self, message: MessageId, part: PartId) -> Result<Bytes, Error> {
+        if let Some(section) = part.0.strip_prefix(keys::PROTECTED_PART) {
+            let account = self
+                .shared
+                .lock()?
+                .message_location(message)?
+                .ok_or(Error::MessageNotFound(message))?
+                .account;
+            let raw = self.message_source(message)?;
+            return keys::received_part(&self.shared, account, message, &raw.raw.0, section)
+                .map(Bytes);
+        }
         let data = self
             .ask_message(message, |id, location| Request::Part { id, location, part })?
             .part()?;

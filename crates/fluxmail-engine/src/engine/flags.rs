@@ -1,9 +1,10 @@
 //! Changing the flags and keywords of messages.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use fluxmail_proto::{
     AccountId, Event, FlagChange, MailboxId, MessageFlags, MessageId, MessageSummary,
+    ServerSettings,
 };
 
 use super::Engine;
@@ -14,14 +15,55 @@ use crate::{Error, Storage};
 /// The longest keyword a server takes (IMAP's longest atom in practice).
 const MAX_KEYWORD_CHARS: usize = 255;
 
-/// Whether `keyword` is one every protocol takes: ASCII without controls,
-/// blanks, `( ) { ] % * " \`, which also keeps it from naming a system flag.
+/// Whether `keyword` is a protocol atom: ASCII without controls, blanks,
+/// `( ) { ] % * " \`, which also keeps it from naming a system flag.
 fn is_keyword(keyword: &str) -> bool {
     !keyword.is_empty()
         && keyword.len() <= MAX_KEYWORD_CHARS
         && keyword.chars().all(|ch| {
             ch.is_ascii_graphic() && !matches!(ch, '(' | ')' | '{' | ']' | '%' | '*' | '"' | '\\')
         })
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum KeywordRules {
+    Imap,
+    Graph,
+    Other,
+}
+
+impl KeywordRules {
+    pub(super) fn of(storage: &dyn Storage, account: AccountId) -> Result<Self, Error> {
+        let account = storage
+            .account(account)?
+            .ok_or(Error::AccountNotFound(account))?;
+        Ok(match account.settings {
+            Some(ServerSettings::Imap(_)) => Self::Imap,
+            Some(ServerSettings::Graph) => Self::Graph,
+            _ => Self::Other,
+        })
+    }
+
+    fn validate(self, change: &FlagChange) -> Result<(), Error> {
+        for keyword in change.add_keywords.iter().chain(&change.remove_keywords) {
+            let valid = match self {
+                Self::Graph => !keyword.is_empty(),
+                _ => is_keyword(keyword),
+            };
+            if !valid {
+                return Err(Error::InvalidKeyword(keyword.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply(self, change: &FlagChange, keywords: &[String]) -> Vec<String> {
+        match self {
+            Self::Imap => change.apply_keywords_with(keywords, str::eq_ignore_ascii_case),
+            Self::Graph => change.apply_keywords_with(keywords, |left, right| left == right),
+            Self::Other => change.apply_keywords(keywords),
+        }
+    }
 }
 
 impl Engine {
@@ -32,11 +74,6 @@ impl Engine {
         messages: Vec<MessageId>,
         change: &FlagChange,
     ) -> Result<(), Error> {
-        for keyword in change.add_keywords.iter().chain(&change.remove_keywords) {
-            if !is_keyword(keyword) {
-                return Err(Error::InvalidKeyword(keyword.clone()));
-            }
-        }
         let mut storage = self.shared.lock()?;
         // Find every message before changing any: one unknown id refuses the
         // whole command.
@@ -124,7 +161,22 @@ fn apply_flags(
     let mut flags = Vec::new();
     let mut keywords = Vec::new();
     let mut reads = Vec::new();
+    let edits_keywords = !change.add_keywords.is_empty() || !change.remove_keywords.is_empty();
+    let mut keyword_rules = BTreeMap::new();
     for (mailbox, located) in by_mailbox {
+        let rules = if edits_keywords {
+            let rules = match keyword_rules.entry(located.account) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    let rules = KeywordRules::of(storage, located.account)?;
+                    rules.validate(change)?;
+                    *entry.insert(rules)
+                }
+            };
+            Some(rules)
+        } else {
+            None
+        };
         let first = (flags.len(), keywords.len());
         let (mut read, mut unread) = (0_u32, 0_u32);
         for (id, flags_before, keywords_before) in located.messages {
@@ -137,9 +189,11 @@ fn apply_flags(
                 }
                 flags.push((id, flags_after));
             }
-            let keywords_after = change.apply_keywords(&keywords_before);
-            if keywords_after != keywords_before {
-                keywords.push((id, keywords_after));
+            if let Some(rules) = rules {
+                let keywords_after = rules.apply(change, &keywords_before);
+                if keywords_after != keywords_before {
+                    keywords.push((id, keywords_after));
+                }
             }
         }
         if (flags.len(), keywords.len()) != first {
@@ -181,7 +235,7 @@ fn apply_flags(
 
 #[cfg(test)]
 mod tests {
-    use super::is_keyword;
+    use super::{FlagChange, KeywordRules, is_keyword};
 
     #[test]
     fn keywords_are_atoms_that_are_no_system_flags() {
@@ -203,5 +257,21 @@ mod tests {
             assert!(!is_keyword(bad), "{bad:?} must not be a keyword");
         }
         assert!(!is_keyword(&"k".repeat(256)));
+    }
+
+    #[test]
+    fn graph_categories_keep_opaque_names() {
+        let edit = FlagChange {
+            add_keywords: vec!["Work review".to_owned()],
+            remove_keywords: vec!["$junk".to_owned()],
+            ..FlagChange::default()
+        };
+        assert!(KeywordRules::Graph.validate(&edit).is_ok());
+        assert!(KeywordRules::Imap.validate(&edit).is_err());
+        assert_eq!(
+            KeywordRules::Graph
+                .apply(&edit, &["$Junk", "$junk", "Work Review"].map(str::to_owned),),
+            ["$Junk", "Work Review", "Work review"]
+        );
     }
 }

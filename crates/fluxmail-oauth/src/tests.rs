@@ -630,7 +630,7 @@ fn a_wait_times_out_and_can_be_repeated() {
     server.reply(200, TOKENS);
     let mut begun = begin(&auth, Google, TokenPurpose::Mail);
     let error = begun.pending.wait(Duration::from_millis(20)).unwrap_err();
-    assert_eq!(error.kind, AuthErrorKind::Denied);
+    assert_eq!(error.kind, AuthErrorKind::TimedOut);
     assert!(error.message.contains("timed out"), "{error}");
     let error = begun.pending.wait(Duration::ZERO).unwrap_err();
     assert!(error.message.contains("timed out"), "{error}");

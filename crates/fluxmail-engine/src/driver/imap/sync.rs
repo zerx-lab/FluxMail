@@ -478,6 +478,9 @@ impl Round<'_> {
         let has_older = known
             .is_empty()
             .then(|| u64::from(selected.exists) > u64::try_from(arrived.len()).unwrap_or(u64::MAX));
+        for item in &arrived {
+            crate::engine::keys::received_headers(self.ctx.shared, self.ctx.account, &item.header)?;
+        }
         let messages: Vec<NewMessage> = arrived.iter().map(parse::envelope).collect();
         let recorded = MailboxStatus {
             // The status asked before the select may be seconds old, and
@@ -772,33 +775,38 @@ impl Window {
             if state.flags != message.flags {
                 changes.flags.push((message.id, state.flags));
             }
-            if keywords {
-                let theirs = sorted(&state.keywords);
-                if theirs != message.keywords {
-                    changes.keywords.push((message.id, theirs));
-                }
+            if keywords && !same_keywords(&message.keywords, &state.keywords) {
+                changes
+                    .keywords
+                    .push((message.id, parse::imap_keywords(&state.keywords)));
             }
         }
         changes
     }
 }
 
-/// `keywords` sorted, without duplicates: how storage keeps them.
-fn sorted(keywords: &[String]) -> Vec<String> {
-    let mut keywords = keywords.to_vec();
-    keywords.sort_unstable();
-    keywords.dedup();
+/// Whether both lists hold the same IMAP keywords and the stored one has
+/// no duplicates. A server changing only its spelling need not rewrite it.
+fn same_keywords(stored: &[String], server: &[String]) -> bool {
+    stored.iter().enumerate().all(|(at, name)| {
+        has_keyword(server, name)
+            && !stored
+                .iter()
+                .take(at)
+                .any(|other| other.eq_ignore_ascii_case(name))
+    }) && server.iter().all(|name| has_keyword(stored, name))
+}
+
+fn has_keyword(keywords: &[String], name: &str) -> bool {
     keywords
+        .iter()
+        .any(|keyword| keyword.eq_ignore_ascii_case(name))
 }
 
 /// The keywords of `of` that `other` lacks (IMAP keywords ignore case).
 fn missing_from(of: &[String], other: &[String]) -> Vec<String> {
     of.iter()
-        .filter(|keyword| {
-            !other
-                .iter()
-                .any(|known| known.eq_ignore_ascii_case(keyword))
-        })
+        .filter(|keyword| !has_keyword(other, keyword))
         .cloned()
         .collect()
 }

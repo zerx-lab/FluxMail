@@ -1,0 +1,191 @@
+//! Message content, older mail, search and quota over an object store.
+
+use fluxmail_proto::{MailboxId, MessageId, MessageSummary, PartId, SearchCriteria};
+
+use super::{Protected, Reply, Request, announce_upserts, protocol, sync::store_items, usable};
+use crate::driver::text_of;
+use crate::shared::Ctx;
+use crate::{Error, MessageLocation, StoreSession, parse};
+
+pub(super) fn answer(
+    session: &mut dyn StoreSession,
+    ctx: &Ctx<'_>,
+    request: &Request,
+) -> Result<Reply, Error> {
+    match request {
+        Request::Body { id, location } => {
+            let raw = download(session, *id, location)?;
+            let body = parse::body(*id, &raw);
+            save(ctx, *id, raw, &body)?;
+            Ok(Reply::Body(Box::new(body)))
+        }
+        Request::Source { id, location } => {
+            let raw = download(session, *id, location)?;
+            let body = parse::body(*id, &raw);
+            save(ctx, *id, raw.clone(), &body)?;
+            Ok(Reply::Source(raw))
+        }
+        Request::Part { id, location, part } => {
+            part_bytes(session, ctx, *id, location, part).map(Reply::Part)
+        }
+        Request::Older { mailbox, count } => {
+            older(session, ctx, *mailbox, *count)?;
+            Ok(Reply::Done)
+        }
+        Request::Search {
+            mailboxes,
+            criteria,
+            limit,
+        } => search(session, ctx, mailboxes, criteria, *limit).map(Reply::Found),
+        Request::Quota if session.features().quota => Ok(Reply::Quotas(session.quota()?)),
+        Request::Quota => Err(protocol("the server does not report mail quotas")),
+    }
+}
+
+fn remote(id: MessageId, location: &MessageLocation) -> Result<&str, Error> {
+    location.remote_id.as_deref().ok_or(Error::MessageGone(id))
+}
+
+fn download(
+    session: &mut dyn StoreSession,
+    id: MessageId,
+    location: &MessageLocation,
+) -> Result<Vec<u8>, Error> {
+    session
+        .fetch_raw(remote(id, location)?)?
+        .ok_or(Error::MessageGone(id))
+}
+
+fn save(
+    ctx: &Ctx<'_>,
+    id: MessageId,
+    raw: Vec<u8>,
+    body: &fluxmail_proto::MessageBody,
+) -> Result<(), Error> {
+    // Both stores expose raw MIME. Preserve it for cryptographic verification
+    // and use MIME section numbers for the attachments that parser advertises.
+    let text = text_of(body);
+    let mut storage = ctx.lock()?;
+    storage
+        .set_message_body(id, raw, text.preview.clone())?
+        .ok_or(Error::MessageGone(id))?;
+    let summary = storage
+        .set_message_text(id, &text)?
+        .ok_or(Error::MessageGone(id))?;
+    announce_upserts(&storage, vec![summary]);
+    Ok(())
+}
+
+fn part_bytes(
+    session: &mut dyn StoreSession,
+    ctx: &Ctx<'_>,
+    id: MessageId,
+    location: &MessageLocation,
+    part: &PartId,
+) -> Result<Vec<u8>, Error> {
+    let mime_section = !part.0.is_empty()
+        && part
+            .0
+            .split('.')
+            .all(|node| node.parse::<usize>().is_ok_and(|number| number > 0));
+    if mime_section {
+        // A section already returned by Body can be served from the MIME
+        // cache. A bare attachment request may arrive before Body did.
+        let cached = ctx.lock()?.message_body(id)?;
+        let raw = match cached {
+            Some(raw) => raw,
+            None => {
+                let raw = download(session, id, location)?;
+                let body = parse::body(id, &raw);
+                let data = parse::part(&raw, part)
+                    .ok_or_else(|| protocol(format!("message {id} has no part {}", part.0)))?;
+                save(ctx, id, raw, &body)?;
+                return Ok(data);
+            }
+        };
+        return parse::part(&raw, part)
+            .ok_or_else(|| protocol(format!("message {id} has no part {}", part.0)));
+    }
+    let bytes = session
+        .fetch_part(remote(id, location)?, &part.0)?
+        .ok_or_else(|| protocol(format!("message {id} has no part {}", part.0)))?;
+    let mut storage = ctx.lock()?;
+    storage.set_message_part(id, part, bytes.clone())?;
+    storage.prune_parts(ctx.shared.options.part_cache_bytes)?;
+    Ok(bytes)
+}
+
+fn older(
+    session: &mut dyn StoreSession,
+    ctx: &Ctx<'_>,
+    mailbox: MailboxId,
+    count: u32,
+) -> Result<(), Error> {
+    let (stored, oldest) = {
+        let storage = ctx.lock()?;
+        let stored = storage
+            .mailbox(mailbox)?
+            .ok_or(Error::MailboxNotFound(mailbox))?;
+        if !usable(&stored) || stored.mailbox.account != ctx.account {
+            return Err(Error::MailboxUnusable(mailbox));
+        }
+        (stored, storage.oldest_remote_id(mailbox)?)
+    };
+    let Some(oldest) = oldest.filter(|_| count > 0) else {
+        return Ok(());
+    };
+    let messages = session.older(&stored.remote, &oldest, count)?;
+    let has_older = u32::try_from(messages.len()).is_ok_and(|received| received >= count);
+    let mut storage = ctx.lock()?;
+    let protected = Protected::of(&*storage, &stored)?;
+    let (_, changed) = store_items(&mut storage, &stored, &protected, messages)?;
+    announce_upserts(&storage, changed);
+    storage.set_mailbox_has_older(mailbox, has_older)?;
+    Ok(())
+}
+
+fn search(
+    session: &mut dyn StoreSession,
+    ctx: &Ctx<'_>,
+    mailboxes: &[MailboxId],
+    criteria: &SearchCriteria,
+    limit: u32,
+) -> Result<Vec<MessageSummary>, Error> {
+    let mut found = Vec::new();
+    let mut refusal = None;
+    if limit == 0 {
+        return Ok(found);
+    }
+    for &mailbox in mailboxes {
+        let Some(stored) = ctx.lock()?.mailbox(mailbox)? else {
+            continue;
+        };
+        if !usable(&stored) || stored.mailbox.account != ctx.account {
+            continue;
+        }
+        let items = match session.search(Some(&stored.remote), criteria, limit) {
+            Ok(items) => items,
+            Err(error) if error.kind == crate::RemoteErrorKind::Protocol => {
+                refusal.get_or_insert(error);
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut storage = ctx.lock()?;
+        if storage.mailbox(mailbox)?.is_none() {
+            continue;
+        }
+        let protected = Protected::of(&*storage, &stored)?;
+        let (hits, changed) = store_items(&mut storage, &stored, &protected, items)?;
+        announce_upserts(&storage, changed);
+        found.extend(storage.summaries(&hits)?);
+    }
+    if found.is_empty()
+        && let Some(error) = refusal
+    {
+        return Err(error.into());
+    }
+    found.sort_unstable_by(|left, right| right.date.cmp(&left.date).then(right.id.cmp(&left.id)));
+    found.dedup_by_key(|item| item.id);
+    Ok(found)
+}

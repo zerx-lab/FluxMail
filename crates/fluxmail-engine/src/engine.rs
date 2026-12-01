@@ -8,12 +8,12 @@ use crate::shared::Shared;
 use crate::{EngineOptions, Error, Services};
 
 mod accounts;
-mod authorize;
+pub(crate) mod authorize;
 mod flags;
 mod folders;
-mod keys;
+pub(crate) mod keys;
 mod moves;
-mod outgoing;
+pub(crate) mod outgoing;
 mod place;
 mod read;
 mod sieve;
@@ -179,6 +179,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.shared.oauth_state.cancel_pending();
         self.shared.stop_all();
     }
 }

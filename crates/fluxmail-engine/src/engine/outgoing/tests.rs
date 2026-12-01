@@ -1,0 +1,656 @@
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use async_channel::Receiver;
+use fluxmail_proto::{
+    AccountId, AccountSync, Command, ComposeId, Draft, EmailAddress, Event, FailureKind,
+    IdentityFields, JmapSettings, MailboxRole, MessageId, MessageScope, OAuthProvider, OutboxId,
+    OutboxItem, OutboxKind, OutboxState, Query, Response, ServerSettings, SyncState,
+};
+
+use super::Engine;
+use crate::driver::store::tests::{Action, Script};
+use crate::shared::{Ctx, Shared, Signals};
+use crate::testing::{Call, Fixture, manual_sync, person, unseen};
+use crate::{
+    AuthError, Authorizer, Envelope, ListVerifier, Login, MailboxRecord, NewOutbox, OutboxPhase,
+    PendingGrant, Refreshed, RemoteError, RemoteErrorKind, SecretSlot, Secrets, Storage,
+    Submission, SubmissionFeatures, Submitter, Token, TokenPurpose, UnsubscribeHttp, parse,
+};
+
+#[derive(Clone, Default)]
+struct Smtp(Arc<Mutex<SmtpState>>);
+
+#[derive(Default)]
+struct SmtpState {
+    connect_errors: VecDeque<RemoteErrorKind>,
+    send_errors: VecDeque<RemoteErrorKind>,
+    sends: Vec<(Envelope, Vec<u8>)>,
+}
+
+impl Submitter for Smtp {
+    fn connect(
+        &self,
+        _: &fluxmail_proto::Endpoint,
+        _: &Login<'_>,
+    ) -> Result<Box<dyn Submission>, RemoteError> {
+        if let Some(kind) = self.0.lock().unwrap().connect_errors.pop_front() {
+            return Err(RemoteError::new(kind, "test: submission login unavailable"));
+        }
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl Submission for Smtp {
+    fn features(&self) -> SubmissionFeatures {
+        SubmissionFeatures::default()
+    }
+
+    fn send(&mut self, envelope: &Envelope, raw: &[u8]) -> Result<(), RemoteError> {
+        let mut state = self.0.lock().unwrap();
+        state.sends.push((envelope.clone(), raw.to_vec()));
+        match state.send_errors.pop_front() {
+            Some(kind) => Err(RemoteError::new(kind, "test: reply lost after DATA")),
+            None => Ok(()),
+        }
+    }
+
+    fn interrupter(&self) -> Option<Arc<dyn crate::Interrupt>> {
+        None
+    }
+
+    fn quit(&mut self) {}
+}
+
+#[derive(Clone, Default)]
+struct Http(Arc<Mutex<Vec<String>>>);
+
+impl UnsubscribeHttp for Http {
+    fn post_one_click(&self, url: &str) -> Result<(), RemoteError> {
+        self.0.lock().unwrap().push(url.to_owned());
+        Ok(())
+    }
+}
+
+struct Verifier(bool);
+
+impl ListVerifier for Verifier {
+    fn permits_one_click(&self, _: &[u8]) -> Result<bool, RemoteError> {
+        Ok(self.0)
+    }
+}
+
+fn start(fixture: &Fixture, smtp: &Smtp, http: Http) -> (Engine, Receiver<Event>) {
+    start_with_verifier(fixture, smtp, http, true)
+}
+
+fn start_with_verifier(
+    fixture: &Fixture,
+    smtp: &Smtp,
+    http: Http,
+    verified: bool,
+) -> (Engine, Receiver<Event>) {
+    let mut services = fixture.services();
+    services.submitter = Box::new(smtp.clone());
+    services.unsubscribe_http = Box::new(http);
+    services.list_verifier = Box::new(Verifier(verified));
+    let first_connect = fixture.server.hold_next_connect();
+    let engine = Engine::new(services, manual_sync(50));
+    let events = engine.subscribe();
+    first_connect.send(()).unwrap();
+    until(&events, |event| {
+        matches!(
+            event,
+            Event::SyncStateChanged(AccountSync {
+                state: SyncState::Idle,
+                ..
+            })
+        )
+    });
+    (engine, events)
+}
+
+fn setup() -> (Fixture, AccountId, Smtp) {
+    let fixture = Fixture::new();
+    fixture
+        .server
+        .add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fixture
+        .server
+        .add_mailbox("Drafts", Some(MailboxRole::Drafts));
+    fixture.server.add_mailbox("Sent", Some(MailboxRole::Sent));
+    let account = fixture.configured_account("ada@example.com").id;
+    (fixture, account, Smtp::default())
+}
+
+fn until(events: &Receiver<Event>, predicate: impl Fn(&Event) -> bool) -> Event {
+    loop {
+        let event = events.recv_blocking().unwrap();
+        if predicate(&event) {
+            return event;
+        }
+    }
+}
+
+fn sync(engine: &Engine, events: &Receiver<Event>, account: AccountId) {
+    while events.try_recv().is_ok() {}
+    engine
+        .execute(Command::Sync {
+            account: Some(account),
+        })
+        .unwrap();
+    until(events, |event| {
+        matches!(
+            event,
+            Event::SyncStateChanged(AccountSync {
+                state: SyncState::Idle,
+                ..
+            })
+        )
+    });
+}
+
+fn draft(account: AccountId) -> Draft {
+    Draft {
+        compose: ComposeId(42),
+        account,
+        identity: None,
+        to: vec![person(None, "recipient@example.com")],
+        cc: Vec::new(),
+        bcc: vec![person(None, "blind@example.org")],
+        subject: "Test send".into(),
+        text: Some("Some body text".into()),
+        html: None,
+        attachments: Vec::new(),
+        reply_of: None,
+        forward_of: None,
+        request_receipt: false,
+        protection: None,
+    }
+}
+
+fn queue(engine: &Engine, draft: Draft) {
+    engine
+        .execute(Command::SendMessage {
+            draft,
+            replaces: None,
+        })
+        .unwrap();
+}
+
+fn outbox(engine: &Engine) -> Vec<OutboxItem> {
+    match engine.query(Query::Outbox).unwrap() {
+        Response::Outbox(items) => items,
+        response => panic!("unexpected response: {response:?}"),
+    }
+}
+
+fn failed(events: &Receiver<Event>, kind: FailureKind) -> OutboxId {
+    let event = until(events, |event| {
+        matches!(event, Event::OutboxChanged(items)
+        if items.first().is_some_and(|item| matches!(&item.state, OutboxState::Failed(error) if error.kind == kind)))
+    });
+    match event {
+        Event::OutboxChanged(items) => items.first().unwrap().id,
+        _ => panic!("unexpected event: {event:?}"),
+    }
+}
+
+fn latest(engine: &Engine, role: MailboxRole) -> MessageId {
+    match engine
+        .query(Query::Messages {
+            scope: MessageScope::Role(role),
+            before: None,
+            limit: 1,
+        })
+        .unwrap()
+    {
+        Response::Messages(items) => items.first().unwrap().id,
+        response => panic!("unexpected response: {response:?}"),
+    }
+}
+
+#[test]
+fn smtp_keeps_blind_addresses_out_of_wire_and_sent_copy_and_marks_reply() {
+    let (fixture, account, smtp) = setup();
+    fixture.server.deliver_raw("INBOX", b"From: Bob <bob@example.org>\r\nMessage-ID: <original@example.org>\r\nReferences: <older@example.org>\r\nSubject: Original\r\n\r\nbody", unseen());
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let original = latest(&engine, MailboxRole::Inbox);
+    let mut reply = draft(account);
+    reply.reply_of = Some(original);
+    queue(&engine, reply);
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    assert!(outbox(&engine).is_empty());
+    let sent = latest(&engine, MailboxRole::Sent);
+    let stored = fixture.storage.message_body(sent).unwrap().unwrap();
+    let state = smtp.0.lock().unwrap();
+    let (envelope, wire) = state.sends.first().unwrap();
+    assert_eq!(
+        envelope.recipients,
+        ["recipient@example.com", "blind@example.org"]
+    );
+    assert_eq!(stored, *wire);
+    assert!(!String::from_utf8_lossy(wire).contains("blind@example.org"));
+    let listing = parse::listing(wire);
+    assert_eq!(listing.in_reply_to, ["original@example.org"]);
+    assert_eq!(
+        listing.references,
+        ["older@example.org", "original@example.org"]
+    );
+    assert!(
+        fixture
+            .storage
+            .message_location(original)
+            .unwrap()
+            .unwrap()
+            .flags
+            .answered
+    );
+    assert_eq!(fixture.server.uids_of("Sent"), [1]);
+}
+
+#[test]
+fn offline_login_failure_can_retry_but_lost_acceptance_never_retries_automatically() {
+    let (fixture, account, smtp) = setup();
+    smtp.0
+        .lock()
+        .unwrap()
+        .connect_errors
+        .push_back(RemoteErrorKind::Unreachable);
+    smtp.0
+        .lock()
+        .unwrap()
+        .send_errors
+        .push_back(RemoteErrorKind::Unreachable);
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    queue(&engine, draft(account));
+    let id = failed(&events, FailureKind::Unavailable);
+    sync(&engine, &events, account);
+    assert!(matches!(
+        &outbox(&engine).first().unwrap().state,
+        OutboxState::Failed(error) if error.kind == FailureKind::Conflict
+    ));
+    sync(&engine, &events, account);
+    assert_eq!(smtp.0.lock().unwrap().sends.len(), 1);
+    engine.execute(Command::RetryOutgoing { id }).unwrap();
+    until(
+        &events,
+        |event| matches!(event, Event::MessageSent { id: sent, .. } if *sent == id),
+    );
+    assert_eq!(smtp.0.lock().unwrap().sends.len(), 2);
+}
+
+#[test]
+fn restart_resumes_an_accepted_copy_and_quarantines_an_interrupted_submission() {
+    let (fixture, account, smtp) = setup();
+    let mut storage = fixture.storage.clone();
+    let queued = |subject: &str| NewOutbox {
+        compose: ComposeId(42),
+        account,
+        kind: OutboxKind::Send,
+        raw: format!("Message-ID: <{subject}@example.com>\r\nSubject: {subject}\r\n\r\nbody")
+            .into_bytes(),
+        envelope: Envelope::new("ada@example.com", vec!["recipient@example.org".into()]),
+        subject: subject.into(),
+        to: Vec::new(),
+        replaces: None,
+        reply_of: None,
+        forward_of: None,
+        receipt_for: None,
+        queued_at: 0,
+    };
+    let accepted = storage.enqueue_outbox(queued("accepted")).unwrap().item.id;
+    let uncertain = storage.enqueue_outbox(queued("uncertain")).unwrap().item.id;
+    storage
+        .set_outbox_progress(
+            accepted,
+            Some(&OutboxState::Working),
+            Some(&OutboxPhase::Submitted),
+        )
+        .unwrap();
+    storage
+        .set_outbox_progress(
+            uncertain,
+            Some(&OutboxState::Working),
+            Some(&OutboxPhase::Submitting),
+        )
+        .unwrap();
+    let (engine, _) = start(&fixture, &smtp, Http::default());
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+    assert_eq!(fixture.server.uids_of("Sent"), [1]);
+    let remaining = outbox(&engine);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining.first().unwrap().id, uncertain);
+    engine
+        .execute(Command::CancelOutgoing { id: uncertain })
+        .unwrap();
+    assert!(outbox(&engine).is_empty());
+}
+
+#[test]
+fn replaces_a_draft_after_success_and_recovers_appended_uid_without_uidplus() {
+    let (fixture, account, smtp) = setup();
+    fixture.server.offer(|features| features.uidplus = false);
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let mut first = draft(account);
+    first.to.clear();
+    first.bcc.clear();
+    engine
+        .execute(Command::SaveDraft {
+            draft: first,
+            replaces: None,
+        })
+        .unwrap();
+    let first = match until(&events, |event| matches!(event, Event::DraftSaved { .. })) {
+        Event::DraftSaved { message, .. } => message,
+        event => panic!("unexpected event: {event:?}"),
+    };
+    let mut replacement = draft(account);
+    replacement.subject = "Changed draft".into();
+    engine
+        .execute(Command::SaveDraft {
+            draft: replacement,
+            replaces: Some(first),
+        })
+        .unwrap();
+    let replacement = match until(&events, |event| matches!(event, Event::DraftSaved { .. })) {
+        Event::DraftSaved {
+            compose: ComposeId(42),
+            message,
+            ..
+        } => message,
+        event => panic!("unexpected event: {event:?}"),
+    };
+    assert_ne!(replacement, first);
+    assert!(fixture.storage.message_location(first).unwrap().is_none());
+    assert_eq!(latest(&engine, MailboxRole::Drafts), replacement);
+    let raw = fixture.storage.message_body(replacement).unwrap().unwrap();
+    assert_eq!(
+        parse::body(replacement, &raw).bcc,
+        [person(None, "blind@example.org")]
+    );
+    sync(&engine, &events, account);
+    assert_eq!(fixture.server.uids_of("Drafts"), [2]);
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+}
+
+#[test]
+fn sends_one_receipt_and_uses_one_click_before_mailto() {
+    let (fixture, _, smtp) = setup();
+    fixture.server.deliver_raw("INBOX", b"From: bob@example.org\r\nMessage-ID: <original@example.org>\r\nDisposition-Notification-To: bob@example.org\r\nList-Unsubscribe: <https://lists.example.org/u/abc>, <mailto:list@example.org?subject=remove>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nBody", unseen());
+    let http = Http::default();
+    let (engine, events) = start(&fixture, &smtp, http.clone());
+    let message = latest(&engine, MailboxRole::Inbox);
+    engine.execute(Command::SendReceipt { message }).unwrap();
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    assert!(engine.execute(Command::SendReceipt { message }).is_err());
+    engine.execute(Command::Unsubscribe { message }).unwrap();
+    assert_eq!(*http.0.lock().unwrap(), ["https://lists.example.org/u/abc"]);
+    let state = smtp.0.lock().unwrap();
+    assert_eq!(state.sends.len(), 1);
+    let (envelope, bytes) = state.sends.first().unwrap();
+    assert_eq!(envelope.recipients, ["bob@example.org"]);
+    let receipt = String::from_utf8_lossy(bytes);
+    assert!(receipt.contains("Original-Message-ID: <original@example.org>"));
+    assert!(receipt.contains("manual-action/MDN-sent-manually; displayed"));
+    assert_eq!(
+        fixture
+            .server
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, Call::Append { .. }))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn unsigned_one_click_falls_back_to_list_mailto() {
+    let (fixture, _, smtp) = setup();
+    fixture.server.deliver_raw(
+        "INBOX",
+        b"List-Unsubscribe: <https://lists.example.org/u/abc>, <mailto:list@example.org?subject=remove&body=please%20remove>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nBody",
+        unseen(),
+    );
+    let http = Http::default();
+    let (engine, events) = start_with_verifier(&fixture, &smtp, http.clone(), false);
+    let message = latest(&engine, MailboxRole::Inbox);
+    engine.execute(Command::Unsubscribe { message }).unwrap();
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    assert!(http.0.lock().unwrap().is_empty());
+    let sends = smtp.0.lock().unwrap();
+    let (envelope, bytes) = sends.sends.first().unwrap();
+    assert_eq!(envelope.recipients, ["list@example.org"]);
+    assert_eq!(parse::listing(bytes).subject, "remove");
+    assert_eq!(
+        parse::body(message, bytes).text.as_deref().map(str::trim),
+        Some("please remove")
+    );
+}
+
+#[test]
+fn removing_default_alias_promotes_account_identity_and_last_one_stays() {
+    let (fixture, account, smtp) = setup();
+    let (engine, _) = start(&fixture, &smtp, Http::default());
+    engine
+        .execute(Command::AddIdentity {
+            account,
+            fields: IdentityFields {
+                name: " Alias ".into(),
+                address: EmailAddress::parse("alias@example.org").unwrap(),
+                reply_to: None,
+                signature: String::new(),
+                is_default: true,
+            },
+        })
+        .unwrap();
+    let identities = engine.identities().unwrap();
+    let alias = identities
+        .iter()
+        .find(|identity| identity.is_default)
+        .unwrap();
+    assert_eq!(alias.name, "Alias");
+    engine
+        .execute(Command::RemoveIdentity { id: alias.id })
+        .unwrap();
+    let identities = engine.identities().unwrap();
+    let original = identities.first().unwrap();
+    assert!(original.is_default);
+    assert_eq!(original.address.as_str(), "ada@example.com");
+    assert!(
+        engine
+            .execute(Command::RemoveIdentity { id: original.id })
+            .is_err()
+    );
+}
+
+struct GraphGrant;
+
+impl Authorizer for GraphGrant {
+    #[expect(clippy::panic_in_result_fn, reason = "Unexpected OAuth grants fail the test")]
+    fn begin(
+        &self,
+        _: OAuthProvider,
+        _: TokenPurpose,
+        _: Option<&str>,
+    ) -> Result<Box<dyn PendingGrant>, AuthError> {
+        panic!("unexpected OAuth grant")
+    }
+
+    #[expect(clippy::panic_in_result_fn, reason = "Assert the scripted Graph token refresh")]
+    fn refresh(
+        &self,
+        provider: OAuthProvider,
+        purpose: TokenPurpose,
+        refresh_token: &str,
+    ) -> Result<Refreshed, AuthError> {
+        assert_eq!(
+            (provider, purpose, refresh_token),
+            (OAuthProvider::Microsoft, TokenPurpose::Graph, "refresh")
+        );
+        Ok(Refreshed {
+            token: Token {
+                access_token: "access".into(),
+                expires_at: i64::MAX,
+            },
+            refresh_token: None,
+        })
+    }
+}
+
+#[test]
+fn object_stores_submit_once_and_keep_their_own_sent_copy() {
+    for settings in [
+        ServerSettings::Jmap(JmapSettings {
+            session_url: "https://mail.example.com/jmap".into(),
+            username: "ada@example.com".into(),
+            auth: fluxmail_proto::Auth::Password,
+        }),
+        ServerSettings::Graph,
+    ] {
+        let fixture = Fixture::new();
+        let account = fixture.configured_account("ada@example.com").id;
+        let jmap = matches!(settings, ServerSettings::Jmap(_));
+        let mut storage = fixture.storage.clone();
+        storage.set_account_settings(account, &settings).unwrap();
+        if !jmap {
+            fixture
+                .secrets
+                .set(SecretSlot::OAuthRefresh(account), "microsoft\nrefresh")
+                .unwrap();
+        }
+        let sent = storage
+            .insert_mailbox(
+                account,
+                &MailboxRecord {
+                    remote: "sent-id".into(),
+                    path: vec!["Sent".into()],
+                    role: MailboxRole::Sent,
+                    subscribed: true,
+                    selectable: true,
+                    parent_remote: None,
+                },
+            )
+            .unwrap();
+        let raw = b"Message-ID: <native@example.com>\r\nSubject: native\r\n\r\nBody".to_vec();
+        let envelope = Envelope::new("ada@example.com", vec!["blind@example.org".into()]);
+        storage
+            .enqueue_outbox(NewOutbox {
+                compose: ComposeId(42),
+                account,
+                kind: OutboxKind::Send,
+                raw: raw.clone(),
+                envelope: envelope.clone(),
+                subject: "native".into(),
+                to: Vec::new(),
+                replaces: None,
+                reply_of: None,
+                forward_of: None,
+                receipt_for: None,
+                queued_at: 0,
+            })
+            .unwrap();
+        let script = Script::new([Action::Submit {
+            raw,
+            envelope,
+            sent_folder: jmap.then(|| "sent-id".to_owned()),
+            result: Ok(()),
+        }]);
+        let mut services = fixture.services();
+        services.jmap = Box::new(script.clone());
+        services.graph = Box::new(script.clone());
+        services.authorizer = Box::new(GraphGrant);
+        let shared = Shared::new(services, manual_sync(20));
+        let signals = Signals::default();
+        let ctx = Ctx {
+            shared: &shared,
+            account,
+            signals: &signals,
+        };
+        super::drain(&ctx, || true).unwrap();
+        let remaining = storage.outbox(Some(account)).unwrap();
+        assert!(
+            remaining.is_empty(),
+            "{settings:?} left messages in the outbox: {remaining:?}"
+        );
+        script.assert_done();
+        assert!(storage.newest_refs(sent.mailbox.id, 10).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn pop_saves_drafts_and_sent_messages_without_an_incoming_session() {
+    let fixture = Fixture::new();
+    let account = fixture.configured_account("ada@example.com").id;
+    let mut storage = fixture.storage.clone();
+    let imap = crate::testing::imap_settings();
+    storage
+        .set_account_settings(
+            account,
+            &ServerSettings::Pop3(fluxmail_proto::Pop3Settings {
+                incoming: imap.incoming,
+                outgoing: imap.outgoing,
+                username: imap.username,
+                auth: imap.auth,
+                leave_on_server: true,
+            }),
+        )
+        .unwrap();
+    let smtp = Smtp::default();
+    for (kind, subject) in [(OutboxKind::Send, "sent"), (OutboxKind::SaveDraft, "draft")] {
+        storage
+            .enqueue_outbox(NewOutbox {
+                compose: ComposeId(42),
+                account,
+                kind,
+                raw: format!(
+                    "Message-ID: <{subject}@example.com>\r\nSubject: {subject}\r\n\r\nbody"
+                )
+                .into_bytes(),
+                envelope: Envelope::new("ada@example.com", vec!["recipient@example.org".into()]),
+                subject: subject.into(),
+                to: Vec::new(),
+                replaces: None,
+                reply_of: None,
+                forward_of: None,
+                receipt_for: None,
+                queued_at: 0,
+            })
+            .unwrap();
+    }
+    let mut services = fixture.services();
+    services.submitter = Box::new(smtp.clone());
+    let shared = Shared::new(services, manual_sync(20));
+    let signals = Signals::default();
+    let ctx = Ctx {
+        shared: &shared,
+        account,
+        signals: &signals,
+    };
+    super::drain(&ctx, || true).unwrap();
+    assert!(storage.outbox(Some(account)).unwrap().is_empty());
+    assert_eq!(smtp.0.lock().unwrap().sends.len(), 1);
+    for (role, subject) in [(MailboxRole::Sent, "sent"), (MailboxRole::Drafts, "draft")] {
+        let messages = storage
+            .messages(MessageScope::Role(role), None, 10)
+            .unwrap();
+        let message = messages.first().unwrap();
+        assert_eq!(message.subject, subject);
+        assert!(storage.message_location(message.id).unwrap().unwrap().local);
+    }
+}
+
+#[test]
+fn cancel_removes_a_queued_item_before_any_submission() {
+    let (fixture, account, smtp) = setup();
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let release = fixture.server.hold_next_list();
+    queue(&engine, draft(account));
+    let id = outbox(&engine).first().unwrap().id;
+    engine.execute(Command::CancelOutgoing { id }).unwrap();
+    assert!(outbox(&engine).is_empty());
+    release.send(()).unwrap();
+    sync(&engine, &events, account);
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+    assert!(fixture.server.uids_of("Sent").is_empty());
+}

@@ -8,6 +8,7 @@ use fluxmail_proto::{
     MessageId, MessageScope, MessageSummary, NewAccount, OutboxId, OutboxItem, OutboxKind,
     OutboxState, PartId, SearchCriteria, SearchScope, ServerSettings, ThreadId, ThreadSummary,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{Envelope, MailboxStatus, Uid};
 
@@ -59,19 +60,28 @@ pub trait Storage: Send {
     /// The account with `id`, if any.
     fn account(&self, id: AccountId) -> Result<Option<Account>, StorageError>;
 
-    /// Stores `account` as given, without settings, and returns it with its
-    /// new id. [`StorageError::Duplicate`] when its address is taken,
-    /// compared case-insensitively.
+    /// Stores `account` as given, without settings or identities, and returns
+    /// it with its new id. [`StorageError::Duplicate`] when its address is
+    /// taken, compared case-insensitively.
     fn insert_account(&mut self, account: &NewAccount) -> Result<Account, StorageError>;
+
+    /// Stores a new account and its initial default identity together.
+    /// The identity uses the account's display name and address. Address
+    /// uniqueness is enforced as in [`Self::insert_account`].
+    fn insert_account_with_identity(
+        &mut self,
+        account: &NewAccount,
+    ) -> Result<(Account, Identity), StorageError>;
 
     /// Replaces the account's settings and returns the updated account;
     /// `Ok(None)` when no account has `id`. An account without identities
-    /// gets its default one, made of its display name and address.
+    /// gets its default one in the same write, and that identity is returned
+    /// alongside the account. Existing identities are left as they are.
     fn set_account_settings(
         &mut self,
         id: AccountId,
         settings: &ServerSettings,
-    ) -> Result<Option<Account>, StorageError>;
+    ) -> Result<Option<(Account, Option<Identity>)>, StorageError>;
 
     /// Deletes the account with everything it holds; `Ok(false)` when no
     /// account has `id`.
@@ -284,6 +294,9 @@ pub trait Storage: Send {
     /// when there is no such message.
     fn message_location(&self, id: MessageId) -> Result<Option<MessageLocation>, StorageError>;
 
+    /// The stored RFC 5322 identifiers for a reply, without fetching its body.
+    fn message_links(&self, id: MessageId) -> Result<Option<ThreadLinks>, StorageError>;
+
     /// The messages that exist among `ids` as stored, in the order given,
     /// once per mention; ids that do not exist are skipped. How the engine
     /// reads a message it knows only by id (a server-side search hit).
@@ -476,6 +489,10 @@ pub trait Storage: Send {
     /// The account's queued operations, in the order they were queued.
     fn queued_ops(&self, account: AccountId) -> Result<Vec<QueuedOp>, StorageError>;
 
+    /// Checkpoints an operation's payload without changing its order or
+    /// failure history. `Ok(false)` when there is no such operation.
+    fn replace_op_payload(&mut self, id: OpId, payload: Vec<u8>) -> Result<bool, StorageError>;
+
     /// Records a failed attempt at the operation: one more attempt, and the
     /// reason. `Ok(false)` when there is no such operation.
     fn fail_op(&mut self, id: OpId, failure: &str) -> Result<bool, StorageError>;
@@ -541,6 +558,17 @@ pub trait Storage: Send {
         &mut self,
         id: OutboxId,
         state: &OutboxState,
+    ) -> Result<Option<OutboxEntry>, StorageError> {
+        self.set_outbox_progress(id, Some(state), None)
+    }
+
+    /// Updates the request state and its network checkpoint atomically.
+    /// Omitted fields keep their previous value.
+    fn set_outbox_progress(
+        &mut self,
+        id: OutboxId,
+        state: Option<&OutboxState>,
+        phase: Option<&OutboxPhase>,
     ) -> Result<Option<OutboxEntry>, StorageError>;
 
     /// Removes the entry; `Ok(false)` when there is none with `id`.
@@ -852,6 +880,8 @@ pub struct NewOutbox {
     pub reply_of: Option<MessageId>,
     /// The message this forwards; marked forwarded once it is sent.
     pub forward_of: Option<MessageId>,
+    /// The received message this entry acknowledges with an MDN.
+    pub receipt_for: Option<MessageId>,
     /// Seconds since the Unix epoch.
     pub queued_at: i64,
 }
@@ -864,8 +894,46 @@ pub struct OutboxEntry {
     pub replaces: Option<MessageId>,
     pub reply_of: Option<MessageId>,
     pub forward_of: Option<MessageId>,
+    /// The received message this entry acknowledges with an MDN.
+    pub receipt_for: Option<MessageId>,
+    /// Durable progress across network and storage operations.
+    pub phase: OutboxPhase,
     /// How many times it entered [`OutboxState::Working`].
     pub attempts: u32,
+}
+
+/// Checkpoints separating submission, filing and local completion.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxPhase {
+    /// No delivery or copy may have occurred yet.
+    #[default]
+    Ready,
+    /// Submission was started and acceptance has not been recorded.
+    Submitting,
+    /// SMTP accepted the message. Only the sent copy remains.
+    Submitted,
+    /// A remote append was started and acceptance has not been recorded.
+    Appending(Option<OutboxCopy>),
+    /// The transport accepted the request and the local cache may need work.
+    Filed(Option<OutboxCopy>),
+}
+
+/// Where to find or cache the copy after an append.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxCopy {
+    /// Sent or Drafts on the device.
+    Local(MailboxId),
+    /// The APPENDUID, or the range in which to find the appended Message-ID.
+    Imap {
+        mailbox: MailboxId,
+        validity: u32,
+        first: Uid,
+        uid: Option<Uid>,
+    },
+    /// An object-store folder and the object id returned after append.
+    Store { mailbox: MailboxId, id: String },
 }
 
 /// A key or certificate to store.

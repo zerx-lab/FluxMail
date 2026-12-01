@@ -20,7 +20,8 @@ use fluxmail_proto::{
 use crate::driver::{Job, Reply, Request};
 use crate::idle::IdleStop;
 use crate::{
-    Clock, Connector, Discovery, EngineOptions, Error, Secrets, Services, Storage, worker,
+    Authorizer, Clock, Connector, Crypto, Discovery, EngineOptions, Error, PopConnector, Secrets,
+    Services, SieveConnector, Storage, StoreConnector, Submitter, UnsubscribeHttp, worker,
 };
 
 pub(crate) struct Shared {
@@ -28,6 +29,17 @@ pub(crate) struct Shared {
     subscribers: Mutex<Vec<Sender<Event>>>,
     pub(crate) secrets: Box<dyn Secrets>,
     pub(crate) connector: Box<dyn Connector>,
+    pub(crate) pop3: Box<dyn PopConnector>,
+    pub(crate) jmap: Box<dyn StoreConnector>,
+    pub(crate) graph: Box<dyn StoreConnector>,
+    pub(crate) submitter: Box<dyn Submitter>,
+    pub(crate) sieve: Box<dyn SieveConnector>,
+    pub(crate) authorizer: Box<dyn Authorizer>,
+    pub(crate) crypto: Box<dyn Crypto>,
+    pub(crate) unsubscribe_http: Box<dyn UnsubscribeHttp>,
+    pub(crate) list_verifier: Box<dyn crate::ListVerifier>,
+    pub(crate) oauth_state: crate::engine::authorize::OAuthState,
+    pub(crate) key_changes: Mutex<()>,
     pub(crate) discovery: Box<dyn Discovery>,
     pub(crate) clock: Box<dyn Clock>,
     pub(crate) options: EngineOptions,
@@ -77,6 +89,7 @@ pub(crate) struct Signals {
     mailboxes_queued: Mutex<Vec<MailboxId>>,
     /// The account's IDLE listener, while it has one.
     idler: Mutex<Option<Arc<IdleStop>>>,
+    session_interrupt: Mutex<Option<Arc<dyn crate::Interrupt>>>,
 }
 
 impl Signals {
@@ -87,7 +100,31 @@ impl Signals {
     /// Ends the account's worker and its IDLE listener.
     pub(crate) fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        let handle = self.session_interrupt().take();
+        if let Some(handle) = handle {
+            handle.interrupt();
+        }
         self.clear_idler();
+    }
+
+    fn session_interrupt(&self) -> MutexGuard<'_, Option<Arc<dyn crate::Interrupt>>> {
+        self.session_interrupt
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Registers the worker's current connection, or clears it after use.
+    /// A connection acquired concurrently with shutdown is interrupted too.
+    pub(crate) fn set_session_interrupt(&self, handle: Option<Arc<dyn crate::Interrupt>>) {
+        let mut active = self.session_interrupt();
+        if self.is_stopped() {
+            drop(active);
+            if let Some(handle) = handle {
+                handle.interrupt();
+            }
+        } else {
+            *active = handle;
+        }
     }
 
     /// Called as a full round starts: later requests queue again. A full
@@ -197,6 +234,17 @@ impl Shared {
             subscribers: Mutex::new(Vec::new()),
             secrets: services.secrets,
             connector: services.connector,
+            pop3: services.pop3,
+            jmap: services.jmap,
+            graph: services.graph,
+            submitter: services.submitter,
+            sieve: services.sieve,
+            authorizer: services.authorizer,
+            crypto: services.crypto,
+            unsubscribe_http: services.unsubscribe_http,
+            list_verifier: services.list_verifier,
+            oauth_state: Default::default(),
+            key_changes: Mutex::new(()),
             discovery: services.discovery,
             clock: services.clock,
             options,

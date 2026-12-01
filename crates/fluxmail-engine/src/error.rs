@@ -1,8 +1,12 @@
 use fluxmail_proto::{
-    AccountId, EmailAddress, Failure, FailureKind, MailboxId, MailboxRole, MessageId,
+    AccountId, EmailAddress, Failure, FailureKind, IdentityId, KeyId, MailboxId, MailboxRole,
+    MessageId, OutboxId,
 };
 
-use crate::{DiscoveryError, Engine, RemoteError, RemoteErrorKind, SecretsError, StorageError};
+use crate::{
+    AuthError, AuthErrorKind, CryptoError, DiscoveryError, Engine, RemoteError, RemoteErrorKind,
+    SecretsError, StorageError,
+};
 
 /// Why the engine refused or failed a query or command, or a sync round.
 #[derive(Debug, thiserror::Error)]
@@ -23,6 +27,20 @@ pub enum Error {
     InvalidUsername,
     #[error("the password is empty")]
     EmptyPassword,
+    #[error("the access token is empty")]
+    EmptyToken,
+    #[error("no key has id {0}")]
+    KeyNotFound(KeyId),
+    #[error("no identity has id {0}")]
+    IdentityNotFound(IdentityId),
+    #[error("no outbox entry has id {0}")]
+    OutboxNotFound(OutboxId),
+    #[error("{0}")]
+    OutgoingInvalid(String),
+    #[error(transparent)]
+    Auth(#[from] AuthError),
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
     #[error("no message has id {0}")]
     MessageNotFound(MessageId),
     #[error("message {0} is no longer on its server")]
@@ -44,6 +62,10 @@ pub enum Error {
     MailboxBusy(MailboxId),
     #[error("message {0} is still waiting for its server to finish an earlier change")]
     MessageBusy(MessageId),
+    #[error(
+        "Microsoft Graph may have copied message {0}. Check the destination folder before copying it again."
+    )]
+    CopyOutcomeUnknown(MessageId),
     #[error(
         "a mailbox name is empty, too long, or contains control characters or a path separator"
     )]
@@ -72,10 +94,6 @@ pub enum Error {
     Storage(#[from] StorageError),
     #[error("the engine's storage lock was poisoned by an earlier panic")]
     Poisoned,
-    /// Temporary W0 scaffolding: a protocol command or query the engine does
-    /// not implement yet. Removed once every one is.
-    #[error("{0} is not implemented yet")]
-    Pending(&'static str),
 }
 
 fn describe(error: &RemoteError) -> String {
@@ -89,8 +107,12 @@ fn describe(error: &RemoteError) -> String {
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         let kind = match &error {
+            Error::CopyOutcomeUnknown(_) => FailureKind::Conflict,
             Error::AccountExists(_) | Error::MailboxExists(_) => FailureKind::Conflict,
             Error::AccountNotFound(_)
+            | Error::KeyNotFound(_)
+            | Error::IdentityNotFound(_)
+            | Error::OutboxNotFound(_)
             | Error::MessageNotFound(_)
             | Error::MessageGone(_)
             | Error::MailboxNotFound(_)
@@ -102,12 +124,29 @@ impl From<Error> for Failure {
             | Error::InvalidPort
             | Error::InvalidUsername
             | Error::EmptyPassword
+            | Error::EmptyToken
+            | Error::OutgoingInvalid(_)
             | Error::MailboxUnusable(_)
             | Error::CrossAccount
             | Error::InvalidMailboxName
             | Error::InvalidKeyword(_)
             | Error::AccountNotConfigured(_) => FailureKind::InvalidInput,
             Error::PasswordMissing(_) => FailureKind::Unauthenticated,
+            Error::Auth(error) => match error.kind {
+                AuthErrorKind::Denied | AuthErrorKind::TimedOut => FailureKind::Unauthenticated,
+                AuthErrorKind::Invalid => FailureKind::InvalidInput,
+                AuthErrorKind::Unreachable | AuthErrorKind::NotConfigured => {
+                    FailureKind::Unavailable
+                }
+            },
+            Error::Crypto(error) => match error {
+                CryptoError::PassphraseRequired
+                | CryptoError::WrongPassphrase
+                | CryptoError::Malformed(_)
+                | CryptoError::Unusable(_) => FailureKind::InvalidInput,
+                CryptoError::Unsupported(_) | CryptoError::Lookup(_) => FailureKind::Unavailable,
+                CryptoError::Failed(_) => FailureKind::Internal,
+            },
             Error::Remote(remote) => match remote.kind {
                 RemoteErrorKind::Rejected => FailureKind::Unauthenticated,
                 RemoteErrorKind::Unreachable | RemoteErrorKind::Protocol => {
@@ -119,7 +158,6 @@ impl From<Error> for Failure {
             | Error::SyncUnavailable(_)
             | Error::FetchTimedOut
             | Error::SyncStopped
-            | Error::Pending(_)
             | Error::Storage(_) => FailureKind::Unavailable,
             Error::Poisoned => FailureKind::Internal,
         };

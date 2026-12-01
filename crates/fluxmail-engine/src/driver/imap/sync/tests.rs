@@ -725,6 +725,62 @@ fn with_condstore_a_flag_change_shows_in_an_ordinary_round_and_fetches_only_chan
 }
 
 #[test]
+fn condstore_matches_keyword_case_and_repairs_legacy_duplicates() {
+    let mut rig = settled(false, true);
+    let update = |add: &[&str], remove: &[&str]| FlagUpdate {
+        uid: 1,
+        add_keywords: add.iter().map(|name| (*name).to_owned()).collect(),
+        remove_keywords: remove.iter().map(|name| (*name).to_owned()).collect(),
+        ..FlagUpdate::default()
+    };
+    rig.session.enter("INBOX").unwrap();
+    let search = fluxmail_proto::SearchCriteria {
+        keyword: Some("$JUNK".to_owned()),
+        ..fluxmail_proto::SearchCriteria::default()
+    };
+    rig.session.store_flags(&[update(&["$junk"], &[])]).unwrap();
+    assert_eq!(rig.session.search(&search).unwrap(), [1]);
+    rig.sync().unwrap();
+    let message = rig.message("INBOX", "m1");
+    assert_eq!(message.keywords, ["$junk"]);
+    rig.events();
+
+    rig.session.enter("INBOX").unwrap();
+    rig.session
+        .store_flags(&[update(&[], &["$junk"]), update(&["$Junk"], &[])])
+        .unwrap();
+    rig.sync().unwrap();
+    assert!(upserted(&rig.events()).is_empty());
+    assert_eq!(rig.message("INBOX", "m1").keywords, ["$junk"]);
+
+    rig.fx
+        .storage
+        .set_keywords(
+            &[(message.id, ["$junk", "$Junk"].map(str::to_owned).into())],
+            true,
+        )
+        .unwrap();
+    rig.fx
+        .storage
+        .set_flags(&[(message.id, flagged())], true)
+        .unwrap();
+    rig.fx.server.set_flags("INBOX", 1, flagged());
+    rig.fx.server.clear_calls();
+    rig.sync().unwrap();
+    assert!(rig.fx.storage.dirty_ids(rig.account).is_empty());
+    assert_eq!(rig.message("INBOX", "m1").keywords, ["$Junk"]);
+    assert!(rig.message("INBOX", "m1").flags.flagged);
+    assert!(
+        rig.fx
+            .server
+            .calls()
+            .iter()
+            .all(|call| !matches!(call, Call::Keywords { .. })),
+        "a settled keyword must not be cleared and re-added"
+    );
+}
+
+#[test]
 fn with_condstore_arrivals_and_flag_changes_need_no_search_for_expunges() {
     let mut rig = settled(false, true);
     let since = rig.status_of("INBOX").highest_mod_seq.unwrap();
