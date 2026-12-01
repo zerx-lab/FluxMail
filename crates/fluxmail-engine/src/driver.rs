@@ -1,0 +1,343 @@
+//! Account drivers: what an account's worker thread runs the account with.
+//!
+//! The worker is protocol-blind. It holds one [`Driver`] per account, made
+//! by [`connect`] from the account's [`ServerSettings`], and asks it to sync,
+//! to answer [`Request`]s and, where the protocol can push, to listen. A
+//! driver owns its connection, its protocol's way of syncing and the replay
+//! of the operations the engine queued for the server (see [`crate::ops`]).
+//!
+//! | settings | driver | state |
+//! |---|---|---|
+//! | `Imap` | [`imap`] | complete |
+//! | `Pop3` | `pop3` | seam: [`Error::Pending`] |
+//! | `Jmap` | `jmap` | seam: [`Error::Pending`] |
+//! | `Graph` | `graph` | seam: [`Error::Pending`] |
+//!
+//! Adding a protocol means filling the `connect`, `validate` and `verify`
+//! functions of its file here, and the [`Driver`] it returns; the matches in
+//! this module are the only places that name a protocol.
+
+use std::ops::ControlFlow;
+use std::sync::mpsc;
+
+use fluxmail_proto::{
+    AccountId, Event, MailboxId, MessageBody, MessageId, MessageSummary, PartId, Quota,
+    SearchCriteria, ServerSettings,
+};
+
+use crate::idle::IdleStop;
+use crate::shared::{Ctx, Shared};
+use crate::{Error, MessageLocation, MessageText, RemoteError, RemoteErrorKind, Storage, parse};
+
+mod credentials;
+mod graph;
+pub(crate) mod imap;
+mod jmap;
+mod pop3;
+
+/// What a round covers.
+pub(crate) enum Scope {
+    /// Everything: push, list the server's mailboxes, sync each.
+    Full {
+        /// Compare the flags of mailboxes whose status did not change too,
+        /// on servers where a status cannot tell that a flag changed.
+        flag_check: bool,
+    },
+    /// Push, then sync only these mailboxes (none: only push), leaving the
+    /// mailbox list alone.
+    Only(Vec<MailboxId>),
+}
+
+/// What a round calls between its steps, with the driver, so requests that
+/// came in meanwhile are answered over the round's own connection. Breaking
+/// ends the round there, successfully.
+pub(crate) type Between<'a> = dyn FnMut(&mut dyn Serve) -> ControlFlow<()> + 'a;
+
+/// How an account's listener waits for news on a connection of its own:
+/// from login until the connection fails or `stop` ends it. It asks the
+/// account's worker for syncs with [`Shared::request_mailbox`] and attaches
+/// its connection to `stop` so that stopping interrupts a blocked call.
+/// `Ok` also when there is nothing to listen on yet.
+pub(crate) type Listen = fn(&Ctx<'_>, &IdleStop) -> Result<(), Error>;
+
+/// What the engine asks of an account's server outside a round. Each
+/// variant is answered with the [`Reply`] of the same name.
+#[derive(Debug)]
+pub(crate) enum Request {
+    /// A message's content. The driver keeps what it downloads: the whole
+    /// message ([`BodyState::Complete`](crate::BodyState)) or, for one with
+    /// heavy attachments, its text ([`BodyState::Partial`](crate::BodyState)).
+    Body {
+        id: MessageId,
+        location: MessageLocation,
+    },
+    /// A message's raw RFC 5322 bytes; kept as the message's body.
+    Source {
+        id: MessageId,
+        location: MessageLocation,
+    },
+    /// One part of a message, decoded; kept in the part cache.
+    Part {
+        id: MessageId,
+        location: MessageLocation,
+        part: PartId,
+    },
+    /// Up to `count` messages older than the oldest stored one of the
+    /// mailbox, stored and announced.
+    Older { mailbox: MailboxId, count: u32 },
+    /// The newest `limit` messages of each of `mailboxes` (all of one
+    /// account) that match `criteria` on the server. Those not stored yet
+    /// are stored and announced; every hit comes back as stored.
+    Search {
+        mailboxes: Vec<MailboxId>,
+        criteria: SearchCriteria,
+        limit: u32,
+    },
+    /// The account's quotas.
+    Quota,
+}
+
+/// The answer to a [`Request`].
+#[derive(Debug)]
+pub(crate) enum Reply {
+    Body(Box<MessageBody>),
+    Source(Vec<u8>),
+    Part(Vec<u8>),
+    /// Done; there is nothing to return.
+    Done,
+    Found(Vec<MessageSummary>),
+    Quotas(Vec<Quota>),
+}
+
+impl Reply {
+    /// The message content this answers a [`Request::Body`] with.
+    pub(crate) fn body(self) -> Result<MessageBody, Error> {
+        match self {
+            Self::Body(body) => Ok(*body),
+            other => Err(other.mismatch()),
+        }
+    }
+
+    /// The raw message this answers a [`Request::Source`] with.
+    pub(crate) fn source(self) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::Source(raw) => Ok(raw),
+            other => Err(other.mismatch()),
+        }
+    }
+
+    /// The decoded part this answers a [`Request::Part`] with.
+    pub(crate) fn part(self) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::Part(data) => Ok(data),
+            other => Err(other.mismatch()),
+        }
+    }
+
+    /// What this answers a [`Request::Older`] with.
+    pub(crate) fn done(self) -> Result<(), Error> {
+        match self {
+            Self::Done => Ok(()),
+            other => Err(other.mismatch()),
+        }
+    }
+
+    /// The hits this answers a [`Request::Search`] with.
+    pub(crate) fn found(self) -> Result<Vec<MessageSummary>, Error> {
+        match self {
+            Self::Found(found) => Ok(found),
+            other => Err(other.mismatch()),
+        }
+    }
+
+    /// The quotas this answers a [`Request::Quota`] with.
+    pub(crate) fn quotas(self) -> Result<Vec<Quota>, Error> {
+        match self {
+            Self::Quotas(quotas) => Ok(quotas),
+            other => Err(other.mismatch()),
+        }
+    }
+
+    /// A driver answered a request with another kind of answer.
+    fn mismatch(&self) -> Error {
+        Error::Remote(RemoteError::new(
+            RemoteErrorKind::Protocol,
+            "the account's driver answered with something else than was asked",
+        ))
+    }
+}
+
+/// A [`Request`] and where its answer goes.
+#[derive(Debug)]
+pub(crate) struct Job {
+    pub(crate) request: Request,
+    pub(crate) reply: mpsc::Sender<Result<Reply, Error>>,
+}
+
+/// Something that answers [`Request`]s over a live connection.
+pub(crate) trait Serve {
+    /// Answers `request`, keeping and announcing what it downloaded. A
+    /// capability the server lacks fails with
+    /// [`RemoteErrorKind::Protocol`](crate::RemoteErrorKind).
+    fn serve(&mut self, ctx: &Ctx<'_>, request: &Request) -> Result<Reply, Error>;
+}
+
+/// One account's protocol, with its connection. Lives on the account's
+/// worker thread. A call that fails with
+/// [`RemoteErrorKind::Unreachable`](crate::RemoteErrorKind) leaves the
+/// driver unusable: the worker drops it and [`connect`]s again.
+pub(crate) trait Driver: Serve + Send {
+    /// One sync round (see [`Scope`]): replays the operations queued for the
+    /// server ([`crate::ops`]), sends the flags and keywords changed here,
+    /// then brings the stored mailboxes and messages in step with the
+    /// server, announcing each step. Calls `between` before each step that
+    /// talks to the server. A request the server refuses fails only the
+    /// step; the round goes on and returns the first such error at its end.
+    fn sync(
+        &mut self,
+        ctx: &Ctx<'_>,
+        scope: &Scope,
+        between: &mut Between<'_>,
+    ) -> Result<(), Error>;
+
+    /// How the server can tell the account of news without being asked,
+    /// when it can.
+    fn listener(&self) -> Option<Listen>;
+
+    /// Ends the connection politely.
+    fn hang_up(&mut self);
+}
+
+/// Logs the account of `ctx` in and returns its driver.
+pub(crate) fn connect(ctx: &Ctx<'_>) -> Result<Box<dyn Driver>, Error> {
+    let id = ctx.account;
+    let account = ctx.lock()?.account(id)?.ok_or(Error::AccountNotFound(id))?;
+    let settings = account.settings.ok_or(Error::AccountNotConfigured(id))?;
+    match &settings {
+        ServerSettings::Imap(imap) => imap::connect(ctx, imap),
+        ServerSettings::Pop3(pop3) => pop3::connect(ctx, pop3),
+        ServerSettings::Jmap(jmap) => jmap::connect(ctx, jmap),
+        ServerSettings::Graph => graph::connect(ctx),
+    }
+}
+
+/// Whether `settings` and `secret` could work at all: hosts that are one
+/// token, real ports, a login name that fits a protocol line, a secret to
+/// send. Returns the secret to keep for the account; `None` when its
+/// credentials live elsewhere (an OAuth 2.0 grant's do).
+pub(crate) fn validate<'a>(
+    settings: &'a ServerSettings,
+    secret: Option<&'a str>,
+) -> Result<Option<&'a str>, Error> {
+    match settings {
+        ServerSettings::Imap(imap) => imap::validate(imap, secret),
+        ServerSettings::Pop3(pop3) => pop3::validate(pop3, secret),
+        ServerSettings::Jmap(jmap) => jmap::validate(jmap, secret),
+        ServerSettings::Graph => graph::validate(secret),
+    }
+}
+
+/// Signs in with `settings` once and signs out again: the proof that they
+/// work, before anything is kept. `secret` is what the caller supplied with
+/// them.
+pub(crate) fn verify(
+    shared: &Shared,
+    account: AccountId,
+    settings: &ServerSettings,
+    secret: Option<&str>,
+) -> Result<(), Error> {
+    match settings {
+        ServerSettings::Imap(imap) => imap::verify(shared, account, imap, secret),
+        ServerSettings::Pop3(pop3) => pop3::verify(shared, account, pop3, secret),
+        ServerSettings::Jmap(jmap) => jmap::verify(shared, account, jmap, secret),
+        ServerSettings::Graph => graph::verify(shared, account, secret),
+    }
+}
+
+/// How a change of where a message lives reaches the account's server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Placement {
+    /// The server names the new place (IMAP's uid, Graph's message id): the
+    /// message is *pending* here until the operation has been replayed.
+    Pending,
+    /// Ids survive the change (JMAP): the message is final here at once,
+    /// and the operation is queued all the same.
+    Direct,
+    /// The change is local only (a POP3 account's folders): nothing is
+    /// queued.
+    Local,
+}
+
+/// How `settings`' account handles moves, copies, deletions and changes of
+/// the folder tree.
+pub(crate) fn placement(settings: &ServerSettings) -> Placement {
+    match settings {
+        ServerSettings::Imap(_) | ServerSettings::Graph => Placement::Pending,
+        ServerSettings::Jmap(_) => Placement::Direct,
+        ServerSettings::Pop3(_) => Placement::Local,
+    }
+}
+
+/// Whether the server organizes folders by parent (JMAP, Graph) rather than
+/// by names that carry their hierarchy (IMAP): the stored folder then keeps
+/// its parent's server id ([`MailboxRecord::parent_remote`](crate::MailboxRecord)).
+pub(crate) fn parent_by_id(settings: &ServerSettings) -> bool {
+    matches!(settings, ServerSettings::Jmap(_) | ServerSettings::Graph)
+}
+
+/// What storage already has of what `request` asks for, so that no server
+/// is asked twice for it.
+pub(crate) fn stored_reply(
+    storage: &dyn Storage,
+    request: &Request,
+) -> Result<Option<Reply>, Error> {
+    match request {
+        Request::Body { id, .. } => Ok(storage
+            .message_body(*id)?
+            .map(|raw| Reply::Body(Box::new(parse::body(*id, &raw))))),
+        Request::Source { id, .. } => Ok(storage.message_body(*id)?.map(Reply::Source)),
+        Request::Part { id, part, .. } => {
+            if let Some(cached) = storage.message_part(*id, part)? {
+                return Ok(Some(Reply::Part(cached)));
+            }
+            Ok(storage
+                .message_body(*id)?
+                .and_then(|raw| parse::part(&raw, part))
+                .map(Reply::Part))
+        }
+        Request::Older { .. } | Request::Search { .. } | Request::Quota => Ok(None),
+    }
+}
+
+/// Reads the text of up to `limit` stored bodies whose text was never kept
+/// (stored before text was indexed, or unreadable then) and keeps it, so
+/// search finds them. Returns whether more wait. Needs no server.
+pub(crate) fn index_stored(ctx: &Ctx<'_>, limit: u32) -> Result<bool, Error> {
+    let mut storage = ctx.lock()?;
+    let ids = storage.unindexed_bodies(limit)?;
+    let mut updated = Vec::new();
+    for &id in &ids {
+        let Some(raw) = storage.message_body(id)? else {
+            continue;
+        };
+        let text = text_of(&parse::body(id, &raw));
+        if let Some(summary) = storage.set_message_text(id, &text)? {
+            updated.push(summary);
+        }
+    }
+    if !updated.is_empty() {
+        storage.publish(Event::MessagesUpserted(updated));
+    }
+    Ok(u32::try_from(ids.len()).is_ok_and(|read| read >= limit))
+}
+
+/// What storage keeps of `body` for search and lists: its text (the plain
+/// text, else what the HTML reads as), a preview and whether it has files.
+pub(crate) fn text_of(body: &MessageBody) -> MessageText {
+    let text = body.text.clone().unwrap_or_default();
+    MessageText {
+        preview: parse::preview(&text),
+        text,
+        has_attachments: parse::has_files(&body.attachments),
+    }
+}

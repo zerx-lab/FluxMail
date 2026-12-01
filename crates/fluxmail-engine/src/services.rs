@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::{Connector, Discovery, Secrets, Storage};
+use crate::{Clock, Connector, Discovery, Secrets, Storage};
 
 /// What an [`Engine`](crate::Engine) is built from: the host chooses each.
 pub struct Services {
@@ -8,6 +8,7 @@ pub struct Services {
     pub secrets: Box<dyn Secrets>,
     pub connector: Box<dyn Connector>,
     pub discovery: Box<dyn Discovery>,
+    pub clock: Box<dyn Clock>,
 }
 
 /// How an [`Engine`](crate::Engine) syncs.
@@ -32,6 +33,13 @@ pub struct EngineOptions {
     /// every this many rounds, such mailboxes have their flags compared
     /// anyway.
     pub flag_check_rounds: u32,
+    /// How many bytes of decoded attachments storage keeps for messages
+    /// whose body is not stored whole: the oldest are dropped past this.
+    pub part_cache_bytes: u64,
+    /// A message whose attachments weigh this many encoded bytes or more has
+    /// its text and structure downloaded and its attachments left on the
+    /// server until asked for; a lighter one is downloaded whole.
+    pub whole_message_bytes: u32,
 }
 
 impl Default for EngineOptions {
@@ -43,6 +51,8 @@ impl Default for EngineOptions {
             idle: true,
             idle_timeout: Duration::from_secs(600),
             flag_check_rounds: 15,
+            part_cache_bytes: 256 * 1024 * 1024,
+            whole_message_bytes: 512 * 1024,
         }
     }
 }

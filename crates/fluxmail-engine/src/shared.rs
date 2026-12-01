@@ -14,14 +14,13 @@ use std::thread;
 
 use async_channel::{Receiver, Sender};
 use fluxmail_proto::{
-    Account, AccountId, AccountSync, Event, Failure, FailureKind, MailboxId, MessageBody,
-    MessageId, SyncState,
+    Account, AccountId, AccountSync, Event, Failure, FailureKind, MailboxId, SyncState,
 };
 
+use crate::driver::{Job, Reply, Request};
 use crate::idle::IdleStop;
 use crate::{
-    Connector, Discovery, EngineOptions, Error, MailSession, MessageLocation, Secrets, Services,
-    Storage, worker,
+    Clock, Connector, Discovery, EngineOptions, Error, Secrets, Services, Storage, worker,
 };
 
 pub(crate) struct Shared {
@@ -30,6 +29,7 @@ pub(crate) struct Shared {
     pub(crate) secrets: Box<dyn Secrets>,
     pub(crate) connector: Box<dyn Connector>,
     pub(crate) discovery: Box<dyn Discovery>,
+    pub(crate) clock: Box<dyn Clock>,
     pub(crate) options: EngineOptions,
     /// Where each account with a started worker stands. Accounts without
     /// settings have no entry.
@@ -45,24 +45,18 @@ pub(crate) struct Shared {
 pub(crate) enum Control {
     /// Sync now.
     Sync,
-    /// Send the flags changed here to the server, and nothing else: no
-    /// folder listing, no sync.
+    /// Replay the operations queued for the server and send the flags and
+    /// keywords changed here, and nothing else: no folder listing, no sync.
     PushFlags,
-    /// Send the flags changed here, then sync this one mailbox, without
-    /// listing the folders.
+    /// Do what [`PushFlags`](Self::PushFlags) does, then sync this one
+    /// mailbox, without listing the folders.
     SyncMailbox(MailboxId),
     /// The account's settings or password changed: log in again, then sync.
     Reconnect,
-    /// Fetch a message from the server, keep it, answer with its content.
-    FetchBody(FetchBody),
+    /// Ask the server for something and answer with it (see [`Request`]).
+    Request(Box<Job>),
     /// Log out and end the thread.
     Stop,
-}
-
-pub(crate) struct FetchBody {
-    pub(crate) id: MessageId,
-    pub(crate) location: MessageLocation,
-    pub(crate) reply: mpsc::Sender<Result<MessageBody, Error>>,
 }
 
 /// What the engine and one worker thread tell each other without a message.
@@ -204,10 +198,26 @@ impl Shared {
             secrets: services.secrets,
             connector: services.connector,
             discovery: services.discovery,
+            clock: services.clock,
             options,
             states: Mutex::new(HashMap::new()),
             workers: Mutex::new(HashMap::new()),
             configure: Mutex::new(()),
+        }
+    }
+
+    /// Hands `request` to the account's worker and waits for its answer, at
+    /// most the configured fetch timeout. The worker finishes the request
+    /// (and keeps what it downloads) even when nobody waits any longer.
+    pub(crate) fn ask(&self, account: AccountId, request: Request) -> Result<Reply, Error> {
+        let (reply, answer) = mpsc::channel();
+        if !self.send(account, Control::Request(Box::new(Job { request, reply }))) {
+            return Err(Error::SyncUnavailable(account));
+        }
+        match answer.recv_timeout(self.options.fetch_timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(Error::FetchTimedOut),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::SyncUnavailable(account)),
         }
     }
 
@@ -472,25 +482,6 @@ impl<'a> Ctx<'a> {
             return Err(Error::SyncStopped);
         }
         Ok(locked)
-    }
-
-    /// Logs in with the account's stored settings and password.
-    pub(crate) fn connect(&self) -> Result<Box<dyn MailSession>, Error> {
-        let id = self.account;
-        let account = self
-            .lock()?
-            .account(id)?
-            .ok_or(Error::AccountNotFound(id))?;
-        let settings = account.settings.ok_or(Error::AccountNotConfigured(id))?;
-        let password = self
-            .shared
-            .secrets
-            .password(id)?
-            .ok_or(Error::PasswordMissing(id))?;
-        Ok(self
-            .shared
-            .connector
-            .connect(&settings.incoming, &settings.username, &password)?)
     }
 }
 

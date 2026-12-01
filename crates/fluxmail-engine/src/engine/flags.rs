@@ -1,0 +1,207 @@
+//! Changing the flags and keywords of messages.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use fluxmail_proto::{
+    AccountId, Event, FlagChange, MailboxId, MessageFlags, MessageId, MessageSummary,
+};
+
+use super::Engine;
+use super::place::{Placed, announce_mailboxes, place, upsert};
+use crate::shared::Locked;
+use crate::{Error, Storage};
+
+/// The longest keyword a server takes (IMAP's longest atom in practice).
+const MAX_KEYWORD_CHARS: usize = 255;
+
+/// Whether `keyword` is one every protocol takes: ASCII without controls,
+/// blanks, `( ) { ] % * " \`, which also keeps it from naming a system flag.
+fn is_keyword(keyword: &str) -> bool {
+    !keyword.is_empty()
+        && keyword.len() <= MAX_KEYWORD_CHARS
+        && keyword.chars().all(|ch| {
+            ch.is_ascii_graphic() && !matches!(ch, '(' | ')' | '{' | ']' | '%' | '*' | '"' | '\\')
+        })
+}
+
+impl Engine {
+    /// Applies `change` to the messages, marks them to reach the server and
+    /// pushes them at once.
+    pub(super) fn set_flags(
+        &self,
+        messages: Vec<MessageId>,
+        change: &FlagChange,
+    ) -> Result<(), Error> {
+        for keyword in change.add_keywords.iter().chain(&change.remove_keywords) {
+            if !is_keyword(keyword) {
+                return Err(Error::InvalidKeyword(keyword.clone()));
+            }
+        }
+        let mut storage = self.shared.lock()?;
+        // Find every message before changing any: one unknown id refuses the
+        // whole command.
+        let placed = place(&*storage, messages)?;
+        self.change_flags(&mut storage, placed, change)
+    }
+
+    /// Applies `change` to `placed`, which `storage` was asked for.
+    pub(super) fn change_flags(
+        &self,
+        storage: &mut Locked<'_>,
+        placed: Vec<Placed>,
+        change: &FlagChange,
+    ) -> Result<(), Error> {
+        let mut by_mailbox: BTreeMap<MailboxId, Located> = BTreeMap::new();
+        for message in placed {
+            by_mailbox
+                .entry(message.location.mailbox)
+                .or_insert_with(|| Located {
+                    account: message.location.account,
+                    messages: Vec::new(),
+                })
+                .messages
+                .push((
+                    message.id,
+                    message.location.flags,
+                    message.location.keywords,
+                ));
+        }
+        let mut applied = Applied::default();
+        let outcome = apply_flags(&mut **storage, by_mailbox, change, &mut applied);
+        // Announce what was applied even when a storage call failed midway.
+        if !applied.messages.is_empty() {
+            storage.publish(Event::MessagesUpserted(applied.messages));
+        }
+        let announced = applied
+            .recounted
+            .iter()
+            .try_for_each(|&account| announce_mailboxes(storage, account));
+        // The server learns of the new flags at once, without a sync. Still
+        // under the storage lock: a removal between releasing it and the
+        // push would start a worker for a removed account.
+        for account in applied.changed {
+            self.shared.push_flags(account);
+        }
+        outcome.and(announced)
+    }
+}
+
+/// What a flag change did so far.
+#[derive(Default)]
+struct Applied {
+    /// The messages that changed, as stored now.
+    messages: Vec<MessageSummary>,
+    /// The accounts with such messages: their servers need telling.
+    changed: BTreeSet<AccountId>,
+    /// The accounts whose unread counts moved.
+    recounted: BTreeSet<AccountId>,
+}
+
+/// The messages of one mailbox a flag change names, with their flags and
+/// keywords as stored.
+struct Located {
+    account: AccountId,
+    messages: Vec<(MessageId, MessageFlags, Vec<String>)>,
+}
+
+/// How many messages of a mailbox a flag change reads and unreads.
+struct Reads {
+    mailbox: MailboxId,
+    account: AccountId,
+    read: u32,
+    unread: u32,
+}
+
+/// Sets the flags and keywords of the messages (`by_mailbox` lists them with
+/// their account) in one go, marks them to reach the server and moves the
+/// unread counts of their mailboxes by the reads and unreads among them.
+fn apply_flags(
+    storage: &mut dyn Storage,
+    by_mailbox: BTreeMap<MailboxId, Located>,
+    change: &FlagChange,
+    applied: &mut Applied,
+) -> Result<(), Error> {
+    let mut flags = Vec::new();
+    let mut keywords = Vec::new();
+    let mut reads = Vec::new();
+    for (mailbox, located) in by_mailbox {
+        let first = (flags.len(), keywords.len());
+        let (mut read, mut unread) = (0_u32, 0_u32);
+        for (id, flags_before, keywords_before) in located.messages {
+            let flags_after = change.apply(flags_before);
+            if flags_after != flags_before {
+                match (flags_before.seen, flags_after.seen) {
+                    (false, true) => read += 1,
+                    (true, false) => unread += 1,
+                    _ => {}
+                }
+                flags.push((id, flags_after));
+            }
+            let keywords_after = change.apply_keywords(&keywords_before);
+            if keywords_after != keywords_before {
+                keywords.push((id, keywords_after));
+            }
+        }
+        if (flags.len(), keywords.len()) != first {
+            reads.push(Reads {
+                mailbox,
+                account: located.account,
+                read,
+                unread,
+            });
+        }
+    }
+    if reads.is_empty() {
+        return Ok(());
+    }
+    if !flags.is_empty() {
+        applied.messages = storage.set_flags(&flags, true)?;
+    }
+    if !keywords.is_empty() {
+        for summary in storage.set_keywords(&keywords, true)? {
+            upsert(&mut applied.messages, summary);
+        }
+    }
+    for moved in reads {
+        applied.changed.insert(moved.account);
+        let Some(stored) = storage.mailbox(moved.mailbox)? else {
+            continue;
+        };
+        let (total, was) = (stored.mailbox.total, stored.mailbox.unread);
+        let now = was
+            .saturating_add(moved.unread)
+            .saturating_sub(moved.read)
+            .min(total);
+        if now != was && storage.set_mailbox_counts(moved.mailbox, total, now)? {
+            applied.recounted.insert(moved.account);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_keyword;
+
+    #[test]
+    fn keywords_are_atoms_that_are_no_system_flags() {
+        assert!(is_keyword("$Junk"));
+        assert!(is_keyword("work/2026"));
+        assert!(is_keyword("[x"));
+        for bad in [
+            "",
+            "\\Seen",
+            "two words",
+            "a(b",
+            "a{b",
+            "a]b",
+            "50%",
+            "a*",
+            "q\"",
+            "é",
+        ] {
+            assert!(!is_keyword(bad), "{bad:?} must not be a keyword");
+        }
+        assert!(!is_keyword(&"k".repeat(256)));
+    }
+}

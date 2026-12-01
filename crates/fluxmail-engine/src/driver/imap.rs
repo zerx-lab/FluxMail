@@ -1,0 +1,114 @@
+//! The IMAP driver: an account's mail over one [`MailSession`].
+//!
+//! * [`sync`]: rounds that replay the queued operations, push flags and
+//!   keywords, and bring stored mailboxes and messages in step with the
+//!   server (CONDSTORE, QRESYNC, Gmail thread ids and labels).
+//! * [`serve`]: bodies (whole, or text and structure only when the
+//!   attachments are heavy), sources, attachments, older mail, server-side
+//!   search and quotas.
+//! * [`listen`]: the listener, over NOTIFY when the server has it, else
+//!   IDLE.
+//! * [`structure`]: `BODYSTRUCTURE` as the engine reads and caches it.
+
+use fluxmail_proto::ImapSettings;
+
+use super::credentials::{self, check_endpoint, check_username};
+use super::{Between, Driver, Listen, Reply, Request, Scope, Serve};
+use crate::shared::{Ctx, Shared};
+use crate::{Error, Login, MailSession};
+
+pub(crate) mod listen;
+mod serve;
+mod structure;
+pub(crate) mod sync;
+
+/// An account's IMAP connection.
+struct ImapDriver {
+    session: Box<dyn MailSession>,
+}
+
+/// Logs in to the account's IMAP server.
+pub(super) fn connect(ctx: &Ctx<'_>, imap: &ImapSettings) -> Result<Box<dyn Driver>, Error> {
+    let secret = credentials::resolve(ctx.shared, ctx.account, imap.auth, None)?;
+    let session = ctx.shared.connector.connect(
+        &imap.incoming,
+        &Login {
+            username: &imap.username,
+            credential: secret.credential(),
+        },
+    )?;
+    Ok(Box::new(ImapDriver { session }))
+}
+
+/// See [`super::validate`].
+pub(super) fn validate<'a>(
+    imap: &'a ImapSettings,
+    secret: Option<&'a str>,
+) -> Result<Option<&'a str>, Error> {
+    for endpoint in [&imap.incoming, &imap.outgoing]
+        .into_iter()
+        .chain(imap.sieve.iter())
+    {
+        check_endpoint(endpoint)?;
+    }
+    check_username(&imap.username)?;
+    credentials::kept(imap.auth, secret)
+}
+
+/// See [`super::verify`].
+pub(super) fn verify(
+    shared: &Shared,
+    account: fluxmail_proto::AccountId,
+    imap: &ImapSettings,
+    supplied: Option<&str>,
+) -> Result<(), Error> {
+    let secret = credentials::resolve(shared, account, imap.auth, supplied)?;
+    shared
+        .connector
+        .connect(
+            &imap.incoming,
+            &Login {
+                username: &imap.username,
+                credential: secret.credential(),
+            },
+        )?
+        .logout();
+    Ok(())
+}
+
+impl Serve for ImapDriver {
+    fn serve(&mut self, ctx: &Ctx<'_>, request: &Request) -> Result<Reply, Error> {
+        serve::answer(&mut *self.session, ctx, request)
+    }
+}
+
+/// The session of a running round, answering requests.
+struct Served<'a>(&'a mut dyn MailSession);
+
+impl Serve for Served<'_> {
+    fn serve(&mut self, ctx: &Ctx<'_>, request: &Request) -> Result<Reply, Error> {
+        serve::answer(&mut *self.0, ctx, request)
+    }
+}
+
+impl Driver for ImapDriver {
+    fn sync(
+        &mut self,
+        ctx: &Ctx<'_>,
+        scope: &Scope,
+        between: &mut Between<'_>,
+    ) -> Result<(), Error> {
+        sync::sync_account(ctx, &mut *self.session, scope, &mut |session| {
+            between(&mut Served(session))
+        })
+    }
+
+    fn listener(&self) -> Option<Listen> {
+        let features = self.session.features();
+        (features.notify || features.idle).then_some(listen::listen as Listen)
+    }
+
+    fn hang_up(&mut self) {
+        self.session.logout();
+    }
+}

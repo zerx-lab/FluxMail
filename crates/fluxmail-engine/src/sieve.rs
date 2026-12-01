@@ -1,0 +1,79 @@
+//! What the engine needs from a ManageSieve server (RFC 5804): the account's
+//! Sieve filter scripts. The host passes a [`SieveConnector`]; tests pass a
+//! fake one.
+
+use std::sync::Arc;
+
+use fluxmail_proto::Endpoint;
+
+use crate::{Interrupt, Login, RemoteError};
+
+/// Opens logged-in sessions to ManageSieve servers.
+pub trait SieveConnector: Send + Sync {
+    /// Connects to `server` (TLS or STARTTLS as it says) and signs in with
+    /// `login`. Blocks for at most the implementation's own connect and
+    /// read timeouts. A server that offers no way to sign in with the kind
+    /// of credential given fails with [`RemoteErrorKind::Protocol`]; one that
+    /// refuses the credential, with [`RemoteErrorKind::Rejected`].
+    ///
+    /// [`RemoteErrorKind::Protocol`]: crate::RemoteErrorKind::Protocol
+    /// [`RemoteErrorKind::Rejected`]: crate::RemoteErrorKind::Rejected
+    fn connect(
+        &self,
+        server: &Endpoint,
+        login: &Login<'_>,
+    ) -> Result<Box<dyn SieveSession>, RemoteError>;
+}
+
+/// One logged-in ManageSieve connection. Calls block on the network; a call
+/// that fails with [`RemoteErrorKind::Unreachable`] leaves the session
+/// unusable. A command the server refuses (`NO`) fails with
+/// [`RemoteErrorKind::Protocol`] carrying the server's message and leaves the
+/// session usable.
+///
+/// [`RemoteErrorKind::Unreachable`]: crate::RemoteErrorKind::Unreachable
+/// [`RemoteErrorKind::Protocol`]: crate::RemoteErrorKind::Protocol
+pub trait SieveSession: Send {
+    /// The scripts on the server, in its order, each with whether it is the
+    /// active one. At most one is.
+    fn list(&mut self) -> Result<Vec<(String, bool)>, RemoteError>;
+
+    /// The text of script `name`.
+    fn get(&mut self, name: &str) -> Result<String, RemoteError>;
+
+    /// Has the server validate `content` without storing it. A script it
+    /// refuses fails with [`RemoteErrorKind::Protocol`] carrying the server's
+    /// message, which names the offending lines.
+    ///
+    /// [`RemoteErrorKind::Protocol`]: crate::RemoteErrorKind::Protocol
+    fn check(&mut self, content: &str) -> Result<(), RemoteError>;
+
+    /// Stores `content` as script `name`, replacing the script of that name.
+    /// Which script is active does not change, unless this replaces the
+    /// active one. A script the server refuses is not stored and fails with
+    /// [`RemoteErrorKind::Protocol`] carrying the server's message.
+    ///
+    /// [`RemoteErrorKind::Protocol`]: crate::RemoteErrorKind::Protocol
+    fn put(&mut self, name: &str, content: &str) -> Result<(), RemoteError>;
+
+    /// Deletes script `name`. Servers refuse to delete the active script:
+    /// [`activate(None)`](Self::activate) first.
+    fn delete(&mut self, name: &str) -> Result<(), RemoteError>;
+
+    /// Renames script `from` to `to`; the script stays active if it was. Fails
+    /// when `from` does not exist or `to` does.
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), RemoteError>;
+
+    /// Makes script `name` the active one, or with `None` leaves none active.
+    fn activate(&mut self, name: Option<&str>) -> Result<(), RemoteError>;
+
+    /// Ends the session from another thread: a call blocked on it, and every
+    /// later one, fails with [`RemoteErrorKind::Unreachable`] at once.
+    ///
+    /// [`RemoteErrorKind::Unreachable`]: crate::RemoteErrorKind::Unreachable
+    fn interrupter(&self) -> Option<Arc<dyn Interrupt>>;
+
+    /// Says goodbye to the server and closes the connection. Never fails; the
+    /// session is unusable afterwards.
+    fn logout(&mut self);
+}

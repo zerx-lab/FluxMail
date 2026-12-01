@@ -1,16 +1,25 @@
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use async_channel::Receiver;
 use fluxmail_proto::{
-    Account, AccountSync, EmailAddress, Endpoint, Failure, FailureKind, Mailbox, MailboxRole,
-    MessageScope, SyncState,
+    Account, AccountId, AccountSync, Auth, Command, EmailAddress, Endpoint, Event, Failure,
+    FailureKind, FlagChange, ImapSettings, JmapSettings, Mailbox, MailboxRole, MessageBody,
+    MessageId, MessageScope, MessageSummary, NewAccount, OAuthProvider, Pop3Settings, Query,
+    Response, ServerSettings, SyncState,
 };
 
-use super::*;
-use crate::testing::{Call, FakeConnector, Fixture, PASSWORD, manual_sync, seen, settings, unseen};
-use crate::{Connector, MailSession, RemoteError, RemoteErrorKind, Secrets};
+use super::Engine;
+use crate::driver::{Job, Request};
+use crate::shared::Control;
+use crate::testing::{
+    Call, FakeConnector, Fixture, PASSWORD, imap_settings, manual_sync, seen, settings, unseen,
+};
+use crate::{
+    Connector, EngineOptions, Error, Login, MailSession, RemoteError, RemoteErrorKind, SecretSlot,
+    Secrets, Storage,
+};
 
 fn engine(fx: &Fixture) -> Engine {
     Engine::new(fx.services(), manual_sync(50))
@@ -75,7 +84,7 @@ fn configure(id: AccountId, password: &str) -> Command {
     Command::ConfigureAccount {
         id,
         settings: settings(),
-        password: password.to_owned(),
+        secret: Some(password.to_owned()),
     }
 }
 
@@ -252,10 +261,10 @@ fn invalid_settings_are_refused_before_any_login() {
     let id = fx.account("ada@example.com").id;
     let events = engine.subscribe();
 
-    let broken = |why: &'static str, change: &dyn Fn(&mut ServerSettings)| {
-        let mut settings = settings();
-        change(&mut settings);
-        (why, settings, PASSWORD)
+    let broken = |why: &'static str, change: &dyn Fn(&mut ImapSettings)| {
+        let mut imap = imap_settings();
+        change(&mut imap);
+        (why, ServerSettings::Imap(imap), Some(PASSWORD))
     };
     let refused = [
         broken("empty host", &|s| s.incoming.host.clear()),
@@ -271,23 +280,110 @@ fn invalid_settings_are_refused_before_any_login() {
         broken("username with control characters", &|s| {
             s.username = "ada\r\nRCPT".to_owned();
         }),
-        ("empty password", settings(), ""),
+        ("empty password", settings(), Some("")),
+        ("no secret", settings(), None),
     ];
 
-    for (why, settings, password) in refused {
+    for (why, settings, secret) in refused {
         let error = engine
             .execute(Command::ConfigureAccount {
                 id,
                 settings,
-                password: password.to_owned(),
+                secret: secret.map(str::to_owned),
             })
             .unwrap_err();
         assert_eq!(kind(error), FailureKind::InvalidInput, "{why}");
     }
     assert_eq!(fx.server.connects(), 0);
-    assert_eq!(fx.secrets.get(id), None);
+    assert_eq!(fx.secrets.password(id), None);
     assert_eq!(accounts(&engine)[0].settings, None);
     assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn settings_the_engine_cannot_sign_in_with_yet_are_pending_without_a_login() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    let id = fx.account("ada@example.com").id;
+    let events = engine.subscribe();
+    let imap = imap_settings();
+    let refused = [
+        (
+            "OAuth 2.0 over IMAP",
+            ServerSettings::Imap(ImapSettings {
+                auth: Auth::OAuth2(OAuthProvider::Google),
+                ..imap.clone()
+            }),
+        ),
+        (
+            "POP3",
+            ServerSettings::Pop3(Pop3Settings {
+                incoming: imap.incoming.clone(),
+                outgoing: imap.outgoing.clone(),
+                username: imap.username.clone(),
+                auth: Auth::Password,
+                leave_on_server: true,
+            }),
+        ),
+        (
+            "JMAP",
+            ServerSettings::Jmap(JmapSettings {
+                session_url: "https://api.example.com/jmap/session".to_owned(),
+                username: imap.username.clone(),
+                auth: Auth::Token,
+            }),
+        ),
+        ("Graph", ServerSettings::Graph),
+    ];
+
+    for (why, settings) in refused {
+        let error = engine
+            .execute(Command::ConfigureAccount {
+                id,
+                settings,
+                secret: Some(PASSWORD.to_owned()),
+            })
+            .unwrap_err();
+        assert!(matches!(error, Error::Pending(_)), "{why}: {error:?}");
+    }
+    assert_eq!(fx.server.connects(), 0);
+    assert_eq!(fx.secrets.password(id), None);
+    assert_eq!(accounts(&engine)[0].settings, None);
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn a_worker_of_an_account_the_engine_cannot_sign_in_yet_fails_without_connecting() {
+    let fx = Fixture::new();
+    let id = fx.account("ada@example.com").id;
+    let imap = imap_settings();
+    fx.storage
+        .clone()
+        .set_account_settings(
+            id,
+            &ServerSettings::Pop3(Pop3Settings {
+                incoming: imap.incoming,
+                outgoing: imap.outgoing,
+                username: imap.username,
+                auth: Auth::Password,
+                leave_on_server: true,
+            }),
+        )
+        .unwrap();
+    fx.secrets.put_password(id, PASSWORD);
+
+    let (_engine, events) = start(&fx, manual_sync(50));
+    let seen_events = wait_for(&events, is_failure(FailureKind::Unavailable));
+
+    let Some(Event::SyncStateChanged(AccountSync {
+        state: SyncState::Failed(failure),
+        ..
+    })) = seen_events.last()
+    else {
+        panic!("{seen_events:?}");
+    };
+    assert!(failure.message.contains("not implemented yet"), "{failure}");
+    assert_eq!(fx.server.connects(), 0);
 }
 
 #[test]
@@ -300,7 +396,7 @@ fn a_password_may_contain_spaces_and_edges() {
 
     engine.execute(configure(id, "  abcd efgh  ")).unwrap();
 
-    assert_eq!(fx.secrets.get(id).as_deref(), Some("  abcd efgh  "));
+    assert_eq!(fx.secrets.password(id).as_deref(), Some("  abcd efgh  "));
 }
 
 #[test]
@@ -329,7 +425,7 @@ fn a_rejected_login_changes_nothing() {
 
     assert_eq!(kind(error), FailureKind::Unauthenticated);
     assert_eq!(accounts(&engine)[0].settings, None);
-    assert_eq!(fx.secrets.get(id), None);
+    assert_eq!(fx.secrets.password(id), None);
     assert_eq!(sync_states(&engine), [SyncState::NotConfigured]);
     assert!(events.try_recv().is_err());
 }
@@ -343,7 +439,7 @@ fn a_rejected_new_password_keeps_the_old_one_and_the_worker() {
     let error = engine.execute(configure(id, "typo")).unwrap_err();
 
     assert_eq!(kind(error), FailureKind::Unauthenticated);
-    assert_eq!(fx.secrets.get(id).as_deref(), Some(PASSWORD));
+    assert_eq!(fx.secrets.password(id).as_deref(), Some(PASSWORD));
     assert!(pending(&events).is_empty());
     assert_eq!(sync_states(&engine), [SyncState::Idle]);
 }
@@ -358,13 +454,17 @@ fn a_failed_settings_write_puts_the_previous_password_back() {
     fx.storage.fail_next_settings_write();
     let error = engine.execute(configure(id, PASSWORD)).unwrap_err();
     assert!(matches!(error, Error::Storage(_)), "{error:?}");
-    assert_eq!(fx.secrets.get(id), None, "there was no password before");
+    assert_eq!(
+        fx.secrets.password(id),
+        None,
+        "there was no password before"
+    );
 
-    fx.secrets.put(id, "the old one");
+    fx.secrets.put_password(id, "the old one");
     fx.storage.fail_next_settings_write();
     let error = engine.execute(configure(id, PASSWORD)).unwrap_err();
     assert!(matches!(error, Error::Storage(_)), "{error:?}");
-    assert_eq!(fx.secrets.get(id).as_deref(), Some("the old one"));
+    assert_eq!(fx.secrets.password(id).as_deref(), Some("the old one"));
 
     assert_eq!(accounts(&engine)[0].settings, None);
     assert_eq!(sync_states(&engine), [SyncState::NotConfigured]);
@@ -383,14 +483,13 @@ impl Connector for Gate {
     fn connect(
         &self,
         server: &Endpoint,
-        username: &str,
-        password: &str,
+        login: &Login<'_>,
     ) -> Result<Box<dyn MailSession>, RemoteError> {
         self.entered.send(()).ok();
         let release = self.release.lock().unwrap_or_else(PoisonError::into_inner);
         release.recv().ok();
         drop(release);
-        self.server.connect(server, username, password)
+        self.server.connect(server, login)
     }
 }
 
@@ -421,7 +520,7 @@ fn an_account_removed_while_the_server_answers_is_not_found_and_leaves_nothing_b
         matches!(outcome, Err(Error::AccountNotFound(gone)) if gone == id),
         "{outcome:?}"
     );
-    assert_eq!(fx.secrets.get(id), None);
+    assert_eq!(fx.secrets.password(id), None);
     assert_eq!(fx.server.connects(), 1, "the login itself went through");
     assert_eq!(
         pending(&events),
@@ -446,7 +545,7 @@ fn an_unreachable_server_is_unavailable_and_changes_nothing() {
     );
     assert_eq!(kind(error), FailureKind::Unavailable);
     assert_eq!(accounts(&engine)[0].settings, None);
-    assert_eq!(fx.secrets.get(id), None);
+    assert_eq!(fx.secrets.password(id), None);
 }
 
 #[test]
@@ -465,7 +564,7 @@ fn configuring_keeps_the_password_announces_and_starts_syncing() {
 
     let configured = accounts(&engine).remove(0);
     assert_eq!(configured.settings, Some(settings()));
-    assert_eq!(fx.secrets.get(id).as_deref(), Some(PASSWORD));
+    assert_eq!(fx.secrets.password(id).as_deref(), Some(PASSWORD));
     assert_eq!(seen_events[0], Event::AccountUpdated(configured));
     assert_eq!(
         seen_events[1],
@@ -503,7 +602,7 @@ fn reconfiguring_logs_in_again_with_the_new_password_on_the_same_worker() {
     engine.execute(configure(id, "rotated")).unwrap();
     let seen_events = wait_for(&events, is_idle);
 
-    assert_eq!(fx.secrets.get(id).as_deref(), Some("rotated"));
+    assert_eq!(fx.secrets.password(id).as_deref(), Some("rotated"));
     assert!(matches!(seen_events[0], Event::AccountUpdated(_)));
     // The verification login and the worker's new session.
     assert_eq!(fx.server.connects(), 3);
@@ -525,7 +624,7 @@ fn a_worker_whose_login_is_refused_waits_for_a_sync_request() {
         [SyncState::Failed(failure)] if failure.kind == FailureKind::Unauthenticated
     ));
 
-    fx.secrets.put(id, "rotated");
+    fx.secrets.put_password(id, "rotated");
     engine.execute(Command::Sync { account: None }).unwrap();
     wait_for(&events, is_idle);
 
@@ -536,7 +635,7 @@ fn a_worker_whose_login_is_refused_waits_for_a_sync_request() {
 fn a_missing_password_is_an_authentication_failure() {
     let fx = Fixture::new();
     let id = fx.configured_account("ada@example.com").id;
-    fx.secrets.delete_password(id).unwrap();
+    fx.secrets.delete(SecretSlot::Password(id)).unwrap();
     let (engine, events) = start(&fx, manual_sync(50));
 
     // With no password the worker fails before it logs in, so the failure
@@ -650,13 +749,16 @@ fn sync_states_cover_every_account() {
 fn removing_an_account_stops_its_worker_and_forgets_its_password() {
     let fx = Fixture::new();
     let (engine, events, id) = synced(&fx, &["m1"]);
+    fx.secrets
+        .set(SecretSlot::OAuthRefresh(id), "refresh")
+        .unwrap();
 
     engine.execute(Command::RemoveAccount { id }).unwrap();
 
     assert_eq!(pending(&events), [Event::AccountRemoved { id }]);
     fx.server.wait_for_logout();
-    assert_eq!(fx.secrets.get(id), None);
-    assert_eq!(fx.secrets.deletes(), 1);
+    assert_eq!(fx.secrets.password(id), None);
+    assert_eq!(fx.secrets.get(SecretSlot::OAuthRefresh(id)).unwrap(), None);
     assert!(accounts(&engine).is_empty());
     assert!(sync_states(&engine).is_empty());
     assert!(mailboxes(&engine).is_empty());
@@ -707,6 +809,7 @@ fn flag_changes_apply_at_once_announce_and_reach_the_server_without_a_sync() {
             change: FlagChange {
                 seen: Some(true),
                 flagged: None,
+                ..FlagChange::default()
             },
         })
         .unwrap();
@@ -756,6 +859,75 @@ fn flag_changes_apply_at_once_announce_and_reach_the_server_without_a_sync() {
     assert_eq!(mailboxes_of(&engine).unread, 1);
 }
 
+#[test]
+fn answered_and_forwarded_are_kept_here_and_keywords_reach_the_server() {
+    let fx = Fixture::new();
+    let (engine, events, id) = synced(&fx, &["m1"]);
+    let message = inbox_messages(&engine, 10)[0].id;
+    let change = |change| Command::SetFlags {
+        messages: vec![message],
+        change,
+    };
+
+    engine
+        .execute(change(FlagChange {
+            answered: Some(true),
+            forwarded: Some(true),
+            ..FlagChange::default()
+        }))
+        .unwrap();
+    let flags = inbox_messages(&engine, 10)[0].flags;
+    assert!(
+        flags.answered && flags.forwarded && !flags.seen,
+        "{flags:?}"
+    );
+
+    pending(&events);
+    engine
+        .execute(change(FlagChange {
+            add_keywords: vec!["$Junk".to_owned()],
+            seen: Some(true),
+            ..FlagChange::default()
+        }))
+        .unwrap();
+    let now = inbox_messages(&engine, 10).remove(0);
+    assert!(now.flags.seen);
+    assert_eq!(now.keywords, ["$Junk"]);
+    assert!(
+        pending(&events)
+            .iter()
+            .any(|event| matches!(event, Event::MessagesUpserted(messages) if messages[0].keywords == ["$Junk"])),
+        "the change is announced at once"
+    );
+
+    flush(&engine, &events, id);
+    assert_eq!(
+        fx.server.keywords_of("INBOX", 1),
+        Some(vec!["$Junk".to_owned()])
+    );
+    assert!(fx.storage.dirty_ids(id).is_empty());
+
+    engine
+        .execute(change(FlagChange {
+            remove_keywords: vec!["$Junk".to_owned()],
+            ..FlagChange::default()
+        }))
+        .unwrap();
+    assert!(inbox_messages(&engine, 10)[0].keywords.is_empty());
+    flush(&engine, &events, id);
+    assert_eq!(fx.server.keywords_of("INBOX", 1), Some(Vec::new()));
+
+    let error = engine
+        .execute(change(FlagChange {
+            add_keywords: vec!["not a keyword".to_owned()],
+            seen: Some(false),
+            ..FlagChange::default()
+        }))
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidKeyword(_)), "{error:?}");
+    assert!(inbox_messages(&engine, 10)[0].flags.seen, "nothing changed");
+}
+
 fn mailboxes_of(engine: &Engine) -> Mailbox {
     mailboxes(engine).remove(0)
 }
@@ -783,6 +955,7 @@ fn unreading_and_flagging_move_the_unread_count_and_a_no_op_changes_nothing() {
         .execute(flag(FlagChange {
             seen: Some(true),
             flagged: Some(true),
+            ..FlagChange::default()
         }))
         .unwrap();
     flush(&engine, &events, id);
@@ -793,6 +966,7 @@ fn unreading_and_flagging_move_the_unread_count_and_a_no_op_changes_nothing() {
         .execute(flag(FlagChange {
             seen: Some(true),
             flagged: Some(true),
+            ..FlagChange::default()
         }))
         .unwrap();
     assert!(
@@ -804,6 +978,7 @@ fn unreading_and_flagging_move_the_unread_count_and_a_no_op_changes_nothing() {
         .execute(flag(FlagChange {
             seen: Some(false),
             flagged: None,
+            ..FlagChange::default()
         }))
         .unwrap();
     flush(&engine, &events, id);
@@ -827,6 +1002,7 @@ fn an_unknown_message_refuses_the_whole_flag_change() {
             change: FlagChange {
                 seen: Some(true),
                 flagged: None,
+                ..FlagChange::default()
             },
         })
         .unwrap_err();
@@ -1020,16 +1196,20 @@ fn a_body_asked_for_during_a_round_is_served_before_the_round_ends() {
     // The round is stuck in its listing: the request waits in the worker's
     // inbox until the round moves on.
     let (reply, answer) = mpsc::channel();
-    let job = FetchBody {
-        id: message,
-        location,
+    let job = Job {
+        request: Request::Body {
+            id: message,
+            location,
+        },
         reply,
     };
-    assert!(engine.shared.send(id, Control::FetchBody(job)));
+    assert!(engine.shared.send(id, Control::Request(Box::new(job))));
     release.send(()).unwrap();
     let body = answer
         .recv_timeout(Duration::from_secs(30))
         .unwrap()
+        .unwrap()
+        .body()
         .unwrap();
 
     assert_eq!(body.text.as_deref().map(str::trim), Some("Body of m1"));

@@ -1,0 +1,1373 @@
+//! Writes mail: an outgoing message from a resolved draft, and the read
+//! receipt for a message that asked for one.
+//!
+//! Everything here is a pure function of its input, the clock and the random
+//! Message-ID included: the caller passes the date and the id, so what the
+//! engine stores for a message is what it sent.
+//!
+//! The output is 7-bit clean, so it goes through SMTP servers without
+//! `8BITMIME`: text is `quoted-printable` (or `base64` when that is shorter)
+//! unless it is plain ASCII with short lines, files are `base64`, and
+//! non-ASCII headers and file names are encoded (RFC 2047, RFC 2231).
+//!
+//! # Splitting a message for end-to-end protection
+//!
+//! A message is its top-level header fields followed by one MIME entity.
+//! [`headers`] writes the first, [`inner_entity`] the second, and [`wrap`]
+//! joins them again, so a crypto layer can sign or encrypt the entity and
+//! put the result back under the same headers:
+//!
+//! ```text
+//! build(o) ~ wrap(&headers(o), &inner_entity(o))
+//! ```
+//!
+//! The two sides are the same message except for the random boundary
+//! strings of their multipart entities.
+//!
+//! An entity is its own `Content-*` header fields, a blank line and a body,
+//! with CRLF line ends. [`headers`] ends with `MIME-Version`; the entity
+//! brings `Content-Type` (and `Content-Transfer-Encoding` when it has one).
+
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fluxmail_proto::Correspondent;
+use mail_builder::MessageBuilder;
+use mail_builder::headers::address::Address;
+use mail_builder::headers::content_type::ContentType;
+use mail_builder::headers::date::Date;
+use mail_builder::headers::message_id::MessageId;
+use mail_builder::headers::raw::Raw;
+use mail_builder::headers::text::Text;
+use mail_builder::mime::{BodyPart, MimePart};
+
+use crate::Envelope;
+use crate::parse::is_token_char;
+
+/// How many ids a `References` header keeps: the first one, which names the
+/// thread, and the newest ones. Servers and clients limit the line, and a
+/// long thread would grow it with every reply.
+pub const MAX_REFERENCES: usize = 20;
+
+/// A message ready to be written: the draft with its identity, recipients
+/// and threading resolved.
+#[derive(Debug, Clone)]
+pub struct Outgoing<'a> {
+    /// The sender: its name and address as `From` shows them. The address
+    /// is also the envelope sender.
+    pub from: Correspondent,
+    /// Where replies should go instead of `from`.
+    pub reply_to: Option<Correspondent>,
+    pub to: Vec<Correspondent>,
+    pub cc: Vec<Correspondent>,
+    /// Recipients that are not in the headers [`build`] writes.
+    pub bcc: Vec<Correspondent>,
+    pub subject: String,
+    /// The plain-text body. With `html` too, the two are alternatives.
+    pub text: Option<String>,
+    pub html: Option<String>,
+    /// Files and inline images, in the order they appear.
+    pub files: Vec<File<'a>>,
+    /// The message this answers.
+    pub reply: Option<Reply>,
+    /// The `Date`, seconds since the Unix epoch; written in UTC.
+    pub date: i64,
+    /// The `Message-ID` without angle brackets; see [`new_message_id`].
+    pub message_id: String,
+    /// Ask for a read receipt (RFC 8098), sent to `from`.
+    pub request_receipt: bool,
+    /// The value of an `Autocrypt` header (Autocrypt Level 1), folded or
+    /// not, as [`Crypto::autocrypt_header`](crate::Crypto::autocrypt_header)
+    /// makes it.
+    pub autocrypt: Option<String>,
+}
+
+/// A file of an [`Outgoing`] message.
+#[derive(Debug, Clone)]
+pub struct File<'a> {
+    /// The file name the recipient sees.
+    pub name: String,
+    /// `type/subtype`; guessed from `name` when empty or malformed.
+    pub mime_type: String,
+    /// The `Content-ID` without angle brackets. With an HTML body the file
+    /// is an inline part the HTML names by `cid:`; without one it is sent as
+    /// an attachment. An id with non-ASCII characters cannot go in a 7-bit
+    /// header: its file is sent as an attachment too.
+    pub content_id: Option<String>,
+    pub data: &'a [u8],
+}
+
+/// The message an [`Outgoing`] message answers: what its threading headers
+/// come from (RFC 5322 section 3.6.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reply {
+    /// Its `Message-ID`, without angle brackets.
+    pub message_id: String,
+    /// Its `In-Reply-To` ids.
+    pub in_reply_to: Vec<String>,
+    /// Its `References` ids, oldest first.
+    pub references: Vec<String>,
+}
+
+impl Reply {
+    /// The ids of the answer's `References`: the parent's own, else its
+    /// single `In-Reply-To`, then the parent's id, capped at
+    /// [`MAX_REFERENCES`] by dropping from the middle.
+    pub fn references(&self) -> Vec<String> {
+        let parent = clean_id(&self.message_id);
+        let mut ids: Vec<String> = if self.references.is_empty() {
+            match self.in_reply_to.as_slice() {
+                [only] => vec![only.clone()],
+                _ => Vec::new(),
+            }
+        } else {
+            self.references.clone()
+        };
+        ids = ids
+            .iter()
+            .map(|id| clean_id(id))
+            .filter(|id| !id.is_empty() && *id != parent)
+            .collect();
+        ids.dedup();
+        if !parent.is_empty() {
+            ids.push(parent);
+        }
+        if ids.len() > MAX_REFERENCES {
+            let tail = ids.split_off(ids.len() - (MAX_REFERENCES - 1));
+            ids.truncate(1);
+            ids.extend(tail);
+        }
+        ids
+    }
+}
+
+/// A fresh `Message-ID` (without angle brackets) in the domain of
+/// `address`: 128 random bits in hex, `@` the domain.
+pub fn new_message_id(address: &str) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let domain: String = address
+        .rsplit_once('@')
+        .map_or("", |(_, domain)| domain)
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-'))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let domain = if domain.is_empty() {
+        "localhost"
+    } else {
+        &domain
+    };
+    // `RandomState` keys come from the operating system's randomness and
+    // differ per instance; the counter keeps two ids of one instant apart.
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let high = RandomState::new().hash_one(count);
+    let low = RandomState::new().hash_one(high ^ count);
+    format!("{high:016x}{low:016x}@{domain}")
+}
+
+/// The message as it goes over the wire: no `Bcc` header.
+pub fn build(outgoing: &Outgoing<'_>) -> Vec<u8> {
+    render(outgoing, false)
+}
+
+/// The message as the sender keeps it: [`build`] plus a `Bcc` header, so the
+/// stored copy shows who was copied blindly.
+pub fn build_copy(outgoing: &Outgoing<'_>) -> Vec<u8> {
+    render(outgoing, true)
+}
+
+/// The top-level header fields of the message [`build`] writes, up to and
+/// including `MIME-Version`, each ended by CRLF; see the
+/// [module docs](self).
+pub fn headers(outgoing: &Outgoing<'_>) -> Vec<u8> {
+    let mut out = Vec::new();
+    top(outgoing, false)
+        .body(MimePart::raw(Vec::<u8>::new()))
+        .serialize(&mut out);
+    out
+}
+
+/// The MIME entity of the message: its content with its own `Content-*`
+/// header fields and no other; see the [module docs](self).
+pub fn inner_entity(outgoing: &Outgoing<'_>) -> Vec<u8> {
+    let mut out = Vec::new();
+    MessageBuilder::new()
+        .body(content(outgoing))
+        .serialize_body(&mut out);
+    out
+}
+
+/// The message made of top-level `headers` (as [`headers`] writes them) and
+/// an `entity`, which may be [`inner_entity`] or what a crypto layer made of
+/// it.
+pub fn wrap(headers: &[u8], entity: &[u8]) -> Vec<u8> {
+    let mut message = Vec::with_capacity(headers.len() + entity.len());
+    message.extend_from_slice(headers);
+    message.extend_from_slice(entity);
+    message
+}
+
+/// Where the message goes: every `To`, `Cc` and `Bcc` address once, the
+/// first spelling kept; addresses are the same when they differ in case
+/// only.
+pub fn envelope(outgoing: &Outgoing<'_>) -> Envelope {
+    let mut seen = HashSet::new();
+    let recipients = outgoing
+        .to
+        .iter()
+        .chain(&outgoing.cc)
+        .chain(&outgoing.bcc)
+        .map(|mailbox| bare(&mailbox.address))
+        .filter(|address| !address.is_empty() && seen.insert(address.to_lowercase()))
+        .map(Cow::into_owned)
+        .collect();
+    Envelope::new(bare(&outgoing.from.address).into_owned(), recipients)
+}
+
+/// The `type/subtype` for a file name, by its extension; `application/octet-stream`
+/// when the extension is not known.
+pub fn mime_type_for(name: &str) -> &'static str {
+    let Some((_, extension)) = name.rsplit_once('.') else {
+        return OCTET_STREAM;
+    };
+    MIME_TYPES
+        .iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(extension))
+        .map_or(OCTET_STREAM, |(_, mime_type)| mime_type)
+}
+
+const OCTET_STREAM: &str = "application/octet-stream";
+
+const MIME_TYPES: &[(&str, &str)] = &[
+    ("txt", "text/plain"),
+    ("text", "text/plain"),
+    ("log", "text/plain"),
+    ("md", "text/markdown"),
+    ("html", "text/html"),
+    ("htm", "text/html"),
+    ("css", "text/css"),
+    ("csv", "text/csv"),
+    ("ics", "text/calendar"),
+    ("vcf", "text/vcard"),
+    ("js", "text/javascript"),
+    ("json", "application/json"),
+    ("xml", "application/xml"),
+    ("pdf", "application/pdf"),
+    ("zip", "application/zip"),
+    ("gz", "application/gzip"),
+    ("tar", "application/x-tar"),
+    ("7z", "application/x-7z-compressed"),
+    ("rar", "application/vnd.rar"),
+    ("rtf", "application/rtf"),
+    ("eml", "message/rfc822"),
+    ("epub", "application/epub+zip"),
+    ("doc", "application/msword"),
+    (
+        "docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ),
+    ("xls", "application/vnd.ms-excel"),
+    (
+        "xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ),
+    ("ppt", "application/vnd.ms-powerpoint"),
+    (
+        "pptx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ),
+    ("odt", "application/vnd.oasis.opendocument.text"),
+    ("ods", "application/vnd.oasis.opendocument.spreadsheet"),
+    ("odp", "application/vnd.oasis.opendocument.presentation"),
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("jpeg", "image/jpeg"),
+    ("gif", "image/gif"),
+    ("webp", "image/webp"),
+    ("avif", "image/avif"),
+    ("heic", "image/heic"),
+    ("bmp", "image/bmp"),
+    ("ico", "image/vnd.microsoft.icon"),
+    ("tif", "image/tiff"),
+    ("tiff", "image/tiff"),
+    ("svg", "image/svg+xml"),
+    ("mp3", "audio/mpeg"),
+    ("m4a", "audio/mp4"),
+    ("wav", "audio/wav"),
+    ("ogg", "audio/ogg"),
+    ("flac", "audio/flac"),
+    ("mp4", "video/mp4"),
+    ("mov", "video/quicktime"),
+    ("webm", "video/webm"),
+    ("avi", "video/x-msvideo"),
+    ("mkv", "video/x-matroska"),
+];
+
+/// The read receipt of a message: what an MDN says (RFC 8098).
+#[derive(Debug, Clone)]
+pub struct Receipt {
+    /// Who displayed the message: the account's address. It is the MDN's
+    /// `From` and its `Final-Recipient`.
+    pub from: Correspondent,
+    /// Who asked for the receipt: the first address of the message's
+    /// `Disposition-Notification-To`.
+    pub to: Correspondent,
+    /// The subject of the message that was displayed.
+    pub subject: String,
+    /// Its `Message-ID`, without angle brackets.
+    pub original_message_id: Option<String>,
+    /// Its `Original-Recipient` header, as sent (`rfc822;a@example.com`).
+    pub original_recipient: Option<String>,
+    /// What to report as the program that sent the receipt (RFC 8098
+    /// `Reporting-UA`), or `None` to say nothing.
+    pub reporting_ua: Option<String>,
+    /// The `Date` of the receipt, seconds since the Unix epoch.
+    pub date: i64,
+    /// The receipt's own `Message-ID`, without angle brackets; see
+    /// [`new_message_id`].
+    pub message_id: String,
+}
+
+impl Receipt {
+    /// The envelope the receipt goes out with: the receipt's address as the
+    /// sender, as a submission server (RFC 6409) takes no other, and the
+    /// requester as the one recipient.
+    pub fn envelope(&self) -> Envelope {
+        Envelope::new(
+            bare(&self.from.address).into_owned(),
+            vec![bare(&self.to.address).into_owned()],
+        )
+    }
+}
+
+/// The receipt as an MDN message: `multipart/report` with a note for the
+/// reader and a `message/disposition-notification` that says the message was
+/// displayed after the reader chose to send it (`manual-action`,
+/// `MDN-sent-manually`). The original message is not returned.
+pub fn receipt(mdn: &Receipt) -> Vec<u8> {
+    let subject = line(&mdn.subject);
+    let note = format!(
+        "The message \"{subject}\" that you sent to {} was displayed on the recipient's screen.\r\n\
+         This is no guarantee that the message has been read or understood.\r\n",
+        bare(&mdn.from.address),
+    );
+    // RFC 8098 asks for 7-bit fields: what is not ASCII stays out.
+    let mut fields = String::new();
+    if let Some(agent) = &mdn.reporting_ua {
+        push_field(&mut fields, "Reporting-UA", agent);
+    }
+    if let Some(original) = &mdn.original_recipient {
+        push_field(&mut fields, "Original-Recipient", original);
+    }
+    push_field(
+        &mut fields,
+        "Final-Recipient",
+        &format!("rfc822;{}", bare(&mdn.from.address)),
+    );
+    if let Some(id) = mdn
+        .original_message_id
+        .as_deref()
+        .map(clean_id)
+        .filter(|id| !id.is_empty())
+    {
+        push_field(&mut fields, "Original-Message-ID", &format!("<{id}>"));
+    }
+    fields.push_str("Disposition: manual-action/MDN-sent-manually; displayed");
+
+    let report = MimePart::new(
+        ContentType::new("multipart/report").attribute("report-type", "disposition-notification"),
+        vec![
+            MimePart::new("text/plain", note),
+            MimePart::raw(format!(
+                "Content-Type: message/disposition-notification\r\n\r\n{fields}"
+            )),
+        ],
+    );
+    let mut builder = MessageBuilder::new()
+        .date(Date::new(mdn.date))
+        .header("From", mailbox(&mdn.from))
+        .header("To", mailbox(&mdn.to))
+        .header("Subject", Text::new(format!("Read: {subject}")))
+        .header("Message-ID", MessageId::new(clean_id(&mdn.message_id)));
+    if let Some(id) = mdn
+        .original_message_id
+        .as_deref()
+        .map(clean_id)
+        .filter(|id| !id.is_empty())
+    {
+        builder = builder
+            .header("In-Reply-To", MessageId::new(id.clone()))
+            .header("References", MessageId::new(id));
+    }
+    let mut out = Vec::new();
+    builder.body(report).serialize(&mut out);
+    out
+}
+
+/// Appends `name: value` with the value's non-ASCII and control characters
+/// dropped.
+fn push_field(fields: &mut String, name: &str, value: &str) {
+    fields.push_str(name);
+    fields.push_str(": ");
+    fields.extend(
+        value
+            .chars()
+            .filter(|ch| ch.is_ascii_graphic() || *ch == ' '),
+    );
+    fields.push_str("\r\n");
+}
+
+fn render(outgoing: &Outgoing<'_>, with_bcc: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    top(outgoing, with_bcc)
+        .body(content(outgoing))
+        .serialize(&mut out);
+    out
+}
+
+/// The builder with every top-level header field of `outgoing`.
+fn top<'b>(outgoing: &'b Outgoing<'_>, with_bcc: bool) -> MessageBuilder<'b> {
+    let mut builder = MessageBuilder::new()
+        .date(Date::new(outgoing.date))
+        .header("From", mailbox(&outgoing.from));
+    if let Some(reply_to) = &outgoing.reply_to {
+        builder = builder.header("Reply-To", mailbox(reply_to));
+    }
+    builder = with_list(builder, "To", &outgoing.to);
+    builder = with_list(builder, "Cc", &outgoing.cc);
+    if with_bcc {
+        builder = with_list(builder, "Bcc", &outgoing.bcc);
+    }
+    builder = builder
+        .header("Subject", Text::new(line(&outgoing.subject)))
+        .header("Message-ID", MessageId::new(clean_id(&outgoing.message_id)));
+    if let Some(reply) = &outgoing.reply {
+        let parent = clean_id(&reply.message_id);
+        if !parent.is_empty() {
+            builder = builder
+                .header("In-Reply-To", MessageId::new(parent))
+                .header(
+                    "References",
+                    MessageId::new_list(reply.references().into_iter()),
+                );
+        }
+    }
+    if outgoing.request_receipt {
+        builder = builder.header("Disposition-Notification-To", mailbox(&outgoing.from));
+    }
+    if let Some(autocrypt) = &outgoing.autocrypt {
+        // The header writer folds at the spaces; a fold the caller made is
+        // kept as one.
+        let unfolded: String = autocrypt
+            .chars()
+            .filter(|ch| !matches!(ch, '\r' | '\n'))
+            .collect();
+        builder = builder.header("Autocrypt", Raw::new(unfolded.trim().to_owned()));
+    }
+    builder
+}
+
+/// `builder` with the address header `name`, unless `list` is empty.
+fn with_list<'b>(
+    builder: MessageBuilder<'b>,
+    name: &'static str,
+    list: &'b [Correspondent],
+) -> MessageBuilder<'b> {
+    if list.is_empty() {
+        builder
+    } else {
+        builder.header(name, Address::new_list(list.iter().map(mailbox).collect()))
+    }
+}
+
+/// The body of `outgoing` as one MIME entity: `multipart/mixed` around
+/// `multipart/related` around `multipart/alternative`, each only when the
+/// message needs it.
+fn content<'b>(outgoing: &'b Outgoing<'_>) -> MimePart<'b> {
+    let text = outgoing
+        .text
+        .as_deref()
+        .map(|text| MimePart::new("text/plain", Cow::Borrowed(text)));
+    let html = outgoing
+        .html
+        .as_deref()
+        .map(|html| MimePart::new("text/html", Cow::Borrowed(html)));
+    let has_html = html.is_some();
+    let (inline, attached): (Vec<&File<'_>>, Vec<&File<'_>>) =
+        outgoing.files.iter().partition(|file| {
+            has_html
+                && file
+                    .content_id
+                    .as_deref()
+                    .is_some_and(|id| !clean_id(id).is_empty())
+        });
+
+    let (mut main, main_type) = match (text, html) {
+        (Some(text), Some(html)) => (
+            Some(MimePart::new("multipart/alternative", vec![text, html])),
+            "multipart/alternative",
+        ),
+        (Some(text), None) => (Some(text), "text/plain"),
+        (None, Some(html)) => (Some(html), "text/html"),
+        (None, None) => (None, ""),
+    };
+    if !inline.is_empty() {
+        let mut parts: Vec<MimePart<'b>> = main.into_iter().collect();
+        parts.extend(inline.into_iter().map(|file| file_part(file, true)));
+        main = Some(MimePart::new(
+            ContentType::new("multipart/related").attribute("type", main_type),
+            parts,
+        ));
+    }
+    if attached.is_empty() {
+        return main.unwrap_or_else(|| MimePart::new("text/plain", ""));
+    }
+    let mut parts: Vec<MimePart<'b>> = main.into_iter().collect();
+    parts.extend(attached.into_iter().map(|file| file_part(file, false)));
+    MimePart::new("multipart/mixed", parts)
+}
+
+/// A file as a part: base64, or text when it is text, with its name in
+/// `Content-Disposition`.
+fn file_part<'b>(file: &'b File<'_>, inline: bool) -> MimePart<'b> {
+    let declared = file.mime_type.trim();
+    let mime_type = if is_mime_type(declared) {
+        Cow::Borrowed(declared)
+    } else {
+        Cow::Borrowed(mime_type_for(&file.name))
+    };
+    let mut content_type = ContentType::new(mime_type);
+    if content_type
+        .c_type
+        .to_ascii_lowercase()
+        .starts_with("text/")
+        && std::str::from_utf8(file.data).is_ok()
+    {
+        content_type = content_type.attribute("charset", "utf-8");
+    }
+    let part = MimePart::new(content_type, BodyPart::Binary(Cow::Borrowed(file.data)));
+    let disposition = ContentType::new(if inline { "inline" } else { "attachment" });
+    let name = line(&file.name);
+    let disposition = if name.trim().is_empty() {
+        disposition
+    } else {
+        disposition.attribute("filename", name)
+    };
+    let part = part.header("Content-Disposition", disposition);
+    match file.content_id.as_deref().map(clean_id) {
+        Some(id) if inline && !id.is_empty() => part.cid(id),
+        _ => part,
+    }
+}
+
+/// Whether `text` is `type/subtype` with token characters only.
+fn is_mime_type(text: &str) -> bool {
+    text.split_once('/').is_some_and(|(kind, subtype)| {
+        !kind.is_empty()
+            && !subtype.is_empty()
+            && kind.chars().all(is_token_char)
+            && subtype.chars().all(is_token_char)
+    })
+}
+
+/// A mailbox for a header: a name that is one line, an address with no
+/// white space, control characters or angle brackets.
+fn mailbox(mailbox: &Correspondent) -> Address<'_> {
+    Address::new_address(
+        mailbox
+            .name
+            .as_deref()
+            .map(line)
+            .filter(|name| !name.trim().is_empty()),
+        bare(&mailbox.address),
+    )
+}
+
+/// `text` with each run of line breaks and other control characters turned
+/// to one space.
+fn line(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(char::is_control) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut in_run = false;
+    for ch in text.chars() {
+        if ch.is_control() {
+            if !in_run {
+                out.push(' ');
+            }
+            in_run = true;
+        } else {
+            out.push(ch);
+            in_run = false;
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// An address as the envelope and the headers carry it: trimmed, with no
+/// white space, control characters or angle brackets in it.
+fn bare(address: &str) -> Cow<'_, str> {
+    let address = address.trim();
+    let unfit = |ch: char| ch.is_control() || ch.is_whitespace() || matches!(ch, '<' | '>');
+    if address.chars().any(unfit) {
+        Cow::Owned(address.chars().filter(|ch| !unfit(*ch)).collect())
+    } else {
+        Cow::Borrowed(address)
+    }
+}
+
+/// A message or content id without angle brackets, white space or control
+/// characters; empty when it has non-ASCII characters, which a 7-bit header
+/// cannot carry.
+fn clean_id(id: &str) -> String {
+    if !id.is_ascii() {
+        return String::new();
+    }
+    id.chars()
+        .filter(|ch| !ch.is_control() && !ch.is_whitespace() && !matches!(ch, '<' | '>'))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use fluxmail_proto::{MessageId, PartId};
+    use mail_parser::{MessageParser, PartKind};
+
+    use super::*;
+    use crate::parse;
+
+    fn mailbox(name: Option<&str>, address: &str) -> Correspondent {
+        Correspondent {
+            name: name.map(str::to_owned),
+            address: address.to_owned(),
+        }
+    }
+
+    fn draft<'a>() -> Outgoing<'a> {
+        Outgoing {
+            from: mailbox(Some("Ada Lovelace"), "ada@example.com"),
+            reply_to: None,
+            to: vec![mailbox(Some("Bob"), "bob@example.org")],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Hello".to_owned(),
+            text: Some("Plain words.".to_owned()),
+            html: None,
+            files: Vec::new(),
+            reply: None,
+            // 2025-12-01 08:30:00 UTC.
+            date: 1_764_577_800,
+            message_id: "id1@example.com".to_owned(),
+            request_receipt: false,
+            autocrypt: None,
+        }
+    }
+
+    fn file<'a>(name: &str, mime_type: &str, content_id: Option<&str>, data: &'a [u8]) -> File<'a> {
+        File {
+            name: name.to_owned(),
+            mime_type: mime_type.to_owned(),
+            content_id: content_id.map(str::to_owned),
+            data,
+        }
+    }
+
+    /// The shape of a message's MIME tree: `multipart/mixed(text/plain,image/png)`.
+    fn shape(raw: &[u8]) -> String {
+        fn walk(part: mail_parser::MessagePart<'_>) -> String {
+            let kind = part.content_type().map_or_else(
+                || "text/plain".to_owned(),
+                |content_type| {
+                    format!(
+                        "{}/{}",
+                        content_type.ctype(),
+                        content_type.subtype().unwrap_or_default()
+                    )
+                },
+            );
+            if part.is_multipart() {
+                let children: Vec<String> = part.children().map(walk).collect();
+                format!("{kind}({})", children.join(","))
+            } else {
+                kind
+            }
+        }
+        let message = MessageParser::default().parse(raw).unwrap();
+        walk(message.root().root_part())
+    }
+
+    fn header_block(raw: &[u8]) -> String {
+        let end = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map_or(raw.len(), |at| at + 2);
+        String::from_utf8_lossy(&raw[..end]).into_owned()
+    }
+
+    fn assert_seven_bit(raw: &[u8]) {
+        assert_eq!(
+            raw.iter().position(|byte| !byte.is_ascii()),
+            None,
+            "non-ASCII byte"
+        );
+        let mut line_start = 0;
+        for (at, byte) in raw.iter().enumerate() {
+            match byte {
+                b'\n' => {
+                    assert!(at > 0 && raw[at - 1] == b'\r', "bare LF at {at}");
+                    assert!(
+                        at - line_start <= 998,
+                        "line over 998 octets at {line_start}"
+                    );
+                    line_start = at + 1;
+                }
+                b'\r' => assert_eq!(raw.get(at + 1), Some(&b'\n'), "bare CR at {at}"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn built_message_round_trips_through_the_parser() {
+        let png: Vec<u8> = (0..=255).collect();
+        let pdf = vec![0x25, 0x50, 0x44, 0x46, 0x00, 0xff, 0xfe, 0x0d, 0x0a, 0x0a];
+        let mut draft = draft();
+        draft.reply_to = Some(mailbox(None, "replies@example.com"));
+        draft
+            .to
+            .push(mailbox(Some("Zoë Müller"), "zoe@example.net"));
+        draft.cc = vec![mailbox(Some("Eve"), "eve@example.com")];
+        draft.bcc = vec![mailbox(None, "hidden@example.com")];
+        draft.subject = "Grüße aus 北京: the report".to_owned();
+        draft.text = Some("Hello,\nthis is the plain part with café.\n".to_owned());
+        draft.html = Some("<p>Hello <img src=\"cid:logo@x\"> café</p>".to_owned());
+        draft.files = vec![
+            file("logo.png", "image/png", Some("logo@x"), &png),
+            file("报告 final (1).pdf", "", None, &pdf),
+        ];
+        draft.reply = Some(Reply {
+            message_id: "parent@example.org".to_owned(),
+            in_reply_to: vec!["grand@example.org".to_owned()],
+            references: vec![
+                "root@example.org".to_owned(),
+                "grand@example.org".to_owned(),
+            ],
+        });
+        draft.request_receipt = true;
+        draft.autocrypt = Some(
+            "addr=ada@example.com; prefer-encrypt=mutual;\r\n keydata=AAAAAAAAAAAAAAAA\r\n BBBBBBBBBBBBBBBB".to_owned(),
+        );
+
+        let raw = build(&draft);
+        assert_seven_bit(&raw);
+
+        let listing = parse::listing(&raw);
+        assert_eq!(listing.subject, "Grüße aus 北京: the report");
+        assert_eq!(
+            listing.from,
+            Some(mailbox(Some("Ada Lovelace"), "ada@example.com"))
+        );
+        assert_eq!(
+            listing.to,
+            vec![
+                mailbox(Some("Bob"), "bob@example.org"),
+                mailbox(Some("Zoë Müller"), "zoe@example.net"),
+            ]
+        );
+        assert_eq!(listing.cc, vec![mailbox(Some("Eve"), "eve@example.com")]);
+        assert_eq!(listing.date, Some(1_764_577_800));
+        assert_eq!(listing.message_id.as_deref(), Some("id1@example.com"));
+        assert_eq!(listing.in_reply_to, vec!["parent@example.org"]);
+        assert_eq!(
+            listing.references,
+            vec![
+                "root@example.org",
+                "grand@example.org",
+                "parent@example.org"
+            ]
+        );
+        assert_eq!(
+            listing.receipt_to,
+            Some(mailbox(Some("Ada Lovelace"), "ada@example.com"))
+        );
+        assert_eq!(
+            listing.autocrypt.as_deref(),
+            Some(
+                "addr=ada@example.com; prefer-encrypt=mutual; keydata=AAAAAAAAAAAAAAAA BBBBBBBBBBBBBBBB"
+            )
+        );
+        assert!(
+            listing.has_attachments,
+            "the top-level type is multipart/mixed"
+        );
+
+        let headers = header_block(&raw);
+        assert!(!headers.contains("Bcc"), "{headers}");
+        assert!(!headers.contains("User-Agent") && !headers.contains("X-Mailer"));
+        assert!(headers.contains("MIME-Version: 1.0\r\n"));
+        assert!(
+            headers.contains("Date: Mon, 1 Dec 2025 08:30:00 +0000\r\n"),
+            "{headers}"
+        );
+        assert!(
+            headers.contains("Reply-To: <replies@example.com>\r\n"),
+            "{headers}"
+        );
+
+        let body = parse::body(MessageId::new(1), &raw);
+        assert_eq!(
+            body.text.as_deref().map(|text| text.replace("\r\n", "\n")),
+            Some("Hello,\nthis is the plain part with café.\n".to_owned())
+        );
+        assert!(body.html.as_deref().unwrap().contains("cid:logo@x"));
+        assert!(body.html.as_deref().unwrap().contains("café"));
+        assert_eq!(body.reply_to, vec![mailbox(None, "replies@example.com")]);
+        assert_eq!(body.cc, listing.cc);
+        assert_eq!(body.bcc, Vec::new());
+        assert_eq!(body.attachments.len(), 2);
+        let image = &body.attachments[0];
+        assert_eq!(image.part, PartId("1.2".to_owned()));
+        assert_eq!(image.name.as_deref(), Some("logo.png"));
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(image.content_id.as_deref(), Some("logo@x"));
+        assert!(image.inline);
+        assert_eq!(image.size, 256);
+        let document = &body.attachments[1];
+        assert_eq!(document.part, PartId("2".to_owned()));
+        assert_eq!(document.name.as_deref(), Some("报告 final (1).pdf"));
+        assert_eq!(document.mime_type, "application/pdf");
+        assert!(!document.inline);
+        assert_eq!(document.size, 10);
+        // The bytes come back as they went in.
+        assert_eq!(parse::part(&raw, &image.part), Some(png.clone()));
+        assert_eq!(parse::part(&raw, &document.part), Some(pdf.clone()));
+        assert!(parse::has_files(&body.attachments));
+
+        // The sender's copy shows the blind recipients; the wire form does not.
+        let copy = build_copy(&draft);
+        assert!(header_block(&copy).contains("Bcc: <hidden@example.com>"));
+        assert_eq!(
+            parse::body(MessageId::new(1), &copy).bcc,
+            vec![mailbox(None, "hidden@example.com")]
+        );
+        assert_seven_bit(&copy);
+    }
+
+    #[test]
+    fn structure_is_only_as_deep_as_needed() {
+        let data = b"data";
+        let shape_of = |text: Option<&str>, html: Option<&str>, files: Vec<File<'_>>| {
+            let mut draft = draft();
+            draft.text = text.map(str::to_owned);
+            draft.html = html.map(str::to_owned);
+            draft.files = files;
+            shape(&build(&draft))
+        };
+        let attached = || file("a.pdf", "application/pdf", None, data);
+        let inline = || file("p.png", "image/png", Some("p"), data);
+
+        assert_eq!(shape_of(Some("t"), None, vec![]), "text/plain");
+        assert_eq!(shape_of(None, Some("<p>h</p>"), vec![]), "text/html");
+        assert_eq!(
+            shape_of(Some("t"), Some("<p>h</p>"), vec![]),
+            "multipart/alternative(text/plain,text/html)"
+        );
+        assert_eq!(
+            shape_of(Some("t"), None, vec![attached()]),
+            "multipart/mixed(text/plain,application/pdf)"
+        );
+        assert_eq!(
+            shape_of(None, None, vec![attached()]),
+            "multipart/mixed(application/pdf)"
+        );
+        assert_eq!(
+            shape_of(Some("t"), Some("<p>h</p>"), vec![inline()]),
+            "multipart/related(multipart/alternative(text/plain,text/html),image/png)"
+        );
+        assert_eq!(
+            shape_of(None, Some("<p>h</p>"), vec![inline()]),
+            "multipart/related(text/html,image/png)"
+        );
+        assert_eq!(
+            shape_of(Some("t"), Some("<p>h</p>"), vec![inline(), attached()]),
+            "multipart/mixed(multipart/related(multipart/alternative(text/plain,text/html),image/png),application/pdf)"
+        );
+        assert_eq!(
+            shape_of(None, Some("<p>h</p>"), vec![attached(), attached()]),
+            "multipart/mixed(text/html,application/pdf,application/pdf)"
+        );
+        // Without an HTML body nothing can name an image: it is a file.
+        assert_eq!(
+            shape_of(Some("t"), None, vec![inline()]),
+            "multipart/mixed(text/plain,image/png)"
+        );
+        // Nothing at all is still a message.
+        assert_eq!(shape_of(None, None, vec![]), "text/plain");
+        assert_eq!(
+            parse::body(MessageId::new(1), &{
+                let mut empty = draft();
+                empty.text = None;
+                build(&empty)
+            })
+            .text,
+            None
+        );
+    }
+
+    #[test]
+    fn related_names_its_root_type() {
+        let mut draft = draft();
+        draft.text = None;
+        draft.html = Some("<p>h</p>".to_owned());
+        draft.files = vec![file("p.png", "image/png", Some("p"), b"x")];
+        let raw = build(&draft);
+        let message = MessageParser::default().parse(&raw[..]).unwrap();
+        let root = message.root().root_part();
+        assert_eq!(
+            root.content_type().unwrap().attribute("type"),
+            Some("text/html")
+        );
+    }
+
+    #[test]
+    fn output_is_seven_bit_clean() {
+        let long_line = "wörd ".repeat(2000);
+        let cjk = "你好,世界。".repeat(300);
+        let bytes: Vec<u8> = (0..=255).cycle().take(5000).collect();
+        let mut draft = draft();
+        draft.from = mailbox(Some("Ünïcode Sender"), "ada@example.com");
+        draft.to = vec![mailbox(Some("日本語 名前"), "bob@example.org")];
+        draft.subject = format!("Überschrift {}", "ñ".repeat(100));
+        draft.text = Some(format!("{long_line}\n{cjk}\nbare\nlf\n\ttab \u{a0}nbsp"));
+        draft.html = Some(format!("<p>{cjk}</p>\n<p>{long_line}</p>"));
+        draft.files = vec![
+            file(
+                "naïve résumé.txt",
+                "text/plain",
+                None,
+                "caf\u{e9}\ntext\n".as_bytes(),
+            ),
+            file("binary.bin", "", None, &bytes),
+            file("ünï.png", "image/png", Some("ç@x"), b"png"),
+        ];
+
+        let raw = build(&draft);
+        assert_seven_bit(&raw);
+        assert!(
+            raw.split(|byte| *byte == b'\n')
+                .all(|line| line.len() <= 999),
+            "folded and encoded to stay under the line limit"
+        );
+
+        // Nothing was lost.
+        let listing = parse::listing(&raw);
+        assert_eq!(listing.subject, draft.subject);
+        assert_eq!(listing.to[0].name.as_deref(), Some("日本語 名前"));
+        assert_eq!(
+            listing.from.and_then(|from| from.name).as_deref(),
+            Some("Ünïcode Sender")
+        );
+        let body = parse::body(MessageId::new(1), &raw);
+        let text = body.text.unwrap().replace("\r\n", "\n");
+        assert_eq!(text, draft.text.clone().unwrap());
+        assert!(body.html.unwrap().replace("\r\n", "\n").contains(&cjk));
+        let names: Vec<_> = body
+            .attachments
+            .iter()
+            .map(|a| a.name.clone().unwrap())
+            .collect();
+        // The png's id has a non-ASCII character: no `Content-ID` can name it,
+        // so it is a plain attachment, in the order given.
+        assert_eq!(names, vec!["naïve résumé.txt", "binary.bin", "ünï.png"]);
+        assert!(!String::from_utf8_lossy(&raw).contains("Content-ID"));
+        let binary = body
+            .attachments
+            .iter()
+            .find(|a| a.name.as_deref() == Some("binary.bin"))
+            .unwrap();
+        assert_eq!(parse::part(&raw, &binary.part), Some(bytes));
+        // A text file keeps its charset.
+        let note = body
+            .attachments
+            .iter()
+            .find(|a| a.name.as_deref() == Some("naïve résumé.txt"))
+            .unwrap();
+        assert_eq!(note.mime_type, "text/plain");
+        assert_eq!(
+            parse::part(&raw, &note.part)
+                .map(|bytes| String::from_utf8(bytes).unwrap().replace("\r\n", "\n")),
+            Some("café\ntext\n".to_owned())
+        );
+        assert!(
+            header_block(&raw).contains("charset")
+                || String::from_utf8_lossy(&raw).contains("charset=\"utf-8\"")
+        );
+    }
+
+    #[test]
+    fn plain_ascii_goes_as_7bit_and_files_as_base64() {
+        let mut draft = draft();
+        draft.files = vec![file(
+            "a.bin",
+            "application/octet-stream",
+            None,
+            &[0, 1, 2, 255],
+        )];
+        let raw = String::from_utf8(build(&draft)).unwrap();
+        assert!(!raw.contains("8bit") && !raw.contains("binary"));
+        assert!(raw.contains("Content-Transfer-Encoding: base64"));
+        assert!(raw.contains("AAEC/w=="));
+        let plain = String::from_utf8(build(&Outgoing {
+            files: Vec::new(),
+            ..draft
+        }))
+        .unwrap();
+        assert!(plain.contains("Plain words."), "{plain}");
+        assert!(
+            plain.contains("Content-Type: text/plain; charset=\"utf-8\"")
+                || plain.contains("Content-Type: text/plain; charset=utf-8"),
+            "{plain}"
+        );
+    }
+
+    #[test]
+    fn references_keep_the_first_and_the_newest_ids() {
+        let ids: Vec<String> = (0..30).map(|n| format!("m{n}@example.org")).collect();
+        let reply = Reply {
+            message_id: "<parent@example.org>".to_owned(),
+            in_reply_to: vec![ids[29].clone()],
+            references: ids.clone(),
+        };
+        let references = reply.references();
+        assert_eq!(references.len(), MAX_REFERENCES);
+        assert_eq!(references[0], "m0@example.org");
+        assert_eq!(references[1], "m12@example.org");
+        assert_eq!(references[MAX_REFERENCES - 2], "m29@example.org");
+        assert_eq!(references[MAX_REFERENCES - 1], "parent@example.org");
+
+        // Through the header.
+        let mut draft = draft();
+        draft.reply = Some(reply);
+        let listing = parse::listing(&build(&draft));
+        assert_eq!(listing.references, references);
+        assert_eq!(listing.in_reply_to, vec!["parent@example.org"]);
+
+        // At the limit nothing is dropped.
+        let exact = Reply {
+            message_id: "p@x".to_owned(),
+            references: ids[..MAX_REFERENCES - 1].to_vec(),
+            ..Reply::default()
+        };
+        assert_eq!(exact.references().len(), MAX_REFERENCES);
+        assert_eq!(
+            exact.references()[..MAX_REFERENCES - 1],
+            ids[..MAX_REFERENCES - 1]
+        );
+    }
+
+    #[test]
+    fn references_start_from_the_single_in_reply_to_when_the_parent_has_none() {
+        let reply = |in_reply_to: &[&str], references: &[&str], message_id: &str| {
+            Reply {
+                message_id: message_id.to_owned(),
+                in_reply_to: in_reply_to.iter().map(|id| (*id).to_owned()).collect(),
+                references: references.iter().map(|id| (*id).to_owned()).collect(),
+            }
+            .references()
+        };
+
+        assert_eq!(reply(&["a@x"], &[], "b@x"), vec!["a@x", "b@x"]);
+        assert_eq!(reply(&["a@x", "c@x"], &[], "b@x"), vec!["b@x"]);
+        assert_eq!(reply(&[], &[], "b@x"), vec!["b@x"]);
+        // The parent's own id and repeats are not listed twice.
+        assert_eq!(
+            reply(&[], &["a@x", "b@x", "b@x"], "b@x"),
+            vec!["a@x", "b@x"]
+        );
+        assert_eq!(
+            reply(&[], &["a@x", "a@x", "c@x"], "b@x"),
+            vec!["a@x", "c@x", "b@x"]
+        );
+        // Brackets and white space do not reach the header.
+        assert_eq!(
+            reply(&[], &["<a@x>", " c@x \r\n"], "<b@x>"),
+            vec!["a@x", "c@x", "b@x"]
+        );
+        // No parent id, no threading headers.
+        let mut draft = draft();
+        draft.reply = Some(Reply::default());
+        let raw = build(&draft);
+        let listing = parse::listing(&raw);
+        assert!(listing.in_reply_to.is_empty() && listing.references.is_empty());
+    }
+
+    #[test]
+    fn headers_cannot_be_injected() {
+        let mut draft = draft();
+        draft.subject = "Hi\r\nBcc: evil@example.com".to_owned();
+        draft.from = mailbox(
+            Some("Ada\r\nBcc: evil@example.com"),
+            "ada@example.com>\r\nBcc: evil@example.com",
+        );
+        draft.to = vec![mailbox(None, "bob@example.org\r\nBcc: evil@example.com")];
+        draft.message_id = "x@example.com>\r\nBcc: evil@example.com".to_owned();
+        draft.files = vec![file(
+            "a\r\nBcc: evil@example.com.txt",
+            "text/plain\r\nBcc: evil@example.com",
+            None,
+            b"x",
+        )];
+
+        let raw = build(&draft);
+
+        let message = MessageParser::default().parse(&raw[..]).unwrap();
+        assert!(
+            message.root().headers().get("Bcc").is_none(),
+            "{}",
+            header_block(&raw)
+        );
+        assert_eq!(
+            envelope(&draft).recipients,
+            vec!["bob@example.orgBcc:evil@example.com"]
+        );
+        assert_eq!(envelope(&draft).from, "ada@example.comBcc:evil@example.com");
+    }
+
+    #[test]
+    fn envelope_lists_every_recipient_once() {
+        let mut draft = draft();
+        draft.to = vec![
+            mailbox(Some("A"), "A@Example.com"),
+            mailbox(None, "b@example.org"),
+        ];
+        draft.cc = vec![
+            mailbox(None, "a@example.COM"),
+            mailbox(None, " c@example.net "),
+        ];
+        draft.bcc = vec![
+            mailbox(None, "B@EXAMPLE.ORG"),
+            mailbox(None, "d@example.net"),
+            mailbox(None, "  "),
+            mailbox(None, "c@example.net"),
+        ];
+
+        let envelope = envelope(&draft);
+
+        assert_eq!(envelope.from, "ada@example.com");
+        assert_eq!(
+            envelope.recipients,
+            vec![
+                "A@Example.com",
+                "b@example.org",
+                "c@example.net",
+                "d@example.net"
+            ]
+        );
+        assert_eq!(envelope.dsn, None);
+    }
+
+    #[test]
+    fn entity_and_headers_recompose_into_the_message() {
+        let mut draft = draft();
+        draft.html = Some("<p>h</p>".to_owned());
+        draft.files = vec![file("a.pdf", "", None, b"%PDF")];
+        draft.bcc = vec![mailbox(None, "hidden@example.com")];
+        draft.request_receipt = true;
+
+        let top = headers(&draft);
+        let entity = inner_entity(&draft);
+
+        // The boundaries are random: compare what each side says apart from them.
+        let message = wrap(&top, &entity);
+        assert!(message.starts_with(&top) && message.ends_with(&entity));
+        assert_eq!(shape(&message), shape(&build(&draft)));
+        assert_eq!(
+            parse::listing(&message).message_id,
+            parse::listing(&build(&draft)).message_id
+        );
+        let top_text = String::from_utf8(top.clone()).unwrap();
+        assert!(top_text.starts_with("Date: "), "{top_text}");
+        assert!(top_text.ends_with("MIME-Version: 1.0\r\n"), "{top_text}");
+        assert!(!top_text.contains("Content-") && !top_text.contains("Bcc"));
+        assert!(top_text.contains("Disposition-Notification-To:"));
+        let entity_text = String::from_utf8(entity.clone()).unwrap();
+        assert!(
+            entity_text.starts_with("Content-Type: multipart/mixed;"),
+            "{entity_text}"
+        );
+        assert!(!entity_text.contains("Subject:") && !entity_text.contains("From:"));
+        // The entity parses as a message of its own.
+        assert_eq!(
+            shape(&entity),
+            "multipart/mixed(multipart/alternative(text/plain,text/html),application/pdf)"
+        );
+
+        // A protected entity goes back under the same headers.
+        let protected = b"Content-Type: multipart/signed; boundary=\"s\"; protocol=\"application/pgp-signature\"\r\n\r\n\
+            --s\r\nContent-Type: text/plain\r\n\r\nhi\r\n\
+            --s\r\nContent-Type: application/pgp-signature\r\n\r\nsig\r\n--s--\r\n";
+        let message = wrap(&top, protected);
+        assert!(message.starts_with(&top));
+        assert_eq!(
+            shape(&message),
+            "multipart/signed(text/plain,application/pgp-signature)"
+        );
+        assert_eq!(parse::listing(&message).subject, "Hello");
+    }
+
+    #[test]
+    fn message_ids_are_unique_and_in_the_senders_domain() {
+        let mut seen = HashSet::new();
+        for _ in 0..2000 {
+            let id = new_message_id("Ada@Mail.Example.com");
+            let (local, domain) = id.split_once('@').unwrap();
+            assert_eq!(domain, "mail.example.com");
+            assert_eq!(local.len(), 32);
+            assert!(local.chars().all(|ch| ch.is_ascii_hexdigit()));
+            assert!(seen.insert(id));
+        }
+        assert!(new_message_id("no-at-sign").ends_with("@localhost"));
+        assert!(new_message_id("a@<evil>\r\n").ends_with("@evil"));
+    }
+
+    #[test]
+    fn mime_types_come_from_the_extension_when_not_given() {
+        assert_eq!(mime_type_for("Report.PDF"), "application/pdf");
+        assert_eq!(mime_type_for("a.b.tar.gz"), "application/gzip");
+        assert_eq!(mime_type_for("photo.JPeg"), "image/jpeg");
+        assert_eq!(mime_type_for("noextension"), "application/octet-stream");
+        assert_eq!(mime_type_for("weird.zzz"), "application/octet-stream");
+        assert_eq!(mime_type_for(".hidden"), "application/octet-stream");
+
+        let mut draft = draft();
+        let data = b"x";
+        draft.files = vec![
+            file("a.pdf", "", None, data),
+            file("b.png", "   ", None, data),
+            file("c.png", "not a type", None, data),
+            file("d.png", "application/x-custom", None, data),
+            file("e.dat", "", None, data),
+        ];
+        let body = parse::body(MessageId::new(1), &build(&draft));
+        let types: Vec<_> = body
+            .attachments
+            .iter()
+            .map(|a| a.mime_type.as_str())
+            .collect();
+        assert_eq!(
+            types,
+            vec![
+                "application/pdf",
+                "image/png",
+                "image/png",
+                "application/x-custom",
+                "application/octet-stream"
+            ]
+        );
+    }
+
+    fn receipt_input() -> Receipt {
+        Receipt {
+            from: mailbox(Some("Bob"), "bob@example.org"),
+            to: mailbox(Some("Ada Lovelace"), "ada@example.com"),
+            subject: "Quarterly report".to_owned(),
+            original_message_id: Some("<orig@example.com>".to_owned()),
+            original_recipient: Some("rfc822;bob@example.org".to_owned()),
+            reporting_ua: Some("FluxMail".to_owned()),
+            date: 1_764_577_800,
+            message_id: "mdn1@example.org".to_owned(),
+        }
+    }
+
+    #[test]
+    fn receipt_is_a_disposition_notification_report() {
+        let raw = receipt(&receipt_input());
+        assert_seven_bit(&raw);
+
+        let message = MessageParser::default().parse(&raw[..]).unwrap();
+        let root = message.root().root_part();
+        let content_type = root.content_type().unwrap();
+        assert_eq!(content_type.ctype(), "multipart");
+        assert_eq!(content_type.subtype(), Some("report"));
+        assert_eq!(
+            content_type.attribute("report-type"),
+            Some("disposition-notification")
+        );
+        let parts: Vec<_> = root.children().collect();
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0].is_content_type("text", "plain"));
+        assert!(parts[1].is_content_type("message", "disposition-notification"));
+        // A human-readable note first.
+        let PartKind::Text = parts[0].kind() else {
+            panic!("not text")
+        };
+        let note = parts[0].text().unwrap();
+        assert!(
+            note.contains("Quarterly report") && note.contains("displayed"),
+            "{note}"
+        );
+        // The fields.
+        let fields = String::from_utf8(parts[1].decoded().into_owned()).unwrap();
+        let lines: Vec<&str> = fields.split("\r\n").collect();
+        assert_eq!(
+            lines,
+            vec![
+                "Reporting-UA: FluxMail",
+                "Original-Recipient: rfc822;bob@example.org",
+                "Final-Recipient: rfc822;bob@example.org",
+                "Original-Message-ID: <orig@example.com>",
+                "Disposition: manual-action/MDN-sent-manually; displayed",
+            ]
+        );
+
+        let listing = parse::listing(&raw);
+        assert_eq!(listing.from, Some(mailbox(Some("Bob"), "bob@example.org")));
+        assert_eq!(
+            listing.to,
+            vec![mailbox(Some("Ada Lovelace"), "ada@example.com")]
+        );
+        assert_eq!(listing.subject, "Read: Quarterly report");
+        assert_eq!(listing.date, Some(1_764_577_800));
+        assert_eq!(listing.message_id.as_deref(), Some("mdn1@example.org"));
+        assert_eq!(listing.in_reply_to, vec!["orig@example.com"]);
+        assert_eq!(listing.references, vec!["orig@example.com"]);
+        // An MDN never asks for an MDN (RFC 8098 section 3).
+        assert_eq!(listing.receipt_to, None);
+        assert!(!header_block(&raw).contains("Disposition-Notification-To"));
+    }
+
+    #[test]
+    fn receipt_leaves_out_what_it_does_not_know_and_stays_ascii() {
+        let mut input = receipt_input();
+        input.original_message_id = None;
+        input.original_recipient = None;
+        input.reporting_ua = None;
+        input.subject = "Grüße\r\nBcc: evil@example.com 北京".to_owned();
+        input.from = mailbox(Some("Bób"), "bob@example.org");
+
+        let raw = receipt(&input);
+        assert_seven_bit(&raw);
+
+        let listing = parse::listing(&raw);
+        assert_eq!(listing.subject, "Read: Grüße Bcc: evil@example.com 北京");
+        assert!(listing.in_reply_to.is_empty() && listing.references.is_empty());
+        let message = MessageParser::default().parse(&raw[..]).unwrap();
+        assert!(message.root().headers().get("Bcc").is_none());
+        let parts: Vec<_> = message.root().root_part().children().collect();
+        let fields = String::from_utf8(parts[1].decoded().into_owned()).unwrap();
+        assert_eq!(
+            fields,
+            "Final-Recipient: rfc822;bob@example.org\r\n\
+             Disposition: manual-action/MDN-sent-manually; displayed"
+        );
+        // The note carries the non-ASCII subject, encoded.
+        assert!(parts[0].text().unwrap().contains("北京"));
+
+        let envelope = receipt_input().envelope();
+        assert_eq!(envelope.from, "bob@example.org");
+        assert_eq!(envelope.recipients, vec!["ada@example.com"]);
+    }
+}

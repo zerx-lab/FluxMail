@@ -3,8 +3,8 @@ use fluxmail_proto::{AccountId, Mailbox, MailboxRole, MessageId, MessageSummary}
 
 use super::*;
 use crate::shared::{Shared, Signals};
-use crate::testing::{Call, Fixture, PASSWORD, manual_sync, person, seen, settings, unseen};
-use crate::{Connector, Storage};
+use crate::testing::{Call, Fixture, PASSWORD, imap_settings, manual_sync, person, seen, unseen};
+use crate::{Connector, Credential, Login, Storage};
 
 /// An account and its server, synced by hand: no worker thread, no timing.
 struct Rig {
@@ -24,7 +24,13 @@ impl Rig {
         let session = fx
             .server
             .connector()
-            .connect(&settings().incoming, "ada@example.com", PASSWORD)
+            .connect(
+                &imap_settings().incoming,
+                &Login {
+                    username: "ada@example.com",
+                    credential: Credential::Password(PASSWORD),
+                },
+            )
             .unwrap();
         let events = shared.subscribe();
         Self {
@@ -902,6 +908,10 @@ fn a_push_round_sends_the_flags_and_asks_nothing_else() {
         rig.fx.server.calls(),
         [
             Call::Select("INBOX".to_owned()),
+            Call::FetchFlags {
+                uids: 1..=1,
+                changed_since: None,
+            },
             Call::Store {
                 remote: "INBOX".to_owned(),
                 changes: vec![(1, seen())],

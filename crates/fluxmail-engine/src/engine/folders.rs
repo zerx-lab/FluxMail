@@ -1,0 +1,327 @@
+//! Commands on mailboxes: create, rename, delete, empty, subscribe, and
+//! reading older mail into one.
+//!
+//! A change applies to storage at once and is queued as an [`Op`] for the
+//! account's server (see [`crate::ops`]), except on an account whose
+//! folders live on this device only. A folder made here carries a
+//! placeholder server name until its server has created it.
+
+use fluxmail_proto::{AccountId, Event, MailboxId, MailboxRole};
+
+use super::Engine;
+use super::place::{announce_mailboxes, placement_of};
+use crate::driver::{self, Placement, Request};
+use crate::ops::{self, Op};
+use crate::{Error, MailboxRecord, MailboxUpdate, StorageError, StoredMailbox};
+
+/// The longest folder name accepted, counted in Unicode scalar values.
+const MAX_NAME_CHARS: usize = 255;
+
+/// The name as stored: trimmed, non-empty, bounded, free of control
+/// characters and of the characters that separate a path.
+fn folder_name(raw: &str) -> Result<&str, Error> {
+    let name = raw.trim();
+    let bad = name.is_empty()
+        || name.chars().count() > MAX_NAME_CHARS
+        || name
+            .chars()
+            .any(|ch| ch.is_control() || ch == '/' || ch == '\\');
+    if bad {
+        return Err(Error::InvalidMailboxName);
+    }
+    Ok(name)
+}
+
+impl Engine {
+    /// Makes a folder called `name` under `parent` (top level when `None`).
+    pub(super) fn create_mailbox(
+        &self,
+        account: AccountId,
+        parent: Option<MailboxId>,
+        name: &str,
+    ) -> Result<(), Error> {
+        let name = folder_name(name)?;
+        let mut storage = self.shared.lock()?;
+        let settings = storage
+            .account(account)?
+            .ok_or(Error::AccountNotFound(account))?
+            .settings
+            .ok_or(Error::AccountNotConfigured(account))?;
+        let parent_row = match parent {
+            Some(id) => {
+                let row = storage.mailbox(id)?.ok_or(Error::MailboxNotFound(id))?;
+                if row.mailbox.account != account {
+                    return Err(Error::CrossAccount);
+                }
+                Some(row)
+            }
+            None => None,
+        };
+        let mut path = parent_row
+            .as_ref()
+            .map(|row| row.mailbox.path.clone())
+            .unwrap_or_default();
+        path.push(name.to_owned());
+        if storage
+            .mailboxes(Some(account))?
+            .iter()
+            .any(|stored| stored.mailbox.path == path)
+        {
+            return Err(Error::MailboxExists(path.join("/")));
+        }
+        let placement = driver::placement(&settings);
+        let stored = if placement == Placement::Local {
+            storage.create_local_mailbox(account, path, MailboxRole::Other)?
+        } else {
+            let record = MailboxRecord {
+                remote: ops::placeholder_remote(&path),
+                path: path.clone(),
+                role: MailboxRole::Other,
+                subscribed: true,
+                selectable: true,
+                parent_remote: if driver::parent_by_id(&settings) {
+                    parent_row.map(|row| row.remote)
+                } else {
+                    None
+                },
+            };
+            match storage.insert_mailbox(account, &record) {
+                Ok(stored) => stored,
+                Err(StorageError::Duplicate) => return Err(Error::MailboxExists(path.join("/"))),
+                Err(error) => return Err(error.into()),
+            }
+        };
+        if placement != Placement::Local {
+            let op = Op::CreateMailbox {
+                mailbox: stored.mailbox.id,
+                parent,
+                name: name.to_owned(),
+            };
+            if let Err(error) = op.enqueue(&mut *storage, account, self.shared.clock.now()) {
+                // The server never hears of it: forget the folder.
+                if let Err(undo) = storage.delete_mailbox(stored.mailbox.id) {
+                    log::warn!("cannot take back the folder of a refused creation: {undo}");
+                }
+                return Err(error);
+            }
+        }
+        announce_mailboxes(&mut storage, account)?;
+        if placement != Placement::Local {
+            self.shared.push_flags(account);
+        }
+        Ok(())
+    }
+
+    /// Renames the folder to `name` under `parent`, which moves it, with
+    /// the folders below it.
+    pub(super) fn rename_mailbox(
+        &self,
+        id: MailboxId,
+        parent: Option<MailboxId>,
+        name: &str,
+    ) -> Result<(), Error> {
+        let name = folder_name(name)?;
+        let mut storage = self.shared.lock()?;
+        let stored = storage.mailbox(id)?.ok_or(Error::MailboxNotFound(id))?;
+        let account = stored.mailbox.account;
+        if stored.mailbox.role == MailboxRole::Inbox {
+            return Err(Error::MailboxUnusable(id));
+        }
+        if ops::is_placeholder(&stored.remote) {
+            return Err(Error::MailboxBusy(id));
+        }
+        let parent_row = match parent {
+            Some(parent) => {
+                let row = storage
+                    .mailbox(parent)?
+                    .ok_or(Error::MailboxNotFound(parent))?;
+                if row.mailbox.account != account {
+                    return Err(Error::CrossAccount);
+                }
+                Some(row)
+            }
+            None => None,
+        };
+        let was = stored.mailbox.path.clone();
+        let mut path = parent_row
+            .as_ref()
+            .map(|row| row.mailbox.path.clone())
+            .unwrap_or_default();
+        // A folder cannot go below itself.
+        if path.starts_with(&was) {
+            return Err(Error::MailboxUnusable(parent.unwrap_or(id)));
+        }
+        path.push(name.to_owned());
+        if path == was {
+            return Ok(());
+        }
+        let all = storage.mailboxes(Some(account))?;
+        if all.iter().any(|other| other.mailbox.path == path) {
+            return Err(Error::MailboxExists(path.join("/")));
+        }
+        let settings = storage
+            .account(account)?
+            .ok_or(Error::AccountNotFound(account))?
+            .settings
+            .ok_or(Error::AccountNotConfigured(account))?;
+        let placement = driver::placement(&settings);
+        if placement != Placement::Local {
+            Op::RenameMailbox {
+                mailbox: id,
+                parent,
+                name: name.to_owned(),
+                was: was.clone(),
+            }
+            .enqueue(&mut *storage, account, self.shared.clock.now())?;
+        }
+        for below in &all {
+            let Some(tail) = below
+                .mailbox
+                .path
+                .strip_prefix(was.as_slice())
+                .filter(|tail| !tail.is_empty())
+            else {
+                continue;
+            };
+            let mut moved = path.clone();
+            moved.extend_from_slice(tail);
+            let update = MailboxUpdate {
+                path: Some(moved),
+                ..MailboxUpdate::default()
+            };
+            storage.update_mailbox(below.mailbox.id, &update)?;
+        }
+        let update = MailboxUpdate {
+            path: Some(path),
+            parent_remote: driver::parent_by_id(&settings)
+                .then(|| parent_row.map(|row| row.remote)),
+            ..MailboxUpdate::default()
+        };
+        storage.update_mailbox(id, &update)?;
+        announce_mailboxes(&mut storage, account)?;
+        if placement != Placement::Local {
+            self.shared.push_flags(account);
+        }
+        Ok(())
+    }
+
+    /// Deletes the folder with its messages, here and on the server.
+    pub(super) fn delete_mailbox(&self, id: MailboxId) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        let stored = storage.mailbox(id)?.ok_or(Error::MailboxNotFound(id))?;
+        let account = stored.mailbox.account;
+        if stored.mailbox.role == MailboxRole::Inbox {
+            return Err(Error::MailboxUnusable(id));
+        }
+        let placement = placement_of(&*storage, account)?;
+        // A folder its server never made has nothing to delete there.
+        let queued = placement != Placement::Local && !ops::is_placeholder(&stored.remote);
+        if queued {
+            Op::DeleteMailbox {
+                remote: stored.remote,
+            }
+            .enqueue(&mut *storage, account, self.shared.clock.now())?;
+        }
+        let removed = storage.delete_mailbox(id)?.unwrap_or_default();
+        if !removed.is_empty() {
+            storage.publish(Event::MessagesRemoved { ids: removed });
+        }
+        announce_mailboxes(&mut storage, account)?;
+        if queued {
+            self.shared.push_flags(account);
+        }
+        Ok(())
+    }
+
+    /// Deletes every message of the folder, here and on the server.
+    pub(super) fn empty_mailbox(&self, id: MailboxId) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        let stored = storage.mailbox(id)?.ok_or(Error::MailboxNotFound(id))?;
+        let account = stored.mailbox.account;
+        if !stored.mailbox.selectable {
+            return Err(Error::MailboxUnusable(id));
+        }
+        let placement = placement_of(&*storage, account)?;
+        let queued = placement != Placement::Local && !ops::is_placeholder(&stored.remote);
+        if queued {
+            // What the server holds now: the newest message stored, or what
+            // the last status said it would number next.
+            let newest = storage
+                .newest_refs(id, 1)?
+                .first()
+                .map(|message| message.uid);
+            let announced = stored
+                .status
+                .and_then(|status| status.uid_next)
+                .map(|next| next.saturating_sub(1));
+            let up_to = newest.max(announced).unwrap_or(0);
+            if up_to > 0 {
+                Op::Expunge { mailbox: id, up_to }.enqueue(
+                    &mut *storage,
+                    account,
+                    self.shared.clock.now(),
+                )?;
+            }
+        }
+        let removed = storage.clear_mailbox(id)?;
+        storage.set_mailbox_counts(id, 0, 0)?;
+        if !removed.is_empty() {
+            storage.publish(Event::MessagesRemoved { ids: removed });
+        }
+        announce_mailboxes(&mut storage, account)?;
+        if queued {
+            self.shared.push_flags(account);
+        }
+        Ok(())
+    }
+
+    /// Subscribes to the folder, or unsubscribes from it.
+    pub(super) fn set_subscribed(&self, id: MailboxId, subscribed: bool) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        let stored = storage.mailbox(id)?.ok_or(Error::MailboxNotFound(id))?;
+        if stored.mailbox.subscribed == subscribed {
+            return Ok(());
+        }
+        let account = stored.mailbox.account;
+        let placement = placement_of(&*storage, account)?;
+        let queued = placement != Placement::Local && !ops::is_placeholder(&stored.remote);
+        if queued {
+            Op::Subscribe {
+                mailbox: id,
+                subscribed,
+            }
+            .enqueue(&mut *storage, account, self.shared.clock.now())?;
+        }
+        let update = MailboxUpdate {
+            subscribed: Some(subscribed),
+            ..MailboxUpdate::default()
+        };
+        storage.update_mailbox(id, &update)?;
+        announce_mailboxes(&mut storage, account)?;
+        if queued {
+            self.shared.push_flags(account);
+        }
+        Ok(())
+    }
+
+    /// Has the folder's account read up to `count` messages older than the
+    /// oldest stored one from its server.
+    pub(super) fn fetch_older(&self, mailbox: MailboxId, count: u32) -> Result<(), Error> {
+        let count = count.min(Self::MAX_PAGE_SIZE);
+        let stored: StoredMailbox = self
+            .shared
+            .lock()?
+            .mailbox(mailbox)?
+            .ok_or(Error::MailboxNotFound(mailbox))?;
+        if !stored.mailbox.selectable {
+            return Err(Error::MailboxUnusable(mailbox));
+        }
+        // A folder on this device only has no server to ask.
+        if count == 0 || stored.local || ops::is_placeholder(&stored.remote) {
+            return Ok(());
+        }
+        self.shared
+            .ask(stored.mailbox.account, Request::Older { mailbox, count })?
+            .done()
+    }
+}

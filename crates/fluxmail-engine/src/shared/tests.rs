@@ -19,7 +19,7 @@ fn queued(inbox: &mpsc::Receiver<Control>) -> Vec<&'static str> {
             Control::PushFlags => "push",
             Control::SyncMailbox(_) => "mailbox",
             Control::Reconnect => "reconnect",
-            Control::FetchBody(_) => "body",
+            Control::Request(_) => "request",
             Control::Stop => "stop",
         })
         .collect()

@@ -1,7 +1,10 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
+use fluxmail_proto::{MailboxId, MailboxRole};
+
 use super::*;
+use crate::driver::imap::listen::listen;
 use crate::shared::Control;
 use crate::testing::{Call, Fixture, manual_sync};
 
@@ -160,7 +163,7 @@ fn a_listener_has_the_inbox_synced_when_it_starts_and_whenever_the_server_report
     let stop = IdleStop::new();
 
     thread::scope(|scope| {
-        let listener = scope.spawn(|| run(&rig.shared, rig.account, &rig.signals, &stop));
+        let listener = scope.spawn(|| run(&rig.shared, rig.account, &rig.signals, &stop, listen));
 
         // Mail that came before it listened is nobody else's to announce.
         assert_eq!(rig.next_request(), rig.inbox);
@@ -195,7 +198,7 @@ fn a_listener_whose_login_is_refused_ends_instead_of_retrying() {
 
     // Retrying would wait a poll interval (an hour here) before the second
     // login: this returns only if the listener gives up.
-    run(&rig.shared, rig.account, &rig.signals, &stop);
+    run(&rig.shared, rig.account, &rig.signals, &stop, listen);
 
     assert_eq!(rig.fx.server.connects(), 1);
     assert!(rig.requests.try_recv().is_err());
@@ -207,7 +210,7 @@ fn a_listener_of_a_stopped_account_ends_without_logging_in() {
     rig.signals.stop();
     let stop = IdleStop::new();
 
-    run(&rig.shared, rig.account, &rig.signals, &stop);
+    run(&rig.shared, rig.account, &rig.signals, &stop, listen);
 
     assert_eq!(rig.fx.server.connects(), 0);
 }

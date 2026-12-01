@@ -1,21 +1,32 @@
 use std::error::Error as StdError;
 
-use fluxmail_proto::AccountId;
+use fluxmail_proto::{AccountId, KeyId};
 
-/// Where the engine keeps account passwords, apart from [`Storage`](crate::Storage):
+/// One secret the engine keeps in a [`Secrets`] store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SecretSlot {
+    /// The password or API token of an account, as the person typed it.
+    Password(AccountId),
+    /// The OAuth 2.0 refresh token of an account.
+    OAuthRefresh(AccountId),
+    /// The secret part of a key or certificate the engine holds.
+    PrivateKey(KeyId),
+}
+
+/// Where the engine keeps secrets, apart from [`Storage`](crate::Storage):
 /// the system keychain in the native app, the server's own vault later.
 ///
 /// Calls may block (a keychain can prompt or talk to a daemon); the engine
 /// makes them off UI threads.
 pub trait Secrets: Send + Sync {
-    /// The account's password, if one is kept.
-    fn password(&self, account: AccountId) -> Result<Option<String>, SecretsError>;
+    /// The secret in `slot`, if one is kept.
+    fn get(&self, slot: SecretSlot) -> Result<Option<String>, SecretsError>;
 
-    /// Keeps `password` for the account, replacing any earlier one.
-    fn set_password(&self, account: AccountId, password: &str) -> Result<(), SecretsError>;
+    /// Keeps `value` in `slot`, replacing any earlier one.
+    fn set(&self, slot: SecretSlot, value: &str) -> Result<(), SecretsError>;
 
-    /// Forgets the account's password; forgetting none is not an error.
-    fn delete_password(&self, account: AccountId) -> Result<(), SecretsError>;
+    /// Forgets the secret in `slot`; forgetting none is not an error.
+    fn delete(&self, slot: SecretSlot) -> Result<(), SecretsError>;
 }
 
 /// Why a [`Secrets`] call failed: the store is locked, missing or broken.

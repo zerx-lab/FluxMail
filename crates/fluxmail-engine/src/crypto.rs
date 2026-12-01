@@ -1,0 +1,265 @@
+//! What the engine needs from an end-to-end encryption library: OpenPGP
+//! (RFC 9580, PGP/MIME RFC 3156, Autocrypt) and S/MIME 4.0 (RFC 8551) over
+//! raw MIME bytes. The host passes a [`Crypto`]; tests pass a fake one.
+//!
+//! The engine never sees a key's internals: it keeps the bytes a [`Crypto`]
+//! hands out ([`KeyMaterial`]) and gives them back when a message is
+//! protected or opened.
+
+use std::fmt;
+
+use fluxmail_proto::{CryptoScheme, MessageSecurity};
+
+/// Imports and generates keys, protects outgoing MIME entities and opens
+/// received ones. Calls are CPU-bound and may take a while (RSA, key
+/// generation); the engine makes them off UI threads.
+///
+/// Entities are raw RFC 5322 bytes: header lines, an empty line, the body.
+/// Canonical line endings are CRLF; inputs with bare LF are accepted.
+pub trait Crypto: Send + Sync {
+    /// Reads key material from `data`:
+    ///
+    /// - OpenPGP keys, armored or binary, one or several (a keyring), public
+    ///   or secret. A passphrase-protected secret key is unlocked with
+    ///   `passphrase`; [`CryptoError::PassphraseRequired`] without one,
+    ///   [`CryptoError::WrongPassphrase`] with a wrong one.
+    /// - X.509 certificates, PEM or DER, with or without a PEM private key
+    ///   (PKCS #8, PKCS #1 RSA, SEC1 EC, or encrypted PKCS #8 opened by
+    ///   `passphrase`). Certificate authorities in a bundle are not entries
+    ///   of their own: they ride along as the chain of the certificates they
+    ///   issued.
+    /// - PKCS #12 (`.p12`, `.pfx`) opened with `passphrase`.
+    ///
+    /// Every entry is self-contained: the secret part is returned unprotected
+    /// and the engine keeps it in the secret store.
+    fn import(
+        &self,
+        data: &[u8],
+        passphrase: Option<&str>,
+    ) -> Result<Vec<KeyMaterial>, CryptoError>;
+
+    /// Generates an OpenPGP key (Ed25519 for signing and certifying, X25519
+    /// for encryption) for `name` and `address`, created now.
+    fn generate(&self, name: &str, address: &str) -> Result<KeyMaterial, CryptoError>;
+
+    /// Wraps an outgoing MIME entity in its protective outer entity. See
+    /// [`Protect`] for what is produced.
+    fn protect(&self, request: &Protect<'_>) -> Result<Vec<u8>, CryptoError>;
+
+    /// Opens a received message: decrypts what is encrypted, checks what is
+    /// signed. `entity` is the message as received; `sender` is the address
+    /// of its `From` header, against which a signing key is judged. Keys come
+    /// from `keys`.
+    ///
+    /// `Ok(None)`: the message is neither encrypted nor signed by either
+    /// scheme. Detected: PGP/MIME signed and encrypted, inline PGP in a
+    /// plain text body (best effort), S/MIME signed (detached and opaque)
+    /// and enveloped, either nested in the other.
+    fn unprotect(
+        &self,
+        entity: &[u8],
+        sender: Option<&str>,
+        keys: &dyn KeyLookup,
+    ) -> Result<Option<Unprotected>, CryptoError>;
+
+    /// The value of an `Autocrypt:` header (Autocrypt Level 1) for `address`
+    /// and OpenPGP key `public`: `addr`, `prefer-encrypt=mutual` when
+    /// `prefer_encrypt`, and the key reduced to what the standard asks for.
+    /// Lines are folded with a leading space so the value goes into a header
+    /// as it is.
+    fn autocrypt_header(
+        &self,
+        address: &str,
+        public: &[u8],
+        prefer_encrypt: bool,
+    ) -> Result<String, CryptoError>;
+
+    /// Reads the value of a received `Autocrypt:` header and checks that its
+    /// key can encrypt.
+    fn autocrypt_parse(&self, header: &str) -> Result<AutocryptHeader, CryptoError>;
+
+    /// A public key as it is shared: the armored OpenPGP key, or the PEM of
+    /// an S/MIME certificate and its chain.
+    fn export(&self, scheme: CryptoScheme, public: &[u8]) -> Result<String, CryptoError>;
+}
+
+/// One key or certificate, described for the engine's key list.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KeyMaterial {
+    pub scheme: CryptoScheme,
+    /// The OpenPGP fingerprint, or the SHA-256 fingerprint of the
+    /// certificate's DER; uppercase hex.
+    pub fingerprint: String,
+    /// The addresses it is for (user ids, or the certificate's `rfc822Name`
+    /// and `emailAddress`), lowercase.
+    pub addresses: Vec<String>,
+    /// The user ids or the certificate subject, for display.
+    pub names: Vec<String>,
+    /// Seconds since the Unix epoch.
+    pub created: i64,
+    pub expires: Option<i64>,
+    /// The public part, which the engine keeps in its storage. OpenPGP: the
+    /// binary transferable public key. S/MIME: the DER certificates
+    /// concatenated, the end-entity certificate first, then its chain.
+    pub public: Vec<u8>,
+    /// The secret part, unprotected, for the secret store. OpenPGP: the
+    /// armored transferable secret key. S/MIME: the PEM PKCS #8 private key.
+    pub secret: Option<String>,
+}
+
+impl fmt::Debug for KeyMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyMaterial")
+            .field("scheme", &self.scheme)
+            .field("fingerprint", &self.fingerprint)
+            .field("addresses", &self.addresses)
+            .field("names", &self.names)
+            .field("created", &self.created)
+            .field("expires", &self.expires)
+            .field("public", &format_args!("{} bytes", self.public.len()))
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// The two parts of a key the engine stores apart, as they come back from
+/// storage.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoredKey {
+    /// [`KeyMaterial::public`].
+    pub public: Vec<u8>,
+    /// [`KeyMaterial::secret`]; `None` for a correspondent's key.
+    pub secret: Option<String>,
+}
+
+impl fmt::Debug for StoredKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredKey")
+            .field("public", &format_args!("{} bytes", self.public.len()))
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// An outgoing MIME entity to protect.
+///
+/// [`Crypto::protect`] returns the outer entity: its own MIME header lines
+/// (`Content-Type`, and for S/MIME enveloped data `Content-Transfer-Encoding`
+/// and `Content-Disposition`), an empty line and its body, all with CRLF.
+/// The caller puts its own message headers (`From`, `To`, `Subject`, `Date`,
+/// `Message-ID`, `MIME-Version`) in front of it.
+///
+/// | `sign` | `encrypt_to` | OpenPGP | S/MIME |
+/// |---|---|---|---|
+/// | yes | empty | `multipart/signed` + `application/pgp-signature` | `multipart/signed` + `application/pkcs7-signature` |
+/// | no | some | `multipart/encrypted` | `application/pkcs7-mime; smime-type=enveloped-data` |
+/// | yes | some | `multipart/encrypted` whose payload is signed too | the signed entity, enveloped |
+///
+/// The signer's own key is among the recipients when both are set, so the
+/// sent copy stays readable; it must be able to receive like any other
+/// recipient's (a certificate whose key usage lacks encipherment or key
+/// agreement is refused as [`CryptoError::Unusable`]). With `sign` unset the
+/// caller adds the sender's own public key to `encrypt_to` for the same
+/// reason.
+///
+/// Clear signing (`multipart/signed`) needs a 7-bit entity: quoted-printable
+/// or base64 for anything else, otherwise a mail server may rewrite it and
+/// break the signature; an entity with 8-bit bytes is refused. Trailing
+/// whitespace of lines is dropped and line endings become CRLF before
+/// anything is signed or encrypted (RFC 3156 section 3).
+#[derive(Debug, Clone, Copy)]
+pub struct Protect<'a> {
+    pub scheme: CryptoScheme,
+    /// The inner entity: the content's MIME headers and body.
+    pub entity: &'a [u8],
+    /// Sign with this key: it needs both parts, and for S/MIME its
+    /// certificate chain rides along in the signature.
+    pub sign: Option<&'a StoredKey>,
+    /// The public parts of the keys to encrypt to: one per recipient.
+    /// Empty: do not encrypt.
+    pub encrypt_to: &'a [&'a [u8]],
+}
+
+/// A message [`Crypto::unprotect`] found protected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unprotected {
+    /// How it was protected and what was found; what the person sees as the
+    /// padlock.
+    pub security: MessageSecurity,
+    /// The entity to show instead of the message: the decrypted one, or for
+    /// a signed message the signed content, without its signature part.
+    /// `None` when nothing could be opened (`security.encrypted` without
+    /// `security.decrypted`).
+    pub entity: Option<Vec<u8>>,
+    /// The signer's certificate, for an S/MIME signature that verified and
+    /// whose certificate the lookup did not hold: the engine keeps it with
+    /// `KeyOrigin::Signature` so the next message of that sender is trusted.
+    pub learned: Option<KeyMaterial>,
+}
+
+/// What a [`Crypto`] asks the engine to look up while opening a message. The
+/// engine answers from its storage and secret store.
+pub trait KeyLookup {
+    /// The secret keys of `scheme` that may open a message for the person:
+    /// every account's own, or the account's that received it. Each has
+    /// both parts. May be empty.
+    fn own(&self, scheme: CryptoScheme) -> Result<Vec<StoredKey>, CryptoError>;
+
+    /// The keys of `scheme` that match `query`: the public parts only need
+    /// to be set. Lookup by address finds the keys the engine trusts for it.
+    /// Lookup by fingerprint also finds a key whose subkey has that
+    /// fingerprint, where the engine knows them. May be empty.
+    fn find(
+        &self,
+        scheme: CryptoScheme,
+        query: KeyQuery<'_>,
+    ) -> Result<Vec<StoredKey>, CryptoError>;
+}
+
+/// What [`KeyLookup::find`] looks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyQuery<'a> {
+    /// Uppercase hex, as [`KeyMaterial::fingerprint`].
+    Fingerprint(&'a str),
+    /// An address, lowercase.
+    Address(&'a str),
+}
+
+/// A parsed `Autocrypt:` header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutocryptHeader {
+    /// The `addr` attribute, lowercase. The caller checks it against the
+    /// message's `From`.
+    pub address: String,
+    /// `prefer-encrypt=mutual`; any other value reads as no preference.
+    pub prefer_encrypt: bool,
+    /// The key, public part only; its `addresses` hold `address`.
+    pub key: KeyMaterial,
+}
+
+/// Why a [`Crypto`] call failed.
+#[derive(Debug, thiserror::Error)]
+pub enum CryptoError {
+    /// The input is not what it claims or what the call needs.
+    #[error("{0}")]
+    Malformed(String),
+    /// The input is well formed but uses what this build does not support.
+    #[error("not supported: {0}")]
+    Unsupported(String),
+    /// A secret key is protected and no passphrase was given.
+    #[error("the key is protected by a passphrase")]
+    PassphraseRequired,
+    /// The passphrase does not open the key or file.
+    #[error("the passphrase is wrong")]
+    WrongPassphrase,
+    /// A key cannot do what was asked: it cannot encrypt, cannot sign, is
+    /// expired or revoked. The text names the key.
+    #[error("{0}")]
+    Unusable(String),
+    /// The engine's key lookup failed.
+    #[error("key lookup failed: {0}")]
+    Lookup(String),
+    /// A cryptographic operation failed (random numbers, encoding).
+    #[error("{0}")]
+    Failed(String),
+}

@@ -1,0 +1,372 @@
+//! The operations the engine queues for an account's server.
+//!
+//! A change that reaches the server (a move, a copy, a deletion, a change
+//! to the folder tree) is applied to storage at once, so the person sees
+//! it, and queued ([`Storage::enqueue_op`]) so the account's driver sends it
+//! when it can: the queue survives restarts and offline spells. A driver
+//! replays the queue in order at the start of every sync round, before it
+//! lists anything, so a listing never contradicts a change that has yet to
+//! go out.
+//!
+//! Payloads name messages and mailboxes by the engine's ids plus the place
+//! each message had on the server when the change was queued ([`Origin`]):
+//! storage has moved it by the time the driver replays, and a driver cannot
+//! ask where it was. A message that a queued operation still has to place
+//! is *busy*: another structural change to it is refused until the server
+//! has caught up ([`busy`]), so no operation ever names a place that only
+//! exists here.
+
+use std::collections::HashSet;
+
+use fluxmail_proto::{AccountId, MailboxId, MessageId};
+use serde::{Deserialize, Serialize};
+
+use crate::{Error, MessageLocation, OpKind, QueuedOp, Storage, StorageError, Uid};
+
+/// Where a message was on its server when a change to it was queued, and
+/// what it looked like then, so a refused change can be taken back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Origin {
+    pub(crate) id: MessageId,
+    pub(crate) mailbox: MailboxId,
+    pub(crate) uid: Uid,
+    pub(crate) remote_id: Option<String>,
+    /// The message was unread: moving it moves the mailboxes' unread counts.
+    pub(crate) unread: bool,
+    /// Its keywords as stored then.
+    pub(crate) keywords: Vec<String>,
+}
+
+impl Origin {
+    /// The origin of message `id`, which lives at `location`.
+    pub(crate) fn of(id: MessageId, location: &MessageLocation) -> Self {
+        Self {
+            id,
+            mailbox: location.mailbox,
+            uid: location.uid,
+            remote_id: location.remote_id.clone(),
+            unread: !location.flags.seen,
+            keywords: location.keywords.clone(),
+        }
+    }
+}
+
+/// A copy made here, with the message it was copied from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Copied {
+    pub(crate) origin: Origin,
+    /// The copy as stored: pending until the server has made it.
+    pub(crate) copy: MessageId,
+}
+
+/// A queued change, with what a driver needs to carry it out or take it
+/// back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub(crate) enum Op {
+    /// Move messages to a mailbox of their account, first adding and
+    /// removing keywords at the origin (marking junk). All items are in one
+    /// mailbox. Kind [`OpKind::Move`].
+    Move {
+        items: Vec<Origin>,
+        to: MailboxId,
+        add_keywords: Vec<String>,
+        remove_keywords: Vec<String>,
+    },
+    /// Copy messages to a mailbox of their account. Kind [`OpKind::Copy`].
+    Copy { items: Vec<Copied>, to: MailboxId },
+    /// Delete messages for good. Kind [`OpKind::Delete`].
+    Delete { items: Vec<Origin> },
+    /// Delete every message of a mailbox that the server held when the
+    /// change was queued: those with a uid up to `up_to`. Kind
+    /// [`OpKind::Expunge`].
+    Expunge { mailbox: MailboxId, up_to: Uid },
+    /// Create the mailbox that storage already shows under a placeholder
+    /// server name, named `name` under `parent`. Kind
+    /// [`OpKind::CreateMailbox`].
+    CreateMailbox {
+        mailbox: MailboxId,
+        parent: Option<MailboxId>,
+        name: String,
+    },
+    /// Rename the mailbox, whose stored `path` is already the new one, to
+    /// `name` under `parent`; `was` is what to restore when the server
+    /// refuses. Kind [`OpKind::RenameMailbox`].
+    RenameMailbox {
+        mailbox: MailboxId,
+        parent: Option<MailboxId>,
+        name: String,
+        was: Vec<String>,
+    },
+    /// Delete the mailbox the server knows as `remote`; storage has deleted
+    /// it already. Kind [`OpKind::DeleteMailbox`].
+    DeleteMailbox { remote: String },
+    /// Subscribe to, or unsubscribe from, a mailbox. Kind
+    /// [`OpKind::Subscribe`].
+    Subscribe {
+        mailbox: MailboxId,
+        subscribed: bool,
+    },
+}
+
+impl Op {
+    pub(crate) fn kind(&self) -> OpKind {
+        match self {
+            Self::Move { .. } => OpKind::Move,
+            Self::Copy { .. } => OpKind::Copy,
+            Self::Delete { .. } => OpKind::Delete,
+            Self::Expunge { .. } => OpKind::Expunge,
+            Self::CreateMailbox { .. } => OpKind::CreateMailbox,
+            Self::RenameMailbox { .. } => OpKind::RenameMailbox,
+            Self::DeleteMailbox { .. } => OpKind::DeleteMailbox,
+            Self::Subscribe { .. } => OpKind::Subscribe,
+        }
+    }
+
+    /// Appends the operation to the account's queue.
+    pub(crate) fn enqueue(
+        &self,
+        storage: &mut dyn Storage,
+        account: AccountId,
+        now: i64,
+    ) -> Result<QueuedOp, Error> {
+        let payload = serde_json::to_vec(self).map_err(StorageError::backend)?;
+        Ok(storage.enqueue_op(account, self.kind(), payload, now)?)
+    }
+
+    /// The operation a queue entry holds; `None` for one this engine cannot
+    /// read (written by another version, or of a kind no driver queues).
+    pub(crate) fn decode(queued: &QueuedOp) -> Option<Self> {
+        match serde_json::from_slice(&queued.payload) {
+            Ok(op) => Some(op),
+            Err(error) => {
+                log::warn!(
+                    "dropping queued operation {}: its payload is unreadable: {error}",
+                    queued.id.0
+                );
+                None
+            }
+        }
+    }
+
+    /// The messages this operation still has to place on the server.
+    fn places(&self) -> Vec<MessageId> {
+        match self {
+            Self::Move { items, .. } | Self::Delete { items } => {
+                items.iter().map(|origin| origin.id).collect()
+            }
+            Self::Copy { items, .. } => items
+                .iter()
+                .flat_map(|copied| [copied.origin.id, copied.copy])
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether the operation depends on `mailbox` as a place that a
+    /// message or a folder goes to or hangs under: one that cannot be
+    /// carried out once the mailbox was never made.
+    pub(crate) fn needs(&self, mailbox: MailboxId) -> bool {
+        match self {
+            Self::Move { to, .. } | Self::Copy { to, .. } => *to == mailbox,
+            Self::CreateMailbox { parent, .. } => *parent == Some(mailbox),
+            Self::RenameMailbox {
+                mailbox: renamed,
+                parent,
+                ..
+            } => *renamed == mailbox || *parent == Some(mailbox),
+            Self::Subscribe {
+                mailbox: subscribed,
+                ..
+            } => *subscribed == mailbox,
+            Self::Delete { .. } | Self::Expunge { .. } | Self::DeleteMailbox { .. } => false,
+        }
+    }
+}
+
+/// The account's queued operations in order, each with what it decodes to;
+/// an entry that does not decode is finished here, since nothing could ever
+/// carry it out.
+pub(crate) fn queued(
+    storage: &mut dyn Storage,
+    account: AccountId,
+) -> Result<Vec<(QueuedOp, Op)>, Error> {
+    let mut ops = Vec::new();
+    for queued in storage.queued_ops(account)? {
+        match Op::decode(&queued) {
+            Some(op) => ops.push((queued, op)),
+            None => {
+                storage.finish_op(queued.id)?;
+            }
+        }
+    }
+    Ok(ops)
+}
+
+/// The account's messages that a queued operation has yet to place on the
+/// server.
+pub(crate) fn busy(storage: &dyn Storage, account: AccountId) -> Result<HashSet<MessageId>, Error> {
+    Ok(storage
+        .queued_ops(account)?
+        .iter()
+        .filter_map(Op::decode)
+        .flat_map(|op| op.places())
+        .collect())
+}
+
+/// The server name of a mailbox made here, until its server has created it.
+/// No server lists a name that starts with a control character, so a
+/// placeholder never collides with a real mailbox.
+const PLACEHOLDER: &str = "\u{1}new:";
+
+/// The placeholder server name for a mailbox made here at `path`.
+pub(crate) fn placeholder_remote(path: &[String]) -> String {
+    format!("{PLACEHOLDER}{}", path.join("/"))
+}
+
+/// Whether `remote` is a placeholder: its server has not created the
+/// mailbox yet.
+pub(crate) fn is_placeholder(remote: &str) -> bool {
+    remote.starts_with(PLACEHOLDER)
+}
+
+/// A number of messages as the signed count [`shift_counts`] takes.
+pub(crate) fn count(messages: usize) -> i64 {
+    i64::try_from(messages).unwrap_or(i64::MAX)
+}
+
+/// How many messages `origins` name, and how many of them were unread.
+pub(crate) fn tally(origins: &[Origin]) -> (i64, i64) {
+    (
+        count(origins.len()),
+        count(origins.iter().filter(|origin| origin.unread).count()),
+    )
+}
+
+/// Moves the mailbox's counts by `total` and `unread` messages (negative to
+/// lower them), never below zero or the unread count above the total.
+/// `Ok(false)` when they did not change or the mailbox is gone.
+pub(crate) fn shift_counts(
+    storage: &mut dyn Storage,
+    mailbox: MailboxId,
+    total: i64,
+    unread: i64,
+) -> Result<bool, Error> {
+    let Some(stored) = storage.mailbox(mailbox)? else {
+        return Ok(false);
+    };
+    let total = shifted(stored.mailbox.total, total);
+    let unread = shifted(stored.mailbox.unread, unread).min(total);
+    Ok(storage.set_mailbox_counts(mailbox, total, unread)?)
+}
+
+fn shifted(count: u32, by: i64) -> u32 {
+    u32::try_from(i64::from(count).saturating_add(by).max(0)).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn origin(id: i64) -> Origin {
+        Origin {
+            id: MessageId::new(id),
+            mailbox: MailboxId::new(1),
+            uid: 10,
+            remote_id: None,
+            unread: true,
+            keywords: vec!["work".to_owned()],
+        }
+    }
+
+    #[test]
+    fn every_operation_survives_its_payload() {
+        let ops = [
+            Op::Move {
+                items: vec![origin(1)],
+                to: MailboxId::new(2),
+                add_keywords: vec!["$Junk".to_owned()],
+                remove_keywords: Vec::new(),
+            },
+            Op::Copy {
+                items: vec![Copied {
+                    origin: origin(1),
+                    copy: MessageId::new(9),
+                }],
+                to: MailboxId::new(2),
+            },
+            Op::Delete {
+                items: vec![origin(3)],
+            },
+            Op::Expunge {
+                mailbox: MailboxId::new(4),
+                up_to: 77,
+            },
+            Op::CreateMailbox {
+                mailbox: MailboxId::new(5),
+                parent: Some(MailboxId::new(4)),
+                name: "Receipts".to_owned(),
+            },
+            Op::RenameMailbox {
+                mailbox: MailboxId::new(5),
+                parent: None,
+                name: "Bills".to_owned(),
+                was: vec!["Receipts".to_owned()],
+            },
+            Op::DeleteMailbox {
+                remote: "Old".to_owned(),
+            },
+            Op::Subscribe {
+                mailbox: MailboxId::new(5),
+                subscribed: false,
+            },
+        ];
+        for op in ops {
+            let payload = serde_json::to_vec(&op).unwrap();
+            let queued = QueuedOp {
+                id: crate::OpId(1),
+                account: AccountId::new(1),
+                kind: op.kind(),
+                payload,
+                queued_at: 0,
+                attempts: 0,
+                failure: None,
+            };
+            assert_eq!(Op::decode(&queued), Some(op));
+        }
+    }
+
+    #[test]
+    fn a_payload_nobody_can_read_decodes_to_nothing() {
+        let queued = QueuedOp {
+            id: crate::OpId(1),
+            account: AccountId::new(1),
+            kind: OpKind::Append,
+            payload: b"{\"op\":\"teleport\"}".to_vec(),
+            queued_at: 0,
+            attempts: 0,
+            failure: None,
+        };
+        assert_eq!(Op::decode(&queued), None);
+    }
+
+    #[test]
+    fn a_copy_busies_the_source_and_the_copy_alike() {
+        let op = Op::Copy {
+            items: vec![Copied {
+                origin: origin(1),
+                copy: MessageId::new(9),
+            }],
+            to: MailboxId::new(2),
+        };
+        assert_eq!(op.places(), [MessageId::new(1), MessageId::new(9)]);
+        assert!(
+            Op::Subscribe {
+                mailbox: MailboxId::new(1),
+                subscribed: true
+            }
+            .places()
+            .is_empty()
+        );
+    }
+}

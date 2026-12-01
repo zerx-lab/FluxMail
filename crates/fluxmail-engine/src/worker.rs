@@ -1,10 +1,13 @@
-//! One account's sync worker: a thread that keeps a session to the
-//! account's server, syncs on a schedule and on request, and fetches
-//! message bodies for the engine.
+//! One account's sync worker: a thread that keeps a driver connected to the
+//! account's server, syncs on a schedule and on request, and answers the
+//! engine's requests (message bodies, older mail, server-side search).
 //!
-//! Between the steps of a round the worker looks at its inbox: a body
-//! somebody waits for is fetched at once over the session the round uses;
-//! other requests are noted and answered when the round is over.
+//! The worker is protocol-blind: everything that talks to the server goes
+//! through the account's [`Driver`] (see [`crate::driver`]).
+//!
+//! Between the steps of a round the worker looks at its inbox: a request
+//! somebody waits for is answered at once over the connection the round
+//! uses; other requests are noted and answered when the round is over.
 
 use std::mem;
 use std::ops::ControlFlow;
@@ -12,13 +15,17 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use fluxmail_proto::{AccountId, Event, Failure, FailureKind, MailboxId, MessageBody, SyncState};
+use fluxmail_proto::{AccountId, Failure, FailureKind, MailboxId, SyncState};
 
-use crate::shared::{Control, Ctx, FetchBody, Shared, Signals};
-use crate::sync::{self, Scope};
-use crate::{Error, MailSession, RemoteErrorKind, idle, parse};
+use crate::driver::{self, Driver, Job, Reply, Request, Scope, Serve};
+use crate::idle;
+use crate::shared::{Control, Ctx, Shared, Signals};
+use crate::{Error, RemoteErrorKind};
 
-type Session = Option<Box<dyn MailSession>>;
+type Connection = Option<Box<dyn Driver>>;
+
+/// How many bodies one step of the index backfill reads.
+const INDEX_BATCH: u32 = 100;
 
 /// Runs until the engine stops the worker or drops its end of the inbox:
 /// syncs, waits for the next poll or request, syncs again.
@@ -41,7 +48,7 @@ pub(crate) fn run(
         shared,
         signals,
         inbox,
-        session: None,
+        driver: None,
         pending: Pending {
             sync: true,
             ..Pending::default()
@@ -49,7 +56,8 @@ pub(crate) fn run(
         rounds: 0,
         failed: false,
         next_poll: None,
-        idling: false,
+        listening: false,
+        index_due: true,
     };
     worker.run();
 }
@@ -59,7 +67,7 @@ struct Worker<'a> {
     shared: &'a Arc<Shared>,
     signals: &'a Arc<Signals>,
     inbox: &'a Receiver<Control>,
-    session: Session,
+    driver: Connection,
     pending: Pending,
     /// Full rounds started, to tell when flags are due for a check.
     rounds: u32,
@@ -68,9 +76,11 @@ struct Worker<'a> {
     /// When the next full round is due; never, while waiting for new
     /// credentials.
     next_poll: Option<Instant>,
-    /// An IDLE listener was started since the last login with new
-    /// credentials.
-    idling: bool,
+    /// A listener was started since the last login with new credentials.
+    listening: bool,
+    /// Stored bodies may lack their search text: read it once a full round
+    /// has succeeded.
+    index_due: bool,
 }
 
 /// What the worker found in its inbox and has not acted on yet.
@@ -79,8 +89,8 @@ struct Pending {
     sync: bool,
     push: bool,
     mailboxes: Vec<MailboxId>,
-    /// Body requests a lost session left unanswered.
-    fetches: Vec<FetchBody>,
+    /// Requests a lost connection left unanswered.
+    requests: Vec<Job>,
     end: Option<End>,
 }
 
@@ -94,8 +104,8 @@ enum End {
 }
 
 impl Pending {
-    /// Notes what `control` asks; a body request comes back, to be served.
-    fn note(&mut self, control: Control) -> Option<FetchBody> {
+    /// Notes what `control` asks; a request comes back, to be answered.
+    fn note(&mut self, control: Control) -> Option<Job> {
         match control {
             Control::Sync => self.sync = true,
             Control::PushFlags => self.push = true,
@@ -108,14 +118,19 @@ impl Pending {
                 self.end.get_or_insert(End::Reconnect);
             }
             Control::Stop => self.end = Some(End::Stop),
-            Control::FetchBody(job) => return Some(job),
+            Control::Request(job) => return Some(*job),
         }
         None
     }
 
+    /// Whether the notes ask for a round or an end.
+    fn has_work(&self) -> bool {
+        self.sync || self.push || !self.mailboxes.is_empty() || self.end.is_some()
+    }
+
     /// The round the notes ask for, if any. A worker whose last round
-    /// failed answers every request with a full round: its session is gone
-    /// or its state is `Failed`, and only a full round can mend that.
+    /// failed answers every request with a full round: its connection is
+    /// gone or its state is `Failed`, and only a full round can mend that.
     /// `flag_check` tells whether a full round is due to check flags.
     fn take_scope(&mut self, failed: bool, flag_check: impl FnOnce() -> bool) -> Option<Scope> {
         let partial = self.push || !self.mailboxes.is_empty();
@@ -167,8 +182,8 @@ impl Worker<'_> {
         self.signals.clear_idler();
     }
 
-    /// Acts on one request that is not a round: notes it, or serves the
-    /// body it asks for.
+    /// Acts on one request that is not a round: notes it, or answers the
+    /// request it carries.
     fn take(&mut self, control: Control) {
         if let Some(job) = self.pending.note(control) {
             self.serve(job);
@@ -186,19 +201,20 @@ impl Worker<'_> {
         }
     }
 
-    /// Logs in with new credentials: the session and the IDLE listener
-    /// hold the old ones.
+    /// Logs in with new credentials: the connection and the listener hold
+    /// the old ones.
     fn reconnect(&mut self) {
         self.signals.clear_idler();
-        self.idling = false;
+        self.listening = false;
+        self.index_due = true;
         self.hang_up();
         self.pending.sync = true;
         self.serve_deferred();
     }
 
     fn hang_up(&mut self) {
-        if let Some(mut live) = self.session.take() {
-            live.logout();
+        if let Some(mut live) = self.driver.take() {
+            live.hang_up();
         }
     }
 
@@ -220,7 +236,8 @@ impl Worker<'_> {
                     self.next_poll = after(self.ctx.shared.options.poll_interval);
                     self.shared
                         .set_state(account, SyncState::Idle, self.signals);
-                    self.start_idler();
+                    self.start_listener();
+                    self.index();
                 }
             }
             Err(error) => {
@@ -243,9 +260,10 @@ impl Worker<'_> {
         }
     }
 
-    /// One round, logging in first when there is no session. A session left
-    /// over from earlier work may have been dropped by the server meanwhile:
-    /// when the round finds it so, it logs in again and goes on at once.
+    /// One round, logging in first when there is no connection. A
+    /// connection left over from earlier work may have been dropped by the
+    /// server meanwhile: when the round finds it so, it logs in again and
+    /// goes on at once.
     fn round(&mut self, scope: &Scope) -> Result<(), Error> {
         match scope {
             Scope::Full { .. } => {
@@ -259,7 +277,7 @@ impl Worker<'_> {
                 }
             }
         }
-        let reused = self.session.is_some();
+        let reused = self.driver.is_some();
         let outcome = self.attempt(scope);
         if reused
             && is_unreachable(&outcome)
@@ -280,34 +298,56 @@ impl Worker<'_> {
         let Self {
             ctx,
             inbox,
-            session,
+            driver,
             pending,
             ..
         } = self;
-        let live = connected(ctx, session)?;
-        sync::sync_account(ctx, live, scope, &mut |live| {
-            interlude(ctx, inbox, pending, live)
+        let live = connected(ctx, driver)?;
+        live.sync(ctx, scope, &mut |serve| {
+            interlude(ctx, inbox, pending, serve)
         })
     }
 
-    /// Starts the account's IDLE listener once its server is known to offer
-    /// IDLE.
-    fn start_idler(&mut self) {
-        if self.idling
-            || !self.ctx.shared.options.idle
-            || !self
-                .session
-                .as_ref()
-                .is_some_and(|live| live.features().idle)
-        {
+    /// Starts the account's listener once its server is known to push.
+    fn start_listener(&mut self) {
+        if self.listening || !self.ctx.shared.options.idle {
             return;
         }
-        self.idling = idle::start(self.shared, self.ctx.account, self.signals);
+        let Some(listen) = self.driver.as_ref().and_then(|live| live.listener()) else {
+            return;
+        };
+        self.listening = idle::start(self.shared, self.ctx.account, self.signals, listen);
     }
 
-    /// Answers an engine request for a message's content.
-    fn serve(&mut self, job: FetchBody) {
-        let result = self.fetch(&job);
+    /// Reads the text of stored bodies that lack it, a batch at a time,
+    /// until none are left or something else needs the worker.
+    fn index(&mut self) {
+        if !mem::take(&mut self.index_due) {
+            return;
+        }
+        loop {
+            match driver::index_stored(&self.ctx, INDEX_BATCH) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    log::warn!(
+                        "account {}: cannot index stored bodies: {error}",
+                        self.ctx.account
+                    );
+                    return;
+                }
+            }
+            self.gather();
+            if self.pending.has_work() {
+                self.index_due = true;
+                return;
+            }
+        }
+    }
+
+    /// Answers an engine request.
+    fn serve(&mut self, job: Job) {
+        let result = self.answer(&job.request);
         if let Err(Error::Remote(remote)) = &result
             && remote.kind != RemoteErrorKind::Protocol
         {
@@ -316,46 +356,46 @@ impl Worker<'_> {
         reply(job, result);
     }
 
-    /// Answers the requests a lost session left over.
+    /// Answers the requests a lost connection left over.
     fn serve_deferred(&mut self) {
-        for job in mem::take(&mut self.pending.fetches) {
+        for job in mem::take(&mut self.pending.requests) {
             self.serve(job);
         }
     }
 
-    /// The message's content: kept already, or fetched. A session left over
-    /// from earlier work may be lost: fetching logs in again once.
-    fn fetch(&mut self, job: &FetchBody) -> Result<MessageBody, Error> {
-        if let Some(body) = cached(&self.ctx, job)? {
-            return Ok(body);
+    /// What the request asks for: kept already, or fetched. A connection
+    /// left over from earlier work may be lost: asking logs in again once.
+    fn answer(&mut self, request: &Request) -> Result<Reply, Error> {
+        if let Some(reply) = stored(&self.ctx, request)? {
+            return Ok(reply);
         }
-        let reused = self.session.is_some();
-        let result = self.download(job);
+        let reused = self.driver.is_some();
+        let result = self.dispatch(request);
         if reused && is_unreachable(&result) && !self.signals.is_stopped() {
             log::info!(
                 "account {}: the connection was lost; logging in again",
                 self.ctx.account
             );
             self.hang_up();
-            return self.download(job);
+            return self.dispatch(request);
         }
         result
     }
 
-    fn download(&mut self, job: &FetchBody) -> Result<MessageBody, Error> {
-        let live = connected(&self.ctx, &mut self.session)?;
-        download(&self.ctx, live, job)
+    fn dispatch(&mut self, request: &Request) -> Result<Reply, Error> {
+        let live = connected(&self.ctx, &mut self.driver)?;
+        live.serve(&self.ctx, request)
     }
 }
 
-/// What the worker does between the steps of a round: serves the bodies
-/// asked for meanwhile over the round's session, and notes the other
-/// requests. Breaks when the worker has to stop or log in again.
+/// What the worker does between the steps of a round: answers the requests
+/// made meanwhile over the round's connection, and notes the others. Breaks
+/// when the worker has to stop or log in again.
 fn interlude(
     ctx: &Ctx<'_>,
     inbox: &Receiver<Control>,
     pending: &mut Pending,
-    session: &mut dyn MailSession,
+    serve: &mut dyn Serve,
 ) -> ControlFlow<()> {
     while pending.end.is_none() {
         let Ok(control) = inbox.try_recv() else {
@@ -364,15 +404,15 @@ fn interlude(
         let Some(job) = pending.note(control) else {
             continue;
         };
-        let result = match cached(ctx, &job) {
-            Ok(Some(body)) => Ok(body),
-            Ok(None) => download(ctx, session, &job),
+        let result = match stored(ctx, &job.request) {
+            Ok(Some(reply)) => Ok(reply),
+            Ok(None) => serve.serve(ctx, &job.request),
             Err(error) => Err(error),
         };
         if is_unreachable(&result) {
-            // The round's next call finds the session lost and logs in
+            // The round's next call finds the connection lost and logs in
             // again; the request waits for that.
-            pending.fetches.push(job);
+            pending.requests.push(job);
         } else {
             reply(job, result);
         }
@@ -384,9 +424,9 @@ fn interlude(
     }
 }
 
-fn reply(job: FetchBody, result: Result<MessageBody, Error>) {
+fn reply(job: Job, result: Result<Reply, Error>) {
     if job.reply.send(result).is_err() {
-        log::debug!("message {} arrived after its requester gave up", job.id);
+        log::debug!("an answer arrived after its requester gave up");
     }
 }
 
@@ -431,44 +471,19 @@ fn now() -> Instant {
     Instant::now()
 }
 
-/// The live session, logging in when there is none.
+/// The live driver, logging in when there is none.
 fn connected<'s>(
     ctx: &Ctx<'_>,
-    session: &'s mut Session,
-) -> Result<&'s mut dyn MailSession, Error> {
-    let live = match session.take() {
+    connection: &'s mut Connection,
+) -> Result<&'s mut dyn Driver, Error> {
+    let live = match connection.take() {
         Some(live) => live,
-        None => ctx.connect()?,
+        None => driver::connect(ctx)?,
     };
-    Ok(&mut **session.insert(live))
+    Ok(&mut **connection.insert(live))
 }
 
-/// The message's content when an earlier request kept it.
-fn cached(ctx: &Ctx<'_>, job: &FetchBody) -> Result<Option<MessageBody>, Error> {
-    Ok(ctx
-        .lock()?
-        .message_body(job.id)?
-        .map(|raw| parse::body(job.id, &raw)))
-}
-
-/// Fetches the message over `session` (no new selection when its mailbox
-/// is the selected one), keeps its raw bytes with a preview, announces the
-/// updated message and returns its content.
-fn download(
-    ctx: &Ctx<'_>,
-    session: &mut dyn MailSession,
-    job: &FetchBody,
-) -> Result<MessageBody, Error> {
-    session.enter(&job.location.remote)?;
-    let raw = session
-        .fetch_raw(job.location.uid)?
-        .ok_or(Error::MessageGone(job.id))?;
-    let body = parse::body(job.id, &raw);
-    let preview = parse::preview(body.text.as_deref().unwrap_or_default());
-    let mut storage = ctx.lock()?;
-    let summary = storage
-        .set_message_body(job.id, raw, preview)?
-        .ok_or(Error::MessageGone(job.id))?;
-    storage.publish(Event::MessagesUpserted(vec![summary]));
-    Ok(body)
+/// What storage already has of what `request` asks for.
+fn stored(ctx: &Ctx<'_>, request: &Request) -> Result<Option<Reply>, Error> {
+    driver::stored_reply(&*ctx.lock()?, request)
 }

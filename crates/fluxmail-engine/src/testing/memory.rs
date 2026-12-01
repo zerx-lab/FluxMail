@@ -1,0 +1,2081 @@
+//! The engine's in-memory [`Storage`]: what the engine's tests run on. It
+//! keeps the semantics of the SQLite implementation, by plain scans.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io;
+use std::ops::RangeInclusive;
+use std::sync::{Arc, Mutex};
+
+use fluxmail_proto::{
+    Account, AccountId, Correspondent, CryptoScheme, Identity, IdentityFields, IdentityId, KeyId,
+    KeyInfo, Mailbox, MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope,
+    MessageSummary, NewAccount, OutboxId, OutboxItem, OutboxState, PartId, SearchCriteria,
+    SearchScope, ServerSettings, ThreadId, ThreadSummary,
+};
+
+use super::locked;
+use crate::{
+    AutocryptPeer, BodyState, DirtyMessage, HeldKey, Inserted, MailboxRecord, MailboxStatus,
+    MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText, NewKey, NewMessage,
+    NewOutbox, OpId, OpKind, OutboxEntry, QueuedOp, Relocated, Relocation, Storage, StorageError,
+    StoredMailbox, ThreadLinks, Uid,
+};
+
+#[derive(Clone, Default)]
+pub(crate) struct MemoryStorage(Arc<Mutex<StorageData>>);
+
+#[derive(Default)]
+struct StorageData {
+    accounts: Vec<Account>,
+    account_states: HashMap<AccountId, String>,
+    mailboxes: Vec<StoredMailbox>,
+    messages: Vec<StoredMessage>,
+    identities: Vec<Identity>,
+    outbox: Vec<OutboxRow>,
+    keys: Vec<HeldKey>,
+    peers: Vec<AutocryptPeer>,
+    uidls: HashMap<AccountId, HashSet<String>>,
+    ops: Vec<QueuedOp>,
+    last_account: i64,
+    last_mailbox: i64,
+    last_message: i64,
+    last_identity: i64,
+    last_outbox: i64,
+    last_key: i64,
+    last_op: i64,
+    last_part: u64,
+    /// Calls that changed what is stored.
+    writes: usize,
+    /// The next `set_account_settings` fails.
+    fail_settings_write: bool,
+}
+
+struct StoredMessage {
+    summary: MessageSummary,
+    uid: Uid,
+    remote_id: Option<String>,
+    links: ThreadLinks,
+    bcc: Vec<Correspondent>,
+    dirty: bool,
+    pending: bool,
+    raw: Option<Vec<u8>>,
+    text: Option<String>,
+    structure: Option<Vec<u8>>,
+    parts: Vec<CachedPart>,
+}
+
+struct CachedPart {
+    part: PartId,
+    data: Vec<u8>,
+    /// When it was first cached: the order parts are pruned in.
+    seq: u64,
+}
+
+struct OutboxRow {
+    entry: OutboxEntry,
+    raw: Vec<u8>,
+}
+
+fn failure(message: &'static str) -> StorageError {
+    StorageError::backend(io::Error::other(message))
+}
+
+fn sorted(mut keywords: Vec<String>) -> Vec<String> {
+    keywords.sort_unstable();
+    keywords.dedup();
+    keywords
+}
+
+/// The names and addresses of `people`, as search matches them: each
+/// person is "name address", or the address alone; people are joined by a
+/// space.
+fn people_text(people: &[Correspondent]) -> String {
+    people
+        .iter()
+        .map(|person| match person.name.as_deref() {
+            Some(name) if !name.is_empty() => format!("{name} {}", person.address),
+            _ => person.address.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn sender_text(from: Option<&Correspondent>) -> String {
+    from.map(|person| people_text(std::slice::from_ref(person)))
+        .unwrap_or_default()
+}
+
+/// A text criterion as search takes it: trimmed; `None` when it is not one.
+fn needle(criterion: Option<&String>) -> Option<&str> {
+    let text = criterion?.trim();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Whether `text` holds `needle` regardless of case. A needle shorter than
+/// three characters folds ASCII letters only, as the SQLite implementation's
+/// index-free path does.
+fn holds(text: &str, needle: &str) -> bool {
+    if needle.chars().count() < 3 {
+        text.to_ascii_lowercase()
+            .contains(&needle.to_ascii_lowercase())
+    } else {
+        text.to_lowercase().contains(&needle.to_lowercase())
+    }
+}
+
+impl StorageData {
+    fn location(&self, id: MessageId) -> Option<(&StoredMessage, &StoredMailbox)> {
+        let message = self
+            .messages
+            .iter()
+            .find(|message| message.summary.id == id)?;
+        let mailbox = self
+            .mailboxes
+            .iter()
+            .find(|mailbox| mailbox.mailbox.id == message.summary.mailbox)?;
+        Some((message, mailbox))
+    }
+
+    fn message_mut(&mut self, id: MessageId) -> Option<&mut StoredMessage> {
+        self.messages
+            .iter_mut()
+            .find(|message| message.summary.id == id)
+    }
+
+    fn mailbox(&self, id: MailboxId) -> Option<&StoredMailbox> {
+        self.mailboxes
+            .iter()
+            .find(|mailbox| mailbox.mailbox.id == id)
+    }
+
+    fn mailbox_mut(&mut self, id: MailboxId) -> Option<&mut StoredMailbox> {
+        self.mailboxes
+            .iter_mut()
+            .find(|mailbox| mailbox.mailbox.id == id)
+    }
+
+    fn account_exists(&self, id: AccountId) -> bool {
+        self.accounts.iter().any(|account| account.id == id)
+    }
+
+    fn new_mailbox(&mut self, account: AccountId, record: &MailboxRecord) -> StoredMailbox {
+        self.last_mailbox += 1;
+        let stored = StoredMailbox {
+            mailbox: Mailbox {
+                id: MailboxId::new(self.last_mailbox),
+                account,
+                path: record.path.clone(),
+                role: record.role,
+                total: 0,
+                unread: 0,
+                subscribed: record.subscribed,
+                selectable: record.selectable,
+            },
+            remote: record.remote.clone(),
+            local: false,
+            parent_remote: record.parent_remote.clone(),
+            uid_validity: None,
+            status: None,
+            sync_state: None,
+            has_older: false,
+        };
+        self.mailboxes.push(stored.clone());
+        stored
+    }
+
+    /// Stores the server mailbox in `account`, or updates the one with its
+    /// server name. Returns it as stored, and whether that changed anything.
+    fn upsert_mailbox(
+        &mut self,
+        account: AccountId,
+        record: &MailboxRecord,
+    ) -> (StoredMailbox, bool) {
+        if let Some(existing) = self.mailboxes.iter_mut().find(|mailbox| {
+            mailbox.mailbox.account == account && !mailbox.local && mailbox.remote == record.remote
+        }) {
+            let changed = existing.mailbox.path != record.path
+                || existing.mailbox.role != record.role
+                || existing.mailbox.subscribed != record.subscribed
+                || existing.mailbox.selectable != record.selectable
+                || existing.parent_remote != record.parent_remote;
+            if changed {
+                existing.mailbox.path = record.path.clone();
+                existing.mailbox.role = record.role;
+                existing.mailbox.subscribed = record.subscribed;
+                existing.mailbox.selectable = record.selectable;
+                existing.parent_remote = record.parent_remote.clone();
+            }
+            return (existing.clone(), changed);
+        }
+        (self.new_mailbox(account, record), true)
+    }
+
+    /// Deletes the mailboxes with their messages; returns the message ids.
+    fn delete_mailboxes(&mut self, gone: &[MailboxId]) -> Vec<MessageId> {
+        let removed = self
+            .messages
+            .iter()
+            .filter(|message| gone.contains(&message.summary.mailbox))
+            .map(|message| message.summary.id)
+            .collect();
+        self.messages
+            .retain(|message| !gone.contains(&message.summary.mailbox));
+        self.mailboxes
+            .retain(|mailbox| !gone.contains(&mailbox.mailbox.id));
+        removed
+    }
+
+    fn refs(&self, mailbox: MailboxId) -> Vec<MessageRef> {
+        let mut refs: Vec<MessageRef> = self
+            .messages
+            .iter()
+            .filter(|message| message.summary.mailbox == mailbox && !message.pending)
+            .map(|message| MessageRef {
+                id: message.summary.id,
+                uid: message.uid,
+                remote_id: message.remote_id.clone(),
+                flags: message.summary.flags,
+                keywords: message.summary.keywords.clone(),
+                dirty: message.dirty,
+            })
+            .collect();
+        refs.sort_by_key(|message| message.uid);
+        refs
+    }
+
+    fn holds_uid(&self, mailbox: MailboxId, uid: Uid) -> bool {
+        self.messages
+            .iter()
+            .any(|message| message.summary.mailbox == mailbox && message.uid == uid)
+    }
+
+    fn holds_remote(&self, mailbox: MailboxId, remote: &str, except: MessageId) -> bool {
+        self.messages.iter().any(|message| {
+            message.summary.mailbox == mailbox
+                && message.summary.id != except
+                && message.remote_id.as_deref() == Some(remote)
+        })
+    }
+
+    /// The next uid storage numbers a message with: above every settled one.
+    fn ascending_uid(&self, mailbox: MailboxId) -> Result<Uid, StorageError> {
+        self.messages
+            .iter()
+            .filter(|message| message.summary.mailbox == mailbox && !message.pending)
+            .map(|message| message.uid)
+            .max()
+            .map_or(Ok(1), |top| {
+                top.checked_add(1)
+                    .ok_or_else(|| failure("the mailbox has no free uid left"))
+            })
+    }
+
+    /// The next placeholder uid of a pending message: below every one given.
+    fn placeholder_uid(&self, mailbox: MailboxId) -> Result<Uid, StorageError> {
+        self.messages
+            .iter()
+            .filter(|message| message.summary.mailbox == mailbox && message.pending)
+            .map(|message| message.uid)
+            .min()
+            .map_or(Ok(Uid::MAX), |bottom| {
+                bottom
+                    .checked_sub(1)
+                    .ok_or_else(|| failure("the mailbox has no free placeholder uid left"))
+            })
+    }
+
+    /// The threads of the account's stored messages that are linked to a
+    /// message with `links`, other than `except`.
+    fn linked_threads(
+        &self,
+        account: AccountId,
+        links: &ThreadLinks,
+        except: Option<MessageId>,
+    ) -> BTreeSet<ThreadId> {
+        let wanted: HashSet<&str> = links
+            .in_reply_to
+            .iter()
+            .chain(&links.references)
+            .chain(&links.message_id)
+            .map(String::as_str)
+            .collect();
+        self.messages
+            .iter()
+            .filter(|message| message.summary.account == account)
+            .filter(|message| Some(message.summary.id) != except)
+            .filter(|message| {
+                let named = message
+                    .links
+                    .message_id
+                    .as_deref()
+                    .is_some_and(|id| wanted.contains(id));
+                let referencing = message
+                    .links
+                    .in_reply_to
+                    .iter()
+                    .chain(&message.links.references)
+                    .any(|id| wanted.contains(id.as_str()));
+                let same_thread = links.server_thread.is_some()
+                    && message.links.server_thread == links.server_thread;
+                named || referencing || same_thread
+            })
+            .map(|message| message.summary.thread)
+            .collect()
+    }
+
+    fn in_scope(&self, scope: MessageScope, summary: &MessageSummary) -> bool {
+        match scope {
+            MessageScope::Mailbox(id) => summary.mailbox == id,
+            MessageScope::Role(role) => self.mailboxes.iter().any(|mailbox| {
+                mailbox.mailbox.id == summary.mailbox && mailbox.mailbox.role == role
+            }),
+        }
+    }
+
+    /// Whether `a` and `b` belong to one account.
+    fn same_account(&self, a: MailboxId, b: MailboxId) -> bool {
+        match (self.mailbox(a), self.mailbox(b)) {
+            (Some(a), Some(b)) => a.mailbox.account == b.mailbox.account,
+            _ => false,
+        }
+    }
+
+    /// Whether `id`'s account has a default identity among `others`.
+    fn ensure_default_identity(&mut self, account: AccountId) {
+        if self
+            .identities
+            .iter()
+            .any(|identity| identity.account == account)
+        {
+            return;
+        }
+        let Some(owner) = self.accounts.iter().find(|stored| stored.id == account) else {
+            return;
+        };
+        self.last_identity += 1;
+        let identity = Identity {
+            id: IdentityId::new(self.last_identity),
+            account,
+            name: owner.display_name.clone(),
+            address: owner.address.clone(),
+            reply_to: None,
+            signature: String::new(),
+            is_default: true,
+        };
+        self.identities.push(identity);
+    }
+}
+
+impl MemoryStorage {
+    /// Adds a mailbox with its messages, bypassing sync.
+    pub(crate) fn seed_mailbox(
+        &self,
+        account: AccountId,
+        remote: &str,
+        role: MailboxRole,
+        uid_validity: u32,
+    ) -> MailboxId {
+        let mut data = locked(&self.0);
+        let (stored, _) = data.upsert_mailbox(
+            account,
+            &MailboxRecord {
+                remote: remote.to_owned(),
+                path: vec![remote.to_owned()],
+                role,
+                subscribed: true,
+                selectable: true,
+                parent_remote: None,
+            },
+        );
+        data.mailbox_mut(stored.mailbox.id).unwrap().uid_validity = Some(uid_validity);
+        stored.mailbox.id
+    }
+
+    pub(crate) fn seed_message(
+        &self,
+        mailbox: MailboxId,
+        uid: Uid,
+        subject: &str,
+        date: i64,
+    ) -> MessageSummary {
+        let mut storage = self.clone();
+        storage
+            .insert_messages(
+                mailbox,
+                vec![NewMessage {
+                    uid,
+                    subject: subject.to_owned(),
+                    date,
+                    size: 10,
+                    ..NewMessage::default()
+                }],
+            )
+            .unwrap()
+            .added
+            .remove(0)
+    }
+
+    pub(crate) fn dirty_ids(&self, account: AccountId) -> Vec<MessageId> {
+        self.dirty_messages(account)
+            .unwrap()
+            .into_iter()
+            .map(|message| message.id)
+            .collect()
+    }
+
+    pub(crate) fn mailbox_list(&self, account: AccountId) -> Vec<Mailbox> {
+        self.mailboxes(Some(account))
+            .unwrap()
+            .into_iter()
+            .map(|stored| stored.mailbox)
+            .collect()
+    }
+
+    /// The mailbox's messages, newest first.
+    pub(crate) fn listing(&self, mailbox: MailboxId) -> Vec<MessageSummary> {
+        self.messages(MessageScope::Mailbox(mailbox), None, u32::MAX)
+            .unwrap()
+    }
+
+    /// How many calls so far changed what is stored: a call that finds
+    /// everything as it asked leaves the count alone.
+    pub(crate) fn writes(&self) -> usize {
+        locked(&self.0).writes
+    }
+
+    /// The next `set_account_settings` fails and changes nothing.
+    pub(crate) fn fail_next_settings_write(&self) {
+        locked(&self.0).fail_settings_write = true;
+    }
+}
+
+impl Storage for MemoryStorage {
+    fn accounts(&self) -> Result<Vec<Account>, StorageError> {
+        Ok(locked(&self.0).accounts.clone())
+    }
+
+    fn account(&self, id: AccountId) -> Result<Option<Account>, StorageError> {
+        Ok(locked(&self.0)
+            .accounts
+            .iter()
+            .find(|account| account.id == id)
+            .cloned())
+    }
+
+    fn insert_account(&mut self, account: &NewAccount) -> Result<Account, StorageError> {
+        let mut data = locked(&self.0);
+        let taken = data.accounts.iter().any(|existing| {
+            existing
+                .address
+                .as_str()
+                .eq_ignore_ascii_case(account.address.as_str())
+        });
+        if taken {
+            return Err(StorageError::Duplicate);
+        }
+        data.last_account += 1;
+        let stored = Account {
+            id: AccountId::new(data.last_account),
+            display_name: account.display_name.clone(),
+            address: account.address.clone(),
+            settings: None,
+        };
+        data.accounts.push(stored.clone());
+        data.writes += 1;
+        Ok(stored)
+    }
+
+    fn set_account_settings(
+        &mut self,
+        id: AccountId,
+        settings: &ServerSettings,
+    ) -> Result<Option<Account>, StorageError> {
+        let mut data = locked(&self.0);
+        if std::mem::take(&mut data.fail_settings_write) {
+            return Err(StorageError::backend(io::Error::other(
+                "settings write failed",
+            )));
+        }
+        let Some(account) = data.accounts.iter_mut().find(|account| account.id == id) else {
+            return Ok(None);
+        };
+        account.settings = Some(settings.clone());
+        let account = account.clone();
+        data.ensure_default_identity(id);
+        data.writes += 1;
+        Ok(Some(account))
+    }
+
+    fn delete_account(&mut self, id: AccountId) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let before = data.accounts.len();
+        data.accounts.retain(|account| account.id != id);
+        let gone: Vec<MailboxId> = data
+            .mailboxes
+            .iter()
+            .filter(|mailbox| mailbox.mailbox.account == id)
+            .map(|mailbox| mailbox.mailbox.id)
+            .collect();
+        data.delete_mailboxes(&gone);
+        data.account_states.remove(&id);
+        data.identities.retain(|identity| identity.account != id);
+        data.outbox.retain(|row| row.entry.item.account != id);
+        data.peers.retain(|peer| peer.account != id);
+        data.uidls.remove(&id);
+        data.ops.retain(|op| op.account != id);
+        let dropped: Vec<KeyId> = data
+            .keys
+            .iter()
+            .filter(|key| key.info.account == Some(id))
+            .map(|key| key.info.id)
+            .collect();
+        for key in dropped {
+            forget_key(&mut data, key);
+        }
+        let deleted = data.accounts.len() != before;
+        if deleted {
+            data.writes += 1;
+        }
+        Ok(deleted)
+    }
+
+    fn account_sync_state(&self, id: AccountId) -> Result<Option<String>, StorageError> {
+        Ok(locked(&self.0).account_states.get(&id).cloned())
+    }
+
+    fn set_account_sync_state(
+        &mut self,
+        id: AccountId,
+        state: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        if !data.account_exists(id) || data.account_states.get(&id).map(String::as_str) == state {
+            return Ok(false);
+        }
+        match state {
+            Some(state) => data.account_states.insert(id, state.to_owned()),
+            None => data.account_states.remove(&id),
+        };
+        data.writes += 1;
+        Ok(true)
+    }
+
+    fn mailboxes(&self, account: Option<AccountId>) -> Result<Vec<StoredMailbox>, StorageError> {
+        let mut found: Vec<StoredMailbox> = locked(&self.0)
+            .mailboxes
+            .iter()
+            .filter(|mailbox| account.is_none_or(|account| mailbox.mailbox.account == account))
+            .cloned()
+            .collect();
+        found.sort_by_key(|mailbox| (mailbox.mailbox.account, mailbox.mailbox.id));
+        Ok(found)
+    }
+
+    fn mailbox(&self, id: MailboxId) -> Result<Option<StoredMailbox>, StorageError> {
+        Ok(locked(&self.0).mailbox(id).cloned())
+    }
+
+    fn replace_mailboxes(
+        &mut self,
+        account: AccountId,
+        listing: &[MailboxRecord],
+    ) -> Result<MailboxesReplaced, StorageError> {
+        let mut data = locked(&self.0);
+        let mut changed = false;
+        let mut stored = Vec::with_capacity(listing.len());
+        let mut names = HashSet::with_capacity(listing.len());
+        for record in listing {
+            // A name listed twice is one mailbox.
+            if !names.insert(record.remote.as_str()) {
+                continue;
+            }
+            let (mailbox, new) = data.upsert_mailbox(account, record);
+            changed |= new;
+            stored.push(mailbox);
+        }
+        let gone: Vec<MailboxId> = data
+            .mailboxes
+            .iter()
+            .filter(|mailbox| {
+                mailbox.mailbox.account == account
+                    && !mailbox.local
+                    && !listing.iter().any(|record| record.remote == mailbox.remote)
+            })
+            .map(|mailbox| mailbox.mailbox.id)
+            .collect();
+        let removed = data.delete_mailboxes(&gone);
+        changed |= !gone.is_empty();
+        if changed {
+            data.writes += 1;
+        }
+        Ok(MailboxesReplaced {
+            stored,
+            removed,
+            changed,
+        })
+    }
+
+    fn insert_mailbox(
+        &mut self,
+        account: AccountId,
+        record: &MailboxRecord,
+    ) -> Result<StoredMailbox, StorageError> {
+        let mut data = locked(&self.0);
+        if !data.account_exists(account) {
+            return Err(failure("no such account"));
+        }
+        let taken = data
+            .mailboxes
+            .iter()
+            .any(|mailbox| mailbox.mailbox.account == account && mailbox.remote == record.remote);
+        if taken {
+            return Err(StorageError::Duplicate);
+        }
+        let stored = data.new_mailbox(account, record);
+        data.writes += 1;
+        Ok(stored)
+    }
+
+    fn create_local_mailbox(
+        &mut self,
+        account: AccountId,
+        path: Vec<String>,
+        role: MailboxRole,
+    ) -> Result<StoredMailbox, StorageError> {
+        let mut data = locked(&self.0);
+        if !data.account_exists(account) {
+            return Err(failure("no such account"));
+        }
+        let record = MailboxRecord {
+            remote: format!("local:{}", data.last_mailbox + 1),
+            path,
+            role,
+            subscribed: true,
+            selectable: true,
+            parent_remote: None,
+        };
+        let mut stored = data.new_mailbox(account, &record);
+        stored.local = true;
+        if let Some(row) = data.mailbox_mut(stored.mailbox.id) {
+            row.local = true;
+        }
+        data.writes += 1;
+        Ok(stored)
+    }
+
+    fn update_mailbox(
+        &mut self,
+        id: MailboxId,
+        update: &MailboxUpdate,
+    ) -> Result<Option<StoredMailbox>, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(current) = data.mailbox(id).cloned() else {
+            return Ok(None);
+        };
+        if let Some(remote) = &update.remote
+            && *remote != current.remote
+            && data.mailboxes.iter().any(|mailbox| {
+                mailbox.mailbox.account == current.mailbox.account && mailbox.remote == *remote
+            })
+        {
+            return Err(StorageError::Duplicate);
+        }
+        let mut next = current.clone();
+        if let Some(remote) = &update.remote {
+            next.remote.clone_from(remote);
+        }
+        if let Some(path) = &update.path {
+            next.mailbox.path.clone_from(path);
+        }
+        if let Some(role) = update.role {
+            next.mailbox.role = role;
+        }
+        if let Some(subscribed) = update.subscribed {
+            next.mailbox.subscribed = subscribed;
+        }
+        if let Some(parent) = &update.parent_remote {
+            next.parent_remote.clone_from(parent);
+        }
+        if next != current {
+            if let Some(row) = data.mailbox_mut(id) {
+                *row = next.clone();
+            }
+            data.writes += 1;
+        }
+        Ok(Some(next))
+    }
+
+    fn delete_mailbox(&mut self, id: MailboxId) -> Result<Option<Vec<MessageId>>, StorageError> {
+        let mut data = locked(&self.0);
+        if data.mailbox(id).is_none() {
+            return Ok(None);
+        }
+        let removed = data.delete_mailboxes(&[id]);
+        data.writes += 1;
+        Ok(Some(removed))
+    }
+
+    fn set_mailbox_counts(
+        &mut self,
+        id: MailboxId,
+        total: u32,
+        unread: u32,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(mailbox) = data.mailbox_mut(id) else {
+            return Ok(false);
+        };
+        if (mailbox.mailbox.total, mailbox.mailbox.unread) == (total, unread) {
+            return Ok(false);
+        }
+        mailbox.mailbox.total = total;
+        mailbox.mailbox.unread = unread;
+        data.writes += 1;
+        Ok(true)
+    }
+
+    fn set_mailbox_status(
+        &mut self,
+        id: MailboxId,
+        status: &MailboxStatus,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(mailbox) = data.mailbox_mut(id) else {
+            return Ok(false);
+        };
+        let unchanged = mailbox.status == Some(*status)
+            && (mailbox.mailbox.total, mailbox.mailbox.unread) == (status.exists, status.unseen);
+        if unchanged {
+            return Ok(false);
+        }
+        mailbox.status = Some(*status);
+        mailbox.mailbox.total = status.exists;
+        mailbox.mailbox.unread = status.unseen;
+        data.writes += 1;
+        Ok(true)
+    }
+
+    fn reset_mailbox(
+        &mut self,
+        id: MailboxId,
+        uid_validity: u32,
+    ) -> Result<Vec<MessageId>, StorageError> {
+        let mut data = locked(&self.0);
+        let removed: Vec<MessageId> = data
+            .messages
+            .iter()
+            .filter(|message| message.summary.mailbox == id)
+            .map(|message| message.summary.id)
+            .collect();
+        data.messages
+            .retain(|message| message.summary.mailbox != id);
+        if let Some(mailbox) = data.mailbox_mut(id) {
+            mailbox.uid_validity = Some(uid_validity);
+            mailbox.status = None;
+            mailbox.sync_state = None;
+        }
+        data.writes += 1;
+        Ok(removed)
+    }
+
+    fn clear_mailbox(&mut self, id: MailboxId) -> Result<Vec<MessageId>, StorageError> {
+        let mut data = locked(&self.0);
+        let removed: Vec<MessageId> = data
+            .messages
+            .iter()
+            .filter(|message| message.summary.mailbox == id)
+            .map(|message| message.summary.id)
+            .collect();
+        data.messages
+            .retain(|message| message.summary.mailbox != id);
+        let mut changed = !removed.is_empty();
+        if let Some(mailbox) = data.mailbox_mut(id) {
+            changed |= mailbox.sync_state.take().is_some();
+        }
+        if changed {
+            data.writes += 1;
+        }
+        Ok(removed)
+    }
+
+    fn set_mailbox_sync_state(
+        &mut self,
+        id: MailboxId,
+        state: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(mailbox) = data.mailbox_mut(id) else {
+            return Ok(false);
+        };
+        if mailbox.sync_state.as_deref() == state {
+            return Ok(false);
+        }
+        mailbox.sync_state = state.map(str::to_owned);
+        data.writes += 1;
+        Ok(true)
+    }
+
+    fn set_mailbox_has_older(
+        &mut self,
+        id: MailboxId,
+        has_older: bool,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(mailbox) = data.mailbox_mut(id) else {
+            return Ok(false);
+        };
+        if mailbox.has_older == has_older {
+            return Ok(false);
+        }
+        mailbox.has_older = has_older;
+        data.writes += 1;
+        Ok(true)
+    }
+
+    fn messages(
+        &self,
+        scope: MessageScope,
+        before: Option<MessageId>,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let data = locked(&self.0);
+        let mut found: Vec<&MessageSummary> = data
+            .messages
+            .iter()
+            .map(|message| &message.summary)
+            .filter(|summary| data.in_scope(scope, summary))
+            .collect();
+        found.sort_by_key(|summary| std::cmp::Reverse((summary.date, summary.id)));
+        if let Some(before) = before {
+            let Some(anchor) = data
+                .messages
+                .iter()
+                .find(|message| message.summary.id == before)
+            else {
+                return Ok(Vec::new());
+            };
+            let key = (anchor.summary.date, anchor.summary.id);
+            found.retain(|summary| (summary.date, summary.id) < key);
+        }
+        Ok(found
+            .into_iter()
+            .take(usize::try_from(limit).unwrap())
+            .cloned()
+            .collect())
+    }
+
+    fn newest_refs(&self, mailbox: MailboxId, limit: u32) -> Result<Vec<MessageRef>, StorageError> {
+        let mut refs = locked(&self.0).refs(mailbox);
+        let skip = refs.len().saturating_sub(usize::try_from(limit).unwrap());
+        refs.drain(..skip);
+        Ok(refs)
+    }
+
+    fn refs_in(
+        &self,
+        mailbox: MailboxId,
+        uids: RangeInclusive<Uid>,
+    ) -> Result<Vec<MessageRef>, StorageError> {
+        let mut refs = locked(&self.0).refs(mailbox);
+        refs.retain(|message| uids.contains(&message.uid));
+        Ok(refs)
+    }
+
+    fn refs_by_remote(
+        &self,
+        mailbox: MailboxId,
+        remote_ids: &[String],
+    ) -> Result<Vec<MessageRef>, StorageError> {
+        let mut refs = locked(&self.0).refs(mailbox);
+        refs.retain(|message| {
+            message
+                .remote_id
+                .as_ref()
+                .is_some_and(|remote| remote_ids.contains(remote))
+        });
+        Ok(refs)
+    }
+
+    fn lowest_uid(&self, mailbox: MailboxId) -> Result<Option<Uid>, StorageError> {
+        Ok(locked(&self.0)
+            .refs(mailbox)
+            .first()
+            .map(|message| message.uid))
+    }
+
+    fn oldest_remote_id(&self, mailbox: MailboxId) -> Result<Option<String>, StorageError> {
+        Ok(locked(&self.0)
+            .messages
+            .iter()
+            .filter(|message| message.summary.mailbox == mailbox && !message.pending)
+            .filter(|message| message.remote_id.is_some())
+            .min_by_key(|message| (message.summary.date, message.summary.id))
+            .and_then(|message| message.remote_id.clone()))
+    }
+
+    fn insert_messages(
+        &mut self,
+        mailbox: MailboxId,
+        messages: Vec<NewMessage>,
+    ) -> Result<Inserted, StorageError> {
+        let mut data = locked(&self.0);
+        let Some((account, local)) = data
+            .mailbox(mailbox)
+            .map(|stored| (stored.mailbox.account, stored.local))
+        else {
+            return Err(failure("no such mailbox"));
+        };
+        let mut batch: Vec<MessageId> = Vec::new();
+        let mut rethreaded: BTreeSet<MessageId> = BTreeSet::new();
+        for new in messages {
+            let numbered = local || new.remote_id.is_some();
+            let held = match &new.remote_id {
+                Some(remote) => data.holds_remote(mailbox, remote, MessageId::new(0)),
+                None if local => false,
+                None => data.holds_uid(mailbox, new.uid),
+            };
+            if held {
+                continue;
+            }
+            let uid = if numbered {
+                data.ascending_uid(mailbox)?
+            } else {
+                new.uid
+            };
+            data.last_message += 1;
+            let id = MessageId::new(data.last_message);
+            let summary = MessageSummary {
+                id,
+                account,
+                mailbox,
+                thread: ThreadId::new(data.last_message),
+                subject: new.subject,
+                from: new.from,
+                to: new.to,
+                cc: new.cc,
+                date: new.date,
+                flags: new.flags,
+                keywords: sorted(new.keywords),
+                size: new.size,
+                has_attachments: new.has_attachments,
+                preview: new.preview,
+            };
+            let linked = data.linked_threads(account, &new.links, None);
+            data.messages.push(StoredMessage {
+                summary,
+                uid,
+                remote_id: new.remote_id,
+                links: new.links,
+                bcc: new.bcc,
+                dirty: false,
+                pending: false,
+                raw: new.raw,
+                text: None,
+                structure: None,
+                parts: Vec::new(),
+            });
+            batch.push(id);
+            // Join the lowest linked thread, merging the others into it.
+            if let Some(&target) = linked.iter().next() {
+                for message in &mut data.messages {
+                    let thread = message.summary.thread;
+                    if (linked.contains(&thread) || message.summary.id == id) && thread != target {
+                        message.summary.thread = target;
+                        if !batch.contains(&message.summary.id) {
+                            rethreaded.insert(message.summary.id);
+                        }
+                    }
+                }
+            }
+        }
+        let added: Vec<MessageSummary> = batch
+            .iter()
+            .filter_map(|id| {
+                data.location(*id)
+                    .map(|(message, _)| message.summary.clone())
+            })
+            .collect();
+        let rethreaded: Vec<MessageSummary> = rethreaded
+            .into_iter()
+            .filter_map(|id| {
+                data.location(id)
+                    .map(|(message, _)| message.summary.clone())
+            })
+            .collect();
+        if !added.is_empty() || !rethreaded.is_empty() {
+            data.writes += 1;
+        }
+        Ok(Inserted { added, rethreaded })
+    }
+
+    fn set_flags(
+        &mut self,
+        changes: &[(MessageId, MessageFlags)],
+        dirty: bool,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let mut data = locked(&self.0);
+        let mut found = Vec::with_capacity(changes.len());
+        let mut written = false;
+        for &(id, flags) in changes {
+            let Some(message) = data.message_mut(id) else {
+                continue;
+            };
+            if message.summary.flags != flags || message.dirty != dirty {
+                message.summary.flags = flags;
+                message.dirty = dirty;
+                written = true;
+            }
+            found.push(message.summary.clone());
+        }
+        if written {
+            data.writes += 1;
+        }
+        Ok(found)
+    }
+
+    fn set_keywords(
+        &mut self,
+        changes: &[(MessageId, Vec<String>)],
+        dirty: bool,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let mut data = locked(&self.0);
+        let mut found = Vec::with_capacity(changes.len());
+        let mut written = false;
+        for (id, keywords) in changes {
+            let Some(message) = data.message_mut(*id) else {
+                continue;
+            };
+            let keywords = sorted(keywords.clone());
+            if message.summary.keywords != keywords || message.dirty != dirty {
+                message.summary.keywords = keywords;
+                message.dirty = dirty;
+                written = true;
+            }
+            found.push(message.summary.clone());
+        }
+        if written {
+            data.writes += 1;
+        }
+        Ok(found)
+    }
+
+    fn clear_dirty(&mut self, sent: &[DirtyMessage]) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        let mut written = false;
+        for sent in sent {
+            if let Some(message) = data.message_mut(sent.id)
+                && message.dirty
+                && message.summary.flags == sent.flags
+                && message.summary.keywords == sent.keywords
+            {
+                message.dirty = false;
+                written = true;
+            }
+        }
+        if written {
+            data.writes += 1;
+        }
+        Ok(())
+    }
+
+    fn delete_messages(&mut self, ids: &[MessageId]) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        let before = data.messages.len();
+        data.messages
+            .retain(|message| !ids.contains(&message.summary.id));
+        if data.messages.len() != before {
+            data.writes += 1;
+        }
+        Ok(())
+    }
+
+    fn dirty_messages(&self, account: AccountId) -> Result<Vec<DirtyMessage>, StorageError> {
+        let data = locked(&self.0);
+        let mut dirty: Vec<DirtyMessage> = data
+            .messages
+            .iter()
+            .filter(|message| {
+                message.dirty && !message.pending && message.summary.account == account
+            })
+            .filter_map(|message| {
+                let mailbox = data.mailbox(message.summary.mailbox)?;
+                Some(DirtyMessage {
+                    id: message.summary.id,
+                    mailbox: mailbox.mailbox.id,
+                    remote: mailbox.remote.clone(),
+                    uid: message.uid,
+                    remote_id: message.remote_id.clone(),
+                    flags: message.summary.flags,
+                    keywords: message.summary.keywords.clone(),
+                })
+            })
+            .collect();
+        dirty.sort_by_key(|message| (message.mailbox, message.uid));
+        Ok(dirty)
+    }
+
+    fn summaries(&self, ids: &[MessageId]) -> Result<Vec<MessageSummary>, StorageError> {
+        let data = locked(&self.0);
+        Ok(ids
+            .iter()
+            .filter_map(|&id| {
+                data.location(id)
+                    .map(|(message, _)| message.summary.clone())
+            })
+            .collect())
+    }
+
+    fn message_location(&self, id: MessageId) -> Result<Option<MessageLocation>, StorageError> {
+        Ok(locked(&self.0)
+            .location(id)
+            .map(|(message, mailbox)| MessageLocation {
+                account: mailbox.mailbox.account,
+                mailbox: mailbox.mailbox.id,
+                remote: mailbox.remote.clone(),
+                local: mailbox.local,
+                uid: message.uid,
+                remote_id: message.remote_id.clone(),
+                flags: message.summary.flags,
+                keywords: message.summary.keywords.clone(),
+            }))
+    }
+
+    fn move_messages(
+        &mut self,
+        ids: &[MessageId],
+        to: MailboxId,
+        pending: bool,
+    ) -> Result<Relocated, StorageError> {
+        let mut data = locked(&self.0);
+        let mut done = Relocated::default();
+        if data.mailbox(to).is_none() {
+            return Ok(done);
+        }
+        for &id in ids {
+            let Some((from, remote)) = data
+                .location(id)
+                .map(|(message, _)| (message.summary.mailbox, message.remote_id.clone()))
+            else {
+                continue;
+            };
+            if from == to || !data.same_account(from, to) {
+                continue;
+            }
+            if let Some(remote) = &remote
+                && data.holds_remote(to, remote, id)
+            {
+                data.messages.retain(|message| message.summary.id != id);
+                done.dropped.push(id);
+                continue;
+            }
+            let uid = if pending {
+                data.placeholder_uid(to)?
+            } else {
+                data.ascending_uid(to)?
+            };
+            if let Some(message) = data.message_mut(id) {
+                message.summary.mailbox = to;
+                message.uid = uid;
+                message.pending = pending;
+                done.moved.push(message.summary.clone());
+            }
+        }
+        if !done.moved.is_empty() || !done.dropped.is_empty() {
+            data.writes += 1;
+        }
+        Ok(done)
+    }
+
+    fn copy_messages(
+        &mut self,
+        ids: &[MessageId],
+        to: MailboxId,
+        pending: bool,
+    ) -> Result<Vec<(MessageId, MessageSummary)>, StorageError> {
+        let mut data = locked(&self.0);
+        let mut copies = Vec::new();
+        if data.mailbox(to).is_none() {
+            return Ok(copies);
+        }
+        for &id in ids {
+            let Some((source, _)) = data.location(id) else {
+                continue;
+            };
+            if !data.same_account(source.summary.mailbox, to) {
+                continue;
+            }
+            let remote_id = (!pending).then(|| source.remote_id.clone()).flatten();
+            if let Some(remote) = &remote_id
+                && data.holds_remote(to, remote, MessageId::new(0))
+            {
+                continue;
+            }
+            let uid = if pending {
+                data.placeholder_uid(to)?
+            } else {
+                data.ascending_uid(to)?
+            };
+            let mut copy = StoredMessage {
+                summary: source.summary.clone(),
+                uid,
+                remote_id,
+                links: source.links.clone(),
+                bcc: source.bcc.clone(),
+                dirty: false,
+                pending,
+                raw: source.raw.clone(),
+                text: source.text.clone(),
+                structure: None,
+                parts: Vec::new(),
+            };
+            data.last_message += 1;
+            copy.summary.id = MessageId::new(data.last_message);
+            copy.summary.mailbox = to;
+            copies.push((id, copy.summary.clone()));
+            data.messages.push(copy);
+        }
+        if !copies.is_empty() {
+            data.writes += 1;
+        }
+        Ok(copies)
+    }
+
+    fn relocate_messages(&mut self, moves: &[Relocation]) -> Result<Relocated, StorageError> {
+        let mut data = locked(&self.0);
+        let mut done = Relocated::default();
+        let mut written = false;
+        for relocation in moves {
+            let id = relocation.id;
+            let Some(from) = data
+                .location(id)
+                .map(|(message, _)| message.summary.mailbox)
+            else {
+                continue;
+            };
+            let target = relocation.mailbox;
+            // A target that is gone, or of another account, holds nothing.
+            let gone = data.mailbox(target).is_none();
+            if !gone && !data.same_account(from, target) {
+                continue;
+            }
+            let held = !gone
+                && (relocation.uid.is_some_and(|uid| {
+                    data.messages.iter().any(|message| {
+                        message.summary.mailbox == target
+                            && message.summary.id != id
+                            && message.uid == uid
+                    })
+                }) || relocation
+                    .remote_id
+                    .as_deref()
+                    .is_some_and(|remote| data.holds_remote(target, remote, id)));
+            if gone || held {
+                data.messages.retain(|message| message.summary.id != id);
+                done.dropped.push(id);
+                written = true;
+                continue;
+            }
+            let uid = match relocation.uid {
+                Some(uid) => uid,
+                None => match data.location(id) {
+                    // Settled there already: it keeps its number.
+                    Some((message, _)) if message.summary.mailbox == target && !message.pending => {
+                        message.uid
+                    }
+                    _ => data.ascending_uid(target)?,
+                },
+            };
+            let Some(message) = data.message_mut(id) else {
+                continue;
+            };
+            if message.summary.mailbox != target
+                || message.uid != uid
+                || message.remote_id != relocation.remote_id
+                || message.pending
+            {
+                message.summary.mailbox = target;
+                message.uid = uid;
+                message.remote_id.clone_from(&relocation.remote_id);
+                message.pending = false;
+                written = true;
+            }
+            done.moved.push(message.summary.clone());
+        }
+        if written {
+            data.writes += 1;
+        }
+        Ok(done)
+    }
+
+    fn message_body(&self, id: MessageId) -> Result<Option<Vec<u8>>, StorageError> {
+        Ok(locked(&self.0)
+            .location(id)
+            .and_then(|(message, _)| message.raw.clone()))
+    }
+
+    fn set_message_body(
+        &mut self,
+        id: MessageId,
+        raw: Vec<u8>,
+        preview: String,
+    ) -> Result<Option<MessageSummary>, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(message) = data.message_mut(id) else {
+            return Ok(None);
+        };
+        message.raw = Some(raw);
+        message.summary.preview = Some(preview);
+        let summary = message.summary.clone();
+        data.writes += 1;
+        Ok(Some(summary))
+    }
+
+    fn set_message_text(
+        &mut self,
+        id: MessageId,
+        text: &MessageText,
+    ) -> Result<Option<MessageSummary>, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(message) = data.message_mut(id) else {
+            return Ok(None);
+        };
+        let unchanged = message.text.as_deref() == Some(text.text.as_str())
+            && message.summary.preview.as_deref() == Some(text.preview.as_str())
+            && message.summary.has_attachments == text.has_attachments;
+        if !unchanged {
+            message.text = Some(text.text.clone());
+            message.summary.preview = Some(text.preview.clone());
+            message.summary.has_attachments = text.has_attachments;
+        }
+        let summary = message.summary.clone();
+        if !unchanged {
+            data.writes += 1;
+        }
+        Ok(Some(summary))
+    }
+
+    fn body_state(&self, id: MessageId) -> Result<Option<BodyState>, StorageError> {
+        Ok(locked(&self.0).location(id).map(|(message, _)| {
+            if message.raw.is_some() {
+                BodyState::Complete
+            } else if message.text.is_some() {
+                BodyState::Partial
+            } else {
+                BodyState::Missing
+            }
+        }))
+    }
+
+    fn unindexed_bodies(&self, limit: u32) -> Result<Vec<MessageId>, StorageError> {
+        let mut found: Vec<MessageId> = locked(&self.0)
+            .messages
+            .iter()
+            .filter(|message| message.raw.is_some() && message.text.is_none())
+            .map(|message| message.summary.id)
+            .collect();
+        found.sort_unstable();
+        found.truncate(usize::try_from(limit).unwrap());
+        Ok(found)
+    }
+
+    fn message_structure(&self, id: MessageId) -> Result<Option<Vec<u8>>, StorageError> {
+        Ok(locked(&self.0)
+            .location(id)
+            .and_then(|(message, _)| message.structure.clone()))
+    }
+
+    fn set_message_structure(
+        &mut self,
+        id: MessageId,
+        structure: Vec<u8>,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(message) = data.message_mut(id) else {
+            return Ok(false);
+        };
+        if message.structure.as_ref() == Some(&structure) {
+            return Ok(false);
+        }
+        message.structure = Some(structure);
+        data.writes += 1;
+        Ok(true)
+    }
+
+    fn message_part(&self, id: MessageId, part: &PartId) -> Result<Option<Vec<u8>>, StorageError> {
+        Ok(locked(&self.0).location(id).and_then(|(message, _)| {
+            message
+                .parts
+                .iter()
+                .find(|cached| cached.part == *part)
+                .map(|cached| cached.data.clone())
+        }))
+    }
+
+    fn set_message_part(
+        &mut self,
+        id: MessageId,
+        part: &PartId,
+        data: Vec<u8>,
+    ) -> Result<bool, StorageError> {
+        let mut store = locked(&self.0);
+        let seq = store.last_part + 1;
+        let Some(message) = store.message_mut(id) else {
+            return Ok(false);
+        };
+        match message.parts.iter_mut().find(|cached| cached.part == *part) {
+            Some(cached) if cached.data == data => return Ok(true),
+            Some(cached) => cached.data = data,
+            None => message.parts.push(CachedPart {
+                part: part.clone(),
+                data,
+                seq,
+            }),
+        }
+        store.last_part = seq;
+        store.writes += 1;
+        Ok(true)
+    }
+
+    fn prune_parts(&mut self, max_bytes: u64) -> Result<u64, StorageError> {
+        let mut data = locked(&self.0);
+        let mut held: Vec<(u64, MessageId, PartId, u64)> = data
+            .messages
+            .iter()
+            .flat_map(|message| {
+                message.parts.iter().map(|cached| {
+                    (
+                        cached.seq,
+                        message.summary.id,
+                        cached.part.clone(),
+                        u64::try_from(cached.data.len()).unwrap(),
+                    )
+                })
+            })
+            .collect();
+        let mut total: u64 = held.iter().map(|(_, _, _, size)| size).sum();
+        held.sort_by_key(|(seq, ..)| *seq);
+        let mut freed = 0;
+        for (_, id, part, size) in held {
+            if total <= max_bytes {
+                break;
+            }
+            if let Some(message) = data.message_mut(id) {
+                message.parts.retain(|cached| cached.part != part);
+            }
+            total -= size;
+            freed += size;
+        }
+        if freed > 0 {
+            data.writes += 1;
+        }
+        Ok(freed)
+    }
+
+    fn find_thread(
+        &self,
+        account: AccountId,
+        links: &ThreadLinks,
+    ) -> Result<Option<ThreadId>, StorageError> {
+        Ok(locked(&self.0)
+            .linked_threads(account, links, None)
+            .into_iter()
+            .next())
+    }
+
+    fn threads(
+        &self,
+        scope: MessageScope,
+        before: Option<ThreadId>,
+        limit: u32,
+    ) -> Result<Vec<ThreadSummary>, StorageError> {
+        let data = locked(&self.0);
+        let mut groups: HashMap<ThreadId, Vec<&MessageSummary>> = HashMap::new();
+        for message in &data.messages {
+            if data.in_scope(scope, &message.summary) {
+                groups
+                    .entry(message.summary.thread)
+                    .or_default()
+                    .push(&message.summary);
+            }
+        }
+        let key = |summary: &MessageSummary| (summary.date, summary.id);
+        let mut threads: Vec<ThreadSummary> = groups
+            .into_iter()
+            .filter_map(|(id, messages)| {
+                let latest = messages
+                    .iter()
+                    .copied()
+                    .max_by_key(|summary| key(summary))?;
+                Some(ThreadSummary {
+                    id,
+                    latest: latest.clone(),
+                    count: u32::try_from(messages.len()).unwrap(),
+                    unread: u32::try_from(
+                        messages
+                            .iter()
+                            .filter(|summary| !summary.flags.seen)
+                            .count(),
+                    )
+                    .unwrap(),
+                    flagged: messages.iter().any(|summary| summary.flags.flagged),
+                })
+            })
+            .collect();
+        threads.sort_by_key(|thread| std::cmp::Reverse(key(&thread.latest)));
+        if let Some(before) = before {
+            let Some(anchor) = threads
+                .iter()
+                .find(|thread| thread.id == before)
+                .map(|thread| key(&thread.latest))
+            else {
+                return Ok(Vec::new());
+            };
+            threads.retain(|thread| key(&thread.latest) < anchor);
+        }
+        threads.truncate(usize::try_from(limit).unwrap());
+        Ok(threads)
+    }
+
+    fn thread(&self, id: ThreadId) -> Result<Vec<MessageSummary>, StorageError> {
+        let mut found: Vec<MessageSummary> = locked(&self.0)
+            .messages
+            .iter()
+            .filter(|message| message.summary.thread == id)
+            .map(|message| message.summary.clone())
+            .collect();
+        found.sort_by_key(|summary| (summary.date, summary.id));
+        Ok(found)
+    }
+
+    fn search(
+        &self,
+        scope: SearchScope,
+        criteria: &SearchCriteria,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let data = locked(&self.0);
+        let (text, from, to, subject, body) = (
+            needle(criteria.text.as_ref()),
+            needle(criteria.from.as_ref()),
+            needle(criteria.to.as_ref()),
+            needle(criteria.subject.as_ref()),
+            needle(criteria.body.as_ref()),
+        );
+        let keyword = criteria.keyword.as_deref();
+        let mut found: Vec<&StoredMessage> = data
+            .messages
+            .iter()
+            .filter(|message| {
+                let summary = &message.summary;
+                let in_scope = match scope {
+                    SearchScope::All => true,
+                    SearchScope::Account(account) => summary.account == account,
+                    SearchScope::Mailbox(mailbox) => summary.mailbox == mailbox,
+                };
+                let sender = sender_text(summary.from.as_ref());
+                let recipients = people_text(
+                    &summary
+                        .to
+                        .iter()
+                        .chain(&summary.cc)
+                        .chain(&message.bcc)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
+                let body_text = message.text.as_deref().unwrap_or_default();
+                in_scope
+                    && text.as_ref().is_none_or(|needle| {
+                        holds(&summary.subject, needle)
+                            || holds(&sender, needle)
+                            || holds(&recipients, needle)
+                            || holds(body_text, needle)
+                    })
+                    && from.as_ref().is_none_or(|needle| holds(&sender, needle))
+                    && to.as_ref().is_none_or(|needle| holds(&recipients, needle))
+                    && subject
+                        .as_ref()
+                        .is_none_or(|needle| holds(&summary.subject, needle))
+                    && body.as_ref().is_none_or(|needle| holds(body_text, needle))
+                    && criteria.since.is_none_or(|since| summary.date >= since)
+                    && criteria.before.is_none_or(|before| summary.date < before)
+                    && criteria
+                        .unread
+                        .is_none_or(|unread| summary.flags.seen != unread)
+                    && criteria
+                        .flagged
+                        .is_none_or(|flagged| summary.flags.flagged == flagged)
+                    && criteria
+                        .has_attachments
+                        .is_none_or(|wanted| summary.has_attachments == wanted)
+                    && keyword.is_none_or(|keyword| {
+                        summary
+                            .keywords
+                            .iter()
+                            .any(|held| held.eq_ignore_ascii_case(keyword))
+                    })
+            })
+            .collect();
+        found.sort_by_key(|message| std::cmp::Reverse((message.summary.date, message.summary.id)));
+        Ok(found
+            .into_iter()
+            .take(usize::try_from(limit).unwrap())
+            .map(|message| message.summary.clone())
+            .collect())
+    }
+
+    fn downloaded_uidls(&self, account: AccountId) -> Result<HashSet<String>, StorageError> {
+        Ok(locked(&self.0)
+            .uidls
+            .get(&account)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn mark_downloaded(
+        &mut self,
+        account: AccountId,
+        uidls: &[String],
+    ) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        if !data.account_exists(account) {
+            return Err(failure("no such account"));
+        }
+        let held = data.uidls.entry(account).or_default();
+        let before = held.len();
+        held.extend(uidls.iter().cloned());
+        if held.len() != before {
+            data.writes += 1;
+        }
+        Ok(())
+    }
+
+    fn forget_downloaded(
+        &mut self,
+        account: AccountId,
+        uidls: &[String],
+    ) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        let Some(held) = data.uidls.get_mut(&account) else {
+            return Ok(());
+        };
+        let before = held.len();
+        for uidl in uidls {
+            held.remove(uidl);
+        }
+        if held.len() != before {
+            data.writes += 1;
+        }
+        Ok(())
+    }
+
+    fn enqueue_op(
+        &mut self,
+        account: AccountId,
+        kind: OpKind,
+        payload: Vec<u8>,
+        queued_at: i64,
+    ) -> Result<QueuedOp, StorageError> {
+        let mut data = locked(&self.0);
+        if !data.account_exists(account) {
+            return Err(failure("no such account"));
+        }
+        data.last_op += 1;
+        let op = QueuedOp {
+            id: OpId(data.last_op),
+            account,
+            kind,
+            payload,
+            queued_at,
+            attempts: 0,
+            failure: None,
+        };
+        data.ops.push(op.clone());
+        data.writes += 1;
+        Ok(op)
+    }
+
+    fn queued_ops(&self, account: AccountId) -> Result<Vec<QueuedOp>, StorageError> {
+        Ok(locked(&self.0)
+            .ops
+            .iter()
+            .filter(|op| op.account == account)
+            .cloned()
+            .collect())
+    }
+
+    fn fail_op(&mut self, id: OpId, failure: &str) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(op) = data.ops.iter_mut().find(|op| op.id == id) else {
+            return Ok(false);
+        };
+        op.attempts += 1;
+        op.failure = Some(failure.to_owned());
+        data.writes += 1;
+        Ok(true)
+    }
+
+    fn finish_op(&mut self, id: OpId) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let before = data.ops.len();
+        data.ops.retain(|op| op.id != id);
+        let finished = data.ops.len() != before;
+        if finished {
+            data.writes += 1;
+        }
+        Ok(finished)
+    }
+
+    fn identities(&self, account: Option<AccountId>) -> Result<Vec<Identity>, StorageError> {
+        let mut found: Vec<Identity> = locked(&self.0)
+            .identities
+            .iter()
+            .filter(|identity| account.is_none_or(|account| identity.account == account))
+            .cloned()
+            .collect();
+        found.sort_by_key(|identity| (identity.account, identity.id));
+        Ok(found)
+    }
+
+    fn identity(&self, id: IdentityId) -> Result<Option<Identity>, StorageError> {
+        Ok(locked(&self.0)
+            .identities
+            .iter()
+            .find(|identity| identity.id == id)
+            .cloned())
+    }
+
+    fn insert_identity(
+        &mut self,
+        account: AccountId,
+        fields: &IdentityFields,
+    ) -> Result<Identity, StorageError> {
+        let mut data = locked(&self.0);
+        if !data.account_exists(account) {
+            return Err(failure("no such account"));
+        }
+        let first = !data
+            .identities
+            .iter()
+            .any(|identity| identity.account == account);
+        let is_default = first || fields.is_default;
+        if is_default {
+            for identity in &mut data.identities {
+                if identity.account == account {
+                    identity.is_default = false;
+                }
+            }
+        }
+        data.last_identity += 1;
+        let identity = Identity {
+            id: IdentityId::new(data.last_identity),
+            account,
+            name: fields.name.clone(),
+            address: fields.address.clone(),
+            reply_to: fields.reply_to.clone(),
+            signature: fields.signature.clone(),
+            is_default,
+        };
+        data.identities.push(identity.clone());
+        data.writes += 1;
+        Ok(identity)
+    }
+
+    fn update_identity(
+        &mut self,
+        id: IdentityId,
+        fields: &IdentityFields,
+    ) -> Result<Option<Identity>, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(current) = data
+            .identities
+            .iter()
+            .find(|identity| identity.id == id)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let is_default = fields.is_default || current.is_default;
+        let next = Identity {
+            id,
+            account: current.account,
+            name: fields.name.clone(),
+            address: fields.address.clone(),
+            reply_to: fields.reply_to.clone(),
+            signature: fields.signature.clone(),
+            is_default,
+        };
+        if next == current {
+            return Ok(Some(next));
+        }
+        for identity in &mut data.identities {
+            if identity.account == next.account && identity.id != id && is_default {
+                identity.is_default = false;
+            }
+            if identity.id == id {
+                *identity = next.clone();
+            }
+        }
+        data.writes += 1;
+        Ok(Some(next))
+    }
+
+    fn delete_identity(&mut self, id: IdentityId) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(gone) = data
+            .identities
+            .iter()
+            .find(|identity| identity.id == id)
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        data.identities.retain(|identity| identity.id != id);
+        if gone.is_default
+            && let Some(next) = data
+                .identities
+                .iter_mut()
+                .filter(|identity| identity.account == gone.account)
+                .min_by_key(|identity| identity.id)
+        {
+            next.is_default = true;
+        }
+        data.writes += 1;
+        Ok(true)
+    }
+
+    fn enqueue_outbox(&mut self, new: NewOutbox) -> Result<OutboxEntry, StorageError> {
+        let mut data = locked(&self.0);
+        if !data.account_exists(new.account) {
+            return Err(failure("no such account"));
+        }
+        data.last_outbox += 1;
+        let entry = OutboxEntry {
+            item: OutboxItem {
+                id: OutboxId::new(data.last_outbox),
+                compose: new.compose,
+                account: new.account,
+                kind: new.kind,
+                subject: new.subject,
+                to: new.to,
+                queued_at: new.queued_at,
+                state: OutboxState::Queued,
+            },
+            envelope: new.envelope,
+            replaces: new.replaces,
+            reply_of: new.reply_of,
+            forward_of: new.forward_of,
+            attempts: 0,
+        };
+        data.outbox.push(OutboxRow {
+            entry: entry.clone(),
+            raw: new.raw,
+        });
+        data.writes += 1;
+        Ok(entry)
+    }
+
+    fn outbox(&self, account: Option<AccountId>) -> Result<Vec<OutboxEntry>, StorageError> {
+        let mut found: Vec<OutboxEntry> = locked(&self.0)
+            .outbox
+            .iter()
+            .map(|row| &row.entry)
+            .filter(|entry| account.is_none_or(|account| entry.item.account == account))
+            .cloned()
+            .collect();
+        found.sort_by_key(|entry| (entry.item.queued_at, entry.item.id));
+        Ok(found)
+    }
+
+    fn outbox_entry(&self, id: OutboxId) -> Result<Option<OutboxEntry>, StorageError> {
+        Ok(locked(&self.0)
+            .outbox
+            .iter()
+            .find(|row| row.entry.item.id == id)
+            .map(|row| row.entry.clone()))
+    }
+
+    fn outbox_raw(&self, id: OutboxId) -> Result<Option<Vec<u8>>, StorageError> {
+        Ok(locked(&self.0)
+            .outbox
+            .iter()
+            .find(|row| row.entry.item.id == id)
+            .map(|row| row.raw.clone()))
+    }
+
+    fn set_outbox_state(
+        &mut self,
+        id: OutboxId,
+        state: &OutboxState,
+    ) -> Result<Option<OutboxEntry>, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(row) = data.outbox.iter_mut().find(|row| row.entry.item.id == id) else {
+            return Ok(None);
+        };
+        if row.entry.item.state == *state {
+            return Ok(Some(row.entry.clone()));
+        }
+        row.entry.item.state = state.clone();
+        if *state == OutboxState::Working {
+            row.entry.attempts += 1;
+        }
+        let entry = row.entry.clone();
+        data.writes += 1;
+        Ok(Some(entry))
+    }
+
+    fn delete_outbox(&mut self, id: OutboxId) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let before = data.outbox.len();
+        data.outbox.retain(|row| row.entry.item.id != id);
+        let deleted = data.outbox.len() != before;
+        if deleted {
+            data.writes += 1;
+        }
+        Ok(deleted)
+    }
+
+    fn keys(&self) -> Result<Vec<KeyInfo>, StorageError> {
+        Ok(locked(&self.0)
+            .keys
+            .iter()
+            .map(|key| key.info.clone())
+            .collect())
+    }
+
+    fn key(&self, id: KeyId) -> Result<Option<HeldKey>, StorageError> {
+        Ok(locked(&self.0)
+            .keys
+            .iter()
+            .find(|key| key.info.id == id)
+            .cloned())
+    }
+
+    fn key_by_fingerprint(
+        &self,
+        scheme: CryptoScheme,
+        fingerprint: &str,
+    ) -> Result<Option<HeldKey>, StorageError> {
+        let fingerprint = fingerprint.to_uppercase();
+        Ok(locked(&self.0)
+            .keys
+            .iter()
+            .find(|key| key.info.scheme == scheme && key.info.fingerprint == fingerprint)
+            .cloned())
+    }
+
+    fn keys_for_address(
+        &self,
+        address: &str,
+        scheme: Option<CryptoScheme>,
+    ) -> Result<Vec<HeldKey>, StorageError> {
+        let address = address.to_lowercase();
+        let mut found: Vec<HeldKey> = locked(&self.0)
+            .keys
+            .iter()
+            .filter(|key| scheme.is_none_or(|scheme| key.info.scheme == scheme))
+            .filter(|key| key.info.addresses.contains(&address))
+            .cloned()
+            .collect();
+        found.sort_by_key(|key| (!key.info.secret, key.info.id));
+        Ok(found)
+    }
+
+    fn put_key(&mut self, key: NewKey) -> Result<HeldKey, StorageError> {
+        let mut data = locked(&self.0);
+        if let Some(account) = key.account
+            && !data.account_exists(account)
+        {
+            return Err(failure("no such account"));
+        }
+        let fingerprint = key.fingerprint.to_uppercase();
+        let existing = data
+            .keys
+            .iter()
+            .find(|held| held.info.scheme == key.scheme && held.info.fingerprint == fingerprint)
+            .map(|held| held.info.id);
+        let id = existing.unwrap_or_else(|| {
+            data.last_key += 1;
+            KeyId::new(data.last_key)
+        });
+        let held = HeldKey {
+            info: KeyInfo {
+                id,
+                scheme: key.scheme,
+                fingerprint,
+                addresses: key.addresses.iter().map(|a| a.to_lowercase()).collect(),
+                names: key.names,
+                secret: key.secret,
+                account: key.account,
+                created: key.created,
+                expires: key.expires,
+                origin: key.origin,
+            },
+            public: key.public,
+        };
+        match data.keys.iter_mut().find(|slot| slot.info.id == id) {
+            Some(slot) if *slot == held => return Ok(held),
+            Some(slot) => *slot = held.clone(),
+            None => data.keys.push(held.clone()),
+        }
+        data.writes += 1;
+        Ok(held)
+    }
+
+    fn delete_key(&mut self, id: KeyId) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        if !data.keys.iter().any(|key| key.info.id == id) {
+            return Ok(false);
+        }
+        forget_key(&mut data, id);
+        data.writes += 1;
+        Ok(true)
+    }
+
+    fn autocrypt_peer(
+        &self,
+        account: AccountId,
+        address: &str,
+    ) -> Result<Option<AutocryptPeer>, StorageError> {
+        let address = address.to_lowercase();
+        Ok(locked(&self.0)
+            .peers
+            .iter()
+            .find(|peer| peer.account == account && peer.address == address)
+            .cloned())
+    }
+
+    fn put_autocrypt_peer(&mut self, peer: &AutocryptPeer) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        if !data.account_exists(peer.account) {
+            return Err(failure("no such account"));
+        }
+        if let Some(key) = peer.key
+            && !data.keys.iter().any(|held| held.info.id == key)
+        {
+            return Err(failure("no such key"));
+        }
+        let mut peer = peer.clone();
+        peer.address = peer.address.to_lowercase();
+        match data
+            .peers
+            .iter_mut()
+            .find(|held| held.account == peer.account && held.address == peer.address)
+        {
+            Some(held) if *held == peer => return Ok(()),
+            Some(held) => *held = peer,
+            None => data.peers.push(peer),
+        }
+        data.writes += 1;
+        Ok(())
+    }
+}
+
+/// Removes the key and the peers' reference to it.
+fn forget_key(data: &mut StorageData, id: KeyId) {
+    data.keys.retain(|key| key.info.id != id);
+    for peer in &mut data.peers {
+        if peer.key == Some(id) {
+            peer.key = None;
+        }
+    }
+}

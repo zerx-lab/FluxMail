@@ -1,12 +1,15 @@
+use std::collections::HashSet;
 use std::error::Error as StdError;
 use std::ops::RangeInclusive;
 
 use fluxmail_proto::{
-    Account, AccountId, Correspondent, Mailbox, MailboxId, MailboxRole, MessageFlags, MessageId,
-    MessageScope, MessageSummary, NewAccount, ServerSettings,
+    Account, AccountId, ComposeId, Correspondent, CryptoScheme, Identity, IdentityFields,
+    IdentityId, KeyId, KeyInfo, KeyOrigin, Mailbox, MailboxId, MailboxRole, MessageFlags,
+    MessageId, MessageScope, MessageSummary, NewAccount, OutboxId, OutboxItem, OutboxKind,
+    OutboxState, PartId, SearchCriteria, SearchScope, ServerSettings, ThreadId, ThreadSummary,
 };
 
-use crate::{MailboxStatus, Uid};
+use crate::{Envelope, MailboxStatus, Uid};
 
 /// Where an [`Engine`](crate::Engine) keeps its state.
 ///
@@ -18,8 +21,35 @@ use crate::{MailboxStatus, Uid};
 /// or none (one transaction). Writes that would store what is stored
 /// already are skipped, so a sync that finds nothing new writes nothing.
 ///
-/// Deleting an account deletes its mailboxes, and deleting a mailbox its
-/// messages, bodies included.
+/// Deleting an account deletes everything it owns: mailboxes, messages
+/// (bodies, parts and search entries included), identities, the outbox, the
+/// queue of pending operations, POP3 bookkeeping and its secret keys.
+/// Deleting a mailbox deletes its messages.
+///
+/// # How a message is addressed
+///
+/// A message has a stable [`MessageId`] and, in its mailbox, a [`Uid`]. IMAP
+/// numbers messages itself. JMAP, Graph and POP3 name them with strings
+/// (`remote_id`); for those, and for every message of a local mailbox,
+/// storage numbers the message with the next free uid of the mailbox, so
+/// the uid-based paths keep working. A message with a `remote_id` is unique
+/// by it within its mailbox.
+///
+/// # Pending messages
+///
+/// A message moved or copied here before its server has answered is
+/// *pending*: it shows in lists, but sync lookups ([`newest_refs`],
+/// [`refs_in`], [`refs_by_remote`], [`lowest_uid`]) and [`dirty_messages`]
+/// do not see it, since its place on the server is not known. Its uid is a
+/// placeholder taken from the top of the uid range. [`relocate_messages`]
+/// settles it, or puts it back.
+///
+/// [`newest_refs`]: Storage::newest_refs
+/// [`refs_in`]: Storage::refs_in
+/// [`refs_by_remote`]: Storage::refs_by_remote
+/// [`lowest_uid`]: Storage::lowest_uid
+/// [`dirty_messages`]: Storage::dirty_messages
+/// [`relocate_messages`]: Storage::relocate_messages
 pub trait Storage: Send {
     // Accounts
 
@@ -35,7 +65,8 @@ pub trait Storage: Send {
     fn insert_account(&mut self, account: &NewAccount) -> Result<Account, StorageError>;
 
     /// Replaces the account's settings and returns the updated account;
-    /// `Ok(None)` when no account has `id`.
+    /// `Ok(None)` when no account has `id`. An account without identities
+    /// gets its default one, made of its display name and address.
     fn set_account_settings(
         &mut self,
         id: AccountId,
@@ -46,6 +77,18 @@ pub trait Storage: Send {
     /// account has `id`.
     fn delete_account(&mut self, id: AccountId) -> Result<bool, StorageError>;
 
+    /// The account's state string (JMAP's mailbox state); `None` when none
+    /// is kept or no account has `id`.
+    fn account_sync_state(&self, id: AccountId) -> Result<Option<String>, StorageError>;
+
+    /// Keeps (or, with `None`, forgets) the account's state string;
+    /// `Ok(false)` when it is the stored one or the account is gone.
+    fn set_account_sync_state(
+        &mut self,
+        id: AccountId,
+        state: Option<&str>,
+    ) -> Result<bool, StorageError>;
+
     // Mailboxes
 
     /// The mailboxes of `account`, or of every account when `None`: by
@@ -55,16 +98,51 @@ pub trait Storage: Send {
     /// The mailbox with `id`, if any.
     fn mailbox(&self, id: MailboxId) -> Result<Option<StoredMailbox>, StorageError>;
 
-    /// Makes the account's mailboxes those of `listing`: inserts the new
-    /// ones (zero counts, no UIDVALIDITY, no status), updates the `path` and
-    /// `role` of known ones (same `remote`) where they differ, keeping
-    /// everything else, and deletes those not listed with their messages.
-    /// A `remote` listed more than once counts once, at its first listing.
+    /// Makes the account's server mailboxes those of `listing`: inserts the
+    /// new ones (zero counts, no UIDVALIDITY, no status, no sync state),
+    /// updates the `path`, `role`, `subscribed`, `selectable` and
+    /// `parent_remote` of known ones (same `remote`) where they differ,
+    /// keeping everything else, and deletes those not listed with their
+    /// messages. Local mailboxes are not part of a listing and stay. A
+    /// `remote` listed more than once counts once, at its first listing.
     fn replace_mailboxes(
         &mut self,
         account: AccountId,
         listing: &[MailboxRecord],
     ) -> Result<MailboxesReplaced, StorageError>;
+
+    /// Stores one server mailbox, as made here before the server has it
+    /// (see [`MailboxUpdate::remote`]). [`StorageError::Duplicate`] when the
+    /// account has a mailbox with that `remote` already.
+    fn insert_mailbox(
+        &mut self,
+        account: AccountId,
+        record: &MailboxRecord,
+    ) -> Result<StoredMailbox, StorageError>;
+
+    /// Makes a mailbox that exists on this device only (a POP3 account's
+    /// Sent, Drafts, Trash and own folders). Storage names it for itself:
+    /// its `remote` is `local:<id>`, unique and never sent anywhere. It is
+    /// subscribed and selectable.
+    fn create_local_mailbox(
+        &mut self,
+        account: AccountId,
+        path: Vec<String>,
+        role: MailboxRole,
+    ) -> Result<StoredMailbox, StorageError>;
+
+    /// Applies `update` and returns the mailbox as stored; `Ok(None)` when
+    /// there is none with `id`. A change of `remote` to a name the account
+    /// has already is [`StorageError::Duplicate`], and changes nothing.
+    fn update_mailbox(
+        &mut self,
+        id: MailboxId,
+        update: &MailboxUpdate,
+    ) -> Result<Option<StoredMailbox>, StorageError>;
+
+    /// Deletes the mailbox with its messages and returns their ids;
+    /// `Ok(None)` when there is no such mailbox.
+    fn delete_mailbox(&mut self, id: MailboxId) -> Result<Option<Vec<MessageId>>, StorageError>;
 
     /// Records counts the engine worked out itself; `Ok(false)` when they
     /// are the stored ones or the mailbox is gone.
@@ -84,13 +162,36 @@ pub trait Storage: Send {
         status: &MailboxStatus,
     ) -> Result<bool, StorageError>;
 
-    /// Deletes every message of the mailbox, forgets its status and records
-    /// its new UIDVALIDITY. Returns the ids deleted.
+    /// Deletes every message of the mailbox, forgets its status and its sync
+    /// state and records its new UIDVALIDITY. Returns the ids deleted.
     fn reset_mailbox(
         &mut self,
         id: MailboxId,
         uid_validity: u32,
     ) -> Result<Vec<MessageId>, StorageError>;
+
+    /// Deletes every message of the mailbox and forgets its sync state,
+    /// keeping everything else: a JMAP or Graph delta that the server
+    /// refuses, or an emptied folder. Returns the ids deleted.
+    fn clear_mailbox(&mut self, id: MailboxId) -> Result<Vec<MessageId>, StorageError>;
+
+    /// Keeps (or, with `None`, forgets) the mailbox's delta state string
+    /// (JMAP, Graph); `Ok(false)` when it is the stored one or the mailbox
+    /// is gone.
+    fn set_mailbox_sync_state(
+        &mut self,
+        id: MailboxId,
+        state: Option<&str>,
+    ) -> Result<bool, StorageError>;
+
+    /// Records whether the server holds messages older than the oldest
+    /// stored one; `Ok(false)` when it is the stored answer or the mailbox
+    /// is gone.
+    fn set_mailbox_has_older(
+        &mut self,
+        id: MailboxId,
+        has_older: bool,
+    ) -> Result<bool, StorageError>;
 
     // Messages
 
@@ -104,24 +205,50 @@ pub trait Storage: Send {
         limit: u32,
     ) -> Result<Vec<MessageSummary>, StorageError>;
 
-    /// The mailbox's `limit` highest-uid messages, uid ascending.
+    /// The mailbox's `limit` highest-uid messages, uid ascending. Pending
+    /// messages are left out.
     fn newest_refs(&self, mailbox: MailboxId, limit: u32) -> Result<Vec<MessageRef>, StorageError>;
 
-    /// The mailbox's messages with uids in `uids`, uid ascending.
+    /// The mailbox's messages with uids in `uids`, uid ascending. Pending
+    /// messages are left out.
     fn refs_in(
         &self,
         mailbox: MailboxId,
         uids: RangeInclusive<Uid>,
     ) -> Result<Vec<MessageRef>, StorageError>;
 
-    /// Stores the messages in the mailbox, not dirty and without body, and
-    /// returns them as stored, in the order given. A message whose uid the
-    /// mailbox already holds is skipped and not returned.
+    /// The mailbox's messages named by `remote_ids`, uid ascending; ids
+    /// the mailbox does not hold are skipped. Pending messages are left
+    /// out.
+    fn refs_by_remote(
+        &self,
+        mailbox: MailboxId,
+        remote_ids: &[String],
+    ) -> Result<Vec<MessageRef>, StorageError>;
+
+    /// The lowest uid the mailbox holds, pending messages aside: where an
+    /// IMAP fetch of older messages goes on.
+    fn lowest_uid(&self, mailbox: MailboxId) -> Result<Option<Uid>, StorageError>;
+
+    /// The remote id of the mailbox's oldest message by date (ties: the
+    /// lowest id) among those that have one, pending messages aside: where a
+    /// JMAP or Graph fetch of older messages goes on.
+    fn oldest_remote_id(&self, mailbox: MailboxId) -> Result<Option<String>, StorageError>;
+
+    /// Stores the messages in the mailbox, not dirty, and returns them as
+    /// stored, in the order given (see [`Inserted`]).
+    ///
+    /// A message with `raw` keeps it as its body. A message without
+    /// `remote_id` in a server mailbox whose uid the mailbox holds already is
+    /// skipped, and so is one whose `remote_id` it holds. Each message joins
+    /// the thread of the account's messages it is linked to, see
+    /// [`ThreadLinks`], and a message that links two threads merges them.
+    /// The mailbox's search entries are updated alike.
     fn insert_messages(
         &mut self,
         mailbox: MailboxId,
         messages: Vec<NewMessage>,
-    ) -> Result<Vec<MessageSummary>, StorageError>;
+    ) -> Result<Inserted, StorageError>;
 
     /// Sets each message's flags, and whether they still have to reach the
     /// server, and returns the messages that exist as stored, in the order
@@ -132,51 +259,376 @@ pub trait Storage: Send {
         dirty: bool,
     ) -> Result<Vec<MessageSummary>, StorageError>;
 
-    /// Records that the server has the flags sent: clears the dirty mark of
-    /// each message whose stored flags are still those sent. A message
-    /// changed again meanwhile stays dirty.
-    fn clear_dirty(&mut self, sent: &[(MessageId, MessageFlags)]) -> Result<(), StorageError>;
+    /// Sets each message's keywords (stored sorted, without duplicates), and
+    /// whether they still have to reach the server: the same mark as for
+    /// flags. Returns the messages that exist as stored, in the order given.
+    fn set_keywords(
+        &mut self,
+        changes: &[(MessageId, Vec<String>)],
+        dirty: bool,
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// Records that the server has what `sent` carried: clears the dirty
+    /// mark of each message whose stored flags and keywords are still those
+    /// sent. A message changed again meanwhile stays dirty.
+    fn clear_dirty(&mut self, sent: &[DirtyMessage]) -> Result<(), StorageError>;
 
     /// Deletes the messages; ids that do not exist are ignored.
     fn delete_messages(&mut self, ids: &[MessageId]) -> Result<(), StorageError>;
 
-    /// The account's messages whose flags have to reach the server, by
-    /// mailbox then uid.
+    /// The account's messages whose flags or keywords have to reach the
+    /// server, by mailbox then uid. Pending messages are left out.
     fn dirty_messages(&self, account: AccountId) -> Result<Vec<DirtyMessage>, StorageError>;
 
     /// Where the message lives on its server, with its flags; `Ok(None)`
     /// when there is no such message.
     fn message_location(&self, id: MessageId) -> Result<Option<MessageLocation>, StorageError>;
 
+    /// The messages that exist among `ids` as stored, in the order given,
+    /// once per mention; ids that do not exist are skipped. How the engine
+    /// reads a message it knows only by id (a server-side search hit).
+    fn summaries(&self, ids: &[MessageId]) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// Moves messages to the mailbox `to`, keeping their ids, and returns the
+    /// ones moved as stored, in the order given.
+    ///
+    /// With `pending` the server has yet to move them: they take placeholder
+    /// uids and wait for [`relocate_messages`](Storage::relocate_messages).
+    /// Without it they take the next free uid of `to` and keep their
+    /// `remote_id`: a move that is final here (a local mailbox, JMAP).
+    ///
+    /// Skipped, and not returned: ids that do not exist, messages of another
+    /// account than `to`'s, and messages already in `to`. A message whose
+    /// `remote_id` `to` holds already is deleted instead (the target has it)
+    /// and listed in [`Relocated::dropped`].
+    fn move_messages(
+        &mut self,
+        ids: &[MessageId],
+        to: MailboxId,
+        pending: bool,
+    ) -> Result<Relocated, StorageError>;
+
+    /// Copies messages into the mailbox `to` as new messages, with their
+    /// flags, keywords, thread, body and search text, not dirty. Returns
+    /// each source id with its copy as stored, in the order given.
+    ///
+    /// With `pending` the copies take placeholder uids, no `remote_id`, and
+    /// wait for [`relocate_messages`](Storage::relocate_messages). Without it
+    /// they take the next free uid of `to` and keep the `remote_id`.
+    ///
+    /// Skipped: ids that do not exist, messages of another account than
+    /// `to`'s, and (without `pending`) messages whose `remote_id` `to`
+    /// holds already.
+    fn copy_messages(
+        &mut self,
+        ids: &[MessageId],
+        to: MailboxId,
+        pending: bool,
+    ) -> Result<Vec<(MessageId, MessageSummary)>, StorageError>;
+
+    /// Puts messages where the server says they are, or back where they were
+    /// (see [`Relocation`]), and settles them: they are no longer pending.
+    /// A message whose new place another message holds (sync found the
+    /// moved copy first) is deleted and listed in [`Relocated::dropped`].
+    /// Ids that do not exist are skipped.
+    fn relocate_messages(&mut self, moves: &[Relocation]) -> Result<Relocated, StorageError>;
+
+    // Bodies and parts
+
     /// The message's raw RFC 5322 bytes, once fetched.
     fn message_body(&self, id: MessageId) -> Result<Option<Vec<u8>>, StorageError>;
 
     /// Keeps the message's raw bytes and the preview derived from them, and
     /// returns the updated message; `Ok(None)` when there is no such message.
+    /// The body is [`BodyState::Complete`] from now on.
     fn set_message_body(
         &mut self,
         id: MessageId,
         raw: Vec<u8>,
         preview: String,
     ) -> Result<Option<MessageSummary>, StorageError>;
+
+    /// Keeps the text of the message's body, which search finds, with the
+    /// preview and attachment flag derived from it, and returns the updated
+    /// message; `Ok(None)` when there is no such message. A message without
+    /// raw bytes is [`BodyState::Partial`] from now on.
+    fn set_message_text(
+        &mut self,
+        id: MessageId,
+        text: &MessageText,
+    ) -> Result<Option<MessageSummary>, StorageError>;
+
+    /// How much of the message's body is stored; `Ok(None)` when there is
+    /// no such message.
+    fn body_state(&self, id: MessageId) -> Result<Option<BodyState>, StorageError>;
+
+    /// Up to `limit` messages whose raw bytes are stored but whose text is
+    /// not, lowest id first: bodies stored before text was kept, or whose
+    /// text the engine could not read. The engine reads their text and keeps
+    /// it with [`set_message_text`](Storage::set_message_text). May scan.
+    fn unindexed_bodies(&self, limit: u32) -> Result<Vec<MessageId>, StorageError>;
+
+    /// The message's cached body structure: bytes only the engine reads.
+    fn message_structure(&self, id: MessageId) -> Result<Option<Vec<u8>>, StorageError>;
+
+    /// Caches the message's body structure; `Ok(false)` when there is no
+    /// such message or the stored structure is the same.
+    fn set_message_structure(
+        &mut self,
+        id: MessageId,
+        structure: Vec<u8>,
+    ) -> Result<bool, StorageError>;
+
+    /// A cached part of the message, decoded.
+    fn message_part(&self, id: MessageId, part: &PartId) -> Result<Option<Vec<u8>>, StorageError>;
+
+    /// Caches a part of the message, replacing an earlier copy; `Ok(false)`
+    /// when there is no such message.
+    fn set_message_part(
+        &mut self,
+        id: MessageId,
+        part: &PartId,
+        data: Vec<u8>,
+    ) -> Result<bool, StorageError>;
+
+    /// Deletes cached parts, oldest cached first, until they hold at most
+    /// `max_bytes` together. Returns the bytes freed.
+    fn prune_parts(&mut self, max_bytes: u64) -> Result<u64, StorageError>;
+
+    // Threads
+
+    /// The thread the account's stored messages place a message with these
+    /// `links` in: the lowest id among the threads of every stored message
+    /// that has the same Message-ID, has a Message-ID the links name, names
+    /// the links' Message-ID or one of their references, or has the same
+    /// server thread. `None` when no stored message is linked.
+    fn find_thread(
+        &self,
+        account: AccountId,
+        links: &ThreadLinks,
+    ) -> Result<Option<ThreadId>, StorageError>;
+
+    /// Up to `limit` conversations of `scope`, newest activity first: by the
+    /// date of the conversation's newest message within `scope` (then its
+    /// id) descending. With `before`, only those after that conversation in
+    /// this order; a `before` without messages in `scope` yields none.
+    fn threads(
+        &self,
+        scope: MessageScope,
+        before: Option<ThreadId>,
+        limit: u32,
+    ) -> Result<Vec<ThreadSummary>, StorageError>;
+
+    /// Every stored message of the conversation, in every mailbox of its
+    /// account, oldest first (by date, then id).
+    fn thread(&self, id: ThreadId) -> Result<Vec<MessageSummary>, StorageError>;
+
+    // Search
+
+    /// Up to `limit` messages of `scope` that satisfy every criterion, newest
+    /// first (as [`messages`](Storage::messages)).
+    ///
+    /// Text criteria (`text`, `from`, `to`, `subject`, `body`) are trimmed
+    /// and then match as case-insensitive substrings (a criterion shorter
+    /// than three characters folds the case of ASCII letters only); an
+    /// empty one is not a criterion. `text` looks in the subject, the
+    /// sender, the recipients and the body text; `from` in the sender's name
+    /// and address; `to` in
+    /// the names and addresses of the To, Cc and Bcc recipients; `body` in
+    /// the text kept with [`set_message_text`](Storage::set_message_text),
+    /// so messages whose body was never fetched do not match it.
+    fn search(
+        &self,
+        scope: SearchScope,
+        criteria: &SearchCriteria,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    // POP3
+
+    /// The UIDLs the account has downloaded so far, whether the messages
+    /// are still stored or not.
+    fn downloaded_uidls(&self, account: AccountId) -> Result<HashSet<String>, StorageError>;
+
+    /// Records that these UIDLs were downloaded.
+    fn mark_downloaded(&mut self, account: AccountId, uidls: &[String])
+    -> Result<(), StorageError>;
+
+    /// Forgets UIDLs the server no longer lists.
+    fn forget_downloaded(
+        &mut self,
+        account: AccountId,
+        uidls: &[String],
+    ) -> Result<(), StorageError>;
+
+    // Pending operations
+
+    /// Appends an operation to the account's queue and returns it. The
+    /// queue is durable: it outlives restarts.
+    fn enqueue_op(
+        &mut self,
+        account: AccountId,
+        kind: OpKind,
+        payload: Vec<u8>,
+        queued_at: i64,
+    ) -> Result<QueuedOp, StorageError>;
+
+    /// The account's queued operations, in the order they were queued.
+    fn queued_ops(&self, account: AccountId) -> Result<Vec<QueuedOp>, StorageError>;
+
+    /// Records a failed attempt at the operation: one more attempt, and the
+    /// reason. `Ok(false)` when there is no such operation.
+    fn fail_op(&mut self, id: OpId, failure: &str) -> Result<bool, StorageError>;
+
+    /// Removes the operation from the queue; `Ok(false)` when there is no
+    /// such operation.
+    fn finish_op(&mut self, id: OpId) -> Result<bool, StorageError>;
+
+    // Identities
+
+    /// The identities of `account`, or of every account when `None`: by
+    /// account id, then in the order added.
+    fn identities(&self, account: Option<AccountId>) -> Result<Vec<Identity>, StorageError>;
+
+    /// The identity with `id`, if any.
+    fn identity(&self, id: IdentityId) -> Result<Option<Identity>, StorageError>;
+
+    /// Adds an identity to the account and returns it. The account's first
+    /// identity is its default whatever `fields` say; a later one is only
+    /// when `fields.is_default`, which makes the previous default an
+    /// alias. The account must exist.
+    fn insert_identity(
+        &mut self,
+        account: AccountId,
+        fields: &IdentityFields,
+    ) -> Result<Identity, StorageError>;
+
+    /// Replaces the identity's fields and returns it; `Ok(None)` when there
+    /// is none with `id`. Making it the default demotes the previous one;
+    /// clearing the flag of the account's default keeps it the default (an
+    /// account always has exactly one).
+    fn update_identity(
+        &mut self,
+        id: IdentityId,
+        fields: &IdentityFields,
+    ) -> Result<Option<Identity>, StorageError>;
+
+    /// Deletes the identity; `Ok(false)` when there is none with `id`.
+    /// Deleting the default one makes the account's oldest remaining
+    /// identity the default.
+    fn delete_identity(&mut self, id: IdentityId) -> Result<bool, StorageError>;
+
+    // Outbox
+
+    /// Queues a message in the account's outbox, [`OutboxState::Queued`],
+    /// and returns the entry. The account must exist.
+    fn enqueue_outbox(&mut self, new: NewOutbox) -> Result<OutboxEntry, StorageError>;
+
+    /// The outbox entries of `account`, or of every account when `None`,
+    /// oldest first (by `queued_at`, then id), without their raw bytes.
+    fn outbox(&self, account: Option<AccountId>) -> Result<Vec<OutboxEntry>, StorageError>;
+
+    /// The outbox entry with `id`, if any.
+    fn outbox_entry(&self, id: OutboxId) -> Result<Option<OutboxEntry>, StorageError>;
+
+    /// The raw bytes of the entry's message.
+    fn outbox_raw(&self, id: OutboxId) -> Result<Option<Vec<u8>>, StorageError>;
+
+    /// Sets the entry's state and returns it; `Ok(None)` when there is none
+    /// with `id`. Entering [`OutboxState::Working`] counts an attempt.
+    /// Setting the state it has is no write (and no attempt).
+    fn set_outbox_state(
+        &mut self,
+        id: OutboxId,
+        state: &OutboxState,
+    ) -> Result<Option<OutboxEntry>, StorageError>;
+
+    /// Removes the entry; `Ok(false)` when there is none with `id`.
+    fn delete_outbox(&mut self, id: OutboxId) -> Result<bool, StorageError>;
+
+    // Keys
+
+    /// Every key and certificate held, in the order added.
+    fn keys(&self) -> Result<Vec<KeyInfo>, StorageError>;
+
+    /// The key with `id`, public material included.
+    fn key(&self, id: KeyId) -> Result<Option<HeldKey>, StorageError>;
+
+    /// The key of `scheme` with this fingerprint (compared case-insensitively).
+    fn key_by_fingerprint(
+        &self,
+        scheme: CryptoScheme,
+        fingerprint: &str,
+    ) -> Result<Option<HeldKey>, StorageError>;
+
+    /// The keys and certificates for `address` (compared case-insensitively),
+    /// of `scheme` when given: secret ones first, then in the order added.
+    fn keys_for_address(
+        &self,
+        address: &str,
+        scheme: Option<CryptoScheme>,
+    ) -> Result<Vec<HeldKey>, StorageError>;
+
+    /// Stores a key; one of the same scheme and fingerprint already held is
+    /// updated in place, keeping its id. Fingerprints are kept uppercase,
+    /// addresses lowercase.
+    fn put_key(&mut self, key: NewKey) -> Result<HeldKey, StorageError>;
+
+    /// Deletes the key, and the Autocrypt peers' reference to it;
+    /// `Ok(false)` when there is none with `id`.
+    fn delete_key(&mut self, id: KeyId) -> Result<bool, StorageError>;
+
+    /// What the account learned of a correspondent's Autocrypt: the address
+    /// is compared case-insensitively.
+    fn autocrypt_peer(
+        &self,
+        account: AccountId,
+        address: &str,
+    ) -> Result<Option<AutocryptPeer>, StorageError>;
+
+    /// Stores the peer's state, replacing the earlier one for its account
+    /// and address. The account (and the key, when given) must exist.
+    fn put_autocrypt_peer(&mut self, peer: &AutocryptPeer) -> Result<(), StorageError>;
 }
 
 /// A mailbox as listed by its server, to store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailboxRecord {
     /// The server's name for it, as sent back to the server (IMAP modified
-    /// UTF-7 included). Unique within the account.
+    /// UTF-7 included; a JMAP or Graph id). Unique within the account.
     pub remote: String,
     /// Decoded for display, outermost first; never empty.
     pub path: Vec<String>,
     pub role: MailboxRole,
+    /// The person subscribes to it (IMAP `LSUB`, JMAP `isSubscribed`).
+    /// Protocols without subscriptions list every folder as subscribed.
+    pub subscribed: bool,
+    /// It can hold messages (not IMAP `\Noselect`).
+    pub selectable: bool,
+    /// The parent's `remote`, for servers that name folders by id and
+    /// organize them by parent (JMAP, Graph); `None` for a top-level
+    /// folder and for IMAP, whose names carry their hierarchy.
+    pub parent_remote: Option<String>,
+}
+
+/// Changes to a stored mailbox: what is `Some` is set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MailboxUpdate {
+    /// The server's name for it: a folder made here gets the id its server
+    /// assigns, and a renamed IMAP folder its new name.
+    pub remote: Option<String>,
+    pub path: Option<Vec<String>>,
+    pub role: Option<MailboxRole>,
+    pub subscribed: Option<bool>,
+    /// The new parent's `remote`; `Some(None)` makes it a top-level folder.
+    pub parent_remote: Option<Option<String>>,
 }
 
 /// What [`Storage::replace_mailboxes`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailboxesReplaced {
-    /// The account's mailboxes as stored now, in listing order, one per
-    /// distinct `remote`.
+    /// The account's server mailboxes as stored now, in listing order, one
+    /// per distinct `remote`.
     pub stored: Vec<StoredMailbox>,
     /// The messages deleted with the mailboxes no longer listed.
     pub removed: Vec<MessageId>,
@@ -189,38 +641,91 @@ pub struct MailboxesReplaced {
 pub struct StoredMailbox {
     pub mailbox: Mailbox,
     pub remote: String,
+    /// It exists on this device only: no server has it.
+    pub local: bool,
+    /// The parent's `remote`, see [`MailboxRecord::parent_remote`].
+    pub parent_remote: Option<String>,
     /// The server's UIDVALIDITY its messages were stored under; `None`
     /// before the first sync.
     pub uid_validity: Option<u32>,
     /// What the server reported at the end of the last sync of the mailbox;
     /// `None` before it.
     pub status: Option<MailboxStatus>,
+    /// Where the mailbox's delta sync stands (JMAP, Graph): the server's
+    /// state string; `None` before the first sync.
+    pub sync_state: Option<String>,
+    /// The server holds messages older than the oldest stored one, as the
+    /// engine last recorded.
+    pub has_older: bool,
+}
+
+/// The headers that link a message to others in a conversation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThreadLinks {
+    /// The message's own `Message-ID`, without angle brackets.
+    pub message_id: Option<String>,
+    /// The ids in `In-Reply-To`, without angle brackets.
+    pub in_reply_to: Vec<String>,
+    /// The ids in `References`, without angle brackets.
+    pub references: Vec<String>,
+    /// The server's own conversation id (Gmail's `X-GM-THRID`, JMAP's
+    /// `threadId`, Graph's `conversationId`).
+    pub server_thread: Option<String>,
 }
 
 /// A message as listed by its server, to store.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewMessage {
+    /// The IMAP UID. Ignored, and storage numbers the message, when
+    /// `remote_id` is set or the mailbox is local.
     pub uid: Uid,
+    /// The server's string id for it (JMAP, Graph; POP3's UIDL).
+    pub remote_id: Option<String>,
     pub subject: String,
     pub from: Option<Correspondent>,
     pub to: Vec<Correspondent>,
+    pub cc: Vec<Correspondent>,
+    /// Blind recipients, known for messages this account wrote. They are
+    /// searched, not listed.
+    pub bcc: Vec<Correspondent>,
     /// Seconds since the Unix epoch, UTC.
     pub date: i64,
     pub flags: MessageFlags,
+    /// Keywords other than the system flags; stored sorted, without
+    /// duplicates.
+    pub keywords: Vec<String>,
     pub size: u32,
+    pub has_attachments: bool,
+    pub links: ThreadLinks,
+    /// The start of the body's text, when it is at hand.
+    pub preview: Option<String>,
+    /// The whole message, when it is at hand (a message made here).
+    pub raw: Option<Vec<u8>>,
+}
+
+/// What [`Storage::insert_messages`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Inserted {
+    /// The messages stored, in the order given, skipped ones left out.
+    pub added: Vec<MessageSummary>,
+    /// Messages stored before that changed thread, because one of `added`
+    /// links their thread to another: as stored now.
+    pub rethreaded: Vec<MessageSummary>,
 }
 
 /// A stored message as sync compares it with the server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageRef {
     pub id: MessageId,
     pub uid: Uid,
+    pub remote_id: Option<String>,
     pub flags: MessageFlags,
-    /// The flags changed here and have yet to reach the server.
+    pub keywords: Vec<String>,
+    /// The flags or keywords changed here and have yet to reach the server.
     pub dirty: bool,
 }
 
-/// A message whose flags have to reach the server.
+/// A message whose flags or keywords have to reach the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirtyMessage {
     pub id: MessageId,
@@ -228,7 +733,9 @@ pub struct DirtyMessage {
     /// The mailbox's server name.
     pub remote: String,
     pub uid: Uid,
+    pub remote_id: Option<String>,
     pub flags: MessageFlags,
+    pub keywords: Vec<String>,
 }
 
 /// Where a message lives on its server.
@@ -238,9 +745,170 @@ pub struct MessageLocation {
     pub mailbox: MailboxId,
     /// The mailbox's server name.
     pub remote: String,
+    /// The mailbox exists on this device only.
+    pub local: bool,
     pub uid: Uid,
+    pub remote_id: Option<String>,
     /// Its flags as stored.
     pub flags: MessageFlags,
+    /// Its keywords as stored.
+    pub keywords: Vec<String>,
+}
+
+/// Where [`Storage::relocate_messages`] puts a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relocation {
+    pub id: MessageId,
+    pub mailbox: MailboxId,
+    /// The uid the server gave it (IMAP `COPYUID`), or the one it had before
+    /// a move failed. `None`: storage numbers the message with the next free
+    /// uid of `mailbox`.
+    pub uid: Option<Uid>,
+    /// The id the server gave it, or the one it had. `None` for IMAP.
+    pub remote_id: Option<String>,
+}
+
+/// What a move, copy or relocation did to the messages asked for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Relocated {
+    /// The messages as stored now, in the order given.
+    pub moved: Vec<MessageSummary>,
+    /// Messages deleted because their new place was held by another message.
+    pub dropped: Vec<MessageId>,
+}
+
+/// The text of a message's body, as the engine read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageText {
+    /// The plain text, which search matches.
+    pub text: String,
+    pub preview: String,
+    pub has_attachments: bool,
+}
+
+/// How much of a message's body storage holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyState {
+    /// Nothing yet.
+    Missing,
+    /// Its text was fetched without the whole message: the text is searched
+    /// and shown, parts come from the cache or the server.
+    Partial,
+    /// The raw message is stored.
+    Complete,
+}
+
+/// What a queued operation does on the server. The queue stores them in
+/// order, whatever their payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OpKind {
+    Move,
+    Copy,
+    Delete,
+    Expunge,
+    Append,
+    CreateMailbox,
+    RenameMailbox,
+    DeleteMailbox,
+    Subscribe,
+}
+
+/// A queued operation's identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct OpId(pub i64);
+
+/// An operation waiting to reach an account's server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedOp {
+    pub id: OpId,
+    pub account: AccountId,
+    pub kind: OpKind,
+    /// What the engine needs to carry the operation out, encoded by the
+    /// engine; storage never reads it.
+    pub payload: Vec<u8>,
+    /// Seconds since the Unix epoch.
+    pub queued_at: i64,
+    /// How many attempts failed so far.
+    pub attempts: u32,
+    /// Why the last attempt failed.
+    pub failure: Option<String>,
+}
+
+/// A message to put in the outbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewOutbox {
+    pub compose: ComposeId,
+    pub account: AccountId,
+    pub kind: OutboxKind,
+    /// The finished RFC 5322 message.
+    pub raw: Vec<u8>,
+    pub envelope: Envelope,
+    /// For display in the outbox list.
+    pub subject: String,
+    pub to: Vec<Correspondent>,
+    /// The saved draft this one replaces; deleted once it is done.
+    pub replaces: Option<MessageId>,
+    /// The message this answers; marked answered once it is sent.
+    pub reply_of: Option<MessageId>,
+    /// The message this forwards; marked forwarded once it is sent.
+    pub forward_of: Option<MessageId>,
+    /// Seconds since the Unix epoch.
+    pub queued_at: i64,
+}
+
+/// An outbox entry, without its raw bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxEntry {
+    pub item: OutboxItem,
+    pub envelope: Envelope,
+    pub replaces: Option<MessageId>,
+    pub reply_of: Option<MessageId>,
+    pub forward_of: Option<MessageId>,
+    /// How many times it entered [`OutboxState::Working`].
+    pub attempts: u32,
+}
+
+/// A key or certificate to store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewKey {
+    pub scheme: CryptoScheme,
+    /// Uppercase hex.
+    pub fingerprint: String,
+    pub addresses: Vec<String>,
+    pub names: Vec<String>,
+    /// Its secret part is held, in the secret store.
+    pub secret: bool,
+    pub account: Option<AccountId>,
+    pub created: i64,
+    pub expires: Option<i64>,
+    pub origin: KeyOrigin,
+    /// The public key (OpenPGP transferable public key) or certificate
+    /// (X.509 DER), as the crypto library wrote it.
+    pub public: Vec<u8>,
+}
+
+/// A stored key or certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldKey {
+    pub info: KeyInfo,
+    pub public: Vec<u8>,
+}
+
+/// What an account learned of a correspondent from `Autocrypt` headers
+/// (Autocrypt Level 1, section 2.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutocryptPeer {
+    pub account: AccountId,
+    /// The correspondent's address, lowercase.
+    pub address: String,
+    /// The key the latest header carried, once stored.
+    pub key: Option<KeyId>,
+    /// The date of the newest message seen from the peer.
+    pub last_seen: i64,
+    /// The date of the newest message whose header carried the key.
+    pub autocrypt_timestamp: i64,
+    /// The peer asked for mutual encryption (`prefer-encrypt=mutual`).
+    pub prefer_encrypt: bool,
 }
 
 /// Why a [`Storage`] call failed.

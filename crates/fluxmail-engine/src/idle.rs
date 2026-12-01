@@ -1,6 +1,7 @@
-//! The IDLE listener: a thread per account that keeps a connection of its
-//! own waiting on the inbox, and asks the account's sync worker to sync it
-//! as soon as the server reports a change.
+//! The listener thread: one per account whose server can push, running the
+//! driver's [`Listen`] function on a connection of its own, which asks the
+//! account's sync worker to sync a mailbox as soon as the server reports a
+//! change.
 //!
 //! It is a hint, never the only way mail arrives: the worker's rounds
 //! still sync the inbox with everything else, so a listener that fails,
@@ -10,10 +11,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use fluxmail_proto::{AccountId, MailboxId, MailboxRole};
+use fluxmail_proto::AccountId;
 
+use crate::driver::Listen;
 use crate::shared::{Ctx, Shared, Signals};
-use crate::{Error, IdleOutcome, Interrupt, MailSession, RemoteErrorKind};
+use crate::{Error, Interrupt, RemoteErrorKind};
 
 /// Ends one listener thread, even while it waits on the server.
 pub(crate) struct IdleStop {
@@ -63,7 +65,7 @@ impl IdleStop {
 
     /// Makes `connection` the one [`stop`](Self::stop) interrupts; `false`
     /// when the listener was stopped already.
-    fn attach(&self, connection: Option<Arc<dyn Interrupt>>) -> bool {
+    pub(crate) fn attach(&self, connection: Option<Arc<dyn Interrupt>>) -> bool {
         let mut state = self.state();
         if state.stopped {
             return false;
@@ -72,7 +74,7 @@ impl IdleStop {
         true
     }
 
-    fn detach(&self) {
+    pub(crate) fn detach(&self) {
         self.state().connection = None;
     }
 
@@ -89,21 +91,34 @@ impl IdleStop {
 
 /// Starts a listener for the account and registers it with `signals`, which
 /// end it with the account. Returns whether the thread started.
-pub(crate) fn start(shared: &Arc<Shared>, account: AccountId, signals: &Arc<Signals>) -> bool {
+pub(crate) fn start(
+    shared: &Arc<Shared>,
+    account: AccountId,
+    signals: &Arc<Signals>,
+    listen: Listen,
+) -> bool {
     let stop = Arc::new(IdleStop::new());
     let thread_shared = Arc::clone(shared);
     let thread_signals = Arc::clone(signals);
     let thread_stop = Arc::clone(&stop);
     let spawned = thread::Builder::new()
         .name(format!("fluxmail-idle-{account}"))
-        .spawn(move || run(&thread_shared, account, &thread_signals, &thread_stop));
+        .spawn(move || {
+            run(
+                &thread_shared,
+                account,
+                &thread_signals,
+                &thread_stop,
+                listen,
+            )
+        });
     match spawned {
         Ok(_detached) => {
             signals.set_idler(stop);
             true
         }
         Err(error) => {
-            log::error!("cannot start the IDLE thread of account {account}: {error}");
+            log::error!("cannot start the listener thread of account {account}: {error}");
             false
         }
     }
@@ -111,7 +126,13 @@ pub(crate) fn start(shared: &Arc<Shared>, account: AccountId, signals: &Arc<Sign
 
 /// Listens until stopped or until the server refuses the credentials; a
 /// connection that fails is retried after the poll interval.
-pub(crate) fn run(shared: &Shared, account: AccountId, signals: &Signals, stop: &IdleStop) {
+pub(crate) fn run(
+    shared: &Shared,
+    account: AccountId,
+    signals: &Signals,
+    stop: &IdleStop,
+    listen: Listen,
+) {
     let ctx = Ctx {
         shared,
         account,
@@ -128,62 +149,15 @@ pub(crate) fn run(shared: &Shared, account: AccountId, signals: &Signals, stop: 
             Err(Error::Remote(refused)) if refused.kind == RemoteErrorKind::Rejected => {
                 // Retrying cannot succeed before new credentials arrive,
                 // and then the worker starts a new listener.
-                log::warn!("account {account}: the server refused the IDLE login: {refused}");
+                log::warn!("account {account}: the server refused the listener login: {refused}");
                 return;
             }
-            Err(error) => log::warn!("account {account}: IDLE failed: {error}"),
+            Err(error) => log::warn!("account {account}: listening failed: {error}"),
         }
         if stop.sleep(shared.options.poll_interval) {
             return;
         }
     }
-}
-
-/// One connection's worth of listening: from login until it fails or the
-/// listener is stopped. `Ok` also when there is no inbox to listen on yet.
-fn listen(ctx: &Ctx<'_>, stop: &IdleStop) -> Result<(), Error> {
-    let Some((mailbox, remote)) = inbox(ctx)? else {
-        log::debug!("account {}: no inbox to listen on yet", ctx.account);
-        return Ok(());
-    };
-    let mut session = ctx.connect()?;
-    if !stop.attach(session.interrupter()) {
-        session.logout();
-        return Ok(());
-    }
-    let outcome = wait_for_mail(ctx, stop, session.as_mut(), mailbox, &remote);
-    stop.detach();
-    session.logout();
-    outcome
-}
-
-fn wait_for_mail(
-    ctx: &Ctx<'_>,
-    stop: &IdleStop,
-    session: &mut dyn MailSession,
-    mailbox: MailboxId,
-    remote: &str,
-) -> Result<(), Error> {
-    session.enter(remote)?;
-    // Mail that came between the worker's last look and this selection is
-    // announced by nobody: have the worker look once more.
-    ctx.shared.request_mailbox(ctx.account, mailbox);
-    while !stop.is_stopped() {
-        if session.idle(ctx.shared.options.idle_timeout)? == IdleOutcome::Changed {
-            ctx.shared.request_mailbox(ctx.account, mailbox);
-        }
-    }
-    Ok(())
-}
-
-/// The account's inbox: its id and its name on the server.
-fn inbox(ctx: &Ctx<'_>) -> Result<Option<(MailboxId, String)>, Error> {
-    Ok(ctx
-        .lock()?
-        .mailboxes(Some(ctx.account))?
-        .into_iter()
-        .find(|stored| stored.mailbox.role == MailboxRole::Inbox)
-        .map(|stored| (stored.mailbox.id, stored.remote)))
 }
 
 #[cfg(test)]

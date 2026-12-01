@@ -2,23 +2,22 @@
 //! its trait documents. Cloning one gives another handle to the same state,
 //! so a test keeps a handle while the engine owns another.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::RangeInclusive;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use fluxmail_proto::{
-    Account, AccountId, Correspondent, EmailAddress, Endpoint, Mailbox, MailboxId, MailboxRole,
-    MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount, Security, ServerSettings,
+    Account, AccountId, Auth, Correspondent, EmailAddress, Endpoint, ImapSettings, MailboxRole,
+    MessageFlags, NewAccount, Security, ServerSettings,
 };
 
 use crate::{
-    Connector, DirtyMessage, Discovery, DiscoveryError, EngineOptions, IdleOutcome, Interrupt,
-    MailSession, MailboxRecord, MailboxStatus, MailboxesReplaced, MessageLocation, MessageRef,
-    NewMessage, RemoteError, RemoteErrorKind, RemoteMailbox, RemoteMessage, Secrets, SecretsError,
-    SelectedMailbox, Services, SessionFeatures, Storage, StorageError, StoredMailbox, Uid,
+    Clock, Connector, Credential, Discovery, DiscoveryError, EngineOptions, IdleOutcome, Interrupt,
+    Login, MailSession, MailboxStatus, RemoteError, RemoteErrorKind, RemoteMailbox, RemoteMessage,
+    SecretSlot, Secrets, SecretsError, SelectedMailbox, Services, SessionFeatures, Storage, Uid,
 };
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -27,621 +26,9 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // ---------------------------------------------------------------- storage
 
-#[derive(Clone, Default)]
-pub(crate) struct MemoryStorage(Arc<Mutex<StorageData>>);
+mod memory;
 
-#[derive(Default)]
-struct StorageData {
-    accounts: Vec<Account>,
-    mailboxes: Vec<StoredMailbox>,
-    messages: Vec<StoredMessage>,
-    last_account: i64,
-    last_mailbox: i64,
-    last_message: i64,
-    /// Calls that changed what is stored.
-    writes: usize,
-    /// The next `set_account_settings` fails.
-    fail_settings_write: bool,
-}
-
-struct StoredMessage {
-    summary: MessageSummary,
-    uid: Uid,
-    dirty: bool,
-    raw: Option<Vec<u8>>,
-}
-
-impl StorageData {
-    fn location(&self, id: MessageId) -> Option<(&StoredMessage, &StoredMailbox)> {
-        let message = self
-            .messages
-            .iter()
-            .find(|message| message.summary.id == id)?;
-        let mailbox = self
-            .mailboxes
-            .iter()
-            .find(|mailbox| mailbox.mailbox.id == message.summary.mailbox)?;
-        Some((message, mailbox))
-    }
-
-    fn message_mut(&mut self, id: MessageId) -> Option<&mut StoredMessage> {
-        self.messages
-            .iter_mut()
-            .find(|message| message.summary.id == id)
-    }
-
-    fn mailbox_mut(&mut self, id: MailboxId) -> Option<&mut StoredMailbox> {
-        self.mailboxes
-            .iter_mut()
-            .find(|mailbox| mailbox.mailbox.id == id)
-    }
-
-    /// Stores the mailbox in `account`, or updates the name and role of the
-    /// one with its server name. Returns it as stored, and whether that
-    /// changed anything.
-    fn upsert_mailbox(
-        &mut self,
-        account: AccountId,
-        record: &MailboxRecord,
-    ) -> (StoredMailbox, bool) {
-        if let Some(existing) = self
-            .mailboxes
-            .iter_mut()
-            .find(|mailbox| mailbox.mailbox.account == account && mailbox.remote == record.remote)
-        {
-            let changed =
-                existing.mailbox.path != record.path || existing.mailbox.role != record.role;
-            if changed {
-                existing.mailbox.path = record.path.clone();
-                existing.mailbox.role = record.role;
-            }
-            return (existing.clone(), changed);
-        }
-        self.last_mailbox += 1;
-        let stored = StoredMailbox {
-            mailbox: Mailbox {
-                id: MailboxId::new(self.last_mailbox),
-                account,
-                path: record.path.clone(),
-                role: record.role,
-                total: 0,
-                unread: 0,
-            },
-            remote: record.remote.clone(),
-            uid_validity: None,
-            status: None,
-        };
-        self.mailboxes.push(stored.clone());
-        (stored, true)
-    }
-
-    /// Deletes the mailboxes with their messages; returns the message ids.
-    fn delete_mailboxes(&mut self, gone: &[MailboxId]) -> Vec<MessageId> {
-        let removed = self
-            .messages
-            .iter()
-            .filter(|message| gone.contains(&message.summary.mailbox))
-            .map(|message| message.summary.id)
-            .collect();
-        self.messages
-            .retain(|message| !gone.contains(&message.summary.mailbox));
-        self.mailboxes
-            .retain(|mailbox| !gone.contains(&mailbox.mailbox.id));
-        removed
-    }
-
-    fn refs(&self, mailbox: MailboxId) -> Vec<MessageRef> {
-        let mut refs: Vec<MessageRef> = self
-            .messages
-            .iter()
-            .filter(|message| message.summary.mailbox == mailbox)
-            .map(|message| MessageRef {
-                id: message.summary.id,
-                uid: message.uid,
-                flags: message.summary.flags,
-                dirty: message.dirty,
-            })
-            .collect();
-        refs.sort_by_key(|message| message.uid);
-        refs
-    }
-}
-
-impl MemoryStorage {
-    /// Adds a mailbox with its messages, bypassing sync.
-    pub(crate) fn seed_mailbox(
-        &self,
-        account: AccountId,
-        remote: &str,
-        role: MailboxRole,
-        uid_validity: u32,
-    ) -> MailboxId {
-        let mut data = locked(&self.0);
-        let (stored, _) = data.upsert_mailbox(
-            account,
-            &MailboxRecord {
-                remote: remote.to_owned(),
-                path: vec![remote.to_owned()],
-                role,
-            },
-        );
-        data.mailbox_mut(stored.mailbox.id).unwrap().uid_validity = Some(uid_validity);
-        stored.mailbox.id
-    }
-
-    pub(crate) fn seed_message(
-        &self,
-        mailbox: MailboxId,
-        uid: Uid,
-        subject: &str,
-        date: i64,
-    ) -> MessageSummary {
-        let mut storage = self.clone();
-        storage
-            .insert_messages(
-                mailbox,
-                vec![NewMessage {
-                    uid,
-                    subject: subject.to_owned(),
-                    from: None,
-                    to: Vec::new(),
-                    date,
-                    flags: MessageFlags::default(),
-                    size: 10,
-                }],
-            )
-            .unwrap()
-            .remove(0)
-    }
-
-    pub(crate) fn dirty_ids(&self, account: AccountId) -> Vec<MessageId> {
-        self.dirty_messages(account)
-            .unwrap()
-            .into_iter()
-            .map(|message| message.id)
-            .collect()
-    }
-
-    pub(crate) fn mailbox_list(&self, account: AccountId) -> Vec<Mailbox> {
-        self.mailboxes(Some(account))
-            .unwrap()
-            .into_iter()
-            .map(|stored| stored.mailbox)
-            .collect()
-    }
-
-    /// The mailbox's messages, newest first.
-    pub(crate) fn listing(&self, mailbox: MailboxId) -> Vec<MessageSummary> {
-        self.messages(MessageScope::Mailbox(mailbox), None, u32::MAX)
-            .unwrap()
-    }
-
-    /// How many calls so far changed what is stored: a call that finds
-    /// everything as it asked leaves the count alone.
-    pub(crate) fn writes(&self) -> usize {
-        locked(&self.0).writes
-    }
-
-    /// The next `set_account_settings` fails and changes nothing.
-    pub(crate) fn fail_next_settings_write(&self) {
-        locked(&self.0).fail_settings_write = true;
-    }
-}
-
-impl Storage for MemoryStorage {
-    fn accounts(&self) -> Result<Vec<Account>, StorageError> {
-        Ok(locked(&self.0).accounts.clone())
-    }
-
-    fn account(&self, id: AccountId) -> Result<Option<Account>, StorageError> {
-        Ok(locked(&self.0)
-            .accounts
-            .iter()
-            .find(|account| account.id == id)
-            .cloned())
-    }
-
-    fn insert_account(&mut self, account: &NewAccount) -> Result<Account, StorageError> {
-        let mut data = locked(&self.0);
-        let taken = data.accounts.iter().any(|existing| {
-            existing
-                .address
-                .as_str()
-                .eq_ignore_ascii_case(account.address.as_str())
-        });
-        if taken {
-            return Err(StorageError::Duplicate);
-        }
-        data.last_account += 1;
-        let stored = Account {
-            id: AccountId::new(data.last_account),
-            display_name: account.display_name.clone(),
-            address: account.address.clone(),
-            settings: None,
-        };
-        data.accounts.push(stored.clone());
-        data.writes += 1;
-        Ok(stored)
-    }
-
-    fn set_account_settings(
-        &mut self,
-        id: AccountId,
-        settings: &ServerSettings,
-    ) -> Result<Option<Account>, StorageError> {
-        let mut data = locked(&self.0);
-        if std::mem::take(&mut data.fail_settings_write) {
-            return Err(StorageError::backend(std::io::Error::other(
-                "settings write failed",
-            )));
-        }
-        let Some(account) = data.accounts.iter_mut().find(|account| account.id == id) else {
-            return Ok(None);
-        };
-        account.settings = Some(settings.clone());
-        let account = account.clone();
-        data.writes += 1;
-        Ok(Some(account))
-    }
-
-    fn delete_account(&mut self, id: AccountId) -> Result<bool, StorageError> {
-        let mut data = locked(&self.0);
-        let before = data.accounts.len();
-        data.accounts.retain(|account| account.id != id);
-        let gone: Vec<MailboxId> = data
-            .mailboxes
-            .iter()
-            .filter(|mailbox| mailbox.mailbox.account == id)
-            .map(|mailbox| mailbox.mailbox.id)
-            .collect();
-        data.delete_mailboxes(&gone);
-        let deleted = data.accounts.len() != before;
-        if deleted {
-            data.writes += 1;
-        }
-        Ok(deleted)
-    }
-
-    fn mailboxes(&self, account: Option<AccountId>) -> Result<Vec<StoredMailbox>, StorageError> {
-        let mut found: Vec<StoredMailbox> = locked(&self.0)
-            .mailboxes
-            .iter()
-            .filter(|mailbox| account.is_none_or(|account| mailbox.mailbox.account == account))
-            .cloned()
-            .collect();
-        found.sort_by_key(|mailbox| (mailbox.mailbox.account, mailbox.mailbox.id));
-        Ok(found)
-    }
-
-    fn mailbox(&self, id: MailboxId) -> Result<Option<StoredMailbox>, StorageError> {
-        Ok(locked(&self.0)
-            .mailboxes
-            .iter()
-            .find(|mailbox| mailbox.mailbox.id == id)
-            .cloned())
-    }
-
-    fn replace_mailboxes(
-        &mut self,
-        account: AccountId,
-        listing: &[MailboxRecord],
-    ) -> Result<MailboxesReplaced, StorageError> {
-        let mut data = locked(&self.0);
-        let mut changed = false;
-        let mut stored = Vec::with_capacity(listing.len());
-        let mut names = HashSet::with_capacity(listing.len());
-        for record in listing {
-            // A name listed twice is one mailbox.
-            if !names.insert(record.remote.as_str()) {
-                continue;
-            }
-            let (mailbox, new) = data.upsert_mailbox(account, record);
-            changed |= new;
-            stored.push(mailbox);
-        }
-        let gone: Vec<MailboxId> = data
-            .mailboxes
-            .iter()
-            .filter(|mailbox| {
-                mailbox.mailbox.account == account
-                    && !listing.iter().any(|record| record.remote == mailbox.remote)
-            })
-            .map(|mailbox| mailbox.mailbox.id)
-            .collect();
-        let removed = data.delete_mailboxes(&gone);
-        changed |= !gone.is_empty();
-        if changed {
-            data.writes += 1;
-        }
-        Ok(MailboxesReplaced {
-            stored,
-            removed,
-            changed,
-        })
-    }
-
-    fn set_mailbox_counts(
-        &mut self,
-        id: MailboxId,
-        total: u32,
-        unread: u32,
-    ) -> Result<bool, StorageError> {
-        let mut data = locked(&self.0);
-        let Some(mailbox) = data.mailbox_mut(id) else {
-            return Ok(false);
-        };
-        if (mailbox.mailbox.total, mailbox.mailbox.unread) == (total, unread) {
-            return Ok(false);
-        }
-        mailbox.mailbox.total = total;
-        mailbox.mailbox.unread = unread;
-        data.writes += 1;
-        Ok(true)
-    }
-
-    fn set_mailbox_status(
-        &mut self,
-        id: MailboxId,
-        status: &MailboxStatus,
-    ) -> Result<bool, StorageError> {
-        let mut data = locked(&self.0);
-        let Some(mailbox) = data.mailbox_mut(id) else {
-            return Ok(false);
-        };
-        let unchanged = mailbox.status == Some(*status)
-            && (mailbox.mailbox.total, mailbox.mailbox.unread) == (status.exists, status.unseen);
-        if unchanged {
-            return Ok(false);
-        }
-        mailbox.status = Some(*status);
-        mailbox.mailbox.total = status.exists;
-        mailbox.mailbox.unread = status.unseen;
-        data.writes += 1;
-        Ok(true)
-    }
-
-    fn reset_mailbox(
-        &mut self,
-        id: MailboxId,
-        uid_validity: u32,
-    ) -> Result<Vec<MessageId>, StorageError> {
-        let mut data = locked(&self.0);
-        let removed: Vec<MessageId> = data
-            .messages
-            .iter()
-            .filter(|message| message.summary.mailbox == id)
-            .map(|message| message.summary.id)
-            .collect();
-        data.messages
-            .retain(|message| message.summary.mailbox != id);
-        if let Some(mailbox) = data.mailbox_mut(id) {
-            mailbox.uid_validity = Some(uid_validity);
-            mailbox.status = None;
-        }
-        data.writes += 1;
-        Ok(removed)
-    }
-
-    fn messages(
-        &self,
-        scope: MessageScope,
-        before: Option<MessageId>,
-        limit: u32,
-    ) -> Result<Vec<MessageSummary>, StorageError> {
-        let data = locked(&self.0);
-        let in_scope = |summary: &MessageSummary| match scope {
-            MessageScope::Mailbox(id) => summary.mailbox == id,
-            MessageScope::Role(role) => data.mailboxes.iter().any(|mailbox| {
-                mailbox.mailbox.id == summary.mailbox && mailbox.mailbox.role == role
-            }),
-        };
-        let mut found: Vec<&MessageSummary> = data
-            .messages
-            .iter()
-            .map(|message| &message.summary)
-            .filter(|summary| in_scope(summary))
-            .collect();
-        found.sort_by_key(|summary| std::cmp::Reverse((summary.date, summary.id)));
-        if let Some(before) = before {
-            let Some(anchor) = data
-                .messages
-                .iter()
-                .find(|message| message.summary.id == before)
-            else {
-                return Ok(Vec::new());
-            };
-            let key = (anchor.summary.date, anchor.summary.id);
-            found.retain(|summary| (summary.date, summary.id) < key);
-        }
-        Ok(found
-            .into_iter()
-            .take(usize::try_from(limit).unwrap())
-            .cloned()
-            .collect())
-    }
-
-    fn newest_refs(&self, mailbox: MailboxId, limit: u32) -> Result<Vec<MessageRef>, StorageError> {
-        let mut refs = locked(&self.0).refs(mailbox);
-        let skip = refs.len().saturating_sub(usize::try_from(limit).unwrap());
-        refs.drain(..skip);
-        Ok(refs)
-    }
-
-    fn refs_in(
-        &self,
-        mailbox: MailboxId,
-        uids: RangeInclusive<Uid>,
-    ) -> Result<Vec<MessageRef>, StorageError> {
-        let mut refs = locked(&self.0).refs(mailbox);
-        refs.retain(|message| uids.contains(&message.uid));
-        Ok(refs)
-    }
-
-    fn insert_messages(
-        &mut self,
-        mailbox: MailboxId,
-        messages: Vec<NewMessage>,
-    ) -> Result<Vec<MessageSummary>, StorageError> {
-        let mut data = locked(&self.0);
-        let Some(account) = data
-            .mailboxes
-            .iter()
-            .find(|stored| stored.mailbox.id == mailbox)
-            .map(|stored| stored.mailbox.account)
-        else {
-            return Err(StorageError::backend(std::io::Error::other(
-                "no such mailbox",
-            )));
-        };
-        let mut inserted = Vec::new();
-        for new in messages {
-            let held = data
-                .messages
-                .iter()
-                .any(|message| message.summary.mailbox == mailbox && message.uid == new.uid);
-            if held {
-                continue;
-            }
-            data.last_message += 1;
-            let summary = MessageSummary {
-                id: MessageId::new(data.last_message),
-                account,
-                mailbox,
-                subject: new.subject,
-                from: new.from,
-                to: new.to,
-                date: new.date,
-                flags: new.flags,
-                size: new.size,
-                preview: None,
-            };
-            data.messages.push(StoredMessage {
-                summary: summary.clone(),
-                uid: new.uid,
-                dirty: false,
-                raw: None,
-            });
-            inserted.push(summary);
-        }
-        if !inserted.is_empty() {
-            data.writes += 1;
-        }
-        Ok(inserted)
-    }
-
-    fn set_flags(
-        &mut self,
-        changes: &[(MessageId, MessageFlags)],
-        dirty: bool,
-    ) -> Result<Vec<MessageSummary>, StorageError> {
-        let mut data = locked(&self.0);
-        let mut found = Vec::with_capacity(changes.len());
-        let mut written = false;
-        for &(id, flags) in changes {
-            let Some(message) = data.message_mut(id) else {
-                continue;
-            };
-            if message.summary.flags != flags || message.dirty != dirty {
-                message.summary.flags = flags;
-                message.dirty = dirty;
-                written = true;
-            }
-            found.push(message.summary.clone());
-        }
-        if written {
-            data.writes += 1;
-        }
-        Ok(found)
-    }
-
-    fn clear_dirty(&mut self, sent: &[(MessageId, MessageFlags)]) -> Result<(), StorageError> {
-        let mut data = locked(&self.0);
-        let mut written = false;
-        for &(id, flags) in sent {
-            if let Some(message) = data.message_mut(id)
-                && message.dirty
-                && message.summary.flags == flags
-            {
-                message.dirty = false;
-                written = true;
-            }
-        }
-        if written {
-            data.writes += 1;
-        }
-        Ok(())
-    }
-
-    fn delete_messages(&mut self, ids: &[MessageId]) -> Result<(), StorageError> {
-        let mut data = locked(&self.0);
-        let before = data.messages.len();
-        data.messages
-            .retain(|message| !ids.contains(&message.summary.id));
-        if data.messages.len() != before {
-            data.writes += 1;
-        }
-        Ok(())
-    }
-
-    fn dirty_messages(&self, account: AccountId) -> Result<Vec<DirtyMessage>, StorageError> {
-        let data = locked(&self.0);
-        let mut dirty: Vec<DirtyMessage> = data
-            .messages
-            .iter()
-            .filter(|message| message.dirty && message.summary.account == account)
-            .filter_map(|message| {
-                let mailbox = data
-                    .mailboxes
-                    .iter()
-                    .find(|mailbox| mailbox.mailbox.id == message.summary.mailbox)?;
-                Some(DirtyMessage {
-                    id: message.summary.id,
-                    mailbox: mailbox.mailbox.id,
-                    remote: mailbox.remote.clone(),
-                    uid: message.uid,
-                    flags: message.summary.flags,
-                })
-            })
-            .collect();
-        dirty.sort_by_key(|message| (message.mailbox, message.uid));
-        Ok(dirty)
-    }
-
-    fn message_location(&self, id: MessageId) -> Result<Option<MessageLocation>, StorageError> {
-        Ok(locked(&self.0)
-            .location(id)
-            .map(|(message, mailbox)| MessageLocation {
-                account: mailbox.mailbox.account,
-                mailbox: mailbox.mailbox.id,
-                remote: mailbox.remote.clone(),
-                uid: message.uid,
-                flags: message.summary.flags,
-            }))
-    }
-
-    fn message_body(&self, id: MessageId) -> Result<Option<Vec<u8>>, StorageError> {
-        Ok(locked(&self.0)
-            .location(id)
-            .and_then(|(message, _)| message.raw.clone()))
-    }
-
-    fn set_message_body(
-        &mut self,
-        id: MessageId,
-        raw: Vec<u8>,
-        preview: String,
-    ) -> Result<Option<MessageSummary>, StorageError> {
-        let mut data = locked(&self.0);
-        let Some(message) = data.message_mut(id) else {
-            return Ok(None);
-        };
-        message.raw = Some(raw);
-        message.summary.preview = Some(preview);
-        let summary = message.summary.clone();
-        data.writes += 1;
-        Ok(Some(summary))
-    }
-}
+pub(crate) use memory::MemoryStorage;
 
 // ---------------------------------------------------------------- secrets
 
@@ -650,41 +37,45 @@ pub(crate) struct MemorySecrets(Arc<Mutex<SecretData>>);
 
 #[derive(Default)]
 struct SecretData {
-    passwords: HashMap<AccountId, String>,
+    secrets: HashMap<SecretSlot, String>,
     deletes: usize,
 }
 
 impl MemorySecrets {
-    pub(crate) fn get(&self, account: AccountId) -> Option<String> {
-        locked(&self.0).passwords.get(&account).cloned()
-    }
-
-    pub(crate) fn put(&self, account: AccountId, password: &str) {
+    /// The account's password as kept.
+    pub(crate) fn password(&self, account: AccountId) -> Option<String> {
         locked(&self.0)
-            .passwords
-            .insert(account, password.to_owned());
+            .secrets
+            .get(&SecretSlot::Password(account))
+            .cloned()
     }
 
-    /// How many times a password was deleted.
+    pub(crate) fn put_password(&self, account: AccountId, password: &str) {
+        locked(&self.0)
+            .secrets
+            .insert(SecretSlot::Password(account), password.to_owned());
+    }
+
+    /// How many times a secret was deleted.
     pub(crate) fn deletes(&self) -> usize {
         locked(&self.0).deletes
     }
 }
 
 impl Secrets for MemorySecrets {
-    fn password(&self, account: AccountId) -> Result<Option<String>, SecretsError> {
-        Ok(self.get(account))
+    fn get(&self, slot: SecretSlot) -> Result<Option<String>, SecretsError> {
+        Ok(locked(&self.0).secrets.get(&slot).cloned())
     }
 
-    fn set_password(&self, account: AccountId, password: &str) -> Result<(), SecretsError> {
-        self.put(account, password);
+    fn set(&self, slot: SecretSlot, value: &str) -> Result<(), SecretsError> {
+        locked(&self.0).secrets.insert(slot, value.to_owned());
         Ok(())
     }
 
-    fn delete_password(&self, account: AccountId) -> Result<(), SecretsError> {
+    fn delete(&self, slot: SecretSlot) -> Result<(), SecretsError> {
         let mut data = locked(&self.0);
         data.deletes += 1;
-        data.passwords.remove(&account);
+        data.secrets.remove(&slot);
         Ok(())
     }
 }
@@ -712,18 +103,28 @@ impl Discovery for FakeDiscovery {
 
 // ----------------------------------------------------------------- server
 
+use crate::remote::{
+    BodyPart, FlagState, FlagUpdate, Namespace, Namespaces, PartEncoding, QresyncSelect,
+    QresyncState,
+};
+
 /// A scripted IMAP server: tests change its mailboxes between sync rounds
 /// and read back what the engine asked of it.
 ///
-/// It can be a plain server or one with CONDSTORE, LIST-STATUS and IDLE,
-/// and it records every call a live session makes ([`Call`]).
+/// It keeps real state: uids, mod-sequences, flags and keywords, the uids
+/// expunged (for QRESYNC), folders and their subscriptions, quotas. What it
+/// offers is a [`SessionFeatures`] the test sets ([`offer`](Self::offer));
+/// a call that needs a feature it does not offer fails like a server that
+/// lacks it. Every call a live session makes is recorded ([`Call`]).
+///
+/// Its mailbox names are UTF-8, as on a server that took `UTF8=ACCEPT`.
 #[derive(Clone)]
 pub(crate) struct FakeServer(Arc<ServerCell>);
 
 struct ServerCell {
     data: Mutex<ServerData>,
     /// Notified when the server logs a call or its mailboxes change: IDLE
-    /// waits and [`FakeServer::wait_for_calls`] listen.
+    /// and NOTIFY waits and [`FakeServer::wait_for_calls`] listen.
     changed: Condvar,
 }
 
@@ -731,30 +132,91 @@ struct ServerCell {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Call {
     List,
+    Namespace,
     Status(String),
     Select(String),
+    SelectQresync {
+        remote: String,
+        known: QresyncState,
+    },
     FetchNewest(u32),
     FetchFrom(Uid),
+    FetchOlder {
+        before: Uid,
+        count: u32,
+    },
+    FetchUids(Vec<Uid>),
     FetchFlags {
         uids: RangeInclusive<Uid>,
         changed_since: Option<u64>,
     },
     SearchUids(RangeInclusive<Uid>),
+    Search(fluxmail_proto::SearchCriteria),
     FetchRaw(Uid),
+    FetchStructure(Uid),
+    FetchSections {
+        uid: Uid,
+        sections: Vec<String>,
+    },
+    /// One `store_flags` call: per message the system flags the update sets.
     Store {
         remote: String,
         changes: Vec<(Uid, MessageFlags)>,
     },
+    /// The keywords one update of a `store_flags` call adds and removes.
+    Keywords {
+        remote: String,
+        uid: Uid,
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+    Move {
+        from: String,
+        to: String,
+        uids: Vec<Uid>,
+    },
+    Copy {
+        from: String,
+        to: String,
+        uids: Vec<Uid>,
+    },
+    Expunge {
+        remote: String,
+        uids: Vec<Uid>,
+    },
+    Append {
+        remote: String,
+        flags: MessageFlags,
+        keywords: Vec<String>,
+        internal_date: Option<i64>,
+        size: usize,
+    },
+    Create(String),
+    Rename {
+        from: String,
+        to: String,
+    },
+    Delete(String),
+    Subscribe(String),
+    Unsubscribe(String),
+    Quota(String),
+    Notify {
+        selected: Option<String>,
+        others: Vec<String>,
+    },
+    WaitChanges,
     Idle,
     Logout,
 }
 
 struct ServerData {
     password: String,
+    /// The OAuth 2.0 access token the server accepts, when it takes one.
+    bearer: Option<String>,
     mailboxes: Vec<FakeMailbox>,
-    condstore: bool,
-    list_status: bool,
-    idle: bool,
+    /// What the server offers.
+    features: SessionFeatures,
+    quotas: Vec<fluxmail_proto::Quota>,
     unreachable: bool,
     break_after_list: bool,
     refusing: Vec<String>,
@@ -778,26 +240,101 @@ struct FakeMailbox {
     remote: String,
     role: Option<MailboxRole>,
     selectable: bool,
+    subscribed: bool,
     uid_validity: u32,
     next_uid: Uid,
     messages: Vec<FakeMessage>,
     /// HIGHESTMODSEQ: moves with every new message and flag change. (An
-    /// expunge leaves it alone, as RFC 7162 lets a server.)
+    /// expunge leaves it alone, as RFC 7162 lets a server, unless the
+    /// server offers QRESYNC, which needs one of its own.)
     mod_seq: u64,
-    /// Counts what an IDLE session is told of: arrivals, expunges, flag
-    /// changes.
+    /// The uids expunged and the mod-sequence of the expunge, which
+    /// `VANISHED (EARLIER)` reports.
+    expunged: Vec<(Uid, u64)>,
+    /// Counts what an IDLE or NOTIFY session is told of: arrivals,
+    /// expunges, flag changes.
     activity: u64,
 }
 
+#[derive(Clone)]
 struct FakeMessage {
     uid: Uid,
     flags: MessageFlags,
+    /// The flags besides the five system ones.
+    keywords: Vec<String>,
+    /// Marked `\Deleted`, waiting for an expunge.
+    deleted: bool,
     raw: Vec<u8>,
     /// The mod-sequence of its last change.
     mod_seq: u64,
+    internal_date: i64,
+    structure: BodyPart,
+    /// The decoded content of the parts by section number.
+    sections: Vec<(String, Vec<u8>)>,
+    gmail_thread: u64,
+    gmail_labels: Vec<String>,
+}
+
+/// The length of the header block of `raw`, its blank line included.
+fn header_end(raw: &[u8]) -> usize {
+    raw.windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map_or(raw.len(), |at| at + 4)
+}
+
+impl FakeMessage {
+    /// A message whose only part is its body as plain text.
+    fn new(
+        uid: Uid,
+        raw: Vec<u8>,
+        flags: MessageFlags,
+        keywords: Vec<String>,
+        mod_seq: u64,
+        internal_date: Option<i64>,
+    ) -> Self {
+        let body = raw[header_end(&raw)..].to_vec();
+        let structure = BodyPart {
+            section: "1".to_owned(),
+            mime_type: "text/plain".to_owned(),
+            params: vec![("charset".to_owned(), "utf-8".to_owned())],
+            disposition: None,
+            content_id: None,
+            encoding: PartEncoding::SevenBit,
+            size: u32::try_from(body.len()).unwrap(),
+            parts: Vec::new(),
+        };
+        Self {
+            uid,
+            flags,
+            keywords,
+            deleted: false,
+            raw,
+            mod_seq,
+            internal_date: internal_date.unwrap_or(1_700_000_000 + i64::from(uid)),
+            structure,
+            sections: vec![("1".to_owned(), body)],
+            gmail_thread: u64::from(uid),
+            gmail_labels: Vec::new(),
+        }
+    }
 }
 
 impl FakeMailbox {
+    fn new(remote: &str, role: Option<MailboxRole>) -> Self {
+        Self {
+            remote: remote.to_owned(),
+            role,
+            selectable: true,
+            subscribed: true,
+            uid_validity: 1,
+            next_uid: 1,
+            messages: Vec::new(),
+            mod_seq: 1,
+            expunged: Vec::new(),
+            activity: 0,
+        }
+    }
+
     fn status(&self, condstore: bool) -> MailboxStatus {
         MailboxStatus {
             uid_validity: self.uid_validity,
@@ -814,6 +351,29 @@ impl FakeMailbox {
         }
     }
 
+    /// Stores a message under the next uid and returns it.
+    fn add(
+        &mut self,
+        raw: Vec<u8>,
+        flags: MessageFlags,
+        keywords: Vec<String>,
+        internal_date: Option<i64>,
+    ) -> Uid {
+        let uid = self.next_uid;
+        self.next_uid += 1;
+        self.mod_seq += 1;
+        self.activity += 1;
+        self.messages.push(FakeMessage::new(
+            uid,
+            raw,
+            flags,
+            keywords,
+            self.mod_seq,
+            internal_date,
+        ));
+        uid
+    }
+
     /// Appends a message with the given subject and returns its uid.
     fn deliver(&mut self, subject: &str, flags: MessageFlags) -> Uid {
         let uid = self.next_uid;
@@ -826,16 +386,49 @@ impl FakeMailbox {
              Body of {subject}\r\n",
             uid % 60
         );
+        self.add(raw.into_bytes(), flags, Vec::new(), None)
+    }
+
+    /// Stores a copy of `message` under the next uid and returns it.
+    fn adopt(&mut self, message: &FakeMessage) -> Uid {
+        let uid = self.next_uid;
         self.next_uid += 1;
         self.mod_seq += 1;
         self.activity += 1;
         self.messages.push(FakeMessage {
             uid,
-            flags,
-            raw: raw.into_bytes(),
             mod_seq: self.mod_seq,
+            deleted: false,
+            ..message.clone()
         });
         uid
+    }
+
+    /// Removes the messages with these uids. With QRESYNC the expunge gets
+    /// a mod-sequence of its own (RFC 7162 section 3.2.9).
+    fn remove(&mut self, uids: &[Uid], qresync: bool) {
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.messages)
+            .into_iter()
+            .partition(|message| uids.contains(&message.uid));
+        self.messages = kept;
+        if gone.is_empty() {
+            return;
+        }
+        if qresync {
+            self.mod_seq += 1;
+        }
+        self.activity += 1;
+        let at = self.mod_seq;
+        self.expunged
+            .extend(gone.iter().map(|message| (message.uid, at)));
+    }
+
+    fn uids_marked_deleted(&self) -> Vec<Uid> {
+        self.messages
+            .iter()
+            .filter(|message| message.deleted)
+            .map(|message| message.uid)
+            .collect()
     }
 }
 
@@ -845,10 +438,10 @@ impl FakeServer {
         Self(Arc::new(ServerCell {
             data: Mutex::new(ServerData {
                 password: password.to_owned(),
+                bearer: None,
                 mailboxes: Vec::new(),
-                condstore: false,
-                list_status: false,
-                idle: false,
+                features: SessionFeatures::default(),
+                quotas: Vec::new(),
                 unreachable: false,
                 break_after_list: false,
                 refusing: Vec::new(),
@@ -877,14 +470,20 @@ impl FakeServer {
         result
     }
 
-    fn with_mailbox<T>(&self, remote: &str, f: impl FnOnce(&mut FakeMailbox) -> T) -> T {
+    /// Runs `f` on a mailbox with what the server offers.
+    fn with_mailbox<T>(
+        &self,
+        remote: &str,
+        f: impl FnOnce(&mut FakeMailbox, SessionFeatures) -> T,
+    ) -> T {
         self.update(|data| {
+            let features = data.features;
             let mailbox = data
                 .mailboxes
                 .iter_mut()
                 .find(|mailbox| mailbox.remote == remote)
                 .unwrap_or_else(|| panic!("the fake server has no mailbox {remote}"));
-            f(mailbox)
+            f(mailbox, features)
         })
     }
 
@@ -892,50 +491,80 @@ impl FakeServer {
         FakeConnector(self.clone())
     }
 
+    /// Changes what the server offers.
+    pub(crate) fn offer(&self, change: impl FnOnce(&mut SessionFeatures)) {
+        self.update(|data| change(&mut data.features));
+    }
+
     /// The server offers CONDSTORE: mailboxes report their mod-sequence and
     /// flags can be fetched `CHANGEDSINCE` it.
     pub(crate) fn set_condstore(&self, condstore: bool) {
-        self.update(|data| data.condstore = condstore);
+        self.offer(|features| features.condstore = condstore);
     }
 
     /// The server answers LIST with each mailbox's status (LIST-STATUS).
     pub(crate) fn set_list_status(&self, list_status: bool) {
-        self.update(|data| data.list_status = list_status);
+        self.offer(|features| features.list_status = list_status);
     }
 
     /// The server offers IDLE.
     pub(crate) fn set_idle(&self, idle: bool) {
-        self.update(|data| data.idle = idle);
+        self.offer(|features| features.idle = idle);
+    }
+
+    /// The server accepts this OAuth 2.0 access token.
+    pub(crate) fn set_bearer(&self, token: &str) {
+        self.update(|data| data.bearer = Some(token.to_owned()));
+    }
+
+    /// The quotas the server reports for every mailbox.
+    pub(crate) fn set_quotas(&self, quotas: Vec<fluxmail_proto::Quota>) {
+        self.update(|data| data.quotas = quotas);
     }
 
     pub(crate) fn add_mailbox(&self, remote: &str, role: Option<MailboxRole>) {
-        self.update(|data| {
-            data.mailboxes.push(FakeMailbox {
-                remote: remote.to_owned(),
-                role,
-                selectable: true,
-                uid_validity: 1,
-                next_uid: 1,
-                messages: Vec::new(),
-                mod_seq: 1,
-                activity: 0,
-            });
-        });
+        self.update(|data| data.mailboxes.push(FakeMailbox::new(remote, role)));
     }
 
     /// A folder that only holds others (`\Noselect`).
     pub(crate) fn add_container(&self, remote: &str) {
         self.add_mailbox(remote, None);
-        self.with_mailbox(remote, |mailbox| mailbox.selectable = false);
+        self.with_mailbox(remote, |mailbox, _| mailbox.selectable = false);
     }
 
     pub(crate) fn remove_mailbox(&self, remote: &str) {
         self.update(|data| data.mailboxes.retain(|mailbox| mailbox.remote != remote));
     }
 
+    /// The server names of its mailboxes, in order.
+    pub(crate) fn mailbox_names(&self) -> Vec<String> {
+        self.data()
+            .mailboxes
+            .iter()
+            .map(|mailbox| mailbox.remote.clone())
+            .collect()
+    }
+
+    /// Whether the account subscribes to the mailbox; `None` when the
+    /// server has no such mailbox.
+    pub(crate) fn is_subscribed(&self, remote: &str) -> Option<bool> {
+        self.data()
+            .mailboxes
+            .iter()
+            .find(|mailbox| mailbox.remote == remote)
+            .map(|mailbox| mailbox.subscribed)
+    }
+
     /// Delivers a message with the given subject and returns its uid.
     pub(crate) fn deliver(&self, remote: &str, subject: &str, flags: MessageFlags) -> Uid {
-        self.with_mailbox(remote, |mailbox| mailbox.deliver(subject, flags))
+        self.with_mailbox(remote, |mailbox, _| mailbox.deliver(subject, flags))
+    }
+
+    /// Delivers the message `raw` as it is and returns its uid.
+    pub(crate) fn deliver_raw(&self, remote: &str, raw: &[u8], flags: MessageFlags) -> Uid {
+        self.with_mailbox(remote, |mailbox, _| {
+            mailbox.add(raw.to_vec(), flags, Vec::new(), None)
+        })
     }
 
     /// Delivers a message right after the next selection of the mailbox:
@@ -952,18 +581,50 @@ impl FakeServer {
         });
     }
 
-    pub(crate) fn expunge(&self, remote: &str, uid: Uid) {
-        self.with_mailbox(remote, |mailbox| {
-            let before = mailbox.messages.len();
-            mailbox.messages.retain(|message| message.uid != uid);
-            if mailbox.messages.len() != before {
-                mailbox.activity += 1;
+    /// Replaces the MIME structure of a message, and the decoded content
+    /// of its parts by section number.
+    pub(crate) fn set_structure(
+        &self,
+        remote: &str,
+        uid: Uid,
+        structure: BodyPart,
+        sections: Vec<(String, Vec<u8>)>,
+    ) {
+        self.with_mailbox(remote, |mailbox, _| {
+            for message in mailbox.messages.iter_mut().filter(|m| m.uid == uid) {
+                message.structure = structure.clone();
+                message.sections = sections.clone();
             }
         });
     }
 
+    /// Sets Gmail's thread id and labels of a message.
+    pub(crate) fn set_gmail(&self, remote: &str, uid: Uid, thread: u64, labels: &[&str]) {
+        self.with_mailbox(remote, |mailbox, _| {
+            for message in mailbox.messages.iter_mut().filter(|m| m.uid == uid) {
+                message.gmail_thread = thread;
+                message.gmail_labels = labels.iter().map(|label| (*label).to_owned()).collect();
+            }
+        });
+    }
+
+    /// Marks a message `\Deleted`, as a client does before an `EXPUNGE`.
+    pub(crate) fn mark_deleted(&self, remote: &str, uid: Uid) {
+        self.with_mailbox(remote, |mailbox, _| {
+            for message in mailbox.messages.iter_mut().filter(|m| m.uid == uid) {
+                message.deleted = true;
+            }
+        });
+    }
+
+    pub(crate) fn expunge(&self, remote: &str, uid: Uid) {
+        self.with_mailbox(remote, |mailbox, features| {
+            mailbox.remove(&[uid], features.qresync);
+        });
+    }
+
     pub(crate) fn set_flags(&self, remote: &str, uid: Uid, flags: MessageFlags) {
-        self.with_mailbox(remote, |mailbox| {
+        self.with_mailbox(remote, |mailbox, _| {
             let mut moved = false;
             for message in mailbox
                 .messages
@@ -982,7 +643,7 @@ impl FakeServer {
     }
 
     pub(crate) fn flags_of(&self, remote: &str, uid: Uid) -> Option<MessageFlags> {
-        self.with_mailbox(remote, |mailbox| {
+        self.with_mailbox(remote, |mailbox, _| {
             mailbox
                 .messages
                 .iter()
@@ -991,12 +652,32 @@ impl FakeServer {
         })
     }
 
+    /// The keywords of a message; `None` when the mailbox has no such
+    /// message.
+    pub(crate) fn keywords_of(&self, remote: &str, uid: Uid) -> Option<Vec<String>> {
+        self.with_mailbox(remote, |mailbox, _| {
+            mailbox
+                .messages
+                .iter()
+                .find(|message| message.uid == uid)
+                .map(|message| message.keywords.clone())
+        })
+    }
+
+    /// The uids of the messages in a mailbox, ascending.
+    pub(crate) fn uids_of(&self, remote: &str) -> Vec<Uid> {
+        self.with_mailbox(remote, |mailbox, _| {
+            mailbox.messages.iter().map(|message| message.uid).collect()
+        })
+    }
+
     /// Renumbers the mailbox: new UIDVALIDITY, no messages, uids from 1.
     pub(crate) fn renumber(&self, remote: &str, uid_validity: u32) {
-        self.with_mailbox(remote, |mailbox| {
+        self.with_mailbox(remote, |mailbox, _| {
             mailbox.uid_validity = uid_validity;
             mailbox.next_uid = 1;
             mailbox.messages.clear();
+            mailbox.expunged.clear();
             mailbox.activity += 1;
         });
     }
@@ -1059,7 +740,7 @@ impl FakeServer {
         self.calls()
             .into_iter()
             .filter_map(|call| match call {
-                Call::Select(remote) => Some(remote),
+                Call::Select(remote) | Call::SelectQresync { remote, .. } => Some(remote),
                 _ => None,
             })
             .collect()
@@ -1127,8 +808,7 @@ impl Connector for FakeConnector {
     fn connect(
         &self,
         _server: &Endpoint,
-        _username: &str,
-        password: &str,
+        login: &Login<'_>,
     ) -> Result<Box<dyn MailSession>, RemoteError> {
         let held = self.0.data().hold_connect.take();
         if let Some(held) = held {
@@ -1139,7 +819,11 @@ impl Connector for FakeConnector {
             if data.unreachable {
                 return Err(unreachable());
             }
-            if data.password != password {
+            let accepted = match login.credential {
+                Credential::Password(password) => data.password == password,
+                Credential::Bearer(token) => data.bearer.as_deref() == Some(token),
+            };
+            if !accepted {
                 return Err(RemoteError::new(
                     RemoteErrorKind::Rejected,
                     "invalid credentials",
@@ -1153,6 +837,7 @@ impl Connector for FakeConnector {
             uid_validity: 0,
             epoch,
             link: Arc::new(Link::default()),
+            watch: None,
         }))
     }
 }
@@ -1191,6 +876,9 @@ struct FakeSession {
     /// The server's epoch when the session began.
     epoch: u64,
     link: Arc<Link>,
+    /// The mailboxes a NOTIFY watches and their activity at the last
+    /// report; `None` before [`notify`](MailSession::notify).
+    watch: Option<Vec<(String, u64)>>,
 }
 
 impl FakeSession {
@@ -1216,24 +904,123 @@ impl FakeSession {
         })
     }
 
-    /// Logs `call` and runs `f` on the selected mailbox, with whether the
-    /// server has CONDSTORE.
+    /// Logs `call` and runs `f` on the selected mailbox, with what the
+    /// server offers.
     fn on_selected<T>(
         &self,
         call: Call,
-        f: impl FnOnce(&mut FakeMailbox, bool) -> Result<T, RemoteError>,
+        f: impl FnOnce(&mut FakeMailbox, SessionFeatures) -> Result<T, RemoteError>,
     ) -> Result<T, RemoteError> {
         let remote = self.selected.as_deref().unwrap_or_default();
         self.run(Some(call), |data| {
-            let condstore = data.condstore;
+            let features = data.features;
             let mailbox = data
                 .mailboxes
                 .iter_mut()
                 .find(|mailbox| mailbox.remote == remote)
                 .ok_or_else(|| protocol("no mailbox selected".to_owned()))?;
-            f(mailbox, condstore)
+            f(mailbox, features)
         })
     }
+
+    fn set_subscribed(
+        &self,
+        call: Call,
+        remote: &str,
+        subscribed: bool,
+    ) -> Result<(), RemoteError> {
+        self.run(Some(call), |data| {
+            let mailbox = data
+                .mailboxes
+                .iter_mut()
+                .find(|mailbox| mailbox.remote == remote)
+                .ok_or_else(|| protocol(format!("NO no such mailbox {remote}")))?;
+            mailbox.subscribed = subscribed;
+            Ok(())
+        })
+    }
+
+    /// The selected mailbox's name; the call needs one.
+    fn selected_name(&self) -> Result<&str, RemoteError> {
+        self.selected
+            .as_deref()
+            .ok_or_else(|| protocol("no mailbox selected".to_owned()))
+    }
+
+    /// Copies messages of the selected mailbox to mailbox `to`; the
+    /// `(old uid, new uid)` pairs, and with `remove` the source loses them.
+    fn transfer(
+        &self,
+        call: Call,
+        uids: &[Uid],
+        to: &str,
+        remove: bool,
+    ) -> Result<Vec<(Uid, Uid)>, RemoteError> {
+        let from = self.selected_name()?.to_owned();
+        self.run(Some(call), |data| {
+            let features = data.features;
+            let source =
+                position(data, &from).ok_or_else(|| protocol("no mailbox selected".to_owned()))?;
+            let target = position(data, to)
+                .filter(|at| data.mailboxes.get(*at).is_some_and(|m| m.selectable))
+                .ok_or_else(|| protocol(format!("NO [TRYCREATE] no such mailbox {to}")))?;
+            let found: Vec<FakeMessage> = data.mailboxes[source]
+                .messages
+                .iter()
+                .filter(|message| uids.contains(&message.uid))
+                .cloned()
+                .collect();
+            let pairs: Vec<(Uid, Uid)> = found
+                .iter()
+                .map(|message| (message.uid, data.mailboxes[target].adopt(message)))
+                .collect();
+            if remove {
+                // MOVE and `UID EXPUNGE` take exactly these messages; a
+                // plain EXPUNGE takes everything marked deleted too.
+                let mut gone: Vec<Uid> = found.iter().map(|message| message.uid).collect();
+                if !features.uid_move && !features.uidplus {
+                    gone.extend(data.mailboxes[source].uids_marked_deleted());
+                }
+                data.mailboxes[source].remove(&gone, features.qresync);
+            }
+            Ok(if features.uidplus { pairs } else { Vec::new() })
+        })
+    }
+
+    /// Selects `remote` like a server does: refusals, arrivals right after
+    /// the selection, and what the selection reports.
+    fn open_mailbox(data: &mut ServerData, remote: &str) -> Result<SelectedMailbox, RemoteError> {
+        if data.refusing.iter().any(|refused| refused == remote) {
+            return Err(protocol(format!("NO cannot select {remote}")));
+        }
+        let condstore = data.features.condstore;
+        let arrival = data
+            .arrivals_after_select
+            .iter()
+            .position(|(arriving, ..)| arriving == remote)
+            .map(|at| data.arrivals_after_select.remove(at));
+        let mailbox = data
+            .mailboxes
+            .iter_mut()
+            .find(|mailbox| mailbox.remote == remote)
+            .ok_or_else(|| protocol(format!("NO no such mailbox {remote}")))?;
+        let selected = SelectedMailbox {
+            uid_validity: mailbox.uid_validity,
+            exists: u32::try_from(mailbox.messages.len()).unwrap(),
+            uid_next: Some(mailbox.next_uid),
+            highest_mod_seq: condstore.then_some(mailbox.mod_seq),
+        };
+        if let Some((_, subject, flags)) = arrival {
+            mailbox.deliver(&subject, flags);
+        }
+        Ok(selected)
+    }
+}
+
+fn position(data: &ServerData, remote: &str) -> Option<usize> {
+    data.mailboxes
+        .iter()
+        .position(|mailbox| mailbox.remote == remote)
 }
 
 fn activity_of(data: &ServerData, remote: &str) -> Option<u64> {
@@ -1243,29 +1030,145 @@ fn activity_of(data: &ServerData, remote: &str) -> Option<u64> {
         .map(|mailbox| mailbox.activity)
 }
 
-fn envelope(uid: Uid, message: &FakeMessage) -> RemoteMessage {
-    // The header block is everything before the first blank line.
-    let end = message
-        .raw
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map_or(message.raw.len(), |at| at + 4);
+/// The watched mailboxes whose activity differs from `seen`, with their
+/// activity now.
+fn watched_changes(data: &ServerData, seen: &[(String, u64)]) -> Vec<(String, u64)> {
+    seen.iter()
+        .filter_map(|(remote, before)| {
+            activity_of(data, remote)
+                .filter(|now| now != before)
+                .map(|now| (remote.clone(), now))
+        })
+        .collect()
+}
+
+fn envelope(message: &FakeMessage, features: SessionFeatures) -> RemoteMessage {
     RemoteMessage {
-        uid,
+        uid: message.uid,
         flags: message.flags,
-        internal_date: Some(1_700_000_000 + i64::from(uid)),
+        keywords: message.keywords.clone(),
+        internal_date: Some(message.internal_date),
         size: u32::try_from(message.raw.len()).unwrap(),
-        header: message.raw[..end].to_vec(),
+        // The header block is everything before the first blank line.
+        header: message.raw[..header_end(&message.raw)].to_vec(),
+        has_attachments: message.structure.has_attachments(),
+        mod_seq: features.condstore.then_some(message.mod_seq),
+        gmail_thread: features.gmail.then_some(message.gmail_thread),
+        gmail_labels: if features.gmail {
+            message.gmail_labels.clone()
+        } else {
+            Vec::new()
+        },
     }
+}
+
+fn flag_state(message: &FakeMessage, condstore: bool) -> FlagState {
+    FlagState {
+        uid: message.uid,
+        flags: message.flags,
+        keywords: message.keywords.clone(),
+        mod_seq: condstore.then_some(message.mod_seq),
+    }
+}
+
+/// Ascending, disjoint ranges holding exactly `uids`.
+fn ranges(mut uids: Vec<Uid>) -> Vec<RangeInclusive<Uid>> {
+    uids.sort_unstable();
+    uids.dedup();
+    let mut ranges: Vec<RangeInclusive<Uid>> = Vec::new();
+    for uid in uids {
+        match ranges.last_mut() {
+            Some(last) if *last.end() + 1 == uid => *last = *last.start()..=uid,
+            _ => ranges.push(uid..=uid),
+        }
+    }
+    ranges
+}
+
+/// Applies `update` to a message; whether anything changed.
+fn apply(message: &mut FakeMessage, update: &FlagUpdate) -> bool {
+    let mut flags = message.flags;
+    flags.seen = update.seen.unwrap_or(flags.seen);
+    flags.flagged = update.flagged.unwrap_or(flags.flagged);
+    flags.answered = update.answered.unwrap_or(flags.answered);
+    flags.draft = update.draft.unwrap_or(flags.draft);
+    flags.forwarded = update.forwarded.unwrap_or(flags.forwarded);
+    let mut keywords = message.keywords.clone();
+    keywords.retain(|keyword| {
+        !update
+            .remove_keywords
+            .iter()
+            .any(|removed| removed.eq_ignore_ascii_case(keyword))
+    });
+    for added in &update.add_keywords {
+        if !keywords
+            .iter()
+            .any(|keyword| keyword.eq_ignore_ascii_case(added))
+        {
+            keywords.push(added.clone());
+        }
+    }
+    let changed = flags != message.flags || keywords != message.keywords;
+    message.flags = flags;
+    message.keywords = keywords;
+    changed
+}
+
+/// Whether a message matches every given criterion.
+fn matches(message: &FakeMessage, criteria: &fluxmail_proto::SearchCriteria) -> bool {
+    let (header, body) = message.raw.split_at(header_end(&message.raw));
+    let header = String::from_utf8_lossy(header)
+        .to_lowercase()
+        .replace("\r\n ", " ")
+        .replace("\r\n\t", " ");
+    let body = String::from_utf8_lossy(body).to_lowercase();
+    let field = |names: &[&str]| {
+        header
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(name, _)| names.contains(&name.trim()))
+            .map(|(_, value)| value.trim())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let has = |haystack: &str, needle: Option<&String>| {
+        needle.is_none_or(|needle| haystack.contains(&needle.to_lowercase()))
+    };
+    let people = field(&["from", "to", "cc", "subject"]);
+    has(&field(&["from"]), criteria.from.as_ref())
+        && has(&field(&["to", "cc", "bcc"]), criteria.to.as_ref())
+        && has(&field(&["subject"]), criteria.subject.as_ref())
+        && has(&body, criteria.body.as_ref())
+        && criteria.text.as_ref().is_none_or(|text| {
+            let text = text.to_lowercase();
+            people.contains(&text) || body.contains(&text)
+        })
+        && criteria
+            .since
+            .is_none_or(|since| message.internal_date >= since)
+        && criteria
+            .before
+            .is_none_or(|before| message.internal_date < before)
+        && criteria
+            .unread
+            .is_none_or(|unread| unread != message.flags.seen)
+        && criteria
+            .flagged
+            .is_none_or(|flagged| flagged == message.flags.flagged)
+        && criteria
+            .has_attachments
+            .is_none_or(|wanted| wanted == message.structure.has_attachments())
+        && criteria.keyword.as_ref().is_none_or(|keyword| {
+            message
+                .keywords
+                .iter()
+                .any(|have| have.eq_ignore_ascii_case(keyword))
+        })
 }
 
 impl MailSession for FakeSession {
     fn features(&self) -> SessionFeatures {
-        let data = self.server.data();
-        SessionFeatures {
-            condstore: data.condstore,
-            idle: data.idle,
-        }
+        self.server.data().features
     }
 
     fn list(&mut self) -> Result<Vec<RemoteMailbox>, RemoteError> {
@@ -1274,16 +1177,19 @@ impl MailSession for FakeSession {
             held.recv().ok();
         }
         self.run(None, |data| {
-            let (condstore, list_status) = (data.condstore, data.list_status);
+            let features = data.features;
             let listing = data
                 .mailboxes
                 .iter()
                 .map(|mailbox| RemoteMailbox {
                     remote: mailbox.remote.clone(),
                     path: mailbox.remote.split('/').map(str::to_owned).collect(),
+                    delimiter: Some('/'),
                     role: mailbox.role,
                     selectable: mailbox.selectable,
-                    status: (list_status && mailbox.selectable).then(|| mailbox.status(condstore)),
+                    subscribed: mailbox.subscribed,
+                    status: (features.list_status && mailbox.selectable)
+                        .then(|| mailbox.status(features.condstore)),
                 })
                 .collect();
             data.unreachable = data.break_after_list;
@@ -1291,9 +1197,21 @@ impl MailSession for FakeSession {
         })
     }
 
+    fn namespace(&mut self) -> Result<Namespaces, RemoteError> {
+        self.run(Some(Call::Namespace), |_| {
+            Ok(Namespaces {
+                personal: vec![Namespace {
+                    prefix: String::new(),
+                    delimiter: Some('/'),
+                }],
+                ..Namespaces::default()
+            })
+        })
+    }
+
     fn status(&mut self, remote: &str) -> Result<MailboxStatus, RemoteError> {
         self.run(Some(Call::Status(remote.to_owned())), |data| {
-            let condstore = data.condstore;
+            let condstore = data.features.condstore;
             let mailbox = data
                 .mailboxes
                 .iter()
@@ -1308,35 +1226,67 @@ impl MailSession for FakeSession {
 
     fn select(&mut self, remote: &str) -> Result<SelectedMailbox, RemoteError> {
         self.run(Some(Call::Select(remote.to_owned())), |_| Ok(()))?;
-        let selected = self.run(None, |data| {
-            if data.refusing.iter().any(|refused| refused == remote) {
-                return Err(protocol(format!("NO cannot select {remote}")));
-            }
-            let condstore = data.condstore;
-            let arrival = data
-                .arrivals_after_select
-                .iter()
-                .position(|(arriving, ..)| arriving == remote)
-                .map(|at| data.arrivals_after_select.remove(at));
-            let mailbox = data
-                .mailboxes
-                .iter_mut()
-                .find(|mailbox| mailbox.remote == remote)
-                .ok_or_else(|| protocol(format!("NO no such mailbox {remote}")))?;
-            let selected = SelectedMailbox {
-                uid_validity: mailbox.uid_validity,
-                exists: u32::try_from(mailbox.messages.len()).unwrap(),
-                uid_next: Some(mailbox.next_uid),
-                highest_mod_seq: condstore.then_some(mailbox.mod_seq),
-            };
-            if let Some((_, subject, flags)) = arrival {
-                mailbox.deliver(&subject, flags);
-            }
-            Ok(selected)
-        })?;
+        let selected = self.run(None, |data| Self::open_mailbox(data, remote))?;
         self.selected = Some(remote.to_owned());
         self.uid_validity = selected.uid_validity;
         Ok(selected)
+    }
+
+    fn select_qresync(
+        &mut self,
+        remote: &str,
+        known: &QresyncState,
+    ) -> Result<QresyncSelect, RemoteError> {
+        let call = Call::SelectQresync {
+            remote: remote.to_owned(),
+            known: known.clone(),
+        };
+        self.run(Some(call), |data| {
+            if data.features.qresync {
+                Ok(())
+            } else {
+                Err(protocol("BAD QRESYNC is not enabled".to_owned()))
+            }
+        })?;
+        let (mailbox, vanished, changed) = self.run(None, |data| {
+            let condstore = data.features.condstore;
+            // What changed is read before the selection delivers an
+            // arrival: the selection does not report it.
+            let (vanished, changed) = data
+                .mailboxes
+                .iter()
+                .find(|held| held.remote == remote && held.uid_validity == known.uid_validity)
+                .map_or((Vec::new(), Vec::new()), |held| {
+                    let vanished = held
+                        .expunged
+                        .iter()
+                        .filter(|(uid, at)| {
+                            *at > known.mod_seq
+                                && known
+                                    .known_uids
+                                    .as_ref()
+                                    .is_none_or(|known_uids| known_uids.contains(uid))
+                        })
+                        .map(|(uid, _)| *uid)
+                        .collect();
+                    let changed = held
+                        .messages
+                        .iter()
+                        .filter(|message| message.mod_seq > known.mod_seq)
+                        .map(|message| flag_state(message, condstore))
+                        .collect();
+                    (ranges(vanished), changed)
+                });
+            let mailbox = Self::open_mailbox(data, remote)?;
+            Ok((mailbox, vanished, changed))
+        })?;
+        self.selected = Some(remote.to_owned());
+        self.uid_validity = mailbox.uid_validity;
+        Ok(QresyncSelect {
+            mailbox,
+            vanished,
+            changed,
+        })
     }
 
     fn enter(&mut self, remote: &str) -> Result<u32, RemoteError> {
@@ -1347,7 +1297,7 @@ impl MailSession for FakeSession {
     }
 
     fn fetch_newest(&mut self, count: u32) -> Result<Vec<RemoteMessage>, RemoteError> {
-        self.on_selected(Call::FetchNewest(count), |mailbox, _| {
+        self.on_selected(Call::FetchNewest(count), |mailbox, features| {
             let skip = mailbox
                 .messages
                 .len()
@@ -1356,18 +1306,46 @@ impl MailSession for FakeSession {
                 .messages
                 .iter()
                 .skip(skip)
-                .map(|message| envelope(message.uid, message))
+                .map(|message| envelope(message, features))
                 .collect())
         })
     }
 
     fn fetch_from(&mut self, from: Uid) -> Result<Vec<RemoteMessage>, RemoteError> {
-        self.on_selected(Call::FetchFrom(from), |mailbox, _| {
+        self.on_selected(Call::FetchFrom(from), |mailbox, features| {
             Ok(mailbox
                 .messages
                 .iter()
                 .filter(|message| message.uid >= from)
-                .map(|message| envelope(message.uid, message))
+                .map(|message| envelope(message, features))
+                .collect())
+        })
+    }
+
+    fn fetch_older(&mut self, before: Uid, count: u32) -> Result<Vec<RemoteMessage>, RemoteError> {
+        self.on_selected(Call::FetchOlder { before, count }, |mailbox, features| {
+            let older: Vec<&FakeMessage> = mailbox
+                .messages
+                .iter()
+                .filter(|message| message.uid < before)
+                .collect();
+            let skip = older.len().saturating_sub(usize::try_from(count).unwrap());
+            Ok(older
+                .into_iter()
+                .skip(skip)
+                .map(|message| envelope(message, features))
+                .collect())
+        })
+    }
+
+    fn fetch_uids(&mut self, uids: &[Uid]) -> Result<Vec<RemoteMessage>, RemoteError> {
+        let call = Call::FetchUids(uids.to_vec());
+        self.on_selected(call, |mailbox, features| {
+            Ok(mailbox
+                .messages
+                .iter()
+                .filter(|message| uids.contains(&message.uid))
+                .map(|message| envelope(message, features))
                 .collect())
         })
     }
@@ -1376,13 +1354,13 @@ impl MailSession for FakeSession {
         &mut self,
         uids: RangeInclusive<Uid>,
         changed_since: Option<u64>,
-    ) -> Result<Vec<(Uid, MessageFlags)>, RemoteError> {
+    ) -> Result<Vec<FlagState>, RemoteError> {
         let call = Call::FetchFlags {
             uids: uids.clone(),
             changed_since,
         };
-        self.on_selected(call, |mailbox, condstore| {
-            if changed_since.is_some() && !condstore {
+        self.on_selected(call, |mailbox, features| {
+            if changed_since.is_some() && !features.condstore {
                 return Err(protocol("BAD CHANGEDSINCE needs CONDSTORE".to_owned()));
             }
             Ok(mailbox
@@ -1390,7 +1368,7 @@ impl MailSession for FakeSession {
                 .iter()
                 .filter(|message| uids.contains(&message.uid))
                 .filter(|message| changed_since.is_none_or(|since| message.mod_seq > since))
-                .map(|message| (message.uid, message.flags))
+                .map(|message| flag_state(message, features.condstore))
                 .collect())
         })
     }
@@ -1406,6 +1384,20 @@ impl MailSession for FakeSession {
         })
     }
 
+    fn search(
+        &mut self,
+        criteria: &fluxmail_proto::SearchCriteria,
+    ) -> Result<Vec<Uid>, RemoteError> {
+        self.on_selected(Call::Search(criteria.clone()), |mailbox, _| {
+            Ok(mailbox
+                .messages
+                .iter()
+                .filter(|message| matches(message, criteria))
+                .map(|message| message.uid)
+                .collect())
+        })
+    }
+
     fn fetch_raw(&mut self, uid: Uid) -> Result<Option<Vec<u8>>, RemoteError> {
         self.on_selected(Call::FetchRaw(uid), |mailbox, _| {
             Ok(mailbox
@@ -1416,23 +1408,84 @@ impl MailSession for FakeSession {
         })
     }
 
-    fn store_flags(&mut self, changes: &[(Uid, MessageFlags)]) -> Result<(), RemoteError> {
-        let call = Call::Store {
-            remote: self.selected.clone().unwrap_or_default(),
-            changes: changes.to_vec(),
+    fn fetch_structure(&mut self, uid: Uid) -> Result<Option<BodyPart>, RemoteError> {
+        self.on_selected(Call::FetchStructure(uid), |mailbox, _| {
+            Ok(mailbox
+                .messages
+                .iter()
+                .find(|message| message.uid == uid)
+                .map(|message| message.structure.clone()))
+        })
+    }
+
+    fn fetch_sections(
+        &mut self,
+        uid: Uid,
+        parts: &[&BodyPart],
+    ) -> Result<Vec<Option<Vec<u8>>>, RemoteError> {
+        let call = Call::FetchSections {
+            uid,
+            sections: parts.iter().map(|part| part.section.clone()).collect(),
         };
         self.on_selected(call, |mailbox, _| {
+            let message = mailbox.messages.iter().find(|message| message.uid == uid);
+            Ok(parts
+                .iter()
+                .map(|part| {
+                    message.and_then(|message| {
+                        // Like a server, serve the `HEADER` section from
+                        // the raw message.
+                        if part.section.eq_ignore_ascii_case("HEADER") {
+                            return message
+                                .raw
+                                .get(..header_end(&message.raw))
+                                .map(<[u8]>::to_vec);
+                        }
+                        message
+                            .sections
+                            .iter()
+                            .find(|(section, _)| *section == part.section)
+                            .map(|(_, content)| content.clone())
+                    })
+                })
+                .collect())
+        })
+    }
+
+    fn store_flags(&mut self, updates: &[FlagUpdate]) -> Result<Vec<Uid>, RemoteError> {
+        let remote = self.selected.clone().unwrap_or_default();
+        let call = Call::Store {
+            remote: remote.clone(),
+            changes: updates
+                .iter()
+                .map(|update| {
+                    let sets = |flag: Option<bool>| flag == Some(true);
+                    let flags = MessageFlags {
+                        seen: sets(update.seen),
+                        flagged: sets(update.flagged),
+                        answered: sets(update.answered),
+                        draft: sets(update.draft),
+                        forwarded: sets(update.forwarded),
+                    };
+                    (update.uid, flags)
+                })
+                .collect(),
+        };
+        let refused = self.on_selected(call, |mailbox, features| {
+            let mut refused = Vec::new();
             let mut moved = false;
-            for &(uid, flags) in changes {
+            for update in updates {
                 for message in mailbox
                     .messages
                     .iter_mut()
-                    .filter(|message| message.uid == uid)
+                    .filter(|message| message.uid == update.uid)
                 {
-                    // Only `\Seen` and `\Flagged` are the client's to set.
-                    if message.flags.seen != flags.seen || message.flags.flagged != flags.flagged {
-                        message.flags.seen = flags.seen;
-                        message.flags.flagged = flags.flagged;
+                    let stale = update
+                        .unchanged_since
+                        .is_some_and(|since| message.mod_seq > since);
+                    if features.condstore && stale {
+                        refused.push(update.uid);
+                    } else if apply(message, update) {
                         mailbox.mod_seq += 1;
                         message.mod_seq = mailbox.mod_seq;
                         moved = true;
@@ -1442,14 +1495,232 @@ impl MailSession for FakeSession {
             if moved {
                 mailbox.activity += 1;
             }
+            refused.sort_unstable();
+            refused.dedup();
+            Ok(refused)
+        })?;
+        // Keyword changes are logged after the store: the summary above has
+        // no room for them.
+        let keywords: Vec<Call> = updates
+            .iter()
+            .filter(|update| !update.add_keywords.is_empty() || !update.remove_keywords.is_empty())
+            .map(|update| Call::Keywords {
+                remote: remote.clone(),
+                uid: update.uid,
+                add: update.add_keywords.clone(),
+                remove: update.remove_keywords.clone(),
+            })
+            .collect();
+        self.server.update(|data| data.calls.extend(keywords));
+        Ok(refused)
+    }
+
+    fn move_messages(&mut self, uids: &[Uid], to: &str) -> Result<Vec<(Uid, Uid)>, RemoteError> {
+        let call = Call::Move {
+            from: self.selected_name()?.to_owned(),
+            to: to.to_owned(),
+            uids: uids.to_vec(),
+        };
+        self.transfer(call, uids, to, true)
+    }
+
+    fn copy_messages(&mut self, uids: &[Uid], to: &str) -> Result<Vec<(Uid, Uid)>, RemoteError> {
+        let call = Call::Copy {
+            from: self.selected_name()?.to_owned(),
+            to: to.to_owned(),
+            uids: uids.to_vec(),
+        };
+        self.transfer(call, uids, to, false)
+    }
+
+    fn expunge(&mut self, uids: &[Uid]) -> Result<(), RemoteError> {
+        let call = Call::Expunge {
+            remote: self.selected_name()?.to_owned(),
+            uids: uids.to_vec(),
+        };
+        self.on_selected(call, |mailbox, features| {
+            for message in mailbox
+                .messages
+                .iter_mut()
+                .filter(|message| uids.contains(&message.uid))
+            {
+                message.deleted = true;
+            }
+            // `UID EXPUNGE` takes exactly these; a plain EXPUNGE takes
+            // everything marked deleted.
+            let gone = if features.uidplus {
+                uids.to_vec()
+            } else {
+                mailbox.uids_marked_deleted()
+            };
+            mailbox.remove(&gone, features.qresync);
             Ok(())
         })
+    }
+
+    fn append(
+        &mut self,
+        remote: &str,
+        raw: &[u8],
+        flags: MessageFlags,
+        keywords: &[String],
+        internal_date: Option<i64>,
+    ) -> Result<Option<(u32, Uid)>, RemoteError> {
+        let call = Call::Append {
+            remote: remote.to_owned(),
+            flags,
+            keywords: keywords.to_vec(),
+            internal_date,
+            size: raw.len(),
+        };
+        self.run(Some(call), |data| {
+            let uidplus = data.features.uidplus;
+            let mailbox = data
+                .mailboxes
+                .iter_mut()
+                .find(|mailbox| mailbox.remote == remote && mailbox.selectable)
+                .ok_or_else(|| protocol(format!("NO [TRYCREATE] no such mailbox {remote}")))?;
+            let uid = mailbox.add(raw.to_vec(), flags, keywords.to_vec(), internal_date);
+            Ok(uidplus.then_some((mailbox.uid_validity, uid)))
+        })
+    }
+
+    fn create(&mut self, name: &str) -> Result<String, RemoteError> {
+        self.run(Some(Call::Create(name.to_owned())), |data| {
+            if position(data, name).is_some() {
+                return Err(protocol(format!("NO [ALREADYEXISTS] {name} exists")));
+            }
+            data.mailboxes.push(FakeMailbox::new(name, None));
+            Ok(name.to_owned())
+        })
+    }
+
+    fn rename(&mut self, remote: &str, name: &str) -> Result<String, RemoteError> {
+        let call = Call::Rename {
+            from: remote.to_owned(),
+            to: name.to_owned(),
+        };
+        let renamed = self.run(Some(call), |data| {
+            if position(data, remote).is_none() {
+                return Err(protocol(format!("NO no such mailbox {remote}")));
+            }
+            if position(data, name).is_some() {
+                return Err(protocol(format!("NO [ALREADYEXISTS] {name} exists")));
+            }
+            // The mailbox and everything below it.
+            let below = format!("{remote}/");
+            for mailbox in &mut data.mailboxes {
+                if mailbox.remote == remote {
+                    mailbox.remote = name.to_owned();
+                } else if let Some(rest) = mailbox.remote.strip_prefix(&below) {
+                    mailbox.remote = format!("{name}/{rest}");
+                }
+            }
+            Ok(name.to_owned())
+        })?;
+        if self.selected.as_deref().is_some_and(|selected| {
+            selected == remote || selected.starts_with(&format!("{remote}/"))
+        }) {
+            self.selected = None;
+        }
+        Ok(renamed)
+    }
+
+    fn delete(&mut self, remote: &str) -> Result<(), RemoteError> {
+        self.run(Some(Call::Delete(remote.to_owned())), |data| {
+            let at = position(data, remote)
+                .ok_or_else(|| protocol(format!("NO no such mailbox {remote}")))?;
+            data.mailboxes.remove(at);
+            Ok(())
+        })?;
+        if self.selected.as_deref() == Some(remote) {
+            self.selected = None;
+        }
+        Ok(())
+    }
+
+    fn subscribe(&mut self, remote: &str) -> Result<(), RemoteError> {
+        self.set_subscribed(Call::Subscribe(remote.to_owned()), remote, true)
+    }
+
+    fn unsubscribe(&mut self, remote: &str) -> Result<(), RemoteError> {
+        self.set_subscribed(Call::Unsubscribe(remote.to_owned()), remote, false)
+    }
+
+    fn quota(&mut self, remote: &str) -> Result<Vec<fluxmail_proto::Quota>, RemoteError> {
+        self.run(Some(Call::Quota(remote.to_owned())), |data| {
+            if !data.features.quota {
+                return Err(protocol("NO QUOTA is not supported".to_owned()));
+            }
+            if position(data, remote).is_none() {
+                return Err(protocol(format!("NO no such mailbox {remote}")));
+            }
+            Ok(data.quotas.clone())
+        })
+    }
+
+    fn notify(&mut self, selected: Option<&str>, others: &[String]) -> Result<(), RemoteError> {
+        let call = Call::Notify {
+            selected: selected.map(str::to_owned),
+            others: others.to_vec(),
+        };
+        self.run(Some(call), |data| {
+            if data.features.notify {
+                Ok(())
+            } else {
+                Err(protocol("NO NOTIFY is not supported".to_owned()))
+            }
+        })?;
+        if let Some(remote) = selected {
+            self.enter(remote)?;
+        }
+        let watched: Vec<&str> = selected
+            .into_iter()
+            .chain(others.iter().map(String::as_str))
+            .collect();
+        let watch = self.run(None, |data| {
+            Ok(watched
+                .iter()
+                .filter_map(|remote| {
+                    activity_of(data, remote).map(|activity| ((*remote).to_owned(), activity))
+                })
+                .collect())
+        })?;
+        self.watch = Some(watch);
+        Ok(())
+    }
+
+    fn wait_changes(&mut self, timeout: Duration) -> Result<Vec<String>, RemoteError> {
+        self.run(Some(Call::WaitChanges), |_| Ok(()))?;
+        let Some(seen) = self.watch.clone() else {
+            return Err(protocol("NOTIFY is not set".to_owned()));
+        };
+        let cell = &self.server.0;
+        let (data, _timeout) = cell
+            .changed
+            .wait_timeout_while(locked(&cell.data), timeout, |data| {
+                !self.lost(data) && watched_changes(data, &seen).is_empty()
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.lost(&data) {
+            return Err(unreachable());
+        }
+        let changed = watched_changes(&data, &seen);
+        drop(data);
+        if let Some(watch) = &mut self.watch {
+            for (remote, activity) in &changed {
+                if let Some(entry) = watch.iter_mut().find(|(name, _)| name == remote) {
+                    entry.1 = *activity;
+                }
+            }
+        }
+        Ok(changed.into_iter().map(|(remote, _)| remote).collect())
     }
 
     fn idle(&mut self, timeout: Duration) -> Result<IdleOutcome, RemoteError> {
         let remote = self.selected.clone().unwrap_or_default();
         let seen = self.run(Some(Call::Idle), |data| {
-            if !data.idle {
+            if !data.features.idle {
                 return Err(protocol("BAD IDLE is not supported".to_owned()));
             }
             activity_of(data, &remote).ok_or_else(|| protocol("no mailbox selected".to_owned()))
@@ -1486,12 +1757,34 @@ impl MailSession for FakeSession {
     }
 }
 
+// ------------------------------------------------------------------ clock
+
+/// A clock the test sets; clones share the time.
+#[derive(Clone)]
+pub(crate) struct FakeClock(Arc<AtomicI64>);
+
+impl FakeClock {
+    pub(crate) fn at(seconds: i64) -> Self {
+        Self(Arc::new(AtomicI64::new(seconds)))
+    }
+
+    pub(crate) fn set(&self, seconds: i64) {
+        self.0.store(seconds, Ordering::Release);
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> i64 {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 // ---------------------------------------------------------------- fixture
 
 pub(crate) const PASSWORD: &str = "app password";
 
-pub(crate) fn settings() -> ServerSettings {
-    ServerSettings {
+pub(crate) fn imap_settings() -> ImapSettings {
+    ImapSettings {
         incoming: Endpoint {
             host: "imap.example.com".to_owned(),
             port: 993,
@@ -1503,7 +1796,13 @@ pub(crate) fn settings() -> ServerSettings {
             security: Security::StartTls,
         },
         username: "ada@example.com".to_owned(),
+        auth: Auth::Password,
+        sieve: None,
     }
+}
+
+pub(crate) fn settings() -> ServerSettings {
+    ServerSettings::Imap(imap_settings())
 }
 
 pub(crate) fn unseen() -> MessageFlags {
@@ -1523,6 +1822,7 @@ pub(crate) struct Fixture {
     pub(crate) secrets: MemorySecrets,
     pub(crate) server: FakeServer,
     pub(crate) discovery: FakeDiscovery,
+    pub(crate) clock: FakeClock,
 }
 
 impl Fixture {
@@ -1532,6 +1832,7 @@ impl Fixture {
             secrets: MemorySecrets::default(),
             server: FakeServer::new(PASSWORD),
             discovery: FakeDiscovery::answering(None),
+            clock: FakeClock::at(1_764_547_200),
         }
     }
 
@@ -1541,6 +1842,7 @@ impl Fixture {
             secrets: Box::new(self.secrets.clone()),
             connector: Box::new(self.server.connector()),
             discovery: Box::new(self.discovery.clone()),
+            clock: Box::new(self.clock.clone()),
         }
     }
 
@@ -1559,7 +1861,7 @@ impl Fixture {
     /// successful `ConfigureAccount`.
     pub(crate) fn configured_account(&self, address: &str) -> Account {
         let account = self.account(address);
-        self.secrets.put(account.id, PASSWORD);
+        self.secrets.put_password(account.id, PASSWORD);
         self.storage
             .clone()
             .set_account_settings(account.id, &settings())
@@ -1585,5 +1887,736 @@ pub(crate) fn person(name: Option<&str>, address: &str) -> Correspondent {
     Correspondent {
         name: name.map(str::to_owned),
         address: address.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod fake_server_tests {
+    use fluxmail_proto::{Quota, QuotaResource, SearchCriteria};
+
+    use super::*;
+    use crate::remote::Disposition;
+
+    fn open(server: &FakeServer) -> Box<dyn MailSession> {
+        let login = Login {
+            username: "ada@example.com",
+            credential: Credential::Password(PASSWORD),
+        };
+        server
+            .connector()
+            .connect(&imap_settings().incoming, &login)
+            .unwrap()
+    }
+
+    fn server_with(mailboxes: &[&str], offer: impl FnOnce(&mut SessionFeatures)) -> FakeServer {
+        let server = FakeServer::new(PASSWORD);
+        server.offer(offer);
+        for name in mailboxes {
+            server.add_mailbox(name, None);
+        }
+        server
+    }
+
+    fn uids(server: &FakeServer, remote: &str) -> Vec<Uid> {
+        server.uids_of(remote)
+    }
+
+    fn one_range(first: Uid, last: Uid) -> Vec<RangeInclusive<Uid>> {
+        std::iter::once(first..=last).collect()
+    }
+
+    fn attachment(section: &str, mime_type: &str) -> BodyPart {
+        BodyPart {
+            section: section.to_owned(),
+            mime_type: mime_type.to_owned(),
+            params: Vec::new(),
+            disposition: Some(Disposition {
+                kind: "attachment".to_owned(),
+                params: vec![("filename".to_owned(), "report.pdf".to_owned())],
+            }),
+            content_id: None,
+            encoding: PartEncoding::Base64,
+            size: 4,
+            parts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn qresync_reports_what_vanished_and_changed_after_the_known_mod_seq() {
+        let server = server_with(&["INBOX"], |features| {
+            features.condstore = true;
+            features.qresync = true;
+        });
+        for subject in ["a", "b", "c", "d"] {
+            server.deliver("INBOX", subject, unseen());
+        }
+        let mut session = open(&server);
+        let first = session.select("INBOX").unwrap();
+        let known = QresyncState {
+            uid_validity: first.uid_validity,
+            mod_seq: first.highest_mod_seq.unwrap(),
+            known_uids: None,
+        };
+        server.expunge("INBOX", 2);
+        server.expunge("INBOX", 3);
+        server.set_flags("INBOX", 4, seen());
+
+        let resync = session.select_qresync("INBOX", &known).unwrap();
+        assert_eq!(resync.vanished, one_range(2, 3));
+        assert_eq!(resync.changed.len(), 1);
+        assert_eq!(resync.changed[0].uid, 4);
+        assert!(resync.changed[0].flags.seen);
+        assert!(resync.changed[0].mod_seq.unwrap() > known.mod_seq);
+        assert!(resync.mailbox.highest_mod_seq.unwrap() > known.mod_seq);
+
+        // The server reports only expunges of uids the client holds.
+        let held = QresyncState {
+            known_uids: Some(3..=4),
+            ..known.clone()
+        };
+        let resync = session.select_qresync("INBOX", &held).unwrap();
+        assert_eq!(resync.vanished, one_range(3, 3));
+
+        // A mailbox renumbered since is selected like a new one.
+        server.renumber("INBOX", 9);
+        let resync = session.select_qresync("INBOX", &known).unwrap();
+        assert_eq!(resync.mailbox.uid_validity, 9);
+        assert!(resync.vanished.is_empty() && resync.changed.is_empty());
+        assert!(
+            server.calls().iter().any(
+                |call| matches!(call, Call::SelectQresync { remote, .. } if remote == "INBOX")
+            )
+        );
+    }
+
+    #[test]
+    fn qresync_is_refused_when_the_server_does_not_offer_it() {
+        let server = server_with(&["INBOX"], |features| features.condstore = true);
+        let mut session = open(&server);
+        let known = QresyncState {
+            uid_validity: 1,
+            mod_seq: 1,
+            known_uids: None,
+        };
+        let error = session.select_qresync("INBOX", &known).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    }
+
+    #[test]
+    fn move_reports_new_uids_only_with_uidplus() {
+        let server = server_with(&["INBOX", "Archive"], |features| {
+            features.uid_move = true;
+            features.uidplus = true;
+        });
+        for subject in ["a", "b", "c"] {
+            server.deliver("INBOX", subject, unseen());
+        }
+        server.deliver("Archive", "old", unseen());
+        let mut session = open(&server);
+        session.select("INBOX").unwrap();
+
+        let pairs = session.move_messages(&[1, 3], "Archive").unwrap();
+        assert_eq!(pairs, [(1, 2), (3, 3)]);
+        assert_eq!(uids(&server, "INBOX"), [2]);
+        assert_eq!(uids(&server, "Archive"), [1, 2, 3]);
+
+        server.offer(|features| {
+            features.uid_move = false;
+            features.uidplus = false;
+        });
+        let pairs = session.move_messages(&[2], "Archive").unwrap();
+        assert!(pairs.is_empty());
+        assert_eq!(uids(&server, "Archive"), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_move_without_uidplus_expunges_everything_marked_deleted() {
+        let server = server_with(&["INBOX", "Archive"], |_| {});
+        for subject in ["a", "b", "c"] {
+            server.deliver("INBOX", subject, unseen());
+        }
+        server.mark_deleted("INBOX", 2);
+        let mut session = open(&server);
+        session.select("INBOX").unwrap();
+        session.move_messages(&[1], "Archive").unwrap();
+        assert_eq!(uids(&server, "INBOX"), [3]);
+
+        // With UID EXPUNGE only the moved messages go.
+        let server = server_with(&["INBOX", "Archive"], |features| features.uidplus = true);
+        for subject in ["a", "b", "c"] {
+            server.deliver("INBOX", subject, unseen());
+        }
+        server.mark_deleted("INBOX", 2);
+        let mut session = open(&server);
+        session.select("INBOX").unwrap();
+        session.move_messages(&[1], "Archive").unwrap();
+        assert_eq!(uids(&server, "INBOX"), [2, 3]);
+    }
+
+    #[test]
+    fn moving_to_a_missing_mailbox_is_a_protocol_error_and_loses_nothing() {
+        let server = server_with(&["INBOX"], |_| {});
+        server.deliver("INBOX", "a", unseen());
+        let mut session = open(&server);
+        session.select("INBOX").unwrap();
+        let error = session.move_messages(&[1], "Nowhere").unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("TRYCREATE"), "{error}");
+        assert_eq!(uids(&server, "INBOX"), [1]);
+    }
+
+    #[test]
+    fn copies_keep_flags_and_keywords_and_the_original() {
+        let server = server_with(&["INBOX", "Archive"], |features| features.uidplus = true);
+        server.deliver("INBOX", "a", seen());
+        let mut session = open(&server);
+        session.select("INBOX").unwrap();
+        let update = FlagUpdate {
+            uid: 1,
+            add_keywords: vec!["$Junk".to_owned()],
+            ..FlagUpdate::default()
+        };
+        session.store_flags(&[update]).unwrap();
+        let pairs = session.copy_messages(&[1], "Archive").unwrap();
+        assert_eq!(pairs, [(1, 1)]);
+        assert_eq!(uids(&server, "INBOX"), [1]);
+        assert_eq!(server.flags_of("Archive", 1), Some(seen()));
+        assert_eq!(
+            server.keywords_of("Archive", 1),
+            Some(vec!["$Junk".to_owned()])
+        );
+    }
+
+    #[test]
+    fn store_changes_keywords_and_honors_unchanged_since() {
+        let server = server_with(&["INBOX"], |features| features.condstore = true);
+        server.deliver("INBOX", "a", unseen());
+        let mut session = open(&server);
+        let selected = session.select("INBOX").unwrap();
+        let at = selected.highest_mod_seq.unwrap();
+
+        let update = FlagUpdate {
+            uid: 1,
+            seen: Some(true),
+            add_keywords: vec!["$Junk".to_owned(), "$label1".to_owned()],
+            unchanged_since: Some(at),
+            ..FlagUpdate::default()
+        };
+        assert!(
+            session
+                .store_flags(std::slice::from_ref(&update))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(server.flags_of("INBOX", 1), Some(seen()));
+        assert_eq!(
+            server.keywords_of("INBOX", 1),
+            Some(vec!["$Junk".to_owned(), "$label1".to_owned()])
+        );
+
+        // The message changed after `at`: the condition fails, nothing is stored.
+        let again = FlagUpdate {
+            seen: Some(false),
+            add_keywords: Vec::new(),
+            remove_keywords: vec!["$junk".to_owned()],
+            ..update
+        };
+        assert_eq!(
+            session.store_flags(std::slice::from_ref(&again)).unwrap(),
+            [1]
+        );
+        assert_eq!(server.flags_of("INBOX", 1), Some(seen()));
+
+        // Without a condition it applies; keywords match in any case.
+        let again = FlagUpdate {
+            unchanged_since: None,
+            ..again
+        };
+        assert!(session.store_flags(&[again]).unwrap().is_empty());
+        assert_eq!(server.flags_of("INBOX", 1), Some(unseen()));
+        assert_eq!(
+            server.keywords_of("INBOX", 1),
+            Some(vec!["$label1".to_owned()])
+        );
+        assert!(server.calls().contains(&Call::Keywords {
+            remote: "INBOX".to_owned(),
+            uid: 1,
+            add: vec!["$Junk".to_owned(), "$label1".to_owned()],
+            remove: Vec::new(),
+        }));
+    }
+
+    #[test]
+    fn unchanged_since_means_nothing_without_condstore() {
+        let server = server_with(&["INBOX"], |_| {});
+        server.deliver("INBOX", "a", unseen());
+        let mut session = open(&server);
+        session.select("INBOX").unwrap();
+        let update = FlagUpdate {
+            uid: 1,
+            seen: Some(true),
+            unchanged_since: Some(0),
+            ..FlagUpdate::default()
+        };
+        assert!(session.store_flags(&[update]).unwrap().is_empty());
+        assert_eq!(server.flags_of("INBOX", 1), Some(seen()));
+    }
+
+    #[test]
+    fn append_returns_the_new_uid_only_with_uidplus_and_stores_what_was_given() {
+        let server = server_with(&["Drafts"], |features| {
+            features.uidplus = true;
+            features.condstore = true;
+        });
+        let mut session = open(&server);
+        let raw = b"Subject: Draft\r\n\r\nHello\r\n";
+        let flags = MessageFlags {
+            draft: true,
+            ..seen()
+        };
+        let stored = session
+            .append(
+                "Drafts",
+                raw,
+                flags,
+                &["$label1".to_owned()],
+                Some(1_700_000_123),
+            )
+            .unwrap();
+        assert_eq!(stored, Some((1, 1)));
+        session.select("Drafts").unwrap();
+        let listed = session.fetch_newest(10).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].flags, flags);
+        assert_eq!(listed[0].keywords, ["$label1"]);
+        assert_eq!(listed[0].internal_date, Some(1_700_000_123));
+        assert_eq!(listed[0].size, u32::try_from(raw.len()).unwrap());
+        assert!(listed[0].mod_seq.is_some());
+        assert_eq!(
+            session.fetch_raw(1).unwrap().as_deref(),
+            Some(raw.as_slice())
+        );
+
+        server.offer(|features| features.uidplus = false);
+        assert_eq!(
+            session
+                .append("Drafts", raw, MessageFlags::default(), &[], None)
+                .unwrap(),
+            None
+        );
+        let error = session
+            .append("Nowhere", raw, MessageFlags::default(), &[], None)
+            .unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    }
+
+    #[test]
+    fn older_pages_walk_back_from_the_oldest_known_uid() {
+        let server = server_with(&["INBOX"], |_| {});
+        for subject in ["a", "b", "c", "d", "e"] {
+            server.deliver("INBOX", subject, unseen());
+        }
+        server.expunge("INBOX", 3);
+        let mut session = open(&server);
+        session.select("INBOX").unwrap();
+        let page = |session: &mut Box<dyn MailSession>, before, count| -> Vec<Uid> {
+            session
+                .fetch_older(before, count)
+                .unwrap()
+                .iter()
+                .map(|message| message.uid)
+                .collect()
+        };
+        assert_eq!(page(&mut session, 5, 2), [2, 4]);
+        assert_eq!(page(&mut session, 2, 10), [1]);
+        assert!(page(&mut session, 1, 10).is_empty());
+    }
+
+    #[test]
+    fn folders_are_created_renamed_subscribed_and_deleted() {
+        let server = server_with(&["INBOX"], |_| {});
+        let mut session = open(&server);
+        assert_eq!(session.create("Work").unwrap(), "Work");
+        assert_eq!(session.create("Work/Old").unwrap(), "Work/Old");
+        let error = session.create("Work").unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+
+        assert_eq!(session.rename("Work", "Projects").unwrap(), "Projects");
+        assert_eq!(
+            server.mailbox_names(),
+            ["INBOX", "Projects", "Projects/Old"]
+        );
+        let error = session.rename("Work", "Elsewhere").unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+
+        session.unsubscribe("Projects").unwrap();
+        let listing = session.list().unwrap();
+        let subscribed: Vec<_> = listing
+            .iter()
+            .map(|mailbox| (mailbox.remote.as_str(), mailbox.subscribed))
+            .collect();
+        assert_eq!(
+            subscribed,
+            [("INBOX", true), ("Projects", false), ("Projects/Old", true)]
+        );
+        assert_eq!(listing[2].path, ["Projects", "Old"]);
+        assert_eq!(listing[2].delimiter, Some('/'));
+        session.subscribe("Projects").unwrap();
+        assert_eq!(server.is_subscribed("Projects"), Some(true));
+
+        session.delete("Projects/Old").unwrap();
+        assert_eq!(server.mailbox_names(), ["INBOX", "Projects"]);
+        assert_eq!(
+            session.delete("Projects/Old").unwrap_err().kind,
+            RemoteErrorKind::Protocol
+        );
+        assert_eq!(
+            session.subscribe("Gone").unwrap_err().kind,
+            RemoteErrorKind::Protocol
+        );
+        assert_eq!(
+            session.namespace().unwrap().personal,
+            [Namespace {
+                prefix: String::new(),
+                delimiter: Some('/'),
+            }]
+        );
+    }
+
+    #[test]
+    fn deleting_or_renaming_the_selected_mailbox_leaves_nothing_selected() {
+        let server = server_with(&["INBOX", "Work"], |_| {});
+        let mut session = open(&server);
+        session.select("Work").unwrap();
+        session.rename("Work", "Projects").unwrap();
+        assert_eq!(
+            session.fetch_newest(1).unwrap_err().kind,
+            RemoteErrorKind::Protocol
+        );
+        session.select("Projects").unwrap();
+        session.delete("Projects").unwrap();
+        assert_eq!(
+            session.fetch_newest(1).unwrap_err().kind,
+            RemoteErrorKind::Protocol
+        );
+    }
+
+    #[test]
+    fn search_applies_every_criterion() {
+        let server = server_with(&["INBOX"], |_| {});
+        let raw = |from: &str, to: &str, subject: &str, body: &str| {
+            format!("From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n\r\n{body}\r\n").into_bytes()
+        };
+        server.deliver_raw(
+            "INBOX",
+            &raw(
+                "Bob <bob@example.org>",
+                "ada@example.com",
+                "Invoice",
+                "Pay by Friday",
+            ),
+            unseen(),
+        );
+        server.deliver_raw(
+            "INBOX",
+            &raw(
+                "carol@example.net",
+                "ada@example.com, dave@example.net",
+                "Lunch",
+                "Noon?",
+            ),
+            seen(),
+        );
+        let flagged = MessageFlags {
+            flagged: true,
+            ..unseen()
+        };
+        server.deliver_raw(
+            "INBOX",
+            &raw(
+                "bob@example.org",
+                "eve@example.net",
+                "invoice again",
+                "Pay now",
+            ),
+            flagged,
+        );
+        let mut session = open(&server);
+        session.select("INBOX").unwrap();
+        let mut search = |criteria: SearchCriteria| session.search(&criteria).unwrap();
+        let text = |text: &str| SearchCriteria {
+            text: Some(text.to_owned()),
+            ..SearchCriteria::default()
+        };
+        assert_eq!(search(text("INVOICE")), [1, 3]);
+        assert_eq!(search(text("noon")), [2]);
+        assert_eq!(
+            search(SearchCriteria {
+                from: Some("bob".to_owned()),
+                unread: Some(true),
+                ..SearchCriteria::default()
+            }),
+            [1, 3]
+        );
+        assert_eq!(
+            search(SearchCriteria {
+                to: Some("dave".to_owned()),
+                ..SearchCriteria::default()
+            }),
+            [2]
+        );
+        assert_eq!(
+            search(SearchCriteria {
+                body: Some("pay".to_owned()),
+                flagged: Some(true),
+                ..SearchCriteria::default()
+            }),
+            [3]
+        );
+        // Messages are dated 1_700_000_000 plus their uid.
+        assert_eq!(
+            search(SearchCriteria {
+                since: Some(1_700_000_002),
+                ..SearchCriteria::default()
+            }),
+            [2, 3]
+        );
+        assert_eq!(
+            search(SearchCriteria {
+                before: Some(1_700_000_002),
+                ..SearchCriteria::default()
+            }),
+            [1]
+        );
+        assert_eq!(
+            search(SearchCriteria {
+                subject: Some("lunch".to_owned()),
+                unread: Some(true),
+                ..SearchCriteria::default()
+            }),
+            Vec::<Uid>::new()
+        );
+    }
+
+    #[test]
+    fn structures_sections_and_attachments_follow_what_the_test_sets() {
+        let server = server_with(&["INBOX"], |_| {});
+        let plain = server.deliver("INBOX", "plain", unseen());
+        let with_file = server.deliver("INBOX", "report", unseen());
+        let multipart = BodyPart {
+            section: String::new(),
+            mime_type: "multipart/mixed".to_owned(),
+            params: Vec::new(),
+            disposition: None,
+            content_id: None,
+            encoding: PartEncoding::SevenBit,
+            size: 0,
+            parts: vec![
+                BodyPart {
+                    section: "1".to_owned(),
+                    mime_type: "text/plain".to_owned(),
+                    ..attachment("1", "text/plain")
+                },
+                attachment("2", "application/pdf"),
+            ],
+        };
+        let pdf = attachment("2", "application/pdf");
+        server.set_structure(
+            "INBOX",
+            with_file,
+            multipart.clone(),
+            vec![("2".to_owned(), b"%PDF".to_vec())],
+        );
+        let mut session = open(&server);
+        session.select("INBOX").unwrap();
+
+        let listed = session.fetch_newest(10).unwrap();
+        assert!(!listed[0].has_attachments);
+        assert!(listed[1].has_attachments);
+        assert_eq!(session.fetch_structure(with_file).unwrap(), Some(multipart));
+        assert_eq!(session.fetch_structure(99).unwrap(), None);
+
+        let body = session.fetch_structure(plain).unwrap().unwrap();
+        assert_eq!(
+            (body.section.as_str(), body.mime_type.as_str()),
+            ("1", "text/plain")
+        );
+        let contents = session.fetch_sections(plain, &[&body]).unwrap();
+        assert_eq!(contents, [Some(b"Body of plain\r\n".to_vec())]);
+        let contents = session.fetch_sections(with_file, &[&pdf, &body]).unwrap();
+        assert_eq!(contents, [Some(b"%PDF".to_vec()), None]);
+        assert!(server.calls().contains(&Call::FetchSections {
+            uid: with_file,
+            sections: vec!["2".to_owned(), "1".to_owned()],
+        }));
+
+        let with_attachments = SearchCriteria {
+            has_attachments: Some(true),
+            ..SearchCriteria::default()
+        };
+        assert_eq!(session.search(&with_attachments).unwrap(), [with_file]);
+    }
+
+    #[test]
+    fn gmail_fields_and_mod_sequences_appear_only_when_offered() {
+        let server = server_with(&["INBOX"], |_| {});
+        let uid = server.deliver("INBOX", "a", unseen());
+        server.set_gmail("INBOX", uid, 4242, &["\\Inbox", "Receipts"]);
+        let mut session = open(&server);
+        session.select("INBOX").unwrap();
+        let plain = session.fetch_newest(1).unwrap();
+        assert_eq!(plain[0].gmail_thread, None);
+        assert!(plain[0].gmail_labels.is_empty());
+        assert_eq!(plain[0].mod_seq, None);
+
+        server.offer(|features| {
+            features.gmail = true;
+            features.condstore = true;
+        });
+        let gmail = session.fetch_newest(1).unwrap();
+        assert_eq!(gmail[0].gmail_thread, Some(4242));
+        assert_eq!(gmail[0].gmail_labels, ["\\Inbox", "Receipts"]);
+        assert!(gmail[0].mod_seq.is_some());
+    }
+
+    #[test]
+    fn quota_needs_the_extension_and_an_existing_mailbox() {
+        let server = server_with(&["INBOX"], |_| {});
+        let mut session = open(&server);
+        assert_eq!(
+            session.quota("INBOX").unwrap_err().kind,
+            RemoteErrorKind::Protocol
+        );
+        let storage = Quota {
+            root: String::new(),
+            resource: QuotaResource::Storage,
+            used: 10 * 1024,
+            limit: 512 * 1024,
+        };
+        server.offer(|features| features.quota = true);
+        server.set_quotas(vec![storage.clone()]);
+        assert_eq!(session.quota("INBOX").unwrap(), [storage]);
+        assert_eq!(
+            session.quota("Nowhere").unwrap_err().kind,
+            RemoteErrorKind::Protocol
+        );
+    }
+
+    #[test]
+    fn notify_reports_each_changed_mailbox_once() {
+        let server = server_with(&["INBOX", "Archive", "Other"], |features| {
+            features.notify = true;
+        });
+        let mut session = open(&server);
+        assert_eq!(
+            session
+                .wait_changes(Duration::from_millis(5))
+                .unwrap_err()
+                .kind,
+            RemoteErrorKind::Protocol,
+            "no NOTIFY was set"
+        );
+        session
+            .notify(Some("INBOX"), &["Archive".to_owned()])
+            .unwrap();
+        assert_eq!(server.selected(), ["INBOX"]);
+        assert!(
+            session
+                .wait_changes(Duration::from_millis(20))
+                .unwrap()
+                .is_empty()
+        );
+
+        server.deliver("Archive", "a", unseen());
+        server.deliver("Other", "not watched", unseen());
+        assert_eq!(
+            session.wait_changes(Duration::from_secs(30)).unwrap(),
+            ["Archive"]
+        );
+        assert!(
+            session
+                .wait_changes(Duration::from_millis(20))
+                .unwrap()
+                .is_empty()
+        );
+
+        server.deliver("INBOX", "b", unseen());
+        server.set_flags("Archive", 1, seen());
+        assert_eq!(
+            session.wait_changes(Duration::from_secs(30)).unwrap(),
+            ["INBOX", "Archive"]
+        );
+    }
+
+    #[test]
+    fn notify_is_refused_without_the_extension_and_ended_by_an_interrupt() {
+        let server = server_with(&["INBOX"], |_| {});
+        let mut session = open(&server);
+        assert_eq!(
+            session.notify(Some("INBOX"), &[]).unwrap_err().kind,
+            RemoteErrorKind::Protocol
+        );
+
+        server.offer(|features| features.notify = true);
+        session.notify(Some("INBOX"), &[]).unwrap();
+        let interrupt = session.interrupter().unwrap();
+        let waiter = std::thread::spawn(move || {
+            let outcome = session.wait_changes(Duration::from_secs(30));
+            outcome.unwrap_err().kind
+        });
+        server.wait_for_calls("the wait to begin", |calls| {
+            calls.contains(&Call::WaitChanges)
+        });
+        interrupt.interrupt();
+        assert_eq!(waiter.join().unwrap(), RemoteErrorKind::Unreachable);
+    }
+
+    #[test]
+    fn bearer_tokens_sign_in_only_when_the_server_accepts_them() {
+        let server = FakeServer::new(PASSWORD);
+        let login = |token| Login {
+            username: "ada@example.com",
+            credential: Credential::Bearer(token),
+        };
+        let connector = server.connector();
+        let endpoint = imap_settings().incoming;
+        let error = connector
+            .connect(&endpoint, &login("ya29.token"))
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Rejected);
+        server.set_bearer("ya29.token");
+        assert!(connector.connect(&endpoint, &login("ya29.token")).is_ok());
+        let error = connector.connect(&endpoint, &login("stale")).err().unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Rejected);
+    }
+
+    #[test]
+    fn expunge_removes_marked_messages_and_reports_them_to_idle_and_qresync() {
+        let server = server_with(&["INBOX"], |features| {
+            features.uidplus = true;
+            features.qresync = true;
+            features.condstore = true;
+        });
+        for subject in ["a", "b", "c"] {
+            server.deliver("INBOX", subject, unseen());
+        }
+        server.mark_deleted("INBOX", 3);
+        let mut session = open(&server);
+        let selected = session.select("INBOX").unwrap();
+        session.expunge(&[1]).unwrap();
+        // UID EXPUNGE leaves other deleted messages alone.
+        assert_eq!(uids(&server, "INBOX"), [2, 3]);
+        let known = QresyncState {
+            uid_validity: selected.uid_validity,
+            mod_seq: selected.highest_mod_seq.unwrap(),
+            known_uids: None,
+        };
+        let resync = session.select_qresync("INBOX", &known).unwrap();
+        assert_eq!(resync.vanished, one_range(1, 1));
+
+        server.offer(|features| features.uidplus = false);
+        session.expunge(&[2]).unwrap();
+        assert!(uids(&server, "INBOX").is_empty());
     }
 }

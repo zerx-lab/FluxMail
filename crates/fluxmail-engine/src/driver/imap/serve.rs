@@ -1,0 +1,328 @@
+//! Answering the engine's requests over an IMAP session: message content,
+//! older mail, server-side search and quotas. What a request downloads is
+//! kept and announced, so no server is asked twice for it.
+
+use std::collections::HashMap;
+
+use fluxmail_proto::SearchCriteria;
+use fluxmail_proto::{Event, MailboxId, MessageBody, MessageId, MessageSummary, PartId, Quota};
+
+use super::structure;
+use crate::driver::{Reply, Request, text_of};
+use crate::shared::Ctx;
+use crate::{
+    BodyPart, Error, MailSession, MessageLocation, NewMessage, RemoteError, RemoteErrorKind, Uid,
+    parse,
+};
+
+/// Answers `request` over `session`.
+pub(super) fn answer(
+    session: &mut dyn MailSession,
+    ctx: &Ctx<'_>,
+    request: &Request,
+) -> Result<Reply, Error> {
+    match request {
+        Request::Body { id, location } => {
+            body(session, ctx, *id, location).map(|found| Reply::Body(Box::new(found)))
+        }
+        Request::Source { id, location } => source(session, ctx, *id, location).map(Reply::Source),
+        Request::Part { id, location, part } => {
+            fetch_part(session, ctx, *id, location, part).map(Reply::Part)
+        }
+        Request::Older { mailbox, count } => {
+            older(session, ctx, *mailbox, *count).map(|()| Reply::Done)
+        }
+        Request::Search {
+            mailboxes,
+            criteria,
+            limit,
+        } => search(session, ctx, mailboxes, criteria, *limit).map(Reply::Found),
+        Request::Quota => quota(session).map(Reply::Quotas),
+    }
+}
+
+/// A server error that says the server cannot do what was asked.
+fn unsupported(message: impl Into<String>) -> Error {
+    Error::Remote(RemoteError::new(RemoteErrorKind::Protocol, message))
+}
+
+/// The message's content: downloaded whole when it is light or its files
+/// are, else only its text, the files left on the server until asked for.
+fn body(
+    session: &mut dyn MailSession,
+    ctx: &Ctx<'_>,
+    id: MessageId,
+    location: &MessageLocation,
+) -> Result<MessageBody, Error> {
+    session.enter(&location.remote)?;
+    let limit = u64::from(ctx.shared.options.whole_message_bytes);
+    if size_of(ctx, id)? < limit {
+        return whole(session, ctx, id, location).map(|(body, _raw)| body);
+    }
+    let root = structure_of(session, ctx, id, location)?;
+    let wanted = parse::body_sections(&structure::structure(&root, &|_| false));
+    if structure::weight(&root, &wanted) < limit {
+        return whole(session, ctx, id, location).map(|(body, _raw)| body);
+    }
+    text_only(session, ctx, id, location, &root, &wanted)
+}
+
+/// The message's raw bytes, kept as its body.
+fn source(
+    session: &mut dyn MailSession,
+    ctx: &Ctx<'_>,
+    id: MessageId,
+    location: &MessageLocation,
+) -> Result<Vec<u8>, Error> {
+    session.enter(&location.remote)?;
+    whole(session, ctx, id, location).map(|(_body, raw)| raw)
+}
+
+/// What the listing says the message weighs.
+fn size_of(ctx: &Ctx<'_>, id: MessageId) -> Result<u64, Error> {
+    let summaries = ctx.lock()?.summaries(&[id])?;
+    summaries
+        .first()
+        .map(|summary| u64::from(summary.size))
+        .ok_or(Error::MessageGone(id))
+}
+
+/// Downloads the whole message of the selected mailbox, keeps it with its
+/// text and announces it.
+fn whole(
+    session: &mut dyn MailSession,
+    ctx: &Ctx<'_>,
+    id: MessageId,
+    location: &MessageLocation,
+) -> Result<(MessageBody, Vec<u8>), Error> {
+    let raw = session
+        .fetch_raw(location.uid)?
+        .ok_or(Error::MessageGone(id))?;
+    let body = parse::body(id, &raw);
+    let text = text_of(&body);
+    let mut storage = ctx.lock()?;
+    storage
+        .set_message_body(id, raw.clone(), text.preview.clone())?
+        .ok_or(Error::MessageGone(id))?;
+    // The text and the files the structure really holds replace what the
+    // listing guessed.
+    if let Some(summary) = storage.set_message_text(id, &text)? {
+        storage.publish(Event::MessagesUpserted(vec![summary]));
+    }
+    Ok((body, raw))
+}
+
+/// Downloads a heavy message's text parts only, keeps their text and
+/// announces it. The message's files stay on the server; each is fetched,
+/// and cached, when asked for.
+fn text_only(
+    session: &mut dyn MailSession,
+    ctx: &Ctx<'_>,
+    id: MessageId,
+    location: &MessageLocation,
+    root: &BodyPart,
+    wanted: &[String],
+) -> Result<MessageBody, Error> {
+    let parts: Vec<&BodyPart> = wanted
+        .iter()
+        .filter_map(|section| structure::find(root, section))
+        .collect();
+    let contents = session.fetch_sections(location.uid, &parts)?;
+    let fetched: HashMap<&str, Vec<u8>> = parts
+        .iter()
+        .zip(contents)
+        .filter_map(|(part, content)| content.map(|content| (part.section.as_str(), content)))
+        .collect();
+    // The listing's header fields are all a message's text needs of its
+    // header block besides the sender and recipients stored already.
+    let header = session
+        .fetch_uids(&[location.uid])?
+        .into_iter()
+        .next()
+        .ok_or(Error::MessageGone(id))?
+        .header;
+    let shape = structure::structure(root, &|section| fetched.contains_key(section));
+    let body = parse::body_from_structure(id, &header, &shape, |section| {
+        fetched.get(section).map(Vec::as_slice)
+    });
+    let mut storage = ctx.lock()?;
+    let summary = storage
+        .set_message_text(id, &text_of(&body))?
+        .ok_or(Error::MessageGone(id))?;
+    storage.publish(Event::MessagesUpserted(vec![summary]));
+    Ok(body)
+}
+
+/// The message's structure: the cached one, else asked of the server and
+/// cached.
+fn structure_of(
+    session: &mut dyn MailSession,
+    ctx: &Ctx<'_>,
+    id: MessageId,
+    location: &MessageLocation,
+) -> Result<BodyPart, Error> {
+    let cached = ctx.lock()?.message_structure(id)?;
+    if let Some(root) = cached.as_deref().and_then(structure::decode) {
+        return Ok(root);
+    }
+    let root = session
+        .fetch_structure(location.uid)?
+        .ok_or(Error::MessageGone(id))?;
+    if let Some(bytes) = structure::encode(&root) {
+        ctx.lock()?.set_message_structure(id, bytes)?;
+    }
+    Ok(root)
+}
+
+/// One part of the message, decoded, kept in the part cache.
+fn fetch_part(
+    session: &mut dyn MailSession,
+    ctx: &Ctx<'_>,
+    id: MessageId,
+    location: &MessageLocation,
+    part: &PartId,
+) -> Result<Vec<u8>, Error> {
+    session.enter(&location.remote)?;
+    let root = structure_of(session, ctx, id, location)?;
+    let found = structure::find(&root, &part.0)
+        .ok_or_else(|| unsupported(format!("message {id} has no part {}", part.0)))?;
+    let data = session
+        .fetch_sections(location.uid, &[found])?
+        .into_iter()
+        .next()
+        .flatten()
+        .ok_or(Error::MessageGone(id))?;
+    let mut storage = ctx.lock()?;
+    storage.set_message_part(id, part, data.clone())?;
+    storage.prune_parts(ctx.shared.options.part_cache_bytes)?;
+    Ok(data)
+}
+
+/// Stores up to `count` messages older than the oldest stored one of the
+/// mailbox, and records whether still older ones may wait.
+fn older(
+    session: &mut dyn MailSession,
+    ctx: &Ctx<'_>,
+    mailbox: MailboxId,
+    count: u32,
+) -> Result<(), Error> {
+    let (stored, lowest) = {
+        let storage = ctx.lock()?;
+        let Some(stored) = storage.mailbox(mailbox)? else {
+            return Err(Error::MailboxNotFound(mailbox));
+        };
+        let lowest = storage.lowest_uid(mailbox)?;
+        (stored, lowest)
+    };
+    let Some(lowest) = lowest else {
+        // Nothing stored to go back from: the first sync reads the newest.
+        return Ok(());
+    };
+    let uid_validity = session.enter(&stored.remote)?;
+    if stored.uid_validity != Some(uid_validity) {
+        // Renumbered: the next sync starts the mailbox over.
+        return Ok(());
+    }
+    let fetched = session.fetch_older(lowest, count)?;
+    let full_page = u32::try_from(fetched.len()).is_ok_and(|read| read >= count);
+    let messages: Vec<NewMessage> = fetched.iter().map(parse::envelope).collect();
+    let mut storage = ctx.lock()?;
+    if !messages.is_empty() {
+        let inserted = storage.insert_messages(mailbox, messages)?;
+        let announced: Vec<MessageSummary> = inserted
+            .added
+            .into_iter()
+            .chain(inserted.rethreaded)
+            .collect();
+        if !announced.is_empty() {
+            storage.publish(Event::MessagesUpserted(announced));
+        }
+    }
+    storage.set_mailbox_has_older(mailbox, full_page)?;
+    Ok(())
+}
+
+/// Searches the mailboxes on the server and stores the hits not stored
+/// yet. Answers the newest `limit` hits of each mailbox, as stored, newest
+/// first.
+fn search(
+    session: &mut dyn MailSession,
+    ctx: &Ctx<'_>,
+    mailboxes: &[MailboxId],
+    criteria: &SearchCriteria,
+    limit: u32,
+) -> Result<Vec<MessageSummary>, Error> {
+    let keep = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut found: Vec<MessageSummary> = Vec::new();
+    for &mailbox in mailboxes {
+        let Some(stored) = ctx.lock()?.mailbox(mailbox)? else {
+            continue;
+        };
+        if !stored.mailbox.selectable {
+            continue;
+        }
+        let uid_validity = session.enter(&stored.remote)?;
+        if stored.uid_validity != Some(uid_validity) {
+            // Renumbered: what is stored cannot be matched with the
+            // server's uids until the next sync starts the mailbox over.
+            continue;
+        }
+        let uids = session.search(criteria)?;
+        let hits = uids
+            .get(uids.len().saturating_sub(keep)..)
+            .unwrap_or_default();
+        let (Some(&lowest), Some(&highest)) = (hits.first(), hits.last()) else {
+            continue;
+        };
+        let known: HashMap<Uid, MessageId> = ctx
+            .lock()?
+            .refs_in(mailbox, lowest..=highest)?
+            .into_iter()
+            .map(|message| (message.uid, message.id))
+            .collect();
+        let missing: Vec<Uid> = hits
+            .iter()
+            .copied()
+            .filter(|uid| !known.contains_key(uid))
+            .collect();
+        let known_ids: Vec<MessageId> = hits
+            .iter()
+            .filter_map(|uid| known.get(uid).copied())
+            .collect();
+        let fetched: Vec<NewMessage> = if missing.is_empty() {
+            Vec::new()
+        } else {
+            session
+                .fetch_uids(&missing)?
+                .iter()
+                .map(parse::envelope)
+                .collect()
+        };
+        let mut storage = ctx.lock()?;
+        found.extend(storage.summaries(&known_ids)?);
+        if !fetched.is_empty() {
+            let inserted = storage.insert_messages(mailbox, fetched)?;
+            let announced: Vec<MessageSummary> = inserted
+                .added
+                .iter()
+                .cloned()
+                .chain(inserted.rethreaded)
+                .collect();
+            if !announced.is_empty() {
+                storage.publish(Event::MessagesUpserted(announced));
+            }
+            found.extend(inserted.added);
+        }
+    }
+    found.sort_unstable_by(|a, b| b.date.cmp(&a.date).then(b.id.cmp(&a.id)));
+    found.truncate(keep);
+    Ok(found)
+}
+
+/// The account's quotas, as its inbox reports them.
+fn quota(session: &mut dyn MailSession) -> Result<Vec<Quota>, Error> {
+    if !session.features().quota {
+        return Err(unsupported("the server does not offer QUOTA"));
+    }
+    Ok(session.quota("INBOX")?)
+}

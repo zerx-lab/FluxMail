@@ -1,4 +1,6 @@
-use fluxmail_proto::{AccountId, EmailAddress, Failure, FailureKind, MessageId};
+use fluxmail_proto::{
+    AccountId, EmailAddress, Failure, FailureKind, MailboxId, MailboxRole, MessageId,
+};
 
 use crate::{DiscoveryError, Engine, RemoteError, RemoteErrorKind, SecretsError, StorageError};
 
@@ -25,6 +27,29 @@ pub enum Error {
     MessageNotFound(MessageId),
     #[error("message {0} is no longer on its server")]
     MessageGone(MessageId),
+    #[error("no mailbox has id {0}")]
+    MailboxNotFound(MailboxId),
+    #[error("mailbox {0} cannot be used for that: it holds no messages or is the inbox")]
+    MailboxUnusable(MailboxId),
+    #[error("messages and mailboxes of different accounts cannot be mixed")]
+    CrossAccount,
+    #[error("account {account} has no mailbox for {role:?}")]
+    NoRoleMailbox {
+        account: AccountId,
+        role: MailboxRole,
+    },
+    #[error("the account already has a mailbox at {0}")]
+    MailboxExists(String),
+    #[error("mailbox {0} is still waiting for its server to create it")]
+    MailboxBusy(MailboxId),
+    #[error("message {0} is still waiting for its server to finish an earlier change")]
+    MessageBusy(MessageId),
+    #[error(
+        "a mailbox name is empty, too long, or contains control characters or a path separator"
+    )]
+    InvalidMailboxName,
+    #[error("{0:?} is not a valid keyword")]
+    InvalidKeyword(String),
     #[error("account {0} has no server settings yet")]
     AccountNotConfigured(AccountId),
     #[error("no password is kept for account {0}")]
@@ -47,6 +72,10 @@ pub enum Error {
     Storage(#[from] StorageError),
     #[error("the engine's storage lock was poisoned by an earlier panic")]
     Poisoned,
+    /// Temporary W0 scaffolding: a protocol command or query the engine does
+    /// not implement yet. Removed once every one is.
+    #[error("{0} is not implemented yet")]
+    Pending(&'static str),
 }
 
 fn describe(error: &RemoteError) -> String {
@@ -60,16 +89,23 @@ fn describe(error: &RemoteError) -> String {
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         let kind = match &error {
-            Error::AccountExists(_) => FailureKind::Conflict,
-            Error::AccountNotFound(_) | Error::MessageNotFound(_) | Error::MessageGone(_) => {
-                FailureKind::NotFound
-            }
+            Error::AccountExists(_) | Error::MailboxExists(_) => FailureKind::Conflict,
+            Error::AccountNotFound(_)
+            | Error::MessageNotFound(_)
+            | Error::MessageGone(_)
+            | Error::MailboxNotFound(_)
+            | Error::NoRoleMailbox { .. } => FailureKind::NotFound,
+            Error::MessageBusy(_) | Error::MailboxBusy(_) => FailureKind::Conflict,
             Error::DisplayNameTooLong
             | Error::DisplayNameControlCharacters
             | Error::InvalidHost
             | Error::InvalidPort
             | Error::InvalidUsername
             | Error::EmptyPassword
+            | Error::MailboxUnusable(_)
+            | Error::CrossAccount
+            | Error::InvalidMailboxName
+            | Error::InvalidKeyword(_)
             | Error::AccountNotConfigured(_) => FailureKind::InvalidInput,
             Error::PasswordMissing(_) => FailureKind::Unauthenticated,
             Error::Remote(remote) => match remote.kind {
@@ -83,6 +119,7 @@ impl From<Error> for Failure {
             | Error::SyncUnavailable(_)
             | Error::FetchTimedOut
             | Error::SyncStopped
+            | Error::Pending(_)
             | Error::Storage(_) => FailureKind::Unavailable,
             Error::Poisoned => FailureKind::Internal,
         };

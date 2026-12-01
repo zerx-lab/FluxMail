@@ -1,0 +1,224 @@
+//! What the engine needs from an object-store mail server (JMAP, Microsoft
+//! Graph): folders and messages addressed by opaque string ids, changes
+//! tracked by a server state string rather than IMAP's UIDs.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use fluxmail_proto::{Correspondent, MailboxRole, MessageFlags, Quota, SearchCriteria};
+
+use crate::{Envelope, IdleOutcome, Interrupt, Login, RemoteError};
+
+/// Opens sessions to an object-store mail server (JMAP, Microsoft Graph).
+pub trait StoreConnector: Send + Sync {
+    /// Connects and signs in. `endpoint`: the JMAP session URL; ignored by
+    /// Graph. Blocks for at most the implementation's own timeouts.
+    fn connect(
+        &self,
+        endpoint: &str,
+        login: &Login<'_>,
+    ) -> Result<Box<dyn StoreSession>, RemoteError>;
+}
+
+/// What a [`StoreSession`]'s server offers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreFeatures {
+    /// [`StoreSession::wait`] works.
+    pub push: bool,
+    /// Folders can be subscribed and unsubscribed.
+    pub subscriptions: bool,
+    /// [`StoreSession::quota`] works.
+    pub quota: bool,
+    /// The largest message the server accepts, in bytes, when it says.
+    pub max_upload: Option<u64>,
+}
+
+/// A folder as the server lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteFolder {
+    /// The server's id for it, sent back to the server as is.
+    pub id: String,
+    /// The id of the folder holding it; `None` at the top.
+    pub parent: Option<String>,
+    /// Its own name, not its path.
+    pub name: String,
+    /// From the server's role or well-known folder; `None` leaves the engine
+    /// to recognize it by name.
+    pub role: Option<MailboxRole>,
+    /// Messages in it.
+    pub total: u32,
+    /// Messages in it without the seen flag.
+    pub unread: u32,
+    pub subscribed: bool,
+}
+
+/// A message as listed, parsed by the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteItem {
+    /// The server's id for it, sent back to the server as is.
+    pub id: String,
+    /// The ids of the folders holding it (JMAP: several).
+    pub folders: Vec<String>,
+    /// The server's thread or conversation id.
+    pub thread: Option<String>,
+    /// The `Message-ID` header, without angle brackets.
+    pub message_id: Option<String>,
+    /// The `In-Reply-To` ids, without angle brackets.
+    pub in_reply_to: Vec<String>,
+    /// The `References` ids, without angle brackets.
+    pub references: Vec<String>,
+    /// Decoded; empty when the message has none.
+    pub subject: String,
+    pub from: Option<Correspondent>,
+    pub to: Vec<Correspondent>,
+    pub cc: Vec<Correspondent>,
+    /// Seconds since the Unix epoch, UTC: the `Date` header, else the time
+    /// the server received the message.
+    pub date: i64,
+    /// Its size on the server, in bytes.
+    pub size: u32,
+    pub flags: MessageFlags,
+    /// The other keywords, as the server names them.
+    pub keywords: Vec<String>,
+    pub has_attachments: bool,
+    /// The start of the text, when the server provides one.
+    pub preview: Option<String>,
+}
+
+/// What changed in a folder since a state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delta {
+    /// New or changed in the folder.
+    pub upserted: Vec<RemoteItem>,
+    /// Ids gone from the folder.
+    pub removed: Vec<String>,
+    /// Pass back next time.
+    pub state: String,
+    /// More changes wait: call again with `state`.
+    pub more: bool,
+    /// The given state is unknown: drop the stored items of the folder;
+    /// `upserted` is the newest `limit` of it.
+    pub reset: bool,
+}
+
+/// One signed-in connection to an object-store mail server. Calls block on
+/// the network; a call that fails with
+/// [`RemoteErrorKind::Unreachable`](crate::RemoteErrorKind::Unreachable)
+/// leaves the session unusable.
+pub trait StoreSession: Send {
+    /// What the server offers.
+    fn features(&self) -> StoreFeatures;
+
+    /// Every folder of the account.
+    fn folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError>;
+
+    /// What changed in `folder` since `state`. With `state: None`: the newest
+    /// `limit` items of the folder plus a state.
+    fn changes(
+        &mut self,
+        folder: &str,
+        state: Option<&str>,
+        limit: u32,
+    ) -> Result<Delta, RemoteError>;
+
+    /// Up to `count` items of the folder older than item `oldest`, newest
+    /// first.
+    fn older(
+        &mut self,
+        folder: &str,
+        oldest: &str,
+        count: u32,
+    ) -> Result<Vec<RemoteItem>, RemoteError>;
+
+    /// The raw RFC 5322 bytes of a message; `None` when it is gone.
+    fn fetch_raw(&mut self, id: &str) -> Result<Option<Vec<u8>>, RemoteError>;
+
+    /// An attachment by the part id this implementation put in the bodies
+    /// derived from its items: a JMAP blob id or a Graph attachment id.
+    /// Decoded bytes; `None` when the message or part is gone.
+    fn fetch_part(&mut self, id: &str, part: &str) -> Result<Option<Vec<u8>>, RemoteError>;
+
+    /// Sets each message's flags and keywords to those given (the system
+    /// flags and the other keywords, as the server names them).
+    fn set_flags(
+        &mut self,
+        changes: &[(String, MessageFlags, Vec<String>)],
+    ) -> Result<(), RemoteError>;
+
+    /// Moves messages from folder `from` to folder `to`. Returns (old id,
+    /// new id) per moved item; equal ids where the server keeps them.
+    fn move_items(
+        &mut self,
+        ids: &[String],
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<(String, String)>, RemoteError>;
+
+    /// Copies messages into folder `to`. Returns (old id, new id) per copy.
+    fn copy_items(
+        &mut self,
+        ids: &[String],
+        to: &str,
+    ) -> Result<Vec<(String, String)>, RemoteError>;
+
+    /// Deletes messages for good.
+    fn destroy(&mut self, ids: &[String]) -> Result<(), RemoteError>;
+
+    /// Creates a folder under `parent` (`None`: at the top); returns its id.
+    fn create_folder(&mut self, parent: Option<&str>, name: &str) -> Result<String, RemoteError>;
+
+    /// Renames a folder or moves it under another parent.
+    fn rename_folder(
+        &mut self,
+        id: &str,
+        parent: Option<&str>,
+        name: &str,
+    ) -> Result<(), RemoteError>;
+
+    /// Deletes a folder with its messages.
+    fn delete_folder(&mut self, id: &str) -> Result<(), RemoteError>;
+
+    /// Subscribes to a folder or drops the subscription; a server without
+    /// subscriptions ([`StoreFeatures::subscriptions`]) refuses it.
+    fn set_subscribed(&mut self, id: &str, subscribed: bool) -> Result<(), RemoteError>;
+
+    /// Stores a message in a folder; returns its id.
+    fn append(
+        &mut self,
+        folder: &str,
+        raw: &[u8],
+        flags: MessageFlags,
+    ) -> Result<String, RemoteError>;
+
+    /// Sends `raw` to `envelope`; the server keeps the sent copy (JMAP: in
+    /// `sent_folder`).
+    fn submit(
+        &mut self,
+        raw: &[u8],
+        envelope: &Envelope,
+        sent_folder: Option<&str>,
+    ) -> Result<(), RemoteError>;
+
+    /// The newest `limit` items matching `criteria`, in `folder` or in the
+    /// whole account when `None`.
+    fn search(
+        &mut self,
+        folder: Option<&str>,
+        criteria: &SearchCriteria,
+        limit: u32,
+    ) -> Result<Vec<RemoteItem>, RemoteError>;
+
+    /// The account's quotas; refused unless [`StoreFeatures::quota`].
+    fn quota(&mut self) -> Result<Vec<Quota>, RemoteError>;
+
+    /// Waits for a push (JMAP EventSource) until `timeout`; refused unless
+    /// [`StoreFeatures::push`].
+    fn wait(&mut self, timeout: Duration) -> Result<IdleOutcome, RemoteError>;
+
+    /// A handle that ends this session from another thread; `None` when the
+    /// transport cannot be interrupted.
+    fn interrupter(&self) -> Option<Arc<dyn Interrupt>>;
+
+    /// Ends the session politely; errors are of no interest any more.
+    fn close(&mut self);
+}

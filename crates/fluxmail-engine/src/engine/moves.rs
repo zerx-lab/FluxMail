@@ -1,0 +1,326 @@
+//! Commands that change where messages live: move, copy, delete and mark
+//! as junk.
+//!
+//! Each applies to storage at once, so the person sees it, and queues an
+//! [`Op`] for the account's server (see [`crate::ops`]) unless the account
+//! keeps its folders on this device only. Everything happens under one
+//! storage lock; the operation is queued first, so a failure in between
+//! leaves a change the server will make anyway rather than one it never
+//! hears of.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use fluxmail_proto::{AccountId, Event, FlagChange, MailboxId, MailboxRole, MessageId};
+
+use super::Engine;
+use super::place::{
+    Placed, announce_mailboxes, by_account, by_mailbox, place, placement_of, role_mailbox, upsert,
+};
+use crate::driver::Placement;
+use crate::ops::{self, Copied, Op, Origin};
+use crate::shared::Locked;
+use crate::{Error, Storage};
+
+/// The keywords that mark a message as junk and as not junk.
+const JUNK: &str = "$Junk";
+const NOT_JUNK: &str = "$NotJunk";
+
+impl Engine {
+    /// Moves the messages to the mailbox `to` of their account.
+    pub(super) fn move_messages(
+        &self,
+        messages: Vec<MessageId>,
+        to: MailboxId,
+    ) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        let placed = place(&*storage, messages)?;
+        self.move_placed(&mut storage, placed, to, &FlagChange::default())
+    }
+
+    /// Copies the messages into the mailbox `to` of their account.
+    pub(super) fn copy_messages(
+        &self,
+        messages: Vec<MessageId>,
+        to: MailboxId,
+    ) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        let placed = place(&*storage, messages)?;
+        let account = target_account(&*storage, to)?;
+        let mut copying = Vec::new();
+        for message in placed {
+            if message.location.account != account {
+                return Err(Error::CrossAccount);
+            }
+            if message.location.mailbox != to {
+                copying.push(message);
+            }
+        }
+        if copying.is_empty() {
+            return Ok(());
+        }
+        ensure_settled(&*storage, account, &copying)?;
+        let placement = placement_of(&*storage, account)?;
+        let origins: HashMap<MessageId, Origin> = copying
+            .iter()
+            .map(|message| (message.id, Origin::of(message.id, &message.location)))
+            .collect();
+        let ids: Vec<MessageId> = copying.iter().map(|message| message.id).collect();
+        let copies = storage.copy_messages(&ids, to, placement == Placement::Pending)?;
+        if placement != Placement::Local {
+            let queued = self.queue_copies(&mut storage, account, to, &copies, &origins);
+            if let Err(error) = queued {
+                // The server never hears of these: forget the copies.
+                let made: Vec<MessageId> = copies.iter().map(|(_, copy)| copy.id).collect();
+                if let Err(undo) = storage.delete_messages(&made) {
+                    log::warn!("cannot take back the copies of a refused copy: {undo}");
+                }
+                return Err(error);
+            }
+        }
+        let unread = copies.iter().filter(|(_, copy)| !copy.flags.seen).count();
+        ops::shift_counts(
+            &mut *storage,
+            to,
+            ops::count(copies.len()),
+            ops::count(unread),
+        )?;
+        let made = copies.into_iter().map(|(_, copy)| copy).collect::<Vec<_>>();
+        if !made.is_empty() {
+            storage.publish(Event::MessagesUpserted(made));
+        }
+        announce_mailboxes(&mut storage, account)?;
+        if placement != Placement::Local {
+            self.shared.push_flags(account);
+        }
+        Ok(())
+    }
+
+    /// Queues one copy operation per mailbox the originals are in.
+    fn queue_copies(
+        &self,
+        storage: &mut Locked<'_>,
+        account: AccountId,
+        to: MailboxId,
+        copies: &[(MessageId, fluxmail_proto::MessageSummary)],
+        origins: &HashMap<MessageId, Origin>,
+    ) -> Result<(), Error> {
+        let mut groups: BTreeMap<MailboxId, Vec<Copied>> = BTreeMap::new();
+        for (source, copy) in copies {
+            let Some(origin) = origins.get(source) else {
+                continue;
+            };
+            groups.entry(origin.mailbox).or_default().push(Copied {
+                origin: origin.clone(),
+                copy: copy.id,
+            });
+        }
+        let now = self.shared.clock.now();
+        for (_, items) in groups {
+            Op::Copy { items, to }.enqueue(&mut **storage, account, now)?;
+        }
+        Ok(())
+    }
+
+    /// Deletes the messages: those not in a Trash mailbox move there; those
+    /// in one, and all of them with `permanently`, are deleted for good.
+    pub(super) fn delete_messages(
+        &self,
+        messages: Vec<MessageId>,
+        permanently: bool,
+    ) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        let placed = place(&*storage, messages)?;
+        for (account, group) in by_account(placed) {
+            let roles: HashMap<MailboxId, MailboxRole> = storage
+                .mailboxes(Some(account))?
+                .into_iter()
+                .map(|stored| (stored.mailbox.id, stored.mailbox.role))
+                .collect();
+            let (gone, kept): (Vec<Placed>, Vec<Placed>) = group.into_iter().partition(|message| {
+                permanently || roles.get(&message.location.mailbox) == Some(&MailboxRole::Trash)
+            });
+            if !kept.is_empty() {
+                let trash = role_mailbox(&*storage, account, MailboxRole::Trash)?;
+                self.move_placed(&mut storage, kept, trash, &FlagChange::default())?;
+            }
+            self.erase(&mut storage, account, gone)?;
+        }
+        Ok(())
+    }
+
+    /// Marks the messages as junk, and moves them to the account's Junk
+    /// mailbox, or as not junk, and moves them to its inbox.
+    pub(super) fn mark_junk(&self, messages: Vec<MessageId>, junk: bool) -> Result<(), Error> {
+        let (mark, unmark) = if junk {
+            (JUNK, NOT_JUNK)
+        } else {
+            (NOT_JUNK, JUNK)
+        };
+        let change = FlagChange {
+            add_keywords: vec![mark.to_owned()],
+            remove_keywords: vec![unmark.to_owned()],
+            ..FlagChange::default()
+        };
+        let role = if junk {
+            MailboxRole::Junk
+        } else {
+            MailboxRole::Inbox
+        };
+        let mut storage = self.shared.lock()?;
+        let placed = place(&*storage, messages)?;
+        for (account, group) in by_account(placed) {
+            let to = role_mailbox(&*storage, account, role)?;
+            let (home, away): (Vec<Placed>, Vec<Placed>) = group
+                .into_iter()
+                .partition(|message| message.location.mailbox == to);
+            // Those already there only change their keywords.
+            self.change_flags(&mut storage, home, &change)?;
+            self.move_placed(&mut storage, away, to, &change)?;
+        }
+        Ok(())
+    }
+
+    /// Moves `placed` to the mailbox `to`, adding and removing the keywords
+    /// of `retag` on the way. Messages already in `to` are left alone.
+    fn move_placed(
+        &self,
+        storage: &mut Locked<'_>,
+        placed: Vec<Placed>,
+        to: MailboxId,
+        retag: &FlagChange,
+    ) -> Result<(), Error> {
+        let account = target_account(&**storage, to)?;
+        let mut moving = Vec::new();
+        for message in placed {
+            if message.location.account != account {
+                return Err(Error::CrossAccount);
+            }
+            if message.location.mailbox != to {
+                moving.push(message);
+            }
+        }
+        if moving.is_empty() {
+            return Ok(());
+        }
+        ensure_settled(&**storage, account, &moving)?;
+        let placement = placement_of(&**storage, account)?;
+        let ids: Vec<MessageId> = moving.iter().map(|message| message.id).collect();
+        let origins: Vec<Origin> = moving
+            .iter()
+            .map(|message| Origin::of(message.id, &message.location))
+            .collect();
+        if placement != Placement::Local {
+            let now = self.shared.clock.now();
+            for (_, items) in by_mailbox(origins.clone()) {
+                Op::Move {
+                    items,
+                    to,
+                    add_keywords: retag.add_keywords.clone(),
+                    remove_keywords: retag.remove_keywords.clone(),
+                }
+                .enqueue(&mut **storage, account, now)?;
+            }
+        }
+        let relocated = storage.move_messages(&ids, to, placement == Placement::Pending)?;
+        let mut upserted = relocated.moved;
+        if !retag.add_keywords.is_empty() || !retag.remove_keywords.is_empty() {
+            let changes: Vec<(MessageId, Vec<String>)> = upserted
+                .iter()
+                .map(|summary| (summary.id, retag.apply_keywords(&summary.keywords)))
+                .collect();
+            // The move carries the keywords to the server: not dirty.
+            for summary in storage.set_keywords(&changes, false)? {
+                upsert(&mut upserted, summary);
+            }
+        }
+        let landed: HashSet<MessageId> = upserted.iter().map(|summary| summary.id).collect();
+        for (mailbox, items) in by_mailbox(origins.clone()) {
+            let (total, unread) = ops::tally(&items);
+            ops::shift_counts(&mut **storage, mailbox, -total, -unread)?;
+        }
+        let arrived = origins.iter().filter(|origin| landed.contains(&origin.id));
+        let unread = arrived.clone().filter(|origin| origin.unread).count();
+        ops::shift_counts(
+            &mut **storage,
+            to,
+            ops::count(arrived.count()),
+            ops::count(unread),
+        )?;
+        if !upserted.is_empty() {
+            storage.publish(Event::MessagesUpserted(upserted));
+        }
+        if !relocated.dropped.is_empty() {
+            storage.publish(Event::MessagesRemoved {
+                ids: relocated.dropped,
+            });
+        }
+        announce_mailboxes(storage, account)?;
+        if placement != Placement::Local {
+            self.shared.push_flags(account);
+        }
+        Ok(())
+    }
+
+    /// Deletes `placed` for good, here and on the server.
+    fn erase(
+        &self,
+        storage: &mut Locked<'_>,
+        account: AccountId,
+        placed: Vec<Placed>,
+    ) -> Result<(), Error> {
+        if placed.is_empty() {
+            return Ok(());
+        }
+        ensure_settled(&**storage, account, &placed)?;
+        let placement = placement_of(&**storage, account)?;
+        let ids: Vec<MessageId> = placed.iter().map(|message| message.id).collect();
+        let origins: Vec<Origin> = placed
+            .iter()
+            .map(|message| Origin::of(message.id, &message.location))
+            .collect();
+        let groups = by_mailbox(origins);
+        if placement != Placement::Local {
+            let now = self.shared.clock.now();
+            for items in groups.values() {
+                Op::Delete {
+                    items: items.clone(),
+                }
+                .enqueue(&mut **storage, account, now)?;
+            }
+        }
+        storage.delete_messages(&ids)?;
+        for (mailbox, items) in &groups {
+            let (total, unread) = ops::tally(items);
+            ops::shift_counts(&mut **storage, *mailbox, -total, -unread)?;
+        }
+        storage.publish(Event::MessagesRemoved { ids });
+        announce_mailboxes(storage, account)?;
+        if placement != Placement::Local {
+            self.shared.push_flags(account);
+        }
+        Ok(())
+    }
+}
+
+/// The account of mailbox `to`, which must be one messages can go into.
+fn target_account(storage: &dyn Storage, to: MailboxId) -> Result<AccountId, Error> {
+    let target = storage.mailbox(to)?.ok_or(Error::MailboxNotFound(to))?;
+    if !target.mailbox.selectable {
+        return Err(Error::MailboxUnusable(to));
+    }
+    Ok(target.mailbox.account)
+}
+
+/// Refuses a structural change to a message that a queued operation has yet
+/// to place on the server: its place is a placeholder until then.
+fn ensure_settled(
+    storage: &dyn Storage,
+    account: AccountId,
+    placed: &[Placed],
+) -> Result<(), Error> {
+    let busy = ops::busy(storage, account)?;
+    match placed.iter().find(|message| busy.contains(&message.id)) {
+        Some(message) => Err(Error::MessageBusy(message.id)),
+        None => Ok(()),
+    }
+}
