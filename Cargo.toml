@@ -18,11 +18,14 @@ fluxmail-proto = { path = "crates/fluxmail-proto" }
 fluxmail-engine = { path = "crates/fluxmail-engine" }
 fluxmail-store-sqlite = { path = "crates/fluxmail-store-sqlite" }
 async-channel = "2.5"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
+sea-orm-sync = { version = "2.0.4", default-features = false, features = ["sync", "rusqlite", "macros", "schema-sync", "entity-registry", "sqlite-use-returning-for-3_35"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 thiserror = "2"
+log = "0.4"
+mail-parser = { version = "1", features = ["full_encoding"] }
 
 # Safety baseline for every crate (`[lints] workspace = true`). Panicking
 # shortcuts and unsafe code are refused at compile time; tests may unwrap

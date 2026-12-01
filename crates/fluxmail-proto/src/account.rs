@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::EmailAddress;
+use crate::{EmailAddress, ServerSettings};
 
 /// An account's identity, assigned by the engine that stores it. Opaque to
 /// clients: compare and send it back, never derive meaning from its value.
@@ -33,6 +33,9 @@ pub struct Account {
     /// The sender name shown to recipients; may be empty.
     pub display_name: String,
     pub address: EmailAddress,
+    /// Where the account's mail lives; `None` until it is configured with
+    /// [`Command::ConfigureAccount`](crate::Command::ConfigureAccount).
+    pub settings: Option<ServerSettings>,
 }
 
 impl Account {
@@ -46,7 +49,8 @@ impl Account {
     }
 }
 
-/// An account to add. The engine trims `display_name` and enforces its limits.
+/// An account to add, without servers yet. The engine trims `display_name`
+/// and enforces its limits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewAccount {
     pub display_name: String,
@@ -64,6 +68,7 @@ mod tests {
             id: AccountId::new(1),
             display_name: String::new(),
             address,
+            settings: None,
         };
         assert_eq!(account.label(), "ada@example.com");
         account.display_name = "Ada".to_owned();

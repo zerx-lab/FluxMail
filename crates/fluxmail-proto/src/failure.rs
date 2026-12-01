@@ -31,7 +31,11 @@ pub enum FailureKind {
     NotFound,
     /// It collides with existing state, such as a duplicate account.
     Conflict,
-    /// The engine or its storage cannot be reached now; retrying may help.
+    /// The account's credentials are refused by its mail server, or none
+    /// are kept for it; ask for them again.
+    Unauthenticated,
+    /// The engine, its storage, the secret store or a mail server cannot be
+    /// reached now; retrying may help.
     Unavailable,
     /// A defect in the engine; retrying will not help.
     Internal,
@@ -43,6 +47,7 @@ impl fmt::Display for FailureKind {
             Self::InvalidInput => "invalid input",
             Self::NotFound => "not found",
             Self::Conflict => "conflict",
+            Self::Unauthenticated => "unauthenticated",
             Self::Unavailable => "unavailable",
             Self::Internal => "internal error",
         })

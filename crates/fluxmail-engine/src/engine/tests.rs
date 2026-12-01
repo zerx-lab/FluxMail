@@ -1,0 +1,1212 @@
+use std::sync::{Mutex, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+use async_channel::Receiver;
+use fluxmail_proto::{
+    Account, AccountSync, EmailAddress, Endpoint, Failure, FailureKind, Mailbox, MailboxRole,
+    MessageScope, SyncState,
+};
+
+use super::*;
+use crate::testing::{Call, FakeConnector, Fixture, PASSWORD, manual_sync, seen, settings, unseen};
+use crate::{Connector, MailSession, RemoteError, RemoteErrorKind, Secrets};
+
+fn engine(fx: &Fixture) -> Engine {
+    Engine::new(fx.services(), manual_sync(50))
+}
+
+/// An engine whose workers begin once the test listens: their first login
+/// waits until the subscription exists, so no event is missed.
+fn start(fx: &Fixture, options: EngineOptions) -> (Engine, Receiver<Event>) {
+    let release = fx.server.hold_next_connect();
+    let engine = Engine::new(fx.services(), options);
+    let events = engine.subscribe();
+    release.send(()).unwrap();
+    (engine, events)
+}
+
+/// Receives events until one satisfies `done`; returns them all, that one
+/// last. A hang here is a lost event: nextest ends the test.
+fn wait_for(events: &Receiver<Event>, done: impl Fn(&Event) -> bool) -> Vec<Event> {
+    let mut seen = Vec::new();
+    loop {
+        let event = events.recv_blocking().unwrap();
+        let finished = done(&event);
+        seen.push(event);
+        if finished {
+            return seen;
+        }
+    }
+}
+
+fn is_idle(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::SyncStateChanged(AccountSync {
+            state: SyncState::Idle,
+            ..
+        })
+    )
+}
+
+fn is_failure(kind: FailureKind) -> impl Fn(&Event) -> bool {
+    move |event| {
+        matches!(
+            event,
+            Event::SyncStateChanged(AccountSync { state: SyncState::Failed(failure), .. })
+                if failure.kind == kind
+        )
+    }
+}
+
+fn pending(events: &Receiver<Event>) -> Vec<Event> {
+    std::iter::from_fn(|| events.try_recv().ok()).collect()
+}
+
+fn add(display_name: &str, address: &str) -> Command {
+    Command::AddAccount(NewAccount {
+        display_name: display_name.to_owned(),
+        address: EmailAddress::parse(address).unwrap(),
+    })
+}
+
+fn configure(id: AccountId, password: &str) -> Command {
+    Command::ConfigureAccount {
+        id,
+        settings: settings(),
+        password: password.to_owned(),
+    }
+}
+
+fn kind(error: Error) -> FailureKind {
+    Failure::from(error).kind
+}
+
+fn accounts(engine: &Engine) -> Vec<Account> {
+    match engine.query(Query::Accounts).unwrap() {
+        Response::Accounts(accounts) => accounts,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn mailboxes(engine: &Engine) -> Vec<Mailbox> {
+    match engine.query(Query::Mailboxes).unwrap() {
+        Response::Mailboxes(mailboxes) => mailboxes,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn inbox_messages(engine: &Engine, limit: u32) -> Vec<MessageSummary> {
+    match engine
+        .query(Query::Messages {
+            scope: MessageScope::Role(MailboxRole::Inbox),
+            before: None,
+            limit,
+        })
+        .unwrap()
+    {
+        Response::Messages(messages) => messages,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn sync_states(engine: &Engine) -> Vec<SyncState> {
+    match engine.query(Query::SyncStates).unwrap() {
+        Response::SyncStates(states) => states.into_iter().map(|sync| sync.state).collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn body_of(engine: &Engine, id: MessageId) -> Result<MessageBody, Error> {
+    engine.query(Query::MessageBody { id }).map(into_body)
+}
+
+fn into_body(response: Response) -> MessageBody {
+    match response {
+        Response::MessageBody(body) => body,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A configured account whose INBOX holds `subjects`, synced once.
+fn synced(fx: &Fixture, subjects: &[&str]) -> (Engine, Receiver<Event>, AccountId) {
+    let account = fx.configured_account("ada@example.com").id;
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    for subject in subjects {
+        fx.server.deliver("INBOX", subject, unseen());
+    }
+    let (engine, events) = start(fx, manual_sync(50));
+    wait_for(&events, is_idle);
+    (engine, events, account)
+}
+
+#[test]
+fn engine_is_shareable_across_threads() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Engine>();
+}
+
+#[test]
+fn adding_an_account_stores_it_and_notifies_subscribers() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    let events = engine.subscribe();
+
+    engine
+        .execute(add("  Ada Lovelace ", "ada@example.com"))
+        .unwrap();
+
+    let stored = accounts(&engine);
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].display_name, "Ada Lovelace");
+    assert_eq!(stored[0].settings, None);
+    assert_eq!(
+        events.try_recv().unwrap(),
+        Event::AccountAdded(stored[0].clone())
+    );
+    assert!(events.try_recv().is_err());
+    assert_eq!(sync_states(&engine), [SyncState::NotConfigured]);
+}
+
+#[test]
+fn duplicate_address_is_a_conflict_without_events() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    engine.execute(add("", "ada@example.com")).unwrap();
+    let events = engine.subscribe();
+
+    let error = engine.execute(add("Again", "ADA@example.com")).unwrap_err();
+
+    assert!(matches!(error, Error::AccountExists(_)));
+    assert_eq!(kind(error), FailureKind::Conflict);
+    assert!(events.try_recv().is_err());
+    assert_eq!(accounts(&engine).len(), 1);
+}
+
+#[test]
+fn display_name_limits_are_enforced() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    let longest = "a".repeat(Engine::MAX_DISPLAY_NAME_CHARS);
+    engine.execute(add(&longest, "ok@example.com")).unwrap();
+
+    let too_long = "名".repeat(Engine::MAX_DISPLAY_NAME_CHARS + 1);
+    let error = engine
+        .execute(add(&too_long, "long@example.com"))
+        .unwrap_err();
+    assert!(matches!(error, Error::DisplayNameTooLong));
+
+    let error = engine
+        .execute(add("Eve\r\nBcc: x", "eve@example.com"))
+        .unwrap_err();
+    assert!(matches!(error, Error::DisplayNameControlCharacters));
+    assert_eq!(kind(error), FailureKind::InvalidInput);
+
+    assert_eq!(accounts(&engine).len(), 1);
+}
+
+#[test]
+fn dropped_subscribers_are_pruned_and_others_keep_receiving() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    let kept = engine.subscribe();
+    drop(engine.subscribe());
+
+    engine.execute(add("", "ada@example.com")).unwrap();
+    engine.execute(add("", "bob@example.com")).unwrap();
+
+    assert_eq!(engine.shared.subscriber_count(), 1);
+    assert_eq!(kept.len(), 2);
+}
+
+#[test]
+fn server_settings_come_from_discovery() {
+    let mut fx = Fixture::new();
+    let address = EmailAddress::parse("ada@example.com").unwrap();
+    let ask = |engine: &Engine| {
+        engine.query(Query::ServerSettings {
+            address: address.clone(),
+        })
+    };
+
+    fx.discovery = crate::testing::FakeDiscovery::answering(Some(settings()));
+    assert_eq!(
+        ask(&engine(&fx)).unwrap(),
+        Response::ServerSettings(Some(settings()))
+    );
+
+    fx.discovery = crate::testing::FakeDiscovery::answering(None);
+    assert_eq!(ask(&engine(&fx)).unwrap(), Response::ServerSettings(None));
+
+    fx.discovery = crate::testing::FakeDiscovery::failing("dns is down");
+    let error = ask(&engine(&fx)).unwrap_err();
+    assert!(error.to_string().contains("dns is down"), "{error}");
+    assert_eq!(kind(error), FailureKind::Unavailable);
+}
+
+#[test]
+fn invalid_settings_are_refused_before_any_login() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    let id = fx.account("ada@example.com").id;
+    let events = engine.subscribe();
+
+    let broken = |why: &'static str, change: &dyn Fn(&mut ServerSettings)| {
+        let mut settings = settings();
+        change(&mut settings);
+        (why, settings, PASSWORD)
+    };
+    let refused = [
+        broken("empty host", &|s| s.incoming.host.clear()),
+        broken("host with a space", &|s| {
+            s.incoming.host = "imap example.com".to_owned();
+        }),
+        broken("host with a control character", &|s| {
+            s.outgoing.host.push('\n')
+        }),
+        broken("incoming port 0", &|s| s.incoming.port = 0),
+        broken("outgoing port 0", &|s| s.outgoing.port = 0),
+        broken("blank username", &|s| s.username = "  ".to_owned()),
+        broken("username with control characters", &|s| {
+            s.username = "ada\r\nRCPT".to_owned();
+        }),
+        ("empty password", settings(), ""),
+    ];
+
+    for (why, settings, password) in refused {
+        let error = engine
+            .execute(Command::ConfigureAccount {
+                id,
+                settings,
+                password: password.to_owned(),
+            })
+            .unwrap_err();
+        assert_eq!(kind(error), FailureKind::InvalidInput, "{why}");
+    }
+    assert_eq!(fx.server.connects(), 0);
+    assert_eq!(fx.secrets.get(id), None);
+    assert_eq!(accounts(&engine)[0].settings, None);
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn a_password_may_contain_spaces_and_edges() {
+    let fx = Fixture::new();
+    fx.server.set_password("  abcd efgh  ");
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    let id = fx.account("ada@example.com").id;
+    let engine = engine(&fx);
+
+    engine.execute(configure(id, "  abcd efgh  ")).unwrap();
+
+    assert_eq!(fx.secrets.get(id).as_deref(), Some("  abcd efgh  "));
+}
+
+#[test]
+fn configuring_an_unknown_account_is_not_found_without_a_login() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+
+    let error = engine
+        .execute(configure(AccountId::new(404), PASSWORD))
+        .unwrap_err();
+
+    assert!(matches!(error, Error::AccountNotFound(_)));
+    assert_eq!(kind(error), FailureKind::NotFound);
+    assert_eq!(fx.server.connects(), 0);
+}
+
+#[test]
+fn a_rejected_login_changes_nothing() {
+    let fx = Fixture::new();
+    fx.server.set_password("the real one");
+    let engine = engine(&fx);
+    let id = fx.account("ada@example.com").id;
+    let events = engine.subscribe();
+
+    let error = engine.execute(configure(id, "a wrong one")).unwrap_err();
+
+    assert_eq!(kind(error), FailureKind::Unauthenticated);
+    assert_eq!(accounts(&engine)[0].settings, None);
+    assert_eq!(fx.secrets.get(id), None);
+    assert_eq!(sync_states(&engine), [SyncState::NotConfigured]);
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn a_rejected_new_password_keeps_the_old_one_and_the_worker() {
+    let fx = Fixture::new();
+    let (engine, events, id) = synced(&fx, &["m1"]);
+    fx.server.set_password("rotated");
+
+    let error = engine.execute(configure(id, "typo")).unwrap_err();
+
+    assert_eq!(kind(error), FailureKind::Unauthenticated);
+    assert_eq!(fx.secrets.get(id).as_deref(), Some(PASSWORD));
+    assert!(pending(&events).is_empty());
+    assert_eq!(sync_states(&engine), [SyncState::Idle]);
+}
+
+#[test]
+fn a_failed_settings_write_puts_the_previous_password_back() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    let id = fx.account("ada@example.com").id;
+    let events = engine.subscribe();
+
+    fx.storage.fail_next_settings_write();
+    let error = engine.execute(configure(id, PASSWORD)).unwrap_err();
+    assert!(matches!(error, Error::Storage(_)), "{error:?}");
+    assert_eq!(fx.secrets.get(id), None, "there was no password before");
+
+    fx.secrets.put(id, "the old one");
+    fx.storage.fail_next_settings_write();
+    let error = engine.execute(configure(id, PASSWORD)).unwrap_err();
+    assert!(matches!(error, Error::Storage(_)), "{error:?}");
+    assert_eq!(fx.secrets.get(id).as_deref(), Some("the old one"));
+
+    assert_eq!(accounts(&engine)[0].settings, None);
+    assert_eq!(sync_states(&engine), [SyncState::NotConfigured]);
+    assert!(events.try_recv().is_err());
+}
+
+/// Lets a login reach the server only when the test says so, and tells the
+/// test when one waits.
+struct Gate {
+    server: FakeConnector,
+    entered: mpsc::Sender<()>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Connector for Gate {
+    fn connect(
+        &self,
+        server: &Endpoint,
+        username: &str,
+        password: &str,
+    ) -> Result<Box<dyn MailSession>, RemoteError> {
+        self.entered.send(()).ok();
+        let release = self.release.lock().unwrap_or_else(PoisonError::into_inner);
+        release.recv().ok();
+        drop(release);
+        self.server.connect(server, username, password)
+    }
+}
+
+#[test]
+fn an_account_removed_while_the_server_answers_is_not_found_and_leaves_nothing_behind() {
+    let fx = Fixture::new();
+    let (entered, entering) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let mut services = fx.services();
+    services.connector = Box::new(Gate {
+        server: fx.server.connector(),
+        entered,
+        release: Mutex::new(released),
+    });
+    let engine = Engine::new(services, manual_sync(50));
+    let id = fx.account("ada@example.com").id;
+    let events = engine.subscribe();
+
+    let outcome = thread::scope(|scope| {
+        let configuring = scope.spawn(|| engine.execute(configure(id, PASSWORD)));
+        entering.recv().unwrap();
+        engine.execute(Command::RemoveAccount { id }).unwrap();
+        release.send(()).unwrap();
+        configuring.join().unwrap()
+    });
+
+    assert!(
+        matches!(outcome, Err(Error::AccountNotFound(gone)) if gone == id),
+        "{outcome:?}"
+    );
+    assert_eq!(fx.secrets.get(id), None);
+    assert_eq!(fx.server.connects(), 1, "the login itself went through");
+    assert_eq!(
+        pending(&events),
+        [Event::AccountRemoved { id }],
+        "nothing is announced about the account after its removal"
+    );
+    assert!(sync_states(&engine).is_empty());
+}
+
+#[test]
+fn an_unreachable_server_is_unavailable_and_changes_nothing() {
+    let fx = Fixture::new();
+    fx.server.set_unreachable(true);
+    let engine = engine(&fx);
+    let id = fx.account("ada@example.com").id;
+
+    let error = engine.execute(configure(id, PASSWORD)).unwrap_err();
+
+    assert!(
+        matches!(&error, Error::Remote(remote) if remote.kind == RemoteErrorKind::Unreachable),
+        "{error:?}"
+    );
+    assert_eq!(kind(error), FailureKind::Unavailable);
+    assert_eq!(accounts(&engine)[0].settings, None);
+    assert_eq!(fx.secrets.get(id), None);
+}
+
+#[test]
+fn configuring_keeps_the_password_announces_and_starts_syncing() {
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    for subject in ["m1", "m2", "m3"] {
+        fx.server.deliver("INBOX", subject, unseen());
+    }
+    let engine = engine(&fx);
+    let id = fx.account("ada@example.com").id;
+    let events = engine.subscribe();
+
+    engine.execute(configure(id, PASSWORD)).unwrap();
+    let seen_events = wait_for(&events, is_idle);
+
+    let configured = accounts(&engine).remove(0);
+    assert_eq!(configured.settings, Some(settings()));
+    assert_eq!(fx.secrets.get(id).as_deref(), Some(PASSWORD));
+    assert_eq!(seen_events[0], Event::AccountUpdated(configured));
+    assert_eq!(
+        seen_events[1],
+        Event::sync_state(id, SyncState::Syncing),
+        "{seen_events:?}"
+    );
+    assert!(
+        seen_events
+            .iter()
+            .any(|event| matches!(event, Event::MessagesUpserted(messages) if messages.len() == 3)),
+        "{seen_events:?}"
+    );
+    let inbox = mailboxes(&engine).remove(0);
+    assert_eq!(
+        (inbox.role, inbox.total, inbox.unread),
+        (MailboxRole::Inbox, 3, 3)
+    );
+    let subjects: Vec<_> = inbox_messages(&engine, 10)
+        .into_iter()
+        .map(|message| message.subject)
+        .collect();
+    assert_eq!(subjects, ["m3", "m2", "m1"]);
+    assert_eq!(sync_states(&engine), [SyncState::Idle]);
+    // One login to verify, one by the worker.
+    assert_eq!(fx.server.connects(), 2);
+}
+
+#[test]
+fn reconfiguring_logs_in_again_with_the_new_password_on_the_same_worker() {
+    let fx = Fixture::new();
+    let (engine, events, id) = synced(&fx, &["m1"]);
+    assert_eq!(fx.server.connects(), 1);
+    fx.server.set_password("rotated");
+
+    engine.execute(configure(id, "rotated")).unwrap();
+    let seen_events = wait_for(&events, is_idle);
+
+    assert_eq!(fx.secrets.get(id).as_deref(), Some("rotated"));
+    assert!(matches!(seen_events[0], Event::AccountUpdated(_)));
+    // The verification login and the worker's new session.
+    assert_eq!(fx.server.connects(), 3);
+    assert_eq!(sync_states(&engine), [SyncState::Idle]);
+}
+
+#[test]
+fn a_worker_whose_login_is_refused_waits_for_a_sync_request() {
+    let fx = Fixture::new();
+    let id = fx.configured_account("ada@example.com").id;
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.deliver("INBOX", "m1", unseen());
+    fx.server.set_password("rotated");
+    let (engine, events) = start(&fx, manual_sync(50));
+
+    wait_for(&events, is_failure(FailureKind::Unauthenticated));
+    assert!(matches!(
+        sync_states(&engine).as_slice(),
+        [SyncState::Failed(failure)] if failure.kind == FailureKind::Unauthenticated
+    ));
+
+    fx.secrets.put(id, "rotated");
+    engine.execute(Command::Sync { account: None }).unwrap();
+    wait_for(&events, is_idle);
+
+    assert_eq!(inbox_messages(&engine, 10).len(), 1);
+}
+
+#[test]
+fn a_missing_password_is_an_authentication_failure() {
+    let fx = Fixture::new();
+    let id = fx.configured_account("ada@example.com").id;
+    fx.secrets.delete_password(id).unwrap();
+    let (engine, events) = start(&fx, manual_sync(50));
+
+    // With no password the worker fails before it logs in, so the failure
+    // may predate the subscription: the state answers either way, and any
+    // later change arrives as an event.
+    let failure = loop {
+        if let [SyncState::Failed(failure)] = sync_states(&engine).as_slice()
+            && failure.kind == FailureKind::Unauthenticated
+        {
+            break failure.clone();
+        }
+        events.recv_blocking().unwrap();
+    };
+
+    assert!(failure.message.contains("no password"), "{failure:?}");
+    assert_eq!(fx.server.connects(), 0);
+}
+
+#[test]
+fn sync_refuses_unknown_and_unconfigured_accounts() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    let unconfigured = fx.account("ada@example.com").id;
+
+    let error = engine
+        .execute(Command::Sync {
+            account: Some(AccountId::new(404)),
+        })
+        .unwrap_err();
+    assert_eq!(kind(error), FailureKind::NotFound);
+
+    let error = engine
+        .execute(Command::Sync {
+            account: Some(unconfigured),
+        })
+        .unwrap_err();
+    assert!(matches!(error, Error::AccountNotConfigured(_)));
+    assert_eq!(kind(error), FailureKind::InvalidInput);
+
+    // Syncing "everything" with nothing configured is fine.
+    engine.execute(Command::Sync { account: None }).unwrap();
+}
+
+#[test]
+fn a_sync_request_fetches_what_arrived() {
+    let fx = Fixture::new();
+    let (engine, events, id) = synced(&fx, &["m1"]);
+    fx.server.deliver("INBOX", "m2", unseen());
+
+    engine.execute(Command::Sync { account: Some(id) }).unwrap();
+    let seen_events = wait_for(
+        &events,
+        |event| matches!(event, Event::MessagesUpserted(messages) if messages.iter().any(|m| m.subject == "m2")),
+    );
+
+    assert!(
+        seen_events
+            .iter()
+            .any(|event| *event == Event::sync_state(id, SyncState::Syncing))
+    );
+    wait_for(&events, is_idle);
+    assert_eq!(inbox_messages(&engine, 10).len(), 2);
+}
+
+#[test]
+fn a_worker_syncs_again_when_the_poll_interval_passes() {
+    let fx = Fixture::new();
+    let id = fx.configured_account("ada@example.com").id;
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    let options = EngineOptions {
+        poll_interval: Duration::from_millis(10),
+        ..manual_sync(50)
+    };
+    let (engine, events) = start(&fx, options);
+    wait_for(&events, is_idle);
+
+    fx.server.deliver("INBOX", "late", unseen());
+    wait_for(
+        &events,
+        |event| matches!(event, Event::MessagesUpserted(messages) if messages.iter().any(|m| m.subject == "late")),
+    );
+
+    assert_eq!(inbox_messages(&engine, 10).len(), 1);
+    assert_eq!(accounts(&engine)[0].id, id);
+}
+
+#[test]
+fn sync_states_cover_every_account() {
+    let fx = Fixture::new();
+    fx.account("plain@example.com");
+    fx.configured_account("ada@example.com");
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    let release = fx.server.hold_next_list();
+    let engine = engine(&fx);
+    let events = engine.subscribe();
+
+    assert_eq!(
+        sync_states(&engine),
+        [SyncState::NotConfigured, SyncState::Syncing]
+    );
+
+    release.send(()).unwrap();
+    wait_for(&events, is_idle);
+    assert_eq!(
+        sync_states(&engine),
+        [SyncState::NotConfigured, SyncState::Idle]
+    );
+}
+
+#[test]
+fn removing_an_account_stops_its_worker_and_forgets_its_password() {
+    let fx = Fixture::new();
+    let (engine, events, id) = synced(&fx, &["m1"]);
+
+    engine.execute(Command::RemoveAccount { id }).unwrap();
+
+    assert_eq!(pending(&events), [Event::AccountRemoved { id }]);
+    fx.server.wait_for_logout();
+    assert_eq!(fx.secrets.get(id), None);
+    assert_eq!(fx.secrets.deletes(), 1);
+    assert!(accounts(&engine).is_empty());
+    assert!(sync_states(&engine).is_empty());
+    assert!(mailboxes(&engine).is_empty());
+    assert!(inbox_messages(&engine, 10).is_empty());
+    assert!(
+        pending(&events).is_empty(),
+        "a removed account announces nothing more"
+    );
+
+    let error = engine.execute(Command::RemoveAccount { id }).unwrap_err();
+    assert_eq!(kind(error), FailureKind::NotFound);
+}
+
+#[test]
+fn removing_an_account_without_settings_leaves_the_secret_store_alone() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    let id = fx.account("ada@example.com").id;
+    let events = engine.subscribe();
+
+    engine.execute(Command::RemoveAccount { id }).unwrap();
+
+    assert_eq!(events.try_recv().unwrap(), Event::AccountRemoved { id });
+    assert_eq!(fx.secrets.deletes(), 0);
+}
+
+#[test]
+fn dropping_the_engine_stops_its_workers() {
+    let fx = Fixture::new();
+    let (engine, _events, _id) = synced(&fx, &["m1"]);
+
+    drop(engine);
+
+    fx.server.wait_for_logout();
+}
+
+#[test]
+fn flag_changes_apply_at_once_announce_and_reach_the_server_without_a_sync() {
+    let fx = Fixture::new();
+    let (engine, events, id) = synced(&fx, &["m1", "m2", "m3"]);
+    let listed = inbox_messages(&engine, 10);
+    let (m3, m2) = (listed[0].id, listed[1].id);
+    fx.server.clear_calls();
+
+    engine
+        .execute(Command::SetFlags {
+            messages: vec![m3, m2, m3],
+            change: FlagChange {
+                seen: Some(true),
+                flagged: None,
+            },
+        })
+        .unwrap();
+
+    fx.server.wait_for_calls("the push", |calls| {
+        calls.iter().any(|call| matches!(call, Call::Store { .. }))
+    });
+    // A round announces its start before it pushes: the two events of the
+    // change itself, and no state change, mean a push and nothing else.
+    let announced = pending(&events);
+    let [
+        Event::MessagesUpserted(changed),
+        Event::MailboxesChanged { account, mailboxes },
+    ] = announced.as_slice()
+    else {
+        panic!("{announced:?}");
+    };
+    assert_eq!(
+        changed.iter().map(|m| m.id).collect::<Vec<_>>(),
+        [m3, m2],
+        "each message once, in the order given"
+    );
+    assert!(changed.iter().all(|message| message.flags.seen));
+    assert_eq!((*account, mailboxes[0].unread), (id, 1));
+    assert_eq!(
+        fx.server.pushed(),
+        [
+            ("INBOX".to_owned(), 2, seen()),
+            ("INBOX".to_owned(), 3, seen())
+        ]
+    );
+    assert_eq!(
+        fx.server
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, Call::Store { .. }))
+            .count(),
+        1,
+        "one STORE for the mailbox"
+    );
+    assert_eq!(fx.server.flags_of("INBOX", 3), Some(seen()));
+    assert_eq!(fx.server.flags_of("INBOX", 2), Some(seen()));
+    assert_eq!(fx.server.flags_of("INBOX", 1), Some(unseen()));
+
+    flush(&engine, &events, id);
+    assert!(fx.storage.dirty_ids(id).is_empty());
+    assert_eq!(mailboxes_of(&engine).unread, 1);
+}
+
+fn mailboxes_of(engine: &Engine) -> Mailbox {
+    mailboxes(engine).remove(0)
+}
+
+/// Waits until the worker has pushed what was changed here and synced. A
+/// push alone announces no state, so a test that wants its end asks for a
+/// full round behind it.
+fn flush(engine: &Engine, events: &Receiver<Event>, id: AccountId) {
+    engine.execute(Command::Sync { account: Some(id) }).unwrap();
+    wait_for(events, is_idle);
+}
+
+#[test]
+fn unreading_and_flagging_move_the_unread_count_and_a_no_op_changes_nothing() {
+    let fx = Fixture::new();
+    let (engine, events, id) = synced(&fx, &["m1", "m2"]);
+    let listed = inbox_messages(&engine, 10);
+    let ids: Vec<_> = listed.iter().map(|m| m.id).collect();
+    let flag = |change| Command::SetFlags {
+        messages: ids.clone(),
+        change,
+    };
+
+    engine
+        .execute(flag(FlagChange {
+            seen: Some(true),
+            flagged: Some(true),
+        }))
+        .unwrap();
+    flush(&engine, &events, id);
+    assert_eq!(mailboxes_of(&engine).unread, 0);
+
+    assert!(pending(&events).is_empty());
+    engine
+        .execute(flag(FlagChange {
+            seen: Some(true),
+            flagged: Some(true),
+        }))
+        .unwrap();
+    assert!(
+        pending(&events).is_empty(),
+        "nothing changed, nothing announced"
+    );
+
+    engine
+        .execute(flag(FlagChange {
+            seen: Some(false),
+            flagged: None,
+        }))
+        .unwrap();
+    flush(&engine, &events, id);
+    assert_eq!(mailboxes_of(&engine).unread, 2);
+    assert!(
+        inbox_messages(&engine, 10)
+            .iter()
+            .all(|m| m.flags.flagged && !m.flags.seen)
+    );
+}
+
+#[test]
+fn an_unknown_message_refuses_the_whole_flag_change() {
+    let fx = Fixture::new();
+    let (engine, events, id) = synced(&fx, &["m1", "m2"]);
+    let known = inbox_messages(&engine, 10)[0].id;
+
+    let error = engine
+        .execute(Command::SetFlags {
+            messages: vec![known, MessageId::new(9999)],
+            change: FlagChange {
+                seen: Some(true),
+                flagged: None,
+            },
+        })
+        .unwrap_err();
+
+    assert!(matches!(error, Error::MessageNotFound(missing) if missing == MessageId::new(9999)));
+    assert_eq!(kind(error), FailureKind::NotFound);
+    assert!(pending(&events).is_empty());
+    assert!(fx.storage.dirty_ids(id).is_empty());
+    assert!(inbox_messages(&engine, 10).iter().all(|m| !m.flags.seen));
+}
+
+#[test]
+fn message_pages_are_limited_and_continue_from_the_last_message() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    let account = fx.configured_account("ada@example.com").id;
+    let inbox = fx
+        .storage
+        .seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+    let total = Engine::MAX_PAGE_SIZE + 20;
+    for uid in 1..=total {
+        fx.storage
+            .seed_message(inbox, uid, &format!("m{uid}"), i64::from(uid));
+    }
+
+    assert!(inbox_messages(&engine, 0).is_empty());
+    let first = inbox_messages(&engine, u32::MAX);
+    assert_eq!(first.len(), usize::try_from(Engine::MAX_PAGE_SIZE).unwrap());
+    assert_eq!(first[0].subject, format!("m{total}"));
+    let next = match engine
+        .query(Query::Messages {
+            scope: MessageScope::Mailbox(inbox),
+            before: first.last().map(|message| message.id),
+            limit: u32::MAX,
+        })
+        .unwrap()
+    {
+        Response::Messages(next) => next,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(next.len(), 20);
+    assert_eq!(next[0].subject, "m20");
+}
+
+#[test]
+fn a_message_body_is_fetched_once_kept_and_announced_with_a_preview() {
+    let fx = Fixture::new();
+    let (engine, events, _id) = synced(&fx, &["m1"]);
+    let id = inbox_messages(&engine, 10)[0].id;
+    assert_eq!(fx.server.raw_fetches(), 0);
+    assert!(pending(&events).is_empty());
+
+    let body = body_of(&engine, id).unwrap();
+
+    assert_eq!(body.id, id);
+    assert_eq!(body.text.as_deref().map(str::trim), Some("Body of m1"));
+    assert_eq!(fx.server.raw_fetches(), 1);
+    let announced = pending(&events);
+    let [Event::MessagesUpserted(updated)] = announced.as_slice() else {
+        panic!("{announced:?}");
+    };
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0].id, id);
+    assert_eq!(updated[0].preview.as_deref(), Some("Body of m1"));
+    assert_eq!(
+        inbox_messages(&engine, 10)[0].preview.as_deref(),
+        Some("Body of m1")
+    );
+
+    // The second read comes from storage: no server call, no event.
+    assert_eq!(body_of(&engine, id).unwrap(), body);
+    assert_eq!(fx.server.raw_fetches(), 1);
+    assert!(pending(&events).is_empty());
+}
+
+#[test]
+fn an_unknown_message_has_no_body() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+
+    let error = body_of(&engine, MessageId::new(1)).unwrap_err();
+
+    assert_eq!(kind(error), FailureKind::NotFound);
+}
+
+#[test]
+fn a_message_expunged_meanwhile_has_no_body_and_stays_until_the_next_sync() {
+    let fx = Fixture::new();
+    let (engine, events, id) = synced(&fx, &["m1", "m2"]);
+    let doomed = inbox_messages(&engine, 10)[1].id;
+    fx.server.expunge("INBOX", 1);
+
+    let error = body_of(&engine, doomed).unwrap_err();
+
+    assert!(
+        matches!(error, Error::MessageGone(gone) if gone == doomed),
+        "{error:?}"
+    );
+    assert_eq!(kind(error), FailureKind::NotFound);
+    assert_eq!(inbox_messages(&engine, 10).len(), 2);
+
+    engine.execute(Command::Sync { account: Some(id) }).unwrap();
+    wait_for(&events, |event| {
+        *event == Event::MessagesRemoved { ids: vec![doomed] }
+    });
+}
+
+#[test]
+fn a_body_of_an_account_that_does_not_sync_is_unavailable() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    let account = fx.account("ada@example.com").id;
+    let inbox = fx
+        .storage
+        .seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+    let id = fx.storage.seed_message(inbox, 1, "m1", 1).id;
+
+    let error = body_of(&engine, id).unwrap_err();
+
+    assert!(matches!(error, Error::SyncUnavailable(_)), "{error:?}");
+    assert_eq!(kind(error), FailureKind::Unavailable);
+}
+
+#[test]
+fn a_body_of_an_account_the_server_refuses_asks_for_credentials() {
+    let fx = Fixture::new();
+    let account = fx.configured_account("ada@example.com").id;
+    let inbox = fx
+        .storage
+        .seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+    let id = fx.storage.seed_message(inbox, 1, "m1", 1).id;
+    fx.server.set_password("rotated");
+    let (engine, events) = start(&fx, manual_sync(50));
+    wait_for(&events, is_failure(FailureKind::Unauthenticated));
+
+    let error = body_of(&engine, id).unwrap_err();
+
+    assert_eq!(kind(error), FailureKind::Unauthenticated);
+}
+
+#[test]
+fn a_body_fetch_gives_up_after_the_timeout_but_the_worker_still_keeps_the_result() {
+    let fx = Fixture::new();
+    let account = fx.configured_account("ada@example.com").id;
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.deliver("INBOX", "slow", unseen());
+    let inbox = fx
+        .storage
+        .seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+    let id = fx.storage.seed_message(inbox, 1, "slow", 1).id;
+    // The worker is busy in its first sync when the body is asked for.
+    let release = fx.server.hold_next_list();
+    let options = EngineOptions {
+        fetch_timeout: Duration::from_millis(50),
+        ..manual_sync(50)
+    };
+    let engine = Engine::new(fx.services(), options);
+    let events = engine.subscribe();
+    // Wait until the worker is stuck in the listing: the request then
+    // finds it busy.
+    fx.server
+        .wait_for_calls("the listing", |calls| calls.contains(&Call::List));
+
+    let error = body_of(&engine, id).unwrap_err();
+
+    assert!(matches!(error, Error::FetchTimedOut), "{error:?}");
+    assert_eq!(kind(error), FailureKind::Unavailable);
+
+    release.send(()).unwrap();
+    wait_for(
+        &events,
+        |event| matches!(event, Event::MessagesUpserted(messages) if messages.iter().any(|m| m.id == id && m.preview.is_some())),
+    );
+    assert_eq!(fx.server.raw_fetches(), 1);
+}
+
+#[test]
+fn a_body_asked_for_during_a_round_is_served_before_the_round_ends() {
+    let fx = Fixture::new();
+    let (engine, events, id) = synced(&fx, &["m1"]);
+    fx.server.add_mailbox("Later", None);
+    fx.server.deliver("Later", "l1", unseen());
+    let message = inbox_messages(&engine, 10)[0].id;
+    let location = fx.storage.message_location(message).unwrap().unwrap();
+    let release = fx.server.hold_next_list();
+    fx.server.clear_calls();
+    engine.execute(Command::Sync { account: Some(id) }).unwrap();
+    fx.server
+        .wait_for_calls("the listing", |calls| calls.contains(&Call::List));
+
+    // The round is stuck in its listing: the request waits in the worker's
+    // inbox until the round moves on.
+    let (reply, answer) = mpsc::channel();
+    let job = FetchBody {
+        id: message,
+        location,
+        reply,
+    };
+    assert!(engine.shared.send(id, Control::FetchBody(job)));
+    release.send(()).unwrap();
+    let body = answer
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(body.text.as_deref().map(str::trim), Some("Body of m1"));
+    let calls = fx.server.calls();
+    let fetched = calls
+        .iter()
+        .position(|call| matches!(call, Call::FetchRaw(1)))
+        .unwrap();
+    let first_status = calls
+        .iter()
+        .position(|call| matches!(call, Call::Status(_)));
+    assert!(
+        first_status.is_none_or(|status| fetched < status),
+        "the body came before the round looked at any mailbox: {calls:?}"
+    );
+    wait_for(&events, is_idle);
+    assert_eq!(fx.server.raw_fetches(), 1);
+    assert_eq!(mailboxes(&engine).len(), 2);
+    assert!(
+        fx.server.selected().contains(&"Later".to_owned()),
+        "the round went on"
+    );
+}
+
+#[test]
+fn a_session_the_server_dropped_is_replaced_and_the_round_goes_on() {
+    let fx = Fixture::new();
+    let (engine, events, id) = synced(&fx, &["m1"]);
+    assert_eq!(fx.server.connects(), 1);
+    fx.server.sever();
+    fx.server.deliver("INBOX", "m2", unseen());
+
+    engine.execute(Command::Sync { account: Some(id) }).unwrap();
+    let seen_events = wait_for(&events, |event| {
+        is_idle(event) || is_failure(FailureKind::Unavailable)(event)
+    });
+
+    assert!(
+        is_idle(seen_events.last().unwrap()),
+        "the stale session is not a failure: {seen_events:?}"
+    );
+    assert!(
+        seen_events.iter().any(
+            |event| matches!(event, Event::MessagesUpserted(messages) if messages.iter().any(|m| m.subject == "m2"))
+        ),
+        "{seen_events:?}"
+    );
+    assert_eq!(fx.server.connects(), 2);
+    assert_eq!(sync_states(&engine), [SyncState::Idle]);
+}
+
+#[test]
+fn a_body_fetch_over_a_dropped_session_logs_in_again_and_succeeds() {
+    let fx = Fixture::new();
+    let (engine, _events, _id) = synced(&fx, &["m1"]);
+    let id = inbox_messages(&engine, 10)[0].id;
+    fx.server.sever();
+
+    let body = body_of(&engine, id).unwrap();
+
+    assert_eq!(body.text.as_deref().map(str::trim), Some("Body of m1"));
+    assert_eq!(fx.server.connects(), 2);
+    assert_eq!(fx.server.raw_fetches(), 1);
+}
+
+#[test]
+fn a_server_that_stays_unreachable_fails_the_round_after_one_new_login() {
+    let fx = Fixture::new();
+    let (engine, events, id) = synced(&fx, &["m1"]);
+    fx.server.set_unreachable(true);
+
+    engine.execute(Command::Sync { account: Some(id) }).unwrap();
+    wait_for(&events, is_failure(FailureKind::Unavailable));
+
+    assert_eq!(
+        fx.server.connects(),
+        2,
+        "the first login, and one more for the lost session"
+    );
+    assert!(matches!(
+        sync_states(&engine).as_slice(),
+        [SyncState::Failed(_)]
+    ));
+}
+
+/// An engine that listens with IDLE, once its first sync is done and the
+/// listener waits. Its poll is an hour away.
+fn idling(fx: &Fixture) -> (Engine, Receiver<Event>, AccountId) {
+    fx.server.set_idle(true);
+    let account = fx.configured_account("ada@example.com").id;
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.deliver("INBOX", "m1", unseen());
+    let options = EngineOptions {
+        idle: true,
+        ..manual_sync(50)
+    };
+    let (engine, events) = start(fx, options);
+    wait_for(&events, is_idle);
+    fx.server
+        .wait_for_calls("the listener to idle", |calls| calls.contains(&Call::Idle));
+    (engine, events, account)
+}
+
+fn logouts(calls: &[Call]) -> usize {
+    calls.iter().filter(|call| **call == Call::Logout).count()
+}
+
+#[test]
+fn mail_that_arrives_while_listening_is_synced_without_waiting_for_the_poll() {
+    let fx = Fixture::new();
+    let (engine, events, _id) = idling(&fx);
+
+    fx.server.deliver("INBOX", "m2", unseen());
+    wait_for(
+        &events,
+        |event| matches!(event, Event::MessagesUpserted(messages) if messages.iter().any(|m| m.subject == "m2")),
+    );
+
+    assert_eq!(inbox_messages(&engine, 10).len(), 2);
+    let lists = fx
+        .server
+        .calls()
+        .iter()
+        .filter(|call| **call == Call::List)
+        .count();
+    assert_eq!(lists, 1, "the new mail came without a second listing");
+}
+
+#[test]
+fn removing_the_account_ends_its_listener_at_once() {
+    let fx = Fixture::new();
+    let (engine, _events, id) = idling(&fx);
+
+    engine.execute(Command::RemoveAccount { id }).unwrap();
+
+    fx.server
+        .wait_for_calls("the worker and the listener to log out", |calls| {
+            logouts(calls) == 2
+        });
+    assert_eq!(fx.server.interrupts(), 1);
+}
+
+#[test]
+fn dropping_the_engine_ends_its_listeners_at_once() {
+    let fx = Fixture::new();
+    let (engine, _events, _id) = idling(&fx);
+
+    drop(engine);
+
+    fx.server
+        .wait_for_calls("the worker and the listener to log out", |calls| {
+            logouts(calls) == 2
+        });
+    assert_eq!(fx.server.interrupts(), 1);
+}
+
+#[test]
+fn no_listener_starts_unless_it_is_wanted_and_the_server_offers_idle() {
+    for (wanted, offered) in [(true, false), (false, true)] {
+        let fx = Fixture::new();
+        fx.server.set_idle(offered);
+        let id = fx.configured_account("ada@example.com").id;
+        fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+        let options = EngineOptions {
+            idle: wanted,
+            ..manual_sync(50)
+        };
+        let (engine, events) = start(&fx, options);
+        wait_for(&events, is_idle);
+
+        // A listener would have logged in by the end of another round.
+        flush(&engine, &events, id);
+
+        assert_eq!(
+            fx.server.connects(),
+            1,
+            "wanted {wanted}, offered {offered}"
+        );
+    }
+}

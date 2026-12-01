@@ -8,7 +8,11 @@ publish.workspace = true
 [dependencies]
 fluxmail-engine.workspace = true
 fluxmail-proto.workspace = true
+log.workspace = true
 rusqlite.workspace = true
+sea-orm-sync.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

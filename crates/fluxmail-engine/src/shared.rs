@@ -1,0 +1,498 @@
+//! The state the engine's callers and its sync workers share: storage,
+//! subscribers, the host's services and the worker registry.
+//!
+//! Locks are taken in one order: the configuration lock, then storage, then
+//! workers, then states, then subscribers. Storage is never held across a
+//! network, secret-store or discovery call.
+
+use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+
+use async_channel::{Receiver, Sender};
+use fluxmail_proto::{
+    Account, AccountId, AccountSync, Event, Failure, FailureKind, MailboxId, MessageBody,
+    MessageId, SyncState,
+};
+
+use crate::idle::IdleStop;
+use crate::{
+    Connector, Discovery, EngineOptions, Error, MailSession, MessageLocation, Secrets, Services,
+    Storage, worker,
+};
+
+pub(crate) struct Shared {
+    storage: Mutex<Box<dyn Storage>>,
+    subscribers: Mutex<Vec<Sender<Event>>>,
+    pub(crate) secrets: Box<dyn Secrets>,
+    pub(crate) connector: Box<dyn Connector>,
+    pub(crate) discovery: Box<dyn Discovery>,
+    pub(crate) options: EngineOptions,
+    /// Where each account with a started worker stands. Accounts without
+    /// settings have no entry.
+    states: Mutex<HashMap<AccountId, SyncState>>,
+    workers: Mutex<HashMap<AccountId, Worker>>,
+    /// Held across a whole account configuration (login check, password,
+    /// settings), which spans network and secret-store calls the storage
+    /// lock must not.
+    configure: Mutex<()>,
+}
+
+/// What the engine asks of an account's sync worker thread.
+pub(crate) enum Control {
+    /// Sync now.
+    Sync,
+    /// Send the flags changed here to the server, and nothing else: no
+    /// folder listing, no sync.
+    PushFlags,
+    /// Send the flags changed here, then sync this one mailbox, without
+    /// listing the folders.
+    SyncMailbox(MailboxId),
+    /// The account's settings or password changed: log in again, then sync.
+    Reconnect,
+    /// Fetch a message from the server, keep it, answer with its content.
+    FetchBody(FetchBody),
+    /// Log out and end the thread.
+    Stop,
+}
+
+pub(crate) struct FetchBody {
+    pub(crate) id: MessageId,
+    pub(crate) location: MessageLocation,
+    pub(crate) reply: mpsc::Sender<Result<MessageBody, Error>>,
+}
+
+/// What the engine and one worker thread tell each other without a message.
+#[derive(Default)]
+pub(crate) struct Signals {
+    /// The account was removed or the engine dropped: the worker stores and
+    /// announces nothing more. Set while holding the storage lock, read
+    /// after taking it, so no change of a stopped worker lands after the
+    /// stop.
+    stopped: AtomicBool,
+    /// A [`Control::Sync`] waits in the worker's inbox that no round has
+    /// answered yet; further requests need not queue another.
+    sync_queued: AtomicBool,
+    /// A [`Control::PushFlags`] waits that no push has answered yet.
+    push_queued: AtomicBool,
+    /// The mailboxes with a [`Control::SyncMailbox`] waiting that no round
+    /// has taken up yet.
+    mailboxes_queued: Mutex<Vec<MailboxId>>,
+    /// The account's IDLE listener, while it has one.
+    idler: Mutex<Option<Arc<IdleStop>>>,
+}
+
+impl Signals {
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Ends the account's worker and its IDLE listener.
+    pub(crate) fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.clear_idler();
+    }
+
+    /// Called as a full round starts: later requests queue again. A full
+    /// round takes every mailbox up, so the mailboxes waiting need no sync
+    /// of their own and later requests for them queue again too.
+    pub(crate) fn round_started(&self) {
+        self.sync_queued.store(false, Ordering::Release);
+        self.mailboxes_queued().clear();
+    }
+
+    /// Called before the flags changed here are read: a change after that
+    /// queues another push.
+    pub(crate) fn push_started(&self) {
+        self.push_queued.store(false, Ordering::Release);
+    }
+
+    /// Called as a round takes `mailbox` up, before it looks at the server:
+    /// a later request queues another sync of it.
+    pub(crate) fn mailbox_started(&self, mailbox: MailboxId) {
+        self.mailboxes_queued().retain(|queued| *queued != mailbox);
+    }
+
+    /// Whether a request to sync `mailbox` has to be sent, the mailbox
+    /// having no earlier one waiting.
+    fn queue_mailbox(&self, mailbox: MailboxId) -> bool {
+        let mut queued = self.mailboxes_queued();
+        if queued.contains(&mailbox) {
+            return false;
+        }
+        queued.push(mailbox);
+        true
+    }
+
+    // The queue stays valid whatever panicked while it was held.
+    fn mailboxes_queued(&self) -> MutexGuard<'_, Vec<MailboxId>> {
+        self.mailboxes_queued
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn idler(&self) -> MutexGuard<'_, Option<Arc<IdleStop>>> {
+        self.idler.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Makes `idler` the account's listener, ending an earlier one. One
+    /// registered after the account stopped ends at once.
+    pub(crate) fn set_idler(&self, idler: Arc<IdleStop>) {
+        let replaced = self.idler().replace(Arc::clone(&idler));
+        if let Some(replaced) = replaced {
+            replaced.stop();
+        }
+        // `stop` sets the flag before it looks for the listener, so one of
+        // the two sees the other.
+        if self.is_stopped() {
+            idler.stop();
+        }
+    }
+
+    /// Ends the account's listener, if it has one.
+    pub(crate) fn clear_idler(&self) {
+        let idler = self.idler().take();
+        if let Some(idler) = idler {
+            idler.stop();
+        }
+    }
+}
+
+struct Worker {
+    control: mpsc::Sender<Control>,
+    signals: Arc<Signals>,
+}
+
+impl Worker {
+    /// `false` when the thread has ended.
+    fn send(&self, control: Control) -> bool {
+        self.control.send(control).is_ok()
+    }
+
+    /// Asks for a sync unless one is already queued; `false` when the
+    /// thread has ended.
+    fn wake(&self) -> bool {
+        self.signals.sync_queued.swap(true, Ordering::AcqRel) || self.send(Control::Sync)
+    }
+
+    /// Asks for a push of the changed flags unless one is already queued;
+    /// `false` when the thread has ended.
+    fn push(&self) -> bool {
+        self.signals.push_queued.swap(true, Ordering::AcqRel) || self.send(Control::PushFlags)
+    }
+
+    /// Asks for a sync of `mailbox` unless one is already queued; `false`
+    /// when the thread has ended.
+    fn sync_mailbox(&self, mailbox: MailboxId) -> bool {
+        !self.signals.queue_mailbox(mailbox) || self.send(Control::SyncMailbox(mailbox))
+    }
+
+    fn stop(&self) {
+        self.signals.stop();
+        self.send(Control::Stop);
+    }
+}
+
+impl Shared {
+    pub(crate) fn new(services: Services, options: EngineOptions) -> Self {
+        Self {
+            storage: Mutex::new(services.storage),
+            subscribers: Mutex::new(Vec::new()),
+            secrets: services.secrets,
+            connector: services.connector,
+            discovery: services.discovery,
+            options,
+            states: Mutex::new(HashMap::new()),
+            workers: Mutex::new(HashMap::new()),
+            configure: Mutex::new(()),
+        }
+    }
+
+    /// Takes the storage. Whoever applies a change publishes its events
+    /// through the guard before releasing it, so subscribers receive events
+    /// in the order the changes were applied.
+    pub(crate) fn lock(&self) -> Result<Locked<'_>, Error> {
+        let storage = self.storage.lock().map_err(|_| Error::Poisoned)?;
+        Ok(Locked {
+            storage,
+            shared: self,
+        })
+    }
+
+    pub(crate) fn subscribe(&self) -> Receiver<Event> {
+        let (sender, receiver) = async_channel::unbounded();
+        self.subscribers().push(sender);
+        receiver
+    }
+
+    pub(crate) fn subscriber_count(&self) -> usize {
+        self.subscribers().len()
+    }
+
+    // A sender list stays valid whatever panicked while it was held, so a
+    // poisoned lock is recovered rather than reported. So are the worker
+    // and state maps.
+    fn subscribers(&self) -> MutexGuard<'_, Vec<Sender<Event>>> {
+        self.subscribers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn states(&self) -> MutexGuard<'_, HashMap<AccountId, SyncState>> {
+        self.states.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn workers(&self) -> MutexGuard<'_, HashMap<AccountId, Worker>> {
+        self.workers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Serializes account configurations: hold the guard for the whole
+    /// configuration, before taking the storage.
+    pub(crate) fn serialize_configure(&self) -> MutexGuard<'_, ()> {
+        self.configure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sends `event` to every subscriber: a copy to each but the last, the
+    /// event itself to the last.
+    fn publish(&self, event: Event) {
+        let mut subscribers = self.subscribers();
+        let mut remaining = subscribers.len();
+        let mut event = Some(event);
+        // An unbounded channel only refuses an event once its receiver is
+        // gone: that subscriber is dropped.
+        subscribers.retain(|subscriber| {
+            remaining = remaining.saturating_sub(1);
+            let next = if remaining == 0 {
+                event.take()
+            } else {
+                event.clone()
+            };
+            next.is_some_and(|event| subscriber.try_send(event).is_ok())
+        });
+    }
+
+    /// Records and announces the account's new sync state, unless it is the
+    /// state already recorded or the worker `signals` belong to was stopped.
+    pub(crate) fn set_state(&self, account: AccountId, state: SyncState, signals: &Signals) {
+        let mut states = self.states();
+        if signals.is_stopped() || states.get(&account) == Some(&state) {
+            return;
+        }
+        states.insert(account, state.clone());
+        self.publish(Event::sync_state(account, state));
+    }
+
+    /// The sync state of each of `accounts`, in order.
+    pub(crate) fn sync_states(&self, accounts: &[Account]) -> Vec<AccountSync> {
+        let states = self.states();
+        accounts
+            .iter()
+            .map(|account| {
+                let state = if account.settings.is_none() {
+                    SyncState::NotConfigured
+                } else {
+                    states.get(&account.id).cloned().unwrap_or_else(|| {
+                        SyncState::Failed(Failure::new(
+                            FailureKind::Unavailable,
+                            "synchronization has not started",
+                        ))
+                    })
+                };
+                AccountSync {
+                    account: account.id,
+                    state,
+                }
+            })
+            .collect()
+    }
+
+    /// Starts a worker thread for an account that has none.
+    pub(crate) fn start_worker(self: &Arc<Self>, account: AccountId) {
+        let mut workers = self.workers();
+        self.spawn(&mut workers, account);
+    }
+
+    /// Has the account sync now: wakes its worker, or starts one when none
+    /// runs.
+    pub(crate) fn wake(self: &Arc<Self>, account: AccountId) {
+        let mut workers = self.workers();
+        if workers.get(&account).is_some_and(Worker::wake) {
+            return;
+        }
+        self.spawn(&mut workers, account);
+    }
+
+    /// Has the account's worker send the flags changed here to the server,
+    /// without syncing: wakes its worker, or starts one (which syncs, and
+    /// so pushes) when none runs.
+    pub(crate) fn push_flags(self: &Arc<Self>, account: AccountId) {
+        let mut workers = self.workers();
+        if workers.get(&account).is_some_and(Worker::push) {
+            return;
+        }
+        self.spawn(&mut workers, account);
+    }
+
+    /// Has the account's worker sync `mailbox`, if it has a worker.
+    pub(crate) fn request_mailbox(&self, account: AccountId, mailbox: MailboxId) -> bool {
+        self.workers()
+            .get(&account)
+            .is_some_and(|worker| worker.sync_mailbox(mailbox))
+    }
+
+    /// Has the account's worker log in again with what is now stored, or
+    /// starts one when none runs.
+    pub(crate) fn reconnect(self: &Arc<Self>, account: AccountId) {
+        let mut workers = self.workers();
+        if workers
+            .get(&account)
+            .is_some_and(|worker| worker.send(Control::Reconnect))
+        {
+            return;
+        }
+        self.spawn(&mut workers, account);
+    }
+
+    /// Hands `control` to the account's worker; `false` when it has none.
+    pub(crate) fn send(&self, account: AccountId, control: Control) -> bool {
+        self.workers()
+            .get(&account)
+            .is_some_and(|worker| worker.send(control))
+    }
+
+    /// Ends the account's worker and forgets its state. Call with the
+    /// storage locked, before announcing the account's removal.
+    pub(crate) fn stop_worker(&self, account: AccountId) {
+        if let Some(worker) = self.workers().remove(&account) {
+            worker.stop();
+        }
+        self.states().remove(&account);
+    }
+
+    /// Ends every worker without waiting for them.
+    pub(crate) fn stop_all(&self) {
+        let workers = std::mem::take(&mut *self.workers());
+        for worker in workers.into_values() {
+            worker.stop();
+        }
+    }
+
+    fn spawn(self: &Arc<Self>, workers: &mut HashMap<AccountId, Worker>, account: AccountId) {
+        let signals = Arc::new(Signals::default());
+        let (control, inbox) = mpsc::channel();
+        self.set_state(account, SyncState::Syncing, &signals);
+        let shared = Arc::clone(self);
+        let thread_signals = Arc::clone(&signals);
+        let spawned = thread::Builder::new()
+            .name(format!("fluxmail-sync-{account}"))
+            .spawn(move || worker::run(&shared, account, &inbox, &thread_signals));
+        match spawned {
+            Ok(_detached) => {
+                if let Some(replaced) = workers.insert(account, Worker { control, signals }) {
+                    replaced.signals.stop();
+                }
+            }
+            Err(error) => {
+                log::error!("cannot start the sync thread of account {account}: {error}");
+                self.set_state(
+                    account,
+                    SyncState::Failed(Failure::new(
+                        FailureKind::Internal,
+                        format!("cannot start the sync thread: {error}"),
+                    )),
+                    &signals,
+                );
+            }
+        }
+    }
+
+    /// Registers a worker whose inbox the test reads, in place of a thread.
+    #[cfg(test)]
+    pub(crate) fn attach_worker(
+        &self,
+        account: AccountId,
+    ) -> (mpsc::Receiver<Control>, Arc<Signals>) {
+        let signals = Arc::new(Signals::default());
+        let (control, inbox) = mpsc::channel();
+        self.workers().insert(
+            account,
+            Worker {
+                control,
+                signals: Arc::clone(&signals),
+            },
+        );
+        (inbox, signals)
+    }
+}
+
+/// Exclusive use of the storage, with the means to announce what changed.
+pub(crate) struct Locked<'a> {
+    storage: MutexGuard<'a, Box<dyn Storage>>,
+    shared: &'a Shared,
+}
+
+impl Locked<'_> {
+    pub(crate) fn publish(&self, event: Event) {
+        self.shared.publish(event);
+    }
+}
+
+impl Deref for Locked<'_> {
+    type Target = dyn Storage;
+
+    fn deref(&self) -> &Self::Target {
+        &**self.storage
+    }
+}
+
+impl DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut **self.storage
+    }
+}
+
+/// One account's view of the shared state while its worker runs.
+pub(crate) struct Ctx<'a> {
+    pub(crate) shared: &'a Shared,
+    pub(crate) account: AccountId,
+    pub(crate) signals: &'a Signals,
+}
+
+impl<'a> Ctx<'a> {
+    /// Takes the storage; refused once the account was stopped, so a
+    /// worker never changes anything after its account's removal.
+    pub(crate) fn lock(&self) -> Result<Locked<'a>, Error> {
+        let locked = self.shared.lock()?;
+        if self.signals.is_stopped() {
+            return Err(Error::SyncStopped);
+        }
+        Ok(locked)
+    }
+
+    /// Logs in with the account's stored settings and password.
+    pub(crate) fn connect(&self) -> Result<Box<dyn MailSession>, Error> {
+        let id = self.account;
+        let account = self
+            .lock()?
+            .account(id)?
+            .ok_or(Error::AccountNotFound(id))?;
+        let settings = account.settings.ok_or(Error::AccountNotConfigured(id))?;
+        let password = self
+            .shared
+            .secrets
+            .password(id)?
+            .ok_or(Error::PasswordMissing(id))?;
+        Ok(self
+            .shared
+            .connector
+            .connect(&settings.incoming, &settings.username, &password)?)
+    }
+}
+
+#[cfg(test)]
+mod tests;

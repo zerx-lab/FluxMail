@@ -1,0 +1,940 @@
+use async_channel::Receiver;
+use fluxmail_proto::{AccountId, Mailbox, MailboxRole, MessageId, MessageSummary};
+
+use super::*;
+use crate::shared::{Shared, Signals};
+use crate::testing::{Call, Fixture, PASSWORD, manual_sync, person, seen, settings, unseen};
+use crate::{Connector, Storage};
+
+/// An account and its server, synced by hand: no worker thread, no timing.
+struct Rig {
+    fx: Fixture,
+    shared: Shared,
+    signals: Signals,
+    session: Box<dyn MailSession>,
+    account: AccountId,
+    events: Receiver<Event>,
+}
+
+impl Rig {
+    fn new(sync_window: u32) -> Self {
+        let fx = Fixture::new();
+        let account = fx.configured_account("ada@example.com").id;
+        let shared = Shared::new(fx.services(), manual_sync(sync_window));
+        let session = fx
+            .server
+            .connector()
+            .connect(&settings().incoming, "ada@example.com", PASSWORD)
+            .unwrap();
+        let events = shared.subscribe();
+        Self {
+            fx,
+            shared,
+            signals: Signals::default(),
+            session,
+            account,
+            events,
+        }
+    }
+
+    fn sync(&mut self) -> Result<(), Error> {
+        self.run(&Scope::Full { flag_check: false })
+    }
+
+    /// A round that also compares the flags of mailboxes whose status did
+    /// not change.
+    fn sync_checking_flags(&mut self) -> Result<(), Error> {
+        self.run(&Scope::Full { flag_check: true })
+    }
+
+    fn sync_only(&mut self, mailboxes: &[&str]) -> Result<(), Error> {
+        let ids = mailboxes.iter().map(|name| self.mailbox(name).id).collect();
+        self.run(&Scope::Only(ids))
+    }
+
+    fn run(&mut self, scope: &Scope) -> Result<(), Error> {
+        self.run_between(scope, &mut |_| ControlFlow::Continue(()))
+    }
+
+    fn run_between(&mut self, scope: &Scope, between: &mut Between<'_>) -> Result<(), Error> {
+        let ctx = Ctx {
+            shared: &self.shared,
+            account: self.account,
+            signals: &self.signals,
+        };
+        sync_account(&ctx, self.session.as_mut(), scope, between)
+    }
+
+    /// What the storage recorded of the mailbox's status.
+    fn status_of(&self, name: &str) -> MailboxStatus {
+        self.fx
+            .storage
+            .mailboxes(Some(self.account))
+            .unwrap()
+            .into_iter()
+            .find(|stored| stored.mailbox.name() == name)
+            .and_then(|stored| stored.status)
+            .unwrap_or_else(|| panic!("no stored status of {name}"))
+    }
+
+    /// The events since the last call.
+    fn events(&self) -> Vec<Event> {
+        std::iter::from_fn(|| self.events.try_recv().ok()).collect()
+    }
+
+    fn mailbox(&self, name: &str) -> Mailbox {
+        self.fx
+            .storage
+            .mailbox_list(self.account)
+            .into_iter()
+            .find(|mailbox| mailbox.name() == name)
+            .unwrap_or_else(|| panic!("no stored mailbox {name}"))
+    }
+
+    /// The subjects stored for the mailbox, newest first.
+    fn subjects(&self, name: &str) -> Vec<String> {
+        self.fx
+            .storage
+            .listing(self.mailbox(name).id)
+            .into_iter()
+            .map(|message| message.subject)
+            .collect()
+    }
+
+    fn message(&self, mailbox: &str, subject: &str) -> MessageSummary {
+        self.fx
+            .storage
+            .listing(self.mailbox(mailbox).id)
+            .into_iter()
+            .find(|message| message.subject == subject)
+            .unwrap_or_else(|| panic!("no stored message {subject}"))
+    }
+}
+
+fn upserted(events: &[Event]) -> Vec<MessageSummary> {
+    events
+        .iter()
+        .flat_map(|event| match event {
+            Event::MessagesUpserted(messages) => messages.clone(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+fn removed(events: &[Event]) -> Vec<MessageId> {
+    events
+        .iter()
+        .flat_map(|event| match event {
+            Event::MessagesRemoved { ids } => ids.clone(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+fn subjects_of(messages: &[MessageSummary]) -> Vec<&str> {
+    messages
+        .iter()
+        .map(|message| message.subject.as_str())
+        .collect()
+}
+
+fn inbox_with(rig: &Rig, subjects: &[&str]) {
+    rig.fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    for subject in subjects {
+        rig.fx.server.deliver("INBOX", subject, unseen());
+    }
+}
+
+#[test]
+fn the_first_sync_stores_the_newest_window_and_the_servers_counts() {
+    let mut rig = Rig::new(3);
+    inbox_with(&rig, &["m1", "m2", "m3", "m4", "m5"]);
+    rig.fx.server.set_flags("INBOX", 1, seen());
+
+    rig.sync().unwrap();
+
+    assert_eq!(rig.subjects("INBOX"), ["m5", "m4", "m3"]);
+    let events = rig.events();
+    assert_eq!(events.len(), 2, "{events:?}");
+    let arrived = upserted(&events);
+    assert_eq!(subjects_of(&arrived), ["m3", "m4", "m5"]);
+    let first = arrived.first().unwrap();
+    assert_eq!(first.date, 1_764_583_380);
+    assert_eq!(
+        first.from,
+        Some(person(Some("Sender 3"), "sender3@example.org"))
+    );
+    assert_eq!(first.to, vec![person(Some("Ada"), "ada@example.com")]);
+    assert_eq!(first.account, rig.account);
+    assert_eq!(first.preview, None);
+    let Some(Event::MailboxesChanged { account, mailboxes }) = events.last() else {
+        panic!("the round ends with the mailboxes: {events:?}");
+    };
+    assert_eq!(*account, rig.account);
+    let [inbox] = mailboxes.as_slice() else {
+        panic!("one mailbox: {mailboxes:?}");
+    };
+    assert_eq!(inbox.role, MailboxRole::Inbox);
+    assert_eq!(inbox.path, ["INBOX"]);
+    assert_eq!((inbox.total, inbox.unread), (5, 4));
+}
+
+#[test]
+fn later_syncs_fetch_everything_that_arrived_since() {
+    let mut rig = Rig::new(3);
+    inbox_with(&rig, &["m1", "m2", "m3"]);
+    rig.sync().unwrap();
+    let before = rig.message("INBOX", "m3").id;
+    rig.events();
+
+    // More than the window arrives: none of it may be skipped.
+    for subject in ["m4", "m5", "m6", "m7", "m8"] {
+        rig.fx.server.deliver("INBOX", subject, unseen());
+    }
+    rig.sync().unwrap();
+
+    let events = rig.events();
+    assert_eq!(
+        subjects_of(&upserted(&events)),
+        ["m4", "m5", "m6", "m7", "m8"]
+    );
+    assert_eq!(rig.subjects("INBOX").len(), 8);
+    assert_eq!(
+        rig.message("INBOX", "m3").id,
+        before,
+        "stored messages keep their ids"
+    );
+    assert_eq!(rig.mailbox("INBOX").total, 8);
+
+    rig.sync().unwrap();
+    assert!(
+        upserted(&rig.events()).is_empty(),
+        "nothing arrived, nothing to announce"
+    );
+}
+
+#[test]
+fn messages_expunged_on_the_server_are_deleted() {
+    let mut rig = Rig::new(10);
+    inbox_with(&rig, &["m1", "m2", "m3", "m4"]);
+    rig.sync().unwrap();
+    let doomed = rig.message("INBOX", "m2").id;
+    rig.events();
+
+    rig.fx.server.expunge("INBOX", 2);
+    rig.sync().unwrap();
+
+    let events = rig.events();
+    assert_eq!(removed(&events), [doomed]);
+    assert!(upserted(&events).is_empty());
+    assert_eq!(rig.subjects("INBOX"), ["m4", "m3", "m1"]);
+    assert_eq!(rig.mailbox("INBOX").total, 3);
+}
+
+#[test]
+fn flags_changed_on_the_server_replace_the_stored_ones() {
+    let mut rig = Rig::new(10);
+    inbox_with(&rig, &["m1", "m2"]);
+    rig.sync().unwrap();
+    assert_eq!(rig.mailbox("INBOX").unread, 2);
+    rig.events();
+
+    rig.fx.server.set_flags("INBOX", 2, seen());
+    rig.sync().unwrap();
+
+    let events = rig.events();
+    let changed = upserted(&events);
+    assert_eq!(subjects_of(&changed), ["m2"]);
+    assert!(changed.first().unwrap().flags.seen);
+    assert!(rig.message("INBOX", "m2").flags.seen);
+    assert!(!rig.message("INBOX", "m1").flags.seen);
+    assert_eq!(rig.mailbox("INBOX").unread, 1);
+}
+
+#[test]
+fn flags_changed_here_reach_the_server_before_it_can_overwrite_them() {
+    let mut rig = Rig::new(10);
+    inbox_with(&rig, &["m1", "m2"]);
+    rig.sync().unwrap();
+    rig.events();
+
+    // The person reads m2 here; meanwhile the server flags m1.
+    let read = rig.message("INBOX", "m2");
+    rig.fx
+        .storage
+        .clone()
+        .set_flags(&[(read.id, seen())], true)
+        .unwrap();
+    rig.fx.server.set_flags(
+        "INBOX",
+        1,
+        fluxmail_proto::MessageFlags {
+            flagged: true,
+            ..unseen()
+        },
+    );
+
+    rig.sync().unwrap();
+
+    assert_eq!(rig.fx.server.pushed(), [("INBOX".to_owned(), 2, seen())]);
+    assert_eq!(rig.fx.server.flags_of("INBOX", 2), Some(seen()));
+    assert!(
+        rig.message("INBOX", "m2").flags.seen,
+        "the server did not undo the read"
+    );
+    assert!(
+        rig.message("INBOX", "m1").flags.flagged,
+        "the server's change came in"
+    );
+    assert!(rig.fx.storage.dirty_ids(rig.account).is_empty());
+    let changed = upserted(&rig.events());
+    assert_eq!(
+        subjects_of(&changed),
+        ["m1"],
+        "m2 never changed, so it is not announced"
+    );
+}
+
+#[test]
+fn a_new_uid_validity_replaces_everything_stored() {
+    let mut rig = Rig::new(10);
+    inbox_with(&rig, &["old1", "old2", "old3"]);
+    rig.sync().unwrap();
+    let old_ids: Vec<_> = ["old1", "old2", "old3"]
+        .iter()
+        .map(|subject| rig.message("INBOX", subject).id)
+        .collect();
+    rig.events();
+
+    rig.fx.server.renumber("INBOX", 2);
+    rig.fx.server.deliver("INBOX", "new1", unseen());
+    rig.fx.server.deliver("INBOX", "new2", unseen());
+    rig.sync().unwrap();
+
+    let events = rig.events();
+    let mut gone = removed(&events);
+    gone.sort();
+    assert_eq!(gone, old_ids);
+    let removal = events
+        .iter()
+        .position(|event| matches!(event, Event::MessagesRemoved { .. }))
+        .unwrap();
+    let arrival = events
+        .iter()
+        .position(|event| matches!(event, Event::MessagesUpserted(_)))
+        .unwrap();
+    assert!(
+        removal < arrival,
+        "stale messages go before the new ones come: {events:?}"
+    );
+    assert_eq!(rig.subjects("INBOX"), ["new2", "new1"]);
+    assert!(rig.message("INBOX", "new1").id > *old_ids.last().unwrap());
+    assert_eq!(rig.mailbox("INBOX").total, 2);
+
+    // The new validity is remembered: the next round is incremental again.
+    rig.fx.server.deliver("INBOX", "new3", unseen());
+    rig.sync().unwrap();
+    assert_eq!(subjects_of(&upserted(&rig.events())), ["new3"]);
+}
+
+#[test]
+fn flags_changed_here_are_not_sent_to_a_mailbox_the_server_renumbered() {
+    let mut rig = Rig::new(10);
+    inbox_with(&rig, &["old1", "old2"]);
+    rig.fx.server.add_mailbox("Receipts", None);
+    rig.fx.server.deliver("Receipts", "r1", unseen());
+    // The session ends this round on Receipts: the push selects the inbox
+    // again and learns its UIDVALIDITY.
+    rig.sync().unwrap();
+    let read = rig.message("INBOX", "old2");
+    rig.fx
+        .storage
+        .clone()
+        .set_flags(&[(read.id, seen())], true)
+        .unwrap();
+    rig.fx.server.renumber("INBOX", 2);
+    rig.fx.server.deliver("INBOX", "new1", unseen());
+    rig.fx.server.deliver("INBOX", "new2", unseen());
+    rig.fx.server.clear_calls();
+
+    rig.sync().unwrap();
+
+    assert!(
+        rig.fx.server.pushed().is_empty(),
+        "uid 2 is another message since the renumbering: {:?}",
+        rig.fx.server.pushed()
+    );
+    assert_eq!(rig.fx.server.flags_of("INBOX", 2), Some(unseen()));
+    assert!(
+        rig.fx.storage.dirty_ids(rig.account).is_empty(),
+        "the stale change went with the stale messages"
+    );
+    assert_eq!(rig.subjects("INBOX"), ["new2", "new1"]);
+}
+
+#[test]
+fn mailboxes_gone_from_the_server_are_deleted_with_their_messages() {
+    let mut rig = Rig::new(10);
+    inbox_with(&rig, &["keep"]);
+    rig.fx.server.add_mailbox("Old", None);
+    rig.fx.server.deliver("Old", "a", unseen());
+    rig.fx.server.deliver("Old", "b", unseen());
+    rig.sync().unwrap();
+    let doomed: Vec<_> = ["a", "b"]
+        .iter()
+        .map(|subject| rig.message("Old", subject).id)
+        .collect();
+    rig.events();
+
+    rig.fx.server.remove_mailbox("Old");
+    rig.sync().unwrap();
+
+    let events = rig.events();
+    let mut gone = removed(&events);
+    gone.sort();
+    assert_eq!(gone, doomed);
+    let Some(Event::MailboxesChanged { mailboxes, .. }) = events.last() else {
+        panic!("the round ends with the mailboxes: {events:?}");
+    };
+    assert_eq!(mailboxes.len(), 1);
+    assert_eq!(rig.fx.storage.mailbox_list(rig.account).len(), 1);
+    assert_eq!(rig.subjects("INBOX"), ["keep"]);
+}
+
+#[test]
+fn roles_come_from_the_server_else_from_the_folder_name() {
+    let mut rig = Rig::new(10);
+    let server = &rig.fx.server;
+    server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    server.add_container("[Gmail]");
+    // An attribute wins over a name that says otherwise.
+    server.add_mailbox("[Gmail]/Spam", Some(MailboxRole::Junk));
+    server.add_mailbox("Archive", Some(MailboxRole::Trash));
+    server.add_mailbox("Sent Items", None);
+    server.add_mailbox("草稿箱", None);
+    server.add_mailbox("已发送", None);
+    server.add_mailbox("INBOX/deleted messages", None);
+    server.add_mailbox("Receipts", None);
+
+    rig.sync().unwrap();
+
+    let roles: Vec<_> = rig
+        .fx
+        .storage
+        .mailbox_list(rig.account)
+        .into_iter()
+        .map(|mailbox| (mailbox.path.join("/"), mailbox.role))
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            ("INBOX", MailboxRole::Inbox),
+            ("[Gmail]", MailboxRole::Other),
+            ("[Gmail]/Spam", MailboxRole::Junk),
+            ("Archive", MailboxRole::Trash),
+            ("Sent Items", MailboxRole::Sent),
+            ("草稿箱", MailboxRole::Drafts),
+            ("已发送", MailboxRole::Sent),
+            ("INBOX/deleted messages", MailboxRole::Trash),
+            ("Receipts", MailboxRole::Other),
+        ]
+        .map(|(path, role)| (path.to_owned(), role))
+    );
+    assert!(
+        !rig.fx.server.selected().contains(&"[Gmail]".to_owned()),
+        "a folder that only holds others cannot be selected"
+    );
+}
+
+#[test]
+fn a_name_the_server_lists_twice_is_one_mailbox_and_shifts_none_after_it() {
+    let mut rig = Rig::new(10);
+    inbox_with(&rig, &["m1"]);
+    // The inbox again, then a folder that cannot be selected, then a
+    // mailbox: paired by position, each would take its predecessor's
+    // listing.
+    rig.fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    rig.fx.server.add_container("Folders");
+    rig.fx.server.add_mailbox("Receipts", None);
+    rig.fx.server.deliver("Receipts", "r1", unseen());
+
+    rig.sync().unwrap();
+
+    let paths: Vec<_> = rig
+        .fx
+        .storage
+        .mailbox_list(rig.account)
+        .into_iter()
+        .map(|mailbox| mailbox.path.join("/"))
+        .collect();
+    assert_eq!(paths, ["INBOX", "Folders", "Receipts"]);
+    assert_eq!(rig.subjects("INBOX"), ["m1"]);
+    assert_eq!(rig.subjects("Receipts"), ["r1"]);
+    assert_eq!(rig.fx.server.selected(), ["INBOX", "Receipts"]);
+}
+
+#[test]
+fn a_mailbox_the_server_refuses_does_not_stop_the_others() {
+    let mut rig = Rig::new(10);
+    inbox_with(&rig, &["first"]);
+    rig.fx.server.add_mailbox("Broken", None);
+    rig.fx.server.add_mailbox("Later", None);
+    rig.fx.server.deliver("Later", "after", unseen());
+    rig.fx.server.refuse_select("Broken");
+
+    let error = rig.sync().unwrap_err();
+
+    assert!(
+        matches!(&error, Error::Remote(remote) if remote.kind == RemoteErrorKind::Protocol),
+        "{error:?}"
+    );
+    assert_eq!(rig.subjects("INBOX"), ["first"]);
+    assert_eq!(rig.subjects("Later"), ["after"]);
+    assert!(
+        matches!(rig.events().last(), Some(Event::MailboxesChanged { .. })),
+        "what was synced is announced"
+    );
+}
+
+#[test]
+fn an_unreachable_server_ends_the_round_and_changes_nothing() {
+    let mut rig = Rig::new(10);
+    inbox_with(&rig, &["m1"]);
+    rig.sync().unwrap();
+    rig.events();
+
+    rig.fx.server.deliver("INBOX", "m2", unseen());
+    rig.fx.server.set_unreachable(true);
+    let error = rig.sync().unwrap_err();
+
+    assert!(
+        matches!(&error, Error::Remote(remote) if remote.kind == RemoteErrorKind::Unreachable),
+        "{error:?}"
+    );
+    assert!(rig.events().is_empty());
+    assert_eq!(rig.subjects("INBOX"), ["m1"]);
+}
+
+#[test]
+fn a_round_that_fails_midway_still_announces_the_mailboxes_it_stored() {
+    let mut rig = Rig::new(10);
+    inbox_with(&rig, &["m1"]);
+    rig.fx.server.break_after_listing();
+
+    let error = rig.sync().unwrap_err();
+
+    assert!(matches!(&error, Error::Remote(_)), "{error:?}");
+    let events = rig.events();
+    let [Event::MailboxesChanged { mailboxes, .. }] = events.as_slice() else {
+        panic!("the mailbox list went out: {events:?}");
+    };
+    assert_eq!(mailboxes.len(), 1);
+}
+
+#[test]
+fn an_empty_listing_is_a_failed_answer_not_a_reason_to_delete() {
+    let mut rig = Rig::new(10);
+    inbox_with(&rig, &["m1"]);
+    rig.sync().unwrap();
+    rig.events();
+
+    rig.fx.server.remove_mailbox("INBOX");
+    let error = rig.sync().unwrap_err();
+
+    assert!(
+        matches!(&error, Error::Remote(remote) if remote.kind == RemoteErrorKind::Protocol),
+        "{error:?}"
+    );
+    assert_eq!(rig.subjects("INBOX"), ["m1"]);
+    assert!(rig.events().is_empty());
+}
+
+#[test]
+fn a_stopped_account_stores_and_announces_nothing() {
+    let mut rig = Rig::new(10);
+    inbox_with(&rig, &["m1"]);
+    rig.signals.stop();
+
+    let error = rig.sync().unwrap_err();
+
+    assert!(matches!(error, Error::SyncStopped), "{error:?}");
+    assert!(rig.fx.storage.mailbox_list(rig.account).is_empty());
+    assert!(rig.events().is_empty());
+}
+
+/// Every combination of what a server may offer for telling a mailbox
+/// changed: (LIST-STATUS, CONDSTORE).
+const SERVERS: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)];
+
+fn flagged() -> MessageFlags {
+    MessageFlags {
+        flagged: true,
+        ..unseen()
+    }
+}
+
+/// An account with an inbox of `m1` and `m2` and a folder `Receipts` of
+/// `r1`, synced once; what that round said and did is forgotten.
+fn settled(list_status: bool, condstore: bool) -> Rig {
+    let mut rig = Rig::new(10);
+    rig.fx.server.set_list_status(list_status);
+    rig.fx.server.set_condstore(condstore);
+    inbox_with(&rig, &["m1", "m2"]);
+    rig.fx.server.add_mailbox("Receipts", None);
+    rig.fx.server.deliver("Receipts", "r1", unseen());
+    rig.sync().unwrap();
+    rig.events();
+    rig.fx.server.clear_calls();
+    rig
+}
+
+fn count(calls: &[Call], wanted: impl Fn(&Call) -> bool) -> usize {
+    calls.iter().filter(|call| wanted(call)).count()
+}
+
+#[test]
+fn mailboxes_whose_status_did_not_change_cost_no_selection_and_no_write() {
+    for (list_status, condstore) in SERVERS {
+        let mut rig = settled(list_status, condstore);
+        let writes = rig.fx.storage.writes();
+
+        rig.sync().unwrap();
+
+        let calls = rig.fx.server.calls();
+        let server = format!("LIST-STATUS {list_status}, CONDSTORE {condstore}: {calls:?}");
+        // Without LIST-STATUS each mailbox's status is asked for; with it
+        // the listing carries them.
+        let statuses = count(&calls, |call| matches!(call, Call::Status(_)));
+        assert_eq!(statuses, if list_status { 0 } else { 2 }, "{server}");
+        assert_eq!(
+            calls.len(),
+            1 + statuses,
+            "the listing and the statuses, nothing else: {server}"
+        );
+        assert!(
+            rig.events().is_empty(),
+            "nothing changed, nothing announced: {server}"
+        );
+        assert_eq!(rig.fx.storage.writes(), writes, "{server}");
+    }
+}
+
+#[test]
+fn only_the_mailbox_that_changed_is_selected() {
+    for (list_status, condstore) in SERVERS {
+        let mut rig = settled(list_status, condstore);
+        rig.fx.server.deliver("Receipts", "r2", unseen());
+
+        rig.sync().unwrap();
+
+        let server = format!("LIST-STATUS {list_status}, CONDSTORE {condstore}");
+        assert_eq!(rig.fx.server.selected(), ["Receipts"], "{server}");
+        let events = rig.events();
+        assert_eq!(subjects_of(&upserted(&events)), ["r2"], "{server}");
+        let Some(Event::MailboxesChanged { mailboxes, .. }) = events.last() else {
+            panic!("the new count is announced: {events:?}");
+        };
+        let totals: Vec<_> = mailboxes
+            .iter()
+            .map(|mailbox| (mailbox.name(), mailbox.total))
+            .collect();
+        assert_eq!(totals, [("INBOX", 2), ("Receipts", 2)], "{server}");
+    }
+}
+
+#[test]
+fn without_condstore_a_flag_only_change_waits_for_the_flag_check_round() {
+    for list_status in [false, true] {
+        let mut rig = settled(list_status, false);
+        // `\Flagged` moves no count and no uid: no status shows it.
+        rig.fx.server.set_flags("INBOX", 1, flagged());
+
+        rig.sync().unwrap();
+
+        assert!(
+            !rig.message("INBOX", "m1").flags.flagged,
+            "LIST-STATUS {list_status}"
+        );
+        assert!(rig.fx.server.selected().is_empty());
+
+        rig.sync_checking_flags().unwrap();
+
+        assert!(
+            rig.message("INBOX", "m1").flags.flagged,
+            "LIST-STATUS {list_status}"
+        );
+        assert_eq!(rig.fx.server.selected(), ["INBOX", "Receipts"]);
+        let events = rig.events();
+        assert_eq!(subjects_of(&upserted(&events)), ["m1"]);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::MailboxesChanged { .. })),
+            "no count moved: {events:?}"
+        );
+        assert_eq!(
+            count(&rig.fx.server.calls(), |call| matches!(
+                call,
+                Call::FetchFrom(_) | Call::FetchNewest(_)
+            )),
+            0,
+            "the next uid says nothing arrived"
+        );
+    }
+}
+
+#[test]
+fn with_condstore_a_flag_change_shows_in_an_ordinary_round_and_fetches_only_changes() {
+    for list_status in [false, true] {
+        let mut rig = settled(list_status, true);
+        let since = rig.status_of("INBOX").highest_mod_seq.unwrap();
+        rig.fx.server.set_flags("INBOX", 1, flagged());
+
+        rig.sync().unwrap();
+
+        let calls = rig.fx.server.calls();
+        assert_eq!(rig.fx.server.selected(), ["INBOX"], "{calls:?}");
+        assert!(
+            calls.contains(&Call::FetchFlags {
+                uids: 1..=2,
+                changed_since: Some(since)
+            }),
+            "{calls:?}"
+        );
+        assert_eq!(
+            count(&calls, |call| matches!(
+                call,
+                Call::FetchFrom(_) | Call::FetchNewest(_) | Call::SearchUids(_)
+            )),
+            0,
+            "nothing arrived and nothing was expunged: {calls:?}"
+        );
+        assert!(rig.message("INBOX", "m1").flags.flagged);
+        assert_eq!(subjects_of(&upserted(&rig.events())), ["m1"]);
+        assert!(
+            rig.status_of("INBOX").highest_mod_seq > Some(since),
+            "the new mod-sequence is what the next round compares with"
+        );
+    }
+}
+
+#[test]
+fn with_condstore_arrivals_and_flag_changes_need_no_search_for_expunges() {
+    let mut rig = settled(false, true);
+    let since = rig.status_of("INBOX").highest_mod_seq.unwrap();
+    rig.fx.server.deliver("INBOX", "m3", unseen());
+    rig.fx.server.set_flags("INBOX", 1, flagged());
+
+    rig.sync().unwrap();
+
+    let calls = rig.fx.server.calls();
+    assert!(calls.contains(&Call::FetchFrom(3)), "{calls:?}");
+    assert!(
+        calls.contains(&Call::FetchFlags {
+            uids: 1..=2,
+            changed_since: Some(since)
+        }),
+        "{calls:?}"
+    );
+    assert_eq!(
+        count(&calls, |call| matches!(call, Call::SearchUids(_))),
+        0,
+        "{calls:?}"
+    );
+    assert_eq!(subjects_of(&upserted(&rig.events())), ["m3", "m1"]);
+}
+
+#[test]
+fn with_condstore_an_expunge_is_found_by_searching_the_window() {
+    let mut rig = settled(false, true);
+    let doomed = rig.message("INBOX", "m1").id;
+    rig.fx.server.expunge("INBOX", 1);
+
+    rig.sync().unwrap();
+
+    let calls = rig.fx.server.calls();
+    assert!(calls.contains(&Call::SearchUids(1..=2)), "{calls:?}");
+    assert_eq!(removed(&rig.events()), [doomed]);
+    assert_eq!(rig.subjects("INBOX"), ["m2"]);
+}
+
+#[test]
+fn with_condstore_an_expunge_hidden_by_an_arrival_of_the_same_count_is_still_found() {
+    let mut rig = settled(true, true);
+    let doomed = rig.message("INBOX", "m1").id;
+    rig.fx.server.expunge("INBOX", 1);
+    rig.fx.server.deliver("INBOX", "m3", unseen());
+    assert_eq!(rig.status_of("INBOX").exists, 2, "the count did not move");
+
+    rig.sync().unwrap();
+
+    let events = rig.events();
+    assert_eq!(removed(&events), [doomed]);
+    assert_eq!(subjects_of(&upserted(&events)), ["m3"]);
+    assert_eq!(rig.subjects("INBOX"), ["m3", "m2"]);
+}
+
+#[test]
+fn with_condstore_a_message_that_arrived_during_a_round_does_not_hide_a_later_expunge() {
+    let mut rig = settled(false, true);
+    let doomed = rig.message("INBOX", "m1").id;
+    rig.fx.server.deliver("INBOX", "m3", unseen());
+    // m4 comes after the round selected the inbox and before it fetches the
+    // new messages: the count the selection reported lacks it.
+    rig.fx
+        .server
+        .deliver_after_next_select("INBOX", "m4", unseen());
+    rig.sync().unwrap();
+    assert_eq!(rig.subjects("INBOX"), ["m4", "m3", "m2", "m1"]);
+    rig.events();
+
+    rig.fx.server.expunge("INBOX", 1);
+    rig.sync().unwrap();
+
+    assert_eq!(removed(&rig.events()), [doomed]);
+    assert_eq!(rig.subjects("INBOX"), ["m4", "m3", "m2"]);
+}
+
+#[test]
+fn flags_changed_here_go_out_in_one_store_per_mailbox() {
+    let mut rig = Rig::new(10);
+    inbox_with(&rig, &["m1", "m2", "m3"]);
+    rig.fx.server.add_mailbox("Receipts", None);
+    rig.fx.server.deliver("Receipts", "r1", unseen());
+    rig.fx.server.deliver("Receipts", "r2", unseen());
+    rig.sync().unwrap();
+    let read: Vec<_> = [
+        ("INBOX", "m1"),
+        ("INBOX", "m3"),
+        ("Receipts", "r1"),
+        ("Receipts", "r2"),
+    ]
+    .map(|(mailbox, subject)| (rig.message(mailbox, subject).id, seen()))
+    .to_vec();
+    rig.fx.storage.clone().set_flags(&read, true).unwrap();
+    rig.fx.server.clear_calls();
+
+    rig.sync().unwrap();
+
+    let stores: Vec<_> = rig
+        .fx
+        .server
+        .calls()
+        .into_iter()
+        .filter(|call| matches!(call, Call::Store { .. }))
+        .collect();
+    assert_eq!(
+        stores,
+        [
+            Call::Store {
+                remote: "INBOX".to_owned(),
+                changes: vec![(1, seen()), (3, seen())],
+            },
+            Call::Store {
+                remote: "Receipts".to_owned(),
+                changes: vec![(1, seen()), (2, seen())],
+            },
+        ]
+    );
+    assert!(rig.fx.storage.dirty_ids(rig.account).is_empty());
+}
+
+#[test]
+fn what_was_pushed_is_not_announced_back_and_settles_the_mailbox() {
+    for condstore in [false, true] {
+        let mut rig = settled(false, condstore);
+        let read = rig.message("INBOX", "m2");
+        rig.fx
+            .storage
+            .clone()
+            .set_flags(&[(read.id, seen())], true)
+            .unwrap();
+
+        rig.sync().unwrap();
+
+        assert_eq!(rig.fx.server.flags_of("INBOX", 2), Some(seen()));
+        assert!(
+            upserted(&rig.events()).is_empty(),
+            "CONDSTORE {condstore}: the server echoes the stored flags"
+        );
+        rig.fx.server.clear_calls();
+        rig.sync().unwrap();
+        assert!(
+            rig.fx.server.selected().is_empty(),
+            "CONDSTORE {condstore}: the push moved the status, and the round recorded it"
+        );
+    }
+}
+
+#[test]
+fn a_mailbox_round_syncs_that_mailbox_without_listing_the_others() {
+    let mut rig = settled(true, false);
+    rig.fx.server.deliver("INBOX", "m3", unseen());
+    rig.fx.server.deliver("Receipts", "r2", unseen());
+
+    rig.sync_only(&["INBOX"]).unwrap();
+
+    let calls = rig.fx.server.calls();
+    assert_eq!(count(&calls, |call| *call == Call::List), 0, "{calls:?}");
+    assert_eq!(rig.fx.server.selected(), ["INBOX"]);
+    assert_eq!(subjects_of(&upserted(&rig.events())), ["m3"]);
+    assert_eq!(rig.subjects("Receipts"), ["r1"]);
+    assert_eq!(rig.mailbox("INBOX").total, 3);
+
+    // The other mailbox is still found changed by the next full round.
+    rig.sync().unwrap();
+    assert_eq!(rig.subjects("Receipts"), ["r2", "r1"]);
+}
+
+#[test]
+fn a_push_round_sends_the_flags_and_asks_nothing_else() {
+    let mut rig = settled(false, true);
+    let read = rig.message("INBOX", "m1");
+    rig.fx
+        .storage
+        .clone()
+        .set_flags(&[(read.id, seen())], true)
+        .unwrap();
+
+    rig.run(&Scope::Only(Vec::new())).unwrap();
+
+    assert_eq!(
+        rig.fx.server.calls(),
+        [
+            Call::Select("INBOX".to_owned()),
+            Call::Store {
+                remote: "INBOX".to_owned(),
+                changes: vec![(1, seen())],
+            },
+        ]
+    );
+    assert!(rig.fx.storage.dirty_ids(rig.account).is_empty());
+    assert!(rig.events().is_empty());
+}
+
+#[test]
+fn a_round_the_caller_ends_stops_between_mailboxes_and_still_announces() {
+    let mut rig = Rig::new(10);
+    inbox_with(&rig, &["m1"]);
+    rig.fx.server.add_mailbox("Receipts", None);
+    rig.fx.server.deliver("Receipts", "r1", unseen());
+    let mut pauses = 0;
+
+    let outcome = rig.run_between(&Scope::Full { flag_check: false }, &mut |_| {
+        pauses += 1;
+        // Before the listing, the inbox and the folder.
+        if pauses > 2 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+
+    outcome.unwrap();
+    assert_eq!(rig.subjects("INBOX"), ["m1"]);
+    assert!(rig.subjects("Receipts").is_empty());
+    assert!(
+        matches!(rig.events().last(), Some(Event::MailboxesChanged { .. })),
+        "what was stored is announced"
+    );
+}

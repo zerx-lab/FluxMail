@@ -1,0 +1,213 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+
+use super::*;
+use crate::shared::Control;
+use crate::testing::{Call, Fixture, manual_sync};
+
+#[derive(Default)]
+struct Interrupts(AtomicUsize);
+
+impl Interrupt for Interrupts {
+    fn interrupt(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Interrupts {
+    fn count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn stopping_interrupts_the_attached_connection_once() {
+    let stop = IdleStop::new();
+    let connection = Arc::new(Interrupts::default());
+    assert!(stop.attach(Some(connection.clone())));
+
+    stop.stop();
+    stop.stop();
+
+    assert!(stop.is_stopped());
+    assert_eq!(connection.count(), 1);
+}
+
+#[test]
+fn a_detached_connection_is_left_alone() {
+    let stop = IdleStop::new();
+    let connection = Arc::new(Interrupts::default());
+    assert!(stop.attach(Some(connection.clone())));
+    stop.detach();
+
+    stop.stop();
+
+    assert_eq!(connection.count(), 0);
+}
+
+#[test]
+fn nothing_attaches_to_a_stopped_listener() {
+    let stop = IdleStop::new();
+    stop.stop();
+
+    assert!(!stop.attach(Some(Arc::new(Interrupts::default()))));
+}
+
+#[test]
+fn a_pause_ends_when_the_listener_is_stopped() {
+    let stop = IdleStop::new();
+
+    // An hour: the pause returns because of the stop, or the test hangs.
+    let stopped = thread::scope(|scope| {
+        let pause = scope.spawn(|| stop.sleep(Duration::from_secs(3600)));
+        stop.stop();
+        pause.join().unwrap()
+    });
+
+    assert!(stopped);
+}
+
+#[test]
+fn a_pause_that_runs_out_is_not_a_stop() {
+    let stop = IdleStop::new();
+
+    assert!(!stop.sleep(Duration::from_millis(1)));
+}
+
+#[test]
+fn stopping_the_signals_ends_the_registered_listener() {
+    let signals = Signals::default();
+    let stop = Arc::new(IdleStop::new());
+    let connection = Arc::new(Interrupts::default());
+    stop.attach(Some(connection.clone()));
+    signals.set_idler(Arc::clone(&stop));
+
+    signals.stop();
+
+    assert!(stop.is_stopped());
+    assert_eq!(connection.count(), 1);
+}
+
+#[test]
+fn a_new_listener_replaces_and_ends_the_old_one() {
+    let signals = Signals::default();
+    let old = Arc::new(IdleStop::new());
+    let new = Arc::new(IdleStop::new());
+    signals.set_idler(Arc::clone(&old));
+
+    signals.set_idler(Arc::clone(&new));
+
+    assert!(old.is_stopped());
+    assert!(!new.is_stopped());
+}
+
+#[test]
+fn a_listener_registered_after_the_account_stopped_ends_at_once() {
+    let signals = Signals::default();
+    signals.stop();
+    let late = Arc::new(IdleStop::new());
+
+    signals.set_idler(Arc::clone(&late));
+
+    assert!(late.is_stopped());
+}
+
+/// An account with a stored inbox on a server that offers IDLE, and a worker
+/// whose inbox the test reads.
+struct Rig {
+    fx: Fixture,
+    shared: Shared,
+    account: AccountId,
+    inbox: MailboxId,
+    requests: mpsc::Receiver<Control>,
+    signals: Arc<Signals>,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let fx = Fixture::new();
+        fx.server.set_idle(true);
+        let account = fx.configured_account("ada@example.com").id;
+        fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+        let inbox = fx
+            .storage
+            .seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+        let shared = Shared::new(fx.services(), manual_sync(10));
+        let (requests, signals) = shared.attach_worker(account);
+        Self {
+            fx,
+            shared,
+            account,
+            inbox,
+            requests,
+            signals,
+        }
+    }
+
+    /// The mailbox the next request of the worker asks to sync.
+    fn next_request(&self) -> MailboxId {
+        match self.requests.recv_timeout(Duration::from_secs(30)) {
+            Ok(Control::SyncMailbox(mailbox)) => mailbox,
+            Ok(_) => panic!("the listener asks for mailbox syncs only"),
+            Err(error) => panic!("no request: {error}"),
+        }
+    }
+}
+
+#[test]
+fn a_listener_has_the_inbox_synced_when_it_starts_and_whenever_the_server_reports_news() {
+    let rig = Rig::new();
+    let stop = IdleStop::new();
+
+    thread::scope(|scope| {
+        let listener = scope.spawn(|| run(&rig.shared, rig.account, &rig.signals, &stop));
+
+        // Mail that came before it listened is nobody else's to announce.
+        assert_eq!(rig.next_request(), rig.inbox);
+        rig.fx
+            .server
+            .wait_for_calls("the listener to idle", |calls| calls.contains(&Call::Idle));
+        rig.signals.mailbox_started(rig.inbox);
+
+        rig.fx
+            .server
+            .deliver("INBOX", "news", crate::testing::unseen());
+        assert_eq!(rig.next_request(), rig.inbox);
+
+        stop.stop();
+        listener.join().unwrap();
+    });
+
+    assert_eq!(rig.fx.server.interrupts(), 1);
+    assert_eq!(
+        rig.fx.server.connects(),
+        1,
+        "one connection for the whole time"
+    );
+    assert!(rig.fx.server.calls().contains(&Call::Logout));
+}
+
+#[test]
+fn a_listener_whose_login_is_refused_ends_instead_of_retrying() {
+    let rig = Rig::new();
+    rig.fx.server.set_password("rotated");
+    let stop = IdleStop::new();
+
+    // Retrying would wait a poll interval (an hour here) before the second
+    // login: this returns only if the listener gives up.
+    run(&rig.shared, rig.account, &rig.signals, &stop);
+
+    assert_eq!(rig.fx.server.connects(), 1);
+    assert!(rig.requests.try_recv().is_err());
+}
+
+#[test]
+fn a_listener_of_a_stopped_account_ends_without_logging_in() {
+    let rig = Rig::new();
+    rig.signals.stop();
+    let stop = IdleStop::new();
+
+    run(&rig.shared, rig.account, &rig.signals, &stop);
+
+    assert_eq!(rig.fx.server.connects(), 0);
+}

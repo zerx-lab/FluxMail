@@ -1,108 +1,412 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, mpsc};
 
-use async_channel::{Receiver, Sender};
-use fluxmail_proto::{Command, Event, NewAccount, Query, Response};
+use async_channel::Receiver;
+use fluxmail_proto::{
+    AccountId, Command, Event, FlagChange, MailboxId, MessageBody, MessageFlags, MessageId,
+    MessageSummary, NewAccount, Query, Response, ServerSettings,
+};
 
-use crate::{Error, Storage, StorageError};
+use crate::shared::{Control, FetchBody, Shared};
+use crate::{EngineOptions, Error, MessageLocation, Services, Storage, StorageError, parse};
 
-/// One engine instance: its storage and the subscribers to its events.
+/// One engine instance: its storage and services, the subscribers to its
+/// events and a sync worker thread for each configured account.
 ///
 /// `Send + Sync`: share it as `Arc<Engine>` and call it from any thread.
 /// [`query`](Self::query) and [`execute`](Self::execute) block on storage
-/// I/O, so callers on a UI or async-executor thread move them to a blocking
-/// thread first.
+/// I/O (and, for a message body or server settings, on the network), so
+/// callers on a UI or async-executor thread move them to a blocking thread
+/// first.
+///
+/// Dropping the engine tells its workers to stop and returns at once; a
+/// worker in the middle of a server call ends when the call does.
 pub struct Engine {
-    storage: Mutex<Box<dyn Storage>>,
-    subscribers: Mutex<Vec<Sender<Event>>>,
+    shared: Arc<Shared>,
 }
 
 impl Engine {
     /// The longest display name accepted, counted in Unicode scalar values.
     pub const MAX_DISPLAY_NAME_CHARS: usize = 128;
 
-    pub fn new(storage: impl Storage + 'static) -> Self {
-        Self {
-            storage: Mutex::new(Box::new(storage)),
-            subscribers: Mutex::new(Vec::new()),
+    /// The most messages one [`Query::Messages`] returns, whatever `limit`
+    /// asks for.
+    pub const MAX_PAGE_SIZE: u32 = 500;
+
+    /// An engine over `services`. Every account that already has server
+    /// settings starts syncing at once; events about it reach those who
+    /// [`subscribe`](Self::subscribe) afterwards through the sync states
+    /// they query.
+    pub fn new(services: Services, options: EngineOptions) -> Self {
+        let shared = Arc::new(Shared::new(services, options));
+        let accounts = shared
+            .lock()
+            .and_then(|storage| storage.accounts().map_err(Error::from));
+        match accounts {
+            Ok(accounts) => {
+                for account in accounts.iter().filter(|account| account.settings.is_some()) {
+                    shared.start_worker(account.id);
+                }
+            }
+            Err(error) => log::error!("cannot list the accounts to sync: {error}"),
         }
+        Self { shared }
     }
 
     pub fn query(&self, query: Query) -> Result<Response, Error> {
-        let storage = self.storage()?;
         match query {
-            Query::Accounts => storage
-                .accounts()
-                .map(Response::Accounts)
-                .map_err(Error::Storage),
+            Query::Accounts => Ok(Response::Accounts(self.shared.lock()?.accounts()?)),
+            Query::ServerSettings { address } => Ok(Response::ServerSettings(
+                self.shared.discovery.discover(&address)?,
+            )),
+            Query::Mailboxes => {
+                let stored = self.shared.lock()?.mailboxes(None)?;
+                Ok(Response::Mailboxes(
+                    stored.into_iter().map(|stored| stored.mailbox).collect(),
+                ))
+            }
+            Query::Messages {
+                scope,
+                before,
+                limit,
+            } => {
+                if limit == 0 {
+                    return Ok(Response::Messages(Vec::new()));
+                }
+                let limit = limit.min(Self::MAX_PAGE_SIZE);
+                Ok(Response::Messages(
+                    self.shared.lock()?.messages(scope, before, limit)?,
+                ))
+            }
+            Query::MessageBody { id } => self.message_body(id).map(Response::MessageBody),
+            Query::SyncStates => {
+                let storage = self.shared.lock()?;
+                let accounts = storage.accounts()?;
+                Ok(Response::SyncStates(self.shared.sync_states(&accounts)))
+            }
         }
     }
 
     /// Applies `command`, then sends its events to every subscriber before
     /// returning. A refused command changes nothing and sends nothing.
+    ///
+    /// Commands that touch a mail server ([`Command::ConfigureAccount`]
+    /// logs in to verify the settings) block on it.
     pub fn execute(&self, command: Command) -> Result<(), Error> {
-        // The storage lock is held until the events are out, so subscribers
-        // receive events in the order the changes were applied.
-        let mut storage = self.storage()?;
-        let event = match command {
-            Command::AddAccount(account) => {
-                let account = NewAccount {
-                    display_name: display_name(&account.display_name)?,
-                    address: account.address,
-                };
-                match storage.insert_account(&account) {
-                    Ok(stored) => Event::AccountAdded(stored),
-                    Err(StorageError::Duplicate) => {
-                        return Err(Error::AccountExists(account.address));
-                    }
-                    Err(error) => return Err(Error::Storage(error)),
-                }
-            }
-            Command::RemoveAccount { id } => {
-                if !storage.delete_account(id).map_err(Error::Storage)? {
-                    return Err(Error::AccountNotFound(id));
-                }
-                Event::AccountRemoved { id }
-            }
-        };
-        self.publish(&event);
-        Ok(())
+        match command {
+            Command::AddAccount(account) => self.add_account(account),
+            Command::ConfigureAccount {
+                id,
+                settings,
+                password,
+            } => self.configure_account(id, &settings, &password),
+            Command::RemoveAccount { id } => self.remove_account(id),
+            Command::Sync { account } => self.sync(account),
+            Command::SetFlags { messages, change } => self.set_flags(messages, change),
+        }
     }
 
     /// Every event from now on, in the order the engine applied the changes.
     /// Dropping the receiver unsubscribes.
     pub fn subscribe(&self) -> Receiver<Event> {
-        let (sender, receiver) = async_channel::unbounded();
-        self.subscribers().push(sender);
-        receiver
+        self.shared.subscribe()
     }
 
-    fn storage(&self) -> Result<MutexGuard<'_, Box<dyn Storage>>, Error> {
-        self.storage.lock().map_err(|_| Error::Poisoned)
+    fn add_account(&self, account: NewAccount) -> Result<(), Error> {
+        let account = NewAccount {
+            display_name: display_name(&account.display_name)?,
+            address: account.address,
+        };
+        // The storage lock is held until the events are out, so subscribers
+        // receive events in the order the changes were applied.
+        let mut storage = self.shared.lock()?;
+        match storage.insert_account(&account) {
+            Ok(stored) => {
+                storage.publish(Event::AccountAdded(stored));
+                Ok(())
+            }
+            Err(StorageError::Duplicate) => Err(Error::AccountExists(account.address)),
+            Err(error) => Err(Error::Storage(error)),
+        }
     }
 
-    // A sender list stays valid whatever panicked while it was held, so a
-    // poisoned lock is recovered rather than reported.
-    fn subscribers(&self) -> MutexGuard<'_, Vec<Sender<Event>>> {
-        self.subscribers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn configure_account(
+        &self,
+        id: AccountId,
+        settings: &ServerSettings,
+        password: &str,
+    ) -> Result<(), Error> {
+        validate(settings, password)?;
+        // One configuration at a time: the password and the settings of
+        // concurrent calls must not interleave.
+        let _serial = self.shared.serialize_configure();
+        if self.shared.lock()?.account(id)?.is_none() {
+            return Err(Error::AccountNotFound(id));
+        }
+        // Prove the settings work before keeping anything: a refused login
+        // leaves the account and its password as they were. The storage is
+        // free while the server answers.
+        self.shared
+            .connector
+            .connect(&settings.incoming, &settings.username, password)?
+            .logout();
+        let previous = self.shared.secrets.password(id)?;
+        self.shared.secrets.set_password(id, password)?;
+        match self.store_settings(id, settings) {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                // The account was removed while the server was answering.
+                if let Err(error) = self.shared.secrets.delete_password(id) {
+                    log::warn!("cannot forget the password of removed account {id}: {error}");
+                }
+                Err(Error::AccountNotFound(id))
+            }
+            Err(error) => {
+                // The settings were not kept: so must not be the password.
+                let restored = match previous {
+                    Some(previous) => self.shared.secrets.set_password(id, &previous),
+                    None => self.shared.secrets.delete_password(id),
+                };
+                if let Err(restore) = restored {
+                    log::warn!("cannot restore the password of account {id}: {restore}");
+                }
+                Err(error)
+            }
+        }
     }
 
-    fn publish(&self, event: &Event) {
-        // An unbounded channel only refuses an event once its receiver is
-        // gone: that subscriber is dropped.
-        self.subscribers()
-            .retain(|subscriber| subscriber.try_send(event.clone()).is_ok());
+    /// Keeps the account's new settings, announces them and has its worker
+    /// log in again. `false` when the account no longer exists.
+    fn store_settings(&self, id: AccountId, settings: &ServerSettings) -> Result<bool, Error> {
+        let mut storage = self.shared.lock()?;
+        let Some(account) = storage.set_account_settings(id, settings)? else {
+            return Ok(false);
+        };
+        storage.publish(Event::AccountUpdated(account));
+        self.shared.reconnect(id);
+        Ok(true)
+    }
+
+    fn remove_account(&self, id: AccountId) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        let account = storage.account(id)?.ok_or(Error::AccountNotFound(id))?;
+        if !storage.delete_account(id)? {
+            return Err(Error::AccountNotFound(id));
+        }
+        self.shared.stop_worker(id);
+        storage.publish(Event::AccountRemoved { id });
+        drop(storage);
+        // A password exists only once settings were accepted.
+        if account.settings.is_some()
+            && let Err(error) = self.shared.secrets.delete_password(id)
+        {
+            log::warn!("cannot forget the password of removed account {id}: {error}");
+        }
+        Ok(())
+    }
+
+    fn sync(&self, account: Option<AccountId>) -> Result<(), Error> {
+        let storage = self.shared.lock()?;
+        match account {
+            Some(id) => {
+                let account = storage.account(id)?.ok_or(Error::AccountNotFound(id))?;
+                if account.settings.is_none() {
+                    return Err(Error::AccountNotConfigured(id));
+                }
+                self.shared.wake(id);
+            }
+            None => {
+                for account in storage
+                    .accounts()?
+                    .iter()
+                    .filter(|account| account.settings.is_some())
+                {
+                    self.shared.wake(account.id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn set_flags(&self, messages: Vec<MessageId>, change: FlagChange) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        // Find every message before changing any: one unknown id refuses the
+        // whole command.
+        let mut by_mailbox: BTreeMap<MailboxId, Located> = BTreeMap::new();
+        let mut listed = HashSet::new();
+        for id in messages {
+            if !listed.insert(id) {
+                continue;
+            }
+            let location = storage
+                .message_location(id)?
+                .ok_or(Error::MessageNotFound(id))?;
+            by_mailbox
+                .entry(location.mailbox)
+                .or_insert_with(|| Located {
+                    account: location.account,
+                    messages: Vec::new(),
+                })
+                .messages
+                .push((id, location.flags));
+        }
+        let mut applied = Applied::default();
+        let outcome = apply_flags(&mut *storage, by_mailbox, change, &mut applied);
+        // Announce what was applied even when a storage call failed midway.
+        if !applied.messages.is_empty() {
+            storage.publish(Event::MessagesUpserted(applied.messages));
+        }
+        let announced = applied.recounted.iter().try_for_each(|&account| {
+            let mailboxes = storage
+                .mailboxes(Some(account))?
+                .into_iter()
+                .map(|stored| stored.mailbox)
+                .collect();
+            storage.publish(Event::MailboxesChanged { account, mailboxes });
+            Ok::<(), Error>(())
+        });
+        // The server learns of the new flags at once, without a sync. Still
+        // under the storage lock: a removal between releasing it and the
+        // push would start a worker for a removed account.
+        for account in applied.changed {
+            self.shared.push_flags(account);
+        }
+        drop(storage);
+        outcome.and(announced)
+    }
+
+    fn message_body(&self, id: MessageId) -> Result<MessageBody, Error> {
+        let (location, cached) = {
+            let storage = self.shared.lock()?;
+            let location = storage
+                .message_location(id)?
+                .ok_or(Error::MessageNotFound(id))?;
+            (location, storage.message_body(id)?)
+        };
+        if let Some(raw) = cached {
+            return Ok(parse::body(id, &raw));
+        }
+        self.fetch_body(id, location)
+    }
+
+    /// Has the message's account worker fetch the message, and waits for
+    /// it for at most the configured timeout. The worker keeps the result
+    /// even when nobody waits any longer.
+    fn fetch_body(&self, id: MessageId, location: MessageLocation) -> Result<MessageBody, Error> {
+        let account = location.account;
+        let (reply, answer) = mpsc::channel();
+        let job = Control::FetchBody(FetchBody {
+            id,
+            location,
+            reply,
+        });
+        if !self.shared.send(account, job) {
+            return Err(Error::SyncUnavailable(account));
+        }
+        match answer.recv_timeout(self.shared.options.fetch_timeout) {
+            Ok(body) => body,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(Error::FetchTimedOut),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::SyncUnavailable(account)),
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shared.stop_all();
     }
 }
 
 impl fmt::Debug for Engine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Engine")
-            .field("subscribers", &self.subscribers().len())
+            .field("subscribers", &self.shared.subscriber_count())
+            .field("options", &self.shared.options)
             .finish_non_exhaustive()
     }
+}
+
+/// What a flag change did so far.
+#[derive(Default)]
+struct Applied {
+    /// The messages whose flags changed, as stored now.
+    messages: Vec<MessageSummary>,
+    /// The accounts with such messages: their servers need telling.
+    changed: BTreeSet<AccountId>,
+    /// The accounts whose unread counts moved.
+    recounted: BTreeSet<AccountId>,
+}
+
+/// The messages of one mailbox a flag change names, with their flags as
+/// stored.
+struct Located {
+    account: AccountId,
+    messages: Vec<(MessageId, MessageFlags)>,
+}
+
+/// How many messages of a mailbox a flag change reads and unreads.
+struct Reads {
+    mailbox: MailboxId,
+    account: AccountId,
+    read: u32,
+    unread: u32,
+}
+
+/// Sets the flags of the messages (`by_mailbox` lists them with their
+/// account) in one go, marks them to reach the server and moves the unread
+/// counts of their mailboxes by the reads and unreads among them.
+fn apply_flags(
+    storage: &mut dyn Storage,
+    by_mailbox: BTreeMap<MailboxId, Located>,
+    change: FlagChange,
+    applied: &mut Applied,
+) -> Result<(), Error> {
+    let mut changes = Vec::new();
+    let mut reads = Vec::new();
+    for (mailbox, located) in by_mailbox {
+        let first = changes.len();
+        let (mut read, mut unread) = (0_u32, 0_u32);
+        for (id, before) in located.messages {
+            let after = change.apply(before);
+            if after == before {
+                continue;
+            }
+            match (before.seen, after.seen) {
+                (false, true) => read += 1,
+                (true, false) => unread += 1,
+                _ => {}
+            }
+            changes.push((id, after));
+        }
+        if changes.len() > first {
+            reads.push(Reads {
+                mailbox,
+                account: located.account,
+                read,
+                unread,
+            });
+        }
+    }
+    if changes.is_empty() {
+        return Ok(());
+    }
+    applied.messages = storage.set_flags(&changes, true)?;
+    for moved in reads {
+        applied.changed.insert(moved.account);
+        let Some(stored) = storage.mailbox(moved.mailbox)? else {
+            continue;
+        };
+        let (total, was) = (stored.mailbox.total, stored.mailbox.unread);
+        let now = was
+            .saturating_add(moved.unread)
+            .saturating_sub(moved.read)
+            .min(total);
+        if now != was && storage.set_mailbox_counts(moved.mailbox, total, now)? {
+            applied.recounted.insert(moved.account);
+        }
+    }
+    Ok(())
 }
 
 /// The display name as stored: trimmed, bounded, free of control characters
@@ -118,153 +422,31 @@ fn display_name(raw: &str) -> Result<String, Error> {
     Ok(name.to_owned())
 }
 
-#[cfg(test)]
-mod tests {
-    use fluxmail_proto::{Account, AccountId, EmailAddress, Failure, FailureKind};
-
-    use super::*;
-
-    /// Storage with the same contract as the real ones: ids in insertion
-    /// order, addresses unique without regard to case.
-    #[derive(Default)]
-    struct MemoryStorage {
-        accounts: Vec<Account>,
-        next_id: i64,
-    }
-
-    impl Storage for MemoryStorage {
-        fn accounts(&self) -> Result<Vec<Account>, StorageError> {
-            Ok(self.accounts.clone())
+/// Settings and password a server could accept: hosts that are one token,
+/// real ports, a login name that fits a protocol line, a password to send.
+/// Passwords are not trimmed: app passwords come with spaces.
+fn validate(settings: &ServerSettings, password: &str) -> Result<(), Error> {
+    for endpoint in [&settings.incoming, &settings.outgoing] {
+        if endpoint.host.is_empty()
+            || endpoint
+                .host
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(Error::InvalidHost);
         }
-
-        fn insert_account(&mut self, account: &NewAccount) -> Result<Account, StorageError> {
-            let taken = self.accounts.iter().any(|existing| {
-                existing
-                    .address
-                    .as_str()
-                    .eq_ignore_ascii_case(account.address.as_str())
-            });
-            if taken {
-                return Err(StorageError::Duplicate);
-            }
-            self.next_id += 1;
-            let stored = Account {
-                id: AccountId::new(self.next_id),
-                display_name: account.display_name.clone(),
-                address: account.address.clone(),
-            };
-            self.accounts.push(stored.clone());
-            Ok(stored)
-        }
-
-        fn delete_account(&mut self, id: AccountId) -> Result<bool, StorageError> {
-            let before = self.accounts.len();
-            self.accounts.retain(|account| account.id != id);
-            Ok(self.accounts.len() != before)
+        if endpoint.port == 0 {
+            return Err(Error::InvalidPort);
         }
     }
-
-    fn engine() -> Engine {
-        Engine::new(MemoryStorage::default())
+    if settings.username.trim().is_empty() || settings.username.chars().any(char::is_control) {
+        return Err(Error::InvalidUsername);
     }
-
-    fn add(display_name: &str, address: &str) -> Command {
-        Command::AddAccount(NewAccount {
-            display_name: display_name.to_owned(),
-            address: EmailAddress::parse(address).unwrap(),
-        })
+    if password.is_empty() {
+        return Err(Error::EmptyPassword);
     }
-
-    fn accounts(engine: &Engine) -> Vec<Account> {
-        let Response::Accounts(accounts) = engine.query(Query::Accounts).unwrap();
-        accounts
-    }
-
-    #[test]
-    fn engine_is_shareable_across_threads() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<Engine>();
-    }
-
-    #[test]
-    fn adding_an_account_stores_it_and_notifies_subscribers() {
-        let engine = engine();
-        let events = engine.subscribe();
-
-        engine
-            .execute(add("  Ada Lovelace ", "ada@example.com"))
-            .unwrap();
-
-        let stored = accounts(&engine);
-        assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0].display_name, "Ada Lovelace");
-        assert_eq!(
-            events.try_recv().unwrap(),
-            Event::AccountAdded(stored[0].clone())
-        );
-        assert!(events.try_recv().is_err());
-    }
-
-    #[test]
-    fn duplicate_address_is_a_conflict_without_events() {
-        let engine = engine();
-        engine.execute(add("", "ada@example.com")).unwrap();
-        let events = engine.subscribe();
-
-        let error = engine.execute(add("Again", "ADA@example.com")).unwrap_err();
-
-        assert!(matches!(error, Error::AccountExists(_)));
-        assert_eq!(Failure::from(error).kind, FailureKind::Conflict);
-        assert!(events.try_recv().is_err());
-        assert_eq!(accounts(&engine).len(), 1);
-    }
-
-    #[test]
-    fn display_name_limits_are_enforced() {
-        let engine = engine();
-        let longest = "a".repeat(Engine::MAX_DISPLAY_NAME_CHARS);
-        engine.execute(add(&longest, "ok@example.com")).unwrap();
-
-        let too_long = "名".repeat(Engine::MAX_DISPLAY_NAME_CHARS + 1);
-        let error = engine
-            .execute(add(&too_long, "long@example.com"))
-            .unwrap_err();
-        assert!(matches!(error, Error::DisplayNameTooLong));
-
-        let error = engine
-            .execute(add("Eve\r\nBcc: x", "eve@example.com"))
-            .unwrap_err();
-        assert!(matches!(error, Error::DisplayNameControlCharacters));
-        assert_eq!(Failure::from(error).kind, FailureKind::InvalidInput);
-
-        assert_eq!(accounts(&engine).len(), 1);
-    }
-
-    #[test]
-    fn removing_an_account_notifies_and_unknown_ids_are_not_found() {
-        let engine = engine();
-        engine.execute(add("", "ada@example.com")).unwrap();
-        let id = accounts(&engine)[0].id;
-        let events = engine.subscribe();
-
-        engine.execute(Command::RemoveAccount { id }).unwrap();
-        assert_eq!(events.try_recv().unwrap(), Event::AccountRemoved { id });
-        assert!(accounts(&engine).is_empty());
-
-        let error = engine.execute(Command::RemoveAccount { id }).unwrap_err();
-        assert_eq!(Failure::from(error).kind, FailureKind::NotFound);
-    }
-
-    #[test]
-    fn dropped_subscribers_are_pruned_and_others_keep_receiving() {
-        let engine = engine();
-        let kept = engine.subscribe();
-        drop(engine.subscribe());
-
-        engine.execute(add("", "ada@example.com")).unwrap();
-        engine.execute(add("", "bob@example.com")).unwrap();
-
-        assert_eq!(engine.subscribers().len(), 1);
-        assert_eq!(kept.len(), 2);
-    }
+    Ok(())
 }
+
+#[cfg(test)]
+mod tests;

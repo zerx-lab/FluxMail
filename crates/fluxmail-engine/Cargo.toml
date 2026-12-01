@@ -1,6 +1,6 @@
 [package]
 name = "fluxmail-engine"
-description = "FluxMail's mail engine: account state, commands, queries and events over a pluggable storage"
+description = "FluxMail's mail engine: account state, commands, queries, events and IMAP sync over pluggable storage, secrets, connector and discovery"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 fluxmail-proto.workspace = true
 async-channel.workspace = true
+log.workspace = true
+mail-parser.workspace = true
 thiserror.workspace = true
 
 [lints]

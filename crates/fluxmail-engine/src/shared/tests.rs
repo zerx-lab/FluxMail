@@ -1,0 +1,155 @@
+use async_channel::Receiver;
+use fluxmail_proto::MessageId;
+
+use super::*;
+use crate::testing::{Fixture, manual_sync};
+
+fn shared() -> Arc<Shared> {
+    Arc::new(Shared::new(Fixture::new().services(), manual_sync(10)))
+}
+
+fn drain(events: &Receiver<Event>) -> Vec<Event> {
+    std::iter::from_fn(|| events.try_recv().ok()).collect()
+}
+
+fn queued(inbox: &mpsc::Receiver<Control>) -> Vec<&'static str> {
+    std::iter::from_fn(|| inbox.try_recv().ok())
+        .map(|control| match control {
+            Control::Sync => "sync",
+            Control::PushFlags => "push",
+            Control::SyncMailbox(_) => "mailbox",
+            Control::Reconnect => "reconnect",
+            Control::FetchBody(_) => "body",
+            Control::Stop => "stop",
+        })
+        .collect()
+}
+
+#[test]
+fn every_subscriber_receives_every_event_once_in_order() {
+    let shared = shared();
+    let first = shared.subscribe();
+    let closed = shared.subscribe();
+    let last = shared.subscribe();
+    drop(closed);
+    let events = [
+        Event::AccountRemoved {
+            id: AccountId::new(1),
+        },
+        Event::MessagesRemoved {
+            ids: vec![MessageId::new(1), MessageId::new(2)],
+        },
+        Event::sync_state(AccountId::new(2), SyncState::Idle),
+    ];
+
+    for event in &events {
+        shared.publish(event.clone());
+    }
+
+    assert_eq!(drain(&first), events);
+    assert_eq!(drain(&last), events);
+    assert_eq!(shared.subscriber_count(), 2, "the closed one was dropped");
+}
+
+#[test]
+fn a_closed_last_subscriber_does_not_cost_the_others_their_event() {
+    let shared = shared();
+    let kept = shared.subscribe();
+    drop(shared.subscribe());
+    let event = Event::AccountRemoved {
+        id: AccountId::new(7),
+    };
+
+    shared.publish(event.clone());
+
+    assert_eq!(drain(&kept), [event]);
+    assert_eq!(shared.subscriber_count(), 1);
+}
+
+#[test]
+fn sync_requests_queue_once_until_a_round_starts() {
+    let shared = shared();
+    let account = AccountId::new(1);
+    let (inbox, signals) = shared.attach_worker(account);
+
+    shared.wake(account);
+    shared.wake(account);
+    assert_eq!(queued(&inbox), ["sync"]);
+
+    signals.round_started();
+    shared.wake(account);
+    shared.wake(account);
+    assert_eq!(queued(&inbox), ["sync"]);
+}
+
+#[test]
+fn push_requests_queue_once_until_a_push_starts_and_do_not_replace_syncs() {
+    let shared = shared();
+    let account = AccountId::new(1);
+    let (inbox, signals) = shared.attach_worker(account);
+
+    shared.push_flags(account);
+    shared.push_flags(account);
+    shared.wake(account);
+    assert_eq!(queued(&inbox), ["push", "sync"]);
+
+    // A change made after the push read the flags asks again.
+    signals.push_started();
+    shared.push_flags(account);
+    assert_eq!(queued(&inbox), ["push"]);
+}
+
+#[test]
+fn mailbox_requests_queue_once_per_mailbox_until_a_round_takes_it_up() {
+    let shared = shared();
+    let account = AccountId::new(1);
+    let (inbox, signals) = shared.attach_worker(account);
+    let (one, two) = (MailboxId::new(1), MailboxId::new(2));
+
+    assert!(shared.request_mailbox(account, one));
+    assert!(shared.request_mailbox(account, one));
+    assert!(shared.request_mailbox(account, two));
+    assert_eq!(queued(&inbox), ["mailbox", "mailbox"]);
+
+    signals.mailbox_started(one);
+    assert!(shared.request_mailbox(account, one));
+    assert!(shared.request_mailbox(account, two));
+    assert_eq!(queued(&inbox), ["mailbox"]);
+}
+
+#[test]
+fn a_full_round_takes_every_waiting_mailbox_up_so_later_requests_queue_again() {
+    let shared = shared();
+    let account = AccountId::new(1);
+    let (inbox, signals) = shared.attach_worker(account);
+    let mailbox = MailboxId::new(1);
+
+    assert!(shared.request_mailbox(account, mailbox));
+    assert_eq!(queued(&inbox), ["mailbox"]);
+
+    // The round syncs the mailbox as part of its scope, without any
+    // `mailbox_started`: the request it absorbed must not block the next.
+    signals.round_started();
+    assert!(shared.request_mailbox(account, mailbox));
+    assert_eq!(queued(&inbox), ["mailbox"]);
+}
+
+#[test]
+fn a_mailbox_request_for_an_account_without_a_worker_is_refused() {
+    let shared = shared();
+
+    assert!(!shared.request_mailbox(AccountId::new(1), MailboxId::new(1)));
+}
+
+#[test]
+fn stopping_a_worker_stops_its_signals_and_tells_its_thread() {
+    let shared = shared();
+    let account = AccountId::new(1);
+    let (inbox, signals) = shared.attach_worker(account);
+
+    shared.stop_worker(account);
+
+    assert!(signals.is_stopped());
+    assert_eq!(queued(&inbox), ["stop"]);
+    assert!(!shared.request_mailbox(account, MailboxId::new(1)));
+}

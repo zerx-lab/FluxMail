@@ -9,9 +9,16 @@
 mod account;
 mod address;
 mod failure;
+mod mail;
 mod protocol;
+mod settings;
 
 pub use account::{Account, AccountId, NewAccount};
 pub use address::{AddressError, EmailAddress};
 pub use failure::{Failure, FailureKind};
+pub use mail::{
+    AccountSync, Attachment, Correspondent, FlagChange, Mailbox, MailboxId, MailboxRole,
+    MessageBody, MessageFlags, MessageId, MessageScope, MessageSummary, SyncState,
+};
 pub use protocol::{Command, Event, Query, Response};
+pub use settings::{Endpoint, Security, ServerSettings};

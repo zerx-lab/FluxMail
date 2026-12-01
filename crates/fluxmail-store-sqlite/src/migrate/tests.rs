@@ -1,0 +1,392 @@
+use std::fs;
+use std::path::Path;
+
+use fluxmail_engine::StorageError;
+use rusqlite::Connection;
+
+use super::*;
+use crate::SqliteStorage;
+use crate::db::backend;
+use crate::worker::Worker;
+
+/// Tables, indexes and their SQL as the database holds them.
+fn schema_of(worker: &Worker) -> BTreeMap<String, String> {
+    worker.run(|db| snapshot(db).map_err(backend)).unwrap()
+}
+
+/// A file at schema version 1 as the released build wrote it, holding one
+/// account.
+fn version_one(path: &Path) {
+    let connection = Connection::open(path).unwrap();
+    connection.execute_batch(MIGRATIONS[0]).unwrap();
+    connection
+        .execute(
+            "INSERT INTO accounts (display_name, address) VALUES ('Ada', 'ada@example.com')",
+            [],
+        )
+        .unwrap();
+    connection.pragma_update(None, "user_version", 1).unwrap();
+}
+
+fn user_version_of(path: &Path) -> i64 {
+    Connection::open(path)
+        .unwrap()
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap()
+}
+
+fn object_exists(path: &Path, name: &str) -> bool {
+    Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = ?1",
+            [name],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+        > 0
+}
+
+/// Fails the build of anyone who edits an entity and forgets the migration
+/// step that makes the same change: the entities are what the code reads
+/// and writes, the steps are what ships.
+#[test]
+fn migrations_produce_the_entity_schema() {
+    let storage = SqliteStorage::open_in_memory_with(SchemaMode::Migrate).unwrap();
+
+    let (before, after) = storage
+        .worker
+        .run(|db| {
+            let before = snapshot(db).map_err(backend)?;
+            db.get_schema_registry(crate::ENTITY_PREFIX)
+                .sync(db)
+                .map_err(backend)?;
+            Ok((before, snapshot(db).map_err(backend)?))
+        })
+        .unwrap();
+
+    let changes = changes(&before, &after);
+    assert!(
+        changes.is_empty(),
+        "the entities want a schema the migrations do not produce; append a step to \
+         MIGRATIONS for: {changes:#?}"
+    );
+}
+
+/// The check above passes trivially when the registry finds no entity.
+#[test]
+fn the_entity_registry_holds_every_table() {
+    let worker = Worker::start(
+        Connection::open_in_memory().unwrap(),
+        SchemaMode::MigrateThenSync,
+    )
+    .unwrap();
+
+    let schema = schema_of(&worker);
+    for table in ["accounts", "mailboxes", "messages", "message_bodies"] {
+        assert!(schema.contains_key(table), "no {table} in {schema:?}");
+    }
+}
+
+/// What the schema sync cannot see: it never compares types, nullability,
+/// defaults or delete rules of what exists. So the same facts are read from a
+/// database the entities built alone and from one the steps built.
+#[test]
+fn the_migrated_columns_and_keys_are_those_the_entities_declare() {
+    let by_entities = Worker::start(
+        Connection::open_in_memory().unwrap(),
+        SchemaMode::MigrateThenSync,
+    )
+    .unwrap();
+    let by_steps = SqliteStorage::open_in_memory_with(SchemaMode::Migrate).unwrap();
+
+    let columns = "SELECT m.name || '.' || p.name || ' ' || upper(p.type)
+            || CASE WHEN p.\"notnull\" = 1 OR p.pk > 0 THEN ' required' ELSE ' optional' END
+            || ' default ' || COALESCE(p.dflt_value, '-') || ' pk ' || p.pk
+        FROM sqlite_master AS m, pragma_table_info(m.name) AS p
+        WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
+        ORDER BY m.name, p.name";
+    let references =
+        "SELECT m.name || '.' || f.\"from\" || ' -> ' || f.\"table\" || '.' || f.\"to\"
+            || ' on delete ' || f.on_delete
+        FROM sqlite_master AS m, pragma_foreign_key_list(m.name) AS f
+        WHERE m.type = 'table'
+        ORDER BY 1";
+    // Entity indexes are a subset of the steps': the steps add the indexes
+    // that serve queries. Their names differ, their columns must not.
+    let indexes = "SELECT m.name || ' ' || CASE i.\"unique\" WHEN 1 THEN 'unique' ELSE 'plain' END
+            || ' ' || (SELECT group_concat(c.name, ',')
+                       FROM (SELECT name FROM pragma_index_info(i.name) ORDER BY seqno) AS c)
+        FROM sqlite_master AS m, pragma_index_list(m.name) AS i
+        WHERE m.type = 'table' AND i.partial = 0
+        ORDER BY 1";
+
+    let read = |worker: &Worker, sql: &'static str| -> Vec<String> {
+        worker
+            .run(move |db| {
+                db.query_all_raw(sea_orm::Statement::from_string(
+                    sea_orm::DbBackend::Sqlite,
+                    sql,
+                ))
+                .map_err(backend)?
+                .iter()
+                .map(|row| row.try_get_by_index::<String>(0).map_err(backend))
+                .collect()
+            })
+            .unwrap()
+    };
+
+    let migrated_columns = read(&by_steps.worker, columns);
+    assert!(
+        migrated_columns.len() > 30,
+        "the query found no columns: {migrated_columns:#?}"
+    );
+    assert_eq!(
+        migrated_columns,
+        read(&by_entities, columns),
+        "a column differs between the steps and the entities"
+    );
+    let migrated_references = read(&by_steps.worker, references);
+    assert_eq!(migrated_references.len(), 3);
+    assert_eq!(migrated_references, read(&by_entities, references));
+    let migrated = read(&by_steps.worker, indexes);
+    for index in read(&by_entities, indexes) {
+        assert!(
+            migrated.contains(&index),
+            "the entities declare `{index}`, the steps do not: {migrated:#?}"
+        );
+    }
+}
+
+#[test]
+fn only_development_mode_syncs_entities_into_a_database_the_steps_left_short() {
+    // A database one step behind what the entities want.
+    let behind = &MIGRATIONS[..1];
+
+    let migrated = SqliteStorage::init(
+        Connection::open_in_memory().unwrap(),
+        behind,
+        None,
+        SchemaMode::Migrate,
+    )
+    .unwrap();
+    let schema = schema_of(&migrated.worker);
+    assert!(schema.contains_key("accounts"));
+    assert!(!schema.contains_key("mailboxes"));
+    assert!(!schema["accounts"].contains("username"));
+
+    let synced = SqliteStorage::init(
+        Connection::open_in_memory().unwrap(),
+        behind,
+        None,
+        SchemaMode::MigrateThenSync,
+    )
+    .unwrap();
+    let schema = schema_of(&synced.worker);
+    assert!(schema.contains_key("mailboxes"));
+    assert!(schema.contains_key("messages"));
+    assert!(schema["accounts"].contains("username"));
+}
+
+#[test]
+fn a_fresh_database_is_migrated_to_the_latest_version_without_a_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+
+    drop(SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap());
+
+    assert_eq!(
+        user_version_of(&path),
+        i64::try_from(MIGRATIONS.len()).unwrap()
+    );
+    assert!(!backup_path(&path, 0).exists());
+    assert!(!backup_path(&path, 1).exists());
+}
+
+#[test]
+fn migrating_a_released_database_backs_it_up_and_keeps_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    version_one(&path);
+
+    let storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+    drop(storage);
+
+    assert_eq!(
+        user_version_of(&path),
+        i64::try_from(MIGRATIONS.len()).unwrap()
+    );
+    let backup = backup_path(&path, 1);
+    assert_eq!(user_version_of(&backup), 1);
+    assert!(!object_exists(&backup, "mailboxes"));
+    let accounts: i64 = Connection::open(&backup)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(accounts, 1);
+    assert!(!fs::exists(dir.path().join("fluxmail.sqlite.v1.bak.partial")).unwrap());
+
+    // Opening again neither migrates nor backs up again.
+    fs::remove_file(&backup).unwrap();
+    drop(SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap());
+    assert!(!backup.exists());
+}
+
+#[test]
+fn a_database_from_a_newer_build_is_refused_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    {
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch(MIGRATIONS[0]).unwrap();
+        connection.pragma_update(None, "user_version", 99).unwrap();
+    }
+    let before = fs::read(&path).unwrap();
+
+    for mode in [SchemaMode::Migrate, SchemaMode::MigrateThenSync] {
+        let error = SqliteStorage::open_with(&path, mode).unwrap_err();
+        assert!(
+            matches!(error, OpenError::TooNew { found: 99, supported } if supported == i64::try_from(MIGRATIONS.len()).unwrap()),
+            "{error}"
+        );
+    }
+
+    assert_eq!(fs::read(&path).unwrap(), before, "the database changed");
+    let beside: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(beside, ["fluxmail.sqlite"], "files appeared beside it");
+}
+
+#[test]
+fn a_failing_step_rolls_back_with_its_version_and_leaves_the_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    version_one(&path);
+    // The second statement fails after the first has changed the schema.
+    let steps = [
+        MIGRATIONS[0],
+        "CREATE TABLE half_done (id INTEGER PRIMARY KEY);
+         INSERT INTO accounts (no_such_column) VALUES (1);",
+    ];
+
+    let error = SqliteStorage::init(
+        Connection::open(&path).unwrap(),
+        &steps,
+        Some(&path),
+        SchemaMode::Migrate,
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(error, OpenError::Migration { version: 2, .. }),
+        "{error}"
+    );
+    assert_eq!(user_version_of(&path), 1);
+    assert!(!object_exists(&path, "half_done"));
+    let accounts: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(accounts, 1);
+    assert_eq!(user_version_of(&backup_path(&path, 1)), 1);
+
+    // The database still opens with the real steps.
+    drop(SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap());
+    assert_eq!(
+        user_version_of(&path),
+        i64::try_from(MIGRATIONS.len()).unwrap()
+    );
+}
+
+#[test]
+fn a_damaged_database_is_refused_before_it_is_migrated() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    {
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch(MIGRATIONS[0]).unwrap();
+        for n in 0..200 {
+            connection
+                .execute(
+                    "INSERT INTO accounts (display_name, address) VALUES ('Ada', ?1)",
+                    [format!("ada{n}@example.com")],
+                )
+                .unwrap();
+        }
+        connection.pragma_update(None, "user_version", 1).unwrap();
+    }
+    // Break the table's b-tree: its root page (page 2) gets a page type no
+    // b-tree page has.
+    let mut bytes = fs::read(&path).unwrap();
+    let page_size = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+    bytes[page_size] = 0xFF;
+    fs::write(&path, &bytes).unwrap();
+
+    let error = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap_err();
+
+    assert!(matches!(error, OpenError::Corrupt { .. }), "{error}");
+    assert_eq!(user_version_of(&path), 1);
+    assert!(!backup_path(&path, 1).exists());
+}
+
+#[test]
+fn a_database_that_is_not_a_database_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    fs::write(
+        &path,
+        b"this is not a SQLite database, but is long enough to look like one",
+    )
+    .unwrap();
+
+    let error = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap_err();
+
+    assert!(
+        matches!(error, OpenError::Corrupt { .. } | OpenError::Sqlite(_)),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        b"this is not a SQLite database, but is long enough to look like one"
+    );
+}
+
+#[test]
+fn opening_applies_the_pragmas_the_storage_relies_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+
+    let (journal, synchronous, foreign_keys, busy): (String, i64, i64, i64) = storage
+        .worker
+        .run(|db| {
+            let value = |pragma: &str| -> Result<sea_orm::QueryResult, StorageError> {
+                db.query_one_raw(sea_orm::Statement::from_string(
+                    sea_orm::DbBackend::Sqlite,
+                    format!("PRAGMA {pragma}"),
+                ))
+                .map_err(backend)?
+                .ok_or_else(|| StorageError::backend(std::fmt::Error))
+            };
+            Ok((
+                value("journal_mode")?
+                    .try_get_by_index(0)
+                    .map_err(backend)?,
+                value("synchronous")?.try_get_by_index(0).map_err(backend)?,
+                value("foreign_keys")?
+                    .try_get_by_index(0)
+                    .map_err(backend)?,
+                value("busy_timeout")?
+                    .try_get_by_index(0)
+                    .map_err(backend)?,
+            ))
+        })
+        .unwrap();
+
+    assert_eq!(journal, "wal");
+    assert_eq!(synchronous, 1, "NORMAL");
+    assert_eq!(foreign_keys, 1);
+    assert_eq!(busy, 5_000);
+}

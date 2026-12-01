@@ -1,8 +1,8 @@
-use fluxmail_proto::{AccountId, EmailAddress, Failure, FailureKind};
+use fluxmail_proto::{AccountId, EmailAddress, Failure, FailureKind, MessageId};
 
-use crate::{Engine, StorageError};
+use crate::{DiscoveryError, Engine, RemoteError, RemoteErrorKind, SecretsError, StorageError};
 
-/// Why the engine refused or failed a query or command.
+/// Why the engine refused or failed a query or command, or a sync round.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("an account for {0} already exists")]
@@ -13,21 +13,77 @@ pub enum Error {
     DisplayNameTooLong,
     #[error("the display name contains control characters")]
     DisplayNameControlCharacters,
+    #[error("a server host is empty or contains whitespace or control characters")]
+    InvalidHost,
+    #[error("a server port is 0")]
+    InvalidPort,
+    #[error("the username is empty or contains control characters")]
+    InvalidUsername,
+    #[error("the password is empty")]
+    EmptyPassword,
+    #[error("no message has id {0}")]
+    MessageNotFound(MessageId),
+    #[error("message {0} is no longer on its server")]
+    MessageGone(MessageId),
+    #[error("account {0} has no server settings yet")]
+    AccountNotConfigured(AccountId),
+    #[error("no password is kept for account {0}")]
+    PasswordMissing(AccountId),
+    /// A mail server refused the login, could not be reached or failed a
+    /// request; the failure kind follows the [`RemoteErrorKind`].
+    #[error("{}", describe(.0))]
+    Remote(#[from] RemoteError),
+    #[error("the secret store failed: {0}")]
+    Secrets(#[from] SecretsError),
+    #[error("looking up server settings failed: {0}")]
+    Discovery(#[from] DiscoveryError),
+    #[error("account {0} is not syncing, so its messages cannot be fetched now")]
+    SyncUnavailable(AccountId),
+    #[error("the account's sync worker did not answer in time")]
+    FetchTimedOut,
+    #[error("the account stopped syncing")]
+    SyncStopped,
     #[error("storage failed: {0}")]
-    Storage(#[source] StorageError),
+    Storage(#[from] StorageError),
     #[error("the engine's storage lock was poisoned by an earlier panic")]
     Poisoned,
+}
+
+fn describe(error: &RemoteError) -> String {
+    match error.kind {
+        RemoteErrorKind::Rejected => format!("the mail server refused the login: {error}"),
+        RemoteErrorKind::Unreachable => format!("the mail server cannot be reached: {error}"),
+        RemoteErrorKind::Protocol => format!("the mail server failed a request: {error}"),
+    }
 }
 
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         let kind = match &error {
             Error::AccountExists(_) => FailureKind::Conflict,
-            Error::AccountNotFound(_) => FailureKind::NotFound,
-            Error::DisplayNameTooLong | Error::DisplayNameControlCharacters => {
-                FailureKind::InvalidInput
+            Error::AccountNotFound(_) | Error::MessageNotFound(_) | Error::MessageGone(_) => {
+                FailureKind::NotFound
             }
-            Error::Storage(_) => FailureKind::Unavailable,
+            Error::DisplayNameTooLong
+            | Error::DisplayNameControlCharacters
+            | Error::InvalidHost
+            | Error::InvalidPort
+            | Error::InvalidUsername
+            | Error::EmptyPassword
+            | Error::AccountNotConfigured(_) => FailureKind::InvalidInput,
+            Error::PasswordMissing(_) => FailureKind::Unauthenticated,
+            Error::Remote(remote) => match remote.kind {
+                RemoteErrorKind::Rejected => FailureKind::Unauthenticated,
+                RemoteErrorKind::Unreachable | RemoteErrorKind::Protocol => {
+                    FailureKind::Unavailable
+                }
+            },
+            Error::Secrets(_)
+            | Error::Discovery(_)
+            | Error::SyncUnavailable(_)
+            | Error::FetchTimedOut
+            | Error::SyncStopped
+            | Error::Storage(_) => FailureKind::Unavailable,
             Error::Poisoned => FailureKind::Internal,
         };
         Failure::new(kind, error.to_string())
