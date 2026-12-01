@@ -5,6 +5,18 @@
   "build": 1,
   "rust": ".",
   "root": "App",
+  "icon": {
+    "macos": "assets/icon/macos.png",
+    "windows": "assets/icon/square.png",
+    "linux": "assets/icon/square.png",
+    "web": "assets/icon/square.png",
+    "ios": "assets/icon/ios.png",
+    "android": {
+      "foreground": "assets/icon/android/foreground.png",
+      "background": "assets/icon/android/background.png",
+      "monochrome": "assets/icon/android/monochrome.png"
+    }
+  },
   "theme": "theme.json",
   "appearance": "system"
 }

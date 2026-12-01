@@ -6,6 +6,7 @@
 //! the lists itself; the engine's events are the single path that does, so
 //! every client of one engine converges on what the engine holds.
 
+mod columns;
 mod message;
 mod preferences;
 
@@ -16,6 +17,7 @@ use fluxmail_proto::{
 };
 use nsh_core::prelude::*;
 
+pub(crate) use columns::{ColumnLayout, ColumnWidths};
 pub(crate) use message::{Message, failure as describe};
 pub(crate) use preferences::{
     Blur, Glass, Language, Palette, Preferences, ThemeMode, use_preferences,

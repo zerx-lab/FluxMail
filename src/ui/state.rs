@@ -10,7 +10,9 @@ use nsh_core::{AccessibilityState, prelude::*};
 
 use super::{
     button::{Variant, button},
-    motion::{FAST_MS, RISE_SM, rise_in},
+    icon::{Icon, IconSize, icon},
+    motion::{BASE_MS, FAST_MS, RISE_SM, fade_in, rise_in},
+    tokens::PLACEHOLDER_MAX_WIDTH,
 };
 use crate::i18n::tr;
 
@@ -50,6 +52,38 @@ pub(crate) fn note(message: impl IntoReactive<SharedString>) -> impl IntoElement
 /// (the keys of the two texts).
 pub(crate) fn empty_state(title: &'static str, description: &'static str) -> impl IntoElement {
     surface().child(heading(title)).child(body(tr(description)))
+}
+
+/// What a pane shows while it has nothing to show: a glyph, a title and
+/// what will show up there (both reactive), centered in the pane. It fades
+/// in as it takes another's place (another mailbox's).
+pub(crate) fn pane_placeholder(
+    glyph: Icon,
+    title: impl IntoReactive<SharedString>,
+    hint: impl IntoReactive<SharedString>,
+) -> impl IntoElement {
+    let entrance = motion().entering(fade_in(BASE_MS));
+    view()
+        .bind_motion(&entrance)
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .p_6()
+        .child(icon(glyph, IconSize::Lg).text_color(move || theme().muted_foreground))
+        .child(
+            view()
+                .items_center()
+                .gap_1()
+                .max_w(PLACEHOLDER_MAX_WIDTH)
+                .child(
+                    text(title)
+                        .text_center()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(body(hint)),
+        )
 }
 
 /// A region whose content is on its way (`message` is a key). The text

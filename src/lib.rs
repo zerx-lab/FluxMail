@@ -4,9 +4,9 @@
 //! Layers, from the engine up: [`backend`] (the protocol a mail engine
 //! speaks, however it is reached), [`store`] (the only owner of shared state,
 //! as signals: mail and the person's preferences), [`ui`] (tokens, theme,
-//! chrome and styled controls) and [`pages`] (screens built from `ui`,
+//! chrome and styled controls) and [`pages`] (surfaces built from `ui`,
 //! reading the store). [`i18n`] holds the translations every text goes
-//! through; [`nav`] the pages open over the first.
+//! through; [`nav`] where the person is.
 
 mod backend;
 mod i18n;
@@ -15,13 +15,13 @@ mod pages;
 mod store;
 mod ui;
 
-use nsh_base::{nav_stack, theme};
+use nsh_base::theme;
 use nsh_core::element::{Root, desktop::window as app_window};
 use nsh_core::prelude::*;
 
 use crate::{
-    nav::{Nav, Route},
-    store::Preferences,
+    nav::{Nav, SettingsTab},
+    store::{Load, Preferences},
 };
 
 /// The app's UI set (`nsh.json` `"rust"`): what a TSX entry may import from
@@ -40,55 +40,62 @@ pub fn root() -> Root {
         .translations(i18n::translations())
 }
 
-/// The application's root component: the first window's content on the
+/// What the main window shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Surface {
+    /// The store is on its way to its backend, or failed to reach it.
+    Status,
+    /// Ready, with no account yet.
+    Welcome,
+    /// Ready, with accounts: the mail's columns.
+    Mail,
+}
+
+/// The application's root component: the main window's content on the
 /// desktops, the app's screen off them. It opens the default backend, loads
 /// the person's preferences and puts them on the surface, and gives both to
-/// every page below it.
+/// every page below it. The settings open in a window of their own on the
+/// desktops (Command or Control and comma, as everywhere there).
 #[component]
 pub fn App() -> impl IntoElement {
-    provide_context(store::Store::start(backend::open_default));
+    let store = store::Store::start(backend::open_default);
+    provide_context(store);
     let prefs = Preferences::load();
     provide_context(prefs);
     ui::appearance::apply(prefs);
     let nav = Nav::new();
-    provide_context(nav);
+    if is_desktop() {
+        on_key("mod+,", move |_| nav.open_settings(SettingsTab::Accounts));
+    }
+    // Changes only when the window turns to another surface, not with
+    // every account added or removed.
+    let surface = computed(move || match store.load() {
+        Load::Ready if store.accounts().is_empty() => Surface::Welcome,
+        Load::Ready => Surface::Mail,
+        Load::Loading | Load::Failed(_) => Surface::Status,
+    });
     let content = move || {
         view()
             .flex_1()
-            .bg(move || {
-                theme()
-                    .background
-                    .opacity(ui::appearance::surface_opacity(prefs))
-            })
             .text_color(move || theme().foreground)
-            .child(is_desktop().then(ui::titlebar))
-            .child(shell(nav))
+            .child(dynamic(move || {
+                let shown = match surface.get() {
+                    Surface::Status => pages::status(store).into_element(),
+                    Surface::Welcome => pages::welcome(store, nav).into_element(),
+                    Surface::Mail => pages::mail(nav).into_element(),
+                };
+                ui::cross_fade(shown).flex_1()
+            }))
+            .child(is_desktop().then(|| pages::settings_window(nav)))
     };
     // One declaration everywhere: off the desktops `window()` shows its
     // content in the app's one surface. On the desktops the window draws no
     // title bar of its own and, with the glass on, is transparent over the
-    // system's material.
+    // system's material, which each surface tints itself. It opens where
+    // the person left it: its size, place and mode (NSH keeps them).
     app_window()
         .id("main")
+        .restore_bounds(true)
         .attributes(ui::appearance::window_attributes(prefs))
         .content(content)
-}
-
-/// The navigation stack: the accounts page, and a page per open route.
-fn shell(nav: Nav) -> impl IntoElement {
-    nav_stack()
-        .flex_1()
-        .child(pages::accounts_page())
-        .child(each(
-            move || nav.routes(),
-            |route: &Route| *route,
-            move |route, index| {
-                let page = match route.get_untracked() {
-                    Route::Appearance => pages::appearance_page(),
-                };
-                // Back on iOS and Android is the system's: it pops the page
-                // natively, and the routes (this one and those above) follow.
-                page.on_dismiss(move || nav.truncate(index.get_untracked()))
-            },
-        ))
 }

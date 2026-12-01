@@ -2,7 +2,7 @@
 // (clippy.toml) also cover helpers that are not `#[test]` functions.
 #![cfg(test)]
 
-//! The appearance page, driven as a user drives it: theme, accent,
+//! The settings' appearance tab, driven as a user drives it: theme, accent,
 //! language and window glass, applied at once and kept across restarts.
 //! Each test owns a data directory; nothing is shared.
 
@@ -17,9 +17,9 @@ use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, Screen};
 use tempfile::tempdir;
 
-// The app header (desktops, web) and the system header (iOS, Android)
-// each carry the action; headless lays out both.
-const OPEN: &str = "role:button[Appearance] >> nth=0";
+const WELCOME: &str = "Welcome to FluxMail";
+// The welcome's way to the settings opens them on the appearance tab.
+const OPEN: &str = "role:button[Settings]";
 const GLASS: &str = "role:switch[Glass effect]";
 // nsh_base's slider has the `adjustable` role (a slider, as screen readers say).
 const OPACITY: &str = "role:adjustable[Background opacity]";
@@ -31,40 +31,42 @@ fn config(data_dir: &Path) -> EngineConfig {
     config
 }
 
-/// The app on a phone (the headless default), its appearance page open.
-fn open(data_dir: &Path) -> Headless {
-    let mut app = Headless::start(config(data_dir)).unwrap();
+/// Opens the appearance tab from the welcome.
+fn open_settings(mut app: Headless) -> Headless {
     app.wait_for(OPEN).unwrap();
     app.press(OPEN).unwrap();
     app.wait_for("Theme").unwrap();
     app
 }
 
-/// The app on a desktop of `os`, its appearance page open.
+/// The app on a phone (the headless default), its appearance tab open.
+fn open(data_dir: &Path) -> Headless {
+    open_settings(Headless::start(config(data_dir)).unwrap())
+}
+
+/// The app on a desktop of `os`, its appearance tab open.
 fn open_on(os: Os, data_dir: &Path) -> Headless {
     let mut config = config(data_dir);
     config.environment.os = os;
     config.environment.idiom = Idiom::Desktop;
-    let mut app = Headless::start(config).unwrap();
-    app.wait_for(OPEN).unwrap();
-    app.press(OPEN).unwrap();
-    app.wait_for("Theme").unwrap();
-    app
+    open_settings(Headless::start(config).unwrap())
 }
 
 /// The main window's attributes as the app set them so far: those it opened
-/// with, and each change after, in order.
+/// with, and each change to that window after, in order.
 fn window_attributes(screen: &Screen) -> WindowAttributes {
     let mut attributes = WindowAttributes::default();
-    for (_, command) in screen.commands() {
+    let mut main = None;
+    for (node, command) in screen.commands() {
         let Command::Desktop(desktop) = command else {
             continue;
         };
         match desktop.as_ref() {
             DesktopCommand::OpenWindow(open) if open.options.id == "main" => {
+                main = Some(*node);
                 attributes.merge(&open.options.attributes);
             }
-            DesktopCommand::SetAttributes(set) => attributes.merge(set),
+            DesktopCommand::SetAttributes(set) if main == Some(*node) => attributes.merge(set),
             _ => {}
         }
     }
@@ -78,16 +80,17 @@ fn wait_for_window(app: &mut Headless, what: &str, done: impl Fn(&WindowAttribut
 }
 
 #[test]
-fn the_page_opens_from_the_header_and_back_closes_it() {
+fn the_settings_open_from_the_welcome_and_back_closes_them() {
     let dir = tempdir().unwrap();
     let mut app = open(dir.path());
+    assert!(app.screen().selected("role:tab[Appearance]").unwrap());
     assert!(app.screen().shows("Accent color"));
     assert!(app.screen().shows("Language"));
 
     app.press("role:button[Back]").unwrap();
 
     app.wait_for_gone("Accent color", GONE).unwrap();
-    app.wait_for("Accounts").unwrap();
+    app.wait_for(WELCOME).unwrap();
 }
 
 #[test]
@@ -107,8 +110,8 @@ fn choosing_chinese_translates_the_app_and_survives_a_restart() {
     }
 
     let mut app = Headless::start(config(dir.path())).unwrap();
-    app.wait_for("账户").unwrap();
-    assert!(!app.screen().shows("Accounts"));
+    app.wait_for("欢迎使用 FluxMail").unwrap();
+    assert!(!app.screen().shows(WELCOME));
 }
 
 #[test]
@@ -134,7 +137,13 @@ fn glass_is_offered_on_macos_and_turning_it_off_makes_the_window_opaque() {
     let mut app = open_on(Os::MacOs, dir.path());
     let attributes = window_attributes(app.screen());
     assert_eq!(attributes.transparent, Some(true));
-    assert_eq!(attributes.backdrop, Some(Backdrop::Window));
+    // The sidebar's material, as Mail's and Finder's sidebars have.
+    assert_eq!(attributes.backdrop, Some(Backdrop::Sidebar));
+    let min = attributes.min_size.flatten().unwrap();
+    assert!(
+        min.width.0 > 600.0,
+        "the mail's columns need a regular width"
+    );
     assert!(app.screen().enabled(OPACITY).unwrap());
 
     app.press(GLASS).unwrap();

@@ -18,7 +18,18 @@ fn main() -> impl std::process::Termination {
             title: "FluxMail".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             app_id: "com.example.fluxmail".to_owned(),
-            size: (480, 640),
+            // `nsh run` and `nsh package` take the icon from nsh.json; `cargo run` names it here.
+            #[cfg(target_os = "macos")]
+            icon: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon/macos.png").into()),
+            #[cfg(target_os = "windows")]
+            icon: Some(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/assets/icon/windows/FluxMail.ico"
+                )
+                .into(),
+            ),
+            size: (1200, 760),
             ..Default::default()
         },
     )

@@ -9,6 +9,10 @@ pub(crate) const INSTANT_MS: f32 = 120.0;
 /// A press, or a small thing appearing.
 pub(crate) const FAST_MS: f32 = 180.0;
 
+/// Content changing in place: a pane's body cross-fading to another
+/// mailbox or tab, one surface of the window giving way to the next.
+pub(crate) const BASE_MS: f32 = 240.0;
+
 /// Content arriving: a list row.
 pub(crate) const SLOW_MS: f32 = 360.0;
 
@@ -55,6 +59,20 @@ pub(crate) fn rise_in(distance: f32, duration_ms: f32, delay_ms: f32) -> MotionS
     )
     .values(MotionChannel::Opacity, [0.0, 1.0])
     .values(MotionChannel::TranslateY, [distance, 0.0])
+}
+
+/// Fades in over `duration_ms`, easing out: content that takes the place
+/// of other content where it was.
+pub(crate) fn fade_in(duration_ms: f32) -> MotionSpec {
+    MotionSpec::new(KeyframeTiming::new(duration_ms).easing(Easing::EaseOut))
+        .values(MotionChannel::Opacity, [0.0, 1.0])
+}
+
+/// `content` fading in over [`BASE_MS`] as it takes another's place (a
+/// tab's body, a surface of the window).
+pub(crate) fn cross_fade(content: impl IntoElement) -> View {
+    let entrance = motion().entering(fade_in(BASE_MS));
+    view().bind_motion(&entrance).child(content)
 }
 
 /// The delay of the row at `index` in a list entering as a wave.

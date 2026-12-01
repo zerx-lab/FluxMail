@@ -1,31 +1,26 @@
-//! The appearance page: theme, accent color, language and window glass.
-//! Every change applies at once and is saved on this device.
+//! The settings' appearance tab: theme, accent color, language and window
+//! glass. Every change applies at once and is saved on this device.
 
-use nsh_core::{element::Screen, prelude::*};
+use nsh_core::prelude::*;
 
 use crate::{
     i18n::tr,
-    nav::use_nav,
     store::{Blur, Glass, Language, Palette, Preferences, ThemeMode, use_preferences},
     ui::{self, appearance::glass_available, option, theme::app_theme},
 };
 
-pub(crate) fn appearance_page() -> Screen {
+/// The tab's body.
+pub(crate) fn appearance_settings() -> impl IntoElement {
     let prefs = use_preferences();
-    let nav = use_nav();
-    ui::page(tr("appearance.title"))
-        .back(move || nav.pop())
-        .content(
-            view()
-                .gap_6()
-                .child(ui::section(tr("appearance.theme.title"), theme_mode(prefs)))
-                .child(ui::section(tr("appearance.palette.title"), palette(prefs)))
-                .child(ui::section(
-                    tr("appearance.language.title"),
-                    language(prefs),
-                ))
-                .child(ui::section(tr("appearance.window.title"), window(prefs))),
-        )
+    view()
+        .gap_6()
+        .child(ui::section(tr("appearance.theme.title"), theme_mode(prefs)))
+        .child(ui::section(tr("appearance.palette.title"), palette(prefs)))
+        .child(ui::section(
+            tr("appearance.language.title"),
+            language(prefs),
+        ))
+        .child(ui::section(tr("appearance.window.title"), window(prefs)))
 }
 
 fn theme_mode(prefs: Preferences) -> impl IntoElement {

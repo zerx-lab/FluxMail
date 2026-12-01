@@ -1,4 +1,5 @@
-//! The frame of a page: its header, and a scrolling, centered column.
+//! The frame of a page pushed over a navigation stack (the settings on
+//! phones and tablets): its header, and a scrolling, centered column.
 
 use std::rc::Rc;
 
@@ -11,25 +12,17 @@ use super::{
 };
 use crate::i18n::tr;
 
-/// The header's one action: the locale key of its label, and what a press does.
-type Action = (&'static str, Rc<dyn Fn()>);
-
 /// A page being described; [`Page::content`] makes it.
 pub(crate) struct Page<T> {
     title: T,
     back: Option<Rc<dyn Fn()>>,
-    action: Option<Action>,
 }
 
 /// A page titled `title` (a translated text: [`tr`]). iOS and Android draw
-/// the title, the back button and the action in the system's header; the
-/// desktops and the web show the app's own.
+/// the title and the back button in the system's header; the desktops and
+/// the web show the app's own.
 pub(crate) fn page<T: Fn() -> String + Copy + 'static>(title: T) -> Page<T> {
-    Page {
-        title,
-        back: None,
-        action: None,
-    }
+    Page { title, back: None }
 }
 
 impl<T: Fn() -> String + Copy + 'static> Page<T> {
@@ -41,47 +34,34 @@ impl<T: Fn() -> String + Copy + 'static> Page<T> {
         self
     }
 
-    /// The page's one header action, labelled by the translation of `label`.
-    pub(crate) fn action(mut self, label: &'static str, on_press: impl Fn() + 'static) -> Self {
-        self.action = Some((label, Rc::new(on_press)));
-        self
-    }
-
     /// The page with `content` in a reading column.
     pub(crate) fn content(self, content: impl IntoElement) -> Screen {
-        let Self {
-            title,
-            back,
-            action,
-        } = self;
-        let header = page_header(title, back, action.clone());
-        let screen = nav_page().title(title).header(header).child(
-            scroll().flex_1().child(
-                view()
-                    .w_full()
-                    .max_w(CONTENT_MAX_WIDTH)
-                    .self_center()
-                    .gap_6()
-                    .p(GUTTER)
-                    .pb_safe_area_plus(GUTTER)
-                    .child(content),
-            ),
-        );
-        match action {
-            Some((label, on_press)) => screen.header_right(action_button(label, on_press)),
-            None => screen,
-        }
+        let Self { title, back } = self;
+        nav_page()
+            .title(title)
+            .header(page_header(title, back))
+            .child(reading_column(content))
     }
 }
 
-fn action_button(label: &'static str, on_press: Rc<dyn Fn()>) -> impl IntoElement {
-    button(Variant::Ghost, tr(label)).on_press(move || on_press())
+/// `content` in a scrolling column centered in the space there is, as wide
+/// as reading stays comfortable.
+pub(crate) fn reading_column(content: impl IntoElement) -> impl IntoElement {
+    scroll().flex_1().child(
+        view()
+            .w_full()
+            .max_w(CONTENT_MAX_WIDTH)
+            .self_center()
+            .gap_6()
+            .p(GUTTER)
+            .pb_safe_area_plus(GUTTER)
+            .child(content),
+    )
 }
 
 fn page_header<T: Fn() -> String + Copy + 'static>(
     title: T,
     back: Option<Rc<dyn Fn()>>,
-    action: Option<Action>,
 ) -> impl IntoElement {
     view()
         .flex_row()
@@ -103,7 +83,6 @@ fn page_header<T: Fn() -> String + Copy + 'static>(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().foreground),
         )
-        .child(action.map(|(label, on_press)| action_button(label, on_press)))
 }
 
 /// A titled group of a page. The title is a header, so screen readers can

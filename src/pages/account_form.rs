@@ -1,0 +1,88 @@
+//! The form that adds an account: on the welcome before the first one, and
+//! in the settings' accounts tab after.
+
+use nsh_core::prelude::*;
+
+use crate::{
+    i18n::tr,
+    store::{Message, Store},
+    ui::{self, Variant},
+};
+
+/// The text of a refusal that is on screen: read in a closure, it follows a
+/// change of language.
+pub(crate) fn shown(message: Signal<Option<Message>>) -> impl Fn() -> SharedString + 'static {
+    move || {
+        SharedString::from(
+            message
+                .with(|message| message.as_ref().map(Message::text))
+                .unwrap_or_default(),
+        )
+    }
+}
+
+/// How the form's commit sits under its fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Commit {
+    /// At the start, its label's width: a form among other sections.
+    Start,
+    /// Across the form: the one task of its page.
+    Full,
+}
+
+/// The form. Its drafts and its error belong to it: submitting sends the
+/// command, and only a refusal leaves something behind.
+pub(crate) fn account_form(store: Store, commit: Commit) -> impl IntoElement {
+    let name = signal(String::new());
+    let address = signal(String::new());
+    let error = signal(None::<Message>);
+    let busy = signal(false);
+    // What the error says is about the input before this edit.
+    let clear_error = move || error.set(None);
+    let submit = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        let (display_name, address_input) = (name.get_untracked(), address.get_untracked());
+        spawn(async move {
+            match store.add_account(&display_name, &address_input).await {
+                Ok(()) => {
+                    name.set(String::new());
+                    address.set(String::new());
+                }
+                Err(message) => error.set(Some(message)),
+            }
+            busy.set(false);
+        });
+    };
+    let add = ui::button(Variant::Primary, tr("accounts.form.add"))
+        .busy(move || busy.get())
+        .disabled(move || busy.get())
+        .on_press(submit);
+    view()
+        .gap_4()
+        .child(
+            ui::text_field("accounts.form.name", name)
+                .optional()
+                .placeholder("accounts.form.name_placeholder")
+                .on_edit(clear_error)
+                .on_submit(submit),
+        )
+        .child(
+            ui::text_field("accounts.form.address", address)
+                .email()
+                .placeholder("accounts.form.address_placeholder")
+                .on_edit(clear_error)
+                .on_submit(submit),
+        )
+        .child(when(
+            move || error.with(Option::is_some),
+            move || ui::inline_error(shown(error)),
+        ))
+        .child(match commit {
+            Commit::Start => add.self_start(),
+            Commit::Full => add.self_stretch(),
+        })
+}
