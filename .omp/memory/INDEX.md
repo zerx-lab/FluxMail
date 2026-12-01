@@ -9,3 +9,4 @@
 - [no-placeholders](entries/no-placeholders.md) · preference · 用户拒绝 TODO、占位模块和「预留」crate;只写真实、被使用、有测试的代码
 - [macos-net-feature](entries/macos-net-feature.md) · gotcha · 根 Cargo.toml 里 nsh-platform-macos 缺 net feature(linux/windows 有);用 NSH 网络能力前先补上
 - [clippy-test-allowances](entries/clippy-test-allowances.md) · gotcha · clippy.toml 的测试豁免只覆盖 #[test] 函数与 #[cfg(test)] 项;集成测试文件需首行 #![cfg(test)],否则辅助函数里的 unwrap 被 deny
+- [headless-selectors](entries/headless-selectors.md) · gotcha · Headless 选择器:滑杆角色是 adjustable;页头动作在应用页头与系统页头各一份需 nth=0;窗口属性要合并 OpenWindow 与 SetAttributes 命令
