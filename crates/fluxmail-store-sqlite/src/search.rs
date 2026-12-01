@@ -1,0 +1,176 @@
+//! Search: SQLite's FTS5 over subject, sender, recipients and body text,
+//! combined with column filters.
+//!
+//! `message_search` uses the trigram tokenizer, so a phrase query finds any
+//! substring of three characters or more, case-insensitively and in any
+//! script. A shorter criterion cannot be answered by trigrams: it is matched
+//! as a substring of the ASCII-lowercased column instead, which is where the
+//! "folds the case of ASCII letters only" rule of
+//! [`Storage::search`](fluxmail_engine::Storage::search) comes from.
+
+use fluxmail_engine::StorageError;
+use fluxmail_proto::{MessageSummary, SearchCriteria, SearchScope};
+use sea_orm::ConnectionTrait;
+use sea_orm::sea_query::Value;
+
+use crate::db::{column, query};
+use crate::messages::summaries_in_order;
+
+/// A text criterion as search takes it: trimmed; `None` when it is not one.
+fn needle(criterion: Option<&String>) -> Option<&str> {
+    let text = criterion?.trim();
+    (!text.is_empty()).then_some(text)
+}
+
+/// `needle` as an FTS5 phrase: quoted, quotes doubled.
+fn phrase(needle: &str) -> String {
+    format!("\"{}\"", needle.replace('"', "\"\""))
+}
+
+/// The columns of `message_search` a text criterion looks in.
+const ALL: [&str; 4] = ["subject", "sender", "recipients", "body"];
+
+/// What the text criteria become: FTS5 phrases for the long needles, and
+/// substring tests for the short ones.
+#[derive(Default)]
+struct Text {
+    /// One FTS5 query per criterion, joined by `AND`.
+    matches: Vec<String>,
+    /// SQL conditions with their values.
+    scans: Vec<(String, Vec<Value>)>,
+}
+
+impl Text {
+    /// Adds a criterion that looks in `columns`.
+    fn add(&mut self, needle: &str, columns: &[&str]) {
+        if needle.chars().count() >= 3 {
+            let phrase = phrase(needle);
+            self.matches.push(if let [only] = columns {
+                format!("({only} : {phrase})")
+            } else {
+                format!("({phrase})")
+            });
+        } else {
+            let lowered = needle.to_ascii_lowercase();
+            let tests: Vec<String> = columns
+                .iter()
+                .map(|column| format!("instr(lower(message_search.{column}), ?) > 0"))
+                .collect();
+            self.scans.push((
+                format!("({})", tests.join(" OR ")),
+                columns
+                    .iter()
+                    .map(|_| Value::from(lowered.as_str()))
+                    .collect(),
+            ));
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.matches.is_empty() && self.scans.is_empty()
+    }
+}
+
+/// Up to `limit` messages of `scope` that satisfy every criterion, newest
+/// first.
+pub(crate) fn search(
+    db: &impl ConnectionTrait,
+    scope: SearchScope,
+    criteria: &SearchCriteria,
+    limit: u32,
+) -> Result<Vec<MessageSummary>, StorageError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut text = Text::default();
+    if let Some(needle) = needle(criteria.text.as_ref()) {
+        text.add(needle, &ALL);
+    }
+    if let Some(needle) = needle(criteria.from.as_ref()) {
+        text.add(needle, &["sender"]);
+    }
+    if let Some(needle) = needle(criteria.to.as_ref()) {
+        text.add(needle, &["recipients"]);
+    }
+    if let Some(needle) = needle(criteria.subject.as_ref()) {
+        text.add(needle, &["subject"]);
+    }
+    if let Some(needle) = needle(criteria.body.as_ref()) {
+        text.add(needle, &["body"]);
+    }
+
+    let mut joins = String::new();
+    let mut conditions: Vec<String> = Vec::new();
+    let mut values: Vec<Value> = Vec::new();
+
+    if !text.is_empty() {
+        joins.push_str(" JOIN message_search ON message_search.rowid = m.id");
+    }
+    if !text.matches.is_empty() {
+        conditions.push("message_search MATCH ?".to_owned());
+        values.push(text.matches.join(" AND ").into());
+    }
+    for (condition, scan_values) in text.scans {
+        conditions.push(condition);
+        values.extend(scan_values);
+    }
+
+    match scope {
+        SearchScope::All => {}
+        SearchScope::Account(account) => {
+            joins.push_str(" JOIN mailboxes AS b ON b.id = m.mailbox_id");
+            conditions.push("b.account_id = ?".to_owned());
+            values.push(account.get().into());
+        }
+        SearchScope::Mailbox(mailbox) => {
+            conditions.push("m.mailbox_id = ?".to_owned());
+            values.push(mailbox.get().into());
+        }
+    }
+    if let Some(since) = criteria.since {
+        conditions.push("m.date >= ?".to_owned());
+        values.push(since.into());
+    }
+    if let Some(before) = criteria.before {
+        conditions.push("m.date < ?".to_owned());
+        values.push(before.into());
+    }
+    if let Some(unread) = criteria.unread {
+        conditions.push("m.seen <> ?".to_owned());
+        values.push(unread.into());
+    }
+    if let Some(flagged) = criteria.flagged {
+        conditions.push("m.flagged = ?".to_owned());
+        values.push(flagged.into());
+    }
+    if let Some(wanted) = criteria.has_attachments {
+        conditions.push("m.has_attachments = ?".to_owned());
+        values.push(wanted.into());
+    }
+    if let Some(keyword) = &criteria.keyword {
+        conditions.push(
+            "EXISTS (SELECT 1 FROM json_each(m.keywords) AS k WHERE lower(k.value) = ?)".to_owned(),
+        );
+        values.push(keyword.to_ascii_lowercase().into());
+    }
+    let filter = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conditions.join(" AND "))
+    };
+    values.push(i64::from(limit).into());
+
+    let rows = query(
+        db,
+        &format!(
+            "SELECT m.id AS id FROM messages AS m{joins}{filter}
+             ORDER BY m.date DESC, m.id DESC LIMIT ?"
+        ),
+        values,
+    )?;
+    let mut ids = Vec::with_capacity(rows.len());
+    for row in &rows {
+        ids.push(column::<i64>(row, "id")?);
+    }
+    summaries_in_order(db, &ids)
+}

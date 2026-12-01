@@ -31,11 +31,33 @@ pub struct Model {
     #[sea_orm(column_type = "Integer")]
     pub draft: bool,
     pub size: u32,
-    /// The flags changed here and have yet to reach the server.
+    /// The flags or keywords changed here and have yet to reach the server.
     #[sea_orm(column_type = "Integer", default_value = 0)]
     pub dirty: bool,
     #[sea_orm(column_type = "Text")]
     pub preview: Option<String>,
+    /// The conversation: the lowest id among the messages linked together
+    /// and the threads merged into it (see `threads`).
+    #[sea_orm(default_value = 0)]
+    pub thread: i64,
+    /// JSON array of the Cc recipients.
+    #[sea_orm(column_type = "Text", default_value = "[]")]
+    pub cc: String,
+    /// JSON array of the keywords other than the system flags, sorted.
+    #[sea_orm(column_type = "Text", default_value = "[]")]
+    pub keywords: String,
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub forwarded: bool,
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub has_attachments: bool,
+    /// The string id a JMAP, Graph or POP3 server names the message by;
+    /// unique within the mailbox (a partial unique index of the steps).
+    #[sea_orm(column_type = "Text")]
+    pub remote_id: Option<String>,
+    /// Moved or copied here before the server answered: see
+    /// `Storage::relocate_messages`.
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub pending: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

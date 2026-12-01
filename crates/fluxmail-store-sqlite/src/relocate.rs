@@ -1,0 +1,313 @@
+//! Moving and copying messages between mailboxes, and settling what a
+//! server answered.
+//!
+//! A message moved or copied before its server has answered is *pending*:
+//! it shows in lists under a placeholder uid, and no sync lookup sees it,
+//! since its place on the server is not known. [`relocate`] puts it where
+//! the server says, or back where it was.
+
+use fluxmail_engine::{Relocated, Relocation, StorageError, Uid};
+use fluxmail_proto::{MailboxId, MessageId, MessageSummary};
+use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait};
+
+use crate::db::{backend, column, exec, query, write};
+use crate::entity::message;
+use crate::messages::summaries_in_order;
+use crate::uids;
+
+/// Where a message stands now.
+struct Source {
+    mailbox: i64,
+    account: i64,
+    uid: Uid,
+    remote_id: Option<String>,
+    pending: bool,
+}
+
+fn source(db: &impl ConnectionTrait, id: MessageId) -> Result<Option<Source>, StorageError> {
+    let rows = query(
+        db,
+        "SELECT m.mailbox_id, m.uid, m.remote_id, m.pending, b.account_id
+         FROM messages AS m JOIN mailboxes AS b ON b.id = m.mailbox_id
+         WHERE m.id = ?",
+        vec![id.get().into()],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    Ok(Some(Source {
+        mailbox: column(row, "mailbox_id")?,
+        account: column(row, "account_id")?,
+        uid: column(row, "uid")?,
+        remote_id: column(row, "remote_id")?,
+        pending: column::<i64>(row, "pending")? != 0,
+    }))
+}
+
+/// The account owning the mailbox; `None` when there is no such mailbox.
+fn account_of(db: &impl ConnectionTrait, mailbox: MailboxId) -> Result<Option<i64>, StorageError> {
+    let rows = query(
+        db,
+        "SELECT account_id FROM mailboxes WHERE id = ?",
+        vec![mailbox.get().into()],
+    )?;
+    rows.first()
+        .map(|row| column::<i64>(row, "account_id"))
+        .transpose()
+}
+
+/// Whether a message other than `except` has this `remote_id` in the
+/// mailbox.
+fn holds_remote(
+    db: &impl ConnectionTrait,
+    mailbox: MailboxId,
+    remote_id: &str,
+    except: Option<i64>,
+) -> Result<bool, StorageError> {
+    let rows = query(
+        db,
+        "SELECT 1 AS held FROM messages
+         WHERE mailbox_id = ? AND remote_id = ? AND id IS NOT ? LIMIT 1",
+        vec![mailbox.get().into(), remote_id.into(), except.into()],
+    )?;
+    Ok(!rows.is_empty())
+}
+
+/// Whether a message other than `except` has this uid in the mailbox.
+fn holds_uid(
+    db: &impl ConnectionTrait,
+    mailbox: MailboxId,
+    uid: Uid,
+    except: i64,
+) -> Result<bool, StorageError> {
+    let rows = query(
+        db,
+        "SELECT 1 AS held FROM messages WHERE mailbox_id = ? AND uid = ? AND id <> ? LIMIT 1",
+        vec![mailbox.get().into(), uid.into(), except.into()],
+    )?;
+    Ok(!rows.is_empty())
+}
+
+fn delete(db: &impl ConnectionTrait, id: MessageId) -> Result<(), StorageError> {
+    message::Entity::delete_by_id(id.get())
+        .exec(db)
+        .map_err(backend)?;
+    Ok(())
+}
+
+pub(crate) fn move_messages(
+    db: &DatabaseConnection,
+    ids: &[MessageId],
+    to: MailboxId,
+    pending: bool,
+) -> Result<Relocated, StorageError> {
+    if ids.is_empty() {
+        return Ok(Relocated::default());
+    }
+    write(db, |txn| {
+        let Some(account) = account_of(txn, to)? else {
+            return Ok(Relocated::default());
+        };
+        let (mut top, mut bottom) = (None, None);
+        let mut moved = Vec::with_capacity(ids.len());
+        let mut dropped = Vec::new();
+        for &id in ids {
+            let Some(from) = source(txn, id)? else {
+                continue;
+            };
+            if from.mailbox == to.get() || from.account != account {
+                continue;
+            }
+            // The target has the message already: that copy stays.
+            if let Some(remote) = &from.remote_id
+                && holds_remote(txn, to, remote, Some(id.get()))?
+            {
+                delete(txn, id)?;
+                dropped.push(id);
+                continue;
+            }
+            let uid = if pending {
+                uids::placeholder(txn, to, &mut bottom)?
+            } else {
+                uids::ascending(txn, to, &mut top)?
+            };
+            exec(
+                txn,
+                "UPDATE messages SET mailbox_id = ?, uid = ?, pending = ? WHERE id = ?",
+                vec![to.get().into(), uid.into(), pending.into(), id.get().into()],
+            )?;
+            moved.push(id.get());
+        }
+        Ok(Relocated {
+            moved: summaries_in_order(txn, &moved)?,
+            dropped,
+        })
+    })
+}
+
+pub(crate) fn copy_messages(
+    db: &DatabaseConnection,
+    ids: &[MessageId],
+    to: MailboxId,
+    pending: bool,
+) -> Result<Vec<(MessageId, MessageSummary)>, StorageError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    write(db, |txn| {
+        let Some(account) = account_of(txn, to)? else {
+            return Ok(Vec::new());
+        };
+        let (mut top, mut bottom) = (None, None);
+        let mut made: Vec<(MessageId, i64)> = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let Some(from) = source(txn, id)? else {
+                continue;
+            };
+            if from.account != account {
+                continue;
+            }
+            let remote_id = if pending { None } else { from.remote_id };
+            if let Some(remote) = &remote_id
+                && holds_remote(txn, to, remote, None)?
+            {
+                continue;
+            }
+            let uid = if pending {
+                uids::placeholder(txn, to, &mut bottom)?
+            } else {
+                uids::ascending(txn, to, &mut top)?
+            };
+            let rows = query(
+                txn,
+                "INSERT INTO messages (mailbox_id, uid, subject, sender, recipients, cc, date,
+                     seen, flagged, answered, draft, forwarded, keywords, size, has_attachments,
+                     preview, thread, remote_id, pending, dirty)
+                 SELECT ?, ?, subject, sender, recipients, cc, date,
+                     seen, flagged, answered, draft, forwarded, keywords, size, has_attachments,
+                     preview, thread, ?, ?, 0
+                 FROM messages WHERE id = ?
+                 RETURNING id",
+                vec![
+                    to.get().into(),
+                    uid.into(),
+                    remote_id.into(),
+                    pending.into(),
+                    id.get().into(),
+                ],
+            )?;
+            let Some(row) = rows.first() else {
+                continue;
+            };
+            let copy = column::<i64>(row, "id")?;
+            copy_attachments(txn, id.get(), copy)?;
+            made.push((id, copy));
+        }
+        let copies: Vec<i64> = made.iter().map(|(_, copy)| *copy).collect();
+        let mut summaries = summaries_in_order(txn, &copies)?.into_iter();
+        Ok(made
+            .into_iter()
+            .filter_map(|(source, _)| summaries.next().map(|summary| (source, summary)))
+            .collect())
+    })
+}
+
+/// Gives the copy the raw body, the search entry and the links of the
+/// message it was made from. Its structure and cached parts are not copied:
+/// they are cheap to fetch again and are kept per message.
+fn copy_attachments(db: &impl ConnectionTrait, from: i64, to: i64) -> Result<(), StorageError> {
+    let values = || vec![to.into(), from.into()];
+    exec(
+        db,
+        "INSERT INTO message_bodies (message_id, raw)
+         SELECT ?, raw FROM message_bodies WHERE message_id = ?",
+        values(),
+    )?;
+    exec(
+        db,
+        "INSERT INTO message_search (rowid, subject, sender, recipients, body)
+         SELECT ?, subject, sender, recipients, body FROM message_search WHERE rowid = ?",
+        values(),
+    )?;
+    exec(
+        db,
+        "INSERT INTO message_links (message_id, kind, link, account_id)
+         SELECT ?, kind, link, account_id FROM message_links WHERE message_id = ?",
+        values(),
+    )?;
+    Ok(())
+}
+
+pub(crate) fn relocate(
+    db: &DatabaseConnection,
+    moves: &[Relocation],
+) -> Result<Relocated, StorageError> {
+    if moves.is_empty() {
+        return Ok(Relocated::default());
+    }
+    write(db, |txn| {
+        let mut moved = Vec::with_capacity(moves.len());
+        let mut dropped = Vec::new();
+        for relocation in moves {
+            let id = relocation.id;
+            let Some(from) = source(txn, id)? else {
+                continue;
+            };
+            let target = relocation.mailbox;
+            let target_account = account_of(txn, target)?;
+            // A target of another account is not one the server could name.
+            if target_account.is_some_and(|account| account != from.account) {
+                continue;
+            }
+            // A target that is gone, or that holds the new place already, has
+            // the message: it is not kept twice.
+            let held = match target_account {
+                None => true,
+                Some(_) => {
+                    let by_uid = match relocation.uid {
+                        Some(uid) => holds_uid(txn, target, uid, id.get())?,
+                        None => false,
+                    };
+                    by_uid
+                        || match &relocation.remote_id {
+                            Some(remote) => holds_remote(txn, target, remote, Some(id.get()))?,
+                            None => false,
+                        }
+                }
+            };
+            if held {
+                delete(txn, id)?;
+                dropped.push(id);
+                continue;
+            }
+            let uid = match relocation.uid {
+                Some(uid) => uid,
+                // Settled there already: it keeps its number.
+                None if from.mailbox == target.get() && !from.pending => from.uid,
+                None => uids::ascending(txn, target, &mut None)?,
+            };
+            if from.mailbox != target.get()
+                || from.uid != uid
+                || from.remote_id != relocation.remote_id
+                || from.pending
+            {
+                exec(
+                    txn,
+                    "UPDATE messages SET mailbox_id = ?, uid = ?, remote_id = ?, pending = 0
+                     WHERE id = ?",
+                    vec![
+                        target.get().into(),
+                        uid.into(),
+                        relocation.remote_id.clone().into(),
+                        id.get().into(),
+                    ],
+                )?;
+            }
+            moved.push(id.get());
+        }
+        Ok(Relocated {
+            moved: summaries_in_order(txn, &moved)?,
+            dropped,
+        })
+    })
+}

@@ -7,14 +7,18 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use fluxmail_engine::{
-    Connector, Discovery, DiscoveryError, Engine, EngineOptions, MailSession, MailboxRecord,
-    MailboxStatus, NewMessage, RemoteError, RemoteErrorKind, Secrets, SecretsError, Services,
-    Storage, StorageError, StoredMailbox,
+    AutocryptPeer, BodyState, Connector, DirtyMessage, Discovery, DiscoveryError, DsnNotify,
+    DsnRequest, DsnReturn, Engine, EngineOptions, Envelope, Login, MailSession, MailboxRecord,
+    MailboxStatus, MailboxUpdate, MessageText, NewKey, NewMessage, NewOutbox, OpId, OpKind,
+    Relocation, RemoteError, RemoteErrorKind, SecretSlot, Secrets, SecretsError, Services, Storage,
+    StorageError, StoredMailbox, SystemClock, ThreadLinks,
 };
 use fluxmail_proto::{
-    Account, AccountId, Command, Correspondent, EmailAddress, Endpoint, Event, Failure,
-    FailureKind, MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope, NewAccount, Query,
-    Response, Security, ServerSettings,
+    Account, AccountId, Auth, Command, ComposeId, Correspondent, CryptoScheme, EmailAddress,
+    Endpoint, Event, Failure, FailureKind, IdentityFields, IdentityId, ImapSettings, KeyId,
+    KeyOrigin, MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope, NewAccount, OutboxId,
+    OutboxKind, OutboxState, PartId, Query, Response, SearchCriteria, SearchScope, Security,
+    ServerSettings, ThreadId,
 };
 use fluxmail_store_sqlite::{OpenError, SchemaMode, SqliteStorage};
 use rusqlite::Connection;
@@ -27,7 +31,7 @@ fn new_account(display_name: &str, address: &str) -> NewAccount {
 }
 
 fn settings(host: &str, incoming: Security, outgoing: Security) -> ServerSettings {
-    ServerSettings {
+    ServerSettings::Imap(ImapSettings {
         incoming: Endpoint {
             host: format!("imap.{host}"),
             port: 993,
@@ -39,7 +43,9 @@ fn settings(host: &str, incoming: Security, outgoing: Security) -> ServerSetting
             security: outgoing,
         },
         username: format!("ada@{host}"),
-    }
+        auth: Auth::Password,
+        sieve: None,
+    })
 }
 
 fn record(remote: &str, role: MailboxRole) -> MailboxRecord {
@@ -47,6 +53,9 @@ fn record(remote: &str, role: MailboxRole) -> MailboxRecord {
         remote: remote.to_owned(),
         path: vec![remote.to_owned()],
         role,
+        subscribed: true,
+        selectable: true,
+        parent_remote: None,
     }
 }
 
@@ -65,6 +74,9 @@ fn upsert(
             remote: stored.remote,
             path: stored.mailbox.path,
             role: stored.mailbox.role,
+            subscribed: stored.mailbox.subscribed,
+            selectable: stored.mailbox.selectable,
+            parent_remote: stored.parent_remote,
         })
         .collect();
     listing.push(wanted.clone());
@@ -98,6 +110,7 @@ fn message(uid: u32, date: i64) -> NewMessage {
         date,
         flags: MessageFlags::default(),
         size: 1_000 + uid,
+        ..NewMessage::default()
     }
 }
 
@@ -264,7 +277,7 @@ fn a_version_one_database_migrates_keeps_its_accounts_and_leaves_a_backup() {
         .unwrap()
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 4);
 
     // The backup is the database as it was: version 1, the account, no
     // new tables.
@@ -352,7 +365,10 @@ fn unknown_roles_and_securities_surface_as_storage_errors() {
     ));
 
     connection
-        .execute("UPDATE accounts SET incoming_security = 'plain'", [])
+        .execute(
+            "UPDATE accounts SET settings = json_set(settings, '$.data.incoming.security', 'plain')",
+            [],
+        )
         .unwrap();
     assert!(matches!(storage.accounts(), Err(StorageError::Backend(_))));
 }
@@ -419,7 +435,8 @@ fn deleting_an_account_deletes_its_mailboxes_messages_and_bodies() {
         );
         let messages = storage
             .insert_messages(inbox.mailbox.id, vec![message(1, 10), message(2, 20)])
-            .unwrap();
+            .unwrap()
+            .added;
         storage
             .set_message_body(messages[0].id, b"raw".to_vec(), "preview".to_owned())
             .unwrap();
@@ -477,10 +494,12 @@ fn replacing_mailboxes_inserts_updates_and_deletes_with_the_messages() {
     assert_ne!(theirs.mailbox.id, inbox);
     let doomed = storage
         .insert_messages(old, vec![message(1, 10), message(2, 20)])
-        .unwrap();
+        .unwrap()
+        .added;
     let kept = storage
         .insert_messages(inbox, vec![message(1, 10)])
-        .unwrap();
+        .unwrap()
+        .added;
     storage.set_mailbox_counts(inbox, 42, 7).unwrap();
     storage.reset_mailbox(inbox, 555).unwrap();
     storage
@@ -495,6 +514,9 @@ fn replacing_mailboxes_inserts_updates_and_deletes_with_the_messages() {
                 remote: "INBOX".to_owned(),
                 path: vec!["Posteingang".to_owned(), "Wichtig".to_owned()],
                 role: MailboxRole::Other,
+                subscribed: true,
+                selectable: true,
+                parent_remote: None,
             }],
         )
         .unwrap();
@@ -695,13 +717,15 @@ fn inserting_messages_skips_known_uids_and_returns_the_new_ones_in_order() {
         flagged: true,
         answered: false,
         draft: true,
+        forwarded: false,
     };
     flagged.from = None;
     flagged.to = Vec::new();
 
     let first = storage
         .insert_messages(inbox, vec![message(5, 50), flagged.clone()])
-        .unwrap();
+        .unwrap()
+        .added;
     assert_eq!(first.len(), 2);
     assert_eq!(first[0].account, account.id);
     assert_eq!(first[0].mailbox, inbox);
@@ -722,7 +746,8 @@ fn inserting_messages_skips_known_uids_and_returns_the_new_ones_in_order() {
                 message(4, 40),
             ],
         )
-        .unwrap();
+        .unwrap()
+        .added;
     assert_eq!(
         second
             .iter()
@@ -753,6 +778,7 @@ fn inserting_messages_skips_known_uids_and_returns_the_new_ones_in_order() {
         storage
             .insert_messages(inbox, Vec::new())
             .unwrap()
+            .added
             .is_empty()
     );
 }
@@ -768,7 +794,7 @@ fn inserting_a_large_batch_stores_every_message_once() {
         .map(|uid| message(uid, i64::from(uid)))
         .collect();
 
-    let stored = storage.insert_messages(inbox, batch).unwrap();
+    let stored = storage.insert_messages(inbox, batch).unwrap().added;
     assert_eq!(stored.len(), 999);
     assert_eq!(
         stored.iter().map(|m| m.subject.clone()).collect::<Vec<_>>(),
@@ -807,7 +833,7 @@ fn refs_come_newest_uids_first_picked_and_uid_ascending() {
         )
         .unwrap();
     storage.insert_messages(other, vec![message(8, 1)]).unwrap();
-    let dirty = storage.newest_refs(inbox, 100).unwrap()[1];
+    let dirty = storage.newest_refs(inbox, 100).unwrap().remove(1);
     storage.set_flags(&[(dirty.id, read())], true).unwrap();
 
     let uids = |refs: Vec<fluxmail_engine::MessageRef>| -> Vec<u32> {
@@ -856,7 +882,8 @@ fn messages_page_newest_first_with_id_breaking_date_ties() {
                 message(6, 100),
             ],
         )
-        .unwrap();
+        .unwrap()
+        .added;
     let by_uid = |uid: usize| stored[uid - 1].id;
     let expected = vec![
         by_uid(5),
@@ -926,13 +953,16 @@ fn a_role_scope_spans_accounts_and_ignores_other_roles() {
     .id;
     let a = storage
         .insert_messages(ada_inbox, vec![message(1, 100), message(2, 400)])
-        .unwrap();
+        .unwrap()
+        .added;
     let b = storage
         .insert_messages(bob_inbox, vec![message(1, 300), message(2, 100)])
-        .unwrap();
+        .unwrap()
+        .added;
     let sent = storage
         .insert_messages(bob_sent, vec![message(1, 500)])
-        .unwrap();
+        .unwrap()
+        .added;
 
     let inboxes = storage
         .messages(MessageScope::Role(MailboxRole::Inbox), None, 10)
@@ -980,11 +1010,16 @@ fn flag_changes_mark_messages_dirty_until_cleared() {
         .id;
     let inbox_messages = storage
         .insert_messages(inbox, vec![message(1, 10), message(2, 20)])
-        .unwrap();
-    let sent_messages = storage.insert_messages(sent, vec![message(1, 30)]).unwrap();
+        .unwrap()
+        .added;
+    let sent_messages = storage
+        .insert_messages(sent, vec![message(1, 30)])
+        .unwrap()
+        .added;
     let their_messages = storage
         .insert_messages(theirs, vec![message(1, 40)])
-        .unwrap();
+        .unwrap()
+        .added;
     assert!(storage.dirty_messages(ada.id).unwrap().is_empty());
 
     // Dirty in an order that differs from the expected listing.
@@ -1059,7 +1094,8 @@ fn a_message_listed_twice_in_a_flag_change_is_answered_twice() {
     let (mut storage, _, inbox) = with_inbox();
     let stored = storage
         .insert_messages(inbox, vec![message(1, 10), message(2, 20)])
-        .unwrap();
+        .unwrap()
+        .added;
 
     let answered = storage
         .set_flags(
@@ -1083,7 +1119,8 @@ fn setting_flags_a_message_already_has_writes_nothing() {
     let (mut storage, observer, _, inbox) = with_inbox_on_disk(&dir);
     let stored = storage
         .insert_messages(inbox, vec![message(1, 10), message(2, 20)])
-        .unwrap();
+        .unwrap()
+        .added;
     let changes = [(stored[0].id, read()), (stored[1].id, read())];
     storage.set_flags(&changes, false).unwrap();
 
@@ -1102,7 +1139,8 @@ fn a_large_flag_batch_is_answered_whole() {
     let (mut storage, _, inbox) = with_inbox();
     let stored = storage
         .insert_messages(inbox, (1..=1_000).map(|uid| message(uid, 1)).collect())
-        .unwrap();
+        .unwrap()
+        .added;
     let changes: Vec<_> = stored.iter().map(|m| (m.id, read())).collect();
 
     let updated = storage.set_flags(&changes, true).unwrap();
@@ -1117,12 +1155,27 @@ fn a_large_flag_batch_is_answered_whole() {
     );
 }
 
+/// A message as sync sent it to the server: storage compares the id, flags and
+/// keywords with what is stored.
+fn sent(id: MessageId, flags: MessageFlags) -> DirtyMessage {
+    DirtyMessage {
+        id,
+        mailbox: MailboxId::new(1),
+        remote: "INBOX".to_owned(),
+        uid: 0,
+        remote_id: None,
+        flags,
+        keywords: Vec::new(),
+    }
+}
+
 #[test]
 fn clearing_dirty_marks_keeps_messages_changed_since_they_were_sent() {
     let (mut storage, account, inbox) = with_inbox();
     let stored = storage
         .insert_messages(inbox, vec![message(1, 10), message(2, 20), message(3, 30)])
-        .unwrap();
+        .unwrap()
+        .added;
     let id = |uid: usize| stored[uid - 1].id;
     let starred = MessageFlags {
         flagged: true,
@@ -1136,10 +1189,10 @@ fn clearing_dirty_marks_keeps_messages_changed_since_they_were_sent() {
 
     storage
         .clear_dirty(&[
-            (id(1), read()),
-            (id(2), read()),
-            (id(3), starred),
-            (MessageId::new(9_999), read()),
+            sent(id(1), read()),
+            sent(id(2), read()),
+            sent(id(3), starred),
+            sent(MessageId::new(9_999), read()),
         ])
         .unwrap();
     let left = storage.dirty_messages(account.id).unwrap();
@@ -1151,7 +1204,7 @@ fn clearing_dirty_marks_keeps_messages_changed_since_they_were_sent() {
 
     storage.clear_dirty(&[]).unwrap();
     storage
-        .clear_dirty(&[(id(2), starred), (id(3), read())])
+        .clear_dirty(&[sent(id(2), starred), sent(id(3), read())])
         .unwrap();
     assert!(storage.dirty_messages(account.id).unwrap().is_empty());
     // The flags themselves stay.
@@ -1166,8 +1219,12 @@ fn resetting_a_mailbox_deletes_its_messages_and_records_the_validity() {
         .id;
     let doomed = storage
         .insert_messages(inbox, vec![message(1, 10), message(2, 20), message(3, 30)])
-        .unwrap();
-    let kept = storage.insert_messages(sent, vec![message(1, 10)]).unwrap();
+        .unwrap()
+        .added;
+    let kept = storage
+        .insert_messages(sent, vec![message(1, 10)])
+        .unwrap()
+        .added;
     storage
         .set_flags(&[(doomed[0].id, MessageFlags::default())], true)
         .unwrap();
@@ -1194,7 +1251,8 @@ fn resetting_a_mailbox_deletes_its_messages_and_records_the_validity() {
     // Renumbered messages are new messages.
     let again = storage
         .insert_messages(inbox, vec![message(1, 10)])
-        .unwrap();
+        .unwrap()
+        .added;
     assert!(doomed.iter().all(|m| m.id != again[0].id));
     assert!(storage.reset_mailbox(inbox, 8).unwrap().len() == 1);
     assert!(storage.reset_mailbox(inbox, 9).unwrap().is_empty());
@@ -1245,7 +1303,8 @@ fn resetting_a_mailbox_deletes_the_bodies_of_its_messages() {
     let (mut storage, _, _, inbox) = with_inbox_on_disk(&dir);
     let stored = storage
         .insert_messages(inbox, vec![message(1, 10), message(2, 20)])
-        .unwrap();
+        .unwrap()
+        .added;
     for message in &stored {
         storage
             .set_message_body(message.id, b"raw".to_vec(), "raw".to_owned())
@@ -1268,16 +1327,21 @@ fn message_location_names_the_server_side_address_and_flags() {
             remote: "Arch&AOQ-".to_owned(),
             path: vec!["Archä".to_owned()],
             role: MailboxRole::Archive,
+            subscribed: true,
+            selectable: true,
+            parent_remote: None,
         },
     )
     .mailbox
     .id;
     let in_inbox = storage
         .insert_messages(inbox, vec![message(9, 10)])
-        .unwrap();
+        .unwrap()
+        .added;
     let in_archive = storage
         .insert_messages(archive, vec![message(4, 10)])
-        .unwrap();
+        .unwrap()
+        .added;
     storage
         .set_flags(&[(in_archive[0].id, read())], true)
         .unwrap();
@@ -1314,7 +1378,8 @@ fn bodies_and_previews_round_trip() {
     .id;
     let stored = storage
         .insert_messages(inbox, vec![message(1, 10), message(2, 20)])
-        .unwrap();
+        .unwrap()
+        .added;
     assert_eq!(storage.message_body(stored[0].id).unwrap(), None);
 
     let raw = b"Subject: hi\r\n\r\nbody \xff\x00 bytes".to_vec();
@@ -1379,7 +1444,8 @@ fn deleting_messages_ignores_unknown_ids_and_deletes_their_bodies() {
     let (mut storage, _, _, inbox) = with_inbox_on_disk(&dir);
     let stored = storage
         .insert_messages(inbox, vec![message(1, 10), message(2, 20), message(3, 30)])
-        .unwrap();
+        .unwrap()
+        .added;
     storage
         .set_message_body(stored[0].id, b"raw".to_vec(), "raw".to_owned())
         .unwrap();
@@ -1428,20 +1494,20 @@ fn a_storage_works_from_any_thread_and_releases_its_file_when_dropped() {
     );
 }
 
-struct MemorySecrets(Mutex<HashMap<AccountId, String>>);
+struct MemorySecrets(Mutex<HashMap<SecretSlot, String>>);
 
 impl Secrets for MemorySecrets {
-    fn password(&self, account: AccountId) -> Result<Option<String>, SecretsError> {
-        Ok(self.0.lock().unwrap().get(&account).cloned())
+    fn get(&self, slot: SecretSlot) -> Result<Option<String>, SecretsError> {
+        Ok(self.0.lock().unwrap().get(&slot).cloned())
     }
 
-    fn set_password(&self, account: AccountId, password: &str) -> Result<(), SecretsError> {
-        self.0.lock().unwrap().insert(account, password.to_owned());
+    fn set(&self, slot: SecretSlot, value: &str) -> Result<(), SecretsError> {
+        self.0.lock().unwrap().insert(slot, value.to_owned());
         Ok(())
     }
 
-    fn delete_password(&self, account: AccountId) -> Result<(), SecretsError> {
-        self.0.lock().unwrap().remove(&account);
+    fn delete(&self, slot: SecretSlot) -> Result<(), SecretsError> {
+        self.0.lock().unwrap().remove(&slot);
         Ok(())
     }
 }
@@ -1452,8 +1518,7 @@ impl Connector for Offline {
     fn connect(
         &self,
         _server: &Endpoint,
-        _username: &str,
-        _password: &str,
+        _login: &Login<'_>,
     ) -> Result<Box<dyn MailSession>, RemoteError> {
         Err(RemoteError::new(RemoteErrorKind::Unreachable, "offline"))
     }
@@ -1475,6 +1540,7 @@ fn engine_over_sqlite_applies_commands_and_publishes_events() {
             secrets: Box::new(MemorySecrets(Mutex::new(HashMap::new()))),
             connector: Box::new(Offline),
             discovery: Box::new(NoDiscovery),
+            clock: Box::new(SystemClock),
         },
         EngineOptions::default(),
     );
@@ -1502,4 +1568,2912 @@ fn engine_over_sqlite_applies_commands_and_publishes_events() {
     engine.execute(Command::RemoveAccount { id }).unwrap();
     assert_eq!(events.try_recv().unwrap(), Event::AccountRemoved { id });
     assert!(events.try_recv().is_err());
+}
+
+// ---------------------------------------------------------------------------
+// What the protocols beyond IMAP need: fields, ids, local mailboxes, POP3
+// bookkeeping, operations, threads, bodies, search, identities, the outbox
+// and keys.
+// ---------------------------------------------------------------------------
+
+fn person(address: &str) -> Correspondent {
+    Correspondent {
+        name: None,
+        address: address.to_owned(),
+    }
+}
+
+/// A message a JMAP-like server names by `remote_id`; the uid is for storage
+/// to choose.
+fn remote_message(remote_id: &str, date: i64) -> NewMessage {
+    NewMessage {
+        uid: 999,
+        remote_id: Some(remote_id.to_owned()),
+        subject: format!("Remote {remote_id}"),
+        date,
+        ..NewMessage::default()
+    }
+}
+
+/// A message with the headers that link it to others.
+fn linked(message_id: &str, date: i64, in_reply_to: &[&str], references: &[&str]) -> NewMessage {
+    NewMessage {
+        uid: u32::try_from(date).unwrap(),
+        subject: format!("Subject {message_id}"),
+        date,
+        links: ThreadLinks {
+            message_id: Some(message_id.to_owned()),
+            in_reply_to: in_reply_to.iter().map(|id| (*id).to_owned()).collect(),
+            references: references.iter().map(|id| (*id).to_owned()).collect(),
+            server_thread: None,
+        },
+        ..NewMessage::default()
+    }
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| (*value).to_owned()).collect()
+}
+
+/// A second mailbox of the account.
+fn add_mailbox(
+    storage: &mut SqliteStorage,
+    account: AccountId,
+    remote: &str,
+    role: MailboxRole,
+) -> MailboxId {
+    upsert(storage, account, &record(remote, role)).mailbox.id
+}
+
+#[test]
+fn a_message_keeps_its_cc_keywords_forwarded_flag_attachments_and_thread() {
+    let (mut storage, _, inbox) = with_inbox();
+
+    let added = storage
+        .insert_messages(
+            inbox,
+            vec![NewMessage {
+                cc: vec![person("cc@example.com")],
+                keywords: strings(&["$b", "$a", "$a"]),
+                flags: MessageFlags {
+                    forwarded: true,
+                    ..MessageFlags::default()
+                },
+                has_attachments: true,
+                preview: Some("Hello".to_owned()),
+                ..message(1, 10)
+            }],
+        )
+        .unwrap()
+        .added;
+
+    let stored = &added[0];
+    assert_eq!(stored.cc, [person("cc@example.com")]);
+    assert_eq!(stored.keywords, ["$a", "$b"]);
+    assert!(stored.flags.forwarded);
+    assert!(stored.has_attachments);
+    assert_eq!(stored.preview.as_deref(), Some("Hello"));
+    assert_eq!(stored.thread.get(), stored.id.get());
+    let listed = storage
+        .messages(MessageScope::Mailbox(inbox), None, 10)
+        .unwrap();
+    assert_eq!(listed, added);
+    let location = storage.message_location(stored.id).unwrap().unwrap();
+    assert_eq!(location.keywords, ["$a", "$b"]);
+    assert!(location.flags.forwarded);
+}
+
+#[test]
+fn keyword_changes_are_dirty_state_like_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut storage, observer, account, inbox) = with_inbox_on_disk(&dir);
+    let id = storage
+        .insert_messages(inbox, vec![message(1, 10)])
+        .unwrap()
+        .added[0]
+        .id;
+    assert!(storage.dirty_messages(account.id).unwrap().is_empty());
+
+    let changed = storage
+        .set_keywords(&[(id, strings(&["$work", "$label1", "$work"]))], true)
+        .unwrap();
+
+    assert_eq!(changed[0].keywords, ["$label1", "$work"]);
+    assert_eq!(changed[0].flags, MessageFlags::default());
+    let dirty = storage.dirty_messages(account.id).unwrap();
+    assert_eq!(dirty.len(), 1);
+    assert_eq!(dirty[0].keywords, ["$label1", "$work"]);
+    assert_eq!(
+        storage.newest_refs(inbox, 1).unwrap()[0].keywords,
+        ["$label1", "$work"]
+    );
+
+    // Sent keywords that are no longer the stored ones leave the mark.
+    let mut stale = dirty[0].clone();
+    stale.keywords = strings(&["$label1"]);
+    storage.clear_dirty(&[stale]).unwrap();
+    assert_eq!(storage.dirty_messages(account.id).unwrap().len(), 1);
+    storage.clear_dirty(&dirty).unwrap();
+    assert!(storage.dirty_messages(account.id).unwrap().is_empty());
+
+    // Setting what is stored writes nothing; ids that do not exist are
+    // skipped.
+    let before = observer.version();
+    let again = storage
+        .set_keywords(
+            &[
+                (id, strings(&["$work", "$label1"])),
+                (MessageId::new(9_999), strings(&["$x"])),
+            ],
+            false,
+        )
+        .unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(observer.version(), before);
+    assert!(storage.set_keywords(&[], true).unwrap().is_empty());
+}
+
+#[test]
+fn mailboxes_keep_subscription_selectability_parent_and_the_all_role() {
+    let (mut storage, account, _) = with_inbox();
+    let listing = vec![
+        record("INBOX", MailboxRole::Inbox),
+        MailboxRecord {
+            remote: "all".to_owned(),
+            path: vec!["All Mail".to_owned()],
+            role: MailboxRole::All,
+            subscribed: false,
+            selectable: true,
+            parent_remote: None,
+        },
+        MailboxRecord {
+            remote: "child".to_owned(),
+            path: vec!["Work".to_owned(), "Child".to_owned()],
+            role: MailboxRole::Other,
+            subscribed: true,
+            selectable: false,
+            parent_remote: Some("work".to_owned()),
+        },
+    ];
+
+    let first = storage.replace_mailboxes(account.id, &listing).unwrap();
+
+    assert!(first.changed);
+    let all = &first.stored[1];
+    assert_eq!(all.mailbox.role, MailboxRole::All);
+    assert!(!all.mailbox.subscribed && all.mailbox.selectable);
+    let child = &first.stored[2];
+    assert!(child.mailbox.subscribed && !child.mailbox.selectable);
+    assert_eq!(child.parent_remote.as_deref(), Some("work"));
+    assert!(!child.local);
+    assert_eq!(
+        storage.mailbox(child.mailbox.id).unwrap().as_ref(),
+        Some(child)
+    );
+
+    // The role scope finds the All mailbox's messages.
+    storage
+        .insert_messages(all.mailbox.id, vec![message(1, 10)])
+        .unwrap();
+    assert_eq!(
+        storage
+            .messages(MessageScope::Role(MailboxRole::All), None, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // The same listing writes nothing; a changed attribute is an update that
+    // keeps the mailbox and its messages.
+    assert!(
+        !storage
+            .replace_mailboxes(account.id, &listing)
+            .unwrap()
+            .changed
+    );
+    let mut changed = listing.clone();
+    changed[1].subscribed = true;
+    changed[2].parent_remote = None;
+    changed[2].selectable = true;
+    let second = storage.replace_mailboxes(account.id, &changed).unwrap();
+    assert!(second.changed && second.removed.is_empty());
+    assert_eq!(second.stored[1].mailbox.id, all.mailbox.id);
+    assert!(second.stored[1].mailbox.subscribed);
+    assert_eq!(second.stored[2].parent_remote, None);
+    assert!(second.stored[2].mailbox.selectable);
+    assert_eq!(
+        storage
+            .messages(MessageScope::Mailbox(all.mailbox.id), None, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn mailbox_updates_change_what_is_set_and_refuse_a_taken_name() {
+    let (mut storage, account, inbox) = with_inbox();
+    let work = add_mailbox(&mut storage, account.id, "work", MailboxRole::Other);
+
+    let updated = storage
+        .update_mailbox(
+            work,
+            &MailboxUpdate {
+                path: Some(vec!["Projects".to_owned()]),
+                role: Some(MailboxRole::Archive),
+                subscribed: Some(false),
+                parent_remote: Some(Some("root".to_owned())),
+                ..MailboxUpdate::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.remote, "work");
+    assert_eq!(updated.mailbox.path, ["Projects"]);
+    assert_eq!(updated.mailbox.role, MailboxRole::Archive);
+    assert!(!updated.mailbox.subscribed);
+    assert_eq!(updated.parent_remote.as_deref(), Some("root"));
+
+    // A folder made here takes the id its server assigns; it can become a
+    // top-level folder again.
+    let renamed = storage
+        .update_mailbox(
+            work,
+            &MailboxUpdate {
+                remote: Some("srv-17".to_owned()),
+                parent_remote: Some(None),
+                ..MailboxUpdate::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(renamed.remote, "srv-17");
+    assert_eq!(renamed.parent_remote, None);
+    assert_eq!(renamed.mailbox.path, ["Projects"]);
+
+    let error = storage
+        .update_mailbox(
+            work,
+            &MailboxUpdate {
+                remote: Some("INBOX".to_owned()),
+                path: Some(vec!["changed".to_owned()]),
+                ..MailboxUpdate::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(error, StorageError::Duplicate), "{error}");
+    assert_eq!(
+        storage.mailbox(work).unwrap().unwrap().mailbox.path,
+        ["Projects"],
+        "a refused update changes nothing"
+    );
+    assert!(
+        storage
+            .update_mailbox(MailboxId::new(999), &MailboxUpdate::default())
+            .unwrap()
+            .is_none()
+    );
+
+    let made = storage
+        .insert_mailbox(
+            account.id,
+            &MailboxRecord {
+                remote: "new".to_owned(),
+                ..record("New", MailboxRole::Other)
+            },
+        )
+        .unwrap();
+    assert_eq!(made.remote, "new");
+    assert_eq!(made.uid_validity, None);
+    assert!(matches!(
+        storage
+            .insert_mailbox(account.id, &record("INBOX", MailboxRole::Inbox))
+            .unwrap_err(),
+        StorageError::Duplicate
+    ));
+    assert_eq!(storage.mailbox(inbox).unwrap().unwrap().remote, "INBOX");
+}
+
+#[test]
+fn messages_named_by_remote_ids_get_uids_from_storage_and_stay_unique() {
+    let (mut storage, account, inbox) = with_inbox();
+    let other = add_mailbox(&mut storage, account.id, "Other", MailboxRole::Other);
+
+    let first = storage
+        .insert_messages(
+            inbox,
+            vec![remote_message("a", 300), remote_message("b", 100)],
+        )
+        .unwrap()
+        .added;
+    let again = storage
+        .insert_messages(
+            inbox,
+            vec![
+                remote_message("a", 999),
+                remote_message("c", 100),
+                remote_message("c", 100),
+            ],
+        )
+        .unwrap()
+        .added;
+
+    assert_eq!(first.len(), 2);
+    assert_eq!(again.len(), 1, "known and repeated remote ids are skipped");
+    let uids: Vec<u32> = storage
+        .refs_in(inbox, 0..=u32::MAX)
+        .unwrap()
+        .iter()
+        .map(|r| r.uid)
+        .collect();
+    assert_eq!(
+        uids,
+        [1, 2, 3],
+        "the uid the server's message carried is ignored"
+    );
+    // The same remote id lives in another mailbox on its own.
+    storage
+        .insert_messages(other, vec![remote_message("a", 5)])
+        .unwrap();
+
+    // Lookups by remote id come uid ascending and skip what is not held.
+    let found = storage
+        .refs_by_remote(inbox, &strings(&["c", "zzz", "a"]))
+        .unwrap();
+    assert_eq!(
+        found
+            .iter()
+            .map(|r| r.remote_id.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("a"), Some("c")]
+    );
+    assert_eq!(found[0].id, first[0].id);
+    assert_eq!(found[0].uid, 1);
+    assert!(storage.refs_by_remote(inbox, &[]).unwrap().is_empty());
+    let location = storage.message_location(first[1].id).unwrap().unwrap();
+    assert_eq!(location.remote_id.as_deref(), Some("b"));
+    assert_eq!(location.uid, 2);
+
+    // The oldest message by date, ties to the lowest id.
+    assert_eq!(
+        storage.oldest_remote_id(inbox).unwrap().as_deref(),
+        Some("b")
+    );
+    assert_eq!(storage.lowest_uid(inbox).unwrap(), Some(1));
+    storage.delete_messages(&[first[0].id]).unwrap();
+    assert_eq!(storage.lowest_uid(inbox).unwrap(), Some(2));
+    // A deleted message's uid is not handed out again while others are above.
+    let next = storage
+        .insert_messages(inbox, vec![remote_message("d", 1)])
+        .unwrap()
+        .added;
+    let location = storage.message_location(next[0].id).unwrap().unwrap();
+    assert_eq!(location.uid, 4);
+    assert_eq!(
+        storage.oldest_remote_id(inbox).unwrap().as_deref(),
+        Some("d")
+    );
+    assert_eq!(
+        storage.oldest_remote_id(other).unwrap().as_deref(),
+        Some("a")
+    );
+    assert_eq!(storage.oldest_remote_id(MailboxId::new(999)).unwrap(), None);
+}
+
+#[test]
+fn remote_id_lookups_answer_batches_larger_than_one_statement() {
+    let (mut storage, _, inbox) = with_inbox();
+    let batch: Vec<NewMessage> = (0..1_000)
+        .map(|n| remote_message(&format!("id-{n}"), i64::from(n)))
+        .collect();
+    let ids: Vec<String> = (0..1_000).map(|n| format!("id-{n}")).collect();
+
+    assert_eq!(
+        storage.insert_messages(inbox, batch).unwrap().added.len(),
+        1_000
+    );
+
+    let found = storage.refs_by_remote(inbox, &ids).unwrap();
+    assert_eq!(found.len(), 1_000);
+    assert!(found.windows(2).all(|pair| pair[0].uid < pair[1].uid));
+    assert_eq!(found[999].remote_id.as_deref(), Some("id-999"));
+}
+
+#[test]
+fn state_strings_and_the_older_marker_are_kept_and_forgotten() {
+    let (mut storage, account, inbox) = with_inbox();
+
+    assert_eq!(storage.account_sync_state(account.id).unwrap(), None);
+    assert!(
+        storage
+            .set_account_sync_state(account.id, Some("s1"))
+            .unwrap()
+    );
+    assert!(
+        !storage
+            .set_account_sync_state(account.id, Some("s1"))
+            .unwrap()
+    );
+    assert_eq!(
+        storage.account_sync_state(account.id).unwrap().as_deref(),
+        Some("s1")
+    );
+    assert!(storage.set_account_sync_state(account.id, None).unwrap());
+    assert!(!storage.set_account_sync_state(account.id, None).unwrap());
+    assert!(
+        !storage
+            .set_account_sync_state(AccountId::new(99), Some("x"))
+            .unwrap()
+    );
+    assert_eq!(
+        storage.account_sync_state(AccountId::new(99)).unwrap(),
+        None
+    );
+
+    assert!(storage.set_mailbox_sync_state(inbox, Some("m1")).unwrap());
+    assert!(!storage.set_mailbox_sync_state(inbox, Some("m1")).unwrap());
+    assert_eq!(
+        storage
+            .mailbox(inbox)
+            .unwrap()
+            .unwrap()
+            .sync_state
+            .as_deref(),
+        Some("m1")
+    );
+    assert!(
+        !storage
+            .set_mailbox_sync_state(MailboxId::new(99), Some("x"))
+            .unwrap()
+    );
+
+    assert!(!storage.mailbox(inbox).unwrap().unwrap().has_older);
+    assert!(storage.set_mailbox_has_older(inbox, true).unwrap());
+    assert!(!storage.set_mailbox_has_older(inbox, true).unwrap());
+    assert!(storage.mailbox(inbox).unwrap().unwrap().has_older);
+    assert!(
+        !storage
+            .set_mailbox_has_older(MailboxId::new(99), true)
+            .unwrap()
+    );
+
+    // A reset forgets the state with the messages; clearing does too but
+    // keeps what the server reported.
+    storage
+        .insert_messages(inbox, vec![message(1, 10), message(2, 20)])
+        .unwrap();
+    let status = MailboxStatus {
+        uid_validity: 7,
+        uid_next: Some(3),
+        exists: 2,
+        unseen: 1,
+        highest_mod_seq: None,
+    };
+    storage.set_mailbox_status(inbox, &status).unwrap();
+    assert_eq!(storage.clear_mailbox(inbox).unwrap().len(), 2);
+    let cleared = storage.mailbox(inbox).unwrap().unwrap();
+    assert_eq!(cleared.sync_state, None);
+    assert_eq!(cleared.status, Some(status));
+    assert!(
+        storage
+            .messages(MessageScope::Mailbox(inbox), None, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(storage.clear_mailbox(inbox).unwrap().is_empty());
+
+    storage.set_mailbox_sync_state(inbox, Some("m2")).unwrap();
+    storage
+        .insert_messages(inbox, vec![message(5, 50)])
+        .unwrap();
+    assert_eq!(storage.reset_mailbox(inbox, 8).unwrap().len(), 1);
+    let reset = storage.mailbox(inbox).unwrap().unwrap();
+    assert_eq!(reset.sync_state, None);
+    assert_eq!(reset.status, None);
+    assert_eq!(reset.uid_validity, Some(8));
+}
+
+#[test]
+fn local_mailboxes_hold_messages_with_their_bodies_and_survive_listings() {
+    let (mut storage, account, inbox) = with_inbox();
+
+    let sent = storage
+        .create_local_mailbox(account.id, vec!["Sent".to_owned()], MailboxRole::Sent)
+        .unwrap();
+    let saved = storage
+        .create_local_mailbox(account.id, vec!["Saved".to_owned()], MailboxRole::Other)
+        .unwrap();
+
+    assert!(sent.local && saved.local);
+    assert!(sent.remote.starts_with("local:"));
+    assert_ne!(sent.remote, saved.remote);
+    assert!(sent.mailbox.subscribed && sent.mailbox.selectable);
+    assert_eq!(sent.mailbox.role, MailboxRole::Sent);
+
+    // A server listing neither contains nor removes them.
+    let listing = [record("INBOX", MailboxRole::Inbox)];
+    let replaced = storage.replace_mailboxes(account.id, &listing).unwrap();
+    assert!(!replaced.changed);
+    assert_eq!(replaced.stored.len(), 1);
+    assert_eq!(storage.mailboxes(Some(account.id)).unwrap().len(), 3);
+
+    // Storage numbers their messages, and a message made here has its raw
+    // bytes at once.
+    let raw = b"Subject: Made here\r\n\r\nBody".to_vec();
+    let added = storage
+        .insert_messages(
+            sent.mailbox.id,
+            vec![
+                NewMessage {
+                    uid: 777,
+                    raw: Some(raw.clone()),
+                    ..message(1, 10)
+                },
+                NewMessage {
+                    uid: 777,
+                    raw: Some(b"second".to_vec()),
+                    ..message(2, 20)
+                },
+            ],
+        )
+        .unwrap()
+        .added;
+    assert_eq!(added.len(), 2);
+    let uids: Vec<u32> = storage
+        .refs_in(sent.mailbox.id, 0..=u32::MAX)
+        .unwrap()
+        .iter()
+        .map(|r| r.uid)
+        .collect();
+    assert_eq!(uids, [1, 2]);
+    assert_eq!(storage.message_body(added[0].id).unwrap(), Some(raw));
+    assert_eq!(
+        storage.body_state(added[0].id).unwrap(),
+        Some(BodyState::Complete)
+    );
+    let location = storage.message_location(added[0].id).unwrap().unwrap();
+    assert!(location.local);
+    let in_inbox = storage
+        .insert_messages(inbox, vec![message(1, 10)])
+        .unwrap()
+        .added;
+    let location = storage.message_location(in_inbox[0].id).unwrap().unwrap();
+    assert!(!location.local);
+
+    // Deleting the folder deletes its messages and bodies.
+    assert_eq!(
+        storage
+            .delete_mailbox(sent.mailbox.id)
+            .unwrap()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(storage.message_body(added[0].id).unwrap(), None);
+    assert_eq!(storage.delete_mailbox(sent.mailbox.id).unwrap(), None);
+}
+
+#[test]
+fn downloaded_uidls_outlive_their_messages_and_belong_to_one_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut storage, _, ada, _) = with_inbox_on_disk(&dir);
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap();
+    assert!(storage.downloaded_uidls(ada.id).unwrap().is_empty());
+
+    storage
+        .mark_downloaded(ada.id, &strings(&["u1", "u2", "u1"]))
+        .unwrap();
+    storage
+        .mark_downloaded(ada.id, &strings(&["u2", "u3"]))
+        .unwrap();
+    storage.mark_downloaded(bob.id, &strings(&["u9"])).unwrap();
+    storage.mark_downloaded(ada.id, &[]).unwrap();
+
+    let held = storage.downloaded_uidls(ada.id).unwrap();
+    assert_eq!(held, ["u1", "u2", "u3"].map(str::to_owned).into());
+    assert_eq!(
+        storage.downloaded_uidls(bob.id).unwrap(),
+        ["u9"].map(str::to_owned).into()
+    );
+
+    storage
+        .forget_downloaded(ada.id, &strings(&["u2", "nope"]))
+        .unwrap();
+    assert_eq!(
+        storage.downloaded_uidls(ada.id).unwrap(),
+        ["u1", "u3"].map(str::to_owned).into()
+    );
+
+    // More than one statement's worth.
+    let many: Vec<String> = (0..1_200).map(|n| format!("big-{n}")).collect();
+    storage.mark_downloaded(bob.id, &many).unwrap();
+    assert_eq!(storage.downloaded_uidls(bob.id).unwrap().len(), 1_201);
+    storage.forget_downloaded(bob.id, &many).unwrap();
+    assert_eq!(storage.downloaded_uidls(bob.id).unwrap().len(), 1);
+
+    assert!(storage.delete_account(bob.id).unwrap());
+    assert!(storage.downloaded_uidls(bob.id).unwrap().is_empty());
+}
+
+/// An account with an inbox and an archive, and three messages in the inbox
+/// (uids 1 to 3, dates 10, 20, 30).
+fn with_three_messages() -> (
+    SqliteStorage,
+    Account,
+    MailboxId,
+    MailboxId,
+    Vec<fluxmail_proto::MessageSummary>,
+) {
+    let (mut storage, account, inbox) = with_inbox();
+    let archive = add_mailbox(&mut storage, account.id, "Archive", MailboxRole::Archive);
+    let added = storage
+        .insert_messages(inbox, vec![message(1, 10), message(2, 20), message(3, 30)])
+        .unwrap()
+        .added;
+    (storage, account, inbox, archive, added)
+}
+
+fn uids_of(refs: &[fluxmail_engine::MessageRef]) -> Vec<u32> {
+    refs.iter().map(|r| r.uid).collect()
+}
+
+#[test]
+fn a_pending_move_shows_in_lists_but_not_to_sync_until_the_server_answers() {
+    let (mut storage, account, inbox, archive, added) = with_three_messages();
+    storage.set_flags(&[(added[0].id, read())], true).unwrap();
+
+    let moved = storage
+        .move_messages(&[added[0].id, added[1].id], archive, true)
+        .unwrap();
+
+    // Ids, order and messages are kept; the uids are placeholders.
+    assert_eq!(
+        ids(&moved.moved),
+        [added[0].id, added[1].id],
+        "the ids stay"
+    );
+    assert!(moved.moved.iter().all(|m| m.mailbox == archive));
+    assert!(moved.dropped.is_empty());
+    assert_eq!(moved.moved[0].flags, read());
+    let listed = storage
+        .messages(MessageScope::Mailbox(archive), None, 10)
+        .unwrap();
+    assert_eq!(ids(&listed), [added[1].id, added[0].id]);
+    assert_eq!(
+        storage
+            .messages(MessageScope::Mailbox(inbox), None, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    // Sync sees neither a message in the archive nor the dirty flags of the
+    // message that moved; the inbox shows what is left.
+    assert!(storage.newest_refs(archive, 10).unwrap().is_empty());
+    assert!(storage.refs_in(archive, 0..=u32::MAX).unwrap().is_empty());
+    assert_eq!(uids_of(&storage.newest_refs(inbox, 10).unwrap()), [3]);
+    assert!(storage.dirty_messages(account.id).unwrap().is_empty());
+    assert_eq!(storage.lowest_uid(archive).unwrap(), None);
+    let location = storage.message_location(added[0].id).unwrap().unwrap();
+    assert_eq!(location.mailbox, archive);
+    assert!(
+        location.uid > 1_000_000,
+        "a placeholder from the top of the range"
+    );
+
+    // The server answered with COPYUID: the messages settle under its uids.
+    let settled = storage
+        .relocate_messages(&[
+            Relocation {
+                id: added[0].id,
+                mailbox: archive,
+                uid: Some(50),
+                remote_id: None,
+            },
+            Relocation {
+                id: added[1].id,
+                mailbox: archive,
+                uid: Some(51),
+                remote_id: None,
+            },
+        ])
+        .unwrap();
+    assert_eq!(ids(&settled.moved), [added[0].id, added[1].id]);
+    assert!(settled.dropped.is_empty());
+    assert_eq!(
+        uids_of(&storage.refs_in(archive, 0..=u32::MAX).unwrap()),
+        [50, 51]
+    );
+    assert_eq!(storage.lowest_uid(archive).unwrap(), Some(50));
+    // The flag change that was waiting travels with the message again.
+    assert_eq!(storage.dirty_messages(account.id).unwrap().len(), 1);
+    assert_eq!(storage.dirty_messages(account.id).unwrap()[0].uid, 50);
+}
+
+#[test]
+fn a_failed_move_puts_the_messages_back_under_their_old_uids() {
+    let (mut storage, _, inbox, archive, added) = with_three_messages();
+    storage
+        .move_messages(&[added[0].id, added[2].id], archive, true)
+        .unwrap();
+
+    let back = storage
+        .relocate_messages(&[
+            Relocation {
+                id: added[0].id,
+                mailbox: inbox,
+                uid: Some(1),
+                remote_id: None,
+            },
+            Relocation {
+                id: added[2].id,
+                mailbox: inbox,
+                uid: Some(3),
+                remote_id: None,
+            },
+        ])
+        .unwrap();
+
+    assert_eq!(ids(&back.moved), [added[0].id, added[2].id]);
+    assert_eq!(uids_of(&storage.newest_refs(inbox, 10).unwrap()), [1, 2, 3]);
+    assert!(
+        storage
+            .messages(MessageScope::Mailbox(archive), None, 10)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_move_settled_without_a_uid_takes_the_next_free_one() {
+    let (mut storage, _, _, archive, added) = with_three_messages();
+    storage
+        .insert_messages(archive, vec![message(40, 5)])
+        .unwrap();
+    storage
+        .move_messages(&[added[1].id, added[2].id], archive, true)
+        .unwrap();
+
+    storage
+        .relocate_messages(&[
+            Relocation {
+                id: added[1].id,
+                mailbox: archive,
+                uid: None,
+                remote_id: None,
+            },
+            Relocation {
+                id: added[2].id,
+                mailbox: archive,
+                uid: None,
+                remote_id: None,
+            },
+        ])
+        .unwrap();
+
+    assert_eq!(
+        uids_of(&storage.refs_in(archive, 0..=u32::MAX).unwrap()),
+        [40, 41, 42]
+    );
+}
+
+#[test]
+fn a_message_whose_new_place_another_message_holds_is_dropped() {
+    let (mut storage, _, _, archive, added) = with_three_messages();
+    // Sync found the moved copy in the archive before the move's answer came.
+    let found = storage
+        .insert_messages(archive, vec![message(60, 20)])
+        .unwrap()
+        .added;
+    storage
+        .move_messages(&[added[1].id], archive, true)
+        .unwrap();
+
+    let settled = storage
+        .relocate_messages(&[Relocation {
+            id: added[1].id,
+            mailbox: archive,
+            uid: Some(60),
+            remote_id: None,
+        }])
+        .unwrap();
+
+    assert!(settled.moved.is_empty());
+    assert_eq!(settled.dropped, [added[1].id]);
+    assert!(storage.message_location(added[1].id).unwrap().is_none());
+    assert_eq!(
+        ids(&storage
+            .messages(MessageScope::Mailbox(archive), None, 10)
+            .unwrap()),
+        [found[0].id]
+    );
+}
+
+#[test]
+fn moves_skip_what_cannot_move_and_a_final_move_keeps_remote_ids() {
+    let (mut storage, account, inbox) = with_inbox();
+    let archive = add_mailbox(&mut storage, account.id, "Archive", MailboxRole::Archive);
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap();
+    let bob_box = add_mailbox(&mut storage, bob.id, "INBOX", MailboxRole::Inbox);
+    let added = storage
+        .insert_messages(
+            inbox,
+            vec![
+                remote_message("a", 10),
+                remote_message("b", 20),
+                remote_message("c", 30),
+            ],
+        )
+        .unwrap()
+        .added;
+    // The target holds "b" already.
+    storage
+        .insert_messages(
+            archive,
+            vec![remote_message("b", 20), remote_message("z", 1)],
+        )
+        .unwrap();
+
+    let moved = storage
+        .move_messages(
+            &[added[0].id, MessageId::new(9_999), added[1].id, added[0].id],
+            archive,
+            false,
+        )
+        .unwrap();
+
+    // "a" moved (listed once per mention only if it moved), "b" is the
+    // target's already, unknown ids are skipped.
+    assert_eq!(moved.dropped, [added[1].id]);
+    assert_eq!(moved.moved.first().map(|m| m.id), Some(added[0].id));
+    assert!(storage.message_location(added[1].id).unwrap().is_none());
+    let location = storage.message_location(added[0].id).unwrap().unwrap();
+    assert_eq!(location.mailbox, archive);
+    assert_eq!(location.remote_id.as_deref(), Some("a"));
+    assert_eq!(location.uid, 3, "the next free uid of the target");
+    assert_eq!(
+        storage
+            .refs_by_remote(archive, &strings(&["a"]))
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Moving into the mailbox the message is in, or into another account's,
+    // does nothing.
+    assert!(
+        storage
+            .move_messages(&[added[2].id], inbox, false)
+            .unwrap()
+            .moved
+            .is_empty()
+    );
+    assert!(
+        storage
+            .move_messages(&[added[2].id], bob_box, false)
+            .unwrap()
+            .moved
+            .is_empty()
+    );
+    assert_eq!(
+        storage
+            .message_location(added[2].id)
+            .unwrap()
+            .unwrap()
+            .mailbox,
+        inbox
+    );
+    assert!(
+        storage
+            .move_messages(&[], archive, true)
+            .unwrap()
+            .moved
+            .is_empty()
+    );
+}
+
+#[test]
+fn pending_placeholders_never_collide_with_uids_storage_hands_out() {
+    let (mut storage, _, inbox, archive, added) = with_three_messages();
+    storage
+        .move_messages(&[added[0].id, added[1].id], archive, true)
+        .unwrap();
+
+    let later = storage
+        .insert_messages(
+            archive,
+            vec![remote_message("r1", 5), remote_message("r2", 6)],
+        )
+        .unwrap()
+        .added;
+
+    let location = |id| storage.message_location(id).unwrap().unwrap();
+    assert_eq!(location(later[0].id).uid, 1);
+    assert_eq!(location(later[1].id).uid, 2);
+    let first = location(added[0].id).uid;
+    let second = location(added[1].id).uid;
+    assert_ne!(first, second);
+    assert!(first > 2 && second > 2);
+    // Another pending move takes a placeholder below the earlier ones.
+    storage
+        .move_messages(&[added[2].id], archive, true)
+        .unwrap();
+    let third = storage.message_location(added[2].id).unwrap().unwrap().uid;
+    assert!(third < first.min(second));
+    assert!(storage.newest_refs(inbox, 5).unwrap().is_empty());
+}
+
+#[test]
+fn a_copy_carries_flags_keywords_thread_body_and_text_but_is_not_dirty() {
+    let (mut storage, account, inbox) = with_inbox();
+    let archive = add_mailbox(&mut storage, account.id, "Archive", MailboxRole::Archive);
+    let original = storage
+        .insert_messages(
+            inbox,
+            vec![NewMessage {
+                links: ThreadLinks {
+                    message_id: Some("orig@x".to_owned()),
+                    ..ThreadLinks::default()
+                },
+                ..remote_message("orig", 10)
+            }],
+        )
+        .unwrap()
+        .added
+        .remove(0);
+    storage
+        .set_message_body(original.id, b"raw bytes".to_vec(), "prev".to_owned())
+        .unwrap();
+    storage
+        .set_message_text(
+            original.id,
+            &MessageText {
+                text: "unicorn sighting".to_owned(),
+                preview: "prev".to_owned(),
+                has_attachments: true,
+            },
+        )
+        .unwrap();
+    storage.set_flags(&[(original.id, read())], true).unwrap();
+    storage
+        .set_keywords(&[(original.id, strings(&["$work"]))], true)
+        .unwrap();
+
+    let copies = storage
+        .copy_messages(&[original.id, MessageId::new(9_999)], archive, false)
+        .unwrap();
+
+    assert_eq!(copies.len(), 1);
+    let (source, copy) = &copies[0];
+    assert_eq!(*source, original.id);
+    assert_ne!(copy.id, original.id);
+    assert_eq!(copy.mailbox, archive);
+    assert_eq!(copy.flags, read());
+    assert_eq!(copy.keywords, ["$work"]);
+    assert_eq!(copy.thread, original.thread);
+    assert!(copy.has_attachments);
+    assert_eq!(
+        storage.message_body(copy.id).unwrap().as_deref(),
+        Some(&b"raw bytes"[..])
+    );
+    assert_eq!(
+        storage.body_state(copy.id).unwrap(),
+        Some(BodyState::Complete)
+    );
+    let location = storage.message_location(copy.id).unwrap().unwrap();
+    assert_eq!(location.remote_id.as_deref(), Some("orig"));
+    assert_eq!(location.uid, 1);
+    assert_eq!(
+        storage.dirty_messages(account.id).unwrap().len(),
+        1,
+        "only the source is dirty"
+    );
+    let found = storage
+        .search(
+            SearchScope::Mailbox(archive),
+            &SearchCriteria {
+                body: Some("unicorn".to_owned()),
+                ..SearchCriteria::default()
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(ids(&found), [copy.id]);
+    let thread = storage.thread(original.thread).unwrap();
+    assert_eq!(thread.len(), 2, "the copy is in the conversation");
+
+    // The target holds the message already: no second copy.
+    assert!(
+        storage
+            .copy_messages(&[original.id], archive, false)
+            .unwrap()
+            .is_empty()
+    );
+    // A copy that waits for the server has a placeholder uid and no remote id.
+    let pending = storage
+        .copy_messages(&[original.id], archive, true)
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    let location = storage.message_location(pending[0].1.id).unwrap().unwrap();
+    assert_eq!(location.remote_id, None);
+    assert!(location.uid > 1_000_000);
+    assert_eq!(storage.newest_refs(archive, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn queued_operations_keep_their_order_payload_and_failures_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let (ada, bob, first, second, other);
+    {
+        let mut storage = SqliteStorage::open(&path).unwrap();
+        ada = storage
+            .insert_account(&new_account("Ada", "ada@example.com"))
+            .unwrap()
+            .id;
+        bob = storage
+            .insert_account(&new_account("Bob", "bob@example.com"))
+            .unwrap()
+            .id;
+        first = storage
+            .enqueue_op(ada, OpKind::Move, b"move 1".to_vec(), 100)
+            .unwrap();
+        other = storage
+            .enqueue_op(bob, OpKind::Append, Vec::new(), 101)
+            .unwrap();
+        second = storage
+            .enqueue_op(ada, OpKind::Expunge, vec![0, 255, 7], 102)
+            .unwrap();
+        assert!(first.id < other.id && other.id < second.id);
+        assert_eq!((first.attempts, first.failure.clone()), (0, None));
+        assert_eq!(first.kind, OpKind::Move);
+        assert_eq!(first.queued_at, 100);
+
+        assert!(storage.fail_op(first.id, "timed out").unwrap());
+        assert!(storage.fail_op(first.id, "refused").unwrap());
+        assert!(!storage.fail_op(OpId(9_999), "x").unwrap());
+    }
+
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let queue = storage.queued_ops(ada).unwrap();
+    assert_eq!(
+        queue.iter().map(|op| op.id).collect::<Vec<_>>(),
+        [first.id, second.id]
+    );
+    assert_eq!(queue[0].payload, b"move 1");
+    assert_eq!(queue[0].attempts, 2);
+    assert_eq!(queue[0].failure.as_deref(), Some("refused"));
+    assert_eq!(queue[1].payload, [0, 255, 7]);
+    assert_eq!(queue[1].attempts, 0);
+    assert_eq!(
+        storage.queued_ops(bob).unwrap(),
+        std::slice::from_ref(&other)
+    );
+
+    assert!(storage.finish_op(first.id).unwrap());
+    assert!(!storage.finish_op(first.id).unwrap());
+    assert_eq!(storage.queued_ops(ada).unwrap().len(), 1);
+    // An operation queued after a finished one still goes last.
+    let third = storage
+        .enqueue_op(ada, OpKind::Delete, Vec::new(), 103)
+        .unwrap();
+    assert_eq!(
+        storage
+            .queued_ops(ada)
+            .unwrap()
+            .iter()
+            .map(|op| op.id)
+            .collect::<Vec<_>>(),
+        [second.id, third.id]
+    );
+    assert!(storage.delete_account(ada).unwrap());
+    assert!(storage.queued_ops(ada).unwrap().is_empty());
+    assert_eq!(storage.queued_ops(bob).unwrap().len(), 1);
+}
+
+#[test]
+fn bodies_move_from_missing_through_partial_to_complete() {
+    let (mut storage, _, inbox) = with_inbox();
+    let added = storage
+        .insert_messages(
+            inbox,
+            vec![
+                message(1, 10),
+                message(2, 20),
+                NewMessage {
+                    raw: Some(b"Subject: x\r\n\r\nbody".to_vec()),
+                    ..message(3, 30)
+                },
+            ],
+        )
+        .unwrap()
+        .added;
+    let state = |storage: &SqliteStorage, id| storage.body_state(id).unwrap();
+    assert_eq!(state(&storage, added[0].id), Some(BodyState::Missing));
+    assert_eq!(state(&storage, added[2].id), Some(BodyState::Complete));
+    assert_eq!(state(&storage, MessageId::new(9_999)), None);
+
+    // Text without the whole message: partial. It updates the summary.
+    let summary = storage
+        .set_message_text(
+            added[0].id,
+            &MessageText {
+                text: "Dear Ada, the quarterly numbers".to_owned(),
+                preview: "Dear Ada".to_owned(),
+                has_attachments: true,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(summary.preview.as_deref(), Some("Dear Ada"));
+    assert!(summary.has_attachments);
+    assert_eq!(state(&storage, added[0].id), Some(BodyState::Partial));
+    assert_eq!(storage.message_body(added[0].id).unwrap(), None);
+    assert!(
+        storage
+            .set_message_text(
+                MessageId::new(9_999),
+                &MessageText {
+                    text: String::new(),
+                    preview: String::new(),
+                    has_attachments: false,
+                }
+            )
+            .unwrap()
+            .is_none()
+    );
+
+    // The raw message later: complete, and the text stays searchable.
+    storage
+        .set_message_body(added[0].id, b"raw".to_vec(), "Dear Ada".to_owned())
+        .unwrap();
+    assert_eq!(state(&storage, added[0].id), Some(BodyState::Complete));
+    let found = storage
+        .search(
+            SearchScope::All,
+            &SearchCriteria {
+                body: Some("quarterly".to_owned()),
+                ..SearchCriteria::default()
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(ids(&found), [added[0].id]);
+
+    // Messages whose raw bytes are stored but whose text is not.
+    assert_eq!(
+        storage.unindexed_bodies(10).unwrap(),
+        [added[2].id],
+        "message 1 has its text; 2 has no body; 3 has raw bytes only"
+    );
+    storage
+        .set_message_body(added[1].id, b"raw 2".to_vec(), String::new())
+        .unwrap();
+    assert_eq!(
+        storage.unindexed_bodies(10).unwrap(),
+        [added[1].id, added[2].id]
+    );
+    assert_eq!(storage.unindexed_bodies(1).unwrap(), [added[1].id]);
+    storage
+        .set_message_text(
+            added[1].id,
+            &MessageText {
+                text: "indexed".to_owned(),
+                preview: String::new(),
+                has_attachments: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(storage.unindexed_bodies(10).unwrap(), [added[2].id]);
+    assert!(storage.unindexed_bodies(0).unwrap().is_empty());
+}
+
+#[test]
+fn parts_and_structures_are_cached_per_message_and_pruned_oldest_first() {
+    let (mut storage, _, inbox) = with_inbox();
+    let added = storage
+        .insert_messages(inbox, vec![message(1, 10), message(2, 20)])
+        .unwrap()
+        .added;
+    let (one, two) = (added[0].id, added[1].id);
+    let part = |name: &str| PartId(name.to_owned());
+
+    assert_eq!(storage.message_structure(one).unwrap(), None);
+    assert!(
+        storage
+            .set_message_structure(one, b"tree".to_vec())
+            .unwrap()
+    );
+    assert!(
+        !storage
+            .set_message_structure(one, b"tree".to_vec())
+            .unwrap()
+    );
+    assert!(
+        storage
+            .set_message_structure(one, b"tree 2".to_vec())
+            .unwrap()
+    );
+    assert!(
+        !storage
+            .set_message_structure(MessageId::new(9_999), b"x".to_vec())
+            .unwrap()
+    );
+    assert_eq!(
+        storage.message_structure(one).unwrap().as_deref(),
+        Some(&b"tree 2"[..])
+    );
+    assert_eq!(storage.message_structure(two).unwrap(), None);
+
+    assert_eq!(storage.message_part(one, &part("1.2")).unwrap(), None);
+    assert!(
+        storage
+            .set_message_part(one, &part("1.2"), vec![1; 100])
+            .unwrap()
+    );
+    assert!(
+        storage
+            .set_message_part(one, &part("2"), vec![2; 100])
+            .unwrap()
+    );
+    assert!(
+        storage
+            .set_message_part(two, &part("1.2"), vec![3; 100])
+            .unwrap()
+    );
+    assert!(
+        !storage
+            .set_message_part(MessageId::new(9_999), &part("1"), vec![1])
+            .unwrap()
+    );
+    assert_eq!(
+        storage.message_part(one, &part("1.2")).unwrap(),
+        Some(vec![1; 100])
+    );
+    assert_eq!(
+        storage.message_part(two, &part("1.2")).unwrap(),
+        Some(vec![3; 100])
+    );
+    // A part cached again replaces its earlier copy.
+    assert!(
+        storage
+            .set_message_part(one, &part("2"), vec![9; 40])
+            .unwrap()
+    );
+    assert_eq!(
+        storage.message_part(one, &part("2")).unwrap(),
+        Some(vec![9; 40])
+    );
+
+    // 240 bytes held; pruning to 150 frees the oldest part (100).
+    assert_eq!(storage.prune_parts(1_000).unwrap(), 0);
+    assert_eq!(storage.prune_parts(150).unwrap(), 100);
+    assert_eq!(storage.message_part(one, &part("1.2")).unwrap(), None);
+    assert!(storage.message_part(one, &part("2")).unwrap().is_some());
+    assert_eq!(storage.prune_parts(0).unwrap(), 140);
+    assert_eq!(storage.message_part(two, &part("1.2")).unwrap(), None);
+
+    // What is cached goes with the message.
+    storage
+        .set_message_part(two, &part("1"), vec![1; 10])
+        .unwrap();
+    storage.set_message_structure(two, b"t".to_vec()).unwrap();
+    storage.delete_messages(&[two]).unwrap();
+    assert_eq!(storage.message_part(two, &part("1")).unwrap(), None);
+    assert_eq!(storage.message_structure(two).unwrap(), None);
+}
+
+fn thread_ids(threads: &[fluxmail_proto::ThreadSummary]) -> Vec<ThreadId> {
+    threads.iter().map(|thread| thread.id).collect()
+}
+
+#[test]
+fn a_reply_joins_the_thread_of_the_message_it_answers_in_any_mailbox() {
+    let (mut storage, account, inbox) = with_inbox();
+    let sent = add_mailbox(&mut storage, account.id, "Sent", MailboxRole::Sent);
+    let root = storage
+        .insert_messages(inbox, vec![linked("a@x", 100, &[], &[])])
+        .unwrap()
+        .added
+        .remove(0);
+
+    let reply = storage
+        .insert_messages(sent, vec![linked("b@x", 200, &["a@x"], &["a@x"])])
+        .unwrap();
+    let unrelated = storage
+        .insert_messages(inbox, vec![linked("c@x", 150, &["nobody@x"], &[])])
+        .unwrap();
+
+    assert_eq!(reply.added[0].thread, root.thread);
+    assert!(reply.rethreaded.is_empty());
+    assert_ne!(unrelated.added[0].thread, root.thread);
+    assert_eq!(unrelated.added[0].thread.get(), unrelated.added[0].id.get());
+    let thread = storage.thread(root.thread).unwrap();
+    assert_eq!(
+        ids(&thread),
+        [root.id, reply.added[0].id],
+        "oldest first, across folders"
+    );
+}
+
+#[test]
+fn a_message_arriving_before_its_parent_is_found_by_the_parent() {
+    let (mut storage, _, inbox) = with_inbox();
+    let child = storage
+        .insert_messages(
+            inbox,
+            vec![linked(
+                "child@x",
+                200,
+                &["parent@x"],
+                &["root@x", "parent@x"],
+            )],
+        )
+        .unwrap()
+        .added
+        .remove(0);
+
+    // The parent names the child's references; so does the root.
+    let parent = storage
+        .insert_messages(inbox, vec![linked("parent@x", 100, &[], &[])])
+        .unwrap()
+        .added
+        .remove(0);
+    let root = storage
+        .insert_messages(inbox, vec![linked("root@x", 50, &[], &[])])
+        .unwrap()
+        .added
+        .remove(0);
+
+    assert_eq!(parent.thread, child.thread, "the child names the parent");
+    assert_eq!(root.thread, child.thread, "and its root");
+    let thread = storage.thread(child.thread).unwrap();
+    assert_eq!(thread.len(), 3);
+    assert_eq!(ids(&thread), [root.id, parent.id, child.id]);
+    assert!(thread.iter().all(|m| m.thread == thread[0].thread));
+}
+
+#[test]
+fn a_message_linking_two_threads_merges_them_into_the_lowest() {
+    let (mut storage, _, inbox) = with_inbox();
+    let a = storage
+        .insert_messages(
+            inbox,
+            vec![
+                linked("a@x", 10, &[], &[]),
+                linked("b@x", 20, &["a@x"], &[]),
+            ],
+        )
+        .unwrap()
+        .added;
+    let c = storage
+        .insert_messages(
+            inbox,
+            vec![
+                linked("c@x", 30, &[], &[]),
+                linked("d@x", 40, &["c@x"], &[]),
+            ],
+        )
+        .unwrap()
+        .added;
+    assert_eq!(a[0].thread, a[1].thread);
+    assert_eq!(c[0].thread, c[1].thread);
+    assert_ne!(a[0].thread, c[0].thread);
+
+    let merge = storage
+        .insert_messages(inbox, vec![linked("e@x", 50, &["d@x"], &["b@x", "d@x"])])
+        .unwrap();
+
+    assert_eq!(merge.added[0].thread, a[0].thread);
+    let mut moved = ids(&merge.rethreaded);
+    moved.sort();
+    assert_eq!(
+        moved,
+        [c[0].id, c[1].id],
+        "the messages of the higher thread moved"
+    );
+    assert!(merge.rethreaded.iter().all(|m| m.thread == a[0].thread));
+    assert_eq!(storage.thread(a[0].thread).unwrap().len(), 5);
+    assert_eq!(
+        storage
+            .find_thread(
+                storage.accounts().unwrap()[0].id,
+                &ThreadLinks {
+                    in_reply_to: strings(&["c@x"]),
+                    ..ThreadLinks::default()
+                }
+            )
+            .unwrap(),
+        Some(a[0].thread)
+    );
+}
+
+#[test]
+fn a_batch_links_its_own_messages_to_each_other() {
+    let (mut storage, _, inbox) = with_inbox();
+
+    let inserted = storage
+        .insert_messages(
+            inbox,
+            vec![
+                linked("third@x", 30, &["second@x"], &["first@x", "second@x"]),
+                linked("first@x", 10, &[], &[]),
+                linked("second@x", 20, &["first@x"], &["first@x"]),
+            ],
+        )
+        .unwrap();
+
+    let threads: std::collections::HashSet<_> = inserted.added.iter().map(|m| m.thread).collect();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(
+        threads.into_iter().next().unwrap().get(),
+        inserted.added.iter().map(|m| m.id.get()).min().unwrap()
+    );
+    assert!(
+        inserted.rethreaded.is_empty(),
+        "nothing stored before changed"
+    );
+    assert_eq!(
+        storage
+            .thread(inserted.added[0].thread)
+            .unwrap()
+            .iter()
+            .map(|m| m.subject.clone())
+            .collect::<Vec<_>>(),
+        ["Subject first@x", "Subject second@x", "Subject third@x"]
+    );
+}
+
+#[test]
+fn the_servers_thread_id_links_messages_without_headers() {
+    let (mut storage, account, inbox) = with_inbox();
+    let server_thread = |id: &str, date| NewMessage {
+        uid: u32::try_from(date).unwrap(),
+        date,
+        links: ThreadLinks {
+            server_thread: Some(id.to_owned()),
+            ..ThreadLinks::default()
+        },
+        ..NewMessage::default()
+    };
+
+    let added = storage
+        .insert_messages(
+            inbox,
+            vec![
+                server_thread("T1", 10),
+                server_thread("T2", 20),
+                server_thread("T1", 30),
+            ],
+        )
+        .unwrap()
+        .added;
+
+    assert_eq!(added[0].thread, added[2].thread);
+    assert_ne!(added[0].thread, added[1].thread);
+    // Another account's messages do not join, whatever they name.
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap();
+    let bob_box = add_mailbox(&mut storage, bob.id, "INBOX", MailboxRole::Inbox);
+    let theirs = storage
+        .insert_messages(
+            bob_box,
+            vec![NewMessage {
+                links: ThreadLinks {
+                    message_id: Some("a@x".to_owned()),
+                    server_thread: Some("T1".to_owned()),
+                    ..ThreadLinks::default()
+                },
+                ..message(1, 40)
+            }],
+        )
+        .unwrap()
+        .added;
+    assert_eq!(theirs[0].thread.get(), theirs[0].id.get());
+    assert_eq!(
+        storage
+            .find_thread(
+                account.id,
+                &ThreadLinks {
+                    server_thread: Some("T1".to_owned()),
+                    ..ThreadLinks::default()
+                }
+            )
+            .unwrap(),
+        Some(added[0].thread)
+    );
+    assert_eq!(
+        storage
+            .find_thread(account.id, &ThreadLinks::default())
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        storage
+            .find_thread(
+                account.id,
+                &ThreadLinks {
+                    message_id: Some("a@x".to_owned()),
+                    ..ThreadLinks::default()
+                }
+            )
+            .unwrap(),
+        None,
+        "Bob's message-id is not Ada's"
+    );
+}
+
+#[test]
+fn threads_list_by_latest_activity_within_the_scope_and_page_by_thread() {
+    let (mut storage, account, inbox) = with_inbox();
+    let sent = add_mailbox(&mut storage, account.id, "Sent", MailboxRole::Sent);
+    let m1 = storage
+        .insert_messages(inbox, vec![linked("a@x", 100, &[], &[])])
+        .unwrap()
+        .added
+        .remove(0);
+    let m2 = storage
+        .insert_messages(sent, vec![linked("b@x", 200, &["a@x"], &[])])
+        .unwrap()
+        .added
+        .remove(0);
+    let m3 = storage
+        .insert_messages(inbox, vec![linked("c@x", 150, &[], &[])])
+        .unwrap()
+        .added
+        .remove(0);
+    let s1 = storage
+        .insert_messages(
+            inbox,
+            vec![
+                NewMessage {
+                    links: ThreadLinks {
+                        server_thread: Some("S".to_owned()),
+                        ..ThreadLinks::default()
+                    },
+                    ..message(50, 50)
+                },
+                NewMessage {
+                    links: ThreadLinks {
+                        server_thread: Some("S".to_owned()),
+                        ..ThreadLinks::default()
+                    },
+                    ..message(60, 60)
+                },
+            ],
+        )
+        .unwrap()
+        .added;
+    storage.set_flags(&[(m1.id, read())], false).unwrap();
+    storage
+        .set_flags(
+            &[(
+                s1[1].id,
+                MessageFlags {
+                    flagged: true,
+                    ..MessageFlags::default()
+                },
+            )],
+            false,
+        )
+        .unwrap();
+
+    // The inbox sees the part of each conversation that is in it.
+    let in_inbox = storage
+        .threads(MessageScope::Mailbox(inbox), None, 10)
+        .unwrap();
+    assert_eq!(thread_ids(&in_inbox), [m3.thread, m1.thread, s1[0].thread]);
+    assert_eq!(in_inbox[0].latest.id, m3.id);
+    assert_eq!(
+        (in_inbox[0].count, in_inbox[0].unread, in_inbox[0].flagged),
+        (1, 1, false)
+    );
+    assert_eq!(in_inbox[1].latest.id, m1.id, "the reply lives in Sent");
+    assert_eq!(
+        (in_inbox[1].count, in_inbox[1].unread, in_inbox[1].flagged),
+        (1, 0, true)
+    );
+    assert_eq!(in_inbox[2].latest.id, s1[1].id);
+    assert_eq!(
+        (in_inbox[2].count, in_inbox[2].unread, in_inbox[2].flagged),
+        (2, 2, true)
+    );
+
+    // The role scope spans the account's other mailboxes of that role only.
+    let sent_threads = storage
+        .threads(MessageScope::Role(MailboxRole::Sent), None, 10)
+        .unwrap();
+    assert_eq!(thread_ids(&sent_threads), [m1.thread]);
+    assert_eq!(sent_threads[0].latest.id, m2.id);
+
+    // Paging continues after the last conversation of the previous page.
+    let first = storage
+        .threads(MessageScope::Mailbox(inbox), None, 1)
+        .unwrap();
+    assert_eq!(thread_ids(&first), [m3.thread]);
+    let second = storage
+        .threads(MessageScope::Mailbox(inbox), Some(first[0].id), 1)
+        .unwrap();
+    assert_eq!(thread_ids(&second), [m1.thread]);
+    let third = storage
+        .threads(MessageScope::Mailbox(inbox), Some(second[0].id), 10)
+        .unwrap();
+    assert_eq!(thread_ids(&third), [s1[0].thread]);
+    assert!(
+        storage
+            .threads(MessageScope::Mailbox(inbox), Some(third[0].id), 10)
+            .unwrap()
+            .is_empty()
+    );
+    // A thread without messages in the scope is no anchor.
+    assert!(
+        storage
+            .threads(MessageScope::Mailbox(sent), Some(m3.thread), 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        storage
+            .threads(MessageScope::Mailbox(inbox), None, 0)
+            .unwrap()
+            .is_empty()
+    );
+
+    // The whole conversation, every folder, oldest first.
+    assert_eq!(ids(&storage.thread(m1.thread).unwrap()), [m1.id, m2.id]);
+    assert!(storage.thread(ThreadId::new(9_999)).unwrap().is_empty());
+}
+
+#[test]
+fn many_threads_page_without_skipping_or_repeating() {
+    let (mut storage, _, inbox) = with_inbox();
+    // Conversations of three messages; ties in date are broken by id.
+    let mut batch = Vec::new();
+    for n in 0..60_i64 {
+        let root = format!("root{n}@x");
+        batch.push(linked(&root, 1_000 + n / 2, &[], &[]));
+        batch.push(linked(&format!("r1-{n}@x"), 2_000 + n / 3, &[&root], &[]));
+        batch.push(linked(
+            &format!("r2-{n}@x"),
+            3_000 + n,
+            &[&format!("r1-{n}@x")],
+            &[&root],
+        ));
+    }
+    for (index, message) in batch.iter_mut().enumerate() {
+        message.uid = u32::try_from(index).unwrap() + 1;
+    }
+    storage.insert_messages(inbox, batch).unwrap();
+
+    let mut seen = Vec::new();
+    let mut before = None;
+    loop {
+        let page = storage
+            .threads(MessageScope::Mailbox(inbox), before, 7)
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
+        before = page.last().map(|thread| thread.id);
+        seen.extend(page);
+    }
+
+    assert_eq!(seen.len(), 60);
+    assert!(seen.iter().all(|thread| thread.count == 3));
+    let mut distinct = thread_ids(&seen);
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 60);
+    assert!(
+        seen.windows(2)
+            .all(|pair| pair[0].latest.date >= pair[1].latest.date)
+    );
+}
+
+#[test]
+fn deleting_the_message_that_linked_two_threads_leaves_them_as_they_are() {
+    let (mut storage, _, inbox) = with_inbox();
+    let a = storage
+        .insert_messages(inbox, vec![linked("a@x", 10, &[], &[])])
+        .unwrap()
+        .added;
+    let b = storage
+        .insert_messages(inbox, vec![linked("b@x", 20, &[], &[])])
+        .unwrap()
+        .added;
+    let link = storage
+        .insert_messages(inbox, vec![linked("l@x", 30, &["a@x"], &["b@x"])])
+        .unwrap()
+        .added;
+    assert_eq!(link[0].thread, a[0].thread);
+
+    storage.delete_messages(&[link[0].id]).unwrap();
+
+    // A conversation is not split again; its members are still together.
+    let remaining = storage
+        .threads(MessageScope::Mailbox(inbox), None, 10)
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        ids(&storage.thread(a[0].thread).unwrap()),
+        [a[0].id, b[0].id]
+    );
+    // And the link is gone: a reply to the deleted message finds nothing.
+    assert_eq!(
+        storage
+            .find_thread(
+                storage.accounts().unwrap()[0].id,
+                &ThreadLinks {
+                    in_reply_to: strings(&["l@x"]),
+                    ..ThreadLinks::default()
+                }
+            )
+            .unwrap(),
+        None
+    );
+}
+
+fn named(name: &str, address: &str) -> Correspondent {
+    Correspondent {
+        name: Some(name.to_owned()),
+        address: address.to_owned(),
+    }
+}
+
+fn find(storage: &SqliteStorage, scope: SearchScope, criteria: SearchCriteria) -> Vec<MessageId> {
+    ids(&storage.search(scope, &criteria, 100).unwrap())
+}
+
+fn text(needle: &str) -> SearchCriteria {
+    SearchCriteria {
+        text: Some(needle.to_owned()),
+        ..SearchCriteria::default()
+    }
+}
+
+/// Ada's inbox and sent folder and Bob's inbox, with messages to search.
+struct Corpus {
+    storage: SqliteStorage,
+    ada: AccountId,
+    inbox: MailboxId,
+    sent: MailboxId,
+    bob_inbox: MailboxId,
+    /// m1..m5 of the module's table, by position 0..5.
+    m: Vec<MessageId>,
+}
+
+fn corpus() -> Corpus {
+    let (mut storage, account, inbox) = with_inbox();
+    let sent = add_mailbox(&mut storage, account.id, "Sent", MailboxRole::Sent);
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap();
+    let bob_inbox = add_mailbox(&mut storage, bob.id, "INBOX", MailboxRole::Inbox);
+    let make = |uid: u32, date: i64, subject: &str, from: Correspondent| NewMessage {
+        uid,
+        date,
+        subject: subject.to_owned(),
+        from: Some(from),
+        ..NewMessage::default()
+    };
+    let m1 = storage
+        .insert_messages(
+            inbox,
+            vec![NewMessage {
+                to: vec![
+                    person("ada@example.com"),
+                    named("Bob \"B\"", "bob@example.com"),
+                ],
+                cc: vec![person("carol@example.com")],
+                bcc: vec![person("dave@example.com")],
+                ..make(
+                    1,
+                    100,
+                    "Quarterly report",
+                    named("Grace", "grace@example.com"),
+                )
+            }],
+        )
+        .unwrap()
+        .added;
+    let m2 = storage
+        .insert_messages(
+            inbox,
+            vec![NewMessage {
+                has_attachments: true,
+                flags: MessageFlags {
+                    seen: true,
+                    ..MessageFlags::default()
+                },
+                ..make(
+                    2,
+                    200,
+                    "Lunch tomorrow?",
+                    named("Hélène Müller", "helene@example.org"),
+                )
+            }],
+        )
+        .unwrap()
+        .added;
+    let m3 = storage
+        .insert_messages(
+            sent,
+            vec![NewMessage {
+                to: vec![person("grace@example.com")],
+                flags: MessageFlags {
+                    flagged: true,
+                    ..MessageFlags::default()
+                },
+                ..make(1, 300, "Re: Quarterly report", person("ada@example.com"))
+            }],
+        )
+        .unwrap()
+        .added;
+    let m4 = storage
+        .insert_messages(
+            inbox,
+            vec![NewMessage {
+                keywords: strings(&["$work"]),
+                ..make(
+                    3,
+                    400,
+                    "季度报告 summary",
+                    named("张伟", "zhang@example.cn"),
+                )
+            }],
+        )
+        .unwrap()
+        .added;
+    let m5 = storage
+        .insert_messages(
+            bob_inbox,
+            vec![make(
+                1,
+                500,
+                "Quarterly numbers",
+                person("grace@example.com"),
+            )],
+        )
+        .unwrap()
+        .added;
+    let body = |storage: &mut SqliteStorage, id, text: &str, has_attachments| {
+        storage
+            .set_message_text(
+                id,
+                &MessageText {
+                    text: text.to_owned(),
+                    preview: String::new(),
+                    has_attachments,
+                },
+            )
+            .unwrap();
+    };
+    body(&mut storage, m1[0].id, "Revenue grew by 12 percent", false);
+    body(
+        &mut storage,
+        m2[0].id,
+        "Let's meet at noon. 100% sure & \"quoted\" text with * and OR NEAR(a b)",
+        true,
+    );
+    body(&mut storage, m4[0].id, "本季度收入增长百分之十二", false);
+    Corpus {
+        storage,
+        ada: account.id,
+        inbox,
+        sent,
+        bob_inbox,
+        m: vec![m1[0].id, m2[0].id, m3[0].id, m4[0].id, m5[0].id],
+    }
+}
+
+#[test]
+fn text_search_matches_substrings_anywhere_and_ignores_case() {
+    let c = corpus();
+    let (m1, m2, m3, m4, m5) = (c.m[0], c.m[1], c.m[2], c.m[3], c.m[4]);
+    let all = |criteria| find(&c.storage, SearchScope::All, criteria);
+
+    // Subject, newest first.
+    assert_eq!(all(text("quarterly")), [m5, m3, m1]);
+    assert_eq!(all(text("QUARTERLY")), [m5, m3, m1]);
+    assert_eq!(all(text("  quarterly  ")), [m5, m3, m1], "trimmed");
+    assert_eq!(
+        all(text("arterly rep")),
+        [m3, m1],
+        "any substring of three or more"
+    );
+    // Sender, recipients (Cc and Bcc included), body.
+    assert_eq!(all(text("grace")), [m5, m3, m1]);
+    assert_eq!(all(text("carol@example")), [m1]);
+    assert_eq!(all(text("dave")), [m1]);
+    assert_eq!(all(text("revenue")), [m1]);
+    assert_eq!(all(text("helene")), [m2]);
+    assert_eq!(all(text("MÜLLER")), [m2], "non-ASCII letters fold too");
+    // Chinese needs no word boundaries.
+    assert_eq!(all(text("季度报告")), [m4]);
+    assert_eq!(all(text("收入增长")), [m4]);
+    assert_eq!(all(text("张伟")), [m4], "two characters: a plain substring");
+    assert_eq!(all(text("季度")), [m4]);
+    assert!(all(text("unicorn")).is_empty());
+    // Nothing given is no criterion.
+    assert_eq!(all(SearchCriteria::default()).len(), 5);
+    assert_eq!(all(text("   ")).len(), 5);
+}
+
+#[test]
+fn short_needles_are_literal_text_not_patterns() {
+    let c = corpus();
+    let (m1, m2, m3) = (c.m[0], c.m[1], c.m[2]);
+    let all = |criteria| find(&c.storage, SearchScope::All, criteria);
+    let subject = |needle: &str| SearchCriteria {
+        subject: Some(needle.to_owned()),
+        ..SearchCriteria::default()
+    };
+
+    assert_eq!(all(subject("re")), [m3, m1]);
+    assert_eq!(all(subject("RE")), [m3, m1], "ASCII case folds");
+    assert_eq!(all(text("%")), [m2], "not a wildcard");
+    assert!(all(text("_")).is_empty(), "not a wildcard");
+    assert!(all(text("\\")).is_empty());
+    // FTS syntax inside a longer needle is plain text as well.
+    assert_eq!(all(text("\"quoted\"")), [m2]);
+    assert_eq!(all(text("with * and")), [m2]);
+    assert_eq!(all(text("OR NEAR(a b)")), [m2]);
+    assert_eq!(all(text("100% sure & ")), [m2]);
+    assert!(all(text("quarterly OR lunch")).is_empty(), "no operators");
+    assert!(all(text("'; DROP TABLE messages; --")).is_empty());
+    assert_eq!(all(text("\"")), [m2, m1], "a lone quote is only a quote");
+    assert_eq!(c.storage.accounts().unwrap().len(), 2);
+}
+
+#[test]
+fn each_text_criterion_looks_in_its_own_fields() {
+    let c = corpus();
+    let (m1, m2, m3, m4) = (c.m[0], c.m[1], c.m[2], c.m[3]);
+    let all = |criteria| find(&c.storage, SearchScope::All, criteria);
+    let from = |needle: &str| SearchCriteria {
+        from: Some(needle.to_owned()),
+        ..SearchCriteria::default()
+    };
+    let to = |needle: &str| SearchCriteria {
+        to: Some(needle.to_owned()),
+        ..SearchCriteria::default()
+    };
+    let subject = |needle: &str| SearchCriteria {
+        subject: Some(needle.to_owned()),
+        ..SearchCriteria::default()
+    };
+    let body = |needle: &str| SearchCriteria {
+        body: Some(needle.to_owned()),
+        ..SearchCriteria::default()
+    };
+
+    assert_eq!(all(from("grace@example")), [c.m[4], m1]);
+    assert_eq!(all(from("Grace")), [c.m[4], m1], "the name or the address");
+    assert_eq!(all(from("ada@")), [m3]);
+    assert!(all(from("carol")).is_empty(), "Cc is not the sender");
+    assert_eq!(all(to("bob")), [m1], "the name of a To recipient");
+    assert_eq!(all(to("bob@example.com")), [m1]);
+    assert_eq!(all(to("carol")), [m1], "Cc");
+    assert_eq!(all(to("dave")), [m1], "Bcc");
+    assert_eq!(all(to("grace@example.com")), [m3]);
+    assert!(all(to("helene")).is_empty());
+    assert_eq!(all(subject("report")), [m3, m1]);
+    assert!(
+        all(subject("revenue")).is_empty(),
+        "the body is not the subject"
+    );
+    assert_eq!(all(body("revenue")), [m1]);
+    assert_eq!(all(body("noon")), [m2]);
+    assert_eq!(all(body("12")), [m1], "two characters: a plain substring");
+    assert_eq!(all(body("百分之十二")), [m4]);
+    assert!(
+        all(body("quarterly")).is_empty(),
+        "the subject is not the body"
+    );
+    // A message whose body was never fetched has none to match.
+    assert!(all(body("Lunch")).is_empty());
+    // Every given criterion must hold.
+    assert_eq!(
+        all(SearchCriteria {
+            text: Some("report".to_owned()),
+            from: Some("grace".to_owned()),
+            ..SearchCriteria::default()
+        }),
+        [m1]
+    );
+    assert!(
+        all(SearchCriteria {
+            subject: Some("report".to_owned()),
+            body: Some("noon".to_owned()),
+            ..SearchCriteria::default()
+        })
+        .is_empty()
+    );
+}
+
+#[test]
+fn column_filters_combine_with_text_and_scope() {
+    let c = corpus();
+    let (m1, m2, m3, m4, m5) = (c.m[0], c.m[1], c.m[2], c.m[3], c.m[4]);
+    let all = |criteria| find(&c.storage, SearchScope::All, criteria);
+
+    assert_eq!(
+        all(SearchCriteria {
+            since: Some(200),
+            ..SearchCriteria::default()
+        }),
+        [m5, m4, m3, m2],
+        "since is inclusive"
+    );
+    assert_eq!(
+        all(SearchCriteria {
+            since: Some(200),
+            before: Some(400),
+            ..SearchCriteria::default()
+        }),
+        [m3, m2],
+        "before is exclusive"
+    );
+    assert_eq!(
+        all(SearchCriteria {
+            unread: Some(false),
+            ..SearchCriteria::default()
+        }),
+        [m2]
+    );
+    assert_eq!(
+        all(SearchCriteria {
+            unread: Some(true),
+            ..SearchCriteria::default()
+        }),
+        [m5, m4, m3, m1]
+    );
+    assert_eq!(
+        all(SearchCriteria {
+            flagged: Some(true),
+            ..SearchCriteria::default()
+        }),
+        [m3]
+    );
+    assert_eq!(
+        all(SearchCriteria {
+            has_attachments: Some(true),
+            ..SearchCriteria::default()
+        }),
+        [m2]
+    );
+    assert_eq!(
+        all(SearchCriteria {
+            keyword: Some("$work".to_owned()),
+            ..SearchCriteria::default()
+        }),
+        [m4]
+    );
+    assert!(
+        all(SearchCriteria {
+            keyword: Some("$wor".to_owned()),
+            ..SearchCriteria::default()
+        })
+        .is_empty(),
+        "a keyword is matched whole"
+    );
+    assert_eq!(
+        all(SearchCriteria {
+            text: Some("quarterly".to_owned()),
+            unread: Some(true),
+            flagged: Some(true),
+            ..SearchCriteria::default()
+        }),
+        [m3]
+    );
+
+    // Scope.
+    assert_eq!(
+        find(&c.storage, SearchScope::Account(c.ada), text("quarterly")),
+        [m3, m1]
+    );
+    assert_eq!(
+        find(&c.storage, SearchScope::Mailbox(c.inbox), text("quarterly")),
+        [m1]
+    );
+    assert_eq!(
+        find(&c.storage, SearchScope::Mailbox(c.sent), text("quarterly")),
+        [m3]
+    );
+    assert_eq!(
+        find(
+            &c.storage,
+            SearchScope::Mailbox(c.bob_inbox),
+            text("quarterly")
+        ),
+        [m5]
+    );
+    assert!(
+        find(
+            &c.storage,
+            SearchScope::Mailbox(MailboxId::new(99)),
+            text("quarterly")
+        )
+        .is_empty()
+    );
+    assert!(
+        find(
+            &c.storage,
+            SearchScope::Account(AccountId::new(99)),
+            text("quarterly")
+        )
+        .is_empty()
+    );
+
+    // The limit cuts the newest first; ties in date go by id, newest first.
+    let limited = c
+        .storage
+        .search(SearchScope::All, &text("quarterly"), 2)
+        .unwrap();
+    assert_eq!(ids(&limited), [m5, m3]);
+    assert!(
+        c.storage
+            .search(SearchScope::All, &text("quarterly"), 0)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn search_follows_changes_to_the_messages() {
+    let mut c = corpus();
+    let (m1, m2, m3) = (c.m[0], c.m[1], c.m[2]);
+
+    // A new body replaces the old one in the index.
+    c.storage
+        .set_message_text(
+            m1,
+            &MessageText {
+                text: "Everything changed".to_owned(),
+                preview: String::new(),
+                has_attachments: false,
+            },
+        )
+        .unwrap();
+    let body = |needle: &str| SearchCriteria {
+        body: Some(needle.to_owned()),
+        ..SearchCriteria::default()
+    };
+    assert!(find(&c.storage, SearchScope::All, body("revenue")).is_empty());
+    assert_eq!(find(&c.storage, SearchScope::All, body("changed")), [m1]);
+
+    // A moved message is found in its new mailbox only.
+    c.storage.move_messages(&[m1], c.sent, false).unwrap();
+    assert!(find(&c.storage, SearchScope::Mailbox(c.inbox), text("quarterly")).is_empty());
+    assert_eq!(
+        find(&c.storage, SearchScope::Mailbox(c.sent), text("quarterly")),
+        [m3, m1]
+    );
+
+    // A deleted one is not found, nor a mailbox's messages once it is gone.
+    c.storage.delete_messages(&[m2]).unwrap();
+    assert!(find(&c.storage, SearchScope::All, text("lunch")).is_empty());
+    c.storage.delete_mailbox(c.sent).unwrap();
+    assert_eq!(
+        find(&c.storage, SearchScope::All, text("quarterly")),
+        [c.m[4]]
+    );
+    // A message made later is found at once, with its subject and people.
+    c.storage
+        .insert_messages(
+            c.inbox,
+            vec![NewMessage {
+                subject: "Fresh arrival".to_owned(),
+                to: vec![named("Zoë", "zoe@example.net")],
+                ..message(9, 900)
+            }],
+        )
+        .unwrap();
+    assert_eq!(find(&c.storage, SearchScope::All, text("arrival")).len(), 1);
+    assert_eq!(find(&c.storage, SearchScope::All, text("zoe@")).len(), 1);
+}
+
+fn identity_fields(name: &str, address: &str, is_default: bool) -> IdentityFields {
+    IdentityFields {
+        name: name.to_owned(),
+        address: EmailAddress::parse(address).unwrap(),
+        reply_to: None,
+        signature: String::new(),
+        is_default,
+    }
+}
+
+fn defaults(storage: &SqliteStorage, account: AccountId) -> Vec<String> {
+    storage
+        .identities(Some(account))
+        .unwrap()
+        .into_iter()
+        .filter(|identity| identity.is_default)
+        .map(|identity| identity.address.as_str().to_owned())
+        .collect()
+}
+
+#[test]
+fn an_account_has_exactly_one_default_identity() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap();
+
+    // The first identity is the default whatever its fields say.
+    let first = storage
+        .insert_identity(ada.id, &identity_fields("Ada", "ada@example.com", false))
+        .unwrap();
+    assert!(first.is_default);
+    assert_eq!(first.account, ada.id);
+    // A later one is an alias unless it asks, and then it takes over.
+    let alias = storage
+        .insert_identity(
+            ada.id,
+            &IdentityFields {
+                reply_to: Some(EmailAddress::parse("lists@example.com").unwrap()),
+                signature: "-- \nAda".to_owned(),
+                ..identity_fields("Ada (lists)", "ada+lists@example.com", false)
+            },
+        )
+        .unwrap();
+    assert!(!alias.is_default);
+    assert_eq!(
+        alias.reply_to.as_ref().unwrap().as_str(),
+        "lists@example.com"
+    );
+    assert_eq!(alias.signature, "-- \nAda");
+    assert_eq!(defaults(&storage, ada.id), ["ada@example.com"]);
+    let work = storage
+        .insert_identity(ada.id, &identity_fields("Ada W", "ada@work.example", true))
+        .unwrap();
+    assert!(work.is_default);
+    assert_eq!(defaults(&storage, ada.id), ["ada@work.example"]);
+
+    // Another account's identities are its own.
+    storage
+        .insert_identity(bob.id, &identity_fields("Bob", "bob@example.com", false))
+        .unwrap();
+    assert_eq!(defaults(&storage, bob.id), ["bob@example.com"]);
+    assert_eq!(defaults(&storage, ada.id), ["ada@work.example"]);
+
+    // Listed by account, then in the order added.
+    let listed: Vec<_> = storage
+        .identities(None)
+        .unwrap()
+        .into_iter()
+        .map(|identity| identity.address.as_str().to_owned())
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            "ada@example.com",
+            "ada+lists@example.com",
+            "ada@work.example",
+            "bob@example.com"
+        ]
+    );
+    assert_eq!(storage.identities(Some(bob.id)).unwrap().len(), 1);
+    assert_eq!(
+        storage.identity(alias.id).unwrap(),
+        Some(storage.identities(Some(ada.id)).unwrap()[1].clone())
+    );
+    assert_eq!(storage.identity(IdentityId::new(99)).unwrap(), None);
+
+    // An identity of an account that does not exist is refused.
+    assert!(
+        storage
+            .insert_identity(
+                AccountId::new(99),
+                &identity_fields("Eve", "eve@example.com", false)
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn updating_identities_keeps_one_default_and_deleting_promotes_the_oldest() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let a = storage
+        .insert_identity(ada.id, &identity_fields("A", "a@example.com", true))
+        .unwrap();
+    let b = storage
+        .insert_identity(ada.id, &identity_fields("B", "b@example.com", false))
+        .unwrap();
+    let c = storage
+        .insert_identity(ada.id, &identity_fields("C", "c@example.com", false))
+        .unwrap();
+
+    // Fields change, the account and the default flag stay.
+    let renamed = storage
+        .update_identity(
+            b.id,
+            &IdentityFields {
+                signature: "Best, B".to_owned(),
+                ..identity_fields("Bee", "b@example.com", false)
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (renamed.name.as_str(), renamed.signature.as_str()),
+        ("Bee", "Best, B")
+    );
+    assert_eq!(renamed.account, ada.id);
+    assert!(!renamed.is_default);
+
+    // Making another the default demotes the previous one.
+    let promoted = storage
+        .update_identity(c.id, &identity_fields("C", "c@example.com", true))
+        .unwrap()
+        .unwrap();
+    assert!(promoted.is_default);
+    assert_eq!(defaults(&storage, ada.id), ["c@example.com"]);
+    // An account always has a default: clearing the flag of it changes nothing.
+    let kept = storage
+        .update_identity(c.id, &identity_fields("C", "c@example.com", false))
+        .unwrap()
+        .unwrap();
+    assert!(kept.is_default);
+    assert_eq!(defaults(&storage, ada.id), ["c@example.com"]);
+    assert_eq!(
+        storage
+            .update_identity(
+                IdentityId::new(99),
+                &identity_fields("X", "x@example.com", false)
+            )
+            .unwrap(),
+        None
+    );
+
+    // Deleting a non-default leaves the default; deleting the default hands
+    // it to the oldest remaining one.
+    assert!(storage.delete_identity(b.id).unwrap());
+    assert_eq!(defaults(&storage, ada.id), ["c@example.com"]);
+    assert!(storage.delete_identity(c.id).unwrap());
+    assert_eq!(defaults(&storage, ada.id), ["a@example.com"]);
+    assert!(!storage.delete_identity(c.id).unwrap());
+    assert!(storage.delete_identity(a.id).unwrap());
+    assert!(storage.identities(Some(ada.id)).unwrap().is_empty());
+    assert!(!storage.delete_identity(a.id).unwrap());
+}
+
+fn queued(account: AccountId, compose: u64, subject: &str, queued_at: i64) -> NewOutbox {
+    NewOutbox {
+        compose: ComposeId(compose),
+        account,
+        kind: OutboxKind::Send,
+        raw: format!("Subject: {subject}\r\n\r\nbody\r\n").into_bytes(),
+        envelope: Envelope::new("ada@example.com", strings(&["bob@example.org"])),
+        subject: subject.to_owned(),
+        to: vec![named("Bob", "bob@example.org")],
+        replaces: None,
+        reply_of: None,
+        forward_of: None,
+        queued_at,
+    }
+}
+
+#[test]
+fn the_outbox_keeps_everything_needed_to_send_or_save_in_order() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap();
+
+    let dsn = Envelope::new(
+        "ada@example.com",
+        strings(&["bob@example.org", "carol@example.net"]),
+    )
+    .with_dsn(DsnRequest {
+        notify: DsnNotify::On {
+            success: true,
+            failure: true,
+            delay: false,
+        },
+        ret: Some(DsnReturn::Headers),
+        envelope_id: Some("env-1".to_owned()),
+    });
+    let late = storage
+        .enqueue_outbox(NewOutbox {
+            kind: OutboxKind::SaveDraft,
+            envelope: dsn.clone(),
+            replaces: Some(MessageId::new(5)),
+            reply_of: Some(MessageId::new(6)),
+            forward_of: Some(MessageId::new(7)),
+            ..queued(ada.id, 1, "Draft", 200)
+        })
+        .unwrap();
+    assert_eq!(late.item.state, OutboxState::Queued);
+    assert_eq!(late.item.compose, ComposeId(1));
+    assert_eq!(late.item.account, ada.id);
+    assert_eq!(late.item.kind, OutboxKind::SaveDraft);
+    assert_eq!(late.item.subject, "Draft");
+    assert_eq!(late.item.to, vec![named("Bob", "bob@example.org")]);
+    assert_eq!(late.item.queued_at, 200);
+    assert_eq!(late.envelope, dsn);
+    assert_eq!(
+        (late.replaces, late.reply_of, late.forward_of),
+        (
+            Some(MessageId::new(5)),
+            Some(MessageId::new(6)),
+            Some(MessageId::new(7))
+        )
+    );
+    assert_eq!(late.attempts, 0);
+
+    let early = storage
+        .enqueue_outbox(queued(ada.id, 2, "Earlier", 100))
+        .unwrap();
+    let tie = storage
+        .enqueue_outbox(queued(ada.id, 3, "Tied", 100))
+        .unwrap();
+    let theirs = storage
+        .enqueue_outbox(queued(bob.id, 4, "Bob's", 150))
+        .unwrap();
+    assert!(early.item.id != late.item.id && tie.item.id != early.item.id);
+
+    // Oldest first, ties by id, whatever the order of insertion.
+    fn order(storage: &SqliteStorage, account: Option<AccountId>) -> Vec<OutboxId> {
+        storage
+            .outbox(account)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.item.id)
+            .collect()
+    }
+    assert_eq!(
+        order(&storage, None),
+        [early.item.id, tie.item.id, theirs.item.id, late.item.id]
+    );
+    assert_eq!(
+        order(&storage, Some(ada.id)),
+        [early.item.id, tie.item.id, late.item.id]
+    );
+    assert_eq!(order(&storage, Some(bob.id)), [theirs.item.id]);
+
+    assert_eq!(
+        storage.outbox_entry(late.item.id).unwrap(),
+        Some(late.clone())
+    );
+    assert_eq!(storage.outbox_entry(OutboxId::new(99)).unwrap(), None);
+    assert_eq!(
+        storage.outbox_raw(late.item.id).unwrap().unwrap(),
+        b"Subject: Draft\r\n\r\nbody\r\n"
+    );
+    assert_eq!(storage.outbox_raw(OutboxId::new(99)).unwrap(), None);
+
+    // A message for an account that does not exist is refused.
+    assert!(
+        storage
+            .enqueue_outbox(queued(AccountId::new(99), 5, "Nobody's", 1))
+            .is_err()
+    );
+
+    assert!(storage.delete_outbox(early.item.id).unwrap());
+    assert!(!storage.delete_outbox(early.item.id).unwrap());
+    assert_eq!(
+        order(&storage, None),
+        [tie.item.id, theirs.item.id, late.item.id]
+    );
+    assert_eq!(storage.outbox_raw(early.item.id).unwrap(), None);
+}
+
+#[test]
+fn outbox_states_count_attempts_and_keep_the_failure() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let entry = storage.enqueue_outbox(queued(ada.id, 1, "Hi", 10)).unwrap();
+    let id = entry.item.id;
+
+    let working = storage
+        .set_outbox_state(id, &OutboxState::Working)
+        .unwrap()
+        .unwrap();
+    assert_eq!(working.item.state, OutboxState::Working);
+    assert_eq!(working.attempts, 1);
+    // The state it has already is no write and no attempt.
+    let same = storage
+        .set_outbox_state(id, &OutboxState::Working)
+        .unwrap()
+        .unwrap();
+    assert_eq!(same.attempts, 1);
+
+    let failure = Failure::new(FailureKind::Unavailable, "connection refused");
+    let failed = storage
+        .set_outbox_state(id, &OutboxState::Failed(failure.clone()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.item.state, OutboxState::Failed(failure.clone()));
+    assert_eq!(failed.attempts, 1);
+    assert_eq!(
+        storage.outbox_entry(id).unwrap().unwrap().item.state,
+        OutboxState::Failed(failure)
+    );
+
+    // Each time it is tried again counts.
+    storage.set_outbox_state(id, &OutboxState::Queued).unwrap();
+    let again = storage
+        .set_outbox_state(id, &OutboxState::Working)
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.attempts, 2);
+    // Failing with another text is a change.
+    storage
+        .set_outbox_state(
+            id,
+            &OutboxState::Failed(Failure::new(FailureKind::InvalidInput, "no")),
+        )
+        .unwrap();
+    assert_eq!(
+        storage.outbox_entry(id).unwrap().unwrap().item.state,
+        OutboxState::Failed(Failure::new(FailureKind::InvalidInput, "no"))
+    );
+    assert_eq!(
+        storage
+            .set_outbox_state(OutboxId::new(99), &OutboxState::Working)
+            .unwrap(),
+        None
+    );
+    // The raw bytes are never rewritten by state changes.
+    assert_eq!(
+        storage.outbox_raw(id).unwrap().unwrap(),
+        b"Subject: Hi\r\n\r\nbody\r\n"
+    );
+}
+
+fn new_key(scheme: CryptoScheme, fingerprint: &str, addresses: &[&str]) -> NewKey {
+    NewKey {
+        scheme,
+        fingerprint: fingerprint.to_owned(),
+        addresses: strings(addresses),
+        names: strings(&["Grace Hopper <grace@example.com>"]),
+        secret: false,
+        account: None,
+        created: 1_000,
+        expires: Some(9_000),
+        origin: KeyOrigin::Imported,
+        public: vec![1, 2, 3],
+    }
+}
+
+#[test]
+fn keys_keep_public_material_and_are_found_by_fingerprint_and_address() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+
+    let theirs = storage
+        .put_key(new_key(
+            CryptoScheme::OpenPgp,
+            "abcd 1234".replace(' ', "").as_str(),
+            &["Grace@Example.com"],
+        ))
+        .unwrap();
+    // Fingerprints are kept uppercase, addresses lowercase.
+    assert_eq!(theirs.info.fingerprint, "ABCD1234");
+    assert_eq!(theirs.info.addresses, ["grace@example.com"]);
+    assert_eq!(theirs.public, [1, 2, 3]);
+    assert_eq!(theirs.info.names, ["Grace Hopper <grace@example.com>"]);
+    assert!(!theirs.info.secret);
+    assert_eq!(
+        (theirs.info.created, theirs.info.expires),
+        (1_000, Some(9_000))
+    );
+    assert_eq!(theirs.info.origin, KeyOrigin::Imported);
+    assert_eq!(theirs.info.account, None);
+
+    let own = storage
+        .put_key(NewKey {
+            secret: true,
+            account: Some(ada.id),
+            origin: KeyOrigin::Generated,
+            expires: None,
+            public: vec![9, 9],
+            ..new_key(
+                CryptoScheme::OpenPgp,
+                "FFFF0000",
+                &["ada@example.com", "ada@work.example"],
+            )
+        })
+        .unwrap();
+    assert!(own.info.secret);
+    assert_eq!(own.info.account, Some(ada.id));
+    assert_eq!(own.info.expires, None);
+    let cert = storage
+        .put_key(new_key(
+            CryptoScheme::Smime,
+            "ABCD1234",
+            &["grace@example.com"],
+        ))
+        .unwrap();
+    assert!(
+        cert.info.id != theirs.info.id,
+        "the scheme is part of the identity"
+    );
+
+    // Listed in the order added, public material left out.
+    let listed = storage.keys().unwrap();
+    assert_eq!(
+        listed.iter().map(|key| key.id).collect::<Vec<_>>(),
+        [theirs.info.id, own.info.id, cert.info.id]
+    );
+    assert_eq!(storage.key(own.info.id).unwrap(), Some(own.clone()));
+    assert_eq!(storage.key(KeyId::new(99)).unwrap(), None);
+
+    // By fingerprint, case-insensitively, within a scheme.
+    assert_eq!(
+        storage
+            .key_by_fingerprint(CryptoScheme::OpenPgp, "abcd1234")
+            .unwrap(),
+        Some(theirs.clone())
+    );
+    assert_eq!(
+        storage
+            .key_by_fingerprint(CryptoScheme::Smime, "AbCd1234")
+            .unwrap(),
+        Some(cert.clone())
+    );
+    assert_eq!(
+        storage
+            .key_by_fingerprint(CryptoScheme::OpenPgp, "nope")
+            .unwrap(),
+        None
+    );
+
+    // By address, case-insensitively; secret keys first, then in the order added.
+    fn for_address(
+        storage: &SqliteStorage,
+        address: &str,
+        scheme: Option<CryptoScheme>,
+    ) -> Vec<KeyId> {
+        storage
+            .keys_for_address(address, scheme)
+            .unwrap()
+            .into_iter()
+            .map(|key| key.info.id)
+            .collect()
+    }
+    assert_eq!(
+        for_address(&storage, "GRACE@example.com", None),
+        [theirs.info.id, cert.info.id]
+    );
+    assert_eq!(
+        for_address(&storage, "grace@example.com", Some(CryptoScheme::Smime)),
+        [cert.info.id]
+    );
+    assert_eq!(
+        for_address(&storage, "ada@work.example", None),
+        [own.info.id]
+    );
+    assert!(for_address(&storage, "nobody@example.com", None).is_empty());
+    // A secret key sorts ahead of public ones for the same address.
+    let public_ada = storage
+        .put_key(new_key(
+            CryptoScheme::OpenPgp,
+            "1111AAAA",
+            &["ada@example.com"],
+        ))
+        .unwrap();
+    assert_eq!(
+        for_address(&storage, "ada@example.com", None),
+        [own.info.id, public_ada.info.id]
+    );
+}
+
+#[test]
+fn putting_a_key_again_updates_it_in_place() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let first = storage
+        .put_key(new_key(
+            CryptoScheme::OpenPgp,
+            "AAAA",
+            &["grace@example.com"],
+        ))
+        .unwrap();
+    let other = storage
+        .put_key(new_key(CryptoScheme::OpenPgp, "BBBB", &["bob@example.com"]))
+        .unwrap();
+
+    let again = storage
+        .put_key(NewKey {
+            addresses: strings(&["grace@example.com", "g@example.org"]),
+            secret: true,
+            account: Some(ada.id),
+            expires: None,
+            public: vec![7],
+            ..new_key(CryptoScheme::OpenPgp, "aaaa", &[])
+        })
+        .unwrap();
+    assert_eq!(again.info.id, first.info.id, "the same key keeps its id");
+    assert_eq!(again.info.addresses, ["grace@example.com", "g@example.org"]);
+    assert!(again.info.secret);
+    assert_eq!(again.info.account, Some(ada.id));
+    assert_eq!(again.info.expires, None);
+    assert_eq!(again.public, [7]);
+    assert_eq!(storage.keys().unwrap().len(), 2);
+    assert_eq!(storage.key(first.info.id).unwrap(), Some(again));
+    assert_eq!(storage.key(other.info.id).unwrap(), Some(other));
+    // A key of an account that does not exist is refused.
+    assert!(
+        storage
+            .put_key(NewKey {
+                account: Some(AccountId::new(99)),
+                ..new_key(CryptoScheme::OpenPgp, "CCCC", &[])
+            })
+            .is_err()
+    );
+}
+
+fn peer(account: AccountId, address: &str, key: Option<KeyId>, seen: i64) -> AutocryptPeer {
+    AutocryptPeer {
+        account,
+        address: address.to_owned(),
+        key,
+        last_seen: seen,
+        autocrypt_timestamp: seen - 5,
+        prefer_encrypt: true,
+    }
+}
+
+#[test]
+fn autocrypt_peers_are_per_account_and_address_and_let_go_of_deleted_keys() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap();
+    let key = storage
+        .put_key(new_key(
+            CryptoScheme::OpenPgp,
+            "AAAA",
+            &["grace@example.com"],
+        ))
+        .unwrap();
+
+    assert_eq!(
+        storage.autocrypt_peer(ada.id, "grace@example.com").unwrap(),
+        None
+    );
+    let stored = peer(ada.id, "Grace@Example.com", Some(key.info.id), 100);
+    storage.put_autocrypt_peer(&stored).unwrap();
+    // The address is compared case-insensitively; it is kept lowercase.
+    let found = storage
+        .autocrypt_peer(ada.id, "GRACE@example.com")
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.address, "grace@example.com");
+    assert_eq!(found.key, Some(key.info.id));
+    assert_eq!((found.last_seen, found.autocrypt_timestamp), (100, 95));
+    assert!(found.prefer_encrypt);
+    // Another account has learned nothing.
+    assert_eq!(
+        storage.autocrypt_peer(bob.id, "grace@example.com").unwrap(),
+        None
+    );
+
+    // A later state replaces the earlier one.
+    storage
+        .put_autocrypt_peer(&AutocryptPeer {
+            prefer_encrypt: false,
+            ..peer(ada.id, "grace@example.com", Some(key.info.id), 200)
+        })
+        .unwrap();
+    let found = storage
+        .autocrypt_peer(ada.id, "grace@example.com")
+        .unwrap()
+        .unwrap();
+    assert_eq!((found.last_seen, found.prefer_encrypt), (200, false));
+
+    // The account and the key must exist.
+    assert!(
+        storage
+            .put_autocrypt_peer(&peer(AccountId::new(99), "x@example.com", None, 1))
+            .is_err()
+    );
+    assert!(
+        storage
+            .put_autocrypt_peer(&peer(ada.id, "x@example.com", Some(KeyId::new(99)), 1))
+            .is_err()
+    );
+    assert_eq!(
+        storage.autocrypt_peer(ada.id, "x@example.com").unwrap(),
+        None
+    );
+
+    // Deleting the key leaves the peer, without a key.
+    assert!(storage.delete_key(key.info.id).unwrap());
+    assert!(!storage.delete_key(key.info.id).unwrap());
+    let found = storage
+        .autocrypt_peer(ada.id, "grace@example.com")
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.key, None);
+    assert_eq!(found.last_seen, 200);
+    assert!(storage.keys().unwrap().is_empty());
+}
+
+#[test]
+fn deleting_an_account_deletes_its_identities_outbox_operations_peers_and_secret_keys() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap();
+    for account in [ada.id, bob.id] {
+        storage
+            .insert_identity(account, &identity_fields("Me", "me@example.com", true))
+            .unwrap();
+        storage
+            .enqueue_outbox(queued(account, 1, "Hi", 10))
+            .unwrap();
+        storage
+            .enqueue_op(account, OpKind::Expunge, vec![1], 10)
+            .unwrap();
+        storage.mark_downloaded(account, &strings(&["u1"])).unwrap();
+        storage
+            .put_autocrypt_peer(&peer(account, "grace@example.com", None, 5))
+            .unwrap();
+    }
+    let own = storage
+        .put_key(NewKey {
+            secret: true,
+            account: Some(ada.id),
+            ..new_key(CryptoScheme::OpenPgp, "AAAA", &["ada@example.com"])
+        })
+        .unwrap();
+    let theirs = storage
+        .put_key(new_key(
+            CryptoScheme::OpenPgp,
+            "BBBB",
+            &["grace@example.com"],
+        ))
+        .unwrap();
+
+    assert!(storage.delete_account(ada.id).unwrap());
+    assert!(storage.identities(Some(ada.id)).unwrap().is_empty());
+    assert!(storage.outbox(Some(ada.id)).unwrap().is_empty());
+    assert!(storage.queued_ops(ada.id).unwrap().is_empty());
+    assert!(storage.downloaded_uidls(ada.id).unwrap().is_empty());
+    assert_eq!(
+        storage.autocrypt_peer(ada.id, "grace@example.com").unwrap(),
+        None
+    );
+    // The account's own key goes with it; a correspondent's stays.
+    assert_eq!(storage.key(own.info.id).unwrap(), None);
+    assert!(storage.key(theirs.info.id).unwrap().is_some());
+    // Bob's are untouched.
+    assert_eq!(storage.identities(Some(bob.id)).unwrap().len(), 1);
+    assert_eq!(storage.outbox(Some(bob.id)).unwrap().len(), 1);
+    assert_eq!(storage.queued_ops(bob.id).unwrap().len(), 1);
+    assert_eq!(storage.downloaded_uidls(bob.id).unwrap().len(), 1);
+    assert!(
+        storage
+            .autocrypt_peer(bob.id, "grace@example.com")
+            .unwrap()
+            .is_some()
+    );
 }

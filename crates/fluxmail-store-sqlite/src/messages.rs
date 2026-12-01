@@ -1,25 +1,30 @@
 //! Message operations of the [`Storage`](fluxmail_engine::Storage) impl.
 //!
 //! List queries select message and mailbox columns only: raw bodies sit in
-//! `message_bodies` and are read by [`body`] alone.
+//! `message_bodies` and are read by the `bodies` module alone.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::RangeInclusive;
 
-use fluxmail_engine::{DirtyMessage, MessageLocation, MessageRef, NewMessage, StorageError, Uid};
+use fluxmail_engine::{
+    DirtyMessage, Inserted, MessageLocation, MessageRef, NewMessage, StorageError, Uid,
+};
 use fluxmail_proto::{AccountId, MailboxId, MessageFlags, MessageId, MessageScope, MessageSummary};
-use sea_orm::sea_query::{Expr, ExprTrait, OnConflict, Query};
+use sea_orm::sea_query::{Expr, ExprTrait, Query};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, FromQueryResult,
     JoinType, QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationTrait, Select, Set,
 };
 
-use crate::convert::{NoSuchMailbox, SummaryRow, encode, flags, role_text};
-use crate::db::{CHUNK, backend, write};
-use crate::entity::{mailbox, message, message_body};
+use crate::convert::{
+    NoSuchMailbox, SummaryRow, decode, encode, flags, keywords_text, people_text, role_text,
+};
+use crate::db::{CHUNK, backend, exec, id_values, placeholders, write};
+use crate::entity::{mailbox, message, message_body, message_link};
+use crate::uids;
 
 /// The columns of a list row: the message's and its mailbox's account.
-fn summary_select() -> Select<message::Entity> {
+pub(crate) fn summary_select() -> Select<message::Entity> {
     use message::Column;
 
     message::Entity::find()
@@ -27,15 +32,20 @@ fn summary_select() -> Select<message::Entity> {
         .columns([
             Column::Id,
             Column::MailboxId,
+            Column::Thread,
             Column::Subject,
             Column::Sender,
             Column::Recipients,
+            Column::Cc,
             Column::Date,
             Column::Seen,
             Column::Flagged,
             Column::Answered,
             Column::Draft,
+            Column::Forwarded,
+            Column::Keywords,
             Column::Size,
+            Column::HasAttachments,
             Column::Preview,
         ])
         .column(mailbox::Column::AccountId)
@@ -44,6 +54,39 @@ fn summary_select() -> Select<message::Entity> {
 
 fn summaries(rows: Vec<SummaryRow>) -> Result<Vec<MessageSummary>, StorageError> {
     rows.into_iter().map(SummaryRow::into_summary).collect()
+}
+
+/// The messages with these ids, as stored, by id; ids that do not exist are
+/// absent.
+pub(crate) fn summaries_of(
+    db: &impl ConnectionTrait,
+    ids: &[i64],
+) -> Result<HashMap<MessageId, MessageSummary>, StorageError> {
+    let mut found = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(CHUNK) {
+        let rows = summary_select()
+            .filter(message::Column::Id.is_in(chunk.iter().copied()))
+            .into_model::<SummaryRow>()
+            .all(db)
+            .map_err(backend)?;
+        for summary in summaries(rows)? {
+            found.insert(summary.id, summary);
+        }
+    }
+    Ok(found)
+}
+
+/// [`summaries_of`] in the order of `ids`, once per mention, skipping those
+/// that do not exist.
+pub(crate) fn summaries_in_order(
+    db: &impl ConnectionTrait,
+    ids: &[i64],
+) -> Result<Vec<MessageSummary>, StorageError> {
+    let found = summaries_of(db, ids)?;
+    Ok(ids
+        .iter()
+        .filter_map(|id| found.get(&MessageId::new(*id)).cloned())
+        .collect())
 }
 
 /// The page query: messages of `scope` sorting after `cursor`, a message's
@@ -79,6 +122,21 @@ pub(crate) fn page_query(
         .limit(u64::from(limit))
 }
 
+/// The `(date, id)` of a message: where a page after it starts.
+pub(crate) fn cursor_of(
+    db: &impl ConnectionTrait,
+    id: MessageId,
+) -> Result<Option<(i64, i64)>, StorageError> {
+    use message::Column;
+
+    message::Entity::find_by_id(id.get())
+        .select_only()
+        .columns([Column::Date, Column::Id])
+        .into_tuple::<(i64, i64)>()
+        .one(db)
+        .map_err(backend)
+}
+
 /// Up to `limit` messages of `scope`, newest first, after `before`. A
 /// `before` that does not exist yields none.
 pub(crate) fn page(
@@ -87,25 +145,15 @@ pub(crate) fn page(
     before: Option<MessageId>,
     limit: u32,
 ) -> Result<Vec<MessageSummary>, StorageError> {
-    use message::Column;
-
     if limit == 0 {
         return Ok(Vec::new());
     }
     let cursor = match before {
         None => None,
-        Some(before) => {
-            let found = message::Entity::find_by_id(before.get())
-                .select_only()
-                .columns([Column::Date, Column::Id])
-                .into_tuple::<(i64, i64)>()
-                .one(db)
-                .map_err(backend)?;
-            match found {
-                Some(cursor) => Some(cursor),
-                None => return Ok(Vec::new()),
-            }
-        }
+        Some(before) => match cursor_of(db, before)? {
+            Some(cursor) => Some(cursor),
+            None => return Ok(Vec::new()),
+        },
     };
     let rows = page_query(scope, cursor, limit)
         .into_model::<SummaryRow>()
@@ -119,24 +167,37 @@ pub(crate) fn page(
 struct RefRow {
     id: i64,
     uid: u32,
+    remote_id: Option<String>,
     seen: bool,
     flagged: bool,
     answered: bool,
     draft: bool,
+    forwarded: bool,
+    keywords: String,
     dirty: bool,
 }
 
-impl From<RefRow> for MessageRef {
-    fn from(row: RefRow) -> Self {
-        Self {
-            id: MessageId::new(row.id),
-            uid: row.uid,
-            flags: flags(row.seen, row.flagged, row.answered, row.draft),
-            dirty: row.dirty,
-        }
+impl RefRow {
+    fn into_ref(self) -> Result<MessageRef, StorageError> {
+        Ok(MessageRef {
+            id: MessageId::new(self.id),
+            uid: self.uid,
+            remote_id: self.remote_id,
+            flags: flags(
+                self.seen,
+                self.flagged,
+                self.answered,
+                self.draft,
+                self.forwarded,
+            ),
+            keywords: decode(&self.keywords)?,
+            dirty: self.dirty,
+        })
     }
 }
 
+/// The mailbox's settled messages: pending ones have no place on the server
+/// yet.
 fn ref_select(mailbox: MailboxId) -> Select<message::Entity> {
     use message::Column;
 
@@ -145,17 +206,21 @@ fn ref_select(mailbox: MailboxId) -> Select<message::Entity> {
         .columns([
             Column::Id,
             Column::Uid,
+            Column::RemoteId,
             Column::Seen,
             Column::Flagged,
             Column::Answered,
             Column::Draft,
+            Column::Forwarded,
+            Column::Keywords,
             Column::Dirty,
         ])
         .filter(Column::MailboxId.eq(mailbox.get()))
+        .filter(Column::Pending.eq(false))
 }
 
-/// Both sync lookups are ranges of the `(mailbox_id, uid)` key, read in
-/// the key's order: the first from its top end, the second from `uids`.
+/// The sync lookups by uid are ranges of the `(mailbox_id, uid)` key, read
+/// in the key's order: the first from its top end, the second from `uids`.
 pub(crate) fn newest_refs_query(mailbox: MailboxId, limit: u32) -> Select<message::Entity> {
     ref_select(mailbox)
         .order_by_desc(message::Column::Uid)
@@ -171,6 +236,10 @@ pub(crate) fn refs_in_query(
         .order_by_asc(message::Column::Uid)
 }
 
+fn refs(rows: Vec<RefRow>) -> Result<Vec<MessageRef>, StorageError> {
+    rows.into_iter().map(RefRow::into_ref).collect()
+}
+
 /// The mailbox's `limit` highest-uid messages, uid ascending.
 pub(crate) fn newest_refs(
     db: &impl ConnectionTrait,
@@ -182,7 +251,7 @@ pub(crate) fn newest_refs(
         .all(db)
         .map_err(backend)?;
     rows.reverse();
-    Ok(rows.into_iter().map(MessageRef::from).collect())
+    refs(rows)
 }
 
 /// The mailbox's messages with uids in `uids`, uid ascending.
@@ -195,54 +264,167 @@ pub(crate) fn refs_in(
         .into_model::<RefRow>()
         .all(db)
         .map_err(backend)?;
-    Ok(rows.into_iter().map(MessageRef::from).collect())
+    refs(rows)
 }
 
-/// Inserts the messages a chunk at a time, in one transaction, skipping the
-/// uids the mailbox holds. The database answers with the `(id, uid)` of each
-/// row it stored, which pairs them with their messages again.
+/// The query of the mailbox's messages named by `remote_ids`, which the
+/// partial unique index `messages_by_remote` answers.
+pub(crate) fn refs_by_remote_query(
+    mailbox: MailboxId,
+    remote_ids: &[String],
+) -> Select<message::Entity> {
+    ref_select(mailbox).filter(message::Column::RemoteId.is_in(remote_ids.iter().cloned()))
+}
+
+/// The mailbox's messages named by `remote_ids`, uid ascending.
+pub(crate) fn refs_by_remote(
+    db: &impl ConnectionTrait,
+    mailbox: MailboxId,
+    remote_ids: &[String],
+) -> Result<Vec<MessageRef>, StorageError> {
+    let mut found = Vec::new();
+    for chunk in remote_ids.chunks(CHUNK) {
+        let rows = refs_by_remote_query(mailbox, chunk)
+            .into_model::<RefRow>()
+            .all(db)
+            .map_err(backend)?;
+        found.extend(refs(rows)?);
+    }
+    found.sort_by_key(|message| message.uid);
+    Ok(found)
+}
+
+pub(crate) fn lowest_uid(
+    db: &impl ConnectionTrait,
+    mailbox: MailboxId,
+) -> Result<Option<Uid>, StorageError> {
+    message::Entity::find()
+        .select_only()
+        .column(message::Column::Uid)
+        .filter(message::Column::MailboxId.eq(mailbox.get()))
+        .filter(message::Column::Pending.eq(false))
+        .order_by_asc(message::Column::Uid)
+        .limit(1)
+        .into_tuple::<Uid>()
+        .one(db)
+        .map_err(backend)
+}
+
+pub(crate) fn oldest_remote_id(
+    db: &impl ConnectionTrait,
+    mailbox: MailboxId,
+) -> Result<Option<String>, StorageError> {
+    message::Entity::find()
+        .select_only()
+        .column(message::Column::RemoteId)
+        .filter(message::Column::MailboxId.eq(mailbox.get()))
+        .filter(message::Column::Pending.eq(false))
+        .filter(message::Column::RemoteId.is_not_null())
+        .order_by_asc(message::Column::Date)
+        .order_by_asc(message::Column::Id)
+        .limit(1)
+        .into_tuple::<String>()
+        .one(db)
+        .map_err(backend)
+}
+
+/// A message to store, with the uid it gets.
+struct Numbered {
+    new: NewMessage,
+    uid: Uid,
+}
+
+/// Stores the messages a chunk at a time, in one transaction, skipping those
+/// the mailbox holds already, and files each in its conversation.
+///
+/// The database answers with the `(id, uid)` of each row it stored, which
+/// pairs them with their messages again. Each message starts as a thread of
+/// its own (`thread = id`); one linked to others joins the lowest of their
+/// threads, and the threads it links are merged into that one.
 pub(crate) fn insert(
     db: &DatabaseConnection,
     mailbox: MailboxId,
     messages: Vec<NewMessage>,
-) -> Result<Vec<MessageSummary>, StorageError> {
+) -> Result<Inserted, StorageError> {
     use message::Column;
 
     if messages.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Inserted::default());
     }
     write(db, |txn| {
-        let account = mailbox::Entity::find_by_id(mailbox.get())
+        let (account, local) = mailbox::Entity::find_by_id(mailbox.get())
             .select_only()
-            .column(mailbox::Column::AccountId)
-            .into_tuple::<i64>()
+            .columns([mailbox::Column::AccountId, mailbox::Column::Local])
+            .into_tuple::<(i64, bool)>()
             .one(txn)
             .map_err(backend)?
-            .map(AccountId::new)
             .ok_or_else(|| StorageError::backend(NoSuchMailbox(mailbox)))?;
 
-        let mut inserted = Vec::with_capacity(messages.len());
-        let mut remaining = messages.into_iter();
+        // Which of the messages to store, and the uids they get.
+        let remotes: Vec<String> = messages
+            .iter()
+            .filter_map(|message| message.remote_id.clone())
+            .collect();
+        let mut held: HashSet<String> = HashSet::new();
+        for chunk in remotes.chunks(CHUNK) {
+            held.extend(
+                message::Entity::find()
+                    .select_only()
+                    .column(Column::RemoteId)
+                    .filter(Column::MailboxId.eq(mailbox.get()))
+                    .filter(Column::RemoteId.is_in(chunk.iter().cloned()))
+                    .into_tuple::<String>()
+                    .all(txn)
+                    .map_err(backend)?,
+            );
+        }
+        let mut top: Option<Uid> = None;
+        let mut todo = Vec::with_capacity(messages.len());
+        for new in messages {
+            if let Some(remote) = &new.remote_id
+                && !held.insert(remote.clone())
+            {
+                continue;
+            }
+            let uid = if local || new.remote_id.is_some() {
+                uids::ascending(txn, mailbox, &mut top)?
+            } else {
+                new.uid
+            };
+            todo.push(Numbered { new, uid });
+        }
+
+        let mut stored: Vec<(i64, NewMessage)> = Vec::with_capacity(todo.len());
+        let mut remaining = todo.into_iter();
         loop {
-            let chunk: Vec<NewMessage> = remaining.by_ref().take(CHUNK).collect();
+            let chunk: Vec<Numbered> = remaining.by_ref().take(CHUNK).collect();
             if chunk.is_empty() {
                 break;
             }
             let rows = chunk
                 .iter()
-                .map(|message| {
+                .map(|Numbered { new, uid }| {
                     Ok(message::ActiveModel {
                         mailbox_id: Set(mailbox.get()),
-                        uid: Set(message.uid),
-                        subject: Set(message.subject.clone()),
-                        sender: Set(message.from.as_ref().map(encode).transpose()?),
-                        recipients: Set(encode(&message.to)?),
-                        date: Set(message.date),
-                        seen: Set(message.flags.seen),
-                        flagged: Set(message.flags.flagged),
-                        answered: Set(message.flags.answered),
-                        draft: Set(message.flags.draft),
-                        size: Set(message.size),
+                        uid: Set(*uid),
+                        subject: Set(new.subject.clone()),
+                        sender: Set(new.from.as_ref().map(encode).transpose()?),
+                        recipients: Set(encode(&new.to)?),
+                        cc: Set(encode(&new.cc)?),
+                        date: Set(new.date),
+                        seen: Set(new.flags.seen),
+                        flagged: Set(new.flags.flagged),
+                        answered: Set(new.flags.answered),
+                        draft: Set(new.flags.draft),
+                        forwarded: Set(new.flags.forwarded),
+                        keywords: Set(keywords_text(&new.keywords)?),
+                        size: Set(new.size),
+                        has_attachments: Set(new.has_attachments),
+                        remote_id: Set(new.remote_id.clone()),
+                        preview: Set(new.preview.clone()),
+                        thread: Set(0),
+                        pending: Set(false),
+                        dirty: Set(false),
                         ..Default::default()
                     })
                 })
@@ -252,42 +434,146 @@ pub(crate) fn insert(
                 .into_query()
                 .returning(Query::returning().columns([Column::Id, Column::Uid]))
                 .to_owned();
-            let stored = txn
+            let mut ids: HashMap<Uid, i64> = txn
                 .query_all(&statement)
                 .map_err(backend)?
                 .iter()
                 .map(|row| {
                     Ok((
-                        row.try_get::<i64>("", "id").map_err(backend)?,
                         row.try_get::<Uid>("", "uid").map_err(backend)?,
+                        row.try_get::<i64>("", "id").map_err(backend)?,
                     ))
                 })
-                .collect::<Result<Vec<_>, StorageError>>()?;
-
-            // Which of the chunk's messages the database stored, by uid: a
-            // uid it skipped (held already, or given twice) is not returned.
-            let mut ids: HashMap<Uid, i64> =
-                stored.into_iter().map(|(id, uid)| (uid, id)).collect();
-            for message in chunk {
-                let Some(id) = ids.remove(&message.uid) else {
-                    continue;
-                };
-                inserted.push(MessageSummary {
-                    id: MessageId::new(id),
-                    account,
-                    mailbox,
-                    subject: message.subject,
-                    from: message.from,
-                    to: message.to,
-                    date: message.date,
-                    flags: message.flags,
-                    size: message.size,
-                    preview: None,
-                });
+                .collect::<Result<_, StorageError>>()?;
+            // A uid the database skipped (held already, or given twice) is
+            // not stored.
+            let first = stored.len();
+            for Numbered { new, uid } in chunk {
+                if let Some(id) = ids.remove(&uid) {
+                    stored.push((id, new));
+                }
+            }
+            let new_ids: Vec<i64> = stored.iter().skip(first).map(|(id, _)| *id).collect();
+            if !new_ids.is_empty() {
+                exec(
+                    txn,
+                    &format!(
+                        "UPDATE messages SET thread = id WHERE id IN ({})",
+                        placeholders(new_ids.len())
+                    ),
+                    id_values(&new_ids),
+                )?;
             }
         }
-        Ok(inserted)
+        if stored.is_empty() {
+            return Ok(Inserted::default());
+        }
+
+        index_text(txn, &stored)?;
+        store_bodies(txn, &mut stored)?;
+        store_links(txn, account, &stored)?;
+        let batch: HashSet<i64> = stored.iter().map(|(id, _)| *id).collect();
+        let mut rethreaded = BTreeSet::new();
+        for (id, new) in &stored {
+            crate::threads::join(txn, account, *id, &new.links, &batch, &mut rethreaded)?;
+        }
+
+        let ids: Vec<i64> = stored.iter().map(|(id, _)| *id).collect();
+        let added = summaries_in_order(txn, &ids)?;
+        let rethreaded: Vec<i64> = rethreaded.into_iter().collect();
+        let rethreaded = summaries_in_order(txn, &rethreaded)?;
+        Ok(Inserted { added, rethreaded })
     })
+}
+
+/// Search entries for new messages: subject, sender and recipients (Bcc
+/// included); the body text arrives with `set_message_text`.
+fn index_text(db: &impl ConnectionTrait, stored: &[(i64, NewMessage)]) -> Result<(), StorageError> {
+    for chunk in stored.chunks(CHUNK / 2) {
+        let mut values = Vec::with_capacity(chunk.len() * 4);
+        for (id, new) in chunk {
+            values.push((*id).into());
+            values.push(new.subject.as_str().into());
+            values.push(people_text(&new.from).into());
+            values.push(people_text(new.to.iter().chain(&new.cc).chain(&new.bcc)).into());
+        }
+        let rows = vec!["(?, ?, ?, ?, NULL)"; chunk.len()].join(",");
+        exec(
+            db,
+            &format!(
+                "INSERT INTO message_search (rowid, subject, sender, recipients, body) VALUES {rows}"
+            ),
+            values,
+        )?;
+    }
+    Ok(())
+}
+
+/// Keeps the raw bytes of the messages that came with them.
+fn store_bodies(
+    db: &impl ConnectionTrait,
+    stored: &mut [(i64, NewMessage)],
+) -> Result<(), StorageError> {
+    let bodies: Vec<message_body::ActiveModel> = stored
+        .iter_mut()
+        .filter_map(|(id, new)| {
+            new.raw.take().map(|raw| message_body::ActiveModel {
+                message_id: Set(*id),
+                raw: Set(raw),
+            })
+        })
+        .collect();
+    let mut bodies = bodies.into_iter();
+    loop {
+        let chunk: Vec<_> = bodies.by_ref().take(CHUNK).collect();
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        message_body::Entity::insert_many(chunk)
+            .exec_without_returning(db)
+            .map_err(backend)?;
+    }
+}
+
+/// Records what links each message to others: its own Message-ID, the ids it
+/// names and the server's thread.
+fn store_links(
+    db: &impl ConnectionTrait,
+    account: i64,
+    stored: &[(i64, NewMessage)],
+) -> Result<(), StorageError> {
+    let mut rows: Vec<(i64, i64, &str)> = Vec::new();
+    for (id, new) in stored {
+        let links = &new.links;
+        if let Some(own) = &links.message_id {
+            rows.push((*id, message_link::OWN, own));
+        }
+        for named in links.in_reply_to.iter().chain(&links.references) {
+            rows.push((*id, message_link::REFERENCED, named));
+        }
+        if let Some(thread) = &links.server_thread {
+            rows.push((*id, message_link::SERVER_THREAD, thread));
+        }
+    }
+    for chunk in rows.chunks(CHUNK / 2) {
+        let mut values = Vec::with_capacity(chunk.len() * 4);
+        for (id, kind, link) in chunk {
+            values.push((*id).into());
+            values.push((*kind).into());
+            values.push((*link).into());
+            values.push(account.into());
+        }
+        let tuples = vec!["(?, ?, ?, ?)"; chunk.len()].join(",");
+        exec(
+            db,
+            &format!(
+                "INSERT OR IGNORE INTO message_links (message_id, kind, link, account_id)
+                 VALUES {tuples}"
+            ),
+            values,
+        )?;
+    }
+    Ok(())
 }
 
 /// Sets each message's flags and dirty mark. A message that already has them
@@ -311,6 +597,7 @@ pub(crate) fn set_flags(
                     flagged: Set(flags.flagged),
                     answered: Set(flags.answered),
                     draft: Set(flags.draft),
+                    forwarded: Set(flags.forwarded),
                     dirty: Set(dirty),
                     ..Default::default()
                 })
@@ -321,34 +608,57 @@ pub(crate) fn set_flags(
                         .add(Expr::col(Column::Flagged).is_not(flags.flagged))
                         .add(Expr::col(Column::Answered).is_not(flags.answered))
                         .add(Expr::col(Column::Draft).is_not(flags.draft))
+                        .add(Expr::col(Column::Forwarded).is_not(flags.forwarded))
                         .add(Expr::col(Column::Dirty).is_not(dirty)),
                 )
                 .exec(txn)
                 .map_err(backend)?;
         }
-
-        let mut found = HashMap::with_capacity(changes.len());
-        for chunk in changes.chunks(CHUNK) {
-            let rows = summary_select()
-                .filter(Column::Id.is_in(chunk.iter().map(|(id, _)| id.get())))
-                .into_model::<SummaryRow>()
-                .all(txn)
-                .map_err(backend)?;
-            for summary in summaries(rows)? {
-                found.insert(summary.id, summary);
-            }
-        }
-        Ok(changes
-            .iter()
-            .filter_map(|(id, _)| found.get(id).cloned())
-            .collect())
+        let ids: Vec<i64> = changes.iter().map(|(id, _)| id.get()).collect();
+        summaries_in_order(txn, &ids)
     })
 }
 
-/// Clears the dirty mark of each message whose stored flags are those sent.
+/// Sets each message's keywords and dirty mark, as [`set_flags`] does for
+/// flags.
+pub(crate) fn set_keywords(
+    db: &DatabaseConnection,
+    changes: &[(MessageId, Vec<String>)],
+    dirty: bool,
+) -> Result<Vec<MessageSummary>, StorageError> {
+    use message::Column;
+
+    if changes.is_empty() {
+        return Ok(Vec::new());
+    }
+    write(db, |txn| {
+        for (id, keywords) in changes {
+            let keywords = keywords_text(keywords)?;
+            message::Entity::update_many()
+                .set(message::ActiveModel {
+                    keywords: Set(keywords.clone()),
+                    dirty: Set(dirty),
+                    ..Default::default()
+                })
+                .filter(Column::Id.eq(id.get()))
+                .filter(
+                    Condition::any()
+                        .add(Expr::col(Column::Keywords).is_not(keywords))
+                        .add(Expr::col(Column::Dirty).is_not(dirty)),
+                )
+                .exec(txn)
+                .map_err(backend)?;
+        }
+        let ids: Vec<i64> = changes.iter().map(|(id, _)| id.get()).collect();
+        summaries_in_order(txn, &ids)
+    })
+}
+
+/// Clears the dirty mark of each message whose stored flags and keywords are
+/// those sent.
 pub(crate) fn clear_dirty(
     db: &DatabaseConnection,
-    sent: &[(MessageId, MessageFlags)],
+    sent: &[DirtyMessage],
 ) -> Result<(), StorageError> {
     use message::Column;
 
@@ -356,18 +666,20 @@ pub(crate) fn clear_dirty(
         return Ok(());
     }
     write(db, |txn| {
-        for (id, flags) in sent {
+        for message in sent {
             message::Entity::update_many()
                 .set(message::ActiveModel {
                     dirty: Set(false),
                     ..Default::default()
                 })
-                .filter(Column::Id.eq(id.get()))
+                .filter(Column::Id.eq(message.id.get()))
                 .filter(Column::Dirty.eq(true))
-                .filter(Column::Seen.eq(flags.seen))
-                .filter(Column::Flagged.eq(flags.flagged))
-                .filter(Column::Answered.eq(flags.answered))
-                .filter(Column::Draft.eq(flags.draft))
+                .filter(Column::Seen.eq(message.flags.seen))
+                .filter(Column::Flagged.eq(message.flags.flagged))
+                .filter(Column::Answered.eq(message.flags.answered))
+                .filter(Column::Draft.eq(message.flags.draft))
+                .filter(Column::Forwarded.eq(message.flags.forwarded))
+                .filter(Column::Keywords.eq(encode(&message.keywords)?))
                 .exec(txn)
                 .map_err(backend)?;
         }
@@ -396,14 +708,17 @@ struct DirtyRow {
     mailbox_id: i64,
     remote: String,
     uid: u32,
+    remote_id: Option<String>,
     seen: bool,
     flagged: bool,
     answered: bool,
     draft: bool,
+    forwarded: bool,
+    keywords: String,
 }
 
-/// The query of the account's messages whose flags have to reach the
-/// server.
+/// The query of the account's settled messages whose flags or keywords have
+/// to reach the server.
 ///
 /// `dirty = 1` is written into the SQL rather than bound: only then does
 /// SQLite see that `messages_dirty`, a partial index, covers the query.
@@ -416,15 +731,19 @@ pub(crate) fn dirty_query(account: AccountId) -> Select<message::Entity> {
             Column::Id,
             Column::MailboxId,
             Column::Uid,
+            Column::RemoteId,
             Column::Seen,
             Column::Flagged,
             Column::Answered,
             Column::Draft,
+            Column::Forwarded,
+            Column::Keywords,
         ])
         .column(mailbox::Column::Remote)
         .join(JoinType::InnerJoin, message::Relation::Mailbox.def())
         .filter(mailbox::Column::AccountId.eq(account.get()))
         .filter(Column::Dirty.into_expr().eq(Expr::cust("1")))
+        .filter(Column::Pending.eq(false))
         .order_by_asc(Column::MailboxId)
         .order_by_asc(Column::Uid)
 }
@@ -437,16 +756,25 @@ pub(crate) fn dirty(
         .into_model::<DirtyRow>()
         .all(db)
         .map_err(backend)?;
-    Ok(rows
-        .into_iter()
-        .map(|row| DirtyMessage {
-            id: MessageId::new(row.id),
-            mailbox: MailboxId::new(row.mailbox_id),
-            remote: row.remote,
-            uid: row.uid,
-            flags: flags(row.seen, row.flagged, row.answered, row.draft),
+    rows.into_iter()
+        .map(|row| {
+            Ok(DirtyMessage {
+                id: MessageId::new(row.id),
+                mailbox: MailboxId::new(row.mailbox_id),
+                remote: row.remote,
+                uid: row.uid,
+                remote_id: row.remote_id,
+                flags: flags(
+                    row.seen,
+                    row.flagged,
+                    row.answered,
+                    row.draft,
+                    row.forwarded,
+                ),
+                keywords: decode(&row.keywords)?,
+            })
         })
-        .collect())
+        .collect()
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -454,11 +782,15 @@ struct LocationRow {
     account_id: i64,
     mailbox_id: i64,
     remote: String,
+    local: bool,
     uid: u32,
+    remote_id: Option<String>,
     seen: bool,
     flagged: bool,
     answered: bool,
     draft: bool,
+    forwarded: bool,
+    keywords: String,
 }
 
 pub(crate) fn location(
@@ -472,76 +804,42 @@ pub(crate) fn location(
         .columns([
             Column::MailboxId,
             Column::Uid,
+            Column::RemoteId,
             Column::Seen,
             Column::Flagged,
             Column::Answered,
             Column::Draft,
+            Column::Forwarded,
+            Column::Keywords,
         ])
-        .columns([mailbox::Column::AccountId, mailbox::Column::Remote])
+        .columns([
+            mailbox::Column::AccountId,
+            mailbox::Column::Remote,
+            mailbox::Column::Local,
+        ])
         .join(JoinType::InnerJoin, message::Relation::Mailbox.def())
         .into_model::<LocationRow>()
         .one(db)
         .map_err(backend)?;
-    Ok(row.map(|row| MessageLocation {
-        account: AccountId::new(row.account_id),
-        mailbox: MailboxId::new(row.mailbox_id),
-        remote: row.remote,
-        uid: row.uid,
-        flags: flags(row.seen, row.flagged, row.answered, row.draft),
-    }))
-}
-
-pub(crate) fn body(
-    db: &impl ConnectionTrait,
-    id: MessageId,
-) -> Result<Option<Vec<u8>>, StorageError> {
-    message_body::Entity::find_by_id(id.get())
-        .select_only()
-        .column(message_body::Column::Raw)
-        .into_tuple::<Vec<u8>>()
-        .one(db)
-        .map_err(backend)
-}
-
-/// Keeps the raw bytes and the preview; `None` when the message is gone.
-pub(crate) fn set_body(
-    db: &DatabaseConnection,
-    id: MessageId,
-    raw: Vec<u8>,
-    preview: String,
-) -> Result<Option<MessageSummary>, StorageError> {
-    write(db, |txn| {
-        let Some(row) = summary_select()
-            .filter(message::Column::Id.eq(id.get()))
-            .into_model::<SummaryRow>()
-            .one(txn)
-            .map_err(backend)?
-        else {
-            return Ok(None);
-        };
-        let mut summary = row.into_summary()?;
-        summary.preview = Some(preview.clone());
-        message::Entity::update_many()
-            .set(message::ActiveModel {
-                preview: Set(Some(preview)),
-                ..Default::default()
-            })
-            .filter(message::Column::Id.eq(id.get()))
-            .exec(txn)
-            .map_err(backend)?;
-        message_body::Entity::insert(message_body::ActiveModel {
-            message_id: Set(id.get()),
-            raw: Set(raw),
+    row.map(|row| {
+        Ok(MessageLocation {
+            account: AccountId::new(row.account_id),
+            mailbox: MailboxId::new(row.mailbox_id),
+            remote: row.remote,
+            local: row.local,
+            uid: row.uid,
+            remote_id: row.remote_id,
+            flags: flags(
+                row.seen,
+                row.flagged,
+                row.answered,
+                row.draft,
+                row.forwarded,
+            ),
+            keywords: decode(&row.keywords)?,
         })
-        .on_conflict(
-            OnConflict::column(message_body::Column::MessageId)
-                .update_column(message_body::Column::Raw)
-                .to_owned(),
-        )
-        .exec_without_returning(txn)
-        .map_err(backend)?;
-        Ok(Some(summary))
     })
+    .transpose()
 }
 
 #[cfg(test)]

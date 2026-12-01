@@ -8,25 +8,40 @@
 //! definitions into the database, see [`SchemaMode`].
 
 mod accounts;
+mod bodies;
 mod convert;
 mod db;
 pub mod entity;
+mod identities;
+mod keys;
 mod mailboxes;
 mod messages;
 mod migrate;
+mod outbox;
+mod pop;
+mod queue;
+mod relocate;
+mod search;
+mod threads;
+mod uids;
 mod worker;
 
+use std::collections::HashSet;
 use std::fs;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use fluxmail_engine::{
-    DirtyMessage, MailboxRecord, MailboxStatus, MailboxesReplaced, MessageLocation, MessageRef,
-    NewMessage, Storage, StorageError, StoredMailbox, Uid,
+    AutocryptPeer, BodyState, DirtyMessage, HeldKey, Inserted, MailboxRecord, MailboxStatus,
+    MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText, NewKey, NewMessage,
+    NewOutbox, OpId, OpKind, OutboxEntry, QueuedOp, Relocated, Relocation, Storage, StorageError,
+    StoredMailbox, ThreadLinks, Uid,
 };
 use fluxmail_proto::{
-    Account, AccountId, Failure, FailureKind, MailboxId, MessageFlags, MessageId, MessageScope,
-    MessageSummary, NewAccount, ServerSettings,
+    Account, AccountId, CryptoScheme, Failure, FailureKind, Identity, IdentityFields, IdentityId,
+    KeyId, KeyInfo, MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary,
+    NewAccount, OutboxId, OutboxState, PartId, SearchCriteria, SearchScope, ServerSettings,
+    ThreadId, ThreadSummary,
 };
 use rusqlite::Connection;
 
@@ -134,6 +149,8 @@ impl SqliteStorage {
 }
 
 impl Storage for SqliteStorage {
+    // Accounts
+
     fn accounts(&self) -> Result<Vec<Account>, StorageError> {
         self.worker.run(accounts::list)
     }
@@ -161,6 +178,22 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| accounts::delete(db, id))
     }
 
+    fn account_sync_state(&self, id: AccountId) -> Result<Option<String>, StorageError> {
+        self.worker.run(move |db| accounts::sync_state(db, id))
+    }
+
+    fn set_account_sync_state(
+        &mut self,
+        id: AccountId,
+        state: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let state = state.map(str::to_owned);
+        self.worker
+            .run(move |db| accounts::set_sync_state(db, id, state.as_deref()))
+    }
+
+    // Mailboxes
+
     fn mailboxes(&self, account: Option<AccountId>) -> Result<Vec<StoredMailbox>, StorageError> {
         self.worker.run(move |db| mailboxes::list(db, account))
     }
@@ -177,6 +210,40 @@ impl Storage for SqliteStorage {
         let listing = listing.to_vec();
         self.worker
             .run(move |db| mailboxes::replace(db, account, &listing))
+    }
+
+    fn insert_mailbox(
+        &mut self,
+        account: AccountId,
+        record: &MailboxRecord,
+    ) -> Result<StoredMailbox, StorageError> {
+        let record = record.clone();
+        self.worker
+            .run(move |db| mailboxes::insert(db, account, &record))
+    }
+
+    fn create_local_mailbox(
+        &mut self,
+        account: AccountId,
+        path: Vec<String>,
+        role: MailboxRole,
+    ) -> Result<StoredMailbox, StorageError> {
+        self.worker
+            .run(move |db| mailboxes::create_local(db, account, path, role))
+    }
+
+    fn update_mailbox(
+        &mut self,
+        id: MailboxId,
+        update: &MailboxUpdate,
+    ) -> Result<Option<StoredMailbox>, StorageError> {
+        let update = update.clone();
+        self.worker
+            .run(move |db| mailboxes::update(db, id, &update))
+    }
+
+    fn delete_mailbox(&mut self, id: MailboxId) -> Result<Option<Vec<MessageId>>, StorageError> {
+        self.worker.run(move |db| mailboxes::delete(db, id))
     }
 
     fn set_mailbox_counts(
@@ -208,6 +275,31 @@ impl Storage for SqliteStorage {
             .run(move |db| mailboxes::reset(db, id, uid_validity))
     }
 
+    fn clear_mailbox(&mut self, id: MailboxId) -> Result<Vec<MessageId>, StorageError> {
+        self.worker.run(move |db| mailboxes::clear(db, id))
+    }
+
+    fn set_mailbox_sync_state(
+        &mut self,
+        id: MailboxId,
+        state: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let state = state.map(str::to_owned);
+        self.worker
+            .run(move |db| mailboxes::set_sync_state(db, id, state.as_deref()))
+    }
+
+    fn set_mailbox_has_older(
+        &mut self,
+        id: MailboxId,
+        has_older: bool,
+    ) -> Result<bool, StorageError> {
+        self.worker
+            .run(move |db| mailboxes::set_has_older(db, id, has_older))
+    }
+
+    // Messages
+
     fn messages(
         &self,
         scope: MessageScope,
@@ -232,11 +324,30 @@ impl Storage for SqliteStorage {
             .run(move |db| messages::refs_in(db, mailbox, &uids))
     }
 
+    fn refs_by_remote(
+        &self,
+        mailbox: MailboxId,
+        remote_ids: &[String],
+    ) -> Result<Vec<MessageRef>, StorageError> {
+        let remote_ids = remote_ids.to_vec();
+        self.worker
+            .run(move |db| messages::refs_by_remote(db, mailbox, &remote_ids))
+    }
+
+    fn lowest_uid(&self, mailbox: MailboxId) -> Result<Option<Uid>, StorageError> {
+        self.worker.run(move |db| messages::lowest_uid(db, mailbox))
+    }
+
+    fn oldest_remote_id(&self, mailbox: MailboxId) -> Result<Option<String>, StorageError> {
+        self.worker
+            .run(move |db| messages::oldest_remote_id(db, mailbox))
+    }
+
     fn insert_messages(
         &mut self,
         mailbox: MailboxId,
         messages: Vec<NewMessage>,
-    ) -> Result<Vec<MessageSummary>, StorageError> {
+    ) -> Result<Inserted, StorageError> {
         self.worker
             .run(move |db| messages::insert(db, mailbox, messages))
     }
@@ -251,7 +362,17 @@ impl Storage for SqliteStorage {
             .run(move |db| messages::set_flags(db, &changes, dirty))
     }
 
-    fn clear_dirty(&mut self, sent: &[(MessageId, MessageFlags)]) -> Result<(), StorageError> {
+    fn set_keywords(
+        &mut self,
+        changes: &[(MessageId, Vec<String>)],
+        dirty: bool,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let changes = changes.to_vec();
+        self.worker
+            .run(move |db| messages::set_keywords(db, &changes, dirty))
+    }
+
+    fn clear_dirty(&mut self, sent: &[DirtyMessage]) -> Result<(), StorageError> {
         let sent = sent.to_vec();
         self.worker.run(move |db| messages::clear_dirty(db, &sent))
     }
@@ -269,8 +390,43 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| messages::location(db, id))
     }
 
+    fn summaries(&self, ids: &[MessageId]) -> Result<Vec<MessageSummary>, StorageError> {
+        let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
+        self.worker
+            .run(move |db| messages::summaries_in_order(db, &ids))
+    }
+
+    fn move_messages(
+        &mut self,
+        ids: &[MessageId],
+        to: MailboxId,
+        pending: bool,
+    ) -> Result<Relocated, StorageError> {
+        let ids = ids.to_vec();
+        self.worker
+            .run(move |db| relocate::move_messages(db, &ids, to, pending))
+    }
+
+    fn copy_messages(
+        &mut self,
+        ids: &[MessageId],
+        to: MailboxId,
+        pending: bool,
+    ) -> Result<Vec<(MessageId, MessageSummary)>, StorageError> {
+        let ids = ids.to_vec();
+        self.worker
+            .run(move |db| relocate::copy_messages(db, &ids, to, pending))
+    }
+
+    fn relocate_messages(&mut self, moves: &[Relocation]) -> Result<Relocated, StorageError> {
+        let moves = moves.to_vec();
+        self.worker.run(move |db| relocate::relocate(db, &moves))
+    }
+
+    // Bodies and parts
+
     fn message_body(&self, id: MessageId) -> Result<Option<Vec<u8>>, StorageError> {
-        self.worker.run(move |db| messages::body(db, id))
+        self.worker.run(move |db| bodies::body(db, id))
     }
 
     fn set_message_body(
@@ -280,6 +436,264 @@ impl Storage for SqliteStorage {
         preview: String,
     ) -> Result<Option<MessageSummary>, StorageError> {
         self.worker
-            .run(move |db| messages::set_body(db, id, raw, preview))
+            .run(move |db| bodies::set_body(db, id, raw, preview))
+    }
+
+    fn set_message_text(
+        &mut self,
+        id: MessageId,
+        text: &MessageText,
+    ) -> Result<Option<MessageSummary>, StorageError> {
+        let text = text.clone();
+        self.worker.run(move |db| bodies::set_text(db, id, &text))
+    }
+
+    fn body_state(&self, id: MessageId) -> Result<Option<BodyState>, StorageError> {
+        self.worker.run(move |db| bodies::state(db, id))
+    }
+
+    fn unindexed_bodies(&self, limit: u32) -> Result<Vec<MessageId>, StorageError> {
+        self.worker.run(move |db| bodies::unindexed(db, limit))
+    }
+
+    fn message_structure(&self, id: MessageId) -> Result<Option<Vec<u8>>, StorageError> {
+        self.worker.run(move |db| bodies::structure(db, id))
+    }
+
+    fn set_message_structure(
+        &mut self,
+        id: MessageId,
+        structure: Vec<u8>,
+    ) -> Result<bool, StorageError> {
+        self.worker
+            .run(move |db| bodies::set_structure(db, id, structure))
+    }
+
+    fn message_part(&self, id: MessageId, part: &PartId) -> Result<Option<Vec<u8>>, StorageError> {
+        let part = part.clone();
+        self.worker.run(move |db| bodies::part(db, id, &part))
+    }
+
+    fn set_message_part(
+        &mut self,
+        id: MessageId,
+        part: &PartId,
+        data: Vec<u8>,
+    ) -> Result<bool, StorageError> {
+        let part = part.clone();
+        self.worker
+            .run(move |db| bodies::set_part(db, id, &part, data))
+    }
+
+    fn prune_parts(&mut self, max_bytes: u64) -> Result<u64, StorageError> {
+        self.worker
+            .run(move |db| bodies::prune_parts(db, max_bytes))
+    }
+
+    // Threads
+
+    fn find_thread(
+        &self,
+        account: AccountId,
+        links: &ThreadLinks,
+    ) -> Result<Option<ThreadId>, StorageError> {
+        let links = links.clone();
+        self.worker
+            .run(move |db| threads::find(db, account, &links))
+    }
+
+    fn threads(
+        &self,
+        scope: MessageScope,
+        before: Option<ThreadId>,
+        limit: u32,
+    ) -> Result<Vec<ThreadSummary>, StorageError> {
+        self.worker
+            .run(move |db| threads::threads(db, scope, before, limit))
+    }
+
+    fn thread(&self, id: ThreadId) -> Result<Vec<MessageSummary>, StorageError> {
+        self.worker.run(move |db| threads::thread(db, id))
+    }
+
+    // Search
+
+    fn search(
+        &self,
+        scope: SearchScope,
+        criteria: &SearchCriteria,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let criteria = criteria.clone();
+        self.worker
+            .run(move |db| search::search(db, scope, &criteria, limit))
+    }
+
+    // POP3
+
+    fn downloaded_uidls(&self, account: AccountId) -> Result<HashSet<String>, StorageError> {
+        self.worker.run(move |db| pop::downloaded(db, account))
+    }
+
+    fn mark_downloaded(
+        &mut self,
+        account: AccountId,
+        uidls: &[String],
+    ) -> Result<(), StorageError> {
+        let uidls = uidls.to_vec();
+        self.worker.run(move |db| pop::mark(db, account, &uidls))
+    }
+
+    fn forget_downloaded(
+        &mut self,
+        account: AccountId,
+        uidls: &[String],
+    ) -> Result<(), StorageError> {
+        let uidls = uidls.to_vec();
+        self.worker.run(move |db| pop::forget(db, account, &uidls))
+    }
+
+    // Pending operations
+
+    fn enqueue_op(
+        &mut self,
+        account: AccountId,
+        kind: OpKind,
+        payload: Vec<u8>,
+        queued_at: i64,
+    ) -> Result<QueuedOp, StorageError> {
+        self.worker
+            .run(move |db| queue::enqueue(db, account, kind, payload, queued_at))
+    }
+
+    fn queued_ops(&self, account: AccountId) -> Result<Vec<QueuedOp>, StorageError> {
+        self.worker.run(move |db| queue::list(db, account))
+    }
+
+    fn fail_op(&mut self, id: OpId, failure: &str) -> Result<bool, StorageError> {
+        let failure = failure.to_owned();
+        self.worker.run(move |db| queue::fail(db, id, &failure))
+    }
+
+    fn finish_op(&mut self, id: OpId) -> Result<bool, StorageError> {
+        self.worker.run(move |db| queue::finish(db, id))
+    }
+
+    // Identities
+
+    fn identities(&self, account: Option<AccountId>) -> Result<Vec<Identity>, StorageError> {
+        self.worker.run(move |db| identities::list(db, account))
+    }
+
+    fn identity(&self, id: IdentityId) -> Result<Option<Identity>, StorageError> {
+        self.worker.run(move |db| identities::get(db, id))
+    }
+
+    fn insert_identity(
+        &mut self,
+        account: AccountId,
+        fields: &IdentityFields,
+    ) -> Result<Identity, StorageError> {
+        let fields = fields.clone();
+        self.worker
+            .run(move |db| identities::insert(db, account, &fields))
+    }
+
+    fn update_identity(
+        &mut self,
+        id: IdentityId,
+        fields: &IdentityFields,
+    ) -> Result<Option<Identity>, StorageError> {
+        let fields = fields.clone();
+        self.worker
+            .run(move |db| identities::update(db, id, &fields))
+    }
+
+    fn delete_identity(&mut self, id: IdentityId) -> Result<bool, StorageError> {
+        self.worker.run(move |db| identities::delete(db, id))
+    }
+
+    // Outbox
+
+    fn enqueue_outbox(&mut self, new: NewOutbox) -> Result<OutboxEntry, StorageError> {
+        self.worker.run(move |db| outbox::enqueue(db, new))
+    }
+
+    fn outbox(&self, account: Option<AccountId>) -> Result<Vec<OutboxEntry>, StorageError> {
+        self.worker.run(move |db| outbox::list(db, account))
+    }
+
+    fn outbox_entry(&self, id: OutboxId) -> Result<Option<OutboxEntry>, StorageError> {
+        self.worker.run(move |db| outbox::get(db, id))
+    }
+
+    fn outbox_raw(&self, id: OutboxId) -> Result<Option<Vec<u8>>, StorageError> {
+        self.worker.run(move |db| outbox::raw(db, id))
+    }
+
+    fn set_outbox_state(
+        &mut self,
+        id: OutboxId,
+        state: &OutboxState,
+    ) -> Result<Option<OutboxEntry>, StorageError> {
+        let state = state.clone();
+        self.worker.run(move |db| outbox::set_state(db, id, &state))
+    }
+
+    fn delete_outbox(&mut self, id: OutboxId) -> Result<bool, StorageError> {
+        self.worker.run(move |db| outbox::delete(db, id))
+    }
+
+    // Keys
+
+    fn keys(&self) -> Result<Vec<KeyInfo>, StorageError> {
+        self.worker.run(keys::list)
+    }
+
+    fn key(&self, id: KeyId) -> Result<Option<HeldKey>, StorageError> {
+        self.worker.run(move |db| keys::get(db, id))
+    }
+
+    fn key_by_fingerprint(
+        &self,
+        scheme: CryptoScheme,
+        fingerprint: &str,
+    ) -> Result<Option<HeldKey>, StorageError> {
+        let fingerprint = fingerprint.to_owned();
+        self.worker
+            .run(move |db| keys::by_fingerprint(db, scheme, &fingerprint))
+    }
+
+    fn keys_for_address(
+        &self,
+        address: &str,
+        scheme: Option<CryptoScheme>,
+    ) -> Result<Vec<HeldKey>, StorageError> {
+        let address = address.to_owned();
+        self.worker
+            .run(move |db| keys::for_address(db, &address, scheme))
+    }
+
+    fn put_key(&mut self, key: NewKey) -> Result<HeldKey, StorageError> {
+        self.worker.run(move |db| keys::put(db, key))
+    }
+
+    fn delete_key(&mut self, id: KeyId) -> Result<bool, StorageError> {
+        self.worker.run(move |db| keys::delete(db, id))
+    }
+
+    fn autocrypt_peer(
+        &self,
+        account: AccountId,
+        address: &str,
+    ) -> Result<Option<AutocryptPeer>, StorageError> {
+        let address = address.to_owned();
+        self.worker
+            .run(move |db| keys::get_peer(db, account, &address))
+    }
+
+    fn put_autocrypt_peer(&mut self, peer: &AutocryptPeer) -> Result<(), StorageError> {
+        let peer = peer.clone();
+        self.worker.run(move |db| keys::put_peer(db, &peer))
     }
 }

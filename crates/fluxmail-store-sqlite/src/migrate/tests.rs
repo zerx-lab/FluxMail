@@ -1,7 +1,8 @@
 use std::fs;
 use std::path::Path;
 
-use fluxmail_engine::StorageError;
+use fluxmail_engine::{Storage, StorageError};
+use fluxmail_proto::{Auth, Endpoint, ImapSettings, Security, ServerSettings};
 use rusqlite::Connection;
 
 use super::*;
@@ -100,11 +101,15 @@ fn the_migrated_columns_and_keys_are_those_the_entities_declare() {
     .unwrap();
     let by_steps = SqliteStorage::open_in_memory_with(SchemaMode::Migrate).unwrap();
 
+    // `message_search` is a virtual FTS5 table and has no entity: SeaORM does
+    // not model virtual tables, so the columns of it and its shadow tables
+    // are left out of the comparison.
     let columns = "SELECT m.name || '.' || p.name || ' ' || upper(p.type)
             || CASE WHEN p.\"notnull\" = 1 OR p.pk > 0 THEN ' required' ELSE ' optional' END
             || ' default ' || COALESCE(p.dflt_value, '-') || ' pk ' || p.pk
         FROM sqlite_master AS m, pragma_table_info(m.name) AS p
         WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
+            AND m.name NOT LIKE 'message\\_search%' ESCAPE '\\'
         ORDER BY m.name, p.name";
     let references =
         "SELECT m.name || '.' || f.\"from\" || ' -> ' || f.\"table\" || '.' || f.\"to\"
@@ -147,7 +152,7 @@ fn the_migrated_columns_and_keys_are_those_the_entities_declare() {
         "a column differs between the steps and the entities"
     );
     let migrated_references = read(&by_steps.worker, references);
-    assert_eq!(migrated_references.len(), 3);
+    assert_eq!(migrated_references.len(), 13);
     assert_eq!(migrated_references, read(&by_entities, references));
     let migrated = read(&by_steps.worker, indexes);
     for index in read(&by_entities, indexes) {
@@ -173,7 +178,7 @@ fn only_development_mode_syncs_entities_into_a_database_the_steps_left_short() {
     let schema = schema_of(&migrated.worker);
     assert!(schema.contains_key("accounts"));
     assert!(!schema.contains_key("mailboxes"));
-    assert!(!schema["accounts"].contains("username"));
+    assert!(!schema["accounts"].contains("settings"));
 
     let synced = SqliteStorage::init(
         Connection::open_in_memory().unwrap(),
@@ -185,7 +190,7 @@ fn only_development_mode_syncs_entities_into_a_database_the_steps_left_short() {
     let schema = schema_of(&synced.worker);
     assert!(schema.contains_key("mailboxes"));
     assert!(schema.contains_key("messages"));
-    assert!(schema["accounts"].contains("username"));
+    assert!(schema["accounts"].contains("settings"));
 }
 
 #[test]
@@ -201,6 +206,232 @@ fn a_fresh_database_is_migrated_to_the_latest_version_without_a_backup() {
     );
     assert!(!backup_path(&path, 0).exists());
     assert!(!backup_path(&path, 1).exists());
+}
+
+#[test]
+fn step_three_turns_the_settings_columns_into_the_json_serde_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    {
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch(MIGRATIONS[0]).unwrap();
+        connection.execute_batch(MIGRATIONS[1]).unwrap();
+        connection
+            .execute(
+                "INSERT INTO accounts (display_name, address, incoming_host, incoming_port,
+                    incoming_security, outgoing_host, outgoing_port, outgoing_security, username)
+                 VALUES ('Ada', 'ada@example.com', 'imap.example.com', 993, 'tls',
+                    'smtp.example.com', 587, 'starttls', 'ada')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO accounts (display_name, address) VALUES ('Bob', 'bob@example.com')",
+                [],
+            )
+            .unwrap();
+        connection.pragma_update(None, "user_version", 2).unwrap();
+    }
+
+    let storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+    let accounts = storage.accounts().unwrap();
+    drop(storage);
+
+    let imap = ServerSettings::Imap(ImapSettings {
+        incoming: Endpoint {
+            host: "imap.example.com".to_owned(),
+            port: 993,
+            security: Security::Tls,
+        },
+        outgoing: Endpoint {
+            host: "smtp.example.com".to_owned(),
+            port: 587,
+            security: Security::StartTls,
+        },
+        username: "ada".to_owned(),
+        auth: Auth::Password,
+        sieve: None,
+    });
+    assert_eq!(accounts.len(), 2);
+    assert_eq!(accounts[0].display_name, "Ada");
+    assert_eq!(accounts[0].settings, Some(imap.clone()));
+    assert_eq!(
+        accounts[1].settings, None,
+        "an unconfigured account stays so"
+    );
+
+    let connection = Connection::open(&path).unwrap();
+    let stored: Option<String> = connection
+        .query_row(
+            "SELECT settings FROM accounts WHERE address = 'ada@example.com'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, Some(serde_json::to_string(&imap).unwrap()));
+    let columns: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('accounts')
+             WHERE name IN ('incoming_host', 'incoming_port', 'incoming_security',
+                'outgoing_host', 'outgoing_port', 'outgoing_security', 'username')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(columns, 0, "the old columns are dropped");
+}
+
+#[test]
+fn step_four_keeps_the_rows_of_a_released_database_and_fills_what_it_adds() {
+    use fluxmail_proto::{MailboxRole, MessageScope, SearchCriteria, SearchScope};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let settings = ServerSettings::Imap(ImapSettings {
+        incoming: Endpoint {
+            host: "imap.example.com".to_owned(),
+            port: 993,
+            security: Security::Tls,
+        },
+        outgoing: Endpoint {
+            host: "smtp.example.com".to_owned(),
+            port: 587,
+            security: Security::StartTls,
+        },
+        username: "ada".to_owned(),
+        auth: Auth::Password,
+        sieve: None,
+    });
+    {
+        let connection = Connection::open(&path).unwrap();
+        for step in &MIGRATIONS[..3] {
+            connection.execute_batch(step).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO accounts (display_name, address, settings)
+                 VALUES ('Ada', 'ada@example.com', ?1)",
+                [serde_json::to_string(&settings).unwrap()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO accounts (display_name, address) VALUES ('Bob', 'bob@example.com')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO mailboxes (account_id, remote, path, role, total, unread, uid_validity)
+                 VALUES (1, 'INBOX', '[\"INBOX\"]', 'inbox', 2, 1, 7)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO messages (mailbox_id, uid, subject, sender, recipients, date,
+                    seen, flagged, answered, draft, size, dirty, preview)
+                 VALUES
+                    (1, 5, 'Quarterly report', '{\"name\":\"Grace\",\"address\":\"grace@example.org\"}',
+                     '[{\"name\":null,\"address\":\"ada@example.com\"}]', 1000, 1, 0, 1, 0, 2048, 0, 'Numbers'),
+                    (1, 6, '季度报告', NULL, '[]', 2000, 0, 1, 0, 0, 100, 1, NULL)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO message_bodies (message_id, raw) VALUES (1, X'48656C6C6F')",
+                [],
+            )
+            .unwrap();
+        connection.pragma_update(None, "user_version", 3).unwrap();
+    }
+
+    let mut storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+
+    assert_eq!(user_version_of(&path), 4);
+    assert_eq!(user_version_of(&backup_path(&path, 3)), 3);
+
+    // The account's own address became its default identity; an account
+    // that is not configured has none yet.
+    let ada = storage.accounts().unwrap()[0].id;
+    let identities = storage.identities(Some(ada)).unwrap();
+    assert_eq!(identities.len(), 1);
+    assert_eq!(identities[0].name, "Ada");
+    assert_eq!(identities[0].address.as_str(), "ada@example.com");
+    assert!(identities[0].is_default);
+    assert_eq!(storage.identities(None).unwrap().len(), 1);
+
+    // The mailbox is a subscribed, selectable server folder.
+    let inbox = storage.mailboxes(Some(ada)).unwrap().remove(0);
+    assert!(inbox.mailbox.subscribed && inbox.mailbox.selectable);
+    assert!(!inbox.local && !inbox.has_older);
+    assert_eq!(inbox.sync_state, None);
+    assert_eq!(inbox.parent_remote, None);
+    assert_eq!(inbox.uid_validity, Some(7));
+
+    // Each message is a conversation of its own, with the new fields empty.
+    let listed = storage
+        .messages(MessageScope::Mailbox(inbox.mailbox.id), None, 10)
+        .unwrap();
+    assert_eq!(listed.len(), 2);
+    for summary in &listed {
+        assert_eq!(summary.thread.get(), summary.id.get());
+        assert!(summary.cc.is_empty() && summary.keywords.is_empty());
+        assert!(!summary.has_attachments && !summary.flags.forwarded);
+    }
+    assert_eq!(listed[1].subject, "Quarterly report");
+    assert!(listed[1].flags.seen && listed[1].flags.answered);
+    assert_eq!(storage.dirty_messages(ada).unwrap().len(), 1);
+    assert_eq!(
+        storage.message_body(listed[1].id).unwrap().as_deref(),
+        Some(&b"Hello"[..])
+    );
+    assert_eq!(
+        storage
+            .threads(MessageScope::Role(MailboxRole::Inbox), None, 10)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Search finds what was stored before the step: subject and sender,
+    // in any script.
+    let by = |criteria: SearchCriteria| -> Vec<String> {
+        storage
+            .search(SearchScope::All, &criteria, 10)
+            .unwrap()
+            .into_iter()
+            .map(|summary| summary.subject)
+            .collect()
+    };
+    let text = |text: &str| SearchCriteria {
+        text: Some(text.to_owned()),
+        ..SearchCriteria::default()
+    };
+    assert_eq!(by(text("Quarterly")), ["Quarterly report"]);
+    assert_eq!(by(text("grace@example")), ["Quarterly report"]);
+    assert_eq!(by(text("季度报")), ["季度报告"]);
+
+    // And the new columns work on the old rows: a message with a server id
+    // is numbered after them.
+    let added = storage
+        .insert_messages(
+            inbox.mailbox.id,
+            vec![fluxmail_engine::NewMessage {
+                remote_id: Some("jmap-1".to_owned()),
+                subject: "Later".to_owned(),
+                date: 3000,
+                ..fluxmail_engine::NewMessage::default()
+            }],
+        )
+        .unwrap()
+        .added;
+    assert_eq!(added.len(), 1);
+    let location = storage.message_location(added[0].id).unwrap().unwrap();
+    assert_eq!(location.uid, 7);
+    assert_eq!(location.remote_id.as_deref(), Some("jmap-1"));
 }
 
 #[test]

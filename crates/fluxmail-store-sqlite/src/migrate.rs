@@ -37,8 +37,8 @@ const PROBLEMS_SHOWN: usize = 5;
 /// (all `NULL` while the account is not configured) and the tables
 /// synchronization fills:
 ///
-/// - `path`, `sender` and `recipients` hold JSON; roles and security are the
-///   text of `convert::role_text` and `convert::security_text`.
+/// - `path`, `sender` and `recipients` hold JSON; roles are the text of
+///   `convert::role_text`.
 /// - A mailbox's `status_*` columns are the server's last report
 ///   (`MailboxStatus`), `NULL` together before the first sync.
 /// - Raw bodies sit in `message_bodies`, away from the rows lists scan.
@@ -46,6 +46,40 @@ const PROBLEMS_SHOWN: usize = 5;
 ///   `messages_by_date` an all-accounts page by role: it carries
 ///   `mailbox_id`, so the role test needs no message row. `messages_dirty`
 ///   holds only the few messages whose flags still have to reach the server.
+///
+/// Step 3 keeps the account's server settings as one JSON column, the
+/// serialized `ServerSettings`: an account configured under step 2 becomes an
+/// IMAP account signing in with a password and having no ManageSieve server
+/// (`starttls` is spelled `start_tls` now), and the columns it came from are
+/// dropped.
+///
+/// Step 4 keeps what the engine's protocols need beyond IMAP:
+///
+/// - `messages` gain `thread` (a conversation's id: the lowest id among its
+///   messages and the threads merged into it), `cc`, `keywords` (JSON),
+///   `forwarded`, `has_attachments`, `remote_id` (the string id of a JMAP,
+///   Graph or POP3 message; unique within its mailbox by the code that
+///   writes it, and the index is partial, so IMAP rows cost nothing) and
+///   `pending` (moved or copied here before the server answered; a partial
+///   index finds them). `message_links` holds
+///   what links a message to others (Message-ID, In-Reply-To and
+///   References entries, the server's thread id) per account, so a new
+///   message finds its conversation by index.
+/// - `mailboxes` gain `subscribed`, `selectable`, `local` (exists on this
+///   device only), `parent_remote`, `sync_state` and `has_older`; `accounts`
+///   gain `sync_state`.
+/// - `message_search` is an FTS5 table over subject, sender, recipients and
+///   body text with the trigram tokenizer, so that any substring is found,
+///   Chinese included. Its `rowid` is the message's id; `body` is `NULL`
+///   until the message's text was read. A trigger removes the row with its
+///   message, whichever way the message goes.
+/// - `message_structures` and `message_parts` cache a message's body
+///   structure and the parts fetched; `pop_downloads` holds the UIDLs a POP3
+///   account downloaded; `queued_ops` is the queue of operations waiting to
+///   reach a server.
+/// - `identities` (one default per account, kept by the code that writes
+///   them), `outbox`, `keys` and `autocrypt_peers`. Accounts that were
+///   configured get their default identity.
 pub(crate) const MIGRATIONS: &[&str] = &[
     "CREATE TABLE accounts (
         id INTEGER PRIMARY KEY,
@@ -105,6 +139,169 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CREATE INDEX messages_by_mailbox_date ON messages (mailbox_id, date DESC, id DESC);
     CREATE INDEX messages_by_date ON messages (date DESC, id DESC, mailbox_id);
     CREATE INDEX messages_dirty ON messages (mailbox_id, uid) WHERE dirty = 1;",
+    "ALTER TABLE accounts ADD COLUMN settings TEXT;
+
+    UPDATE accounts SET settings = json_object(
+        'protocol', 'imap',
+        'data', json_object(
+            'incoming', json_object(
+                'host', incoming_host,
+                'port', incoming_port,
+                'security', replace(incoming_security, 'starttls', 'start_tls')),
+            'outgoing', json_object(
+                'host', outgoing_host,
+                'port', outgoing_port,
+                'security', replace(outgoing_security, 'starttls', 'start_tls')),
+            'username', username,
+            'auth', json_object('type', 'password'),
+            'sieve', NULL))
+    WHERE incoming_host IS NOT NULL;
+
+    ALTER TABLE accounts DROP COLUMN incoming_host;
+    ALTER TABLE accounts DROP COLUMN incoming_port;
+    ALTER TABLE accounts DROP COLUMN incoming_security;
+    ALTER TABLE accounts DROP COLUMN outgoing_host;
+    ALTER TABLE accounts DROP COLUMN outgoing_port;
+    ALTER TABLE accounts DROP COLUMN outgoing_security;
+    ALTER TABLE accounts DROP COLUMN username;",
+    "ALTER TABLE accounts ADD COLUMN sync_state TEXT;
+
+    ALTER TABLE mailboxes ADD COLUMN subscribed INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE mailboxes ADD COLUMN selectable INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE mailboxes ADD COLUMN local INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE mailboxes ADD COLUMN parent_remote TEXT;
+    ALTER TABLE mailboxes ADD COLUMN sync_state TEXT;
+    ALTER TABLE mailboxes ADD COLUMN has_older INTEGER NOT NULL DEFAULT 0;
+
+    ALTER TABLE messages ADD COLUMN thread INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE messages ADD COLUMN cc TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE messages ADD COLUMN keywords TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE messages ADD COLUMN forwarded INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE messages ADD COLUMN has_attachments INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE messages ADD COLUMN remote_id TEXT;
+    ALTER TABLE messages ADD COLUMN pending INTEGER NOT NULL DEFAULT 0;
+    UPDATE messages SET thread = id;
+
+    CREATE INDEX messages_by_thread ON messages (thread, mailbox_id, date, id);
+    CREATE INDEX messages_by_remote ON messages (mailbox_id, remote_id)
+        WHERE remote_id IS NOT NULL;
+    CREATE INDEX messages_pending ON messages (mailbox_id, uid) WHERE pending = 1;
+
+    CREATE TABLE message_links (
+        message_id INTEGER NOT NULL REFERENCES messages (id) ON DELETE CASCADE,
+        kind INTEGER NOT NULL,
+        link TEXT NOT NULL,
+        account_id INTEGER NOT NULL,
+        PRIMARY KEY (message_id, kind, link)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX message_links_by_link ON message_links (account_id, link);
+
+    CREATE TABLE message_structures (
+        message_id INTEGER PRIMARY KEY REFERENCES messages (id) ON DELETE CASCADE,
+        structure BLOB NOT NULL
+    ) STRICT;
+
+    CREATE TABLE message_parts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        message_id INTEGER NOT NULL REFERENCES messages (id) ON DELETE CASCADE,
+        part TEXT NOT NULL,
+        data BLOB NOT NULL,
+        UNIQUE (message_id, part)
+    ) STRICT;
+
+    CREATE VIRTUAL TABLE message_search USING fts5 (
+        subject, sender, recipients, body, tokenize = 'trigram'
+    );
+    CREATE TRIGGER messages_search_delete AFTER DELETE ON messages
+    BEGIN
+        DELETE FROM message_search WHERE rowid = old.id;
+    END;
+    INSERT INTO message_search (rowid, subject, sender, recipients, body)
+    SELECT m.id, m.subject,
+        COALESCE(CASE WHEN COALESCE(json_extract(m.sender, '$.name'), '') = ''
+            THEN json_extract(m.sender, '$.address')
+            ELSE json_extract(m.sender, '$.name') || ' ' || json_extract(m.sender, '$.address')
+            END, ''),
+        COALESCE((SELECT group_concat(CASE WHEN COALESCE(json_extract(r.value, '$.name'), '') = ''
+                THEN json_extract(r.value, '$.address')
+                ELSE json_extract(r.value, '$.name') || ' ' || json_extract(r.value, '$.address')
+                END, ' ')
+            FROM json_each(m.recipients) AS r), ''),
+        NULL
+    FROM messages AS m;
+
+    CREATE TABLE pop_downloads (
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        uidl TEXT NOT NULL,
+        PRIMARY KEY (account_id, uidl)
+    ) STRICT, WITHOUT ROWID;
+
+    CREATE TABLE queued_ops (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        payload BLOB NOT NULL,
+        queued_at INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        failure TEXT
+    ) STRICT;
+    CREATE INDEX queued_ops_by_account ON queued_ops (account_id, id);
+
+    CREATE TABLE identities (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        address TEXT NOT NULL,
+        reply_to TEXT,
+        signature TEXT NOT NULL,
+        is_default INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX identities_by_account ON identities (account_id, id);
+    INSERT INTO identities (account_id, name, address, reply_to, signature, is_default)
+    SELECT id, display_name, address, NULL, '', 1 FROM accounts WHERE settings IS NOT NULL;
+
+    CREATE TABLE outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        compose INTEGER NOT NULL,
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        recipients TEXT NOT NULL,
+        envelope TEXT NOT NULL,
+        replaces INTEGER,
+        reply_of INTEGER,
+        forward_of INTEGER,
+        queued_at INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        raw BLOB NOT NULL
+    ) STRICT;
+    CREATE INDEX outbox_by_account ON outbox (account_id, queued_at, id);
+
+    CREATE TABLE keys (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scheme TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        addresses TEXT NOT NULL,
+        names TEXT NOT NULL,
+        secret INTEGER NOT NULL,
+        account_id INTEGER REFERENCES accounts (id) ON DELETE CASCADE,
+        created INTEGER NOT NULL,
+        expires INTEGER,
+        origin TEXT NOT NULL,
+        public BLOB NOT NULL,
+        UNIQUE (scheme, fingerprint)
+    ) STRICT;
+
+    CREATE TABLE autocrypt_peers (
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        address TEXT NOT NULL,
+        key_id INTEGER REFERENCES keys (id) ON DELETE SET NULL,
+        last_seen INTEGER NOT NULL,
+        autocrypt_timestamp INTEGER NOT NULL,
+        prefer_encrypt INTEGER NOT NULL,
+        PRIMARY KEY (account_id, address)
+    ) STRICT, WITHOUT ROWID;",
 ];
 
 /// How [`SqliteStorage`](crate::SqliteStorage) brings a database's schema up

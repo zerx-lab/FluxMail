@@ -1,0 +1,292 @@
+//! Conversations: which messages belong together, and the lists of them.
+//!
+//! A message's `thread` is the lowest id among the messages linked to it,
+//! directly or through others. `message_links` holds what links messages:
+//! their own Message-ID, the ids their In-Reply-To and References headers
+//! name, and the server's thread id, per account.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use fluxmail_engine::{StorageError, ThreadLinks};
+use fluxmail_proto::{AccountId, MessageId, MessageScope, ThreadId, ThreadSummary};
+use sea_orm::sea_query::Value;
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder};
+
+use crate::convert::{SummaryRow, role_text};
+use crate::db::{CHUNK, backend, column, exec, id_values, placeholders, query};
+use crate::entity::{message, message_link};
+use crate::messages::{summaries_of, summary_select};
+
+/// Every id the links name, the message's own included, once.
+fn named(links: &ThreadLinks) -> Vec<&str> {
+    let mut seen = HashSet::new();
+    links
+        .message_id
+        .iter()
+        .chain(&links.in_reply_to)
+        .chain(&links.references)
+        .map(String::as_str)
+        .filter(|id| seen.insert(*id))
+        .collect()
+}
+
+/// The threads of the account's stored messages that are linked to a
+/// message with `links`, other than message `except`: those with its
+/// Message-ID, with a Message-ID it names, naming its Message-ID or one of
+/// its references, or with its server thread.
+pub(crate) fn linked(
+    db: &impl ConnectionTrait,
+    account: i64,
+    links: &ThreadLinks,
+    except: Option<i64>,
+) -> Result<BTreeSet<i64>, StorageError> {
+    let mut threads = BTreeSet::new();
+    for chunk in named(links).chunks(CHUNK) {
+        let mut values: Vec<Value> = vec![account.into(), except.into()];
+        values.extend(chunk.iter().map(|id| Value::from(*id)));
+        let rows = query(
+            db,
+            &format!(
+                "SELECT DISTINCT m.thread AS thread
+                 FROM message_links AS l JOIN messages AS m ON m.id = l.message_id
+                 WHERE l.account_id = ? AND l.message_id IS NOT ? AND l.kind IN ({}, {})
+                   AND l.link IN ({})",
+                message_link::OWN,
+                message_link::REFERENCED,
+                placeholders(chunk.len())
+            ),
+            values,
+        )?;
+        for row in &rows {
+            threads.insert(column::<i64>(row, "thread")?);
+        }
+    }
+    if let Some(server) = &links.server_thread {
+        let rows = query(
+            db,
+            &format!(
+                "SELECT DISTINCT m.thread AS thread
+                 FROM message_links AS l JOIN messages AS m ON m.id = l.message_id
+                 WHERE l.account_id = ? AND l.message_id IS NOT ? AND l.kind = {}
+                   AND l.link = ?",
+                message_link::SERVER_THREAD
+            ),
+            vec![account.into(), except.into(), server.as_str().into()],
+        )?;
+        for row in &rows {
+            threads.insert(column::<i64>(row, "thread")?);
+        }
+    }
+    Ok(threads)
+}
+
+/// The thread a message with `links` belongs in, by the stored messages.
+pub(crate) fn find(
+    db: &impl ConnectionTrait,
+    account: AccountId,
+    links: &ThreadLinks,
+) -> Result<Option<ThreadId>, StorageError> {
+    Ok(linked(db, account.get(), links, None)?
+        .into_iter()
+        .next()
+        .map(ThreadId::new))
+}
+
+/// Files the stored message `id` in its conversation: it joins the lowest
+/// thread among its own and those it is linked to, and the others merge into
+/// that one. The messages that change thread and are not in `batch` are added
+/// to `rethreaded`.
+pub(crate) fn join(
+    db: &impl ConnectionTrait,
+    account: i64,
+    id: i64,
+    links: &ThreadLinks,
+    batch: &HashSet<i64>,
+    rethreaded: &mut BTreeSet<i64>,
+) -> Result<(), StorageError> {
+    let mut group = linked(db, account, links, Some(id))?;
+    if group.is_empty() {
+        return Ok(());
+    }
+    let own = message::Entity::find_by_id(id)
+        .one(db)
+        .map_err(backend)?
+        .map(|row| row.thread);
+    group.extend(own);
+    let Some(target) = group.pop_first() else {
+        return Ok(());
+    };
+    let moving: Vec<i64> = group.into_iter().collect();
+    if moving.is_empty() {
+        return Ok(());
+    }
+    for chunk in moving.chunks(CHUNK) {
+        let rows = query(
+            db,
+            &format!(
+                "SELECT id FROM messages WHERE thread IN ({})",
+                placeholders(chunk.len())
+            ),
+            id_values(chunk),
+        )?;
+        for row in &rows {
+            let moved = column::<i64>(row, "id")?;
+            if !batch.contains(&moved) {
+                rethreaded.insert(moved);
+            }
+        }
+        let mut values = vec![Value::from(target)];
+        values.extend(id_values(chunk));
+        exec(
+            db,
+            &format!(
+                "UPDATE messages SET thread = ? WHERE thread IN ({})",
+                placeholders(chunk.len())
+            ),
+            values,
+        )?;
+    }
+    Ok(())
+}
+
+/// How a scope reads in SQL for messages aliased `alias`: what it joins,
+/// the condition and its value.
+fn scope_sql(scope: MessageScope, alias: &str) -> (String, String, Value) {
+    match scope {
+        MessageScope::Mailbox(mailbox) => (
+            String::new(),
+            format!("{alias}.mailbox_id = ?"),
+            mailbox.get().into(),
+        ),
+        MessageScope::Role(role) => (
+            format!("JOIN mailboxes AS {alias}b ON {alias}b.id = {alias}.mailbox_id"),
+            format!("{alias}b.role = ?"),
+            role_text(role).into(),
+        ),
+    }
+}
+
+/// Up to `limit` conversations of `scope`, newest activity first.
+///
+/// A conversation's newest message within the scope is the message of that
+/// thread no other message of it follows (`NOT EXISTS`, answered by the
+/// thread index). Walking the date index in order and keeping those yields
+/// the conversations in their order, and stops at `limit`. Counts come from
+/// a second query over the threads found.
+pub(crate) fn threads(
+    db: &impl ConnectionTrait,
+    scope: MessageScope,
+    before: Option<ThreadId>,
+    limit: u32,
+) -> Result<Vec<ThreadSummary>, StorageError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let (join_m, cond_m, value_m) = scope_sql(scope, "m");
+    let (join_x, cond_x, value_x) = scope_sql(scope, "x");
+
+    // The placeholders read in order: the scope, the cursor, the inner
+    // scope, the limit.
+    let mut values = vec![value_m.clone()];
+    let mut after = "";
+    if let Some(before) = before {
+        let anchor = query(
+            db,
+            &format!(
+                "SELECT m.date AS date, m.id AS id FROM messages AS m {join_m}
+                 WHERE m.thread = ? AND {cond_m}
+                 ORDER BY m.date DESC, m.id DESC LIMIT 1"
+            ),
+            vec![before.get().into(), value_m.clone()],
+        )?;
+        let Some(anchor) = anchor.first() else {
+            return Ok(Vec::new());
+        };
+        after = "AND (m.date, m.id) < (?, ?)";
+        values.push(column::<i64>(anchor, "date")?.into());
+        values.push(column::<i64>(anchor, "id")?.into());
+    }
+    values.push(value_x);
+    values.push(i64::from(limit).into());
+    let statement = format!(
+        "SELECT m.thread AS thread, m.id AS latest FROM messages AS m {join_m}
+         WHERE {cond_m} {after}
+           AND NOT EXISTS (
+             SELECT 1 FROM messages AS x {join_x}
+             WHERE x.thread = m.thread AND {cond_x} AND (x.date, x.id) > (m.date, m.id))
+         ORDER BY m.date DESC, m.id DESC LIMIT ?"
+    );
+    let rows = query(db, &statement, values)?;
+    let mut found: Vec<(i64, i64)> = Vec::with_capacity(rows.len());
+    for row in &rows {
+        found.push((column::<i64>(row, "thread")?, column::<i64>(row, "latest")?));
+    }
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut counts: HashMap<i64, (u32, u32, bool)> = HashMap::with_capacity(found.len());
+    let thread_ids: Vec<i64> = found.iter().map(|(thread, _)| *thread).collect();
+    for chunk in thread_ids.chunks(CHUNK - 1) {
+        let mut values = id_values(chunk);
+        values.push(value_m.clone());
+        let rows = query(
+            db,
+            &format!(
+                "SELECT m.thread AS thread, COUNT(*) AS count,
+                        SUM(CASE WHEN m.seen = 0 THEN 1 ELSE 0 END) AS unread,
+                        MAX(m.flagged) AS flagged
+                 FROM messages AS m {join_m}
+                 WHERE m.thread IN ({}) AND {cond_m}
+                 GROUP BY m.thread",
+                placeholders(chunk.len())
+            ),
+            values,
+        )?;
+        for row in &rows {
+            counts.insert(
+                column::<i64>(row, "thread")?,
+                (
+                    u32::try_from(column::<i64>(row, "count")?).map_err(StorageError::backend)?,
+                    u32::try_from(column::<i64>(row, "unread")?).map_err(StorageError::backend)?,
+                    column::<i64>(row, "flagged")? != 0,
+                ),
+            );
+        }
+    }
+
+    let latest_ids: Vec<i64> = found.iter().map(|(_, latest)| *latest).collect();
+    let mut latest = summaries_of(db, &latest_ids)?;
+    let mut summaries = Vec::with_capacity(found.len());
+    for (thread, latest_id) in found {
+        let (Some(latest), Some((count, unread, flagged))) = (
+            latest.remove(&MessageId::new(latest_id)),
+            counts.get(&thread).copied(),
+        ) else {
+            continue;
+        };
+        summaries.push(ThreadSummary {
+            id: ThreadId::new(thread),
+            latest,
+            count,
+            unread,
+            flagged,
+        });
+    }
+    Ok(summaries)
+}
+
+/// Every stored message of the conversation, oldest first.
+pub(crate) fn thread(
+    db: &impl ConnectionTrait,
+    id: ThreadId,
+) -> Result<Vec<fluxmail_proto::MessageSummary>, StorageError> {
+    let rows = summary_select()
+        .filter(message::Column::Thread.eq(id.get()))
+        .order_by_asc(message::Column::Date)
+        .order_by_asc(message::Column::Id)
+        .into_model::<SummaryRow>()
+        .all(db)
+        .map_err(backend)?;
+    rows.into_iter().map(SummaryRow::into_summary).collect()
+}

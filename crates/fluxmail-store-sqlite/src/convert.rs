@@ -1,9 +1,9 @@
 //! What the database stores, and the engine's types it stands for.
 
-use fluxmail_engine::{MailboxStatus, StorageError, StoredMailbox};
+use fluxmail_engine::{MailboxStatus, OpKind, StorageError, StoredMailbox};
 use fluxmail_proto::{
-    Account, AccountId, EmailAddress, Endpoint, Mailbox, MailboxId, MailboxRole, MessageFlags,
-    MessageId, MessageSummary, Security, ServerSettings,
+    Account, AccountId, Correspondent, EmailAddress, Mailbox, MailboxId, MailboxRole, MessageFlags,
+    MessageId, MessageSummary, ThreadId,
 };
 use sea_orm::FromQueryResult;
 use serde::Serialize;
@@ -14,9 +14,9 @@ use crate::entity::{account, mailbox};
 /// Stored text that names nothing this build knows.
 #[derive(Debug, thiserror::Error)]
 #[error("unknown {what} {value:?} in the database")]
-struct Unrecognized {
-    what: &'static str,
-    value: String,
+pub(crate) struct Unrecognized {
+    pub(crate) what: &'static str,
+    pub(crate) value: String,
 }
 
 /// A row that lacks a value its other columns promise.
@@ -25,6 +25,10 @@ struct Unrecognized {
 struct Incomplete {
     column: &'static str,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct Refused(pub &'static str);
 
 #[derive(Debug, thiserror::Error)]
 #[error("mailbox {0} does not exist")]
@@ -46,6 +50,7 @@ pub(crate) fn role_text(role: MailboxRole) -> &'static str {
         MailboxRole::Archive => "archive",
         MailboxRole::Junk => "junk",
         MailboxRole::Trash => "trash",
+        MailboxRole::All => "all",
         MailboxRole::Other => "other",
     }
 }
@@ -58,6 +63,7 @@ fn role_from_text(text: &str) -> Result<MailboxRole, StorageError> {
         "archive" => MailboxRole::Archive,
         "junk" => MailboxRole::Junk,
         "trash" => MailboxRole::Trash,
+        "all" => MailboxRole::All,
         "other" => MailboxRole::Other,
         value => {
             return Err(StorageError::backend(Unrecognized {
@@ -68,55 +74,54 @@ fn role_from_text(text: &str) -> Result<MailboxRole, StorageError> {
     })
 }
 
-pub(crate) fn security_text(security: Security) -> &'static str {
-    match security {
-        Security::Tls => "tls",
-        Security::StartTls => "starttls",
+pub(crate) fn op_kind_text(kind: OpKind) -> &'static str {
+    match kind {
+        OpKind::Move => "move",
+        OpKind::Copy => "copy",
+        OpKind::Delete => "delete",
+        OpKind::Expunge => "expunge",
+        OpKind::Append => "append",
+        OpKind::CreateMailbox => "create_mailbox",
+        OpKind::RenameMailbox => "rename_mailbox",
+        OpKind::DeleteMailbox => "delete_mailbox",
+        OpKind::Subscribe => "subscribe",
     }
 }
 
-fn security_from_text(text: &str) -> Result<Security, StorageError> {
-    match text {
-        "tls" => Ok(Security::Tls),
-        "starttls" => Ok(Security::StartTls),
-        value => Err(StorageError::backend(Unrecognized {
-            what: "connection security",
-            value: value.to_owned(),
-        })),
-    }
+pub(crate) fn op_kind_from_text(text: &str) -> Result<OpKind, StorageError> {
+    Ok(match text {
+        "move" => OpKind::Move,
+        "copy" => OpKind::Copy,
+        "delete" => OpKind::Delete,
+        "expunge" => OpKind::Expunge,
+        "append" => OpKind::Append,
+        "create_mailbox" => OpKind::CreateMailbox,
+        "rename_mailbox" => OpKind::RenameMailbox,
+        "delete_mailbox" => OpKind::DeleteMailbox,
+        "subscribe" => OpKind::Subscribe,
+        value => {
+            return Err(StorageError::backend(Unrecognized {
+                what: "operation kind",
+                value: value.to_owned(),
+            }));
+        }
+    })
 }
 
 fn present<T>(value: Option<T>, column: &'static str) -> Result<T, StorageError> {
     value.ok_or_else(|| StorageError::backend(Incomplete { column }))
 }
 
+pub(crate) fn address(text: &str) -> Result<EmailAddress, StorageError> {
+    EmailAddress::parse(text).map_err(StorageError::backend)
+}
+
 pub(crate) fn account(row: account::Model) -> Result<Account, StorageError> {
-    let settings = match row.incoming_host {
-        None => None,
-        Some(host) => Some(ServerSettings {
-            incoming: Endpoint {
-                host,
-                port: present(row.incoming_port, "incoming_port")?,
-                security: security_from_text(&present(
-                    row.incoming_security,
-                    "incoming_security",
-                )?)?,
-            },
-            outgoing: Endpoint {
-                host: present(row.outgoing_host, "outgoing_host")?,
-                port: present(row.outgoing_port, "outgoing_port")?,
-                security: security_from_text(&present(
-                    row.outgoing_security,
-                    "outgoing_security",
-                )?)?,
-            },
-            username: present(row.username, "username")?,
-        }),
-    };
+    let settings = row.settings.as_deref().map(decode).transpose()?;
     Ok(Account {
         id: AccountId::new(row.id),
         display_name: row.display_name,
-        address: EmailAddress::parse(&row.address).map_err(StorageError::backend)?,
+        address: address(&row.address)?,
         settings,
     })
 }
@@ -159,10 +164,16 @@ pub(crate) fn stored_mailbox(
             role,
             total: row.total,
             unread: row.unread,
+            subscribed: row.subscribed,
+            selectable: row.selectable,
         },
         remote: row.remote,
+        local: row.local,
+        parent_remote: row.parent_remote,
         uid_validity: row.uid_validity,
         status,
+        sync_state: row.sync_state,
+        has_older: row.has_older,
     })
 }
 
@@ -174,13 +185,45 @@ pub(crate) fn decoded_mailbox(row: mailbox::Model) -> Result<StoredMailbox, Stor
 }
 
 /// The flags of a row, whichever query it came from.
-pub(crate) fn flags(seen: bool, flagged: bool, answered: bool, draft: bool) -> MessageFlags {
+pub(crate) fn flags(
+    seen: bool,
+    flagged: bool,
+    answered: bool,
+    draft: bool,
+    forwarded: bool,
+) -> MessageFlags {
     MessageFlags {
         seen,
         flagged,
         answered,
         draft,
+        forwarded,
     }
+}
+
+/// Keywords as stored: sorted, without duplicates, as JSON.
+pub(crate) fn keywords_text(keywords: &[String]) -> Result<String, StorageError> {
+    let mut sorted = keywords.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    encode(&sorted)
+}
+
+/// The names and addresses of `people` as search matches them: each person
+/// is "name address", or the address alone; people are joined by a space.
+pub(crate) fn people_text<'a>(people: impl IntoIterator<Item = &'a Correspondent>) -> String {
+    let mut text = String::new();
+    for person in people {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        if let Some(name) = person.name.as_deref().filter(|name| !name.is_empty()) {
+            text.push_str(name);
+            text.push(' ');
+        }
+        text.push_str(&person.address);
+    }
+    text
 }
 
 /// A message row joined with its mailbox's account: what lists show.
@@ -189,15 +232,20 @@ pub(crate) struct SummaryRow {
     id: i64,
     account_id: i64,
     mailbox_id: i64,
+    thread: i64,
     subject: String,
     sender: Option<String>,
     recipients: String,
+    cc: String,
     date: i64,
     seen: bool,
     flagged: bool,
     answered: bool,
     draft: bool,
+    forwarded: bool,
+    keywords: String,
     size: u32,
+    has_attachments: bool,
     preview: Option<String>,
 }
 
@@ -207,12 +255,22 @@ impl SummaryRow {
             id: MessageId::new(self.id),
             account: AccountId::new(self.account_id),
             mailbox: MailboxId::new(self.mailbox_id),
+            thread: ThreadId::new(self.thread),
             subject: self.subject,
             from: self.sender.as_deref().map(decode).transpose()?,
             to: decode(&self.recipients)?,
+            cc: decode(&self.cc)?,
             date: self.date,
-            flags: flags(self.seen, self.flagged, self.answered, self.draft),
+            flags: flags(
+                self.seen,
+                self.flagged,
+                self.answered,
+                self.draft,
+                self.forwarded,
+            ),
+            keywords: decode(&self.keywords)?,
             size: self.size,
+            has_attachments: self.has_attachments,
             preview: self.preview,
         })
     }

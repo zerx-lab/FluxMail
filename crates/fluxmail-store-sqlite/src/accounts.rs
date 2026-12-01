@@ -2,13 +2,14 @@
 
 use fluxmail_engine::StorageError;
 use fluxmail_proto::{Account, AccountId, NewAccount, ServerSettings};
+use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, Set,
-    SqlErr,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    QueryOrder, Set,
 };
 
-use crate::convert::{self, security_text};
-use crate::db::backend;
+use crate::convert;
+use crate::db::{backend, duplicate_or_backend, exec, write};
 use crate::entity::account;
 
 pub(crate) fn list(db: &impl ConnectionTrait) -> Result<Vec<Account>, StorageError> {
@@ -39,10 +40,7 @@ pub(crate) fn insert(db: &impl ConnectionTrait, new: &NewAccount) -> Result<Acco
         ..Default::default()
     }
     .insert(db)
-    .map_err(|error| match error.sql_err() {
-        Some(SqlErr::UniqueConstraintViolation(_)) => StorageError::Duplicate,
-        _ => backend(error),
-    })?;
+    .map_err(duplicate_or_backend)?;
     Ok(Account {
         id: AccountId::new(row.id),
         display_name: row.display_name,
@@ -51,29 +49,38 @@ pub(crate) fn insert(db: &impl ConnectionTrait, new: &NewAccount) -> Result<Acco
     })
 }
 
+/// Replaces the settings; an account without identities gets its default
+/// one, made of its display name and address.
 pub(crate) fn set_settings(
-    db: &impl ConnectionTrait,
+    db: &DatabaseConnection,
     id: AccountId,
     settings: &ServerSettings,
 ) -> Result<Option<Account>, StorageError> {
-    account::Entity::update_many()
-        .set(account::ActiveModel {
-            incoming_host: Set(Some(settings.incoming.host.clone())),
-            incoming_port: Set(Some(settings.incoming.port)),
-            incoming_security: Set(Some(security_text(settings.incoming.security).to_owned())),
-            outgoing_host: Set(Some(settings.outgoing.host.clone())),
-            outgoing_port: Set(Some(settings.outgoing.port)),
-            outgoing_security: Set(Some(security_text(settings.outgoing.security).to_owned())),
-            username: Set(Some(settings.username.clone())),
-            ..Default::default()
-        })
-        .filter(account::Column::Id.eq(id.get()))
-        .exec_with_returning(db)
-        .map_err(backend)?
-        .into_iter()
-        .next()
-        .map(convert::account)
-        .transpose()
+    write(db, |txn| {
+        let updated = account::Entity::update_many()
+            .set(account::ActiveModel {
+                settings: Set(Some(convert::encode(settings)?)),
+                ..Default::default()
+            })
+            .filter(account::Column::Id.eq(id.get()))
+            .exec_with_returning(txn)
+            .map_err(backend)?
+            .into_iter()
+            .next()
+            .map(convert::account)
+            .transpose()?;
+        if updated.is_some() {
+            exec(
+                txn,
+                "INSERT INTO identities (account_id, name, address, reply_to, signature, is_default)
+                 SELECT id, display_name, address, NULL, '', 1 FROM accounts
+                 WHERE id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM identities WHERE account_id = ?1)",
+                vec![id.get().into()],
+            )?;
+        }
+        Ok(updated)
+    })
 }
 
 pub(crate) fn delete(db: &impl ConnectionTrait, id: AccountId) -> Result<bool, StorageError> {
@@ -81,4 +88,31 @@ pub(crate) fn delete(db: &impl ConnectionTrait, id: AccountId) -> Result<bool, S
         .exec(db)
         .map_err(backend)?;
     Ok(deleted.rows_affected > 0)
+}
+
+pub(crate) fn sync_state(
+    db: &impl ConnectionTrait,
+    id: AccountId,
+) -> Result<Option<String>, StorageError> {
+    Ok(account::Entity::find_by_id(id.get())
+        .one(db)
+        .map_err(backend)?
+        .and_then(|row| row.sync_state))
+}
+
+pub(crate) fn set_sync_state(
+    db: &impl ConnectionTrait,
+    id: AccountId,
+    state: Option<&str>,
+) -> Result<bool, StorageError> {
+    let updated = account::Entity::update_many()
+        .set(account::ActiveModel {
+            sync_state: Set(state.map(str::to_owned)),
+            ..Default::default()
+        })
+        .filter(account::Column::Id.eq(id.get()))
+        .filter(Expr::col(account::Column::SyncState).is_not(state))
+        .exec(db)
+        .map_err(backend)?;
+    Ok(updated.rows_affected > 0)
 }

@@ -34,6 +34,25 @@ pub struct Model {
     /// HIGHESTMODSEQ. SeaORM's rusqlite driver cannot read a `u64`; the value
     /// is below 2^63 (RFC 7162), which `convert::mod_seq_to_db` checks.
     pub status_mod_seq: Option<i64>,
+    /// The person subscribes to it. Folders of protocols without
+    /// subscriptions are all subscribed.
+    #[sea_orm(column_type = "Integer", default_value = 1)]
+    pub subscribed: bool,
+    /// It can hold messages (not IMAP `\Noselect`).
+    #[sea_orm(column_type = "Integer", default_value = 1)]
+    pub selectable: bool,
+    /// It exists on this device only: no server has it.
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub local: bool,
+    /// The parent's `remote`, for servers that organize folders by id.
+    #[sea_orm(column_type = "Text")]
+    pub parent_remote: Option<String>,
+    /// Where the mailbox's delta sync stands (JMAP, Graph).
+    #[sea_orm(column_type = "Text")]
+    pub sync_state: Option<String>,
+    /// The server holds messages older than the oldest stored one.
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub has_older: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

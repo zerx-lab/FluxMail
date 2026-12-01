@@ -1,0 +1,38 @@
+//! What an account learned of a correspondent from `Autocrypt` headers.
+
+use sea_orm::entity::prelude::*;
+
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "autocrypt_peers")]
+pub struct Model {
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub account_id: i64,
+    /// Lowercase.
+    #[sea_orm(primary_key, auto_increment = false, column_type = "Text")]
+    pub address: String,
+    pub key_id: Option<i64>,
+    pub last_seen: i64,
+    pub autocrypt_timestamp: i64,
+    #[sea_orm(column_type = "Integer")]
+    pub prefer_encrypt: bool,
+}
+
+#[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+pub enum Relation {
+    #[sea_orm(
+        belongs_to = "super::account::Entity",
+        from = "Column::AccountId",
+        to = "super::account::Column::Id",
+        on_delete = "Cascade"
+    )]
+    Account,
+    #[sea_orm(
+        belongs_to = "super::key::Entity",
+        from = "Column::KeyId",
+        to = "super::key::Column::Id",
+        on_delete = "SetNull"
+    )]
+    Key,
+}
+
+impl ActiveModelBehavior for ActiveModel {}

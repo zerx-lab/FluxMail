@@ -3,14 +3,24 @@
 //!
 //! The released schema is the SQL of [`crate::migrate::MIGRATIONS`]; editing
 //! an entity without appending the matching migration step fails the
-//! `migrations_produce_the_entity_schema` test.
+//! `migrations_produce_the_entity_schema` test. `message_search`, the FTS5
+//! table, has no entity: SeaORM does not model virtual tables, and the code
+//! reads and writes it with SQL.
 //!
 //! Integers are `INTEGER`, text and JSON are `TEXT`, flags are `INTEGER`
 //! (0 or 1), and every table is `STRICT`: the column types below say so
 //! explicitly (`Text`, `Integer`, `Blob`), as the default Rust-type mapping
 //! would name types a `STRICT` table refuses.
-
 pub mod account;
+pub mod autocrypt_peer;
+pub mod identity;
+pub mod key;
 pub mod mailbox;
 pub mod message;
 pub mod message_body;
+pub mod message_link;
+pub mod message_part;
+pub mod message_structure;
+pub mod outbox;
+pub mod pop_download;
+pub mod queued_op;

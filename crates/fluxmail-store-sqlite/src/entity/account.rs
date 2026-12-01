@@ -1,4 +1,5 @@
-//! An account and, once configured, its server settings.
+//! An account and, once configured, its server settings: the JSON of
+//! `ServerSettings`, `NULL` until then.
 
 use sea_orm::entity::prelude::*;
 
@@ -13,19 +14,10 @@ pub struct Model {
     #[sea_orm(column_type = "Text", unique)]
     pub address: String,
     #[sea_orm(column_type = "Text")]
-    pub incoming_host: Option<String>,
-    #[sea_orm(column_type = "Integer")]
-    pub incoming_port: Option<u16>,
+    pub settings: Option<String>,
+    /// The server's state string for the account's mailbox list (JMAP).
     #[sea_orm(column_type = "Text")]
-    pub incoming_security: Option<String>,
-    #[sea_orm(column_type = "Text")]
-    pub outgoing_host: Option<String>,
-    #[sea_orm(column_type = "Integer")]
-    pub outgoing_port: Option<u16>,
-    #[sea_orm(column_type = "Text")]
-    pub outgoing_security: Option<String>,
-    #[sea_orm(column_type = "Text")]
-    pub username: Option<String>,
+    pub sync_state: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

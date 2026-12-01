@@ -1,8 +1,9 @@
 //! Plumbing shared by the storage operations.
 
+use sea_orm::SqliteTransactionMode;
 use sea_orm::{
-    DatabaseConnection, DatabaseTransaction, DbErr, SqliteTransactionMode, TransactionOptions,
-    TransactionTrait,
+    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr, QueryResult,
+    SqlErr, Statement, TransactionOptions, TransactionTrait, Value,
 };
 
 use fluxmail_engine::StorageError;
@@ -14,6 +15,15 @@ pub(crate) const CHUNK: usize = 400;
 
 pub(crate) fn backend(error: DbErr) -> StorageError {
     StorageError::backend(error)
+}
+
+/// [`backend`], except that a uniqueness violation is
+/// [`StorageError::Duplicate`].
+pub(crate) fn duplicate_or_backend(error: DbErr) -> StorageError {
+    match error.sql_err() {
+        Some(SqlErr::UniqueConstraintViolation(_)) => StorageError::Duplicate,
+        _ => backend(error),
+    }
 }
 
 /// Runs `body` in one transaction that takes the write lock up front, so it
@@ -41,4 +51,59 @@ pub(crate) fn write<T>(
             Err(error)
         }
     }
+}
+
+/// Runs a statement written as SQL, with its positional `?` values; returns
+/// the rows it changed.
+pub(crate) fn exec(
+    db: &impl ConnectionTrait,
+    sql: &str,
+    values: Vec<Value>,
+) -> Result<u64, StorageError> {
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        sql,
+        values,
+    ))
+    .map(|result| result.rows_affected())
+    .map_err(backend)
+}
+
+/// Runs a query written as SQL, with its positional `?` values.
+pub(crate) fn query(
+    db: &impl ConnectionTrait,
+    sql: &str,
+    values: Vec<Value>,
+) -> Result<Vec<QueryResult>, StorageError> {
+    db.query_all_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        sql,
+        values,
+    ))
+    .map_err(backend)
+}
+
+/// `n` comma-separated `?`, for an `IN (…)` list.
+pub(crate) fn placeholders(n: usize) -> String {
+    let mut text = String::with_capacity(n * 2);
+    for index in 0..n {
+        if index > 0 {
+            text.push(',');
+        }
+        text.push('?');
+    }
+    text
+}
+
+/// Ids as statement values.
+pub(crate) fn id_values(ids: &[i64]) -> Vec<Value> {
+    ids.iter().map(|&id| Value::from(id)).collect()
+}
+
+/// Reads a column of a raw row.
+pub(crate) fn column<T: sea_orm::TryGetable>(
+    row: &QueryResult,
+    name: &str,
+) -> Result<T, StorageError> {
+    row.try_get("", name).map_err(backend)
 }

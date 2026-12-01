@@ -2,22 +2,24 @@
 
 use std::collections::{HashMap, HashSet};
 
-use fluxmail_engine::{MailboxRecord, MailboxStatus, MailboxesReplaced, StorageError};
-use fluxmail_proto::{AccountId, MailboxId, MessageId};
+use fluxmail_engine::{
+    MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced, StorageError, StoredMailbox,
+};
+use fluxmail_proto::{AccountId, MailboxId, MailboxRole, MessageId};
 use sea_orm::sea_query::{Expr, ExprTrait, Query};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
     QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set,
 };
 
-use crate::convert::{decoded_mailbox, encode, mod_seq_to_db, role_text, stored_mailbox};
-use crate::db::{CHUNK, backend, write};
-use crate::entity::{mailbox, message};
+use crate::convert::{Refused, decoded_mailbox, encode, mod_seq_to_db, role_text, stored_mailbox};
+use crate::db::{CHUNK, backend, duplicate_or_backend, write};
+use crate::entity::{account, mailbox, message};
 
 pub(crate) fn list(
     db: &impl ConnectionTrait,
     account: Option<AccountId>,
-) -> Result<Vec<fluxmail_engine::StoredMailbox>, StorageError> {
+) -> Result<Vec<StoredMailbox>, StorageError> {
     let mut query = mailbox::Entity::find();
     if let Some(account) = account {
         query = query.filter(mailbox::Column::AccountId.eq(account.get()));
@@ -35,7 +37,7 @@ pub(crate) fn list(
 pub(crate) fn get(
     db: &impl ConnectionTrait,
     id: MailboxId,
-) -> Result<Option<fluxmail_engine::StoredMailbox>, StorageError> {
+) -> Result<Option<StoredMailbox>, StorageError> {
     mailbox::Entity::find_by_id(id.get())
         .one(db)
         .map_err(backend)?
@@ -43,16 +45,61 @@ pub(crate) fn get(
         .transpose()
 }
 
-/// Makes the account's mailboxes those of `listing` with the fewest writes:
-/// a known mailbox is touched only when its path or role changed.
+/// The ids of the messages the mailboxes hold; deletes the messages when
+/// `delete` is set. Cascades take the rest of what hangs on a message.
+fn messages_of(
+    db: &impl ConnectionTrait,
+    mailboxes: &[i64],
+    delete: bool,
+) -> Result<Vec<MessageId>, StorageError> {
+    let mut ids = Vec::new();
+    for chunk in mailboxes.chunks(CHUNK) {
+        let filter = message::Column::MailboxId.is_in(chunk.iter().copied());
+        let rows = if delete {
+            let statement = message::Entity::delete_many()
+                .filter(filter)
+                .into_query()
+                .returning(Query::returning().column(message::Column::Id))
+                .to_owned();
+            db.query_all(&statement)
+                .map_err(backend)?
+                .iter()
+                .map(|row| row.try_get::<i64>("", "id").map_err(backend))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            message::Entity::find()
+                .select_only()
+                .column(message::Column::Id)
+                .filter(filter)
+                .order_by_asc(message::Column::Id)
+                .into_tuple::<i64>()
+                .all(db)
+                .map_err(backend)?
+        };
+        ids.extend(rows.into_iter().map(MessageId::new));
+    }
+    Ok(ids)
+}
+
+fn differs(row: &mailbox::Model, record: &MailboxRecord, path: &str) -> bool {
+    row.path != path
+        || row.role != role_text(record.role)
+        || row.subscribed != record.subscribed
+        || row.selectable != record.selectable
+        || row.parent_remote != record.parent_remote
+}
+
+/// Makes the account's server mailboxes those of `listing` with the fewest
+/// writes: a known mailbox is touched only when something it shows changed.
 pub(crate) fn replace(
     db: &DatabaseConnection,
     account: AccountId,
     listing: &[MailboxRecord],
-) -> Result<MailboxesReplaced, StorageError> {
+) -> Result<fluxmail_engine::MailboxesReplaced, StorageError> {
     write(db, |txn| {
         let mut known: HashMap<String, mailbox::Model> = mailbox::Entity::find()
             .filter(mailbox::Column::AccountId.eq(account.get()))
+            .filter(mailbox::Column::Local.eq(false))
             .all(txn)
             .map_err(backend)?
             .into_iter()
@@ -68,49 +115,42 @@ pub(crate) fn replace(
                 continue;
             }
             let path = encode(&record.path)?;
-            let role = role_text(record.role);
             let row = match known.remove(&record.remote) {
-                Some(row) if row.path == path && row.role == role => row,
-                Some(row) => {
+                Some(row) if !differs(&row, record, &path) => row,
+                Some(mut row) => {
                     mailbox::Entity::update_many()
                         .set(mailbox::ActiveModel {
-                            path: Set(path),
-                            role: Set(role.to_owned()),
+                            path: Set(path.clone()),
+                            role: Set(role_text(record.role).to_owned()),
+                            subscribed: Set(record.subscribed),
+                            selectable: Set(record.selectable),
+                            parent_remote: Set(record.parent_remote.clone()),
                             ..Default::default()
                         })
                         .filter(mailbox::Column::Id.eq(row.id))
                         .exec(txn)
                         .map_err(backend)?;
+                    row.path = path;
+                    row.role = role_text(record.role).to_owned();
+                    row.subscribed = record.subscribed;
+                    row.selectable = record.selectable;
+                    row.parent_remote.clone_from(&record.parent_remote);
                     changed = true;
                     row
                 }
                 None => {
                     changed = true;
-                    mailbox::ActiveModel {
-                        account_id: Set(account.get()),
-                        remote: Set(record.remote.clone()),
-                        path: Set(path),
-                        role: Set(role.to_owned()),
-                        ..Default::default()
-                    }
-                    .insert(txn)
-                    .map_err(backend)?
+                    new_row(account, record, &path)
+                        .insert(txn)
+                        .map_err(backend)?
                 }
             };
             stored.push(stored_mailbox(row, record.path.clone(), record.role)?);
         }
 
-        let mut removed = Vec::new();
         let gone: Vec<i64> = known.values().map(|row| row.id).collect();
+        let removed = messages_of(txn, &gone, false)?;
         for chunk in gone.chunks(CHUNK) {
-            let ids = message::Entity::find()
-                .select_only()
-                .column(message::Column::Id)
-                .filter(message::Column::MailboxId.is_in(chunk.iter().copied()))
-                .into_tuple::<i64>()
-                .all(txn)
-                .map_err(backend)?;
-            removed.extend(ids.into_iter().map(MessageId::new));
             mailbox::Entity::delete_many()
                 .filter(mailbox::Column::Id.is_in(chunk.iter().copied()))
                 .exec(txn)
@@ -123,6 +163,141 @@ pub(crate) fn replace(
             removed,
             changed,
         })
+    })
+}
+
+fn new_row(account: AccountId, record: &MailboxRecord, path: &str) -> mailbox::ActiveModel {
+    mailbox::ActiveModel {
+        account_id: Set(account.get()),
+        remote: Set(record.remote.clone()),
+        path: Set(path.to_owned()),
+        role: Set(role_text(record.role).to_owned()),
+        subscribed: Set(record.subscribed),
+        selectable: Set(record.selectable),
+        parent_remote: Set(record.parent_remote.clone()),
+        ..Default::default()
+    }
+}
+
+fn account_exists(db: &impl ConnectionTrait, id: AccountId) -> Result<(), StorageError> {
+    let found = account::Entity::find_by_id(id.get())
+        .select_only()
+        .column(account::Column::Id)
+        .into_tuple::<i64>()
+        .one(db)
+        .map_err(backend)?;
+    found
+        .map(|_| ())
+        .ok_or_else(|| StorageError::backend(Refused("no such account")))
+}
+
+pub(crate) fn insert(
+    db: &DatabaseConnection,
+    account: AccountId,
+    record: &MailboxRecord,
+) -> Result<StoredMailbox, StorageError> {
+    write(db, |txn| {
+        account_exists(txn, account)?;
+        let path = encode(&record.path)?;
+        let row = new_row(account, record, &path)
+            .insert(txn)
+            .map_err(duplicate_or_backend)?;
+        stored_mailbox(row, record.path.clone(), record.role)
+    })
+}
+
+pub(crate) fn create_local(
+    db: &DatabaseConnection,
+    account: AccountId,
+    path: Vec<String>,
+    role: MailboxRole,
+) -> Result<StoredMailbox, StorageError> {
+    write(db, |txn| {
+        account_exists(txn, account)?;
+        let record = MailboxRecord {
+            remote: String::new(),
+            path: path.clone(),
+            role,
+            subscribed: true,
+            selectable: true,
+            parent_remote: None,
+        };
+        let mut row = ActiveModelTrait::insert(
+            mailbox::ActiveModel {
+                local: Set(true),
+                ..new_row(account, &record, &encode(&path)?)
+            },
+            txn,
+        )
+        .map_err(backend)?;
+        // The name is the row's own id, known only now.
+        row.remote = format!("local:{}", row.id);
+        mailbox::Entity::update_many()
+            .set(mailbox::ActiveModel {
+                remote: Set(row.remote.clone()),
+                ..Default::default()
+            })
+            .filter(mailbox::Column::Id.eq(row.id))
+            .exec(txn)
+            .map_err(backend)?;
+        stored_mailbox(row, path, role)
+    })
+}
+
+pub(crate) fn update(
+    db: &DatabaseConnection,
+    id: MailboxId,
+    update: &MailboxUpdate,
+) -> Result<Option<StoredMailbox>, StorageError> {
+    write(db, |txn| {
+        let Some(current) = get(txn, id)? else {
+            return Ok(None);
+        };
+        let mut next = current.clone();
+        if let Some(remote) = &update.remote {
+            next.remote.clone_from(remote);
+        }
+        if let Some(path) = &update.path {
+            next.mailbox.path.clone_from(path);
+        }
+        if let Some(role) = update.role {
+            next.mailbox.role = role;
+        }
+        if let Some(subscribed) = update.subscribed {
+            next.mailbox.subscribed = subscribed;
+        }
+        if let Some(parent) = &update.parent_remote {
+            next.parent_remote.clone_from(parent);
+        }
+        if next == current {
+            return Ok(Some(next));
+        }
+        mailbox::Entity::update_many()
+            .set(mailbox::ActiveModel {
+                remote: Set(next.remote.clone()),
+                path: Set(encode(&next.mailbox.path)?),
+                role: Set(role_text(next.mailbox.role).to_owned()),
+                subscribed: Set(next.mailbox.subscribed),
+                parent_remote: Set(next.parent_remote.clone()),
+                ..Default::default()
+            })
+            .filter(mailbox::Column::Id.eq(id.get()))
+            .exec(txn)
+            .map_err(duplicate_or_backend)?;
+        Ok(Some(next))
+    })
+}
+
+pub(crate) fn delete(
+    db: &DatabaseConnection,
+    id: MailboxId,
+) -> Result<Option<Vec<MessageId>>, StorageError> {
+    write(db, |txn| {
+        let removed = messages_of(txn, &[id.get()], false)?;
+        let deleted = mailbox::Entity::delete_by_id(id.get())
+            .exec(txn)
+            .map_err(backend)?;
+        Ok((deleted.rows_affected > 0).then_some(removed))
     })
 }
 
@@ -192,22 +367,7 @@ pub(crate) fn reset(
     use mailbox::Column;
 
     write(db, |txn| {
-        let delete = message::Entity::delete_many()
-            .filter(message::Column::MailboxId.eq(id.get()))
-            .into_query()
-            .returning(Query::returning().column(message::Column::Id))
-            .to_owned();
-        let deleted = txn
-            .query_all(&delete)
-            .map_err(backend)?
-            .iter()
-            .map(|row| {
-                row.try_get::<i64>("", "id")
-                    .map(MessageId::new)
-                    .map_err(backend)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
+        let deleted = messages_of(txn, &[id.get()], true)?;
         mailbox::Entity::update_many()
             .set(mailbox::ActiveModel {
                 uid_validity: Set(Some(uid_validity)),
@@ -216,16 +376,73 @@ pub(crate) fn reset(
                 status_exists: Set(None),
                 status_unseen: Set(None),
                 status_mod_seq: Set(None),
+                sync_state: Set(None),
                 ..Default::default()
             })
             .filter(Column::Id.eq(id.get()))
             .filter(
                 Condition::any()
                     .add(Expr::col(Column::UidValidity).is_not(uid_validity))
-                    .add(Expr::col(Column::StatusUidValidity).is_not_null()),
+                    .add(Expr::col(Column::StatusUidValidity).is_not_null())
+                    .add(Expr::col(Column::SyncState).is_not_null()),
             )
             .exec(txn)
             .map_err(backend)?;
         Ok(deleted)
     })
+}
+
+pub(crate) fn clear(
+    db: &DatabaseConnection,
+    id: MailboxId,
+) -> Result<Vec<MessageId>, StorageError> {
+    use mailbox::Column;
+
+    write(db, |txn| {
+        let deleted = messages_of(txn, &[id.get()], true)?;
+        mailbox::Entity::update_many()
+            .set(mailbox::ActiveModel {
+                sync_state: Set(None),
+                ..Default::default()
+            })
+            .filter(Column::Id.eq(id.get()))
+            .filter(Column::SyncState.is_not_null())
+            .exec(txn)
+            .map_err(backend)?;
+        Ok(deleted)
+    })
+}
+
+pub(crate) fn set_sync_state(
+    db: &impl ConnectionTrait,
+    id: MailboxId,
+    state: Option<&str>,
+) -> Result<bool, StorageError> {
+    let updated = mailbox::Entity::update_many()
+        .set(mailbox::ActiveModel {
+            sync_state: Set(state.map(str::to_owned)),
+            ..Default::default()
+        })
+        .filter(mailbox::Column::Id.eq(id.get()))
+        .filter(Expr::col(mailbox::Column::SyncState).is_not(state))
+        .exec(db)
+        .map_err(backend)?;
+    Ok(updated.rows_affected > 0)
+}
+
+pub(crate) fn set_has_older(
+    db: &impl ConnectionTrait,
+    id: MailboxId,
+    has_older: bool,
+) -> Result<bool, StorageError> {
+    let updated = mailbox::Entity::update_many()
+        .set(mailbox::ActiveModel {
+            has_older: Set(has_older),
+            ..Default::default()
+        })
+        .filter(mailbox::Column::Id.eq(id.get()))
+        .filter(Expr::col(mailbox::Column::HasOlder).is_not(has_older))
+        .exec(db)
+        .map_err(backend)?;
+    Ok(updated.rows_affected > 0)
 }
