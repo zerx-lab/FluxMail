@@ -1,0 +1,72 @@
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::EmailAddress;
+
+/// An account's identity, assigned by the engine that stores it. Opaque to
+/// clients: compare and send it back, never derive meaning from its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AccountId(i64);
+
+impl AccountId {
+    pub const fn new(raw: i64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
+
+impl fmt::Display for AccountId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// A mail account as the engine stores it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Account {
+    pub id: AccountId,
+    /// The sender name shown to recipients; may be empty.
+    pub display_name: String,
+    pub address: EmailAddress,
+}
+
+impl Account {
+    /// What the UI calls the account: its display name, else its address.
+    pub fn label(&self) -> &str {
+        if self.display_name.is_empty() {
+            self.address.as_str()
+        } else {
+            &self.display_name
+        }
+    }
+}
+
+/// An account to add. The engine trims `display_name` and enforces its limits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewAccount {
+    pub display_name: String,
+    pub address: EmailAddress,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_falls_back_to_the_address() {
+        let address = EmailAddress::parse("ada@example.com").unwrap();
+        let mut account = Account {
+            id: AccountId::new(1),
+            display_name: String::new(),
+            address,
+        };
+        assert_eq!(account.label(), "ada@example.com");
+        account.display_name = "Ada".to_owned();
+        assert_eq!(account.label(), "Ada");
+    }
+}
