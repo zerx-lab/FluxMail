@@ -1,0 +1,641 @@
+//! Writing: flags, moves, deletions, folders, storing and sending.
+
+use std::collections::HashSet;
+
+use fluxmail_engine::{DsnNotify, DsnReturn, Envelope, RemoteError};
+use fluxmail_proto::MessageFlags;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use crate::api::{
+    Batch, CallId, GetResult, SetResult, plan, pointer_escape, protocol, single, strings,
+};
+use crate::client::{JmapSession, SubmitContext};
+use crate::email::{DRAFT, IdentityDoc, MailboxDoc, keyword_object};
+use crate::session::expand;
+
+/// The creation id of the one message or submission a request creates.
+const MESSAGE: &str = "m";
+const SUBMISSION: &str = "s";
+
+impl JmapSession {
+    /// Sets each message's keywords to exactly those given.
+    pub(crate) fn set_flags(
+        &mut self,
+        changes: &[(String, MessageFlags, Vec<String>)],
+    ) -> Result<(), RemoteError> {
+        let updates = changes
+            .iter()
+            .map(|(id, flags, others)| {
+                let keywords = Value::Object(keyword_object(*flags, others));
+                (id.clone(), single("keywords", keywords))
+            })
+            .collect();
+        self.update_emails(updates).map(drop)
+    }
+
+    /// Takes the messages out of `from` and puts them into `to`. Their ids
+    /// stay: a JMAP email is one object in any number of mailboxes.
+    pub(crate) fn move_items(
+        &mut self,
+        ids: &[String],
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<(String, String)>, RemoteError> {
+        if from == to {
+            return Ok(same_ids(ids, None));
+        }
+        let mut patch = Map::new();
+        patch.insert(mailbox_path(from), Value::Null);
+        patch.insert(mailbox_path(to), Value::Bool(true));
+        self.patch_all(ids, &patch)
+    }
+
+    /// Puts the messages into `to` as well.
+    pub(crate) fn copy_items(
+        &mut self,
+        ids: &[String],
+        to: &str,
+    ) -> Result<Vec<(String, String)>, RemoteError> {
+        let mut patch = Map::new();
+        patch.insert(mailbox_path(to), Value::Bool(true));
+        self.patch_all(ids, &patch)
+    }
+
+    /// Applies `patch` to every email of `ids`; the pairs of the ones the
+    /// server had.
+    fn patch_all(
+        &mut self,
+        ids: &[String],
+        patch: &Map<String, Value>,
+    ) -> Result<Vec<(String, String)>, RemoteError> {
+        let updates = ids
+            .iter()
+            .map(|id| (id.clone(), Value::Object(patch.clone())))
+            .collect();
+        let done: HashSet<String> = self.update_emails(updates)?.into_iter().collect();
+        Ok(same_ids(ids, Some(&done)))
+    }
+
+    /// Updates emails, as few requests as the server's limits allow. Returns
+    /// the ids updated; an email that is gone is skipped, any other refusal
+    /// fails the call after the rest has been sent.
+    fn update_emails(&mut self, updates: Vec<(String, Value)>) -> Result<Vec<String>, RemoteError> {
+        let account = self.account();
+        let limits = &self.session.limits;
+        let requests = plan(updates, limits.max_set, limits.max_calls);
+        let mut done = Vec::new();
+        let mut failure: Option<RemoteError> = None;
+        for request in requests {
+            let mut batch = Batch::new();
+            let calls: Vec<CallId> = request
+                .into_iter()
+                .map(|part| {
+                    let update: Map<String, Value> = part.into_iter().collect();
+                    batch.call(
+                        "Email/set",
+                        &account,
+                        single("update", Value::Object(update)),
+                    )
+                })
+                .collect();
+            let reply = self.run(&batch)?;
+            for call in &calls {
+                let set: SetResult = reply.require(call)?;
+                for (id, error) in &set.not_updated {
+                    if error.kind != "notFound" && failure.is_none() {
+                        failure = Some(error.describe(&format!("cannot update message {id}")));
+                    }
+                }
+                done.extend(set.updated.into_keys());
+            }
+        }
+        failure.map_or(Ok(done), Err)
+    }
+
+    /// Deletes messages for good; ones already gone are no failure.
+    pub(crate) fn destroy(&mut self, ids: &[String]) -> Result<(), RemoteError> {
+        let account = self.account();
+        let limits = &self.session.limits;
+        let requests = plan(ids.to_vec(), limits.max_set, limits.max_calls);
+        let mut failure: Option<RemoteError> = None;
+        for request in requests {
+            let mut batch = Batch::new();
+            let calls: Vec<CallId> = request
+                .iter()
+                .map(|part| batch.call("Email/set", &account, single("destroy", strings(part))))
+                .collect();
+            let reply = self.run(&batch)?;
+            for call in &calls {
+                let set: SetResult = reply.require(call)?;
+                for (id, error) in &set.not_destroyed {
+                    if error.kind != "notFound" && failure.is_none() {
+                        failure = Some(error.describe(&format!("cannot delete message {id}")));
+                    }
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// Creates a mailbox; returns its id.
+    pub(crate) fn create_folder(
+        &mut self,
+        parent: Option<&str>,
+        name: &str,
+    ) -> Result<String, RemoteError> {
+        let account = self.account();
+        let mut batch = Batch::new();
+        let call = batch.call(
+            "Mailbox/set",
+            &account,
+            json!({ "create": { MESSAGE: { "name": name, "parentId": parent } } }),
+        );
+        let reply = self.run(&batch)?;
+        let set: SetResult = reply.require(&call)?;
+        match (set.created_id(MESSAGE), set.not_created.get(MESSAGE)) {
+            (Some(id), _) => Ok(id.to_owned()),
+            (None, Some(error)) => Err(error.describe(&format!("cannot create folder {name}"))),
+            (None, None) => Err(protocol("the server did not create the folder")),
+        }
+    }
+
+    /// Renames a mailbox and sets its parent.
+    pub(crate) fn rename_folder(
+        &mut self,
+        id: &str,
+        parent: Option<&str>,
+        name: &str,
+    ) -> Result<(), RemoteError> {
+        self.update_mailbox(id, json!({ "name": name, "parentId": parent }), "rename")
+    }
+
+    /// Subscribes to a mailbox or drops the subscription.
+    pub(crate) fn set_subscribed(&mut self, id: &str, subscribed: bool) -> Result<(), RemoteError> {
+        self.update_mailbox(id, json!({ "isSubscribed": subscribed }), "subscribe to")
+    }
+
+    fn update_mailbox(&mut self, id: &str, patch: Value, what: &str) -> Result<(), RemoteError> {
+        let account = self.account();
+        let mut batch = Batch::new();
+        let call = batch.call("Mailbox/set", &account, single("update", single(id, patch)));
+        let reply = self.run(&batch)?;
+        let set: SetResult = reply.require(&call)?;
+        match set.not_updated.get(id) {
+            Some(error) => Err(error.describe(&format!("cannot {what} folder {id}"))),
+            None => Ok(()),
+        }
+    }
+
+    /// Deletes a mailbox with the messages only it holds.
+    pub(crate) fn delete_folder(&mut self, id: &str) -> Result<(), RemoteError> {
+        let account = self.account();
+        let mut batch = Batch::new();
+        let call = batch.call(
+            "Mailbox/set",
+            &account,
+            json!({ "destroy": [id], "onDestroyRemoveEmails": true }),
+        );
+        let reply = self.run(&batch)?;
+        let set: SetResult = reply.require(&call)?;
+        match set.not_destroyed.get(id) {
+            Some(error) => Err(error.describe(&format!("cannot delete folder {id}"))),
+            None => Ok(()),
+        }
+    }
+
+    /// Uploads `raw` as a blob; returns its id.
+    fn upload(&mut self, raw: &[u8]) -> Result<String, RemoteError> {
+        if let Some(max) = self.session.limits.max_upload
+            && u64::try_from(raw.len()).is_ok_and(|length| length > max)
+        {
+            return Err(protocol(format!(
+                "the message ({} bytes) is larger than the server accepts ({max} bytes)",
+                raw.len()
+            )));
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Uploaded {
+            blob_id: String,
+        }
+        let url = expand(
+            &self.session.upload_url,
+            &[("accountId", self.session.account_id.as_str())],
+        );
+        let bytes = self.http.upload(&url, "message/rfc822", raw)?;
+        serde_json::from_slice::<Uploaded>(&bytes)
+            .map(|uploaded| uploaded.blob_id)
+            .map_err(|error| protocol(format!("malformed upload response: {error}")))
+    }
+
+    /// Stores `raw` in `folder`; returns the email's id.
+    pub(crate) fn append(
+        &mut self,
+        folder: &str,
+        raw: &[u8],
+        flags: MessageFlags,
+    ) -> Result<String, RemoteError> {
+        let blob = self.upload(raw)?;
+        let account = self.account();
+        let mut batch = Batch::new();
+        let import = batch.call(
+            "Email/import",
+            &account,
+            json!({ "emails": { MESSAGE: {
+                "blobId": blob,
+                "mailboxIds": single(folder, true),
+                "keywords": Value::Object(keyword_object(flags, &[])),
+            } } }),
+        );
+        let reply = self.run(&batch)?;
+        let set: SetResult = reply.require(&import)?;
+        match (set.created_id(MESSAGE), set.not_created.get(MESSAGE)) {
+            (Some(id), _) => Ok(id.to_owned()),
+            // The same message is in the folder already: that is the goal.
+            (None, Some(error)) if error.existing_id.is_some() && error.kind == "alreadyExists" => {
+                Ok(error.existing_id.clone().unwrap_or_default())
+            }
+            (None, Some(error)) => Err(error.describe("cannot store the message")),
+            (None, None) => Err(protocol("the server did not store the message")),
+        }
+    }
+
+    /// Sends `raw` to `envelope`, as the identity of the sender, and keeps
+    /// the sent copy in `sent_folder` (none kept when `None`).
+    ///
+    /// The message is imported as a draft first, for the submission to name
+    /// it; the same request then submits it and, when the submission
+    /// succeeds, turns the draft into the sent copy (or destroys it).
+    pub(crate) fn submit(
+        &mut self,
+        raw: &[u8],
+        envelope: &Envelope,
+        sent_folder: Option<&str>,
+    ) -> Result<(), RemoteError> {
+        if !self.session.submission {
+            return Err(protocol(
+                "the account cannot send over JMAP (no submission capability)",
+            ));
+        }
+        if envelope.dsn.is_some()
+            && self
+                .session
+                .smtp_extensions
+                .as_ref()
+                .is_some_and(|extensions| !extensions.iter().any(|name| name == "DSN"))
+        {
+            return Err(protocol(
+                "the server does not offer delivery status notifications (no DSN extension)",
+            ));
+        }
+        let (identity, drafts) = self.sender(&envelope.from)?;
+        let Some(staging) = drafts.as_deref().or(sent_folder) else {
+            return Err(protocol(
+                "the account has no drafts folder and no sent folder to stage the message in",
+            ));
+        };
+        let blob = self.upload(raw)?;
+        let account = self.account();
+
+        let mut batch = Batch::new();
+        let import = batch.call(
+            "Email/import",
+            &account,
+            json!({ "emails": { MESSAGE: {
+                "blobId": blob,
+                "mailboxIds": single(staging, true),
+                "keywords": { DRAFT: true, "$seen": true },
+            } } }),
+        );
+        let mut args = json!({ "create": { SUBMISSION: {
+            "identityId": identity,
+            "emailId": format!("#{MESSAGE}"),
+            "envelope": envelope_json(envelope),
+        } } });
+        if let Some(map) = args.as_object_mut() {
+            let (key, value) = after_sending(staging, sent_folder);
+            map.insert(key.to_owned(), value);
+        }
+        let submit = batch.call("EmailSubmission/set", &account, args);
+        let reply = self.run(&batch).inspect_err(|_| self.submit = None)?;
+
+        let imported: SetResult = reply.require(&import)?;
+        let Some(email_id) = imported.created_id(MESSAGE).map(str::to_owned) else {
+            // A mailbox that is gone may be what the cached drafts folder was.
+            self.submit = None;
+            return Err(match imported.not_created.get(MESSAGE) {
+                Some(error) => error.describe("the server refused the message"),
+                None => protocol("the server did not store the message to send"),
+            });
+        };
+        let submitted: SetResult = match reply.require(&submit) {
+            Ok(set) => set,
+            Err(error) => {
+                self.discard(&email_id);
+                return Err(error);
+            }
+        };
+        if submitted.created.contains_key(SUBMISSION) {
+            // The implicit `Email/set` that applies `onSuccess…` follows
+            // the submission's response under the same call id.
+            let follow_up = submit.with_method("Email/set");
+            if let Ok(set) = reply.get::<SetResult>(&follow_up) {
+                for (id, error) in set.not_updated.iter().chain(&set.not_destroyed) {
+                    log::warn!(
+                        "JMAP: the message {id} was sent but could not be filed: {}",
+                        error.kind
+                    );
+                }
+            }
+            return Ok(());
+        }
+        self.discard(&email_id);
+        // What the server says of the sender or the recipients may mean the
+        // cached identities are out of date.
+        self.submit = None;
+        Err(match submitted.not_created.get(SUBMISSION) {
+            Some(error) => error.describe("the server refused to send the message"),
+            None => protocol("the server did not accept the message for sending"),
+        })
+    }
+
+    /// Removes a message staged for sending that was not sent. The failure
+    /// to send is the error worth reporting, so this one only gets logged.
+    fn discard(&mut self, email_id: &str) {
+        if let Err(error) = self.destroy(&[email_id.to_owned()]) {
+            log::warn!("JMAP: cannot remove the unsent message {email_id}: {error}");
+        }
+    }
+
+    /// The identity that sends as `from`, and the drafts mailbox.
+    fn sender(&mut self, from: &str) -> Result<(String, Option<String>), RemoteError> {
+        if let Some(context) = &self.submit
+            && let Some(id) = pick_identity(&context.identities, from)
+        {
+            return Ok((id, context.drafts.clone()));
+        }
+        // Unknown, or a new identity since the last look: ask the server.
+        let context = self.load_submit_context()?;
+        let found = pick_identity(&context.identities, from).map(|id| (id, context.drafts.clone()));
+        let known: Vec<&str> = context
+            .identities
+            .iter()
+            .map(|identity| identity.email.as_str())
+            .collect();
+        let known = known.join(", ");
+        self.submit = Some(context);
+        found.ok_or_else(|| {
+            protocol(format!(
+                "no identity of the account sends as {from} (it has: {known})"
+            ))
+        })
+    }
+
+    fn load_submit_context(&mut self) -> Result<SubmitContext, RemoteError> {
+        let account = self.account();
+        let mut batch = Batch::new();
+        let identities = batch.call("Identity/get", &account, json!({ "ids": null }));
+        let mailboxes = batch.call(
+            "Mailbox/get",
+            &account,
+            json!({ "ids": null, "properties": ["id", "role"] }),
+        );
+        let reply = self.run(&batch)?;
+        let identities: GetResult<IdentityDoc> = reply.require(&identities)?;
+        let mailboxes: GetResult<MailboxDoc> = reply.require(&mailboxes)?;
+        let drafts = mailboxes
+            .list
+            .into_iter()
+            .find(|mailbox| {
+                mailbox
+                    .role
+                    .as_deref()
+                    .is_some_and(|role| role.eq_ignore_ascii_case("drafts"))
+            })
+            .map(|mailbox| mailbox.id);
+        Ok(SubmitContext {
+            identities: identities.list,
+            drafts,
+        })
+    }
+}
+
+/// The submission envelope (RFC 8621 §7), with the delivery status
+/// notifications (RFC 3461) as SMTP parameters: names and values come
+/// without xtext encoding.
+fn envelope_json(envelope: &Envelope) -> Value {
+    let mut mail_from = Map::new();
+    mail_from.insert("email".into(), json!(envelope.from));
+    let mut notify = None;
+    if let Some(dsn) = &envelope.dsn {
+        let mut parameters = Map::new();
+        match dsn.ret {
+            Some(DsnReturn::Full) => parameters.insert("RET".into(), json!("FULL")),
+            Some(DsnReturn::Headers) => parameters.insert("RET".into(), json!("HDRS")),
+            None => None,
+        };
+        if let Some(id) = &dsn.envelope_id {
+            parameters.insert("ENVID".into(), json!(id));
+        }
+        if !parameters.is_empty() {
+            mail_from.insert("parameters".into(), Value::Object(parameters));
+        }
+        notify = match dsn.notify {
+            DsnNotify::Never => Some("NEVER".to_owned()),
+            DsnNotify::On {
+                success,
+                failure,
+                delay,
+            } => {
+                let wanted: Vec<&str> =
+                    [(success, "SUCCESS"), (failure, "FAILURE"), (delay, "DELAY")]
+                        .into_iter()
+                        .filter(|(on, _)| *on)
+                        .map(|(_, name)| name)
+                        .collect();
+                (!wanted.is_empty()).then(|| wanted.join(","))
+            }
+        };
+    }
+    let recipients: Vec<Value> = envelope
+        .recipients
+        .iter()
+        .map(|address| match &notify {
+            Some(notify) => json!({ "email": address, "parameters": { "NOTIFY": notify } }),
+            None => json!({ "email": address }),
+        })
+        .collect();
+    json!({ "mailFrom": Value::Object(mail_from), "rcptTo": recipients })
+}
+
+/// What the server does with the staged email once it is sent: becomes the
+/// sent copy in `sent_folder`, or goes away when there is none.
+fn after_sending(staging: &str, sent_folder: Option<&str>) -> (&'static str, Value) {
+    match sent_folder {
+        Some(sent) => {
+            let mut patch = Map::new();
+            patch.insert(format!("keywords/{}", pointer_escape(DRAFT)), Value::Null);
+            if staging != sent {
+                patch.insert(mailbox_path(staging), Value::Null);
+                patch.insert(mailbox_path(sent), Value::Bool(true));
+            }
+            (
+                "onSuccessUpdateEmail",
+                single(&format!("#{SUBMISSION}"), Value::Object(patch)),
+            )
+        }
+        None => (
+            "onSuccessDestroyEmail",
+            Value::Array(vec![Value::String(format!("#{SUBMISSION}"))]),
+        ),
+    }
+}
+
+/// The identity to send as `from`: one with exactly that address, else one
+/// for the whole domain (`*@example.com`, RFC 8621 §6).
+fn pick_identity(identities: &[IdentityDoc], from: &str) -> Option<String> {
+    let exact = identities
+        .iter()
+        .find(|identity| identity.email.eq_ignore_ascii_case(from));
+    let wildcard = || {
+        let (_, domain) = from.rsplit_once('@')?;
+        identities.iter().find(|identity| {
+            identity
+                .email
+                .strip_prefix("*@")
+                .is_some_and(|wild| wild.eq_ignore_ascii_case(domain))
+        })
+    };
+    exact.or_else(wildcard).map(|identity| identity.id.clone())
+}
+
+/// The patch path of a mailbox membership.
+fn mailbox_path(mailbox: &str) -> String {
+    format!("mailboxIds/{}", pointer_escape(mailbox))
+}
+
+/// `(id, id)` for each of `ids` that is in `only` (all, when `None`).
+fn same_ids(ids: &[String], only: Option<&HashSet<String>>) -> Vec<(String, String)> {
+    ids.iter()
+        .filter(|id| only.is_none_or(|set| set.contains(*id)))
+        .map(|id| (id.clone(), id.clone()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity(id: &str, email: &str) -> IdentityDoc {
+        IdentityDoc {
+            id: id.to_owned(),
+            email: email.to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_exact_address_beats_the_wildcard() {
+        let identities = [
+            identity("w", "*@example.com"),
+            identity("a", "Ada@Example.com"),
+        ];
+        assert_eq!(
+            pick_identity(&identities, "ada@example.com").as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            pick_identity(&identities, "bob@EXAMPLE.com").as_deref(),
+            Some("w")
+        );
+        assert_eq!(pick_identity(&identities, "bob@other.org"), None);
+        assert_eq!(pick_identity(&identities, "no-at-sign"), None);
+    }
+
+    #[test]
+    fn a_sent_copy_replaces_the_draft_in_one_patch() {
+        let (key, value) = after_sending("drafts", Some("sent"));
+        assert_eq!(key, "onSuccessUpdateEmail");
+        assert_eq!(
+            value,
+            json!({"#s": {
+                "keywords/$draft": null,
+                "mailboxIds/drafts": null,
+                "mailboxIds/sent": true
+            }})
+        );
+    }
+
+    #[test]
+    fn staging_in_the_sent_folder_only_drops_the_draft_keyword() {
+        let (_, value) = after_sending("sent", Some("sent"));
+        assert_eq!(value, json!({"#s": {"keywords/$draft": null}}));
+    }
+
+    #[test]
+    fn without_a_sent_folder_the_staged_email_goes_away() {
+        let (key, value) = after_sending("drafts", None);
+        assert_eq!(key, "onSuccessDestroyEmail");
+        assert_eq!(value, json!(["#s"]));
+    }
+
+    #[test]
+    fn mailbox_ids_are_escaped_in_patch_paths() {
+        assert_eq!(mailbox_path("a/b~c"), "mailboxIds/a~1b~0c");
+    }
+}
+
+#[cfg(test)]
+mod envelope_tests {
+    use fluxmail_engine::DsnRequest;
+
+    use super::*;
+
+    #[test]
+    fn a_plain_envelope_has_no_parameters() {
+        let envelope = Envelope::new("a@x.test", vec!["b@y.test".into(), "c@y.test".into()]);
+        assert_eq!(
+            envelope_json(&envelope),
+            json!({
+                "mailFrom": {"email": "a@x.test"},
+                "rcptTo": [{"email": "b@y.test"}, {"email": "c@y.test"}]
+            })
+        );
+    }
+
+    #[test]
+    fn never_and_empty_choices_map_to_their_smtp_forms() {
+        let never = DsnRequest {
+            notify: DsnNotify::Never,
+            ret: Some(DsnReturn::Full),
+            envelope_id: None,
+        };
+        let envelope = Envelope::new("a@x.test", vec!["b@y.test".into()]).with_dsn(never);
+        assert_eq!(
+            envelope_json(&envelope),
+            json!({
+                "mailFrom": {"email": "a@x.test", "parameters": {"RET": "FULL"}},
+                "rcptTo": [{"email": "b@y.test", "parameters": {"NOTIFY": "NEVER"}}]
+            })
+        );
+        // Nothing chosen leaves the choice to the server: no parameter.
+        let open = DsnRequest {
+            notify: DsnNotify::On {
+                success: false,
+                failure: false,
+                delay: false,
+            },
+            ret: None,
+            envelope_id: None,
+        };
+        let envelope = Envelope::new("a@x.test", vec!["b@y.test".into()]).with_dsn(open);
+        assert_eq!(
+            envelope_json(&envelope)["rcptTo"],
+            json!([{"email": "b@y.test"}])
+        );
+        assert_eq!(
+            envelope_json(&envelope)["mailFrom"],
+            json!({"email": "a@x.test"})
+        );
+    }
+}

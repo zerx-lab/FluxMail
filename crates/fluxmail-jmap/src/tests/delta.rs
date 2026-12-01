@@ -1,0 +1,295 @@
+//! `changes`: deltas that catch arrivals, removals, keyword and mailbox
+//! changes, and what happens when the server cannot calculate them.
+
+use fluxmail_engine::{Delta, RemoteItem, StoreSession};
+
+use super::fake::{Fake, Mail};
+use super::{connect, inbox, seed, subjects};
+
+/// A session with three emails (`m1`..`m3`) listed once: the session, the
+/// ids and the state to continue from.
+fn started(fake: &Fake) -> (Box<dyn StoreSession>, Vec<String>, String) {
+    let ids = seed(fake, 3);
+    let mut session = connect(fake);
+    let first = session.changes(&inbox(fake), None, 50).unwrap();
+    assert_eq!(first.upserted.len(), 3);
+    (session, ids, first.state)
+}
+
+fn archive(fake: &Fake) -> String {
+    fake.with(|model| model.mailbox("Archive"))
+}
+
+fn move_to_archive(fake: &Fake, id: &str) {
+    let (inbox_id, archive_id) = (inbox(fake), archive(fake));
+    fake.with(|model| {
+        model.edit(id, |email| {
+            email.mailboxes.remove(&inbox_id);
+            email.mailboxes.insert(archive_id);
+        });
+    });
+}
+
+/// Follows `more` until the server has nothing left: everything upserted,
+/// everything removed, the final state, the number of calls.
+fn drain(
+    session: &mut dyn StoreSession,
+    folder: &str,
+    mut state: String,
+    limit: u32,
+) -> (Vec<RemoteItem>, Vec<String>, String, usize) {
+    let (mut upserted, mut removed, mut calls) = (Vec::new(), Vec::new(), 0);
+    loop {
+        let delta: Delta = session.changes(folder, Some(&state), limit).unwrap();
+        calls += 1;
+        assert!(!delta.reset);
+        upserted.extend(delta.upserted);
+        removed.extend(delta.removed);
+        state = delta.state;
+        if !delta.more {
+            return (upserted, removed, state, calls);
+        }
+        assert!(calls < 20, "the server never runs out of changes");
+    }
+}
+
+#[test]
+fn an_arrival_is_one_request_and_nothing_else_is_listed() {
+    let fake = Fake::start();
+    let (mut session, _, state) = started(&fake);
+    let new = fake.with(|model| model.add_email(&["Inbox"], Mail::new("m4")));
+    fake.with(|model| model.add_email(&["Archive"], Mail::new("elsewhere")));
+    fake.clear_log();
+
+    let delta = session.changes(&inbox(&fake), Some(&state), 50).unwrap();
+    assert_eq!(subjects(&delta.upserted), ["m4"]);
+    assert_eq!(delta.upserted[0].id, new);
+    assert!(delta.removed.is_empty() && !delta.more && !delta.reset);
+    assert_ne!(delta.state, state);
+
+    let requests = fake.api_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].methods(),
+        [
+            "Email/changes",
+            "Email/queryChanges",
+            "Email/get",
+            "Email/get"
+        ]
+    );
+    let calls = requests[0].calls();
+    assert_eq!(calls[2].1["#ids"]["path"], "/added/*/id");
+    assert_eq!(calls[3].1["#ids"]["path"], "/updated");
+
+    // Nothing happened since: an empty delta that keeps the state.
+    let again = session
+        .changes(&inbox(&fake), Some(&delta.state), 50)
+        .unwrap();
+    assert!(again.upserted.is_empty() && again.removed.is_empty() && !again.more);
+    assert_eq!(again.state, delta.state);
+}
+
+#[test]
+fn a_keyword_change_is_a_delta_that_a_folder_query_alone_would_miss() {
+    let fake = Fake::start();
+    let (mut session, ids, state) = started(&fake);
+    fake.with(|model| {
+        model.edit(&ids[1], |email| {
+            email.keywords.insert("$seen".into());
+            email.keywords.insert("$flagged".into());
+            email.keywords.insert("label-a".into());
+        });
+    });
+    // A change to a message of another folder is of no interest.
+    let other = fake.with(|model| model.add_email(&["Archive"], Mail::new("elsewhere")));
+    fake.with(|model| {
+        model.edit(&other, |email| {
+            email.keywords.insert("$seen".into());
+        });
+    });
+
+    let delta = session.changes(&inbox(&fake), Some(&state), 50).unwrap();
+    assert_eq!(delta.upserted.len(), 1);
+    let item = &delta.upserted[0];
+    assert_eq!(item.id, ids[1]);
+    assert!(item.flags.seen && item.flags.flagged);
+    assert_eq!(item.keywords, ["label-a"]);
+    assert!(delta.removed.is_empty());
+}
+
+#[test]
+fn deletion_and_moving_away_are_removals() {
+    let fake = Fake::start();
+    let (mut session, ids, state) = started(&fake);
+    fake.with(|model| model.remove(&ids[0]));
+    move_to_archive(&fake, &ids[1]);
+
+    let delta = session.changes(&inbox(&fake), Some(&state), 50).unwrap();
+    let mut removed = delta.removed.clone();
+    removed.sort();
+    let mut expected = vec![ids[0].clone(), ids[1].clone()];
+    expected.sort();
+    assert_eq!(removed, expected);
+    assert!(delta.upserted.is_empty(), "{:?}", subjects(&delta.upserted));
+}
+
+#[test]
+fn moving_in_from_another_folder_is_an_arrival() {
+    let fake = Fake::start();
+    let (mut session, _, state) = started(&fake);
+    let moved = fake.with(|model| model.add_email(&["Archive"], Mail::new("from the archive")));
+    let state = session
+        .changes(&inbox(&fake), Some(&state), 50)
+        .unwrap()
+        .state;
+    let inbox_id = inbox(&fake);
+    fake.with(|model| {
+        model.edit(&moved, |email| {
+            email.mailboxes.insert(inbox_id);
+        });
+    });
+
+    let delta = session.changes(&inbox(&fake), Some(&state), 50).unwrap();
+    assert_eq!(subjects(&delta.upserted), ["from the archive"]);
+    assert!(delta.removed.is_empty());
+}
+
+#[test]
+fn a_message_that_came_and_went_is_not_listed() {
+    let fake = Fake::start();
+    let (mut session, _, state) = started(&fake);
+    let fleeting = fake.with(|model| model.add_email(&["Inbox"], Mail::new("fleeting")));
+    fake.with(|model| model.remove(&fleeting));
+    let delta = session.changes(&inbox(&fake), Some(&state), 50).unwrap();
+    assert!(delta.upserted.is_empty());
+}
+
+#[test]
+fn without_folder_query_changes_the_email_changes_carry_the_delta() {
+    let fake = Fake::start();
+    fake.with(|model| model.config.query_changes = false);
+    let (mut session, ids, state) = started(&fake);
+    assert!(!state.contains("\"q\""), "{state}");
+
+    let new = fake.with(|model| model.add_email(&["Inbox"], Mail::new("m4")));
+    fake.with(|model| model.add_email(&["Archive"], Mail::new("elsewhere")));
+    fake.with(|model| {
+        model.edit(&ids[0], |email| {
+            email.keywords.insert("$seen".into());
+        });
+    });
+    move_to_archive(&fake, &ids[1]);
+    fake.with(|model| model.remove(&ids[2]));
+    fake.clear_log();
+
+    let delta = session.changes(&inbox(&fake), Some(&state), 50).unwrap();
+    let mut upserted: Vec<&str> = delta.upserted.iter().map(|i| i.id.as_str()).collect();
+    upserted.sort_unstable();
+    let mut expected = vec![ids[0].as_str(), new.as_str()];
+    expected.sort_unstable();
+    assert_eq!(upserted, expected);
+    assert!(delta.removed.contains(&ids[1]));
+    assert!(delta.removed.contains(&ids[2]));
+    assert!(!delta.reset);
+
+    let requests = fake.api_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].methods(),
+        ["Email/changes", "Email/get", "Email/get"]
+    );
+}
+
+#[test]
+fn history_the_server_forgot_starts_the_folder_over() {
+    let fake = Fake::start();
+    let (mut session, _, state) = started(&fake);
+    let new = fake.with(|model| model.add_email(&["Inbox"], Mail::new("m4")));
+    fake.with(|model| model.forget_history());
+
+    let delta = session.changes(&inbox(&fake), Some(&state), 2).unwrap();
+    assert!(delta.reset);
+    assert!(!delta.more);
+    // The newest `limit` of the folder, nothing removed.
+    assert_eq!(subjects(&delta.upserted), ["m4", "m3"]);
+    assert_eq!(delta.upserted[0].id, new);
+    assert!(delta.removed.is_empty());
+
+    // The state that came with the reset works.
+    fake.with(|model| drop(model.add_email(&["Inbox"], Mail::new("m5"))));
+    let next = session
+        .changes(&inbox(&fake), Some(&delta.state), 2)
+        .unwrap();
+    assert!(!next.reset);
+    assert_eq!(subjects(&next.upserted), ["m5"]);
+}
+
+#[test]
+fn a_server_that_stopped_calculating_query_changes_also_starts_over() {
+    let fake = Fake::start();
+    let (mut session, _, state) = started(&fake);
+    assert!(state.contains("\"q\""), "{state}");
+    fake.with(|model| model.config.query_changes = false);
+    let delta = session.changes(&inbox(&fake), Some(&state), 50).unwrap();
+    assert!(delta.reset);
+    assert_eq!(delta.upserted.len(), 3);
+}
+
+#[test]
+fn a_state_nobody_wrote_is_a_state_nobody_knows() {
+    let fake = Fake::start();
+    let (mut session, _, _) = started(&fake);
+    for bogus in ["12345", "", "{\"e\": 5}", "{\"e\":\"e999999\"}"] {
+        let delta = session.changes(&inbox(&fake), Some(bogus), 2).unwrap();
+        assert!(delta.reset, "state {bogus:?}");
+        assert_eq!(subjects(&delta.upserted), ["m3", "m2"]);
+    }
+}
+
+#[test]
+fn more_changes_are_fetched_page_by_page() {
+    for query_changes in [true, false] {
+        let fake = Fake::start();
+        fake.with(|model| model.config.query_changes = query_changes);
+        let (mut session, _, state) = started(&fake);
+        let new: Vec<String> = fake.with(|model| {
+            (4..=8)
+                .map(|n| model.add_email(&["Inbox"], Mail::new(&format!("m{n}"))))
+                .collect()
+        });
+        let (upserted, removed, _, calls) = drain(session.as_mut(), &inbox(&fake), state, 2);
+        let mut got: Vec<&str> = upserted.iter().map(|i| i.id.as_str()).collect();
+        got.sort_unstable();
+        got.dedup();
+        let mut expected: Vec<&str> = new.iter().map(String::as_str).collect();
+        expected.sort_unstable();
+        assert_eq!(got, expected, "query_changes {query_changes}");
+        assert!(removed.is_empty());
+        assert!(calls >= 3, "five arrivals, two per page: {calls} calls");
+    }
+}
+
+#[test]
+fn too_many_ids_for_one_get_are_fetched_in_pieces() {
+    let fake = Fake::start();
+    fake.with(|model| model.config.max_get = 2);
+    let (mut session, _, state) = started(&fake);
+    fake.with(|model| {
+        for n in 4..=8 {
+            model.add_email(&["Inbox"], Mail::new(&format!("m{n}")));
+        }
+    });
+    fake.clear_log();
+    let delta = session.changes(&inbox(&fake), Some(&state), 50).unwrap();
+    // The back-referenced get refused five ids; the emails came in pieces.
+    let mut got = subjects(&delta.upserted);
+    got.sort_unstable();
+    assert_eq!(got, ["m4", "m5", "m6", "m7", "m8"]);
+    let requests = fake.api_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1].methods(),
+        ["Email/get", "Email/get", "Email/get"]
+    );
+}

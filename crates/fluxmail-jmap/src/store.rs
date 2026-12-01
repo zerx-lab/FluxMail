@@ -1,0 +1,148 @@
+//! [`StoreSession`] for a JMAP connection: every method forwards to the
+//! inherent method of the same name in `read.rs`, `write.rs` or `push.rs`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use fluxmail_engine::{
+    Delta, Envelope, IdleOutcome, Interrupt, RemoteError, RemoteFolder, RemoteItem, StoreFeatures,
+    StoreSession,
+};
+use fluxmail_proto::{MessageFlags, Quota, SearchCriteria};
+
+use crate::client::JmapSession;
+
+impl StoreSession for JmapSession {
+    fn features(&self) -> StoreFeatures {
+        StoreFeatures {
+            push: self.session.event_source_url.is_some(),
+            subscriptions: true,
+            quota: self.session.quota,
+            max_upload: self.session.limits.max_upload,
+        }
+    }
+
+    fn folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError> {
+        self.list_folders()
+    }
+
+    fn changes(
+        &mut self,
+        folder: &str,
+        state: Option<&str>,
+        limit: u32,
+    ) -> Result<Delta, RemoteError> {
+        self.changes(folder, state, limit)
+    }
+
+    fn older(
+        &mut self,
+        folder: &str,
+        oldest: &str,
+        count: u32,
+    ) -> Result<Vec<RemoteItem>, RemoteError> {
+        self.older(folder, oldest, count)
+    }
+
+    fn fetch_raw(&mut self, id: &str) -> Result<Option<Vec<u8>>, RemoteError> {
+        self.fetch_raw(id)
+    }
+
+    /// A JMAP part id is a blob id; the blob needs no message to name it.
+    fn fetch_part(&mut self, _id: &str, part: &str) -> Result<Option<Vec<u8>>, RemoteError> {
+        self.download_part(part)
+    }
+
+    fn set_flags(
+        &mut self,
+        changes: &[(String, MessageFlags, Vec<String>)],
+    ) -> Result<(), RemoteError> {
+        self.set_flags(changes)
+    }
+
+    fn move_items(
+        &mut self,
+        ids: &[String],
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<(String, String)>, RemoteError> {
+        self.move_items(ids, from, to)
+    }
+
+    fn copy_items(
+        &mut self,
+        ids: &[String],
+        to: &str,
+    ) -> Result<Vec<(String, String)>, RemoteError> {
+        self.copy_items(ids, to)
+    }
+
+    fn destroy(&mut self, ids: &[String]) -> Result<(), RemoteError> {
+        self.destroy(ids)
+    }
+
+    fn create_folder(&mut self, parent: Option<&str>, name: &str) -> Result<String, RemoteError> {
+        self.create_folder(parent, name)
+    }
+
+    fn rename_folder(
+        &mut self,
+        id: &str,
+        parent: Option<&str>,
+        name: &str,
+    ) -> Result<(), RemoteError> {
+        self.rename_folder(id, parent, name)
+    }
+
+    fn delete_folder(&mut self, id: &str) -> Result<(), RemoteError> {
+        self.delete_folder(id)
+    }
+
+    fn set_subscribed(&mut self, id: &str, subscribed: bool) -> Result<(), RemoteError> {
+        self.set_subscribed(id, subscribed)
+    }
+
+    fn append(
+        &mut self,
+        folder: &str,
+        raw: &[u8],
+        flags: MessageFlags,
+    ) -> Result<String, RemoteError> {
+        self.append(folder, raw, flags)
+    }
+
+    fn submit(
+        &mut self,
+        raw: &[u8],
+        envelope: &Envelope,
+        sent_folder: Option<&str>,
+    ) -> Result<(), RemoteError> {
+        self.submit(raw, envelope, sent_folder)
+    }
+
+    fn search(
+        &mut self,
+        folder: Option<&str>,
+        criteria: &SearchCriteria,
+        limit: u32,
+    ) -> Result<Vec<RemoteItem>, RemoteError> {
+        self.search(folder, criteria, limit)
+    }
+
+    fn quota(&mut self) -> Result<Vec<Quota>, RemoteError> {
+        self.quotas()
+    }
+
+    fn wait(&mut self, timeout: Duration) -> Result<IdleOutcome, RemoteError> {
+        self.wait_push(timeout)
+    }
+
+    fn interrupter(&self) -> Option<Arc<dyn Interrupt>> {
+        Some(self.http.interrupter())
+    }
+
+    fn close(&mut self) {
+        self.push = None;
+        self.http.shutdown();
+    }
+}

@@ -1,0 +1,1593 @@
+//! A JMAP server in memory, reached over loopback HTTP: enough of RFC 8620,
+//! 8621 and 9425 to exercise deltas, push and submission the way a real
+//! server answers them. Every email change is kept as a numbered state, so
+//! `Email/changes` and `Email/queryChanges` are computed, not scripted.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+
+use super::server::{Handler, Request, Response, serve};
+use crate::email::format_utc;
+
+pub(super) const ACCOUNT: &str = "A1";
+pub(super) const USER: &str = "ada@example.com";
+
+/// A server-side error: the JMAP error type and a description.
+type Fault = (String, String);
+type Outcome = Result<Vec<(String, Value)>, Fault>;
+
+fn fault(kind: &str, description: &str) -> Fault {
+    (kind.to_owned(), description.to_owned())
+}
+
+/// One email as the server keeps it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Email {
+    pub(super) seq: u64,
+    pub(super) blob: String,
+    pub(super) thread: String,
+    pub(super) mailboxes: BTreeSet<String>,
+    pub(super) keywords: BTreeSet<String>,
+    pub(super) message_id: String,
+    pub(super) in_reply_to: Vec<String>,
+    pub(super) references: Vec<String>,
+    pub(super) subject: String,
+    pub(super) from: (Option<String>, String),
+    pub(super) to: Vec<String>,
+    pub(super) cc: Vec<String>,
+    pub(super) bcc: Vec<String>,
+    pub(super) received: i64,
+    pub(super) sent: Option<i64>,
+    pub(super) size: u64,
+    pub(super) attachment: bool,
+    pub(super) body: String,
+}
+
+impl Email {
+    fn json(&self, id: &str, properties: Option<&[String]>) -> Value {
+        let address = |email: &str| json!({ "name": null, "email": email });
+        let mut map = Map::new();
+        map.insert("id".into(), json!(id));
+        map.insert("blobId".into(), json!(self.blob));
+        map.insert("threadId".into(), json!(self.thread));
+        map.insert(
+            "mailboxIds".into(),
+            Value::Object(
+                self.mailboxes
+                    .iter()
+                    .map(|m| (m.clone(), json!(true)))
+                    .collect(),
+            ),
+        );
+        map.insert(
+            "keywords".into(),
+            Value::Object(
+                self.keywords
+                    .iter()
+                    .map(|k| (k.clone(), json!(true)))
+                    .collect(),
+            ),
+        );
+        map.insert("messageId".into(), json!([self.message_id]));
+        map.insert(
+            "inReplyTo".into(),
+            if self.in_reply_to.is_empty() {
+                Value::Null
+            } else {
+                json!(self.in_reply_to)
+            },
+        );
+        map.insert(
+            "references".into(),
+            if self.references.is_empty() {
+                Value::Null
+            } else {
+                json!(self.references)
+            },
+        );
+        map.insert("subject".into(), json!(self.subject));
+        map.insert(
+            "from".into(),
+            json!([{ "name": self.from.0, "email": self.from.1 }]),
+        );
+        map.insert(
+            "to".into(),
+            Value::Array(self.to.iter().map(|a| address(a)).collect()),
+        );
+        map.insert(
+            "cc".into(),
+            Value::Array(self.cc.iter().map(|a| address(a)).collect()),
+        );
+        map.insert(
+            "bcc".into(),
+            Value::Array(self.bcc.iter().map(|a| address(a)).collect()),
+        );
+        map.insert("receivedAt".into(), json!(format_utc(self.received)));
+        map.insert(
+            "sentAt".into(),
+            self.sent.map_or(Value::Null, |t| json!(format_utc(t))),
+        );
+        map.insert("size".into(), json!(self.size));
+        map.insert("hasAttachment".into(), json!(self.attachment));
+        map.insert(
+            "preview".into(),
+            json!(self.body.chars().take(40).collect::<String>()),
+        );
+        if let Some(properties) = properties {
+            map.retain(|key, _| key == "id" || properties.iter().any(|p| p == key));
+        }
+        Value::Object(map)
+    }
+
+    /// The message as RFC 5322 text.
+    fn raw(&self) -> Vec<u8> {
+        let mut text = String::new();
+        let from = match &self.from.0 {
+            Some(name) => format!("{name} <{}>", self.from.1),
+            None => self.from.1.clone(),
+        };
+        text.push_str(&format!("From: {from}\r\n"));
+        if !self.to.is_empty() {
+            text.push_str(&format!("To: {}\r\n", self.to.join(", ")));
+        }
+        if !self.cc.is_empty() {
+            text.push_str(&format!("Cc: {}\r\n", self.cc.join(", ")));
+        }
+        text.push_str(&format!("Subject: {}\r\n", self.subject));
+        text.push_str(&format!(
+            "Message-ID: <{}>\r\n\r\n{}",
+            self.message_id, self.body
+        ));
+        text.into_bytes()
+    }
+}
+
+/// A new email for [`Model::add_email`].
+pub(super) struct Mail {
+    subject: String,
+    from: String,
+    to: Vec<String>,
+    cc: Vec<String>,
+    body: String,
+    received: Option<i64>,
+    sent: Option<i64>,
+    keywords: Vec<String>,
+    attachment: bool,
+    thread: Option<String>,
+    in_reply_to: Vec<String>,
+}
+
+impl Mail {
+    pub(super) fn new(subject: &str) -> Self {
+        Self {
+            subject: subject.to_owned(),
+            from: "bob@example.org".to_owned(),
+            to: vec![USER.to_owned()],
+            cc: Vec::new(),
+            body: format!("Body of {subject}"),
+            received: None,
+            sent: None,
+            keywords: Vec::new(),
+            attachment: false,
+            thread: None,
+            in_reply_to: Vec::new(),
+        }
+    }
+
+    pub(super) fn from(mut self, address: &str) -> Self {
+        address.clone_into(&mut self.from);
+        self
+    }
+
+    pub(super) fn cc(mut self, address: &str) -> Self {
+        self.cc.push(address.to_owned());
+        self
+    }
+
+    pub(super) fn body(mut self, body: &str) -> Self {
+        body.clone_into(&mut self.body);
+        self
+    }
+
+    pub(super) fn at(mut self, received: i64) -> Self {
+        self.received = Some(received);
+        self
+    }
+
+    pub(super) fn sent_at(mut self, sent: i64) -> Self {
+        self.sent = Some(sent);
+        self
+    }
+
+    pub(super) fn keyword(mut self, keyword: &str) -> Self {
+        self.keywords.push(keyword.to_owned());
+        self
+    }
+
+    pub(super) fn seen(self) -> Self {
+        self.keyword("$seen")
+    }
+
+    pub(super) fn attachment(mut self) -> Self {
+        self.attachment = true;
+        self
+    }
+
+    pub(super) fn reply_to(mut self, message_id: &str, thread: &str) -> Self {
+        self.in_reply_to.push(message_id.to_owned());
+        self.thread = Some(thread.to_owned());
+        self
+    }
+}
+
+/// A mailbox as the server keeps it.
+#[derive(Clone, Debug)]
+pub(super) struct Mailbox {
+    pub(super) name: String,
+    pub(super) parent: Option<String>,
+    pub(super) role: Option<String>,
+    pub(super) subscribed: bool,
+}
+
+/// What a message the server sent looked like.
+#[derive(Clone, Debug)]
+pub(super) struct Sent {
+    pub(super) from: String,
+    pub(super) recipients: Vec<String>,
+    pub(super) raw: Vec<u8>,
+    pub(super) email: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Created,
+    Updated,
+    Destroyed,
+}
+
+/// The knobs of the fake server.
+pub(super) struct Config {
+    pub(super) max_calls: u64,
+    pub(super) max_get: u64,
+    pub(super) max_set: u64,
+    pub(super) max_upload: u64,
+    /// The largest `limit` an `Email/query` honors.
+    pub(super) max_query_limit: Option<usize>,
+    /// `canCalculateChanges` of every query.
+    pub(super) query_changes: bool,
+    /// Changes since an older email state are refused.
+    pub(super) min_state: u64,
+    pub(super) submission: bool,
+    pub(super) quota: bool,
+    pub(super) push: bool,
+    pub(super) session_state: String,
+    /// `EmailSubmission/set` refuses with this error type.
+    pub(super) refuse_submission: Option<&'static str>,
+    /// The submission capability lists the DSN extension.
+    pub(super) dsn: bool,
+    /// The `Authorization` value every request must carry.
+    pub(super) auth: Option<String>,
+}
+
+/// One request the server saw.
+#[derive(Clone, Debug)]
+pub(super) struct Logged {
+    pub(super) method: String,
+    pub(super) path: String,
+    pub(super) query: String,
+    pub(super) auth: Option<String>,
+    pub(super) content_type: Option<String>,
+    pub(super) length: usize,
+    /// The parsed body of an API request.
+    pub(super) body: Value,
+}
+
+impl Logged {
+    /// The names of the methods an API request called.
+    pub(super) fn methods(&self) -> Vec<String> {
+        self.calls().iter().map(|(name, _)| name.clone()).collect()
+    }
+
+    /// The method calls of an API request: name and arguments.
+    pub(super) fn calls(&self) -> Vec<(String, Value)> {
+        self.body["methodCalls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|call| {
+                (
+                    call[0].as_str().unwrap_or_default().to_owned(),
+                    call[1].clone(),
+                )
+            })
+            .collect()
+    }
+}
+
+pub(super) struct Model {
+    pub(super) config: Config,
+    pub(super) mailboxes: BTreeMap<String, Mailbox>,
+    pub(super) emails: BTreeMap<String, Email>,
+    pub(super) blobs: HashMap<String, Vec<u8>>,
+    pub(super) identities: Vec<(String, String)>,
+    pub(super) quotas: Vec<Value>,
+    pub(super) sent: Vec<Sent>,
+    pub(super) log: Vec<Logged>,
+    /// Statuses to answer the next requests with, before anything else.
+    pub(super) script: VecDeque<u16>,
+    base: String,
+    counter: u64,
+    clock: i64,
+    state: u64,
+    changes: Vec<(u64, String, Kind)>,
+    snapshots: Vec<BTreeMap<String, Email>>,
+    pushes: Vec<String>,
+    epoch: u64,
+    streams: usize,
+}
+
+impl Model {
+    fn new(base: String) -> Self {
+        let mut model = Self {
+            config: Config {
+                max_calls: 16,
+                max_get: 500,
+                max_set: 500,
+                max_upload: 1 << 20,
+                max_query_limit: None,
+                query_changes: true,
+                min_state: 0,
+                submission: true,
+                quota: true,
+                push: true,
+                session_state: "s1".to_owned(),
+                refuse_submission: None,
+                dsn: true,
+                auth: None,
+            },
+            mailboxes: BTreeMap::new(),
+            emails: BTreeMap::new(),
+            blobs: HashMap::new(),
+            identities: vec![("i1".to_owned(), USER.to_owned())],
+            quotas: vec![json!({
+                "id": "q1", "resourceType": "octets", "used": 2048, "hardLimit": 10_000,
+                "scope": "account", "name": "storage", "types": ["Mail"]
+            })],
+            sent: Vec::new(),
+            log: Vec::new(),
+            script: VecDeque::new(),
+            base,
+            counter: 0,
+            clock: 1_700_000_000,
+            state: 0,
+            changes: Vec::new(),
+            snapshots: vec![BTreeMap::new()],
+            pushes: Vec::new(),
+            epoch: 0,
+            streams: 0,
+        };
+        model.add_mailbox("Inbox", None, Some("inbox"));
+        model.add_mailbox("Drafts", None, Some("drafts"));
+        model.add_mailbox("Sent", None, Some("sent"));
+        model.add_mailbox("Archive", None, Some("archive"));
+        model
+    }
+
+    fn next_id(&mut self, prefix: &str) -> String {
+        self.counter += 1;
+        format!("{prefix}{}", self.counter)
+    }
+
+    pub(super) fn add_mailbox(
+        &mut self,
+        name: &str,
+        parent: Option<&str>,
+        role: Option<&str>,
+    ) -> String {
+        let id = self.next_id("mb");
+        self.mailboxes.insert(
+            id.clone(),
+            Mailbox {
+                name: name.to_owned(),
+                parent: parent.map(str::to_owned),
+                role: role.map(str::to_owned),
+                subscribed: true,
+            },
+        );
+        id
+    }
+
+    /// The id of the mailbox called `name`.
+    pub(super) fn mailbox(&self, name: &str) -> String {
+        self.mailboxes
+            .iter()
+            .find(|(_, mailbox)| mailbox.name == name)
+            .map(|(id, _)| id.clone())
+            .unwrap_or_else(|| panic!("no mailbox {name}"))
+    }
+
+    /// Adds `mail` to the mailboxes called `boxes`; its id.
+    pub(super) fn add_email(&mut self, boxes: &[&str], mail: Mail) -> String {
+        self.clock += 60;
+        let id = self.next_id("e");
+        let seq = self.counter;
+        let blob = self.next_id("b");
+        let thread = mail.thread.unwrap_or_else(|| format!("t{seq}"));
+        let email = Email {
+            seq,
+            blob: blob.clone(),
+            thread,
+            mailboxes: boxes.iter().map(|name| self.mailbox(name)).collect(),
+            keywords: mail.keywords.into_iter().collect(),
+            message_id: format!("{seq}@fake.test"),
+            in_reply_to: mail.in_reply_to,
+            references: Vec::new(),
+            subject: mail.subject,
+            from: (None, mail.from),
+            to: mail.to,
+            cc: mail.cc,
+            bcc: Vec::new(),
+            received: mail.received.unwrap_or(self.clock),
+            sent: mail.sent,
+            size: 0,
+            attachment: mail.attachment,
+            body: mail.body,
+        };
+        let raw = email.raw();
+        let mut email = email;
+        email.size = u64::try_from(raw.len()).unwrap_or(0);
+        self.blobs.insert(blob, raw);
+        self.emails.insert(id.clone(), email);
+        self.touch(&id, Kind::Created);
+        id
+    }
+
+    /// Changes email `id` the way a second client would.
+    pub(super) fn edit(&mut self, id: &str, change: impl FnOnce(&mut Email)) {
+        let Some(email) = self.emails.get_mut(id) else {
+            panic!("no email {id}");
+        };
+        change(email);
+        self.touch(id, Kind::Updated);
+    }
+
+    pub(super) fn remove(&mut self, id: &str) {
+        assert!(self.emails.remove(id).is_some(), "no email {id}");
+        self.touch(id, Kind::Destroyed);
+    }
+
+    pub(super) fn email(&self, id: &str) -> &Email {
+        self.emails
+            .get(id)
+            .unwrap_or_else(|| panic!("no email {id}"))
+    }
+
+    /// The ids of the emails in mailbox `name`, newest first.
+    pub(super) fn ids_in(&self, name: &str) -> Vec<String> {
+        let folder = self.mailbox(name);
+        self.sorted(&self.emails, &json!({ "inMailbox": folder }), false)
+            .unwrap_or_default()
+    }
+
+    /// The state number every change moves on.
+    fn touch(&mut self, id: &str, kind: Kind) {
+        self.state += 1;
+        self.changes.push((self.state, id.to_owned(), kind));
+        self.snapshots.push(self.emails.clone());
+    }
+
+    fn email_state(&self) -> String {
+        format!("e{}", self.state)
+    }
+
+    fn query_state(&self) -> String {
+        format!("q{}", self.state)
+    }
+
+    // ---- filters and queries ----
+
+    fn matches(&self, email: &Email, filter: &Value) -> Result<bool, Fault> {
+        let Some(map) = filter.as_object() else {
+            return Ok(true);
+        };
+        if let Some(operator) = map.get("operator").and_then(Value::as_str) {
+            let conditions = map
+                .get("conditions")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut results = Vec::new();
+            for condition in &conditions {
+                results.push(self.matches(email, condition)?);
+            }
+            return Ok(match operator {
+                "AND" => results.iter().all(|r| *r),
+                "OR" => results.iter().any(|r| *r),
+                "NOT" => !results.iter().any(|r| *r),
+                _ => return Err(fault("unsupportedFilter", operator)),
+            });
+        }
+        let contains = |haystack: &str, needle: &Value| {
+            haystack
+                .to_lowercase()
+                .contains(&needle.as_str().unwrap_or_default().to_lowercase())
+        };
+        for (key, value) in map {
+            let ok = match key.as_str() {
+                "inMailbox" => email.mailboxes.contains(value.as_str().unwrap_or_default()),
+                "hasKeyword" => email.keywords.contains(value.as_str().unwrap_or_default()),
+                "notKeyword" => !email.keywords.contains(value.as_str().unwrap_or_default()),
+                "subject" => contains(&email.subject, value),
+                "body" => contains(&email.body, value),
+                "from" => contains(&email.from.1, value),
+                "to" => email.to.iter().any(|a| contains(a, value)),
+                "cc" => email.cc.iter().any(|a| contains(a, value)),
+                "bcc" => email.bcc.iter().any(|a| contains(a, value)),
+                "text" => {
+                    contains(&email.subject, value)
+                        || contains(&email.body, value)
+                        || contains(&email.from.1, value)
+                        || email.to.iter().any(|a| contains(a, value))
+                }
+                "before" => {
+                    email.received
+                        < crate::email::parse_date(value.as_str().unwrap_or_default()).unwrap_or(0)
+                }
+                "after" => {
+                    email.received
+                        >= crate::email::parse_date(value.as_str().unwrap_or_default()).unwrap_or(0)
+                }
+                "hasAttachment" => email.attachment == value.as_bool().unwrap_or(false),
+                other => return Err(fault("unsupportedFilter", other)),
+            };
+            if !ok {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The ids in `emails` matching `filter`, newest first.
+    fn sorted(
+        &self,
+        emails: &BTreeMap<String, Email>,
+        filter: &Value,
+        ascending: bool,
+    ) -> Result<Vec<String>, Fault> {
+        let mut hits = Vec::new();
+        for (id, email) in emails {
+            if self.matches(email, filter)? {
+                hits.push((email.received, email.seq, id.clone()));
+            }
+        }
+        hits.sort();
+        if !ascending {
+            hits.reverse();
+        }
+        Ok(hits.into_iter().map(|(_, _, id)| id).collect())
+    }
+
+    fn ascending(args: &Value) -> Result<bool, Fault> {
+        let Some(sort) = args.get("sort").and_then(Value::as_array) else {
+            return Ok(false);
+        };
+        match sort.first() {
+            None => Ok(false),
+            Some(first) if first["property"] == "receivedAt" => {
+                Ok(first["isAscending"].as_bool().unwrap_or(false))
+            }
+            Some(_) => Err(fault("unsupportedSort", "only receivedAt")),
+        }
+    }
+
+    // ---- methods ----
+
+    fn dispatch(
+        &mut self,
+        using: &[String],
+        name: &str,
+        args: &Value,
+        created: &mut HashMap<String, String>,
+    ) -> Outcome {
+        let needs = match name.split_once('/').map(|(kind, _)| kind) {
+            Some("Email" | "Mailbox") => "urn:ietf:params:jmap:mail",
+            Some("Identity" | "EmailSubmission") => "urn:ietf:params:jmap:submission",
+            Some("Quota") => "urn:ietf:params:jmap:quota",
+            _ => return Err(fault("unknownMethod", name)),
+        };
+        if !using.iter().any(|capability| capability == needs) {
+            return Err(fault(
+                "unknownMethod",
+                &format!("{name} needs {needs} in using"),
+            ));
+        }
+        if args["accountId"] != ACCOUNT {
+            return Err(fault("accountNotFound", "no such account"));
+        }
+        let one = |value: Value| Ok(vec![(name.to_owned(), value)]);
+        match name {
+            "Mailbox/get" => one(self.mailbox_get(args)?),
+            "Mailbox/set" => one(self.mailbox_set(args)?),
+            "Email/get" => one(self.email_get(args)?),
+            "Email/query" => one(self.email_query(args)?),
+            "Email/queryChanges" => one(self.email_query_changes(args)?),
+            "Email/changes" => one(self.email_changes(args)?),
+            "Email/set" => one(self.email_set(args)?),
+            "Email/import" => one(self.email_import(args, created)?),
+            "Identity/get" => one(json!({
+                "accountId": ACCOUNT, "state": "i1", "notFound": [],
+                "list": self.identities.iter().map(|(id, email)| json!({
+                    "id": id, "name": "Ada", "email": email, "mayDelete": false
+                })).collect::<Vec<_>>(),
+            })),
+            "EmailSubmission/set" => self.submission_set(args, created),
+            "Quota/get" => one(json!({
+                "accountId": ACCOUNT, "state": "q", "list": self.quotas, "notFound": [],
+            })),
+            _ => Err(fault("unknownMethod", name)),
+        }
+    }
+
+    fn mailbox_get(&self, args: &Value) -> Result<Value, Fault> {
+        let wanted: Option<Vec<String>> = match args.get("ids") {
+            Some(Value::Array(ids)) => Some(strings(ids)),
+            _ => None,
+        };
+        let mut list = Vec::new();
+        for (id, mailbox) in &self.mailboxes {
+            if wanted.as_ref().is_some_and(|ids| !ids.contains(id)) {
+                continue;
+            }
+            let inside = self.emails.values().filter(|e| e.mailboxes.contains(id));
+            let (total, unread) = inside.fold((0, 0), |(total, unread), email| {
+                (
+                    total + 1,
+                    unread + u32::from(!email.keywords.contains("$seen")),
+                )
+            });
+            list.push(json!({
+                "id": id, "name": mailbox.name, "parentId": mailbox.parent,
+                "role": mailbox.role, "totalEmails": total, "unreadEmails": unread,
+                "isSubscribed": mailbox.subscribed, "sortOrder": 0,
+            }));
+        }
+        Ok(json!({ "accountId": ACCOUNT, "state": "m1", "list": list, "notFound": [] }))
+    }
+
+    fn mailbox_set(&mut self, args: &Value) -> Result<Value, Fault> {
+        let (mut created, mut updated, mut destroyed) = (Map::new(), Map::new(), Vec::new());
+        let (mut not_created, mut not_updated, mut not_destroyed) =
+            (Map::new(), Map::new(), Map::new());
+        if let Some(create) = args["create"].as_object() {
+            for (key, spec) in create {
+                let name = spec["name"].as_str().unwrap_or_default();
+                let parent = spec["parentId"].as_str();
+                if name.is_empty() {
+                    not_created.insert(
+                        key.clone(),
+                        json!({"type": "invalidProperties", "properties": ["name"]}),
+                    );
+                } else if parent.is_some_and(|p| !self.mailboxes.contains_key(p)) {
+                    not_created.insert(
+                        key.clone(),
+                        json!({"type": "invalidProperties", "properties": ["parentId"]}),
+                    );
+                } else {
+                    let id = self.add_mailbox(name, parent, None);
+                    created.insert(
+                        key.clone(),
+                        json!({ "id": id, "totalEmails": 0, "unreadEmails": 0 }),
+                    );
+                }
+            }
+        }
+        if let Some(update) = args["update"].as_object() {
+            for (id, patch) in update {
+                let Some(mailbox) = self.mailboxes.get_mut(id) else {
+                    not_updated.insert(id.clone(), json!({"type": "notFound"}));
+                    continue;
+                };
+                if let Some(name) = patch.get("name").and_then(Value::as_str) {
+                    name.clone_into(&mut mailbox.name);
+                }
+                if let Some(parent) = patch.get("parentId") {
+                    mailbox.parent = parent.as_str().map(str::to_owned);
+                }
+                if let Some(subscribed) = patch.get("isSubscribed").and_then(Value::as_bool) {
+                    mailbox.subscribed = subscribed;
+                }
+                updated.insert(id.clone(), Value::Null);
+            }
+        }
+        let remove_emails = args["onDestroyRemoveEmails"].as_bool().unwrap_or(false);
+        for id in strings(args["destroy"].as_array().map_or(&[], Vec::as_slice)) {
+            if !self.mailboxes.contains_key(&id) {
+                not_destroyed.insert(id, json!({"type": "notFound"}));
+            } else if self
+                .mailboxes
+                .values()
+                .any(|m| m.parent.as_deref() == Some(&id))
+            {
+                not_destroyed.insert(id, json!({"type": "mailboxHasChild"}));
+            } else if !remove_emails && self.emails.values().any(|e| e.mailboxes.contains(&id)) {
+                not_destroyed.insert(id, json!({"type": "mailboxHasEmail"}));
+            } else {
+                let held: Vec<String> = self
+                    .emails
+                    .iter()
+                    .filter(|(_, e)| e.mailboxes.contains(&id))
+                    .map(|(email_id, _)| email_id.clone())
+                    .collect();
+                for email_id in held {
+                    let Some(email) = self.emails.get_mut(&email_id) else {
+                        continue;
+                    };
+                    email.mailboxes.remove(&id);
+                    if email.mailboxes.is_empty() {
+                        self.emails.remove(&email_id);
+                        self.touch(&email_id, Kind::Destroyed);
+                    } else {
+                        self.touch(&email_id, Kind::Updated);
+                    }
+                }
+                self.mailboxes.remove(&id);
+                destroyed.push(id);
+            }
+        }
+        Ok(json!({
+            "accountId": ACCOUNT, "oldState": "m1", "newState": "m2",
+            "created": created, "updated": updated, "destroyed": destroyed,
+            "notCreated": not_created, "notUpdated": not_updated, "notDestroyed": not_destroyed,
+        }))
+    }
+
+    fn email_get(&self, args: &Value) -> Result<Value, Fault> {
+        let ids: Vec<String> = match args.get("ids") {
+            None | Some(Value::Null) => self.emails.keys().cloned().collect(),
+            Some(Value::Array(ids)) => strings(ids),
+            Some(_) => return Err(fault("invalidArguments", "ids")),
+        };
+        if u64::try_from(ids.len()).unwrap_or(u64::MAX) > self.config.max_get {
+            return Err(fault("requestTooLarge", "too many ids"));
+        }
+        let properties = args
+            .get("properties")
+            .and_then(Value::as_array)
+            .map(|p| strings(p));
+        let (mut list, mut not_found) = (Vec::new(), Vec::new());
+        for id in ids {
+            match self.emails.get(&id) {
+                Some(email) => list.push(email.json(&id, properties.as_deref())),
+                None => not_found.push(id),
+            }
+        }
+        Ok(json!({
+            "accountId": ACCOUNT, "state": self.email_state(), "list": list, "notFound": not_found,
+        }))
+    }
+
+    fn email_query(&self, args: &Value) -> Result<Value, Fault> {
+        let filter = args.get("filter").cloned().unwrap_or(Value::Null);
+        let ids = self.sorted(&self.emails, &filter, Self::ascending(args)?)?;
+        let start = match args["anchor"].as_str() {
+            Some(anchor) => {
+                let Some(index) = ids.iter().position(|id| id == anchor) else {
+                    return Err(fault("anchorNotFound", anchor));
+                };
+                let offset = args["anchorOffset"].as_i64().unwrap_or(0);
+                usize::try_from(i64::try_from(index).unwrap_or(0) + offset).unwrap_or(0)
+            }
+            None => usize::try_from(args["position"].as_u64().unwrap_or(0)).unwrap_or(0),
+        };
+        let requested = args["limit"].as_u64().and_then(|l| usize::try_from(l).ok());
+        let capped = match (requested, self.config.max_query_limit) {
+            (Some(asked), Some(cap)) if cap < asked => Some(cap),
+            _ => None,
+        };
+        let take = capped.or(requested).unwrap_or(usize::MAX);
+        let page: Vec<&String> = ids.iter().skip(start).take(take).collect();
+        let mut result = json!({
+            "accountId": ACCOUNT, "queryState": self.query_state(),
+            "canCalculateChanges": self.config.query_changes,
+            "position": start, "ids": page,
+        });
+        if let (Some(cap), Some(map)) = (capped, result.as_object_mut()) {
+            map.insert("limit".into(), json!(cap));
+        }
+        Ok(result)
+    }
+
+    fn email_query_changes(&self, args: &Value) -> Result<Value, Fault> {
+        let since = args["sinceQueryState"]
+            .as_str()
+            .and_then(|s| state_number(s, 'q'));
+        let cannot = || fault("cannotCalculateChanges", "the server cannot");
+        let Some(since) = since.filter(|_| self.config.query_changes) else {
+            return Err(cannot());
+        };
+        let Some(old) = self
+            .snapshots
+            .get(usize::try_from(since).unwrap_or(usize::MAX))
+        else {
+            return Err(cannot());
+        };
+        if since < self.config.min_state {
+            return Err(cannot());
+        }
+        let filter = args.get("filter").cloned().unwrap_or(Value::Null);
+        let ascending = Self::ascending(args)?;
+        let before = self.sorted(old, &filter, ascending)?;
+        let after = self.sorted(&self.emails, &filter, ascending)?;
+        let removed: Vec<&String> = before.iter().filter(|id| !after.contains(id)).collect();
+        let added: Vec<Value> = after
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| !before.contains(id))
+            .map(|(index, id)| json!({ "id": id, "index": index }))
+            .collect();
+        Ok(json!({
+            "accountId": ACCOUNT, "oldQueryState": format!("q{since}"),
+            "newQueryState": self.query_state(), "removed": removed, "added": added,
+        }))
+    }
+
+    fn email_changes(&self, args: &Value) -> Result<Value, Fault> {
+        let since = args["sinceState"]
+            .as_str()
+            .and_then(|s| state_number(s, 'e'));
+        let Some(since) = since.filter(|s| *s <= self.state && *s >= self.config.min_state) else {
+            return Err(fault("cannotCalculateChanges", "unknown or too old state"));
+        };
+        let max = args["maxChanges"]
+            .as_u64()
+            .and_then(|m| usize::try_from(m).ok())
+            .unwrap_or(usize::MAX);
+        let mut order: Vec<String> = Vec::new();
+        let mut kinds: HashMap<String, Vec<Kind>> = HashMap::new();
+        let mut new_state = since;
+        let mut more = false;
+        for (state, id, kind) in self.changes.iter().filter(|(state, _, _)| *state > since) {
+            if !kinds.contains_key(id) {
+                if order.len() >= max {
+                    more = true;
+                    break;
+                }
+                order.push(id.clone());
+            }
+            kinds.entry(id.clone()).or_default().push(*kind);
+            new_state = *state;
+        }
+        let (mut created, mut updated, mut destroyed) = (Vec::new(), Vec::new(), Vec::new());
+        for id in order {
+            let kinds = kinds.remove(&id).unwrap_or_default();
+            if kinds.last() == Some(&Kind::Destroyed) {
+                destroyed.push(id);
+            } else if kinds.first() == Some(&Kind::Created) {
+                created.push(id);
+            } else {
+                updated.push(id);
+            }
+        }
+        Ok(json!({
+            "accountId": ACCOUNT, "oldState": format!("e{since}"), "newState": format!("e{new_state}"),
+            "hasMoreChanges": more, "created": created, "updated": updated, "destroyed": destroyed,
+        }))
+    }
+
+    /// Applies a JMAP patch to email `id`.
+    fn patch(&mut self, id: &str, patch: &Map<String, Value>) -> Result<(), Fault> {
+        let Some(original) = self.emails.get(id) else {
+            return Err(fault("notFound", id));
+        };
+        let mut email = original.clone();
+        let bad = |what: &str| fault("invalidProperties", what);
+        for (key, value) in patch {
+            if key == "keywords" || key == "mailboxIds" {
+                let Some(map) = value.as_object() else {
+                    return Err(bad(key));
+                };
+                let set: BTreeSet<String> = map.keys().cloned().collect();
+                if key == "keywords" {
+                    email.keywords = set;
+                } else {
+                    email.mailboxes = set;
+                }
+            } else if let Some(keyword) = key.strip_prefix("keywords/") {
+                match value {
+                    Value::Null => email.keywords.remove(&unescape(keyword)),
+                    Value::Bool(true) => email.keywords.insert(unescape(keyword)),
+                    _ => return Err(bad(key)),
+                };
+            } else if let Some(mailbox) = key.strip_prefix("mailboxIds/") {
+                let mailbox = unescape(mailbox);
+                if !self.mailboxes.contains_key(&mailbox) {
+                    return Err(bad(key));
+                }
+                match value {
+                    Value::Null => email.mailboxes.remove(&mailbox),
+                    Value::Bool(true) => email.mailboxes.insert(mailbox),
+                    _ => return Err(bad(key)),
+                };
+            } else {
+                return Err(bad(key));
+            }
+        }
+        if email.mailboxes.is_empty() {
+            return Err(bad("mailboxIds"));
+        }
+        if email != *original {
+            self.emails.insert(id.to_owned(), email);
+            self.touch(id, Kind::Updated);
+        }
+        Ok(())
+    }
+
+    fn email_set(&mut self, args: &Value) -> Result<Value, Fault> {
+        let old = self.email_state();
+        let updates = args["update"].as_object().cloned().unwrap_or_default();
+        let destroys = strings(args["destroy"].as_array().map_or(&[], Vec::as_slice));
+        let total = u64::try_from(updates.len() + destroys.len()).unwrap_or(u64::MAX);
+        if total > self.config.max_set {
+            return Err(fault("requestTooLarge", "too many objects"));
+        }
+        let (mut updated, mut not_updated) = (Map::new(), Map::new());
+        for (id, patch) in &updates {
+            let empty = Map::new();
+            match self.patch(id, patch.as_object().unwrap_or(&empty)) {
+                Ok(()) => updated.insert(id.clone(), Value::Null),
+                Err((kind, description)) => not_updated.insert(
+                    id.clone(),
+                    json!({"type": kind, "description": description}),
+                ),
+            };
+        }
+        let (mut destroyed, mut not_destroyed) = (Vec::new(), Map::new());
+        for id in destroys {
+            if self.emails.remove(&id).is_some() {
+                self.touch(&id, Kind::Destroyed);
+                destroyed.push(id);
+            } else {
+                not_destroyed.insert(id, json!({"type": "notFound"}));
+            }
+        }
+        Ok(json!({
+            "accountId": ACCOUNT, "oldState": old, "newState": self.email_state(),
+            "created": null, "updated": updated, "destroyed": destroyed,
+            "notCreated": null, "notUpdated": not_updated, "notDestroyed": not_destroyed,
+        }))
+    }
+
+    fn email_import(
+        &mut self,
+        args: &Value,
+        created: &mut HashMap<String, String>,
+    ) -> Result<Value, Fault> {
+        let old = self.email_state();
+        let (mut done, mut refused) = (Map::new(), Map::new());
+        for (key, spec) in args["emails"].as_object().cloned().unwrap_or_default() {
+            let blob = spec["blobId"].as_str().unwrap_or_default();
+            let Some(raw) = self.blobs.get(blob).cloned() else {
+                refused.insert(key, json!({"type": "blobNotFound", "notFound": [blob]}));
+                continue;
+            };
+            let boxes: BTreeSet<String> = spec["mailboxIds"]
+                .as_object()
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            if boxes.is_empty() || boxes.iter().any(|b| !self.mailboxes.contains_key(b)) {
+                refused.insert(
+                    key,
+                    json!({"type": "invalidProperties", "properties": ["mailboxIds"]}),
+                );
+                continue;
+            }
+            let parsed = parse_raw(&raw);
+            let twin = self.emails.iter().find(|(_, e)| {
+                e.message_id == parsed.message_id && e.mailboxes.iter().any(|m| boxes.contains(m))
+            });
+            if let Some((existing, _)) = twin {
+                refused.insert(
+                    key,
+                    json!({"type": "alreadyExists", "existingId": existing}),
+                );
+                continue;
+            }
+            self.clock += 60;
+            let id = self.next_id("e");
+            let seq = self.counter;
+            let email = Email {
+                seq,
+                blob: blob.to_owned(),
+                thread: format!("t{seq}"),
+                mailboxes: boxes,
+                keywords: spec["keywords"]
+                    .as_object()
+                    .map(|k| k.keys().cloned().collect())
+                    .unwrap_or_default(),
+                message_id: parsed.message_id,
+                in_reply_to: Vec::new(),
+                references: Vec::new(),
+                subject: parsed.subject,
+                from: (None, parsed.from),
+                to: parsed.to,
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                received: self.clock,
+                sent: None,
+                size: u64::try_from(raw.len()).unwrap_or(0),
+                attachment: false,
+                body: parsed.body,
+            };
+            done.insert(
+                key.clone(),
+                json!({ "id": id, "blobId": blob, "threadId": email.thread, "size": email.size }),
+            );
+            created.insert(key, id.clone());
+            self.emails.insert(id.clone(), email);
+            self.touch(&id, Kind::Created);
+        }
+        Ok(json!({
+            "accountId": ACCOUNT, "oldState": old, "newState": self.email_state(),
+            "created": done, "notCreated": refused,
+        }))
+    }
+
+    fn submission_set(&mut self, args: &Value, created: &mut HashMap<String, String>) -> Outcome {
+        let old = self.email_state();
+        let (mut done, mut refused) = (Map::new(), Map::new());
+        let mut submitted: HashMap<String, String> = HashMap::new();
+        for (key, spec) in args["create"].as_object().cloned().unwrap_or_default() {
+            let email_id = match spec["emailId"].as_str() {
+                Some(reference) if reference.starts_with('#') => {
+                    created.get(reference.trim_start_matches('#')).cloned()
+                }
+                other => other.map(str::to_owned),
+            };
+            let identity = self
+                .identities
+                .iter()
+                .find(|(id, _)| spec["identityId"] == id.as_str())
+                .map(|(_, email)| email.clone());
+            let mail_from = spec["envelope"]["mailFrom"]["email"]
+                .as_str()
+                .unwrap_or_default();
+            let recipients: Vec<String> = spec["envelope"]["rcptTo"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r["email"].as_str().map(str::to_owned))
+                .collect();
+            let refusal = if let Some(kind) = self.config.refuse_submission {
+                Some(json!({"type": kind}))
+            } else if identity.is_none() {
+                Some(json!({"type": "invalidProperties", "properties": ["identityId"]}))
+            } else if email_id
+                .as_ref()
+                .is_none_or(|id| !self.emails.contains_key(id))
+            {
+                Some(json!({"type": "invalidProperties", "properties": ["emailId"]}))
+            } else if !identity.as_deref().is_some_and(|i| allows(i, mail_from)) {
+                Some(json!({"type": "forbiddenFrom"}))
+            } else if recipients.is_empty() {
+                Some(json!({"type": "noRecipients"}))
+            } else {
+                None
+            };
+            if let Some(refusal) = refusal {
+                refused.insert(key, refusal);
+                continue;
+            }
+            let Some(email_id) = email_id else { continue };
+            let raw = self
+                .blobs
+                .get(&self.email(&email_id).blob)
+                .cloned()
+                .unwrap_or_default();
+            self.sent.push(Sent {
+                from: mail_from.to_owned(),
+                recipients,
+                raw,
+                email: email_id.clone(),
+            });
+            let id = self.next_id("sub");
+            done.insert(key.clone(), json!({ "id": id, "undoStatus": "final" }));
+            submitted.insert(key, email_id);
+        }
+        let mut out = vec![(
+            "EmailSubmission/set".to_owned(),
+            json!({
+                "accountId": ACCOUNT, "oldState": "u1", "newState": "u2",
+                "created": done, "notCreated": refused,
+            }),
+        )];
+        // RFC 8621 §7.5: the implicit `Email/set` follows under the same call id.
+        let mut updated = Map::new();
+        let mut destroyed = Vec::new();
+        if let Some(patches) = args["onSuccessUpdateEmail"].as_object() {
+            for (key, patch) in patches {
+                let Some(email_id) = submitted.get(key.trim_start_matches('#')).cloned() else {
+                    continue;
+                };
+                if self
+                    .patch(&email_id, patch.as_object().unwrap_or(&Map::new()))
+                    .is_ok()
+                {
+                    updated.insert(email_id, Value::Null);
+                }
+            }
+        }
+        for key in strings(
+            args["onSuccessDestroyEmail"]
+                .as_array()
+                .map_or(&[], Vec::as_slice),
+        ) {
+            if let Some(email_id) = submitted.get(key.trim_start_matches('#')).cloned() {
+                self.emails.remove(&email_id);
+                self.touch(&email_id, Kind::Destroyed);
+                destroyed.push(email_id);
+            }
+        }
+        if !updated.is_empty() || !destroyed.is_empty() {
+            out.push((
+                "Email/set".to_owned(),
+                json!({
+                    "accountId": ACCOUNT, "oldState": old, "newState": self.email_state(),
+                    "updated": updated, "destroyed": destroyed,
+                }),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Runs one API request; the `Response`.
+    fn api(&mut self, body: &[u8]) -> Response {
+        let Ok(request) = serde_json::from_slice::<Value>(body) else {
+            return problem(400, "urn:ietf:params:jmap:error:notJSON");
+        };
+        let Some(calls) = request["methodCalls"].as_array() else {
+            return problem(400, "urn:ietf:params:jmap:error:notRequest");
+        };
+        if u64::try_from(calls.len()).unwrap_or(u64::MAX) > self.config.max_calls {
+            return problem(400, "urn:ietf:params:jmap:error:limit");
+        }
+        let using = strings(request["using"].as_array().map_or(&[], Vec::as_slice));
+        let mut responses: Vec<(String, Value, String)> = Vec::new();
+        let mut created = HashMap::new();
+        for call in calls {
+            let name = call[0].as_str().unwrap_or_default().to_owned();
+            let id = call[2].as_str().unwrap_or_default().to_owned();
+            let outcome = resolve(&call[1], &responses)
+                .and_then(|args| self.dispatch(&using, &name, &args, &mut created));
+            match outcome {
+                Ok(answers) => {
+                    responses.extend(answers.into_iter().map(|(n, v)| (n, v, id.clone())));
+                }
+                Err((kind, description)) => responses.push((
+                    "error".to_owned(),
+                    json!({ "type": kind, "description": description }),
+                    id,
+                )),
+            }
+        }
+        Response::json(
+            200,
+            &json!({
+                "methodResponses": responses.into_iter().map(|(n, v, i)| json!([n, v, i])).collect::<Vec<_>>(),
+                "sessionState": self.config.session_state,
+            }),
+        )
+    }
+
+    fn session(&self) -> Value {
+        let mut mail = json!({ "urn:ietf:params:jmap:mail": {} });
+        if let Some(map) = mail.as_object_mut() {
+            if self.config.submission {
+                let extensions = if self.config.dsn {
+                    json!({ "SIZE": [], "DSN": [] })
+                } else {
+                    json!({ "SIZE": [] })
+                };
+                map.insert(
+                    "urn:ietf:params:jmap:submission".into(),
+                    json!({ "maxDelayedSend": 0, "submissionExtensions": extensions }),
+                );
+            }
+            if self.config.quota {
+                map.insert("urn:ietf:params:jmap:quota".into(), json!({}));
+            }
+        }
+        let mut session = json!({
+            "capabilities": {
+                "urn:ietf:params:jmap:core": {
+                    "maxSizeUpload": self.config.max_upload,
+                    "maxCallsInRequest": self.config.max_calls,
+                    "maxObjectsInGet": self.config.max_get,
+                    "maxObjectsInSet": self.config.max_set,
+                    "maxConcurrentUpload": 4, "maxConcurrentRequests": 4,
+                    "maxSizeRequest": 10_000_000, "collationAlgorithms": [],
+                },
+                "urn:ietf:params:jmap:mail": {},
+            },
+            "accounts": { ACCOUNT: {
+                "name": USER, "isPersonal": true, "isReadOnly": false, "accountCapabilities": mail,
+            } },
+            "primaryAccounts": { "urn:ietf:params:jmap:mail": ACCOUNT },
+            "username": USER,
+            "apiUrl": format!("{}/jmap/api", self.base),
+            "downloadUrl": format!("{}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?type={{type}}", self.base),
+            "uploadUrl": format!("{}/jmap/upload/{{accountId}}/", self.base),
+            "state": self.config.session_state,
+        });
+        if self.config.push {
+            session["eventSourceUrl"] = json!(format!(
+                "{}/jmap/events?types={{types}}&closeafter={{closeafter}}&ping={{ping}}",
+                self.base
+            ));
+        }
+        session
+    }
+}
+
+/// Whether `identity` (an address or `*@domain`) may send as `from`.
+fn allows(identity: &str, from: &str) -> bool {
+    match identity.strip_prefix("*@") {
+        Some(domain) => from
+            .rsplit_once('@')
+            .is_some_and(|(_, d)| d.eq_ignore_ascii_case(domain)),
+        None => identity.eq_ignore_ascii_case(from),
+    }
+}
+
+fn problem(status: u16, kind: &str) -> Response {
+    Response::json(status, &json!({ "type": kind, "status": status }))
+}
+
+fn strings(items: &[Value]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn unescape(token: &str) -> String {
+    token.replace("~1", "/").replace("~0", "~")
+}
+
+fn state_number(text: &str, prefix: char) -> Option<u64> {
+    text.strip_prefix(prefix)?.parse().ok()
+}
+
+/// What a message blob says of itself.
+struct Parsed {
+    subject: String,
+    from: String,
+    to: Vec<String>,
+    message_id: String,
+    body: String,
+}
+
+fn parse_raw(raw: &[u8]) -> Parsed {
+    let text = String::from_utf8_lossy(raw);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let mut parsed = Parsed {
+        subject: String::new(),
+        from: String::new(),
+        to: Vec::new(),
+        message_id: String::new(),
+        body: body.to_owned(),
+    };
+    for line in head.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        let address = |v: &str| {
+            v.split_once('<')
+                .and_then(|(_, rest)| rest.split_once('>'))
+                .map_or(v.to_owned(), |(a, _)| a.to_owned())
+        };
+        match name.to_ascii_lowercase().as_str() {
+            "subject" => value.clone_into(&mut parsed.subject),
+            "from" => parsed.from = address(value),
+            "to" => parsed.to = value.split(',').map(|a| address(a.trim())).collect(),
+            "message-id" => parsed.message_id = value.trim_matches(['<', '>']).to_owned(),
+            _ => {}
+        }
+    }
+    parsed
+}
+
+/// Replaces `#`-prefixed arguments by what they point at (RFC 8620 §3.7).
+fn resolve(args: &Value, responses: &[(String, Value, String)]) -> Result<Value, Fault> {
+    let Some(map) = args.as_object() else {
+        return Ok(args.clone());
+    };
+    let mut out = Map::new();
+    for (key, value) in map {
+        let Some(name) = key.strip_prefix('#') else {
+            out.insert(key.clone(), value.clone());
+            continue;
+        };
+        let reference = |what: &str| fault("invalidResultReference", what);
+        let call = value["resultOf"].as_str().unwrap_or_default();
+        let Some((_, result, _)) = responses
+            .iter()
+            .find(|(method, _, id)| id == call && *method == value["name"])
+        else {
+            return Err(reference("no such call"));
+        };
+        let path = value["path"].as_str().unwrap_or_default();
+        out.insert(
+            name.to_owned(),
+            pointer(result, path).ok_or_else(|| reference(path))?,
+        );
+    }
+    Ok(Value::Object(out))
+}
+
+/// JSON Pointer with the `*` extension of RFC 8620 §3.7.
+fn pointer(value: &Value, path: &str) -> Option<Value> {
+    let mut current = vec![value.clone()];
+    let mut wild = false;
+    for token in path.split('/').skip(1) {
+        let token = unescape(token);
+        let mut next = Vec::new();
+        for item in current {
+            if token == "*" {
+                wild = true;
+                next.extend(item.as_array()?.iter().cloned());
+            } else {
+                next.push(match &item {
+                    Value::Object(map) => map.get(&token)?.clone(),
+                    Value::Array(items) => items.get(token.parse::<usize>().ok()?)?.clone(),
+                    _ => return None,
+                });
+            }
+        }
+        current = next;
+    }
+    if wild {
+        Some(Value::Array(
+            current
+                .into_iter()
+                .flat_map(|item| match item {
+                    Value::Array(items) => items,
+                    other => vec![other],
+                })
+                .collect(),
+        ))
+    } else {
+        current.pop()
+    }
+}
+
+struct Shared {
+    model: Mutex<Model>,
+    changed: Condvar,
+    stop: Arc<AtomicBool>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Model> {
+        self.model
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Writes the pushes that come up to one event stream, until the
+    /// streams are closed (`epoch` moved on) or the server stops.
+    fn stream(&self, stream: &mut TcpStream, epoch: u64, mut next: usize) {
+        loop {
+            let mut model = self.lock();
+            while model.pushes.len() == next
+                && model.epoch == epoch
+                && !self.stop.load(Ordering::SeqCst)
+            {
+                model = match self.changed.wait_timeout(model, Duration::from_millis(100)) {
+                    Ok((guard, _)) => guard,
+                    Err(poisoned) => poisoned.into_inner().0,
+                };
+            }
+            let pending: Vec<String> = model.pushes.get(next..).unwrap_or_default().to_vec();
+            next = model.pushes.len();
+            let done = model.epoch != epoch || self.stop.load(Ordering::SeqCst);
+            drop(model);
+            for chunk in pending {
+                if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
+                    return;
+                }
+            }
+            if done {
+                return;
+            }
+        }
+    }
+}
+
+struct Handle(Arc<Shared>);
+
+impl Handler for Handle {
+    fn handle(&self, request: Request) -> Response {
+        let shared = &self.0;
+        let mut model = shared.lock();
+        let body = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+        model.log.push(Logged {
+            method: request.method.clone(),
+            path: request.path.clone(),
+            query: request.query.clone(),
+            auth: request.header("authorization").map(str::to_owned),
+            content_type: request.header("content-type").map(str::to_owned),
+            length: request.body.len(),
+            body,
+        });
+        if let Some(status) = model.script.pop_front() {
+            return Response::status(status);
+        }
+        if let Some(expected) = &model.config.auth
+            && request.header("authorization") != Some(expected.as_str())
+        {
+            return Response::status(401);
+        }
+        let upload_path = format!("/jmap/upload/{ACCOUNT}/");
+        match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/.well-known/jmap") => Response::Full {
+                status: 301,
+                headers: vec![("Location".into(), "/jmap/session".into())],
+                content_type: "text/plain",
+                body: Vec::new(),
+            },
+            ("GET", "/jmap/session") => Response::json(200, &model.session()),
+            ("POST", "/jmap/api") => model.api(&request.body),
+            ("POST", path) if path == upload_path => {
+                let size = u64::try_from(request.body.len()).unwrap_or(u64::MAX);
+                if size > model.config.max_upload {
+                    return Response::status(413);
+                }
+                let blob = model.next_id("b");
+                model.blobs.insert(blob.clone(), request.body);
+                Response::json(
+                    200,
+                    &json!({ "accountId": ACCOUNT, "blobId": blob, "type": "message/rfc822", "size": size }),
+                )
+            }
+            ("GET", path) if path.starts_with("/jmap/download/") => {
+                let blob = path.split('/').nth(4).unwrap_or_default();
+                match model.blobs.get(blob) {
+                    Some(bytes) => Response::Full {
+                        status: 200,
+                        headers: Vec::new(),
+                        content_type: "application/octet-stream",
+                        body: bytes.clone(),
+                    },
+                    None => Response::status(404),
+                }
+            }
+            ("GET", "/jmap/events") if model.config.push => {
+                let epoch = model.epoch;
+                let next = model.pushes.len();
+                model.streams += 1;
+                shared.changed.notify_all();
+                drop(model);
+                let shared = Arc::clone(shared);
+                Response::Stream(Box::new(move |stream| shared.stream(stream, epoch, next)))
+            }
+            _ => Response::status(404),
+        }
+    }
+}
+
+/// A running fake server; dropping it stops it.
+pub(super) struct Fake {
+    shared: Arc<Shared>,
+    base: String,
+}
+
+impl Fake {
+    pub(super) fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Shared {
+            model: Mutex::new(Model::new(base.clone())),
+            changed: Condvar::new(),
+            stop: Arc::clone(&stop),
+        });
+        serve(listener, stop, Arc::new(Handle(Arc::clone(&shared))));
+        Self { shared, base }
+    }
+
+    /// The URL a client is given: the session resource.
+    pub(super) fn session_url(&self) -> String {
+        format!("{}/jmap/session", self.base)
+    }
+
+    /// `http://host:port`, as a bare server address.
+    pub(super) fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// Reads or changes the server's data.
+    pub(super) fn with<R>(&self, work: impl FnOnce(&mut Model) -> R) -> R {
+        work(&mut self.shared.lock())
+    }
+
+    /// Every request so far.
+    pub(super) fn requests(&self) -> Vec<Logged> {
+        self.with(|model| model.log.clone())
+    }
+
+    /// The API requests so far.
+    pub(super) fn api_requests(&self) -> Vec<Logged> {
+        self.requests()
+            .into_iter()
+            .filter(|r| r.path == "/jmap/api")
+            .collect()
+    }
+
+    /// Forgets the requests so far.
+    pub(super) fn clear_log(&self) {
+        self.with(|model| model.log.clear());
+    }
+
+    /// Sends `text` to every open event stream.
+    pub(super) fn push_raw(&self, text: &str) {
+        self.with(|model| model.pushes.push(text.to_owned()));
+        self.shared.changed.notify_all();
+    }
+
+    /// A `StateChange` event for `account`.
+    pub(super) fn push_state(&self, account: &str) {
+        let state = self.with(|model| model.email_state());
+        self.push_raw(&format!(
+            "event: state\ndata: {{\"@type\":\"StateChange\",\"changed\":{{\"{account}\":{{\"Email\":\"{state}\"}}}}}}\n\n"
+        ));
+    }
+
+    /// A keep-alive event.
+    pub(super) fn push_ping(&self) {
+        self.push_raw("event: ping\ndata: {\"interval\": 60}\n\n");
+    }
+
+    /// Ends every open event stream.
+    pub(super) fn close_streams(&self) {
+        self.with(|model| model.epoch += 1);
+        self.shared.changed.notify_all();
+    }
+
+    /// Blocks until `count` event streams have been opened in all.
+    pub(super) fn await_streams(&self, count: usize) {
+        let mut model = self.shared.lock();
+        while model.streams < count {
+            let (guard, result) = self
+                .shared
+                .changed
+                .wait_timeout(model, Duration::from_secs(10))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            model = guard;
+            assert!(!result.timed_out(), "no event stream was opened");
+        }
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.changed.notify_all();
+        // Wakes the accept loop so that it sees the flag.
+        drop(TcpStream::connect(self.base.trim_start_matches("http://")));
+    }
+}
+
+impl Model {
+    /// The server forgets its change history: states older than now can
+    /// no longer be calculated from.
+    pub(super) fn forget_history(&mut self) {
+        self.config.min_state = self.state;
+    }
+}

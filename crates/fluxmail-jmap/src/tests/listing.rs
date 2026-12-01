@@ -1,0 +1,397 @@
+//! Folders, listings, older messages, search and chunking.
+
+use fluxmail_engine::RemoteErrorKind;
+use fluxmail_proto::{MailboxRole, SearchCriteria};
+use serde_json::json;
+
+use super::fake::{Fake, Mail, USER};
+use super::{connect, inbox, seed, subjects};
+
+#[test]
+fn folders_carry_roles_counts_parents_and_subscriptions() {
+    let fake = Fake::start();
+    let (work, archive) = fake.with(|model| {
+        model.add_email(&["Inbox"], Mail::new("a").seen());
+        model.add_email(&["Inbox"], Mail::new("b"));
+        model.add_email(&["Inbox"], Mail::new("c"));
+        let inbox = model.mailbox("Inbox");
+        let work = model.add_mailbox("Work", Some(&inbox), None);
+        let archive = model.mailbox("Archive");
+        model.mailboxes.get_mut(&archive).unwrap().subscribed = false;
+        (work, archive)
+    });
+    let mut session = connect(&fake);
+    fake.clear_log();
+    let folders = session.folders().unwrap();
+    assert_eq!(fake.api_requests().len(), 1);
+
+    let find = |name: &str| folders.iter().find(|f| f.name == name).unwrap();
+    let inbox_folder = find("Inbox");
+    assert_eq!(inbox_folder.role, Some(MailboxRole::Inbox));
+    assert_eq!((inbox_folder.total, inbox_folder.unread), (3, 2));
+    assert_eq!(inbox_folder.parent, None);
+    assert!(inbox_folder.subscribed);
+    assert_eq!(find("Drafts").role, Some(MailboxRole::Drafts));
+    assert_eq!(find("Sent").role, Some(MailboxRole::Sent));
+    assert_eq!(find("Archive").id, archive);
+    assert_eq!(find("Archive").role, Some(MailboxRole::Archive));
+    assert!(!find("Archive").subscribed);
+    assert_eq!(find("Work").id, work);
+    assert_eq!(
+        find("Work").parent.as_deref(),
+        Some(inbox_folder.id.as_str())
+    );
+    assert_eq!(find("Work").role, None);
+}
+
+#[test]
+fn the_first_listing_is_the_newest_few_in_one_request() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 5);
+    let mut session = connect(&fake);
+    fake.clear_log();
+    let delta = session.changes(&inbox(&fake), None, 3).unwrap();
+
+    assert_eq!(subjects(&delta.upserted), ["m5", "m4", "m3"]);
+    assert_eq!(delta.upserted[0].id, ids[4]);
+    assert!(delta.removed.is_empty() && !delta.more && !delta.reset);
+    assert!(!delta.state.is_empty());
+
+    let requests = fake.api_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].methods(),
+        ["Email/get", "Email/query", "Email/get"]
+    );
+    let calls = requests[0].calls();
+    // The state is read first, then the query, then the emails by back reference.
+    assert_eq!(calls[0].1["ids"], json!([]));
+    assert_eq!(calls[1].1["filter"], json!({"inMailbox": inbox(&fake)}));
+    assert_eq!(
+        calls[1].1["sort"],
+        json!([{"property": "receivedAt", "isAscending": false}])
+    );
+    assert_eq!(calls[1].1["limit"], 3);
+    assert_eq!(
+        calls[2].1["#ids"],
+        json!({"resultOf": "c1", "name": "Email/query", "path": "/ids"})
+    );
+    let properties = calls[2].1["properties"].to_string();
+    for wanted in [
+        "threadId",
+        "keywords",
+        "messageId",
+        "inReplyTo",
+        "references",
+        "hasAttachment",
+        "preview",
+        "size",
+        "receivedAt",
+        "sentAt",
+        "blobId",
+    ] {
+        assert!(
+            properties.contains(wanted),
+            "{wanted} missing from {properties}"
+        );
+    }
+}
+
+#[test]
+fn a_listed_message_carries_everything_the_engine_stores() {
+    let fake = Fake::start();
+    let (first, reply) = fake.with(|model| {
+        let first = model.add_email(&["Inbox"], Mail::new("Question").at(1_700_000_100));
+        let thread = model.email(&first).thread.clone();
+        let message_id = model.email(&first).message_id.clone();
+        let reply = model.add_email(
+            &["Inbox", "Archive"],
+            Mail::new("Re: Question")
+                .from("carol@example.net")
+                .cc("dave@example.net")
+                .at(1_700_000_200)
+                .sent_at(1_700_000_150)
+                .seen()
+                .keyword("$Flagged")
+                .keyword("$Answered")
+                .keyword("project-x")
+                .attachment()
+                .body("Thanks, see attached.")
+                .reply_to(&message_id, &thread),
+        );
+        (first, reply)
+    });
+    let mut session = connect(&fake);
+    let delta = session.changes(&inbox(&fake), None, 10).unwrap();
+    let item = &delta.upserted[0];
+    let (message_id, thread, archive) = fake.with(|model| {
+        (
+            model.email(&reply).message_id.clone(),
+            model.email(&first).thread.clone(),
+            model.mailbox("Archive"),
+        )
+    });
+
+    assert_eq!(item.id, reply);
+    let mut folders = item.folders.clone();
+    folders.sort();
+    let mut expected = vec![inbox(&fake), archive];
+    expected.sort();
+    assert_eq!(folders, expected);
+    assert_eq!(item.thread.as_deref(), Some(thread.as_str()));
+    assert_eq!(item.message_id.as_deref(), Some(message_id.as_str()));
+    assert_eq!(
+        item.in_reply_to,
+        [format!("{}@fake.test", fake.with(|m| m.email(&first).seq))]
+    );
+    assert_eq!(item.subject, "Re: Question");
+    assert_eq!(item.from.as_ref().unwrap().address, "carol@example.net");
+    assert_eq!(item.to[0].address, USER);
+    assert_eq!(item.cc[0].address, "dave@example.net");
+    // The Date header wins over the arrival time.
+    assert_eq!(item.date, 1_700_000_150);
+    assert!(item.size > 0);
+    assert!(item.flags.seen && item.flags.flagged && item.flags.answered);
+    assert!(!item.flags.draft && !item.flags.forwarded);
+    assert_eq!(item.keywords, ["project-x"]);
+    assert!(item.has_attachments);
+    assert_eq!(item.preview.as_deref(), Some("Thanks, see attached."));
+    // Without a Date header the arrival time stands in.
+    assert_eq!(delta.upserted[1].date, 1_700_000_100);
+}
+
+#[test]
+fn older_messages_follow_an_anchor_in_one_request() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 6);
+    let mut session = connect(&fake);
+    let delta = session.changes(&inbox(&fake), None, 2).unwrap();
+    assert_eq!(subjects(&delta.upserted), ["m6", "m5"]);
+
+    fake.clear_log();
+    let older = session.older(&inbox(&fake), &ids[4], 3).unwrap();
+    assert_eq!(subjects(&older), ["m4", "m3", "m2"]);
+    assert_eq!(fake.api_requests().len(), 1);
+    let args = &fake.api_requests()[0].calls()[0].1;
+    assert_eq!(args["anchor"], ids[4].as_str());
+    assert_eq!(args["anchorOffset"], 1);
+
+    let last = session.older(&inbox(&fake), &ids[0], 3).unwrap();
+    assert!(last.is_empty());
+    let rest = session.older(&inbox(&fake), &ids[2], 10).unwrap();
+    assert_eq!(subjects(&rest), ["m2", "m1"]);
+}
+
+#[test]
+fn an_anchor_that_left_the_folder_still_orders_by_arrival() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 5);
+    let mut session = connect(&fake);
+    let archive = fake.with(|model| model.mailbox("Archive"));
+    let inbox_id = inbox(&fake);
+    fake.with(|model| {
+        let (inbox_id, archive) = (inbox_id.clone(), archive.clone());
+        model.edit(&ids[3], |email| {
+            email.mailboxes.remove(&inbox_id);
+            email.mailboxes.insert(archive);
+        });
+    });
+    let older = session.older(&inbox_id, &ids[3], 2).unwrap();
+    assert_eq!(subjects(&older), ["m3", "m2"]);
+}
+
+#[test]
+fn an_anchor_that_is_gone_for_good_is_an_error() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 3);
+    let mut session = connect(&fake);
+    fake.with(|model| model.remove(&ids[2]));
+    let error = session.older(&inbox(&fake), &ids[2], 2).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(error.message.contains("gone"), "{}", error.message);
+}
+
+#[test]
+fn search_turns_criteria_into_a_filter() {
+    let fake = Fake::start();
+    fake.with(|model| {
+        model.add_email(
+            &["Inbox"],
+            Mail::new("Invoice March")
+                .from("alice@shop.test")
+                .at(1_700_000_100),
+        );
+        model.add_email(
+            &["Inbox"],
+            Mail::new("Lunch")
+                .from("alice@friends.test")
+                .seen()
+                .attachment()
+                .at(1_700_000_200),
+        );
+        model.add_email(
+            &["Archive"],
+            Mail::new("Invoice April")
+                .from("bob@shop.test")
+                .keyword("$flagged")
+                .at(1_700_000_300),
+        );
+        model.add_email(
+            &["Inbox"],
+            Mail::new("Cc'd").cc("zed@copy.test").at(1_700_000_400),
+        );
+    });
+    let mut session = connect(&fake);
+    let inbox_id = inbox(&fake);
+    let run = |session: &mut Box<dyn fluxmail_engine::StoreSession>,
+               folder: Option<&str>,
+               criteria: SearchCriteria,
+               limit: u32| {
+        let hits = session.search(folder, &criteria, limit).unwrap();
+        hits.iter().map(|i| i.subject.clone()).collect::<Vec<_>>()
+    };
+
+    let text = SearchCriteria {
+        text: Some("invoice".into()),
+        ..SearchCriteria::default()
+    };
+    assert_eq!(
+        run(&mut session, None, text.clone(), 10),
+        ["Invoice April", "Invoice March"]
+    );
+    assert_eq!(
+        run(&mut session, Some(&inbox_id), text, 10),
+        ["Invoice March"]
+    );
+
+    let from = SearchCriteria {
+        from: Some("alice".into()),
+        ..SearchCriteria::default()
+    };
+    assert_eq!(
+        run(&mut session, None, from.clone(), 10),
+        ["Lunch", "Invoice March"]
+    );
+    assert_eq!(run(&mut session, None, from, 1), ["Lunch"]);
+
+    let unread = SearchCriteria {
+        unread: Some(true),
+        ..SearchCriteria::default()
+    };
+    assert_eq!(
+        run(&mut session, Some(&inbox_id), unread, 10),
+        ["Cc'd", "Invoice March"]
+    );
+    let read = SearchCriteria {
+        unread: Some(false),
+        ..SearchCriteria::default()
+    };
+    assert_eq!(run(&mut session, None, read, 10), ["Lunch"]);
+
+    let flagged = SearchCriteria {
+        flagged: Some(true),
+        ..SearchCriteria::default()
+    };
+    assert_eq!(run(&mut session, None, flagged, 10), ["Invoice April"]);
+    let attached = SearchCriteria {
+        has_attachments: Some(true),
+        ..SearchCriteria::default()
+    };
+    assert_eq!(run(&mut session, None, attached, 10), ["Lunch"]);
+
+    // Any recipient: To, Cc or Bcc.
+    let to = SearchCriteria {
+        to: Some("zed@copy".into()),
+        ..SearchCriteria::default()
+    };
+    assert_eq!(run(&mut session, None, to, 10), ["Cc'd"]);
+    let window = SearchCriteria {
+        since: Some(1_700_000_150),
+        before: Some(1_700_000_350),
+        ..SearchCriteria::default()
+    };
+    assert_eq!(
+        run(&mut session, None, window, 10),
+        ["Invoice April", "Lunch"]
+    );
+    let subject = SearchCriteria {
+        subject: Some("lunch".into()),
+        ..SearchCriteria::default()
+    };
+    assert_eq!(run(&mut session, None, subject, 10), ["Lunch"]);
+    let body = SearchCriteria {
+        body: Some("body of cc".into()),
+        ..SearchCriteria::default()
+    };
+    assert_eq!(run(&mut session, None, body, 10), ["Cc'd"]);
+    let keyword = SearchCriteria {
+        keyword: Some("$FLAGGED".into()),
+        ..SearchCriteria::default()
+    };
+    assert_eq!(run(&mut session, None, keyword, 10), ["Invoice April"]);
+}
+
+#[test]
+fn a_long_listing_is_fetched_in_chunks_the_server_allows() {
+    let fake = Fake::start();
+    seed(&fake, 8);
+    fake.with(|model| model.config.max_get = 3);
+    let mut session = connect(&fake);
+    fake.clear_log();
+    let delta = session.changes(&inbox(&fake), None, 8).unwrap();
+    assert_eq!(
+        subjects(&delta.upserted),
+        ["m8", "m7", "m6", "m5", "m4", "m3", "m2", "m1"]
+    );
+
+    // The ids come first; the three gets that follow share one request.
+    let requests = fake.api_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].methods(), ["Email/get", "Email/query"]);
+    assert_eq!(
+        requests[1].methods(),
+        ["Email/get", "Email/get", "Email/get"]
+    );
+    for (_, args) in requests[1].calls() {
+        assert!(args["ids"].as_array().unwrap().len() <= 3);
+    }
+}
+
+#[test]
+fn chunks_are_spread_over_requests_when_calls_are_limited() {
+    let fake = Fake::start();
+    seed(&fake, 8);
+    fake.with(|model| {
+        model.config.max_get = 3;
+        model.config.max_calls = 2;
+    });
+    let mut session = connect(&fake);
+    fake.clear_log();
+    let delta = session.changes(&inbox(&fake), None, 8).unwrap();
+    assert_eq!(delta.upserted.len(), 8);
+    let sizes: Vec<usize> = fake
+        .api_requests()
+        .iter()
+        .map(|r| r.methods().len())
+        .collect();
+    assert_eq!(sizes, [2, 2, 1]);
+}
+
+#[test]
+fn a_server_that_caps_query_limits_is_paged() {
+    let fake = Fake::start();
+    seed(&fake, 10);
+    fake.with(|model| model.config.max_query_limit = Some(4));
+    let mut session = connect(&fake);
+    fake.clear_log();
+    let delta = session.changes(&inbox(&fake), None, 10).unwrap();
+    assert_eq!(
+        subjects(&delta.upserted),
+        ["m10", "m9", "m8", "m7", "m6", "m5", "m4", "m3", "m2", "m1"]
+    );
+    assert_eq!(fake.api_requests().len(), 3);
+    // Later pages start after the last id of the page before.
+    let second = &fake.api_requests()[1].calls()[0].1;
+    assert_eq!(second["anchorOffset"], 1);
+    assert_eq!(second["limit"], 6);
+}

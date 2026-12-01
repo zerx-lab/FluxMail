@@ -1,0 +1,24 @@
+[package]
+name = "fluxmail-jmap"
+description = "JMAP (RFC 8620, 8621) client for FluxMail's mail engine: mail over HTTPS with push, quotas and native submission"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# No `nsh-*` dependency, no async runtime and no C TLS stack: `ureq` runs on
+# rustls with the `ring` provider (see `fluxmail-autoconfig`), so the crate
+# cross-builds to iOS and Android. `gzip` is pure Rust (`miniz_oxide`) and
+# shrinks `Email/get` answers several times over. `raw_value` lets a method
+# response be parsed straight into its typed form, without an intermediate
+# `Value` tree.
+[dependencies]
+fluxmail-engine.workspace = true
+fluxmail-proto.workspace = true
+base64.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+ureq = { workspace = true, features = ["gzip"] }
+
+[lints]
+workspace = true

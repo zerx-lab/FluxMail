@@ -1,0 +1,286 @@
+//! Flags, moves, copies, deletions and folder management.
+
+use std::collections::BTreeSet;
+
+use fluxmail_engine::{RemoteErrorKind, StoreSession};
+use fluxmail_proto::MessageFlags;
+use serde_json::json;
+
+use super::fake::{Fake, Mail};
+use super::{connect, inbox, seed};
+
+fn set(items: &[&str]) -> BTreeSet<String> {
+    items.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn keywords(fake: &Fake, id: &str) -> BTreeSet<String> {
+    fake.with(|model| model.email(id).keywords.clone())
+}
+
+fn mailboxes(fake: &Fake, id: &str) -> BTreeSet<String> {
+    fake.with(|model| model.email(id).mailboxes.clone())
+}
+
+#[test]
+fn flags_become_keywords_in_one_request() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 3);
+    fake.with(|model| {
+        model.edit(&ids[1], |email| {
+            email.keywords = ["$seen".to_owned(), "$draft".to_owned()].into();
+        });
+    });
+    let mut session = connect(&fake);
+    fake.clear_log();
+    let flagged = MessageFlags {
+        seen: true,
+        flagged: true,
+        ..MessageFlags::default()
+    };
+    session
+        .set_flags(&[
+            (ids[0].clone(), flagged, vec!["label-a".to_owned()]),
+            (ids[1].clone(), MessageFlags::default(), Vec::new()),
+        ])
+        .unwrap();
+
+    assert_eq!(
+        keywords(&fake, &ids[0]),
+        set(&["$seen", "$flagged", "label-a"])
+    );
+    // What the engine does not name is cleared: the set is exact.
+    assert_eq!(keywords(&fake, &ids[1]), set(&[]));
+    assert_eq!(keywords(&fake, &ids[2]), set(&[]));
+    let requests = fake.api_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].methods(), ["Email/set"]);
+    assert_eq!(
+        requests[0].calls()[0].1["update"][&ids[0]],
+        json!({"keywords": {"$seen": true, "$flagged": true, "label-a": true}})
+    );
+}
+
+#[test]
+fn every_system_flag_has_its_keyword() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 1);
+    let mut session = connect(&fake);
+    let all = MessageFlags {
+        seen: true,
+        flagged: true,
+        answered: true,
+        draft: true,
+        forwarded: true,
+    };
+    session
+        .set_flags(&[(ids[0].clone(), all, Vec::new())])
+        .unwrap();
+    assert_eq!(
+        keywords(&fake, &ids[0]),
+        set(&["$seen", "$flagged", "$answered", "$draft", "$forwarded"])
+    );
+    let delta = session.changes(&inbox(&fake), None, 10).unwrap();
+    assert_eq!(delta.upserted[0].flags, all);
+    assert!(delta.upserted[0].keywords.is_empty());
+}
+
+#[test]
+fn updates_are_chunked_by_the_servers_limits() {
+    for (max_calls, requests) in [(16, 1), (2, 2)] {
+        let fake = Fake::start();
+        fake.with(|model| {
+            model.config.max_set = 2;
+            model.config.max_calls = max_calls;
+        });
+        let ids = seed(&fake, 5);
+        let mut session = connect(&fake);
+        fake.clear_log();
+        let flags = MessageFlags {
+            seen: true,
+            ..MessageFlags::default()
+        };
+        let changes: Vec<_> = ids
+            .iter()
+            .map(|id| (id.clone(), flags, Vec::new()))
+            .collect();
+        session.set_flags(&changes).unwrap();
+        assert!(ids.iter().all(|id| keywords(&fake, id) == set(&["$seen"])));
+        assert_eq!(fake.api_requests().len(), requests, "max_calls {max_calls}");
+        let calls: usize = fake.api_requests().iter().map(|r| r.methods().len()).sum();
+        assert_eq!(calls, 3);
+    }
+}
+
+#[test]
+fn a_message_that_is_gone_does_not_stop_the_others() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 1);
+    let mut session = connect(&fake);
+    let flags = MessageFlags {
+        flagged: true,
+        ..MessageFlags::default()
+    };
+    session
+        .set_flags(&[
+            ("gone".to_owned(), flags, Vec::new()),
+            (ids[0].clone(), flags, Vec::new()),
+        ])
+        .unwrap();
+    assert_eq!(keywords(&fake, &ids[0]), set(&["$flagged"]));
+}
+
+#[test]
+fn moving_swaps_mailboxes_and_keeps_ids() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 3);
+    let mut session = connect(&fake);
+    let (inbox_id, archive) = (inbox(&fake), fake.with(|m| m.mailbox("Archive")));
+    fake.clear_log();
+    let moved = session
+        .move_items(&[ids[0].clone(), ids[1].clone()], &inbox_id, &archive)
+        .unwrap();
+    assert_eq!(
+        moved,
+        [
+            (ids[0].clone(), ids[0].clone()),
+            (ids[1].clone(), ids[1].clone())
+        ]
+    );
+    assert_eq!(mailboxes(&fake, &ids[0]), set(&[&archive]));
+    assert_eq!(mailboxes(&fake, &ids[2]), set(&[&inbox_id]));
+    assert_eq!(fake.api_requests().len(), 1);
+    assert_eq!(
+        fake.api_requests()[0].calls()[0].1["update"][&ids[0]],
+        json!({
+            format!("mailboxIds/{inbox_id}"): null,
+            format!("mailboxIds/{archive}"): true,
+        })
+    );
+
+    // A message that is gone is left out of the answer.
+    let moved = session
+        .move_items(&[ids[2].clone(), "gone".to_owned()], &inbox_id, &archive)
+        .unwrap();
+    assert_eq!(moved, [(ids[2].clone(), ids[2].clone())]);
+
+    // Moving to where it is needs no request.
+    fake.clear_log();
+    let same = session
+        .move_items(&[ids[2].clone()], &archive, &archive)
+        .unwrap();
+    assert_eq!(same, [(ids[2].clone(), ids[2].clone())]);
+    assert!(fake.requests().is_empty());
+}
+
+#[test]
+fn copying_adds_a_mailbox() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 2);
+    let mut session = connect(&fake);
+    let (inbox_id, archive) = (inbox(&fake), fake.with(|m| m.mailbox("Archive")));
+    let copied = session.copy_items(&[ids[0].clone()], &archive).unwrap();
+    assert_eq!(copied, [(ids[0].clone(), ids[0].clone())]);
+    assert_eq!(mailboxes(&fake, &ids[0]), set(&[&inbox_id, &archive]));
+    assert_eq!(mailboxes(&fake, &ids[1]), set(&[&inbox_id]));
+}
+
+#[test]
+fn destroying_forgives_what_is_gone_and_chunks() {
+    let fake = Fake::start();
+    fake.with(|model| model.config.max_set = 2);
+    let ids = seed(&fake, 5);
+    let mut session = connect(&fake);
+    fake.clear_log();
+    let mut doomed = ids[..4].to_vec();
+    doomed.push("gone".to_owned());
+    session.destroy(&doomed).unwrap();
+    assert_eq!(
+        fake.with(|model| model.emails.keys().cloned().collect::<Vec<_>>()),
+        [ids[4].clone()]
+    );
+    assert_eq!(fake.api_requests().len(), 1);
+    assert_eq!(fake.api_requests()[0].methods(), ["Email/set"; 3]);
+}
+
+#[test]
+fn folders_are_created_renamed_moved_and_subscribed() {
+    let fake = Fake::start();
+    let mut session = connect(&fake);
+    let projects = session.create_folder(None, "Projects").unwrap();
+    let child = session.create_folder(Some(&projects), "2026").unwrap();
+    let find = |session: &mut Box<dyn StoreSession>, id: &str| {
+        session
+            .folders()
+            .unwrap()
+            .into_iter()
+            .find(|f| f.id == id)
+            .unwrap()
+    };
+    let created = find(&mut session, &child);
+    assert_eq!(
+        (created.name.as_str(), created.parent.as_deref()),
+        ("2026", Some(projects.as_str()))
+    );
+    assert!(find(&mut session, &projects).subscribed);
+
+    session.rename_folder(&child, None, "Old").unwrap();
+    let renamed = find(&mut session, &child);
+    assert_eq!(
+        (renamed.name.as_str(), renamed.parent.clone()),
+        ("Old", None)
+    );
+
+    session.set_subscribed(&child, false).unwrap();
+    assert!(!find(&mut session, &child).subscribed);
+    session.set_subscribed(&child, true).unwrap();
+    assert!(find(&mut session, &child).subscribed);
+
+    let error = session.create_folder(None, "").unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    let error = session
+        .create_folder(Some("no-parent"), "Orphan")
+        .unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(error.message.contains("Orphan"), "{}", error.message);
+}
+
+#[test]
+fn deleting_a_folder_takes_the_messages_only_it_holds() {
+    let fake = Fake::start();
+    let mut session = connect(&fake);
+    let work = session.create_folder(None, "Work").unwrap();
+    let (only_work, shared) = fake.with(|model| {
+        let work_id = model.mailbox("Work");
+        let only = model.add_email(&["Archive"], Mail::new("only in work"));
+        model.edit(&only, |e| e.mailboxes = [work_id.clone()].into());
+        let shared = model.add_email(&["Inbox"], Mail::new("shared"));
+        model.edit(&shared, |e| {
+            e.mailboxes.insert(work_id);
+        });
+        (only, shared)
+    });
+    fake.clear_log();
+    session.delete_folder(&work).unwrap();
+
+    assert!(fake.with(|model| !model.mailboxes.contains_key(&work)));
+    assert!(fake.with(|model| !model.emails.contains_key(&only_work)));
+    assert_eq!(mailboxes(&fake, &shared), set(&[&inbox(&fake)]));
+    let args = &fake.api_requests()[0].calls()[0].1;
+    assert_eq!(args["onDestroyRemoveEmails"], true);
+    assert_eq!(args["destroy"], json!([work]));
+}
+
+#[test]
+fn a_folder_with_subfolders_cannot_be_deleted() {
+    let fake = Fake::start();
+    let mut session = connect(&fake);
+    let parent = session.create_folder(None, "Parent").unwrap();
+    session.create_folder(Some(&parent), "Child").unwrap();
+    let error = session.delete_folder(&parent).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(
+        error.message.contains("mailboxHasChild"),
+        "{}",
+        error.message
+    );
+}

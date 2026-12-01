@@ -1,0 +1,519 @@
+//! Reading: folders, listings, deltas, search, bodies and quotas.
+
+use std::collections::{HashMap, HashSet};
+
+use fluxmail_engine::{Delta, RemoteError, RemoteFolder, RemoteItem};
+use fluxmail_proto::{Quota, QuotaResource, SearchCriteria};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::api::ChangesResult;
+use crate::api::{Batch, CallError, GetResult, QueryChangesResult, QueryResult, protocol};
+use crate::client::JmapSession;
+use crate::email::{EmailDoc, LIST_PROPERTIES, MAILBOX_PROPERTIES, MailboxDoc, QuotaDoc};
+use crate::email::{format_utc, parse_date};
+use crate::filter::{email_filter, sort};
+use crate::session::expand;
+use crate::state::DeltaState;
+
+/// What a query-and-get returned.
+struct Listing {
+    items: Vec<RemoteItem>,
+    /// The email state before the query ran, when asked for.
+    email_state: Option<String>,
+    /// The query's state and whether the server can calculate its changes.
+    query_state: String,
+    can_calculate_changes: bool,
+}
+
+/// Why a listing is not there.
+enum ListError {
+    /// The anchor email is not in the query's results (`anchorNotFound`).
+    AnchorNotFound,
+    Remote(RemoteError),
+}
+
+impl From<RemoteError> for ListError {
+    fn from(error: RemoteError) -> Self {
+        Self::Remote(error)
+    }
+}
+
+impl ListError {
+    fn into_remote(self, anchor_gone: &str) -> RemoteError {
+        match self {
+            Self::AnchorNotFound => protocol(anchor_gone),
+            Self::Remote(error) => error,
+        }
+    }
+}
+
+fn usize_of(value: u32) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+impl JmapSession {
+    /// Every mailbox of the account.
+    pub(crate) fn list_folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError> {
+        let account = self.account();
+        let mut batch = Batch::new();
+        let get = batch.call(
+            "Mailbox/get",
+            &account,
+            json!({ "ids": null, "properties": MAILBOX_PROPERTIES }),
+        );
+        let reply = self.run(&batch)?;
+        let got: GetResult<MailboxDoc> = reply.require(&get)?;
+        Ok(got.list.into_iter().map(MailboxDoc::into_folder).collect())
+    }
+
+    /// The newest `limit` emails matching `filter` (older than `anchor`
+    /// when given), with their listing properties, newest first. `limit`
+    /// is paged by the server's limits: one request when it fits.
+    fn list(
+        &mut self,
+        filter: &Value,
+        anchor: Option<&str>,
+        limit: usize,
+        want_state: bool,
+    ) -> Result<Listing, ListError> {
+        let account = self.account();
+        let chunk = self.chunk();
+        let limit = limit.max(1);
+        let mut listing = Listing {
+            items: Vec::new(),
+            email_state: None,
+            query_state: String::new(),
+            can_calculate_changes: false,
+        };
+        let mut anchor = anchor.map(str::to_owned);
+        let mut first = true;
+        while listing.items.len() < limit {
+            let remaining = limit - listing.items.len();
+            let mut batch = Batch::new();
+            // The email state is read before the query: a change that lands
+            // in between shows up in both, never in neither.
+            let state_call = (first && want_state).then(|| {
+                batch.call(
+                    "Email/get",
+                    &account,
+                    json!({ "ids": [], "properties": ["id"] }),
+                )
+            });
+            let query = batch.call(
+                "Email/query",
+                &account,
+                query_args(filter, anchor.as_deref(), remaining),
+            );
+            // Few enough ids to fetch them in the same request.
+            let inline = (remaining <= chunk).then(|| {
+                batch.call(
+                    "Email/get",
+                    &account,
+                    json!({
+                        "#ids": query.reference("/ids"),
+                        "properties": LIST_PROPERTIES,
+                    }),
+                )
+            });
+            let reply = self.run(&batch)?;
+            let page: QueryResult = match reply.get(&query) {
+                Ok(page) => page,
+                Err(error) if error.is("anchorNotFound") => return Err(ListError::AnchorNotFound),
+                Err(error) => return Err(error.into_remote("Email/query").into()),
+            };
+            if let Some(call) = &state_call {
+                let got: GetResult<serde::de::IgnoredAny> = reply.require(call)?;
+                listing.email_state = Some(got.state);
+            }
+            if first {
+                listing.query_state.clone_from(&page.query_state);
+                listing.can_calculate_changes = page.can_calculate_changes;
+            }
+            let docs = match &inline {
+                Some(call) => {
+                    let ids = || page.ids.clone();
+                    self.get_docs(&reply, call, ids)?
+                }
+                None => self.fetch_docs(&page.ids)?,
+            };
+            let returned = page.ids.len();
+            listing.items.extend(self.absorb(in_order(docs, &page.ids)));
+            // A server that caps a query's limit says so, and the page is
+            // then exactly that long: more may follow.
+            let requested = u64::try_from(remaining).unwrap_or(u64::MAX);
+            let capped = returned > 0
+                && page
+                    .limit
+                    .is_some_and(|cap| cap < requested && usize::try_from(cap) == Ok(returned));
+            if !capped {
+                break;
+            }
+            anchor = page.ids.last().cloned();
+            first = false;
+        }
+        Ok(listing)
+    }
+
+    /// What changed in `folder` since `state`; the newest `limit` messages
+    /// when there is no usable state.
+    pub(crate) fn changes(
+        &mut self,
+        folder: &str,
+        state: Option<&str>,
+        limit: u32,
+    ) -> Result<Delta, RemoteError> {
+        let previous = state.and_then(DeltaState::decode);
+        if let Some(previous) = &previous
+            && let Some(delta) = self.delta(folder, previous, limit)?
+        {
+            return Ok(delta);
+        }
+        self.fresh(folder, limit, state.is_some())
+    }
+
+    /// The newest `limit` messages of `folder` and the state to continue
+    /// from. `reset` tells the engine that what it holds is void.
+    fn fresh(&mut self, folder: &str, limit: u32, reset: bool) -> Result<Delta, RemoteError> {
+        let filter = email_filter(Some(folder), &SearchCriteria::default());
+        let listing = self
+            .list(&filter, None, usize_of(limit), true)
+            .map_err(|error| error.into_remote("the anchor of a fresh listing is gone"))?;
+        let email = listing
+            .email_state
+            .ok_or_else(|| protocol("the server returned no email state"))?;
+        let state = DeltaState {
+            email,
+            query: listing.can_calculate_changes.then_some(listing.query_state),
+        };
+        Ok(Delta {
+            upserted: listing.items,
+            removed: Vec::new(),
+            state: state.encode(),
+            more: false,
+            reset,
+        })
+    }
+
+    /// The changes in `folder` since `previous`, in one request; `None`
+    /// when the server cannot calculate them.
+    fn delta(
+        &mut self,
+        folder: &str,
+        previous: &DeltaState,
+        limit: u32,
+    ) -> Result<Option<Delta>, RemoteError> {
+        let account = self.account();
+        let filter = email_filter(Some(folder), &SearchCriteria::default());
+        let max_changes = usize_of(limit).clamp(1, self.chunk());
+        let mut batch = Batch::new();
+        let changes = batch.call(
+            "Email/changes",
+            &account,
+            json!({ "sinceState": previous.email, "maxChanges": max_changes }),
+        );
+        let get_listed = |batch: &mut Batch, call: &crate::api::CallId, path: &str| {
+            batch.call(
+                "Email/get",
+                &account,
+                json!({ "#ids": call.reference(path), "properties": LIST_PROPERTIES }),
+            )
+        };
+        // With a query state, the folder's own arrivals and departures come
+        // from `Email/queryChanges`; `Email/changes` then only has to say
+        // which emails had their keywords or folders changed.
+        let query_changes = previous.query.as_ref().map(|query| {
+            batch.call(
+                "Email/queryChanges",
+                &account,
+                json!({
+                    "filter": filter,
+                    "sort": sort(),
+                    "sinceQueryState": query,
+                    "calculateTotal": false,
+                }),
+            )
+        });
+        let added = query_changes
+            .as_ref()
+            .map(|call| get_listed(&mut batch, call, "/added/*/id"));
+        let created = query_changes
+            .is_none()
+            .then(|| get_listed(&mut batch, &changes, "/created"));
+        let updated = get_listed(&mut batch, &changes, "/updated");
+        let reply = self.run(&batch)?;
+
+        let changed: ChangesResult = match reply.get(&changes) {
+            Ok(changed) => changed,
+            Err(error) if error.is("cannotCalculateChanges") => return Ok(None),
+            Err(error) => return Err(error.into_remote("Email/changes")),
+        };
+        let query_changed = match &query_changes {
+            Some(call) => match reply.get::<QueryChangesResult>(call) {
+                Ok(result) => Some(result),
+                Err(error) if gone(&error) => return Ok(None),
+                Err(error) => return Err(error.into_remote("Email/queryChanges")),
+            },
+            None => None,
+        };
+
+        let mut docs: Vec<EmailDoc> = Vec::new();
+        if let (Some(call), Some(result)) = (&added, &query_changed) {
+            let ids = || result.added.iter().map(|item| item.id.clone()).collect();
+            docs.extend(self.get_docs(&reply, call, ids)?);
+        }
+        if let Some(call) = &created {
+            docs.extend(self.get_docs(&reply, call, || changed.created.clone())?);
+        }
+        docs.extend(self.get_docs(&reply, &updated, || changed.updated.clone())?);
+
+        let mut removed: Vec<String> = Vec::new();
+        let mut upserted_docs: Vec<EmailDoc> = Vec::new();
+        let mut kept: HashSet<String> = HashSet::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for doc in docs {
+            if !seen.insert(doc.id.clone()) {
+                continue;
+            }
+            if doc.in_folder(folder) {
+                kept.insert(doc.id.clone());
+                upserted_docs.push(doc);
+            } else if query_changed.is_none() {
+                // Without a folder query nothing else says the email left.
+                removed.push(doc.id);
+            }
+        }
+        let query = match query_changed {
+            Some(result) => {
+                removed.extend(result.removed.into_iter().filter(|id| !kept.contains(id)));
+                Some(result.new_query_state)
+            }
+            None => {
+                removed.extend(changed.destroyed);
+                None
+            }
+        };
+        let state = DeltaState {
+            email: changed.new_state,
+            query,
+        };
+        Ok(Some(Delta {
+            upserted: self.absorb(upserted_docs),
+            removed,
+            state: state.encode(),
+            more: changed.has_more_changes,
+            reset: false,
+        }))
+    }
+
+    /// Up to `count` messages of `folder` older than message `oldest`,
+    /// newest first.
+    pub(crate) fn older(
+        &mut self,
+        folder: &str,
+        oldest: &str,
+        count: u32,
+    ) -> Result<Vec<RemoteItem>, RemoteError> {
+        let filter = email_filter(Some(folder), &SearchCriteria::default());
+        let limit = usize_of(count);
+        match self.list(&filter, Some(oldest), limit, false) {
+            Ok(listing) => return Ok(listing.items),
+            Err(ListError::AnchorNotFound) => {}
+            Err(ListError::Remote(error)) => return Err(error),
+        }
+        // The message left the folder: its arrival time still says where to
+        // continue, when the server knows it at all.
+        let Some(received) = self.received_at(oldest)? else {
+            return Err(protocol(format!(
+                "message {oldest} is gone, so what is older than it is unknown"
+            )));
+        };
+        let filter = json!({
+            "operator": "AND",
+            "conditions": [filter, { "before": format_utc(received) }],
+        });
+        let listing = self
+            .list(&filter, None, limit, false)
+            .map_err(|error| error.into_remote("the server lost an anchor it was not given"))?;
+        Ok(listing.items)
+    }
+
+    /// When the server received email `id`; `None` when it is gone.
+    fn received_at(&mut self, id: &str) -> Result<Option<i64>, RemoteError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Received {
+            #[serde(default)]
+            received_at: Option<String>,
+        }
+        let account = self.account();
+        let mut batch = Batch::new();
+        let get = batch.call(
+            "Email/get",
+            &account,
+            json!({ "ids": [id], "properties": ["receivedAt"] }),
+        );
+        let reply = self.run(&batch)?;
+        let got: GetResult<Received> = reply.require(&get)?;
+        Ok(got
+            .list
+            .into_iter()
+            .next()
+            .and_then(|email| email.received_at)
+            .as_deref()
+            .and_then(parse_date))
+    }
+
+    /// The newest `limit` messages matching `criteria`, in `folder` or the
+    /// whole account.
+    pub(crate) fn search(
+        &mut self,
+        folder: Option<&str>,
+        criteria: &SearchCriteria,
+        limit: u32,
+    ) -> Result<Vec<RemoteItem>, RemoteError> {
+        let filter = email_filter(folder, criteria);
+        let listing = self
+            .list(&filter, None, usize_of(limit), false)
+            .map_err(|error| error.into_remote("the server lost an anchor it was not given"))?;
+        Ok(listing.items)
+    }
+
+    /// The raw message `id`; `None` when it is gone.
+    pub(crate) fn fetch_raw(&mut self, id: &str) -> Result<Option<Vec<u8>>, RemoteError> {
+        let cached = self.cached_blob(id);
+        let blob = match &cached {
+            Some(blob) => blob.clone(),
+            None => match self.lookup_blob(id)? {
+                Some(blob) => blob,
+                None => return Ok(None),
+            },
+        };
+        match self.download(&blob, "message.eml", "message/rfc822")? {
+            Some(bytes) => Ok(Some(bytes)),
+            None if cached.is_some() => {
+                // The remembered blob id may predate a change of the
+                // message's content: ask the server again.
+                self.forget_blob(id);
+                match self.lookup_blob(id)? {
+                    Some(blob) => self.download(&blob, "message.eml", "message/rfc822"),
+                    None => Ok(None),
+                }
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// The decoded content of the part held by blob `part`.
+    pub(crate) fn download_part(&mut self, part: &str) -> Result<Option<Vec<u8>>, RemoteError> {
+        self.download(part, "attachment", "application/octet-stream")
+    }
+
+    /// The blob of email `id`; `None` when the email is gone.
+    fn lookup_blob(&mut self, id: &str) -> Result<Option<String>, RemoteError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Blob {
+            #[serde(default)]
+            blob_id: Option<String>,
+        }
+        let account = self.account();
+        let mut batch = Batch::new();
+        let get = batch.call(
+            "Email/get",
+            &account,
+            json!({ "ids": [id], "properties": ["blobId"] }),
+        );
+        let reply = self.run(&batch)?;
+        let got: GetResult<Blob> = reply.require(&get)?;
+        let blob = got.list.into_iter().next().and_then(|email| email.blob_id);
+        if let Some(blob) = &blob {
+            self.remember_blob(id, blob);
+        }
+        Ok(blob)
+    }
+
+    /// Downloads blob `blob`; `None` when the server has none by that id.
+    pub(crate) fn download(
+        &mut self,
+        blob: &str,
+        name: &str,
+        content_type: &str,
+    ) -> Result<Option<Vec<u8>>, RemoteError> {
+        let url = expand(
+            &self.session.download_url,
+            &[
+                ("accountId", self.session.account_id.as_str()),
+                ("blobId", blob),
+                ("name", name),
+                ("type", content_type),
+            ],
+        );
+        self.http.download(&url)
+    }
+
+    /// The account's quotas that count mail.
+    pub(crate) fn quotas(&mut self) -> Result<Vec<Quota>, RemoteError> {
+        if !self.session.quota {
+            return Err(protocol("the server has no quota support"));
+        }
+        let account = self.account();
+        let mut batch = Batch::new();
+        let get = batch.call("Quota/get", &account, json!({ "ids": null }));
+        let reply = self.run(&batch)?;
+        let got: GetResult<QuotaDoc> = reply.require(&get)?;
+        Ok(got
+            .list
+            .into_iter()
+            .filter(|quota| quota.types.is_empty() || quota.types.iter().any(|ty| ty == "Mail"))
+            .filter_map(|quota| {
+                let resource = match quota.resource_type.as_str() {
+                    "octets" => QuotaResource::Storage,
+                    "count" => QuotaResource::Messages,
+                    _ => return None,
+                };
+                Some(Quota {
+                    root: quota.id,
+                    resource,
+                    used: quota.used,
+                    limit: quota.hard_limit?,
+                })
+            })
+            .collect())
+    }
+}
+
+/// The arguments of an `Email/query` for the newest `limit` emails
+/// matching `filter`, after `anchor` when given.
+fn query_args(filter: &Value, anchor: Option<&str>, limit: usize) -> Value {
+    let mut args = json!({
+        "filter": filter,
+        "sort": sort(),
+        "limit": limit,
+        "calculateTotal": false,
+    });
+    if let (Some(anchor), Some(map)) = (anchor, args.as_object_mut()) {
+        map.insert("anchor".to_owned(), Value::String(anchor.to_owned()));
+        map.insert("anchorOffset".to_owned(), Value::from(1));
+    }
+    args
+}
+
+/// `docs` in the order of `ids`, without ids that have no email.
+fn in_order(docs: Vec<EmailDoc>, ids: &[String]) -> Vec<EmailDoc> {
+    let mut by_id: HashMap<String, EmailDoc> =
+        docs.into_iter().map(|doc| (doc.id.clone(), doc)).collect();
+    ids.iter().filter_map(|id| by_id.remove(id)).collect()
+}
+
+/// Whether a query-changes failure means the old query state is of no use.
+fn gone(error: &CallError) -> bool {
+    [
+        "cannotCalculateChanges",
+        "tooManyChanges",
+        "unsupportedFilter",
+        "unsupportedSort",
+    ]
+    .iter()
+    .any(|kind| error.is(kind))
+}
