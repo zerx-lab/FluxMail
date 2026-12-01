@@ -16,8 +16,7 @@ export const TTL_DEFAULTS: Record<Kind, number> = {
 };
 
 export const MAX_ENTRIES = 40;
-/** Soft limit from the entry format (~30 lines); only flagged well beyond it. */
-export const MAX_BODY_LINES = 40;
+export const MAX_BODY_LINES = 30;
 export const MEMORY_DIR = ".omp/memory";
 
 const KEBAB = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -461,9 +460,11 @@ export function touchedPaths(input: unknown, cwd: string): string[] {
 
 // ── prompt classification ───────────────────────────────────────────────────
 
-const REMEMBER_ZH = /记住|记一下|以后|今后|往后|从现在起|总是|始终|一律|默认|不要再|别再|不再|永远|千万别/;
+// Only phrases that announce a standing instruction. Words like 默认/总是/不再 or
+// always/never show up in ordinary technical prompts and would nag every turn.
+const REMEMBER_ZH = /记住|记一下|以后|今后|往后|从现在起|一律|不要再|别再|永远别|千万别/;
 const REMEMBER_EN =
-	/\b(?:remember|always|never|from now on|going forward|from here on|don'?t ever|do not ever|stop (?:doing|using))\b/i;
+	/\b(?:remember|from now on|going forward|from here on|don'?t ever|do not ever|stop (?:doing|using))\b/i;
 
 /** True when the user text reads like a durable preference or correction. */
 export function looksDurable(text: string): boolean {
