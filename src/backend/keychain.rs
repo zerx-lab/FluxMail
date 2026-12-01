@@ -1,5 +1,6 @@
 //! The device's credential store as the engine's [`Secrets`]: account
-//! passwords live in the system keychain, never in the database.
+//! passwords, OAuth refresh tokens and private keys live in the system
+//! keychain, never in the database.
 //!
 //! Each platform has one store: the Keychain on macOS, the protected-data
 //! keychain on iOS, Credential Manager on Windows, the Secret Service
@@ -9,11 +10,11 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use fluxmail_engine::{Secrets, SecretsError};
-use fluxmail_proto::AccountId;
+use fluxmail_engine::{SecretSlot, Secrets, SecretsError};
 use keyring_core::{CredentialStore, Entry, Error};
 
-/// The service name every password is filed under; the user is the account.
+/// The service name every secret is filed under; the user names the slot
+/// (see [`user`]).
 const SERVICE: &str = "FluxMail";
 
 /// Opens the platform's credential store.
@@ -51,29 +52,38 @@ impl Keychain {
         Ok(store)
     }
 
-    fn entry(&self, account: AccountId) -> Result<Entry, SecretsError> {
-        Entry::new_in_store(&self.store()?, SERVICE, &account.to_string())
-            .map_err(SecretsError::new)
+    fn entry(&self, slot: SecretSlot) -> Result<Entry, SecretsError> {
+        Entry::new_in_store(&self.store()?, SERVICE, &user(slot)).map_err(SecretsError::new)
+    }
+}
+
+/// The keychain user a slot is filed under. A password keeps the bare
+/// account id, as before slots existed, so saved passwords survive.
+fn user(slot: SecretSlot) -> String {
+    match slot {
+        SecretSlot::Password(account) => account.to_string(),
+        SecretSlot::OAuthRefresh(account) => format!("oauth-{account}"),
+        SecretSlot::PrivateKey(key) => format!("key-{key}"),
     }
 }
 
 impl Secrets for Keychain {
-    fn password(&self, account: AccountId) -> Result<Option<String>, SecretsError> {
-        match self.entry(account)?.get_password() {
-            Ok(password) => Ok(Some(password)),
+    fn get(&self, slot: SecretSlot) -> Result<Option<String>, SecretsError> {
+        match self.entry(slot)?.get_password() {
+            Ok(secret) => Ok(Some(secret)),
             Err(Error::NoEntry) => Ok(None),
             Err(error) => Err(SecretsError::new(error)),
         }
     }
 
-    fn set_password(&self, account: AccountId, password: &str) -> Result<(), SecretsError> {
-        self.entry(account)?
-            .set_password(password)
+    fn set(&self, slot: SecretSlot, value: &str) -> Result<(), SecretsError> {
+        self.entry(slot)?
+            .set_password(value)
             .map_err(SecretsError::new)
     }
 
-    fn delete_password(&self, account: AccountId) -> Result<(), SecretsError> {
-        match self.entry(account)?.delete_credential() {
+    fn delete(&self, slot: SecretSlot) -> Result<(), SecretsError> {
+        match self.entry(slot)?.delete_credential() {
             Ok(()) | Err(Error::NoEntry) => Ok(()),
             Err(error) => Err(SecretsError::new(error)),
         }
@@ -122,6 +132,7 @@ fn open_system_store() -> keyring_core::Result<Arc<CredentialStore>> {
 
 #[cfg(test)]
 mod tests {
+    use fluxmail_proto::{AccountId, KeyId};
     use keyring_core::mock::Store as MockStore;
 
     use super::*;
@@ -137,39 +148,64 @@ mod tests {
     #[test]
     fn a_password_is_kept_per_account_and_replaced() {
         let keychain = Keychain::new(mock_store);
-        let ada = AccountId::new(1);
-        let grace = AccountId::new(2);
-        assert_eq!(keychain.password(ada).unwrap(), None);
+        let ada = SecretSlot::Password(AccountId::new(1));
+        let grace = SecretSlot::Password(AccountId::new(2));
+        assert_eq!(keychain.get(ada).unwrap(), None);
 
-        keychain.set_password(ada, "first").unwrap();
-        keychain.set_password(grace, "other").unwrap();
-        keychain.set_password(ada, "second").unwrap();
+        keychain.set(ada, "first").unwrap();
+        keychain.set(grace, "other").unwrap();
+        keychain.set(ada, "second").unwrap();
 
-        assert_eq!(keychain.password(ada).unwrap().as_deref(), Some("second"));
-        assert_eq!(keychain.password(grace).unwrap().as_deref(), Some("other"));
+        assert_eq!(keychain.get(ada).unwrap().as_deref(), Some("second"));
+        assert_eq!(keychain.get(grace).unwrap().as_deref(), Some("other"));
     }
 
     #[test]
-    fn forgetting_a_password_leaves_the_others_and_tolerates_none() {
+    fn forgetting_a_secret_leaves_the_others_and_tolerates_none() {
         let keychain = Keychain::new(mock_store);
-        let ada = AccountId::new(1);
-        let grace = AccountId::new(2);
-        keychain.set_password(ada, "first").unwrap();
-        keychain.set_password(grace, "other").unwrap();
+        let ada = SecretSlot::Password(AccountId::new(1));
+        let grace = SecretSlot::Password(AccountId::new(2));
+        keychain.set(ada, "first").unwrap();
+        keychain.set(grace, "other").unwrap();
 
-        keychain.delete_password(ada).unwrap();
-        keychain.delete_password(ada).unwrap();
+        keychain.delete(ada).unwrap();
+        keychain.delete(ada).unwrap();
 
-        assert_eq!(keychain.password(ada).unwrap(), None);
-        assert_eq!(keychain.password(grace).unwrap().as_deref(), Some("other"));
+        assert_eq!(keychain.get(ada).unwrap(), None);
+        assert_eq!(keychain.get(grace).unwrap().as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn each_kind_of_secret_has_its_own_slot_and_passwords_keep_the_old_name() {
+        let keychain = Keychain::new(mock_store);
+        let account = AccountId::new(7);
+        let slots = [
+            SecretSlot::Password(account),
+            SecretSlot::OAuthRefresh(account),
+            SecretSlot::PrivateKey(KeyId::new(7)),
+        ];
+        for (n, slot) in slots.into_iter().enumerate() {
+            keychain.set(slot, &format!("secret {n}")).unwrap();
+        }
+        for (n, slot) in slots.into_iter().enumerate() {
+            assert_eq!(keychain.get(slot).unwrap(), Some(format!("secret {n}")));
+        }
+
+        assert_eq!(user(slots[0]), "7");
+        assert_eq!(user(slots[1]), "oauth-7");
+        assert_eq!(user(slots[2]), "key-7");
+
+        keychain.delete(slots[1]).unwrap();
+        assert_eq!(keychain.get(slots[1]).unwrap(), None);
+        assert!(keychain.get(slots[0]).unwrap().is_some());
     }
 
     #[test]
     fn a_store_that_will_not_open_fails_every_call() {
         let keychain = Keychain::new(unreachable_store);
-        let ada = AccountId::new(1);
-        assert!(keychain.password(ada).is_err());
-        assert!(keychain.set_password(ada, "secret").is_err());
-        assert!(keychain.delete_password(ada).is_err());
+        let ada = SecretSlot::Password(AccountId::new(1));
+        assert!(keychain.get(ada).is_err());
+        assert!(keychain.set(ada, "secret").is_err());
+        assert!(keychain.delete(ada).is_err());
     }
 }

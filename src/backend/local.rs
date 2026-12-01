@@ -5,7 +5,7 @@ use std::{path::PathBuf, rc::Rc, sync::Arc};
 
 use async_channel::Receiver;
 use fluxmail_autoconfig::Autoconfig;
-use fluxmail_engine::{Engine, EngineOptions, Services};
+use fluxmail_engine::{Engine, EngineOptions, Services, SystemClock};
 use fluxmail_imap::ImapConnector;
 use fluxmail_proto::{Command, Event, Failure, FailureKind, Query, Response};
 use fluxmail_store_sqlite::SqliteStorage;
@@ -52,6 +52,7 @@ impl LocalBackend {
                     secrets: Box::new(Keychain::system()),
                     connector: Box::new(ImapConnector::new()),
                     discovery: Box::new(Autoconfig::new()),
+                    clock: Box::new(SystemClock),
                 },
                 EngineOptions::default(),
             ))

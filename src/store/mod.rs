@@ -196,7 +196,16 @@ impl Store {
             Event::MailboxesChanged { .. }
             | Event::MessagesUpserted(_)
             | Event::MessagesRemoved { .. }
-            | Event::SyncStateChanged(_) => {}
+            | Event::SyncStateChanged(_)
+            | Event::IdentitiesChanged { .. }
+            | Event::OutboxChanged(_)
+            | Event::MessageSent { .. }
+            | Event::DraftSaved { .. }
+            | Event::KeysChanged(_)
+            | Event::AuthorizationRequested { .. }
+            | Event::AuthorizationCompleted { .. }
+            | Event::AuthorizationFailed { .. }
+            | Event::SieveScriptsChanged { .. } => {}
         }
     }
 }
