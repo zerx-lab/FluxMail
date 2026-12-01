@@ -68,7 +68,7 @@
   "appearance.language.chinese": "简体中文",
   "appearance.window.title": "Window",
   "appearance.glass.enabled": "Glass effect",
-  "appearance.glass.hint": "The desktop shows through the sidebar.",
+  "appearance.glass.hint": "The desktop shows through the window.",
   "appearance.glass.opacity": "Background opacity",
   "appearance.glass.blur": "Blur",
   "appearance.glass.blur.none": "None",

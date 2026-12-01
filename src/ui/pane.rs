@@ -8,22 +8,28 @@
 
 use std::rc::Rc;
 
-use nsh_base::{nav_page, theme, title_bar};
+use nsh_base::{nav_page, nav_stack, theme, title_bar};
 use nsh_core::{
     element::{Screen, os},
     platform::Os,
     prelude::*,
 };
 
-use super::{appearance::sidebar_surface, button::icon_button, icon::Icon, tokens::HAIRLINE};
+use super::{
+    appearance::{content_surface, sidebar_surface},
+    button::icon_button,
+    icon::Icon,
+    tokens::HAIRLINE,
+};
 use crate::store::use_preferences;
 
 /// What a column holds, which decides its surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PaneSurface {
-    /// Places to go: the glass of the window where it has some.
+    /// Places to go: the sidebar's color over the window's glass.
     Sidebar,
-    /// What the person reads: opaque, a hairline at its leading edge.
+    /// What the person reads: the background's color over the window's
+    /// glass, a hairline at its leading edge.
     Content,
 }
 
@@ -39,6 +45,7 @@ pub(crate) struct Pane<T> {
     back: Option<Back>,
     footer: Option<AnyElement>,
     titled: bool,
+    over: Option<AnyElement>,
 }
 
 /// A column titled `title` (a translated text, tracked).
@@ -50,6 +57,7 @@ pub(crate) fn pane<T: Fn() -> String + Copy + 'static>(surface: PaneSurface, tit
         back: None,
         footer: None,
         titled: true,
+        over: None,
     }
 }
 
@@ -86,8 +94,15 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
         self
     }
 
+    /// Pages pushed over the column off the desktops, where the column is
+    /// a navigation stack. The desktops push none.
+    pub(crate) fn over(mut self, pages: impl IntoElement) -> Self {
+        self.over = Some(pages.into_element());
+        self
+    }
+
     /// The column with `content` filling it under the header.
-    pub(crate) fn content(self, content: impl IntoElement) -> Screen {
+    pub(crate) fn content(self, content: impl IntoElement) -> AnyElement {
         let Self {
             surface,
             title,
@@ -95,12 +110,13 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
             back,
             footer,
             titled,
+            over,
         } = self;
         let prefs = use_preferences();
         let paint = move |v: View| match surface {
             PaneSurface::Sidebar => v.bg(move || sidebar_surface(prefs)),
             PaneSurface::Content => v
-                .bg(move || theme().background)
+                .bg(move || content_surface(prefs))
                 .border_l(HAIRLINE)
                 .border_color(move || theme().border),
         };
@@ -115,25 +131,55 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
         } else {
             view().into_element()
         };
-        let header = paint(view().flex_row()).child(
-            title_bar()
-                .flex_1()
-                .gap_1()
-                .px_2()
-                .child(back.clone().map(back_button))
-                .child(titles),
-        );
-        let page = nav_page().title(title).header(header).child(
-            paint(view().flex_1().min_h(px(0.0)))
-                .child(view().flex_1().min_h(px(0.0)).child(content))
-                .child(footer),
-        );
-        match back {
-            // iOS's split view shows the way back itself.
-            Some(back) if os() != Os::Ios => page.header_left(back_button(back)),
-            _ => page,
-        }
+        let header = paint(view().flex_row())
+            .border_b(HAIRLINE)
+            .border_color(move || theme().border)
+            .child(
+                title_bar()
+                    .flex_1()
+                    .gap_1()
+                    .px_2()
+                    .child(back.clone().map(back_button))
+                    .child(titles),
+            );
+        let body = paint(view().flex_1().min_h(px(0.0)))
+            .child(view().flex_1().min_h(px(0.0)).child(content))
+            .child(footer);
+        window_page(header, body, over, move |page| {
+            let page = page.title(title);
+            match back {
+                // iOS's split view shows the way back itself.
+                Some(back) if os() != Os::Ios => page.header_left(back_button(back)),
+                _ => page,
+            }
+        })
     }
+}
+
+/// A surface of the main window: `header` over `body`. On the desktops a
+/// plain column: NSH puts an opaque backdrop in the window's color under
+/// every navigation page there (macOS and Windows), which would hide the
+/// window's glass. Elsewhere one page of a navigation stack, `page` giving
+/// the system's header its options, with `over` pushed above it.
+pub(super) fn window_page(
+    header: impl IntoElement,
+    body: impl IntoElement,
+    over: Option<AnyElement>,
+    page: impl FnOnce(Screen) -> Screen,
+) -> AnyElement {
+    if is_desktop() {
+        return view()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(header)
+            .child(body)
+            .into_element();
+    }
+    nav_stack()
+        .flex_1()
+        .child(page(nav_page().header(header).child(body)))
+        .child(over)
+        .into_element()
 }
 
 /// The title and subtitle of a column's header on the desktops. A sidebar

@@ -2,36 +2,38 @@
 //! the store's loading and failed states. One centered column over the
 //! window's glass, under the app's title bar on the desktops.
 
-use nsh_base::{nav_page, theme};
-use nsh_core::{element::Screen, prelude::*};
+use nsh_base::theme;
+use nsh_core::prelude::*;
 
 use super::{
-    appearance::window_surface,
+    appearance::content_surface,
     icon::{Icon, IconSize, icon},
     motion::{RISE_MD, SLOW_MS, rise_in, wave_delay_ms},
+    pane::window_page,
     titlebar::titlebar,
     tokens::{GUTTER, HAIRLINE, HERO_TILE, WELCOME_MAX_WIDTH},
 };
 use crate::{i18n::tr, store::use_preferences};
 
-/// The page of a window with no columns, `content` centered in it. iOS and
-/// Android title it with the app's name in the system's header.
-pub(crate) fn splash(content: impl IntoElement) -> Screen {
+/// The surface of a window with no columns, `content` centered in it, and
+/// `over` the pages pushed above it off the desktops. iOS and Android
+/// title it with the app's name in the system's header.
+pub(crate) fn splash(content: impl IntoElement, over: Option<AnyElement>) -> AnyElement {
     let prefs = use_preferences();
-    nav_page()
-        .title(tr("app.name"))
-        .header(view().bg(move || window_surface(prefs)).child(titlebar()))
-        .child(
-            scroll().flex_1().bg(move || window_surface(prefs)).child(
-                view()
-                    .flex_grow(1.0)
-                    .items_center()
-                    .justify_center()
-                    .p(GUTTER)
-                    .pb_safe_area_plus(GUTTER)
-                    .child(view().w_full().max_w(WELCOME_MAX_WIDTH).child(content)),
-            ),
-        )
+    window_page(
+        view().bg(move || content_surface(prefs)).child(titlebar()),
+        scroll().flex_1().bg(move || content_surface(prefs)).child(
+            view()
+                .flex_grow(1.0)
+                .items_center()
+                .justify_center()
+                .p(GUTTER)
+                .pb_safe_area_plus(GUTTER)
+                .child(view().w_full().max_w(WELCOME_MAX_WIDTH).child(content)),
+        ),
+        over,
+        |page| page.title(tr("app.name")),
+    )
 }
 
 /// A greeting: the app's glyph on an accent tile, a title (a key, the

@@ -3,18 +3,19 @@
 //! the system material behind it, and how opaque the app's glass surfaces
 //! stay over it).
 //!
-//! Glass follows macOS's rule: the material is the sidebar's (and a window
-//! with no columns yet, the welcome's), tinted by the sidebar's color at the
-//! person's opacity; the panes that hold content stay opaque over it.
+//! Glass covers the whole main window: the system's material behind it,
+//! tinted by each surface's own color (the sidebar's, the background's
+//! under content) at the person's opacity.
 //!
 //! | | transparent window | material ([`Blur`]) |
 //! |---|---|---|
-//! | macOS | yes | `NSVisualEffectView` behind the window: sidebar (soft), popover (strong) |
+//! | macOS | yes | Liquid Glass (`NSGlassEffectView`) under the content: clear (soft), regular (strong) |
 //! | Windows 11 | yes | DWM backdrop: Mica (soft), Acrylic (strong) |
 //! | Linux, iOS, Android, web | no: the window stays opaque | none |
 
 use nsh_base::theme;
 use nsh_core::{
+    GlassEffect,
     desktop::{Backdrop, TitleBarOptions, TitleBarStyle, WindowAttributes},
     element::{os, set_color_scheme, set_tokens},
     platform::Os,
@@ -67,16 +68,16 @@ pub(crate) fn sidebar_surface(prefs: Preferences) -> AdaptiveColor {
     theme().sidebar.opacity(surface_opacity(prefs))
 }
 
-/// A whole window's surface while it holds no columns (the welcome, the
-/// loading and failed states): the background, as see-through as the glass.
-pub(crate) fn window_surface(prefs: Preferences) -> AdaptiveColor {
+/// What content sits on (the columns that hold mail, and a window with no
+/// columns yet): the background, as see-through as the glass.
+pub(crate) fn content_surface(prefs: Preferences) -> AdaptiveColor {
     theme().background.opacity(surface_opacity(prefs))
 }
 
 /// The main window's attributes, following the language (its title) and
 /// the glass: the app's own title bar, the least size its columns work at,
-/// and a transparent window over the system material while the glass is
-/// on.
+/// and a transparent window while the glass is on, over the system's
+/// material on Windows (macOS draws [`window_glass`] instead).
 pub(crate) fn window_attributes(prefs: Preferences) -> impl Fn() -> WindowAttributes + 'static {
     move || {
         let glass = active_glass(prefs);
@@ -88,9 +89,41 @@ pub(crate) fn window_attributes(prefs: Preferences) -> impl Fn() -> WindowAttrib
         attributes.title = Some(nsh_core::t!("app.name"));
         attributes.title_bar = Some(title_bar);
         attributes.transparent = Some(glass.is_some());
-        attributes.backdrop = Some(glass.map_or(Backdrop::None, |glass| backdrop(glass.blur)));
+        attributes.backdrop = Some(match glass {
+            Some(glass) if os() != Os::MacOs => backdrop(glass.blur),
+            _ => Backdrop::None,
+        });
         attributes
     }
+}
+
+/// The Liquid Glass of a blur strength on macOS: the material Rex and the
+/// system's own windows use, sharper and deeper than `NSVisualEffectView`.
+fn glass_effect(prefs: Preferences) -> GlassEffect {
+    match active_glass(prefs) {
+        Some(glass) if os() == Os::MacOs => match glass.blur {
+            Blur::None => GlassEffect::None,
+            Blur::Soft => GlassEffect::Clear,
+            Blur::Strong => GlassEffect::Regular,
+        },
+        _ => GlassEffect::None,
+    }
+}
+
+/// The main window's glass on macOS, filling the window under its content
+/// (`id:window-glass`); nothing elsewhere or while the glass is off.
+pub(crate) fn window_glass(prefs: Preferences) -> impl IntoElement {
+    let effect = computed(move || glass_effect(prefs));
+    dynamic(move || {
+        let effect = effect.get();
+        (effect != GlassEffect::None).then(|| {
+            view()
+                .test_id("window-glass")
+                .absolute()
+                .inset_0()
+                .glass_effect(effect)
+        })
+    })
 }
 
 /// The settings window's attributes, following the language (its title):

@@ -10,7 +10,7 @@
 use std::{path::Path, time::Duration};
 
 use nsh_core::{
-    Size,
+    Size, ViewKind,
     geometry::point,
     platform::{Idiom, Os},
     prelude::px,
@@ -69,6 +69,15 @@ fn handles_at(screen: &Screen, expected: (f32, f32)) -> bool {
     (handle_x(screen, 0) - expected.0).abs() < 0.5 && (handle_x(screen, 1) - expected.1).abs() < 0.5
 }
 
+/// Whether the window holds no navigation page: NSH paints an opaque
+/// backdrop under each on macOS and Windows, which hides the window's glass.
+fn holds_no_page(screen: &Screen) -> bool {
+    screen
+        .layout_nodes()
+        .iter()
+        .all(|node| !matches!(node.kind, ViewKind::Screen))
+}
+
 #[test]
 fn the_first_account_turns_the_welcome_into_the_mail_window() {
     let dir = tempdir().unwrap();
@@ -82,6 +91,19 @@ fn the_first_account_turns_the_welcome_into_the_mail_window() {
     assert!(app.screen().shows("No message selected"));
     // The sidebar, the mailbox and the reader side by side.
     assert!(app.screen().shows("All accounts"));
+}
+
+#[test]
+fn the_desktop_window_leaves_its_glass_uncovered() {
+    let dir = tempdir().unwrap();
+    let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+    app.wait_for(WELCOME).unwrap();
+    assert!(holds_no_page(app.screen()));
+
+    add_first_account(&mut app);
+
+    app.wait_for_gone(WELCOME, GONE).unwrap();
+    assert!(holds_no_page(app.screen()));
 }
 
 #[test]

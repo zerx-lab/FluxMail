@@ -1,7 +1,6 @@
 //! The window before there is mail to show: the welcome that adds the
 //! first account, and the store's loading and failed states.
 
-use nsh_base::nav_stack;
 use nsh_core::prelude::*;
 
 use super::{
@@ -18,7 +17,10 @@ use crate::{
 /// The welcome: a greeting, the form that adds the first account, and the
 /// way to the settings (the language, the look) before there is one.
 pub(crate) fn welcome(store: Store, nav: Nav) -> impl IntoElement {
-    let page = ui::splash(
+    // Phones and tablets open the settings over the welcome; the desktops
+    // in their own window.
+    let over = (!is_desktop()).then(|| settings_pages(nav).into_element());
+    ui::splash(
         view()
             .gap_6()
             .child(ui::hero(Icon::Mail, "welcome.title", "welcome.lead"))
@@ -28,20 +30,14 @@ pub(crate) fn welcome(store: Store, nav: Nav) -> impl IntoElement {
                     .self_center()
                     .on_press(move || nav.open_settings(SettingsTab::Appearance)),
             ),
-    );
-    let stack = nav_stack().flex_1().child(page);
-    if is_desktop() {
-        stack
-    } else {
-        stack.child(settings_pages(nav))
-    }
+        over,
+    )
 }
 
 /// The store on its way to its backend, or failed to reach it.
 pub(crate) fn status(store: Store) -> impl IntoElement {
-    nav_stack()
-        .flex_1()
-        .child(ui::splash(dynamic(move || match store.load() {
+    ui::splash(
+        dynamic(move || match store.load() {
             Load::Failed(failure) => {
                 let message = describe(&failure);
                 ui::error_state(
@@ -53,5 +49,7 @@ pub(crate) fn status(store: Store) -> impl IntoElement {
                 .into_element()
             }
             Load::Loading | Load::Ready => ui::loading_state("accounts.loading").into_element(),
-        })))
+        }),
+        None,
+    )
 }

@@ -68,7 +68,7 @@
   "appearance.language.chinese": "简体中文",
   "appearance.window.title": "窗口",
   "appearance.glass.enabled": "玻璃效果",
-  "appearance.glass.hint": "让桌面透过侧边栏显现。",
+  "appearance.glass.hint": "让桌面透过窗口显现。",
   "appearance.glass.opacity": "背景不透明度",
   "appearance.glass.blur": "模糊度",
   "appearance.glass.blur.none": "无",

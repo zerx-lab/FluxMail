@@ -78,6 +78,7 @@ pub fn App() -> impl IntoElement {
         view()
             .flex_1()
             .text_color(move || theme().foreground)
+            .child(ui::appearance::window_glass(prefs))
             .child(dynamic(move || {
                 let shown = match surface.get() {
                     Surface::Status => pages::status(store).into_element(),

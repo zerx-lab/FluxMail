@@ -7,8 +7,7 @@
 //! The engine keeps no messages yet (there is no sync), so every mailbox
 //! is empty and nothing is selected; the columns say so.
 
-use nsh_base::nav_stack;
-use nsh_core::{element::Screen, prelude::*};
+use nsh_core::prelude::*;
 
 use super::settings::settings_pages;
 use crate::{
@@ -24,18 +23,9 @@ pub(crate) fn mail(nav: Nav) -> impl IntoElement {
         ColumnLayout::load(),
         move || nav.columns(),
         move |next| nav.set_columns(next),
-        move || {
-            let sidebar = nav_stack().child(sidebar(nav));
-            // Phones and tablets open the settings over the sidebar; the
-            // desktops in their own window.
-            if is_desktop() {
-                sidebar
-            } else {
-                sidebar.child(settings_pages(nav))
-            }
-        },
-        move || nav_stack().child(mailbox(nav)),
-        || nav_stack().child(reader()),
+        move || sidebar(nav),
+        move || mailbox(nav),
+        reader,
     )
 }
 
@@ -51,37 +41,43 @@ fn glyph(mailbox: Mailbox) -> Icon {
 }
 
 /// The places: every mailbox, and the settings at the foot.
-fn sidebar(nav: Nav) -> Screen {
+fn sidebar(nav: Nav) -> AnyElement {
     let mailboxes = Mailbox::ALL
         .into_iter()
         .map(|mailbox| tab_item(mailbox, glyph(mailbox), mailbox.label()))
         .collect();
-    ui::pane(PaneSurface::Sidebar, tr("mail.mailboxes"))
-        .footer(
-            ui::icon_label_button(Variant::Ghost, Icon::Settings, tr("settings.title"))
-                .justify_start()
-                .m_2()
-                .on_press(move || nav.open_settings(SettingsTab::Accounts)),
-        )
-        .content(
-            scroll().flex_1().child(
-                view()
-                    .px_2()
-                    .pb_2()
-                    .child(ui::sidebar_heading("mail.mailboxes"))
-                    .child(ui::tab_list(
-                        TabsVariant::Sidebar,
-                        "mail.mailboxes",
-                        mailboxes,
-                        move || nav.mailbox(),
-                        move |mailbox| nav.select_mailbox(mailbox),
-                    )),
-            ),
-        )
+    let pane = ui::pane(PaneSurface::Sidebar, tr("mail.mailboxes")).footer(
+        ui::icon_label_button(Variant::Ghost, Icon::Settings, tr("settings.title"))
+            .justify_start()
+            .m_2()
+            .on_press(move || nav.open_settings(SettingsTab::Accounts)),
+    );
+    // Phones and tablets open the settings over the sidebar; the desktops
+    // in their own window.
+    let pane = if is_desktop() {
+        pane
+    } else {
+        pane.over(settings_pages(nav))
+    };
+    pane.content(
+        scroll().flex_1().child(
+            view()
+                .px_2()
+                .pb_2()
+                .child(ui::sidebar_heading("mail.mailboxes"))
+                .child(ui::tab_list(
+                    TabsVariant::Sidebar,
+                    "mail.mailboxes",
+                    mailboxes,
+                    move || nav.mailbox(),
+                    move |mailbox| nav.select_mailbox(mailbox),
+                )),
+        ),
+    )
 }
 
 /// The mailbox's messages: none yet, said in the mailbox's own words.
-fn mailbox(nav: Nav) -> Screen {
+fn mailbox(nav: Nav) -> AnyElement {
     let shown = computed(move || nav.mailbox());
     ui::pane(PaneSurface::Content, move || {
         nsh_core::t!(shown.get().label())
@@ -95,7 +91,7 @@ fn mailbox(nav: Nav) -> Screen {
 }
 
 /// The message being read: none, while no message is selected.
-fn reader() -> Screen {
+fn reader() -> AnyElement {
     ui::pane(PaneSurface::Content, tr("mail.message"))
         .untitled()
         .content(ui::pane_placeholder(

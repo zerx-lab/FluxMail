@@ -137,8 +137,9 @@ fn glass_is_offered_on_macos_and_turning_it_off_makes_the_window_opaque() {
     let mut app = open_on(Os::MacOs, dir.path());
     let attributes = window_attributes(app.screen());
     assert_eq!(attributes.transparent, Some(true));
-    // The sidebar's material, as Mail's and Finder's sidebars have.
-    assert_eq!(attributes.backdrop, Some(Backdrop::Sidebar));
+    // Liquid Glass under the content, not the window's older material.
+    assert_eq!(attributes.backdrop, Some(Backdrop::None));
+    assert_eq!(app.screen().count("id:window-glass").unwrap(), 1);
     let min = attributes.min_size.flatten().unwrap();
     assert!(
         min.width.0 > 600.0,
@@ -156,6 +157,7 @@ fn glass_is_offered_on_macos_and_turning_it_off_makes_the_window_opaque() {
         Some(Backdrop::None)
     );
     assert!(!app.screen().enabled(OPACITY).unwrap());
+    assert_eq!(app.screen().count("id:window-glass").unwrap(), 0);
     assert!(!app.screen().enabled("role:radio[Strong]").unwrap());
 }
 
