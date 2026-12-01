@@ -9,20 +9,23 @@ use std::time::Duration;
 use fluxmail_engine::{
     Envelope, Interrupt, Login, RemoteError, RemoteErrorKind, Submission, SubmissionFeatures,
 };
+use fluxmail_net::{Timeouts, TlsConfig, Transport};
 use fluxmail_proto::{Endpoint, Security};
 
 use crate::auth;
 use crate::body::Body;
 use crate::capabilities::Capabilities;
-use crate::error::{from_io, kind_of, no_connection, protocol, refusal};
+use crate::error::{from_connect, from_io, kind_of, no_connection, protocol, refusal};
 use crate::plan::Plan;
 use crate::reply::Reply;
-use crate::tls;
-use crate::transport::{Link, Timeouts, Transport};
+use crate::transport::Link;
 use crate::wire::Wire;
 
 /// How long `QUIT` waits for the goodbye at most.
 const QUIT_WAIT: Duration = Duration::from_secs(5);
+
+/// Multiplier for the final delivery reply (RFC 5321 section 4.5.3.2.6).
+const DELIVERY_TIMEOUT_MULTIPLIER: u32 = 10;
 
 pub(crate) struct SmtpSession {
     wire: Wire,
@@ -40,7 +43,7 @@ pub(crate) fn open(
     tcp: TcpStream,
     server: &Endpoint,
     login: &Login<'_>,
-    tls: &tls::Config,
+    tls: &TlsConfig,
     timeouts: Timeouts,
 ) -> Result<SmtpSession, RemoteError> {
     // The name this client gives itself: the local address, not the host's
@@ -49,14 +52,14 @@ pub(crate) fn open(
     let name = address_literal(tcp.local_addr().map_err(|e| from_io(&e))?.ip());
     let (mut wire, capabilities) = match server.security {
         Security::Tls => {
-            let secure = tls::connect(tls, &server.host, tcp)?;
-            let mut wire = Wire::new(Transport::Tls(Box::new(secure)), timeouts)?;
+            let secure = Transport::tls(tls, &server.host, tcp).map_err(from_connect)?;
+            let mut wire = Wire::new(secure, timeouts)?;
             greeting(&mut wire)?;
             let capabilities = ehlo(&mut wire, &name)?;
             (wire, capabilities)
         }
         Security::StartTls => {
-            let mut wire = Wire::new(Transport::Plain(tcp), timeouts)?;
+            let mut wire = Wire::new(Transport::plain(tcp), timeouts)?;
             greeting(&mut wire)?;
             let capabilities = ehlo(&mut wire, &name)?;
             if !capabilities.starttls {
@@ -71,7 +74,7 @@ pub(crate) fn open(
                     &reply,
                 ));
             }
-            let mut wire = wire.start_tls(tls, &server.host)?;
+            wire.start_tls(tls, &server.host)?;
             // What the server offered in the clear counts for nothing now.
             let capabilities = ehlo(&mut wire, &name)?;
             (wire, capabilities)
@@ -341,7 +344,8 @@ impl SmtpSession {
     /// to give.
     fn read_delivery_reply(&mut self) -> Result<Reply, RemoteError> {
         let timeouts = self.wire.timeouts();
-        self.wire.set_read_timeout(timeouts.delivery())?;
+        self.wire
+            .set_read_timeout(timeouts.io.saturating_mul(DELIVERY_TIMEOUT_MULTIPLIER))?;
         let reply = self.wire.read_reply();
         self.wire.set_read_timeout(timeouts.io)?;
         reply

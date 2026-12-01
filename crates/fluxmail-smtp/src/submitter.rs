@@ -1,11 +1,11 @@
 use std::time::Duration;
 
 use fluxmail_engine::{Login, RemoteError, Submission, Submitter};
+use fluxmail_net::{Timeouts, TlsConfig};
 use fluxmail_proto::Endpoint;
 
+use crate::error::from_connect;
 use crate::session;
-use crate::tls;
-use crate::transport::{self, Timeouts};
 
 /// Opens SMTP submission sessions over TLS, with certificates verified
 /// against the Mozilla root set and the server's host name.
@@ -17,14 +17,14 @@ use crate::transport::{self, Timeouts};
 #[derive(Debug)]
 pub struct SmtpSubmitter {
     timeouts: Timeouts,
-    tls: tls::Config,
+    tls: TlsConfig,
 }
 
 impl SmtpSubmitter {
     pub fn new() -> Self {
         Self {
             timeouts: Timeouts::default(),
-            tls: tls::web_config(),
+            tls: TlsConfig::default(),
         }
     }
 
@@ -43,7 +43,7 @@ impl SmtpSubmitter {
     pub(crate) fn with_roots(roots: rustls::RootCertStore) -> Self {
         Self {
             timeouts: Timeouts::default(),
-            tls: tls::config(roots),
+            tls: TlsConfig::with_roots(roots),
         }
     }
 }
@@ -60,7 +60,8 @@ impl Submitter for SmtpSubmitter {
         server: &Endpoint,
         login: &Login<'_>,
     ) -> Result<Box<dyn Submission>, RemoteError> {
-        let tcp = transport::connect(&server.host, server.port, self.timeouts)?;
+        let tcp =
+            fluxmail_net::connect(&server.host, server.port, self.timeouts).map_err(from_connect)?;
         let session = session::open(tcp, server, login, &self.tls, self.timeouts)?;
         Ok(Box::new(session))
     }

@@ -8,11 +8,11 @@ use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use fluxmail_net::Transport as ClientTransport;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
 use crate::deflate::Deflate;
-use crate::transport::Stream;
 
 /// How long the server waits for the client before it gives up: a test that
 /// hangs fails instead.
@@ -91,18 +91,18 @@ impl FakeServer {
     }
 
     /// A plain connection to the server, for tests that skip the connector.
-    pub(crate) fn connect(&self) -> Box<dyn Stream> {
+    pub(crate) fn connect(&self) -> ClientTransport {
         let tcp = TcpStream::connect(self.address).unwrap();
         tcp.set_read_timeout(Some(PATIENCE)).unwrap();
-        Box::new(tcp)
+        ClientTransport::plain(tcp)
     }
 
     /// [`connect`](Self::connect) with `timeout` as the connection's read
     /// timeout, for tests of what a wait does to it.
-    pub(crate) fn connect_with_io_timeout(&self, timeout: Duration) -> Box<dyn Stream> {
+    pub(crate) fn connect_with_io_timeout(&self, timeout: Duration) -> ClientTransport {
         let tcp = TcpStream::connect(self.address).unwrap();
         tcp.set_read_timeout(Some(timeout)).unwrap();
-        Box::new(tcp)
+        ClientTransport::plain(tcp)
     }
 
     /// Waits for the client to hang up and returns the commands it sent,

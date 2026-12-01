@@ -4,6 +4,7 @@
 use std::io;
 
 use fluxmail_engine::{RemoteError, RemoteErrorKind};
+use fluxmail_net::ConnectError;
 
 /// DNS, TCP, TLS or a timeout: the connection is gone or never was.
 pub(crate) fn no_connection(message: impl Into<String>) -> RemoteError {
@@ -29,6 +30,15 @@ pub(crate) fn from_io(error: &io::Error) -> RemoteError {
             no_connection("timed out waiting for the server")
         }
         _ => no_connection(format!("network error: {error}")),
+    }
+}
+
+/// Maps a transport setup failure to the engine's error types.
+pub(crate) fn from_connect(error: ConnectError) -> RemoteError {
+    match error {
+        ConnectError::Socket(error) => from_io(&error),
+        ConnectError::AlreadyEncrypted => protocol(error.to_string()),
+        _ => no_connection(error.to_string()),
     }
 }
 

@@ -11,6 +11,7 @@ use fluxmail_engine::{
     Credential, Login, PopConnector, PopEntry, PopFeatures, PopSession, RemoteError,
     RemoteErrorKind, sasl,
 };
+use fluxmail_net::Transport as ClientTransport;
 use fluxmail_proto::{Endpoint, Security};
 use rustls::RootCertStore;
 
@@ -736,7 +737,7 @@ fn conn_with(text: &str) -> (FakeServer, Conn) {
     let tcp = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let link = Arc::new(Link::new(&tcp).unwrap());
-    (server, Conn::new(Box::new(tcp), link))
+    (server, Conn::new(ClientTransport::plain(tcp), link))
 }
 
 #[test]

@@ -18,6 +18,7 @@ fluxmail-proto = { path = "crates/fluxmail-proto" }
 fluxmail-engine = { path = "crates/fluxmail-engine" }
 fluxmail-store-sqlite = { path = "crates/fluxmail-store-sqlite" }
 fluxmail-autoconfig = { path = "crates/fluxmail-autoconfig" }
+fluxmail-net = { path = "crates/fluxmail-net" }
 fluxmail-imap = { path = "crates/fluxmail-imap" }
 fluxmail-smtp = { path = "crates/fluxmail-smtp" }
 fluxmail-pop3 = { path = "crates/fluxmail-pop3" }

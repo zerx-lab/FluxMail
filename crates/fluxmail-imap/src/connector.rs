@@ -2,12 +2,13 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 use fluxmail_engine::{Connector, Credential, Login, MailSession, RemoteError};
+use fluxmail_net::{Timeouts, TlsConfig, Transport};
 use fluxmail_proto::{Endpoint, Security};
 
+use crate::error::from_connect;
 use crate::login::{self, Credentials};
 use crate::session::ImapSession;
-use crate::transport::{self, Timeouts};
-use crate::{starttls, tls};
+use crate::starttls;
 
 /// Opens IMAP sessions over TLS, with certificates verified against the
 /// Mozilla root set and the server's host name.
@@ -18,14 +19,14 @@ use crate::{starttls, tls};
 #[derive(Debug)]
 pub struct ImapConnector {
     timeouts: Timeouts,
-    tls: tls::Config,
+    tls: TlsConfig,
 }
 
 impl ImapConnector {
     pub fn new() -> Self {
         Self {
             timeouts: Timeouts::default(),
-            tls: tls::web_config(),
+            tls: TlsConfig::default(),
         }
     }
 
@@ -43,7 +44,7 @@ impl ImapConnector {
     pub(crate) fn with_roots(roots: rustls::RootCertStore) -> Self {
         Self {
             timeouts: Timeouts::default(),
-            tls: tls::config(roots),
+            tls: TlsConfig::with_roots(roots),
         }
     }
 
@@ -52,7 +53,8 @@ impl ImapConnector {
         server: &Endpoint,
         credentials: Credentials<'_>,
     ) -> Result<ImapSession, RemoteError> {
-        let tcp = transport::connect(&server.host, server.port, self.timeouts)?;
+        let tcp =
+            fluxmail_net::connect(&server.host, server.port, self.timeouts).map_err(from_connect)?;
         match server.security {
             Security::Tls => login::open(self.secure(&server.host, tcp)?, credentials),
             Security::StartTls => {
@@ -62,12 +64,8 @@ impl ImapConnector {
         }
     }
 
-    fn secure(
-        &self,
-        host: &str,
-        tcp: TcpStream,
-    ) -> Result<Box<dyn transport::Stream>, RemoteError> {
-        Ok(Box::new(tls::connect(&self.tls, host, tcp)?))
+    fn secure(&self, host: &str, tcp: TcpStream) -> Result<Transport, RemoteError> {
+        Transport::tls(&self.tls, host, tcp).map_err(from_connect)
     }
 }
 

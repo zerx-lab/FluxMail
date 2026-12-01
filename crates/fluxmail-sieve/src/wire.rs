@@ -2,13 +2,13 @@
 //! commands, and reading tokens, response lines and status lines.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
 use std::sync::Arc;
 
 use fluxmail_engine::RemoteError;
+use fluxmail_net::{TlsConfig, Transport};
 
-use crate::error::{from_io, no_connection, protocol};
-use crate::transport::{Link, Stream};
+use crate::error::{from_connect, from_io, no_connection, protocol};
+use crate::transport::Link;
 
 /// The longest atom or quoted string read. The RFC allows 1024 octets; the
 /// margin tolerates servers that are lax about it.
@@ -156,12 +156,12 @@ pub(crate) fn malformed(what: &str) -> RemoteError {
 
 /// A buffered connection with the ManageSieve lexer on top.
 pub(crate) struct Channel {
-    reader: BufReader<Stream>,
+    reader: BufReader<Transport>,
     link: Arc<Link>,
 }
 
 impl Channel {
-    pub(crate) fn new(stream: Stream, link: Arc<Link>) -> Self {
+    pub(crate) fn new(stream: Transport, link: Arc<Link>) -> Self {
         Self {
             reader: BufReader::new(stream),
             link,
@@ -172,22 +172,16 @@ impl Channel {
         &self.link
     }
 
-    /// Replaces the plain socket with what `wrap` makes of it (the TLS
-    /// stream after `STARTTLS`). Bytes the server sent ahead of the
-    /// handshake are an attack on the upgrade (they would be read as if
-    /// they were encrypted): refused.
-    pub(crate) fn upgrade(
-        self,
-        wrap: impl FnOnce(TcpStream) -> Result<Stream, RemoteError>,
-    ) -> Result<Self, RemoteError> {
+    /// Upgrades after STARTTLS. Bytes sent ahead of the handshake are
+    /// refused because they arrived before encryption.
+    pub(crate) fn start_tls(&mut self, config: &TlsConfig, host: &str) -> Result<(), RemoteError> {
         if !self.reader.buffer().is_empty() {
             return Err(protocol("the server sent data ahead of the TLS handshake"));
         }
-        let link = self.link;
-        match self.reader.into_inner() {
-            Stream::Plain(tcp) => Ok(Self::new(wrap(tcp)?, link)),
-            Stream::Tls(_) => Err(protocol("the connection is already encrypted")),
-        }
+        self.reader
+            .get_mut()
+            .start_tls(config, host)
+            .map_err(from_connect)
     }
 
     /// Writes `bytes` (one or more whole commands) in one go.

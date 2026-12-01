@@ -26,12 +26,12 @@ fn open_bearer(server: &FakeServer) -> Result<ImapSession, RemoteError> {
 }
 
 /// A login to a server that offers no UIDPLUS.
-fn login_without_uidplus() -> Vec<Step> {
+fn login_without_uidplus(extensions: &str) -> Vec<Step> {
     vec![
         capability("AUTH=PLAIN"),
         expect("AUTHENTICATE PLAIN", "+ \r\n"),
         expect(PLAIN_RESPONSE, "<TAG> OK Authenticated\r\n"),
-        capability(""),
+        capability(extensions),
     ]
 }
 
@@ -183,9 +183,7 @@ mod compression {
 
     #[test]
     fn a_server_that_refuses_compression_is_still_logged_in() {
-        let mut steps = login_without_uidplus();
-        steps.pop();
-        steps.push(capability("COMPRESS=DEFLATE"));
+        let mut steps = login_without_uidplus("COMPRESS=DEFLATE");
         steps.push(expect("COMPRESS DEFLATE", "<TAG> NO Not now\r\n"));
         steps.extend(select_inbox(4));
         let server = FakeServer::start(Transport::Plain, GREETING, steps);
@@ -315,59 +313,120 @@ mod qresync {
 mod moving {
     use super::*;
 
+    fn selected_session(mut script: Vec<Step>, steps: Vec<Step>) -> FakeServer {
+        script.extend(select_inbox(4));
+        script.extend(steps);
+        FakeServer::start(Transport::Plain, GREETING, script)
+    }
+
     #[test]
-    fn move_reports_the_new_uids() {
+    fn move_without_uidplus_reports_the_new_uids() {
         let reply = "* OK [COPYUID 42 101:102 7:8] Moved\r\n* 1 EXPUNGE\r\n* 1 EXPUNGE\r\n\
 <TAG> OK Move completed\r\n";
-        let seen = after_login_with(
-            "MOVE",
+        let server = selected_session(
+            login_without_uidplus("MOVE"),
             vec![expect("UID MOVE 101:102 \"Archive\"", reply)],
-            |session| {
-                assert_eq!(
-                    session.move_messages(&[101, 102], "Archive").unwrap(),
-                    [(101, 7), (102, 8)]
-                );
-            },
         );
-        assert_eq!(seen.len(), 5);
+        let mut session = session_of(&server);
+        session.select("INBOX").unwrap();
+        assert_eq!(
+            session.move_messages(&[101, 102], "Archive").unwrap(),
+            [(101, 7), (102, 8)]
+        );
+        drop(session);
+        server.finish();
     }
 
     #[test]
     fn without_move_the_messages_are_copied_then_expunged_by_uid() {
         let steps = vec![
             expect(
-                "UID COPY 101:102 \"Archive\"",
-                "<TAG> OK [COPYUID 42 101:102 7:8] Copied\r\n",
+                "UID COPY 101,103 \"Archive\"",
+                "<TAG> OK [COPYUID 42 101,103 7:8] Copied\r\n",
             ),
             expect(
-                "UID STORE 101:102 +FLAGS.SILENT (\\Deleted)",
+                "UID STORE 101,103 +FLAGS.SILENT (\\Deleted)",
                 "<TAG> OK Store completed\r\n",
             ),
-            expect("UID EXPUNGE 101:102", "<TAG> OK Expunge completed\r\n"),
+            expect("UID EXPUNGE 101,103", "<TAG> OK Expunge completed\r\n"),
         ];
         after_login(steps, |session| {
             assert_eq!(
-                session.move_messages(&[101, 102], "Archive").unwrap(),
-                [(101, 7), (102, 8)]
+                session.move_messages(&[103, 101], "Archive").unwrap(),
+                [(101, 7), (103, 8)]
             );
         });
     }
 
     #[test]
-    fn without_uidplus_everything_marked_deleted_is_expunged() {
-        let mut script = login_without_uidplus();
-        script.extend([
-            expect("UID COPY 5 \"Archive\"", "<TAG> OK Copied\r\n"),
-            expect(
-                "UID STORE 5 +FLAGS.SILENT (\\Deleted)",
-                "<TAG> OK Store completed\r\n",
-            ),
-            expect("EXPUNGE", "* 5 EXPUNGE\r\n<TAG> OK Expunge completed\r\n"),
-        ]);
-        let server = FakeServer::start(Transport::Plain, GREETING, script);
+    fn without_exact_expunge_targeted_operations_send_no_mutating_commands() {
+        let server = selected_session(login_without_uidplus(""), Vec::new());
         let mut session = session_of(&server);
-        // No UIDPLUS: the server reports no new uids.
-        assert!(session.move_messages(&[5], "Archive").unwrap().is_empty());
+        session.select("INBOX").unwrap();
+        session.expunge(&[]).unwrap();
+        assert!(session.move_messages(&[], "Archive").unwrap().is_empty());
+        let error = session.expunge(&[5]).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("UID EXPUNGE"));
+        let error = session.move_messages(&[5], "Archive").unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("UID EXPUNGE"));
+        drop(session);
+        server.finish();
+    }
+
+    #[test]
+    fn rev2_supplies_native_move_and_uid_expunge() {
+        let mut rev2_only = login_without_uidplus("");
+        rev2_only.pop();
+        rev2_only.push(expect(
+            "CAPABILITY",
+            "* CAPABILITY IMAP4rev2\r\n<TAG> OK Capability completed\r\n",
+        ));
+        let mut dual = login_without_uidplus("IMAP4rev2");
+        dual.push(expect(
+            "ENABLE IMAP4rev2",
+            "* ENABLED IMAP4rev2\r\n<TAG> OK Enabled\r\n",
+        ));
+
+        for script in [rev2_only, dual] {
+            let server = selected_session(
+                script,
+                vec![
+                    expect(
+                        "UID MOVE 101 \"Archive\"",
+                        "* OK [COPYUID 42 101 7] Moved\r\n* 1 EXPUNGE\r\n<TAG> OK Moved\r\n",
+                    ),
+                    expect(
+                        "UID STORE 103 +FLAGS.SILENT (\\Deleted)",
+                        "<TAG> OK Store completed\r\n",
+                    ),
+                    expect("UID EXPUNGE 103", "* 2 EXPUNGE\r\n<TAG> OK Expunged\r\n"),
+                ],
+            );
+            let mut session = session_of(&server);
+            session.select("INBOX").unwrap();
+            assert_eq!(
+                session.move_messages(&[101], "Archive").unwrap(),
+                [(101, 7)]
+            );
+            session.expunge(&[103]).unwrap();
+            drop(session);
+            server.finish();
+        }
+    }
+
+    #[test]
+    fn rev2_refusal_leaves_targeted_operations_unsupported() {
+        let mut script = login_without_uidplus("IMAP4rev2");
+        script.push(expect("ENABLE IMAP4rev2", "<TAG> OK Nothing enabled\r\n"));
+        let server = selected_session(script, Vec::new());
+        let mut session = session_of(&server);
+        session.select("INBOX").unwrap();
+        let error = session.expunge(&[5]).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        let error = session.move_messages(&[5], "Archive").unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
         drop(session);
         server.finish();
     }
@@ -449,7 +508,7 @@ mod appending {
 
     #[test]
     fn a_server_without_uidplus_reports_nothing() {
-        let mut script = login_without_uidplus();
+        let mut script = login_without_uidplus("IMAP4rev1");
         script.extend([
             expect("APPEND \"Drafts\" (\\Draft) {5}", "+ go\r\n"),
             expect("Hello", "<TAG> OK Appended\r\n"),
@@ -505,6 +564,30 @@ mod flags {
                 ..FlagUpdate::default()
             };
             assert_eq!(session.store_flags(&[junk(5), junk(6)]).unwrap(), [6]);
+        });
+    }
+
+    #[test]
+    fn conditional_clear_skips_refused_uids_when_adding_other_keywords() {
+        let steps = vec![
+            expect(
+                "UID STORE 5:6 (UNCHANGEDSINCE 9000) -FLAGS.SILENT ($junk)",
+                "<TAG> OK [MODIFIED 6] Conditional STORE failed\r\n",
+            ),
+            expect(
+                "UID STORE 5 +FLAGS.SILENT ($NotJunk)",
+                "<TAG> OK Store completed\r\n",
+            ),
+        ];
+        after_login_with("CONDSTORE", steps, |session| {
+            let retag = |uid| FlagUpdate {
+                uid,
+                add_keywords: ["$Junk", "$NotJunk", "$notjunk"].map(str::to_owned).into(),
+                remove_keywords: ["$junk", "$JUNK"].map(str::to_owned).into(),
+                unchanged_since: Some(9000),
+                ..FlagUpdate::default()
+            };
+            assert_eq!(session.store_flags(&[retag(5), retag(6)]).unwrap(), [6]);
         });
     }
 

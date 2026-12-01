@@ -73,16 +73,20 @@ fn atoms(update: &FlagUpdate) -> Result<(Vec<String>, Vec<String>), RemoteError>
         }
     }
     for keyword in &update.remove_keywords {
-        if !remove.contains(keyword) {
+        if !has_keyword(&remove, keyword) {
             remove.push(keyword.clone());
         }
     }
     for keyword in &update.add_keywords {
-        if !remove.contains(keyword) && !add.contains(keyword) {
+        if !has_keyword(&remove, keyword) && !has_keyword(&add, keyword) {
             add.push(keyword.clone());
         }
     }
     Ok((add, remove))
+}
+
+fn has_keyword(keywords: &[String], name: &str) -> bool {
+    keywords.iter().any(|keyword| keyword.eq_ignore_ascii_case(name))
 }
 
 /// Whether `keyword` is an IMAP atom (RFC 3501 section 9) that is no system
@@ -143,8 +147,8 @@ mod tests {
             answered: Some(true),
             draft: Some(false),
             forwarded: Some(true),
-            add_keywords: vec!["$label1".to_owned(), "$Junk".to_owned()],
-            remove_keywords: vec!["$Junk".to_owned(), "$NotJunk".to_owned()],
+            add_keywords: ["$label1", "$LABEL1", "$junk"].map(str::to_owned).into(),
+            remove_keywords: ["$Junk", "$JUNK", "$NotJunk"].map(str::to_owned).into(),
             unchanged_since: Some(99),
             ..FlagUpdate::default()
         };

@@ -40,7 +40,6 @@ mod search;
 mod session;
 mod starttls;
 mod store;
-mod tls;
 mod transport;
 mod utf7;
 

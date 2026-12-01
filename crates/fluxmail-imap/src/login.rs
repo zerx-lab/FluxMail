@@ -4,13 +4,14 @@ use std::fmt;
 use std::sync::Arc;
 
 use fluxmail_engine::{RemoteError, SessionFeatures, sasl};
+use fluxmail_net::Transport;
 
 use crate::client::{Answer, Client};
 use crate::command::Command;
 use crate::error::{no_connection, protocol, refusal, refused_login, rejected};
 use crate::response::{self, Response};
 use crate::session::ImapSession;
-use crate::transport::{Link, Stream, Wire};
+use crate::transport::{Link, Wire};
 
 /// What proves the account's identity.
 #[derive(Clone, Copy)]
@@ -155,7 +156,7 @@ pub(crate) fn capabilities_in(answer: &Answer) -> Capabilities {
 
 /// Reads the greeting of a fresh connection and logs in.
 pub(crate) fn open(
-    stream: Box<dyn Stream>,
+    stream: Transport,
     credentials: Credentials<'_>,
 ) -> Result<ImapSession, RemoteError> {
     let (wire, link) = Wire::new(stream)?;
@@ -168,7 +169,7 @@ pub(crate) fn open(
 /// Logs in on a connection whose greeting was already consumed (the
 /// plaintext part of STARTTLS read it).
 pub(crate) fn open_greeted(
-    stream: Box<dyn Stream>,
+    stream: Transport,
     credentials: Credentials<'_>,
 ) -> Result<ImapSession, RemoteError> {
     let (wire, link) = Wire::new(stream)?;

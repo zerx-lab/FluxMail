@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fluxmail_engine::RemoteError;
+use fluxmail_net::{Timeouts, TlsConfig, Transport};
 
-use crate::error::{from_io, no_connection, protocol};
+use crate::error::{from_connect, from_io, no_connection, protocol};
 use crate::reply::{Reply, split_line};
-use crate::tls;
-use crate::transport::{Link, Timeouts, Transport};
+use crate::transport::Link;
 
 /// The longest reply line accepted (RFC 5321 allows 512 octets), how many
 /// lines and bytes one reply may have: whoever sits on the wire is not
@@ -64,28 +64,16 @@ impl Wire {
 
     /// Upgrades the connection to TLS, after the server has agreed to
     /// STARTTLS. The handshake runs on the next read or write.
-    pub(crate) fn start_tls(self, config: &tls::Config, host: &str) -> Result<Self, RemoteError> {
-        let Self {
-            reader,
-            link,
-            timeouts,
-            poisoned,
-        } = self;
+    pub(crate) fn start_tls(&mut self, config: &TlsConfig, host: &str) -> Result<(), RemoteError> {
         // Bytes that arrived with the answer were sent before encryption
         // began; they must not be mistaken for part of the TLS stream.
-        if !reader.buffer().is_empty() {
+        if !self.reader.buffer().is_empty() {
             return Err(protocol("the server sent data ahead of the TLS handshake"));
         }
-        let Transport::Plain(tcp) = reader.into_inner() else {
-            return Err(protocol("the connection is already encrypted"));
-        };
-        let secure = tls::connect(config, host, tcp)?;
-        Ok(Self {
-            reader: BufReader::new(Transport::Tls(Box::new(secure))),
-            link,
-            timeouts,
-            poisoned,
-        })
+        self.reader
+            .get_mut()
+            .start_tls(config, host)
+            .map_err(from_connect)
     }
 
     /// Sets how long one read waits.

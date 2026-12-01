@@ -6,9 +6,10 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::Arc;
 
 use fluxmail_engine::RemoteError;
+use fluxmail_net::{TlsConfig, Transport};
 
-use crate::error::{from_err, from_io, no_connection, protocol};
-use crate::transport::{Link, Stream};
+use crate::error::{from_connect, from_err, from_io, no_connection, protocol};
+use crate::transport::Link;
 
 /// The longest status line accepted. RFC 1939 allows 512 octets; whoever
 /// sits on the wire before sign-in is not trusted, so the line may not
@@ -42,7 +43,7 @@ pub(crate) enum Reply {
 
 /// A connection with a read buffer, speaking POP3.
 pub(crate) struct Conn {
-    reader: BufReader<Box<dyn Stream>>,
+    reader: BufReader<Transport>,
     link: Arc<Link>,
     /// The line being read, kept to reuse its allocation.
     line: Vec<u8>,
@@ -52,7 +53,7 @@ pub(crate) struct Conn {
 }
 
 impl Conn {
-    pub(crate) fn new(stream: Box<dyn Stream>, link: Arc<Link>) -> Self {
+    pub(crate) fn new(stream: Transport, link: Arc<Link>) -> Self {
         Self {
             reader: BufReader::with_capacity(BUFFER, stream),
             link,
@@ -66,9 +67,15 @@ impl Conn {
         self.desynced
     }
 
-    /// Whether bytes the server sent are waiting unread.
-    pub(crate) fn has_buffered(&self) -> bool {
-        !self.reader.buffer().is_empty()
+    /// Upgrades after STLS, refusing any plaintext sent ahead of TLS.
+    pub(crate) fn start_tls(&mut self, config: &TlsConfig, host: &str) -> Result<(), RemoteError> {
+        if !self.reader.buffer().is_empty() {
+            return Err(protocol("the server sent data ahead of the TLS handshake"));
+        }
+        self.reader
+            .get_mut()
+            .start_tls(config, host)
+            .map_err(from_connect)
     }
 
     /// An error for a server that broke the rules; the session is over.

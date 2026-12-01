@@ -2,14 +2,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fluxmail_engine::{Login, PopConnector, PopSession, RemoteError};
+use fluxmail_net::{Timeouts, TlsConfig, Transport};
 use fluxmail_proto::{Endpoint, Security};
 
 use crate::capa::{self, Capabilities};
-use crate::error::{from_io, protocol};
+use crate::error::{from_connect, protocol};
 use crate::login;
 use crate::session::Pop3Session;
-use crate::tls;
-use crate::transport::{self, Link, Timeouts};
+use crate::transport::Link;
 use crate::wire::{Conn, Reply};
 
 /// Opens POP3 sessions over TLS, with certificates verified against the
@@ -24,14 +24,14 @@ use crate::wire::{Conn, Reply};
 #[derive(Debug)]
 pub struct Pop3Connector {
     timeouts: Timeouts,
-    tls: tls::Config,
+    tls: TlsConfig,
 }
 
 impl Pop3Connector {
     pub fn new() -> Self {
         Self {
             timeouts: Timeouts::default(),
-            tls: tls::web_config(),
+            tls: TlsConfig::default(),
         }
     }
 
@@ -49,50 +49,37 @@ impl Pop3Connector {
     pub(crate) fn with_roots(roots: rustls::RootCertStore) -> Self {
         Self {
             timeouts: Timeouts::default(),
-            tls: tls::config(roots),
+            tls: TlsConfig::with_roots(roots),
         }
     }
 
     fn open(&self, server: &Endpoint, login: &Login<'_>) -> Result<Pop3Session, RemoteError> {
-        let tcp = transport::connect(&server.host, server.port, self.timeouts)?;
+        let tcp =
+            fluxmail_net::connect(&server.host, server.port, self.timeouts).map_err(from_connect)?;
         let link = Arc::new(Link::new(&tcp)?);
-        let (mut conn, timestamp) = match server.security {
-            Security::Tls => {
-                let stream = tls::connect(&self.tls, &server.host, tcp)?;
-                let mut conn = Conn::new(Box::new(stream), Arc::clone(&link));
-                let timestamp = greeting(&mut conn)?;
-                (conn, timestamp)
-            }
-            Security::StartTls => {
-                // The plain dialogue runs over a second handle on the
-                // socket; the TLS stream takes over the first.
-                let plain = tcp.try_clone().map_err(|error| from_io(&error))?;
-                let mut conn = Conn::new(Box::new(plain), Arc::clone(&link));
-                let timestamp = greeting(&mut conn)?;
-                conn.send("STLS")?;
-                match conn.reply()? {
-                    Reply::Ok(_) => {}
-                    Reply::Err(text) => {
-                        return Err(protocol(format!(
-                            "the server does not offer STLS, so no credentials were sent: {text}"
-                        )));
-                    }
-                    Reply::Continue(_) => {
-                        return Err(conn
-                            .violation("the server asked for more where it should have answered"));
-                    }
-                }
-                // Bytes that arrived with the answer were sent before
-                // encryption began; they must not be mistaken for part of
-                // the TLS stream.
-                if conn.has_buffered() {
-                    return Err(protocol("the server sent data ahead of the TLS handshake"));
-                }
-                drop(conn);
-                let stream = tls::connect(&self.tls, &server.host, tcp)?;
-                (Conn::new(Box::new(stream), Arc::clone(&link)), timestamp)
-            }
+        let stream = match server.security {
+            Security::Tls => Transport::tls(&self.tls, &server.host, tcp).map_err(from_connect)?,
+            Security::StartTls => Transport::plain(tcp),
         };
+        let mut conn = Conn::new(stream, Arc::clone(&link));
+        let timestamp = greeting(&mut conn)?;
+        if matches!(server.security, Security::StartTls) {
+            conn.send("STLS")?;
+            match conn.reply()? {
+                Reply::Ok(_) => {}
+                Reply::Err(text) => {
+                    return Err(protocol(format!(
+                        "the server does not offer STLS, so no credentials were sent: {text}"
+                    )));
+                }
+                Reply::Continue(_) => {
+                    return Err(
+                        conn.violation("the server asked for more where it should have answered")
+                    );
+                }
+            }
+            conn.start_tls(&self.tls, &server.host)?;
+        }
         match self.sign_in(&mut conn, server, login, timestamp.as_deref()) {
             Ok(features) => Ok(Pop3Session::new(conn, link, features)),
             Err(error) => {

@@ -43,6 +43,8 @@ pub(crate) struct ImapSession {
     client: Client,
     link: Arc<Link>,
     features: SessionFeatures,
+    /// Whether the server is using IMAP4rev2 semantics on this connection.
+    rev2: bool,
     /// The mailbox the server has selected for this connection. `None`
     /// before the first select and after any failure: the server may then
     /// have none selected either.
@@ -72,6 +74,7 @@ impl ImapSession {
             client,
             link,
             features: SessionFeatures::default(),
+            rev2: false,
             selected: None,
             notify: false,
             changed: Vec::new(),
@@ -106,6 +109,16 @@ impl ImapSession {
             }
         }
         let mut enable = Vec::new();
+        if capabilities.has("IMAP4rev2") {
+            if capabilities.has("IMAP4rev1") {
+                // RFC 9051 Appendix A requires ENABLE on dual-revision servers.
+                if !self.features.uid_move || !self.features.uidplus {
+                    enable.push("IMAP4rev2");
+                }
+            } else {
+                self.rev2 = true;
+            }
+        }
         if capabilities.has("QRESYNC") {
             enable.push("QRESYNC");
         }
@@ -118,11 +131,19 @@ impl ImapSession {
                 for line in &answer.untagged {
                     if let Some(Response::Enabled(names)) = response::parse(line) {
                         let has = |name: &str| names.iter().any(|enabled| enabled == name);
+                        self.rev2 |= has("IMAP4REV2");
                         self.features.qresync |= has("QRESYNC");
                         self.features.utf8_accept |= has("UTF8=ACCEPT");
                     }
                 }
             }
+        }
+        if self.rev2 {
+            // RFC 9051 folds MOVE, UIDPLUS and LIST-EXTENDED into the base
+            // protocol. In particular, LIST replaces the obsolete LSUB.
+            self.features.uid_move = true;
+            self.features.uidplus = true;
+            self.features.list_extended = true;
         }
         Ok(())
     }
@@ -275,10 +296,14 @@ impl ImapSession {
         }
     }
 
+    fn utf8_mailboxes(&self) -> bool {
+        self.rev2 || self.features.utf8_accept
+    }
+
     /// The name of a mailbox as this session sends it: modified UTF-7
     /// unless the server takes UTF-8.
     fn server_name(&self, name: &str) -> String {
-        if self.features.utf8_accept {
+        if self.utf8_mailboxes() {
             name.to_owned()
         } else {
             utf7::encode(name)
@@ -341,20 +366,23 @@ impl ImapSession {
         }
     }
 
-    /// Marks messages `\Deleted` and removes them: those messages only
-    /// with UIDPLUS, else everything marked deleted in the mailbox.
-    fn delete_marked(&mut self, uids: &[Uid]) -> Result<(), RemoteError> {
-        for set in uid_sets(uids) {
+    fn require_uid_expunge(&self) -> Result<(), RemoteError> {
+        if self.features.uidplus {
+            Ok(())
+        } else {
+            Err(protocol("the server does not support UID EXPUNGE"))
+        }
+    }
+
+    /// Marks and expunges only the requested UIDs. The caller has checked
+    /// that UID EXPUNGE is available before sending any mutating command.
+    fn delete_marked(&mut self, sets: &[String]) -> Result<(), RemoteError> {
+        for set in sets {
             let mark = Command::new("UID STORE")
-                .arg(&set)
+                .arg(set)
                 .arg("+FLAGS.SILENT (\\Deleted)");
-            if self.features.uidplus {
-                let remove = Command::new("UID EXPUNGE").arg(&set);
-                self.exec_all(&[mark, remove])?;
-            } else {
-                self.exec(&mark)?;
-                self.exec(&Command::new("EXPUNGE"))?;
-            }
+            let remove = Command::new("UID EXPUNGE").arg(set);
+            self.exec_all(&[mark, remove])?;
         }
         Ok(())
     }
@@ -512,12 +540,12 @@ impl MailSession for ImapSession {
         self.check_open()?;
         if self.features.list_extended {
             let answer = self.exec(&list)?;
-            return Ok(mailbox::parse_list(&[&answer], self.features.utf8_accept));
+            return Ok(mailbox::parse_list(&[&answer], self.utf8_mailboxes()));
         }
         // Without LIST-EXTENDED the subscriptions are a second list.
         let answers = self.exec_all(&[list, mailbox::lsub_command()])?;
         let answers: Vec<&Answer> = answers.iter().collect();
-        Ok(mailbox::parse_list(&answers, self.features.utf8_accept))
+        Ok(mailbox::parse_list(&answers, self.utf8_mailboxes()))
     }
 
     fn namespace(&mut self) -> Result<Namespaces, RemoteError> {
@@ -786,20 +814,26 @@ impl MailSession for ImapSession {
     }
 
     fn move_messages(&mut self, uids: &[Uid], to: &str) -> Result<Vec<(Uid, Uid)>, RemoteError> {
-        let mut moved = Vec::new();
-        if self.features.uid_move {
-            for set in uid_sets(uids) {
-                let answer = self.exec(&Command::new("UID MOVE").arg(&set).mailbox(to)?)?;
-                moved.extend(Self::copied(&answer));
-            }
-            return Ok(moved);
+        if uids.is_empty() {
+            return Ok(Vec::new());
         }
-        // Copy first: nothing is deleted unless the copy worked.
-        for set in uid_sets(uids) {
-            let answer = self.exec(&Command::new("UID COPY").arg(&set).mailbox(to)?)?;
+        let command = if self.features.uid_move {
+            "UID MOVE"
+        } else {
+            // Refuse before copying if the source cannot be removed by UID.
+            self.require_uid_expunge()?;
+            "UID COPY"
+        };
+        let sets = uid_sets(uids);
+        let mut moved = Vec::new();
+        for set in &sets {
+            let answer = self.exec(&Command::new(command).arg(set).mailbox(to)?)?;
             moved.extend(Self::copied(&answer));
         }
-        self.delete_marked(uids)?;
+        if !self.features.uid_move {
+            // Nothing is deleted unless all copies worked.
+            self.delete_marked(&sets)?;
+        }
         Ok(moved)
     }
 
@@ -813,7 +847,11 @@ impl MailSession for ImapSession {
     }
 
     fn expunge(&mut self, uids: &[Uid]) -> Result<(), RemoteError> {
-        self.delete_marked(uids)
+        if uids.is_empty() {
+            return Ok(());
+        }
+        self.require_uid_expunge()?;
+        self.delete_marked(&uid_sets(uids))
     }
 
     fn append(

@@ -39,7 +39,6 @@ mod connector;
 mod error;
 mod login;
 mod session;
-mod tls;
 mod transport;
 mod wire;
 

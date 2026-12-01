@@ -4,6 +4,7 @@
 use std::io;
 
 use fluxmail_engine::{RemoteError, RemoteErrorKind};
+use fluxmail_net::ConnectError;
 
 use crate::response::{Code, Completion, Status};
 
@@ -33,6 +34,14 @@ pub(crate) fn from_io(error: &io::Error) -> RemoteError {
         }
         io::ErrorKind::UnexpectedEof => no_connection("the server closed the connection"),
         _ => no_connection(format!("network error: {error}")),
+    }
+}
+
+/// Maps a transport setup failure to the engine's error types.
+pub(crate) fn from_connect(error: ConnectError) -> RemoteError {
+    match error {
+        ConnectError::Socket(error) => from_io(&error),
+        _ => no_connection(error.to_string()),
     }
 }
 

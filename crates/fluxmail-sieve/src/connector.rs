@@ -3,14 +3,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fluxmail_engine::{Login, RemoteError, SieveConnector, SieveSession};
+use fluxmail_net::{Timeouts, TlsConfig, Transport};
 use fluxmail_proto::{Endpoint, Security};
 
 use crate::capabilities::Capabilities;
-use crate::error::protocol;
+use crate::error::{from_connect, protocol};
 use crate::login::authenticate;
 use crate::session::{ManageSieveSession, read_response};
-use crate::tls;
-use crate::transport::{self, Link, Stream, Timeouts};
+use crate::transport::Link;
 use crate::wire::{Channel, Command, Verdict};
 
 /// Opens ManageSieve sessions over TLS, with certificates verified against
@@ -22,14 +22,14 @@ use crate::wire::{Channel, Command, Verdict};
 #[derive(Debug)]
 pub struct ManageSieveConnector {
     timeouts: Timeouts,
-    tls: tls::Config,
+    tls: TlsConfig,
 }
 
 impl ManageSieveConnector {
     pub fn new() -> Self {
         Self {
             timeouts: Timeouts::default(),
-            tls: tls::web_config(),
+            tls: TlsConfig::default(),
         }
     }
 
@@ -46,12 +46,8 @@ impl ManageSieveConnector {
     pub(crate) fn with_roots(roots: rustls::RootCertStore) -> Self {
         Self {
             timeouts: Timeouts::default(),
-            tls: tls::config(roots),
+            tls: TlsConfig::with_roots(roots),
         }
-    }
-
-    fn secure(&self, host: &str, tcp: TcpStream) -> Result<Stream, RemoteError> {
-        Ok(Stream::Tls(Box::new(tls::connect(&self.tls, host, tcp)?)))
     }
 
     /// The greeting's capabilities, on a connection that is encrypted
@@ -66,12 +62,13 @@ impl ManageSieveConnector {
     ) -> Result<(Channel, Capabilities), RemoteError> {
         match server.security {
             Security::Tls => {
-                let mut channel = Channel::new(self.secure(&server.host, tcp)?, link);
+                let stream = Transport::tls(&self.tls, &server.host, tcp).map_err(from_connect)?;
+                let mut channel = Channel::new(stream, link);
                 let capabilities = read_capabilities(&mut channel)?;
                 Ok((channel, capabilities))
             }
             Security::StartTls => {
-                let mut channel = Channel::new(Stream::Plain(tcp), link);
+                let mut channel = Channel::new(Transport::plain(tcp), link);
                 let capabilities = read_capabilities(&mut channel)?;
                 if !capabilities.starttls {
                     return Err(protocol(
@@ -86,7 +83,7 @@ impl ManageSieveConnector {
                         response.status.describe()
                     )));
                 }
-                let mut channel = channel.upgrade(|tcp| self.secure(&server.host, tcp))?;
+                channel.start_tls(&self.tls, &server.host)?;
                 let capabilities = read_capabilities(&mut channel)?;
                 Ok((channel, capabilities))
             }
@@ -106,7 +103,8 @@ impl SieveConnector for ManageSieveConnector {
         server: &Endpoint,
         login: &Login<'_>,
     ) -> Result<Box<dyn SieveSession>, RemoteError> {
-        let tcp = transport::connect(&server.host, server.port, self.timeouts)?;
+        let tcp =
+            fluxmail_net::connect(&server.host, server.port, self.timeouts).map_err(from_connect)?;
         let link = Arc::new(Link::new(&tcp)?);
         let (channel, capabilities) = self.open(server, tcp, link)?;
         let mut session = ManageSieveSession::new(channel, capabilities);

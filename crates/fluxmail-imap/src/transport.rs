@@ -1,91 +1,21 @@
-//! Raw connections: TCP with timeouts, the stream the IMAP client runs over,
-//! and the handle that ends a session from another thread.
+//! IMAP's compression, wait deadlines and session failure tracking.
 
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use fluxmail_engine::{Interrupt, RemoteError};
-use rustls::{ClientConnection, StreamOwned};
+use fluxmail_net::{Link as SocketLink, Transport};
 
 use crate::deflate::Deflate;
 use crate::error::{from_io, no_connection};
 
-/// What a [`Wire`] reads and writes: a TLS stream in production, a plain
-/// socket in tests that script a server.
-pub(crate) trait Stream: Read + Write + Send {
-    /// The TCP socket underneath (below TLS, when there is any), for
-    /// timeouts and for shutting the connection down.
-    fn socket(&self) -> &TcpStream;
-}
-
-impl Stream for TcpStream {
-    fn socket(&self) -> &TcpStream {
-        self
-    }
-}
-
-impl Stream for StreamOwned<ClientConnection, TcpStream> {
-    fn socket(&self) -> &TcpStream {
-        self.get_ref()
-    }
-}
-
-/// How long a connection waits on the network.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Timeouts {
-    /// For each address a host resolves to.
-    pub(crate) connect: Duration,
-    /// For each single read or write; a long transfer is not cut short as
-    /// long as bytes keep moving.
-    pub(crate) io: Duration,
-}
-
-impl Default for Timeouts {
-    fn default() -> Self {
-        Self {
-            connect: Duration::from_secs(15),
-            io: Duration::from_secs(30),
-        }
-    }
-}
-
-/// Connects to the first address of `host` that answers, with read and
-/// write timeouts set. Name resolution itself is not bounded by `timeouts`.
-pub(crate) fn connect(host: &str, port: u16, timeouts: Timeouts) -> Result<TcpStream, RemoteError> {
-    let addresses = (host, port)
-        .to_socket_addrs()
-        .map_err(|error| no_connection(format!("cannot resolve {host}: {error}")))?;
-    let mut last_error = None;
-    for address in addresses {
-        match TcpStream::connect_timeout(&address, timeouts.connect) {
-            Ok(tcp) => {
-                tcp.set_read_timeout(Some(timeouts.io))
-                    .map_err(|e| from_io(&e))?;
-                tcp.set_write_timeout(Some(timeouts.io))
-                    .map_err(|e| from_io(&e))?;
-                // Commands are small and each waits for its answer.
-                tcp.set_nodelay(true).map_err(|e| from_io(&e))?;
-                return Ok(tcp);
-            }
-            Err(error) => last_error = Some(error),
-        }
-    }
-    Err(match last_error {
-        Some(error) => no_connection(format!("cannot connect to {host}:{port}: {error}")),
-        None => no_connection(format!("{host} has no address")),
-    })
-}
-
 /// What a session shares with its [`Wire`] and with the threads that may
 /// end it.
 pub(crate) struct Link {
-    /// A second handle on the connection's socket: shutting it down wakes
-    /// a read blocked on the first.
-    socket: TcpStream,
-    interrupted: AtomicBool,
+    socket: SocketLink,
     /// Set when a read or write failed for good.
     failed: AtomicBool,
 }
@@ -93,14 +23,13 @@ pub(crate) struct Link {
 impl Link {
     fn new(socket: &TcpStream) -> Result<Self, RemoteError> {
         Ok(Self {
-            socket: socket.try_clone().map_err(|e| from_io(&e))?,
-            interrupted: AtomicBool::new(false),
+            socket: SocketLink::new(socket).map_err(|error| from_io(&error))?,
             failed: AtomicBool::new(false),
         })
     }
 
     pub(crate) fn interrupted(&self) -> bool {
-        self.interrupted.load(Ordering::Acquire)
+        self.socket.interrupted()
     }
 
     pub(crate) fn failed(&self) -> bool {
@@ -114,10 +43,7 @@ impl Link {
 
 impl Interrupt for Link {
     fn interrupt(&self) {
-        // The flag goes first: whoever wakes up from the shutdown sees it.
-        self.interrupted.store(true, Ordering::Release);
-        // A socket that is already closed has nothing left to shut down.
-        drop(self.socket.shutdown(Shutdown::Both));
+        self.socket.interrupt();
     }
 }
 
@@ -126,7 +52,7 @@ impl Interrupt for Link {
 /// that keepalive lines from the server do not push back, and a record of
 /// failures.
 pub(crate) struct Wire {
-    stream: Box<dyn Stream>,
+    stream: Transport,
     /// Set once the connection is compressed.
     deflate: Option<Deflate>,
     link: Arc<Link>,
@@ -137,7 +63,7 @@ pub(crate) struct Wire {
 }
 
 impl Wire {
-    pub(crate) fn new(stream: Box<dyn Stream>) -> Result<(Self, Arc<Link>), RemoteError> {
+    pub(crate) fn new(stream: Transport) -> Result<(Self, Arc<Link>), RemoteError> {
         let link = Arc::new(Link::new(stream.socket())?);
         let io_timeout = stream.socket().read_timeout().map_err(|e| from_io(&e))?;
         let wire = Self {

@@ -46,7 +46,6 @@ mod plan;
 mod reply;
 mod session;
 mod submitter;
-mod tls;
 mod transport;
 mod wire;
 

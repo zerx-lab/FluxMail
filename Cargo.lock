@@ -1909,10 +1909,10 @@ dependencies = [
  "base64 0.22.1",
  "flate2",
  "fluxmail-engine",
+ "fluxmail-net",
  "fluxmail-proto",
  "rcgen",
  "rustls",
- "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -1926,6 +1926,15 @@ dependencies = [
  "serde",
  "serde_json",
  "ureq",
+]
+
+[[package]]
+name = "fluxmail-net"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "thiserror 2.0.21",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -1950,11 +1959,11 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "fluxmail-engine",
+ "fluxmail-net",
  "fluxmail-proto",
  "md-5",
  "rcgen",
  "rustls",
- "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -1973,11 +1982,11 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "fluxmail-engine",
+ "fluxmail-net",
  "fluxmail-proto",
  "log",
  "rcgen",
  "rustls",
- "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -1986,10 +1995,10 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "fluxmail-engine",
+ "fluxmail-net",
  "fluxmail-proto",
  "rcgen",
  "rustls",
- "webpki-roots 1.0.12",
 ]
 
 [[package]]
