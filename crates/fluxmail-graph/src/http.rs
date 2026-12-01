@@ -1,0 +1,417 @@
+//! HTTPS to Microsoft Graph: one `ureq` agent per session, the bearer token
+//! on every request, and Graph's failures mapped to [`RemoteError`]s.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use fluxmail_engine::{Interrupt, RemoteError, RemoteErrorKind};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use ureq::http::request::Builder;
+use ureq::http::{Method, Request};
+use ureq::{Agent, AsSendBody};
+
+/// The largest body read: a raw message is at most 150 MB on Exchange Online.
+const MAX_BODY: u64 = 256 * 1024 * 1024;
+
+/// How long one socket read or write may block.
+const IO_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// How long a connection attempt may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Opts every request in to ids that survive a move between folders
+/// (`Prefer: IdType="ImmutableId"`); a move then returns the same id.
+pub(crate) const IMMUTABLE_IDS: &str = "IdType=\"ImmutableId\"";
+
+/// A path segment: everything but unreserved characters is escaped.
+const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+/// A query value: OData's punctuation (`$ ( ) ' , : / @ =`) stays readable.
+/// `=` is legal inside a value, and Graph's own documentation writes
+/// `$expand=singleValueExtendedProperties($filter=…)` with it bare.
+const VALUE: &AsciiSet = &SEGMENT
+    .remove(b'$')
+    .remove(b'(')
+    .remove(b')')
+    .remove(b'\'')
+    .remove(b',')
+    .remove(b':')
+    .remove(b'/')
+    .remove(b'@')
+    .remove(b'=');
+
+/// `id` as one path segment.
+pub(crate) fn segment(id: &str) -> String {
+    utf8_percent_encode(id, SEGMENT).to_string()
+}
+
+/// `text` as a query value.
+pub(crate) fn value(text: &str) -> String {
+    utf8_percent_encode(text, VALUE).to_string()
+}
+
+/// What a request sends.
+pub(crate) enum Body<'a> {
+    Empty,
+    Json(&'a Value),
+    /// A base64 MIME message (`Content-Type: text/plain`).
+    Mime(&'a str),
+}
+
+/// What Graph answered.
+pub(crate) struct Reply {
+    pub(crate) status: u16,
+    pub(crate) body: Vec<u8>,
+    retry_after: Option<String>,
+}
+
+impl Reply {
+    pub(crate) fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// `self` when the status says success, else the error it means.
+    pub(crate) fn ok(self) -> Result<Self, RemoteError> {
+        if self.is_success() {
+            Ok(self)
+        } else {
+            Err(self.error())
+        }
+    }
+
+    pub(crate) fn error(&self) -> RemoteError {
+        let body = serde_json::from_slice::<Value>(&self.body).ok();
+        failure(self.status, self.retry_after.as_deref(), body.as_ref())
+    }
+
+    /// Graph's error code (`ErrorItemNotFound`), lowercased, when the body
+    /// has one.
+    pub(crate) fn error_code(&self) -> Option<String> {
+        let body = serde_json::from_slice::<Value>(&self.body).ok()?;
+        error_code(&body)
+    }
+
+    /// The body as `T`.
+    pub(crate) fn json<T: DeserializeOwned>(&self) -> Result<T, RemoteError> {
+        serde_json::from_slice(&self.body)
+            .map_err(|error| protocol(format!("Graph answered unexpected JSON: {error}")))
+    }
+}
+
+/// A [`RemoteErrorKind::Protocol`] error.
+pub(crate) fn protocol(message: impl Into<String>) -> RemoteError {
+    RemoteError::new(RemoteErrorKind::Protocol, message)
+}
+
+/// Graph's error code in an error body, lowercased.
+pub(crate) fn error_code(body: &Value) -> Option<String> {
+    Some(body.pointer("/error/code")?.as_str()?.to_ascii_lowercase())
+}
+
+/// The error a failed status means: 401 is a refused token, 429 and 5xx a
+/// server worth retrying later (with the wait Graph asks for), the rest a
+/// request Graph refused. `body` is Graph's error object, when it sent one.
+pub(crate) fn failure(status: u16, retry_after: Option<&str>, body: Option<&Value>) -> RemoteError {
+    let code = body
+        .and_then(|body| body.pointer("/error/code"))
+        .and_then(Value::as_str);
+    let text = body
+        .and_then(|body| body.pointer("/error/message"))
+        .and_then(Value::as_str);
+    let mut detail = String::new();
+    for part in [code, text].into_iter().flatten() {
+        detail.push_str(": ");
+        detail.push_str(part);
+    }
+
+    match status {
+        401 => RemoteError::new(
+            RemoteErrorKind::Rejected,
+            format!("Graph rejected the access token (HTTP 401){detail}"),
+        ),
+        429 | 503 => {
+            let wait = match retry_after.and_then(|text| text.trim().parse::<u64>().ok()) {
+                Some(seconds) => format!("retry after {seconds} s"),
+                None => "retry later".to_owned(),
+            };
+            let what = if status == 429 {
+                "is throttling this client"
+            } else {
+                "is unavailable"
+            };
+            RemoteError::new(
+                RemoteErrorKind::Unreachable,
+                format!("Graph {what} (HTTP {status}); {wait}{detail}"),
+            )
+        }
+        500..=599 => RemoteError::new(
+            RemoteErrorKind::Unreachable,
+            format!("Graph failed (HTTP {status}){detail}"),
+        ),
+        _ => protocol(format!("Graph answered HTTP {status}{detail}")),
+    }
+}
+
+/// Ends a session from another thread by shutting its sockets.
+struct Interrupter(Agent);
+
+impl Interrupt for Interrupter {
+    fn interrupt(&self) {
+        self.0.clone().shutdown();
+    }
+}
+
+/// One session's connection to Graph.
+pub(crate) struct Http {
+    agent: Agent,
+    /// `https://graph.microsoft.com/v1.0`: what request targets hang off.
+    api: String,
+    /// `https://graph.microsoft.com`: where the links Graph hands out must
+    /// point, since the token goes wherever a request goes.
+    origin: String,
+    authorization: String,
+}
+
+impl Http {
+    /// `api`: the versioned root (`https://graph.microsoft.com/v1.0`).
+    /// `https_only` is off for loopback tests alone.
+    pub(crate) fn new(api: &str, token: &str, https_only: bool) -> Self {
+        let config = Agent::config_builder()
+            .timeout_connect(Some(CONNECT_TIMEOUT))
+            .timeout_per_read(Some(IO_TIMEOUT))
+            .timeout_per_write(Some(IO_TIMEOUT))
+            .https_only(https_only)
+            // The token must never follow a redirect to another host.
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build();
+        let api = api.trim_end_matches('/').to_owned();
+        let origin = api
+            .find("://")
+            .and_then(|scheme| {
+                let host = scheme.checked_add(3)?;
+                let end = api.get(host..)?.find('/')?;
+                api.get(..host.checked_add(end)?)
+            })
+            .unwrap_or(&api)
+            .to_owned();
+        Self {
+            agent: Agent::new_with_config(config),
+            api,
+            origin,
+            authorization: format!("Bearer {token}"),
+        }
+    }
+
+    /// A handle that ends this connection from another thread.
+    pub(crate) fn interrupter(&self) -> Arc<dyn Interrupt> {
+        Arc::new(Interrupter(self.agent.clone()))
+    }
+
+    /// Closes the connection; every later request fails.
+    pub(crate) fn close(&self) {
+        self.agent.clone().shutdown();
+    }
+
+    /// The URL of `target`, a path and query under the API root
+    /// (`/me/mailFolders?$top=10`).
+    pub(crate) fn url(&self, target: &str) -> String {
+        format!("{}{target}", self.api)
+    }
+
+    /// `link` (a `nextLink` or `deltaLink` from Graph) without the origin:
+    /// what the engine stores as state.
+    pub(crate) fn state_of(&self, link: &str) -> Result<String, RemoteError> {
+        match link.strip_prefix(self.origin.as_str()) {
+            Some(rest) if rest.starts_with('/') => Ok(rest.to_owned()),
+            _ => Err(protocol(format!(
+                "Graph sent a link to another host: {link}"
+            ))),
+        }
+    }
+
+    /// The URL a stored state stands for. A state that is not a path on
+    /// Graph's own origin is refused: it would send the token elsewhere.
+    pub(crate) fn link_of(&self, state: &str) -> Result<String, RemoteError> {
+        if state.starts_with('/') && !state.starts_with("//") {
+            Ok(format!("{}{state}", self.origin))
+        } else {
+            Err(protocol("the sync state is not one Graph issued"))
+        }
+    }
+
+    /// GETs `target` under the API root.
+    pub(crate) fn get(&self, target: &str, page: Option<u32>) -> Result<Reply, RemoteError> {
+        self.get_url(&self.url(target), page)
+    }
+
+    /// GETs an absolute URL (a link from [`Self::link_of`]). `page` asks for
+    /// at most that many items per page.
+    pub(crate) fn get_url(&self, url: &str, page: Option<u32>) -> Result<Reply, RemoteError> {
+        self.send(Method::GET, url, &Body::Empty, page)
+    }
+
+    /// GETs the next page of a collection: `link` is the `@odata.nextLink`
+    /// Graph gave, which must point at Graph itself.
+    pub(crate) fn follow(&self, link: &str, page: Option<u32>) -> Result<Reply, RemoteError> {
+        self.state_of(link)?;
+        self.get_url(link, page)
+    }
+
+    /// Sends `body` as JSON to `target` under the API root.
+    pub(crate) fn send_json(
+        &self,
+        method: Method,
+        target: &str,
+        body: &Value,
+    ) -> Result<Reply, RemoteError> {
+        self.send(method, &self.url(target), &Body::Json(body), None)
+    }
+
+    /// Sends a request without a body to `target` under the API root.
+    pub(crate) fn send_empty(&self, method: Method, target: &str) -> Result<Reply, RemoteError> {
+        self.send(method, &self.url(target), &Body::Empty, None)
+    }
+
+    /// Sends one request and reads the whole answer, whatever its status.
+    pub(crate) fn send(
+        &self,
+        method: Method,
+        url: &str,
+        body: &Body<'_>,
+        page: Option<u32>,
+    ) -> Result<Reply, RemoteError> {
+        let prefer = match page {
+            Some(page) => format!("{IMMUTABLE_IDS}, odata.maxpagesize={page}"),
+            None => IMMUTABLE_IDS.to_owned(),
+        };
+        let builder = Request::builder()
+            .method(method)
+            .uri(url)
+            .header("Authorization", &self.authorization)
+            .header("Prefer", prefer);
+        let reply = match body {
+            Body::Empty => self.run(builder, ())?,
+            Body::Json(json) => {
+                let bytes = serde_json::to_vec(json)
+                    .map_err(|error| protocol(format!("cannot encode a request: {error}")))?;
+                self.run(
+                    builder.header("Content-Type", "application/json"),
+                    bytes.as_slice(),
+                )?
+            }
+            Body::Mime(text) => self.run(
+                builder.header("Content-Type", "text/plain"),
+                text.as_bytes(),
+            )?,
+        };
+        Ok(reply)
+    }
+
+    /// Runs a request with `body` as the payload.
+    fn run<B: AsSendBody>(&self, builder: Builder, body: B) -> Result<Reply, RemoteError> {
+        let request = builder
+            .body(body)
+            .map_err(|error| protocol(format!("cannot build a request: {error}")))?;
+        let mut response = self.agent.run(request).map_err(transport)?;
+        let status = response.status().as_u16();
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_BODY)
+            .read_to_vec()
+            .map_err(transport)?;
+        Ok(Reply {
+            status,
+            body,
+            retry_after,
+        })
+    }
+}
+
+/// A request that never got an answer: the connection is gone (or was ended
+/// on purpose), except for what is wrong with the request itself.
+fn transport(error: ureq::Error) -> RemoteError {
+    let kind = match error {
+        ureq::Error::BodyExceedsLimit(_) | ureq::Error::BadUri(_) | ureq::Error::Http(_) => {
+            RemoteErrorKind::Protocol
+        }
+        _ => RemoteErrorKind::Unreachable,
+    };
+    RemoteError::new(kind, format!("Graph request failed: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn http() -> Http {
+        Http::new("https://graph.microsoft.com/v1.0/", "token", true)
+    }
+
+    #[test]
+    fn escapes_ids_but_keeps_odata_punctuation_in_values() {
+        assert_eq!(segment("AAMk=/+x-y_z"), "AAMk%3D%2F%2Bx-y_z");
+        assert_eq!(
+            value("receivedDateTime lt 2024-05-01T08:30:00Z"),
+            "receivedDateTime%20lt%202024-05-01T08:30:00Z"
+        );
+        assert_eq!(value("a&b='c'"), "a%26b='c'");
+    }
+
+    #[test]
+    fn links_round_trip_through_state_and_stay_on_the_origin() {
+        let http = http();
+        let link = "https://graph.microsoft.com/v1.0/users('u')/mailFolders('f')/messages/delta?$deltatoken=abc";
+        let state = http.state_of(link).unwrap();
+        assert_eq!(
+            state,
+            "/v1.0/users('u')/mailFolders('f')/messages/delta?$deltatoken=abc"
+        );
+        assert_eq!(http.link_of(&state).unwrap(), link);
+
+        assert!(http.state_of("https://evil.example/v1.0/x").is_err());
+        assert!(
+            http.state_of("https://graph.microsoft.com.evil.example/x")
+                .is_err()
+        );
+        for bad in [
+            "@evil.example/x",
+            "//evil.example/x",
+            "https://evil.example/",
+            "",
+        ] {
+            assert!(http.link_of(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn failures_carry_what_graph_said() {
+        let body = serde_json::json!({"error": {"code": "ErrorItemNotFound", "message": "gone"}});
+        let error = failure(404, None, Some(&body));
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("ErrorItemNotFound: gone"));
+
+        assert_eq!(failure(401, None, None).kind, RemoteErrorKind::Rejected);
+        let throttled = failure(429, Some("17"), None);
+        assert_eq!(throttled.kind, RemoteErrorKind::Unreachable);
+        assert!(throttled.message.contains("retry after 17 s"));
+        assert!(failure(429, None, None).message.contains("retry later"));
+        assert_eq!(
+            failure(503, Some("3"), None).kind,
+            RemoteErrorKind::Unreachable
+        );
+        assert_eq!(failure(502, None, None).kind, RemoteErrorKind::Unreachable);
+    }
+}

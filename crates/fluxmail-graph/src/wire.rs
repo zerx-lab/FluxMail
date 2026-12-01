@@ -1,0 +1,348 @@
+//! Graph's JSON as far as FluxMail reads it, and what it becomes in the
+//! engine's terms.
+
+use fluxmail_engine::RemoteItem;
+use fluxmail_proto::{Correspondent, MessageFlags};
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer};
+
+use crate::http::value;
+use crate::stamp;
+
+/// `PidTagMessageSize`: what Exchange stores for the message.
+pub(crate) const PROP_SIZE: &str = "Integer 0x0E08";
+/// `PidTagLastVerbExecuted`: 102 and 103 replied, 104 forwarded.
+pub(crate) const PROP_VERB: &str = "Integer 0x1081";
+/// `PidTagInReplyToId`.
+const PROP_IN_REPLY_TO: &str = "String 0x1042";
+/// `PidTagInternetReferences`.
+const PROP_REFERENCES: &str = "String 0x1039";
+
+/// The folder properties FluxMail reads.
+pub(crate) const FOLDER_SELECT: &str =
+    "id,displayName,parentFolderId,childFolderCount,totalItemCount,unreadItemCount,isHidden";
+
+/// The message properties FluxMail reads.
+const MESSAGE_SELECT: &str = "id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,isRead,isDraft,hasAttachments,flag,categories,parentFolderId";
+
+/// The MAPI properties that carry what the message resource lacks: size,
+/// reply and forward state, and the threading headers.
+const EXPAND: &str = "singleValueExtendedProperties($filter=(id eq 'Integer 0x0E08') or (id eq 'Integer 0x1081') or (id eq 'String 0x1042') or (id eq 'String 0x1039'))";
+
+/// The query options that make a message listing or delta return full
+/// [`RemoteItem`]s. A delta link remembers them, so later rounds need none.
+pub(crate) fn message_options() -> String {
+    format!(
+        "$select={}&$expand={}",
+        value(MESSAGE_SELECT),
+        value(EXPAND)
+    )
+}
+
+/// A page of a collection, with the links that continue it.
+#[derive(Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+pub(crate) struct Page<T> {
+    #[serde(default = "Vec::new", deserialize_with = "or_default")]
+    pub(crate) value: Vec<T>,
+    #[serde(rename = "@odata.nextLink")]
+    pub(crate) next: Option<String>,
+    #[serde(rename = "@odata.deltaLink")]
+    pub(crate) delta: Option<String>,
+}
+
+/// A mail folder.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WireFolder {
+    pub(crate) id: String,
+    pub(crate) display_name: Option<String>,
+    pub(crate) parent_folder_id: Option<String>,
+    pub(crate) child_folder_count: Option<u32>,
+    pub(crate) total_item_count: Option<u32>,
+    pub(crate) unread_item_count: Option<u32>,
+    pub(crate) is_hidden: Option<bool>,
+}
+
+/// What Graph answers to a creation or a move: the new thing's id.
+#[derive(Deserialize)]
+pub(crate) struct Id {
+    pub(crate) id: String,
+}
+
+/// A message, or a delta's note that one is gone.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WireMessage {
+    pub(crate) id: String,
+    #[serde(rename = "@removed")]
+    removed: Option<IgnoredAny>,
+    conversation_id: Option<String>,
+    internet_message_id: Option<String>,
+    subject: Option<String>,
+    body_preview: Option<String>,
+    from: Option<Recipient>,
+    #[serde(default, deserialize_with = "or_default")]
+    to_recipients: Vec<Recipient>,
+    #[serde(default, deserialize_with = "or_default")]
+    cc_recipients: Vec<Recipient>,
+    received_date_time: Option<String>,
+    sent_date_time: Option<String>,
+    is_read: Option<bool>,
+    is_draft: Option<bool>,
+    has_attachments: Option<bool>,
+    flag: Option<Flag>,
+    #[serde(default, deserialize_with = "or_default")]
+    categories: Vec<String>,
+    parent_folder_id: Option<String>,
+    #[serde(default, deserialize_with = "or_default")]
+    single_value_extended_properties: Vec<ExtendedProperty>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Recipient {
+    email_address: Option<EmailAddress>,
+}
+
+#[derive(Deserialize)]
+struct EmailAddress {
+    name: Option<String>,
+    address: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Flag {
+    flag_status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ExtendedProperty {
+    id: String,
+    value: Option<String>,
+}
+
+/// `null` where a collection is expected reads as empty.
+fn or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+impl WireMessage {
+    /// A delta entry for a message that left the folder.
+    pub(crate) fn is_removed(&self) -> bool {
+        self.removed.is_some()
+    }
+
+    /// The message's `receivedDateTime`, as Graph wrote it.
+    pub(crate) fn received(&self) -> Option<&str> {
+        self.received_date_time.as_deref()
+    }
+
+    fn property(&self, id: &str) -> Option<&str> {
+        self.single_value_extended_properties
+            .iter()
+            .find(|property| property.id.eq_ignore_ascii_case(id))
+            .and_then(|property| property.value.as_deref())
+    }
+
+    /// The engine's view of the message; `folder` stands in for a missing
+    /// `parentFolderId`.
+    pub(crate) fn into_item(self, folder: &str) -> RemoteItem {
+        let verb = self
+            .property(PROP_VERB)
+            .and_then(|text| text.trim().parse::<i64>().ok());
+        let size = self
+            .property(PROP_SIZE)
+            .and_then(|text| text.trim().parse::<i64>().ok())
+            .map_or(0, |size| u32::try_from(size.max(0)).unwrap_or(u32::MAX));
+        let in_reply_to = self.property(PROP_IN_REPLY_TO).map(message_ids);
+        let references = self.property(PROP_REFERENCES).map(message_ids);
+
+        let flags = MessageFlags {
+            seen: self.is_read.unwrap_or(false),
+            flagged: self
+                .flag
+                .as_ref()
+                .and_then(|flag| flag.flag_status.as_deref())
+                == Some("flagged"),
+            answered: matches!(verb, Some(102 | 103)),
+            draft: self.is_draft.unwrap_or(false),
+            forwarded: verb == Some(104),
+        };
+        let date = self
+            .sent_date_time
+            .as_deref()
+            .and_then(stamp::parse)
+            .or_else(|| self.received_date_time.as_deref().and_then(stamp::parse))
+            .unwrap_or(0);
+
+        RemoteItem {
+            folders: self
+                .parent_folder_id
+                .or_else(|| Some(folder.to_owned()))
+                .filter(|id| !id.is_empty())
+                .into_iter()
+                .collect(),
+            thread: self.conversation_id.filter(|id| !id.is_empty()),
+            message_id: self
+                .internet_message_id
+                .map(|id| id.trim().trim_matches(['<', '>']).to_owned())
+                .filter(|id| !id.is_empty()),
+            in_reply_to: in_reply_to.unwrap_or_default(),
+            references: references.unwrap_or_default(),
+            subject: self.subject.unwrap_or_default(),
+            from: self.from.and_then(Recipient::into_correspondent),
+            to: correspondents(self.to_recipients),
+            cc: correspondents(self.cc_recipients),
+            date,
+            size,
+            flags,
+            keywords: self.categories,
+            has_attachments: self.has_attachments.unwrap_or(false),
+            preview: self.body_preview.filter(|text| !text.is_empty()),
+            id: self.id,
+        }
+    }
+}
+
+impl Recipient {
+    fn into_correspondent(self) -> Option<Correspondent> {
+        let EmailAddress { name, address } = self.email_address?;
+        let address = address?;
+        Some(Correspondent {
+            name: name.filter(|name| !name.is_empty()),
+            address,
+        })
+    }
+}
+
+fn correspondents(recipients: Vec<Recipient>) -> Vec<Correspondent> {
+    recipients
+        .into_iter()
+        .filter_map(Recipient::into_correspondent)
+        .collect()
+}
+
+/// The ids in a `References` or `In-Reply-To` value, without angle brackets.
+fn message_ids(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|id| id.trim_matches(['<', '>']))
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn expands_exactly_the_properties_it_reads() {
+        for id in [PROP_SIZE, PROP_VERB, PROP_IN_REPLY_TO, PROP_REFERENCES] {
+            assert!(EXPAND.contains(&format!("'{id}'")), "{id}");
+        }
+        let options = message_options();
+        assert!(options.starts_with("$select=id,conversationId,"));
+        assert!(options.contains("&$expand=singleValueExtendedProperties($filter="));
+        assert!(!options.contains(' '));
+    }
+
+    #[test]
+    fn a_full_message_maps_to_an_item() {
+        let message: WireMessage = serde_json::from_value(json!({
+            "id": "m1",
+            "conversationId": "c1",
+            "internetMessageId": "<abc@example.com>",
+            "subject": "Plans",
+            "bodyPreview": "See you",
+            "from": {"emailAddress": {"name": "Ada", "address": "ada@example.com"}},
+            "toRecipients": [
+                {"emailAddress": {"name": "", "address": "bob@example.com"}},
+                {"emailAddress": {"name": "No Address"}}
+            ],
+            "ccRecipients": null,
+            "receivedDateTime": "2024-05-01T08:31:00Z",
+            "sentDateTime": "2024-05-01T08:30:00Z",
+            "isRead": true,
+            "isDraft": false,
+            "hasAttachments": true,
+            "flag": {"flagStatus": "flagged"},
+            "categories": ["Red category"],
+            "parentFolderId": "inbox-id",
+            "singleValueExtendedProperties": [
+                {"id": "Integer 0x0E08", "value": "4096"},
+                {"id": "Integer 0x1081", "value": "104"},
+                {"id": "String 0x1042", "value": "<parent@example.com>"},
+                {"id": "String 0x1039", "value": "<root@example.com> <parent@example.com>"}
+            ]
+        }))
+        .unwrap();
+        assert!(!message.is_removed());
+        let item = message.into_item("fallback");
+        assert_eq!(item.id, "m1");
+        assert_eq!(item.folders, ["inbox-id"]);
+        assert_eq!(item.thread.as_deref(), Some("c1"));
+        assert_eq!(item.message_id.as_deref(), Some("abc@example.com"));
+        assert_eq!(item.in_reply_to, ["parent@example.com"]);
+        assert_eq!(item.references, ["root@example.com", "parent@example.com"]);
+        assert_eq!(item.subject, "Plans");
+        assert_eq!(item.from.unwrap().name.as_deref(), Some("Ada"));
+        assert_eq!(item.to.len(), 1);
+        assert_eq!(item.to[0].name, None);
+        assert!(item.cc.is_empty());
+        assert_eq!(item.date, 1_714_552_200);
+        assert_eq!(item.size, 4096);
+        assert_eq!(
+            item.flags,
+            MessageFlags {
+                seen: true,
+                flagged: true,
+                answered: false,
+                draft: false,
+                forwarded: true
+            }
+        );
+        assert_eq!(item.keywords, ["Red category"]);
+        assert!(item.has_attachments);
+        assert_eq!(item.preview.as_deref(), Some("See you"));
+    }
+
+    #[test]
+    fn a_bare_message_gets_defaults() {
+        let message: WireMessage = serde_json::from_value(json!({
+            "id": "m2",
+            "receivedDateTime": "2024-05-01T08:31:00Z",
+            "flag": {"flagStatus": "complete"},
+            "singleValueExtendedProperties": [{"id": "Integer 0x1081", "value": "103"}]
+        }))
+        .unwrap();
+        let item = message.into_item("inbox-id");
+        assert_eq!(item.folders, ["inbox-id"]);
+        assert_eq!(item.date, 1_714_552_260);
+        assert_eq!(item.subject, "");
+        assert!(item.from.is_none());
+        assert_eq!(item.size, 0);
+        assert!(item.flags.answered && !item.flags.forwarded);
+        assert!(!item.flags.flagged && !item.flags.seen && !item.flags.draft);
+        assert_eq!(item.preview, None);
+    }
+
+    #[test]
+    fn a_delta_tombstone_is_removed() {
+        let page: Page<WireMessage> = serde_json::from_value(json!({
+            "value": [{"id": "gone", "@removed": {"reason": "deleted"}}],
+            "@odata.deltaLink": "https://graph.microsoft.com/v1.0/x?$deltatoken=t"
+        }))
+        .unwrap();
+        assert!(page.value[0].is_removed());
+        assert!(page.next.is_none());
+        assert!(page.delta.is_some());
+    }
+}

@@ -1,0 +1,261 @@
+//! Changing and sending messages.
+
+use std::borrow::Cow;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use fluxmail_engine::{Envelope, RemoteError};
+use fluxmail_proto::MessageFlags;
+use mail_parser::MessageParser;
+use serde_json::{Value, json};
+use ureq::http::Method;
+
+use crate::batch::Call;
+use crate::http::{Body, protocol, segment};
+use crate::session::GraphSession;
+use crate::wire::{Id, PROP_VERB};
+
+/// `isRead` and `flag`: what a message's flags are to Graph, and its
+/// categories when `categories` is given. Graph has no draft flag to set: a
+/// message is a draft until it is sent.
+fn flag_fields(flags: MessageFlags, categories: Option<&[String]>) -> Value {
+    let mut fields = json!({
+        "isRead": flags.seen,
+        "flag": { "flagStatus": if flags.flagged { "flagged" } else { "notFlagged" } },
+    });
+    if let (Some(categories), Some(map)) = (categories, fields.as_object_mut()) {
+        map.insert("categories".to_owned(), json!(categories));
+    }
+    fields
+}
+
+/// The `PidTagLastVerbExecuted` that records `flags`, when they can be
+/// recorded. The property keeps one verb: the last thing done to the
+/// message. A message both answered and forwarded keeps whichever the server
+/// has, and neither flag is ever cleared: a verb is history, not a toggle.
+fn verb(flags: MessageFlags) -> Option<Value> {
+    let verb = match (flags.answered, flags.forwarded) {
+        (true, false) => "102",
+        (false, true) => "104",
+        _ => return None,
+    };
+    Some(json!({ "singleValueExtendedProperties": [{ "id": PROP_VERB, "value": verb }] }))
+}
+
+/// Whether `address` can stand in a header as it is.
+fn is_plain_address(address: &str) -> bool {
+    !address.is_empty()
+        && !address.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, ',' | '<' | '>' | '"' | ';')
+        })
+}
+
+/// `raw`, with the envelope recipients its headers do not name added as a
+/// `Bcc` header. `sendMail` takes its recipients from the message, so a blind
+/// copy named only in the envelope would otherwise not be sent; Exchange
+/// removes `Bcc` from what it delivers.
+fn with_bcc<'a>(raw: &'a [u8], envelope: &Envelope) -> Result<Cow<'a, [u8]>, RemoteError> {
+    if let Some(bad) = envelope
+        .recipients
+        .iter()
+        .find(|address| !is_plain_address(address))
+    {
+        return Err(protocol(format!("{bad:?} is not a recipient address")));
+    }
+    let Some(message) = MessageParser::new().parse_headers(raw) else {
+        return Ok(Cow::Borrowed(raw));
+    };
+    let named = |address: &str| {
+        [message.to(), message.cc(), message.bcc()]
+            .into_iter()
+            .flatten()
+            .any(|list| list.contains(address))
+    };
+    let missing: Vec<&str> = envelope
+        .recipients
+        .iter()
+        .map(String::as_str)
+        .filter(|address| !named(address))
+        .collect();
+    if missing.is_empty() {
+        return Ok(Cow::Borrowed(raw));
+    }
+    let mut out = format!("Bcc: {}\r\n", missing.join(", ")).into_bytes();
+    out.extend_from_slice(raw);
+    Ok(Cow::Owned(out))
+}
+
+impl GraphSession {
+    pub(crate) fn set_flags(
+        &self,
+        changes: &[(String, MessageFlags, Vec<String>)],
+    ) -> Result<(), RemoteError> {
+        let mut calls = Vec::with_capacity(changes.len());
+        for (id, flags, keywords) in changes {
+            let target = format!("/me/messages/{}", segment(id));
+            let fields = flag_fields(*flags, Some(keywords));
+            calls.push(Call::patch(target.clone(), fields));
+            // Its own request: a server that refuses the verb must not
+            // undo the flags.
+            if let Some(verb) = verb(*flags) {
+                calls.push(Call::patch(target, verb));
+            }
+        }
+        // A message that is gone has no flags to set.
+        self.first_failure(calls, &[404])
+    }
+
+    /// Runs `calls` and returns the first failure other than the statuses in
+    /// `tolerated`, after all of them ran.
+    fn first_failure(&self, calls: Vec<Call>, tolerated: &[u16]) -> Result<(), RemoteError> {
+        let mut failure = None;
+        for answer in self.http.batch(&calls)? {
+            if !answer.is_success() && !tolerated.contains(&answer.status) && failure.is_none() {
+                failure = Some(answer.error());
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// Moves or copies (`action`) messages to `to`; Graph answers each with
+    /// the message in its new place.
+    pub(crate) fn relocate(
+        &self,
+        ids: &[String],
+        to: &str,
+        action: &str,
+    ) -> Result<Vec<(String, String)>, RemoteError> {
+        let calls: Vec<Call> = ids
+            .iter()
+            .map(|id| {
+                Call::post(
+                    format!("/me/messages/{}/{action}", segment(id)),
+                    Some(json!({ "destinationId": to })),
+                )
+            })
+            .collect();
+        let mut placed = Vec::with_capacity(ids.len());
+        for (id, answer) in ids.iter().zip(self.http.batch(&calls)?) {
+            let Id { id: new } = answer.ok()?.json()?;
+            placed.push((id.clone(), new));
+        }
+        Ok(placed)
+    }
+
+    pub(crate) fn destroy(&self, ids: &[String]) -> Result<(), RemoteError> {
+        let calls = ids
+            .iter()
+            .map(|id| {
+                Call::post(
+                    format!("/me/messages/{}/permanentDelete", segment(id)),
+                    None,
+                )
+            })
+            .collect();
+        // Gone already is as good as gone.
+        self.first_failure(calls, &[404])
+    }
+
+    /// Uploads `raw` as a MIME message. Graph files such a message as a
+    /// draft whatever the folder; flags other than that are set right after,
+    /// in one more request.
+    pub(crate) fn append(
+        &self,
+        folder: &str,
+        raw: &[u8],
+        flags: MessageFlags,
+    ) -> Result<String, RemoteError> {
+        let encoded = STANDARD.encode(raw);
+        let url = self
+            .http
+            .url(&format!("/me/mailFolders/{}/messages", segment(folder)));
+        let created: Id = self
+            .http
+            .send(Method::POST, &url, &Body::Mime(&encoded), None)?
+            .ok()?
+            .json()?;
+
+        let target = format!("/me/messages/{}", segment(&created.id));
+        let mut calls = vec![Call::patch(target.clone(), flag_fields(flags, None))];
+        if let Some(verb) = verb(flags) {
+            calls.push(Call::patch(target, verb));
+        }
+        self.first_failure(calls, &[])?;
+        Ok(created.id)
+    }
+
+    /// Sends `raw` as the signed-in user: Graph takes the sender from the
+    /// message's `From`, so the envelope's is not used. Graph files the sent
+    /// copy in Sent Items itself.
+    pub(crate) fn submit(&self, raw: &[u8], envelope: &Envelope) -> Result<(), RemoteError> {
+        if envelope.dsn.is_some() {
+            return Err(protocol(
+                "Graph's sendMail cannot ask for delivery status notifications",
+            ));
+        }
+        let raw = with_bcc(raw, envelope)?;
+        let encoded = STANDARD.encode(raw.as_ref());
+        let url = self.http.url("/me/sendMail");
+        self.http
+            .send(Method::POST, &url, &Body::Mime(&encoded), None)?
+            .ok()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn envelope(recipients: &[&str]) -> Envelope {
+        Envelope::new(
+            "me@example.com",
+            recipients.iter().map(|r| (*r).to_owned()).collect(),
+        )
+    }
+
+    const RAW: &[u8] = b"From: me@example.com\r\nTo: Ann <ann@example.com>\r\nCc: cc@example.com\r\nSubject: hi\r\n\r\nbody\r\n";
+
+    #[test]
+    fn recipients_the_headers_name_need_nothing_added() {
+        let out = with_bcc(RAW, &envelope(&["ann@example.com", "CC@example.com"])).unwrap();
+        assert!(matches!(out, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn blind_copies_become_a_bcc_header() {
+        let out = with_bcc(
+            RAW,
+            &envelope(&["ann@example.com", "b1@example.com", "b2@example.com"]),
+        )
+        .unwrap();
+        let text = String::from_utf8(out.into_owned()).unwrap();
+        assert!(
+            text.starts_with("Bcc: b1@example.com, b2@example.com\r\nFrom: me@example.com\r\n")
+        );
+        assert!(text.ends_with("\r\n\r\nbody\r\n"));
+    }
+
+    #[test]
+    fn a_recipient_cannot_smuggle_headers() {
+        for bad in ["a@b.c\r\nX-Evil: 1", "a@b.c, d@e.f", "", "<a@b.c>"] {
+            assert!(with_bcc(RAW, &envelope(&[bad])).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_verb_is_written_only_for_exactly_one_of_answered_and_forwarded() {
+        let flags = |answered, forwarded| MessageFlags {
+            answered,
+            forwarded,
+            ..MessageFlags::default()
+        };
+        let value = |flags| {
+            verb(flags).map(|body| body["singleValueExtendedProperties"][0]["value"].clone())
+        };
+        assert_eq!(value(flags(true, false)), Some(json!("102")));
+        assert_eq!(value(flags(false, true)), Some(json!("104")));
+        assert_eq!(value(flags(true, true)), None);
+        assert_eq!(value(flags(false, false)), None);
+    }
+}
