@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use fluxmail_engine::{
-    IdleOutcome, MailSession, MailboxStatus, RemoteError, RemoteErrorKind, RemoteMailbox,
-    SelectedMailbox, SessionFeatures,
+    FlagState, FlagUpdate, IdleOutcome, MailSession, MailboxStatus, RemoteError, RemoteErrorKind,
+    RemoteMailbox, SelectedMailbox, SessionFeatures,
 };
 use fluxmail_proto::{MailboxRole, MessageFlags};
 
@@ -17,8 +17,9 @@ const USERNAME: &str = "alice@example.org";
 const PASSWORD: &str = "p@ss wörd";
 /// `\0alice@example.org\0p@ss wörd` in base64: what `AUTHENTICATE PLAIN` sends.
 const PLAIN_RESPONSE: &str = "AGFsaWNlQGV4YW1wbGUub3JnAHBAc3Mgd8O2cmQ=";
-const ENVELOPE_QUERY: &str = "(UID FLAGS INTERNALDATE RFC822.SIZE \
-BODY.PEEK[HEADER.FIELDS (DATE FROM TO SUBJECT)])";
+const ENVELOPE_QUERY: &str = "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE \
+BODY.PEEK[HEADER.FIELDS (DATE FROM TO CC SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES \
+CONTENT-TYPE LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST DISPOSITION-NOTIFICATION-TO AUTOCRYPT)])";
 const SELECT_INBOX: &str = "SELECT \"INBOX\"";
 const SELECT_INBOX_CONDSTORE: &str = "SELECT \"INBOX\" (CONDSTORE)";
 
@@ -244,8 +245,10 @@ mod logging_in {
             GREETING,
             vec![
                 capability("UIDPLUS"),
+                // Characters beyond ASCII cannot go in a quoted string.
+                expect(r#"LOGIN "alice@example.org" {10}"#, "+ ready\r\n"),
                 expect(
-                    r#"LOGIN "alice@example.org" "p@ss wörd""#,
+                    "p@ss wörd",
                     "<TAG> NO [AUTHENTICATIONFAILED] Invalid credentials\r\n",
                 ),
             ],
@@ -283,8 +286,9 @@ mod logging_in {
             GREETING,
             vec![
                 capability("UIDPLUS"),
+                expect(r#"LOGIN "alice@example.org" {10}"#, "+ ready\r\n"),
                 expect(
-                    r#"LOGIN "alice@example.org" "p@ss wörd""#,
+                    "p@ss wörd",
                     "<TAG> NO [UNAVAILABLE] Temporary authentication failure\r\n",
                 ),
             ],
@@ -357,23 +361,53 @@ fn status(
 mod extensions {
     use super::*;
 
+    fn offered(change: impl FnOnce(&mut SessionFeatures)) -> SessionFeatures {
+        let mut features = SessionFeatures {
+            uidplus: true,
+            ..SessionFeatures::default()
+        };
+        change(&mut features);
+        features
+    }
+
     #[test]
     fn features_follow_the_capabilities_after_login() {
         let cases = [
-            ("", false, false),
-            ("CONDSTORE", true, false),
-            ("QRESYNC", true, false),
-            ("IDLE", false, true),
-            ("LIST-STATUS SPECIAL-USE ESEARCH", false, false),
-            ("condstore idle", true, true),
+            ("", offered(|_| {})),
+            ("CONDSTORE", offered(|f| f.condstore = true)),
+            ("IDLE", offered(|f| f.idle = true)),
+            (
+                "LIST-STATUS SPECIAL-USE ESEARCH",
+                offered(|f| {
+                    f.list_status = true;
+                    f.special_use = true;
+                    f.esearch = true;
+                }),
+            ),
+            (
+                "condstore idle",
+                offered(|f| {
+                    f.condstore = true;
+                    f.idle = true;
+                }),
+            ),
+            (
+                "MOVE LITERAL+ BINARY NAMESPACE QUOTA NOTIFY X-GM-EXT-1 LIST-EXTENDED",
+                offered(|f| {
+                    f.uid_move = true;
+                    f.literal_plus = true;
+                    f.binary = true;
+                    f.namespace = true;
+                    f.quota = true;
+                    f.notify = true;
+                    f.gmail = true;
+                    f.list_extended = true;
+                }),
+            ),
         ];
-        for (offered, condstore, idle) in cases {
+        for (offered, expected) in cases {
             after_login_with(offered, vec![], |session| {
-                assert_eq!(
-                    session.features(),
-                    SessionFeatures { condstore, idle },
-                    "{offered:?}"
-                );
+                assert_eq!(session.features(), expected, "{offered:?}");
             });
         }
     }
@@ -388,7 +422,7 @@ mod extensions {
         ];
         let server = FakeServer::start(Transport::Plain, GREETING, steps);
         let session = session_of(&server);
-        assert_eq!(session.features(), SessionFeatures::default());
+        assert_eq!(session.features(), offered(|_| {}));
         drop(session);
         server.finish();
     }
@@ -409,8 +443,10 @@ mod mailboxes {
         RemoteMailbox {
             remote: remote.to_owned(),
             path: path.iter().map(|segment| (*segment).to_owned()).collect(),
+            delimiter: Some('/'),
             role,
             selectable,
+            subscribed: false,
             status: None,
         }
     }
@@ -420,12 +456,33 @@ mod mailboxes {
         mailbox
     }
 
+    fn subscribed(mut mailbox: RemoteMailbox) -> RemoteMailbox {
+        mailbox.subscribed = true;
+        mailbox
+    }
+
+    fn flat(mut mailbox: RemoteMailbox) -> RemoteMailbox {
+        mailbox.delimiter = None;
+        mailbox
+    }
+
+    /// The `LSUB` a server without LIST-EXTENDED answers.
+    fn lsub(names: &[&str]) -> Step {
+        let mut reply = String::new();
+        for name in names {
+            reply.push_str(&format!("* LSUB () \"/\" \"{name}\"\r\n"));
+        }
+        reply.push_str("<TAG> OK Lsub completed\r\n");
+        expect("LSUB \"\" \"*\"", &reply)
+    }
+
     #[test]
-    fn list_decodes_names_and_reads_roles() {
+    fn list_decodes_names_and_reads_roles_and_subscriptions() {
         let seen = after_login(
-            vec![expect(
-                "LIST \"\" \"*\"",
-                "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
+            vec![
+                expect(
+                    "LIST \"\" \"*\"",
+                    "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
 * LIST (\\HasNoChildren \\Sent) \"/\" \"&XfJT0ZAB-\"\r\n\
 * LIST (\\Noselect \\HasChildren) \"/\" \"Work\"\r\n\
 * LIST (\\HasNoChildren) \"/\" \"Work/&XfJT0ZAB-\"\r\n\
@@ -434,13 +491,20 @@ mod mailboxes {
 * LIST (\\All) \"/\" \"All Mail\"\r\n\
 * LIST () NIL \"Flat/Name\"\r\n\
 <TAG> OK List completed\r\n",
-            )],
+                ),
+                lsub(&["INBOX", "&XfJT0ZAB-", "All Mail"]),
+            ],
             |session| {
                 assert_eq!(
                     session.list().unwrap(),
                     [
-                        mailbox("INBOX", &["INBOX"], Some(MailboxRole::Inbox), true),
-                        mailbox("&XfJT0ZAB-", &["已发送"], Some(MailboxRole::Sent), true),
+                        subscribed(mailbox("INBOX", &["INBOX"], Some(MailboxRole::Inbox), true)),
+                        subscribed(mailbox(
+                            "&XfJT0ZAB-",
+                            &["已发送"],
+                            Some(MailboxRole::Sent),
+                            true
+                        )),
                         mailbox("Work", &["Work"], None, false),
                         mailbox("Work/&XfJT0ZAB-", &["Work", "已发送"], None, true),
                         mailbox(
@@ -450,13 +514,55 @@ mod mailboxes {
                             true
                         ),
                         mailbox("Gone", &["Gone"], None, false),
-                        mailbox("All Mail", &["All Mail"], None, true),
-                        mailbox("Flat/Name", &["Flat/Name"], None, true),
+                        subscribed(mailbox(
+                            "All Mail",
+                            &["All Mail"],
+                            Some(MailboxRole::All),
+                            true
+                        )),
+                        flat(mailbox("Flat/Name", &["Flat/Name"], None, true)),
                     ]
                 );
             },
         );
-        assert_eq!(seen.last().unwrap(), "LIST \"\" \"*\"");
+        // Both commands go out before the first answer is read.
+        assert_eq!(&seen[4..], ["LIST \"\" \"*\"", "LSUB \"\" \"*\""]);
+    }
+
+    #[test]
+    fn list_extended_asks_for_the_subscriptions_in_the_same_command() {
+        let reply = crlf(&[
+            r#"* LIST (\HasNoChildren \Subscribed) "/" "INBOX""#,
+            r#"* LIST (\HasNoChildren \Subscribed \Sent) "." "Sent""#,
+            r#"* LIST (\HasChildren) "/" "Archive""#,
+            r#"* LIST (\All \Subscribed) "/" "[Gmail]/All Mail""#,
+            "<TAG> OK List completed",
+        ]);
+        let command = "LIST \"\" \"*\" RETURN (SUBSCRIBED SPECIAL-USE)";
+        let seen = after_login_with(
+            "LIST-EXTENDED SPECIAL-USE",
+            vec![expect(command, &reply)],
+            |session| {
+                let mut sent = mailbox("Sent", &["Sent"], Some(MailboxRole::Sent), true);
+                sent.delimiter = Some('.');
+                assert_eq!(
+                    session.list().unwrap(),
+                    [
+                        subscribed(mailbox("INBOX", &["INBOX"], Some(MailboxRole::Inbox), true)),
+                        subscribed(sent),
+                        mailbox("Archive", &["Archive"], None, true),
+                        subscribed(mailbox(
+                            "[Gmail]/All Mail",
+                            &["[Gmail]", "All Mail"],
+                            Some(MailboxRole::All),
+                            true
+                        )),
+                    ]
+                );
+            },
+        );
+        // No LSUB: the subscriptions came with the list.
+        assert_eq!(&seen[4..], [command]);
     }
 
     #[test]
@@ -476,7 +582,7 @@ mod mailboxes {
         let command = format!("LIST \"\" \"*\" RETURN (SPECIAL-USE STATUS {STATUS_ITEMS_MOD_SEQ})");
         let seen = after_login_with(
             "LIST-STATUS SPECIAL-USE CONDSTORE",
-            vec![expect(&command, &reply)],
+            vec![expect(&command, &reply), lsub(&[])],
             |session| {
                 assert_eq!(
                     session.list().unwrap(),
@@ -503,12 +609,12 @@ mod mailboxes {
                         mailbox("Work", &["Work"], None, false),
                         // A STATUS without UNSEEN is not a status the engine
                         // can use.
-                        mailbox("Flat Name", &["Flat Name"], None, true),
+                        flat(mailbox("Flat Name", &["Flat Name"], None, true)),
                     ]
                 );
             },
         );
-        assert_eq!(seen.last().unwrap(), &command);
+        assert_eq!(&seen[4..], [command.as_str(), "LSUB \"\" \"*\""]);
     }
 
     #[test]
@@ -520,33 +626,39 @@ mod mailboxes {
             "<TAG> OK List completed",
         ]);
         let command = format!("LIST \"\" \"*\" RETURN (STATUS {STATUS_ITEMS})");
-        let seen = after_login_with("LIST-STATUS", vec![expect(&command, &reply)], |session| {
-            assert_eq!(
-                session.list().unwrap(),
-                [
-                    with_status(
-                        mailbox("INBOX", &["INBOX"], Some(MailboxRole::Inbox), true),
-                        status(3_857_529_045, Some(105), 4, 2, None),
-                    ),
-                    mailbox("Quiet", &["Quiet"], None, true),
-                ]
-            );
-        });
-        assert_eq!(seen.last().unwrap(), &command);
+        let seen = after_login_with(
+            "LIST-STATUS",
+            vec![expect(&command, &reply), lsub(&[])],
+            |session| {
+                assert_eq!(
+                    session.list().unwrap(),
+                    [
+                        with_status(
+                            mailbox("INBOX", &["INBOX"], Some(MailboxRole::Inbox), true),
+                            status(3_857_529_045, Some(105), 4, 2, None),
+                        ),
+                        mailbox("Quiet", &["Quiet"], None, true),
+                    ]
+                );
+            },
+        );
+        assert_eq!(seen[4], command);
     }
 
     #[test]
     fn a_hierarchy_delimiter_that_needs_escaping_still_splits_names() {
         after_login(
-            vec![expect(
-                "LIST \"\" \"*\"",
-                &crlf(&[r#"* LIST () "\\" "Work\\2024""#, "<TAG> OK List completed"]),
-            )],
+            vec![
+                expect(
+                    "LIST \"\" \"*\"",
+                    &crlf(&[r#"* LIST () "\\" "Work\\2024""#, "<TAG> OK List completed"]),
+                ),
+                lsub(&[]),
+            ],
             |session| {
-                assert_eq!(
-                    session.list().unwrap(),
-                    [mailbox("Work\\2024", &["Work", "2024"], None, true)]
-                );
+                let mut work = mailbox("Work\\2024", &["Work", "2024"], None, true);
+                work.delimiter = Some('\\');
+                assert_eq!(session.list().unwrap(), [work]);
             },
         );
     }
@@ -759,17 +871,11 @@ mod mailboxes {
     }
 
     #[test]
-    fn an_answer_that_cannot_be_parsed_ends_the_session() {
-        after_login(
-            vec![expect(
-                SELECT_INBOX,
-                "* 4 EXISTS\r\n* ?? what is this\r\n<TAG> OK Select completed\r\n",
-            )],
-            |session| {
-                let error = session.select("INBOX").unwrap_err();
-                assert_eq!(error.kind, RemoteErrorKind::Unreachable);
-            },
-        );
+    fn answers_the_client_does_not_know_are_skipped() {
+        let reply = format!("* ?? what is this\r\n* 7 FROBNICATE\r\n{}", select_reply(4));
+        after_login(vec![expect(SELECT_INBOX, &reply)], |session| {
+            assert_eq!(session.select("INBOX").unwrap().exists, 4);
+        });
     }
 
     #[test]
@@ -998,6 +1104,18 @@ mod messages {
         );
     }
 
+    fn state(uid: u32, flags: MessageFlags, keywords: &[&str], mod_seq: Option<u64>) -> FlagState {
+        FlagState {
+            uid,
+            flags,
+            keywords: keywords
+                .iter()
+                .map(|keyword| (*keyword).to_owned())
+                .collect(),
+            mod_seq,
+        }
+    }
+
     #[test]
     fn fetch_flags_returns_the_messages_still_on_the_server() {
         let seen = in_inbox(
@@ -1007,21 +1125,22 @@ mod messages {
                 "* 3 FETCH (UID 103 FLAGS (\\Seen \\Flagged))\r\n\
 * 1 FETCH (UID 101 FLAGS ())\r\n\
 * 9 FETCH (UID 200 FLAGS (\\Seen))\r\n\
-* 2 FETCH (UID 102 FLAGS (\\Answered \\Draft $Forwarded \\Deleted))\r\n\
+* 2 FETCH (UID 102 FLAGS (\\Answered \\Draft $Forwarded \\Deleted $Junk))\r\n\
 <TAG> OK Fetch completed\r\n",
             )],
             |session| {
                 let answered_draft = MessageFlags {
                     answered: true,
                     draft: true,
+                    forwarded: true,
                     ..MessageFlags::default()
                 };
                 assert_eq!(
                     session.fetch_flags(101..=104, None).unwrap(),
                     [
-                        (101, MessageFlags::default()),
-                        (102, answered_draft),
-                        (103, flags(true, true)),
+                        state(101, MessageFlags::default(), &[], None),
+                        state(102, answered_draft, &["$Junk"], None),
+                        state(103, flags(true, true), &[], None),
                     ]
                 );
                 // An empty range asks nothing.
@@ -1058,7 +1177,10 @@ mod messages {
                     session
                         .fetch_flags(101..=104, Some(715_194_045_007))
                         .unwrap(),
-                    [(101, MessageFlags::default()), (103, flags(true, true))]
+                    [
+                        state(101, MessageFlags::default(), &[], Some(715_194_045_009)),
+                        state(103, flags(true, true), &[], Some(715_194_045_010)),
+                    ]
                 );
                 // Nothing changed since: an empty answer, not a failure.
                 assert!(
@@ -1121,61 +1243,72 @@ mod messages {
         );
     }
 
+    fn update(uid: u32, seen: bool, flagged: bool) -> FlagUpdate {
+        FlagUpdate::seen_and_flagged(uid, flags(seen, flagged))
+    }
+
     #[test]
     fn store_flags_sends_one_command_per_group_with_runs_compressed() {
         let ok = "<TAG> OK Store completed\r\n";
         let seen = in_inbox(
             9,
             vec![
+                // Clearing goes first, then adding: IMAP cannot do both in
+                // one command.
+                expect("UID STORE 1:3,7 -FLAGS.SILENT (\\Flagged)", ok),
                 expect("UID STORE 1:3,7 +FLAGS.SILENT (\\Seen)", ok),
-                expect("UID STORE 5 -FLAGS.SILENT (\\Seen)", ok),
-                expect("UID STORE 1:3,5,7 -FLAGS.SILENT (\\Flagged)", ok),
+                expect("UID STORE 5 -FLAGS.SILENT (\\Seen \\Flagged)", ok),
             ],
             |session| {
-                session
+                let refused = session
                     .store_flags(&[
-                        (7, flags(true, false)),
-                        (1, flags(true, false)),
-                        (3, flags(true, false)),
-                        (5, flags(false, false)),
-                        (2, flags(true, false)),
+                        update(7, true, false),
+                        update(1, true, false),
+                        update(3, true, false),
+                        update(5, false, false),
+                        update(2, true, false),
                     ])
                     .unwrap();
+                assert!(refused.is_empty());
             },
         );
         assert_eq!(seen.len(), 5 + 3);
     }
 
     #[test]
-    fn store_flags_touches_only_seen_and_flagged_and_skips_empty_groups() {
+    fn store_flags_leaves_what_an_update_does_not_name_and_skips_empty_updates() {
         let ok = "<TAG> OK Store completed\r\n";
-        let with_others = MessageFlags {
-            seen: true,
-            flagged: true,
-            answered: true,
-            draft: true,
-        };
         let seen = in_inbox(
             9,
             vec![
-                expect("UID STORE 4 +FLAGS.SILENT (\\Seen)", ok),
-                expect("UID STORE 8:9 -FLAGS.SILENT (\\Seen)", ok),
-                expect("UID STORE 4 +FLAGS.SILENT (\\Flagged)", ok),
-                expect("UID STORE 8:9 -FLAGS.SILENT (\\Flagged)", ok),
+                expect("UID STORE 4 +FLAGS.SILENT (\\Seen \\Answered)", ok),
+                expect("UID STORE 9 -FLAGS.SILENT (\\Draft)", ok),
             ],
             |session| {
                 session
                     .store_flags(&[
-                        (9, MessageFlags::default()),
-                        (4, with_others),
-                        (8, MessageFlags::default()),
+                        FlagUpdate {
+                            uid: 4,
+                            seen: Some(true),
+                            answered: Some(true),
+                            ..FlagUpdate::default()
+                        },
+                        FlagUpdate {
+                            uid: 8,
+                            ..FlagUpdate::default()
+                        },
+                        FlagUpdate {
+                            uid: 9,
+                            draft: Some(false),
+                            ..FlagUpdate::default()
+                        },
                     ])
                     .unwrap();
                 // Nothing to change sends nothing.
                 session.store_flags(&[]).unwrap();
             },
         );
-        assert_eq!(seen.len(), 5 + 4);
+        assert_eq!(seen.len(), 5 + 2);
     }
 
     #[test]
@@ -1194,7 +1327,19 @@ mod messages {
             ],
             |session| {
                 let error = session
-                    .store_flags(&[(1, flags(true, false)), (2, flags(false, false))])
+                    .store_flags(&[
+                        FlagUpdate {
+                            uid: 1,
+                            seen: Some(true),
+                            ..FlagUpdate::default()
+                        },
+                        FlagUpdate {
+                            uid: 2,
+                            seen: Some(true),
+                            flagged: Some(true),
+                            ..FlagUpdate::default()
+                        },
+                    ])
                     .unwrap_err();
                 assert_eq!(error.kind, RemoteErrorKind::Protocol);
                 assert_eq!(session.search_uids(1..=2).unwrap(), [1]);
@@ -1206,22 +1351,32 @@ mod messages {
     #[test]
     fn a_huge_batch_is_split_into_commands_within_the_line_limit() {
         // Every other uid, so no run shortens the set.
-        let changes: Vec<(u32, MessageFlags)> =
-            (0..3000).map(|n| (2 * n + 1, flags(true, false))).collect();
+        let uids: Vec<u32> = (0..3000).map(|n| 2 * n + 1).collect();
+        let updates: Vec<FlagUpdate> = uids
+            .iter()
+            .map(|uid| FlagUpdate {
+                uid: *uid,
+                seen: Some(true),
+                ..FlagUpdate::default()
+            })
+            .collect();
         let mut script = select_inbox(9);
         let ok = "<TAG> OK Store completed\r\n";
         // The commands are not known up front, so the server takes them all.
-        let commands = crate::store::commands(&changes);
-        assert!(commands.len() > 2);
-        for (set, change) in &commands {
-            script.push(expect(&format!("UID STORE {set} {change}"), ok));
+        let sets = crate::command::uid_sets(&uids);
+        assert!(sets.len() > 2);
+        for set in &sets {
+            script.push(expect(
+                &format!("UID STORE {set} +FLAGS.SILENT (\\Seen)"),
+                ok,
+            ));
         }
         let seen = after_login(script, |session| {
             session.select("INBOX").unwrap();
-            session.store_flags(&changes).unwrap();
+            session.store_flags(&updates).unwrap();
         });
         let stores = &seen[5..];
-        assert_eq!(stores.len(), commands.len());
+        assert_eq!(stores.len(), sets.len());
         assert!(stores.iter().all(|line| line.len() < 8000));
     }
 }
@@ -1303,9 +1458,8 @@ mod idling {
     }
 
     #[test]
-    fn after_a_change_fetch_newest_asks_the_server_for_the_size_again() {
+    fn after_a_change_fetch_newest_counts_from_the_size_the_server_announced() {
         let mut steps = idling_in_inbox(vec![Step::Send("* 5 EXISTS\r\n".to_owned())]);
-        steps.extend(select_inbox(5));
         steps.push(expect(
             &format!("FETCH 4:* {ENVELOPE_QUERY}"),
             "<TAG> OK Fetch completed\r\n",
@@ -1428,21 +1582,10 @@ mod idling {
 
     #[test]
     fn a_bye_while_idling_ends_the_session() {
-        let steps = idling_in_inbox(vec![Step::Send(
-            "* BYE Server shutting down\r\n".to_owned(),
-        )]);
-        after_select(steps, |session| {
-            let error = session.idle(Duration::from_secs(30)).unwrap_err();
-            assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{error}");
-        });
-    }
-
-    #[test]
-    fn an_idle_not_answered_with_a_continuation_ends_the_session_instead_of_the_thread() {
         let mut steps = select_inbox(4);
-        // The `imap` crate panics on this.
-        steps.push(expect("IDLE", "* 5 EXISTS\r\n<TAG> OK Idle completed\r\n"));
-        steps.push(expect("DONE", "<TAG> OK Idle terminated\r\n"));
+        steps.push(expect("IDLE", "+ idling\r\n"));
+        // The server is leaving: nobody answers a `DONE`.
+        steps.push(Step::Send("* BYE Server shutting down\r\n".to_owned()));
         after_select(steps, |session| {
             let error = session.idle(Duration::from_secs(30)).unwrap_err();
             assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{error}");
@@ -1450,14 +1593,28 @@ mod idling {
     }
 
     #[test]
-    fn a_refused_idle_ends_the_session_it_left_half_way_through_a_command() {
+    fn an_idle_answered_without_a_continuation_is_refused_and_the_session_carries_on() {
+        let mut steps = select_inbox(4);
+        steps.push(expect("IDLE", "* 5 EXISTS\r\n<TAG> OK Idle completed\r\n"));
+        // No `DONE` follows: the server is not idling.
+        steps.push(search_inbox());
+        after_select(steps, |session| {
+            let error = session.idle(Duration::from_secs(30)).unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Protocol, "{error}");
+            assert_eq!(session.search_uids(101..=104).unwrap(), [101, 103]);
+        });
+    }
+
+    #[test]
+    fn a_refused_idle_is_a_protocol_error_and_the_session_carries_on() {
         let mut steps = select_inbox(4);
         steps.push(expect("IDLE", "<TAG> NO IDLE is not allowed here\r\n"));
-        steps.push(expect("DONE", "<TAG> BAD DONE is not a command\r\n"));
+        steps.push(search_inbox());
         after_select(steps, |session| {
             let error = session.idle(Duration::from_secs(30)).unwrap_err();
-            assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{error}");
+            assert_eq!(error.kind, RemoteErrorKind::Protocol, "{error}");
             assert!(error.message.contains("IDLE is not allowed"), "{error}");
+            assert_eq!(session.search_uids(101..=104).unwrap(), [101, 103]);
         });
     }
 
@@ -1491,7 +1648,9 @@ mod idling {
                 session.fetch_flags(1..=5, None).unwrap_err(),
                 session.search_uids(1..=5).unwrap_err(),
                 session.fetch_raw(1).unwrap_err(),
-                session.store_flags(&[(1, flags(true, false))]).unwrap_err(),
+                session
+                    .store_flags(&[FlagUpdate::seen_and_flagged(1, flags(true, false))])
+                    .unwrap_err(),
                 session.idle(Duration::from_secs(60)).unwrap_err(),
             ] {
                 assert_eq!(error.kind, RemoteErrorKind::Unreachable);
@@ -1546,16 +1705,19 @@ mod connection {
     fn logout_is_skipped_once_the_link_failed() {
         let mut steps = plain_login();
         // Never answered: the client gives up by itself.
-        steps.push(expect("LIST \"\" \"*\"", ""));
+        steps.push(expect(
+            "STATUS \"INBOX\" (MESSAGES UIDNEXT UIDVALIDITY UNSEEN)",
+            "",
+        ));
         let server = FakeServer::start(Transport::Plain, GREETING, steps);
         let mut session = session_with_io_timeout(&server, Duration::from_millis(150));
-        let error = session.list().unwrap_err();
+        let error = session.status("INBOX").unwrap_err();
         assert_eq!(error.kind, RemoteErrorKind::Unreachable);
         assert!(error.message.contains("timed out"), "{error}");
         // A LOGOUT would be a command after the script, which fails `finish`.
         session.logout();
         drop(session);
-        assert_eq!(server.finish().last().unwrap(), "LIST \"\" \"*\"");
+        assert!(server.finish().last().unwrap().starts_with("STATUS"));
     }
 }
 
@@ -1563,7 +1725,7 @@ mod connecting {
     use std::net::TcpListener;
     use std::sync::mpsc;
 
-    use fluxmail_engine::Connector;
+    use fluxmail_engine::{Connector, Credential, Login};
     use fluxmail_proto::{Endpoint, Security};
 
     use super::*;
@@ -1578,9 +1740,16 @@ mod connecting {
         }
     }
 
+    fn login<'a>(username: &'a str, password: &'a str) -> Login<'a> {
+        Login {
+            username,
+            credential: Credential::Password(password),
+        }
+    }
+
     fn connect_error(connector: &ImapConnector, endpoint: &Endpoint) -> RemoteError {
         connector
-            .connect(endpoint, USERNAME, PASSWORD)
+            .connect(endpoint, &login(USERNAME, PASSWORD))
             .err()
             .unwrap()
     }
@@ -1600,6 +1769,7 @@ mod connecting {
             "LIST \"\" \"*\"",
             "* LIST () \"/\" \"INBOX\"\r\n<TAG> OK List completed\r\n",
         ));
+        steps.push(expect("LSUB \"\" \"*\"", "<TAG> OK Lsub completed\r\n"));
         steps.push(logout());
         let server = FakeServer::start(Transport::ImplicitTls(config), GREETING, steps);
 
@@ -1607,8 +1777,7 @@ mod connecting {
         let mut session = connector
             .connect(
                 &endpoint("localhost", server.port(), Security::Tls),
-                USERNAME,
-                PASSWORD,
+                &login(USERNAME, PASSWORD),
             )
             .unwrap();
         assert_eq!(session.list().unwrap().len(), 1);
@@ -1632,8 +1801,7 @@ mod connecting {
         let mut session = connector
             .connect(
                 &endpoint("localhost", server.port(), Security::StartTls),
-                USERNAME,
-                PASSWORD,
+                &login(USERNAME, PASSWORD),
             )
             .unwrap();
         session.logout();
@@ -1673,8 +1841,7 @@ mod connecting {
             let mut session = connector
                 .connect(
                     &endpoint("localhost", server.port(), security),
-                    USERNAME,
-                    PASSWORD,
+                    &login(USERNAME, PASSWORD),
                 )
                 .unwrap();
             session.select("INBOX").unwrap();
@@ -1792,11 +1959,12 @@ mod connecting {
         let error = ImapConnector::new()
             .connect(
                 &endpoint("127.0.0.1", 1, Security::Tls),
-                "alice",
-                "pw\r\nA1 LOGOUT",
+                &login("alice", "pw\r\nA1 LOGOUT"),
             )
             .err()
             .unwrap();
         assert_eq!(error.kind, RemoteErrorKind::Rejected);
     }
 }
+
+mod features;

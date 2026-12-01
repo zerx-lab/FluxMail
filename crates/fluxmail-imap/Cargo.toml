@@ -7,13 +7,13 @@ publish.workspace = true
 
 # No `nsh-*` dependency, and no C TLS stack: rustls runs on the `ring`
 # provider, which cross-builds to iOS and Android without cmake or NASM.
-# `imap-proto` is the parser `imap` hands its types from (`NameAttribute`,
-# `Capability`); the version requirement keeps both on one copy.
+# The protocol layer is this crate's own: the client, the answer parser and
+# COMPRESS=DEFLATE (`flate2` on its pure-Rust backend).
 [dependencies]
 fluxmail-proto.workspace = true
 fluxmail-engine.workspace = true
-imap.workspace = true
-imap-proto.workspace = true
+base64.workspace = true
+flate2.workspace = true
 rustls.workspace = true
 webpki-roots.workspace = true
 

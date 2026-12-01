@@ -1,0 +1,590 @@
+//! The IMAP client protocol: tagged commands with literals in both
+//! directions, and the answers collected up to the tagged completion.
+//!
+//! Reading is resumable: a read that times out in a wait (IDLE) leaves the
+//! half-read answer where it was, so the next read goes on from there.
+
+use std::io::{self, Read, Write};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use fluxmail_engine::RemoteError;
+
+use crate::command::{Command, Part};
+use crate::error::{from_io, no_connection, protocol, refusal};
+use crate::response::{self, Completion, Response};
+use crate::transport::Wire;
+
+/// How much is read from the connection at once.
+const READ_CHUNK: usize = 32 * 1024;
+
+/// The longest line (a `SEARCH` answer listing every message of a big
+/// mailbox is the long kind) and the largest literal a server may send.
+const MAX_LINE: usize = 16 * 1024 * 1024;
+const MAX_LITERAL: usize = 256 * 1024 * 1024;
+
+/// How much of an announced literal is reserved ahead of its data.
+const MAX_RESERVE: usize = 64 * 1024 * 1024;
+
+/// A literal up to this size is sent in the same write as its command.
+const SMALL_LITERAL: usize = 64 * 1024;
+
+/// What a command produced: the untagged answers that came before its
+/// completion, as framed (literals inside), and the completion.
+pub(crate) struct Answer {
+    pub(crate) untagged: Vec<Vec<u8>>,
+    pub(crate) completion: Completion,
+}
+
+impl Answer {
+    /// The answer itself when the server said `OK`, else the refusal as an
+    /// error.
+    pub(crate) fn ok(self) -> Result<Self, RemoteError> {
+        match refusal(&self.completion) {
+            Some(error) => Err(error),
+            None => Ok(self),
+        }
+    }
+}
+
+/// How a command that waits for the server's go-ahead after an `IDLE`
+/// ended up.
+pub(crate) enum IdleStart {
+    /// The server entered IDLE; `untagged` came before its go-ahead.
+    Waiting { tag: String, untagged: Vec<Vec<u8>> },
+    /// The server did not take the command.
+    Refused(Answer),
+}
+
+enum Fault {
+    /// The deadline of a wait passed.
+    Timeout,
+    Failed(RemoteError),
+}
+
+/// A connection speaking IMAP.
+pub(crate) struct Client {
+    wire: Wire,
+    /// Bytes read from the wire and not yet consumed: `input[start..]`.
+    input: Vec<u8>,
+    start: usize,
+    /// The answer being read, literals included.
+    current: Vec<u8>,
+    /// Where the line being read starts in `current`.
+    line_start: usize,
+    /// Bytes of an announced literal still to read.
+    literal_left: usize,
+    tag: u32,
+    literal_plus: bool,
+}
+
+impl Client {
+    pub(crate) fn new(wire: Wire) -> Self {
+        Self {
+            wire,
+            input: Vec::new(),
+            start: 0,
+            current: Vec::new(),
+            line_start: 0,
+            literal_left: 0,
+            tag: 0,
+            literal_plus: false,
+        }
+    }
+
+    /// Whether literals may be sent without waiting for the server's
+    /// go-ahead (LITERAL+).
+    pub(crate) fn set_literal_plus(&mut self, enabled: bool) {
+        self.literal_plus = enabled;
+    }
+
+    /// Compresses the connection from now on. Call it right after the
+    /// answer that started compression was read: bytes already buffered
+    /// past it are compressed too.
+    pub(crate) fn start_compression(&mut self) {
+        let buffered = self.input.get(self.start..).unwrap_or_default().to_vec();
+        self.input.clear();
+        self.start = 0;
+        self.wire.start_compression(&buffered);
+    }
+
+    /// Whether an answer, or part of one, was read from the connection
+    /// already: reading it blocks no longer.
+    pub(crate) fn has_buffered(&self) -> bool {
+        self.start < self.input.len() || self.literal_left > 0 || !self.current.is_empty()
+    }
+
+    /// Starts a wait of at most `timeout` for [`read_until_deadline`]
+    /// (Self::read_until_deadline).
+    pub(crate) fn begin_wait(&mut self, timeout: Duration) -> Result<(), RemoteError> {
+        self.wire.begin_wait(timeout)
+    }
+
+    pub(crate) fn end_wait(&mut self) -> Result<(), RemoteError> {
+        self.wire.end_wait()
+    }
+
+    /// The next answer, as framed.
+    pub(crate) fn read(&mut self) -> Result<Vec<u8>, RemoteError> {
+        self.frame().map_err(|fault| match fault {
+            Fault::Timeout => no_connection("timed out waiting for the server"),
+            Fault::Failed(error) => error,
+        })
+    }
+
+    /// The next answer, or `None` when the wait started with
+    /// [`begin_wait`](Self::begin_wait) ran out first. An answer half read
+    /// at the deadline is kept for the next call.
+    pub(crate) fn read_until_deadline(&mut self) -> Result<Option<Vec<u8>>, RemoteError> {
+        match self.frame() {
+            Ok(response) => Ok(Some(response)),
+            Err(Fault::Timeout) => Ok(None),
+            Err(Fault::Failed(error)) => Err(error),
+        }
+    }
+
+    /// Sends `command` and reads until its completion.
+    pub(crate) fn command(&mut self, command: &Command) -> Result<Answer, RemoteError> {
+        let tag = self.next_tag();
+        let mut untagged = Vec::new();
+        if let Some(completion) = self.send(&tag, command, &mut untagged)? {
+            return Ok(Answer {
+                untagged,
+                completion,
+            });
+        }
+        self.collect(&tag, untagged)
+    }
+
+    /// Sends all `commands` before reading any answer, and returns their
+    /// answers in the order sent. Untagged answers go to the command whose
+    /// completion followed them. Commands with literals are sent one after
+    /// the other instead.
+    pub(crate) fn pipeline(&mut self, commands: &[Command]) -> Result<Vec<Answer>, RemoteError> {
+        if commands.iter().any(Command::has_literal) {
+            return commands
+                .iter()
+                .map(|command| self.command(command))
+                .collect();
+        }
+        let mut out = Vec::new();
+        let mut tags = Vec::with_capacity(commands.len());
+        for command in commands {
+            let tag = self.next_tag();
+            out.extend_from_slice(tag.as_bytes());
+            out.push(b' ');
+            for part in &command.parts {
+                if let Part::Text(text) = part {
+                    out.extend_from_slice(text.as_bytes());
+                }
+            }
+            out.extend_from_slice(b"\r\n");
+            tags.push(tag);
+        }
+        self.write_all(&out)?;
+        self.flush()?;
+
+        let mut answers: Vec<Option<Answer>> = commands.iter().map(|_| None).collect();
+        let mut remaining = commands.len();
+        let mut untagged = Vec::new();
+        while remaining > 0 {
+            let response = self.read()?;
+            match response.first() {
+                Some(b'*') => untagged.push(response),
+                Some(b'+') => {}
+                _ => {
+                    let Some(Response::Tagged { tag, completion }) = response::parse(&response)
+                    else {
+                        return Err(unreadable());
+                    };
+                    let slot = tags
+                        .iter()
+                        .position(|sent| sent.as_bytes() == tag)
+                        .and_then(|index| answers.get_mut(index))
+                        .filter(|slot| slot.is_none());
+                    if let Some(slot) = slot {
+                        *slot = Some(Answer {
+                            untagged: std::mem::take(&mut untagged),
+                            completion,
+                        });
+                        remaining -= 1;
+                    }
+                }
+            }
+        }
+        Ok(answers.into_iter().flatten().collect())
+    }
+
+    /// `AUTHENTICATE mechanism` (RFC 3501 section 6.2.2) with the SASL
+    /// `response` of the client: sent with the command when the server
+    /// takes initial responses (SASL-IR, RFC 4959), else after its first
+    /// go-ahead. A further go-ahead is the server's error report (XOAUTH2,
+    /// OAUTHBEARER): the client answers it with an empty line, and the
+    /// server then completes the command with `NO`.
+    pub(crate) fn authenticate(
+        &mut self,
+        mechanism: &str,
+        response: &[u8],
+        initial_response: bool,
+    ) -> Result<Answer, RemoteError> {
+        let tag = self.next_tag();
+        let encoded = STANDARD.encode(response);
+        let mut sent = initial_response;
+        if initial_response {
+            self.write_all(format!("{tag} AUTHENTICATE {mechanism} {encoded}\r\n").as_bytes())?;
+        } else {
+            self.write_all(format!("{tag} AUTHENTICATE {mechanism}\r\n").as_bytes())?;
+        }
+        self.flush()?;
+        let mut untagged = Vec::new();
+        loop {
+            let answer = self.read()?;
+            match answer.first() {
+                Some(b'+') => {
+                    if sent {
+                        self.write_all(b"\r\n")?;
+                    } else {
+                        sent = true;
+                        self.write_all(format!("{encoded}\r\n").as_bytes())?;
+                    }
+                    self.flush()?;
+                }
+                Some(b'*') => untagged.push(answer),
+                _ => {
+                    let Some(Response::Tagged {
+                        tag: got,
+                        completion,
+                    }) = response::parse(&answer)
+                    else {
+                        return Err(unreadable());
+                    };
+                    if got == tag.as_bytes() {
+                        return Ok(Answer {
+                            untagged,
+                            completion,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends `IDLE` and waits for the server's go-ahead.
+    pub(crate) fn idle_start(&mut self) -> Result<IdleStart, RemoteError> {
+        let tag = self.next_tag();
+        self.write_all(format!("{tag} IDLE\r\n").as_bytes())?;
+        self.flush()?;
+        let mut untagged = Vec::new();
+        loop {
+            let answer = self.read()?;
+            match answer.first() {
+                Some(b'+') => return Ok(IdleStart::Waiting { tag, untagged }),
+                Some(b'*') => untagged.push(answer),
+                _ => {
+                    let Some(Response::Tagged {
+                        tag: got,
+                        completion,
+                    }) = response::parse(&answer)
+                    else {
+                        return Err(unreadable());
+                    };
+                    if got == tag.as_bytes() {
+                        return Ok(IdleStart::Refused(Answer {
+                            untagged,
+                            completion,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ends an IDLE: `DONE`, then everything up to the tagged completion.
+    pub(crate) fn idle_stop(
+        &mut self,
+        tag: &str,
+        untagged: Vec<Vec<u8>>,
+    ) -> Result<Answer, RemoteError> {
+        self.write_all(b"DONE\r\n")?;
+        self.flush()?;
+        self.collect(tag, untagged)
+    }
+
+    fn next_tag(&mut self) -> String {
+        self.tag += 1;
+        format!("A{}", self.tag)
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), RemoteError> {
+        self.wire.write_all(bytes).map_err(|error| from_io(&error))
+    }
+
+    fn flush(&mut self) -> Result<(), RemoteError> {
+        self.wire.flush().map_err(|error| from_io(&error))
+    }
+
+    /// Sends one command. `Some` when the server completed it before it
+    /// was whole: it refused a literal.
+    fn send(
+        &mut self,
+        tag: &str,
+        command: &Command,
+        untagged: &mut Vec<Vec<u8>>,
+    ) -> Result<Option<Completion>, RemoteError> {
+        let mut out = Vec::new();
+        out.extend_from_slice(tag.as_bytes());
+        out.push(b' ');
+        for part in &command.parts {
+            match part {
+                Part::Text(text) => out.extend_from_slice(text.as_bytes()),
+                Part::Literal { bytes, binary } => {
+                    let tilde = if *binary { "~" } else { "" };
+                    let plus = if self.literal_plus { "+" } else { "" };
+                    out.extend_from_slice(
+                        format!("{tilde}{{{}{plus}}}\r\n", bytes.len()).as_bytes(),
+                    );
+                    if self.literal_plus {
+                        if bytes.len() <= SMALL_LITERAL {
+                            out.extend_from_slice(bytes);
+                        } else {
+                            self.write_all(&out)?;
+                            out.clear();
+                            self.write_all(bytes)?;
+                        }
+                    } else {
+                        self.write_all(&out)?;
+                        out.clear();
+                        self.flush()?;
+                        if let Some(completion) = self.await_continuation(tag, untagged)? {
+                            return Ok(Some(completion));
+                        }
+                        self.write_all(bytes)?;
+                    }
+                }
+            }
+        }
+        out.extend_from_slice(b"\r\n");
+        self.write_all(&out)?;
+        self.flush()?;
+        Ok(None)
+    }
+
+    /// Reads up to the server's go-ahead for a literal. `Some` when the
+    /// command was completed instead.
+    fn await_continuation(
+        &mut self,
+        tag: &str,
+        untagged: &mut Vec<Vec<u8>>,
+    ) -> Result<Option<Completion>, RemoteError> {
+        loop {
+            let answer = self.read()?;
+            match answer.first() {
+                Some(b'+') => return Ok(None),
+                Some(b'*') => untagged.push(answer),
+                _ => {
+                    let Some(Response::Tagged {
+                        tag: got,
+                        completion,
+                    }) = response::parse(&answer)
+                    else {
+                        return Err(unreadable());
+                    };
+                    if got == tag.as_bytes() {
+                        return Ok(Some(completion));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads answers up to the completion of command `tag`.
+    fn collect(&mut self, tag: &str, mut untagged: Vec<Vec<u8>>) -> Result<Answer, RemoteError> {
+        loop {
+            let answer = self.read()?;
+            match answer.first() {
+                Some(b'*') => untagged.push(answer),
+                // A go-ahead nobody asked for.
+                Some(b'+') => {}
+                _ => {
+                    let Some(Response::Tagged {
+                        tag: got,
+                        completion,
+                    }) = response::parse(&answer)
+                    else {
+                        return Err(unreadable());
+                    };
+                    if got == tag.as_bytes() {
+                        return Ok(Answer {
+                            untagged,
+                            completion,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads one whole answer: lines, and the literals they announce.
+    fn frame(&mut self) -> Result<Vec<u8>, Fault> {
+        loop {
+            if self.literal_left > 0 {
+                self.read_literal()?;
+                self.line_start = self.current.len();
+            }
+            self.read_line()?;
+            let announced = literal_length(self.current.get(self.line_start..).unwrap_or_default());
+            match announced {
+                Some(length) if length > MAX_LITERAL => {
+                    return Err(Fault::Failed(protocol(
+                        "the server announced a literal that is too large",
+                    )));
+                }
+                Some(length) => {
+                    self.literal_left = length;
+                    self.current.reserve(length.min(MAX_RESERVE));
+                }
+                None => {
+                    self.line_start = 0;
+                    return Ok(std::mem::take(&mut self.current));
+                }
+            }
+        }
+    }
+
+    /// Appends the rest of the line being read, through its line feed.
+    fn read_line(&mut self) -> Result<(), Fault> {
+        loop {
+            let available = self.input.get(self.start..).unwrap_or_default();
+            if let Some(end) = available.iter().position(|byte| *byte == b'\n') {
+                if let Some(line) = available.get(..=end) {
+                    self.current.extend_from_slice(line);
+                }
+                self.start += end + 1;
+                return Ok(());
+            }
+            self.current.extend_from_slice(available);
+            self.start = self.input.len();
+            if self.current.len() - self.line_start > MAX_LINE {
+                return Err(Fault::Failed(protocol(
+                    "the server sent a line that is too long",
+                )));
+            }
+            self.fill()?;
+        }
+    }
+
+    /// Appends the rest of the literal being read, straight from the wire
+    /// once the buffer is used up.
+    fn read_literal(&mut self) -> Result<(), Fault> {
+        while self.literal_left > 0 {
+            let available = self.input.get(self.start..).unwrap_or_default();
+            if !available.is_empty() {
+                let take = available.len().min(self.literal_left);
+                if let Some(chunk) = available.get(..take) {
+                    self.current.extend_from_slice(chunk);
+                }
+                self.start += take;
+                self.literal_left -= take;
+                continue;
+            }
+            let want = self.literal_left.min(READ_CHUNK * 8);
+            let old = self.current.len();
+            self.current.resize(old + want, 0);
+            let outcome = match self.current.get_mut(old..) {
+                Some(space) => self.wire.read(space),
+                None => Ok(0),
+            };
+            match outcome {
+                Ok(0) => {
+                    self.current.truncate(old);
+                    return Err(Fault::Failed(closed()));
+                }
+                Ok(read) => {
+                    self.current.truncate(old + read);
+                    self.literal_left -= read;
+                }
+                Err(error) => {
+                    self.current.truncate(old);
+                    return Err(self.fault(&error));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads more from the wire into the (empty) buffer.
+    fn fill(&mut self) -> Result<(), Fault> {
+        self.input.clear();
+        self.start = 0;
+        self.input.resize(READ_CHUNK, 0);
+        let outcome = self.wire.read(&mut self.input);
+        match outcome {
+            Ok(0) => {
+                self.input.clear();
+                Err(Fault::Failed(closed()))
+            }
+            Ok(read) => {
+                self.input.truncate(read);
+                Ok(())
+            }
+            Err(error) => {
+                self.input.clear();
+                Err(self.fault(&error))
+            }
+        }
+    }
+
+    fn fault(&self, error: &io::Error) -> Fault {
+        let timed_out = matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        );
+        if timed_out && self.wire.waiting() {
+            Fault::Timeout
+        } else {
+            Fault::Failed(from_io(error))
+        }
+    }
+}
+
+fn closed() -> RemoteError {
+    no_connection("the server closed the connection")
+}
+
+fn unreadable() -> RemoteError {
+    protocol("the server sent an answer that cannot be read")
+}
+
+/// The size of the literal a line announces by ending in `{n}`.
+fn literal_length(line: &[u8]) -> Option<usize> {
+    let line = line
+        .strip_suffix(b"\r\n")
+        .or_else(|| line.strip_suffix(b"\n"))?;
+    let line = line.strip_suffix(b"}")?;
+    let line = line.strip_suffix(b"+").unwrap_or(line);
+    let digits = line
+        .iter()
+        .rev()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    let (before, number) = line.split_at(line.len().checked_sub(digits)?);
+    if number.is_empty() || !before.ends_with(b"{") {
+        return None;
+    }
+    std::str::from_utf8(number).ok()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::literal_length;
+
+    #[test]
+    fn a_line_ending_in_a_size_announces_a_literal() {
+        assert_eq!(literal_length(b"* 1 FETCH (BODY[] {342}\r\n"), Some(342));
+        assert_eq!(literal_length(b"* 1 FETCH (BINARY[1] ~{3}\r\n"), Some(3));
+        assert_eq!(literal_length(b"A1 OK done\r\n"), None);
+        assert_eq!(literal_length(b"* LIST () \"/\" \"a{1}\"\r\n"), None);
+        assert_eq!(literal_length(b"* LIST () \"/\" {}\r\n"), None);
+    }
+}

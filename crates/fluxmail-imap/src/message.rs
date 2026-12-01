@@ -1,120 +1,256 @@
 //! `FETCH` answers as the engine sees them.
 
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 
-use fluxmail_engine::{RemoteMessage, Uid};
+use fluxmail_engine::{FlagState, RemoteMessage, SessionFeatures, Uid};
 use fluxmail_proto::MessageFlags;
-use imap::types::{Fetch, Fetches, Flag};
 
-/// What a list needs of a message: the header fields the engine reads
-/// (`Date`, `From`, `To`, `Subject`) and nothing of the body. `PEEK` keeps
-/// the fetch from marking anything seen.
-pub(crate) const ENVELOPE_ITEMS: &str = "(UID FLAGS INTERNALDATE RFC822.SIZE \
-BODY.PEEK[HEADER.FIELDS (DATE FROM TO SUBJECT)])";
+use crate::client::Answer;
+use crate::response::{self, Fetch, Response};
+use crate::utf7;
 
-/// The flags FluxMail shows; others (`\Deleted`, keywords) are left out.
-pub(crate) fn flags(flags: &[Flag<'_>]) -> MessageFlags {
-    let mut known = MessageFlags::default();
-    for flag in flags {
-        match flag {
-            Flag::Seen => known.seen = true,
-            Flag::Flagged => known.flagged = true,
-            Flag::Answered => known.answered = true,
-            Flag::Draft => known.draft = true,
-            _ => {}
-        }
+/// The header fields the engine reads: addressing, threading, the content
+/// type, unsubscribing, receipts and Autocrypt.
+const HEADER_FIELDS: &str = "DATE FROM TO CC SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES \
+CONTENT-TYPE LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST DISPOSITION-NOTIFICATION-TO AUTOCRYPT";
+
+/// What a list needs of a message and nothing of the body: the header
+/// fields, the structure (for the paperclip), and what the server offers
+/// beyond that (mod-sequences, Gmail's thread and labels). `PEEK` keeps the
+/// fetch from marking anything seen.
+pub(crate) fn envelope_items(features: SessionFeatures) -> String {
+    let mut items = format!(
+        "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS ({HEADER_FIELDS})]"
+    );
+    if features.condstore {
+        items.push_str(" MODSEQ");
     }
-    known
+    if features.gmail {
+        items.push_str(" X-GM-THRID X-GM-LABELS");
+    }
+    items.push(')');
+    items
 }
 
-/// The envelopes of a `FETCH` answer whose uid is `from` or above, uid
+/// The flags FluxMail shows and the keywords of a message's flag list:
+/// `\Seen`, `\Flagged`, `\Answered`, `\Draft` and `$Forwarded` are shown;
+/// the other system flags (`\Deleted`, `\Recent`) are left out; everything
+/// else is a keyword.
+pub(crate) fn flags_of(names: &[String]) -> (MessageFlags, Vec<String>) {
+    let mut flags = MessageFlags::default();
+    let mut keywords = Vec::new();
+    for name in names {
+        if name.eq_ignore_ascii_case("\\Seen") {
+            flags.seen = true;
+        } else if name.eq_ignore_ascii_case("\\Flagged") {
+            flags.flagged = true;
+        } else if name.eq_ignore_ascii_case("\\Answered") {
+            flags.answered = true;
+        } else if name.eq_ignore_ascii_case("\\Draft") {
+            flags.draft = true;
+        } else if name.eq_ignore_ascii_case("$Forwarded") {
+            flags.forwarded = true;
+        } else if !name.starts_with('\\') {
+            keywords.push(name.clone());
+        }
+    }
+    (flags, keywords)
+}
+
+/// The envelopes of the `FETCH` answers whose uid is `from` or above, uid
 /// ascending. An answer without a uid or size is a flag update the server
 /// volunteered for another message, not a message asked for.
-pub(crate) fn envelopes(fetches: &Fetches, from: Uid) -> Vec<RemoteMessage> {
-    let mut messages: Vec<RemoteMessage> = fetches
+pub(crate) fn envelopes(answer: &Answer, from: Uid, utf8: bool) -> Vec<RemoteMessage> {
+    let mut messages: Vec<RemoteMessage> = answer
+        .untagged
         .iter()
-        .filter_map(envelope)
+        .filter_map(|line| match response::parse(line)? {
+            Response::Fetch(fetch) => envelope(&fetch, utf8),
+            _ => None,
+        })
         .filter(|message| message.uid >= from)
         .collect();
     messages.sort_unstable_by_key(|message| message.uid);
     messages
 }
 
-fn envelope(fetch: &Fetch<'_>) -> Option<RemoteMessage> {
+fn envelope(fetch: &Fetch<'_>, utf8: bool) -> Option<RemoteMessage> {
+    let (flags, keywords) = fetch.flags.as_deref().map(flags_of).unwrap_or_default();
+    let header = fetch
+        .body
+        .iter()
+        .find(|(section, _)| section.starts_with("HEADER.FIELDS"))
+        .and_then(|(_, data)| data.as_deref())
+        .map(<[u8]>::to_vec)
+        .unwrap_or_default();
+    let gmail_labels = fetch
+        .gmail_labels
+        .iter()
+        .flatten()
+        .map(|label| {
+            if utf8 {
+                label.clone()
+            } else {
+                utf7::decode(label)
+            }
+        })
+        .collect();
     Some(RemoteMessage {
         uid: fetch.uid?,
-        flags: flags(fetch.flags()),
-        internal_date: fetch.internal_date().map(|date| date.timestamp()),
+        flags,
+        keywords,
+        internal_date: fetch.internal_date,
         size: fetch.size?,
-        header: fetch.header().map(<[u8]>::to_vec).unwrap_or_default(),
+        header,
+        has_attachments: fetch
+            .structure
+            .as_ref()
+            .is_some_and(fluxmail_engine::BodyPart::has_attachments),
+        mod_seq: fetch.mod_seq,
+        gmail_thread: fetch.gmail_thread,
+        gmail_labels,
     })
 }
 
-/// The `(uid, flags)` pairs of a `FETCH (UID FLAGS)` answer for uids in
-/// `uids`, uid ascending.
-pub(crate) fn flag_states(
-    fetches: &Fetches,
-    uids: &RangeInclusive<Uid>,
-) -> Vec<(Uid, MessageFlags)> {
-    let mut states: Vec<(Uid, MessageFlags)> = fetches
+/// The flag states of `FETCH (UID FLAGS)` answers for uids in `uids`, uid
+/// ascending.
+pub(crate) fn flag_states(answer: &Answer, uids: &RangeInclusive<Uid>) -> Vec<FlagState> {
+    let mut states: Vec<FlagState> = answer
+        .untagged
         .iter()
-        .filter_map(|fetch| {
+        .filter_map(|line| {
+            let Response::Fetch(fetch) = response::parse(line)? else {
+                return None;
+            };
             let uid = fetch.uid.filter(|uid| uids.contains(uid))?;
-            Some((uid, flags(fetch.flags())))
+            let (flags, keywords) = flags_of(fetch.flags.as_deref()?);
+            Some(FlagState {
+                uid,
+                flags,
+                keywords,
+                mod_seq: fetch.mod_seq,
+            })
         })
         .collect();
-    states.sort_unstable_by_key(|(uid, _)| *uid);
+    states.sort_unstable_by_key(|state| state.uid);
     states
 }
 
-/// The full message `uid` of a `FETCH BODY.PEEK[]` answer.
-pub(crate) fn raw(fetches: &Fetches, uid: Uid) -> Option<Vec<u8>> {
-    fetches
-        .iter()
-        .filter(|fetch| fetch.uid == Some(uid))
-        .find_map(Fetch::body)
-        .map(<[u8]>::to_vec)
+/// The structure of message `uid` in `FETCH` answers.
+pub(crate) fn structure(answer: &Answer, uid: Uid) -> Option<fluxmail_engine::BodyPart> {
+    answer.untagged.iter().find_map(|line| {
+        let Response::Fetch(fetch) = response::parse(line)? else {
+            return None;
+        };
+        if fetch.uid == Some(uid) {
+            fetch.structure
+        } else {
+            None
+        }
+    })
+}
+
+/// Where `part` lies inside `whole`, when it is a slice of it.
+fn span(whole: &[u8], part: &[u8]) -> Option<Range<usize>> {
+    let start = part.as_ptr().addr().checked_sub(whole.as_ptr().addr())?;
+    let end = start.checked_add(part.len())?;
+    (end <= whole.len()).then_some(start..end)
+}
+
+/// The full message `uid` of `FETCH BODY.PEEK[]` answers. The message is
+/// cut out of the answer it arrived in, not copied into a new buffer.
+pub(crate) fn raw(answer: Answer, uid: Uid) -> Option<Vec<u8>> {
+    for mut line in answer.untagged {
+        // `Ok(range)`: the message lies in the answer at `range`; `Err`: an
+        // owned copy (the parser had to unescape it).
+        let located = {
+            let Some(Response::Fetch(fetch)) = response::parse(&line) else {
+                continue;
+            };
+            if fetch.uid != Some(uid) {
+                continue;
+            }
+            let Some((_, data)) = fetch.body.iter().find(|(section, _)| section.is_empty()) else {
+                continue;
+            };
+            // `NIL`: the message is gone.
+            data.as_deref()
+                .map(|data| span(&line, data).ok_or_else(|| data.to_vec()))
+        };
+        return match located? {
+            Ok(range) => {
+                line.truncate(range.end);
+                line.drain(..range.start);
+                Some(line)
+            }
+            Err(copy) => Some(copy),
+        };
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
-
+    use fluxmail_engine::SessionFeatures;
     use fluxmail_proto::MessageFlags;
-    use imap::types::Flag;
 
-    use super::flags;
+    use super::{envelope_items, flags_of, span};
+
+    fn names(flags: &[&str]) -> Vec<String> {
+        flags.iter().map(|flag| (*flag).to_owned()).collect()
+    }
 
     #[test]
-    fn the_four_shown_flags_map_one_to_one() {
-        assert_eq!(flags(&[]), MessageFlags::default());
+    fn system_flags_map_one_to_one_and_the_rest_are_keywords() {
+        assert_eq!(flags_of(&[]), (MessageFlags::default(), Vec::new()));
+        let (flags, keywords) = flags_of(&names(&[
+            "\\Draft",
+            "\\Answered",
+            "\\Flagged",
+            "\\Seen",
+            "$Forwarded",
+            "\\Deleted",
+            "\\Recent",
+            "$Junk",
+            "$label1",
+        ]));
         assert_eq!(
-            flags(&[Flag::Seen]),
-            MessageFlags {
-                seen: true,
-                ..MessageFlags::default()
-            }
-        );
-        assert_eq!(
-            flags(&[Flag::Draft, Flag::Answered, Flag::Flagged, Flag::Seen]),
+            flags,
             MessageFlags {
                 seen: true,
                 flagged: true,
                 answered: true,
                 draft: true,
+                forwarded: true,
             }
         );
+        assert_eq!(keywords, ["$Junk", "$label1"]);
     }
 
     #[test]
-    fn other_flags_are_ignored() {
-        let others = [
-            Flag::Deleted,
-            Flag::Recent,
-            Flag::MayCreate,
-            Flag::Custom(Cow::Borrowed("$Forwarded")),
-            Flag::Custom(Cow::Borrowed("\\Seenish")),
-        ];
-        assert_eq!(flags(&others), MessageFlags::default());
+    fn system_flags_match_in_any_case() {
+        let (flags, keywords) = flags_of(&names(&["\\SEEN", "$forwarded"]));
+        assert!(flags.seen && flags.forwarded);
+        assert!(keywords.is_empty());
+    }
+
+    #[test]
+    fn envelope_items_follow_the_features() {
+        let plain = envelope_items(SessionFeatures::default());
+        assert!(plain.starts_with("(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS (DATE FROM TO CC SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST DISPOSITION-NOTIFICATION-TO AUTOCRYPT)]"));
+        assert!(plain.ends_with("AUTOCRYPT)])"));
+        let rich = envelope_items(SessionFeatures {
+            condstore: true,
+            gmail: true,
+            ..SessionFeatures::default()
+        });
+        assert!(rich.ends_with("AUTOCRYPT)] MODSEQ X-GM-THRID X-GM-LABELS)"));
+    }
+
+    #[test]
+    fn a_span_is_found_only_inside_its_whole() {
+        let whole = b"abcdef".to_vec();
+        assert_eq!(span(&whole, &whole[2..4]), Some(2..4));
+        assert_eq!(span(&whole, b"cd"), None);
     }
 }

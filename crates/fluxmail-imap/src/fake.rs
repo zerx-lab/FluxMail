@@ -11,6 +11,7 @@ use std::time::Duration;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
+use crate::deflate::Deflate;
 use crate::transport::Stream;
 
 /// How long the server waits for the client before it gives up: a test that
@@ -41,6 +42,9 @@ pub(crate) enum Step {
     },
     /// Starts TLS on the connection (after answering `STARTTLS`).
     Upgrade,
+    /// Compresses the connection in both directions (after answering
+    /// `COMPRESS DEFLATE`).
+    Compress,
     /// Closes the connection without a word.
     Hangup,
 }
@@ -132,6 +136,13 @@ pub(crate) fn self_signed(name: &str) -> (RootCertStore, Arc<ServerConfig>) {
 enum Wire {
     Plain(TcpStream),
     Tls(Box<StreamOwned<ServerConnection, TcpStream>>),
+    Compressed(Box<Compressed>),
+}
+
+/// A connection under COMPRESS=DEFLATE.
+struct Compressed {
+    deflate: Deflate,
+    inner: Wire,
 }
 
 impl Wire {
@@ -144,6 +155,7 @@ impl Wire {
         match self {
             Self::Plain(tcp) => tcp,
             Self::Tls(stream) => stream.get_ref(),
+            Self::Compressed(compressed) => compressed.inner.tcp(),
         }
     }
 }
@@ -153,6 +165,7 @@ impl Read for Wire {
         match self {
             Self::Plain(stream) => stream.read(buf),
             Self::Tls(stream) => stream.read(buf),
+            Self::Compressed(compressed) => compressed.deflate.read(&mut compressed.inner, buf),
         }
     }
 }
@@ -162,6 +175,7 @@ impl Write for Wire {
         match self {
             Self::Plain(stream) => stream.write(buf),
             Self::Tls(stream) => stream.write(buf),
+            Self::Compressed(compressed) => compressed.deflate.write(&mut compressed.inner, buf),
         }
     }
 
@@ -169,6 +183,7 @@ impl Write for Wire {
         match self {
             Self::Plain(stream) => stream.flush(),
             Self::Tls(stream) => stream.flush(),
+            Self::Compressed(compressed) => compressed.deflate.flush(&mut compressed.inner),
         }
     }
 }
@@ -208,6 +223,15 @@ fn serve(
                     return Err("the connection is already encrypted".to_owned());
                 };
                 reader = BufReader::new(Wire::tls(config, tcp)?);
+            }
+            Step::Compress => {
+                if !reader.buffer().is_empty() {
+                    return Err("the client sent data ahead of the compression".to_owned());
+                }
+                reader = BufReader::new(Wire::Compressed(Box::new(Compressed {
+                    deflate: Deflate::new(&[]),
+                    inner: reader.into_inner(),
+                })));
             }
             Step::Expect { command, reply } => {
                 let line = read_line(&mut reader)?

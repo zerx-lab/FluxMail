@@ -31,6 +31,58 @@ pub(crate) fn decode(name: &str) -> String {
     decoded
 }
 
+/// Encodes a mailbox name for the server: printable ASCII stays, `&` becomes
+/// `&-`, and every other run of characters becomes one shift sequence.
+pub(crate) fn encode(name: &str) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,";
+    let symbol = |index: u32| {
+        usize::try_from(index & 63)
+            .ok()
+            .and_then(|index| ALPHABET.get(index))
+            .map_or('A', |byte| char::from(*byte))
+    };
+
+    let mut encoded = String::with_capacity(name.len());
+    let mut run: Vec<u16> = Vec::new();
+    let flush = |encoded: &mut String, run: &mut Vec<u16>| {
+        if run.is_empty() {
+            return;
+        }
+        encoded.push('&');
+        let mut pending: u32 = 0;
+        let mut bits: u32 = 0;
+        for unit in run.drain(..) {
+            for byte in unit.to_be_bytes() {
+                pending = (pending << 8) | u32::from(byte);
+                bits += 8;
+                while bits >= 6 {
+                    bits -= 6;
+                    encoded.push(symbol(pending >> bits));
+                }
+                pending &= (1 << bits) - 1;
+            }
+        }
+        if bits > 0 {
+            encoded.push(symbol(pending << (6 - bits)));
+        }
+        encoded.push('-');
+    };
+    for character in name.chars() {
+        if ('\u{20}'..='\u{7e}').contains(&character) {
+            flush(&mut encoded, &mut run);
+            encoded.push(character);
+            if character == '&' {
+                encoded.push('-');
+            }
+        } else {
+            let mut units = [0u16; 2];
+            run.extend_from_slice(character.encode_utf16(&mut units));
+        }
+    }
+    flush(&mut encoded, &mut run);
+    encoded
+}
+
 /// The text of one shift sequence's base64 between `&` and `-`.
 fn decode_run(encoded: &str) -> Option<String> {
     if encoded.is_empty() {
@@ -73,6 +125,26 @@ fn sextet(symbol: char) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::decode;
+
+    #[test]
+    fn names_encode_to_what_decoding_undoes() {
+        use super::encode;
+        for name in [
+            "INBOX",
+            "Tom & Jerry",
+            "已发送",
+            "Archive/草稿箱/2024",
+            "Café & Thé",
+            "\u{1F600} smile",
+            "",
+        ] {
+            assert_eq!(decode(&encode(name)), name, "{name:?}");
+        }
+        assert_eq!(encode("&"), "&-");
+        assert_eq!(encode("已发送"), "&XfJT0ZAB-");
+        assert_eq!(encode("\u{1F600}"), "&2D3eAA-");
+        assert_eq!(encode("Entwürfe"), "Entw&APw-rfe");
+    }
 
     #[test]
     fn ascii_is_unchanged() {

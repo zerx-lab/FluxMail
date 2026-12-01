@@ -1,147 +1,100 @@
 //! Mailbox commands and their answers as the engine sees them: `LIST` (with
-//! `STATUS` inside when the server can), `STATUS` and `SELECT`.
-//!
-//! The answers are read with `imap-proto` here, not with the `imap`
-//! crate's types: those cannot carry the `RETURN` options, `CONDSTORE`
-//! parameters or `HIGHESTMODSEQ` of the commands below, and one of them
-//! panics on an untagged `NO` while selecting.
+//! `STATUS` inside when the server can), `LSUB`, `STATUS`, `SELECT` and
+//! `SELECT` with QRESYNC.
 
-use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 
-use fluxmail_engine::{MailboxStatus, RemoteError, RemoteMailbox, SelectedMailbox};
+use fluxmail_engine::{
+    FlagState, MailboxStatus, QresyncState, RemoteError, RemoteMailbox, SelectedMailbox,
+    SessionFeatures, Uid,
+};
 use fluxmail_proto::MailboxRole;
-use imap_proto::{MailboxDatum, NameAttribute, Response, ResponseCode, Status, StatusAttribute};
 
+use crate::client::Answer;
+use crate::command::Command;
 use crate::error::protocol;
-use crate::login::Extensions;
+use crate::message;
+use crate::response::{self, Code, ListEntry, Response, StatusData};
 use crate::utf7;
 
-/// `name` as an IMAP quoted string (RFC 3501 section 4.3).
-pub(crate) fn quote(name: &str) -> Result<String, RemoteError> {
-    if name.contains(['\0', '\r', '\n']) {
-        return Err(protocol(
-            "a mailbox name cannot hold a NUL or line break character",
-        ));
-    }
-    let mut quoted = String::with_capacity(name.len() + 2);
-    quoted.push('"');
-    for character in name.chars() {
-        if matches!(character, '"' | '\\') {
-            quoted.push('\\');
-        }
-        quoted.push(character);
-    }
-    quoted.push('"');
-    Ok(quoted)
-}
-
 /// What `STATUS` is asked for: enough to tell whether a mailbox changed.
-fn status_items(extensions: Extensions) -> &'static str {
-    if extensions.condstore {
+pub(crate) fn status_items(features: SessionFeatures) -> &'static str {
+    if features.condstore {
         "(MESSAGES UIDNEXT UIDVALIDITY UNSEEN HIGHESTMODSEQ)"
     } else {
         "(MESSAGES UIDNEXT UIDVALIDITY UNSEEN)"
     }
 }
 
-/// Every mailbox, with `STATUS` answers in the same round trip when the
-/// server has LIST-STATUS (RFC 5819); `RETURN (SPECIAL-USE)` too when it
-/// has that, so roles do not depend on a server volunteering them.
-pub(crate) fn list_command(extensions: Extensions) -> String {
-    if !extensions.list_status {
-        return String::from("LIST \"\" \"*\"");
+/// Every mailbox. `RETURN` options (RFC 5258, 5819, 6154) carry what the
+/// server can: `SUBSCRIBED` (else the caller asks `LSUB`), `STATUS` answers
+/// in the same round trip, and `SPECIAL-USE`, so roles do not depend on a
+/// server volunteering them.
+pub(crate) fn list_command(features: SessionFeatures) -> Command<'static> {
+    let mut options: Vec<String> = Vec::new();
+    if features.list_extended {
+        options.push(String::from("SUBSCRIBED"));
     }
-    let special_use = if extensions.special_use {
-        "SPECIAL-USE "
+    if features.special_use && (features.list_extended || features.list_status) {
+        options.push(String::from("SPECIAL-USE"));
+    }
+    if features.list_status {
+        options.push(format!("STATUS {}", status_items(features)));
+    }
+    let command = Command::new("LIST").arg("\"\"").arg("\"*\"");
+    if options.is_empty() {
+        command
     } else {
-        ""
-    };
-    format!(
-        "LIST \"\" \"*\" RETURN ({special_use}STATUS {})",
-        status_items(extensions)
-    )
+        command.arg(&format!("RETURN ({})", options.join(" ")))
+    }
 }
 
-pub(crate) fn status_command(remote: &str, extensions: Extensions) -> Result<String, RemoteError> {
-    Ok(format!(
-        "STATUS {} {}",
-        quote(remote)?,
-        status_items(extensions)
-    ))
+/// The subscribed mailboxes of servers without LIST-EXTENDED.
+pub(crate) fn lsub_command() -> Command<'static> {
+    Command::new("LSUB").arg("\"\"").arg("\"*\"")
 }
 
-/// `SELECT`, with the `CONDSTORE` parameter (RFC 7162) when the server has
-/// it, which makes it report `HIGHESTMODSEQ`.
-pub(crate) fn select_command(remote: &str, extensions: Extensions) -> Result<String, RemoteError> {
-    let condstore = if extensions.condstore {
-        " (CONDSTORE)"
-    } else {
-        ""
-    };
-    Ok(format!("SELECT {}{condstore}", quote(remote)?))
-}
-
-/// The untagged answers of a command, in order. A line that cannot be
-/// parsed ends the walk with an error: past it nothing can be trusted.
-fn responses(answer: &[u8]) -> impl Iterator<Item = Result<Response<'_>, RemoteError>> {
-    let mut rest = answer;
-    std::iter::from_fn(move || {
-        if rest.is_empty() {
-            return None;
-        }
-        Some(match imap_proto::parser::parse_response(rest) {
-            Ok((after, response)) => {
-                rest = after;
-                Ok(response)
-            }
-            Err(_) => {
-                rest = &[];
-                Err(protocol("the server sent an answer that cannot be read"))
-            }
-        })
-    })
-}
-
-/// The mailboxes of a `LIST` answer, each with the `STATUS` the server
-/// sent for it when there was one.
-pub(crate) fn parse_list(answer: &[u8]) -> Result<Vec<RemoteMailbox>, RemoteError> {
-    let mut mailboxes = Vec::new();
-    let mut statuses = HashMap::new();
-    for response in responses(answer) {
-        match response? {
-            Response::MailboxData(MailboxDatum::List {
-                name_attributes,
-                delimiter,
-                name,
-            }) => mailboxes.push(describe(
-                &unquote(&name),
-                delimiter.as_deref().map(unquote).as_deref(),
-                &name_attributes,
-            )),
-            Response::MailboxData(MailboxDatum::Status { mailbox, status }) => {
-                // A server that leaves out an item we asked for gets no
-                // status: the engine asks for it again with `STATUS`.
-                if let Ok(status) = status_of(&status) {
-                    statuses.insert(key(&unquote(&mailbox)).to_owned(), status);
+/// The mailboxes of the answers to `LIST` and, when sent, `LSUB`, each with
+/// the `STATUS` the server sent for it when there was one.
+pub(crate) fn parse_list(answers: &[&Answer], utf8: bool) -> Vec<RemoteMailbox> {
+    let mut entries: Vec<ListEntry> = Vec::new();
+    let mut subscribed: HashSet<String> = HashSet::new();
+    let mut statuses: HashMap<String, MailboxStatus> = HashMap::new();
+    for answer in answers {
+        for line in &answer.untagged {
+            match response::parse(line) {
+                Some(Response::List(entry)) if entry.lsub => {
+                    subscribed.insert(key(&entry.name).to_owned());
                 }
+                Some(Response::List(entry)) => entries.push(entry),
+                Some(Response::Status(data)) => {
+                    // A server that leaves out an item we asked for gets no
+                    // status: the engine asks for it again with `STATUS`.
+                    if let Ok(status) = status_of(&data) {
+                        statuses.insert(key(&data.mailbox).to_owned(), status);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
-    if !statuses.is_empty() {
-        for mailbox in &mut mailboxes {
-            mailbox.status = statuses.get(key(&mailbox.remote)).copied();
-        }
-    }
-    Ok(mailboxes)
+    entries
+        .iter()
+        .map(|entry| {
+            let mut mailbox = describe(entry, utf8);
+            mailbox.subscribed = mailbox.subscribed || subscribed.contains(key(&entry.name));
+            mailbox.status = statuses.get(key(&entry.name)).copied();
+            mailbox
+        })
+        .collect()
 }
 
 /// The `STATUS` answer of a `STATUS` command.
-pub(crate) fn parse_status(answer: &[u8]) -> Result<MailboxStatus, RemoteError> {
-    for response in responses(answer) {
-        if let Response::MailboxData(MailboxDatum::Status { status, .. }) = response? {
-            return status_of(&status)
+pub(crate) fn parse_status(answer: &Answer) -> Result<MailboxStatus, RemoteError> {
+    for line in &answer.untagged {
+        if let Some(Response::Status(data)) = response::parse(line) {
+            return status_of(&data)
                 .map_err(|missing| protocol(format!("the server did not report {missing}")));
         }
     }
@@ -149,24 +102,27 @@ pub(crate) fn parse_status(answer: &[u8]) -> Result<MailboxStatus, RemoteError> 
 }
 
 /// What a successful `SELECT` told: everything but the mailbox's flags.
-pub(crate) fn parse_select(answer: &[u8]) -> Result<SelectedMailbox, RemoteError> {
+/// `UIDVALIDITY` and the rest arrive as `* OK [code]` lines; some servers
+/// repeat them in the tagged answer.
+pub(crate) fn parse_select(answer: &Answer) -> Result<SelectedMailbox, RemoteError> {
     let mut uid_validity = None;
     let mut uid_next = None;
     let mut highest_mod_seq = None;
     let mut exists = 0;
-    for response in responses(answer) {
-        match response? {
-            Response::Data {
-                status: Status::Ok,
-                code: Some(code),
-                ..
-            } => match code {
-                ResponseCode::UidValidity(value) => uid_validity = Some(value),
-                ResponseCode::UidNext(value) => uid_next = Some(value),
-                ResponseCode::HighestModSeq(value) => highest_mod_seq = Some(value),
-                _ => {}
-            },
-            Response::MailboxData(MailboxDatum::Exists(count)) => exists = count,
+    let mut codes: Vec<Code> = Vec::new();
+    for line in &answer.untagged {
+        match response::parse(line) {
+            Some(Response::State(completion)) => codes.extend(completion.code),
+            Some(Response::Exists(count)) => exists = count,
+            _ => {}
+        }
+    }
+    codes.extend(answer.completion.code.clone());
+    for code in codes {
+        match code {
+            Code::UidValidity(value) => uid_validity = Some(value),
+            Code::UidNext(value) => uid_next = Some(value),
+            Code::HighestModSeq(value) => highest_mod_seq = Some(value),
             _ => {}
         }
     }
@@ -179,56 +135,86 @@ pub(crate) fn parse_select(answer: &[u8]) -> Result<SelectedMailbox, RemoteError
     })
 }
 
-/// The status of a `STATUS` answer's attributes, or the first of the items
-/// FluxMail needs that is missing.
-fn status_of(attributes: &[StatusAttribute]) -> Result<MailboxStatus, &'static str> {
-    let mut uid_validity = None;
-    let mut uid_next = None;
-    let mut exists = None;
-    let mut unseen = None;
-    let mut highest_mod_seq = None;
-    for attribute in attributes {
-        match attribute {
-            StatusAttribute::UidValidity(value) => uid_validity = Some(*value),
-            StatusAttribute::UidNext(value) => uid_next = Some(*value),
-            StatusAttribute::Messages(value) => exists = Some(*value),
-            StatusAttribute::Unseen(value) => unseen = Some(*value),
-            StatusAttribute::HighestModSeq(value) => highest_mod_seq = Some(*value),
-            _ => {}
-        }
-    }
-    Ok(MailboxStatus {
-        uid_validity: uid_validity.ok_or("UIDVALIDITY")?,
-        uid_next,
-        exists: exists.ok_or("MESSAGES")?,
-        unseen: unseen.ok_or("UNSEEN")?,
-        highest_mod_seq,
+/// `SELECT` with QRESYNC (RFC 7162 section 3.2.5): `known` says what the
+/// client holds.
+pub(crate) fn select_qresync_command<'a>(
+    remote: &str,
+    known: &QresyncState,
+) -> Result<Command<'a>, RemoteError> {
+    let known_uids = known
+        .known_uids
+        .as_ref()
+        .map(|uids| format!(" {}:{}", uids.start(), uids.end()))
+        .unwrap_or_default();
+    Command::new("SELECT").mailbox(remote).map(|command| {
+        command.arg(&format!(
+            "(QRESYNC ({} {}{known_uids}))",
+            known.uid_validity, known.mod_seq
+        ))
     })
 }
 
-/// A name or delimiter as `imap-proto` hands it over: the text between a
-/// quoted string's quotes, with its `\\` and `\"` escapes still in place.
-fn unquote(text: &str) -> Cow<'_, str> {
-    if !text.contains('\\') {
-        return Cow::Borrowed(text);
-    }
-    let mut plain = String::with_capacity(text.len());
-    let mut characters = text.chars();
-    while let Some(character) = characters.next() {
-        match (character, characters.clone().next()) {
-            ('\\', Some(escaped @ ('\\' | '"'))) => {
-                plain.push(escaped);
-                characters.next();
+/// The uids expunged and the messages changed that a `SELECT` with QRESYNC
+/// reported.
+pub(crate) fn parse_resync(answer: &Answer) -> (Vec<RangeInclusive<Uid>>, Vec<FlagState>) {
+    let mut vanished = Vec::new();
+    let mut changed = Vec::new();
+    for line in &answer.untagged {
+        match response::parse(line) {
+            Some(Response::Vanished { uids, .. }) => vanished.extend(uids),
+            Some(Response::Fetch(fetch)) => {
+                if let (Some(uid), Some(names)) = (fetch.uid, fetch.flags.as_deref()) {
+                    let (flags, keywords) = message::flags_of(names);
+                    changed.push(FlagState {
+                        uid,
+                        flags,
+                        keywords,
+                        mod_seq: fetch.mod_seq,
+                    });
+                }
             }
-            _ => plain.push(character),
+            _ => {}
         }
     }
-    Cow::Owned(plain)
+    changed.sort_unstable_by_key(|state| state.uid);
+    (vanished, changed)
+}
+
+/// The status of a `STATUS` answer, or the first of the items FluxMail
+/// needs that is missing.
+fn status_of(data: &StatusData) -> Result<MailboxStatus, &'static str> {
+    Ok(MailboxStatus {
+        uid_validity: data
+            .get("UIDVALIDITY")
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or("UIDVALIDITY")?,
+        uid_next: data
+            .get("UIDNEXT")
+            .and_then(|value| u32::try_from(value).ok()),
+        exists: data
+            .get("MESSAGES")
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or("MESSAGES")?,
+        unseen: data
+            .get("UNSEEN")
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or("UNSEEN")?,
+        highest_mod_seq: data.get("HIGHESTMODSEQ"),
+    })
+}
+
+/// The `STATUS` answer of a notification (RFC 5465): the mailbox's name as
+/// the server sent it.
+pub(crate) fn status_mailbox(line: &[u8]) -> Option<String> {
+    match response::parse(line) {
+        Some(Response::Status(data)) => Some(data.mailbox),
+        _ => None,
+    }
 }
 
 /// What `LIST` and `STATUS` answers are matched by: the name as sent, but
 /// for `INBOX`, which servers may spell in any case.
-fn key(name: &str) -> &str {
+pub(crate) fn key(name: &str) -> &str {
     if name.eq_ignore_ascii_case("INBOX") {
         "INBOX"
     } else {
@@ -236,19 +222,17 @@ fn key(name: &str) -> &str {
     }
 }
 
-/// One `LIST` entry: `name` as the server sent it (modified UTF-7),
-/// the hierarchy `delimiter` (`None` for a flat namespace) and its
-/// `attributes`. The status is filled in by the caller.
-pub(crate) fn describe(
-    name: &str,
-    delimiter: Option<&str>,
-    attributes: &[NameAttribute<'_>],
-) -> RemoteMailbox {
+/// One `LIST` entry as a mailbox: its name as the server sent it, decoded
+/// from modified UTF-7 unless the session enabled UTF8=ACCEPT. The status
+/// is filled in by the caller.
+pub(crate) fn describe(entry: &ListEntry, utf8: bool) -> RemoteMailbox {
     RemoteMailbox {
-        remote: name.to_owned(),
-        path: path(name, delimiter),
-        role: role(name, attributes),
-        selectable: selectable(attributes),
+        remote: entry.name.clone(),
+        path: path(&entry.name, entry.delimiter, utf8),
+        delimiter: entry.delimiter,
+        role: role(&entry.name, entry),
+        selectable: !(entry.has("\\Noselect") || entry.has("\\NonExistent")),
+        subscribed: entry.has("\\Subscribed"),
         status: None,
     }
 }
@@ -256,9 +240,13 @@ pub(crate) fn describe(
 /// The decoded name split at the delimiter, outermost first. Empty
 /// segments (a trailing delimiter) are dropped; a name that is nothing but
 /// delimiters stays whole, so the path is never empty.
-fn path(name: &str, delimiter: Option<&str>) -> Vec<String> {
-    let decoded = utf7::decode(name);
-    let Some(delimiter) = delimiter.filter(|delimiter| !delimiter.is_empty()) else {
+fn path(name: &str, delimiter: Option<char>, utf8: bool) -> Vec<String> {
+    let decoded = if utf8 {
+        name.to_owned()
+    } else {
+        utf7::decode(name)
+    };
+    let Some(delimiter) = delimiter else {
         return vec![decoded];
     };
     let segments: Vec<String> = decoded
@@ -274,176 +262,160 @@ fn path(name: &str, delimiter: Option<&str>) -> Vec<String> {
 }
 
 /// `INBOX` is the inbox whatever its case; otherwise the first RFC 6154
-/// special-use attribute the engine has a role for. `\All` and `\Flagged`
-/// are views over other folders, not roles.
-fn role(name: &str, attributes: &[NameAttribute<'_>]) -> Option<MailboxRole> {
+/// special-use attribute the engine has a role for. `\Flagged` is a view
+/// over other folders, not a role.
+fn role(name: &str, entry: &ListEntry) -> Option<MailboxRole> {
     if name.eq_ignore_ascii_case("INBOX") {
         return Some(MailboxRole::Inbox);
     }
-    attributes.iter().find_map(|attribute| match attribute {
-        NameAttribute::Sent => Some(MailboxRole::Sent),
-        NameAttribute::Drafts => Some(MailboxRole::Drafts),
-        NameAttribute::Trash => Some(MailboxRole::Trash),
-        NameAttribute::Junk => Some(MailboxRole::Junk),
-        NameAttribute::Archive => Some(MailboxRole::Archive),
-        _ => None,
-    })
-}
-
-/// `\Noselect` and `\NonExistent` (RFC 5258) mark names that only hold
-/// other folders or no longer exist.
-fn selectable(attributes: &[NameAttribute<'_>]) -> bool {
-    !attributes.iter().any(|attribute| match attribute {
-        NameAttribute::NoSelect => true,
-        NameAttribute::Extension(extension) => extension.eq_ignore_ascii_case("\\NonExistent"),
-        _ => false,
-    })
+    const ROLES: [(&str, MailboxRole); 6] = [
+        ("\\Sent", MailboxRole::Sent),
+        ("\\Drafts", MailboxRole::Drafts),
+        ("\\Trash", MailboxRole::Trash),
+        ("\\Junk", MailboxRole::Junk),
+        ("\\Archive", MailboxRole::Archive),
+        ("\\All", MailboxRole::All),
+    ];
+    ROLES
+        .iter()
+        .find(|(attribute, _)| entry.has(attribute))
+        .map(|(_, role)| *role)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
-
+    use fluxmail_engine::{QresyncState, SessionFeatures};
     use fluxmail_proto::MailboxRole;
-    use imap_proto::NameAttribute;
 
-    use super::{describe, list_command, select_command, status_command, unquote};
-    use crate::login::Extensions;
+    use super::{describe, list_command, lsub_command, select_qresync_command};
+    use crate::response::ListEntry;
 
-    fn extension(name: &'static str) -> NameAttribute<'static> {
-        NameAttribute::Extension(Cow::Borrowed(name))
+    fn entry(name: &str, delimiter: Option<char>, attributes: &[&str]) -> ListEntry {
+        ListEntry {
+            lsub: false,
+            attributes: attributes.iter().map(|a| (*a).to_owned()).collect(),
+            delimiter,
+            name: name.to_owned(),
+        }
     }
 
     #[test]
     fn inbox_is_recognized_by_name_in_any_case() {
         for name in ["INBOX", "Inbox", "inbox"] {
-            let mailbox = describe(name, Some("/"), &[extension("\\HasNoChildren")]);
+            let mailbox = describe(&entry(name, Some('/'), &["\\HasNoChildren"]), false);
             assert_eq!(mailbox.role, Some(MailboxRole::Inbox), "{name}");
             assert!(mailbox.selectable);
         }
-        assert_eq!(describe("INBOX/Sub", Some("/"), &[]).role, None);
+        assert_eq!(
+            describe(&entry("INBOX/Sub", Some('/'), &[]), false).role,
+            None
+        );
     }
 
     #[test]
-    fn special_use_attributes_give_roles() {
+    fn special_use_attributes_give_roles_all_included() {
         let cases = [
-            (NameAttribute::Sent, MailboxRole::Sent),
-            (NameAttribute::Drafts, MailboxRole::Drafts),
-            (NameAttribute::Trash, MailboxRole::Trash),
-            (NameAttribute::Junk, MailboxRole::Junk),
-            (NameAttribute::Archive, MailboxRole::Archive),
+            ("\\Sent", MailboxRole::Sent),
+            ("\\Drafts", MailboxRole::Drafts),
+            ("\\Trash", MailboxRole::Trash),
+            ("\\Junk", MailboxRole::Junk),
+            ("\\Archive", MailboxRole::Archive),
+            ("\\All", MailboxRole::All),
+            ("\\sent", MailboxRole::Sent),
         ];
         for (attribute, role) in cases {
             let mailbox = describe(
-                "Anything",
-                Some("/"),
-                &[extension("\\HasNoChildren"), attribute],
+                &entry("Anything", Some('/'), &["\\HasNoChildren", attribute]),
+                false,
             );
-            assert_eq!(mailbox.role, Some(role));
+            assert_eq!(mailbox.role, Some(role), "{attribute}");
         }
     }
 
     #[test]
-    fn views_over_other_folders_and_plain_folders_have_no_role() {
+    fn views_and_plain_folders_have_no_role() {
         assert_eq!(
-            describe("All Mail", Some("/"), &[NameAttribute::All]).role,
+            describe(&entry("Starred", Some('/'), &["\\Flagged"]), false).role,
             None
         );
         assert_eq!(
-            describe("Starred", Some("/"), &[NameAttribute::Flagged]).role,
+            describe(&entry("Receipts", Some('/'), &[]), false).role,
             None
         );
-        assert_eq!(describe("Receipts", Some("/"), &[]).role, None);
     }
 
     #[test]
-    fn noselect_and_nonexistent_are_not_selectable() {
-        assert!(!describe("Work", Some("/"), &[NameAttribute::NoSelect]).selectable);
-        assert!(!describe("Gone", Some("/"), &[extension("\\NonExistent")]).selectable);
-        assert!(!describe("Gone", Some("/"), &[extension("\\nonexistent")]).selectable);
-        assert!(describe("Work", Some("/"), &[NameAttribute::Marked]).selectable);
-    }
-
-    #[test]
-    fn names_decode_and_split_at_the_delimiter() {
-        let mailbox = describe("Work/&XfJT0ZAB-/2024", Some("/"), &[]);
-        assert_eq!(mailbox.remote, "Work/&XfJT0ZAB-/2024");
-        assert_eq!(mailbox.path, ["Work", "已发送", "2024"]);
-        assert_eq!(
-            describe("INBOX.Sent", Some("."), &[]).path,
-            ["INBOX", "Sent"]
-        );
-    }
-
-    #[test]
-    fn a_flat_namespace_is_one_segment() {
-        assert_eq!(describe("A/B", None, &[]).path, ["A/B"]);
-        assert_eq!(describe("A.B", Some(""), &[]).path, ["A.B"]);
-    }
-
-    #[test]
-    fn paths_are_never_empty() {
-        assert_eq!(describe("Folder/", Some("/"), &[]).path, ["Folder"]);
-        assert_eq!(describe("/", Some("/"), &[]).path, ["/"]);
-    }
-
-    fn extensions(condstore: bool, list_status: bool, special_use: bool) -> Extensions {
-        Extensions {
-            condstore,
-            list_status,
-            special_use,
-            ..Extensions::default()
+    fn folders_that_only_hold_others_are_not_selectable() {
+        for attribute in ["\\Noselect", "\\NonExistent", "\\nonexistent"] {
+            assert!(!describe(&entry("Parent", Some('/'), &[attribute]), false).selectable);
         }
     }
 
     #[test]
-    fn list_asks_for_statuses_only_from_servers_that_can_give_them() {
+    fn names_decode_from_utf7_unless_the_session_takes_utf8() {
+        let encoded = entry("Archive/&XfJT0ZAB-", Some('/'), &[]);
+        assert_eq!(describe(&encoded, false).path, ["Archive", "已发送"]);
+        assert_eq!(describe(&encoded, true).path, ["Archive", "&XfJT0ZAB-"]);
+        let utf8 = entry("Archive/已发送", Some('/'), &[]);
+        assert_eq!(describe(&utf8, true).path, ["Archive", "已发送"]);
+        assert_eq!(describe(&utf8, true).remote, "Archive/已发送");
+    }
+
+    #[test]
+    fn a_name_of_nothing_but_delimiters_keeps_a_path() {
+        assert_eq!(describe(&entry("/", Some('/'), &[]), false).path, ["/"]);
+        assert_eq!(describe(&entry("Flat", None, &[]), false).path, ["Flat"]);
         assert_eq!(
-            list_command(extensions(true, false, true)),
-            "LIST \"\" \"*\""
+            describe(&entry("a.b.", Some('.'), &[]), false).path,
+            ["a", "b"]
         );
+    }
+
+    #[test]
+    fn list_asks_for_what_the_server_can_return() {
+        let base = SessionFeatures::default();
+        assert_eq!(list_command(base).line(), "LIST \"\" \"*\"");
+        let status = SessionFeatures {
+            list_status: true,
+            ..base
+        };
         assert_eq!(
-            list_command(extensions(false, true, false)),
+            list_command(status).line(),
             "LIST \"\" \"*\" RETURN (STATUS (MESSAGES UIDNEXT UIDVALIDITY UNSEEN))"
         );
+        let everything = SessionFeatures {
+            list_status: true,
+            list_extended: true,
+            special_use: true,
+            condstore: true,
+            ..base
+        };
         assert_eq!(
-            list_command(extensions(false, true, true)),
-            "LIST \"\" \"*\" RETURN (SPECIAL-USE STATUS (MESSAGES UIDNEXT UIDVALIDITY UNSEEN))"
+            list_command(everything).line(),
+            "LIST \"\" \"*\" RETURN (SUBSCRIBED SPECIAL-USE STATUS \
+(MESSAGES UIDNEXT UIDVALIDITY UNSEEN HIGHESTMODSEQ))"
         );
-        assert_eq!(
-            list_command(extensions(true, true, true)),
-            "LIST \"\" \"*\" RETURN (SPECIAL-USE STATUS (MESSAGES UIDNEXT UIDVALIDITY UNSEEN HIGHESTMODSEQ))"
-        );
+        assert_eq!(lsub_command().line(), "LSUB \"\" \"*\"");
     }
 
     #[test]
-    fn highestmodseq_is_only_asked_of_condstore_servers() {
+    fn qresync_select_carries_what_the_client_knows() {
+        let known = QresyncState {
+            uid_validity: 7,
+            mod_seq: 715_194,
+            known_uids: Some(1..=500),
+        };
         assert_eq!(
-            status_command("Sent", extensions(false, false, false)).unwrap(),
-            "STATUS \"Sent\" (MESSAGES UIDNEXT UIDVALIDITY UNSEEN)"
+            select_qresync_command("INBOX", &known).unwrap().line(),
+            "SELECT \"INBOX\" (QRESYNC (7 715194 1:500))"
         );
+        let known = QresyncState {
+            known_uids: None,
+            ..known
+        };
         assert_eq!(
-            status_command("Sent", extensions(true, false, false)).unwrap(),
-            "STATUS \"Sent\" (MESSAGES UIDNEXT UIDVALIDITY UNSEEN HIGHESTMODSEQ)"
+            select_qresync_command("INBOX", &known).unwrap().line(),
+            "SELECT \"INBOX\" (QRESYNC (7 715194))"
         );
-        assert_eq!(
-            select_command("Sent", extensions(false, false, false)).unwrap(),
-            "SELECT \"Sent\""
-        );
-        assert_eq!(
-            select_command("Sent", extensions(true, false, false)).unwrap(),
-            "SELECT \"Sent\" (CONDSTORE)"
-        );
-    }
-
-    #[test]
-    fn escapes_of_quoted_strings_are_removed_once() {
-        assert_eq!(unquote("plain"), "plain");
-        assert_eq!(unquote(r#"a\"b"#), "a\"b");
-        assert_eq!(unquote(r"a\\b"), r"a\b");
-        // An escaped backslash followed by an escaped quote.
-        assert_eq!(unquote(r#"a\\\"b"#), r#"a\"b"#);
-        // A backslash that escapes nothing (a literal's) stays.
-        assert_eq!(unquote(r"a\nb"), r"a\nb");
     }
 }

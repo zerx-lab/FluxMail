@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use fluxmail_engine::{Interrupt, RemoteError};
-use imap::extensions::idle::SetReadTimeout;
 use rustls::{ClientConnection, StreamOwned};
 
+use crate::deflate::Deflate;
 use crate::error::{from_io, no_connection};
 
 /// What a [`Wire`] reads and writes: a TLS stream in production, a plain
@@ -86,8 +86,7 @@ pub(crate) struct Link {
     /// a read blocked on the first.
     socket: TcpStream,
     interrupted: AtomicBool,
-    /// Set when a read or write failed for good. The client library hides
-    /// such failures in places (ending IDLE); the session asks here.
+    /// Set when a read or write failed for good.
     failed: AtomicBool,
 }
 
@@ -122,11 +121,14 @@ impl Interrupt for Link {
     }
 }
 
-/// The stream the IMAP client reads and writes. It adds what the client
-/// does not offer: an overall deadline for a wait (IDLE) that keepalive
-/// lines from the server do not push back, and a record of failures.
+/// The stream the IMAP client reads and writes. It adds what the stream
+/// does not offer: COMPRESS=DEFLATE, an overall deadline for a wait (IDLE)
+/// that keepalive lines from the server do not push back, and a record of
+/// failures.
 pub(crate) struct Wire {
     stream: Box<dyn Stream>,
+    /// Set once the connection is compressed.
+    deflate: Option<Deflate>,
     link: Arc<Link>,
     /// The read timeout of ordinary commands, put back after a wait.
     io_timeout: Option<Duration>,
@@ -140,11 +142,43 @@ impl Wire {
         let io_timeout = stream.socket().read_timeout().map_err(|e| from_io(&e))?;
         let wire = Self {
             stream,
+            deflate: None,
             link: Arc::clone(&link),
             io_timeout,
             deadline: None,
         };
         Ok((wire, link))
+    }
+
+    /// Compresses everything read and written from now on. `received` holds
+    /// the bytes already read past the answer that started compression.
+    pub(crate) fn start_compression(&mut self, received: &[u8]) {
+        self.deflate = Some(Deflate::new(received));
+    }
+
+    /// Starts a wait of at most `timeout`: reads fail with
+    /// [`io::ErrorKind::TimedOut`] once it has passed, however many lines
+    /// the server sends in between.
+    pub(crate) fn begin_wait(&mut self, timeout: Duration) -> Result<(), RemoteError> {
+        let deadline = now()
+            .checked_add(timeout)
+            .ok_or_else(|| no_connection("the wait is too long"))?;
+        self.deadline = Some(deadline);
+        Ok(())
+    }
+
+    /// Ends a wait and puts the ordinary read timeout back.
+    pub(crate) fn end_wait(&mut self) -> Result<(), RemoteError> {
+        self.deadline = None;
+        self.stream
+            .socket()
+            .set_read_timeout(self.io_timeout)
+            .map_err(|e| from_io(&e))
+    }
+
+    /// Whether a wait is in progress.
+    pub(crate) fn waiting(&self) -> bool {
+        self.deadline.is_some()
     }
 
     /// Records `error` as a failure of the connection, unless it is only
@@ -174,7 +208,11 @@ impl Read for Wire {
             };
             self.stream.socket().set_read_timeout(Some(left))?;
         }
-        match self.stream.read(buf) {
+        let outcome = match &mut self.deflate {
+            Some(deflate) => deflate.read(&mut self.stream, buf),
+            None => self.stream.read(buf),
+        };
+        match outcome {
             Ok(0) if !buf.is_empty() => {
                 self.link.fail();
                 Ok(0)
@@ -190,35 +228,19 @@ impl Read for Wire {
 
 impl Write for Wire {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream.write(buf).inspect_err(|e| self.note(e, false))
+        let outcome = match &mut self.deflate {
+            Some(deflate) => deflate.write(&mut self.stream, buf),
+            None => self.stream.write(buf),
+        };
+        outcome.inspect_err(|e| self.note(e, false))
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush().inspect_err(|e| self.note(e, false))
-    }
-}
-
-/// `Handle::wait_while` (the client's IDLE) arms its wait through this:
-/// `Some` starts a deadline that runs across reads, `None` ends it and puts
-/// the ordinary timeout back.
-impl SetReadTimeout for Wire {
-    fn set_read_timeout(&mut self, timeout: Option<Duration>) -> imap::Result<()> {
-        match timeout {
-            Some(timeout) => {
-                let deadline = now()
-                    .checked_add(timeout)
-                    .ok_or_else(|| imap::Error::Io(io::ErrorKind::InvalidInput.into()))?;
-                self.deadline = Some(deadline);
-                Ok(())
-            }
-            None => {
-                self.deadline = None;
-                self.stream
-                    .socket()
-                    .set_read_timeout(self.io_timeout)
-                    .map_err(imap::Error::Io)
-            }
-        }
+        let outcome = match &mut self.deflate {
+            Some(deflate) => deflate.flush(&mut self.stream),
+            None => self.stream.flush(),
+        };
+        outcome.inspect_err(|e| self.note(e, false))
     }
 }
 

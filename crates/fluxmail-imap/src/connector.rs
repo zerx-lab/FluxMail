@@ -1,7 +1,7 @@
 use std::net::TcpStream;
 use std::time::Duration;
 
-use fluxmail_engine::{Connector, MailSession, RemoteError};
+use fluxmail_engine::{Connector, Credential, Login, MailSession, RemoteError};
 use fluxmail_proto::{Endpoint, Security};
 
 use crate::login::{self, Credentials};
@@ -81,10 +81,14 @@ impl Connector for ImapConnector {
     fn connect(
         &self,
         server: &Endpoint,
-        username: &str,
-        password: &str,
+        login: &Login<'_>,
     ) -> Result<Box<dyn MailSession>, RemoteError> {
-        let credentials = Credentials::new(username, password)?;
+        let credentials = match login.credential {
+            Credential::Password(password) => Credentials::new(login.username, password)?,
+            Credential::Bearer(token) => {
+                Credentials::bearer(login.username, token, &server.host, server.port)?
+            }
+        };
         Ok(Box::new(self.open(server, credentials)?))
     }
 }

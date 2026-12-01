@@ -1,107 +1,107 @@
 //! `UID STORE` commands for a batch of flag changes.
 
-use fluxmail_engine::Uid;
-use fluxmail_proto::MessageFlags;
+use std::collections::HashMap;
 
-/// The longest uid set one command carries. Servers must take command
-/// lines of 8000 bytes (RFC 7162 section 4); the rest of the line is the
-/// tag, `UID STORE` and the change, under 100.
-const MAX_SET_BYTES: usize = 7_000;
+use fluxmail_engine::{FlagUpdate, RemoteError, Uid};
 
-/// One `UID STORE` command: the uid set and the change sent for it, such as
-/// `+FLAGS.SILENT (\Seen)`.
-pub(crate) type Store = (String, &'static str);
+use crate::error::protocol;
 
-/// The commands that set `\Seen` and `\Flagged` of each message to what
-/// `changes` say, leaving other flags alone: the messages that gain or lose
-/// each flag form four groups, one command per group (and per
-/// [`MAX_SET_BYTES`] of uids in it). Nothing to change, nothing to send.
-pub(crate) fn commands(changes: &[(Uid, MessageFlags)]) -> Vec<Store> {
-    let mut seen = Vec::new();
-    let mut unseen = Vec::new();
-    let mut flagged = Vec::new();
-    let mut unflagged = Vec::new();
-    for (uid, flags) in changes {
-        if flags.seen {
-            seen.push(*uid);
-        } else {
-            unseen.push(*uid);
-        }
-        if flags.flagged {
-            flagged.push(*uid);
-        } else {
-            unflagged.push(*uid);
-        }
-    }
-    let mut stores = Vec::new();
-    for (mut group, change) in [
-        (seen, "+FLAGS.SILENT (\\Seen)"),
-        (unseen, "-FLAGS.SILENT (\\Seen)"),
-        (flagged, "+FLAGS.SILENT (\\Flagged)"),
-        (unflagged, "-FLAGS.SILENT (\\Flagged)"),
-    ] {
-        group.sort_unstable();
-        group.dedup();
-        push(&mut stores, &group, change);
-    }
-    stores
+/// Messages that get the same change: the flags and keywords to add, the
+/// ones to clear, and the mod-sequence they must not have outlived.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Batch {
+    pub(crate) uids: Vec<Uid>,
+    /// Flags and keywords as IMAP names (`\Seen`, `$Forwarded`, `$Junk`).
+    pub(crate) add: Vec<String>,
+    pub(crate) remove: Vec<String>,
+    pub(crate) unchanged_since: Option<u64>,
 }
 
-/// Adds one command per chunk of `uids` (ascending, no duplicates).
-fn push(stores: &mut Vec<Store>, uids: &[Uid], change: &'static str) {
-    stores.extend(uid_sets(uids).into_iter().map(|set| (set, change)));
-}
+type Key = (Vec<String>, Vec<String>, Option<u64>);
 
-/// `uids` as IMAP sequence sets: runs of consecutive uids become `a:b`,
-/// the parts are joined by commas, and a set that would pass
-/// [`MAX_SET_BYTES`] starts the next one.
-fn uid_sets(uids: &[Uid]) -> Vec<String> {
-    let mut sets = Vec::new();
-    let mut set = String::new();
-    let mut run: Option<(Uid, Uid)> = None;
-    for &uid in uids {
-        run = match run {
-            Some((first, last)) if last.checked_add(1) == Some(uid) => Some((first, uid)),
-            Some(finished) => {
-                append(&mut sets, &mut set, finished);
-                Some((uid, uid))
+/// Groups `updates` by what they change, in the order the groups first
+/// appear. An update that changes nothing is dropped. A keyword both added
+/// and removed by one update is removed.
+pub(crate) fn batches(updates: &[FlagUpdate]) -> Result<Vec<Batch>, RemoteError> {
+    let mut batches: Vec<Batch> = Vec::new();
+    let mut index: HashMap<Key, usize> = HashMap::new();
+    for update in updates {
+        let (add, remove) = atoms(update)?;
+        if add.is_empty() && remove.is_empty() {
+            continue;
+        }
+        let key = (add, remove, update.unchanged_since);
+        match index.get(&key).and_then(|at| batches.get_mut(*at)) {
+            Some(batch) => batch.uids.push(update.uid),
+            None => {
+                index.insert(key.clone(), batches.len());
+                batches.push(Batch {
+                    uids: vec![update.uid],
+                    add: key.0,
+                    remove: key.1,
+                    unchanged_since: key.2,
+                });
             }
-            None => Some((uid, uid)),
-        };
+        }
     }
-    if let Some(finished) = run {
-        append(&mut sets, &mut set, finished);
-    }
-    if !set.is_empty() {
-        sets.push(set);
-    }
-    sets
+    Ok(batches)
 }
 
-/// Appends the run `first..=last` to `set`, closing `set` into `sets`
-/// first when it would grow too long.
-fn append(sets: &mut Vec<String>, set: &mut String, (first, last): (Uid, Uid)) {
-    let part = if first == last {
-        first.to_string()
-    } else {
-        format!("{first}:{last}")
-    };
-    if !set.is_empty() && set.len() + 1 + part.len() > MAX_SET_BYTES {
-        sets.push(std::mem::take(set));
+/// The flags to add and to clear for one update.
+fn atoms(update: &FlagUpdate) -> Result<(Vec<String>, Vec<String>), RemoteError> {
+    let mut add = Vec::new();
+    let mut remove = Vec::new();
+    let system = [
+        (update.seen, "\\Seen"),
+        (update.flagged, "\\Flagged"),
+        (update.answered, "\\Answered"),
+        (update.draft, "\\Draft"),
+        (update.forwarded, "$Forwarded"),
+    ];
+    for (change, name) in system {
+        match change {
+            Some(true) => add.push(name.to_owned()),
+            Some(false) => remove.push(name.to_owned()),
+            None => {}
+        }
     }
-    if !set.is_empty() {
-        set.push(',');
+    for keyword in update.add_keywords.iter().chain(&update.remove_keywords) {
+        if !is_keyword(keyword) {
+            return Err(protocol(format!(
+                "{keyword:?} is not a keyword IMAP can carry"
+            )));
+        }
     }
-    set.push_str(&part);
+    for keyword in &update.remove_keywords {
+        if !remove.contains(keyword) {
+            remove.push(keyword.clone());
+        }
+    }
+    for keyword in &update.add_keywords {
+        if !remove.contains(keyword) && !add.contains(keyword) {
+            add.push(keyword.clone());
+        }
+    }
+    Ok((add, remove))
+}
+
+/// Whether `keyword` is an IMAP atom (RFC 3501 section 9) that is no system
+/// flag: printable ASCII without the atom specials `( ) { SP % * " \ ]`.
+pub(crate) fn is_keyword(keyword: &str) -> bool {
+    !keyword.is_empty()
+        && keyword.chars().all(|c| {
+            c.is_ascii_graphic() && !matches!(c, '(' | ')' | '{' | '%' | '*' | '"' | '\\' | ']')
+        })
 }
 
 #[cfg(test)]
 mod tests {
+    use fluxmail_engine::FlagUpdate;
     use fluxmail_proto::MessageFlags;
 
-    use super::{MAX_SET_BYTES, commands, uid_sets};
+    use super::{Batch, batches, is_keyword};
 
-    fn flags(seen: bool, flagged: bool) -> MessageFlags {
+    fn seen_and_flagged(seen: bool, flagged: bool) -> MessageFlags {
         MessageFlags {
             seen,
             flagged,
@@ -109,118 +109,100 @@ mod tests {
         }
     }
 
-    fn lines(changes: &[(u32, MessageFlags)]) -> Vec<String> {
-        commands(changes)
-            .into_iter()
-            .map(|(set, change)| format!("{set} {change}"))
-            .collect()
-    }
-
     #[test]
-    fn runs_become_ranges_and_singles_stay() {
-        assert_eq!(uid_sets(&[1, 2, 3, 7]), ["1:3,7"]);
-        assert_eq!(uid_sets(&[4]), ["4"]);
-        assert_eq!(uid_sets(&[1, 3, 5]), ["1,3,5"]);
-        assert_eq!(uid_sets(&[9, 10]), ["9:10"]);
-        assert!(uid_sets(&[]).is_empty());
-    }
-
-    #[test]
-    fn the_largest_uid_ends_a_run_without_overflowing() {
-        assert_eq!(
-            uid_sets(&[u32::MAX - 1, u32::MAX]),
-            ["4294967294:4294967295"]
-        );
-    }
-
-    #[test]
-    fn long_sets_are_split_below_the_line_limit() {
-        // Every other uid, so no run shortens the set.
-        let uids: Vec<u32> = (0..4000).map(|n| 2 * n + 1).collect();
-        let sets = uid_sets(&uids);
-        assert!(sets.len() > 1);
-        let mut joined = Vec::new();
-        for set in &sets {
-            assert!(set.len() <= MAX_SET_BYTES, "{} bytes", set.len());
-            joined.extend(set.split(',').map(|uid| uid.parse::<u32>().unwrap()));
-        }
-        // Nothing lost, nothing repeated, order kept.
-        assert_eq!(joined, uids);
-    }
-
-    #[test]
-    fn a_batch_makes_one_command_per_group() {
-        let changes = [
-            (1, flags(true, false)),
-            (2, flags(true, false)),
-            (3, flags(true, false)),
-            (7, flags(true, false)),
-            (5, flags(false, false)),
+    fn messages_with_the_same_change_share_a_batch() {
+        let updates = [
+            FlagUpdate::seen_and_flagged(7, seen_and_flagged(true, true)),
+            FlagUpdate::seen_and_flagged(8, seen_and_flagged(true, true)),
+            FlagUpdate::seen_and_flagged(9, seen_and_flagged(true, false)),
+            FlagUpdate::seen_and_flagged(10, seen_and_flagged(true, true)),
         ];
         assert_eq!(
-            lines(&changes),
+            batches(&updates).unwrap(),
             [
-                "1:3,7 +FLAGS.SILENT (\\Seen)",
-                "5 -FLAGS.SILENT (\\Seen)",
-                "1:3,5,7 -FLAGS.SILENT (\\Flagged)",
+                Batch {
+                    uids: vec![7, 8, 10],
+                    add: vec!["\\Seen".to_owned(), "\\Flagged".to_owned()],
+                    remove: vec![],
+                    unchanged_since: None,
+                },
+                Batch {
+                    uids: vec![9],
+                    add: vec!["\\Seen".to_owned()],
+                    remove: vec!["\\Flagged".to_owned()],
+                    unchanged_since: None,
+                },
             ]
         );
     }
 
     #[test]
-    fn unsorted_and_repeated_uids_are_normalized() {
-        let changes = [
-            (9, flags(false, true)),
-            (8, flags(false, true)),
-            (9, flags(false, true)),
-            (2, flags(true, true)),
-        ];
-        assert_eq!(
-            lines(&changes),
-            [
-                "2 +FLAGS.SILENT (\\Seen)",
-                "8:9 -FLAGS.SILENT (\\Seen)",
-                "2,8:9 +FLAGS.SILENT (\\Flagged)",
-            ]
-        );
-    }
-
-    #[test]
-    fn every_group_gets_its_own_command() {
-        assert_eq!(
-            lines(&[(1, flags(true, false)), (2, flags(false, true))]),
-            [
-                "1 +FLAGS.SILENT (\\Seen)",
-                "2 -FLAGS.SILENT (\\Seen)",
-                "2 +FLAGS.SILENT (\\Flagged)",
-                "1 -FLAGS.SILENT (\\Flagged)",
-            ]
-        );
-        assert_eq!(
-            lines(&[(7, flags(true, true)), (8, flags(true, true))]),
-            [
-                "7:8 +FLAGS.SILENT (\\Seen)",
-                "7:8 +FLAGS.SILENT (\\Flagged)",
-            ]
-        );
-    }
-
-    #[test]
-    fn answered_and_draft_are_never_sent() {
-        let flags = MessageFlags {
-            seen: true,
-            flagged: false,
-            answered: true,
-            draft: true,
+    fn answered_draft_forwarded_and_keywords_are_modelled() {
+        let update = FlagUpdate {
+            uid: 4,
+            answered: Some(true),
+            draft: Some(false),
+            forwarded: Some(true),
+            add_keywords: vec!["$label1".to_owned(), "$Junk".to_owned()],
+            remove_keywords: vec!["$Junk".to_owned(), "$NotJunk".to_owned()],
+            unchanged_since: Some(99),
+            ..FlagUpdate::default()
         };
-        assert_eq!(
-            lines(&[(4, flags)]),
-            ["4 +FLAGS.SILENT (\\Seen)", "4 -FLAGS.SILENT (\\Flagged)"]
-        );
+        let batches = batches(&[update]).unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].add, ["\\Answered", "$Forwarded", "$label1"]);
+        assert_eq!(batches[0].remove, ["\\Draft", "$Junk", "$NotJunk"]);
+        assert_eq!(batches[0].unchanged_since, Some(99));
     }
 
     #[test]
-    fn nothing_to_change_sends_nothing() {
-        assert!(commands(&[]).is_empty());
+    fn updates_that_change_nothing_send_nothing() {
+        assert!(batches(&[]).unwrap().is_empty());
+        let nothing = FlagUpdate {
+            uid: 1,
+            ..FlagUpdate::default()
+        };
+        assert!(batches(&[nothing]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn different_mod_sequences_do_not_share_a_batch() {
+        let update = |uid, unchanged_since| FlagUpdate {
+            uid,
+            seen: Some(true),
+            unchanged_since,
+            ..FlagUpdate::default()
+        };
+        let planned =
+            batches(&[update(1, Some(5)), update(2, Some(6)), update(3, Some(5))]).unwrap();
+        assert_eq!(planned.len(), 2);
+        assert_eq!(planned[0].uids, [1, 3]);
+    }
+
+    #[test]
+    fn keywords_must_be_atoms() {
+        for good in ["$Junk", "$label1", "Work", "a.b-c"] {
+            assert!(is_keyword(good), "{good}");
+        }
+        for bad in [
+            "",
+            "two words",
+            "a(b",
+            "a\"b",
+            "\\Seen",
+            "a]b",
+            "ünï",
+            "a%b",
+            "a*b",
+            "a\nb",
+        ] {
+            assert!(!is_keyword(bad), "{bad:?}");
+        }
+        let update = FlagUpdate {
+            uid: 1,
+            add_keywords: vec!["no good".to_owned()],
+            ..FlagUpdate::default()
+        };
+        assert!(batches(&[update]).is_err());
     }
 }

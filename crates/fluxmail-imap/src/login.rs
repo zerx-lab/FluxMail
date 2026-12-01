@@ -1,49 +1,156 @@
-//! Opening a session: greeting, authentication and client identification.
+//! Opening a session: greeting, capabilities, authentication.
 
+use std::fmt;
 use std::sync::Arc;
 
-use fluxmail_engine::RemoteError;
-use imap_proto::Capability;
+use fluxmail_engine::{RemoteError, SessionFeatures, sasl};
 
-use crate::error::{from_imap, from_login, no_connection, protocol, rejected};
+use crate::client::{Answer, Client};
+use crate::command::Command;
+use crate::error::{no_connection, protocol, refusal, refused_login, rejected};
+use crate::response::{self, Response};
 use crate::session::ImapSession;
 use crate::transport::{Link, Stream, Wire};
 
-/// The account's login name and password.
-#[derive(Debug, Clone, Copy)]
+/// What proves the account's identity.
+#[derive(Clone, Copy)]
+enum Secret<'a> {
+    Password(&'a str),
+    /// An OAuth 2.0 access token, with the server's address for
+    /// OAUTHBEARER (RFC 7628), which names it.
+    Bearer {
+        token: &'a str,
+        host: &'a str,
+        port: u16,
+    },
+}
+
+/// The account's login name and what proves it.
+#[derive(Clone, Copy)]
 pub(crate) struct Credentials<'a> {
     username: &'a str,
-    password: &'a str,
+    secret: Secret<'a>,
+}
+
+impl fmt::Debug for Credentials<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credentials")
+            .field("username", &self.username)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Characters that cannot travel in a SASL message of this crate: NUL
+/// separates the fields of `PLAIN`, so one inside a field would let the
+/// name pass as another identity; a line break would end the command; the
+/// control-A of XOAUTH2 and OAUTHBEARER separates their fields.
+fn unsafe_character(c: char) -> bool {
+    matches!(c, '\0' | '\r' | '\n' | '\u{1}')
 }
 
 impl<'a> Credentials<'a> {
-    /// Refuses a name or password that cannot be sent as is. NUL separates
-    /// the fields of a `PLAIN` message, so one inside either would let the
-    /// name pass as another identity; a line break would end the command.
+    /// A name and password. Refuses ones that cannot be sent as they are.
     pub(crate) fn new(username: &'a str, password: &'a str) -> Result<Self, RemoteError> {
-        let unsafe_character = |c: char| matches!(c, '\0' | '\r' | '\n');
         if username.contains(unsafe_character) || password.contains(unsafe_character) {
             return Err(rejected(
                 "the user name or password contains a NUL or line break character",
             ));
         }
-        Ok(Self { username, password })
+        Ok(Self {
+            username,
+            secret: Secret::Password(password),
+        })
+    }
+
+    /// A name and an OAuth 2.0 access token for the server at `host:port`.
+    pub(crate) fn bearer(
+        username: &'a str,
+        token: &'a str,
+        host: &'a str,
+        port: u16,
+    ) -> Result<Self, RemoteError> {
+        if username.contains(unsafe_character) || token.contains(unsafe_character) {
+            return Err(rejected(
+                "the user name or access token contains a NUL, control-A or line break character",
+            ));
+        }
+        Ok(Self {
+            username,
+            secret: Secret::Bearer { token, host, port },
+        })
     }
 }
 
-/// `AUTHENTICATE PLAIN` (RFC 4616): UTF-8 credentials, unlike `LOGIN`'s
-/// quoted strings, which are ASCII.
-impl imap::Authenticator for Credentials<'_> {
-    type Response = Vec<u8>;
+/// What a server offers, as it announces it (`CAPABILITY`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Capabilities {
+    /// Uppercase, as parsed.
+    names: Vec<String>,
+}
 
-    fn process(&self, _challenge: &[u8]) -> Vec<u8> {
-        let mut message = Vec::with_capacity(self.username.len() + self.password.len() + 2);
-        message.push(0);
-        message.extend_from_slice(self.username.as_bytes());
-        message.push(0);
-        message.extend_from_slice(self.password.as_bytes());
-        message
+impl Capabilities {
+    pub(crate) fn new(names: Vec<String>) -> Self {
+        Self { names }
     }
+
+    /// Whether the server advertises the capability `name` (`IDLE`,
+    /// `AUTH=PLAIN`), in any case.
+    pub(crate) fn has(&self, name: &str) -> bool {
+        self.names
+            .iter()
+            .any(|have| have.eq_ignore_ascii_case(name))
+    }
+
+    /// Whether the server offers the SASL mechanism `mechanism`.
+    fn auth(&self, mechanism: &str) -> bool {
+        self.names.iter().any(|have| {
+            have.strip_prefix("AUTH=")
+                .is_some_and(|offered| offered.eq_ignore_ascii_case(mechanism))
+        })
+    }
+
+    /// The extensions the session can use. `compress`, `qresync` and
+    /// `utf8_accept` are only offered here: the session turns them on, and
+    /// sets them when it did.
+    pub(crate) fn features(&self) -> SessionFeatures {
+        let qresync = self.has("QRESYNC");
+        SessionFeatures {
+            condstore: self.has("CONDSTORE") || qresync,
+            idle: self.has("IDLE"),
+            uid_move: self.has("MOVE"),
+            uidplus: self.has("UIDPLUS"),
+            qresync: false,
+            esearch: self.has("ESEARCH"),
+            list_extended: self.has("LIST-EXTENDED"),
+            list_status: self.has("LIST-STATUS"),
+            special_use: self.has("SPECIAL-USE"),
+            namespace: self.has("NAMESPACE"),
+            compress: false,
+            notify: self.has("NOTIFY"),
+            quota: self.has("QUOTA"),
+            utf8_accept: false,
+            binary: self.has("BINARY"),
+            gmail: self.has("X-GM-EXT-1"),
+            literal_plus: self.has("LITERAL+"),
+        }
+    }
+}
+
+/// The capabilities of a `CAPABILITY` command's answer.
+pub(crate) fn capabilities(client: &mut Client) -> Result<Capabilities, RemoteError> {
+    let answer = client.command(&Command::new("CAPABILITY"))?.ok()?;
+    Ok(capabilities_in(&answer))
+}
+
+/// The capabilities an answer announced, from `* CAPABILITY` lines.
+pub(crate) fn capabilities_in(answer: &Answer) -> Capabilities {
+    let mut names = Vec::new();
+    for line in &answer.untagged {
+        if let Some(Response::Capability(announced)) = response::parse(line) {
+            names.extend(announced);
+        }
+    }
+    Capabilities::new(names)
 }
 
 /// Reads the greeting of a fresh connection and logs in.
@@ -52,8 +159,8 @@ pub(crate) fn open(
     credentials: Credentials<'_>,
 ) -> Result<ImapSession, RemoteError> {
     let (wire, link) = Wire::new(stream)?;
-    let mut client = imap::Client::new(wire);
-    let greeting = client.read_greeting().map_err(from_imap)?;
+    let mut client = Client::new(wire);
+    let greeting = client.read()?;
     check_greeting(&String::from_utf8_lossy(&greeting))?;
     authenticate(client, link, credentials)
 }
@@ -65,7 +172,7 @@ pub(crate) fn open_greeted(
     credentials: Credentials<'_>,
 ) -> Result<ImapSession, RemoteError> {
     let (wire, link) = Wire::new(stream)?;
-    authenticate(imap::Client::new(wire), link, credentials)
+    authenticate(Client::new(wire), link, credentials)
 }
 
 /// Accepts a `* OK` greeting. `* BYE` means the server turns the client
@@ -82,81 +189,98 @@ pub(crate) fn check_greeting(greeting: &str) -> Result<(), RemoteError> {
     }
 }
 
-/// `PLAIN` when the server offers it, else `LOGIN`; never `LOGIN` on a
-/// server that forbids it.
-fn authenticate(
-    mut client: imap::Client<Wire>,
-    link: Arc<Link>,
-    credentials: Credentials<'_>,
-) -> Result<ImapSession, RemoteError> {
-    let capabilities = client.capabilities().map_err(from_imap)?;
-    let plain = capabilities.iter().any(|capability| {
-        matches!(capability, Capability::Auth(mechanism) if mechanism.eq_ignore_ascii_case("PLAIN"))
-    });
-    if !plain && has_capability(&capabilities, "LOGINDISABLED") {
-        return Err(protocol("the server offers neither AUTH=PLAIN nor LOGIN"));
-    }
-    let outcome = if plain {
-        client.authenticate("PLAIN", &credentials)
-    } else {
-        client.login(credentials.username, credentials.password)
-    };
-    let session = outcome.map_err(|(error, _client)| from_login(error))?;
-
-    let mut session = ImapSession::new(session, link);
-    session.introduce()?;
-    Ok(session)
+/// What the server accepts, and how the client proves itself with it.
+enum Method {
+    /// `AUTHENTICATE` with a mechanism and the client's SASL response.
+    Sasl {
+        mechanism: &'static str,
+        response: Vec<u8>,
+    },
+    Login,
 }
 
-/// What a server offers beyond IMAP4rev1 that the session uses, read from
-/// its capabilities after login.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Extensions {
-    /// CONDSTORE or QRESYNC (RFC 7162, which makes the second imply the
-    /// first): mod-sequences, `SELECT (CONDSTORE)`, `CHANGEDSINCE`.
-    pub(crate) condstore: bool,
-    /// IDLE (RFC 2177).
-    pub(crate) idle: bool,
-    /// LIST-STATUS (RFC 5819): `STATUS` answers inside `LIST`.
-    pub(crate) list_status: bool,
-    /// SPECIAL-USE (RFC 6154): `RETURN (SPECIAL-USE)` is allowed on `LIST`.
-    pub(crate) special_use: bool,
-}
-
-impl Extensions {
-    pub(crate) fn of(capabilities: &imap::types::Capabilities) -> Self {
-        Self {
-            condstore: has_capability(capabilities, "CONDSTORE")
-                || has_capability(capabilities, "QRESYNC"),
-            idle: has_capability(capabilities, "IDLE"),
-            list_status: has_capability(capabilities, "LIST-STATUS"),
-            special_use: has_capability(capabilities, "SPECIAL-USE"),
+/// For a password: `PLAIN` when the server offers it, else `LOGIN`, never
+/// `LOGIN` on a server that forbids it. For a token: `OAUTHBEARER` when
+/// offered, else `XOAUTH2`.
+fn method(
+    capabilities: &Capabilities,
+    credentials: &Credentials<'_>,
+) -> Result<Method, RemoteError> {
+    match credentials.secret {
+        Secret::Password(password) => {
+            if capabilities.auth("PLAIN") {
+                Ok(Method::Sasl {
+                    mechanism: "PLAIN",
+                    response: sasl::plain("", credentials.username, password),
+                })
+            } else if capabilities.has("LOGINDISABLED") {
+                Err(protocol("the server offers neither AUTH=PLAIN nor LOGIN"))
+            } else {
+                Ok(Method::Login)
+            }
+        }
+        Secret::Bearer { token, host, port } => {
+            if capabilities.auth("OAUTHBEARER") {
+                Ok(Method::Sasl {
+                    mechanism: "OAUTHBEARER",
+                    response: sasl::oauthbearer(credentials.username, host, port, token),
+                })
+            } else if capabilities.auth("XOAUTH2") {
+                Ok(Method::Sasl {
+                    mechanism: "XOAUTH2",
+                    response: sasl::xoauth2(credentials.username, token),
+                })
+            } else {
+                Err(protocol(
+                    "the server offers neither AUTH=OAUTHBEARER nor AUTH=XOAUTH2, \
+so OAuth 2.0 sign-in is not possible",
+                ))
+            }
         }
     }
 }
 
-/// Whether the server advertises the extension `name` (case-insensitive).
-pub(crate) fn has_capability(capabilities: &imap::types::Capabilities, name: &str) -> bool {
-    capabilities.iter().any(
-        |capability| matches!(capability, Capability::Atom(atom) if atom.eq_ignore_ascii_case(name)),
-    )
+fn authenticate(
+    mut client: Client,
+    link: Arc<Link>,
+    credentials: Credentials<'_>,
+) -> Result<ImapSession, RemoteError> {
+    let capabilities = capabilities(&mut client)?;
+    let answer = match method(&capabilities, &credentials)? {
+        Method::Sasl {
+            mechanism,
+            response,
+        } => client.authenticate(mechanism, &response, capabilities.has("SASL-IR"))?,
+        Method::Login => {
+            let Secret::Password(password) = credentials.secret else {
+                return Err(protocol("LOGIN takes a password"));
+            };
+            let command = Command::new("LOGIN")
+                .string(credentials.username, false)?
+                .string(password, false)?;
+            client.command(&command)?
+        }
+    };
+    if let Some(refused) = refusal(&answer.completion) {
+        // `refused_login` tells a refusal of these credentials from a
+        // server that cannot log anyone in right now; a command it did not
+        // understand is the `refusal`.
+        return Err(match answer.completion.status {
+            response::Status::No | response::Status::Bad => refused_login(&answer.completion),
+            _ => refused,
+        });
+    }
+
+    let mut session = ImapSession::new(client, link);
+    session.introduce()?;
+    Ok(session)
 }
 
 #[cfg(test)]
 mod tests {
     use fluxmail_engine::RemoteErrorKind;
-    use imap::Authenticator;
 
     use super::{Credentials, check_greeting};
-
-    #[test]
-    fn plain_message_is_nul_separated_utf8() {
-        let credentials = Credentials::new("alice@example.org", "pässwörd").unwrap();
-        assert_eq!(
-            credentials.process(b""),
-            "\0alice@example.org\0pässwörd".as_bytes()
-        );
-    }
 
     #[test]
     fn credentials_that_would_break_the_protocol_are_rejected() {
@@ -169,6 +293,17 @@ mod tests {
             let error = Credentials::new(username, password).unwrap_err();
             assert_eq!(error.kind, RemoteErrorKind::Rejected);
         }
+        let error =
+            Credentials::bearer("alice", "tok\u{1}en", "imap.example.org", 993).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Rejected);
+    }
+
+    #[test]
+    fn debug_output_never_shows_the_secret() {
+        let credentials = Credentials::new("alice", "hunter2").unwrap();
+        assert!(!format!("{credentials:?}").contains("hunter2"));
+        let credentials = Credentials::bearer("alice", "ya29.token", "h", 993).unwrap();
+        assert!(!format!("{credentials:?}").contains("ya29"));
     }
 
     #[test]
