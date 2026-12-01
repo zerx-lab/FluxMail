@@ -30,19 +30,22 @@ the `nsh` you run (keep the `nsh-*` dependencies at that version when you upgrad
 
 ## Title bar, theme, languages and window glass
 
-On the desktops the window hides the system's title bar and the app draws its own (`src/ui/titlebar.rs`, on
-`nsh_base`'s `title_bar()`): the system keeps drawing its window buttons over it (macOS's traffic lights, Windows 11's
+On the desktops the window hides the system's title bar and the app draws its own: each column of the mail window
+carries its title in it (`src/ui/pane.rs`), and the welcome draws one across (`src/ui/titlebar.rs`), both on
+`nsh_base`'s `title_bar()`. The system keeps drawing its window buttons over it (macOS's traffic lights, Windows 11's
 caption buttons, GTK's window controls), and the bar keeps its content clear of them and drags the window.
 
 - **Theme**: `theme.json` (shadcn `cssVars`, named by `nsh.json` `"theme"`) is the base; each file in `themes/`
-  overrides a few tokens of it (an accent palette). The appearance page picks light / dark / system and the palette.
+  overrides a few tokens of it (an accent palette). The settings' appearance tab picks light / dark / system and the
+  palette.
 - **Languages**: every user-facing string is a key in `locales/en.json` and `locales/zh.json` (Simplified Chinese,
   the fallback of every `zh-*` system language); both files hold the same keys. A new language is a new file there and
   an entry in `LOCALES` in `src/i18n.rs` (`cargo run` and the Rust tests load translations from it; `nsh run` reads
   `locales/` itself).
-- **Window glass** (macOS, Windows 11): the window turns transparent over the system's material; the appearance page
-  sets the app background's opacity and the blur (none, soft: macOS window background / Mica, strong: popover /
-  Acrylic). Linux, mobile and the web keep an opaque window.
+- **Window glass** (macOS, Windows 11): the window turns transparent over the system's material, which shows through
+  the sidebar (and the whole welcome) while the content columns stay opaque; the appearance tab sets the glass
+  surfaces' opacity and the blur (none, soft: macOS sidebar / Mica, strong: popover / Acrylic). Linux, mobile and the
+  web keep an opaque window.
 
 The person's choices are saved on the device in NSH storage (`fluxmail.preferences`), not in the mail engine.
 

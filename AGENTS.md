@@ -5,7 +5,7 @@
 FluxMail:全平台邮件客户端(PC: macOS/Windows/Linux;Android;Web),基于 NSH 0.7.2(Native Shell,Rust 模式)。
 核心目标:**邮件引擎与 UI 解耦**。UI 只说协议(`fluxmail-proto` 的 Query/Command/Event),不认识引擎实现与传输。
 
-当前状态:Cargo workspace 已分层;本地链路可用(账户增删,SQLite 持久化,账户页)。UI 基础:桌面自绘标题栏、主题分层(`theme.json` + `themes/` 强调色)、i18n(`locales/en.json`、`zh.json`)、窗口玻璃(macOS / Windows 11),由外观页设置、存本机(见 `DESIGN.md` 第 6–7 节)。尚无 IMAP/SMTP 同步;Web 与云端未实现,`wasm32` 构建会被 `src/backend` 的 `compile_error!` 明确拒绝。
+当前状态:Cargo workspace 已分层;本地链路可用(账户增删,SQLite 持久化)。主窗口按状态切换:无账户时欢迎页(添加首个账户),有账户时 `ui::columns` 三栏邮件窗口(侧边栏邮箱 / 邮件列表 / 阅读栏,暂无邮件,显示占位;桌面是可拖宽并记住宽度的 `dock_area`,其他平台是 `split_view`);主窗口与设置窗口记住大小、位置与模式(`restore_bounds`);设置在桌面是独立窗口(`⌘,`),手机 / 平板叠在侧边栏上,含账户与外观标签。UI 基础:桌面自绘标题栏、主题分层(`theme.json` + `themes/` 强调色)、i18n(`locales/en.json`、`zh.json`)、窗口玻璃(macOS / Windows 11,只在侧边栏透出),存本机(见 `DESIGN.md` 第 5–7 节)。尚无 IMAP/SMTP 同步;Web 与云端未实现,`wasm32` 构建会被 `src/backend` 的 `compile_error!` 明确拒绝。
 
 ## Architecture & Data Flow
 
