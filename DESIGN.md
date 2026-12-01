@@ -111,11 +111,11 @@ shadcn `cssVars`,目前只设圆角)叠在 NSH 默认主题上;`themes/<palette>
 | `switch_row(label, hint, checked, on_change)` | 整行可按的开关:标签 + 可选说明在前,开关在行尾;无障碍名称只用标签,说明作为 hint |
 | `slider_row(label, (min, max, step), value, shown, on_change)` | 标签与当前值在上、滑杆在下;方向键步进,Page Up / Down 大步,Home / End 到两端。`.disabled()` |
 | `page(title).back(..).content(..)` / `reading_column(content)` / `section(title, content)` | 叠在导航栈上的页面(手机 / 平板的设置):`nav_page` 外壳(iOS / Android 用系统页头,桌面与 Web 用应用页头,含返回)+ 居中滚动栏;分区标题为 `role=header` |
-| `columns(layout, visibility, on_visibility_change, sidebar, list, detail)` | 邮件窗口三栏,每栏一个导航栈。桌面是 `nsh_base` 的 `dock_area`:侧边栏为左侧不可折叠停靠区,列表与阅读栏分中间;手柄(`adjustable`,名称 `Column width`)拖动改宽,结束时宽度存入 `store::ColumnLayout`,下次按它打开。其他平台是 `split_view`(iOS 系统分栏,紧凑时一次一栏) |
-| `pane(surface, title).subtitle(..).back(..).footer(..).untitled().content(..)` | 分栏里的一栏:`Sidebar` 用侧边栏玻璃底,`Content` 不透明并在起始边画发丝线。桌面页头即标题栏(拖动窗口、避开窗口按钮);macOS 侧边栏不显示标题(红绿灯在那里)。紧凑窗口(iOS 除外)由应用显示返回按钮 |
+| `columns(layout, visibility, on_visibility_change, sidebar, list, detail)` | 邮件窗口三栏。桌面是 `nsh_base` 的 `dock_area`:侧边栏为左侧不可折叠停靠区,列表与阅读栏分中间;手柄(`adjustable`,名称 `Column width`)拖动改宽,结束时宽度存入 `store::ColumnLayout`,下次按它打开。其他平台是 `split_view`(iOS 系统分栏,紧凑时一次一栏),每栏一个导航栈 |
+| `pane(surface, title).subtitle(..).back(..).footer(..).untitled().over(..).content(..)` | 分栏里的一栏:`Sidebar` 用 `sidebar` 色、`Content` 用 `background` 色,都 × 玻璃不透明度,`Content` 在起始边画发丝线。桌面是普通的列(页头即标题栏:拖动窗口、避开窗口按钮;macOS 侧边栏不显示标题,红绿灯在那里);其他平台是导航栈的一页,`over` 为叠在其上的页面。紧凑窗口(iOS 除外)由应用显示返回按钮 |
 | `sidebar_heading(key)` | 侧边栏分组标题:`text_xs` 半粗、`muted_foreground`、`role=header` |
 | `tab_list(variant, label, items, selected, on_select)` / `tab_item(value, icon, key)` | `nsh_base` 的 Tabs:一个 Tab 停靠点,方向键移动并选中;一块选中底色原生弹簧滑到当前项(减少动效时直接到位)。`Sidebar`(整行,侧边栏选中色)与 `Segmented`(居中分段) |
-| `splash(content)` / `hero(icon, title, lead)` / `card(content)` | 没有分栏时的整窗:标题栏 + 居中栏;顶部应用字形与问候;带边框阴影的表单卡片 |
+| `splash(content, over)` / `hero(icon, title, lead)` / `card(content)` | 没有分栏时的整窗:标题栏 + 居中栏(桌面普通列,其他平台导航栈的一页,`over` 叠在其上);顶部应用字形与问候;带边框阴影的表单卡片 |
 | `pane_placeholder(icon, title, hint)` | 空栏:字形、标题、说明居中,淡入 |
 | `icon(icon, size)` / `icon_button(icon, name)` / `icon_label_button(variant, icon, text)` | Lucide 线性图标(ISC),`currentColor` 随文字色;图标对屏幕阅读器隐藏,名称在所属控件上 |
 | `titlebar()` | 无分栏窗口(欢迎、状态)的自绘标题栏(见第 6 节) |
@@ -132,7 +132,7 @@ shadcn `cssVars`,目前只设圆角)叠在 NSH 默认主题上;`themes/<palette>
   再下方 Ghost `Settings` 打开外观标签(先选语言 / 外观再加账户)。开玻璃时整窗透出材质。
 - **邮件**(Ready,有账户):`ui::columns` 三栏:侧边栏(`Mailboxes` 分组:收件箱、草稿、已发送、归档、废纸篓;
   底部 `Settings`)、邮件列表(标题为当前邮箱,副标题 `All accounts`)、阅读栏。引擎还没有邮件,列表与阅读栏显示
-  占位说明。玻璃只在侧边栏:内容栏不透明,符合 macOS 的侧边栏材质规则。
+  占位说明。开玻璃时三栏都透出材质:侧边栏与内容栏各用自己的底色 × 同一不透明度。
   桌面上侧边栏与列表的宽度由用户拖动,存在本机 NSH storage 的 `fluxmail.columns`(JSON,不可用的值回到默认),重开按上次宽度。
   紧凑窗口一次一栏:选邮箱进入列表(`DoubleColumn`),返回回到侧边栏;iOS 的 `UISplitViewController` 自己处理。
 - **窗口位置**:主窗口与设置窗口都 `restore_bounds(true)`,NSH 按窗口 id 记住大小、位置与模式(最大化 / 全屏),
@@ -198,11 +198,13 @@ Windows 11 标题按钮与 GTK 窗口控件按桌面设置的位置),`nsh_base::
 
 | 平台 | 透明窗口 | 材质(柔和 / 强) |
 |---|---|---|
-| macOS | 是 | `NSVisualEffectView`:侧边栏 / 弹出框 |
+| macOS | 是 | Liquid Glass(`NSGlassEffectView`,铺在内容下):clear / regular |
 | Windows 11 | 是 | DWM:Mica / Acrylic |
 | Linux、iOS、Android、Web | 否,窗口不透明 | 无;外观标签只显示一行说明 |
 
-开玻璃时窗口 `transparent`:侧边栏(以及无分栏时的整窗)背景为 `sidebar` / `background` × 不透明度,内容栏保持不透明;
+开玻璃时窗口 `transparent`:整窗透出材质,侧边栏背景为 `sidebar` × 不透明度,内容栏与无分栏的整窗为 `background` × 不透明度;
+卡片等浮起表面保持不透明。桌面主窗口里不用 `nav_stack` / `nav_page`:NSH 在 macOS / Windows 给每个导航页垫一层窗口色的不透明底,
+会把玻璃整块盖住(`ui::pane::window_page` 只在非桌面建导航栈)。
 模糊“无”仍透明,只是不加材质。
 关玻璃时窗口不透明、`Backdrop::None`,不透明度与模糊控件禁用(仍可见,说明它们依赖开关)。
 
