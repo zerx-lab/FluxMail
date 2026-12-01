@@ -1,0 +1,243 @@
+//! Protecting an outgoing entity with OpenPGP: `multipart/signed` with a
+//! detached signature, and `multipart/encrypted` (RFC 3156), whose payload
+//! carries the signature inside when the message is signed too.
+
+use fluxmail_engine::{CryptoError, Protect, StoredKey};
+use pgp::composed::{
+    DetachedSignature, MessageBuilder, SignedPublicKey, SignedSecretKey, SubpacketConfig,
+};
+use pgp::crypto::hash::HashAlgorithm;
+use pgp::crypto::sym::SymmetricKeyAlgorithm;
+use pgp::packet::{Subpacket, SubpacketData};
+use pgp::types::{CompressionAlgorithm, KeyDetails, KeyVersion, Password, SigningKey};
+
+use super::keys::{
+    EncryptionTarget, SigningTarget, armor_options, encryption_target, fingerprint_hex, malformed,
+    parse_public, parse_secret, signature_hash, signing_target, timestamp,
+};
+use crate::mime;
+
+/// The sender's signing key, both halves.
+struct Signer {
+    secret: SignedSecretKey,
+    public: SignedPublicKey,
+}
+
+fn load_signer(key: &StoredKey) -> Result<Signer, CryptoError> {
+    let Some(secret) = key.secret.as_deref() else {
+        return Err(CryptoError::Unusable(
+            "the signing key has no secret part".into(),
+        ));
+    };
+    Ok(Signer {
+        secret: parse_secret(secret)?,
+        public: parse_public(&key.public)?,
+    })
+}
+
+pub(crate) fn protect(request: &Protect<'_>, now: i64) -> Result<Vec<u8>, CryptoError> {
+    let signer = request.sign.map(load_signer).transpose()?;
+    let mut recipients: Vec<SignedPublicKey> = Vec::new();
+    for public in request.encrypt_to {
+        let key = parse_public(public)?;
+        if !recipients
+            .iter()
+            .any(|known| known.primary_key.fingerprint() == key.primary_key.fingerprint())
+        {
+            recipients.push(key);
+        }
+    }
+    if let Some(signer) = &signer
+        && !recipients.is_empty()
+        && !recipients
+            .iter()
+            .any(|known| known.primary_key.fingerprint() == signer.public.primary_key.fingerprint())
+    {
+        recipients.push(signer.public.clone());
+    }
+    let entity = mime::canonicalize(request.entity);
+    match (signer, recipients.is_empty()) {
+        (None, true) => Err(CryptoError::Malformed(
+            "nothing to do: neither signing nor encrypting".into(),
+        )),
+        (Some(signer), true) => sign_only(&entity, &signer, now),
+        (signer, false) => encrypt(entity, signer.as_ref(), &recipients, now),
+    }
+}
+
+/// The subpackets of a signature: creation time from the engine's clock,
+/// issuer fingerprint, and for v4 keys the issuer key id.
+fn subpackets(now: i64, signer: &dyn SigningKey) -> Result<SubpacketConfig, CryptoError> {
+    let created = timestamp(now)?;
+    let hashed = vec![
+        Subpacket::critical(SubpacketData::SignatureCreationTime(created)).map_err(malformed)?,
+        Subpacket::regular(SubpacketData::IssuerFingerprint(signer.fingerprint()))
+            .map_err(malformed)?,
+    ];
+    let mut unhashed = Vec::new();
+    if signer.version() <= KeyVersion::V4 {
+        unhashed.push(
+            Subpacket::regular(SubpacketData::IssuerKeyId(signer.legacy_key_id()))
+                .map_err(malformed)?,
+        );
+    }
+    Ok(SubpacketConfig::UserDefined { hashed, unhashed })
+}
+
+fn signing_key(signer: &Signer, now: i64) -> Result<&dyn SigningKey, CryptoError> {
+    match signing_target(&signer.secret, &signer.public, now) {
+        Some(SigningTarget::Primary(key)) => Ok(key),
+        Some(SigningTarget::Subkey(subkey)) => Ok(&subkey.key),
+        None => Err(CryptoError::Unusable(format!(
+            "the key {} cannot sign: it has no signing key, or is expired or revoked",
+            fingerprint_hex(&signer.public.primary_key)
+        ))),
+    }
+}
+
+/// The `micalg` parameter (RFC 3156 section 5) of a hash.
+fn micalg(hash: HashAlgorithm) -> &'static str {
+    match hash {
+        HashAlgorithm::Sha384 => "pgp-sha384",
+        HashAlgorithm::Sha512 => "pgp-sha512",
+        HashAlgorithm::Sha224 => "pgp-sha224",
+        HashAlgorithm::Sha3_256 => "pgp-sha3-256",
+        HashAlgorithm::Sha3_512 => "pgp-sha3-512",
+        _ => "pgp-sha256",
+    }
+}
+
+fn sign_only(entity: &[u8], signer: &Signer, now: i64) -> Result<Vec<u8>, CryptoError> {
+    if mime::has_8bit(entity) {
+        return Err(CryptoError::Malformed(
+            "a signed entity must be 7-bit: encode it as quoted-printable or base64".into(),
+        ));
+    }
+    let unusable = || {
+        CryptoError::Unusable(format!(
+            "the key {} cannot sign: it has no signing key, or is expired or revoked",
+            fingerprint_hex(&signer.public.primary_key)
+        ))
+    };
+    let (hash, signature) =
+        match signing_target(&signer.secret, &signer.public, now).ok_or_else(unusable)? {
+            SigningTarget::Primary(key) => {
+                let hash = signature_hash(key.hash_alg());
+                let config = subpackets(now, key)?;
+                (
+                    hash,
+                    DetachedSignature::sign_binary_data_with_subpackets(
+                        rand::rngs::OsRng,
+                        key,
+                        &Password::empty(),
+                        hash,
+                        entity,
+                        config,
+                    ),
+                )
+            }
+            SigningTarget::Subkey(subkey) => {
+                let hash = signature_hash(subkey.key.hash_alg());
+                let config = subpackets(now, &subkey.key)?;
+                (
+                    hash,
+                    DetachedSignature::sign_binary_data_with_subpackets(
+                        rand::rngs::OsRng,
+                        &subkey.key,
+                        &Password::empty(),
+                        hash,
+                        entity,
+                        config,
+                    ),
+                )
+            }
+        };
+    let signature = signature.map_err(|error| CryptoError::Failed(error.to_string()))?;
+    let armored = signature
+        .to_armored_string(armor_options())
+        .map_err(malformed)?;
+    let armored = String::from_utf8_lossy(&mime::crlf(armored.as_bytes())).into_owned();
+
+    let boundary = mime::boundary(&[entity]);
+    let mut out = Vec::with_capacity(
+        entity
+            .len()
+            .saturating_add(armored.len())
+            .saturating_add(700),
+    );
+    out.extend_from_slice(
+        format!(
+            "Content-Type: multipart/signed; protocol=\"application/pgp-signature\";\r\n micalg={}; boundary=\"{boundary}\"\r\n\r\n\
+             This is an OpenPGP/MIME signed message (RFC 4880 and 3156)\r\n\
+             --{boundary}\r\n",
+            micalg(hash)
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(entity);
+    out.extend_from_slice(
+        format!(
+            "\r\n--{boundary}\r\n\
+             Content-Type: application/pgp-signature; name=\"signature.asc\"\r\n\
+             Content-Description: OpenPGP digital signature\r\n\
+             Content-Disposition: attachment; filename=\"signature.asc\"\r\n\r\n\
+             {armored}\r\n--{boundary}--\r\n"
+        )
+        .as_bytes(),
+    );
+    Ok(out)
+}
+
+fn encrypt(
+    entity: Vec<u8>,
+    signer: Option<&Signer>,
+    recipients: &[SignedPublicKey],
+    now: i64,
+) -> Result<Vec<u8>, CryptoError> {
+    let mut rng = rand::rngs::OsRng;
+    let mut builder =
+        MessageBuilder::from_bytes("", entity).seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
+    for recipient in recipients {
+        let result = match encryption_target(recipient, now) {
+            Some(EncryptionTarget::Subkey(subkey)) => builder.encrypt_to_key(&mut rng, subkey),
+            Some(EncryptionTarget::Primary(key)) => builder.encrypt_to_key(&mut rng, key),
+            None => {
+                return Err(CryptoError::Unusable(format!(
+                    "the key {} cannot encrypt: it has no encryption subkey, or is expired or revoked",
+                    fingerprint_hex(&recipient.primary_key)
+                )));
+            }
+        };
+        result.map_err(|error| CryptoError::Failed(error.to_string()))?;
+    }
+    if let Some(signer) = signer {
+        let key = signing_key(signer, now)?;
+        builder.sign_with_subpackets(
+            key,
+            Password::empty(),
+            signature_hash(key.hash_alg()),
+            subpackets(now, key)?,
+        );
+    }
+    builder.compression(CompressionAlgorithm::ZLIB);
+    let armored = builder
+        .to_armored_string(rng, armor_options())
+        .map_err(|error| CryptoError::Failed(error.to_string()))?;
+    let armored = String::from_utf8_lossy(&mime::crlf(armored.as_bytes())).into_owned();
+
+    let boundary = mime::boundary(&[armored.as_bytes()]);
+    Ok(format!(
+        "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\";\r\n boundary=\"{boundary}\"\r\n\r\n\
+         This is an OpenPGP/MIME encrypted message (RFC 4880 and 3156)\r\n\
+         --{boundary}\r\n\
+         Content-Type: application/pgp-encrypted\r\n\
+         Content-Description: PGP/MIME version identification\r\n\r\n\
+         Version: 1\r\n\r\n\
+         --{boundary}\r\n\
+         Content-Type: application/octet-stream; name=\"encrypted.asc\"\r\n\
+         Content-Description: OpenPGP encrypted message\r\n\
+         Content-Disposition: inline; filename=\"encrypted.asc\"\r\n\r\n\
+         {armored}\r\n--{boundary}--\r\n"
+    )
+    .into_bytes())
+}

@@ -1,0 +1,36 @@
+[package]
+name = "fluxmail-crypto"
+description = "End-to-end encryption for FluxMail's mail engine: OpenPGP (PGP/MIME, Autocrypt) and S/MIME, in pure Rust"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# No `nsh-*` dependency, no OpenSSL or GnuPG: everything is pure Rust, so the
+# crate cross-builds to iOS and Android. OpenPGP is rPGP; S/MIME is the
+# RustCrypto CMS and X.509 types with `rsa`/`p256` doing the arithmetic.
+[dependencies]
+fluxmail-proto.workspace = true
+fluxmail-engine.workspace = true
+aes.workspace = true
+aes-gcm.workspace = true
+aes-kw.workspace = true
+base64.workspace = true
+cbc.workspace = true
+cms.workspace = true
+const-oid.workspace = true
+der.workspace = true
+log.workspace = true
+p12-keystore.workspace = true
+p256.workspace = true
+p384.workspace = true
+pgp.workspace = true
+pkcs8.workspace = true
+rand.workspace = true
+rsa.workspace = true
+sha1.workspace = true
+sha2 = { workspace = true, features = ["oid"] }
+spki.workspace = true
+x509-cert.workspace = true
+
+[lints]
+workspace = true
