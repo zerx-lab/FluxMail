@@ -1,0 +1,1195 @@
+//! The submitter and its sessions against a scripted server on loopback.
+
+use std::net::TcpListener;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use fluxmail_engine::{
+    Credential, DsnNotify, DsnRequest, DsnReturn, Envelope, Login, RemoteError, RemoteErrorKind,
+    Submission, SubmissionFeatures, Submitter, sasl,
+};
+use fluxmail_proto::{Endpoint, Security};
+
+use crate::SmtpSubmitter;
+use crate::fake::{
+    FakeServer, Listener, Step, Transport, bdat, data, expect, expect_all, self_signed,
+};
+
+const GREETING: &str = "220 mx.test ESMTP ready\r\n";
+const USER: &str = "alice@example.org";
+const PASSWORD: &str = "p@ss w\u{f6}rd";
+const TOKEN: &str = "ya29.a0AfH6SMB-token";
+const EHLO: &str = "EHLO [127.0.0.1]";
+const OK: &str = "250 2.0.0 OK\r\n";
+const GO_AHEAD: &str = "354 End data with <CR><LF>.<CR><LF>\r\n";
+const QUEUED: &str = "250 2.0.0 Ok: queued as 4F2A\r\n";
+const BOB: &str = "bob@example.net";
+const CAROL: &str = "carol@example.net";
+const MESSAGE: &[u8] =
+    b"From: alice@example.org\r\nTo: bob@example.net\r\nSubject: hi\r\n\r\nHello.\r\n";
+
+fn b64(bytes: impl AsRef<[u8]>) -> String {
+    STANDARD.encode(bytes)
+}
+
+/// The `250` reply to `EHLO` offering `extensions`.
+fn ehlo_reply(extensions: &[&str]) -> String {
+    let mut lines = vec!["mx.test greets you"];
+    lines.extend_from_slice(extensions);
+    let last = lines.len() - 1;
+    lines
+        .iter()
+        .enumerate()
+        .map(|(at, line)| format!("250{}{line}\r\n", if at == last { ' ' } else { '-' }))
+        .collect()
+}
+
+fn plain_command() -> String {
+    format!("AUTH PLAIN {}", b64(sasl::plain("", USER, PASSWORD)))
+}
+
+/// `EHLO`, then a sign-in with `PLAIN` to a server that offers `extensions`
+/// besides `AUTH PLAIN LOGIN`.
+fn sign_in(extensions: &[&str]) -> Vec<Step> {
+    let mut offered = vec!["AUTH PLAIN LOGIN"];
+    offered.extend_from_slice(extensions);
+    vec![
+        expect(EHLO, &ehlo_reply(&offered)),
+        expect(&plain_command(), "235 2.7.0 Authentication successful\r\n"),
+    ]
+}
+
+fn mail() -> String {
+    format!("MAIL FROM:<{USER}>")
+}
+
+fn rcpt(address: &str) -> String {
+    format!("RCPT TO:<{address}>")
+}
+
+fn quit() -> Step {
+    expect("QUIT", "221 2.0.0 Bye\r\n")
+}
+
+/// A transaction with `DATA`, one command at a time.
+fn data_transaction(recipients: &[&str]) -> Vec<Step> {
+    let mut steps = vec![expect(&mail(), OK)];
+    steps.extend(recipients.iter().map(|to| expect(&rcpt(to), OK)));
+    steps.push(expect("DATA", GO_AHEAD));
+    steps.push(data(QUEUED));
+    steps
+}
+
+fn endpoint(port: u16, security: Security) -> Endpoint {
+    Endpoint {
+        host: "localhost".to_owned(),
+        port,
+        security,
+    }
+}
+
+fn password_login() -> Login<'static> {
+    Login {
+        username: USER,
+        credential: Credential::Password(PASSWORD),
+    }
+}
+
+fn token_login() -> Login<'static> {
+    Login {
+        username: USER,
+        credential: Credential::Bearer(TOKEN),
+    }
+}
+
+fn envelope(to: &[&str]) -> Envelope {
+    Envelope::new(USER, to.iter().map(|a| (*a).to_owned()).collect())
+}
+
+/// Starts a server that greets with `greeting` and follows the steps
+/// `steps` makes from the port it listens on, with a submitter that
+/// trusts its certificate.
+fn serve_with(
+    security: Security,
+    greeting: &str,
+    steps: impl FnOnce(u16) -> Vec<Step>,
+) -> (FakeServer, SmtpSubmitter, Endpoint) {
+    let (roots, config) = self_signed("localhost");
+    let transport = match security {
+        Security::Tls => Transport::ImplicitTls(config),
+        Security::StartTls => Transport::StartTls(config),
+    };
+    let listener = Listener::bind();
+    let port = listener.port();
+    let server = listener.serve(transport, greeting, steps(port));
+    (
+        server,
+        SmtpSubmitter::with_roots(roots),
+        endpoint(port, security),
+    )
+}
+
+fn serve(steps: Vec<Step>) -> (FakeServer, SmtpSubmitter, Endpoint) {
+    serve_with(Security::Tls, GREETING, |_| steps)
+}
+
+/// A signed-in session over implicit TLS.
+fn session(steps: Vec<Step>) -> (FakeServer, Box<dyn Submission>) {
+    let (server, submitter, endpoint) = serve(steps);
+    let session = submitter.connect(&endpoint, &password_login()).unwrap();
+    (server, session)
+}
+
+/// The error a connection attempt over implicit TLS ends in.
+fn connect_error(steps: Vec<Step>, login: &Login<'_>) -> (FakeServer, RemoteError) {
+    let (server, submitter, endpoint) = serve(steps);
+    let error = submitter.connect(&endpoint, login).err().unwrap();
+    (server, error)
+}
+
+#[test]
+fn a_message_goes_over_implicit_tls_with_data_and_dot_stuffing() {
+    let message = b"Subject: dots\r\n\r\n.leading\r\nplain\r\n..two\r\n.\r\nend\r\n";
+    let mut steps = sign_in(&[]);
+    steps.extend(data_transaction(&[BOB, CAROL]));
+    steps.push(quit());
+    let (server, mut session) = session(steps);
+
+    session.send(&envelope(&[BOB, CAROL]), message).unwrap();
+    session.quit();
+
+    let seen = server.finish();
+    assert_eq!(
+        seen.commands,
+        [
+            EHLO,
+            &plain_command(),
+            &mail(),
+            &rcpt(BOB),
+            &rcpt(CAROL),
+            "DATA",
+            "QUIT"
+        ]
+    );
+    assert_eq!(
+        seen.bodies,
+        [b"Subject: dots\r\n\r\n..leading\r\nplain\r\n...two\r\n..\r\nend\r\n".to_vec()]
+    );
+}
+
+#[test]
+fn starttls_encrypts_before_the_sign_in_is_sent() {
+    let steps = vec![
+        expect(EHLO, &ehlo_reply(&["STARTTLS"])),
+        expect("STARTTLS", "220 2.0.0 Ready to start TLS\r\n"),
+        Step::Upgrade,
+        // What the server offered in the clear is asked again.
+        expect(EHLO, &ehlo_reply(&["AUTH PLAIN"])),
+        expect(&plain_command(), "235 2.7.0 ok\r\n"),
+        quit(),
+    ];
+    let (server, submitter, endpoint) = serve_with(Security::StartTls, GREETING, |_| steps);
+    let mut session = submitter.connect(&endpoint, &password_login()).unwrap();
+    session.quit();
+    // The sign-in reached a server that could only read it after upgrading.
+    assert_eq!(server.finish().commands.len(), 5);
+}
+
+#[test]
+fn a_server_without_starttls_is_refused_before_any_credential() {
+    let steps = vec![expect(EHLO, &ehlo_reply(&["AUTH PLAIN"]))];
+    let (server, submitter, endpoint) = serve_with(Security::StartTls, GREETING, |_| steps);
+    let error = submitter
+        .connect(&endpoint, &password_login())
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(error.message.contains("STARTTLS"), "{error}");
+    assert_eq!(server.finish().commands, [EHLO]);
+}
+
+#[test]
+fn a_refused_starttls_sends_no_credential() {
+    let steps = vec![
+        expect(EHLO, &ehlo_reply(&["STARTTLS", "AUTH PLAIN"])),
+        expect(
+            "STARTTLS",
+            "454 4.7.0 TLS not available due to a local problem\r\n",
+        ),
+    ];
+    let (server, submitter, endpoint) = serve_with(Security::StartTls, GREETING, |_| steps);
+    let error = submitter
+        .connect(&endpoint, &password_login())
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert!(error.message.contains("STARTTLS"), "{error}");
+    assert_eq!(server.finish().commands, [EHLO, "STARTTLS"]);
+}
+
+#[test]
+fn data_that_rides_in_with_the_starttls_answer_is_refused() {
+    let steps = vec![
+        expect(EHLO, &ehlo_reply(&["STARTTLS"])),
+        expect("STARTTLS", "220 2.0.0 Ready\r\n250 2.0.0 injected\r\n"),
+    ];
+    let (server, submitter, endpoint) = serve_with(Security::StartTls, GREETING, |_| steps);
+    let error = submitter
+        .connect(&endpoint, &password_login())
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(
+        error.message.contains("ahead of the TLS handshake"),
+        "{error}"
+    );
+    assert_eq!(server.finish().commands, [EHLO, "STARTTLS"]);
+}
+
+#[test]
+fn a_certificate_nobody_vouches_for_is_unreachable() {
+    let (_roots, config) = self_signed("localhost");
+    let server = FakeServer::start(Transport::ImplicitTls(config), GREETING, vec![]);
+    let error = SmtpSubmitter::new()
+        .connect(&endpoint(server.port(), Security::Tls), &password_login())
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert!(error.message.contains("certificate"), "{error}");
+}
+
+#[test]
+fn a_greeting_that_is_not_220_ends_the_connection_attempt() {
+    for (greeting, kind) in [
+        (
+            "554 5.3.2 No SMTP service here\r\n",
+            RemoteErrorKind::Protocol,
+        ),
+        (
+            "421 4.3.2 Service not available\r\n",
+            RemoteErrorKind::Unreachable,
+        ),
+    ] {
+        let (_server, submitter, endpoint) = serve_with(Security::Tls, greeting, |_| vec![]);
+        let error = submitter
+            .connect(&endpoint, &password_login())
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, kind, "{greeting}");
+        assert!(
+            error.message.contains(greeting.get(..3).unwrap()),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_multiline_greeting_is_read_whole() {
+    let greeting = "220-mx.test ESMTP\r\n220-welcome\r\n220 ready\r\n";
+    let mut steps = sign_in(&[]);
+    steps.push(quit());
+    let (server, submitter, endpoint) = serve_with(Security::Tls, greeting, |_| steps);
+    let mut session = submitter.connect(&endpoint, &password_login()).unwrap();
+    session.quit();
+    server.finish();
+}
+
+#[test]
+fn a_server_that_does_not_know_ehlo_gets_helo_and_no_sign_in() {
+    let mut steps = vec![
+        expect(EHLO, "502 5.5.1 Command not implemented\r\n"),
+        expect("HELO [127.0.0.1]", "250 mx.test\r\n"),
+    ];
+    steps.extend(data_transaction(&[BOB]));
+    steps.push(quit());
+    let (server, mut session) = session(steps);
+    assert_eq!(session.features(), SubmissionFeatures::default());
+    session.send(&envelope(&[BOB]), MESSAGE).unwrap();
+    session.quit();
+    let seen = server.finish();
+    assert!(seen.commands.iter().all(|line| !line.starts_with("AUTH")));
+}
+
+#[test]
+fn features_report_what_the_server_offered() {
+    let mut steps = sign_in(&[
+        "PIPELINING",
+        "8BITMIME",
+        "SMTPUTF8",
+        "DSN",
+        "CHUNKING",
+        "SIZE 52428800",
+        "ENHANCEDSTATUSCODES",
+    ]);
+    steps.push(quit());
+    let (server, mut session) = session(steps);
+    assert_eq!(
+        session.features(),
+        SubmissionFeatures {
+            max_size: Some(52_428_800),
+            eight_bit_mime: true,
+            smtp_utf8: true,
+            dsn: true,
+            chunking: true,
+            pipelining: true,
+        }
+    );
+    session.quit();
+    server.finish();
+}
+
+mod sign_in_mechanisms {
+    use super::*;
+
+    #[test]
+    fn login_answers_each_challenge_in_turn() {
+        let steps = vec![
+            expect(EHLO, &ehlo_reply(&["AUTH LOGIN"])),
+            expect("AUTH LOGIN", "334 VXNlcm5hbWU6\r\n"),
+            expect(&b64(USER), "334 UGFzc3dvcmQ6\r\n"),
+            expect(&b64(PASSWORD), "235 2.7.0 ok\r\n"),
+            quit(),
+        ];
+        let (server, mut session) = session(steps);
+        session.quit();
+        server.finish();
+    }
+
+    #[test]
+    fn the_older_auth_equals_listing_is_understood() {
+        let steps = vec![
+            expect(EHLO, "250-mx.test\r\n250 AUTH=PLAIN\r\n"),
+            expect(&plain_command(), "235 2.7.0 ok\r\n"),
+            quit(),
+        ];
+        let (server, mut session) = session(steps);
+        session.quit();
+        server.finish();
+    }
+
+    #[test]
+    fn xoauth2_carries_the_token_in_the_first_line() {
+        let steps = vec![
+            expect(EHLO, &ehlo_reply(&["AUTH LOGIN PLAIN XOAUTH2 OAUTHBEARER"])),
+            expect(
+                &format!("AUTH XOAUTH2 {}", b64(sasl::xoauth2(USER, TOKEN))),
+                "235 2.7.0 Accepted\r\n",
+            ),
+            quit(),
+        ];
+        let (server, submitter, endpoint) = serve(steps);
+        let mut session = submitter.connect(&endpoint, &token_login()).unwrap();
+        session.quit();
+        server.finish();
+    }
+
+    #[test]
+    fn xoauth2_answers_the_error_challenge_to_get_the_final_refusal() {
+        let reason = r#"{"status":"401","schemes":"Bearer","scope":"https://mail.google.com/"}"#;
+        let steps = vec![
+            expect(EHLO, &ehlo_reply(&["AUTH XOAUTH2"])),
+            expect(
+                &format!("AUTH XOAUTH2 {}", b64(sasl::xoauth2(USER, TOKEN))),
+                &format!("334 {}\r\n", b64(reason)),
+            ),
+            // An empty line asks the server for the error itself.
+            expect(
+                "",
+                "535-5.7.8 Username and Password not accepted.\r\n535 5.7.8 Learn more\r\n",
+            ),
+        ];
+        let (server, error) = connect_error(steps, &token_login());
+        assert_eq!(error.kind, RemoteErrorKind::Rejected);
+        assert!(error.message.contains("535 5.7.8"), "{error}");
+        assert!(error.message.contains(r#""status":"401""#), "{error}");
+        assert!(!error.message.contains(TOKEN), "{error}");
+        assert_eq!(server.finish().commands.len(), 3);
+    }
+
+    #[test]
+    fn oauthbearer_names_the_host_and_port_it_connected_to() {
+        let (server, submitter, endpoint) = serve_with(Security::Tls, GREETING, |port| {
+            vec![
+                expect(EHLO, &ehlo_reply(&["AUTH PLAIN OAUTHBEARER"])),
+                expect(
+                    &format!(
+                        "AUTH OAUTHBEARER {}",
+                        b64(sasl::oauthbearer(USER, "localhost", port, TOKEN))
+                    ),
+                    "235 2.7.0 Accepted\r\n",
+                ),
+                quit(),
+            ]
+        });
+        let mut session = submitter.connect(&endpoint, &token_login()).unwrap();
+        session.quit();
+        server.finish();
+    }
+
+    #[test]
+    fn oauthbearer_answers_the_error_challenge_with_a_control_a() {
+        let reason = r#"{"status":"invalid_token"}"#;
+        let (server, submitter, endpoint) = serve_with(Security::Tls, GREETING, |port| {
+            vec![
+                expect(EHLO, &ehlo_reply(&["AUTH OAUTHBEARER"])),
+                expect(
+                    &format!(
+                        "AUTH OAUTHBEARER {}",
+                        b64(sasl::oauthbearer(USER, "localhost", port, TOKEN))
+                    ),
+                    &format!("334 {}\r\n", b64(reason)),
+                ),
+                expect(&b64(b"\x01"), "535 5.7.8 Token expired\r\n"),
+            ]
+        });
+        let error = submitter.connect(&endpoint, &token_login()).err().unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Rejected);
+        assert!(error.message.contains("invalid_token"), "{error}");
+        assert_eq!(server.finish().commands.len(), 3);
+    }
+
+    #[test]
+    fn a_refused_password_is_a_rejection() {
+        for code in [
+            "535 5.7.8 Authentication credentials invalid",
+            "534 5.7.9 Application-specific password required",
+            "530 5.7.0 Authentication required",
+        ] {
+            let steps = vec![
+                expect(EHLO, &ehlo_reply(&["AUTH PLAIN"])),
+                expect(&plain_command(), &format!("{code}\r\n")),
+            ];
+            let (server, error) = connect_error(steps, &password_login());
+            assert_eq!(error.kind, RemoteErrorKind::Rejected, "{code}");
+            assert!(error.message.contains(code), "{error}");
+            assert!(!error.message.contains(PASSWORD), "{error}");
+            server.finish();
+        }
+    }
+
+    #[test]
+    fn a_temporary_sign_in_failure_is_unreachable() {
+        let steps = vec![
+            expect(EHLO, &ehlo_reply(&["AUTH PLAIN"])),
+            expect(
+                &plain_command(),
+                "454 4.7.0 Temporary authentication failure\r\n",
+            ),
+        ];
+        let (server, error) = connect_error(steps, &password_login());
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+        server.finish();
+    }
+
+    #[test]
+    fn a_nul_in_a_plain_sign_in_is_refused_before_it_is_sent() {
+        let steps = vec![expect(EHLO, &ehlo_reply(&["AUTH PLAIN"]))];
+        let login = Login {
+            username: USER,
+            credential: Credential::Password("pass\0word"),
+        };
+        let (server, error) = connect_error(steps, &login);
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert_eq!(server.finish().commands, [EHLO]);
+    }
+
+    #[test]
+    fn a_challenge_plain_cannot_answer_is_cancelled() {
+        let steps = vec![
+            expect(EHLO, &ehlo_reply(&["AUTH PLAIN"])),
+            expect(&plain_command(), "334 UGFzc3dvcmQ6\r\n"),
+            expect("*", "501 5.0.0 Authentication cancelled\r\n"),
+        ];
+        let (server, error) = connect_error(steps, &password_login());
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("PLAIN"), "{error}");
+        server.finish();
+    }
+
+    #[test]
+    fn a_password_is_never_offered_to_a_server_that_only_takes_tokens() {
+        let steps = vec![expect(EHLO, &ehlo_reply(&["AUTH XOAUTH2 OAUTHBEARER"]))];
+        let (server, error) = connect_error(steps, &password_login());
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("password"), "{error}");
+        assert!(error.message.contains("XOAUTH2, OAUTHBEARER"), "{error}");
+        assert_eq!(server.finish().commands, [EHLO]);
+    }
+
+    #[test]
+    fn a_token_is_never_offered_to_a_server_that_only_takes_passwords() {
+        let steps = vec![expect(EHLO, &ehlo_reply(&["AUTH PLAIN LOGIN CRAM-MD5"]))];
+        let (server, error) = connect_error(steps, &token_login());
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("OAuth"), "{error}");
+        assert_eq!(server.finish().commands, [EHLO]);
+    }
+
+    #[test]
+    fn a_server_with_only_mechanisms_nobody_speaks_is_a_protocol_error() {
+        let steps = vec![expect(EHLO, &ehlo_reply(&["AUTH GSSAPI NTLM"]))];
+        let (server, error) = connect_error(steps, &password_login());
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert_eq!(server.finish().commands, [EHLO]);
+    }
+}
+
+mod transactions {
+    use super::*;
+
+    #[test]
+    fn pipelining_sends_the_whole_opening_before_reading_a_reply() {
+        let mut steps = sign_in(&["PIPELINING"]);
+        steps.push(expect_all(
+            &[&mail(), &rcpt(BOB), &rcpt(CAROL), "DATA"],
+            &format!("{OK}{OK}{OK}{GO_AHEAD}"),
+        ));
+        steps.push(data(QUEUED));
+        steps.push(quit());
+        let (server, mut session) = session(steps);
+        session.send(&envelope(&[BOB, CAROL]), MESSAGE).unwrap();
+        session.quit();
+        let seen = server.finish();
+        assert_eq!(seen.bodies, [MESSAGE.to_vec()]);
+    }
+
+    #[test]
+    fn without_pipelining_each_command_waits_for_its_answer() {
+        let mut steps = sign_in(&[]);
+        steps.extend(data_transaction(&[BOB, CAROL]));
+        let (server, mut session) = session(steps);
+        session.send(&envelope(&[BOB, CAROL]), MESSAGE).unwrap();
+        drop(session);
+        assert_eq!(server.finish().bodies, [MESSAGE.to_vec()]);
+    }
+
+    #[test]
+    fn chunking_sends_the_message_as_it_is_with_pipelined_envelope() {
+        let message = b"Subject: dots\r\n\r\n.leading\r\n..two\r\n.\r\nend\r\n";
+        let mut steps = sign_in(&["PIPELINING", "CHUNKING"]);
+        steps.push(expect_all(&[&mail(), &rcpt(BOB)], &format!("{OK}{OK}")));
+        steps.push(bdat(QUEUED));
+        steps.push(quit());
+        let (server, mut session) = session(steps);
+        session.send(&envelope(&[BOB]), message).unwrap();
+        session.quit();
+        let seen = server.finish();
+        assert_eq!(seen.bodies, [message.to_vec()]);
+        let chunk = format!("BDAT {} LAST", message.len());
+        assert!(seen.commands.contains(&chunk), "{:?}", seen.commands);
+        assert!(!seen.commands.iter().any(|line| line == "DATA"));
+    }
+
+    #[test]
+    fn chunking_without_pipelining_goes_one_command_at_a_time() {
+        let mut steps = sign_in(&["CHUNKING"]);
+        steps.push(expect(&mail(), OK));
+        steps.push(expect(&rcpt(BOB), OK));
+        steps.push(bdat(QUEUED));
+        let (server, mut session) = session(steps);
+        session.send(&envelope(&[BOB]), MESSAGE).unwrap();
+        drop(session);
+        assert_eq!(server.finish().bodies, [MESSAGE.to_vec()]);
+    }
+
+    #[test]
+    fn a_refused_chunk_resets_the_server_and_leaves_the_session_usable() {
+        let mut steps = sign_in(&["CHUNKING"]);
+        steps.push(expect(&mail(), OK));
+        steps.push(expect(&rcpt(BOB), OK));
+        steps.push(bdat("554 5.3.4 Message too big for system\r\n"));
+        steps.push(expect("RSET", OK));
+        steps.push(expect(&mail(), OK));
+        steps.push(expect(&rcpt(BOB), OK));
+        steps.push(bdat(QUEUED));
+        let (server, mut session) = session(steps);
+        let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("554 5.3.4"), "{error}");
+        session.send(&envelope(&[BOB]), MESSAGE).unwrap();
+        drop(session);
+        server.finish();
+    }
+
+    #[test]
+    fn size_is_declared_and_a_message_over_it_is_refused_before_anything_is_sent() {
+        let size = MESSAGE.len();
+        let mut steps = sign_in(&["SIZE 100"]);
+        steps.push(expect(&format!("{} SIZE={size}", mail()), OK));
+        steps.push(expect(&rcpt(BOB), OK));
+        steps.push(expect("DATA", GO_AHEAD));
+        steps.push(data(QUEUED));
+        steps.push(quit());
+        let (server, mut session) = session(steps);
+        assert_eq!(session.features().max_size, Some(100));
+
+        let big = vec![b'x'; 200];
+        let error = session.send(&envelope(&[BOB]), &big).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("200 bytes"), "{error}");
+        assert!(error.message.contains("at most 100"), "{error}");
+        // The session is fine: a message that fits goes through.
+        session.send(&envelope(&[BOB]), MESSAGE).unwrap();
+        session.quit();
+        let seen = server.finish();
+        assert_eq!(
+            seen.commands
+                .iter()
+                .filter(|c| c.starts_with("MAIL"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn eight_bit_international_and_dsn_requests_become_parameters() {
+        let message = "Subject: caf\u{e9}\r\n\r\nna\u{ef}ve\r\n".as_bytes();
+        let to = "j\u{fc}rgen@b\u{fc}cher.example";
+        let request = DsnRequest {
+            notify: DsnNotify::On {
+                success: true,
+                failure: true,
+                delay: false,
+            },
+            ret: Some(DsnReturn::Full),
+            envelope_id: Some("msg-1".to_owned()),
+        };
+        let mut steps = sign_in(&["PIPELINING", "8BITMIME", "SMTPUTF8", "DSN", "SIZE"]);
+        steps.push(expect_all(
+            &[
+                &format!(
+                    "{} SIZE={} BODY=8BITMIME SMTPUTF8 RET=FULL ENVID=msg-1",
+                    mail(),
+                    message.len()
+                ),
+                &format!("{} NOTIFY=SUCCESS,FAILURE", rcpt(to)),
+                "DATA",
+            ],
+            &format!("{OK}{OK}{GO_AHEAD}"),
+        ));
+        steps.push(data(QUEUED));
+        let (server, mut session) = session(steps);
+        session
+            .send(&envelope(&[to]).with_dsn(request), message)
+            .unwrap();
+        drop(session);
+        assert_eq!(server.finish().bodies, [message.to_vec()]);
+    }
+
+    #[test]
+    fn what_the_server_does_not_offer_is_refused_without_sending_a_byte() {
+        let mut steps = sign_in(&[]);
+        steps.push(quit());
+        let (server, mut session) = session(steps);
+
+        let eight_bit = session
+            .send(&envelope(&[BOB]), "caf\u{e9}\r\n".as_bytes())
+            .unwrap_err();
+        assert_eq!(eight_bit.kind, RemoteErrorKind::Protocol);
+        assert!(eight_bit.message.contains("8BITMIME"), "{eight_bit}");
+
+        let international = session
+            .send(&envelope(&["j\u{fc}rgen@b\u{fc}cher.example"]), MESSAGE)
+            .unwrap_err();
+        assert!(
+            international.message.contains("SMTPUTF8"),
+            "{international}"
+        );
+
+        let dsn = DsnRequest {
+            notify: DsnNotify::Never,
+            ret: None,
+            envelope_id: None,
+        };
+        let asked = session
+            .send(&envelope(&[BOB]).with_dsn(dsn), MESSAGE)
+            .unwrap_err();
+        assert!(asked.message.contains("DSN"), "{asked}");
+
+        let nobody = session.send(&envelope(&[]), MESSAGE).unwrap_err();
+        assert!(nobody.message.contains("no recipients"), "{nobody}");
+
+        session.quit();
+        // Four refusals, and not a single command about any of them.
+        assert_eq!(server.finish().commands.len(), 3);
+    }
+
+    #[test]
+    fn bare_line_feeds_are_corrected_before_they_are_sent() {
+        let mut steps = sign_in(&["CHUNKING"]);
+        steps.push(expect(&mail(), OK));
+        steps.push(expect(&rcpt(BOB), OK));
+        steps.push(bdat(QUEUED));
+        let (server, mut session) = session(steps);
+        session
+            .send(&envelope(&[BOB]), b"Subject: x\n\nline\n.\nend\n")
+            .unwrap();
+        drop(session);
+        assert_eq!(
+            server.finish().bodies,
+            [b"Subject: x\r\n\r\nline\r\n.\r\nend\r\n".to_vec()]
+        );
+    }
+
+    #[test]
+    fn two_messages_share_a_session_and_the_second_starts_with_rset() {
+        let mut steps = sign_in(&["PIPELINING"]);
+        steps.push(expect_all(
+            &[&mail(), &rcpt(BOB), "DATA"],
+            &format!("{OK}{OK}{GO_AHEAD}"),
+        ));
+        steps.push(data(QUEUED));
+        steps.push(expect_all(
+            &["RSET", &mail(), &rcpt(CAROL), "DATA"],
+            &format!("{OK}{OK}{OK}{GO_AHEAD}"),
+        ));
+        steps.push(data(QUEUED));
+        steps.push(quit());
+        let (server, mut session) = session(steps);
+        session.send(&envelope(&[BOB]), MESSAGE).unwrap();
+        session.send(&envelope(&[CAROL]), b"second\r\n").unwrap();
+        session.quit();
+        let seen = server.finish();
+        assert_eq!(seen.bodies, [MESSAGE.to_vec(), b"second\r\n".to_vec()]);
+    }
+
+    #[test]
+    fn the_rset_of_a_second_message_goes_alone_without_pipelining() {
+        let mut steps = sign_in(&[]);
+        steps.extend(data_transaction(&[BOB]));
+        steps.push(expect("RSET", OK));
+        steps.extend(data_transaction(&[CAROL]));
+        let (server, mut session) = session(steps);
+        session.send(&envelope(&[BOB]), MESSAGE).unwrap();
+        session.send(&envelope(&[CAROL]), MESSAGE).unwrap();
+        drop(session);
+        assert_eq!(server.finish().bodies.len(), 2);
+    }
+
+    /// What a client sent as the text of `DATA` with the doubled dots taken
+    /// out again.
+    fn unstuffed(wire: &[u8]) -> Vec<u8> {
+        let mut text = Vec::with_capacity(wire.len());
+        let mut line_start = true;
+        let mut bytes = wire.iter().peekable();
+        while let Some(&byte) = bytes.next() {
+            if line_start && byte == b'.' && bytes.peek() == Some(&&b'.') {
+                // The first of a doubled dot is the stuffing.
+                line_start = false;
+                continue;
+            }
+            line_start = byte == b'\n';
+            text.push(byte);
+        }
+        text
+    }
+
+    fn big_message() -> Vec<u8> {
+        let mut message = b"Subject: big\r\n\r\n".to_vec();
+        for line in 0..6000 {
+            if line % 3 == 0 {
+                message.extend_from_slice(b".");
+            }
+            message.extend_from_slice(format!("line {line} of a message that is long enough to fill the buffers many times over\r\n").as_bytes());
+        }
+        message
+    }
+
+    #[test]
+    fn a_large_message_is_stuffed_as_it_streams() {
+        let message = big_message();
+        assert!(message.len() > 400_000);
+        let mut steps = sign_in(&[]);
+        steps.extend(data_transaction(&[BOB]));
+        let (server, mut session) = session(steps);
+        session.send(&envelope(&[BOB]), &message).unwrap();
+        drop(session);
+        let seen = server.finish();
+        let wire = seen.bodies.first().unwrap();
+        assert!(wire.len() > message.len());
+        assert_eq!(unstuffed(wire), message);
+    }
+
+    #[test]
+    fn a_large_message_goes_in_one_chunk() {
+        let message = big_message();
+        let mut steps = sign_in(&["CHUNKING"]);
+        steps.push(expect(&mail(), OK));
+        steps.push(expect(&rcpt(BOB), OK));
+        steps.push(bdat(QUEUED));
+        let (server, mut session) = session(steps);
+        session.send(&envelope(&[BOB]), &message).unwrap();
+        drop(session);
+        assert_eq!(server.finish().bodies, [message]);
+    }
+
+    #[test]
+    fn the_reply_to_the_end_of_a_message_may_take_longer_than_an_ordinary_one() {
+        let mut steps = sign_in(&[]);
+        steps.push(expect(&mail(), OK));
+        steps.push(expect(&rcpt(BOB), OK));
+        steps.push(expect("DATA", GO_AHEAD));
+        steps.push(data(""));
+        steps.push(Step::Pause(Duration::from_millis(700)));
+        steps.push(Step::Send(QUEUED.to_owned()));
+        steps.push(expect("RSET", ""));
+        let (server, submitter, endpoint) = serve(steps);
+        let submitter = submitter.with_timeouts(Duration::from_secs(5), Duration::from_millis(300));
+        let mut session = submitter.connect(&endpoint, &password_login()).unwrap();
+        session.send(&envelope(&[BOB]), MESSAGE).unwrap();
+        // Ordinary replies are held to the shorter timeout again.
+        let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+        assert!(error.message.contains("timed out"), "{error}");
+        drop(session);
+        server.finish();
+    }
+
+    #[test]
+    fn quit_says_goodbye_and_ends_the_session() {
+        let mut steps = sign_in(&[]);
+        steps.push(quit());
+        let (server, mut session) = session(steps);
+        session.quit();
+        // A second quit has nothing to say.
+        session.quit();
+        let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+        assert_eq!(server.finish().commands.last().unwrap(), "QUIT");
+    }
+}
+
+mod refused_recipients {
+    use super::*;
+
+    const UNKNOWN: &str =
+        "550-5.1.1 The email account does not exist.\r\n550 5.1.1 Check the address\r\n";
+
+    #[test]
+    fn every_refused_recipient_is_named_and_the_transaction_reset() {
+        let dave = "dave@example.net";
+        let mut steps = sign_in(&[]);
+        steps.push(expect(&mail(), OK));
+        steps.push(expect(&rcpt(BOB), UNKNOWN));
+        steps.push(expect(&rcpt(CAROL), OK));
+        steps.push(expect(&rcpt(dave), "551 5.1.6 User has moved\r\n"));
+        steps.push(expect("RSET", OK));
+        steps.extend(data_transaction(&[CAROL]));
+        let (server, mut session) = session(steps);
+
+        let error = session
+            .send(&envelope(&[BOB, CAROL, dave]), MESSAGE)
+            .unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("2 of 3 recipients"), "{error}");
+        assert!(error.message.contains(BOB), "{error}");
+        assert!(error.message.contains(dave), "{error}");
+        assert!(!error.message.contains(CAROL), "{error}");
+        assert!(
+            error.message.contains("The email account does not exist"),
+            "{error}"
+        );
+        assert!(error.message.contains("User has moved"), "{error}");
+
+        // The session survived, and the second try needs no RSET of its own.
+        session.send(&envelope(&[CAROL]), MESSAGE).unwrap();
+        drop(session);
+        let seen = server.finish();
+        assert_eq!(seen.bodies.len(), 1);
+        assert_eq!(seen.commands.iter().filter(|c| *c == "RSET").count(), 1);
+    }
+
+    #[test]
+    fn with_chunking_a_refusal_means_the_message_is_never_sent() {
+        let mut steps = sign_in(&["PIPELINING", "CHUNKING"]);
+        steps.push(expect_all(
+            &[&mail(), &rcpt(BOB), &rcpt(CAROL)],
+            &format!("{OK}{UNKNOWN}{OK}"),
+        ));
+        steps.push(expect("RSET", OK));
+        steps.push(quit());
+        let (server, mut session) = session(steps);
+        let error = session.send(&envelope(&[BOB, CAROL]), MESSAGE).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains(BOB), "{error}");
+        session.quit();
+        let seen = server.finish();
+        assert!(seen.bodies.is_empty());
+        assert!(!seen.commands.iter().any(|line| line.starts_with("BDAT")));
+    }
+
+    #[test]
+    fn a_pipelined_data_the_server_refused_is_reset() {
+        let mut steps = sign_in(&["PIPELINING"]);
+        steps.push(expect_all(
+            &[&mail(), &rcpt(BOB), "DATA"],
+            &format!("{OK}{UNKNOWN}503 5.5.1 No valid recipients\r\n"),
+        ));
+        steps.push(expect("RSET", OK));
+        steps.push(quit());
+        let (server, mut session) = session(steps);
+        let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        session.quit();
+        assert!(server.finish().bodies.is_empty());
+    }
+
+    #[test]
+    fn a_data_the_server_accepted_despite_a_refusal_is_dropped_by_hanging_up() {
+        let mut steps = sign_in(&["PIPELINING"]);
+        steps.push(expect_all(
+            &[&mail(), &rcpt(BOB), &rcpt(CAROL), "DATA"],
+            &format!("{OK}{OK}{UNKNOWN}{GO_AHEAD}"),
+        ));
+        let (server, mut session) = session(steps);
+        let error = session.send(&envelope(&[BOB, CAROL]), MESSAGE).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains(CAROL), "{error}");
+        assert!(!error.message.contains(BOB), "{error}");
+        // `DATA` cannot be taken back; the connection is gone, and with it
+        // the message that was never sent.
+        let again = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+        assert_eq!(again.kind, RemoteErrorKind::Unreachable);
+        let seen = server.finish();
+        assert!(seen.bodies.is_empty());
+        assert!(
+            !seen
+                .commands
+                .iter()
+                .any(|line| line == "RSET" || line == "QUIT")
+        );
+    }
+
+    #[test]
+    fn temporary_refusals_are_unreachable_and_end_the_session() {
+        let mut steps = sign_in(&[]);
+        steps.push(expect(&mail(), OK));
+        steps.push(expect(
+            &rcpt(BOB),
+            "451 4.7.1 Greylisted, try again later\r\n",
+        ));
+        steps.push(expect("RSET", OK));
+        steps.push(quit());
+        let (server, mut session) = session(steps);
+        let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+        assert!(error.message.contains("Greylisted"), "{error}");
+        let again = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+        assert!(again.message.contains("closed"), "{again}");
+        server.finish();
+    }
+
+    #[test]
+    fn a_refused_sender_is_a_protocol_error_and_the_session_goes_on() {
+        let mut steps = sign_in(&[]);
+        steps.push(expect(&mail(), "550 5.7.1 Sender not allowed\r\n"));
+        steps.push(expect("RSET", OK));
+        steps.extend(data_transaction(&[BOB]));
+        let (server, mut session) = session(steps);
+        let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("sender"), "{error}");
+        session.send(&envelope(&[BOB]), MESSAGE).unwrap();
+        drop(session);
+        server.finish();
+    }
+
+    #[test]
+    fn a_server_that_wants_authentication_is_a_rejection() {
+        let steps = vec![
+            expect(EHLO, &ehlo_reply(&[])),
+            expect(&mail(), "530 5.7.0 Authentication required\r\n"),
+            expect("RSET", OK),
+            quit(),
+        ];
+        let (server, mut session) = session(steps);
+        let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Rejected);
+        server.finish();
+    }
+}
+
+mod failures {
+    use super::*;
+
+    fn transaction_up_to_the_end() -> Vec<Step> {
+        let mut steps = sign_in(&[]);
+        steps.push(expect(&mail(), OK));
+        steps.push(expect(&rcpt(BOB), OK));
+        steps.push(expect("DATA", GO_AHEAD));
+        steps
+    }
+
+    #[test]
+    fn a_temporary_refusal_of_the_message_is_unreachable() {
+        let mut steps = transaction_up_to_the_end();
+        steps.push(data("451 4.3.0 Local error in processing\r\n"));
+        steps.push(quit());
+        let (server, mut session) = session(steps);
+        let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+        assert!(error.message.contains("451 4.3.0"), "{error}");
+        server.finish();
+    }
+
+    #[test]
+    fn a_final_refusal_of_the_message_is_a_protocol_error_and_the_session_goes_on() {
+        let mut steps = transaction_up_to_the_end();
+        steps.push(data("554 5.7.1 Message rejected as spam\r\n"));
+        steps.extend(data_transaction(&[BOB]));
+        let (server, mut session) = session(steps);
+        let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("spam"), "{error}");
+        session.send(&envelope(&[BOB]), MESSAGE).unwrap();
+        drop(session);
+        server.finish();
+    }
+
+    #[test]
+    fn a_server_that_hangs_up_with_421_is_unreachable_and_gets_no_more_commands() {
+        let mut steps = sign_in(&[]);
+        steps.push(expect(&mail(), "421 4.3.2 Service shutting down\r\n"));
+        let (server, mut session) = session(steps);
+        let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+        assert!(error.message.contains("421"), "{error}");
+        drop(session);
+        assert_eq!(server.finish().commands.len(), 3);
+    }
+
+    #[test]
+    fn a_lost_connection_is_unreachable() {
+        let mut steps = sign_in(&[]);
+        steps.push(expect(&mail(), ""));
+        steps.push(Step::Hangup);
+        let (server, mut session) = session(steps);
+        let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+        let again = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+        assert_eq!(again.kind, RemoteErrorKind::Unreachable);
+        server.finish();
+    }
+
+    #[test]
+    fn nonsense_instead_of_a_reply_ends_the_session() {
+        let mut steps = sign_in(&[]);
+        steps.push(expect(&mail(), "this is not SMTP\r\n"));
+        let (server, mut session) = session(steps);
+        let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        let again = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+        assert_eq!(again.kind, RemoteErrorKind::Unreachable);
+        server.finish();
+    }
+
+    #[test]
+    fn a_server_that_goes_quiet_times_out() {
+        let mut steps = sign_in(&[]);
+        steps.push(expect(&mail(), ""));
+        let (server, submitter, endpoint) = serve(steps);
+        let submitter = submitter.with_timeouts(Duration::from_secs(5), Duration::from_millis(300));
+        let mut session = submitter.connect(&endpoint, &password_login()).unwrap();
+        let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+        assert!(error.message.contains("timed out"), "{error}");
+        drop(session);
+        server.finish();
+    }
+
+    #[test]
+    fn another_thread_can_end_a_session_that_waits_for_the_server() {
+        let (ready, waiting) = mpsc::channel();
+        let mut steps = sign_in(&[]);
+        steps.push(expect(&mail(), ""));
+        // The client is blocked in its read by the time this arrives.
+        steps.push(Step::Pause(Duration::from_millis(150)));
+        steps.push(Step::Notify(ready));
+        let (server, mut session) = session(steps);
+        let interrupter = session.interrupter().unwrap();
+        let waker = std::thread::spawn(move || {
+            waiting.recv().unwrap();
+            interrupter.interrupt();
+        });
+        let error = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+        waker.join().unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+        assert!(error.message.contains("interrupted"), "{error}");
+        // Later calls fail at once, not after a timeout.
+        let again = session.send(&envelope(&[BOB]), MESSAGE).unwrap_err();
+        assert_eq!(again.kind, RemoteErrorKind::Unreachable);
+        drop(session);
+        server.finish();
+    }
+}
+
+mod connecting {
+    use super::*;
+
+    #[test]
+    fn a_closed_port_is_unreachable() {
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        for security in [Security::Tls, Security::StartTls] {
+            let error = SmtpSubmitter::new()
+                .connect(
+                    &Endpoint {
+                        host: "127.0.0.1".to_owned(),
+                        port,
+                        security,
+                    },
+                    &password_login(),
+                )
+                .err()
+                .unwrap();
+            assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_never_greets_times_out() {
+        // Connections complete in the kernel's backlog; nobody accepts them.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let submitter =
+            SmtpSubmitter::new().with_timeouts(Duration::from_secs(5), Duration::from_millis(300));
+        for security in [Security::Tls, Security::StartTls] {
+            let error = submitter
+                .connect(
+                    &Endpoint {
+                        host: "127.0.0.1".to_owned(),
+                        port,
+                        security,
+                    },
+                    &password_login(),
+                )
+                .err()
+                .unwrap();
+            assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{error}");
+            assert!(error.message.contains("timed out"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_certificate_for_another_name_is_unreachable() {
+        let (roots, config) = self_signed("localhost");
+        let server = FakeServer::start(Transport::ImplicitTls(config), GREETING, vec![]);
+        let error = SmtpSubmitter::with_roots(roots)
+            .connect(
+                &Endpoint {
+                    host: "127.0.0.1".to_owned(),
+                    port: server.port(),
+                    security: Security::Tls,
+                },
+                &password_login(),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+        assert!(error.message.contains("certificate"), "{error}");
+    }
+}

@@ -1,0 +1,425 @@
+//! One SMTP submission session: connecting, signing in, and the mail
+//! transactions that follow.
+
+use std::io::Write;
+use std::net::{IpAddr, TcpStream};
+use std::sync::Arc;
+use std::time::Duration;
+
+use fluxmail_engine::{
+    Envelope, Interrupt, Login, RemoteError, RemoteErrorKind, Submission, SubmissionFeatures,
+};
+use fluxmail_proto::{Endpoint, Security};
+
+use crate::auth;
+use crate::body::Body;
+use crate::capabilities::Capabilities;
+use crate::error::{from_io, kind_of, no_connection, protocol, refusal};
+use crate::plan::Plan;
+use crate::reply::Reply;
+use crate::tls;
+use crate::transport::{Link, Timeouts, Transport};
+use crate::wire::Wire;
+
+/// How long `QUIT` waits for the goodbye at most.
+const QUIT_WAIT: Duration = Duration::from_secs(5);
+
+pub(crate) struct SmtpSession {
+    wire: Wire,
+    link: Arc<Link>,
+    capabilities: Capabilities,
+    /// Whether a message went through already: the next transaction then
+    /// starts with `RSET`, so that nothing the server kept from the last
+    /// one (or from a quiet spell) can leak into it.
+    used: bool,
+    closed: bool,
+}
+
+/// Connects over `tcp` as `server` says, and signs in with `login`.
+pub(crate) fn open(
+    tcp: TcpStream,
+    server: &Endpoint,
+    login: &Login<'_>,
+    tls: &tls::Config,
+    timeouts: Timeouts,
+) -> Result<SmtpSession, RemoteError> {
+    // The name this client gives itself: the local address, not the host's
+    // name, which says more about the person than the server needs (RFC
+    // 5321 section 4.1.3).
+    let name = address_literal(tcp.local_addr().map_err(|e| from_io(&e))?.ip());
+    let (mut wire, capabilities) = match server.security {
+        Security::Tls => {
+            let secure = tls::connect(tls, &server.host, tcp)?;
+            let mut wire = Wire::new(Transport::Tls(Box::new(secure)), timeouts)?;
+            greeting(&mut wire)?;
+            let capabilities = ehlo(&mut wire, &name)?;
+            (wire, capabilities)
+        }
+        Security::StartTls => {
+            let mut wire = Wire::new(Transport::Plain(tcp), timeouts)?;
+            greeting(&mut wire)?;
+            let capabilities = ehlo(&mut wire, &name)?;
+            if !capabilities.starttls {
+                return Err(protocol(
+                    "the server does not offer STARTTLS, so no credentials were sent",
+                ));
+            }
+            let reply = wire.exchange(b"STARTTLS\r\n")?;
+            if reply.code != 220 {
+                return Err(refusal(
+                    "the server refused STARTTLS, so no credentials were sent",
+                    &reply,
+                ));
+            }
+            let mut wire = wire.start_tls(tls, &server.host)?;
+            // What the server offered in the clear counts for nothing now.
+            let capabilities = ehlo(&mut wire, &name)?;
+            (wire, capabilities)
+        }
+    };
+    // A server that lists no AUTH takes mail without sign-in (a relay for
+    // the local network, say); one that needs it says so at `MAIL`.
+    if capabilities.auth.advertised {
+        auth::authenticate(&mut wire, login, server, &capabilities.auth)?;
+    }
+    Ok(SmtpSession {
+        link: wire.link(),
+        wire,
+        capabilities,
+        used: false,
+        closed: false,
+    })
+}
+
+/// The local address as an SMTP address literal (RFC 5321 section 4.1.3).
+fn address_literal(address: IpAddr) -> String {
+    match address.to_canonical() {
+        IpAddr::V4(v4) => format!("[{v4}]"),
+        IpAddr::V6(v6) => format!("[IPv6:{v6}]"),
+    }
+}
+
+/// The server's greeting: `220`, or why there is no service.
+fn greeting(wire: &mut Wire) -> Result<(), RemoteError> {
+    let reply = wire.read_reply()?;
+    if reply.code == 220 {
+        Ok(())
+    } else {
+        Err(refusal("the server does not take the connection", &reply))
+    }
+}
+
+/// `EHLO`, or `HELO` for a server old enough not to know it (RFC 5321
+/// section 4.1.1.1): such a server offers no extensions.
+fn ehlo(wire: &mut Wire, name: &str) -> Result<Capabilities, RemoteError> {
+    let reply = wire.exchange(format!("EHLO {name}\r\n").as_bytes())?;
+    if reply.code == 250 {
+        return Ok(Capabilities::parse(&reply));
+    }
+    if !(500..600).contains(&reply.code) {
+        return Err(refusal("the server refused EHLO", &reply));
+    }
+    let reply = wire.exchange(format!("HELO {name}\r\n").as_bytes())?;
+    if reply.code == 250 {
+        Ok(Capabilities::default())
+    } else {
+        Err(refusal("the server refused HELO", &reply))
+    }
+}
+
+impl Submission for SmtpSession {
+    fn features(&self) -> SubmissionFeatures {
+        self.capabilities.features()
+    }
+
+    fn send(&mut self, envelope: &Envelope, message: &[u8]) -> Result<(), RemoteError> {
+        if self.closed {
+            return Err(no_connection("the session is closed"));
+        }
+        let outcome = self.transact(envelope, message);
+        match &outcome {
+            Ok(()) => self.used = true,
+            // A refusal of this message leaves the session ready for the
+            // next, unless the conversation fell out of step.
+            Err(error) if error.kind == RemoteErrorKind::Protocol && !self.wire.is_poisoned() => {}
+            Err(_) => self.quit(),
+        }
+        outcome
+    }
+
+    fn interrupter(&self) -> Option<Arc<dyn Interrupt>> {
+        Some(Arc::clone(&self.link) as Arc<dyn Interrupt>)
+    }
+
+    fn quit(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        if !self.wire.is_poisoned() {
+            let wait = self.wire.timeouts().io.min(QUIT_WAIT);
+            let said_goodbye = self
+                .wire
+                .set_read_timeout(wait)
+                .and_then(|()| self.wire.exchange(b"QUIT\r\n"));
+            drop(said_goodbye);
+        }
+        self.wire.close();
+    }
+}
+
+/// The replies to the commands that open a transaction.
+struct Opening {
+    mail: Reply,
+    /// One per recipient asked: all of them, unless the sender was refused
+    /// and the rest never sent.
+    recipients: Vec<Reply>,
+    /// The reply to a pipelined `DATA`.
+    data: Option<Reply>,
+}
+
+impl SmtpSession {
+    /// Sends one message. The recipients are all or nothing: one refusal
+    /// stops the transaction before any of the message is sent.
+    fn transact(&mut self, envelope: &Envelope, message: &[u8]) -> Result<(), RemoteError> {
+        let body = Body::new(message);
+        let plan = Plan::new(envelope, &body, &self.capabilities)?;
+        let opening = if self.capabilities.pipelining {
+            self.open_pipelined(&plan)?
+        } else {
+            self.open_in_turn(&plan)?
+        };
+        self.check_opening(&plan, &opening)?;
+
+        if self.capabilities.chunking {
+            self.send_chunk(&body)
+        } else {
+            self.send_data(&body, opening.data)
+        }
+    }
+
+    /// Sends the sender, the recipients and (without CHUNKING) `DATA` in
+    /// one go, and reads all the replies (RFC 2920).
+    fn open_pipelined(&mut self, plan: &Plan<'_>) -> Result<Opening, RemoteError> {
+        let reset = self.used;
+        let with_data = !self.capabilities.chunking;
+        self.wire.write_with(|out| {
+            if reset {
+                out.write_all(b"RSET\r\n")?;
+            }
+            out.write_all(plan.mail.as_bytes())?;
+            for (_, command) in &plan.recipients {
+                out.write_all(command.as_bytes())?;
+            }
+            if with_data {
+                out.write_all(b"DATA\r\n")?;
+            }
+            Ok(())
+        })?;
+        if reset {
+            let reply = self.wire.read_reply()?;
+            self.reset_reply(&reply)?;
+        }
+        let mail = self.wire.read_reply()?;
+        let mut recipients = Vec::with_capacity(plan.recipients.len());
+        for _ in &plan.recipients {
+            recipients.push(self.wire.read_reply()?);
+        }
+        let data = if with_data {
+            Some(self.wire.read_reply()?)
+        } else {
+            None
+        };
+        Ok(Opening {
+            mail,
+            recipients,
+            data,
+        })
+    }
+
+    /// Sends the sender and the recipients one command at a time, for a
+    /// server that does not pipeline. A refused recipient does not stop the
+    /// others being asked: the error names them all.
+    fn open_in_turn(&mut self, plan: &Plan<'_>) -> Result<Opening, RemoteError> {
+        if self.used {
+            let reply = self.wire.exchange(b"RSET\r\n")?;
+            self.reset_reply(&reply)?;
+        }
+        let mail = self.wire.exchange(plan.mail.as_bytes())?;
+        let mut recipients = Vec::with_capacity(plan.recipients.len());
+        if mail.is_positive() {
+            for (_, command) in &plan.recipients {
+                recipients.push(self.wire.exchange(command.as_bytes())?);
+            }
+        }
+        Ok(Opening {
+            mail,
+            recipients,
+            data: None,
+        })
+    }
+
+    /// The reply to the `RSET` that opens a later transaction. A server
+    /// that does not answer it well is not worth talking to further.
+    fn reset_reply(&mut self, reply: &Reply) -> Result<(), RemoteError> {
+        if reply.is_positive() {
+            return Ok(());
+        }
+        self.wire.poison();
+        Err(refusal("the server refused RSET", reply))
+    }
+
+    /// Turns a refused sender or recipient into the error, and puts the
+    /// server back to the start of a transaction.
+    fn check_opening(&mut self, plan: &Plan<'_>, opening: &Opening) -> Result<(), RemoteError> {
+        let failure = if opening.mail.is_positive() {
+            let refused: Vec<(&str, &Reply)> = plan
+                .recipients
+                .iter()
+                .zip(&opening.recipients)
+                .filter(|(_, reply)| !reply.is_positive())
+                .map(|((address, _), reply)| (*address, reply))
+                .collect();
+            if refused.is_empty() {
+                return Ok(());
+            }
+            recipients_error(&refused, plan.recipients.len())
+        } else {
+            refusal("the server refused the sender", &opening.mail)
+        };
+        // A `DATA` the server has accepted can only end with the message:
+        // there is no way back to the start of a transaction but to hang
+        // up, and the server drops what it never got.
+        if opening.data.as_ref().is_some_and(|reply| reply.code == 354) {
+            self.wire.poison();
+        } else {
+            self.reset();
+        }
+        Err(failure)
+    }
+
+    /// `DATA`: the message, dot-stuffed as it is written, and the reply to
+    /// its end.
+    fn send_data(&mut self, body: &Body<'_>, answered: Option<Reply>) -> Result<(), RemoteError> {
+        let go_ahead = match answered {
+            Some(reply) => reply,
+            None => self.wire.exchange(b"DATA\r\n")?,
+        };
+        if go_ahead.code != 354 {
+            let error = refusal("the server refused the message", &go_ahead);
+            self.reset();
+            return Err(error);
+        }
+        self.wire.write_with(|out| body.write_data(out))?;
+        let reply = self.read_delivery_reply()?;
+        if reply.is_positive() {
+            Ok(())
+        } else {
+            Err(refusal("the server refused the message", &reply))
+        }
+    }
+
+    /// `BDAT` (RFC 3030): the message as one last chunk, as it is, with no
+    /// dot-stuffing.
+    fn send_chunk(&mut self, body: &Body<'_>) -> Result<(), RemoteError> {
+        self.wire.write_with(|out| {
+            write!(out, "BDAT {} LAST\r\n", body.as_bytes().len())?;
+            out.write_all(body.as_bytes())
+        })?;
+        let reply = self.read_delivery_reply()?;
+        if reply.is_positive() {
+            return Ok(());
+        }
+        // A failed chunk leaves the server refusing every `BDAT` until it
+        // is reset.
+        let error = refusal("the server refused the message", &reply);
+        self.reset();
+        Err(error)
+    }
+
+    /// The reply to the end of a message, which a server may take minutes
+    /// to give.
+    fn read_delivery_reply(&mut self) -> Result<Reply, RemoteError> {
+        let timeouts = self.wire.timeouts();
+        self.wire.set_read_timeout(timeouts.delivery())?;
+        let reply = self.wire.read_reply();
+        self.wire.set_read_timeout(timeouts.io)?;
+        reply
+    }
+
+    /// `RSET`, after a failed transaction. A server that does not answer
+    /// it positively is out of step, and the session is done.
+    fn reset(&mut self) {
+        if !self
+            .wire
+            .exchange(b"RSET\r\n")
+            .is_ok_and(|reply| reply.is_positive())
+        {
+            self.wire.poison();
+        }
+    }
+}
+
+/// The error for recipients the server refused. All of them are named;
+/// the kind is that of the refusals when they agree, and a plain
+/// [`RemoteErrorKind::Protocol`] when a temporary refusal meets a final one.
+fn recipients_error(refused: &[(&str, &Reply)], asked: usize) -> RemoteError {
+    let kinds: Vec<RemoteErrorKind> = refused
+        .iter()
+        .map(|(_, reply)| kind_of(reply.code))
+        .collect();
+    let kind = match kinds.first() {
+        Some(first) if kinds.iter().all(|kind| kind == first) => *first,
+        _ => RemoteErrorKind::Protocol,
+    };
+    let named: Vec<String> = refused
+        .iter()
+        .map(|(address, reply)| format!("{address} ({reply})"))
+        .collect();
+    RemoteError::new(
+        kind,
+        format!(
+            "the server refused {} of {asked} recipients: {}",
+            refused.len(),
+            named.join("; ")
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_client_names_itself_by_address() {
+        assert_eq!(address_literal("192.0.2.7".parse().unwrap()), "[192.0.2.7]");
+        assert_eq!(
+            address_literal("2001:db8::1".parse().unwrap()),
+            "[IPv6:2001:db8::1]"
+        );
+        // An IPv4 address that arrives in IPv6 clothes is named as IPv4.
+        assert_eq!(
+            address_literal("::ffff:192.0.2.7".parse().unwrap()),
+            "[192.0.2.7]"
+        );
+    }
+
+    #[test]
+    fn refused_recipients_are_named_and_classified() {
+        let reply = |code, text: &str| Reply {
+            code,
+            lines: vec![text.to_owned()],
+        };
+        let unknown = reply(550, "5.1.1 no such user");
+        let busy = reply(451, "4.2.1 mailbox busy");
+        let error = recipients_error(&[("a@x.org", &unknown), ("b@y.org", &unknown)], 3);
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("2 of 3"), "{}", error.message);
+        assert!(error.message.contains("a@x.org (550 5.1.1 no such user)"));
+        assert!(error.message.contains("b@y.org"));
+        let error = recipients_error(&[("a@x.org", &busy)], 1);
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+        let error = recipients_error(&[("a@x.org", &busy), ("b@y.org", &unknown)], 2);
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    }
+}
