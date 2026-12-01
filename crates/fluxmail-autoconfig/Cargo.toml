@@ -1,0 +1,19 @@
+[package]
+name = "fluxmail-autoconfig"
+description = "Mail server discovery for FluxMail: built-in providers, then Mozilla-style autoconfig documents"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# No `nsh-*` dependency, and `ureq` keeps to rustls on `ring` (the `rustls`
+# feature) so the crate cross-builds to iOS and Android without CMake or
+# aws-lc; `ring` still compiles C, so the target's C compiler is needed.
+[dependencies]
+fluxmail-engine.workspace = true
+fluxmail-proto.workspace = true
+roxmltree.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+
+[lints]
+workspace = true
