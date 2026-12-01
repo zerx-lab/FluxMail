@@ -20,6 +20,7 @@ fluxmail-store-sqlite = { path = "crates/fluxmail-store-sqlite" }
 fluxmail-autoconfig = { path = "crates/fluxmail-autoconfig" }
 fluxmail-imap = { path = "crates/fluxmail-imap" }
 async-channel = "2.5"
+base64 = "0.22"
 rusqlite = { version = "0.38", features = ["bundled"] }
 sea-orm-sync = { version = "2.0.4", default-features = false, features = ["sync", "rusqlite", "macros", "schema-sync", "entity-registry", "sqlite-use-returning-for-3_35"] }
 serde = { version = "1", features = ["derive"] }

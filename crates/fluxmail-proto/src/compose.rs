@@ -1,0 +1,153 @@
+use serde::{Deserialize, Serialize};
+
+use crate::{AccountId, Bytes, CryptoScheme, EmailAddress, Failure, MessageId, PartId};
+
+id! {
+    /// A sending identity's id, assigned by the engine. Opaque to clients.
+    IdentityId
+}
+
+id! {
+    /// An outbox entry's id, assigned by the engine. Opaque to clients.
+    OutboxId
+}
+
+/// A compose window's own id, chosen by the client (any value unique among
+/// its open compose windows). The engine echoes it in the outbox and in
+/// [`Event::DraftSaved`](crate::Event::DraftSaved), so a window recognizes
+/// what its commands did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ComposeId(pub u64);
+
+/// A name and address an account sends as. Every configured account has a
+/// default identity with its own display name and address; aliases are
+/// further identities.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Identity {
+    pub id: IdentityId,
+    pub account: AccountId,
+    /// The display name recipients see; may be empty.
+    pub name: String,
+    pub address: EmailAddress,
+    /// Where replies should go instead of `address`.
+    pub reply_to: Option<EmailAddress>,
+    /// Plain text appended to new messages; empty for none.
+    pub signature: String,
+    /// The identity new messages of the account use. Exactly one per
+    /// account.
+    pub is_default: bool,
+}
+
+/// An identity to add, or the new fields of one to update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityFields {
+    pub name: String,
+    pub address: EmailAddress,
+    pub reply_to: Option<EmailAddress>,
+    pub signature: String,
+    pub is_default: bool,
+}
+
+/// A message being written. The engine builds the MIME message from it
+/// (RFC 5322, 2045–2049): headers encoded (RFC 2047, 2231), the text and
+/// HTML as `multipart/alternative`, inline images as `multipart/related`,
+/// attachments as `multipart/mixed`, threading headers from `reply_of`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Draft {
+    pub compose: ComposeId,
+    pub account: AccountId,
+    /// The identity it is sent as; `None` for the account's default.
+    pub identity: Option<IdentityId>,
+    pub to: Vec<crate::Correspondent>,
+    pub cc: Vec<crate::Correspondent>,
+    pub bcc: Vec<crate::Correspondent>,
+    pub subject: String,
+    /// The plain-text body. With `html` too, the two are alternatives.
+    pub text: Option<String>,
+    /// The HTML body; inline images are attachments it names by `cid:`.
+    pub html: Option<String>,
+    pub attachments: Vec<NewAttachment>,
+    /// The message this answers: `In-Reply-To` and `References` follow
+    /// from it, and it is marked answered once this is sent.
+    pub reply_of: Option<MessageId>,
+    /// The message this forwards: it is marked forwarded once this is sent.
+    pub forward_of: Option<MessageId>,
+    /// Ask for a read receipt (`Disposition-Notification-To`, RFC 8098).
+    pub request_receipt: bool,
+    /// Sign or encrypt end to end; `None` sends it as it is.
+    pub protection: Option<Protection>,
+}
+
+/// End-to-end protection of an outgoing message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Protection {
+    pub scheme: CryptoScheme,
+    /// Sign with the identity's own key or certificate.
+    pub sign: bool,
+    /// Encrypt to every recipient and to the sender. Refused when a
+    /// recipient has no key or certificate here.
+    pub encrypt: bool,
+}
+
+/// An attachment of a [`Draft`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewAttachment {
+    pub name: String,
+    /// `type/subtype`; the engine guesses from `name` when empty.
+    pub mime_type: String,
+    /// The `Content-ID` (without angle brackets) the HTML body names it by;
+    /// `None` attaches it as a file.
+    pub content_id: Option<String>,
+    pub content: AttachmentContent,
+}
+
+/// Where an attachment's bytes come from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum AttachmentContent {
+    /// The bytes themselves.
+    Bytes(Bytes),
+    /// A part of a stored message (forwarding, editing a draft): the engine
+    /// fetches it, so the client need not hold it.
+    Part { message: MessageId, part: PartId },
+}
+
+/// What an outbox entry does once it reaches the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxKind {
+    /// Send it, then keep a copy among the sent messages.
+    Send,
+    /// Keep it among the drafts, replacing the draft it was edited from.
+    SaveDraft,
+}
+
+/// Where an outbox entry stands. An entry leaves the outbox once done.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum OutboxState {
+    /// Waiting for its account's connection.
+    Queued,
+    /// Being sent or stored now.
+    Working,
+    /// The last attempt failed; it waits for
+    /// [`Command::RetryOutgoing`](crate::Command::RetryOutgoing) or, when
+    /// the failure is temporary, the next sync.
+    Failed(Failure),
+}
+
+/// A message waiting to be sent or stored as a draft. Messages are queued
+/// first, so writing works offline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxItem {
+    pub id: OutboxId,
+    pub compose: ComposeId,
+    pub account: AccountId,
+    pub kind: OutboxKind,
+    pub subject: String,
+    pub to: Vec<crate::Correspondent>,
+    /// When it was queued, seconds since the Unix epoch.
+    pub queued_at: i64,
+    pub state: OutboxState,
+}

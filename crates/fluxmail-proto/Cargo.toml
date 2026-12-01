@@ -8,6 +8,7 @@ publish.workspace = true
 # Compiles for every target, wasm32 included: depend on nothing that needs
 # threads, sockets or a file system.
 [dependencies]
+base64.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 
