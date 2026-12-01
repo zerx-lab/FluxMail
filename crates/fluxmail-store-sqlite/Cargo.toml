@@ -1,0 +1,18 @@
+[package]
+name = "fluxmail-store-sqlite"
+description = "SQLite storage for the FluxMail engine: the local client's database"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+fluxmail-engine.workspace = true
+fluxmail-proto.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
