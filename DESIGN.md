@@ -7,10 +7,12 @@
 
 ```
 crates/fluxmail-proto   线协议:Query / Response / Command / Event / Failure(wasm32 可编译)
-crates/fluxmail-engine  引擎:Engine::query / execute / subscribe,Storage trait
-crates/fluxmail-store-sqlite  SQLite 实现的 Storage
+crates/fluxmail-engine  引擎:Engine::query / execute / subscribe,每个已配置账户一个 IMAP 同步线程(支持时另有 IDLE 线程);Storage / Secrets / Connector / Discovery trait
+crates/fluxmail-store-sqlite  SeaORM(sea-orm-sync)实现的 Storage:只增迁移 + debug 下 schema sync
+crates/fluxmail-imap   IMAP 实现的 Connector(TLS / STARTTLS)
+crates/fluxmail-autoconfig  服务器设置发现(内置预设 + Mozilla autoconfig)
 
-src/backend/   Backend trait(协议级,与传输无关)+ LocalBackend(进程内引擎)
+src/backend/   Backend trait(协议级,与传输无关)+ LocalBackend(进程内引擎)+ Keychain(系统钥匙串里的账户密码)
 src/store/     Store:唯一的共享状态所有者(signal 私有);Preferences:外观与语言偏好;ColumnLayout:桌面分栏宽度(均存本机 NSH storage)
 src/ui/        令牌、主题分层、标题栏、窗口玻璃与带样式的控件(nsh_base 行为 + theme() 颜色)
 src/pages/     窗口与页面:欢迎、邮件分栏、设置(账户 / 外观标签);只用 ui 控件,只经 Store / Preferences 读写
