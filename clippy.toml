@@ -1,0 +1,13 @@
+# Tests may use panicking shortcuts: a failed assertion is the point there.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true
+
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "blocks the engine or UI thread; await a timer instead" },
+    { path = "std::time::Instant::now", reason = "absent on wasm32 and untestable; inject a clock or use nsh_core::time" },
+    { path = "std::time::SystemTime::now", reason = "absent on wasm32 and untestable; inject a clock or use nsh_core::time" },
+]

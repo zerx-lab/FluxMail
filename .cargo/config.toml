@@ -1,0 +1,6 @@
+[alias]
+# Lint gate: every crate, every target, warnings are errors.
+lint = "clippy --workspace --all-targets -- -D warnings"
+# Tests through nextest (one process per test, timeouts from .config/nextest.toml).
+# nextest skips doctests: run `cargo test --workspace --doc` for those.
+nt = "nextest run --workspace"
