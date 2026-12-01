@@ -7,34 +7,52 @@ use fluxmail_proto::Account;
 use nsh_core::{element::Screen, prelude::*};
 
 use crate::{
-    store::{Load, Store, describe, use_store},
+    i18n::tr,
+    nav::{Route, use_nav},
+    store::{Load, Message, Store, describe, use_store},
     ui::{self, Variant},
 };
 
 /// The first screen. Its body follows the store: loading, failed, or ready.
+/// Its header opens the appearance page.
 pub(crate) fn accounts_page() -> Screen {
     let store = use_store();
-    ui::page(
-        "Accounts",
-        dynamic(move || match store.load() {
-            Load::Loading => ui::loading_state("Opening your accounts…").into_element(),
-            Load::Failed(failure) => ui::error_state(
-                "Couldn’t open your accounts",
-                describe(&failure),
-                "Try again",
-                move || store.retry(),
-            )
-            .into_element(),
+    let nav = use_nav();
+    ui::page(tr("accounts.title"))
+        .action("appearance.title", move || nav.push(Route::Appearance))
+        .content(dynamic(move || match store.load() {
+            Load::Loading => ui::loading_state("accounts.loading").into_element(),
+            Load::Failed(failure) => {
+                let message = describe(&failure);
+                ui::error_state(
+                    "accounts.failed",
+                    move || message.text(),
+                    "common.retry",
+                    move || store.retry(),
+                )
+                .into_element()
+            }
             Load::Ready => ready(store).into_element(),
-        }),
-    )
+        }))
 }
 
 fn ready(store: Store) -> impl IntoElement {
     view()
         .gap_6()
-        .child(ui::section("Add account", add_form(store)))
-        .child(ui::section("Your accounts", account_list(store)))
+        .child(ui::section(tr("accounts.form.title"), add_form(store)))
+        .child(ui::section(tr("accounts.list.title"), account_list(store)))
+}
+
+/// The text of a refusal that is on screen: read in a closure, it follows a
+/// change of language.
+fn shown(message: Signal<Option<Message>>) -> impl Fn() -> SharedString + 'static {
+    move || {
+        SharedString::from(
+            message
+                .with(|message| message.as_ref().map(Message::text))
+                .unwrap_or_default(),
+        )
+    }
 }
 
 /// The form. Its drafts and its error belong to it: submitting sends the
@@ -42,7 +60,7 @@ fn ready(store: Store) -> impl IntoElement {
 fn add_form(store: Store) -> impl IntoElement {
     let name = signal(String::new());
     let address = signal(String::new());
-    let error = signal(None::<String>);
+    let error = signal(None::<Message>);
     let busy = signal(false);
     // What the error says is about the input before this edit.
     let clear_error = move || error.set(None);
@@ -67,25 +85,25 @@ fn add_form(store: Store) -> impl IntoElement {
     view()
         .gap_4()
         .child(
-            ui::text_field("Display name", name)
+            ui::text_field("accounts.form.name", name)
                 .optional()
-                .placeholder("Ada Lovelace")
+                .placeholder("accounts.form.name_placeholder")
                 .on_edit(clear_error)
                 .on_submit(submit),
         )
         .child(
-            ui::text_field("Email address", address)
+            ui::text_field("accounts.form.address", address)
                 .email()
-                .placeholder("ada@example.com")
+                .placeholder("accounts.form.address_placeholder")
                 .on_edit(clear_error)
                 .on_submit(submit),
         )
         .child(when(
             move || error.with(Option::is_some),
-            move || ui::inline_error(move || SharedString::from(error.get().unwrap_or_default())),
+            move || ui::inline_error(shown(error)),
         ))
         .child(
-            ui::button(Variant::Primary, "Add")
+            ui::button(Variant::Primary, tr("accounts.form.add"))
                 .busy(move || busy.get())
                 .disabled(move || busy.get())
                 .self_start()
@@ -96,7 +114,7 @@ fn add_form(store: Store) -> impl IntoElement {
 /// The added accounts, or what to do when there are none. A failed removal
 /// is reported under the list.
 fn account_list(store: Store) -> impl IntoElement {
-    let notice = signal(None::<String>);
+    let notice = signal(None::<Message>);
     // Rows made while the page opens come in as a wave; rows added later
     // come in on their own, at once.
     let opening = stored(true);
@@ -121,14 +139,15 @@ fn account_list(store: Store) -> impl IntoElement {
     view()
         .gap_3()
         .child(
-            when(move || store.accounts().is_empty(), || {
-                ui::empty_state("No accounts yet", "Add an email account to get started.")
-            })
+            when(
+                move || store.accounts().is_empty(),
+                || ui::empty_state("accounts.list.empty_title", "accounts.list.empty_hint"),
+            )
             .otherwise(move || ui::list(rows())),
         )
         .child(when(
             move || notice.with(Option::is_some),
-            move || ui::inline_error(move || SharedString::from(notice.get().unwrap_or_default())),
+            move || ui::inline_error(shown(notice)),
         ))
 }
 
@@ -136,7 +155,7 @@ fn account_list(store: Store) -> impl IntoElement {
 /// account signal, and removing asks first.
 fn account_row(
     store: Store,
-    notice: Signal<Option<String>>,
+    notice: Signal<Option<Message>>,
     account: ReadSignal<Account>,
     delay_ms: f32,
 ) -> impl IntoElement {
@@ -144,9 +163,9 @@ fn account_row(
         let account = account.get_untracked();
         spawn(async move {
             let confirmed = ui::confirm_destructive(
-                format!("Remove {}?", account.address),
-                "The account is removed from this device.",
-                "Remove",
+                nsh_core::t!("accounts.list.remove_title", address = account.address),
+                "accounts.list.remove_consequence",
+                "accounts.list.remove",
             )
             .await;
             if !confirmed {
@@ -166,11 +185,11 @@ fn account_row(
                     .then(|| SharedString::from(account.address.to_string()))
             })
         },
-        ui::button(Variant::Danger, "Remove")
+        ui::button(Variant::Danger, tr("accounts.list.remove"))
             .accessibility_label(move || {
-                Some(SharedString::from(format!(
-                    "Remove {}",
-                    account.with(|account| account.address.to_string())
+                Some(SharedString::from(nsh_core::t!(
+                    "accounts.list.remove_label",
+                    address = account.with(|account| account.address.to_string())
                 )))
             })
             .on_press(remove),

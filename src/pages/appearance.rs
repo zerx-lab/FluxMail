@@ -1,0 +1,131 @@
+//! The appearance page: theme, accent color, language and window glass.
+//! Every change applies at once and is saved on this device.
+
+use nsh_core::{element::Screen, prelude::*};
+
+use crate::{
+    i18n::tr,
+    nav::use_nav,
+    store::{Blur, Glass, Language, Palette, Preferences, ThemeMode, use_preferences},
+    ui::{self, appearance::glass_available, option, theme::app_theme},
+};
+
+pub(crate) fn appearance_page() -> Screen {
+    let prefs = use_preferences();
+    let nav = use_nav();
+    ui::page(tr("appearance.title"))
+        .back(move || nav.pop())
+        .content(
+            view()
+                .gap_6()
+                .child(ui::section(tr("appearance.theme.title"), theme_mode(prefs)))
+                .child(ui::section(tr("appearance.palette.title"), palette(prefs)))
+                .child(ui::section(
+                    tr("appearance.language.title"),
+                    language(prefs),
+                ))
+                .child(ui::section(tr("appearance.window.title"), window(prefs))),
+        )
+}
+
+fn theme_mode(prefs: Preferences) -> impl IntoElement {
+    ui::choice(
+        "appearance.theme.title",
+        vec![
+            option(ThemeMode::System, "appearance.mode.system"),
+            option(ThemeMode::Light, "appearance.mode.light"),
+            option(ThemeMode::Dark, "appearance.mode.dark"),
+        ],
+        move || prefs.theme_mode(),
+        move |mode| prefs.set_theme_mode(mode),
+    )
+}
+
+fn palette(prefs: Preferences) -> impl IntoElement {
+    // Each option shows its own accent, from its theme file.
+    let swatched =
+        |palette: Palette, label| option(palette, label).swatch(app_theme(palette).primary);
+    ui::choice(
+        "appearance.palette.title",
+        vec![
+            swatched(Palette::Neutral, "appearance.palette.neutral"),
+            swatched(Palette::Blue, "appearance.palette.blue"),
+            swatched(Palette::Violet, "appearance.palette.violet"),
+            swatched(Palette::Emerald, "appearance.palette.emerald"),
+        ],
+        move || prefs.palette(),
+        move |palette| prefs.set_palette(palette),
+    )
+}
+
+fn language(prefs: Preferences) -> impl IntoElement {
+    ui::choice(
+        "appearance.language.title",
+        vec![
+            option(Language::System, "appearance.language.system"),
+            option(Language::English, "appearance.language.english"),
+            option(Language::SimplifiedChinese, "appearance.language.chinese"),
+        ],
+        move || prefs.language(),
+        move |language| prefs.set_language(language),
+    )
+}
+
+/// The glass where the platform draws it; a note why not elsewhere.
+fn window(prefs: Preferences) -> AnyElement {
+    if !glass_available() {
+        return ui::note(tr("appearance.glass.unavailable")).into_element();
+    }
+    let off = move || !prefs.glass().enabled;
+    view()
+        .gap_4()
+        .child(ui::switch_row(
+            "appearance.glass.enabled",
+            Some("appearance.glass.hint"),
+            move || prefs.glass().enabled,
+            move |enabled| prefs.set_glass_enabled(enabled),
+        ))
+        .child(
+            ui::slider_row(
+                "appearance.glass.opacity",
+                (
+                    f64::from(Glass::MIN_OPACITY),
+                    f64::from(Glass::MAX_OPACITY),
+                    f64::from(Glass::OPACITY_STEP),
+                ),
+                move || f64::from(prefs.glass().opacity),
+                move || nsh_core::t!("format.percent", value = prefs.glass().opacity),
+                move |value| prefs.set_glass_opacity(percent(value)),
+            )
+            .disabled(off),
+        )
+        .child(
+            view()
+                .gap_2()
+                .child(ui::caption(tr("appearance.glass.blur")))
+                .child(
+                    ui::choice(
+                        "appearance.glass.blur",
+                        vec![
+                            option(Blur::None, "appearance.glass.blur.none"),
+                            option(Blur::Soft, "appearance.glass.blur.soft"),
+                            option(Blur::Strong, "appearance.glass.blur.strong"),
+                        ],
+                        move || prefs.glass().blur,
+                        move |blur| prefs.set_glass_blur(blur),
+                    )
+                    .disabled(off),
+                ),
+        )
+        .into_element()
+}
+
+/// A slider's value as a whole percent.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value is rounded and held to 0..=100 first"
+)]
+fn percent(value: f64) -> u8 {
+    value.round().clamp(0.0, 100.0) as u8
+}

@@ -7,6 +7,7 @@
 //! every client of one engine converges on what the engine holds.
 
 mod message;
+mod preferences;
 
 use async_channel::{Receiver, Sender};
 use fluxmail_proto::{
@@ -15,7 +16,10 @@ use fluxmail_proto::{
 };
 use nsh_core::prelude::*;
 
-pub(crate) use message::failure as describe;
+pub(crate) use message::{Message, failure as describe};
+pub(crate) use preferences::{
+    Blur, Glass, Language, Palette, Preferences, ThemeMode, use_preferences,
+};
 
 use crate::backend::{BoxFuture, SharedBackend};
 
@@ -99,8 +103,8 @@ impl Store {
         self,
         display_name: &str,
         address: &str,
-    ) -> Result<(), String> {
-        let address = EmailAddress::parse(address).map_err(message::address_error)?;
+    ) -> Result<(), Message> {
+        let address = EmailAddress::parse(address).map_err(Message::Address)?;
         let account = NewAccount {
             display_name: display_name.trim().to_owned(),
             address,
@@ -109,13 +113,13 @@ impl Store {
     }
 
     /// Asks the engine to remove an account; see [`add_account`](Self::add_account).
-    pub(crate) async fn remove_account(self, id: AccountId) -> Result<(), String> {
+    pub(crate) async fn remove_account(self, id: AccountId) -> Result<(), Message> {
         self.send(Command::RemoveAccount { id }).await
     }
 
-    async fn send(self, command: Command) -> Result<(), String> {
+    async fn send(self, command: Command) -> Result<(), Message> {
         let Some(backend) = self.backend.get() else {
-            return Err(message::NOT_READY.to_owned());
+            return Err(Message::NotReady);
         };
         backend
             .send(command)

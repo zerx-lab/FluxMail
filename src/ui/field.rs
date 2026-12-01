@@ -1,4 +1,5 @@
-//! A labelled text field, and the inline error that goes under a form.
+//! A labelled text field, the visible label of a control, and the inline
+//! error that goes under a form.
 
 use std::rc::Rc;
 
@@ -9,6 +10,15 @@ use super::{
     motion::{FAST_MS, INSTANT_MS, RISE_SM, rise_in},
     tokens::{RING_WIDTH, control_height},
 };
+use crate::i18n::tr;
+
+/// The visible label above a control that has none of its own.
+pub(crate) fn caption(label: impl IntoReactive<SharedString>) -> Text {
+    text(label)
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(move || theme().foreground)
+}
 
 /// A text field with its visible label above it. The field's value lives in
 /// the caller's signal (a controlled input); the caller decides what
@@ -16,19 +26,19 @@ use super::{
 pub(crate) struct TextField {
     label: &'static str,
     value: Signal<String>,
-    placeholder: &'static str,
+    placeholder: Option<&'static str>,
     optional: bool,
     email: bool,
     on_edit: Option<Rc<dyn Fn()>>,
     on_submit: Option<Rc<dyn Fn()>>,
 }
 
-/// A field named `label` that edits `value`.
+/// A field named by the translation of `label` that edits `value`.
 pub(crate) fn text_field(label: &'static str, value: Signal<String>) -> TextField {
     TextField {
         label,
         value,
-        placeholder: "",
+        placeholder: None,
         optional: false,
         email: false,
         on_edit: None,
@@ -37,9 +47,10 @@ pub(crate) fn text_field(label: &'static str, value: Signal<String>) -> TextFiel
 }
 
 impl TextField {
-    /// Shown while the field is empty: an example, never the label.
+    /// Shown while the field is empty: the translation of `placeholder`, an
+    /// example, never the label.
     pub(crate) fn placeholder(mut self, placeholder: &'static str) -> Self {
-        self.placeholder = placeholder;
+        self.placeholder = Some(placeholder);
         self
     }
 
@@ -85,22 +96,22 @@ impl IntoElement for TextField {
             .items_center()
             .gap_2()
             .child(
-                text(label)
+                text(tr(label))
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(move || theme().foreground),
             )
             .when(optional, |caption| {
                 caption.child(
-                    text("Optional")
+                    text(tr("common.optional"))
                         .text_xs()
                         .text_color(move || theme().muted_foreground),
                 )
             });
         let control = input()
-            .label(label)
+            .label(tr(label))
             .value(move || value.get())
-            .placeholder(placeholder)
+            .placeholder(move || placeholder.map(|key| nsh_core::t!(key)).unwrap_or_default())
             .on_change(move |next: &str| {
                 value.set(next.to_owned());
                 if let Some(on_edit) = &on_edit {
@@ -129,11 +140,7 @@ impl IntoElement for TextField {
             .transition_colors()
             .duration(INSTANT_MS)
             .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
-        view()
-            .gap_1()
-            .child(caption)
-            .child(control)
-            .into_element()
+        view().gap_1().child(caption).child(control).into_element()
     }
 }
 

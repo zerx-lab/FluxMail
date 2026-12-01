@@ -1,32 +1,76 @@
 //! What the store tells people when a request fails: sentences for the screen,
 //! not the engine's log lines.
+//!
+//! A [`Message`] is the structured reason, not its text: the page translates
+//! it inside a closure ([`Message::text`]), so a message that stays on screen
+//! follows a change of language.
 
 use fluxmail_proto::{AddressError, Failure, FailureKind};
 
-/// A command sent before the backend opened.
-pub(super) const NOT_READY: &str = "FluxMail is not ready yet.";
-
-pub(super) fn address_error(error: AddressError) -> String {
-    match error {
-        AddressError::Empty => "Enter an email address.",
-        AddressError::Whitespace => "An email address cannot contain spaces.",
-        AddressError::TooLong => "That email address is too long.",
-        AddressError::At => "An email address has exactly one @.",
-        AddressError::EmptyLocalPart => "Add the part before the @.",
-        AddressError::InvalidDomain => "The part after the @ is not a valid domain.",
-    }
-    .to_owned()
+/// Why a request failed, in what the screen needs to word it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Message {
+    /// A command sent before the backend opened.
+    NotReady,
+    /// The address the person typed is not one.
+    Address(AddressError),
+    Conflict,
+    NotFound,
+    /// The engine's own sentence. The engine words its messages in English
+    /// and they cross the protocol as text, so this one is shown as it is
+    /// (made a sentence by [`sentence`]), not translated.
+    Invalid(String),
+    /// The engine's detail, which is English text as well.
+    Unavailable(String),
+    Internal(String),
 }
 
-pub(crate) fn failure(failure: &Failure) -> String {
-    match failure.kind {
-        FailureKind::Conflict => "That address is already added.".to_owned(),
-        FailureKind::NotFound => "That account no longer exists.".to_owned(),
-        FailureKind::InvalidInput => sentence(&failure.message),
-        FailureKind::Unavailable => {
-            format!("FluxMail couldn’t reach its storage: {}.", failure.message)
+impl Message {
+    /// The locale key of the text; every key is in each `locales/` file.
+    fn key(&self) -> &'static str {
+        match self {
+            Self::NotReady => "errors.not_ready",
+            Self::Address(AddressError::Empty) => "errors.address.empty",
+            Self::Address(AddressError::Whitespace) => "errors.address.whitespace",
+            Self::Address(AddressError::TooLong) => "errors.address.too_long",
+            Self::Address(AddressError::At) => "errors.address.at",
+            Self::Address(AddressError::EmptyLocalPart) => "errors.address.empty_local_part",
+            Self::Address(AddressError::InvalidDomain) => "errors.address.invalid_domain",
+            Self::Conflict => "errors.failure.conflict",
+            Self::NotFound => "errors.failure.not_found",
+            Self::Invalid(_) => "errors.failure.invalid",
+            Self::Unavailable(_) => "errors.failure.unavailable",
+            Self::Internal(_) => "errors.failure.internal",
         }
-        FailureKind::Internal => format!("Something went wrong inside FluxMail: {}.", failure.message),
+    }
+
+    /// What the key's `%{detail}` stands for.
+    fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Invalid(detail) | Self::Unavailable(detail) | Self::Internal(detail) => {
+                Some(detail)
+            }
+            _ => None,
+        }
+    }
+
+    /// The text in the language shown. Reading it inside a closure follows a
+    /// change of language.
+    pub(crate) fn text(&self) -> String {
+        match self.detail() {
+            Some(detail) => nsh_core::t!(self.key(), detail = detail),
+            None => nsh_core::t!(self.key()),
+        }
+    }
+}
+
+pub(crate) fn failure(failure: &Failure) -> Message {
+    match failure.kind {
+        FailureKind::Conflict => Message::Conflict,
+        FailureKind::NotFound => Message::NotFound,
+        FailureKind::InvalidInput => Message::Invalid(sentence(&failure.message)),
+        FailureKind::Unavailable => Message::Unavailable(failure.message.clone()),
+        FailureKind::Internal => Message::Internal(failure.message.clone()),
     }
 }
 
@@ -46,6 +90,8 @@ fn sentence(message: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
 
     #[test]
@@ -60,7 +106,70 @@ mod tests {
 
     #[test]
     fn a_duplicate_reads_as_already_added() {
-        let conflict = Failure::new(FailureKind::Conflict, "an account for a@b.co already exists");
-        assert_eq!(failure(&conflict), "That address is already added.");
+        let conflict = Failure::new(
+            FailureKind::Conflict,
+            "an account for a@b.co already exists",
+        );
+        assert_eq!(failure(&conflict), Message::Conflict);
+    }
+
+    #[test]
+    fn an_invalid_input_carries_the_engines_sentence() {
+        let invalid = Failure::new(FailureKind::InvalidInput, "the name is too long");
+        assert_eq!(
+            failure(&invalid),
+            Message::Invalid("The name is too long.".to_owned())
+        );
+    }
+
+    #[test]
+    fn storage_and_internal_failures_carry_the_engines_detail() {
+        let unavailable = Failure::new(FailureKind::Unavailable, "disk is full");
+        assert_eq!(
+            failure(&unavailable),
+            Message::Unavailable("disk is full".to_owned())
+        );
+        let internal = Failure::new(FailureKind::Internal, "lock poisoned");
+        assert_eq!(
+            failure(&internal),
+            Message::Internal("lock poisoned".to_owned())
+        );
+    }
+
+    /// Every message has a text in each language, and the ones with a detail
+    /// say where it goes.
+    #[test]
+    fn every_message_has_a_text_in_each_language() {
+        let messages = [
+            Message::NotReady,
+            Message::Address(AddressError::Empty),
+            Message::Address(AddressError::Whitespace),
+            Message::Address(AddressError::TooLong),
+            Message::Address(AddressError::At),
+            Message::Address(AddressError::EmptyLocalPart),
+            Message::Address(AddressError::InvalidDomain),
+            Message::Conflict,
+            Message::NotFound,
+            Message::Invalid(String::new()),
+            Message::Unavailable(String::new()),
+            Message::Internal(String::new()),
+        ];
+        for (tag, json) in [
+            ("en", include_str!("../../locales/en.json")),
+            ("zh", include_str!("../../locales/zh.json")),
+        ] {
+            let texts: HashMap<String, String> = serde_json::from_str(json).unwrap();
+            for message in &messages {
+                let text = texts
+                    .get(message.key())
+                    .unwrap_or_else(|| panic!("{tag}: no text for {}", message.key()));
+                assert_eq!(
+                    text.contains("%{detail}"),
+                    message.detail().is_some(),
+                    "{tag}: {}",
+                    message.key()
+                );
+            }
+        }
     }
 }

@@ -30,6 +30,20 @@ const WAVE_STEP_MS: f32 = 50.0;
 /// Rows past this one enter together with it, so a long list never waits.
 const WAVE_ROWS: u16 = 10;
 
+/// `style`, its changes (a color, a move) easing over [`FAST_MS`] onto
+/// their rest, or instant where the person asked for less motion
+/// (`reduced`, read once where the control is made).
+pub(crate) fn settle<S: Styled>(style: S, reduced: bool) -> S {
+    if reduced {
+        return style;
+    }
+    let [x1, y1, x2, y2] = SOFT_SETTLE;
+    style
+        .transition()
+        .duration(FAST_MS)
+        .ease_bezier(x1, y1, x2, y2)
+}
+
 /// Rises `distance` points while fading in, over `duration_ms` after
 /// `delay_ms`.
 pub(crate) fn rise_in(distance: f32, duration_ms: f32, delay_ms: f32) -> MotionSpec {

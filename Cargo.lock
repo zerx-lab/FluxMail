@@ -2216,6 +2216,7 @@ dependencies = [
  "fluxmail-engine",
  "fluxmail-proto",
  "fluxmail-store-sqlite",
+ "log",
  "nsh-base",
  "nsh-core",
  "nsh-engine",
@@ -2223,6 +2224,8 @@ dependencies = [
  "nsh-platform-macos",
  "nsh-platform-windows",
  "nsh-testing",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

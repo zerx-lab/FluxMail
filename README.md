@@ -28,31 +28,23 @@ Windows. Install the backend's development libraries before building.
 The `nsh` commands build the app's runners from the NSH crates `Cargo.toml` depends on: crates.io's at the version of
 the `nsh` you run (keep the `nsh-*` dependencies at that version when you upgrade `nsh`), or an NSH checkout's by path.
 
-## A title bar of your own
+## Title bar, theme, languages and window glass
 
-The window keeps the system's title bar. To draw your own in its place (the window's background up to its top edge,
-your controls beside the window's), hide the system's and lay out a `title_bar()` row at the top: it moves the window
-and keeps its content clear of the window controls where it meets them, so a bar over each pane of a split view only
-steps aside on the pane at the window's edge.
+On the desktops the window hides the system's title bar and the app draws its own (`src/ui/titlebar.rs`, on
+`nsh_base`'s `title_bar()`): the system keeps drawing its window buttons over it (macOS's traffic lights, Windows 11's
+caption buttons, GTK's window controls), and the bar keeps its content clear of them and drags the window.
 
-```rust
-use nsh_base::title_bar;
-use nsh_core::{desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes}, prelude::*};
+- **Theme**: `theme.json` (shadcn `cssVars`, named by `nsh.json` `"theme"`) is the base; each file in `themes/`
+  overrides a few tokens of it (an accent palette). The appearance page picks light / dark / system and the palette.
+- **Languages**: every user-facing string is a key in `locales/en.json` and `locales/zh.json` (Simplified Chinese,
+  the fallback of every `zh-*` system language); both files hold the same keys. A new language is a new file there and
+  an entry in `LOCALES` in `src/i18n.rs` (`cargo run` and the Rust tests load translations from it; `nsh run` reads
+  `locales/` itself).
+- **Window glass** (macOS, Windows 11): the window turns transparent over the system's material; the appearance page
+  sets the app background's opacity and the blur (none, soft: macOS window background / Mica, strong: popover /
+  Acrylic). Linux, mobile and the web keep an opaque window.
 
-app_window()
-    .id("main")
-    .attributes(WindowAttributes {
-        title_bar: Some(TitleBarOptions { style: TitleBarStyle::Hidden, ..Default::default() }),
-        ..Default::default()
-    })
-    .content(|| {
-        view().flex_1().child(
-            title_bar().h(px(44.0)).child(view().px_3().child(text("FluxMail"))),
-        )
-    })
-```
-
-Its own padding goes on a view inside it; see [TitleBar](https://nsh.dev/elements/title-bar).
+The person's choices are saved on the device in NSH storage (`fluxmail.preferences`), not in the mail engine.
 
 ## Adding a TSX entry
 

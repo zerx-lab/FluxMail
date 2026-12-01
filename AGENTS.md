@@ -5,7 +5,7 @@
 FluxMail:全平台邮件客户端(PC: macOS/Windows/Linux;Android;Web),基于 NSH 0.7.2(Native Shell,Rust 模式)。
 核心目标:**邮件引擎与 UI 解耦**。UI 只说协议(`fluxmail-proto` 的 Query/Command/Event),不认识引擎实现与传输。
 
-当前状态:Cargo workspace 已分层;本地链路可用(账户增删,SQLite 持久化,账户页)。尚无 IMAP/SMTP 同步;Web 与云端未实现,`wasm32` 构建会被 `src/backend` 的 `compile_error!` 明确拒绝。
+当前状态:Cargo workspace 已分层;本地链路可用(账户增删,SQLite 持久化,账户页)。UI 基础:桌面自绘标题栏、主题分层(`theme.json` + `themes/` 强调色)、i18n(`locales/en.json`、`zh.json`)、窗口玻璃(macOS / Windows 11),由外观页设置、存本机(见 `DESIGN.md` 第 6–7 节)。尚无 IMAP/SMTP 同步;Web 与云端未实现,`wasm32` 构建会被 `src/backend` 的 `compile_error!` 明确拒绝。
 
 ## Architecture & Data Flow
 

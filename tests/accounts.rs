@@ -7,7 +7,8 @@
 
 use std::{fs, path::Path, time::Duration};
 
-use nsh_engine::{EngineConfig, Root};
+use nsh_core::platform::{Languages, Locale};
+use nsh_engine::EngineConfig;
 use nsh_testing::{DialogAnswer, Headless};
 use tempfile::tempdir;
 
@@ -19,7 +20,7 @@ const EMPTY: &str = "No accounts yet";
 const GONE: Duration = Duration::from_secs(5);
 
 fn start(data_dir: &Path) -> Headless {
-    let mut config = EngineConfig::new(Root::of::<nsh_app_fluxmail::App>());
+    let mut config = EngineConfig::new(nsh_app_fluxmail::root());
     config.data_dir = Some(data_dir.to_owned());
     Headless::start(config).unwrap()
 }
@@ -199,5 +200,30 @@ fn storage_that_cannot_open_is_reported_and_retrying_recovers() {
     app.press("role:button[Try again]").unwrap();
 
     app.wait_for(EMPTY).unwrap();
-    app.wait_for_gone("Couldn’t open your accounts", GONE).unwrap();
+    app.wait_for_gone("Couldn’t open your accounts", GONE)
+        .unwrap();
+}
+
+#[test]
+fn the_page_follows_the_language_while_an_error_shows() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    app.wait_for(EMPTY).unwrap();
+    submit(&mut app, "", "grace.example.org");
+    app.wait_for("An email address has exactly one @.").unwrap();
+
+    // The system's language changes to Simplified Chinese (`zh-Hans-CN`, as
+    // Apple platforms report it; the app has `zh`).
+    app.set_environment("setLocale(zh-Hans-CN)", |environment| {
+        environment.locale = Locale::parse("zh-Hans-CN").unwrap();
+        environment.locale_settings.languages = Languages::parse(["zh-Hans-CN"]).unwrap();
+    })
+    .unwrap();
+
+    app.wait_for("电子邮件地址必须恰好包含一个 @。").unwrap();
+    app.wait_for("还没有账户").unwrap();
+    app.wait_for("label:电子邮件地址").unwrap();
+    app.wait_for("role:button[添加]").unwrap();
+    assert!(!app.screen().shows("An email address has exactly one @."));
+    assert!(!app.screen().shows(EMPTY));
 }

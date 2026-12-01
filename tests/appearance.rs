@@ -1,0 +1,189 @@
+// Marks the whole file as test code, so clippy's test allowances
+// (clippy.toml) also cover helpers that are not `#[test]` functions.
+#![cfg(test)]
+
+//! The appearance page, driven as a user drives it: theme, accent,
+//! language and window glass, applied at once and kept across restarts.
+//! Each test owns a data directory; nothing is shared.
+
+use std::{path::Path, time::Duration};
+
+use nsh_core::{
+    Command,
+    desktop::{Backdrop, DesktopCommand, WindowAttributes},
+    platform::{Idiom, Os},
+};
+use nsh_engine::EngineConfig;
+use nsh_testing::{Headless, Screen};
+use tempfile::tempdir;
+
+// The app header (desktops, web) and the system header (iOS, Android)
+// each carry the action; headless lays out both.
+const OPEN: &str = "role:button[Appearance] >> nth=0";
+const GLASS: &str = "role:switch[Glass effect]";
+// nsh_base's slider has the `adjustable` role (a slider, as screen readers say).
+const OPACITY: &str = "role:adjustable[Background opacity]";
+const GONE: Duration = Duration::from_secs(5);
+
+fn config(data_dir: &Path) -> EngineConfig {
+    let mut config = EngineConfig::new(nsh_app_fluxmail::root());
+    config.data_dir = Some(data_dir.to_owned());
+    config
+}
+
+/// The app on a phone (the headless default), its appearance page open.
+fn open(data_dir: &Path) -> Headless {
+    let mut app = Headless::start(config(data_dir)).unwrap();
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for("Theme").unwrap();
+    app
+}
+
+/// The app on a desktop of `os`, its appearance page open.
+fn open_on(os: Os, data_dir: &Path) -> Headless {
+    let mut config = config(data_dir);
+    config.environment.os = os;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for("Theme").unwrap();
+    app
+}
+
+/// The main window's attributes as the app set them so far: those it opened
+/// with, and each change after, in order.
+fn window_attributes(screen: &Screen) -> WindowAttributes {
+    let mut attributes = WindowAttributes::default();
+    for (_, command) in screen.commands() {
+        let Command::Desktop(desktop) = command else {
+            continue;
+        };
+        match desktop.as_ref() {
+            DesktopCommand::OpenWindow(open) if open.options.id == "main" => {
+                attributes.merge(&open.options.attributes);
+            }
+            DesktopCommand::SetAttributes(set) => attributes.merge(set),
+            _ => {}
+        }
+    }
+    attributes
+}
+
+/// Waits until the window's attributes satisfy `done`.
+fn wait_for_window(app: &mut Headless, what: &str, done: impl Fn(&WindowAttributes) -> bool) {
+    app.wait_until(what, GONE, |screen| done(&window_attributes(screen)))
+        .unwrap();
+}
+
+#[test]
+fn the_page_opens_from_the_header_and_back_closes_it() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    assert!(app.screen().shows("Accent color"));
+    assert!(app.screen().shows("Language"));
+
+    app.press("role:button[Back]").unwrap();
+
+    app.wait_for_gone("Accent color", GONE).unwrap();
+    app.wait_for("Accounts").unwrap();
+}
+
+#[test]
+fn choosing_chinese_translates_the_app_and_survives_a_restart() {
+    let dir = tempdir().unwrap();
+    {
+        let mut app = open(dir.path());
+        // Both the theme and the language offer "System": the group says which.
+        let system_language = "role:radiogroup[Language] >> role:radio[System]";
+        assert!(app.screen().selected(system_language).unwrap());
+
+        app.press("role:radio[简体中文]").unwrap();
+
+        app.wait_for("外观").unwrap();
+        app.wait_for("强调色").unwrap();
+        assert!(app.screen().selected("role:radio[简体中文]").unwrap());
+    }
+
+    let mut app = Headless::start(config(dir.path())).unwrap();
+    app.wait_for("账户").unwrap();
+    assert!(!app.screen().shows("Accounts"));
+}
+
+#[test]
+fn theme_and_accent_choices_are_kept_across_a_restart() {
+    let dir = tempdir().unwrap();
+    {
+        let mut app = open(dir.path());
+        app.press("role:radio[Dark]").unwrap();
+        app.press("role:radio[Violet]").unwrap();
+        assert!(app.screen().selected("role:radio[Dark]").unwrap());
+        assert!(app.screen().selected("role:radio[Violet]").unwrap());
+        assert!(!app.screen().selected("role:radio[Neutral]").unwrap());
+    }
+
+    let app = open(dir.path());
+    assert!(app.screen().selected("role:radio[Dark]").unwrap());
+    assert!(app.screen().selected("role:radio[Violet]").unwrap());
+}
+
+#[test]
+fn glass_is_offered_on_macos_and_turning_it_off_makes_the_window_opaque() {
+    let dir = tempdir().unwrap();
+    let mut app = open_on(Os::MacOs, dir.path());
+    let attributes = window_attributes(app.screen());
+    assert_eq!(attributes.transparent, Some(true));
+    assert_eq!(attributes.backdrop, Some(Backdrop::Window));
+    assert!(app.screen().enabled(OPACITY).unwrap());
+
+    app.press(GLASS).unwrap();
+
+    wait_for_window(&mut app, "an opaque window", |a| {
+        a.transparent == Some(false)
+    });
+    assert_eq!(
+        window_attributes(app.screen()).backdrop,
+        Some(Backdrop::None)
+    );
+    assert!(!app.screen().enabled(OPACITY).unwrap());
+    assert!(!app.screen().enabled("role:radio[Strong]").unwrap());
+}
+
+#[test]
+fn a_stronger_blur_picks_the_stronger_material_on_windows() {
+    let dir = tempdir().unwrap();
+    let mut app = open_on(Os::Windows, dir.path());
+
+    app.press("role:radio[Strong]").unwrap();
+
+    wait_for_window(&mut app, "acrylic", |a| {
+        a.backdrop == Some(Backdrop::Popover)
+    });
+    app.press("role:radio[None]").unwrap();
+    wait_for_window(&mut app, "no material", |a| {
+        a.backdrop == Some(Backdrop::None)
+    });
+    // Still see-through: no blur is not no glass.
+    assert_eq!(window_attributes(app.screen()).transparent, Some(true));
+}
+
+#[test]
+fn glass_is_not_offered_where_the_platform_has_none() {
+    // A desktop without a material: the window is opaque.
+    let dir = tempdir().unwrap();
+    let app = open_on(Os::Linux, dir.path());
+    assert!(
+        app.screen()
+            .shows("Window glass needs macOS or Windows 11.")
+    );
+    assert_eq!(app.screen().count(GLASS).unwrap(), 0);
+    assert_eq!(window_attributes(app.screen()).transparent, Some(false));
+    // A phone has one surface and no window to make see-through.
+    let dir = tempdir().unwrap();
+    let app = open(dir.path());
+    assert!(
+        app.screen()
+            .shows("Window glass needs macOS or Windows 11.")
+    );
+}

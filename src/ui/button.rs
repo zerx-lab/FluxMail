@@ -5,7 +5,7 @@ use nsh_core::prelude::*;
 
 use super::{
     motion::{FAST_MS, PRESS_SCALE, SOFT_SETTLE},
-    tokens::{RING_WIDTH, control_height},
+    tokens::{DISABLED_OPACITY, RING_WIDTH, control_height},
 };
 
 /// What a button means, which decides how it looks.
@@ -18,6 +18,8 @@ pub(crate) enum Variant {
     /// An action that destroys something: destructive text over a tint that
     /// strengthens from rest to hover to press.
     Danger,
+    /// A quiet action in a header or toolbar: no boundary until hovered.
+    Ghost,
 }
 
 /// A button labelled `label`. The caller adds what it does (`on_press`),
@@ -30,7 +32,7 @@ pub(crate) fn button(variant: Variant, label: impl IntoReactive<SharedString>) -
         .font_weight(FontWeight::MEDIUM)
         .text_color(move || match variant {
             Variant::Primary => theme().primary_foreground,
-            Variant::Outline => theme().foreground,
+            Variant::Outline | Variant::Ghost => theme().foreground,
             Variant::Danger => theme().destructive,
         });
     let button = base_button()
@@ -41,7 +43,7 @@ pub(crate) fn button(variant: Variant, label: impl IntoReactive<SharedString>) -
         .px_4()
         .rounded(move || theme().radius)
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
-        .disabled_style(|s| s.opacity(0.5))
+        .disabled_style(|s| s.opacity(DISABLED_OPACITY))
         .child(label);
     let button = match variant {
         Variant::Primary => button
@@ -57,14 +59,17 @@ pub(crate) fn button(variant: Variant, label: impl IntoReactive<SharedString>) -
             .bg(move || theme().destructive.opacity(0.1))
             .hover(|s| s.bg(move || theme().destructive.opacity(0.2)))
             .active(|s| s.bg(move || theme().destructive.opacity(0.4))),
+        Variant::Ghost => button
+            .px_3()
+            .hover(|s| s.bg(move || theme().accent))
+            .active(|s| s.bg(move || theme().accent.opacity(0.7))),
     };
     let reduced = reduce_motion();
-    button
-        .when(!reduced, |button| {
-            button
-                .transition()
-                .duration(FAST_MS)
-                .ease_bezier(x1, y1, x2, y2)
-                .active(|s| s.scale(PRESS_SCALE))
-        })
+    button.when(!reduced, |button| {
+        button
+            .transition()
+            .duration(FAST_MS)
+            .ease_bezier(x1, y1, x2, y2)
+            .active(|s| s.scale(PRESS_SCALE))
+    })
 }
