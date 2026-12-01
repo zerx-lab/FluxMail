@@ -1,0 +1,866 @@
+//! The connector and its sessions against scripted servers on loopback.
+
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use fluxmail_engine::{
+    Credential, Login, PopConnector, PopEntry, PopFeatures, PopSession, RemoteError,
+    RemoteErrorKind, sasl,
+};
+use fluxmail_proto::{Endpoint, Security};
+use rustls::RootCertStore;
+
+use crate::Pop3Connector;
+use crate::fake::{FakeServer, Step, Transport, self_signed};
+use crate::transport::Link;
+use crate::wire::Conn;
+
+const USER: &str = "ada@example.com";
+const PASSWORD: &str = "hunter2";
+const READY: &str = "+OK POP3 ready\r\n";
+/// What a server with everything announces after sign-in.
+const FULL: &str = "UIDL\r\nTOP\r\nPIPELINING\r\n";
+
+fn send(text: impl Into<String>) -> Step {
+    Step::Send(text.into())
+}
+
+fn expect(line: impl Into<String>) -> Step {
+    Step::Expect(line.into())
+}
+
+/// The client sends `command`, the server answers `reply`.
+fn talk(command: &str, reply: &str) -> Vec<Step> {
+    vec![expect(command), send(reply)]
+}
+
+fn join(parts: Vec<Vec<Step>>) -> Vec<Step> {
+    parts.into_iter().flatten().collect()
+}
+
+/// A `CAPA` exchange announcing `body`.
+fn capa(body: &str) -> Vec<Step> {
+    talk("CAPA", &format!("+OK capabilities\r\n{body}.\r\n"))
+}
+
+fn user_pass() -> Vec<Step> {
+    join(vec![
+        talk(&format!("USER {USER}"), "+OK\r\n"),
+        talk(&format!("PASS {PASSWORD}"), "+OK logged in\r\n"),
+    ])
+}
+
+/// From the greeting through sign-in by `USER`/`PASS`; the server announces
+/// `after` once signed in.
+fn ready(after: &str) -> Vec<Step> {
+    join(vec![
+        vec![send(READY)],
+        capa("USER\r\n"),
+        user_pass(),
+        capa(after),
+    ])
+}
+
+fn endpoint(port: u16, security: Security) -> Endpoint {
+    Endpoint {
+        host: "localhost".to_owned(),
+        port,
+        security,
+    }
+}
+
+fn password_login() -> Login<'static> {
+    Login {
+        username: USER,
+        credential: Credential::Password(PASSWORD),
+    }
+}
+
+fn bearer_login(token: &str) -> Login<'_> {
+    Login {
+        username: USER,
+        credential: Credential::Bearer(token),
+    }
+}
+
+/// Starts an implicit-TLS server with the script `steps` makes of its port
+/// and connects to it.
+fn connect_with(
+    steps: impl FnOnce(u16) -> Vec<Step>,
+    login: &Login<'_>,
+) -> (FakeServer, Result<Box<dyn PopSession>, RemoteError>) {
+    let (roots, config) = self_signed("localhost");
+    let server = FakeServer::start(Transport::ImplicitTls(config), steps);
+    let result =
+        Pop3Connector::with_roots(roots).connect(&endpoint(server.port(), Security::Tls), login);
+    (server, result)
+}
+
+/// A session signed in by password on a server that follows `steps`.
+fn session_with(steps: Vec<Step>) -> (FakeServer, Box<dyn PopSession>) {
+    let (server, result) = connect_with(|_| steps, &password_login());
+    (server, result.unwrap())
+}
+
+fn failure<T>(result: Result<T, RemoteError>) -> RemoteError {
+    match result {
+        Ok(_) => panic!("expected an error"),
+        Err(error) => error,
+    }
+}
+
+fn b64(bytes: &[u8]) -> String {
+    BASE64.encode(bytes)
+}
+
+// -- connecting ---------------------------------------------------------
+
+#[test]
+fn implicit_tls_signs_in_with_user_and_pass_and_reports_features() {
+    let mut steps = ready(FULL);
+    steps.extend(talk("QUIT", "+OK bye\r\n"));
+    let (server, mut session) = session_with(steps);
+    assert_eq!(
+        session.features(),
+        PopFeatures {
+            pipelining: true,
+            top: true,
+            uidl: true
+        }
+    );
+    session.quit().unwrap();
+    assert_eq!(
+        server.finish(),
+        [
+            "CAPA",
+            "USER ada@example.com",
+            "PASS hunter2",
+            "CAPA",
+            "QUIT"
+        ]
+    );
+}
+
+#[test]
+fn features_follow_what_the_server_announces_after_sign_in() {
+    let (server, session) = session_with(ready("UIDL\r\n"));
+    assert_eq!(
+        session.features(),
+        PopFeatures {
+            pipelining: false,
+            top: false,
+            uidl: true
+        }
+    );
+    drop(session);
+    server.finish();
+}
+
+#[test]
+fn stls_upgrades_before_any_credential_is_sent() {
+    let (roots, config) = self_signed("localhost");
+    let steps = join(vec![
+        vec![send(READY)],
+        talk("STLS", "+OK begin TLS negotiation\r\n"),
+        vec![Step::Upgrade],
+        capa("USER\r\n"),
+        user_pass(),
+        capa(FULL),
+    ]);
+    let server = FakeServer::start(Transport::StartTls(config), |_| steps);
+    let session = Pop3Connector::with_roots(roots)
+        .connect(
+            &endpoint(server.port(), Security::StartTls),
+            &password_login(),
+        )
+        .unwrap();
+    assert!(session.features().pipelining);
+    drop(session);
+    assert_eq!(
+        server.finish(),
+        [
+            "STLS",
+            "CAPA",
+            "USER ada@example.com",
+            "PASS hunter2",
+            "CAPA"
+        ]
+    );
+}
+
+#[test]
+fn a_server_without_stls_is_refused_and_no_credential_is_sent() {
+    let steps = join(vec![
+        vec![send(READY)],
+        talk("STLS", "-ERR command not available\r\n"),
+        vec![Step::Drain],
+    ]);
+    let server = FakeServer::start(Transport::Plain, |_| steps);
+    let error = failure(Pop3Connector::with_roots(RootCertStore::empty()).connect(
+        &endpoint(server.port(), Security::StartTls),
+        &password_login(),
+    ));
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(error.message.contains("STLS"), "{}", error.message);
+    assert_eq!(server.finish(), ["STLS"]);
+}
+
+#[test]
+fn untrusted_certificates_and_wrong_names_are_refused() {
+    let (_, config) = self_signed("localhost");
+    let (other_roots, _) = self_signed("mail.example.com");
+    for connector in [Pop3Connector::new(), Pop3Connector::with_roots(other_roots)] {
+        let server = FakeServer::start(Transport::ImplicitTls(Arc::clone(&config)), |_| {
+            vec![send(READY)]
+        });
+        let error =
+            failure(connector.connect(&endpoint(server.port(), Security::Tls), &password_login()));
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+        // The server's handshake fails too; its thread ends with that.
+        drop(server);
+    }
+}
+
+#[test]
+fn a_silent_server_times_out() {
+    let (roots, config) = self_signed("localhost");
+    let server = FakeServer::start(Transport::ImplicitTls(config), |_| vec![Step::Drain]);
+    let connector = Pop3Connector::with_roots(roots)
+        .with_timeouts(Duration::from_secs(5), Duration::from_millis(200));
+    let error =
+        failure(connector.connect(&endpoint(server.port(), Security::Tls), &password_login()));
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert!(error.message.contains("timed out"), "{}", error.message);
+    server.finish();
+}
+
+// -- signing in ---------------------------------------------------------
+
+#[test]
+fn plain_is_used_when_the_server_offers_it() {
+    let steps = join(vec![
+        vec![send(READY)],
+        capa("USER\r\nSASL PLAIN\r\n"),
+        talk("AUTH PLAIN", "+ \r\n"),
+        talk(&b64(&sasl::plain("", USER, PASSWORD)), "+OK welcome\r\n"),
+        capa("UIDL\r\n"),
+    ]);
+    let (server, session) = session_with(steps);
+    drop(session);
+    assert_eq!(server.finish().first().map(String::as_str), Some("CAPA"));
+}
+
+#[test]
+fn xoauth2_signs_in_with_a_token() {
+    let token = "ya29.token";
+    let steps = join(vec![
+        vec![send(READY)],
+        capa("SASL PLAIN XOAUTH2 OAUTHBEARER\r\n"),
+        talk("AUTH XOAUTH2", "+ \r\n"),
+        talk(&b64(&sasl::xoauth2(USER, token)), "+OK welcome\r\n"),
+        capa(FULL),
+    ]);
+    let (server, result) = connect_with(|_| steps, &bearer_login(token));
+    drop(result.unwrap());
+    server.finish();
+}
+
+#[test]
+fn oauthbearer_names_the_host_and_port() {
+    let token = "token";
+    let (server, result) = connect_with(
+        |port| {
+            join(vec![
+                vec![send(READY)],
+                capa("SASL OAUTHBEARER\r\n"),
+                talk("AUTH OAUTHBEARER", "+ \r\n"),
+                talk(
+                    &b64(&sasl::oauthbearer(USER, "localhost", port, token)),
+                    "+OK welcome\r\n",
+                ),
+                capa(FULL),
+            ])
+        },
+        &bearer_login(token),
+    );
+    drop(result.unwrap());
+    server.finish();
+}
+
+#[test]
+fn a_failed_token_is_acknowledged_and_rejected_with_the_servers_explanation() {
+    let token = "stale";
+    let steps = join(vec![
+        vec![send(READY)],
+        capa("SASL XOAUTH2\r\n"),
+        talk("AUTH XOAUTH2", "+ \r\n"),
+        talk(
+            &b64(&sasl::xoauth2(USER, token)),
+            &format!("+ {}\r\n", b64(br#"{"status":"401"}"#)),
+        ),
+        // XOAUTH2: an empty line acknowledges the error before `-ERR`.
+        talk("", "-ERR [AUTH] token expired\r\n"),
+        vec![expect("QUIT")],
+    ]);
+    let (server, result) = connect_with(|_| steps, &bearer_login(token));
+    let error = failure(result);
+    assert_eq!(error.kind, RemoteErrorKind::Rejected);
+    assert!(
+        error.message.contains(r#"{"status":"401"}"#),
+        "{}",
+        error.message
+    );
+    server.finish();
+}
+
+#[test]
+fn a_token_needs_an_oauth_mechanism() {
+    let steps = join(vec![
+        vec![send(READY)],
+        capa("USER\r\nSASL PLAIN\r\n"),
+        vec![expect("QUIT")],
+    ]);
+    let (server, result) = connect_with(|_| steps, &bearer_login("token"));
+    assert_eq!(failure(result).kind, RemoteErrorKind::Protocol);
+    server.finish();
+}
+
+#[test]
+fn apop_answers_the_greeting_timestamp_when_user_is_not_offered() {
+    // The example of RFC 1939 section 7.
+    let steps = join(vec![
+        vec![send(
+            "+OK POP3 server ready <1896.697170952@dbc.mtview.ca.us>\r\n",
+        )],
+        capa("TOP\r\n"),
+        talk(
+            "APOP mrose c4c9334bac560ecc979e58001b3e22fb",
+            "+OK maildrop has 1 message\r\n",
+        ),
+        capa(FULL),
+    ]);
+    let login = Login {
+        username: "mrose",
+        credential: Credential::Password("tanstaaf"),
+    };
+    let (server, result) = connect_with(|_| steps, &login);
+    drop(result.unwrap());
+    server.finish();
+}
+
+#[test]
+fn a_server_without_capa_gets_user_and_pass_and_a_uidl_probe() {
+    let steps = join(vec![
+        vec![send(READY)],
+        talk("CAPA", "-ERR unknown command\r\n"),
+        user_pass(),
+        talk("CAPA", "-ERR unknown command\r\n"),
+        talk("UIDL", "+OK\r\n1 abc\r\n.\r\n"),
+    ]);
+    let (server, session) = session_with(steps);
+    assert_eq!(
+        session.features(),
+        PopFeatures {
+            pipelining: false,
+            top: false,
+            uidl: true
+        }
+    );
+    drop(session);
+    server.finish();
+}
+
+#[test]
+fn refusals_map_to_the_kind_that_says_what_helps() {
+    let cases = [
+        (
+            "-ERR [AUTH] invalid password\r\n",
+            RemoteErrorKind::Rejected,
+        ),
+        ("-ERR sorry\r\n", RemoteErrorKind::Rejected),
+        (
+            "-ERR [IN-USE] mailbox locked\r\n",
+            RemoteErrorKind::Unreachable,
+        ),
+        (
+            "-ERR [SYS/TEMP] try later\r\n",
+            RemoteErrorKind::Unreachable,
+        ),
+        ("-ERR [SYS/PERM] broken\r\n", RemoteErrorKind::Protocol),
+    ];
+    for (reply, kind) in cases {
+        let steps = join(vec![
+            vec![send(READY)],
+            capa("USER\r\n"),
+            talk(&format!("USER {USER}"), "+OK\r\n"),
+            talk(&format!("PASS {PASSWORD}"), reply),
+            vec![expect("QUIT")],
+        ]);
+        let (server, result) = connect_with(|_| steps, &password_login());
+        assert_eq!(failure(result).kind, kind, "{reply}");
+        server.finish();
+    }
+}
+
+#[test]
+fn a_password_with_a_line_break_is_never_sent() {
+    let steps = join(vec![
+        vec![send(READY)],
+        capa("USER\r\n"),
+        vec![expect("QUIT")],
+    ]);
+    let login = Login {
+        username: USER,
+        credential: Credential::Password("pw\r\nDELE 1"),
+    };
+    let (server, result) = connect_with(|_| steps, &login);
+    assert_eq!(failure(result).kind, RemoteErrorKind::Rejected);
+    server.finish();
+}
+
+#[test]
+fn a_server_without_uidl_is_refused_after_sign_in() {
+    let steps = join(vec![
+        vec![send(READY)],
+        capa("USER\r\n"),
+        user_pass(),
+        capa("TOP\r\nPIPELINING\r\n"),
+        vec![expect("QUIT")],
+    ]);
+    let (server, result) = connect_with(|_| steps, &password_login());
+    let error = failure(result);
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(error.message.contains("UIDL"), "{}", error.message);
+    server.finish();
+}
+
+#[test]
+fn a_server_without_capa_and_without_uidl_is_refused_too() {
+    let steps = join(vec![
+        vec![send(READY)],
+        talk("CAPA", "-ERR\r\n"),
+        user_pass(),
+        talk("CAPA", "-ERR\r\n"),
+        talk("UIDL", "-ERR command not implemented\r\n"),
+        vec![expect("QUIT")],
+    ]);
+    let (server, result) = connect_with(|_| steps, &password_login());
+    let error = failure(result);
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(error.message.contains("UIDL"), "{}", error.message);
+    server.finish();
+}
+
+// -- listing ------------------------------------------------------------
+
+fn entry(number: u32, uid: &str, size: u32) -> PopEntry {
+    PopEntry {
+        number,
+        uid: uid.to_owned(),
+        size,
+    }
+}
+
+#[test]
+fn list_merges_uidl_and_list_after_one_pipelined_write() {
+    let mut steps = ready(FULL);
+    // Both commands arrive before either answer goes out.
+    steps.extend([
+        expect("UIDL"),
+        expect("LIST"),
+        send("+OK\r\n1 aaa\r\n2 bbb\r\n.\r\n+OK 2 messages\r\n1 100\r\n2 2048\r\n.\r\n"),
+    ]);
+    let (server, mut session) = session_with(steps);
+    assert_eq!(
+        session.list().unwrap(),
+        [entry(1, "aaa", 100), entry(2, "bbb", 2048)]
+    );
+    drop(session);
+    server.finish();
+}
+
+#[test]
+fn list_without_pipelining_asks_one_command_at_a_time() {
+    let mut steps = ready("UIDL\r\n");
+    steps.extend(talk("UIDL", "+OK\r\n1 aaa\r\n.\r\n"));
+    steps.extend(talk("LIST", "+OK\r\n1 7\r\n.\r\n"));
+    let (server, mut session) = session_with(steps);
+    assert_eq!(session.list().unwrap(), [entry(1, "aaa", 7)]);
+    drop(session);
+    server.finish();
+}
+
+#[test]
+fn an_empty_inbox_lists_nothing() {
+    let mut steps = ready(FULL);
+    steps.extend([
+        expect("UIDL"),
+        expect("LIST"),
+        send("+OK\r\n.\r\n+OK 0 messages\r\n.\r\n"),
+    ]);
+    let (server, mut session) = session_with(steps);
+    assert!(session.list().unwrap().is_empty());
+    drop(session);
+    server.finish();
+}
+
+#[test]
+fn answers_that_disagree_are_a_protocol_error_and_the_session_lives_on() {
+    let mut steps = ready(FULL);
+    steps.extend([
+        expect("UIDL"),
+        expect("LIST"),
+        send("+OK\r\n1 aaa\r\n2 bbb\r\n.\r\n+OK\r\n1 100\r\n.\r\n"),
+    ]);
+    steps.extend(talk("QUIT", "+OK\r\n"));
+    let (server, mut session) = session_with(steps);
+    assert_eq!(session.list().unwrap_err().kind, RemoteErrorKind::Protocol);
+    session.quit().unwrap();
+    server.finish();
+}
+
+#[test]
+fn a_refused_uidl_still_reads_the_pipelined_list_answer() {
+    let mut steps = ready(FULL);
+    steps.extend([
+        expect("UIDL"),
+        expect("LIST"),
+        send("-ERR mailbox busy\r\n+OK\r\n1 100\r\n.\r\n"),
+    ]);
+    // If LIST's answer were left unread, QUIT's reply would be taken for
+    // it, and the next call would fail.
+    steps.extend(talk("QUIT", "+OK\r\n"));
+    let (server, mut session) = session_with(steps);
+    assert_eq!(session.list().unwrap_err().kind, RemoteErrorKind::Protocol);
+    session.quit().unwrap();
+    server.finish();
+}
+
+// -- headers ------------------------------------------------------------
+
+#[test]
+fn headers_are_pipelined_and_unstuffed() {
+    let mut steps = ready(FULL);
+    steps.extend([
+        expect("TOP 1 0"),
+        expect("TOP 2 0"),
+        expect("TOP 5 0"),
+        send(concat!(
+            "+OK\r\nSubject: one\r\n\r\n.\r\n",
+            "+OK\r\nSubject: two\r\nX-Dots: ..\r\n..hidden\r\n\r\n.\r\n",
+            "+OK\r\n\r\n.\r\n",
+        )),
+    ]);
+    let (server, mut session) = session_with(steps);
+    assert_eq!(
+        session.headers(&[1, 2, 5]).unwrap(),
+        [
+            (1, b"Subject: one\r\n\r\n".to_vec()),
+            (2, b"Subject: two\r\nX-Dots: ..\r\n.hidden\r\n\r\n".to_vec()),
+            (5, b"\r\n".to_vec()),
+        ]
+    );
+    drop(session);
+    server.finish();
+}
+
+#[test]
+fn headers_go_out_in_windows_so_a_large_batch_cannot_deadlock() {
+    let numbers: Vec<u32> = (1..=130).collect();
+    let mut steps = ready(FULL);
+    for window in numbers.chunks(128) {
+        steps.extend(
+            window
+                .iter()
+                .map(|number| expect(format!("TOP {number} 0"))),
+        );
+        let answers: String = window
+            .iter()
+            .map(|number| format!("+OK\r\nSubject: {number}\r\n\r\n.\r\n"))
+            .collect();
+        steps.push(send(answers));
+    }
+    let (server, mut session) = session_with(steps);
+    let headers = session.headers(&numbers).unwrap();
+    assert_eq!(headers.len(), 130);
+    for (number, header) in headers {
+        assert_eq!(header, format!("Subject: {number}\r\n\r\n").into_bytes());
+    }
+    drop(session);
+    server.finish();
+}
+
+#[test]
+fn a_refused_top_drains_the_batch_and_keeps_the_session() {
+    let mut steps = ready(FULL);
+    steps.extend([
+        expect("TOP 1 0"),
+        expect("TOP 2 0"),
+        expect("TOP 3 0"),
+        send("+OK\r\nA: 1\r\n\r\n.\r\n-ERR no such message\r\n+OK\r\nC: 3\r\n\r\n.\r\n"),
+    ]);
+    steps.extend(talk("QUIT", "+OK\r\n"));
+    let (server, mut session) = session_with(steps);
+    let error = session.headers(&[1, 2, 3]).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(
+        error.message.contains("no such message"),
+        "{}",
+        error.message
+    );
+    session.quit().unwrap();
+    server.finish();
+}
+
+#[test]
+fn headers_need_top_and_send_nothing_without_it() {
+    let mut steps = ready("UIDL\r\n");
+    steps.push(Step::Drain);
+    let (server, mut session) = session_with(steps);
+    assert_eq!(
+        session.headers(&[1]).unwrap_err().kind,
+        RemoteErrorKind::Protocol
+    );
+    drop(session);
+    // Sign-in only: the refused call never reached the wire.
+    assert_eq!(server.finish().len(), 4);
+}
+
+// -- retrieving ---------------------------------------------------------
+
+#[test]
+fn retrieve_removes_dot_stuffing_and_the_terminator() {
+    let mut steps = ready(FULL);
+    // A body line that is a lone `.` goes out as `..`, a line of two dots
+    // as `...`; only the unstuffed lone dot at the end ends the answer.
+    steps.extend(talk(
+        "RETR 3",
+        "+OK 41 octets\r\nSubject: x\r\n\r\n..dot\r\n...\r\n..\r\n.\r\n",
+    ));
+    let (server, mut session) = session_with(steps);
+    assert_eq!(
+        session.retrieve(3).unwrap(),
+        b"Subject: x\r\n\r\n.dot\r\n..\r\n.\r\n"
+    );
+    drop(session);
+    server.finish();
+}
+
+#[test]
+fn retrieve_reads_servers_that_end_lines_with_lf_only() {
+    let mut steps = ready(FULL);
+    steps.extend(talk("RETR 1", "+OK\nline one\n..two\n.\n"));
+    let (server, mut session) = session_with(steps);
+    assert_eq!(session.retrieve(1).unwrap(), b"line one\n.two\n");
+    drop(session);
+    server.finish();
+}
+
+#[test]
+fn retrieve_returns_a_large_message_exactly() {
+    let message: String = (0..20_000)
+        .map(|index| {
+            let dot = if index % 7 == 0 { "." } else { "" };
+            format!("{dot}line {index} with some filler text to make it longer\r\n")
+        })
+        .collect();
+    let stuffed: String = message
+        .split_inclusive("\r\n")
+        .map(|line| {
+            if line.starts_with('.') {
+                format!(".{line}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
+    let mut steps = ready(FULL);
+    steps.extend(talk(
+        "RETR 1",
+        &format!("+OK {} octets\r\n{stuffed}.\r\n", message.len()),
+    ));
+    steps.extend(talk("RETR 2", "+OK\r\nsecond\r\n.\r\n"));
+    let (server, mut session) = session_with(steps);
+    assert!(message.len() > 600_000);
+    assert_eq!(session.retrieve(1).unwrap(), message.into_bytes());
+    // The next answer starts exactly where the last one ended.
+    assert_eq!(session.retrieve(2).unwrap(), b"second\r\n");
+    drop(session);
+    server.finish();
+}
+
+#[test]
+fn retrieve_of_a_missing_message_is_a_protocol_error_and_the_session_lives_on() {
+    let mut steps = ready(FULL);
+    steps.extend(talk("RETR 9", "-ERR no such message\r\n"));
+    steps.extend(talk("RETR 1", "+OK\r\nhi\r\n.\r\n"));
+    let (server, mut session) = session_with(steps);
+    assert_eq!(
+        session.retrieve(9).unwrap_err().kind,
+        RemoteErrorKind::Protocol
+    );
+    assert_eq!(session.retrieve(1).unwrap(), b"hi\r\n");
+    drop(session);
+    server.finish();
+}
+
+#[test]
+fn a_garbled_answer_ends_the_session() {
+    let mut steps = ready(FULL);
+    steps.extend(talk("RETR 1", "this is not a status line\r\n"));
+    steps.push(Step::Drain);
+    let (server, mut session) = session_with(steps);
+    assert_eq!(
+        session.retrieve(1).unwrap_err().kind,
+        RemoteErrorKind::Protocol
+    );
+    // Replies can no longer be matched with commands: nothing more is sent.
+    let error = session.retrieve(1).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    drop(session);
+    // Sign-in and the one `RETR`.
+    assert_eq!(server.finish().len(), 5);
+}
+
+// -- body limits --------------------------------------------------------
+
+/// A bare connection to a plain server that sends `text` after its
+/// greeting.
+fn conn_with(text: &str) -> (FakeServer, Conn) {
+    let text = text.to_owned();
+    let server = FakeServer::start(Transport::Plain, |_| vec![send(text), Step::Drain]);
+    let tcp = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let link = Arc::new(Link::new(&tcp).unwrap());
+    (server, Conn::new(Box::new(tcp), link))
+}
+
+#[test]
+fn a_body_of_exactly_the_limit_is_accepted() {
+    let (server, mut conn) = conn_with("+OK\r\nabc\r\ndef\r\n.\r\n");
+    conn.ok(false).unwrap();
+    assert_eq!(conn.body(0, 10).unwrap(), b"abc\r\ndef\r\n");
+    drop(conn);
+    server.finish();
+}
+
+#[test]
+fn a_body_over_the_limit_is_refused_and_the_stream_is_marked_unusable() {
+    let (server, mut conn) = conn_with("+OK\r\nabc\r\ndef\r\nghi\r\n.\r\n");
+    conn.ok(false).unwrap();
+    let error = conn.body(0, 10).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(conn.desynced());
+    drop(conn);
+    server.finish();
+}
+
+#[test]
+fn a_single_endless_line_is_cut_off_at_the_limit() {
+    let (server, mut conn) = conn_with(&format!("+OK\r\n{}", "x".repeat(4096)));
+    conn.ok(false).unwrap();
+    let error = conn.body(0, 100).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    drop(conn);
+    server.finish();
+}
+
+// -- deleting and ending ------------------------------------------------
+
+#[test]
+fn delete_is_pipelined_and_quit_commits() {
+    let mut steps = ready(FULL);
+    steps.extend([
+        expect("DELE 1"),
+        expect("DELE 2"),
+        expect("DELE 4"),
+        send("+OK marked\r\n+OK marked\r\n+OK marked\r\n"),
+    ]);
+    steps.extend(talk("QUIT", "+OK bye\r\n"));
+    let (server, mut session) = session_with(steps);
+    session.delete(&[1, 2, 4]).unwrap();
+    session.quit().unwrap();
+    // The server ends the session: nothing works afterwards.
+    assert_eq!(
+        session.list().unwrap_err().kind,
+        RemoteErrorKind::Unreachable
+    );
+    assert_eq!(
+        session.quit().unwrap_err().kind,
+        RemoteErrorKind::Unreachable
+    );
+    drop(session);
+    assert_eq!(server.finish().last().map(String::as_str), Some("QUIT"));
+}
+
+#[test]
+fn dropping_a_session_without_quit_commits_nothing() {
+    let mut steps = ready("UIDL\r\n");
+    steps.extend(talk("DELE 1", "+OK\r\n"));
+    steps.push(Step::Drain);
+    let (server, mut session) = session_with(steps);
+    session.delete(&[1]).unwrap();
+    drop(session);
+    let received = server.finish();
+    assert_eq!(received.last().map(String::as_str), Some("DELE 1"));
+    assert!(!received.iter().any(|line| line == "QUIT"));
+}
+
+#[test]
+fn a_refused_delete_sends_no_further_command() {
+    let mut steps = ready("UIDL\r\n");
+    steps.extend(talk("DELE 1", "+OK\r\n"));
+    steps.extend(talk("DELE 2", "-ERR message 2 already deleted\r\n"));
+    steps.push(Step::Drain);
+    let (server, mut session) = session_with(steps);
+    let error = session.delete(&[1, 2, 3]).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    drop(session);
+    assert!(!server.finish().iter().any(|line| line == "DELE 3"));
+}
+
+#[test]
+fn a_refused_quit_is_reported_and_ends_the_session() {
+    let mut steps = ready(FULL);
+    steps.extend(talk("QUIT", "-ERR some deleted messages not removed\r\n"));
+    let (server, mut session) = session_with(steps);
+    assert_eq!(session.quit().unwrap_err().kind, RemoteErrorKind::Protocol);
+    assert_eq!(
+        session.list().unwrap_err().kind,
+        RemoteErrorKind::Unreachable
+    );
+    drop(session);
+    server.finish();
+}
+
+// -- interrupting -------------------------------------------------------
+
+#[test]
+fn interrupt_ends_a_blocked_call_and_every_later_one() {
+    let (notify, notified) = mpsc::channel();
+    let mut steps = ready(FULL);
+    steps.extend([expect("RETR 1"), Step::Notify(notify), Step::Drain]);
+    let (server, mut session) = session_with(steps);
+    let interrupter = session.interrupter().unwrap();
+    let outcome = std::thread::scope(|scope| {
+        let call = scope.spawn(|| session.retrieve(1));
+        // The server has the command: the call is, or is about to be,
+        // waiting for an answer that never comes.
+        notified.recv_timeout(Duration::from_secs(10)).unwrap();
+        interrupter.interrupt();
+        call.join().unwrap()
+    });
+    let error = outcome.unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert!(error.message.contains("interrupted"), "{}", error.message);
+    assert_eq!(
+        session.list().unwrap_err().kind,
+        RemoteErrorKind::Unreachable
+    );
+    drop(session);
+    server.finish();
+}

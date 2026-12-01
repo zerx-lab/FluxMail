@@ -1,0 +1,254 @@
+//! The POP3 dialogue on the wire (RFC 1939): status lines, and multi-line
+//! responses read straight into one buffer with the dot-stuffing removed on
+//! the way.
+
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::sync::Arc;
+
+use fluxmail_engine::RemoteError;
+
+use crate::error::{from_err, from_io, no_connection, protocol};
+use crate::transport::{Link, Stream};
+
+/// The longest status line accepted. RFC 1939 allows 512 octets; whoever
+/// sits on the wire before sign-in is not trusted, so the line may not
+/// grow without limit.
+const MAX_LINE: u64 = 8 * 1024;
+
+/// The size of the read buffer: a TLS record is 16 KiB at most, so a few of
+/// them arrive per `read` of the socket.
+const BUFFER: usize = 64 * 1024;
+
+/// The most a `UIDL` or `LIST` answer may hold.
+pub(crate) const MAX_LISTING: usize = 64 * 1024 * 1024;
+
+/// The most a single message may hold.
+pub(crate) const MAX_MESSAGE: usize = 256 * 1024 * 1024;
+
+/// The most memory reserved up front for a response on the server's word
+/// for its size.
+const RESERVE_MAX: usize = 32 * 1024 * 1024;
+
+/// A status line.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Reply {
+    /// `+OK text`
+    Ok(String),
+    /// `-ERR text`
+    Err(String),
+    /// `+ text`: the server waits for more of a SASL exchange (RFC 5034).
+    Continue(String),
+}
+
+/// A connection with a read buffer, speaking POP3.
+pub(crate) struct Conn {
+    reader: BufReader<Box<dyn Stream>>,
+    link: Arc<Link>,
+    /// The line being read, kept to reuse its allocation.
+    line: Vec<u8>,
+    /// Set when the server broke the framing: replies can no longer be
+    /// matched with commands, so the session is over.
+    desynced: bool,
+}
+
+impl Conn {
+    pub(crate) fn new(stream: Box<dyn Stream>, link: Arc<Link>) -> Self {
+        Self {
+            reader: BufReader::with_capacity(BUFFER, stream),
+            link,
+            line: Vec::new(),
+            desynced: false,
+        }
+    }
+
+    /// Whether the server broke the framing of its answers.
+    pub(crate) fn desynced(&self) -> bool {
+        self.desynced
+    }
+
+    /// Whether bytes the server sent are waiting unread.
+    pub(crate) fn has_buffered(&self) -> bool {
+        !self.reader.buffer().is_empty()
+    }
+
+    /// An error for a server that broke the rules; the session is over.
+    pub(crate) fn violation(&mut self, message: impl Into<String>) -> RemoteError {
+        self.desynced = true;
+        protocol(message)
+    }
+
+    /// Sends one command line.
+    pub(crate) fn send(&mut self, command: &str) -> Result<(), RemoteError> {
+        let mut line = Vec::with_capacity(command.len() + 2);
+        line.extend_from_slice(command.as_bytes());
+        line.extend_from_slice(b"\r\n");
+        self.write(&line)
+    }
+
+    /// Sends `bytes`, whole command lines, in one write: a pipelined batch
+    /// leaves in as few packets as it fits.
+    pub(crate) fn write(&mut self, bytes: &[u8]) -> Result<(), RemoteError> {
+        let stream = self.reader.get_mut();
+        let result = stream.write_all(bytes).and_then(|()| stream.flush());
+        result.map_err(|error| self.lost(&error))
+    }
+
+    /// Reads one status line.
+    pub(crate) fn reply(&mut self) -> Result<Reply, RemoteError> {
+        self.line.clear();
+        let read = Read::take(&mut self.reader, MAX_LINE).read_until(b'\n', &mut self.line);
+        let read = read.map_err(|error| self.lost(&error))?;
+        if read == 0 {
+            return Err(self.closed());
+        }
+        let Some(line) = self.line.strip_suffix(b"\n") else {
+            return Err(if u64::try_from(read).is_ok_and(|read| read >= MAX_LINE) {
+                self.violation("the server sent an over-long status line")
+            } else {
+                self.closed()
+            });
+        };
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        match parse_reply(line) {
+            Some(reply) => Ok(reply),
+            None => {
+                let shown = String::from_utf8_lossy(line).into_owned();
+                Err(self.violation(format!("the server sent an unexpected line: {shown:?}")))
+            }
+        }
+    }
+
+    /// Reads a status line that must be `+OK`, and returns its text. An
+    /// `-ERR` becomes the error `login` and its response code say.
+    pub(crate) fn ok(&mut self, login: bool) -> Result<String, RemoteError> {
+        match self.reply()? {
+            Reply::Ok(text) => Ok(text),
+            Reply::Err(text) => Err(from_err(&text, login)),
+            Reply::Continue(_) => {
+                Err(self.violation("the server asked for more where it should have answered"))
+            }
+        }
+    }
+
+    /// Reads the lines that follow a `+OK` up to the lone `.`: the lines
+    /// as sent, CRLFs included, dot-stuffing removed, the terminator
+    /// dropped. `hint` is the expected size, `limit` the most accepted.
+    pub(crate) fn body(&mut self, hint: usize, limit: usize) -> Result<Vec<u8>, RemoteError> {
+        let mut out = Vec::with_capacity(hint.min(limit).min(RESERVE_MAX));
+        loop {
+            // A line that starts with a dot is either stuffed (the dot is
+            // dropped) or the terminator (a dot and nothing else).
+            let first = self.reader.fill_buf().map(|buffer| buffer.first().copied());
+            let dotted = first.map_err(|error| self.lost(&error))? == Some(b'.');
+            if dotted {
+                self.reader.consume(1);
+            }
+            let start = out.len();
+            // Room for the lines still allowed and for a terminator that
+            // follows; a line that needs more is too long.
+            let budget = u64::try_from(limit.saturating_sub(start))
+                .unwrap_or(u64::MAX)
+                .saturating_add(2);
+            let read = Read::take(&mut self.reader, budget).read_until(b'\n', &mut out);
+            if read.map_err(|error| self.lost(&error))? == 0 {
+                return Err(self.closed());
+            }
+            if !out.ends_with(b"\n") {
+                return Err(if out.len() > limit {
+                    self.too_long(limit)
+                } else {
+                    self.closed()
+                });
+            }
+            if dotted && matches!(out.get(start..), Some(b"\r\n" | b"\n")) {
+                out.truncate(start);
+                return Ok(out);
+            }
+            if out.len() > limit {
+                return Err(self.too_long(limit));
+            }
+        }
+    }
+
+    fn too_long(&mut self, limit: usize) -> RemoteError {
+        self.violation(format!("the server's answer is longer than {limit} octets"))
+    }
+
+    /// A failed read or write; after an interrupt, the interrupt is the cause.
+    fn lost(&self, error: &io::Error) -> RemoteError {
+        if self.link.interrupted() {
+            no_connection("the session was interrupted")
+        } else {
+            from_io(error)
+        }
+    }
+
+    /// The server hung up.
+    fn closed(&self) -> RemoteError {
+        if self.link.interrupted() {
+            no_connection("the session was interrupted")
+        } else {
+            no_connection("the server closed the connection")
+        }
+    }
+}
+
+/// A status line: `+OK`, `-ERR` or `+`, the keyword in any case.
+fn parse_reply(line: &[u8]) -> Option<Reply> {
+    if let Some(rest) = after_word(line, b"+OK") {
+        Some(Reply::Ok(text(rest)))
+    } else if let Some(rest) = after_word(line, b"-ERR") {
+        Some(Reply::Err(text(rest)))
+    } else {
+        after_word(line, b"+").map(|rest| Reply::Continue(text(rest)))
+    }
+}
+
+/// What follows `word` at the start of `line`, when `word` is a whole word
+/// there (so `+OKAY` is no `+OK`).
+fn after_word<'a>(line: &'a [u8], word: &[u8]) -> Option<&'a [u8]> {
+    let (head, rest) = line.split_at_checked(word.len())?;
+    if !head.eq_ignore_ascii_case(word) {
+        return None;
+    }
+    match rest.first() {
+        None | Some(b' ' | b'\t') => Some(rest.trim_ascii()),
+        Some(_) => None,
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_lines_parse_in_any_case() {
+        assert_eq!(parse_reply(b"+OK"), Some(Reply::Ok(String::new())));
+        assert_eq!(
+            parse_reply(b"+ok 2 messages"),
+            Some(Reply::Ok("2 messages".to_owned()))
+        );
+        assert_eq!(
+            parse_reply(b"-ERR [AUTH] nope"),
+            Some(Reply::Err("[AUTH] nope".to_owned()))
+        );
+        assert_eq!(parse_reply(b"+"), Some(Reply::Continue(String::new())));
+        assert_eq!(
+            parse_reply(b"+ dGVzdA=="),
+            Some(Reply::Continue("dGVzdA==".to_owned()))
+        );
+    }
+
+    #[test]
+    fn lookalikes_are_not_status_lines() {
+        assert_eq!(parse_reply(b"+OKAY"), None);
+        assert_eq!(parse_reply(b"-ERRORS"), None);
+        assert_eq!(parse_reply(b"+x"), None);
+        assert_eq!(parse_reply(b"hello"), None);
+        assert_eq!(parse_reply(b""), None);
+    }
+}

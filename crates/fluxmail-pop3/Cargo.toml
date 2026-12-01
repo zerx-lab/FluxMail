@@ -1,0 +1,23 @@
+[package]
+name = "fluxmail-pop3"
+description = "POP3 receive side of FluxMail's mail engine, over pure-Rust TLS"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# No `nsh-*` dependency, no async runtime and no C TLS stack: rustls runs on
+# the `ring` provider, which cross-builds to iOS and Android without cmake or
+# NASM. `md-5` is for APOP (RFC 1939) only.
+[dependencies]
+fluxmail-proto.workspace = true
+fluxmail-engine.workspace = true
+base64.workspace = true
+md-5.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+
+[lints]
+workspace = true
