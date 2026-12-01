@@ -1,0 +1,11 @@
+# 项目记忆索引
+
+协议见 `.omp/RULES.md`。记忆只是线索:用之前对照代码核实,冲突时以代码/用户为准并立即修正记忆。
+行格式:`- [<id>](entries/<id>.md) · <kind> · <summary>`;kind 取 decision|constraint|gotcha|preference|fact;上限 40 条,一条一事。
+需要细节时读 `.omp/memory/entries/<id>.md`。
+
+- [no-omp-agents-md](entries/no-omp-agents-md.md) · gotcha · 不要创建 .omp/AGENTS.md:它与根 AGENTS.md 同深度,native 优先级更高,会把根 AGENTS.md 整个顶掉
+- [web-engine-boundary](entries/web-engine-boundary.md) · decision · 引擎永不编译到 wasm;Web = wasm UI + 经 fluxmail-proto 协议连远程后端,多租户只存在于未来的服务端 crate
+- [no-placeholders](entries/no-placeholders.md) · preference · 用户拒绝 TODO、占位模块和「预留」crate;只写真实、被使用、有测试的代码
+- [macos-net-feature](entries/macos-net-feature.md) · gotcha · 根 Cargo.toml 里 nsh-platform-macos 缺 net feature(linux/windows 有);用 NSH 网络能力前先补上
+- [clippy-test-allowances](entries/clippy-test-allowances.md) · gotcha · clippy.toml 的测试豁免只覆盖 #[test] 函数与 #[cfg(test)] 项;集成测试文件需首行 #![cfg(test)],否则辅助函数里的 unwrap 被 deny
