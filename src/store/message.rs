@@ -16,6 +16,8 @@ pub(crate) enum Message {
     Address(AddressError),
     Conflict,
     NotFound,
+    /// The account's password is refused by its mail server or missing.
+    Unauthenticated,
     /// The engine's own sentence. The engine words its messages in English
     /// and they cross the protocol as text, so this one is shown as it is
     /// (made a sentence by [`sentence`]), not translated.
@@ -38,6 +40,7 @@ impl Message {
             Self::Address(AddressError::InvalidDomain) => "errors.address.invalid_domain",
             Self::Conflict => "errors.failure.conflict",
             Self::NotFound => "errors.failure.not_found",
+            Self::Unauthenticated => "errors.failure.unauthenticated",
             Self::Invalid(_) => "errors.failure.invalid",
             Self::Unavailable(_) => "errors.failure.unavailable",
             Self::Internal(_) => "errors.failure.internal",
@@ -68,6 +71,7 @@ pub(crate) fn failure(failure: &Failure) -> Message {
     match failure.kind {
         FailureKind::Conflict => Message::Conflict,
         FailureKind::NotFound => Message::NotFound,
+        FailureKind::Unauthenticated => Message::Unauthenticated,
         FailureKind::InvalidInput => Message::Invalid(sentence(&failure.message)),
         FailureKind::Unavailable => Message::Unavailable(failure.message.clone()),
         FailureKind::Internal => Message::Internal(failure.message.clone()),
@@ -149,6 +153,7 @@ mod tests {
             Message::Address(AddressError::EmptyLocalPart),
             Message::Address(AddressError::InvalidDomain),
             Message::Conflict,
+            Message::Unauthenticated,
             Message::NotFound,
             Message::Invalid(String::new()),
             Message::Unavailable(String::new()),

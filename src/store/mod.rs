@@ -157,6 +157,12 @@ impl Store {
         let events = backend.subscribe();
         match backend.request(Query::Accounts).await {
             Ok(Response::Accounts(accounts)) => self.accounts.set(accounts),
+            Ok(_) => {
+                return Failure::new(
+                    FailureKind::Internal,
+                    "the engine answered the account list with another response",
+                );
+            }
             Err(failure) => return failure,
         }
         self.backend.replace(Some(backend));
@@ -172,15 +178,25 @@ impl Store {
 
     fn apply(self, event: Event) {
         match event {
-            Event::AccountAdded(account) => self.accounts.update(|accounts| {
-                match accounts.iter_mut().find(|known| known.id == account.id) {
-                    Some(known) => *known = account,
-                    None => accounts.push(account),
-                }
-            }),
+            // An update replaces the account like a re-announced add does; an
+            // update for an account this store never saw adds it.
+            Event::AccountAdded(account) | Event::AccountUpdated(account) => {
+                self.accounts.update(|accounts| {
+                    match accounts.iter_mut().find(|known| known.id == account.id) {
+                        Some(known) => *known = account,
+                        None => accounts.push(account),
+                    }
+                })
+            }
             Event::AccountRemoved { id } => self
                 .accounts
                 .update(|accounts| accounts.retain(|known| known.id != id)),
+            // The store holds no mail state yet: the mail UI consumes these
+            // in the next phase.
+            Event::MailboxesChanged { .. }
+            | Event::MessagesUpserted(_)
+            | Event::MessagesRemoved { .. }
+            | Event::SyncStateChanged(_) => {}
         }
     }
 }

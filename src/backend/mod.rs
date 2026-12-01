@@ -14,6 +14,9 @@ use fluxmail_proto::{Command, Event, Failure, Query, Response};
 mod local;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod keychain;
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use local::open_default;
 
 #[cfg(target_arch = "wasm32")]

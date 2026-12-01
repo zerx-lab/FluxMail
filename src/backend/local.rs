@@ -1,14 +1,17 @@
-//! The in-process engine over a SQLite file in the app's data directory.
+//! The in-process engine over a SQLite file in the app's data directory, the
+//! system keychain, and the network's IMAP servers.
 
 use std::{path::PathBuf, rc::Rc, sync::Arc};
 
 use async_channel::Receiver;
-use fluxmail_engine::Engine;
+use fluxmail_autoconfig::Autoconfig;
+use fluxmail_engine::{Engine, EngineOptions, Services};
+use fluxmail_imap::ImapConnector;
 use fluxmail_proto::{Command, Event, Failure, FailureKind, Query, Response};
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::prelude::{blocking, data_dir};
 
-use super::{Backend, BoxFuture, SharedBackend};
+use super::{Backend, BoxFuture, SharedBackend, keychain::Keychain};
 
 /// The database's file name inside the app's data directory.
 const DATABASE_FILE: &str = "fluxmail.sqlite";
@@ -42,9 +45,16 @@ struct LocalBackend {
 impl LocalBackend {
     async fn open(path: PathBuf) -> Result<Self, Failure> {
         let engine = run_blocking(move || {
-            SqliteStorage::open(&path)
-                .map(Engine::new)
-                .map_err(Failure::from)
+            let storage = SqliteStorage::open(&path).map_err(Failure::from)?;
+            Ok(Engine::new(
+                Services {
+                    storage: Box::new(storage),
+                    secrets: Box::new(Keychain::system()),
+                    connector: Box::new(ImapConnector::new()),
+                    discovery: Box::new(Autoconfig::new()),
+                },
+                EngineOptions::default(),
+            ))
         })
         .await?;
         Ok(Self {
