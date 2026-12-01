@@ -34,3 +34,21 @@ pub(crate) fn expand(template: &str, identity: &Identity<'_>) -> String {
         .replace("%EMAILLOCALPART%", identity.local)
         .replace("%EMAILDOMAIN%", identity.domain)
 }
+
+/// Escapes everything but RFC 3986 unreserved characters.
+pub(crate) fn percent_encode(text: &str) -> String {
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            for nibble in [byte >> 4, byte & 0x0F] {
+                if let Some(digit) = char::from_digit(u32::from(nibble), 16) {
+                    encoded.push(digit.to_ascii_uppercase());
+                }
+            }
+        }
+    }
+    encoded
+}
