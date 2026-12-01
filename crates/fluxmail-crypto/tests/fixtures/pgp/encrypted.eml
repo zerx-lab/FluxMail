@@ -1,0 +1,31 @@
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted";
+ boundary="fixture-boundary"
+
+--fixture-boundary
+Content-Type: application/pgp-encrypted
+
+Version: 1
+
+--fixture-boundary
+Content-Type: application/octet-stream; name="encrypted.asc"
+
+-----BEGIN PGP MESSAGE-----
+
+hF4DUuNmOBg9NLcSAQdAPyzGJSqP057azFLlpFgBNVZ8SSHQrv598EFAEqwMMlsw
+hOE1+hI7l0koriNT46QDwic5ruJSP/qV5xSeXxonjokdB3fEKRd0UleSHBHskT2G
+hQGMA5WTGZXCGZkrAQwAwpVyMtm7upuumyyWuC4d+T3eRdmdf1RzMfI+TA0BQlSl
+fEiGresJfAtej4aA+J/CSMDi9sWlbsuTOICZD7FP46U7eT3Xeqv2BAyQWlcRLBpw
+YqMUa7mG/CU9O+JFyUorXW3QWSXPPUkd3K55R6WeeLfSgXvez02PoikG5iSqD3Xy
+vQuMWlQtPSorzTiAMgfCSLjGa6m+ZhlULs/5psvjjb7wRWluSP1kBYGemjwK50fN
+EhkEwPr5BlzirgSvtYk1ZwtwVauEFA0aw0DRDL6wYfQCjqScbtP+RrdFPWBE6SJ9
+k56gC1LpSK0mC0DgsFcQkUMKxYDv+EtkKIlwimRd1EFx6BhGpMLnVu08REzBgd3C
+IH2pJ6yXQSt6HWie3mKs8bkcdBBAgEEfvdOcYdWajtSG77jTNoL+RXuvJ2MG2Zvx
+gpuOElDWZti6pSYODE6onHH9dqm7W8c3dJ6DPe6A/7Gu9zs6A0dN0mkEmqmrFmx5
+tedFo+DcX5eek4DiDsxO1LEBCQIQC+4ZX0h2utKkaWbFG8/QcVeArWc6kal9t+uu
+BvvbDdsYo1LOdPeD72PKtCrV8Alp6V/0nRzp7XP7qzqzW5FVWz2C15f7/ldyDChj
+P6g7Tz21hZ0UUk+q7Fp+/I7WnPhUKL4xRl/RmU1Bl8O/7lz5GB8RIImNrcrVhK0w
+y2V2TPUqHXMY9Vf9LsRQNoKKQhpX+ciq+h/rmPBxExsJu4VarcoCqCwbCLhPc35F
++IA=
+=3yjQ
+-----END PGP MESSAGE-----
+--fixture-boundary--

@@ -1,0 +1,22 @@
+Content-Type: multipart/encrypted; protocol="application/pgp-encrypted";
+ boundary="fixture-boundary"
+
+--fixture-boundary
+Content-Type: application/pgp-encrypted
+
+Version: 1
+
+--fixture-boundary
+Content-Type: application/octet-stream; name="encrypted.asc"
+
+-----BEGIN PGP MESSAGE-----
+
+hF4DUuNmOBg9NLcSAQdAYRuz3vGOmypvGuFAIputaSiAy5XZL6IrEK1oS7o0iWMw
+LrcyYjCg9pPwK47PvtRLLtDUDPeq2SRlDox5wTpgqA4Ld2HIs4FwumGTD9IvgUjZ
+1LEBCQIQC+zFhkcNdKdZa0oMD88xUZ4LlU7MzdwRho/XnIE5uXlAzXEpUWXsVLfu
+MWWIdw4w0tNeMpiErJzbfvzV+aNfgtP8JgJsPlMD7W91Lr3hbmxoq40dLMp3x6ay
+xFQ2uBgsVa8aYH7aXjnPUW140BWgCUIHBPP4x3sa6nhqF8EmCYnAwesRtrz02Khe
+9ofIeiRupRX9EisdURO0bZh4c0WBYGekYSU+oSusY4v32GQ=
+=+j++
+-----END PGP MESSAGE-----
+--fixture-boundary--

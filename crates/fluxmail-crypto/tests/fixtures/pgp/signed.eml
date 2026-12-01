@@ -1,0 +1,22 @@
+Content-Type: multipart/signed; micalg=pgp-sha512;
+ protocol="application/pgp-signature"; boundary="fixture-boundary"
+
+--fixture-boundary
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+Hello Bob,
+this is the plain text.
+
+--fixture-boundary
+Content-Type: application/pgp-signature; name="signature.asc"
+
+-----BEGIN PGP SIGNATURE-----
+
+iKQEABYKAEwWIQTb7/8mNcOaiwxu+YtlevS4ejb3ZwUCaw5l4BsUgAAAAAAEAA5t
+YW51MiwyLjUrMS4xMiwwLDMSHGFsaWNlQGV4YW1wbGUuY29tAAoJEGV69Lh6Nvdn
+6dMA/0lW03EwNWNxDdCtwGkm5kTdWWKN+t/jbfyQ+AQCCgnSAP9vN2iua11/CDy4
+e6AQIgUXmmh+B/dbZ7sp+yvAPMNdCw==
+=B+zg
+-----END PGP SIGNATURE-----
+--fixture-boundary--

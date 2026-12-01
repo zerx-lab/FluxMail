@@ -1,0 +1,1025 @@
+//! OpenPGP: key import, generation, PGP/MIME protection both ways, inline
+//! PGP, Autocrypt. Messages made by this crate are opened by this crate;
+//! messages made by GnuPG are read from `tests/fixtures/pgp`.
+
+use fluxmail_engine::{Crypto, CryptoError, KeyMaterial, Protect, StoredKey, Unprotected};
+use fluxmail_proto::{CryptoScheme, SignatureStatus};
+
+use crate::ring::{
+    NOW, Ring, crypto, crypto_at, fixture, fixture_text, import_one, inner, public_only, split,
+    stored,
+};
+
+fn generate(name: &str, address: &str) -> KeyMaterial {
+    crypto().generate(name, address).unwrap()
+}
+
+fn alice() -> KeyMaterial {
+    generate("Alice Example", "alice@example.com")
+}
+
+fn bob() -> KeyMaterial {
+    generate("Bob Example", "bob@example.com")
+}
+
+fn protect(
+    sign: Option<&KeyMaterial>,
+    encrypt_to: &[&KeyMaterial],
+    entity: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let sign = sign.map(stored);
+    let publics: Vec<&[u8]> = encrypt_to.iter().map(|key| key.public.as_slice()).collect();
+    crypto().protect(&Protect {
+        scheme: CryptoScheme::OpenPgp,
+        entity,
+        sign: sign.as_ref(),
+        encrypt_to: &publics,
+    })
+}
+
+fn open(
+    message: &[u8],
+    sender: Option<&str>,
+    ring: &Ring,
+) -> Result<Option<Unprotected>, CryptoError> {
+    crypto().unprotect(message, sender, ring)
+}
+
+fn opened(message: &[u8], sender: Option<&str>, ring: &Ring) -> Unprotected {
+    open(message, sender, ring)
+        .unwrap()
+        .expect("a protected message")
+}
+
+fn signature_of(found: &Unprotected) -> fluxmail_proto::Signature {
+    found.security.signature.clone().expect("a signature")
+}
+
+// ---------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_generated_key_describes_itself() {
+    let key = alice();
+    assert_eq!(key.scheme, CryptoScheme::OpenPgp);
+    assert_eq!(key.addresses, ["alice@example.com"]);
+    assert_eq!(key.names, ["Alice Example <alice@example.com>"]);
+    assert_eq!(key.created, NOW);
+    assert_eq!(key.expires, None);
+    assert!(key.fingerprint.len() >= 40);
+    assert!(
+        key.fingerprint
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase())
+    );
+    let secret = key.secret.as_deref().expect("a secret part");
+    assert!(secret.starts_with("-----BEGIN PGP PRIVATE KEY BLOCK-----"));
+    // The public part is binary, not armor.
+    assert!(!key.public.starts_with(b"-----"));
+}
+
+#[test]
+fn a_generated_key_survives_an_import_of_either_part() {
+    let key = alice();
+    let from_public = import_one(&key.public, None);
+    assert_eq!(from_public.fingerprint, key.fingerprint);
+    assert_eq!(from_public.secret, None);
+    let from_secret = import_one(key.secret.as_deref().unwrap().as_bytes(), None);
+    assert_eq!(from_secret.fingerprint, key.fingerprint);
+    assert!(from_secret.secret.is_some());
+    assert_eq!(from_secret.public, key.public);
+}
+
+#[test]
+fn two_generated_keys_differ() {
+    assert_ne!(alice().fingerprint, alice().fingerprint);
+}
+
+#[test]
+fn an_armored_public_key_is_imported_with_its_metadata() {
+    let key = import_one(&fixture("pgp/alice.pub.asc"), None);
+    assert_eq!(key.scheme, CryptoScheme::OpenPgp);
+    assert_eq!(key.fingerprint, fixture_text("pgp/alice.fpr").trim());
+    assert_eq!(key.addresses, ["alice@example.com"]);
+    assert_eq!(key.names, ["Alice Example <alice@example.com>"]);
+    assert_eq!(key.expires, None);
+    assert!(key.created > 1_700_000_000 && key.created <= NOW);
+    assert_eq!(key.secret, None);
+}
+
+#[test]
+fn a_binary_public_key_is_the_same_key() {
+    let armored = import_one(&fixture("pgp/alice.pub.asc"), None);
+    let binary = import_one(&fixture("pgp/alice.pub.gpg"), None);
+    assert_eq!(binary.fingerprint, armored.fingerprint);
+    assert_eq!(binary.public, armored.public);
+}
+
+#[test]
+fn a_keyring_gives_one_entry_per_key() {
+    let keys = crypto().import(&fixture("pgp/ring.pub.asc"), None).unwrap();
+    let mut addresses: Vec<&str> = keys
+        .iter()
+        .flat_map(|key| key.addresses.iter().map(String::as_str))
+        .collect();
+    addresses.sort_unstable();
+    assert_eq!(
+        addresses,
+        ["alice@example.com", "bob@example.com", "carol@example.com"]
+    );
+    assert!(keys.iter().all(|key| key.secret.is_none()));
+}
+
+#[test]
+fn an_unprotected_secret_key_is_imported_with_both_parts() {
+    let key = import_one(&fixture("pgp/alice.sec.asc"), None);
+    assert_eq!(key.fingerprint, fixture_text("pgp/alice.fpr").trim());
+    assert!(
+        key.secret
+            .as_deref()
+            .unwrap()
+            .contains("BEGIN PGP PRIVATE KEY BLOCK")
+    );
+    // The public part is what the public export holds.
+    assert_eq!(
+        key.public,
+        import_one(&fixture("pgp/alice.pub.asc"), None).public
+    );
+}
+
+#[test]
+fn a_protected_secret_key_needs_its_passphrase() {
+    let data = fixture("pgp/carol.sec.asc");
+    assert!(matches!(
+        crypto().import(&data, None),
+        Err(CryptoError::PassphraseRequired)
+    ));
+    assert!(matches!(
+        crypto().import(&data, Some("wrong")),
+        Err(CryptoError::WrongPassphrase)
+    ));
+}
+
+#[test]
+fn a_protected_secret_key_is_stored_unprotected() {
+    let key = import_one(&fixture("pgp/carol.sec.asc"), Some("correct horse"));
+    assert_eq!(key.fingerprint, fixture_text("pgp/carol.fpr").trim());
+    let secret = key.secret.clone().expect("a secret part");
+    // Importing the stored form again needs no passphrase.
+    let again = import_one(secret.as_bytes(), None);
+    assert_eq!(again.fingerprint, key.fingerprint);
+    // And it signs.
+    let signed = protect(Some(&key), &[], &inner()).unwrap();
+    let ring = Ring::new().held(&public_only(&key));
+    let found = opened(&signed, Some("carol@example.com"), &ring);
+    assert_eq!(signature_of(&found).status, SignatureStatus::Valid);
+}
+
+#[test]
+fn a_public_key_ignores_a_passphrase() {
+    let key = import_one(&fixture("pgp/alice.pub.asc"), Some("unneeded"));
+    assert_eq!(key.fingerprint, fixture_text("pgp/alice.fpr").trim());
+}
+
+#[test]
+fn an_rsa_key_is_imported() {
+    let key = import_one(&fixture("pgp/bob.sec.asc"), None);
+    assert_eq!(key.addresses, ["bob@example.com"]);
+    assert!(key.secret.is_some());
+}
+
+#[test]
+fn garbage_is_not_a_key() {
+    assert!(matches!(
+        crypto().import(b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nnot a key\n-----END PGP PUBLIC KEY BLOCK-----\n", None),
+        Err(CryptoError::Malformed(_))
+    ));
+    assert!(crypto().import(b"", None).is_err());
+    assert!(crypto().import(&[0x99, 0x00, 0x01, 0x04], None).is_err());
+}
+
+#[test]
+fn an_exported_key_is_armored_and_imports_back() {
+    let key = alice();
+    let armored = crypto().export(CryptoScheme::OpenPgp, &key.public).unwrap();
+    assert!(armored.starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----"));
+    assert!(
+        armored
+            .trim_end()
+            .ends_with("-----END PGP PUBLIC KEY BLOCK-----")
+    );
+    assert!(!armored.contains("PRIVATE"));
+    assert_eq!(
+        import_one(armored.as_bytes(), None).fingerprint,
+        key.fingerprint
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Signing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_signed_entity_is_multipart_signed_with_a_detached_signature() {
+    let alice = alice();
+    let signed = protect(Some(&alice), &[], &inner()).unwrap();
+    let (head, body) = split(&signed);
+    assert!(
+        head.starts_with("Content-Type: multipart/signed;"),
+        "{head}"
+    );
+    assert!(head.contains("protocol=\"application/pgp-signature\""));
+    assert!(head.contains("micalg=pgp-sha"));
+    assert!(body.contains("Content-Type: application/pgp-signature"));
+    assert!(body.contains("-----BEGIN PGP SIGNATURE-----"));
+    assert!(!body.contains("-----BEGIN PGP MESSAGE-----"));
+    // The signed part is the entity itself.
+    assert!(body.contains("Hello Bob,\r\nthis is the plain text.\r\n"));
+    assert!(!signed.windows(2).any(|pair| pair == b"\n\n"));
+}
+
+#[test]
+fn a_signature_from_a_trusted_key_is_valid() {
+    let alice = alice();
+    let signed = protect(Some(&alice), &[], &inner()).unwrap();
+    let ring = Ring::new().held(&public_only(&alice));
+    let found = opened(&signed, Some("alice@example.com"), &ring);
+    assert!(!found.security.encrypted);
+    assert!(!found.security.decrypted);
+    assert_eq!(found.security.scheme, CryptoScheme::OpenPgp);
+    let signature = signature_of(&found);
+    assert_eq!(signature.status, SignatureStatus::Valid);
+    assert_eq!(
+        signature.fingerprint.as_deref(),
+        Some(alice.fingerprint.as_str())
+    );
+    assert_eq!(
+        signature.signer.as_deref(),
+        Some("Alice Example <alice@example.com>")
+    );
+    assert_eq!(found.entity.as_deref(), Some(inner().as_slice()));
+    assert!(found.learned.is_none());
+}
+
+#[test]
+fn a_signed_entity_with_bare_line_feeds_is_signed_as_crlf() {
+    let alice = alice();
+    let lf = b"Content-Type: text/plain\n\nline one  \nline two\n";
+    let signed = protect(Some(&alice), &[], lf).unwrap();
+    let ring = Ring::new().held(&public_only(&alice));
+    let found = opened(&signed, Some("alice@example.com"), &ring);
+    assert_eq!(signature_of(&found).status, SignatureStatus::Valid);
+    // Canonical form: CRLF, no trailing blanks.
+    assert_eq!(
+        found.entity.as_deref(),
+        Some(b"Content-Type: text/plain\r\n\r\nline one\r\nline two\r\n".as_slice())
+    );
+}
+
+#[test]
+fn a_changed_entity_is_an_invalid_signature() {
+    let alice = alice();
+    let signed = protect(Some(&alice), &[], &inner()).unwrap();
+    let text = String::from_utf8(signed)
+        .unwrap()
+        .replace("plain text", "plain TEXT");
+    let ring = Ring::new().held(&public_only(&alice));
+    let found = opened(text.as_bytes(), Some("alice@example.com"), &ring);
+    let signature = signature_of(&found);
+    assert_eq!(signature.status, SignatureStatus::Invalid);
+    assert_eq!(
+        signature.fingerprint.as_deref(),
+        Some(alice.fingerprint.as_str())
+    );
+}
+
+#[test]
+fn a_signature_from_an_unknown_key_is_unknown() {
+    let alice = alice();
+    let signed = protect(Some(&alice), &[], &inner()).unwrap();
+    let found = opened(&signed, Some("alice@example.com"), &Ring::new());
+    let signature = signature_of(&found);
+    assert_eq!(signature.status, SignatureStatus::UnknownKey);
+    // The issuer is still named, for display.
+    assert_eq!(
+        signature.fingerprint.as_deref(),
+        Some(alice.fingerprint.as_str())
+    );
+    // The entity is shown regardless.
+    assert_eq!(found.entity.as_deref(), Some(inner().as_slice()));
+}
+
+#[test]
+fn a_valid_signature_from_a_key_not_held_for_the_sender_is_untrusted() {
+    let alice = alice();
+    let signed = protect(Some(&alice), &[], &inner()).unwrap();
+    // Known by fingerprint only: it came with the message.
+    let ring = Ring::new().known(&public_only(&alice));
+    let found = opened(&signed, Some("alice@example.com"), &ring);
+    assert_eq!(signature_of(&found).status, SignatureStatus::Untrusted);
+    // Held, but for somebody else's address.
+    let ring = Ring::new().held(&public_only(&alice));
+    let found = opened(&signed, Some("mallory@example.com"), &ring);
+    assert_eq!(signature_of(&found).status, SignatureStatus::Untrusted);
+    // No sender at all.
+    let found = opened(&signed, None, &ring);
+    assert_eq!(signature_of(&found).status, SignatureStatus::Untrusted);
+}
+
+#[test]
+fn a_signature_by_another_key_than_the_trusted_one_is_not_valid() {
+    let alice = alice();
+    let mallory = generate("Mallory", "alice@example.com");
+    let signed = protect(Some(&mallory), &[], &inner()).unwrap();
+    // The engine trusts alice's key for that address, the message says mallory.
+    let ring = Ring::new().held(&public_only(&alice));
+    let found = opened(&signed, Some("alice@example.com"), &ring);
+    assert_eq!(signature_of(&found).status, SignatureStatus::UnknownKey);
+}
+
+#[test]
+fn a_signed_entity_must_be_seven_bit() {
+    let alice = alice();
+    let entity = "Content-Type: text/plain; charset=utf-8\r\n\r\nGr\u{fc}\u{df}e\r\n";
+    let error = protect(Some(&alice), &[], entity.as_bytes()).unwrap_err();
+    assert!(matches!(error, CryptoError::Malformed(_)), "{error:?}");
+}
+
+#[test]
+fn signing_needs_the_secret_part() {
+    let alice = alice();
+    let public = public_only(&alice);
+    let error = protect(Some(&public), &[], &inner()).unwrap_err();
+    assert!(
+        matches!(error, CryptoError::Unusable(_) | CryptoError::Malformed(_)),
+        "{error:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Encryption
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_encrypted_entity_is_multipart_encrypted() {
+    let (alice, bob) = (alice(), bob());
+    let encrypted = protect(None, &[&bob, &alice], &inner()).unwrap();
+    let (head, body) = split(&encrypted);
+    assert!(
+        head.starts_with("Content-Type: multipart/encrypted;"),
+        "{head}"
+    );
+    assert!(head.contains("protocol=\"application/pgp-encrypted\""));
+    assert!(body.contains("Content-Type: application/pgp-encrypted"));
+    assert!(body.contains("Version: 1"));
+    assert!(body.contains("-----BEGIN PGP MESSAGE-----"));
+    // Nothing of the content shows.
+    assert!(!body.contains("plain text"));
+}
+
+#[test]
+fn every_recipient_opens_an_encrypted_entity() {
+    let (alice, bob) = (alice(), bob());
+    let encrypted = protect(None, &[&bob, &alice], &inner()).unwrap();
+    for reader in [&alice, &bob] {
+        let ring = Ring::new().own(reader);
+        let found = opened(&encrypted, Some("alice@example.com"), &ring);
+        assert!(found.security.encrypted);
+        assert!(found.security.decrypted);
+        assert_eq!(found.security.signature, None);
+        assert_eq!(found.entity.as_deref(), Some(inner().as_slice()));
+    }
+}
+
+#[test]
+fn a_stranger_cannot_open_an_encrypted_entity() {
+    let (alice, bob) = (alice(), bob());
+    let carol = generate("Carol", "carol@example.com");
+    let encrypted = protect(None, &[&bob, &alice], &inner()).unwrap();
+    let ring = Ring::new().own(&carol);
+    let found = opened(&encrypted, None, &ring);
+    assert_eq!(found.security.scheme, CryptoScheme::OpenPgp);
+    assert!(found.security.encrypted);
+    assert!(!found.security.decrypted);
+    assert_eq!(found.security.signature, None);
+    assert_eq!(found.entity, None);
+}
+
+#[test]
+fn nobody_with_a_secret_key_cannot_open_an_encrypted_entity() {
+    let bob = bob();
+    let encrypted = protect(None, &[&bob], &inner()).unwrap();
+    let found = opened(&encrypted, None, &Ring::new());
+    assert!(found.security.encrypted);
+    assert!(!found.security.decrypted);
+    assert_eq!(found.entity, None);
+}
+
+#[test]
+fn a_public_only_own_key_does_not_open_anything() {
+    let bob = bob();
+    let encrypted = protect(None, &[&bob], &inner()).unwrap();
+    let ring = Ring::new().own(&public_only(&bob));
+    let found = opened(&encrypted, None, &ring);
+    assert!(!found.security.decrypted);
+}
+
+#[test]
+fn an_eight_bit_entity_can_be_encrypted() {
+    let bob = bob();
+    let entity = "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\nGr\u{fc}\u{df}e\r\n";
+    let encrypted = protect(None, &[&bob], entity.as_bytes()).unwrap();
+    assert!(encrypted.is_ascii());
+    let ring = Ring::new().own(&bob);
+    let found = opened(&encrypted, None, &ring);
+    assert_eq!(found.entity.as_deref(), Some(entity.as_bytes()));
+}
+
+#[test]
+fn a_large_entity_round_trips() {
+    let bob = bob();
+    let mut entity =
+        b"Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+            .to_vec();
+    for line in 0..20_000 {
+        entity.extend_from_slice(format!("{line:0>70}\r\n").as_bytes());
+    }
+    let encrypted = protect(None, &[&bob], &entity).unwrap();
+    let ring = Ring::new().own(&bob);
+    let found = opened(&encrypted, None, &ring);
+    assert_eq!(found.entity.as_deref(), Some(entity.as_slice()));
+}
+
+#[test]
+fn encrypting_with_nothing_to_do_is_refused() {
+    let error = protect(None, &[], &inner()).unwrap_err();
+    assert!(
+        matches!(error, CryptoError::Malformed(_) | CryptoError::Unusable(_)),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_recipient_key_that_is_not_a_key_is_refused() {
+    let bob = bob();
+    let publics: [&[u8]; 1] = [b"not a key"];
+    let error = crypto()
+        .protect(&Protect {
+            scheme: CryptoScheme::OpenPgp,
+            entity: &inner(),
+            sign: Some(&stored(&bob)),
+            encrypt_to: &publics,
+        })
+        .unwrap_err();
+    assert!(matches!(error, CryptoError::Malformed(_)), "{error:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Sign and encrypt
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_signed_and_encrypted_entity_is_one_encrypted_entity() {
+    let (alice, bob) = (alice(), bob());
+    let message = protect(Some(&alice), &[&bob], &inner()).unwrap();
+    let (head, body) = split(&message);
+    assert!(
+        head.starts_with("Content-Type: multipart/encrypted;"),
+        "{head}"
+    );
+    assert!(!body.contains("BEGIN PGP SIGNATURE"));
+}
+
+#[test]
+fn the_recipient_sees_the_signature_inside() {
+    let (alice, bob) = (alice(), bob());
+    let message = protect(Some(&alice), &[&bob], &inner()).unwrap();
+    let ring = Ring::new().own(&bob).held(&public_only(&alice));
+    let found = opened(&message, Some("alice@example.com"), &ring);
+    assert!(found.security.encrypted && found.security.decrypted);
+    let signature = signature_of(&found);
+    assert_eq!(signature.status, SignatureStatus::Valid);
+    assert_eq!(
+        signature.fingerprint.as_deref(),
+        Some(alice.fingerprint.as_str())
+    );
+    assert_eq!(found.entity.as_deref(), Some(inner().as_slice()));
+}
+
+#[test]
+fn the_sender_reads_her_own_signed_and_encrypted_message() {
+    let (alice, bob) = (alice(), bob());
+    // Encrypted to bob only: the signer's own key is added.
+    let message = protect(Some(&alice), &[&bob], &inner()).unwrap();
+    let ring = Ring::new().own(&alice);
+    let found = opened(&message, Some("alice@example.com"), &ring);
+    assert!(found.security.decrypted);
+    // Her own key is among the keys she holds, found by fingerprint.
+    assert_eq!(signature_of(&found).status, SignatureStatus::Untrusted);
+    assert_eq!(found.entity.as_deref(), Some(inner().as_slice()));
+}
+
+#[test]
+fn a_decrypted_signature_by_an_unknown_key_is_unknown() {
+    let (alice, bob) = (alice(), bob());
+    let message = protect(Some(&alice), &[&bob], &inner()).unwrap();
+    let ring = Ring::new().own(&bob);
+    let found = opened(&message, Some("alice@example.com"), &ring);
+    assert!(found.security.decrypted);
+    assert_eq!(signature_of(&found).status, SignatureStatus::UnknownKey);
+}
+
+#[test]
+fn signing_with_an_rsa_key_works_too() {
+    let rsa = import_one(&fixture("pgp/bob.sec.asc"), None);
+    let alice = alice();
+    let message = protect(Some(&rsa), &[&alice], &inner()).unwrap();
+    let ring = Ring::new().own(&alice).held(&public_only(&rsa));
+    let found = opened(&message, Some("bob@example.com"), &ring);
+    assert_eq!(signature_of(&found).status, SignatureStatus::Valid);
+    assert_eq!(found.entity.as_deref(), Some(inner().as_slice()));
+    // And to an RSA recipient.
+    let message = protect(Some(&alice), &[&rsa], &inner()).unwrap();
+    let ring = Ring::new().own(&rsa).held(&public_only(&alice));
+    let found = opened(&message, Some("alice@example.com"), &ring);
+    assert_eq!(signature_of(&found).status, SignatureStatus::Valid);
+}
+
+// ---------------------------------------------------------------------------
+// What is not protected
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_plain_message_is_not_protected() {
+    let ring = Ring::new();
+    for entity in [
+        &b"Content-Type: text/plain\r\n\r\nJust text.\r\n"[..],
+        b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhi\r\n--x--\r\n",
+        b"Content-Type: text/html\r\n\r\n<p>hi</p>\r\n",
+        b"\r\nno headers at all\r\n",
+        b"",
+    ] {
+        assert!(open(entity, Some("a@b.c"), &ring).unwrap().is_none(), "{entity:?}");
+    }
+}
+
+#[test]
+fn a_multipart_signed_with_a_foreign_protocol_is_left_alone() {
+    let message = b"Content-Type: multipart/signed; protocol=\"application/x-other\"; boundary=b\r\n\r\n--b\r\n\r\nx\r\n--b\r\n\r\ny\r\n--b--\r\n";
+    assert!(open(message, None, &Ring::new()).unwrap().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Autocrypt
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_autocrypt_header_round_trips() {
+    let alice = alice();
+    let value = crypto()
+        .autocrypt_header("alice@example.com", &alice.public, false)
+        .unwrap();
+    assert!(
+        value.starts_with("addr=alice@example.com; keydata="),
+        "{value}"
+    );
+    assert!(!value.contains("prefer-encrypt"));
+    for line in value.split("\r\n") {
+        assert!(line.len() <= 78, "{line:?}");
+    }
+    assert!(
+        value
+            .split("\r\n")
+            .skip(1)
+            .all(|line| line.starts_with(' '))
+    );
+    let parsed = crypto().autocrypt_parse(&value).unwrap();
+    assert_eq!(parsed.address, "alice@example.com");
+    assert!(!parsed.prefer_encrypt);
+    assert_eq!(parsed.key.fingerprint, alice.fingerprint);
+    assert_eq!(parsed.key.scheme, CryptoScheme::OpenPgp);
+    assert_eq!(parsed.key.addresses, ["alice@example.com"]);
+    assert_eq!(parsed.key.secret, None);
+}
+
+#[test]
+fn an_autocrypt_header_can_prefer_encryption() {
+    let alice = alice();
+    let value = crypto()
+        .autocrypt_header("Alice@Example.com", &alice.public, true)
+        .unwrap();
+    assert!(
+        value.starts_with("addr=alice@example.com; prefer-encrypt=mutual; keydata="),
+        "{value}"
+    );
+    let parsed = crypto().autocrypt_parse(&value).unwrap();
+    assert!(parsed.prefer_encrypt);
+    assert_eq!(parsed.address, "alice@example.com");
+}
+
+#[test]
+fn an_autocrypt_key_encrypts() {
+    let (alice, bob) = (alice(), bob());
+    let value = crypto()
+        .autocrypt_header("bob@example.com", &bob.public, true)
+        .unwrap();
+    let learned = crypto().autocrypt_parse(&value).unwrap();
+    let message = protect(Some(&alice), &[&learned.key], &inner()).unwrap();
+    let ring = Ring::new().own(&bob).held(&public_only(&alice));
+    let found = opened(&message, Some("alice@example.com"), &ring);
+    assert!(found.security.decrypted);
+    assert_eq!(found.entity.as_deref(), Some(inner().as_slice()));
+}
+
+#[test]
+fn an_autocrypt_header_carries_the_minimal_key() {
+    let key = import_one(&fixture("pgp/alice.sec.asc"), None);
+    let value = crypto()
+        .autocrypt_header("alice@example.com", &key.public, false)
+        .unwrap();
+    assert!(!value.contains("PRIVATE"));
+    let parsed = crypto().autocrypt_parse(&value).unwrap();
+    assert_eq!(parsed.key.fingerprint, key.fingerprint);
+    // Never longer than the key it was made from.
+    assert!(value.len() < key.public.len() * 2);
+}
+
+#[test]
+fn an_autocrypt_header_for_a_foreign_address_is_refused_or_rewritten_for_it() {
+    // Autocrypt vouches for an address the key has a user id for; asking for
+    // another address either fails or yields a header for exactly that one.
+    let alice = alice();
+    match crypto().autocrypt_header("someone@else.example", &alice.public, false) {
+        Ok(value) => {
+            let parsed = crypto().autocrypt_parse(&value).unwrap();
+            assert_eq!(parsed.address, "someone@else.example");
+        }
+        Err(error) => assert!(matches!(
+            error,
+            CryptoError::Malformed(_) | CryptoError::Unusable(_)
+        )),
+    }
+}
+
+#[test]
+fn an_autocrypt_header_needs_a_real_address() {
+    let alice = alice();
+    for address in ["", "alice", "a b@c.d", "a@b.c; x=y"] {
+        let error = crypto()
+            .autocrypt_header(address, &alice.public, false)
+            .unwrap_err();
+        assert!(
+            matches!(error, CryptoError::Malformed(_)),
+            "{address:?}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn an_autocrypt_header_made_by_gnupg_is_read() {
+    let keydata = fixture_text("pgp/alice.autocrypt.keydata");
+    let header = format!("addr=alice@example.com; prefer-encrypt=mutual; keydata={keydata}");
+    let parsed = crypto().autocrypt_parse(&header).unwrap();
+    assert_eq!(parsed.address, "alice@example.com");
+    assert!(parsed.prefer_encrypt);
+    assert_eq!(parsed.key.fingerprint, fixture_text("pgp/alice.fpr").trim());
+    // Folded the way a mail header folds it.
+    let (first, second) = keydata.split_at(40);
+    let folded = format!(
+        "addr=alice@example.com;\r\n prefer-encrypt=nopreference;\r\n keydata={first}\r\n {second}\r\n"
+    );
+    let parsed = crypto().autocrypt_parse(&folded).unwrap();
+    assert!(!parsed.prefer_encrypt);
+    assert_eq!(parsed.key.fingerprint, fixture_text("pgp/alice.fpr").trim());
+}
+
+#[test]
+fn an_autocrypt_header_with_a_non_critical_attribute_is_read() {
+    let keydata = fixture_text("pgp/alice.autocrypt.keydata");
+    let header = format!("addr=alice@example.com; _note=future; keydata={keydata}");
+    assert!(crypto().autocrypt_parse(&header).is_ok());
+}
+
+#[test]
+fn a_broken_autocrypt_header_is_refused() {
+    use base64::Engine as _;
+    let keydata = fixture_text("pgp/alice.autocrypt.keydata");
+    let bobs = base64::engine::general_purpose::STANDARD
+        .encode(import_one(&fixture("pgp/bob.sec.asc"), None).public);
+    let cases = [
+        // No keydata.
+        "addr=alice@example.com".to_owned(),
+        // No addr.
+        format!("keydata={keydata}"),
+        // Critical attribute this version does not know.
+        format!("addr=alice@example.com; critical=yes; keydata={keydata}"),
+        // Not base64.
+        "addr=alice@example.com; keydata=!!!!".to_owned(),
+        // Base64 of something that is not a key.
+        "addr=alice@example.com; keydata=aGVsbG8gd29ybGQ=".to_owned(),
+        // A truncated key.
+        format!(
+            "addr=alice@example.com; keydata={}",
+            keydata.split_at(keydata.len() / 2).0
+        ),
+        // Nothing at all.
+        String::new(),
+        // An attribute without a value.
+        "addr=alice@example.com; keydata".to_owned(),
+        format!("addr=; keydata={keydata}"),
+    ];
+    for header in &cases {
+        assert!(crypto().autocrypt_parse(header).is_err(), "{header}");
+    }
+    // A key that parses is fine; the failures above are about the headers.
+    assert!(
+        crypto()
+            .autocrypt_parse(&format!("addr=bob@example.com; keydata={bobs}"))
+            .is_ok()
+    );
+}
+
+#[test]
+fn an_expired_key_is_described_with_its_expiry_and_refused_for_use() {
+    let expired = import_one(&fixture("pgp/expired.sec.asc"), None);
+    assert_eq!(expired.created, 1_577_836_800);
+    assert_eq!(expired.expires, Some(1_577_836_800 + 30 * 86_400));
+    let bob = bob();
+    // Not to encrypt to.
+    let error = protect(Some(&bob), &[&expired], &inner()).unwrap_err();
+    assert!(matches!(error, CryptoError::Unusable(_)), "{error:?}");
+    // Not to sign with.
+    let error = protect(Some(&expired), &[], &inner()).unwrap_err();
+    assert!(matches!(error, CryptoError::Unusable(_)), "{error:?}");
+    // Not to advertise.
+    let error = crypto()
+        .autocrypt_header("expired@example.com", &expired.public, false)
+        .unwrap_err();
+    assert!(
+        matches!(error, CryptoError::Unusable(_) | CryptoError::Malformed(_)),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn an_autocrypt_header_with_an_expired_key_is_refused() {
+    use base64::Engine as _;
+    let expired = import_one(&fixture("pgp/expired.pub.asc"), None);
+    let keydata = base64::engine::general_purpose::STANDARD.encode(&expired.public);
+    let header = format!("addr=expired@example.com; keydata={keydata}");
+    assert!(crypto().autocrypt_parse(&header).is_err());
+    // The same key was fine while it lasted.
+    assert!(
+        crypto_at(1_577_836_800 + 86_400)
+            .autocrypt_parse(&header)
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_revoked_key_is_refused_for_use() {
+    let revoked = import_one(&fixture("pgp/revoked.pub.asc"), None);
+    assert_eq!(revoked.fingerprint, fixture_text("pgp/revoked.fpr").trim());
+    let bob = bob();
+    let error = protect(Some(&bob), &[&revoked], &inner()).unwrap_err();
+    assert!(matches!(error, CryptoError::Unusable(_)), "{error:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Made by GnuPG
+// ---------------------------------------------------------------------------
+
+fn gpg_ring() -> Ring {
+    let alice = import_one(&fixture("pgp/alice.sec.asc"), None);
+    let bob = import_one(&fixture("pgp/bob.sec.asc"), None);
+    Ring::new().own(&alice).own(&bob).held(&public_only(&alice))
+}
+
+fn gpg_alice_only() -> Ring {
+    let alice = import_one(&fixture("pgp/alice.sec.asc"), None);
+    Ring::new().own(&alice).held(&public_only(&alice))
+}
+
+#[test]
+fn a_gnupg_signature_is_valid() {
+    let found = opened(
+        &fixture("pgp/signed.eml"),
+        Some("alice@example.com"),
+        &gpg_ring(),
+    );
+    let signature = signature_of(&found);
+    assert_eq!(signature.status, SignatureStatus::Valid);
+    assert_eq!(
+        signature.fingerprint.as_deref(),
+        Some(fixture_text("pgp/alice.fpr").trim())
+    );
+    assert!(!found.security.encrypted);
+    assert_eq!(
+        found.entity.as_deref(),
+        Some(fixture("pgp/inner.txt").as_slice())
+    );
+}
+
+#[test]
+fn a_gnupg_signature_over_changed_content_is_invalid() {
+    let message = String::from_utf8(fixture("pgp/signed.eml"))
+        .unwrap()
+        .replace("Hello Bob", "Hello Eve");
+    let found = opened(message.as_bytes(), Some("alice@example.com"), &gpg_ring());
+    assert_eq!(signature_of(&found).status, SignatureStatus::Invalid);
+}
+
+#[test]
+fn a_gnupg_signature_without_the_key_is_unknown() {
+    let found = opened(
+        &fixture("pgp/signed.eml"),
+        Some("alice@example.com"),
+        &Ring::new(),
+    );
+    assert_eq!(signature_of(&found).status, SignatureStatus::UnknownKey);
+}
+
+#[test]
+fn every_gnupg_recipient_opens_the_message() {
+    let message = fixture("pgp/encrypted.eml");
+    let alice = import_one(&fixture("pgp/alice.sec.asc"), None);
+    let bob = import_one(&fixture("pgp/bob.sec.asc"), None);
+    for reader in [&alice, &bob] {
+        let found = opened(&message, None, &Ring::new().own(reader));
+        assert!(found.security.encrypted && found.security.decrypted);
+        assert_eq!(
+            found.entity.as_deref(),
+            Some(fixture("pgp/inner.txt").as_slice())
+        );
+    }
+    let carol = import_one(&fixture("pgp/carol.sec.asc"), Some("correct horse"));
+    let found = opened(&message, None, &Ring::new().own(&carol));
+    assert!(found.security.encrypted);
+    assert!(!found.security.decrypted);
+    assert_eq!(found.entity, None);
+}
+
+#[test]
+fn a_gnupg_message_for_an_rsa_key_is_opened() {
+    let message = fixture("pgp/encrypted-rsa.eml");
+    let found = opened(&message, None, &gpg_ring());
+    assert!(found.security.decrypted);
+    assert_eq!(
+        found.entity.as_deref(),
+        Some(fixture("pgp/inner.txt").as_slice())
+    );
+    // Alice's key is not a recipient.
+    let found = opened(&message, None, &gpg_alice_only());
+    assert!(!found.security.decrypted);
+}
+
+#[test]
+fn a_gnupg_message_with_ocb_is_opened() {
+    let found = opened(&fixture("pgp/encrypted-ocb.eml"), None, &gpg_alice_only());
+    assert!(found.security.decrypted);
+    assert_eq!(
+        found.entity.as_deref(),
+        Some(fixture("pgp/inner.txt").as_slice())
+    );
+}
+
+#[test]
+fn a_gnupg_signed_and_encrypted_message_is_opened_and_checked() {
+    let message = fixture("pgp/signed-encrypted.eml");
+    let found = opened(&message, Some("alice@example.com"), &gpg_ring());
+    assert!(found.security.encrypted && found.security.decrypted);
+    let signature = signature_of(&found);
+    assert_eq!(signature.status, SignatureStatus::Valid);
+    assert_eq!(
+        signature.fingerprint.as_deref(),
+        Some(fixture_text("pgp/alice.fpr").trim())
+    );
+    assert_eq!(
+        found.entity.as_deref(),
+        Some(fixture("pgp/inner.txt").as_slice())
+    );
+    // Opened by bob, who does not hold alice's key.
+    let bob = import_one(&fixture("pgp/bob.sec.asc"), None);
+    let found = opened(&message, Some("alice@example.com"), &Ring::new().own(&bob));
+    assert!(found.security.decrypted);
+    assert_eq!(signature_of(&found).status, SignatureStatus::UnknownKey);
+}
+
+fn text_entity(body: &[u8]) -> Vec<u8> {
+    let mut entity = b"Content-Type: text/plain; charset=utf-8\r\n\r\n".to_vec();
+    entity.extend_from_slice(body);
+    entity
+}
+
+#[test]
+fn inline_pgp_with_a_cleartext_signature_is_checked() {
+    let message = text_entity(&fixture("pgp/inline-clearsigned.asc"));
+    let found = opened(&message, Some("alice@example.com"), &gpg_ring());
+    assert!(!found.security.encrypted);
+    assert_eq!(signature_of(&found).status, SignatureStatus::Valid);
+    let (head, body) = split(&found.entity.unwrap());
+    assert!(head.contains("text/plain"));
+    assert!(
+        body.contains("Hello Bob,\r\nthis is the plain text."),
+        "{body:?}"
+    );
+    assert!(!body.contains("BEGIN PGP"));
+}
+
+#[test]
+fn an_inline_cleartext_signature_over_changed_text_is_invalid() {
+    let text = String::from_utf8(fixture("pgp/inline-clearsigned.asc"))
+        .unwrap()
+        .replace("Hello Bob", "Hello Eve");
+    let found = opened(
+        &text_entity(text.as_bytes()),
+        Some("alice@example.com"),
+        &gpg_ring(),
+    );
+    assert_eq!(signature_of(&found).status, SignatureStatus::Invalid);
+}
+
+#[test]
+fn inline_pgp_encryption_is_opened() {
+    let message = text_entity(&fixture("pgp/inline-encrypted.asc"));
+    let found = opened(&message, None, &gpg_alice_only());
+    assert!(found.security.encrypted && found.security.decrypted);
+    let (_, body) = split(&found.entity.unwrap());
+    assert!(
+        body.contains("Hello Bob,\r\nthis is the plain text."),
+        "{body:?}"
+    );
+    // Without the key the message stays shut.
+    let found = opened(&message, None, &Ring::new());
+    assert!(found.security.encrypted && !found.security.decrypted);
+}
+
+#[test]
+fn inline_pgp_signed_and_encrypted_is_opened_and_checked() {
+    let message = text_entity(&fixture("pgp/inline-signed-encrypted.asc"));
+    let found = opened(&message, Some("alice@example.com"), &gpg_alice_only());
+    assert!(found.security.decrypted);
+    assert_eq!(signature_of(&found).status, SignatureStatus::Valid);
+}
+
+#[test]
+fn inline_pgp_between_other_text_keeps_the_text() {
+    let mut body = b"Before the block.\r\n".to_vec();
+    body.extend_from_slice(&fixture("pgp/inline-encrypted.asc"));
+    body.extend_from_slice(b"\r\nAfter the block.\r\n");
+    let found = opened(&text_entity(&body), None, &gpg_alice_only());
+    let (_, body) = split(&found.entity.unwrap());
+    assert!(body.starts_with("Before the block."), "{body:?}");
+    assert!(body.contains("this is the plain text."));
+    assert!(body.contains("After the block."));
+}
+
+#[test]
+fn a_base64_encoded_inline_body_is_decoded_first() {
+    use base64::Engine as _;
+    let armored = fixture("pgp/inline-encrypted.asc");
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&armored);
+    let mut message =
+        b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+            .to_vec();
+    for chunk in encoded.as_bytes().chunks(76) {
+        message.extend_from_slice(chunk);
+        message.extend_from_slice(b"\r\n");
+    }
+    let found = opened(&message, None, &gpg_alice_only());
+    assert!(found.security.decrypted);
+}
+
+#[test]
+fn stored_keys_are_not_confused_by_extra_entries() {
+    // The ring may hold many keys; only the right one opens the message.
+    let (alice, bob) = (alice(), bob());
+    let others: Vec<KeyMaterial> = (0..3)
+        .map(|n| generate("Other", &format!("o{n}@example.com")))
+        .collect();
+    let message = protect(Some(&alice), &[&bob], &inner()).unwrap();
+    let mut ring = Ring::new();
+    for other in &others {
+        ring = ring.own(other).held(&public_only(other));
+    }
+    let ring = ring.own(&bob).held(&public_only(&alice));
+    let found = opened(&message, Some("alice@example.com"), &ring);
+    assert!(found.security.decrypted);
+    assert_eq!(signature_of(&found).status, SignatureStatus::Valid);
+}
+
+#[test]
+fn stored_key_debug_output_hides_secrets() {
+    let key = alice();
+    let text = format!(
+        "{:?} {:?}",
+        key,
+        StoredKey {
+            public: key.public.clone(),
+            secret: key.secret.clone()
+        }
+    );
+    assert!(!text.contains("PRIVATE KEY"));
+    assert!(text.contains("<redacted>"));
+}

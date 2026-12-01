@@ -1,0 +1,2 @@
+Hello Bob,
+this is the plain text.
