@@ -1,0 +1,302 @@
+//! The local listener that catches the browser's redirect (RFC 8252
+//! section 7.3).
+//!
+//! It starts listening when the sign-in begins, on a thread of its own, so
+//! a quick browser is never turned away, and hands the first answer over a
+//! channel. That also gives `wait` its timeout without reading a clock
+//! here, and `interrupt` a way to wake a blocked `wait`.
+
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread;
+use std::time::Duration;
+
+use fluxmail_engine::{AuthError, AuthErrorKind, Interrupt};
+
+use crate::redirect;
+
+/// The most a request's head may take before the listener gives up on it.
+const MAX_HEAD: usize = 8 * 1024;
+
+/// How long the listener waits for a browser connection to say something. A
+/// browser sends its request as soon as it connects, but also opens
+/// speculative connections that stay silent; the listener serves one
+/// connection at a time, so this bounds how long such a connection holds the
+/// real redirect up.
+const IO_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long waking the listener may take to connect.
+const WAKE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// What reaches the sign-in from the listener thread or an interrupt.
+enum Event {
+    /// The answer: an authorization code, or why there is none.
+    Answer(Result<String, AuthError>),
+    /// [`Interrupt::interrupt`] was called.
+    Cancelled,
+}
+
+/// How a [`Loopback::wait`] ended.
+pub(crate) enum Arrival {
+    /// The browser came back.
+    Answer(Result<String, AuthError>),
+    /// The sign-in was interrupted, now or earlier.
+    Cancelled,
+    /// Nothing happened within the timeout.
+    TimedOut,
+}
+
+/// State the listener thread, the sign-in and its interrupter share.
+struct Shared {
+    /// The listener thread must end.
+    closed: AtomicBool,
+    /// The sign-in was interrupted; sticky.
+    cancelled: AtomicBool,
+    addr: SocketAddr,
+    events: Sender<Event>,
+}
+
+impl Shared {
+    /// Ends the listener thread: it blocks in `accept`, so a connection to
+    /// its own port wakes it. Failing to connect means it already ended.
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        drop(TcpStream::connect_timeout(&self.addr, WAKE_TIMEOUT));
+    }
+}
+
+impl Interrupt for Shared {
+    fn interrupt(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        // The receiver is gone only when the sign-in itself is.
+        drop(self.events.send(Event::Cancelled));
+        self.close();
+    }
+}
+
+/// A listening loopback port and the answer it is waiting for.
+pub(crate) struct Loopback {
+    shared: Arc<Shared>,
+    events: Receiver<Event>,
+    port: u16,
+}
+
+impl Loopback {
+    /// Listens on a free port of `127.0.0.1` for the redirect carrying
+    /// `state`.
+    pub(crate) fn start(state: String) -> Result<Self, AuthError> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|error| local(format!("cannot listen on the loopback address: {error}")))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|error| local(format!("cannot read the loopback address: {error}")))?;
+        let (events, receiver) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            closed: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            addr,
+            events,
+        });
+        let server = Arc::clone(&shared);
+        // Detached: the thread ends with the first answer or `close`.
+        thread::Builder::new()
+            .name("fluxmail-oauth-loopback".to_owned())
+            .spawn(move || serve(&listener, &state, &server))
+            .map_err(|error| local(format!("cannot start the loopback listener: {error}")))?;
+        Ok(Self {
+            shared,
+            events: receiver,
+            port: addr.port(),
+        })
+    }
+
+    /// The port the redirect address names.
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Whether [`Interrupt::interrupt`] was called.
+    pub(crate) fn cancelled(&self) -> bool {
+        self.shared.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Stops listening; the sign-in finished some other way.
+    pub(crate) fn close(&self) {
+        self.shared.close();
+    }
+
+    /// A handle that cancels the sign-in from another thread.
+    pub(crate) fn interrupter(&self) -> Arc<dyn Interrupt> {
+        Arc::<Shared>::clone(&self.shared)
+    }
+
+    /// Blocks until the browser's answer arrives, the sign-in is interrupted
+    /// or `timeout` passes.
+    pub(crate) fn wait(&self, timeout: Duration) -> Arrival {
+        let event = self.events.recv_timeout(timeout);
+        if self.cancelled() {
+            return Arrival::Cancelled;
+        }
+        match event {
+            Ok(Event::Answer(answer)) => Arrival::Answer(answer),
+            Ok(Event::Cancelled) => Arrival::Cancelled,
+            Err(RecvTimeoutError::Timeout) => Arrival::TimedOut,
+            Err(RecvTimeoutError::Disconnected) => {
+                Arrival::Answer(Err(local("the loopback listener stopped".to_owned())))
+            }
+        }
+    }
+}
+
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        self.shared.close();
+    }
+}
+
+fn local(message: String) -> AuthError {
+    AuthError::new(AuthErrorKind::Unreachable, message)
+}
+
+/// The listener thread: answers connections until one carries the redirect.
+fn serve(listener: &TcpListener, state: &str, shared: &Shared) {
+    loop {
+        let accepted = listener.accept();
+        if shared.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let stream = match accepted {
+            Ok((stream, _)) => stream,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                drop(shared.events.send(Event::Answer(Err(local(format!(
+                    "the loopback listener failed: {error}"
+                ))))));
+                return;
+            }
+        };
+        if let Some(answer) = handle(stream, state) {
+            drop(shared.events.send(Event::Answer(answer)));
+            return;
+        }
+    }
+}
+
+/// Reads one request. `Some` when it was the redirect, with what it
+/// carried; `None` for anything else (a favicon fetch, a stray request, a
+/// silent speculative connection), which is answered and left behind.
+fn handle(mut stream: TcpStream, state: &str) -> Option<Result<String, AuthError>> {
+    stream.set_read_timeout(Some(IO_TIMEOUT)).ok()?;
+    stream.set_write_timeout(Some(IO_TIMEOUT)).ok()?;
+    let head = read_head(&mut stream)?;
+    let request_line = head.lines().next()?;
+    let mut words = request_line.split(' ');
+    let method = words.next()?;
+    let target = words.next()?;
+    if method != "GET" {
+        respond(
+            &mut stream,
+            "405 Method Not Allowed",
+            "Allow: GET\r\n",
+            &message("Not a sign-in redirect."),
+        );
+        return None;
+    }
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    if path != "/" {
+        respond(
+            &mut stream,
+            "404 Not Found",
+            "",
+            &message("Not a sign-in redirect."),
+        );
+        return None;
+    }
+    if !redirect::is_answer(query) {
+        log::debug!("loopback: a request without a sign-in answer");
+        respond(
+            &mut stream,
+            "400 Bad Request",
+            "",
+            &message("Not a sign-in redirect."),
+        );
+        return None;
+    }
+    let answer = redirect::authorization_code(query, state);
+    match &answer {
+        Ok(_) => respond(
+            &mut stream,
+            "200 OK",
+            "",
+            &message("You can close this window."),
+        ),
+        Err(_) => respond(
+            &mut stream,
+            "400 Bad Request",
+            "",
+            &message(
+                "Sign-in did not complete. You can close this window and try again in FluxMail.",
+            ),
+        ),
+    }
+    Some(answer)
+}
+
+/// The request line and headers, up to the blank line that ends them.
+fn read_head(stream: &mut TcpStream) -> Option<String> {
+    let mut head = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    loop {
+        let read = stream.read(&mut chunk).ok()?;
+        if read == 0 {
+            return None;
+        }
+        head.extend_from_slice(chunk.get(..read)?);
+        if head.windows(4).any(|window| window == b"\r\n\r\n")
+            || head.windows(2).any(|window| window == b"\n\n")
+        {
+            return Some(String::from_utf8_lossy(&head).into_owned());
+        }
+        if head.len() > MAX_HEAD {
+            return None;
+        }
+    }
+}
+
+/// A self-contained page (no external resources, so the redirect's code
+/// cannot leak through a referrer or a request). `text` is always a fixed
+/// string, never anything from the request.
+fn message(text: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <meta name=\"color-scheme\" content=\"light dark\"><title>FluxMail</title>\
+         <style>body{{font:16px system-ui,sans-serif;margin:0;min-height:100vh;\
+         display:grid;place-items:center;text-align:center}}</style></head>\
+         <body><main><h1>FluxMail</h1><p>{text}</p></main></body></html>"
+    )
+}
+
+fn respond(stream: &mut TcpStream, status: &str, extra_headers: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
+         {extra_headers}Connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    // The browser may be gone already; the answer was read either way.
+    if stream.write_all(response.as_bytes()).is_ok() {
+        drop(stream.flush());
+    }
+    drop(stream.shutdown(Shutdown::Write));
+}

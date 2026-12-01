@@ -1,0 +1,25 @@
+[package]
+name = "fluxmail-oauth"
+description = "OAuth 2.0 sign-in and token refresh for FluxMail: Google, Microsoft and Yahoo over PKCE and a loopback redirect"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# No `nsh-*` dependency and no async runtime: the engine calls this crate on
+# its own threads. `ureq` keeps to rustls on `ring` (the `rustls` feature) so
+# the crate cross-builds to iOS and Android; `getrandom` and `sha2` are
+# pure Rust apart from the OS entropy call.
+[dependencies]
+fluxmail-engine.workspace = true
+fluxmail-proto.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+log.workspace = true
+percent-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ureq.workspace = true
+
+[lints]
+workspace = true
