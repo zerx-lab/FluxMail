@@ -18,6 +18,8 @@
     }
   },
   "capabilities": {
+    "application": true,
+    "windows": { "max": 2 },
     "openUrl": { "schemes": ["https"] }
   },
   "theme": "theme.json",
