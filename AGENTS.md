@@ -15,7 +15,7 @@ UI 页面 (src/pages) ─▶ store (src/store,私有 signal) ─▶ dyn Backend 
                                                          └─ 远程后端(未实现):WebSocket 传同一套 proto 枚举
 Engine (crates/fluxmail-engine) ─┬▶ dyn Storage   ─▶ SqliteStorage (crates/fluxmail-store-sqlite)
                                  ├▶ dyn Secrets   ─▶ Keychain (src/backend/keychain.rs,系统钥匙串)
-                                 ├▶ 账户驱动：IMAP、POP3、JMAP 或 Microsoft Graph
+                                 ├▶ 账户驱动：IMAP、POP3、JMAP、Gmail REST 或 Microsoft Graph
                                  └▶ 宿主服务：SMTP、ManageSieve、OAuth、加密、退订与服务器发现
 每个已配置账户有独立 worker。worker 通过 Driver 同步，轮次间处理正文、附件和搜索请求。支持推送的驱动可开启独立监听连接。
 Engine::subscribe() ─▶ async_channel<Event> ─▶ store 在 nsh `spawn` 中应用事件
@@ -28,7 +28,7 @@ Engine::subscribe() ─▶ async_channel<Event> ─▶ store 在 nsh `spawn` 中
 |`crates/fluxmail-store-sqlite`|`Storage` 的 SQLite 实现,经 SeaORM(`sea-orm-sync`,rusqlite 驱动;连接 `!Send`,跑在专属 `fluxmail-sqlite` 线程)。实体在 `src/entity/` 是代码侧的表结构;`migrate.rs` 的 `MIGRATIONS` 按 `PRAGMA user_version` 只增迁移,拒绝更新版本的库,迁移前 `quick_check` + `VACUUM INTO` 备份;debug 构建迁移后再跑 SeaORM schema sync(只增),release 只跑迁移;原始正文在 `message_bodies` 表|`rusqlite` 版本必须与 `sea-orm-sync` 所用一致(`libsqlite3-sys` 只能有一份),bundled|
 |`crates/fluxmail-net`|TCP 连接、TLS、超时和中断，供行协议共用|rustls + ring + webpki-roots。移动端避免 aws-lc|
 |`crates/fluxmail-imap`、`fluxmail-pop3`|自行解析 IMAP 与 POP3 协议。IMAP 按能力协商增量同步和扩展。POP3 用 UIDL 跟踪下载|只在完成 TLS 或 STARTTLS/STLS 后发送凭据|
-|`crates/fluxmail-jmap`、`fluxmail-graph`|用不透明远端 ID 和状态串同步，原生接口提交邮件|实现引擎的 `StoreConnector` 与 `StoreSession`|
+|`crates/fluxmail-jmap`、`fluxmail-gmail`、`fluxmail-graph`|用不透明远端 ID 和状态串同步，原生接口提交邮件|实现引擎的 `StoreConnector` 与 `StoreSession`|
 |`crates/fluxmail-smtp`、`fluxmail-sieve`|SMTP 投递与服务器规则管理|通过引擎的 `Submitter`、`SieveConnector` 注入|
 |`crates/fluxmail-oauth`、`fluxmail-crypto`|PKCE 和本地回调、刷新令牌，以及 OpenPGP、S/MIME、Autocrypt|凭据和私钥经 `Secrets` 存储|
 |`crates/fluxmail-autoconfig`|服务商预设、Mozilla autoconfig 与 ISPDB、JMAP 探测、DNS SRV/MX 和 Microsoft Autodiscover|验证端点与传输安全，区分密码与 OAuth 登录|

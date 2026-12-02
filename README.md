@@ -30,8 +30,8 @@ the `nsh` you run (keep the `nsh-*` dependencies at that version when you upgrad
 
 ## Mail protocols and sign-in
 
-The native engine provides IMAP, POP3, JMAP and Microsoft Graph through `fluxmail-proto`.
-IMAP and POP3 accounts send through SMTP. JMAP and Graph use their own submission APIs.
+The native engine provides IMAP, POP3, JMAP, Gmail REST and Microsoft Graph through `fluxmail-proto`.
+IMAP and POP3 accounts send through SMTP. JMAP, Gmail and Graph use their own submission APIs.
 The engine also exposes server filters through ManageSieve and supports OpenPGP and S/MIME.
 The desktop and mobile screens currently expose a subset of the engine's operations.
 
@@ -41,6 +41,11 @@ ignored `oauth.local.json` at the repository root. The environment variable take
 Provider keys are `google`, `microsoft` and `yahoo`. Each entry has a `client_id`. Google and Yahoo
 also require `client_secret`, and Microsoft accepts an optional `tenant`. A missing registration
 affects only sign-in through that provider. Keep the configuration outside source control.
+
+For Gmail REST, enable the [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com)
+in the Google Cloud project that owns the OAuth client. Sign in with the mailbox's primary Google
+address. The client requests the [full mail scope](https://developers.google.com/workspace/gmail/api/auth/scopes)
+for permanent deletion. Gmail synchronizes with the mailbox history during the account's sync rounds.
 
 Discovery can send a domain to a DNS-over-HTTPS resolver and the full email address to Microsoft
 Autodiscover. Microsoft discovery runs after the domain-based lookups.
