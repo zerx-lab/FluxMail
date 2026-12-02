@@ -57,6 +57,12 @@ If submission loses its connection before the server's answer reaches the client
 the message for manual review. Retrying it can deliver another copy. After SMTP confirms acceptance,
 recovery resumes filing the sent copy.
 
+Native engine clients can request an undo window of 1 to 86400 seconds with `SendWithUndo`.
+When the JMAP account supports the requested delay, its server holds the submission. Other accounts
+hold it in the local outbox and need FluxMail running to release it. The outbox keeps the deadline
+across restarts. For a server-held message, `CancelOutgoing` queues a request. Wait for
+`OutgoingCanceled` before reporting success. `MessageSent` means the submission became final.
+
 ## Title bar, theme, languages and window glass
 
 On the desktops the window hides the system's title bar and the app draws its own: each column of the mail window
