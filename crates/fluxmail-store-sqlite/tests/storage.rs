@@ -10,15 +10,15 @@ use fluxmail_engine as engine;
 use fluxmail_engine::{
     AutocryptPeer, BodyState, DirtyMessage, DsnNotify, DsnRequest, DsnReturn, Engine, EngineOptions,
     Envelope, MailboxRecord, MailboxStatus, MailboxUpdate, MessageText, NewKey, NewMessage, NewOutbox,
-    OpId, OpKind, Relocation, SecretSlot, Secrets, SecretsError, Services, Storage, StorageError,
-    StoredMailbox, SystemClock, ThreadLinks,
+    OpId, OpKind, OutboxPhase, Relocation, SecretSlot, Secrets, SecretsError, Services, Storage,
+    StorageError, StoredMailbox, SystemClock, ThreadLinks,
 };
 use fluxmail_proto::{
     Account, AccountId, Auth, Command, ComposeId, Correspondent, CryptoScheme, EmailAddress,
     Endpoint, Event, Failure, FailureKind, IdentityFields, IdentityId, ImapSettings, KeyId,
     KeyOrigin, MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope, NewAccount, OutboxId,
     OutboxKind, OutboxState, PartId, Query, Response, SearchCriteria, SearchScope, Security,
-    ServerSettings, ThreadId,
+    SendUndo, ServerSettings, ThreadId,
 };
 use fluxmail_store_sqlite::{OpenError, SchemaMode, SqliteStorage};
 use rusqlite::Connection;
@@ -4027,6 +4027,7 @@ fn queued(account: AccountId, compose: u64, subject: &str, queued_at: i64) -> Ne
         forward_of: None,
         receipt_for: None,
         queued_at,
+        phase: OutboxPhase::Ready,
     }
 }
 
@@ -4234,6 +4235,110 @@ fn outbox_acceptance_and_receipt_origin_survive_reopening() {
     assert_eq!(entry.receipt_for, Some(original));
     assert_eq!(entry.item.state, OutboxState::Working);
     assert_eq!(entry.attempts, 1);
+}
+
+#[test]
+fn outbox_undo_deadlines_and_cancellation_survive_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let expected = [
+        (
+            OutboxPhase::UndoWindow { until: 20 },
+            SendUndo {
+                until: 20,
+                cancellation_requested: false,
+            },
+        ),
+        (
+            OutboxPhase::LocalHold { until: 21 },
+            SendUndo {
+                until: 21,
+                cancellation_requested: false,
+            },
+        ),
+        (
+            OutboxPhase::ServerPending {
+                submission: "remote-5".to_owned(),
+                until: 22,
+                cancel: true,
+            },
+            SendUndo {
+                until: 22,
+                cancellation_requested: true,
+            },
+        ),
+    ];
+    {
+        let mut storage = SqliteStorage::open(&path).unwrap();
+        let account = storage
+            .insert_account(&new_account("Ada", "ada@example.com"))
+            .unwrap();
+        for (compose, (phase, undo)) in (1..).zip(&expected) {
+            let initial = OutboxPhase::UndoWindow { until: undo.until };
+            let entry = storage
+                .enqueue_outbox(NewOutbox {
+                    phase: initial.clone(),
+                    ..queued(account.id, compose, "Delayed", 10)
+                })
+                .unwrap();
+            assert_eq!(entry.phase, initial);
+            assert_eq!(entry.item.state, OutboxState::Queued);
+            if entry.phase != *phase {
+                storage
+                    .set_outbox_progress(entry.item.id, None, Some(phase))
+                    .unwrap();
+            }
+        }
+    }
+
+    let storage = SqliteStorage::open(&path).unwrap();
+    let actual: Vec<_> = storage
+        .outbox(None)
+        .unwrap()
+        .into_iter()
+        .map(|entry| (entry.phase, entry.item.undo))
+        .collect();
+    assert_eq!(actual, expected.map(|(phase, undo)| (phase, Some(undo))));
+}
+
+#[test]
+fn outbox_reopens_rows_written_before_undo_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let (ready, submitted) = {
+        let mut storage = SqliteStorage::open(&path).unwrap();
+        let account = storage
+            .insert_account(&new_account("Ada", "ada@example.com"))
+            .unwrap();
+        let ready = storage.enqueue_outbox(queued(account.id, 1, "Ready", 10)).unwrap();
+        let submitted = storage
+            .enqueue_outbox(queued(account.id, 2, "Submitted", 11))
+            .unwrap();
+        (ready.item.id, submitted.item.id)
+    };
+    {
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "UPDATE outbox SET envelope = json_remove(envelope, '$.phase') WHERE id = ?1",
+                [ready.get()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE outbox SET envelope = json_set(envelope, '$.phase', 'submitted') WHERE id = ?1",
+                [submitted.get()],
+            )
+            .unwrap();
+    }
+
+    let storage = SqliteStorage::open(&path).unwrap();
+    let ready = storage.outbox_entry(ready).unwrap().unwrap();
+    let submitted = storage.outbox_entry(submitted).unwrap().unwrap();
+    assert_eq!(ready.phase, OutboxPhase::Ready);
+    assert_eq!(submitted.phase, OutboxPhase::Submitted);
+    assert_eq!(ready.item.undo, None);
+    assert_eq!(submitted.item.undo, None);
 }
 
 fn new_key(scheme: CryptoScheme, fingerprint: &str, addresses: &[&str]) -> NewKey {

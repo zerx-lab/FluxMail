@@ -109,6 +109,14 @@ pub struct BackfillPage {
     pub state: Option<String>,
 }
 
+/// Delivery state reported by the submission server for an accepted message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmissionStatus {
+    Pending,
+    Final,
+    Canceled,
+}
+
 /// One signed-in connection to an object-store mail server. Calls block on
 /// the network; a call that fails with
 /// [`RemoteErrorKind::Unreachable`](crate::RemoteErrorKind::Unreachable)
@@ -214,6 +222,32 @@ pub trait StoreSession: Send {
         sent_folder: Option<&str>,
     ) -> Result<(), RemoteError>;
 
+    /// Maximum delay in seconds for a server-held, cancelable submission.
+    fn max_delayed_send(&self) -> u32 {
+        0
+    }
+
+    /// Holds a message on the server and returns its submission id and undo status.
+    fn submit_delayed(
+        &mut self,
+        _raw: &[u8],
+        _envelope: &Envelope,
+        _sent_folder: Option<&str>,
+        _seconds: u32,
+    ) -> Result<(String, SubmissionStatus), RemoteError> {
+        Err(unsupported_undo())
+    }
+
+    /// Reads the authoritative state after a hold or an uncertain cancellation.
+    fn submission_status(&mut self, _id: &str) -> Result<SubmissionStatus, RemoteError> {
+        Err(unsupported_undo())
+    }
+
+    /// Returns success only after the server confirms cancellation.
+    fn cancel_submission(&mut self, _id: &str) -> Result<(), RemoteError> {
+        Err(unsupported_undo())
+    }
+
     /// The newest `limit` items matching `criteria`, in `folder` or in the
     /// whole account when `None`.
     fn search(
@@ -236,4 +270,11 @@ pub trait StoreSession: Send {
 
     /// Ends the session politely; errors are of no interest any more.
     fn close(&mut self);
+}
+
+fn unsupported_undo() -> RemoteError {
+    RemoteError::new(
+        crate::RemoteErrorKind::Protocol,
+        "the server does not support cancelable submissions",
+    )
 }

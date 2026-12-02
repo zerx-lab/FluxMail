@@ -73,7 +73,21 @@ impl Engine {
         draft: Draft,
         replaces: Option<MessageId>,
     ) -> Result<(), Error> {
-        self.queue_draft(draft, replaces, OutboxKind::Send)
+        self.queue_draft(draft, replaces, OutboxKind::Send, None)
+    }
+
+    pub(super) fn send_with_undo(
+        &self,
+        draft: Draft,
+        replaces: Option<MessageId>,
+        seconds: u32,
+    ) -> Result<(), Error> {
+        if !(1..=86_400).contains(&seconds) {
+            return Err(invalid(
+                "the undo window must be between 1 and 86400 seconds",
+            ));
+        }
+        self.queue_draft(draft, replaces, OutboxKind::Send, Some(seconds))
     }
 
     pub(super) fn save_draft(
@@ -81,7 +95,7 @@ impl Engine {
         draft: Draft,
         replaces: Option<MessageId>,
     ) -> Result<(), Error> {
-        self.queue_draft(draft, replaces, OutboxKind::SaveDraft)
+        self.queue_draft(draft, replaces, OutboxKind::SaveDraft, None)
     }
 
     fn queue_draft(
@@ -89,6 +103,7 @@ impl Engine {
         draft: Draft,
         replaces: Option<MessageId>,
         kind: OutboxKind,
+        undo_seconds: Option<u32>,
     ) -> Result<(), Error> {
         let sending = kind == OutboxKind::Send;
         let (identity, reply) = {
@@ -185,6 +200,9 @@ impl Engine {
             compose: draft.compose,
             account: draft.account,
             kind,
+            phase: undo_seconds.map_or(OutboxPhase::Ready, |seconds| OutboxPhase::UndoWindow {
+                until: self.shared.clock.now().saturating_add(i64::from(seconds)),
+            }),
             raw,
             envelope,
             subject: outgoing.subject,
@@ -216,8 +234,33 @@ impl Engine {
     pub(super) fn cancel_outgoing(&self, id: OutboxId) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let entry = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
-        if entry.item.state == OutboxState::Working {
+        if let OutboxPhase::ServerPending {
+            submission, until, ..
+        } = entry.phase
+        {
+            storage.set_outbox_progress(
+                id,
+                None,
+                Some(&OutboxPhase::ServerPending {
+                    submission,
+                    until,
+                    cancel: true,
+                }),
+            )?;
+            self.shared.wake(entry.item.account);
+            return Ok(());
+        }
+        // The capability check has not started a submission and can still be undone.
+        if entry.item.state == OutboxState::Working
+            && !matches!(entry.phase, OutboxPhase::UndoWindow { .. })
+        {
             return Err(invalid("the outbox entry is being worked on"));
+        }
+        if matches!(
+            entry.phase,
+            OutboxPhase::Ready | OutboxPhase::UndoWindow { .. } | OutboxPhase::LocalHold { .. }
+        ) {
+            return finish_cancel(&mut storage, id, entry.item.account);
         }
         storage.delete_outbox(id)?;
         announce_outbox(&storage)
@@ -267,6 +310,7 @@ impl Engine {
             compose: ComposeId(0),
             account,
             kind: OutboxKind::Send,
+            phase: OutboxPhase::Ready,
             raw: compose::receipt(&receipt),
             envelope: receipt.envelope(),
             subject: format!("Read: {}", receipt.subject),
@@ -322,6 +366,7 @@ impl Engine {
                 compose: ComposeId(0),
                 account,
                 kind: OutboxKind::Send,
+                phase: OutboxPhase::Ready,
                 raw,
                 envelope,
                 subject: outgoing.subject,
@@ -391,6 +436,14 @@ pub(super) fn receipt_pending(storage: &dyn Storage, id: MessageId) -> Result<bo
 
 pub(super) fn announce_outbox(storage: &Locked<'_>) -> Result<(), Error> {
     storage.publish(Event::OutboxChanged(outbox_items(&**storage)?));
+    Ok(())
+}
+
+fn finish_cancel(storage: &mut Locked<'_>, id: OutboxId, account: AccountId) -> Result<(), Error> {
+    if storage.delete_outbox(id)? {
+        announce_outbox(storage)?;
+        storage.publish(Event::OutgoingCanceled { id, account });
+    }
     Ok(())
 }
 

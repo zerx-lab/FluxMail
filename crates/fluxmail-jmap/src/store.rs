@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use fluxmail_engine::{
     BackfillPage, Delta, Envelope, IdleOutcome, Interrupt, RemoteError, RemoteFolder, RemoteItem,
-    StoreFeatures, StoreSession,
+    StoreFeatures, StoreSession, SubmissionStatus,
 };
 use fluxmail_proto::{MessageFlags, Quota, SearchCriteria};
 
@@ -121,6 +121,28 @@ impl StoreSession for JmapSession {
         sent_folder: Option<&str>,
     ) -> Result<(), RemoteError> {
         self.submit(raw, envelope, sent_folder)
+    }
+
+    fn max_delayed_send(&self) -> u32 {
+        self.session.max_delayed_send
+    }
+
+    fn submit_delayed(
+        &mut self,
+        raw: &[u8],
+        envelope: &Envelope,
+        sent_folder: Option<&str>,
+        seconds: u32,
+    ) -> Result<(String, SubmissionStatus), RemoteError> {
+        self.submit_delayed(raw, envelope, sent_folder, seconds)
+    }
+
+    fn submission_status(&mut self, id: &str) -> Result<SubmissionStatus, RemoteError> {
+        self.submission_status(id)
+    }
+
+    fn cancel_submission(&mut self, id: &str) -> Result<(), RemoteError> {
+        self.cancel_submission(id)
     }
 
     fn search(

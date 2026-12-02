@@ -288,6 +288,7 @@ fn restart_resumes_an_accepted_copy_and_quarantines_an_interrupted_submission() 
         compose: ComposeId(42),
         account,
         kind: OutboxKind::Send,
+        phase: OutboxPhase::Ready,
         raw: format!("Message-ID: <{subject}@example.com>\r\nSubject: {subject}\r\n\r\nbody")
             .into_bytes(),
         envelope: Envelope::new("ada@example.com", vec!["recipient@example.org".into()]),
@@ -514,6 +515,7 @@ fn object_stores_submit_once_and_keep_their_own_sent_copy() {
                 compose: ComposeId(42),
                 account,
                 kind: OutboxKind::Send,
+                phase: OutboxPhase::Ready,
                 raw: raw.clone(),
                 envelope: envelope.clone(),
                 subject: "native".into(),
@@ -603,6 +605,7 @@ fn gmail_draft_is_cached_under_its_message_id_with_blind_recipients() {
             forward_of: None,
             receipt_for: None,
             queued_at: 0,
+            phase: crate::OutboxPhase::Ready,
         })
         .unwrap();
     let flags = fluxmail_proto::MessageFlags {
@@ -684,6 +687,7 @@ fn pop_saves_drafts_and_sent_messages_without_an_incoming_session() {
                 forward_of: None,
                 receipt_for: None,
                 queued_at: 0,
+                phase: crate::OutboxPhase::Ready,
             })
             .unwrap();
     }
@@ -723,3 +727,5 @@ fn cancel_removes_a_queued_item_before_any_submission() {
     assert!(smtp.0.lock().unwrap().sends.is_empty());
     assert!(fixture.server.uids_of("Sent").is_empty());
 }
+
+mod undo;

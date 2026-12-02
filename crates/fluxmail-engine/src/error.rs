@@ -19,6 +19,8 @@ pub enum Error {
         "Switching to or from the Gmail API requires a new account. Remove this account before adding it again with the same address."
     )]
     GmailProtocolChange,
+    #[error("the JMAP account has a submission awaiting a server outcome")]
+    PendingSubmission,
     #[error("the display name is longer than {max} characters", max = Engine::MAX_DISPLAY_NAME_CHARS)]
     DisplayNameTooLong,
     #[error("the display name contains control characters")]
@@ -114,6 +116,7 @@ impl From<Error> for Failure {
             Error::CopyOutcomeUnknown(_)
             | Error::AccountExists(_)
             | Error::GmailProtocolChange
+            | Error::PendingSubmission
             | Error::MailboxExists(_) => FailureKind::Conflict,
             Error::AccountNotFound(_)
             | Error::KeyNotFound(_)

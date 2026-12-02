@@ -69,6 +69,7 @@ pub use storage::{
 };
 pub use store_remote::{
     BackfillPage, Delta, RemoteFolder, RemoteItem, StoreConnector, StoreFeatures, StoreSession,
+    SubmissionStatus,
 };
 pub use submit::{
     DsnNotify, DsnRequest, DsnReturn, Envelope, Submission, SubmissionFeatures, Submitter,

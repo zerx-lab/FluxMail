@@ -202,12 +202,20 @@ pub enum Command {
         draft: Draft,
         replaces: Option<MessageId>,
     },
+    /// Queues a send with an undo window of 1 through 86400 seconds.
+    /// A capable JMAP server can hold the submission; other accounts hold it locally.
+    SendWithUndo {
+        draft: Draft,
+        replaces: Option<MessageId>,
+        seconds: u32,
+    },
     /// Queues a message for storing among the drafts, replacing `replaces`.
     SaveDraft {
         draft: Draft,
         replaces: Option<MessageId>,
     },
-    /// Drops a queued message that is not being worked on.
+    /// Drops an unclaimed local send or requests cancellation of a server-held submission.
+    /// For server-held mail, acceptance of this command only queues the cancellation request.
     CancelOutgoing {
         id: OutboxId,
     },
@@ -280,6 +288,11 @@ pub enum Event {
     OutboxChanged(Vec<OutboxItem>),
     /// A queued message was sent and has left the outbox.
     MessageSent {
+        id: OutboxId,
+        account: AccountId,
+    },
+    /// The send was canceled locally before submission or confirmed canceled by its server.
+    OutgoingCanceled {
         id: OutboxId,
         account: AccountId,
     },
@@ -486,6 +499,10 @@ mod tests {
             to: vec![person("bob@example.org")],
             queued_at: 1_764_547_300,
             state: OutboxState::Failed(Failure::new(FailureKind::Unavailable, "offline")),
+            undo: Some(crate::SendUndo {
+                until: 1_764_547_320,
+                cancellation_requested: true,
+            }),
         }
     }
 
@@ -727,6 +744,11 @@ mod tests {
                 draft: draft(),
                 replaces: Some(id),
             },
+            Command::SendWithUndo {
+                draft: draft(),
+                replaces: Some(id),
+                seconds: 10,
+            },
             Command::SaveDraft {
                 draft: draft(),
                 replaces: None,
@@ -784,6 +806,10 @@ mod tests {
             },
             Event::OutboxChanged(vec![outbox_item()]),
             Event::MessageSent {
+                id: OutboxId::new(5),
+                account,
+            },
+            Event::OutgoingCanceled {
                 id: OutboxId::new(5),
                 account,
             },

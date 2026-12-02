@@ -52,13 +52,17 @@ enum ReturnRow {
     Headers,
 }
 
-fn envelope_text(new: &NewOutbox) -> Result<String, StorageError> {
+fn envelope_text(
+    envelope: Envelope,
+    receipt_for: Option<MessageId>,
+    phase: OutboxPhase,
+) -> Result<String, StorageError> {
     encode(&EnvelopeRow {
-        from: new.envelope.from.clone(),
-        recipients: new.envelope.recipients.clone(),
-        receipt_for: new.receipt_for,
-        phase: OutboxPhase::Ready,
-        dsn: new.envelope.dsn.as_ref().map(|dsn| DsnRow {
+        from: envelope.from,
+        recipients: envelope.recipients,
+        receipt_for,
+        phase,
+        dsn: envelope.dsn.map(|dsn| DsnRow {
             notify: match dsn.notify {
                 DsnNotify::Never => NotifyRow::Never,
                 DsnNotify::On {
@@ -75,7 +79,7 @@ fn envelope_text(new: &NewOutbox) -> Result<String, StorageError> {
                 DsnReturn::Full => ReturnRow::Full,
                 DsnReturn::Headers => ReturnRow::Headers,
             }),
-            envelope_id: dsn.envelope_id.clone(),
+            envelope_id: dsn.envelope_id,
         }),
     })
 }
@@ -138,7 +142,7 @@ struct Row {
 
 impl Row {
     fn into_entry(self) -> Result<OutboxEntry, StorageError> {
-        let envelope: EnvelopeRow = decode(&self.envelope)?;
+        let mut envelope: EnvelopeRow = decode(&self.envelope)?;
         Ok(OutboxEntry {
             item: OutboxItem {
                 id: OutboxId::new(self.id),
@@ -149,9 +153,10 @@ impl Row {
                 to: decode(&self.recipients)?,
                 queued_at: self.queued_at,
                 state: decode(&self.state)?,
+                undo: envelope.phase.undo(),
             },
             receipt_for: envelope.receipt_for,
-            phase: envelope.phase.clone(),
+            phase: std::mem::take(&mut envelope.phase),
             envelope: envelope.into_envelope(),
             replaces: self.replaces.map(MessageId::new),
             reply_of: self.reply_of.map(MessageId::new),
@@ -192,7 +197,7 @@ pub(crate) fn enqueue(
         if known.is_none() {
             return Err(StorageError::backend(Refused("no such account")));
         }
-        let envelope = envelope_text(&new)?;
+        let envelope = envelope_text(new.envelope, new.receipt_for, new.phase)?;
         let row = outbox::ActiveModel {
             compose: Set(compose_to_db(new.compose)),
             account_id: Set(new.account.get()),

@@ -375,6 +375,56 @@ fn gmail_and_imap_cannot_reuse_each_others_remote_cache() {
 }
 
 #[test]
+fn a_server_held_submission_keeps_its_account_until_resolved() {
+    let fx = Fixture::new();
+    let id = fx.account("ada@example.com").id;
+    let engine = engine(&fx);
+    let mut storage = fx.storage.clone();
+    let previous = ServerSettings::Jmap(fluxmail_proto::JmapSettings {
+        session_url: "https://mail.example.com/jmap/session".to_owned(),
+        username: "ada".to_owned(),
+        auth: fluxmail_proto::Auth::Password,
+    });
+    storage.set_account_settings(id, &previous).unwrap();
+    let held = storage
+        .enqueue_outbox(crate::NewOutbox {
+            account: id,
+            compose: fluxmail_proto::ComposeId(1),
+            kind: fluxmail_proto::OutboxKind::Send,
+            raw: Vec::new(),
+            envelope: crate::Envelope::new("ada@example.com", vec!["bob@example.com".into()]),
+            subject: String::new(),
+            to: Vec::new(),
+            replaces: None,
+            reply_of: None,
+            forward_of: None,
+            receipt_for: None,
+            queued_at: 0,
+            phase: crate::OutboxPhase::ServerPending {
+                submission: "submission-1".into(),
+                until: 10,
+                cancel: false,
+            },
+        })
+        .unwrap();
+
+    let failure = engine.execute(configure(id, PASSWORD)).unwrap_err();
+    assert!(matches!(failure, Error::PendingSubmission));
+    assert_eq!(
+        storage.account(id).unwrap().unwrap().settings,
+        Some(previous)
+    );
+    assert_eq!(fx.secrets.password(id), None);
+
+    storage.delete_outbox(held.item.id).unwrap();
+    engine.execute(configure(id, PASSWORD)).unwrap();
+    assert_eq!(
+        storage.account(id).unwrap().unwrap().settings,
+        Some(settings())
+    );
+}
+
+#[test]
 fn a_rejected_login_changes_nothing() {
     let fx = Fixture::new();
     fx.server.set_password("the real one");

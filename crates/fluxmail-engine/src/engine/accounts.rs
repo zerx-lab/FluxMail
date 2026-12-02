@@ -107,6 +107,20 @@ impl Engine {
     /// log in again. `false` when the account no longer exists.
     fn store_settings(&self, id: AccountId, settings: &ServerSettings) -> Result<bool, Error> {
         let mut storage = self.shared.lock()?;
+        // Submission ids belong to the server and account that accepted the message.
+        if let Some(ServerSettings::Jmap(previous)) =
+            storage.account(id)?.and_then(|account| account.settings)
+            && !matches!(settings, ServerSettings::Jmap(next)
+                if next.session_url == previous.session_url && next.username == previous.username)
+            && storage.outbox(Some(id))?.iter().any(|entry| {
+                matches!(
+                    entry.phase,
+                    crate::OutboxPhase::Submitting | crate::OutboxPhase::ServerPending { .. }
+                )
+            })
+        {
+            return Err(Error::PendingSubmission);
+        }
         let Some((account, identity)) = storage.set_account_settings(id, settings)? else {
             return Ok(false);
         };

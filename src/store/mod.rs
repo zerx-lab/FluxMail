@@ -246,6 +246,7 @@ impl Store {
             | Event::IdentitiesChanged { .. }
             | Event::OutboxChanged(_)
             | Event::MessageSent { .. }
+            | Event::OutgoingCanceled { .. }
             | Event::DraftSaved { .. }
             | Event::KeysChanged(_)
             | Event::AuthorizationRequested { .. }

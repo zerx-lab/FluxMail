@@ -21,19 +21,23 @@ use crate::driver::{self, Driver, Job, Reply, Request, Scope, Serve};
 use crate::engine::{authorize, outgoing};
 use crate::idle;
 use crate::shared::{Control, Ctx, Shared, Signals};
-use crate::{AuthError, AuthErrorKind, Error, RemoteErrorKind};
+use crate::{AuthError, AuthErrorKind, Error, OutboxPhase, RemoteErrorKind};
 
 type Connection = Option<Box<dyn Driver>>;
 
 /// How many bodies one step of the index backfill reads.
 const INDEX_BATCH: u32 = 100;
 
+/// How long to wait before checking a delayed submission again after its
+/// deadline or after a cancellation request.
+const SERVER_PENDING_RETRY: Duration = Duration::from_secs(30);
+
 /// Runs until the engine stops the worker or drops its end of the inbox:
 /// syncs, waits for the next poll or request, syncs again.
 ///
-/// A failed round retries at the next poll, except one the server refused
-/// the credentials of: that waits for an explicit request, since retrying
-/// cannot succeed before new credentials arrive.
+/// A failed round retries at the next poll. An authentication failure
+/// stops periodic polling until an explicit request. Outbox deadlines
+/// can still wake the worker to process or reconcile delayed sends.
 pub(crate) fn run(
     shared: &Arc<Shared>,
     account: AccountId,
@@ -57,6 +61,7 @@ pub(crate) fn run(
         rounds: 0,
         failed: false,
         next_poll: None,
+        next_outbox: None,
         listening: false,
         index_due: true,
     };
@@ -77,6 +82,8 @@ struct Worker<'a> {
     /// When the next full round is due; never, while waiting for new
     /// credentials.
     next_poll: Option<Instant>,
+    /// When the outbox next needs processing or reconciliation.
+    next_outbox: Option<Instant>,
     /// A listener was started since the last login with new credentials.
     listening: bool,
     /// Stored bodies may lack their search text: read it once a full round
@@ -174,7 +181,8 @@ impl Worker<'_> {
                 self.work(&scope);
                 continue;
             }
-            match wait(self.inbox, self.next_poll) {
+            let deadline = self.next_poll.into_iter().chain(self.next_outbox).min();
+            match wait(self.inbox, deadline) {
                 Wake::Elapsed => self.pending.sync = true,
                 Wake::Request(control) => self.take(control),
                 Wake::Closed => break,
@@ -232,6 +240,7 @@ impl Worker<'_> {
             return;
         }
         if full {
+            let drain_started = self.shared.clock.now();
             let pending = &mut self.pending;
             let inbox = self.inbox;
             match outgoing::drain(&self.ctx, || {
@@ -247,6 +256,13 @@ impl Worker<'_> {
                 Err(Error::SyncStopped) => return,
                 Err(error) => log::warn!("account {account}: outbox processing failed: {error}"),
             }
+            self.next_outbox = match next_outbox_wake(&self.ctx, drain_started) {
+                Ok(deadline) => deadline,
+                Err(error) => {
+                    log::warn!("account {account}: cannot read outbox deadlines: {error}");
+                    None
+                }
+            };
         }
         if self.pending.end.is_some() || self.signals.is_stopped() {
             return;
@@ -542,6 +558,38 @@ fn wait(inbox: &Receiver<Control>, deadline: Option<Instant>) -> Wake {
     }
 }
 
+fn next_outbox_wake(ctx: &Ctx<'_>, drain_started: i64) -> Result<Option<Instant>, Error> {
+    let entries = ctx.lock()?.outbox(Some(ctx.account))?;
+    let phases = entries.into_iter().map(|entry| entry.phase);
+    Ok(outbox_wake_delay(phases, drain_started, ctx.shared.clock.now()).and_then(after))
+}
+
+fn outbox_wake_delay(
+    phases: impl Iterator<Item = OutboxPhase>,
+    drain_started: i64,
+    current: i64,
+) -> Option<Duration> {
+    // A deadline may pass while an earlier message is being processed.
+    // Give it one immediate wake if it was still in the future at drain start.
+    let cutoff = drain_started.min(current);
+    phases
+        .filter_map(|phase| {
+            let until = match phase {
+                OutboxPhase::UndoWindow { until }
+                | OutboxPhase::LocalHold { until }
+                | OutboxPhase::ServerPending {
+                    until,
+                    cancel: false,
+                    ..
+                } if until > cutoff => until,
+                OutboxPhase::ServerPending { .. } => return Some(SERVER_PENDING_RETRY),
+                _ => return None,
+            };
+            Some(Duration::from_secs(until.abs_diff(current.min(until))))
+        })
+        .min()
+}
+
 /// The deadline `interval` from now; none when it is beyond the clock's
 /// range.
 fn after(interval: Duration) -> Option<Instant> {
@@ -577,3 +625,50 @@ fn stored(ctx: &Ctx<'_>, request: &Request) -> Result<Option<Reply>, Error> {
 
 #[cfg(test)]
 mod oauth_tests;
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    #[test]
+    fn outbox_deadline_selects_the_nearest_future_entry() {
+        let phases = [
+            OutboxPhase::LocalHold { until: 101 },
+            OutboxPhase::UndoWindow { until: 100 },
+            OutboxPhase::ServerPending {
+                submission: "server".into(),
+                until: 104,
+                cancel: false,
+            },
+        ];
+        assert_eq!(
+            outbox_wake_delay(phases.into_iter(), 100, 100),
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn outbox_deadline_wakes_once_when_a_hold_expires_mid_drain() {
+        let hold = OutboxPhase::LocalHold { until: 101 };
+        assert_eq!(
+            outbox_wake_delay(std::iter::once(hold.clone()), 100, 102),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(outbox_wake_delay(std::iter::once(hold), 102, 102), None);
+    }
+
+    #[test]
+    fn outbox_deadline_rechecks_expired_submissions_and_cancellation() {
+        for (until, cancel) in [(99, false), (101, true)] {
+            let pending = OutboxPhase::ServerPending {
+                submission: "server".into(),
+                until,
+                cancel,
+            };
+            assert_eq!(
+                outbox_wake_delay(std::iter::once(pending), 100, 100),
+                Some(Duration::from_secs(30))
+            );
+        }
+    }
+}

@@ -53,7 +53,7 @@ pub use address::{AddressError, EmailAddress};
 pub use bytes::Bytes;
 pub use compose::{
     AttachmentContent, ComposeId, Draft, Identity, IdentityFields, IdentityId, NewAttachment,
-    OutboxId, OutboxItem, OutboxKind, OutboxState, Protection,
+    OutboxId, OutboxItem, OutboxKind, OutboxState, Protection, SendUndo,
 };
 pub use failure::{Failure, FailureKind};
 pub use keys::{KeyId, KeyImport, KeyInfo, KeyOrigin};

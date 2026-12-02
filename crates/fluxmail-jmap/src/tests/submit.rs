@@ -1,11 +1,13 @@
 //! Sending: identity choice, the batched import-and-submit request and
 //! what happens when the server says no.
 
-use fluxmail_engine::{DsnNotify, DsnRequest, DsnReturn, Envelope, RemoteErrorKind};
+use fluxmail_engine::{
+    DsnNotify, DsnRequest, DsnReturn, Envelope, RemoteErrorKind, SubmissionStatus,
+};
 use serde_json::json;
 
 use super::connect;
-use super::fake::{Fake, USER};
+use super::fake::{ACCOUNT, Fake, USER};
 
 const RAW: &[u8] =
     b"From: Ada <ada@example.com>\r\nTo: bob@example.org\r\nSubject: Hi\r\nMessage-ID: <s1@client.test>\r\n\r\nHello Bob";
@@ -297,4 +299,162 @@ fn a_server_without_dsn_is_not_asked_for_it() {
     session
         .submit(RAW, &envelope(USER, &["bob@example.org"]), None)
         .unwrap();
+}
+
+#[test]
+fn delayed_send_survives_reconnect_and_cancel_prevents_delivery() {
+    let fake = Fake::start();
+    let (_, sent) = ids(&fake);
+    fake.with(|model| model.config.max_delayed_send = 120);
+    let mut session = connect(&fake);
+    assert_eq!(session.max_delayed_send(), 120);
+    let envelope = envelope(USER, &["bob@example.org"]).with_dsn(DsnRequest {
+        notify: DsnNotify::Never,
+        ret: Some(DsnReturn::Headers),
+        envelope_id: None,
+    });
+
+    let (reference, status) = session
+        .submit_delayed(RAW, &envelope, Some(&sent), 120)
+        .unwrap();
+    assert_eq!(status, SubmissionStatus::Pending);
+    let request = fake.api_requests().pop().unwrap();
+    assert_eq!(
+        request.calls()[1].1["create"]["s"]["envelope"]["mailFrom"],
+        json!({"email": USER, "parameters": {"HOLDFOR": "120", "RET": "HDRS"}})
+    );
+    fake.with(|model| {
+        assert!(model.sent.is_empty());
+        assert_eq!(model.ids_in("Sent").len(), 1);
+    });
+
+    drop(session);
+    let mut session = connect(&fake);
+    assert_eq!(
+        session.submission_status(&reference).unwrap(),
+        SubmissionStatus::Pending
+    );
+    session.cancel_submission(&reference).unwrap();
+    assert_eq!(
+        session.submission_status(&reference).unwrap(),
+        SubmissionStatus::Canceled
+    );
+    fake.with(|model| {
+        assert!(model.sent.is_empty());
+        assert_eq!(model.ids_in("Sent").len(), 1);
+    });
+}
+
+#[test]
+fn an_accepted_id_is_kept_when_initial_status_is_missing() {
+    let fake = Fake::start();
+    fake.with(|model| {
+        model.config.max_delayed_send = 30;
+        model.config.omit_created_undo_status = true;
+    });
+    let mut session = connect(&fake);
+    let (reference, status) = session
+        .submit_delayed(RAW, &envelope(USER, &["bob@example.org"]), None, 30)
+        .unwrap();
+    assert_eq!(status, SubmissionStatus::Pending);
+    let (account, submission_id) = reference.split_once('/').unwrap();
+    assert_eq!(account, ACCOUNT);
+    fake.with(|model| {
+        model.script.push_back(503);
+        model.release_submission(submission_id);
+    });
+
+    assert_eq!(
+        session.submission_status(&reference).unwrap_err().kind,
+        RemoteErrorKind::Unreachable
+    );
+    let mut session = connect(&fake);
+    assert_eq!(
+        session.submission_status(&reference).unwrap(),
+        SubmissionStatus::Final
+    );
+    let error = session.cancel_submission(&reference).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert_eq!(error.message, "cannotUnsend");
+    fake.with(|model| {
+        assert_eq!(model.sent.len(), 1);
+        assert_eq!(model.sent[0].raw, RAW);
+    });
+    assert!(
+        session
+            .submission_status(&format!("{ACCOUNT}/unknown"))
+            .is_err()
+    );
+}
+
+#[test]
+fn a_changed_primary_account_cannot_cancel_an_older_submission() {
+    let fake = Fake::start();
+    fake.with(|model| model.config.max_delayed_send = 30);
+    let mut session = connect(&fake);
+    let (reference, _) = session
+        .submit_delayed(RAW, &envelope(USER, &["bob@example.org"]), None, 30)
+        .unwrap();
+    fake.with(|model| {
+        model.config.primary_account = "B2";
+        model.config.session_state = "s2".into();
+    });
+    assert_eq!(
+        session.submission_status(&reference).unwrap(),
+        SubmissionStatus::Pending
+    );
+    fake.clear_log();
+    let error = session.cancel_submission(&reference).unwrap_err();
+    assert!(
+        error.message.contains("different account"),
+        "{}",
+        error.message
+    );
+    assert!(session.submission_status(&reference).is_err());
+    assert!(fake.api_requests().is_empty());
+}
+
+#[test]
+fn unsupported_or_out_of_range_delays_do_not_submit() {
+    let fake = Fake::start();
+    let envelope = envelope(USER, &["bob@example.org"]);
+    let mut session = connect(&fake);
+    assert_eq!(session.max_delayed_send(), 0);
+    fake.clear_log();
+    assert!(session.submit_delayed(RAW, &envelope, None, 15).is_err());
+    assert!(fake.requests().is_empty());
+    session.submit(RAW, &envelope, None).unwrap();
+
+    fake.with(|model| model.config.max_delayed_send = 30);
+    let mut session = connect(&fake);
+    fake.clear_log();
+    for seconds in [0, 31] {
+        assert!(
+            session
+                .submit_delayed(RAW, &envelope, None, seconds)
+                .is_err()
+        );
+    }
+    assert!(fake.requests().is_empty());
+}
+
+#[test]
+fn the_server_can_refuse_a_delayed_submission_without_leaving_a_draft() {
+    let fake = Fake::start();
+    let (_, sent) = ids(&fake);
+    fake.with(|model| {
+        model.config.max_delayed_send = 30;
+        model.config.refuse_submission = Some("forbiddenToSend");
+    });
+    let mut session = connect(&fake);
+    let error = session
+        .submit_delayed(RAW, &envelope(USER, &["bob@example.org"]), Some(&sent), 30)
+        .unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(
+        error.message.contains("forbiddenToSend"),
+        "{}",
+        error.message
+    );
+    fake.with(|model| assert!(model.sent.is_empty() && model.emails.is_empty()));
 }

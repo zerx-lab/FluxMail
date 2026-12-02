@@ -5,20 +5,19 @@ use fluxmail_proto::{
     OutboxId, OutboxKind, OutboxState, ServerSettings,
 };
 
-use super::{MDN_SENT, announce_outbox, configured};
+use super::{MDN_SENT, announce_outbox, configured, finish_cancel};
 use crate::driver::{self, credentials};
 use crate::engine::place::announce_mailboxes;
 use crate::ops::{self, Op, Origin};
 use crate::shared::{Ctx, Locked};
 use crate::{
     AuthErrorKind, Error, Login, MailSession, MailboxRecord, NewMessage, OutboxCopy, OutboxEntry,
-    OutboxPhase, RemoteError, RemoteErrorKind, StoreSession, StoredMailbox, ThreadLinks,
-    TokenPurpose, Uid, parse,
+    OutboxPhase, RemoteError, RemoteErrorKind, StoreSession, StoredMailbox, SubmissionStatus,
+    ThreadLinks, TokenPurpose, Uid, parse,
 };
 
 struct Delivery {
     entry: OutboxEntry,
-    raw: Vec<u8>,
     account: Account,
 }
 
@@ -31,17 +30,11 @@ pub(crate) fn drain(ctx: &Ctx<'_>, mut between: impl FnMut() -> bool) -> Result<
             break;
         }
         let id = entry.item.id;
-        let Some(Delivery {
-            entry,
-            raw,
-            account,
-        }) = claim(ctx, id)?
-        else {
+        let Some(Delivery { entry, account }) = claim(ctx, id)? else {
             continue;
         };
-        let result = deliver(ctx, &account, &entry, raw);
-        match result {
-            Ok(()) => changed = true,
+        match deliver(ctx, &account, &entry) {
+            Ok(delivered) => changed |= delivered,
             Err(Error::SyncStopped) => break,
             Err(error) => mark_failed(ctx, &entry, error)?,
         }
@@ -49,18 +42,30 @@ pub(crate) fn drain(ctx: &Ctx<'_>, mut between: impl FnMut() -> bool) -> Result<
     Ok(changed)
 }
 
-/// Reads the body and claims the item under one lock, against cancellation or explicit retry.
+/// Claims work under one lock, against cancellation or explicit retry.
 fn claim(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Delivery>, Error> {
     let mut storage = ctx.lock()?;
     let Some(entry) = storage.outbox_entry(id)? else {
         return Ok(None);
     };
+    let now = ctx.shared.clock.now();
+    match &entry.phase {
+        OutboxPhase::ServerPending { until, cancel, .. } => {
+            if !cancel && *until > now {
+                return Ok(None);
+            }
+            let account = configured(&*storage, entry.item.account)?;
+            // Polling does not clear a failed cancellation or exclude a new cancel request.
+            return Ok(Some(Delivery { entry, account }));
+        }
+        OutboxPhase::LocalHold { until } if *until > now => return Ok(None),
+        _ => {}
+    }
     if matches!(&entry.item.state, OutboxState::Failed(failure) if failure.kind != FailureKind::Unavailable)
     {
         return Ok(None);
     }
     let account = configured(&*storage, entry.item.account)?;
-    let raw = storage.outbox_raw(id)?.ok_or(Error::OutboxNotFound(id))?;
     let changed = entry.item.state != OutboxState::Working;
     let entry = storage
         .set_outbox_state(id, &OutboxState::Working)?
@@ -68,54 +73,65 @@ fn claim(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Delivery>, Error> {
     if changed {
         announce_outbox(&storage)?;
     }
-    Ok(Some(Delivery {
-        entry,
-        raw,
-        account,
-    }))
+    Ok(Some(Delivery { entry, account }))
 }
 
-fn deliver(
-    ctx: &Ctx<'_>,
-    account: &Account,
-    entry: &OutboxEntry,
-    raw: Vec<u8>,
-) -> Result<(), Error> {
+fn deliver(ctx: &Ctx<'_>, account: &Account, entry: &OutboxEntry) -> Result<bool, Error> {
     let id = entry.item.id;
-    let sending = entry.item.kind == OutboxKind::Send;
-    let role = if sending {
-        MailboxRole::Sent
-    } else {
-        MailboxRole::Drafts
-    };
     let settings = account
         .settings
         .as_ref()
         .ok_or(Error::AccountNotConfigured(account.id))?;
-    let mut phase = entry.phase.clone();
-    if phase == OutboxPhase::Submitting {
-        return Err(protocol("the previous submission may have succeeded"));
-    }
-    if sending && phase == OutboxPhase::Ready {
-        phase = submit(ctx, account, entry, &raw, settings)?;
-    }
+    let sending = entry.item.kind == OutboxKind::Send;
+    let read_raw = || ctx.lock()?.outbox_raw(id)?.ok_or(Error::OutboxNotFound(id));
     let flags = MessageFlags {
         seen: true,
         draft: !sending,
         ..MessageFlags::default()
     };
-    let copy = match phase {
-        OutboxPhase::Filed(copy) => copy,
-        OutboxPhase::Ready | OutboxPhase::Submitted => {
-            let mailbox = destination(ctx, account, settings, role)?;
-            Some(append(
-                ctx, account, entry, &raw, settings, &mailbox, flags,
-            )?)
+    let (raw, copy) = match &entry.phase {
+        OutboxPhase::UndoWindow { until } => {
+            return start_undo(ctx, account, entry, settings, *until);
         }
+        OutboxPhase::ServerPending {
+            submission,
+            until,
+            cancel,
+        } => {
+            return reconcile_submission(
+                ctx, account, entry, settings, submission, *until, *cancel,
+            );
+        }
+        OutboxPhase::Ready | OutboxPhase::LocalHold { .. } | OutboxPhase::Submitted => {
+            let raw = read_raw()?;
+            let file_separately = !sending
+                || entry.phase == OutboxPhase::Submitted
+                || submit(ctx, account, entry, &raw, settings)?;
+            let copy = if file_separately {
+                let role = if sending {
+                    MailboxRole::Sent
+                } else {
+                    MailboxRole::Drafts
+                };
+                let mailbox = destination(ctx, account, settings, role)?;
+                Some(append(
+                    ctx, account, entry, &raw, settings, &mailbox, flags,
+                )?)
+            } else {
+                None
+            };
+            (raw, copy)
+        }
+        OutboxPhase::Filed(None) => {
+            complete(ctx, account, entry, settings, None)?;
+            return Ok(true);
+        }
+        OutboxPhase::Filed(Some(copy)) => (read_raw()?, Some(copy.clone())),
         OutboxPhase::Appending(Some(copy @ OutboxCopy::Imap { .. })) => {
-            let copy = resolve_imap(ctx, account, &raw, settings, copy)?;
+            let raw = read_raw()?;
+            let copy = resolve_imap(ctx, account, &raw, settings, copy.clone())?;
             set_phase(ctx, id, &OutboxPhase::Filed(Some(copy.clone())))?;
-            Some(copy)
+            (raw, Some(copy))
         }
         OutboxPhase::Appending(_) => {
             return Err(protocol("the previous append may have succeeded"));
@@ -145,11 +161,28 @@ fn deliver(
         }
         copy => copy,
     };
+    complete(
+        ctx,
+        account,
+        entry,
+        settings,
+        copy.map(|copy| (copy, raw, flags)),
+    )?;
+    Ok(true)
+}
+
+fn complete(
+    ctx: &Ctx<'_>,
+    account: &Account,
+    entry: &OutboxEntry,
+    settings: &ServerSettings,
+    copy: Option<(OutboxCopy, Vec<u8>, MessageFlags)>,
+) -> Result<(), Error> {
     let mut storage = ctx.lock()?;
     let saved = copy
-        .map(|copy| cache(&mut storage, account, entry, copy, raw, flags))
+        .map(|(copy, raw, flags)| cache(&mut storage, account, entry, copy, raw, flags))
         .transpose()?;
-    if sending
+    if entry.item.kind == OutboxKind::Send
         && settings.smtp().is_none()
         && let Some(sent) = listed_destination(&storage, ctx.account, MailboxRole::Sent)?
     {
@@ -166,13 +199,185 @@ fn deliver(
     finish(&mut storage, account, entry, saved, ctx.shared.clock.now())
 }
 
+fn start_undo(
+    ctx: &Ctx<'_>,
+    account: &Account,
+    entry: &OutboxEntry,
+    settings: &ServerSettings,
+    until: i64,
+) -> Result<bool, Error> {
+    let remaining = until.saturating_sub(ctx.shared.clock.now());
+    if remaining <= 0 || !matches!(settings, ServerSettings::Jmap(_)) {
+        return hold_locally(ctx, account, entry, until);
+    }
+    let mut session = match store_session(ctx, account, settings) {
+        Ok(session) => session,
+        Err(Error::Remote(_) | Error::Auth(_)) => return hold_locally(ctx, account, entry, until),
+        Err(error) => return Err(error),
+    };
+    let limit = i64::from(session.max_delayed_send());
+    if limit < until.saturating_sub(ctx.shared.clock.now()) {
+        session.close();
+        return hold_locally(ctx, account, entry, until);
+    }
+    let sent = sent_folder(ctx, session.as_mut())?;
+    let id = entry.item.id;
+    let (raw, seconds) = {
+        let mut storage = ctx.lock()?;
+        if configured(&*storage, account.id)?.settings.as_ref() != Some(settings) {
+            return Err(Error::SyncStopped);
+        }
+        let remaining = until.saturating_sub(ctx.shared.clock.now());
+        if remaining > limit {
+            drop(storage);
+            session.close();
+            return hold_locally(ctx, account, entry, until);
+        }
+        let seconds = u32::try_from(remaining).unwrap_or(0);
+        let Some(raw) = storage.outbox_raw(id)? else {
+            return Ok(false); // Canceled during the capability check.
+        };
+        checkpoint(&mut storage, id, &OutboxPhase::Submitting)?;
+        (raw, seconds)
+    };
+    if seconds == 0 {
+        session.submit(&raw, &entry.envelope, Some(&sent))?;
+        let result = settle_submission(ctx, account, entry, settings, SubmissionStatus::Final);
+        session.close();
+        return result;
+    }
+    let (submission, status) =
+        session.submit_delayed(&raw, &entry.envelope, Some(&sent), seconds)?;
+    let result = if status == SubmissionStatus::Pending {
+        let mut storage = ctx.lock()?;
+        storage.set_outbox_progress(
+            id,
+            Some(&OutboxState::Queued),
+            Some(&OutboxPhase::ServerPending {
+                submission,
+                until,
+                cancel: false,
+            }),
+        )?;
+        announce_outbox(&storage)?;
+        Ok(false)
+    } else {
+        settle_submission(ctx, account, entry, settings, status)
+    };
+    session.close();
+    result
+}
+
+fn hold_locally(
+    ctx: &Ctx<'_>,
+    account: &Account,
+    entry: &OutboxEntry,
+    until: i64,
+) -> Result<bool, Error> {
+    let mut storage = ctx.lock()?;
+    let waiting = until > ctx.shared.clock.now();
+    let state = waiting.then_some(OutboxState::Queued);
+    let phase = if waiting {
+        OutboxPhase::LocalHold { until }
+    } else {
+        OutboxPhase::Ready
+    };
+    let Some(current) = storage.set_outbox_progress(entry.item.id, state.as_ref(), Some(&phase))?
+    else {
+        return Ok(false);
+    };
+    if waiting {
+        announce_outbox(&storage)?;
+        return Ok(false);
+    }
+    drop(storage);
+    deliver(ctx, account, &current)
+}
+
+fn reconcile_submission(
+    ctx: &Ctx<'_>,
+    account: &Account,
+    entry: &OutboxEntry,
+    settings: &ServerSettings,
+    submission: &str,
+    until: i64,
+    cancel: bool,
+) -> Result<bool, Error> {
+    if !matches!(settings, ServerSettings::Jmap(_)) {
+        return Err(protocol("the account no longer uses JMAP"));
+    }
+    let mut session = store_session(ctx, account, settings)?;
+    let mut status = session.submission_status(submission)?;
+    if status == SubmissionStatus::Pending
+        && (cancel
+            || ctx
+                .lock()?
+                .outbox_entry(entry.item.id)?
+                .is_some_and(|current| {
+                    matches!(
+                        current.phase,
+                        OutboxPhase::ServerPending { cancel: true, .. }
+                    )
+                }))
+    {
+        match session.cancel_submission(submission) {
+            Ok(()) => status = SubmissionStatus::Canceled,
+            Err(error)
+                if error.kind == RemoteErrorKind::Protocol && error.message == "cannotUnsend" =>
+            {
+                let mut storage = ctx.lock()?;
+                // The server can still report Pending after it refuses to unsend.
+                storage.set_outbox_progress(
+                    entry.item.id,
+                    Some(&OutboxState::Failed(Failure::new(
+                        FailureKind::Conflict,
+                        "The server refused to cancel this message.",
+                    ))),
+                    Some(&OutboxPhase::ServerPending {
+                        submission: submission.to_owned(),
+                        until,
+                        cancel: false,
+                    }),
+                )?;
+                announce_outbox(&storage)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let result = settle_submission(ctx, account, entry, settings, status);
+    session.close();
+    result
+}
+
+fn settle_submission(
+    ctx: &Ctx<'_>,
+    account: &Account,
+    entry: &OutboxEntry,
+    settings: &ServerSettings,
+    status: SubmissionStatus,
+) -> Result<bool, Error> {
+    match status {
+        SubmissionStatus::Pending => Ok(false),
+        SubmissionStatus::Final => {
+            mark_submitted(ctx, entry, &OutboxPhase::Filed(None))?;
+            complete(ctx, account, entry, settings, None)?;
+            Ok(true)
+        }
+        SubmissionStatus::Canceled => {
+            finish_cancel(&mut ctx.lock()?, entry.item.id, account.id)?;
+            Ok(true)
+        }
+    }
+}
+
+/// Returns whether FluxMail must file a separate Sent copy.
 fn submit(
     ctx: &Ctx<'_>,
     account: &Account,
     entry: &OutboxEntry,
     raw: &[u8],
     settings: &ServerSettings,
-) -> Result<OutboxPhase, Error> {
+) -> Result<bool, Error> {
     let id = entry.item.id;
     if let Some(endpoint) = settings.smtp() {
         let secret = credentials::resolve(ctx.shared, account.id, settings.auth(), None)?;
@@ -185,23 +390,11 @@ fn submit(
         smtp.send(&entry.envelope, raw)?;
         mark_submitted(ctx, entry, &OutboxPhase::Submitted)?;
         smtp.quit();
-        return Ok(OutboxPhase::Submitted);
+        return Ok(true);
     }
     let mut session = store_session(ctx, account, settings)?;
     let sent = if matches!(settings, ServerSettings::Jmap(_)) {
-        let stored = listed_destination(&ctx.lock()?, ctx.account, MailboxRole::Sent)?;
-        let sent = match stored {
-            Some(stored) => Some(stored.remote),
-            None => session
-                .folders()?
-                .into_iter()
-                .find(|folder| folder.role == Some(MailboxRole::Sent))
-                .map(|folder| folder.id),
-        };
-        Some(sent.ok_or(Error::NoRoleMailbox {
-            account: ctx.account,
-            role: MailboxRole::Sent,
-        })?)
+        Some(sent_folder(ctx, session.as_mut())?)
     } else {
         None
     };
@@ -210,7 +403,22 @@ fn submit(
     let phase = OutboxPhase::Filed(None);
     mark_submitted(ctx, entry, &phase)?;
     session.close();
-    Ok(phase)
+    Ok(false)
+}
+
+fn sent_folder(ctx: &Ctx<'_>, session: &mut dyn StoreSession) -> Result<String, Error> {
+    if let Some(stored) = listed_destination(&ctx.lock()?, ctx.account, MailboxRole::Sent)? {
+        return Ok(stored.remote);
+    }
+    session
+        .folders()?
+        .into_iter()
+        .find(|folder| folder.role == Some(MailboxRole::Sent))
+        .map(|folder| folder.id)
+        .ok_or(Error::NoRoleMailbox {
+            account: ctx.account,
+            role: MailboxRole::Sent,
+        })
 }
 
 fn append(
@@ -465,7 +673,9 @@ fn mark_submitted(ctx: &Ctx<'_>, entry: &OutboxEntry, phase: &OutboxPhase) -> Re
 fn mark_failed(ctx: &Ctx<'_>, entry: &OutboxEntry, error: Error) -> Result<(), Error> {
     let mut storage = ctx.lock()?;
     let id = entry.item.id;
-    let current = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
+    let Some(current) = storage.outbox_entry(id)? else {
+        return Ok(()); // Concurrent cancellation or account removal.
+    };
     let failure = match current.phase {
         OutboxPhase::Submitting => Failure::new(
             FailureKind::Conflict,

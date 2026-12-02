@@ -154,6 +154,11 @@ impl Engine {
             Command::UpdateIdentity { id, fields } => self.update_identity(id, fields),
             Command::RemoveIdentity { id } => self.remove_identity(id),
             Command::SendMessage { draft, replaces } => self.send_message(draft, replaces),
+            Command::SendWithUndo {
+                draft,
+                replaces,
+                seconds,
+            } => self.send_with_undo(draft, replaces, seconds),
             Command::SaveDraft { draft, replaces } => self.save_draft(draft, replaces),
             Command::CancelOutgoing { id } => self.cancel_outgoing(id),
             Command::RetryOutgoing { id } => self.retry_outgoing(id),

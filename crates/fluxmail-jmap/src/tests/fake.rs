@@ -244,6 +244,22 @@ pub(super) struct Sent {
     pub(super) email: String,
 }
 
+enum Submission {
+    Pending(Sent),
+    Final,
+    Canceled,
+}
+
+impl Submission {
+    fn undo_status(&self) -> &'static str {
+        match self {
+            Self::Pending(_) => "pending",
+            Self::Final => "final",
+            Self::Canceled => "canceled",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Created,
@@ -264,6 +280,9 @@ pub(super) struct Config {
     /// Changes since an older email state are refused.
     pub(super) min_state: u64,
     pub(super) submission: bool,
+    pub(super) max_delayed_send: u32,
+    pub(super) omit_created_undo_status: bool,
+    pub(super) primary_account: &'static str,
     pub(super) quota: bool,
     pub(super) push: bool,
     pub(super) session_state: String,
@@ -322,6 +341,7 @@ pub(super) struct Model {
     /// Statuses to answer the next requests with, before anything else.
     pub(super) script: VecDeque<u16>,
     base: String,
+    submissions: HashMap<String, Submission>,
     counter: u64,
     clock: i64,
     state: u64,
@@ -344,6 +364,9 @@ impl Model {
                 query_changes: true,
                 min_state: 0,
                 submission: true,
+                max_delayed_send: 0,
+                omit_created_undo_status: false,
+                primary_account: ACCOUNT,
                 quota: true,
                 push: true,
                 session_state: "s1".to_owned(),
@@ -362,6 +385,7 @@ impl Model {
             sent: Vec::new(),
             log: Vec::new(),
             script: VecDeque::new(),
+            submissions: HashMap::new(),
             base,
             counter: 0,
             clock: 1_700_000_000,
@@ -466,6 +490,14 @@ impl Model {
         self.emails
             .get(id)
             .unwrap_or_else(|| panic!("no email {id}"))
+    }
+
+    pub(super) fn release_submission(&mut self, id: &str) {
+        let submission = self.submissions.get_mut(id).unwrap();
+        let Submission::Pending(delivery) = std::mem::replace(submission, Submission::Final) else {
+            panic!("submission {id} was not pending");
+        };
+        self.sent.push(delivery);
     }
 
     /// The ids of the emails in mailbox `name`, newest first.
@@ -626,6 +658,7 @@ impl Model {
                     "id": id, "name": "Ada", "email": email, "mayDelete": false
                 })).collect::<Vec<_>>(),
             })),
+            "EmailSubmission/get" => one(self.submission_get(args)),
             "EmailSubmission/set" => self.submission_set(args, created),
             "Quota/get" => one(json!({
                 "accountId": ACCOUNT, "state": "q", "list": self.quotas, "notFound": [],
@@ -1038,6 +1071,18 @@ impl Model {
         }))
     }
 
+    fn submission_get(&self, args: &Value) -> Value {
+        let mut list = Vec::new();
+        let mut not_found = Vec::new();
+        for id in strings(args["ids"].as_array().map_or(&[], Vec::as_slice)) {
+            match self.submissions.get(&id) {
+                Some(record) => list.push(json!({ "id": id, "undoStatus": record.undo_status() })),
+                None => not_found.push(id),
+            }
+        }
+        json!({ "accountId": ACCOUNT, "state": "u", "list": list, "notFound": not_found })
+    }
+
     fn submission_set(&mut self, args: &Value, created: &mut HashMap<String, String>) -> Outcome {
         let old = self.email_state();
         let (mut done, mut refused) = (Map::new(), Map::new());
@@ -1063,6 +1108,11 @@ impl Model {
                 .flatten()
                 .filter_map(|r| r["email"].as_str().map(str::to_owned))
                 .collect();
+            let hold = spec["envelope"]["mailFrom"]["parameters"].get("HOLDFOR");
+            let seconds = hold
+                .and_then(Value::as_str)
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or_default();
             let refusal = if let Some(kind) = self.config.refuse_submission {
                 Some(json!({"type": kind}))
             } else if identity.is_none() {
@@ -1076,6 +1126,8 @@ impl Model {
                 Some(json!({"type": "forbiddenFrom"}))
             } else if recipients.is_empty() {
                 Some(json!({"type": "noRecipients"}))
+            } else if hold.is_some() && (seconds == 0 || seconds > self.config.max_delayed_send) {
+                Some(json!({"type": "invalidProperties", "properties": ["envelope"]}))
             } else {
                 None
             };
@@ -1089,21 +1141,57 @@ impl Model {
                 .get(&self.email(&email_id).blob)
                 .cloned()
                 .unwrap_or_default();
-            self.sent.push(Sent {
+            let delivery = Sent {
                 from: mail_from.to_owned(),
                 recipients,
                 raw,
                 email: email_id.clone(),
-            });
+            };
+            let submission = if seconds > 0 {
+                Submission::Pending(delivery)
+            } else {
+                self.sent.push(delivery);
+                Submission::Final
+            };
             let id = self.next_id("sub");
-            done.insert(key.clone(), json!({ "id": id, "undoStatus": "final" }));
+            let response = if self.config.omit_created_undo_status {
+                json!({ "id": id })
+            } else {
+                json!({ "id": id, "undoStatus": submission.undo_status() })
+            };
+            self.submissions.insert(id, submission);
+            done.insert(key.clone(), response);
             submitted.insert(key, email_id);
+        }
+        let mut updated_submissions = Map::new();
+        let mut refused_updates = Map::new();
+        if let Some(updates) = args["update"].as_object() {
+            for (id, patch) in updates {
+                let refusal = match self.submissions.get_mut(id) {
+                    None => Some("notFound"),
+                    Some(_) if patch["undoStatus"] != "canceled" => Some("invalidProperties"),
+                    Some(submission) => {
+                        if let Submission::Pending(delivery) = submission {
+                            submitted.insert(id.clone(), delivery.email.clone());
+                            *submission = Submission::Canceled;
+                            updated_submissions.insert(id.clone(), Value::Null);
+                            None
+                        } else {
+                            Some("cannotUnsend")
+                        }
+                    }
+                };
+                if let Some(kind) = refusal {
+                    refused_updates.insert(id.clone(), json!({ "type": kind }));
+                }
+            }
         }
         let mut out = vec![(
             "EmailSubmission/set".to_owned(),
             json!({
                 "accountId": ACCOUNT, "oldState": "u1", "newState": "u2",
                 "created": done, "notCreated": refused,
+                "updated": updated_submissions, "notUpdated": refused_updates,
             }),
         )];
         // RFC 8621 §7.5: the implicit `Email/set` follows under the same call id.
@@ -1188,14 +1276,25 @@ impl Model {
         let mut mail = json!({ "urn:ietf:params:jmap:mail": {} });
         if let Some(map) = mail.as_object_mut() {
             if self.config.submission {
-                let extensions = if self.config.dsn {
-                    json!({ "SIZE": [], "DSN": [] })
-                } else {
-                    json!({ "SIZE": [] })
-                };
+                let mut extensions = Map::from_iter([("SIZE".to_owned(), json!([]))]);
+                if self.config.dsn {
+                    extensions.insert("DSN".into(), json!([]));
+                }
+                if self.config.max_delayed_send > 0 {
+                    extensions.insert(
+                        "FUTURERELEASE".into(),
+                        json!([
+                            self.config.max_delayed_send.to_string(),
+                            format_utc(self.clock + i64::from(self.config.max_delayed_send)),
+                        ]),
+                    );
+                }
                 map.insert(
                     "urn:ietf:params:jmap:submission".into(),
-                    json!({ "maxDelayedSend": 0, "submissionExtensions": extensions }),
+                    json!({
+                        "maxDelayedSend": self.config.max_delayed_send,
+                        "submissionExtensions": extensions,
+                    }),
                 );
             }
             if self.config.quota {
@@ -1214,10 +1313,10 @@ impl Model {
                 },
                 "urn:ietf:params:jmap:mail": {},
             },
-            "accounts": { ACCOUNT: {
+            "accounts": { (self.config.primary_account): {
                 "name": USER, "isPersonal": true, "isReadOnly": false, "accountCapabilities": mail,
             } },
-            "primaryAccounts": { "urn:ietf:params:jmap:mail": ACCOUNT },
+            "primaryAccounts": { "urn:ietf:params:jmap:mail": self.config.primary_account },
             "username": USER,
             "apiUrl": format!("{}/jmap/api", self.base),
             "downloadUrl": format!("{}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?type={{type}}", self.base),

@@ -63,12 +63,22 @@ impl JmapSession {
         self.session.limits.max_get.min(GET_CHUNK)
     }
 
-    /// Sends `batch` as one request.
-    pub(crate) fn run(&mut self, batch: &Batch) -> Result<Reply, RemoteError> {
+    /// Fetches the session resource again when the server reports a new state.
+    pub(crate) fn refresh_session(&mut self) -> Result<(), RemoteError> {
         if self.stale {
-            self.session = Session::fetch(&self.http, &self.session_url)?;
+            let refreshed = Session::fetch(&self.http, &self.session_url)?;
+            if refreshed.account_id != self.session.account_id {
+                self.submit = None;
+            }
+            self.session = refreshed;
             self.stale = false;
         }
+        Ok(())
+    }
+
+    /// Sends `batch` as one request.
+    pub(crate) fn run(&mut self, batch: &Batch) -> Result<Reply, RemoteError> {
+        self.refresh_session()?;
         let limit = self.session.limits.max_calls;
         if batch.len() > limit {
             return Err(protocol(format!(

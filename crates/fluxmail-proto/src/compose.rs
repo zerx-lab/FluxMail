@@ -137,6 +137,15 @@ pub enum OutboxState {
     Failed(Failure),
 }
 
+/// The undo window requested for a send that is still in the outbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendUndo {
+    /// Requested release time, in Unix seconds. The server confirms the final outcome.
+    pub until: i64,
+    /// A request to cancel the server-held message awaits confirmation.
+    pub cancellation_requested: bool,
+}
+
 /// A message waiting to be sent or stored as a draft. Messages are queued
 /// first, so writing works offline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,4 +159,6 @@ pub struct OutboxItem {
     /// When it was queued, seconds since the Unix epoch.
     pub queued_at: i64,
     pub state: OutboxState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<SendUndo>,
 }

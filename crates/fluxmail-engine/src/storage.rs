@@ -6,7 +6,8 @@ use fluxmail_proto::{
     Account, AccountId, ComposeId, Correspondent, CryptoScheme, Identity, IdentityFields,
     IdentityId, KeyId, KeyInfo, KeyOrigin, Mailbox, MailboxId, MailboxRole, MessageFlags,
     MessageId, MessageScope, MessageSummary, NewAccount, OutboxId, OutboxItem, OutboxKind,
-    OutboxState, PartId, SearchCriteria, SearchScope, ServerSettings, ThreadId, ThreadSummary,
+    OutboxState, PartId, SearchCriteria, SearchScope, SendUndo, ServerSettings, ThreadId,
+    ThreadSummary,
 };
 use serde::{Deserialize, Serialize};
 
@@ -537,7 +538,7 @@ pub trait Storage: Send {
 
     // Outbox
 
-    /// Queues a message in the account's outbox, [`OutboxState::Queued`],
+    /// Queues a message with its initial phase and [`OutboxState::Queued`],
     /// and returns the entry. The account must exist.
     fn enqueue_outbox(&mut self, new: NewOutbox) -> Result<OutboxEntry, StorageError>;
 
@@ -884,6 +885,8 @@ pub struct NewOutbox {
     pub receipt_for: Option<MessageId>,
     /// Seconds since the Unix epoch.
     pub queued_at: i64,
+    /// The checkpoint to persist in the same write as the message.
+    pub phase: OutboxPhase,
 }
 
 /// An outbox entry, without its raw bytes.
@@ -917,6 +920,33 @@ pub enum OutboxPhase {
     Appending(Option<OutboxCopy>),
     /// The transport accepted the request and the local cache may need work.
     Filed(Option<OutboxCopy>),
+    /// Undo was requested. Determine how to hold the send until `until`.
+    UndoWindow { until: i64 },
+    /// The message stays on the device until `until`.
+    LocalHold { until: i64 },
+    /// The server holds the submission. Its status determines the outcome.
+    ServerPending {
+        submission: String,
+        /// When the worker should check again, in Unix seconds.
+        until: i64,
+        /// Whether the user has requested cancellation.
+        cancel: bool,
+    },
+}
+
+impl OutboxPhase {
+    /// Projects the undo deadline (Unix seconds) and cancellation state for clients.
+    pub fn undo(&self) -> Option<SendUndo> {
+        let (until, cancellation_requested) = match self {
+            Self::UndoWindow { until } | Self::LocalHold { until } => (*until, false),
+            Self::ServerPending { until, cancel, .. } => (*until, *cancel),
+            _ => return None,
+        };
+        Some(SendUndo {
+            until,
+            cancellation_requested,
+        })
+    }
 }
 
 /// Where to find or cache the copy after an append.

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use fluxmail_engine::{DsnNotify, DsnReturn, Envelope, RemoteError};
+use fluxmail_engine::{DsnNotify, DsnReturn, Envelope, RemoteError, SubmissionStatus};
 use fluxmail_proto::MessageFlags;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -273,6 +273,116 @@ impl JmapSession {
         envelope: &Envelope,
         sent_folder: Option<&str>,
     ) -> Result<(), RemoteError> {
+        self.submit_message(raw, envelope, sent_folder, None)
+            .map(drop)
+    }
+
+    pub(crate) fn submit_delayed(
+        &mut self,
+        raw: &[u8],
+        envelope: &Envelope,
+        sent_folder: Option<&str>,
+        seconds: u32,
+    ) -> Result<(String, SubmissionStatus), RemoteError> {
+        self.refresh_session()?;
+        let max = self.session.max_delayed_send;
+        if max == 0 {
+            return Err(protocol(
+                "the account does not support delayed JMAP sending",
+            ));
+        }
+        if seconds == 0 || seconds > max {
+            return Err(protocol(format!(
+                "the JMAP send delay must be between 1 and {max} seconds"
+            )));
+        }
+
+        let (account, created) = self.submit_message(raw, envelope, sent_folder, Some(seconds))?;
+        let id = created
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| protocol("the server did not return the delayed submission id"))?;
+        // The server has accepted the send. Keep its id for reconciliation
+        // even if it omitted undoStatus, as in the RFC 8621 §7.5.1 example.
+        let status = undo_status(created.get("undoStatus").and_then(Value::as_str))
+            .unwrap_or(SubmissionStatus::Pending);
+        Ok((format!("{account}/{id}"), status))
+    }
+
+    pub(crate) fn submission_status(
+        &mut self,
+        submission: &str,
+    ) -> Result<SubmissionStatus, RemoteError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Submission {
+            id: String,
+            undo_status: String,
+        }
+
+        let (account, id) = submission_ids(submission)?;
+        self.require_submission_account(account)?;
+        let mut batch = Batch::new();
+        let call = batch.call(
+            "EmailSubmission/get",
+            account,
+            json!({ "ids": [id], "properties": ["id", "undoStatus"] }),
+        );
+        let reply = self.run(&batch)?;
+        let result: GetResult<Submission> = reply.require(&call)?;
+        let submission = result
+            .list
+            .into_iter()
+            .find(|submission| submission.id == id)
+            .ok_or_else(|| protocol(format!("the server did not find JMAP submission {id}")))?;
+        undo_status(Some(&submission.undo_status))
+            .ok_or_else(|| protocol(format!("JMAP submission {id} has an invalid undoStatus")))
+    }
+
+    pub(crate) fn cancel_submission(&mut self, submission: &str) -> Result<(), RemoteError> {
+        let (account, id) = submission_ids(submission)?;
+        self.require_submission_account(account)?;
+        let mut batch = Batch::new();
+        let call = batch.call(
+            "EmailSubmission/set",
+            account,
+            json!({ "update": single(id, json!({ "undoStatus": "canceled" })) }),
+        );
+        let reply = self.run(&batch)?;
+        let set: SetResult = reply.require(&call)?;
+        if let Some(error) = set.not_updated.get(id) {
+            // The queue can stop retrying only when JMAP explicitly refused to undo.
+            if error.kind == "cannotUnsend" {
+                return Err(protocol("cannotUnsend"));
+            }
+            return Err(error.describe(&format!("cannot cancel JMAP submission {id}")));
+        }
+        if !set.updated.contains_key(id) {
+            return Err(protocol(format!(
+                "the server did not confirm cancellation of JMAP submission {id}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn require_submission_account(&mut self, account: &str) -> Result<(), RemoteError> {
+        self.refresh_session()?;
+        if account != self.session.account_id {
+            return Err(protocol(
+                "the JMAP submission belongs to a different account",
+            ));
+        }
+        Ok(())
+    }
+
+    fn submit_message(
+        &mut self,
+        raw: &[u8],
+        envelope: &Envelope,
+        sent_folder: Option<&str>,
+        hold: Option<u32>,
+    ) -> Result<(String, Value), RemoteError> {
         if !self.session.submission {
             return Err(protocol(
                 "the account cannot send over JMAP (no submission capability)",
@@ -295,8 +405,11 @@ impl JmapSession {
                 "the account has no drafts folder and no sent folder to stage the message in",
             ));
         };
-        let blob = self.upload(raw)?;
         let account = self.account();
+        if hold.is_some() {
+            self.require_submission_account(&account)?;
+        }
+        let blob = self.upload(raw)?;
 
         let mut batch = Batch::new();
         let import = batch.call(
@@ -311,7 +424,7 @@ impl JmapSession {
         let mut args = json!({ "create": { SUBMISSION: {
             "identityId": identity,
             "emailId": format!("#{MESSAGE}"),
-            "envelope": envelope_json(envelope),
+            "envelope": envelope_json(envelope, hold),
         } } });
         if let Some(map) = args.as_object_mut() {
             let (key, value) = after_sending(staging, sent_folder);
@@ -329,28 +442,28 @@ impl JmapSession {
                 None => protocol("the server did not store the message to send"),
             });
         };
-        let submitted: SetResult = match reply.require(&submit) {
+        let mut submitted: SetResult = match reply.require(&submit) {
             Ok(set) => set,
             Err(error) => {
-                self.discard(&email_id);
+                self.discard(&account, &email_id);
                 return Err(error);
             }
         };
-        if submitted.created.contains_key(SUBMISSION) {
+        if let Some(created) = submitted.created.remove(SUBMISSION) {
             // The implicit `Email/set` that applies `onSuccess…` follows
             // the submission's response under the same call id.
             let follow_up = submit.with_method("Email/set");
             if let Ok(set) = reply.get::<SetResult>(&follow_up) {
                 for (id, error) in set.not_updated.iter().chain(&set.not_destroyed) {
                     log::warn!(
-                        "JMAP: the message {id} was sent but could not be filed: {}",
+                        "JMAP: the message {id} was accepted but could not be filed: {}",
                         error.kind
                     );
                 }
             }
-            return Ok(());
+            return Ok((account, created));
         }
-        self.discard(&email_id);
+        self.discard(&account, &email_id);
         // What the server says of the sender or the recipients may mean the
         // cached identities are out of date.
         self.submit = None;
@@ -362,8 +475,11 @@ impl JmapSession {
 
     /// Removes a message staged for sending that was not sent. The failure
     /// to send is the error worth reporting, so this one only gets logged.
-    fn discard(&mut self, email_id: &str) {
-        if let Err(error) = self.destroy(&[email_id.to_owned()]) {
+    fn discard(&mut self, account: &str, email_id: &str) {
+        let removal = self
+            .require_submission_account(account)
+            .and_then(|()| self.destroy(&[email_id.to_owned()]));
+        if let Err(error) = removal {
             log::warn!("JMAP: cannot remove the unsent message {email_id}: {error}");
         }
     }
@@ -421,15 +537,34 @@ impl JmapSession {
     }
 }
 
-/// The submission envelope (RFC 8621 §7), with the delivery status
-/// notifications (RFC 3461) as SMTP parameters: names and values come
-/// without xtext encoding.
-fn envelope_json(envelope: &Envelope) -> Value {
+/// JMAP ids exclude `/` (RFC 8620 §1.2). Scope the durable id to its account.
+fn submission_ids(submission: &str) -> Result<(&str, &str), RemoteError> {
+    submission
+        .split_once('/')
+        .ok_or_else(|| protocol("the JMAP submission reference is missing its account id"))
+}
+
+fn undo_status(value: Option<&str>) -> Option<SubmissionStatus> {
+    match value {
+        Some("pending") => Some(SubmissionStatus::Pending),
+        Some("final") => Some(SubmissionStatus::Final),
+        Some("canceled") => Some(SubmissionStatus::Canceled),
+        _ => None,
+    }
+}
+
+/// The submission envelope (RFC 8621 §7). HOLDFOR (RFC 4865) and delivery
+/// status notifications (RFC 3461) use SMTP parameters without xtext encoding.
+fn envelope_json(envelope: &Envelope, hold: Option<u32>) -> Value {
     let mut mail_from = Map::new();
     mail_from.insert("email".into(), json!(envelope.from));
+    let mut parameters = Map::new();
+    if let Some(seconds) = hold {
+        parameters.insert("HOLDFOR".into(), json!(seconds.to_string()));
+    }
     let mut notify = None;
     if let Some(dsn) = &envelope.dsn {
-        let mut parameters = Map::new();
+        // DSN parameters share MAIL FROM with HOLDFOR.
         match dsn.ret {
             Some(DsnReturn::Full) => parameters.insert("RET".into(), json!("FULL")),
             Some(DsnReturn::Headers) => parameters.insert("RET".into(), json!("HDRS")),
@@ -437,9 +572,6 @@ fn envelope_json(envelope: &Envelope) -> Value {
         };
         if let Some(id) = &dsn.envelope_id {
             parameters.insert("ENVID".into(), json!(id));
-        }
-        if !parameters.is_empty() {
-            mail_from.insert("parameters".into(), Value::Object(parameters));
         }
         notify = match dsn.notify {
             DsnNotify::Never => Some("NEVER".to_owned()),
@@ -457,6 +589,9 @@ fn envelope_json(envelope: &Envelope) -> Value {
                 (!wanted.is_empty()).then(|| wanted.join(","))
             }
         };
+    }
+    if !parameters.is_empty() {
+        mail_from.insert("parameters".into(), Value::Object(parameters));
     }
     let recipients: Vec<Value> = envelope
         .recipients
@@ -595,7 +730,7 @@ mod envelope_tests {
     fn a_plain_envelope_has_no_parameters() {
         let envelope = Envelope::new("a@x.test", vec!["b@y.test".into(), "c@y.test".into()]);
         assert_eq!(
-            envelope_json(&envelope),
+            envelope_json(&envelope, None),
             json!({
                 "mailFrom": {"email": "a@x.test"},
                 "rcptTo": [{"email": "b@y.test"}, {"email": "c@y.test"}]
@@ -612,7 +747,7 @@ mod envelope_tests {
         };
         let envelope = Envelope::new("a@x.test", vec!["b@y.test".into()]).with_dsn(never);
         assert_eq!(
-            envelope_json(&envelope),
+            envelope_json(&envelope, None),
             json!({
                 "mailFrom": {"email": "a@x.test", "parameters": {"RET": "FULL"}},
                 "rcptTo": [{"email": "b@y.test", "parameters": {"NOTIFY": "NEVER"}}]
@@ -630,11 +765,11 @@ mod envelope_tests {
         };
         let envelope = Envelope::new("a@x.test", vec!["b@y.test".into()]).with_dsn(open);
         assert_eq!(
-            envelope_json(&envelope)["rcptTo"],
+            envelope_json(&envelope, None)["rcptTo"],
             json!([{"email": "b@y.test"}])
         );
         assert_eq!(
-            envelope_json(&envelope)["mailFrom"],
+            envelope_json(&envelope, None)["mailFrom"],
             json!({"email": "a@x.test"})
         );
     }

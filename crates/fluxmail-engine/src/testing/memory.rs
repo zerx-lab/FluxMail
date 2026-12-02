@@ -1882,13 +1882,14 @@ impl Storage for MemoryStorage {
                 to: new.to,
                 queued_at: new.queued_at,
                 state: OutboxState::Queued,
+                undo: new.phase.undo(),
             },
             envelope: new.envelope,
             replaces: new.replaces,
             reply_of: new.reply_of,
             forward_of: new.forward_of,
             receipt_for: new.receipt_for,
-            phase: OutboxPhase::Ready,
+            phase: new.phase,
             attempts: 0,
         };
         data.outbox.push(OutboxRow {
@@ -1947,6 +1948,7 @@ impl Storage for MemoryStorage {
         }
         if let Some(phase) = phase.filter(|phase| **phase != row.entry.phase) {
             row.entry.phase = phase.clone();
+            row.entry.item.undo = phase.undo();
             changed = true;
         }
         let entry = row.entry.clone();

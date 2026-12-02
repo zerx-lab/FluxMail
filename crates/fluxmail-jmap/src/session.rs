@@ -46,6 +46,8 @@ pub(crate) struct Session {
     pub(crate) limits: Limits,
     /// The mail account can send (`urn:ietf:params:jmap:submission`).
     pub(crate) submission: bool,
+    /// The maximum server-side hold, in seconds (RFC 8621 §1.3.2).
+    pub(crate) max_delayed_send: u32,
     /// The SMTP extensions the account's submission capability lists, in
     /// upper case; `None` when the server does not say (RFC 8621 §1.3.2).
     pub(crate) smtp_extensions: Option<Vec<String>>,
@@ -129,11 +131,14 @@ impl Session {
         if !account.account_capabilities.contains_key(MAIL) {
             return Err(protocol("the JMAP account has no mail capability"));
         }
+        let submission = account.account_capabilities.get(SUBMISSION);
         Ok(Self {
-            submission: account.account_capabilities.contains_key(SUBMISSION),
-            smtp_extensions: account
-                .account_capabilities
-                .get(SUBMISSION)
+            submission: submission.is_some(),
+            max_delayed_send: submission
+                .and_then(|capability| capability.get("maxDelayedSend"))
+                .and_then(Value::as_u64)
+                .map_or(0, |seconds| u32::try_from(seconds).unwrap_or(u32::MAX)),
+            smtp_extensions: submission
                 .and_then(|capability| capability.get("submissionExtensions"))
                 .and_then(Value::as_object)
                 .map(|extensions| {
