@@ -4,7 +4,7 @@
 
 - [headless-selectors](entries/headless-selectors.md) · gotcha · Headless 选择器:滑杆角色是 adjustable;nav_page 页头动作在应用页头与系统页头各一份需 nth=0;窗口属性要按窗口节点合并 OpenWindow 与 SetAttributes 命令
 - [headless-ios-split-view](entries/headless-ios-split-view.md) · gotcha · Headless 默认 Os 是 iOS,split_view 在 iOS 是系统 UISplitViewController、Headless 不布局(按钮报 covered);手机分栏测试设 Os::Android
-- [android-package-env](entries/android-package-env.md) · gotcha · 本机 nsh package --target android 跑不通:缺 armv7-linux-androideabi target,NDK 30 缺 darwin-x86_64 的 aarch64-linux-android26-clang;ring 交叉检查需 CC_aarch64_linux_android 指向 NDK 28 clang
+- [android-package-env](entries/android-package-env.md) · gotcha · 本机 Android 默认打包缺 armv7-linux-androideabi target。arm64 编译需按 NDK 完整版本核对 clang 路径
 - [split-view-no-widths](entries/split-view-no-widths.md) · gotcha · nsh_base 0.7.2 的 split_view 不暴露列宽 prop/事件,宽度无法记住;桌面三栏改用受控 dock_area(ui::columns),窗口位置用 window().restore_bounds(true)
 - [nav-page-opaque-backdrop](entries/nav-page-opaque-backdrop.md) · gotcha · NSH 0.7.2 在 macOS/Windows 给每个 nav_page(ViewKind::Screen)垫一层窗口色不透明底,会盖住窗口玻璃;桌面主窗口表面不要用 nav_stack/nav_page
 - [netease-imap-id](entries/netease-imap-id.md) · gotcha · 网易 163/126/yeah 登录后不发 IMAP ID 命令就拒绝 SELECT(Unsafe Login);fluxmail-imap 在服务器声明 ID 时登录后立即发送

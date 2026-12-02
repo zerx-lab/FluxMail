@@ -3,7 +3,7 @@ id: split-view-no-widths
 kind: gotcha
 summary: nsh_base 0.7.2 的 split_view 不暴露列宽 prop/事件,宽度无法记住;桌面三栏改用受控 dock_area(ui::columns),窗口位置用 window().restore_bounds(true)
 anchors: [src/ui/columns.rs, src/store/columns.rs, src/lib.rs, src/pages/settings.rs]
-verified: 2026-12-01
+verified: 2026-12-02
 ttl_days: 90
 ---
 

@@ -3,7 +3,7 @@ id: engine-test-barriers
 kind: gotcha
 summary: 健康账户的 PushFlags 通常不发 Idle。测试用显式 Sync 等 Idle 作屏障；IMAP 正文请求在轮次的暂停点处理
 anchors: [crates/fluxmail-engine/src/testing.rs, crates/fluxmail-engine/src/worker.rs, crates/fluxmail-engine/src/engine/tests.rs]
-verified: 2026-12-01
+verified: 2026-12-02
 ttl_days: 90
 ---
 

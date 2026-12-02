@@ -3,7 +3,7 @@ id: engine-workers-start-early
 kind: gotcha
 summary: Engine::new 返回前已为配置好的账户启动同步线程。当前 store 先订阅再读 Accounts；邮件消费者也须在订阅后读取 SyncStates 和 Mailboxes 快照
 anchors: [crates/fluxmail-engine/src/engine.rs, crates/fluxmail-engine/src/shared.rs, src/store/mod.rs]
-verified: 2026-12-01
+verified: 2026-12-02
 ttl_days: 120
 ---
 
