@@ -7,6 +7,7 @@
 //! every client of one engine converges on what the engine holds.
 
 mod columns;
+mod gmail;
 mod message;
 mod preferences;
 
@@ -18,6 +19,7 @@ use fluxmail_proto::{
 use nsh_core::prelude::*;
 
 pub(crate) use columns::{ColumnLayout, ColumnWidths};
+pub(crate) use gmail::AddMethod;
 pub(crate) use message::{Message, failure as describe};
 pub(crate) use preferences::{
     Blur, Glass, Language, Palette, Preferences, ThemeMode, use_preferences,
@@ -49,6 +51,8 @@ pub(crate) struct Store {
     /// the page that asked, owns the retry: the page goes away as soon as
     /// the store says it is loading again.
     requests: Stored<Sender<()>>,
+    gmail_requests: Stored<Sender<gmail::Request>>,
+    first_gmail: Signal<Option<EmailAddress>>,
 }
 
 /// The store the root provided.
@@ -65,14 +69,18 @@ impl Store {
     /// executor and keeps following it until the current owner ends.
     pub(crate) fn start(open: Open) -> Self {
         let (requests, retries) = async_channel::bounded(1);
+        let (gmail_requests, gmail_jobs) = async_channel::bounded(1);
         let store = Self {
             open,
             load: signal(Load::Loading),
             accounts: signal(Vec::new()),
             backend: stored(None),
             requests: stored(requests),
+            gmail_requests: stored(gmail_requests),
+            first_gmail: signal(None),
         };
         spawn(store.run(retries));
+        spawn(store.run_gmail(gmail_jobs));
         store
     }
 
@@ -84,6 +92,17 @@ impl Store {
     /// The accounts, in the order they were added (tracked where it is read).
     pub(crate) fn accounts(self) -> Vec<Account> {
         self.accounts.get()
+    }
+
+    /// A first Gmail account still signing in keeps the welcome form visible.
+    pub(crate) fn has_accounts(self) -> bool {
+        self.first_gmail.with(|pending| {
+            self.accounts.with(|accounts| {
+                accounts.iter().any(|account| {
+                    account.settings.is_some() || Some(&account.address) != pending.as_ref()
+                })
+            })
+        })
     }
 
     /// Opens the backend again after [`Load::Failed`]; any other state keeps
@@ -105,12 +124,22 @@ impl Store {
         self,
         display_name: &str,
         address: &str,
+        method: AddMethod,
     ) -> Result<(), Message> {
         let address = EmailAddress::parse(address).map_err(Message::Address)?;
         let account = NewAccount {
             display_name: display_name.trim().to_owned(),
             address,
         };
+        if method.uses_gmail(&account.address) {
+            let (reply, result) = async_channel::bounded(1);
+            self.gmail_requests
+                .get()
+                .send(gmail::Request { account, reply })
+                .await
+                .map_err(|_| Message::NotReady)?;
+            return result.recv().await.map_err(|_| Message::NotReady)?;
+        }
         self.send(Command::AddAccount(account)).await
     }
 
@@ -180,17 +209,34 @@ impl Store {
         match event {
             // An update replaces the account like a re-announced add does; an
             // update for an account this store never saw adds it.
-            Event::AccountAdded(account) | Event::AccountUpdated(account) => {
+            Event::AccountAdded(account) | Event::AccountUpdated(account) => batch(|| {
+                if account.settings.is_some()
+                    && self
+                        .first_gmail
+                        .with(|pending| pending.as_ref() == Some(&account.address))
+                {
+                    self.first_gmail.set(None);
+                }
                 self.accounts.update(|accounts| {
                     match accounts.iter_mut().find(|known| known.id == account.id) {
                         Some(known) => *known = account,
                         None => accounts.push(account),
                     }
-                })
-            }
-            Event::AccountRemoved { id } => self
-                .accounts
-                .update(|accounts| accounts.retain(|known| known.id != id)),
+                });
+            }),
+            Event::AccountRemoved { id } => batch(|| {
+                if self.first_gmail.with(|pending| {
+                    self.accounts.with(|accounts| {
+                        accounts.iter().any(|account| {
+                            account.id == id && Some(&account.address) == pending.as_ref()
+                        })
+                    })
+                }) {
+                    self.first_gmail.set(None);
+                }
+                self.accounts
+                    .update(|accounts| accounts.retain(|known| known.id != id));
+            }),
             // The store holds no mail state yet: the mail UI consumes these
             // in the next phase.
             Event::MailboxesChanged { .. }

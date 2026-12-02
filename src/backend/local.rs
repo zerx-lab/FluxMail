@@ -6,6 +6,7 @@ use async_channel::Receiver;
 use fluxmail_autoconfig::Autoconfig;
 use fluxmail_crypto::Cryptography;
 use fluxmail_engine::{Engine, EngineOptions, Services, SystemClock};
+use fluxmail_gmail::GmailConnector;
 use fluxmail_graph::GraphConnector;
 use fluxmail_imap::ImapConnector;
 use fluxmail_jmap::JmapConnector;
@@ -62,6 +63,7 @@ impl LocalBackend {
                     pop3: Box::new(Pop3Connector::new()),
                     jmap: Box::new(JmapConnector::new()),
                     graph: Box::new(GraphConnector::new()),
+                    gmail: Box::new(GmailConnector::new()),
                     submitter: Box::new(SmtpSubmitter::new()),
                     sieve: Box::new(ManageSieveConnector::new()),
                     authorizer: Box::new(NativeAuthorizer::new()),

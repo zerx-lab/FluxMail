@@ -18,6 +18,7 @@ const DISPLAY_NAME: &str = "label:Display name";
 const ADDRESS: &str = "label:Email address";
 const ADD: &str = "role:button[Add]";
 const ANY_REMOVE: &str = "role:button[/^Remove /]";
+const GOOGLE: &str = "role:button[Sign in with Google]";
 const EMPTY: &str = "No accounts yet";
 const INBOX: &str = "role:tab[Inbox]";
 const ACCOUNTS_TAB: &str = "role:tab[Accounts]";
@@ -102,6 +103,17 @@ fn an_invalid_address_shows_why_and_adds_nothing() {
     app.type_text(ADDRESS, "x").unwrap();
     app.wait_for_gone("An email address has exactly one @.", GONE)
         .unwrap();
+}
+
+#[test]
+fn google_sign_in_validates_the_address_before_adding_an_account() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    app.wait_for(WELCOME).unwrap();
+    app.type_text(ADDRESS, "grace.workspace.example").unwrap();
+    app.press(GOOGLE).unwrap();
+    app.wait_for("An email address has exactly one @.").unwrap();
+    assert_eq!(app.screen().count(INBOX).unwrap(), 0);
 }
 
 #[test]

@@ -15,6 +15,10 @@ pub enum Error {
     AccountExists(EmailAddress),
     #[error("no account has id {0}")]
     AccountNotFound(AccountId),
+    #[error(
+        "Switching to or from the Gmail API requires a new account. Remove this account before adding it again with the same address."
+    )]
+    GmailProtocolChange,
     #[error("the display name is longer than {max} characters", max = Engine::MAX_DISPLAY_NAME_CHARS)]
     DisplayNameTooLong,
     #[error("the display name contains control characters")]
@@ -107,8 +111,10 @@ fn describe(error: &RemoteError) -> String {
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         let kind = match &error {
-            Error::CopyOutcomeUnknown(_) => FailureKind::Conflict,
-            Error::AccountExists(_) | Error::MailboxExists(_) => FailureKind::Conflict,
+            Error::CopyOutcomeUnknown(_)
+            | Error::AccountExists(_)
+            | Error::GmailProtocolChange
+            | Error::MailboxExists(_) => FailureKind::Conflict,
             Error::AccountNotFound(_)
             | Error::KeyNotFound(_)
             | Error::IdentityNotFound(_)

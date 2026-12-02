@@ -346,6 +346,35 @@ fn configuring_an_unknown_account_is_not_found_without_a_login() {
 }
 
 #[test]
+fn gmail_and_imap_cannot_reuse_each_others_remote_cache() {
+    for (previous, next, secret) in [
+        (settings(), ServerSettings::Gmail, None),
+        (ServerSettings::Gmail, settings(), Some(PASSWORD.to_owned())),
+    ] {
+        let fx = Fixture::new();
+        let id = fx.account("ada@gmail.com").id;
+        fx.storage
+            .clone()
+            .set_account_settings(id, &previous)
+            .unwrap();
+        let engine = engine(&fx);
+        let error = engine
+            .execute(Command::ConfigureAccount {
+                id,
+                settings: next,
+                secret,
+            })
+            .unwrap_err();
+        assert!(matches!(error, Error::GmailProtocolChange));
+        assert_eq!(
+            accounts(&engine).first().unwrap().settings.as_ref(),
+            Some(&previous)
+        );
+        assert_eq!(fx.server.connects(), 0);
+    }
+}
+
+#[test]
 fn a_rejected_login_changes_nothing() {
     let fx = Fixture::new();
     fx.server.set_password("the real one");

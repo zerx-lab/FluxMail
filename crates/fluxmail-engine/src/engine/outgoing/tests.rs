@@ -9,13 +9,13 @@ use fluxmail_proto::{
 };
 
 use super::Engine;
-use crate::driver::store::tests::{Action, Script};
+use crate::driver::store::tests::{Action, NativeGrant, Script};
 use crate::shared::{Ctx, Shared, Signals};
 use crate::testing::{Call, Fixture, manual_sync, person, unseen};
 use crate::{
-    AuthError, Authorizer, Envelope, ListVerifier, Login, MailboxRecord, NewOutbox, OutboxPhase,
-    PendingGrant, Refreshed, RemoteError, RemoteErrorKind, SecretSlot, Secrets, Storage,
-    Submission, SubmissionFeatures, Submitter, Token, TokenPurpose, UnsubscribeHttp, parse,
+    Envelope, ListVerifier, Login, MailboxRecord, NewOutbox, OutboxPhase, RemoteError,
+    RemoteErrorKind, SecretSlot, Secrets, Storage, Submission, SubmissionFeatures, Submitter,
+    TokenPurpose, UnsubscribeHttp, parse,
 };
 
 #[derive(Clone, Default)]
@@ -464,40 +464,6 @@ fn removing_default_alias_promotes_account_identity_and_last_one_stays() {
     );
 }
 
-struct GraphGrant;
-
-impl Authorizer for GraphGrant {
-    #[expect(clippy::panic_in_result_fn, reason = "Unexpected OAuth grants fail the test")]
-    fn begin(
-        &self,
-        _: OAuthProvider,
-        _: TokenPurpose,
-        _: Option<&str>,
-    ) -> Result<Box<dyn PendingGrant>, AuthError> {
-        panic!("unexpected OAuth grant")
-    }
-
-    #[expect(clippy::panic_in_result_fn, reason = "Assert the scripted Graph token refresh")]
-    fn refresh(
-        &self,
-        provider: OAuthProvider,
-        purpose: TokenPurpose,
-        refresh_token: &str,
-    ) -> Result<Refreshed, AuthError> {
-        assert_eq!(
-            (provider, purpose, refresh_token),
-            (OAuthProvider::Microsoft, TokenPurpose::Graph, "refresh")
-        );
-        Ok(Refreshed {
-            token: Token {
-                access_token: "access".into(),
-                expires_at: i64::MAX,
-            },
-            refresh_token: None,
-        })
-    }
-}
-
 #[test]
 fn object_stores_submit_once_and_keep_their_own_sent_copy() {
     for settings in [
@@ -507,16 +473,25 @@ fn object_stores_submit_once_and_keep_their_own_sent_copy() {
             auth: fluxmail_proto::Auth::Password,
         }),
         ServerSettings::Graph,
+        ServerSettings::Gmail,
     ] {
         let fixture = Fixture::new();
         let account = fixture.configured_account("ada@example.com").id;
         let jmap = matches!(settings, ServerSettings::Jmap(_));
+        let gmail = matches!(settings, ServerSettings::Gmail);
         let mut storage = fixture.storage.clone();
         storage.set_account_settings(account, &settings).unwrap();
         if !jmap {
             fixture
                 .secrets
-                .set(SecretSlot::OAuthRefresh(account), "microsoft\nrefresh")
+                .set(
+                    SecretSlot::OAuthRefresh(account),
+                    if gmail {
+                        "google\nrefresh"
+                    } else {
+                        "microsoft\nrefresh"
+                    },
+                )
                 .unwrap();
         }
         let sent = storage
@@ -550,16 +525,25 @@ fn object_stores_submit_once_and_keep_their_own_sent_copy() {
                 queued_at: 0,
             })
             .unwrap();
-        let script = Script::new([Action::Submit {
+        let login = gmail.then_some(Action::Connect {
+            username: "ada@example.com",
+            bearer: "access",
+        });
+        let script = Script::new(login.into_iter().chain([Action::Submit {
             raw,
             envelope,
             sent_folder: jmap.then(|| "sent-id".to_owned()),
             result: Ok(()),
-        }]);
+        }]));
         let mut services = fixture.services();
         services.jmap = Box::new(script.clone());
         services.graph = Box::new(script.clone());
-        services.authorizer = Box::new(GraphGrant);
+        services.gmail = Box::new(script.clone());
+        services.authorizer = Box::new(if gmail {
+            NativeGrant(OAuthProvider::Google, TokenPurpose::Mail)
+        } else {
+            NativeGrant(OAuthProvider::Microsoft, TokenPurpose::Graph)
+        });
         let shared = Shared::new(services, manual_sync(20));
         let signals = Signals::default();
         let ctx = Ctx {
@@ -576,6 +560,91 @@ fn object_stores_submit_once_and_keep_their_own_sent_copy() {
         script.assert_done();
         assert!(storage.newest_refs(sent.mailbox.id, 10).unwrap().is_empty());
     }
+}
+
+#[test]
+fn gmail_draft_is_cached_under_its_message_id_with_blind_recipients() {
+    let fixture = Fixture::new();
+    let account = fixture.account("ada@gmail.com").id;
+    fixture
+        .secrets
+        .set(SecretSlot::OAuthRefresh(account), "google\nrefresh")
+        .unwrap();
+    let mut storage = fixture.storage.clone();
+    storage
+        .set_account_settings(account, &ServerSettings::Gmail)
+        .unwrap();
+    let drafts = storage
+        .insert_mailbox(
+            account,
+            &MailboxRecord {
+                remote: "DRAFT".into(),
+                path: vec!["Drafts".into()],
+                role: MailboxRole::Drafts,
+                subscribed: true,
+                selectable: true,
+                parent_remote: None,
+            },
+        )
+        .unwrap();
+    let raw =
+        b"Message-ID: <draft@example.com>\r\nSubject: Draft\r\nBcc: blind@example.org\r\n\r\nBody";
+    storage
+        .enqueue_outbox(NewOutbox {
+            compose: ComposeId(42),
+            account,
+            kind: OutboxKind::SaveDraft,
+            raw: raw.to_vec(),
+            envelope: Envelope::new("ada@gmail.com", vec!["blind@example.org".into()]),
+            subject: "Draft".into(),
+            to: Vec::new(),
+            replaces: None,
+            reply_of: None,
+            forward_of: None,
+            receipt_for: None,
+            queued_at: 0,
+        })
+        .unwrap();
+    let flags = fluxmail_proto::MessageFlags {
+        seen: true,
+        draft: true,
+        ..Default::default()
+    };
+    let script = Script::new([
+        Action::Connect {
+            username: "ada@gmail.com",
+            bearer: "access",
+        },
+        Action::Append {
+            folder: "DRAFT",
+            raw: raw.to_vec(),
+            flags,
+            id: "draft-message",
+        },
+    ]);
+    let mut services = fixture.services();
+    services.gmail = Box::new(script.clone());
+    services.authorizer = Box::new(NativeGrant(OAuthProvider::Google, TokenPurpose::Mail));
+    let shared = Shared::new(services, manual_sync(20));
+    let signals = Signals::default();
+    let ctx = Ctx {
+        shared: &shared,
+        account,
+        signals: &signals,
+    };
+    super::drain(&ctx, || true).unwrap();
+    assert!(storage.outbox(Some(account)).unwrap().is_empty());
+    let saved = storage
+        .refs_by_remote(drafts.mailbox.id, &["draft-message".into()])
+        .unwrap();
+    let saved = saved.first().unwrap();
+    assert_eq!(saved.flags, flags);
+    let cached = storage.message_body(saved.id).unwrap().unwrap();
+    assert_eq!(
+        parse::body(saved.id, &cached).bcc,
+        [person(None, "blind@example.org")]
+    );
+    script.assert_done();
 }
 
 #[test]

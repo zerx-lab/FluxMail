@@ -252,7 +252,7 @@ fn append(
             imap.logout();
             return Ok(copy);
         }
-        ServerSettings::Jmap(_) | ServerSettings::Graph => {
+        ServerSettings::Jmap(_) | ServerSettings::Graph | ServerSettings::Gmail => {
             let mut session = store_session(ctx, account, settings)?;
             set_phase(ctx, id, &OutboxPhase::Appending(None))?;
             let remote_id = session.append(&mailbox.remote, raw, flags)?;
@@ -424,6 +424,9 @@ fn store_session(
             account.address.as_str(),
             TokenPurpose::Graph,
         ),
+        ServerSettings::Gmail => {
+            return driver::open_gmail(ctx.shared, account.id, account.address.as_str());
+        }
         _ => return Err(protocol("the account no longer uses an object store")),
     };
     let secret = credentials::resolve_for(ctx.shared, account.id, settings.auth(), None, purpose)?;

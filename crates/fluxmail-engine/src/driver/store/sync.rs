@@ -129,29 +129,32 @@ impl Round<'_, '_, '_> {
         let mailbox = stored.mailbox.id;
         let limit = self.ctx.shared.options.sync_window.max(1);
         self.ctx.signals.mailbox_started(mailbox);
-        let mut state = stored.sync_state.clone();
-        let mut reset = state
-            .as_deref()
-            .and_then(|state| state.strip_prefix(RESET))
-            .map(serde_json::from_str::<Reset>)
-            .transpose()
-            .map_err(StorageError::backend)?;
-        if let Some(reset) = &reset {
-            state = Some(reset.state.clone());
-        }
         loop {
             if self.pause() {
                 return Ok(ControlFlow::Break(()));
             }
+            // The interlude can serve an older-mail request and advance the
+            // checkpoint, even while paging through history.
+            let Some(current) = self.ctx.lock()?.mailbox(mailbox)? else {
+                return Ok(ControlFlow::Continue(()));
+            };
+            let reset = current
+                .sync_state
+                .as_deref()
+                .and_then(|state| state.strip_prefix(RESET))
+                .map(serde_json::from_str::<Reset>)
+                .transpose()
+                .map_err(StorageError::backend)?;
+            let state = reset
+                .as_ref()
+                .map(|reset| reset.state.as_str())
+                .or(current.sync_state.as_deref());
             let fresh = state.is_none();
-            let response = self
-                .driver
-                .session
-                .changes(&stored.remote, state.as_deref(), limit);
+            let response = self.driver.session.changes(&stored.remote, state, limit);
             let Some(delta) = self.accept(response)? else {
                 return Ok(ControlFlow::Continue(()));
             };
-            if delta.more && !delta.reset && state.as_deref() == Some(delta.state.as_str()) {
+            if delta.more && !delta.reset && state == Some(delta.state.as_str()) {
                 self.refusal.get_or_insert_with(|| {
                     RemoteError::new(
                         RemoteErrorKind::Protocol,
@@ -160,6 +163,16 @@ impl Round<'_, '_, '_> {
                 });
                 return Ok(ControlFlow::Continue(()));
             }
+            let has_older = (fresh || delta.reset).then(|| {
+                self.driver
+                    .session
+                    .checkpoint_has_older(Some(&delta.state))
+                    .unwrap_or_else(|| {
+                        stored.mailbox.total > limit
+                            || (!delta.more
+                                && u32::try_from(delta.upserted.len()).unwrap_or(u32::MAX) >= limit)
+                    })
+            });
             let mut storage = self.ctx.lock()?;
             if storage.mailbox(mailbox)?.is_none() {
                 return Ok(ControlFlow::Continue(()));
@@ -168,8 +181,8 @@ impl Round<'_, '_, '_> {
             if protected.emptying {
                 return Ok(ControlFlow::Continue(()));
             }
-            if delta.reset {
-                reset = Some(Reset {
+            let reset = if delta.reset {
+                Some(Reset {
                     state: String::new(),
                     stale: storage
                         .refs_in(mailbox, 1..=Uid::MAX)?
@@ -177,18 +190,12 @@ impl Round<'_, '_, '_> {
                         .filter(|item| !item.dirty && !protected.busy.contains(&item.id))
                         .map(|item| item.id)
                         .collect(),
-                });
-            }
+                })
+            } else {
+                reset
+            };
             let more = delta.more;
-            state = Some(apply_delta(
-                &mut storage,
-                &stored,
-                &protected,
-                delta,
-                &mut reset,
-                fresh,
-                limit,
-            )?);
+            apply_delta(&mut storage, &stored, &protected, delta, reset, has_older)?;
             if !more {
                 return Ok(ControlFlow::Continue(()));
             }
@@ -222,12 +229,10 @@ fn apply_delta(
     stored: &StoredMailbox,
     protected: &Protected,
     delta: Delta,
-    reset: &mut Option<Reset>,
-    fresh: bool,
-    limit: u32,
-) -> Result<String, Error> {
+    mut reset: Option<Reset>,
+    has_older: Option<bool>,
+) -> Result<(), Error> {
     let mailbox = stored.mailbox.id;
-    let page_size = u32::try_from(delta.upserted.len()).unwrap_or(u32::MAX);
     let (hits, updated) = store_items(storage, stored, protected, delta.upserted)?;
     let gone = if delta.removed.is_empty() {
         Vec::new()
@@ -239,7 +244,7 @@ fn apply_delta(
         .filter(|item| !protected.busy.contains(&item.id))
         .map(|item| item.id)
         .collect();
-    if let Some(rebuilding) = reset {
+    if let Some(rebuilding) = &mut reset {
         for id in hits.into_iter().chain(removed.iter().copied()) {
             rebuilding.stale.remove(&id);
         }
@@ -262,22 +267,17 @@ fn apply_delta(
         announce_removals(storage, removed);
     }
     announce_upserts(storage, updated);
-    if fresh || delta.reset {
-        storage.set_mailbox_has_older(
-            mailbox,
-            stored.mailbox.total > limit || (!delta.more && page_size >= limit),
-        )?;
+    if let Some(has_older) = has_older {
+        storage.set_mailbox_has_older(mailbox, has_older)?;
     }
-    let checkpoint = if let Some(rebuilding) = reset.as_mut().filter(|_| delta.more) {
-        rebuilding.state.clone_from(&delta.state);
-        let encoded = serde_json::to_string(rebuilding).map_err(StorageError::backend)?;
-        format!("{RESET}{encoded}")
+    if let Some(mut rebuilding) = reset.filter(|_| delta.more) {
+        rebuilding.state = delta.state;
+        let encoded = serde_json::to_string(&rebuilding).map_err(StorageError::backend)?;
+        storage.set_mailbox_sync_state(mailbox, Some(&format!("{RESET}{encoded}")))?;
     } else {
-        *reset = None;
-        delta.state.clone()
-    };
-    storage.set_mailbox_sync_state(mailbox, Some(&checkpoint))?;
-    Ok(delta.state)
+        storage.set_mailbox_sync_state(mailbox, Some(&delta.state))?;
+    }
+    Ok(())
 }
 
 /// Store new items, keep local flag changes, and return the ids hit plus

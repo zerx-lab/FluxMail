@@ -76,10 +76,7 @@ impl Authorizer for Provider {
         let loopback = self.browser.lock().unwrap().take().ok_or_else(|| {
             AuthError::new(AuthErrorKind::NotConfigured, "no scripted browser grant")
         })?;
-        Ok(Box::new(Browser {
-            email,
-            loopback,
-        }))
+        Ok(Box::new(Browser { email, loopback }))
     }
 
     fn refresh(
@@ -215,6 +212,32 @@ fn loopback_callback_cannot_authorize_a_different_email() {
         fx.secrets.get(SecretSlot::OAuthRefresh(account)).unwrap(),
         None
     );
+}
+
+#[test]
+fn google_oauth_recognizes_the_same_gmail_and_googlemail_address() {
+    use super::same_address;
+
+    assert!(same_address(
+        OAuthProvider::Google,
+        "ADA@GMAIL.COM",
+        "ada@googlemail.com"
+    ));
+    assert!(!same_address(
+        OAuthProvider::Google,
+        "else@gmail.com",
+        "ada@googlemail.com"
+    ));
+    assert!(!same_address(
+        OAuthProvider::Google,
+        "ada@example.com",
+        "ada@googlemail.com"
+    ));
+    assert!(!same_address(
+        OAuthProvider::Microsoft,
+        "ada@gmail.com",
+        "ada@googlemail.com"
+    ));
 }
 
 #[test]

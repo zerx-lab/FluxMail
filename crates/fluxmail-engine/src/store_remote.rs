@@ -1,6 +1,6 @@
 //! What the engine needs from an object-store mail server (JMAP, Microsoft
-//! Graph): folders and messages addressed by opaque string ids, changes
-//! tracked by a server state string rather than IMAP's UIDs.
+//! Graph, Gmail): folders and messages addressed by opaque string ids,
+//! changes tracked by a server state string rather than IMAP's UIDs.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,10 +9,10 @@ use fluxmail_proto::{Correspondent, MailboxRole, MessageFlags, Quota, SearchCrit
 
 use crate::{Envelope, IdleOutcome, Interrupt, Login, RemoteError};
 
-/// Opens sessions to an object-store mail server (JMAP, Microsoft Graph).
+/// Opens sessions to an object-store mail server (JMAP, Microsoft Graph, Gmail).
 pub trait StoreConnector: Send + Sync {
     /// Connects and signs in. `endpoint`: the JMAP session URL; ignored by
-    /// Graph. Blocks for at most the implementation's own timeouts.
+    /// Graph and Gmail. Blocks for at most the implementation's own timeouts.
     fn connect(
         &self,
         endpoint: &str,
@@ -57,7 +57,7 @@ pub struct RemoteFolder {
 pub struct RemoteItem {
     /// The server's id for it, sent back to the server as is.
     pub id: String,
-    /// The ids of the folders holding it (JMAP: several).
+    /// The ids of the folders holding it (JMAP or Gmail: several).
     pub folders: Vec<String>,
     /// The server's thread or conversation id.
     pub thread: Option<String>,
@@ -101,6 +101,14 @@ pub struct Delta {
     pub reset: bool,
 }
 
+/// One page of older messages.
+#[derive(Debug)]
+pub struct BackfillPage {
+    pub items: Vec<RemoteItem>,
+    /// Replacement mailbox checkpoint for cursor-based backfill.
+    pub state: Option<String>,
+}
+
 /// One signed-in connection to an object-store mail server. Calls block on
 /// the network; a call that fails with
 /// [`RemoteErrorKind::Unreachable`](crate::RemoteErrorKind::Unreachable)
@@ -121,21 +129,27 @@ pub trait StoreSession: Send {
         limit: u32,
     ) -> Result<Delta, RemoteError>;
 
-    /// Up to `count` items of the folder older than item `oldest`, newest
-    /// first.
+    /// `Some` means backfill uses the mailbox checkpoint. The value says
+    /// whether that checkpoint has more results. `None` uses a message ID.
+    fn checkpoint_has_older(&self, _state: Option<&str>) -> Option<bool> {
+        None
+    }
+
+    /// Up to `count` older items, newest first. `boundary` is either a
+    /// checkpoint with more results or the oldest stored item's ID.
     fn older(
         &mut self,
         folder: &str,
-        oldest: &str,
+        boundary: &str,
         count: u32,
-    ) -> Result<Vec<RemoteItem>, RemoteError>;
+    ) -> Result<BackfillPage, RemoteError>;
 
     /// The raw RFC 5322 bytes of a message; `None` when it is gone.
     fn fetch_raw(&mut self, id: &str) -> Result<Option<Vec<u8>>, RemoteError>;
 
-    /// An attachment by the part id this implementation put in the bodies
-    /// derived from its items: a JMAP blob id or a Graph attachment id.
-    /// Decoded bytes; `None` when the message or part is gone.
+    /// Decodes an attachment by its server-issued identifier, such as a JMAP
+    /// blob id, Graph attachment id or Gmail attachment id. `None` when the
+    /// message or part is gone.
     fn fetch_part(&mut self, id: &str, part: &str) -> Result<Option<Vec<u8>>, RemoteError>;
 
     /// Sets each message's flags and keywords to those given (the system
@@ -191,7 +205,8 @@ pub trait StoreSession: Send {
     ) -> Result<String, RemoteError>;
 
     /// Sends `raw` to `envelope`; the server keeps the sent copy (JMAP: in
-    /// `sent_folder`).
+    /// `sent_folder`). When submission uses recipient headers rather than a
+    /// separate envelope (Gmail), restore the blind recipients from `envelope`.
     fn submit(
         &mut self,
         raw: &[u8],

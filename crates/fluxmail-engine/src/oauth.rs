@@ -14,7 +14,7 @@ use crate::Interrupt;
 /// resource it was issued for, so one provider can need several.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TokenPurpose {
-    /// Reading and sending mail over IMAP, POP3 and SMTP.
+    /// Reading and sending mail over IMAP, POP3 and SMTP, or the Gmail API.
     Mail,
     /// Reading and sending mail over Microsoft Graph (`Mail.ReadWrite`,
     /// `Mail.Send`, `MailboxSettings.Read`). Only Microsoft has it.

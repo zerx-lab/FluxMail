@@ -1,0 +1,199 @@
+//! Gmail REST v1 sessions for the engine's object-store driver.
+
+mod folders;
+mod http;
+mod message;
+mod sync;
+#[cfg(test)]
+mod tests;
+mod write;
+
+use fluxmail_engine::{
+    BackfillPage, Credential, Delta, Envelope, IdleOutcome, Interrupt, Login, RemoteError,
+    RemoteErrorKind, RemoteFolder, RemoteItem, StoreConnector, StoreFeatures, StoreSession,
+};
+use fluxmail_proto::{MessageFlags, Quota, SearchCriteria};
+use http::{Http, protocol};
+use serde::Deserialize;
+use std::{sync::Arc, time::Duration};
+
+/// Connects to the Gmail mailbox owned by the signed-in Google user.
+#[derive(Debug, Default)]
+pub struct GmailConnector;
+
+impl GmailConnector {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl StoreConnector for GmailConnector {
+    fn connect(
+        &self,
+        _endpoint: &str,
+        login: &Login<'_>,
+    ) -> Result<Box<dyn StoreSession>, RemoteError> {
+        let Credential::Bearer(token) = login.credential else {
+            return Err(auth_error("Gmail requires a Google OAuth access token"));
+        };
+        if token.is_empty() {
+            return Err(auth_error("the Gmail access token is empty"));
+        }
+        let http = Http::new(
+            "https://gmail.googleapis.com/gmail/v1/users/me",
+            token,
+            true,
+        );
+        Ok(Box::new(Session::open(http, login.username)?))
+    }
+}
+
+fn auth_error(message: &str) -> RemoteError {
+    RemoteError::new(RemoteErrorKind::Rejected, message)
+}
+
+struct Session(Http);
+
+impl Session {
+    fn open(http: Http, username: &str) -> Result<Self, RemoteError> {
+        #[derive(Deserialize)]
+        struct Profile {
+            #[serde(rename = "emailAddress")]
+            address: String,
+        }
+        let profile: Profile = http.get("/profile?fields=emailAddress")?;
+        if !same_mailbox(&profile.address, username) {
+            return Err(auth_error("Google authorized a different Gmail mailbox"));
+        }
+        Ok(Self(http))
+    }
+}
+
+fn same_mailbox(left: &str, right: &str) -> bool {
+    fn address(value: &str) -> Option<(&str, &str)> {
+        let (name, domain) = value.rsplit_once('@')?;
+        let domain = if domain.eq_ignore_ascii_case("googlemail.com") {
+            "gmail.com"
+        } else {
+            domain
+        };
+        Some((name, domain))
+    }
+    match (address(left), address(right)) {
+        (Some((a, ad)), Some((b, bd))) => a.eq_ignore_ascii_case(b) && ad.eq_ignore_ascii_case(bd),
+        _ => false,
+    }
+}
+
+impl StoreSession for Session {
+    fn features(&self) -> StoreFeatures {
+        StoreFeatures::default()
+    }
+    fn folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError> {
+        folders::folders(&self.0)
+    }
+    fn changes(
+        &mut self,
+        folder: &str,
+        state: Option<&str>,
+        limit: u32,
+    ) -> Result<Delta, RemoteError> {
+        sync::changes(&self.0, folder, state, limit)
+    }
+    fn checkpoint_has_older(&self, state: Option<&str>) -> Option<bool> {
+        Some(state.is_some_and(sync::checkpoint_has_older))
+    }
+    fn older(
+        &mut self,
+        folder: &str,
+        boundary: &str,
+        count: u32,
+    ) -> Result<BackfillPage, RemoteError> {
+        sync::older(&self.0, folder, boundary, count)
+    }
+    fn fetch_raw(&mut self, id: &str) -> Result<Option<Vec<u8>>, RemoteError> {
+        message::fetch_raw(&self.0, id)
+    }
+    fn fetch_part(&mut self, id: &str, part: &str) -> Result<Option<Vec<u8>>, RemoteError> {
+        message::fetch_part(&self.0, id, part)
+    }
+    fn set_flags(
+        &mut self,
+        changes: &[(String, MessageFlags, Vec<String>)],
+    ) -> Result<(), RemoteError> {
+        write::set_flags(&self.0, changes)
+    }
+    fn move_items(
+        &mut self,
+        ids: &[String],
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<(String, String)>, RemoteError> {
+        write::move_items(&self.0, ids, from, to)
+    }
+    fn copy_items(
+        &mut self,
+        ids: &[String],
+        to: &str,
+    ) -> Result<Vec<(String, String)>, RemoteError> {
+        write::copy_items(&self.0, ids, to)
+    }
+    fn destroy(&mut self, ids: &[String]) -> Result<(), RemoteError> {
+        write::destroy(&self.0, ids)
+    }
+    fn create_folder(&mut self, parent: Option<&str>, name: &str) -> Result<String, RemoteError> {
+        folders::create_folder(&self.0, parent, name)
+    }
+    fn rename_folder(
+        &mut self,
+        id: &str,
+        parent: Option<&str>,
+        name: &str,
+    ) -> Result<(), RemoteError> {
+        folders::rename_folder(&self.0, id, parent, name)
+    }
+    fn delete_folder(&mut self, id: &str) -> Result<(), RemoteError> {
+        folders::delete_folder(&self.0, id)
+    }
+    fn set_subscribed(&mut self, _id: &str, _subscribed: bool) -> Result<(), RemoteError> {
+        Err(protocol("Gmail labels do not support folder subscriptions"))
+    }
+    fn append(
+        &mut self,
+        folder: &str,
+        raw: &[u8],
+        flags: MessageFlags,
+    ) -> Result<String, RemoteError> {
+        write::append(&self.0, folder, raw, flags)
+    }
+    fn submit(
+        &mut self,
+        raw: &[u8],
+        envelope: &Envelope,
+        sent_folder: Option<&str>,
+    ) -> Result<(), RemoteError> {
+        write::submit(&self.0, raw, envelope, sent_folder)
+    }
+    fn search(
+        &mut self,
+        folder: Option<&str>,
+        criteria: &SearchCriteria,
+        limit: u32,
+    ) -> Result<Vec<RemoteItem>, RemoteError> {
+        sync::search(&self.0, folder, criteria, limit)
+    }
+    fn quota(&mut self) -> Result<Vec<Quota>, RemoteError> {
+        Err(protocol("Gmail REST does not expose storage quota"))
+    }
+    fn wait(&mut self, _timeout: Duration) -> Result<IdleOutcome, RemoteError> {
+        Err(protocol(
+            "Gmail push requires a Google Cloud Pub/Sub subscription",
+        ))
+    }
+    fn interrupter(&self) -> Option<Arc<dyn Interrupt>> {
+        Some(self.0.interrupter())
+    }
+    fn close(&mut self) {
+        self.0.close();
+    }
+}

@@ -1852,6 +1852,7 @@ impl Fixture {
             pop3: Box::new(UnusedService),
             jmap: Box::new(UnusedService),
             graph: Box::new(UnusedService),
+            gmail: Box::new(UnusedService),
             submitter: Box::new(UnusedService),
             authorizer: Box::new(UnusedService),
             sieve: Box::new(UnusedService),

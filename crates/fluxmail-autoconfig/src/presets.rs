@@ -1,8 +1,7 @@
 //! Providers whose servers are documented, so no lookup is needed. Each
-//! says how its accounts sign in: Gmail, Outlook.com, Yahoo and AOL refuse
-//! a password over IMAP and take OAuth 2.0 only; iCloud and the rest take a
-//! password or an app password; Fastmail is reached over JMAP with an API
-//! token.
+//! says how its accounts sign in: Gmail uses its API, Outlook.com, Yahoo
+//! and AOL use OAuth 2.0 over IMAP, iCloud and the rest take a password or
+//! an app password, and Fastmail is reached over JMAP with an API token.
 
 use fluxmail_proto::Security::{StartTls, Tls};
 use fluxmail_proto::{
@@ -15,7 +14,6 @@ use crate::valid;
 const ADDRESS: &str = "%EMAILADDRESS%";
 const LOCAL_PART: &str = "%EMAILLOCALPART%";
 
-const GOOGLE: Auth = Auth::OAuth2(OAuthProvider::Google);
 const MICROSOFT: Auth = Auth::OAuth2(OAuthProvider::Microsoft);
 const YAHOO: Auth = Auth::OAuth2(OAuthProvider::Yahoo);
 
@@ -54,6 +52,7 @@ enum Access {
     Jmap {
         session_url: &'static str,
     },
+    Gmail,
 }
 
 struct Preset {
@@ -76,12 +75,9 @@ const fn imap(incoming: Server, outgoing: Server) -> Access {
 const PRESETS: &[Preset] = &[
     Preset {
         domains: &["gmail.com", "googlemail.com"],
-        access: imap(
-            Server::new("imap.gmail.com", 993, Tls),
-            Server::new("smtp.gmail.com", 465, Tls),
-        ),
+        access: Access::Gmail,
         username: ADDRESS,
-        auth: GOOGLE,
+        auth: Auth::OAuth2(OAuthProvider::Google),
     },
     Preset {
         domains: &[
@@ -334,7 +330,6 @@ pub(crate) fn lookup_domain(domain: &str, identity: &Identity<'_>) -> Option<Ser
     let preset = PRESETS
         .iter()
         .find(|preset| preset.domains.contains(&domain))?;
-    let username = expand(preset.username, identity);
     Some(match &preset.access {
         Access::Imap {
             incoming,
@@ -343,15 +338,16 @@ pub(crate) fn lookup_domain(domain: &str, identity: &Identity<'_>) -> Option<Ser
         } => ServerSettings::Imap(ImapSettings {
             incoming: incoming.endpoint(),
             outgoing: outgoing.endpoint(),
-            username,
+            username: expand(preset.username, identity),
             auth: preset.auth,
             sieve: sieve.as_ref().map(Server::endpoint),
         }),
         Access::Jmap { session_url } => ServerSettings::Jmap(JmapSettings {
             session_url: (*session_url).to_owned(),
-            username,
+            username: expand(preset.username, identity),
             auth: preset.auth,
         }),
+        Access::Gmail => ServerSettings::Gmail,
     })
 }
 
@@ -426,6 +422,7 @@ mod tests {
                     assert!(valid::https_host(&jmap.session_url).is_some(), "{domain}");
                     assert_eq!(jmap.auth, Auth::Token, "{domain}");
                 }
+                ServerSettings::Gmail => {}
                 other => panic!("{domain}: {other:?}"),
             }
         }
@@ -459,13 +456,9 @@ mod tests {
     fn hosted_domains_map_to_presets() {
         let address = EmailAddress::parse("ann@example.org").unwrap();
         let identity = Identity::new(&address).unwrap();
-        let Some(ServerSettings::Imap(google)) = hosted("alt1.aspmx.l.google.com", &identity)
-        else {
-            panic!("google");
-        };
-        assert_eq!(google.incoming.host, "imap.gmail.com");
-        assert_eq!(google.username, "ann@example.org");
-        assert_eq!(google.auth, GOOGLE);
+        for host in ["alt1.aspmx.l.google.com", "smtp.google.com"] {
+            assert_eq!(hosted(host, &identity), Some(ServerSettings::Gmail));
+        }
         let Some(ServerSettings::Imap(microsoft)) =
             hosted("example-org.mail.protection.outlook.com", &identity)
         else {

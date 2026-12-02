@@ -18,6 +18,8 @@ pub(crate) enum Message {
     NotFound,
     /// The account's password is refused by its mail server or missing.
     Unauthenticated,
+    GoogleBrowser,
+    GoogleSignIn(String),
     /// The engine's own sentence. The engine words its messages in English
     /// and they cross the protocol as text, so this one is shown as it is
     /// (made a sentence by [`sentence`]), not translated.
@@ -41,6 +43,8 @@ impl Message {
             Self::Conflict => "errors.failure.conflict",
             Self::NotFound => "errors.failure.not_found",
             Self::Unauthenticated => "errors.failure.unauthenticated",
+            Self::GoogleBrowser => "accounts.form.google_browser",
+            Self::GoogleSignIn(_) => "accounts.form.google_failed",
             Self::Invalid(_) => "errors.failure.invalid",
             Self::Unavailable(_) => "errors.failure.unavailable",
             Self::Internal(_) => "errors.failure.internal",
@@ -50,9 +54,10 @@ impl Message {
     /// What the key's `%{detail}` stands for.
     fn detail(&self) -> Option<&str> {
         match self {
-            Self::Invalid(detail) | Self::Unavailable(detail) | Self::Internal(detail) => {
-                Some(detail)
-            }
+            Self::Invalid(detail)
+            | Self::Unavailable(detail)
+            | Self::Internal(detail)
+            | Self::GoogleSignIn(detail) => Some(detail),
             _ => None,
         }
     }
@@ -154,6 +159,8 @@ mod tests {
             Message::Address(AddressError::InvalidDomain),
             Message::Conflict,
             Message::Unauthenticated,
+            Message::GoogleBrowser,
+            Message::GoogleSignIn(String::new()),
             Message::NotFound,
             Message::Invalid(String::new()),
             Message::Unavailable(String::new()),

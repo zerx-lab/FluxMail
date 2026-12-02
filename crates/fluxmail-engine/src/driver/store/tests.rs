@@ -3,21 +3,30 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use fluxmail_proto::{AccountId, MailboxRole, MessageFlags, PartId, Quota, SearchCriteria};
+use fluxmail_proto::{
+    AccountId, AccountSync, Command, Event, MailboxRole, MessageFlags, OAuthProvider, PartId,
+    Query, Quota, Response, SearchCriteria, ServerSettings, SyncState,
+};
 
 use super::*;
 use crate::ops::Origin;
 use crate::shared::Shared;
 use crate::testing::{Fixture, manual_sync};
 use crate::{
-    Delta, Envelope, IdleOutcome, Interrupt, Login, RemoteFolder, RemoteItem, StoreConnector,
-    StoreFeatures,
+    AuthError, Authorizer, BackfillPage, Delta, Engine, Envelope, IdleOutcome, Interrupt, Login,
+    PendingGrant, Refreshed, RemoteFolder, RemoteItem, SecretSlot, Secrets, StoreConnector,
+    StoreFeatures, Token, TokenPurpose,
 };
 
 pub(crate) enum Action {
+    Connect {
+        username: &'static str,
+        bearer: &'static str,
+    },
     Folders(Vec<RemoteFolder>),
     Delta(&'static str, Option<&'static str>, Delta),
     Older(&'static str, &'static str, Vec<RemoteItem>),
+    Backfill(&'static str, &'static str, Vec<RemoteItem>, &'static str),
     Search(&'static str, SearchCriteria, Vec<RemoteItem>),
     Raw(&'static str, Vec<u8>),
     Flags(Vec<(String, MessageFlags, Vec<String>)>),
@@ -45,6 +54,12 @@ pub(crate) enum Action {
         envelope: Envelope,
         sent_folder: Option<String>,
         result: Result<(), RemoteError>,
+    },
+    Append {
+        folder: &'static str,
+        raw: Vec<u8>,
+        flags: MessageFlags,
+        id: &'static str,
     },
 }
 
@@ -82,11 +97,21 @@ impl Interrupt for Cancel {
 }
 
 impl StoreConnector for Script {
+    #[expect(clippy::panic_in_result_fn, reason = "Assert the scripted store login")]
     fn connect(
         &self,
-        _endpoint: &str,
-        _login: &Login<'_>,
+        endpoint: &str,
+        login: &Login<'_>,
     ) -> Result<Box<dyn StoreSession>, RemoteError> {
+        let mut actions = self.actions.lock().unwrap();
+        if let Some(Action::Connect { username, bearer }) = actions.front() {
+            assert_eq!(endpoint, "");
+            assert_eq!(login.username, *username);
+            assert!(
+                matches!(login.credential, crate::Credential::Bearer(token) if token == *bearer)
+            );
+            actions.pop_front();
+        }
         Ok(Box::new(self.clone()))
     }
 }
@@ -96,7 +121,10 @@ impl StoreSession for Script {
         self.features
     }
 
-    #[expect(clippy::panic_in_result_fn, reason = "Unexpected folder calls fail the test")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Unexpected folder calls fail the test"
+    )]
     fn folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError> {
         let Some(Action::Folders(folders)) = self.next() else {
             panic!("expected folders")
@@ -104,7 +132,10 @@ impl StoreSession for Script {
         Ok(folders)
     }
 
-    #[expect(clippy::panic_in_result_fn, reason = "Assert the scripted delta request")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the scripted delta request"
+    )]
     fn changes(
         &mut self,
         folder: &str,
@@ -118,21 +149,37 @@ impl StoreSession for Script {
         Ok(result)
     }
 
-    #[expect(clippy::panic_in_result_fn, reason = "Assert the scripted pagination request")]
+    fn checkpoint_has_older(&self, state: Option<&str>) -> Option<bool> {
+        state
+            .filter(|state| state.starts_with("cursor-"))
+            .map(|state| state != "cursor-done")
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the scripted pagination request"
+    )]
     fn older(
         &mut self,
         folder: &str,
         oldest: &str,
         _count: u32,
-    ) -> Result<Vec<RemoteItem>, RemoteError> {
-        let Some(Action::Older(expected_folder, expected_oldest, result)) = self.next() else {
-            panic!("expected older")
+    ) -> Result<BackfillPage, RemoteError> {
+        let (expected_folder, expected_boundary, items, state) = match self.next() {
+            Some(Action::Older(folder, oldest, items)) => (folder, oldest, items, None),
+            Some(Action::Backfill(folder, cursor, items, next)) => {
+                (folder, cursor, items, Some(next.to_owned()))
+            }
+            _ => panic!("expected older"),
         };
-        assert_eq!((folder, oldest), (expected_folder, expected_oldest));
-        Ok(result)
+        assert_eq!((folder, oldest), (expected_folder, expected_boundary));
+        Ok(BackfillPage { items, state })
     }
 
-    #[expect(clippy::panic_in_result_fn, reason = "Assert the scripted message fetch")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the scripted message fetch"
+    )]
     fn fetch_raw(&mut self, id: &str) -> Result<Option<Vec<u8>>, RemoteError> {
         let Some(Action::Raw(expected, raw)) = self.next() else {
             panic!("expected raw")
@@ -141,12 +188,18 @@ impl StoreSession for Script {
         Ok(Some(raw))
     }
 
-    #[expect(clippy::panic_in_result_fn, reason = "Unexpected attachment fetches fail the test")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Unexpected attachment fetches fail the test"
+    )]
     fn fetch_part(&mut self, _id: &str, _part: &str) -> Result<Option<Vec<u8>>, RemoteError> {
         panic!("unexpected server attachment request")
     }
 
-    #[expect(clippy::panic_in_result_fn, reason = "Assert the scripted flag changes")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the scripted flag changes"
+    )]
     fn set_flags(
         &mut self,
         changes: &[(String, MessageFlags, Vec<String>)],
@@ -158,7 +211,10 @@ impl StoreSession for Script {
         Ok(())
     }
 
-    #[expect(clippy::panic_in_result_fn, reason = "Assert the scripted move request")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the scripted move request"
+    )]
     fn move_items(
         &mut self,
         ids: &[String],
@@ -175,7 +231,10 @@ impl StoreSession for Script {
         result.map(|new| vec![(id.to_owned(), new.to_owned())])
     }
 
-    #[expect(clippy::panic_in_result_fn, reason = "Assert the scripted copy request")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the scripted copy request"
+    )]
     fn copy_items(
         &mut self,
         ids: &[String],
@@ -188,7 +247,10 @@ impl StoreSession for Script {
         result.map(|new| vec![(id.to_owned(), new.to_owned())])
     }
 
-    #[expect(clippy::panic_in_result_fn, reason = "Assert the scripted deletion request")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the scripted deletion request"
+    )]
     fn destroy(&mut self, ids: &[String]) -> Result<(), RemoteError> {
         let Some(Action::Destroy(expected, result)) = self.next() else {
             panic!("expected delete")
@@ -197,12 +259,18 @@ impl StoreSession for Script {
         result
     }
 
-    #[expect(clippy::panic_in_result_fn, reason = "Unexpected folder creation fails the test")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Unexpected folder creation fails the test"
+    )]
     fn create_folder(&mut self, _parent: Option<&str>, _name: &str) -> Result<String, RemoteError> {
         panic!("unexpected folder creation")
     }
 
-    #[expect(clippy::panic_in_result_fn, reason = "Unexpected folder renames fail the test")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Unexpected folder renames fail the test"
+    )]
     fn rename_folder(
         &mut self,
         _id: &str,
@@ -212,27 +280,52 @@ impl StoreSession for Script {
         panic!("unexpected folder rename")
     }
 
-    #[expect(clippy::panic_in_result_fn, reason = "Unexpected folder deletions fail the test")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Unexpected folder deletions fail the test"
+    )]
     fn delete_folder(&mut self, _id: &str) -> Result<(), RemoteError> {
         panic!("unexpected folder deletion")
     }
 
-    #[expect(clippy::panic_in_result_fn, reason = "Unexpected subscription changes fail the test")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Unexpected subscription changes fail the test"
+    )]
     fn set_subscribed(&mut self, _id: &str, _subscribed: bool) -> Result<(), RemoteError> {
         panic!("unexpected folder subscription")
     }
 
-    #[expect(clippy::panic_in_result_fn, reason = "Unexpected appends fail the test")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the scripted message append"
+    )]
     fn append(
         &mut self,
-        _folder: &str,
-        _raw: &[u8],
-        _flags: MessageFlags,
+        folder: &str,
+        raw: &[u8],
+        flags: MessageFlags,
     ) -> Result<String, RemoteError> {
-        panic!("unexpected append")
+        let Some(Action::Append {
+            folder: expected_folder,
+            raw: expected_raw,
+            flags: expected_flags,
+            id,
+        }) = self.next()
+        else {
+            panic!("unexpected append")
+        };
+        assert_eq!(
+            (folder, raw, flags),
+            (expected_folder, expected_raw.as_slice(), expected_flags)
+        );
+        Ok(id.to_owned())
     }
 
-    #[expect(clippy::panic_in_result_fn, reason = "Assert the scripted submission request")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the scripted submission request"
+    )]
     fn submit(
         &mut self,
         raw: &[u8],
@@ -254,7 +347,10 @@ impl StoreSession for Script {
         result
     }
 
-    #[expect(clippy::panic_in_result_fn, reason = "Assert the scripted search request")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the scripted search request"
+    )]
     fn search(
         &mut self,
         folder: Option<&str>,
@@ -271,7 +367,10 @@ impl StoreSession for Script {
         Ok(result)
     }
 
-    #[expect(clippy::panic_in_result_fn, reason = "Unexpected quota calls fail the test")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Unexpected quota calls fail the test"
+    )]
     fn quota(&mut self) -> Result<Vec<Quota>, RemoteError> {
         let Some(Action::Quotas(quotas)) = self.next() else {
             panic!("expected quota query")
@@ -279,7 +378,10 @@ impl StoreSession for Script {
         Ok(quotas)
     }
 
-    #[expect(clippy::panic_in_result_fn, reason = "Unexpected push waits fail the test")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Unexpected push waits fail the test"
+    )]
     fn wait(&mut self, _timeout: Duration) -> Result<IdleOutcome, RemoteError> {
         match self.next() {
             Some(Action::Changed) => Ok(IdleOutcome::Changed),
@@ -428,6 +530,133 @@ fn delta(items: Vec<RemoteItem>, state: &str, more: bool, reset: bool) -> Delta 
     }
 }
 
+pub(crate) struct NativeGrant(pub(crate) OAuthProvider, pub(crate) TokenPurpose);
+
+impl Authorizer for NativeGrant {
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Unexpected OAuth grants fail the test"
+    )]
+    fn begin(
+        &self,
+        _: OAuthProvider,
+        _: TokenPurpose,
+        _: Option<&str>,
+    ) -> Result<Box<dyn PendingGrant>, AuthError> {
+        panic!("unexpected OAuth grant")
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the scripted OAuth token refresh"
+    )]
+    fn refresh(
+        &self,
+        provider: OAuthProvider,
+        purpose: TokenPurpose,
+        refresh_token: &str,
+    ) -> Result<Refreshed, AuthError> {
+        assert_eq!(
+            (provider, purpose, refresh_token),
+            (self.0, self.1, "refresh")
+        );
+        Ok(Refreshed {
+            token: Token {
+                access_token: "access".into(),
+                expires_at: i64::MAX,
+            },
+            refresh_token: None,
+        })
+    }
+}
+
+#[test]
+fn gmail_configuration_syncs_and_keeps_cached_attachments_across_deltas() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@googlemail.com").id;
+    fx.secrets
+        .set(SecretSlot::OAuthRefresh(account), "google\nrefresh")
+        .unwrap();
+    let login = || Action::Connect {
+        username: "ada@googlemail.com",
+        bearer: "access",
+    };
+    let flags = MessageFlags {
+        seen: true,
+        ..MessageFlags::default()
+    };
+    let mut changed = item("gmail-message", 20);
+    changed.flags = flags;
+    let script = Script::new([
+        login(),
+        login(),
+        Action::Folders(vec![folder("INBOX", "Inbox", None, 1)]),
+        Action::Delta(
+            "INBOX",
+            None,
+            delta(vec![item("gmail-message", 20)], "100", false, false),
+        ),
+        Action::Raw("gmail-message", RAW.to_vec()),
+        login(),
+        login(),
+        Action::Folders(vec![folder("INBOX", "Inbox", None, 1)]),
+        Action::Delta(
+            "INBOX",
+            Some("100"),
+            delta(vec![changed], "120", false, false),
+        ),
+    ]);
+    let mut services = fx.services();
+    services.gmail = Box::new(script.clone());
+    services.authorizer = Box::new(NativeGrant(OAuthProvider::Google, TokenPurpose::Mail));
+    let engine = Engine::new(services, manual_sync(3));
+    let events = engine.subscribe();
+    let configure = || {
+        engine.execute(Command::ConfigureAccount {
+            id: account,
+            settings: ServerSettings::Gmail,
+            secret: None,
+        })
+    };
+    let wait_idle = || loop {
+        match events.recv_blocking().unwrap() {
+            Event::SyncStateChanged(AccountSync {
+                state: SyncState::Idle,
+                ..
+            }) => break,
+            Event::SyncStateChanged(AccountSync {
+                state: SyncState::Failed(error),
+                ..
+            }) => panic!("{error:?}"),
+            _ => {}
+        }
+    };
+    configure().unwrap();
+    wait_idle();
+    let mailboxes = fx.storage.mailboxes(Some(account)).unwrap();
+    let inbox = mailboxes.first().unwrap().mailbox.id;
+    let messages = fx.storage.newest_refs(inbox, 1).unwrap();
+    let message = messages.first().unwrap().id;
+    let Response::MessageBody(body) = engine.query(Query::MessageBody { id: message }).unwrap()
+    else {
+        panic!("expected a Gmail message body");
+    };
+    let attachment = Query::Attachment {
+        message,
+        part: body.attachments.first().unwrap().part.clone(),
+    };
+    configure().unwrap();
+    wait_idle();
+    let updated = fx.storage.message_location(message).unwrap().unwrap();
+    assert_eq!(updated.flags, flags);
+    assert_eq!(updated.remote_id.as_deref(), Some("gmail-message"));
+    let Response::Attachment(bytes) = engine.query(attachment).unwrap() else {
+        panic!("expected a Gmail attachment");
+    };
+    assert_eq!(bytes.0, [1, 2, 3]);
+    script.assert_done();
+}
+
 #[test]
 fn reset_resumes_at_checkpoint_and_keeps_matching_mime_and_dirty_flags() {
     let rig = Rig::new(Placement::Pending);
@@ -513,6 +742,79 @@ fn reset_resumes_at_checkpoint_and_keeps_matching_mime_and_dirty_flags() {
     assert_eq!(storage.message_body(keep).unwrap().as_deref(), Some(RAW));
     assert!(storage.message_location(dirty).unwrap().unwrap().flags.seen);
     assert!(storage.message_location(gone).unwrap().is_none());
+    script.assert_done();
+}
+
+#[test]
+fn checkpoint_backfill_ignores_search_and_survives_reconnect_and_history() {
+    let mut rig = Rig::new(Placement::Direct);
+    let criteria = SearchCriteria {
+        subject: Some("last".to_owned()),
+        ..SearchCriteria::default()
+    };
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 5)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(
+                vec![item("a", 30), item("z", 30), item("d", 30)],
+                "cursor-start",
+                false,
+                false,
+            ),
+        ),
+        Action::Search("in", criteria.clone(), vec![item("last", 1)]),
+        Action::Backfill("in", "cursor-start", vec![item("next", 30)], "cursor-next"),
+        Action::Delta(
+            "in",
+            Some("cursor-next"),
+            delta(vec![], "cursor-history", false, false),
+        ),
+        Action::Backfill("in", "cursor-history", vec![item("last", 1)], "cursor-done"),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let older = Request::Older {
+        mailbox: inbox,
+        count: 1,
+    };
+    {
+        let mut driver = rig.driver(&script);
+        let ctx = rig.ctx();
+        let found = driver
+            .serve(
+                &ctx,
+                &Request::Search {
+                    mailboxes: vec![inbox],
+                    criteria,
+                    limit: 1,
+                },
+            )
+            .unwrap()
+            .found()
+            .unwrap();
+        assert_eq!(found.first().unwrap().subject, "last");
+        let mut fetched = false;
+        driver
+            .sync(&ctx, &Scope::Only(vec![inbox]), &mut |driver| {
+                if !fetched {
+                    driver.serve(&ctx, &older).unwrap();
+                    fetched = true;
+                }
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+    }
+    let next = rig.message(inbox, "next");
+    let last = rig.message(inbox, "last");
+    rig.restart();
+    let mut driver = rig.driver(&script);
+    driver.serve(&rig.ctx(), &older).unwrap();
+    assert!(!rig.mailbox("in").has_older);
+    assert_eq!(rig.message(inbox, "next"), next);
+    assert_eq!(rig.message(inbox, "last"), last);
+    driver.serve(&rig.ctx(), &older).unwrap();
     script.assert_done();
 }
 

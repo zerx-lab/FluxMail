@@ -589,15 +589,15 @@ fn older_messages_come_newest_first_and_skip_the_one_given() {
 
     let older = session.older(INBOX, &all[3], 10).unwrap();
     assert_eq!(
-        ids(&older),
+        ids(&older.items),
         [all[2].as_str(), all[1].as_str(), all[0].as_str()]
     );
 
     let two = session.older(INBOX, &all[3], 2).unwrap();
-    assert_eq!(ids(&two), [all[2].as_str(), all[1].as_str()]);
+    assert_eq!(ids(&two.items), [all[2].as_str(), all[1].as_str()]);
 
-    assert!(session.older(INBOX, &all[0], 10).unwrap().is_empty());
-    assert!(session.older(INBOX, &all[3], 0).unwrap().is_empty());
+    assert!(session.older(INBOX, &all[0], 10).unwrap().items.is_empty());
+    assert!(session.older(INBOX, &all[3], 0).unwrap().items.is_empty());
 
     // A message that is gone cannot anchor a page.
     let error = session.older(INBOX, "nope", 10).unwrap_err();
@@ -615,7 +615,7 @@ fn older_messages_follow_the_pages() {
     let mut session = open(&fake);
     let older = session.older(INBOX, &all[4], 3).unwrap();
     assert_eq!(
-        ids(&older),
+        ids(&older.items),
         [all[3].as_str(), all[2].as_str(), all[1].as_str()]
     );
     assert_clean(&fake);

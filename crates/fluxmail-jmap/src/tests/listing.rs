@@ -170,16 +170,16 @@ fn older_messages_follow_an_anchor_in_one_request() {
 
     fake.clear_log();
     let older = session.older(&inbox(&fake), &ids[4], 3).unwrap();
-    assert_eq!(subjects(&older), ["m4", "m3", "m2"]);
+    assert_eq!(subjects(&older.items), ["m4", "m3", "m2"]);
     assert_eq!(fake.api_requests().len(), 1);
     let args = &fake.api_requests()[0].calls()[0].1;
     assert_eq!(args["anchor"], ids[4].as_str());
     assert_eq!(args["anchorOffset"], 1);
 
     let last = session.older(&inbox(&fake), &ids[0], 3).unwrap();
-    assert!(last.is_empty());
+    assert!(last.items.is_empty());
     let rest = session.older(&inbox(&fake), &ids[2], 10).unwrap();
-    assert_eq!(subjects(&rest), ["m2", "m1"]);
+    assert_eq!(subjects(&rest.items), ["m2", "m1"]);
 }
 
 #[test]
@@ -197,7 +197,7 @@ fn an_anchor_that_left_the_folder_still_orders_by_arrival() {
         });
     });
     let older = session.older(&inbox_id, &ids[3], 2).unwrap();
-    assert_eq!(subjects(&older), ["m3", "m2"]);
+    assert_eq!(subjects(&older.items), ["m3", "m2"]);
 }
 
 #[test]

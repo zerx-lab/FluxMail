@@ -17,6 +17,9 @@
       "monochrome": "assets/icon/android/monochrome.png"
     }
   },
+  "capabilities": {
+    "openUrl": { "schemes": ["https"] }
+  },
   "theme": "theme.json",
   "appearance": "system"
 }

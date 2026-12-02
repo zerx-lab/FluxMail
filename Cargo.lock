@@ -1905,6 +1905,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "fluxmail-gmail"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "fluxmail-engine",
+ "fluxmail-proto",
+ "mail-parser",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "fluxmail-graph"
 version = "0.1.0"
 dependencies = [
@@ -3653,6 +3667,7 @@ dependencies = [
  "fluxmail-crypto",
  "fluxmail-dkim",
  "fluxmail-engine",
+ "fluxmail-gmail",
  "fluxmail-graph",
  "fluxmail-imap",
  "fluxmail-jmap",

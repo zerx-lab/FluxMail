@@ -5,7 +5,7 @@ use nsh_core::prelude::*;
 
 use crate::{
     i18n::tr,
-    store::{Message, Store},
+    store::{AddMethod, Message, Store},
     ui::{self, Variant},
 };
 
@@ -43,7 +43,7 @@ pub(crate) fn account_form(store: Store, commit: Commit) -> impl IntoElement {
         draft_revision.with(|revision| *revision = revision.wrapping_add(1));
         error.set(None);
     };
-    let submit = move || {
+    let submit = move |method| {
         if busy.get_untracked() {
             return;
         }
@@ -52,7 +52,9 @@ pub(crate) fn account_form(store: Store, commit: Commit) -> impl IntoElement {
         let (display_name, address_input) = (name.get_untracked(), address.get_untracked());
         let submitted_revision = draft_revision.get();
         spawn(async move {
-            let result = store.add_account(&display_name, &address_input).await;
+            let result = store
+                .add_account(&display_name, &address_input, method)
+                .await;
             batch(|| {
                 if draft_revision.get() == submitted_revision {
                     match result {
@@ -70,7 +72,10 @@ pub(crate) fn account_form(store: Store, commit: Commit) -> impl IntoElement {
     let add = ui::button(Variant::Primary, tr("accounts.form.add"))
         .busy(move || busy.get())
         .disabled(move || busy.get())
-        .on_press(submit);
+        .on_press(move || submit(AddMethod::Automatic));
+    let google = ui::button(Variant::Ghost, tr("accounts.form.google"))
+        .disabled(move || busy.get())
+        .on_press(move || submit(AddMethod::Gmail));
     view()
         .gap_4()
         .child(
@@ -78,14 +83,14 @@ pub(crate) fn account_form(store: Store, commit: Commit) -> impl IntoElement {
                 .optional()
                 .placeholder("accounts.form.name_placeholder")
                 .on_edit(edited)
-                .on_submit(submit),
+                .on_submit(move || submit(AddMethod::Automatic)),
         )
         .child(
             ui::text_field("accounts.form.address", address)
                 .email()
                 .placeholder("accounts.form.address_placeholder")
                 .on_edit(edited)
-                .on_submit(submit),
+                .on_submit(move || submit(AddMethod::Automatic)),
         )
         .child(when(
             move || error.with(Option::is_some),
@@ -94,5 +99,9 @@ pub(crate) fn account_form(store: Store, commit: Commit) -> impl IntoElement {
         .child(match commit {
             Commit::Start => add.self_start(),
             Commit::Full => add.self_stretch(),
+        })
+        .child(match commit {
+            Commit::Start => google.self_start(),
+            Commit::Full => google.self_stretch(),
         })
 }

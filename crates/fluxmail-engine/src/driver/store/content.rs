@@ -62,8 +62,8 @@ fn save(
     raw: Vec<u8>,
     body: &fluxmail_proto::MessageBody,
 ) -> Result<(), Error> {
-    // Both stores expose raw MIME. Preserve it for cryptographic verification
-    // and use MIME section numbers for the attachments that parser advertises.
+    // Preserve raw MIME for cryptographic verification and use MIME section
+    // numbers for the attachments the parser advertises.
     let text = text_of(body);
     let mut storage = ctx.lock()?;
     storage
@@ -121,26 +121,42 @@ fn older(
     mailbox: MailboxId,
     count: u32,
 ) -> Result<(), Error> {
-    let (stored, oldest) = {
+    if count == 0 {
+        return Ok(());
+    }
+    let (stored, boundary) = {
         let storage = ctx.lock()?;
-        let stored = storage
+        let mut stored = storage
             .mailbox(mailbox)?
             .ok_or(Error::MailboxNotFound(mailbox))?;
         if !usable(&stored) || stored.mailbox.account != ctx.account {
             return Err(Error::MailboxUnusable(mailbox));
         }
-        (stored, storage.oldest_remote_id(mailbox)?)
+        let boundary = match session.checkpoint_has_older(stored.sync_state.as_deref()) {
+            Some(true) => stored.sync_state.take(),
+            Some(false) => return Ok(()),
+            None => storage.oldest_remote_id(mailbox)?,
+        };
+        (stored, boundary)
     };
-    let Some(oldest) = oldest.filter(|_| count > 0) else {
+    let Some(boundary) = boundary else {
         return Ok(());
     };
-    let messages = session.older(&stored.remote, &oldest, count)?;
-    let has_older = u32::try_from(messages.len()).is_ok_and(|received| received >= count);
+    let page = session.older(&stored.remote, &boundary, count)?;
+    let has_older = session
+        .checkpoint_has_older(page.state.as_deref())
+        .unwrap_or_else(|| u32::try_from(page.items.len()).is_ok_and(|received| received >= count));
     let mut storage = ctx.lock()?;
     let protected = Protected::of(&*storage, &stored)?;
-    let (_, changed) = store_items(&mut storage, &stored, &protected, messages)?;
+    if protected.emptying {
+        return Ok(());
+    }
+    let (_, changed) = store_items(&mut storage, &stored, &protected, page.items)?;
     announce_upserts(&storage, changed);
     storage.set_mailbox_has_older(mailbox, has_older)?;
+    if let Some(state) = &page.state {
+        storage.set_mailbox_sync_state(mailbox, Some(state))?;
+    }
     Ok(())
 }
 

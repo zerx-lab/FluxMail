@@ -10,8 +10,9 @@ use fluxmail_proto::OAuthProvider;
 
 use crate::redirect::encode;
 
-/// Gmail and Google Workspace over IMAP, POP and SMTP, plus the identity
-/// token that names the account.
+/// Full mail access for Gmail and Google Workspace. Gmail's API requires
+/// this scope for permanent deletion. It also covers IMAP, POP and SMTP.
+/// The identity token names the account that granted access.
 const GOOGLE_SCOPE: &str = "https://mail.google.com/ openid email";
 
 /// Outlook IMAP, POP and SMTP AUTH. All three belong to one resource, so a

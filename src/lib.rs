@@ -70,7 +70,7 @@ pub fn App() -> impl IntoElement {
     // Changes only when the window turns to another surface, not with
     // every account added or removed.
     let surface = computed(move || match store.load() {
-        Load::Ready if store.accounts().is_empty() => Surface::Welcome,
+        Load::Ready if !store.has_accounts() => Surface::Welcome,
         Load::Ready => Surface::Mail,
         Load::Loading | Load::Failed(_) => Surface::Status,
     });

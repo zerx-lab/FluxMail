@@ -105,6 +105,9 @@ pub enum ServerSettings {
     /// Microsoft Graph (Outlook.com, Microsoft 365): mail read and sent over
     /// Graph, always signed in with [`OAuthProvider::Microsoft`].
     Graph,
+    /// Gmail and Google Workspace: mail read and sent over the Gmail API,
+    /// always signed in with [`OAuthProvider::Google`].
+    Gmail,
 }
 
 impl ServerSettings {
@@ -115,6 +118,7 @@ impl ServerSettings {
             Self::Pop3(pop3) => pop3.auth,
             Self::Jmap(jmap) => jmap.auth,
             Self::Graph => Auth::OAuth2(OAuthProvider::Microsoft),
+            Self::Gmail => Auth::OAuth2(OAuthProvider::Google),
         }
     }
 
@@ -124,17 +128,17 @@ impl ServerSettings {
             Self::Imap(imap) => Some(&imap.username),
             Self::Pop3(pop3) => Some(&pop3.username),
             Self::Jmap(jmap) => Some(&jmap.username),
-            Self::Graph => None,
+            Self::Graph | Self::Gmail => None,
         }
     }
 
     /// The SMTP server mail is sent through; `None` when the protocol sends
-    /// mail itself (JMAP, Graph).
+    /// mail itself (JMAP, Graph, Gmail).
     pub const fn smtp(&self) -> Option<&Endpoint> {
         match self {
             Self::Imap(imap) => Some(&imap.outgoing),
             Self::Pop3(pop3) => Some(&pop3.outgoing),
-            Self::Jmap(_) | Self::Graph => None,
+            Self::Jmap(_) | Self::Graph | Self::Gmail => None,
         }
     }
 }

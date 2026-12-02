@@ -26,6 +26,7 @@ fluxmail-sieve = { path = "crates/fluxmail-sieve" }
 fluxmail-oauth = { path = "crates/fluxmail-oauth" }
 fluxmail-crypto = { path = "crates/fluxmail-crypto" }
 fluxmail-graph = { path = "crates/fluxmail-graph" }
+fluxmail-gmail = { path = "crates/fluxmail-gmail" }
 fluxmail-jmap = { path = "crates/fluxmail-jmap" }
 fluxmail-dkim = { path = "crates/fluxmail-dkim" }
 async-channel = "2.5"
@@ -141,6 +142,7 @@ fluxmail-sieve.workspace = true
 fluxmail-oauth.workspace = true
 fluxmail-crypto.workspace = true
 fluxmail-graph.workspace = true
+fluxmail-gmail.workspace = true
 fluxmail-jmap.workspace = true
 fluxmail-dkim.workspace = true
 ureq.workspace = true

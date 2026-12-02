@@ -284,7 +284,10 @@ impl FlagChange {
     ) -> Vec<String> {
         let mut changed: Vec<String> = Vec::new();
         for keyword in keywords.iter().chain(&self.add_keywords) {
-            if !self.remove_keywords.iter().any(|name| matches(name, keyword))
+            if !self
+                .remove_keywords
+                .iter()
+                .any(|name| matches(name, keyword))
                 && !changed.iter().any(|name| matches(name, keyword))
             {
                 changed.push(keyword.clone());

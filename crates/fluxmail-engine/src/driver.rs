@@ -20,7 +20,10 @@ use fluxmail_proto::{
 
 use crate::idle::IdleStop;
 use crate::shared::{Ctx, Shared};
-use crate::{Error, MessageLocation, MessageText, RemoteError, RemoteErrorKind, Storage, parse};
+use crate::{
+    Error, Login, MessageLocation, MessageText, RemoteError, RemoteErrorKind, Storage,
+    StoreSession, parse,
+};
 
 pub(crate) mod credentials;
 mod graph;
@@ -212,6 +215,14 @@ pub(crate) fn connect(ctx: &Ctx<'_>) -> Result<Box<dyn Driver>, Error> {
         ServerSettings::Pop3(pop3) => pop3::connect(ctx, pop3),
         ServerSettings::Jmap(jmap) => jmap::connect(ctx, jmap),
         ServerSettings::Graph => graph::connect(ctx),
+        ServerSettings::Gmail => {
+            let session = open_gmail(ctx.shared, id, account.address.as_str())?;
+            Ok(Box::new(store::StoreDriver::new(
+                session,
+                Placement::Direct,
+                None,
+            )))
+        }
     }
 }
 
@@ -228,6 +239,7 @@ pub(crate) fn validate<'a>(
         ServerSettings::Pop3(pop3) => pop3::validate(pop3, secret),
         ServerSettings::Jmap(jmap) => jmap::validate(jmap, secret),
         ServerSettings::Graph => graph::validate(secret),
+        ServerSettings::Gmail => credentials::kept(settings.auth(), secret),
     }
 }
 
@@ -245,7 +257,32 @@ pub(crate) fn verify(
         ServerSettings::Pop3(pop3) => pop3::verify(shared, account, pop3, secret),
         ServerSettings::Jmap(jmap) => jmap::verify(shared, account, jmap, secret),
         ServerSettings::Graph => graph::verify(shared, account, secret),
+        ServerSettings::Gmail => {
+            let address = shared
+                .lock()?
+                .account(account)?
+                .ok_or(Error::AccountNotFound(account))?
+                .address;
+            open_gmail(shared, account, address.as_str())?.close();
+            Ok(())
+        }
     }
+}
+
+/// Opens a Gmail session with the Google mail grant and the expected account address.
+pub(crate) fn open_gmail(
+    shared: &Shared,
+    account: AccountId,
+    address: &str,
+) -> Result<Box<dyn StoreSession>, Error> {
+    let secret = credentials::resolve(shared, account, ServerSettings::Gmail.auth(), None)?;
+    Ok(shared.gmail.connect(
+        "",
+        &Login {
+            username: address,
+            credential: secret.credential(),
+        },
+    )?)
 }
 
 /// How a change of where a message lives reaches the account's server.
@@ -254,7 +291,7 @@ pub(crate) enum Placement {
     /// The server names the new place (IMAP's uid, Graph's message id): the
     /// message is *pending* here until the operation has been replayed.
     Pending,
-    /// Ids survive the change (JMAP): the message is final here at once,
+    /// Ids survive the change (JMAP, Gmail): the message is final here at once,
     /// and the operation is queued all the same.
     Direct,
     /// The change is local only (a POP3 account's folders): nothing is
@@ -267,16 +304,18 @@ pub(crate) enum Placement {
 pub(crate) fn placement(settings: &ServerSettings) -> Placement {
     match settings {
         ServerSettings::Imap(_) | ServerSettings::Graph => Placement::Pending,
-        ServerSettings::Jmap(_) => Placement::Direct,
+        ServerSettings::Jmap(_) | ServerSettings::Gmail => Placement::Direct,
         ServerSettings::Pop3(_) => Placement::Local,
     }
 }
 
-/// Whether the server organizes folders by parent (JMAP, Graph) rather than
-/// by names that carry their hierarchy (IMAP): the stored folder then keeps
-/// its parent's server id ([`MailboxRecord::parent_remote`](crate::MailboxRecord)).
+/// Whether the engine addresses the parent by its server id (JMAP, Graph,
+/// Gmail), rather than building a hierarchical name (IMAP).
 pub(crate) fn parent_by_id(settings: &ServerSettings) -> bool {
-    matches!(settings, ServerSettings::Jmap(_) | ServerSettings::Graph)
+    matches!(
+        settings,
+        ServerSettings::Jmap(_) | ServerSettings::Graph | ServerSettings::Gmail
+    )
 }
 
 /// What storage already has of what `request` asks for, so that no server

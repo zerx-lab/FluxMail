@@ -23,6 +23,7 @@ pub struct Services {
     pub pop3: Box<dyn PopConnector>,
     pub jmap: Box<dyn StoreConnector>,
     pub graph: Box<dyn StoreConnector>,
+    pub gmail: Box<dyn StoreConnector>,
     pub submitter: Box<dyn Submitter>,
     pub sieve: Box<dyn SieveConnector>,
     pub authorizer: Box<dyn Authorizer>,

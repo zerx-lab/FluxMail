@@ -208,7 +208,7 @@ fn finish(
         .ok_or(Error::AccountNotFound(account))?;
     let result = result.map_err(Error::from).and_then(|grant| {
         match grant.email.as_deref() {
-            Some(email) if email.eq_ignore_ascii_case(row.address.as_str()) => {}
+            Some(email) if same_address(provider, email, row.address.as_str()) => {}
             Some(_) => {
                 return Err(AuthError::new(
                     AuthErrorKind::Denied,
@@ -333,6 +333,26 @@ fn provider_name(provider: OAuthProvider) -> &'static str {
         OAuthProvider::Microsoft => "microsoft",
         OAuthProvider::Yahoo => "yahoo",
     }
+}
+
+fn same_address(provider: OAuthProvider, left: &str, right: &str) -> bool {
+    if left.eq_ignore_ascii_case(right) {
+        return true;
+    }
+    if provider != OAuthProvider::Google {
+        return false;
+    }
+    let (Some((left_name, left_domain)), Some((right_name, right_domain))) =
+        (left.rsplit_once('@'), right.rsplit_once('@'))
+    else {
+        return false;
+    };
+    let gmail_domain = |domain: &str| {
+        domain.eq_ignore_ascii_case("gmail.com") || domain.eq_ignore_ascii_case("googlemail.com")
+    };
+    left_name.eq_ignore_ascii_case(right_name)
+        && gmail_domain(left_domain)
+        && gmail_domain(right_domain)
 }
 
 fn no_attempt(account: AccountId) -> Error {

@@ -1,11 +1,11 @@
 //! Mail server discovery: what an address's servers are and how to sign in
-//! to them, over IMAP, POP3 or JMAP.
+//! to them, over IMAP, POP3, JMAP or the Gmail API.
 //!
 //! [`Autoconfig`] asks, in order, until one source answers with settings:
 //!
-//! 1. the built-in providers (offline): Gmail, Outlook.com, Yahoo and AOL
-//!    with OAuth 2.0, Fastmail over JMAP, iCloud and the Chinese providers
-//!    with a password;
+//! 1. the built-in providers (offline): Gmail over its API; Outlook.com,
+//!    Yahoo and AOL with OAuth 2.0; Fastmail over JMAP; iCloud and the
+//!    Chinese providers with a password;
 //! 2. `https://autoconfig.<domain>/mail/config-v1.1.xml?emailaddress=<address>`;
 //! 3. `https://<domain>/.well-known/autoconfig/mail/config-v1.1.xml`;
 //! 4. Thunderbird's database, `https://autoconfig.thunderbird.net/v1.1/<domain>`;
@@ -62,7 +62,7 @@ mod valid;
 use std::time::Duration;
 
 use fluxmail_engine::{Discovery, DiscoveryError};
-use fluxmail_proto::{EmailAddress, ServerSettings};
+use fluxmail_proto::{Auth, EmailAddress, OAuthProvider, ServerSettings};
 
 pub use crate::dns::InvalidResolver;
 use crate::dns::Resolver;
@@ -203,10 +203,18 @@ impl Search<'_> {
         self.pop3.take()
     }
 
-    /// Passes IMAP and JMAP settings on; shelves a POP3 account, the first
-    /// one only, so a later source can still offer better.
+    /// Prefers the Gmail API for a Google OAuth account signing in as this
+    /// address, and shelves POP3 so a later source can still offer better.
     fn settle(&mut self, found: Option<ServerSettings>) -> Option<ServerSettings> {
         match found {
+            Some(settings @ (ServerSettings::Imap(_) | ServerSettings::Pop3(_)))
+                if settings.auth() == Auth::OAuth2(OAuthProvider::Google)
+                    && settings
+                        .username()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(self.identity.address())) =>
+            {
+                Some(ServerSettings::Gmail)
+            }
             Some(pop3 @ ServerSettings::Pop3(_)) => {
                 self.pop3.get_or_insert(pop3);
                 None
@@ -308,7 +316,7 @@ fn document_urls(identity: &Identity<'_>) -> [String; 3] {
 
 #[cfg(test)]
 mod tests {
-    use fluxmail_proto::{Auth, ImapSettings, OAuthProvider, Security};
+    use fluxmail_proto::{ImapSettings, Security};
 
     use super::*;
     use crate::testing::{RESOLVER, Reply, Script, doh};
@@ -421,12 +429,9 @@ mod tests {
         let discovery = discovery(&script);
         let found = |text: &str| discovery.discover(&address(text)).unwrap().unwrap();
 
-        let ServerSettings::Imap(gmail) = found("ann@googlemail.com") else {
-            panic!("gmail");
-        };
-        assert_eq!(gmail.incoming.host, "imap.gmail.com");
-        assert_eq!(gmail.auth, Auth::OAuth2(OAuthProvider::Google));
-        assert_eq!(gmail.username, "ann@googlemail.com");
+        for domain in ["gmail.com", "googlemail.com"] {
+            assert_eq!(found(&format!("ann@{domain}")), ServerSettings::Gmail);
+        }
 
         let ServerSettings::Imap(outlook) = found("ann@Hotmail.com") else {
             panic!("outlook");
@@ -486,6 +491,17 @@ mod tests {
         let script = Script::default().reply(OWN, Reply::Document(config("own.example.org")));
         let settings = imap(discover(&script));
         assert_eq!(settings.incoming.host, "imap.own.example.org");
+        assert_eq!(script.asked(), [OWN]);
+    }
+
+    #[test]
+    fn a_workspace_document_offering_google_oauth_prefers_the_gmail_api() {
+        let config = config("gmail.com").replace(
+            "<username>",
+            "<authentication>OAuth2</authentication><username>",
+        );
+        let script = Script::default().reply(OWN, Reply::Document(config));
+        assert_eq!(discover(&script), Some(ServerSettings::Gmail));
         assert_eq!(script.asked(), [OWN]);
     }
 
@@ -561,10 +577,7 @@ mod tests {
             &doh("example.org", "MX"),
             records(15, &["5 alt1.aspmx.l.google.com.", "1 aspmx.l.google.com."]),
         );
-        let settings = imap(discover(&script));
-        assert_eq!(settings.incoming.host, "imap.gmail.com");
-        assert_eq!(settings.auth, Auth::OAuth2(OAuthProvider::Google));
-        assert_eq!(settings.username, "ann@example.org");
+        assert_eq!(discover(&script), Some(ServerSettings::Gmail));
         // The built-in table answered: Thunderbird's database was not asked
         // for Google, nor was Microsoft.
         let asked = script.asked();

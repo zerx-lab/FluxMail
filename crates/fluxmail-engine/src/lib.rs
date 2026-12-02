@@ -68,7 +68,7 @@ pub use storage::{
     StorageError, StoredMailbox, ThreadLinks,
 };
 pub use store_remote::{
-    Delta, RemoteFolder, RemoteItem, StoreConnector, StoreFeatures, StoreSession,
+    BackfillPage, Delta, RemoteFolder, RemoteItem, StoreConnector, StoreFeatures, StoreSession,
 };
 pub use submit::{
     DsnNotify, DsnRequest, DsnReturn, Envelope, Submission, SubmissionFeatures, Submitter,

@@ -46,8 +46,16 @@ impl Engine {
         // One configuration at a time: the password and the settings of
         // concurrent calls must not interleave.
         let _serial = self.shared.serialize_configure();
-        if self.shared.lock()?.account(id)?.is_none() {
-            return Err(Error::AccountNotFound(id));
+        let account = self
+            .shared
+            .lock()?
+            .account(id)?
+            .ok_or(Error::AccountNotFound(id))?;
+        // Operations and the cache still address mail on the old server.
+        if account.settings.is_some_and(|previous| {
+            matches!(previous, ServerSettings::Gmail) != matches!(settings, ServerSettings::Gmail)
+        }) {
+            return Err(Error::GmailProtocolChange);
         }
         // Prove the settings work before keeping anything: a refused login
         // leaves the account and its password as they were. The storage is

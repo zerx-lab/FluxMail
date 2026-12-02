@@ -552,6 +552,7 @@ mod tests {
         round_trip(&Response::Accounts(vec![stored_account()]));
         round_trip(&Response::ServerSettings(Some(settings())));
         round_trip(&Response::ServerSettings(Some(ServerSettings::Graph)));
+        round_trip(&Response::ServerSettings(Some(ServerSettings::Gmail)));
         round_trip(&Response::ServerSettings(Some(ServerSettings::Jmap(
             JmapSettings {
                 session_url: "https://api.fastmail.com/jmap/session".to_owned(),
@@ -651,6 +652,11 @@ mod tests {
                 id: account,
                 settings: settings(),
                 secret: Some("secret".to_owned()),
+            },
+            Command::ConfigureAccount {
+                id: account,
+                settings: ServerSettings::Gmail,
+                secret: None,
             },
             Command::RemoveAccount { id: account },
             Command::Authorize {
@@ -822,5 +828,12 @@ mod tests {
         );
         let json = serde_json::to_value(ServerSettings::Graph).unwrap();
         assert_eq!(json, serde_json::json!({ "protocol": "graph" }));
+        let json = serde_json::json!({ "protocol": "gmail" });
+        let gmail: ServerSettings = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(gmail, ServerSettings::Gmail);
+        assert_eq!(serde_json::to_value(&gmail).unwrap(), json);
+        assert_eq!(gmail.auth(), Auth::OAuth2(OAuthProvider::Google));
+        assert_eq!(gmail.username(), None);
+        assert_eq!(gmail.smtp(), None);
     }
 }

@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fluxmail_engine::{
-    Delta, Envelope, IdleOutcome, Interrupt, RemoteError, RemoteFolder, RemoteItem, StoreFeatures,
-    StoreSession,
+    BackfillPage, Delta, Envelope, IdleOutcome, Interrupt, RemoteError, RemoteFolder, RemoteItem,
+    StoreFeatures, StoreSession,
 };
 use fluxmail_proto::{MessageFlags, Quota, SearchCriteria};
 
@@ -53,8 +53,11 @@ impl StoreSession for GraphSession {
         folder: &str,
         oldest: &str,
         count: u32,
-    ) -> Result<Vec<RemoteItem>, RemoteError> {
-        GraphSession::older(self, folder, oldest, count)
+    ) -> Result<BackfillPage, RemoteError> {
+        Ok(BackfillPage {
+            items: GraphSession::older(self, folder, oldest, count)?,
+            state: None,
+        })
     }
 
     fn fetch_raw(&mut self, id: &str) -> Result<Option<Vec<u8>>, RemoteError> {
