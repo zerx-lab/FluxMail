@@ -19,6 +19,7 @@ impl StoreSession for JmapSession {
             subscriptions: true,
             quota: self.session.quota,
             max_upload: self.session.limits.max_upload,
+            ..StoreFeatures::default()
         }
     }
 

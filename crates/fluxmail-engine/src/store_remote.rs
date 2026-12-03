@@ -5,9 +5,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use fluxmail_proto::{Correspondent, MailboxRole, MessageFlags, Quota, SearchCriteria};
+use fluxmail_proto::{
+    Correspondent, MailboxRole, MessageFlags, Quota, Rule, SearchCriteria, Vacation,
+};
 
 use crate::{Envelope, IdleOutcome, Interrupt, Login, RemoteError};
+
+/// A filter rule as the server keeps it: folders by the server's id.
+pub type ServerRule = Rule<String>;
 
 /// Opens sessions to an object-store mail server (JMAP, Microsoft Graph, Gmail).
 pub trait StoreConnector: Send + Sync {
@@ -33,6 +38,11 @@ pub struct StoreFeatures {
     pub quota: bool,
     /// The largest message the server accepts, in bytes, when it says.
     pub max_upload: Option<u64>,
+    /// [`StoreSession::rules`] and [`StoreSession::set_rules`] work: the
+    /// server runs the account's filter rules.
+    pub rules: bool,
+    /// [`StoreSession::vacation`] and [`StoreSession::set_vacation`] work.
+    pub vacation: bool,
 }
 
 /// A folder as the server lists it.
@@ -275,6 +285,35 @@ pub trait StoreSession: Send {
         ))
     }
 
+    /// The account's filter rules as the server runs them, in order;
+    /// refused unless [`StoreFeatures::rules`].
+    fn rules(&mut self) -> Result<Vec<ServerRule>, RemoteError> {
+        Err(no_rules())
+    }
+
+    /// Replaces the account's filter rules with `rules`, in order: a rule
+    /// with an id the server knows is updated, one without is created, and
+    /// the server's rules missing from `rules` are deleted. Returns the
+    /// rules as stored, with their ids. A rule the server cannot express is
+    /// refused with [`RemoteErrorKind::Unsupported`](crate::RemoteErrorKind)
+    /// before anything changes.
+    fn set_rules(&mut self, _rules: &[ServerRule]) -> Result<Vec<ServerRule>, RemoteError> {
+        Err(no_rules())
+    }
+
+    /// The account's automatic reply; refused unless
+    /// [`StoreFeatures::vacation`].
+    fn vacation(&mut self) -> Result<Vacation, RemoteError> {
+        Err(no_vacation())
+    }
+
+    /// Sets the account's automatic reply. A setting the server cannot
+    /// express (an HTML reply, a start date) is refused with
+    /// [`RemoteErrorKind::Unsupported`](crate::RemoteErrorKind).
+    fn set_vacation(&mut self, _vacation: &Vacation) -> Result<(), RemoteError> {
+        Err(no_vacation())
+    }
+
     /// Sets a mailbox color and returns the value accepted by the server.
     fn set_mailbox_color(
         &mut self,
@@ -342,5 +381,19 @@ fn unsupported_undo() -> RemoteError {
     RemoteError::new(
         crate::RemoteErrorKind::Unsupported,
         "the server does not support cancelable submissions",
+    )
+}
+
+fn no_rules() -> RemoteError {
+    RemoteError::new(
+        crate::RemoteErrorKind::Unsupported,
+        "the server does not run filter rules",
+    )
+}
+
+fn no_vacation() -> RemoteError {
+    RemoteError::new(
+        crate::RemoteErrorKind::Unsupported,
+        "the server does not send automatic replies",
     )
 }

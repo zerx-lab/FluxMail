@@ -47,6 +47,7 @@ mod mail;
 mod network;
 mod operation;
 mod protocol;
+mod rules;
 mod search;
 mod server;
 mod settings;
@@ -82,6 +83,7 @@ pub use network::{
 };
 pub use operation::{OperationId, OperationKind, PendingOperation};
 pub use protocol::{Command, Event, Query, Response};
+pub use rules::{MatchKind, Rule, RuleAction, RuleCondition, TextMatch, Vacation};
 pub use search::{RemoteSearch, Search, SearchCriteria, SearchResult, SearchScope, ThreadSummary};
 pub use server::{Quota, QuotaResource, SieveScript};
 pub use settings::{
