@@ -14,6 +14,9 @@ use fluxmail_proto::{Command, Event, Failure, Query, Response};
 mod local;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod files;
+
+#[cfg(not(target_arch = "wasm32"))]
 mod certificates;
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -44,7 +44,10 @@ impl HttpCertificates {
 /// `content_type`.
 enum Request<'a> {
     Get,
-    Post { content_type: &'a str, body: &'a [u8] },
+    Post {
+        content_type: &'a str,
+        body: &'a [u8],
+    },
 }
 
 impl CertificateFetcher for HttpCertificates {
@@ -237,7 +240,10 @@ mod tests {
                 "{url}"
             );
             assert_eq!(
-                fetcher.post(&url, "application/ocsp-request", b"x").unwrap_err().kind,
+                fetcher
+                    .post(&url, "application/ocsp-request", b"x")
+                    .unwrap_err()
+                    .kind,
                 RemoteErrorKind::Protocol,
                 "{url}"
             );
@@ -253,7 +259,9 @@ mod tests {
         let server = serve_once(listener, "200 OK", vec![1, 2, 3]);
         let body = fetch(
             &Network::new(),
-            format!("http://localhost:{port}/ca/issuer.cer").parse().unwrap(),
+            format!("http://localhost:{port}/ca/issuer.cer")
+                .parse()
+                .unwrap(),
             &Request::Get,
             loopback(),
             1024,

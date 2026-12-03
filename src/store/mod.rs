@@ -266,7 +266,17 @@ impl Store {
             | Event::VacationChanged { .. }
             | Event::SieveWarnings { .. }
             | Event::ReceiptPolicyChanged { .. }
-            | Event::ServerAlert { .. } => {}
+            | Event::ServerAlert { .. }
+            | Event::RemoteContentRulesChanged(_)
+            | Event::SavedSearchesChanged(_)
+            | Event::KeyserversChanged(_)
+            | Event::KeyPublicationsChanged(_)
+            | Event::TemplatesChanged(_)
+            | Event::ReplyRemindersChanged(_)
+            | Event::FollowUpNeeded { .. }
+            | Event::RetentionChanged(_)
+            | Event::BackupRestored(_)
+            | Event::NewMailSettingsChanged(_) => {}
         }
     }
 }

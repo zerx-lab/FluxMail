@@ -12,7 +12,9 @@ use fluxmail_graph::GraphConnector;
 use fluxmail_imap::ImapConnector;
 use fluxmail_jmap::JmapConnector;
 use fluxmail_ldap::LdapConnector;
-use fluxmail_mailauth::{Authenticator, DkimListVerifier, Dns, DohResolver, HttpsClient};
+use fluxmail_mailauth::{
+    Authenticator, DkimListVerifier, Dns, DohResolver, HttpsClient, RevocationClient,
+};
 use fluxmail_net::Network;
 use fluxmail_pop3::Pop3Connector;
 use fluxmail_proto::{Command, Event, Failure, FailureKind, Query, Response};
@@ -22,8 +24,8 @@ use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::prelude::{blocking, data_dir};
 
 use super::{
-    Backend, BoxFuture, SharedBackend, certificates::HttpCertificates, keychain::Keychain,
-    network::SharedNetwork, oauth::NativeAuthorizer, unsubscribe::OneClickHttp,
+    Backend, BoxFuture, SharedBackend, certificates::HttpCertificates, files::NativeFiles,
+    keychain::Keychain, network::SharedNetwork, oauth::NativeAuthorizer, unsubscribe::OneClickHttp,
 };
 
 /// The database's file name inside the app's data directory.
@@ -86,11 +88,13 @@ impl LocalBackend {
                         Arc::new(SystemClock),
                         dns,
                         Arc::new(HttpsClient::new(&network)),
+                        Arc::new(RevocationClient::new(&network)),
                     )),
                     discovery: Box::new(Autoconfig::new(&network)),
                     certificates: Box::new(HttpCertificates::new(network.clone())),
                     directory: Box::new(LdapConnector::new(network.clone())),
                     addressbook: Box::new(CardDavConnector::new(network.clone())),
+                    files: Box::new(NativeFiles),
                     network: Box::new(SharedNetwork(network)),
                     clock: Box::new(SystemClock),
                 },
