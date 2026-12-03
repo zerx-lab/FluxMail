@@ -440,6 +440,13 @@ impl Shared {
         self.spawn(&mut workers, account);
     }
 
+    /// Has the account's worker, if it has one running, send the flags
+    /// changed here to the server, without syncing. For a worker itself: it
+    /// never needs another started.
+    pub(crate) fn push_running(&self, account: AccountId) -> bool {
+        self.workers().get(&account).is_some_and(Worker::push)
+    }
+
     /// Has the account's worker sync `mailbox`, if it has a worker.
     pub(crate) fn request_mailbox(&self, account: AccountId, mailbox: MailboxId) -> bool {
         self.workers()

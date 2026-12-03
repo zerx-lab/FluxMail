@@ -299,7 +299,10 @@ fn the_migrated_columns_and_keys_are_those_the_entities_declare() {
         "a column differs between the steps and the entities"
     );
     let migrated_references = read(&by_steps.worker, references);
-    assert_eq!(migrated_references.len(), 14);
+    assert!(
+        migrated_references.len() >= 14,
+        "the query found no references: {migrated_references:#?}"
+    );
     assert_eq!(migrated_references, read(&by_entities, references));
     let migrated = read(&by_steps.worker, indexes);
     for index in read(&by_entities, indexes) {
@@ -1197,4 +1200,78 @@ fn step_six_keeps_queued_operations_and_none_of_them_is_discarded() {
     assert!(!op.discarded);
     assert!(storage.discard_op(op.id).unwrap());
     assert!(storage.queued_ops(account).unwrap()[0].discarded);
+}
+
+#[test]
+fn adding_the_junk_filter_leaves_every_account_with_a_switched_off_empty_one() {
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| step.contains("CREATE TABLE junk_filters"))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    {
+        let connection = Connection::open(&path).unwrap();
+        for step in &MIGRATIONS[..step] {
+            connection.execute_batch(step).unwrap();
+        }
+        connection
+            .execute_batch(
+                "INSERT INTO accounts (id, display_name, address) VALUES (1, 'Ada', 'ada@example.com');
+                 INSERT INTO mailboxes (id, account_id, remote, path, role, uid_validity)
+                    VALUES (1, 1, 'INBOX', '[\"INBOX\"]', 'inbox', 7);
+                 INSERT INTO messages (id, mailbox_id, uid, subject, recipients, date,
+                    seen, flagged, answered, draft, size, dirty)
+                    VALUES (1, 1, 5, 'Report', '[]', 1000, 1, 0, 0, 0, 10, 0);",
+            )
+            .unwrap();
+        connection
+            .pragma_update(None, "user_version", i64::try_from(step).unwrap())
+            .unwrap();
+    }
+
+    let mut storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+    let account = storage.accounts().unwrap()[0].id;
+    let inbox = storage
+        .mailboxes(Some(account))
+        .unwrap()
+        .remove(0)
+        .mailbox
+        .id;
+    let message = storage
+        .messages(fluxmail_proto::MessageScope::Mailbox(inbox), None, 10)
+        .unwrap()[0]
+        .id;
+
+    // What was there reads as a filter that is off and has learned nothing,
+    // and learns like any other.
+    let model = storage
+        .junk_filter(account, &["report".to_owned()])
+        .unwrap();
+    assert!(!model.enabled);
+    assert_eq!((model.junk_messages, model.ham_messages), (0, 0));
+    assert!(model.tokens.is_empty());
+    assert!(
+        storage
+            .train_junk(account, message, true, &["report".to_owned()])
+            .unwrap()
+    );
+    assert_eq!(
+        storage
+            .junk_filter(account, &["report".to_owned()])
+            .unwrap()
+            .tokens["report"],
+        fluxmail_engine::TokenCounts { junk: 1, ham: 0 }
+    );
+    drop(storage);
+
+    let version = i64::try_from(step).unwrap();
+    assert_eq!(user_version_of(&backup_path(&path, version)), version);
+    for table in ["junk_filters", "junk_tokens", "junk_trainings"] {
+        assert!(object_exists(&path, table), "{table}");
+        assert!(
+            !object_exists(&backup_path(&path, version), table),
+            "{table}"
+        );
+    }
 }

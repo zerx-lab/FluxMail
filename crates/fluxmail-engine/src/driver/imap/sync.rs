@@ -19,6 +19,7 @@ use std::ops::{ControlFlow, RangeInclusive};
 use fluxmail_proto::{Event, MailboxId, MailboxRole, MessageFlags, MessageId, MessageSummary};
 
 use crate::driver::{Scope, text_of, unread};
+use crate::engine::junk;
 use crate::shared::{Ctx, Locked};
 use crate::{
     BodyState, DirtyMessage, Error, FlagState, FlagUpdate, MailSession, MailboxAccess,
@@ -740,6 +741,7 @@ impl Round<'_> {
             if !stored.is_empty() {
                 storage.publish(Event::MessagesUpserted(stored));
             }
+            let news = junk::screen(self.ctx.shared, &mut storage, self.ctx.account, news);
             storage.publish_new_mail(self.ctx.account, news);
         }
         // The server may have moved a message from another mailbox into this

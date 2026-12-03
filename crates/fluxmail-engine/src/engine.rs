@@ -13,6 +13,7 @@ pub(crate) mod authorize;
 mod dkim;
 mod flags;
 mod folders;
+pub(crate) mod junk;
 pub(crate) mod keys;
 mod moves;
 mod network;
@@ -39,7 +40,7 @@ mod transfer;
 /// The methods answering queries and commands live in the modules below,
 /// one per area, so that each can grow on its own: `accounts`, `flags`,
 /// `moves`, `folders` and `read` (mail), `outgoing` (sending), `authorize`,
-/// `sieve`, `keys` and `network`.
+/// `sieve`, `junk`, `keys` and `network`.
 pub struct Engine {
     shared: Arc<Shared>,
 }
@@ -123,6 +124,7 @@ impl Engine {
                 .attachment(message, part, range)
                 .map(Response::Attachment),
             Query::Search(search) => self.search(search).map(Response::Search),
+            Query::JunkFilter { account } => self.junk_filter(account).map(Response::JunkFilter),
             Query::SyncStates => {
                 let storage = self.shared.lock()?;
                 let accounts = storage.accounts()?;
@@ -192,6 +194,7 @@ impl Engine {
                 permanently,
             } => self.delete_messages(messages, permanently),
             Command::MarkJunk { messages, junk } => self.mark_junk(messages, junk),
+            Command::SetJunkFilter { account, enabled } => self.set_junk_filter(account, enabled),
             Command::Snooze { messages, until } => self.snooze(messages, until),
             Command::ImportMessages {
                 mailbox,

@@ -520,6 +520,35 @@ pub trait Storage: Send {
         ids: &[MessageId],
     ) -> Result<Vec<(MessageId, String)>, StorageError>;
 
+    // Junk filter
+
+    /// The account's junk filter: its switch, how many messages it learned
+    /// each kind from, and the counts of those of `tokens` it has seen (the
+    /// others are left out). An account never switched on or trained reads
+    /// as off and empty, and so does one that does not exist.
+    fn junk_filter(&self, account: AccountId, tokens: &[String])
+    -> Result<JunkModel, StorageError>;
+
+    /// Switches the account's junk filter, keeping what it learned.
+    /// `Ok(false)` when it was as asked already or the account is gone.
+    fn set_junk_filter(&mut self, account: AccountId, enabled: bool) -> Result<bool, StorageError>;
+
+    /// How the message was learned; `None` when it was not or is gone.
+    fn junk_training(&self, message: MessageId) -> Result<Option<JunkTraining>, StorageError>;
+
+    /// Learns the message as junk or as not junk, from `tokens` (each once),
+    /// in place of an earlier training of it: the counts the earlier one
+    /// added leave, these join. `Ok(false)` when the message or the account
+    /// is gone, and nothing is learned. What was learned stays counted when
+    /// the message is deleted.
+    fn train_junk(
+        &mut self,
+        account: AccountId,
+        message: MessageId,
+        junk: bool,
+        tokens: &[String],
+    ) -> Result<bool, StorageError>;
+
     // POP3
 
     /// The UIDLs the account has downloaded so far, whether the messages
@@ -750,6 +779,37 @@ pub struct StoredNetwork {
     pub proxy: Option<Proxy>,
     pub authorities: Vec<Authority>,
     pub pins: Vec<CertificatePin>,
+}
+
+/// What an account's junk filter has learned, as far as judging a message
+/// needs it ([`Storage::junk_filter`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JunkModel {
+    /// Whether the filter acts on arriving mail.
+    pub enabled: bool,
+    /// How many messages were learned as junk.
+    pub junk_messages: u32,
+    /// How many messages were learned as not junk.
+    pub ham_messages: u32,
+    /// The counts of the tokens that were asked for and have been seen.
+    pub tokens: HashMap<String, TokenCounts>,
+}
+
+/// In how many of the messages learned as junk and as not junk a token
+/// appeared.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenCounts {
+    pub junk: u32,
+    pub ham: u32,
+}
+
+/// How a message was learned by the junk filter ([`Storage::junk_training`]):
+/// kept so that learning it again as the other kind moves exactly the counts
+/// it added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JunkTraining {
+    pub junk: bool,
+    pub tokens: Vec<String>,
 }
 
 /// A mailbox as listed by its server, to store.

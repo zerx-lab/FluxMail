@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use super::super::{Between, Reply, Request, Scope};
 use super::{Transaction, is_refusal, protocol, unsupported};
 use crate::driver::unread;
+use crate::engine::junk;
 use crate::ops;
 use crate::parse::{self, Listing};
 use crate::shared::{Ctx, Locked};
@@ -221,7 +222,9 @@ impl Transaction<'_> {
         let text = message_text(&raw);
         let news = self.store(ctx, inbox, entry, raw, listing, text)?;
         if announce {
-            ctx.lock()?.publish_new_mail(ctx.account, news);
+            let mut storage = ctx.lock()?;
+            let news = junk::screen(ctx.shared, &mut storage, ctx.account, news);
+            storage.publish_new_mail(ctx.account, news);
         }
         Ok(())
     }

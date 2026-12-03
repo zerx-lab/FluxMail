@@ -13,6 +13,7 @@ ttl_days: 90
 - 离线首次连接失败后，连续的 `PushFlags` 可能合并。回滚测试等待首个 `Failed`，恢复连接后显式 `Sync`。
 - 发件箱到期与定期轮询都会触发完整同步。发件测试按条目 ID 等 `MessageSent`、`OutgoingCanceled`、`DraftSaved` 或出箱失败状态；单个 `Idle` 不能证明该邮件已处理。
 - 导入（`ImportMessages`）会唤起一轮 `PushFlags`，而每轮都会先重放队列。测试不能假定自己发的 `Sync` 才会带走导入，要等结果事件(`Rig::until_failed`)或只断言最终状态。
+- 同一封邮件在 `MarkJunk`(或任何移动)排队后、同步结算前再次移动会报 `Error::MessageBusy`。连续标记同一封的测试在两次之间 `rig.sync()`。
 
 ## 证据
 `worker.rs` 的 `take_scope`、`next_outbox_wake`，`driver/imap/sync.rs` 的 `sync_all` 和 `push_flags`，以及 `engine/tests.rs` 的 `flush` 和正文请求测试。

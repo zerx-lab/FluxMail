@@ -10,8 +10,9 @@ use super::{
     Protected, Round, Step, announce_mailboxes, announce_removals, announce_upserts, protocol,
 };
 use crate::driver::unread;
+use crate::engine::junk;
 use crate::ops::{self, Op};
-use crate::shared::Locked;
+use crate::shared::{Locked, Shared};
 use crate::{
     Delta, Error, MailboxRecord, NewMessage, RemoteError, RemoteErrorKind, RemoteFolder,
     RemoteItem, StorageError, StoredMailbox, ThreadLinks, Uid, roles,
@@ -210,7 +211,7 @@ impl Round<'_, '_, '_> {
                 delta,
                 reset,
                 has_older,
-                !baseline,
+                (!baseline).then_some(self.ctx.shared),
             )?;
             if !more {
                 return Ok(ControlFlow::Continue(()));
@@ -240,8 +241,9 @@ fn folder_path(
     Ok(path)
 }
 
-/// Applies a delta of `stored`'s folder; `announce`: the unread mail in it
-/// that is new here is news (when the folder is an inbox).
+/// Applies a delta of `stored`'s folder; `news`: the shared state when the
+/// unread mail in it that is new here is news (the folder is an inbox that
+/// was synced before), which is screened for junk and then announced.
 fn apply_delta(
     storage: &mut Locked<'_>,
     stored: &StoredMailbox,
@@ -249,7 +251,7 @@ fn apply_delta(
     delta: Delta,
     mut reset: Option<Reset>,
     has_older: Option<bool>,
-    announce: bool,
+    news: Option<&Shared>,
 ) -> Result<(), Error> {
     let mailbox = stored.mailbox.id;
     let Stored {
@@ -290,7 +292,8 @@ fn apply_delta(
         announce_removals(storage, removed);
     }
     announce_upserts(storage, updated);
-    if announce && stored.mailbox.role == MailboxRole::Inbox {
+    if let Some(shared) = news.filter(|_| stored.mailbox.role == MailboxRole::Inbox) {
+        let fresh = junk::screen(shared, storage, stored.mailbox.account, fresh);
         storage.publish_new_mail(stored.mailbox.account, fresh);
     }
     if let Some(has_older) = has_older {

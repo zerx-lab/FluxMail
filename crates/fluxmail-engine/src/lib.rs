@@ -21,6 +21,7 @@ mod driver;
 mod engine;
 mod error;
 mod idle;
+mod junk;
 mod login;
 mod mailauth;
 mod network;
@@ -72,11 +73,11 @@ pub use secrets::{SecretSlot, Secrets, SecretsError};
 pub use services::{EngineOptions, ListVerifier, Services, UnsubscribeHttp};
 pub use sieve::{SieveConnector, SieveSession};
 pub use storage::{
-    AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, MailboxAccess,
-    MailboxRecord, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText,
-    NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxCopy, OutboxEntry, OutboxPhase,
-    QueuedOp, Relocated, Relocation, Storage, StorageError, StoredMailbox, StoredNetwork,
-    ThreadLinks,
+    AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, JunkModel, JunkTraining,
+    MailboxAccess, MailboxRecord, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef,
+    MessageText, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxCopy, OutboxEntry,
+    OutboxPhase, QueuedOp, Relocated, Relocation, Storage, StorageError, StoredMailbox,
+    StoredNetwork, ThreadLinks, TokenCounts,
 };
 pub use store_remote::{
     BackfillPage, Delta, RemoteFolder, RemoteItem, RemoteReceipt, SearchHits, ServerIdentity,

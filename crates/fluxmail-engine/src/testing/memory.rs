@@ -15,11 +15,11 @@ use fluxmail_proto::{
 
 use super::locked;
 use crate::{
-    Authority, AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, MailboxAccess,
-    MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef,
-    MessageText, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase,
-    QueuedOp, Relocated, Relocation, Storage, StorageError, StoredMailbox, StoredNetwork,
-    ThreadLinks, Uid,
+    Authority, AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, JunkModel,
+    JunkTraining, MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced,
+    MessageLocation, MessageRef, MessageText, NewKey, NewMessage, NewOutbox, ObjectRef, OpId,
+    OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Storage, StorageError,
+    StoredMailbox, StoredNetwork, ThreadLinks, TokenCounts, Uid,
 };
 
 #[derive(Clone, Default)]
@@ -40,6 +40,7 @@ struct StorageData {
     pins: Vec<CertificatePin>,
     uidls: HashMap<AccountId, HashMap<String, i64>>,
     ops: Vec<QueuedOp>,
+    junk: HashMap<AccountId, JunkRow>,
     last_account: i64,
     last_mailbox: i64,
     last_message: i64,
@@ -67,6 +68,57 @@ struct StoredMessage {
     text: Option<String>,
     structure: Option<Vec<u8>>,
     parts: Vec<CachedPart>,
+    /// How the junk filter learned this message, if it did.
+    trained: Option<JunkTraining>,
+}
+
+/// What one account's junk filter keeps.
+#[derive(Default)]
+struct JunkRow {
+    enabled: bool,
+    junk_messages: u32,
+    ham_messages: u32,
+    tokens: HashMap<String, TokenCounts>,
+}
+
+impl JunkRow {
+    fn learn(&mut self, junk: bool, tokens: &[String]) {
+        let total = if junk {
+            &mut self.junk_messages
+        } else {
+            &mut self.ham_messages
+        };
+        *total += 1;
+        for token in tokens {
+            let counts = self.tokens.entry(token.clone()).or_default();
+            if junk {
+                counts.junk += 1;
+            } else {
+                counts.ham += 1;
+            }
+        }
+    }
+
+    fn forget(&mut self, earlier: &JunkTraining) {
+        let total = if earlier.junk {
+            &mut self.junk_messages
+        } else {
+            &mut self.ham_messages
+        };
+        *total = total.saturating_sub(1);
+        for token in &earlier.tokens {
+            if let Some(counts) = self.tokens.get_mut(token) {
+                let count = if earlier.junk {
+                    &mut counts.junk
+                } else {
+                    &mut counts.ham
+                };
+                *count = count.saturating_sub(1);
+            }
+        }
+        self.tokens
+            .retain(|_, counts| counts.junk > 0 || counts.ham > 0);
+    }
 }
 
 struct CachedPart {
@@ -573,6 +625,7 @@ impl Storage for MemoryStorage {
         data.outbox.retain(|row| row.entry.item.account != id);
         data.peers.retain(|peer| peer.account != id);
         data.uidls.remove(&id);
+        data.junk.remove(&id);
         data.ops.retain(|op| op.account != id);
         let dropped: Vec<KeyId> = data
             .keys
@@ -1098,6 +1151,7 @@ impl Storage for MemoryStorage {
                 text: None,
                 structure: None,
                 parts: Vec::new(),
+                trained: None,
             });
             batch.push(id);
             // Join the lowest linked thread, merging the others into it.
@@ -1428,6 +1482,7 @@ impl Storage for MemoryStorage {
                 text: source.text.clone(),
                 structure: None,
                 parts: Vec::new(),
+                trained: None,
             };
             data.last_message += 1;
             copy.summary.id = MessageId::new(data.last_message);
@@ -1848,6 +1903,87 @@ impl Storage for MemoryStorage {
                     .map(|excerpt| (*id, excerpt))
             })
             .collect())
+    }
+
+    fn junk_filter(
+        &self,
+        account: AccountId,
+        tokens: &[String],
+    ) -> Result<JunkModel, StorageError> {
+        let data = locked(&self.0);
+        let Some(row) = data.junk.get(&account) else {
+            return Ok(JunkModel::default());
+        };
+        Ok(JunkModel {
+            enabled: row.enabled,
+            junk_messages: row.junk_messages,
+            ham_messages: row.ham_messages,
+            tokens: tokens
+                .iter()
+                .filter_map(|token| Some((token.clone(), *row.tokens.get(token)?)))
+                .collect(),
+        })
+    }
+
+    fn set_junk_filter(&mut self, account: AccountId, enabled: bool) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        if !data.account_exists(account) {
+            return Ok(false);
+        }
+        let row = data.junk.entry(account).or_default();
+        if row.enabled == enabled {
+            return Ok(false);
+        }
+        row.enabled = enabled;
+        data.writes += 1;
+        Ok(true)
+    }
+
+    fn junk_training(&self, message: MessageId) -> Result<Option<JunkTraining>, StorageError> {
+        Ok(locked(&self.0)
+            .messages
+            .iter()
+            .find(|stored| stored.summary.id == message)
+            .and_then(|stored| stored.trained.clone()))
+    }
+
+    fn train_junk(
+        &mut self,
+        account: AccountId,
+        message: MessageId,
+        junk: bool,
+        tokens: &[String],
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        // The message must be one of the account's.
+        if !data
+            .location(message)
+            .is_some_and(|(_, mailbox)| mailbox.mailbox.account == account)
+        {
+            return Ok(false);
+        }
+        let StorageData {
+            messages,
+            junk: rows,
+            ..
+        } = &mut *data;
+        let Some(stored) = messages
+            .iter_mut()
+            .find(|stored| stored.summary.id == message)
+        else {
+            return Ok(false);
+        };
+        let row = rows.entry(account).or_default();
+        if let Some(earlier) = stored.trained.take() {
+            row.forget(&earlier);
+        }
+        row.learn(junk, tokens);
+        stored.trained = Some(JunkTraining {
+            junk,
+            tokens: tokens.to_vec(),
+        });
+        data.writes += 1;
+        Ok(true)
     }
 
     fn downloaded_uidls(&self, account: AccountId) -> Result<HashMap<String, i64>, StorageError> {

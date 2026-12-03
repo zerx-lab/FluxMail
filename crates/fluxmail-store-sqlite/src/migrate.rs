@@ -113,6 +113,12 @@ const PROBLEMS_SHOWN: usize = 5;
 /// server with OBJECTID, indexed so that a moved message is found by it),
 /// and `mailboxes.shared` and `mailboxes.rights` (whether a folder lies in
 /// another user's namespace, and what the account may do in it).
+///
+/// Step 17 adds the local junk filter: `junk_filters` (an account's switch
+/// and how many messages it learned as junk and as not junk), `junk_tokens`
+/// (in how many of each a token appeared) and `junk_trainings` (how a
+/// message was learned, so that learning it again takes back those counts;
+/// the record goes with the message, what it added to the counts stays).
 pub(crate) const MIGRATIONS: &[&str] = &[
     "CREATE TABLE accounts (
         id INTEGER PRIMARY KEY,
@@ -389,6 +395,24 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE mailboxes ADD COLUMN shared INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE mailboxes ADD COLUMN rights TEXT;
     CREATE INDEX messages_by_email_id ON messages (email_id) WHERE email_id IS NOT NULL;",
+    "CREATE TABLE junk_filters (
+        account_id INTEGER PRIMARY KEY REFERENCES accounts (id) ON DELETE CASCADE,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        junk_messages INTEGER NOT NULL DEFAULT 0,
+        ham_messages INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+    CREATE TABLE junk_tokens (
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        token TEXT NOT NULL,
+        junk INTEGER NOT NULL DEFAULT 0,
+        ham INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (account_id, token)
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE junk_trainings (
+        message_id INTEGER PRIMARY KEY REFERENCES messages (id) ON DELETE CASCADE,
+        junk INTEGER NOT NULL,
+        tokens TEXT NOT NULL
+    ) STRICT;",
 ];
 
 /// How [`SqliteStorage`](crate::SqliteStorage) brings a database's schema up

@@ -14,6 +14,7 @@ mod db;
 mod dkim;
 pub mod entity;
 mod identities;
+mod junk;
 mod keys;
 mod mailboxes;
 mod messages;
@@ -34,11 +35,11 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use fluxmail_engine::{
-    Authority, AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, MailboxAccess,
-    MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef,
-    MessageText, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase,
-    QueuedOp, Relocated, Relocation, Storage, StorageError, StoredMailbox, StoredNetwork,
-    ThreadLinks, Uid,
+    Authority, AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, JunkModel,
+    JunkTraining, MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced,
+    MessageLocation, MessageRef, MessageText, NewKey, NewMessage, NewOutbox, ObjectRef, OpId,
+    OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Storage, StorageError,
+    StoredMailbox, StoredNetwork, ThreadLinks, Uid,
 };
 use fluxmail_proto::{
     Account, AccountId, CertificatePin, CryptoScheme, Failure, FailureKind, Identity,
@@ -613,6 +614,38 @@ impl Storage for SqliteStorage {
         let ids = ids.to_vec();
         self.worker
             .run(move |db| search::snippets(db, &criteria, &ids))
+    }
+
+    // Junk filter
+
+    fn junk_filter(
+        &self,
+        account: AccountId,
+        tokens: &[String],
+    ) -> Result<JunkModel, StorageError> {
+        let tokens = tokens.to_vec();
+        self.worker.run(move |db| junk::get(db, account, &tokens))
+    }
+
+    fn set_junk_filter(&mut self, account: AccountId, enabled: bool) -> Result<bool, StorageError> {
+        self.worker
+            .run(move |db| junk::set_enabled(db, account, enabled))
+    }
+
+    fn junk_training(&self, message: MessageId) -> Result<Option<JunkTraining>, StorageError> {
+        self.worker.run(move |db| junk::training(db, message))
+    }
+
+    fn train_junk(
+        &mut self,
+        account: AccountId,
+        message: MessageId,
+        junk: bool,
+        tokens: &[String],
+    ) -> Result<bool, StorageError> {
+        let tokens = tokens.to_vec();
+        self.worker
+            .run(move |db| junk::train(db, account, message, junk, &tokens))
     }
 
     // POP3

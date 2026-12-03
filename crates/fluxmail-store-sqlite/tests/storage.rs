@@ -284,7 +284,7 @@ fn a_version_one_database_migrates_keeps_its_accounts_and_leaves_a_backup() {
         .unwrap()
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 16);
+    assert_eq!(version, 17);
 
     // The backup is the database as it was: version 1, the account, no
     // new tables.
@@ -5592,4 +5592,226 @@ fn a_snippet_marks_the_match_and_escapes_the_rest_as_html() {
     assert!(snippets(text("in"), &[m5]).is_empty());
     assert!(snippets(SearchCriteria::default(), &[m5]).is_empty());
     assert!(snippets(text("   "), &[m5]).is_empty());
+}
+
+/// An account with an inbox of `count` messages; their ids.
+fn account_with_inbox(
+    storage: &mut SqliteStorage,
+    address: &str,
+    count: u32,
+) -> (AccountId, Vec<MessageId>) {
+    let account = storage.insert_account(&new_account("", address)).unwrap();
+    let inbox = upsert(storage, account.id, &record("INBOX", MailboxRole::Inbox));
+    let messages = storage
+        .insert_messages(
+            inbox.mailbox.id,
+            (1..=count)
+                .map(|uid| message(uid, 10 * i64::from(uid)))
+                .collect(),
+        )
+        .unwrap()
+        .added;
+    (account.id, ids(&messages))
+}
+
+fn words(list: &[&str]) -> Vec<String> {
+    list.iter().map(|word| (*word).to_owned()).collect()
+}
+
+#[test]
+fn the_junk_filter_counts_each_message_once_and_moves_the_counts_when_it_is_learned_again() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let (ada, ada_messages) = account_with_inbox(&mut storage, "ada@example.com", 3);
+    let (bob, bob_messages) = account_with_inbox(&mut storage, "bob@example.com", 1);
+    let asked = words(&["prize", "agenda", "never"]);
+    let counts = |storage: &SqliteStorage, account| {
+        let model = storage.junk_filter(account, &asked).unwrap();
+        let held = |token: &str| model.tokens.get(token).copied();
+        (
+            (model.junk_messages, model.ham_messages),
+            held("prize"),
+            held("agenda"),
+            held("never"),
+        )
+    };
+    assert_eq!(counts(&storage, ada), ((0, 0), None, None, None));
+
+    assert!(
+        storage
+            .train_junk(ada, ada_messages[0], true, &words(&["prize", "agenda"]))
+            .unwrap()
+    );
+    assert!(
+        storage
+            .train_junk(ada, ada_messages[1], true, &words(&["prize"]))
+            .unwrap()
+    );
+    assert!(
+        storage
+            .train_junk(ada, ada_messages[2], false, &words(&["agenda"]))
+            .unwrap()
+    );
+    assert_eq!(
+        counts(&storage, ada),
+        (
+            (2, 1),
+            Some(engine::TokenCounts { junk: 2, ham: 0 }),
+            Some(engine::TokenCounts { junk: 1, ham: 1 }),
+            None
+        )
+    );
+
+    // The same learning again counts nothing twice.
+    storage
+        .train_junk(ada, ada_messages[0], true, &words(&["prize", "agenda"]))
+        .unwrap();
+    assert_eq!(counts(&storage, ada).0, (2, 1));
+    assert_eq!(
+        counts(&storage, ada).1,
+        Some(engine::TokenCounts { junk: 2, ham: 0 })
+    );
+
+    // Learned as the other kind, and from other tokens, the first message
+    // takes back what it counted. A token no message holds any more is gone.
+    storage
+        .train_junk(ada, ada_messages[1], false, &words(&["never"]))
+        .unwrap();
+    assert_eq!(
+        counts(&storage, ada),
+        (
+            (1, 2),
+            Some(engine::TokenCounts { junk: 1, ham: 0 }),
+            Some(engine::TokenCounts { junk: 1, ham: 1 }),
+            Some(engine::TokenCounts { junk: 0, ham: 1 })
+        )
+    );
+    storage
+        .train_junk(ada, ada_messages[0], false, &words(&["agenda"]))
+        .unwrap();
+    assert_eq!(
+        counts(&storage, ada),
+        (
+            (0, 3),
+            None,
+            Some(engine::TokenCounts { junk: 0, ham: 2 }),
+            Some(engine::TokenCounts { junk: 0, ham: 1 })
+        )
+    );
+    assert_eq!(
+        storage.junk_training(ada_messages[0]).unwrap(),
+        Some(engine::JunkTraining {
+            junk: false,
+            tokens: words(&["agenda"]),
+        })
+    );
+
+    // Another account's filter is its own, and so are its messages: one
+    // that does not belong to the account is not learned at all.
+    assert_eq!(counts(&storage, bob), ((0, 0), None, None, None));
+    assert!(
+        !storage
+            .train_junk(bob, ada_messages[0], true, &words(&["prize"]))
+            .unwrap()
+    );
+    assert!(
+        !storage
+            .train_junk(ada, bob_messages[0], true, &words(&["prize"]))
+            .unwrap()
+    );
+    assert_eq!(storage.junk_training(bob_messages[0]).unwrap(), None);
+    assert_eq!(counts(&storage, bob), ((0, 0), None, None, None));
+    assert_eq!(counts(&storage, ada).0, (0, 3));
+}
+
+#[test]
+fn a_message_with_more_tokens_than_one_statement_holds_is_learned_and_taken_back_whole() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let (ada, messages) = account_with_inbox(&mut storage, "ada@example.com", 1);
+    let tokens: Vec<String> = (0..1_000).map(|n| format!("token{n}")).collect();
+
+    storage.train_junk(ada, messages[0], true, &tokens).unwrap();
+    let model = storage.junk_filter(ada, &tokens).unwrap();
+    assert_eq!(model.tokens.len(), 1_000);
+    assert!(
+        model
+            .tokens
+            .values()
+            .all(|held| *held == engine::TokenCounts { junk: 1, ham: 0 })
+    );
+
+    storage
+        .train_junk(ada, messages[0], false, &tokens)
+        .unwrap();
+    let model = storage.junk_filter(ada, &tokens).unwrap();
+    assert_eq!(model.tokens.len(), 1_000);
+    assert!(
+        model
+            .tokens
+            .values()
+            .all(|held| *held == engine::TokenCounts { junk: 0, ham: 1 })
+    );
+    assert_eq!((model.junk_messages, model.ham_messages), (0, 1));
+}
+
+#[test]
+fn the_junk_filter_switch_is_kept_per_account_and_survives_learning() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let (ada, messages) = account_with_inbox(&mut storage, "ada@example.com", 1);
+    let (bob, _) = account_with_inbox(&mut storage, "bob@example.com", 1);
+
+    assert!(!storage.junk_filter(ada, &[]).unwrap().enabled);
+    assert!(storage.set_junk_filter(ada, true).unwrap());
+    assert!(!storage.set_junk_filter(ada, true).unwrap());
+    assert!(storage.junk_filter(ada, &[]).unwrap().enabled);
+    assert!(!storage.junk_filter(bob, &[]).unwrap().enabled);
+
+    storage
+        .train_junk(ada, messages[0], true, &words(&["prize"]))
+        .unwrap();
+    assert!(storage.junk_filter(ada, &[]).unwrap().enabled);
+
+    assert!(storage.set_junk_filter(ada, false).unwrap());
+    let model = storage.junk_filter(ada, &[]).unwrap();
+    assert!(!model.enabled);
+    assert_eq!(model.junk_messages, 1);
+
+    // An account that is gone has no filter to switch.
+    assert!(!storage.set_junk_filter(AccountId::new(999), true).unwrap());
+}
+
+#[test]
+fn deleting_a_message_drops_how_it_was_learned_and_deleting_the_account_drops_the_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let (ada, ada_messages) = account_with_inbox(&mut storage, "ada@example.com", 2);
+    let (bob, bob_messages) = account_with_inbox(&mut storage, "bob@example.com", 1);
+    for (account, id) in [
+        (ada, ada_messages[0]),
+        (ada, ada_messages[1]),
+        (bob, bob_messages[0]),
+    ] {
+        storage
+            .train_junk(account, id, true, &words(&["prize", "winner"]))
+            .unwrap();
+    }
+    storage.set_junk_filter(ada, true).unwrap();
+    assert_eq!(count(&path, "junk_trainings"), 3);
+    assert_eq!(count(&path, "junk_tokens"), 4);
+
+    // The record goes with the message; what it counted stays.
+    storage.delete_messages(&[ada_messages[0]]).unwrap();
+    assert_eq!(storage.junk_training(ada_messages[0]).unwrap(), None);
+    assert_eq!(count(&path, "junk_trainings"), 2);
+    assert_eq!(storage.junk_filter(ada, &[]).unwrap().junk_messages, 2);
+
+    assert!(storage.delete_account(ada).unwrap());
+    assert_eq!(count(&path, "junk_filters"), 1);
+    assert_eq!(count(&path, "junk_tokens"), 2);
+    assert_eq!(count(&path, "junk_trainings"), 1);
+    let model = storage
+        .junk_filter(bob, &words(&["prize", "winner"]))
+        .unwrap();
+    assert_eq!(model.junk_messages, 1);
+    assert_eq!(model.tokens.len(), 2);
 }

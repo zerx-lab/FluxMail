@@ -42,6 +42,7 @@ mod auth;
 mod bytes;
 mod compose;
 mod failure;
+mod junk;
 mod keys;
 mod mail;
 mod network;
@@ -66,6 +67,7 @@ pub use compose::{
     Protection, SendUndo,
 };
 pub use failure::{Failure, FailureKind};
+pub use junk::JunkFilter;
 pub use keys::{
     KeyAlgorithm, KeyGeneration, KeyId, KeyImport, KeyInfo, KeyOrigin, SecretKeyExport,
     SecretKeyFormat,

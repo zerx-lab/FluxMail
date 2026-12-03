@@ -727,6 +727,24 @@ impl FakeServer {
         })
     }
 
+    /// Delivers the message `raw` with `keywords` set, as another client
+    /// or a server-side filter would, and returns its uid.
+    pub(crate) fn deliver_keyworded(
+        &self,
+        remote: &str,
+        raw: &[u8],
+        flags: MessageFlags,
+        keywords: &[&str],
+    ) -> Uid {
+        let keywords = keywords
+            .iter()
+            .map(|keyword| (*keyword).to_owned())
+            .collect();
+        self.with_mailbox(remote, |mailbox, _| {
+            mailbox.add(raw.to_vec(), flags, keywords, None)
+        })
+    }
+
     /// Delivers a message right after the next selection of the mailbox:
     /// the selection does not report it, and a fetch after it finds it.
     pub(crate) fn deliver_after_next_select(

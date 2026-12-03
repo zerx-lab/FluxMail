@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Account, AccountId, AccountSync, Bytes, CertificateInfo, DkimKeyConfig, DkimKeySource, Draft,
-    EmailAddress, Endpoint, Failure, FlagChange, Identity, IdentityFields, IdentityId,
+    EmailAddress, Endpoint, Failure, FlagChange, Identity, IdentityFields, IdentityId, JunkFilter,
     KeyGeneration, KeyId, KeyImport, KeyInfo, Mailbox, MailboxId, MessageAuthentication,
     MessageBody, MessageFormat, MessageId, MessageScope, MessageSource, MessageSummary,
     NetworkSettings, NewAccount, NewProxy, OAuthProvider, OperationId, OutboxId, OutboxItem,
@@ -97,6 +97,9 @@ pub enum Query {
     /// Messages matching a search, newest first, with what asking the
     /// servers came to.
     Search(Search),
+    /// An account's local junk filter: whether it is on and how much it has
+    /// learned.
+    JunkFilter { account: AccountId },
     /// Where every account's synchronization stands.
     SyncStates,
     /// Every change made here that its account's server has not accepted
@@ -151,6 +154,7 @@ pub enum Response {
     DkimKey(Option<DkimKeyConfig>),
     Attachment(Bytes),
     Search(SearchResult),
+    JunkFilter(JunkFilter),
     SyncStates(Vec<AccountSync>),
     PendingOperations(Vec<PendingOperation>),
     Identities(Vec<Identity>),
@@ -297,6 +301,18 @@ pub enum Command {
     MarkJunk {
         messages: Vec<MessageId>,
         junk: bool,
+    },
+    /// Switches an account's local junk filter on or off, and answers with
+    /// [`Event::JunkFilterChanged`] when that changed it. The filter learns
+    /// from every [`Command::MarkJunk`] whether it is on or not; switched
+    /// on, and once it has learned enough of both kinds, it moves arriving
+    /// inbox mail that it scores as junk to the account's junk folder, as
+    /// `MarkJunk` does, unless the server flagged the message `$Junk` or
+    /// `$NotJunk` already. It judges by the message's subject, sender and
+    /// the body when it was downloaded already, and downloads nothing for it.
+    SetJunkFilter {
+        account: AccountId,
+        enabled: bool,
     },
     /// Hides messages from the lists of their folder and of every role
     /// scope (the unified inbox) until `until`, seconds since the Unix epoch;
@@ -488,6 +504,9 @@ pub enum Event {
         account: AccountId,
         messages: Vec<MessageId>,
     },
+    /// An account's junk filter after its switch moved or it learned from
+    /// marked messages, replacing what was known of it.
+    JunkFilterChanged(JunkFilter),
     /// The account's whole list of queued changes, replacing what was known
     /// of it, after one was queued, sent, refused, failed or given up.
     PendingOperationsChanged {
@@ -913,6 +932,7 @@ mod tests {
             remote: true,
             limit: 100,
         }));
+        round_trip(&Query::JunkFilter { account });
         round_trip(&Query::SyncStates);
         round_trip(&Query::PendingOperations);
         round_trip(&Query::Identities);
@@ -1090,6 +1110,14 @@ mod tests {
             remote: RemoteSearch::NotRequested,
             snippets: Vec::new(),
         }));
+        let junk_filter = JunkFilter {
+            account,
+            enabled: true,
+            junk_trained: 31,
+            ham_trained: 20,
+            required: 20,
+        };
+        round_trip(&Response::JunkFilter(junk_filter));
         round_trip(&Response::SyncStates(vec![AccountSync {
             account,
             state: SyncState::Failed(Failure::new(FailureKind::Unavailable, "offline")),
@@ -1246,6 +1274,10 @@ mod tests {
                 messages: vec![id],
                 junk: true,
             },
+            Command::SetJunkFilter {
+                account,
+                enabled: true,
+            },
             Command::Snooze {
                 messages: vec![id],
                 until: Some(1_764_633_600),
@@ -1381,6 +1413,13 @@ mod tests {
                 account,
                 messages: vec![id],
             },
+            Event::JunkFilterChanged(JunkFilter {
+                account,
+                enabled: false,
+                junk_trained: 0,
+                ham_trained: 2,
+                required: 20,
+            }),
             Event::PendingOperationsChanged {
                 account,
                 operations: vec![pending_operation()],
