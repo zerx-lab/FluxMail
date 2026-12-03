@@ -263,6 +263,21 @@ fn decode(value: &str) -> Result<Vec<u8>, RemoteError> {
         .map_err(|error| protocol(format!("Gmail returned invalid base64url content: {error}")))
 }
 
+/// Every message of Gmail thread `id`, as items; none when the thread is
+/// gone.
+pub(crate) fn thread(http: &Http, id: &str) -> Result<Vec<RemoteItem>, RemoteError> {
+    #[derive(Deserialize)]
+    struct Thread {
+        #[serde(default)]
+        messages: Vec<Message>,
+    }
+    let found: Option<Thread> =
+        http.get_optional(&format!("/threads/{}?format=full", segment(id)))?;
+    found
+        .map(|found| found.messages.into_iter().map(Message::into_item).collect())
+        .unwrap_or_else(|| Ok(Vec::new()))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -343,6 +358,37 @@ mod tests {
         );
         assert_eq!(fetch_part(&http, "id/1", "gone").unwrap(), None);
         assert_eq!(fetch_raw(&http, "gone").unwrap(), None);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_thread_lists_every_message_of_the_conversation_and_a_gone_one_nothing() {
+        let (http, server) = serve(vec![
+            (
+                "GET",
+                "/threads/t%2F1?format=full",
+                200,
+                json!({"id": "t/1", "messages": [
+                    {"id": "m1", "threadId": "t/1", "internalDate": "1700000000000",
+                     "labelIds": ["INBOX"]},
+                    {"id": "m2", "threadId": "t/1", "internalDate": "1700000001000",
+                     "labelIds": ["Label_1", "UNREAD"]},
+                ]}),
+            ),
+            ("GET", "/threads/gone?format=full", 404, json!({})),
+        ]);
+        let items = thread(&http, "t/1").unwrap();
+        let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, ["m1", "m2"]);
+        assert_eq!(items[0].folders, ["INBOX", ALL]);
+        assert_eq!(items[1].folders, ["Label_1", ALL]);
+        assert!(!items[1].flags.seen);
+        assert!(
+            items
+                .iter()
+                .all(|item| item.thread.as_deref() == Some("t/1"))
+        );
+        assert!(thread(&http, "gone").unwrap().is_empty());
         server.join().unwrap();
     }
 }

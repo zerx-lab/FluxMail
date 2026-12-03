@@ -19,10 +19,10 @@ use crate::{
 
 /// Its first line after the headers starts with `From `, which an mbox file
 /// has to quote.
-const QUOTING: &[u8] = b"From: ada@example.org\r\nSubject: Quoting\r\nDate: Mon, 01 Dec 2025 00:00:00 +0000\r\n\r\nFrom the start of a line\r\n>From already quoted\r\nFromage is not a separator\r\n";
-const PLAIN: &[u8] = b"From: bob@example.org\r\nSubject: Plain\r\nDate: Tue, 02 Dec 2025 00:00:00 +0000\r\n\r\nHello\r\n";
+pub(super) const QUOTING: &[u8] = b"From: ada@example.org\r\nSubject: Quoting\r\nDate: Mon, 01 Dec 2025 00:00:00 +0000\r\n\r\nFrom the start of a line\r\n>From already quoted\r\nFromage is not a separator\r\n";
+pub(super) const PLAIN: &[u8] = b"From: bob@example.org\r\nSubject: Plain\r\nDate: Tue, 02 Dec 2025 00:00:00 +0000\r\n\r\nHello\r\n";
 
-fn everything_but_unread() -> MessageFlags {
+pub(super) fn everything_but_unread() -> MessageFlags {
     MessageFlags {
         seen: true,
         flagged: true,
@@ -64,7 +64,7 @@ fn file_of(response: Response) -> Vec<u8> {
     }
 }
 
-fn import(
+pub(super) fn import(
     engine: &Engine,
     mailbox: MailboxId,
     format: MessageFormat,
@@ -81,7 +81,7 @@ fn kind_of<T: std::fmt::Debug>(result: Result<T, Error>) -> FailureKind {
     Failure::from(result.unwrap_err()).kind
 }
 
-fn pending_kinds(engine: &Engine) -> Vec<OperationKind> {
+pub(super) fn pending_kinds(engine: &Engine) -> Vec<OperationKind> {
     match engine.query(Query::PendingOperations).unwrap() {
         Response::PendingOperations(operations) => operations
             .into_iter()
@@ -91,7 +91,7 @@ fn pending_kinds(engine: &Engine) -> Vec<OperationKind> {
     }
 }
 
-fn appended(fx: &Fixture) -> Vec<(String, MessageFlags)> {
+pub(super) fn appended(fx: &Fixture) -> Vec<(String, MessageFlags)> {
     fx.server
         .calls()
         .into_iter()
@@ -391,7 +391,7 @@ fn a_refused_multiappend_goes_again_one_by_one_and_loses_only_the_refused_messag
 }
 
 /// A POP3 server with nothing in its maildrop.
-struct Maildrop;
+pub(super) struct Maildrop;
 
 impl PopConnector for Maildrop {
     fn connect(

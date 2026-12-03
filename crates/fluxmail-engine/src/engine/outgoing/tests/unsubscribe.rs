@@ -57,6 +57,7 @@ fn a_signed_one_click_list_is_named_one_click_and_the_rest_by_what_they_offer() 
             address: "leave+me@example.org".to_owned(),
             subject: Some("Stop now".to_owned()),
             body: Some("please\nquickly".to_owned()),
+            cc: Vec::new(),
         }
     );
     assert_eq!(
@@ -85,6 +86,7 @@ fn a_one_click_list_whose_signature_does_not_cover_it_falls_back_to_what_else_it
             address: "list@example.org".to_owned(),
             subject: Some("remove".to_owned()),
             body: None,
+            cc: Vec::new(),
         }
     );
     // Only a page is left, and the command refuses to open it: the client does.
@@ -111,14 +113,19 @@ fn a_mailto_list_gets_its_mail_with_the_addresses_it_asks_to_copy_and_no_others(
     );
     let (engine, events) = start(&fixture, &smtp, Http::default());
 
-    // The method names the address the mail goes to; the copies are honored
-    // by the command.
+    // The method names the address the mail goes to and the addresses that
+    // get a copy; `bcc` and `to` parameters are not offered.
     assert_eq!(
         method_of(&engine, "copies"),
         UnsubscribeMethod::Mailto {
             address: "list@example.org".to_owned(),
             subject: Some("remove".to_owned()),
             body: None,
+            cc: vec![
+                "a@example.com".to_owned(),
+                "b@example.com".to_owned(),
+                "c@example.com".to_owned(),
+            ],
         }
     );
     let message = by_subject(&engine, "copies");
@@ -150,6 +157,30 @@ fn a_mailto_list_gets_its_mail_with_the_addresses_it_asks_to_copy_and_no_others(
     assert!(!text.contains("spy@example.net"), "{text}");
     assert!(!text.contains("other@example.net"), "{text}");
     assert_eq!(parse::listing(wire).subject, "remove");
+}
+
+#[test]
+fn a_mailto_list_gets_the_subject_and_body_its_link_asks_for_decoded_as_rfc_6068_says() {
+    let (fixture, _, smtp) = setup();
+    // Percent-encoded UTF-8, CRLF line breaks, a literal plus (not a space)
+    // and a second `?` inside the value; header names in any case.
+    fixture.server.deliver_raw(
+        "INBOX",
+        b"Subject: encoded\r\nList-Unsubscribe: <MAILTO:list@example.org?SUBJECT=Abmelden%20%C3%BCber%20a+b&Body=Line%20one%0D%0ALine%20two?%0D%0A>\r\n\r\nBody",
+        unseen(),
+    );
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+
+    let message = by_subject(&engine, "encoded");
+    engine.execute(Command::Unsubscribe { message }).unwrap();
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+
+    let sends = smtp.0.lock().unwrap();
+    let (envelope, wire) = sends.sends.first().unwrap();
+    assert_eq!(envelope.recipients, ["list@example.org"]);
+    assert_eq!(parse::listing(wire).subject, "Abmelden über a+b");
+    let text = parse::body(message, wire).text.unwrap();
+    assert_eq!(text.trim_end(), "Line one\r\nLine two?");
 }
 
 #[test]

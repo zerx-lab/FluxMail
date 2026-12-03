@@ -2,7 +2,7 @@
 //! older mail, server-side search and quotas. What a request downloads is
 //! kept and announced, so no server is asked twice for it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use fluxmail_proto::SearchCriteria;
 use fluxmail_proto::{Event, MailboxId, MessageBody, MessageId, MessageSummary, PartId, Quota};
@@ -12,8 +12,8 @@ use crate::driver::{Reply, Request, text_of};
 use crate::engine::keys;
 use crate::shared::Ctx;
 use crate::{
-    BodyPart, Error, MailSession, MessageLocation, NewMessage, RemoteError, RemoteErrorKind, Uid,
-    parse,
+    BodyPart, Error, MailSession, MessageLocation, NewMessage, RemoteError, RemoteErrorKind,
+    ThreadLinks, Uid, parse,
 };
 
 /// Answers `request` over `session`.
@@ -57,6 +57,7 @@ pub(super) fn answer(
                 "IMAP keeps its filters in Sieve scripts, which are not on this connection",
             ))
         }
+        Request::Thread { links } => thread(session, ctx, links).map(|()| Reply::Done),
     }
 }
 
@@ -417,4 +418,75 @@ fn quota(session: &mut dyn MailSession) -> Result<Vec<Quota>, Error> {
         return Err(unsupported("the server does not offer QUOTA"));
     }
     Ok(session.quota("INBOX")?)
+}
+
+/// Finds the members of the conversation of the stored messages with these
+/// `links` in every stored mailbox, by the `Message-ID`, `References` and
+/// `In-Reply-To` headers, and stores those not stored yet.
+fn thread(
+    session: &mut dyn MailSession,
+    ctx: &Ctx<'_>,
+    links: &[ThreadLinks],
+) -> Result<(), Error> {
+    let mut ids: Vec<String> = links
+        .iter()
+        .flat_map(|link| {
+            link.message_id
+                .iter()
+                .chain(&link.in_reply_to)
+                .chain(&link.references)
+        })
+        .cloned()
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mailboxes = ctx.lock()?.mailboxes(Some(ctx.account))?;
+    for stored in mailboxes {
+        let mailbox = stored.mailbox.id;
+        if !stored.mailbox.selectable || stored.local || crate::ops::is_placeholder(&stored.remote)
+        {
+            continue;
+        }
+        let uid_validity = session.enter(&stored.remote)?;
+        if stored.uid_validity != Some(uid_validity) {
+            // Renumbered: the next sync starts the mailbox over.
+            continue;
+        }
+        let uids = session.search_thread(&ids)?;
+        let (Some(&lowest), Some(&highest)) = (uids.first(), uids.last()) else {
+            continue;
+        };
+        let known: HashSet<Uid> = ctx
+            .lock()?
+            .refs_in(mailbox, lowest..=highest)?
+            .into_iter()
+            .map(|message| message.uid)
+            .collect();
+        let missing: Vec<Uid> = uids
+            .into_iter()
+            .filter(|uid| !known.contains(uid))
+            .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        let fetched: Vec<NewMessage> = session
+            .fetch_uids(&missing)?
+            .iter()
+            .map(parse::envelope)
+            .collect();
+        let mut storage = ctx.lock()?;
+        let inserted = storage.insert_messages(mailbox, fetched)?;
+        let announced: Vec<MessageSummary> = inserted
+            .added
+            .into_iter()
+            .chain(inserted.rethreaded)
+            .collect();
+        if !announced.is_empty() {
+            storage.publish(Event::MessagesUpserted(announced));
+        }
+    }
+    Ok(())
 }

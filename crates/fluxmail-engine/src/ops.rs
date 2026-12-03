@@ -65,6 +65,23 @@ impl Origin {
     }
 }
 
+/// The copy of a message moved to another account, with the original that
+/// goes once the copy's server holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Sourced {
+    pub(crate) copy: MessageId,
+    pub(crate) source: MessageId,
+}
+
+/// The originals of those of `copies` that `sources` names.
+pub(crate) fn sources_of(sources: &[Sourced], copies: &[MessageId]) -> Vec<MessageId> {
+    sources
+        .iter()
+        .filter(|sourced| copies.contains(&sourced.copy))
+        .map(|sourced| sourced.source)
+        .collect()
+}
+
 /// A copy made here, with the message it was copied from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Copied {
@@ -149,9 +166,15 @@ pub(crate) enum Op {
     /// shows (pending) in `mailbox`, on the server. Each is taken off
     /// `items` once the server has it, so a retry sends only the rest. Kind
     /// [`OpKind::Append`].
+    ///
+    /// A copy of a message moved here from another account has its original
+    /// in `sources`: the original goes once the server holds the copy, and
+    /// stays when the server refuses it.
     Append {
         mailbox: MailboxId,
         items: Vec<MessageId>,
+        #[serde(default)]
+        sources: Vec<Sourced>,
     },
     /// Subscribe to, or unsubscribe from, a mailbox. Kind
     /// [`OpKind::Subscribe`].
@@ -224,7 +247,7 @@ impl Op {
                 items.iter().map(|origin| origin.id).collect(),
                 None,
             ),
-            Self::Append { mailbox, items } => {
+            Self::Append { mailbox, items, .. } => {
                 (OperationKind::ImportMessages, items.clone(), Some(*mailbox))
             }
             Self::Expunge { mailbox, .. } | Self::StoreExpunge { mailbox, .. } => {
@@ -356,6 +379,25 @@ pub(crate) fn busy(storage: &dyn Storage, account: AccountId) -> Result<HashSet<
         .filter_map(Op::decode)
         .flat_map(|op| op.places())
         .collect())
+}
+
+/// The messages, of any account, that are moving to another account: their
+/// copy waits in a queue for its server, and the original goes once the
+/// server holds it. Until then no structural change to the original is
+/// accepted.
+pub(crate) fn in_flight(storage: &dyn Storage) -> Result<HashSet<MessageId>, Error> {
+    let mut sources = HashSet::new();
+    for account in storage.accounts()? {
+        for queued in storage.queued_ops(account.id)? {
+            if let Some(Op::Append {
+                sources: moving, ..
+            }) = Op::decode(&queued)
+            {
+                sources.extend(moving.into_iter().map(|sourced| sourced.source));
+            }
+        }
+    }
+    Ok(sources)
 }
 
 /// The server name of a mailbox made here, until its server has created it.

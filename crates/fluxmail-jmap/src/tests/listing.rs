@@ -395,3 +395,44 @@ fn a_server_that_caps_query_limits_is_paged() {
     assert_eq!(second["anchorOffset"], 1);
     assert_eq!(second["limit"], 6);
 }
+
+#[test]
+fn a_thread_is_every_email_of_it_in_whatever_mailbox_in_one_request() {
+    let fake = Fake::start();
+    let (first, filed, other) = fake.with(|model| {
+        let first = model.add_email(&["Inbox"], Mail::new("Question"));
+        let thread = model.email(&first).thread.clone();
+        let message_id = model.email(&first).message_id.clone();
+        let filed = model.add_email(
+            &["Archive"],
+            Mail::new("Re: Question").reply_to(&message_id, &thread),
+        );
+        let other = model.add_email(&["Inbox"], Mail::new("Unrelated"));
+        (first, filed, other)
+    });
+    let (thread, archive) =
+        fake.with(|model| (model.email(&first).thread.clone(), model.mailbox("Archive")));
+    let mut session = connect(&fake);
+    fake.clear_log();
+    let items = session.thread(&thread).unwrap();
+
+    let mut ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+    ids.sort_unstable();
+    let mut expected = vec![first.as_str(), filed.as_str()];
+    expected.sort_unstable();
+    assert_eq!(ids, expected);
+    assert!(!ids.contains(&other.as_str()));
+    let reply = items.iter().find(|item| item.id == filed).unwrap();
+    assert_eq!(reply.folders, [archive]);
+    assert_eq!(reply.thread.as_deref(), Some(thread.as_str()));
+
+    let requests = fake.api_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].methods(), ["Thread/get", "Email/get"]);
+    assert_eq!(
+        requests[0].calls()[1].1["#ids"],
+        json!({"resultOf": "c0", "name": "Thread/get", "path": "/list/*/emailIds"})
+    );
+    // A thread the server does not know has no emails.
+    assert!(session.thread("nowhere").unwrap().is_empty());
+}

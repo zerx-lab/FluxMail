@@ -283,18 +283,29 @@ pub enum Command {
         mailbox: MailboxId,
         count: u32,
     },
+    /// Downloads the members of a conversation that this device does not
+    /// hold yet (replies the sync window never listed, older mail), asking
+    /// the account's server. They are stored as ordinary messages of their
+    /// folders. A server that cannot list a conversation refuses.
+    FetchThread {
+        thread: ThreadId,
+    },
     /// Changes flags and keywords here at once and on the server at the
     /// next sync.
     SetFlags {
         messages: Vec<MessageId>,
         change: FlagChange,
     },
-    /// Moves messages to another folder of their account.
+    /// Moves messages to another folder, of their account or of another
+    /// one. Into another account's folder a message goes as a copy that
+    /// keeps its flags; its original is deleted once that account's server
+    /// holds the copy (one the server refuses stays where it was).
     MoveMessages {
         messages: Vec<MessageId>,
         to: MailboxId,
     },
-    /// Copies messages to another folder of their account.
+    /// Copies messages to another folder, of their account or of another
+    /// one, with their flags.
     CopyMessages {
         messages: Vec<MessageId>,
         to: MailboxId,
@@ -1111,6 +1122,7 @@ mod tests {
                 address: "list@example.org".to_owned(),
                 subject: Some("remove".to_owned()),
                 body: None,
+                cc: vec!["copy@example.org".to_owned()],
             },
             UnsubscribeMethod::Web {
                 url: "https://list.example.org/u/1".to_owned(),

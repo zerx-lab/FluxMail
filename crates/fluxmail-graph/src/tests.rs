@@ -642,6 +642,36 @@ fn older_messages_follow_the_pages() {
     assert_clean(&fake);
 }
 
+#[test]
+fn a_conversation_lists_its_messages_of_every_folder_across_pages() {
+    let fake = FakeGraph::start();
+    fake.state().page_cap = 1;
+    let first = add(&fake, INBOX, "Question", T0);
+    let reply = add(&fake, SENT, "Re: Question", T0 + 60);
+    let other = add(&fake, INBOX, "Unrelated", T0 + 120);
+    let conversation = "conv/with 'quote'".to_owned();
+    {
+        let mut state = fake.state();
+        for id in [&first, &reply] {
+            state.update(id, |m| m.conversation.clone_from(&conversation));
+        }
+    }
+    let mut session = open(&fake);
+
+    let items = session.thread(&conversation).unwrap();
+    assert_eq!(ids(&items), [reply.as_str(), first.as_str()]);
+    assert_eq!(items[0].folders, [SENT]);
+    assert_eq!(items[1].folders, [INBOX]);
+    assert!(
+        items
+            .iter()
+            .all(|item| item.thread.as_deref() == Some(conversation.as_str()))
+    );
+    assert!(!ids(&items).contains(&other.as_str()));
+    assert!(session.thread("nowhere").unwrap().is_empty());
+    assert_clean(&fake);
+}
+
 // ---- downloads --------------------------------------------------------
 
 #[test]

@@ -65,9 +65,9 @@ pub use oauth::{
 pub use pop::{PopConnector, PopEntry, PopExpire, PopFeatures, PopSession};
 pub use remote::{
     AppendMessage, Appended, BodyPart, Connector, Disposition, FlagState, FlagUpdate, IdleOutcome,
-    Interrupt, MailSession, MailboxStatus, Namespace, Namespaces, PartEncoding, QresyncSelect,
-    QresyncState, RemoteError, RemoteErrorKind, RemoteMailbox, RemoteMessage, SelectedMailbox,
-    SessionFeatures, Uid, cut,
+    Interrupt, MailSession, MailboxStatus, Namespace, Namespaces, Notified, PartEncoding,
+    QresyncSelect, QresyncState, RemoteError, RemoteErrorKind, RemoteMailbox, RemoteMessage,
+    SelectedMailbox, SessionFeatures, Uid, cut,
 };
 pub use retry_after::parse_retry_after;
 pub use secrets::{SecretSlot, Secrets, SecretsError};

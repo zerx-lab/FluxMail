@@ -333,6 +333,9 @@ impl Transaction<'_> {
             Request::Rules | Request::SetRules(_) | Request::Vacation | Request::SetVacation(_) => {
                 Err(unsupported("POP3 has no server-side filter rules"))
             }
+            // A POP3 account keeps every message of its maildrop: a
+            // conversation is as complete here as it can be.
+            Request::Thread { .. } => Ok(Reply::Done),
         }
     }
 }

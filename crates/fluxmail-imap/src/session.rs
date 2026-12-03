@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use fluxmail_engine::{
     AppendMessage, Appended, BodyPart, FlagState, FlagUpdate, IdleOutcome, Interrupt, MailSession,
-    MailboxStatus, Namespace, Namespaces, PartEncoding, QresyncSelect, QresyncState, RemoteError,
-    RemoteErrorKind, RemoteMailbox, RemoteMessage, SelectedMailbox, SessionFeatures, Uid,
+    MailboxStatus, Namespace, Namespaces, Notified, PartEncoding, QresyncSelect, QresyncState,
+    RemoteError, RemoteErrorKind, RemoteMailbox, RemoteMessage, SelectedMailbox, SessionFeatures,
+    Uid,
 };
 use fluxmail_proto::{MailboxRights, MessageFlags, Quota, QuotaResource, SearchCriteria};
 
@@ -55,6 +56,10 @@ pub(crate) struct ImapSession {
     /// Mailboxes the server reported changes in that no
     /// [`wait_changes`](MailSession::wait_changes) has returned yet.
     changed: Vec<String>,
+    /// Whether the server reported a change of the folder tree
+    /// (`MailboxName`, `SubscriptionChange`) that no
+    /// [`wait_changes`](MailSession::wait_changes) has returned yet.
+    folders_changed: bool,
     /// Whether the server states APPENDLIMIT mailbox by mailbox (RFC 7889,
     /// the capability without a number): `STATUS (APPENDLIMIT)` tells it.
     append_limit_per_mailbox: bool,
@@ -87,6 +92,7 @@ impl ImapSession {
             selected: None,
             notify: false,
             changed: Vec::new(),
+            folders_changed: false,
             append_limit_per_mailbox: false,
             append_limits: HashMap::new(),
             foreign: None,
@@ -266,7 +272,7 @@ impl ImapSession {
             }
             let named = line
                 .get(2)
-                .is_some_and(|byte| matches!(byte.to_ascii_uppercase(), b'V' | b'S'));
+                .is_some_and(|byte| matches!(byte.to_ascii_uppercase(), b'V' | b'S' | b'L'));
             if !named {
                 continue;
             }
@@ -287,6 +293,9 @@ impl ImapSession {
                 Some(Response::Status(data)) if !asking_status => {
                     self.report(mailbox::key(&data.mailbox).to_owned());
                 }
+                // A mailbox the server lists though no command asked it to:
+                // NOTIFY's `MailboxName` and `SubscriptionChange`.
+                Some(Response::List(_)) if !asking_status => self.report_folders(),
                 _ => {}
             }
         }
@@ -306,6 +315,20 @@ impl ImapSession {
     fn report(&mut self, remote: String) {
         if self.notify && !self.changed.contains(&remote) {
             self.changed.push(remote);
+        }
+    }
+
+    fn report_folders(&mut self) {
+        if self.notify {
+            self.folders_changed = true;
+        }
+    }
+
+    /// Hands over what was reported since the last call.
+    fn take_notified(&mut self) -> Notified {
+        Notified {
+            mailboxes: std::mem::take(&mut self.changed),
+            folders: std::mem::take(&mut self.folders_changed),
         }
     }
 
@@ -743,6 +766,31 @@ impl MailSession for ImapSession {
             return Ok(Vec::new());
         }
         Ok(expand(&self.search_range(&uids)?))
+    }
+
+    fn search_thread(&mut self, message_ids: &[String]) -> Result<Vec<Uid>, RemoteError> {
+        // A header search matches a substring: the bracketed id, quoted.
+        // Ids that a quoted string cannot carry are not searched for.
+        let values: Vec<String> = message_ids
+            .iter()
+            .filter(|id| id.is_ascii() && !id.contains(['"', '\\', '\r', '\n']))
+            .map(|id| format!("\"<{id}>\""))
+            .collect();
+        if values.is_empty() {
+            return Ok(Vec::new());
+        }
+        // `OR` takes two keys: n keys need n - 1 of them in front.
+        let mut command = Command::new("UID SEARCH");
+        for _ in 1..values.len().saturating_mul(3) {
+            command = command.arg("OR");
+        }
+        for value in &values {
+            for field in ["Message-ID", "References", "In-Reply-To"] {
+                command = command.arg("HEADER").arg(field).arg(value);
+            }
+        }
+        let answer = self.exec(&command)?;
+        Ok(expand(&Self::ranges_of(&answer)))
     }
 
     fn search(&mut self, criteria: &SearchCriteria) -> Result<Vec<Uid>, RemoteError> {
@@ -1189,24 +1237,41 @@ impl MailSession for ImapSession {
                 names.join(" ")
             ));
         }
-        let command = if groups.is_empty() {
-            Command::new("NOTIFY NONE")
+        // The folder tree too (RFC 5465 5.3, 5.4): made, deleted, renamed,
+        // subscribed, unsubscribed.
+        let mut with_folders = groups.clone();
+        with_folders.push(String::from("(personal (MailboxName SubscriptionChange))"));
+        let answer = self.exchange(&Command::new("NOTIFY SET").arg(&with_folders.join(" ")))?;
+        // A server that lacks an event refuses the whole request with
+        // `BADEVENT`: ask again for what it has.
+        let events_lacking = matches!(
+            &answer.completion.code,
+            Some(Code::Other(name)) if name == "BADEVENT"
+        );
+        if events_lacking {
+            let command = if groups.is_empty() {
+                Command::new("NOTIFY NONE")
+            } else {
+                Command::new("NOTIFY SET").arg(&groups.join(" "))
+            };
+            self.exec(&command)?;
+            self.notify = !groups.is_empty();
         } else {
-            Command::new("NOTIFY SET").arg(&groups.join(" "))
-        };
-        self.exec(&command)?;
-        self.notify = !groups.is_empty();
+            answer.ok().map_err(|error| self.failed(error))?;
+            self.notify = true;
+        }
         self.changed.clear();
+        self.folders_changed = false;
         Ok(())
     }
 
-    fn wait_changes(&mut self, timeout: Duration) -> Result<Vec<String>, RemoteError> {
+    fn wait_changes(&mut self, timeout: Duration) -> Result<Notified, RemoteError> {
         self.check_open()?;
         if !self.notify {
             return Err(protocol("NOTIFY is not set"));
         }
-        if !self.changed.is_empty() {
-            return Ok(std::mem::take(&mut self.changed));
+        if !self.changed.is_empty() || self.folders_changed {
+            return Ok(self.take_notified());
         }
         let timeout = timeout.clamp(MIN_IDLE, MAX_IDLE);
         self.client
@@ -1215,7 +1280,7 @@ impl MailSession for ImapSession {
         let outcome = self.collect_changes();
         let ended = self.client.end_wait();
         outcome.and(ended).map_err(|error| self.failed(error))?;
-        Ok(std::mem::take(&mut self.changed))
+        Ok(self.take_notified())
     }
 
     fn idle(&mut self, timeout: Duration) -> Result<IdleOutcome, RemoteError> {
@@ -1440,7 +1505,7 @@ impl ImapSession {
                 return Ok(());
             };
             self.push_news(&line)?;
-            if self.changed.is_empty() {
+            if self.changed.is_empty() && !self.folders_changed {
                 continue;
             }
             while self.client.has_buffered() {
@@ -1461,6 +1526,11 @@ impl ImapSession {
             Some(Response::State(completion)) if completion.status == Status::Bye => {
                 self.selected = None;
                 Err(no_connection("the connection ended while waiting for mail"))
+            }
+            // A mailbox listed unasked: `MailboxName` or `SubscriptionChange`.
+            Some(Response::List(_)) => {
+                self.report_folders();
+                Ok(())
             }
             Some(
                 Response::Exists(_)

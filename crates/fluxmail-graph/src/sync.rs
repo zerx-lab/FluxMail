@@ -170,6 +170,17 @@ impl GraphSession {
         self.collect(&target, folder, count, &|_| true)
     }
 
+    /// Every message of conversation `id`, each with the folder it is in.
+    pub(crate) fn thread(&self, id: &str) -> Result<Vec<RemoteItem>, RemoteError> {
+        let filter = format!("conversationId eq '{}'", id.replace('\'', "''"));
+        let target = self.http.under(&format!(
+            "/messages?$filter={}&{}",
+            value(&filter),
+            message_options()
+        ));
+        self.collect(&target, "", u32::MAX, &|_| true)
+    }
+
     pub(crate) fn search(
         &self,
         folder: Option<&str>,

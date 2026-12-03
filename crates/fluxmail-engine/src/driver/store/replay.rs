@@ -9,6 +9,7 @@ use fluxmail_proto::{FlagChange, MailboxId, MessageFlags, MessageId, SearchCrite
 use super::{
     Placement, Round, Step, announce_mailboxes, announce_removals, announce_upserts, protocol,
 };
+use crate::engine::moves::release_sources;
 use crate::ops::{self, CopyPhase, Op, Origin};
 use crate::{
     DirtyMessage, Error, MailboxUpdate, NewMessage, QueuedOp, Relocation, RemoteErrorKind,
@@ -106,18 +107,36 @@ impl Round<'_, '_, '_> {
                     items.pop();
                     !items.is_empty()
                 }
-                Op::Append { mailbox, items } => {
+                Op::Append {
+                    mailbox,
+                    items,
+                    sources,
+                } => {
                     let Some(&id) = items.first() else { break };
-                    match self.replay_append(id, *mailbox) {
-                        Ok(()) => {}
+                    let held = match self.replay_append(id, *mailbox) {
+                        Ok(held) => held,
                         Err(Error::Remote(error)) if error.is_refusal() => {
                             self.discard(id, *mailbox)?;
                             self.refusal.get_or_insert(error);
+                            false
                         }
                         Err(error) => return Err(error),
-                    }
+                    };
                     items.remove(0);
-                    !items.is_empty()
+                    // The original of a message moved from another account
+                    // goes once the server holds the copy.
+                    let released = if held {
+                        ops::sources_of(sources, &[id])
+                    } else {
+                        Vec::new()
+                    };
+                    sources.retain(|sourced| items.contains(&sourced.copy));
+                    let more = !items.is_empty();
+                    if !released.is_empty() {
+                        op.checkpoint(&mut *self.ctx.lock()?, entry.id)?;
+                        release_sources(self.ctx, &released)?;
+                    }
+                    more
                 }
                 _ => return self.folder_op(entry, op),
             };
@@ -336,10 +355,10 @@ impl Round<'_, '_, '_> {
 
     /// Stores one imported message on the server; it takes the id the server
     /// gave it.
-    fn replay_append(&mut self, id: MessageId, mailbox: MailboxId) -> Result<(), Error> {
+    fn replay_append(&mut self, id: MessageId, mailbox: MailboxId) -> Result<bool, Error> {
         let Some(target) = self.target(mailbox)? else {
             // Deleted here since, with the messages that were to go in.
-            return Ok(());
+            return Ok(false);
         };
         let (raw, summary) = {
             let storage = self.ctx.lock()?;
@@ -350,7 +369,7 @@ impl Round<'_, '_, '_> {
         };
         let (Some(raw), Some(summary)) = (raw, summary) else {
             // Gone with its folder.
-            return Ok(());
+            return Ok(false);
         };
         ops::within_upload_limit(&raw, self.driver.session.features().max_upload)?;
         let remote = self.driver.session.append(&target, &raw, summary.flags)?;
@@ -363,7 +382,7 @@ impl Round<'_, '_, '_> {
         }])?;
         announce_upserts(&storage, relocated.moved);
         announce_removals(&storage, relocated.dropped);
-        Ok(())
+        Ok(true)
     }
 
     fn replay_copies(&mut self, entry: &QueuedOp, op: &mut Op) -> Step {
@@ -591,7 +610,7 @@ impl Round<'_, '_, '_> {
                     self.discard(item.copy, *to)?;
                 }
             }
-            Op::Append { mailbox, items } => {
+            Op::Append { mailbox, items, .. } => {
                 for &id in items {
                     self.discard(id, *mailbox)?;
                 }

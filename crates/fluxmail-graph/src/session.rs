@@ -74,6 +74,10 @@ impl StoreSession for GraphSession {
         })
     }
 
+    fn thread(&mut self, id: &str) -> Result<Vec<RemoteItem>, RemoteError> {
+        GraphSession::thread(self, id)
+    }
+
     fn fetch_raw(&mut self, id: &str) -> Result<Option<Vec<u8>>, RemoteError> {
         GraphSession::fetch_raw(self, id)
     }

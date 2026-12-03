@@ -15,7 +15,7 @@ mod flags;
 mod folders;
 pub(crate) mod junk;
 pub(crate) mod keys;
-mod moves;
+pub(crate) mod moves;
 mod network;
 pub(crate) mod outgoing;
 mod place;
@@ -189,6 +189,7 @@ impl Engine {
             }
             Command::UnpinCertificate { host, port } => self.unpin_certificate(&host, port),
             Command::FetchOlder { mailbox, count } => self.fetch_older(mailbox, count),
+            Command::FetchThread { thread } => self.fetch_thread(thread),
             Command::SetFlags { messages, change } => self.set_flags(messages, &change),
             Command::MoveMessages { messages, to } => self.move_messages(messages, to),
             Command::CopyMessages { messages, to } => self.copy_messages(messages, to),

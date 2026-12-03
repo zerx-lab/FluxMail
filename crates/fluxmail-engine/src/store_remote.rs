@@ -217,6 +217,17 @@ pub trait StoreSession: Send {
         count: u32,
     ) -> Result<BackfillPage, RemoteError>;
 
+    /// Every message of the conversation the server calls `id` (a message's
+    /// [`RemoteItem::thread`]), with the folders each is in. A server that
+    /// cannot list a conversation refuses with
+    /// [`RemoteErrorKind::Unsupported`](crate::RemoteErrorKind).
+    fn thread(&mut self, _id: &str) -> Result<Vec<RemoteItem>, RemoteError> {
+        Err(RemoteError::new(
+            crate::RemoteErrorKind::Unsupported,
+            "the server cannot list a conversation",
+        ))
+    }
+
     /// The raw RFC 5322 bytes of a message; `None` when it is gone.
     fn fetch_raw(&mut self, id: &str) -> Result<Option<Vec<u8>>, RemoteError>;
 

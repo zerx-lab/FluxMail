@@ -4,6 +4,7 @@
 //! mailbox that changed.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use fluxmail_proto::{MailboxId, MailboxRole, ServerSettings};
 
@@ -88,9 +89,19 @@ fn idled(
     Ok(())
 }
 
+/// How long the listener waits for news, after the folder tree changed,
+/// before it looks whether the worker has stored the new folder list.
+const SETTLE: Duration = Duration::from_millis(250);
+
+/// How many times it looks before it stops expecting a change of the stored
+/// folders (a subscription changes none).
+const SETTLE_LOOKS: u32 = 40;
+
 /// Waits for NOTIFY events about the inbox and every other mailbox that
-/// holds mail. The request is renewed each time a wait times out, which
-/// also brings in folders created since.
+/// holds mail. A change of the folder tree has the worker sync everything,
+/// the folder list included, and renews the request as soon as the worker
+/// has stored the new list, so mail that lands in a new folder is heard of;
+/// the request is also renewed each time a wait times out.
 fn notified(
     ctx: &Ctx<'_>,
     stop: &IdleStop,
@@ -99,13 +110,20 @@ fn notified(
 ) -> Result<(), Error> {
     let mut watched = watch(ctx, inbox, session)?;
     ctx.shared.request_mailbox(ctx.account, inbox.id);
+    let mut settling = 0;
     while !stop.is_stopped() {
-        let changed = session.wait_changes(ctx.shared.options.idle_timeout)?;
-        if changed.is_empty() {
-            watched = watch(ctx, inbox, session)?;
-            continue;
+        let timeout = if settling > 0 {
+            SETTLE.min(ctx.shared.options.idle_timeout)
+        } else {
+            ctx.shared.options.idle_timeout
+        };
+        let news = session.wait_changes(timeout)?;
+        let quiet = news.is_empty();
+        if news.folders {
+            ctx.shared.request_sync(ctx.account);
+            settling = SETTLE_LOOKS;
         }
-        for remote in changed {
+        for remote in news.mailboxes {
             let mailbox = if remote == inbox.remote {
                 Some(inbox.id)
             } else {
@@ -114,6 +132,27 @@ fn notified(
             if let Some(mailbox) = mailbox {
                 ctx.shared.request_mailbox(ctx.account, mailbox);
             }
+        }
+        if settling > 0 {
+            // Looking is a read of storage: the request to the server is
+            // renewed only for a changed list, or news arriving between two
+            // renewals could be lost.
+            if stored_folders(ctx, inbox)? == watched {
+                settling = settling.saturating_sub(1);
+            } else {
+                settling = 0;
+                let stored = watch(ctx, inbox, session)?;
+                // Mail that came to a new folder before the request reached
+                // the server is announced by nobody: have it synced once.
+                for (remote, mailbox) in &stored {
+                    if !watched.contains_key(remote) {
+                        ctx.shared.request_mailbox(ctx.account, *mailbox);
+                    }
+                }
+                watched = stored;
+            }
+        } else if quiet {
+            watched = watch(ctx, inbox, session)?;
         }
     }
     Ok(())
@@ -126,15 +165,21 @@ fn watch(
     inbox: &Inbox,
     session: &mut dyn MailSession,
 ) -> Result<HashMap<String, MailboxId>, Error> {
-    let others: HashMap<String, MailboxId> = ctx
+    let others = stored_folders(ctx, inbox)?;
+    let names: Vec<String> = others.keys().cloned().collect();
+    session.notify(Some(&inbox.remote), &names)?;
+    Ok(others)
+}
+
+/// The mailboxes other than the inbox that are stored and can hold mail,
+/// by their server names.
+fn stored_folders(ctx: &Ctx<'_>, inbox: &Inbox) -> Result<HashMap<String, MailboxId>, Error> {
+    Ok(ctx
         .lock()?
         .mailboxes(Some(ctx.account))?
         .into_iter()
         .filter(|stored| stored.mailbox.selectable && stored.mailbox.id != inbox.id)
         .filter(|stored| !crate::ops::is_placeholder(&stored.remote))
         .map(|stored| (stored.remote, stored.mailbox.id))
-        .collect();
-    let names: Vec<String> = others.keys().cloned().collect();
-    session.notify(Some(&inbox.remote), &names)?;
-    Ok(others)
+        .collect())
 }

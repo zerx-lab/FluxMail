@@ -795,7 +795,7 @@ impl Model {
         created: &mut HashMap<String, String>,
     ) -> Outcome {
         let needs = match name.split_once('/').map(|(kind, _)| kind) {
-            Some("Email" | "Mailbox" | "SearchSnippet") => "urn:ietf:params:jmap:mail",
+            Some("Email" | "Mailbox" | "SearchSnippet" | "Thread") => "urn:ietf:params:jmap:mail",
             Some("Identity" | "EmailSubmission") => "urn:ietf:params:jmap:submission",
             Some("Quota") => "urn:ietf:params:jmap:quota",
             Some("MDN") => "urn:ietf:params:jmap:mdn",
@@ -815,6 +815,7 @@ impl Model {
             "Mailbox/get" => one(self.mailbox_get(args)?),
             "Mailbox/set" => one(self.mailbox_set(args)?),
             "Email/get" => one(self.email_get(args)?),
+            "Thread/get" => one(self.thread_get(args)?),
             "Email/query" => one(self.email_query(args)?),
             "Email/queryChanges" => one(self.email_query_changes(args)?),
             "Email/changes" => one(self.email_changes(args)?),
@@ -986,6 +987,29 @@ impl Model {
         Ok(json!({
             "accountId": ACCOUNT, "state": self.email_state(), "list": list, "notFound": not_found,
         }))
+    }
+
+    fn thread_get(&self, args: &Value) -> Result<Value, Fault> {
+        let Some(Value::Array(ids)) = args.get("ids") else {
+            return Err(fault("invalidArguments", "ids"));
+        };
+        let (mut list, mut not_found) = (Vec::new(), Vec::new());
+        for id in strings(ids) {
+            let mut members: Vec<(i64, u64, &String)> = self
+                .emails
+                .iter()
+                .filter(|(_, email)| email.thread == id)
+                .map(|(email_id, email)| (email.received, email.seq, email_id))
+                .collect();
+            members.sort_unstable();
+            if members.is_empty() {
+                not_found.push(id);
+            } else {
+                let email_ids: Vec<&String> = members.into_iter().map(|(_, _, id)| id).collect();
+                list.push(json!({ "id": id, "emailIds": email_ids }));
+            }
+        }
+        Ok(json!({ "accountId": ACCOUNT, "state": "th1", "list": list, "notFound": not_found }))
     }
 
     fn email_query(&self, args: &Value) -> Result<Value, Fault> {

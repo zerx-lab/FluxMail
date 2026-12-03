@@ -23,7 +23,7 @@ use crate::idle::IdleStop;
 use crate::shared::{Ctx, Shared};
 use crate::{
     Error, Login, MessageLocation, MessageText, RemoteError, RemoteErrorKind, ServerRule, Storage,
-    StoreSession, cut, parse,
+    StoreSession, ThreadLinks, cut, parse,
 };
 
 pub(crate) mod credentials;
@@ -120,6 +120,10 @@ pub(crate) enum Request {
     /// Sets the account's automatic reply; answered with the reply as the
     /// server then has it.
     SetVacation(Vacation),
+    /// The members of the conversations `links` (those of the stored
+    /// members of one conversation) belong to that are not stored: the
+    /// driver downloads and stores them, with their folders.
+    Thread { links: Vec<ThreadLinks> },
 }
 
 /// The answer to a [`Request`].
@@ -491,7 +495,8 @@ pub(crate) fn stored_reply(
         | Request::Rules
         | Request::SetRules(_)
         | Request::Vacation
-        | Request::SetVacation(_) => Ok(None),
+        | Request::SetVacation(_)
+        | Request::Thread { .. } => Ok(None),
     }
 }
 

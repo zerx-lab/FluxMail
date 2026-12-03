@@ -1423,6 +1423,30 @@ mod messages {
     }
 
     #[test]
+    fn search_thread_asks_for_the_messages_that_are_or_name_one_of_the_ids() {
+        in_inbox(
+            4,
+            vec![expect(
+                "UID SEARCH OR OR OR OR OR HEADER Message-ID \"<a@x>\" HEADER References \"<a@x>\" HEADER In-Reply-To \"<a@x>\" HEADER Message-ID \"<b@x>\" HEADER References \"<b@x>\" HEADER In-Reply-To \"<b@x>\"",
+                "* SEARCH 104 101 103\r\n<TAG> OK Search completed\r\n",
+            )],
+            |session| {
+                let ids = ["a@x", "b@x"].map(str::to_owned);
+                assert_eq!(session.search_thread(&ids).unwrap(), [101, 103, 104]);
+                // Nothing to look for asks nothing; an id that cannot be
+                // quoted is left out.
+                assert!(session.search_thread(&[]).unwrap().is_empty());
+                assert!(
+                    session
+                        .search_thread(&["a\"b@x".to_owned()])
+                        .unwrap()
+                        .is_empty()
+                );
+            },
+        );
+    }
+
+    #[test]
     fn fetch_raw_returns_the_message_or_none_when_it_is_gone() {
         let raw = "From: ann@example.org\r\nSubject: Hello\r\n\r\nSee you at 5.\r\n";
         in_inbox(

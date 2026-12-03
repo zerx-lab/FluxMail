@@ -976,6 +976,11 @@ fn passes(m: &Msg, filter: &str) -> bool {
             m.flagged
         } else if clause == "flag/flagStatus ne 'flagged'" {
             !m.flagged
+        } else if let Some(wanted) = clause
+            .strip_prefix("conversationId eq '")
+            .and_then(|rest| rest.strip_suffix('\''))
+        {
+            m.conversation == wanted.replace("''", "'")
         } else if let Some(rest) = clause.strip_prefix("categories/any(c:c eq '") {
             m.categories
                 .iter()

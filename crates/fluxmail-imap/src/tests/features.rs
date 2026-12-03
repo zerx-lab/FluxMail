@@ -5,7 +5,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use fluxmail_engine::{
-    BodyPart, Namespace, Namespaces, PartEncoding, QresyncSelect, QresyncState, sasl,
+    BodyPart, Namespace, Namespaces, Notified, PartEncoding, QresyncSelect, QresyncState, sasl,
 };
 use fluxmail_proto::QuotaResource;
 
@@ -884,8 +884,11 @@ BODY[HEADER.FIELDS (DATE FROM)] {})\r\n<TAG> OK Fetch completed\r\n",
 mod notifying {
     use super::*;
 
-    const SET: &str = "NOTIFY SET (selected (MessageNew (UID FLAGS) MessageExpunge FlagChange)) \
+    const MESSAGES: &str = "(selected (MessageNew (UID FLAGS) MessageExpunge FlagChange)) \
 (mailboxes (\"Archive\") (MessageNew MessageExpunge FlagChange))";
+    const SET: &str = "NOTIFY SET (selected (MessageNew (UID FLAGS) MessageExpunge FlagChange)) \
+(mailboxes (\"Archive\") (MessageNew MessageExpunge FlagChange)) \
+(personal (MailboxName SubscriptionChange))";
 
     fn notifying(news: Option<&str>) -> Vec<Step> {
         let mut steps = select_inbox(4);
@@ -908,7 +911,8 @@ mod notifying {
         after_login_with("NOTIFY", steps, |session| {
             notify(session);
             let changed = session.wait_changes(Duration::from_secs(30)).unwrap();
-            assert_eq!(changed, ["Archive"]);
+            assert_eq!(changed.mailboxes, ["Archive"]);
+            assert!(!changed.folders);
         });
     }
 
@@ -918,7 +922,7 @@ mod notifying {
         after_login_with("NOTIFY", steps, |session| {
             notify(session);
             let changed = session.wait_changes(Duration::from_secs(30)).unwrap();
-            assert_eq!(changed, ["INBOX"]);
+            assert_eq!(changed.mailboxes, ["INBOX"]);
         });
     }
 
@@ -929,6 +933,86 @@ mod notifying {
             notify(session);
             let changed = session.wait_changes(Duration::from_millis(150)).unwrap();
             assert!(changed.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_mailbox_listed_unasked_is_a_change_of_the_folder_tree() {
+        // A mailbox made or subscribed, one deleted, one renamed (RFC 5465).
+        for news in [
+            "* LIST () \"/\" \"Projects\"\r\n",
+            "* LIST (\\Subscribed) \"/\" \"Projects\"\r\n",
+            "* LIST (\\NonExistent) \"/\" \"Projects\"\r\n",
+            "* LIST () \"/\" \"Plans\" (\"OLDNAME\" (\"Projects\"))\r\n",
+        ] {
+            let steps = notifying(Some(news));
+            after_login_with("NOTIFY", steps, |session| {
+                notify(session);
+                let changed = session.wait_changes(Duration::from_secs(30)).unwrap();
+                assert_eq!(
+                    changed,
+                    Notified {
+                        mailboxes: Vec::new(),
+                        folders: true
+                    },
+                    "{news}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn folder_news_and_mailbox_news_in_one_burst_are_one_answer() {
+        let steps = notifying(Some(
+            "* LIST () \"/\" \"Projects\"\r\n* STATUS \"Archive\" (MESSAGES 3 UIDNEXT 9)\r\n",
+        ));
+        after_login_with("NOTIFY", steps, |session| {
+            notify(session);
+            let changed = session.wait_changes(Duration::from_secs(30)).unwrap();
+            assert_eq!(
+                changed,
+                Notified {
+                    mailboxes: vec!["Archive".to_owned()],
+                    folders: true
+                }
+            );
+            let quiet = session.wait_changes(Duration::from_millis(100)).unwrap();
+            assert!(quiet.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_server_without_the_folder_events_is_asked_again_for_the_message_events() {
+        let mut steps = select_inbox(4);
+        steps.push(expect(
+            SET,
+            "<TAG> NO [BADEVENT (MailboxName SubscriptionChange)] not supported\r\n",
+        ));
+        steps.push(expect(
+            &format!("NOTIFY SET {MESSAGES}"),
+            "<TAG> OK NOTIFY completed\r\n",
+        ));
+        steps.push(Step::Send("* 5 EXISTS\r\n".to_owned()));
+        after_login_with("NOTIFY", steps, |session| {
+            notify(session);
+            let changed = session.wait_changes(Duration::from_secs(30)).unwrap();
+            assert_eq!(changed.mailboxes, ["INBOX"]);
+            assert!(!changed.folders);
+        });
+    }
+
+    #[test]
+    fn a_server_that_refuses_the_request_for_any_other_reason_is_an_error() {
+        let mut steps = select_inbox(4);
+        steps.push(expect(SET, "<TAG> NO [SERVERBUG] try later\r\n"));
+        after_login_with("NOTIFY", steps, |session| {
+            assert!(
+                session
+                    .notify(Some("INBOX"), &["Archive".to_owned()])
+                    .is_err()
+            );
+            let error = session.wait_changes(Duration::from_millis(50)).unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Protocol);
         });
     }
 

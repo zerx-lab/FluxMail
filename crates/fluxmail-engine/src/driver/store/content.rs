@@ -9,7 +9,7 @@ use super::{
 };
 use crate::driver::text_of;
 use crate::shared::Ctx;
-use crate::{Error, MessageLocation, StoreSession, parse};
+use crate::{Error, MessageLocation, RemoteItem, StoreSession, ThreadLinks, parse};
 
 pub(super) fn answer(
     session: &mut dyn StoreSession,
@@ -66,6 +66,10 @@ pub(super) fn answer(
         }
         Request::Vacation | Request::SetVacation(_) => {
             Err(unsupported("the server sends no automatic replies"))
+        }
+        Request::Thread { links } => {
+            thread(session, ctx, links)?;
+            Ok(Reply::Done)
         }
     }
 }
@@ -247,4 +251,41 @@ fn search(
     found.sort_unstable_by(|left, right| right.date.cmp(&left.date).then(right.id.cmp(&left.id)));
     found.dedup_by_key(|item| item.id);
     Ok((found, snippets))
+}
+
+/// Stores the members of the conversations the stored messages with these
+/// `links` are part of, as the server lists them. A member goes into each
+/// of its folders that is stored; one in none of them is left out.
+fn thread(
+    session: &mut dyn StoreSession,
+    ctx: &Ctx<'_>,
+    links: &[ThreadLinks],
+) -> Result<(), Error> {
+    let mut threads: Vec<&str> = links
+        .iter()
+        .filter_map(|link| link.server_thread.as_deref())
+        .collect();
+    threads.sort_unstable();
+    threads.dedup();
+    for id in threads {
+        let items = session.thread(id)?;
+        let mut storage = ctx.lock()?;
+        for stored in storage.mailboxes(Some(ctx.account))? {
+            if !usable(&stored) {
+                continue;
+            }
+            let members: Vec<RemoteItem> = items
+                .iter()
+                .filter(|item| item.folders.contains(&stored.remote))
+                .cloned()
+                .collect();
+            if members.is_empty() {
+                continue;
+            }
+            let protected = Protected::of(&*storage, &stored)?;
+            let stored_items = store_items(&mut storage, &stored, &protected, members)?;
+            announce_upserts(&storage, stored_items.changed);
+        }
+    }
+    Ok(())
 }

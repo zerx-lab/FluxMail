@@ -430,6 +430,7 @@ impl Engine {
                 address: mail.address,
                 subject: mail.subject,
                 body: mail.body,
+                cc: mail.cc,
             },
             WayOut::Page { url, .. } => UnsubscribeMethod::Web { url },
             WayOut::Nothing => UnsubscribeMethod::None,

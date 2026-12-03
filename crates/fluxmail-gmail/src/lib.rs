@@ -179,6 +179,9 @@ impl StoreSession for Session {
     ) -> Result<BackfillPage, RemoteError> {
         sync::older(&self.0, folder, boundary, count)
     }
+    fn thread(&mut self, id: &str) -> Result<Vec<RemoteItem>, RemoteError> {
+        message::thread(&self.0, id)
+    }
     fn fetch_raw(&mut self, id: &str) -> Result<Option<Vec<u8>>, RemoteError> {
         message::fetch_raw(&self.0, id)
     }

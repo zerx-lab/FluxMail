@@ -1,6 +1,6 @@
 use fluxmail_proto::{
     AccountId, EmailAddress, Failure, FailureKind, IdentityId, KeyId, MailboxId, MailboxRole,
-    MessageId, OperationId, OutboxId,
+    MessageId, OperationId, OutboxId, ThreadId,
 };
 
 use crate::{
@@ -99,6 +99,8 @@ pub enum Error {
     MailboxBusy(MailboxId),
     #[error("message {0} is still waiting for its server to finish an earlier change")]
     MessageBusy(MessageId),
+    #[error("no conversation has id {0}")]
+    ThreadNotFound(ThreadId),
     #[error(
         "Microsoft Graph may have copied message {0}. Check the destination folder before copying it again."
     )]
@@ -172,6 +174,7 @@ impl From<Error> for Failure {
             | Error::MessageGone(_)
             | Error::MailboxNotFound(_)
             | Error::OperationNotFound(_)
+            | Error::ThreadNotFound(_)
             | Error::NoRoleMailbox { .. } => FailureKind::NotFound,
             Error::MessageBusy(_) | Error::MailboxBusy(_) => FailureKind::Conflict,
             Error::DisplayNameTooLong

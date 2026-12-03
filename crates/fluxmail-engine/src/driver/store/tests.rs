@@ -38,6 +38,7 @@ pub(crate) enum Action {
         Vec<RemoteItem>,
         Vec<(&'static str, &'static str)>,
     ),
+    Thread(&'static str, Result<Vec<RemoteItem>, RemoteError>),
     Raw(&'static str, Vec<u8>),
     Flags(Vec<(String, MessageFlags, Vec<String>)>),
     Move(
@@ -551,6 +552,18 @@ impl StoreSession for Script {
             (message, from, subject, text.as_str())
         );
         assert_eq!(receipt.reporting_ua, Some("FluxMail"));
+        result
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the scripted conversation request"
+    )]
+    fn thread(&mut self, id: &str) -> Result<Vec<RemoteItem>, RemoteError> {
+        let Some(Action::Thread(expected, result)) = self.next() else {
+            panic!("expected thread")
+        };
+        assert_eq!(id, expected);
         result
     }
 
@@ -1121,6 +1134,92 @@ fn search_older_and_mime_parts_are_available_through_store_requests() {
     assert!(
         matches!(driver.serve(&ctx, &Request::Quota), Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Protocol)
     );
+    script.assert_done();
+}
+
+/// A conversation member, listed in `folders`.
+fn member(id: &str, date: i64, thread: &str, folders: &[&str]) -> RemoteItem {
+    RemoteItem {
+        thread: Some(thread.to_owned()),
+        folders: folders.iter().map(|folder| (*folder).to_owned()).collect(),
+        ..item(id, date)
+    }
+}
+
+#[test]
+fn a_conversation_is_completed_with_the_members_the_server_lists_in_stored_folders() {
+    let rig = Rig::new(Placement::Direct);
+    let script = Script::new([
+        Action::Folders(vec![
+            folder("root", "Inbox", None, 1),
+            folder("child", "Work", Some("root"), 0),
+        ]),
+        Action::Delta(
+            "root",
+            None,
+            delta(vec![member("first", 30, "T", &[])], "i", false, false),
+        ),
+        Action::Delta("child", None, delta(vec![], "c", false, false)),
+        Action::Thread(
+            "T",
+            Ok(vec![
+                member("first", 30, "T", &["root"]),
+                member("reply", 40, "T", &["root"]),
+                member("filed", 50, "T", &["child", "all-mail"]),
+                member("elsewhere", 60, "T", &["all-mail"]),
+            ]),
+        ),
+        Action::Thread(
+            "T",
+            Err(RemoteError::new(RemoteErrorKind::Unsupported, "no")),
+        ),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("root").mailbox;
+    let work = rig.mailbox("child").mailbox;
+    let first = rig.message(inbox.id, "first");
+    let links = rig
+        .shared
+        .lock()
+        .unwrap()
+        .message_links(first)
+        .unwrap()
+        .unwrap();
+    assert_eq!(links.server_thread.as_deref(), Some("T"));
+    let mut driver = rig.driver(&script);
+    let ctx = rig.ctx();
+    let request = Request::Thread {
+        links: vec![links.clone(), links],
+    };
+    assert!(matches!(driver.serve(&ctx, &request).unwrap(), Reply::Done));
+    let has = |mailbox: MailboxId, remote: &str| {
+        !rig.shared
+            .lock()
+            .unwrap()
+            .refs_by_remote(mailbox, &[remote.to_owned()])
+            .unwrap()
+            .is_empty()
+    };
+    // Each member lands in the stored folders it is listed in, once.
+    assert!(has(inbox.id, "first") && has(inbox.id, "reply"));
+    assert!(has(work.id, "filed"));
+    assert!(!has(inbox.id, "filed") && !has(work.id, "reply"));
+    assert!(!has(inbox.id, "elsewhere") && !has(work.id, "elsewhere"));
+    assert_eq!(
+        rig.shared
+            .lock()
+            .unwrap()
+            .refs_by_remote(inbox.id, &["first".to_owned()])
+            .unwrap()
+            .len(),
+        1
+    );
+    // A server that cannot list a conversation refuses.
+    let refused = driver.serve(&ctx, &request).unwrap_err();
+    assert!(matches!(
+        refused,
+        Error::Remote(error) if error.kind == RemoteErrorKind::Unsupported
+    ));
     script.assert_done();
 }
 

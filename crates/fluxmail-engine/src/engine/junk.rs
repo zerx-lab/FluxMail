@@ -171,7 +171,7 @@ fn judge(
     let to = role_mailbox(&**storage, account, MailboxRole::Junk)?;
     // The worker that screens is the account's own: it never needs another.
     let push = |account| {
-        shared.push_running(account);
+        shared.request_push(account);
     };
     move_with(shared, &push, storage, placed, to, &junk_change(true))?;
     Ok(found.into_iter().collect())

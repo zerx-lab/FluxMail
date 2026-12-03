@@ -49,6 +49,10 @@ impl StoreSession for JmapSession {
         })
     }
 
+    fn thread(&mut self, id: &str) -> Result<Vec<RemoteItem>, RemoteError> {
+        self.thread(id)
+    }
+
     fn fetch_raw(&mut self, id: &str) -> Result<Option<Vec<u8>>, RemoteError> {
         self.fetch_raw(id)
     }

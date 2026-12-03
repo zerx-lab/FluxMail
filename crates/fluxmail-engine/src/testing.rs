@@ -195,8 +195,8 @@ impl Network for FakeNetwork {
 // ----------------------------------------------------------------- server
 
 use crate::remote::{
-    AppendMessage, Appended, BodyPart, FlagState, FlagUpdate, Namespace, Namespaces, PartEncoding,
-    QresyncSelect, QresyncState,
+    AppendMessage, Appended, BodyPart, FlagState, FlagUpdate, Namespace, Namespaces, Notified,
+    PartEncoding, QresyncSelect, QresyncState,
 };
 
 /// A scripted IMAP server: tests change its mailboxes between sync rounds
@@ -242,6 +242,7 @@ pub(crate) enum Call {
         changed_since: Option<u64>,
     },
     SearchUids(RangeInclusive<Uid>),
+    SearchThread(Vec<String>),
     Search(fluxmail_proto::SearchCriteria),
     /// A search whose answer came with the envelopes of the newest `count`
     /// hits (`SEARCHRES`), in one call.
@@ -1139,9 +1140,17 @@ struct FakeSession {
     /// The server's epoch when the session began.
     epoch: u64,
     link: Arc<Link>,
-    /// The mailboxes a NOTIFY watches and their activity at the last
-    /// report; `None` before [`notify`](MailSession::notify).
-    watch: Option<Vec<(String, u64)>>,
+    /// What a NOTIFY watches, as it was at the last report; `None` before
+    /// [`notify`](MailSession::notify).
+    watch: Option<Watch>,
+}
+
+/// What a fake NOTIFY watches: the mailboxes given with their activity, and
+/// the folder tree (each mailbox's name and whether it is subscribed).
+#[derive(Clone)]
+struct Watch {
+    mailboxes: Vec<(String, u64)>,
+    folders: Vec<(String, bool)>,
 }
 
 impl FakeSession {
@@ -1291,6 +1300,15 @@ fn activity_of(data: &ServerData, remote: &str) -> Option<u64> {
         .iter()
         .find(|mailbox| mailbox.remote == remote)
         .map(|mailbox| mailbox.activity)
+}
+
+/// The folder tree as a NOTIFY for `MailboxName` and `SubscriptionChange`
+/// sees it: every mailbox with its subscription.
+fn folders_of(data: &ServerData) -> Vec<(String, bool)> {
+    data.mailboxes
+        .iter()
+        .map(|mailbox| (mailbox.remote.clone(), mailbox.subscribed))
+        .collect()
 }
 
 /// The watched mailboxes whose activity differs from `seen`, with their
@@ -1668,6 +1686,17 @@ impl MailSession for FakeSession {
                 .iter()
                 .map(|message| message.uid)
                 .filter(|uid| uids.contains(uid))
+                .collect())
+        })
+    }
+
+    fn search_thread(&mut self, message_ids: &[String]) -> Result<Vec<Uid>, RemoteError> {
+        self.on_selected(Call::SearchThread(message_ids.to_vec()), |mailbox, _| {
+            Ok(mailbox
+                .messages
+                .iter()
+                .filter(|message| names_one_of(&message.raw, message_ids))
+                .map(|message| message.uid)
                 .collect())
         })
     }
@@ -2191,18 +2220,21 @@ impl MailSession for FakeSession {
             .chain(others.iter().map(String::as_str))
             .collect();
         let watch = self.run(None, |data| {
-            Ok(watched
-                .iter()
-                .filter_map(|remote| {
-                    activity_of(data, remote).map(|activity| ((*remote).to_owned(), activity))
-                })
-                .collect())
+            Ok(Watch {
+                mailboxes: watched
+                    .iter()
+                    .filter_map(|remote| {
+                        activity_of(data, remote).map(|activity| ((*remote).to_owned(), activity))
+                    })
+                    .collect(),
+                folders: folders_of(data),
+            })
         })?;
         self.watch = Some(watch);
         Ok(())
     }
 
-    fn wait_changes(&mut self, timeout: Duration) -> Result<Vec<String>, RemoteError> {
+    fn wait_changes(&mut self, timeout: Duration) -> Result<Notified, RemoteError> {
         self.run(Some(Call::WaitChanges), |_| Ok(()))?;
         let Some(seen) = self.watch.clone() else {
             return Err(protocol("NOTIFY is not set".to_owned()));
@@ -2211,22 +2243,31 @@ impl MailSession for FakeSession {
         let (data, _timeout) = cell
             .changed
             .wait_timeout_while(locked(&cell.data), timeout, |data| {
-                !self.lost(data) && watched_changes(data, &seen).is_empty()
+                !self.lost(data)
+                    && watched_changes(data, &seen.mailboxes).is_empty()
+                    && folders_of(data) == seen.folders
             })
             .unwrap_or_else(PoisonError::into_inner);
         if self.lost(&data) {
             return Err(unreachable());
         }
-        let changed = watched_changes(&data, &seen);
+        let changed = watched_changes(&data, &seen.mailboxes);
+        let folders = folders_of(&data);
         drop(data);
-        if let Some(watch) = &mut self.watch {
-            for (remote, activity) in &changed {
-                if let Some(entry) = watch.iter_mut().find(|(name, _)| name == remote) {
-                    entry.1 = *activity;
-                }
+        let Some(watch) = &mut self.watch else {
+            return Err(protocol("NOTIFY is not set".to_owned()));
+        };
+        for (remote, activity) in &changed {
+            if let Some(entry) = watch.mailboxes.iter_mut().find(|(name, _)| name == remote) {
+                entry.1 = *activity;
             }
         }
-        Ok(changed.into_iter().map(|(remote, _)| remote).collect())
+        let folders_changed = folders != watch.folders;
+        watch.folders = folders;
+        Ok(Notified {
+            mailboxes: changed.into_iter().map(|(remote, _)| remote).collect(),
+            folders: folders_changed,
+        })
     }
 
     fn idle(&mut self, timeout: Duration) -> Result<IdleOutcome, RemoteError> {
@@ -2585,6 +2626,19 @@ pub(crate) fn person(name: Option<&str>, address: &str) -> Correspondent {
     }
 }
 
+/// Whether the message has a `Message-ID`, `References` or `In-Reply-To`
+/// header that names one of `ids`.
+fn names_one_of(raw: &[u8], ids: &[String]) -> bool {
+    let text = String::from_utf8_lossy(raw);
+    let head = text.split("\r\n\r\n").next().unwrap_or_default();
+    head.lines().any(|line| {
+        let line_lower = line.to_ascii_lowercase();
+        ["message-id:", "references:", "in-reply-to:"]
+            .iter()
+            .any(|name| line_lower.starts_with(name))
+            && ids.iter().any(|id| line.contains(&format!("<{id}>")))
+    })
+}
 #[cfg(test)]
 mod fake_server_tests {
     use fluxmail_proto::{Quota, QuotaResource, SearchCriteria};
@@ -3225,7 +3279,10 @@ mod fake_server_tests {
         server.deliver("Archive", "a", unseen());
         server.deliver("Other", "not watched", unseen());
         assert_eq!(
-            session.wait_changes(Duration::from_secs(30)).unwrap(),
+            session
+                .wait_changes(Duration::from_secs(30))
+                .unwrap()
+                .mailboxes,
             ["Archive"]
         );
         assert!(
@@ -3238,8 +3295,52 @@ mod fake_server_tests {
         server.deliver("INBOX", "b", unseen());
         server.set_flags("Archive", 1, seen());
         assert_eq!(
-            session.wait_changes(Duration::from_secs(30)).unwrap(),
+            session
+                .wait_changes(Duration::from_secs(30))
+                .unwrap()
+                .mailboxes,
             ["INBOX", "Archive"]
+        );
+    }
+
+    #[test]
+    fn notify_reports_a_change_of_the_folder_tree_once() {
+        let server = server_with(&["INBOX", "Archive"], |features| {
+            features.notify = true;
+        });
+        let mut session = open(&server);
+        session
+            .notify(Some("INBOX"), &["Archive".to_owned()])
+            .unwrap();
+        assert!(
+            session
+                .wait_changes(Duration::from_millis(20))
+                .unwrap()
+                .is_empty()
+        );
+
+        server.add_mailbox("Projects", None);
+        let news = session.wait_changes(Duration::from_secs(30)).unwrap();
+        assert_eq!(
+            news,
+            Notified {
+                mailboxes: Vec::new(),
+                folders: true
+            }
+        );
+        assert!(
+            session
+                .wait_changes(Duration::from_millis(20))
+                .unwrap()
+                .is_empty()
+        );
+
+        server.remove_mailbox("Projects");
+        assert!(
+            session
+                .wait_changes(Duration::from_secs(30))
+                .unwrap()
+                .folders
         );
     }
 

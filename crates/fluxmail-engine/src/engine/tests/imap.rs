@@ -1586,3 +1586,102 @@ fn mail_that_arrived_after_the_command_stays_unread_on_the_server() {
     }
     assert_eq!(fx.server.flags_of("INBOX", later), Some(unseen()));
 }
+
+fn thread_message(subject: &str, id: &str, links: &str) -> Vec<u8> {
+    format!(
+        "From: Ada <ada@example.com>\r\nSubject: {subject}\r\nMessage-ID: <{id}>\r\n{links}Date: Mon, 01 Dec 2025 10:00:00 +0000\r\n\r\nBody\r\n"
+    )
+    .into_bytes()
+}
+
+#[test]
+fn a_conversation_is_completed_with_the_replies_the_server_holds_in_any_folder() {
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.add_mailbox("Archive", Some(MailboxRole::Archive));
+    fx.server.deliver_raw(
+        "INBOX",
+        &thread_message("Root", "root@example.org", ""),
+        unseen(),
+    );
+    let (engine, events, _account) = synced(&fx, manual_sync(50));
+    let inbox = mailbox(&engine, &["INBOX"]).id;
+    let archive = mailbox(&engine, &["Archive"]).id;
+    let thread = messages(&engine, inbox)[0].thread;
+
+    // Replies the account has not synced: one in each folder, and a message
+    // of another conversation.
+    fx.server.deliver_raw(
+        "INBOX",
+        &thread_message(
+            "Re: Root",
+            "reply@example.org",
+            "In-Reply-To: <root@example.org>\r\n",
+        ),
+        unseen(),
+    );
+    fx.server.deliver_raw(
+        "Archive",
+        &thread_message(
+            "Answer",
+            "answer@example.org",
+            "References: <root@example.org> <reply@example.org>\r\n",
+        ),
+        seen(),
+    );
+    fx.server.deliver_raw(
+        "INBOX",
+        &thread_message("Unrelated", "other@example.org", ""),
+        unseen(),
+    );
+    while events.try_recv().is_ok() {}
+
+    engine.execute(Command::FetchThread { thread }).unwrap();
+
+    let Response::Thread(members) = engine.query(Query::Thread { id: thread }).unwrap() else {
+        panic!("not a thread");
+    };
+    let mut subjects: Vec<&str> = members
+        .iter()
+        .map(|member| member.subject.as_str())
+        .collect();
+    subjects.sort_unstable();
+    assert_eq!(subjects, ["Answer", "Re: Root", "Root"]);
+    // Each is stored in the folder it is in.
+    let subjects_of = |mailbox| {
+        let mut found: Vec<String> = messages(&engine, mailbox)
+            .into_iter()
+            .map(|message| message.subject)
+            .collect();
+        found.sort_unstable();
+        found
+    };
+    assert_eq!(subjects_of(inbox), ["Re: Root", "Root"]);
+    assert_eq!(subjects_of(archive), ["Answer"]);
+    assert!(
+        fx.server
+            .calls()
+            .contains(&Call::SearchThread(vec!["root@example.org".to_owned()]))
+    );
+    // A person asked for these: they are not news.
+    let mut announced = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        announced.push(event);
+    }
+    assert!(new_mail(&announced).is_empty(), "{announced:?}");
+    // A second request finds nothing more to store.
+    engine.execute(Command::FetchThread { thread }).unwrap();
+    assert_eq!(subjects_of(inbox), ["Re: Root", "Root"]);
+}
+
+#[test]
+fn completing_a_conversation_that_is_not_stored_is_refused() {
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    let (engine, _events, _account) = synced(&fx, manual_sync(50));
+    let missing = fluxmail_proto::ThreadId::new(9_999);
+    let refused = engine
+        .execute(Command::FetchThread { thread: missing })
+        .unwrap_err();
+    assert_eq!(Failure::from(refused).kind, FailureKind::NotFound);
+}

@@ -326,6 +326,39 @@ impl JmapSession {
         Ok(listing.items)
     }
 
+    /// Every email of thread `id`, in whatever mailboxes: `Thread/get` names
+    /// them, `Email/get` reads them by back reference, in one request.
+    pub(crate) fn thread(&mut self, id: &str) -> Result<Vec<RemoteItem>, RemoteError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ThreadDoc {
+            #[serde(default)]
+            email_ids: Vec<String>,
+        }
+        let account = self.account();
+        let mut batch = Batch::new();
+        let threads = batch.call("Thread/get", &account, json!({ "ids": [id] }));
+        let emails = batch.call(
+            "Email/get",
+            &account,
+            json!({
+                "#ids": threads.reference("/list/*/emailIds"),
+                "properties": LIST_PROPERTIES,
+            }),
+        );
+        let reply = self.run(&batch)?;
+        let found: GetResult<ThreadDoc> = reply.require(&threads)?;
+        let ids = || {
+            found
+                .list
+                .iter()
+                .flat_map(|thread| thread.email_ids.iter().cloned())
+                .collect()
+        };
+        let docs = self.get_docs(&reply, &emails, ids)?;
+        Ok(self.absorb(docs))
+    }
+
     /// When the server received email `id`; `None` when it is gone.
     fn received_at(&mut self, id: &str) -> Result<Option<i64>, RemoteError> {
         #[derive(Deserialize)]

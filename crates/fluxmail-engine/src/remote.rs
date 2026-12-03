@@ -103,6 +103,11 @@ pub trait MailSession: Send {
     /// The uids in `uids` the selected mailbox still holds, ascending.
     fn search_uids(&mut self, uids: RangeInclusive<Uid>) -> Result<Vec<Uid>, RemoteError>;
 
+    /// The uids of the messages of the selected mailbox that are one of the
+    /// messages with these `Message-ID`s (without angle brackets) or name
+    /// one in their `References` or `In-Reply-To`, ascending.
+    fn search_thread(&mut self, message_ids: &[String]) -> Result<Vec<Uid>, RemoteError>;
+
     /// The uids of the messages of the selected mailbox that match
     /// `criteria`, ascending. Text outside ASCII is sent as UTF-8; on Gmail
     /// the `text` criterion is Gmail's own search (`X-GM-RAW`).
@@ -267,16 +272,18 @@ pub trait MailSession: Send {
 
     /// Asks the server to report changes (NOTIFY, RFC 5465): in `selected`
     /// (which becomes the selected mailbox) as it happens, in each of
-    /// `others` as a status. Replaces an earlier request; a session that
-    /// uses it does not use [`idle`](Self::idle). Servers without NOTIFY
-    /// refuse it with [`RemoteErrorKind::Protocol`].
+    /// `others` as a status, and, where the server has the events, in the
+    /// folder tree (`MailboxName` and `SubscriptionChange`: a mailbox made,
+    /// deleted, renamed, subscribed or unsubscribed). Replaces an earlier
+    /// request; a session that uses it does not use [`idle`](Self::idle).
+    /// Servers without NOTIFY refuse it with [`RemoteErrorKind::Protocol`].
     fn notify(&mut self, selected: Option<&str>, others: &[String]) -> Result<(), RemoteError>;
 
     /// Waits until the server reports a change after [`notify`](Self::notify)
-    /// or `timeout` passes. Returns the server names of the mailboxes that
-    /// changed (none when the timeout passed), each once. Ended from outside
-    /// by the [`interrupter`](Self::interrupter) like an IDLE.
-    fn wait_changes(&mut self, timeout: Duration) -> Result<Vec<String>, RemoteError>;
+    /// or `timeout` passes; nothing is reported when the timeout passed.
+    /// Ended from outside by the [`interrupter`](Self::interrupter) like an
+    /// IDLE.
+    fn wait_changes(&mut self, timeout: Duration) -> Result<Notified, RemoteError>;
 
     /// Waits in IDLE (RFC 2177) on the selected mailbox until the server
     /// reports a change or `timeout` passes. Servers without IDLE refuse it
@@ -482,6 +489,23 @@ pub struct QresyncSelect {
     pub vanished: Vec<RangeInclusive<Uid>>,
     /// The messages whose flags changed since [`QresyncState::mod_seq`].
     pub changed: Vec<FlagState>,
+}
+
+/// What a wait for NOTIFY news (RFC 5465) reported.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Notified {
+    /// The server names of the mailboxes whose messages changed, each once.
+    pub mailboxes: Vec<String>,
+    /// The folder tree changed: a mailbox was made, deleted, renamed,
+    /// subscribed or unsubscribed. The mailbox list is out of date.
+    pub folders: bool,
+}
+
+impl Notified {
+    /// Whether the wait ended with nothing to report.
+    pub fn is_empty(&self) -> bool {
+        self.mailboxes.is_empty() && !self.folders
+    }
 }
 
 /// The flags and keywords of one message as the server reports them.

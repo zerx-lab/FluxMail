@@ -49,6 +49,26 @@ impl Engine {
         Ok(self.shared.lock()?.thread(id)?)
     }
 
+    /// Downloads the members of a conversation that are not stored, over
+    /// the account's server, and stores them.
+    pub(super) fn fetch_thread(&self, id: ThreadId) -> Result<(), Error> {
+        let (account, links) = {
+            let storage = self.shared.lock()?;
+            let members = storage.thread(id)?;
+            let first = members.first().ok_or(Error::ThreadNotFound(id))?;
+            let account = storage
+                .message_location(first.id)?
+                .ok_or(Error::MessageNotFound(first.id))?
+                .account;
+            let mut links = Vec::with_capacity(members.len());
+            for member in &members {
+                links.extend(storage.message_links(member.id)?);
+            }
+            (account, links)
+        };
+        self.shared.ask(account, Request::Thread { links })?.done()
+    }
+
     /// The message's content: from storage when its raw bytes are kept,
     /// else from the server through the account's worker.
     pub(super) fn message_body(&self, id: MessageId) -> Result<MessageBody, Error> {

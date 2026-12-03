@@ -8,7 +8,7 @@
 //! leaves a change the server will make anyway rather than one it never
 //! hears of.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use fluxmail_proto::{AccountId, Event, FlagChange, MailboxId, MailboxRole, MessageId};
 
@@ -19,9 +19,10 @@ use super::place::{
     Needs, Placed, announce_mailboxes, by_account, by_mailbox, ensure_rights, place, placement_of,
     role_mailbox, upsert,
 };
+use super::transfer::import_target;
 use crate::driver::Placement;
 use crate::ops::{self, Copied, Op, Origin};
-use crate::shared::{Locked, Shared};
+use crate::shared::{Ctx, Locked, Shared};
 use crate::{Error, Storage};
 
 /// The keywords that mark a message as junk and as not junk.
@@ -29,45 +30,40 @@ pub(super) const JUNK: &str = "$Junk";
 pub(super) const NOT_JUNK: &str = "$NotJunk";
 
 impl Engine {
-    /// Moves the messages to the mailbox `to` of their account.
+    /// Moves the messages to the mailbox `to`, which can be of another
+    /// account (see [`Engine::carry_over`]).
     pub(super) fn move_messages(
         &self,
         messages: Vec<MessageId>,
         to: MailboxId,
     ) -> Result<(), Error> {
+        let (own, foreign) = self.split_by_account(messages, to, true)?;
+        self.carry_over(foreign, to, true)?;
         let mut storage = self.shared.lock()?;
-        let placed = place(&*storage, messages)?;
+        let placed = place(&*storage, own)?;
         self.move_placed(&mut storage, placed, to, &FlagChange::default())
     }
 
-    /// Copies the messages into the mailbox `to` of their account.
+    /// Copies the messages into the mailbox `to`, which can be of another
+    /// account (see [`Engine::carry_over`]).
     pub(super) fn copy_messages(
         &self,
         messages: Vec<MessageId>,
         to: MailboxId,
     ) -> Result<(), Error> {
+        let (own, foreign) = self.split_by_account(messages, to, false)?;
+        self.carry_over(foreign, to, false)?;
         let mut storage = self.shared.lock()?;
-        let placed = place(&*storage, messages)?;
+        let placed = place(&*storage, own)?;
         let account = target_account(&*storage, to)?;
-        let mut copying = Vec::new();
-        for message in placed {
-            if message.location.account != account {
-                return Err(Error::CrossAccount);
-            }
-            if message.location.mailbox != to {
-                copying.push(message);
-            }
-        }
+        let copying: Vec<Placed> = placed
+            .into_iter()
+            .filter(|message| message.location.mailbox != to)
+            .collect();
         if copying.is_empty() {
             return Ok(());
         }
-        ensure_rights(
-            &*storage,
-            copying.iter().map(|message| message.location.mailbox),
-            Needs::Read,
-        )?;
-        ensure_rights(&*storage, [to], Needs::Insert)?;
-        ensure_settled(&*storage, account, &copying)?;
+        vet(&*storage, copying.iter(), to, false)?;
         let placement = placement_of(&*storage, account)?;
         let origins: HashMap<MessageId, Origin> = copying
             .iter()
@@ -102,6 +98,37 @@ impl Engine {
             self.shared.push_flags(account);
         }
         Ok(())
+    }
+
+    /// Sorts `messages` into those of the account of mailbox `to` and those
+    /// of other accounts, and refuses the whole command, before anything is
+    /// fetched, changed or queued, when the folders' rights, a queued
+    /// change or the target rule it out. `removing`: the messages leave
+    /// their folders (a move).
+    fn split_by_account(
+        &self,
+        messages: Vec<MessageId>,
+        to: MailboxId,
+        removing: bool,
+    ) -> Result<(Vec<MessageId>, Vec<MessageId>), Error> {
+        let storage = self.shared.lock()?;
+        let placed = place(&*storage, messages)?;
+        let account = target_account(&*storage, to)?;
+        let (own, foreign): (Vec<Placed>, Vec<Placed>) = placed
+            .into_iter()
+            .partition(|message| message.location.account == account);
+        if !foreign.is_empty() {
+            import_target(&*storage, to)?;
+        }
+        let leaving = own
+            .iter()
+            .chain(&foreign)
+            .filter(|message| message.location.mailbox != to);
+        vet(&*storage, leaving, to, removing)?;
+        let ids = |placed: Vec<Placed>| -> Vec<MessageId> {
+            placed.into_iter().map(|message| message.id).collect()
+        };
+        Ok((ids(own), ids(foreign)))
     }
 
     /// Queues one copy operation per mailbox the originals are in.
@@ -221,30 +248,8 @@ impl Engine {
             placed.iter().map(|message| message.location.mailbox),
             Needs::Delete,
         )?;
-        ensure_settled(&**storage, account, &placed)?;
-        let placement = placement_of(&**storage, account)?;
-        let ids: Vec<MessageId> = placed.iter().map(|message| message.id).collect();
-        let origins: Vec<Origin> = placed
-            .iter()
-            .map(|message| Origin::of(message.id, &message.location))
-            .collect();
-        let groups = by_mailbox(origins);
-        if placement != Placement::Local {
-            let now = self.shared.clock.now();
-            for items in groups.values() {
-                Op::Delete {
-                    items: items.clone(),
-                }
-                .enqueue(storage, account, now)?;
-            }
-        }
-        storage.delete_messages(&ids)?;
-        for (mailbox, items) in &groups {
-            let (total, unread) = ops::tally(items);
-            ops::shift_counts(&mut **storage, *mailbox, -total, -unread)?;
-        }
-        storage.publish(Event::MessagesRemoved { ids });
-        announce_mailboxes(storage, account)?;
+        ensure_settled(&**storage, placed.iter())?;
+        let placement = delete_placed(&self.shared, storage, account, placed)?;
         if placement != Placement::Local {
             self.shared.push_flags(account);
         }
@@ -280,25 +285,16 @@ pub(super) fn move_with(
     retag: &FlagChange,
 ) -> Result<(), Error> {
     let account = target_account(&**storage, to)?;
-    let mut moving = Vec::new();
-    for message in placed {
-        if message.location.account != account {
-            return Err(Error::CrossAccount);
-        }
-        if message.location.mailbox != to {
-            moving.push(message);
-        }
-    }
+    let moving: Vec<Placed> = placed
+        .into_iter()
+        .filter(|message| message.location.mailbox != to)
+        .collect();
     if moving.is_empty() {
         return Ok(());
     }
     // A move reads the messages, deletes them from where they were and
     // adds them to `to`.
-    let sources = || moving.iter().map(|message| message.location.mailbox);
-    ensure_rights(&**storage, sources(), Needs::Read)?;
-    ensure_rights(&**storage, sources(), Needs::Delete)?;
-    ensure_rights(&**storage, [to], Needs::Insert)?;
-    ensure_settled(&**storage, account, &moving)?;
+    vet(&**storage, moving.iter(), to, true)?;
     let placement = placement_of(&**storage, account)?;
     let rules = (!retag.add_keywords.is_empty() || !retag.remove_keywords.is_empty())
         .then(|| KeywordRules::of(&**storage, account))
@@ -360,6 +356,79 @@ pub(super) fn move_with(
     Ok(())
 }
 
+/// Deletes the originals of messages moved to another account, now that the
+/// server of the copy holds it. Each is deleted wherever it is by then,
+/// here and, queued, on its server; one that is gone already is left out.
+/// The accounts with something to send have their workers woken.
+pub(crate) fn release_sources(ctx: &Ctx<'_>, sources: &[MessageId]) -> Result<(), Error> {
+    if sources.is_empty() {
+        return Ok(());
+    }
+    let mut storage = ctx.lock()?;
+    for account in delete_sources(ctx.shared, &mut storage, sources)? {
+        ctx.shared.request_push(account);
+    }
+    Ok(())
+}
+
+/// Deletes the originals `sources` name, for good, here and on their
+/// servers (queued, unless an account keeps its folders on this device
+/// only). Returns the accounts that have something queued.
+pub(super) fn delete_sources(
+    shared: &Shared,
+    storage: &mut Locked<'_>,
+    sources: &[MessageId],
+) -> Result<Vec<AccountId>, Error> {
+    let mut placed = Vec::new();
+    for &id in sources {
+        if let Some(location) = storage.message_location(id)? {
+            placed.push(Placed { id, location });
+        }
+    }
+    let mut queued = Vec::new();
+    for (account, group) in by_account(placed) {
+        if delete_placed(shared, storage, account, group)? != Placement::Local {
+            queued.push(account);
+        }
+    }
+    Ok(queued)
+}
+
+/// Deletes `placed`, messages of `account`, for good: in storage at once,
+/// and on the server through a queued operation unless the account keeps
+/// its folders on this device only.
+fn delete_placed(
+    shared: &Shared,
+    storage: &mut Locked<'_>,
+    account: AccountId,
+    placed: Vec<Placed>,
+) -> Result<Placement, Error> {
+    let placement = placement_of(&**storage, account)?;
+    let ids: Vec<MessageId> = placed.iter().map(|message| message.id).collect();
+    let origins: Vec<Origin> = placed
+        .iter()
+        .map(|message| Origin::of(message.id, &message.location))
+        .collect();
+    let groups = by_mailbox(origins);
+    if placement != Placement::Local {
+        let now = shared.clock.now();
+        for items in groups.values() {
+            Op::Delete {
+                items: items.clone(),
+            }
+            .enqueue(storage, account, now)?;
+        }
+    }
+    storage.delete_messages(&ids)?;
+    for (mailbox, items) in &groups {
+        let (total, unread) = ops::tally(items);
+        ops::shift_counts(&mut **storage, *mailbox, -total, -unread)?;
+    }
+    storage.publish(Event::MessagesRemoved { ids });
+    announce_mailboxes(storage, account)?;
+    Ok(placement)
+}
+
 /// The account of mailbox `to`, which must be one messages can go into.
 fn target_account(storage: &dyn Storage, to: MailboxId) -> Result<AccountId, Error> {
     let target = storage.mailbox(to)?.ok_or(Error::MailboxNotFound(to))?;
@@ -369,15 +438,47 @@ fn target_account(storage: &dyn Storage, to: MailboxId) -> Result<AccountId, Err
     Ok(target.mailbox.account)
 }
 
-/// Refuses a structural change to a message that a queued operation has yet
-/// to place on the server: its place is a placeholder until then.
-fn ensure_settled(
+/// Refuses a change that the rights the server gave the account in the
+/// folders the messages leave or enter forbid, or one to a message that a
+/// queued operation has yet to place on a server or that is moving to
+/// another account. `removing`: the messages leave their folders.
+fn vet<'a>(
     storage: &dyn Storage,
-    account: AccountId,
-    placed: &[Placed],
+    placed: impl Iterator<Item = &'a Placed> + Clone,
+    to: MailboxId,
+    removing: bool,
 ) -> Result<(), Error> {
-    let busy = ops::busy(storage, account)?;
-    match placed.iter().find(|message| busy.contains(&message.id)) {
+    if placed.clone().next().is_none() {
+        return Ok(());
+    }
+    let sources = || placed.clone().map(|message| message.location.mailbox);
+    ensure_rights(storage, sources(), Needs::Read)?;
+    if removing {
+        ensure_rights(storage, sources(), Needs::Delete)?;
+    }
+    ensure_rights(storage, [to], Needs::Insert)?;
+    ensure_settled(storage, placed)
+}
+
+/// Refuses a structural change to a message that a queued operation has yet
+/// to place on the server: its place is a placeholder until then. One that
+/// is moving to another account waits for its copy likewise.
+fn ensure_settled<'a>(
+    storage: &dyn Storage,
+    placed: impl Iterator<Item = &'a Placed> + Clone,
+) -> Result<(), Error> {
+    let accounts: BTreeSet<AccountId> = placed
+        .clone()
+        .map(|message| message.location.account)
+        .collect();
+    let mut busy = ops::in_flight(storage)?;
+    for account in accounts {
+        busy.extend(ops::busy(storage, account)?);
+    }
+    match placed
+        .into_iter()
+        .find(|message| busy.contains(&message.id))
+    {
         Some(message) => Err(Error::MessageBusy(message.id)),
         None => Ok(()),
     }

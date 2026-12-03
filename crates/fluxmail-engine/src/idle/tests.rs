@@ -240,3 +240,91 @@ fn a_listener_whose_connection_fails_tries_again_after_the_retry_wait_not_the_po
         listener.join().unwrap();
     });
 }
+
+#[test]
+fn a_notify_listener_has_the_worker_sync_a_changed_folder_tree_and_then_watches_the_new_folder() {
+    let rig = Rig::new();
+    rig.fx.server.offer(|features| features.notify = true);
+    let stop = IdleStop::new();
+
+    thread::scope(|scope| {
+        let listener = scope.spawn(|| run(&rig.shared, rig.account, &rig.signals, &stop, listen));
+
+        assert_eq!(rig.next_request(), rig.inbox);
+        rig.fx
+            .server
+            .wait_for_calls("the listener to wait for news", |calls| {
+                calls.contains(&Call::WaitChanges)
+            });
+        rig.signals.mailbox_started(rig.inbox);
+
+        // A mailbox made elsewhere: the whole account is synced, folder list
+        // included, not one mailbox.
+        rig.fx.server.add_mailbox("Projects", None);
+        match rig.requests.recv_timeout(Duration::from_secs(30)) {
+            Ok(Control::Sync) => {}
+            Ok(_) => panic!("a changed folder tree asks for a full sync"),
+            Err(error) => panic!("no request: {error}"),
+        }
+
+        // The worker stores the folder. The listener then asks the server
+        // for news of it too, and has the worker look at it once: mail that
+        // came before the request reached the server is announced by nobody.
+        let projects = rig
+            .fx
+            .storage
+            .seed_mailbox(rig.account, "Projects", MailboxRole::Other, 1);
+        assert_eq!(rig.next_request(), projects);
+        assert!(rig.fx.server.calls().iter().any(|call| {
+            matches!(call, Call::Notify { others, .. }
+                if others.iter().any(|name| name == "Projects"))
+        }));
+
+        // Mail that lands there later is heard of.
+        rig.signals.mailbox_started(projects);
+        rig.fx
+            .server
+            .deliver("Projects", "for the new folder", crate::testing::unseen());
+        assert_eq!(rig.next_request(), projects);
+
+        stop.stop();
+        listener.join().unwrap();
+    });
+}
+
+#[test]
+fn a_notify_listener_whose_stored_folders_do_not_change_still_hears_of_inbox_mail() {
+    let rig = Rig::new();
+    rig.fx.server.offer(|features| features.notify = true);
+    let stop = IdleStop::new();
+
+    thread::scope(|scope| {
+        let listener = scope.spawn(|| run(&rig.shared, rig.account, &rig.signals, &stop, listen));
+
+        assert_eq!(rig.next_request(), rig.inbox);
+        rig.fx
+            .server
+            .wait_for_calls("the listener to wait for news", |calls| {
+                calls.contains(&Call::WaitChanges)
+            });
+
+        // The worker (this test) stores no new folder: the looks for one end
+        // without a change, and the inbox is still watched.
+        rig.fx.server.add_mailbox("Projects", None);
+        match rig.requests.recv_timeout(Duration::from_secs(30)) {
+            Ok(Control::Sync) => {}
+            Ok(_) => panic!("a changed folder tree asks for a full sync"),
+            Err(error) => panic!("no request: {error}"),
+        }
+        // Mail of the inbox is still heard of after the looks for a new
+        // folder have run their course.
+        rig.signals.mailbox_started(rig.inbox);
+        rig.fx
+            .server
+            .deliver("INBOX", "news", crate::testing::unseen());
+        assert_eq!(rig.next_request(), rig.inbox);
+
+        stop.stop();
+        listener.join().unwrap();
+    });
+}

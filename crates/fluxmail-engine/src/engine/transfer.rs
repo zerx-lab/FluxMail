@@ -10,6 +10,8 @@
 
 #[cfg(test)]
 mod acceptance;
+#[cfg(test)]
+mod cross;
 mod mbox;
 #[cfg(test)]
 mod tests;
@@ -19,11 +21,12 @@ use std::collections::HashMap;
 use fluxmail_proto::{AccountId, Bytes, Event, MailboxId, MessageFlags, MessageFormat, MessageId};
 
 use super::Engine;
+use super::moves::delete_sources;
 use super::place::{announce_mailboxes, placement_of};
 use crate::driver::{self, Placement};
-use crate::ops::{self, Op};
+use crate::ops::{self, Op, Sourced};
 use crate::shared::Locked;
-use crate::{Error, MessageText, NewMessage, ThreadLinks, parse};
+use crate::{Error, MessageText, NewMessage, Storage, ThreadLinks, parse};
 
 /// The largest message an import accepts. A server's own limit is checked
 /// when the message is sent to it.
@@ -36,10 +39,12 @@ const CHUNK_MESSAGES: usize = 20;
 /// chunk is full (the message that fills it is in it).
 const CHUNK_BYTES: usize = 32 * 1024 * 1024;
 
-/// A message to store and its text, as search keeps it.
+/// A message to store and its text, as search keeps it. A copy of a message
+/// moved from another account names that original.
 struct Prepared {
     message: NewMessage,
     text: MessageText,
+    source: Option<MessageId>,
 }
 
 impl Engine {
@@ -81,19 +86,7 @@ impl Engine {
         format: MessageFormat,
         data: &[u8],
     ) -> Result<(), Error> {
-        let (account, placement) = {
-            let storage = self.shared.lock()?;
-            let target = storage
-                .mailbox(mailbox)?
-                .ok_or(Error::MailboxNotFound(mailbox))?;
-            let placement = placement_of(&*storage, target.mailbox.account)?;
-            // A POP3 account's inbox is the maildrop: it holds what the
-            // server delivered.
-            if !target.mailbox.selectable || (placement == Placement::Local && !target.local) {
-                return Err(Error::MailboxUnusable(mailbox));
-            }
-            (target.mailbox.account, placement)
-        };
+        let (account, placement) = import_target(&*self.shared.lock()?, mailbox)?;
         let files = match format {
             MessageFormat::Mbox => mbox::read(data)?,
             MessageFormat::Eml => vec![mbox::read_eml(data)?],
@@ -155,7 +148,10 @@ impl Engine {
     }
 
     /// Stores `chunk` in `mailbox` and, when a server is to hear of it,
-    /// queues it.
+    /// queues it. Returns the originals of the copies that no server has to
+    /// hear of: those are final here, so their originals go at once. (The
+    /// originals of the others go when their server holds the copy, see
+    /// [`Op::Append`].)
     fn store_chunk(
         &self,
         storage: &mut Locked<'_>,
@@ -163,11 +159,15 @@ impl Engine {
         mailbox: MailboxId,
         pending: bool,
         chunk: Vec<Prepared>,
-    ) -> Result<(), Error> {
-        let (messages, texts): (Vec<NewMessage>, Vec<MessageText>) = chunk
-            .into_iter()
-            .map(|prepared| (prepared.message, prepared.text))
-            .unzip();
+    ) -> Result<Vec<MessageId>, Error> {
+        let mut messages = Vec::with_capacity(chunk.len());
+        let mut texts = Vec::with_capacity(chunk.len());
+        let mut originals = Vec::with_capacity(chunk.len());
+        for prepared in chunk {
+            messages.push(prepared.message);
+            texts.push(prepared.text);
+            originals.push(prepared.source);
+        }
         let mut inserted = storage.insert_messages(mailbox, messages)?;
         for (summary, text) in inserted.added.iter_mut().zip(&texts) {
             if let Some(updated) = storage.set_message_text(summary.id, text)? {
@@ -175,14 +175,34 @@ impl Engine {
             }
         }
         let ids: Vec<MessageId> = inserted.added.iter().map(|summary| summary.id).collect();
+        let sourced: Vec<Sourced> = inserted
+            .added
+            .iter()
+            .zip(originals)
+            .filter_map(|(summary, source)| {
+                source.map(|source| Sourced {
+                    copy: summary.id,
+                    source,
+                })
+            })
+            .collect();
+        let (queued, settled) = if pending {
+            (sourced, Vec::new())
+        } else {
+            (
+                Vec::new(),
+                sourced.into_iter().map(|sourced| sourced.source).collect(),
+            )
+        };
         if pending && !ids.is_empty() {
             let now = self.shared.clock.now();
-            let queued = Op::Append {
+            let enqueued = Op::Append {
                 mailbox,
                 items: ids.clone(),
+                sources: queued,
             }
             .enqueue(storage, account, now);
-            if let Err(error) = queued {
+            if let Err(error) = enqueued {
                 // The server never hears of these: forget them.
                 if let Err(undo) = storage.delete_messages(&ids) {
                     log::warn!("cannot take back the messages of a refused import: {undo}");
@@ -205,7 +225,96 @@ impl Engine {
         if !inserted.added.is_empty() {
             storage.publish(Event::MessagesUpserted(inserted.added));
         }
-        Ok(())
+        Ok(settled)
+    }
+
+    /// Stores copies of `messages`, which are of other accounts than the
+    /// one of mailbox `to`, in `to`, with their flags, and returns once
+    /// they are stored here. A message whose bytes are not kept is fetched
+    /// from its server first, without holding the storage lock. A move
+    /// (`removing`) deletes each original once the copy is on the target's
+    /// server: at once when the target keeps its folders on this device
+    /// only, else when the target's worker has stored it there; a copy the
+    /// server refuses is forgotten and its original stays.
+    pub(super) fn carry_over(
+        &self,
+        messages: Vec<MessageId>,
+        to: MailboxId,
+        removing: bool,
+    ) -> Result<(), Error> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let (account, placement) = import_target(&*self.shared.lock()?, to)?;
+        let pending = placement != Placement::Local;
+        let carried = self.carry_chunks(account, to, pending, messages, removing);
+        let mut storage = self.shared.lock()?;
+        // Announce what was stored even when a chunk failed midway.
+        let announced = announce_mailboxes(&mut storage, account);
+        if pending {
+            self.shared.push_flags(account);
+        }
+        carried.and(announced)
+    }
+
+    /// Stores the copies in chunks, as [`store_files`](Self::store_files)
+    /// does.
+    fn carry_chunks(
+        &self,
+        account: AccountId,
+        to: MailboxId,
+        pending: bool,
+        messages: Vec<MessageId>,
+        removing: bool,
+    ) -> Result<(), Error> {
+        let mut rest = messages.into_iter();
+        loop {
+            let mut chunk = Vec::new();
+            let mut bytes = 0_usize;
+            while chunk.len() < CHUNK_MESSAGES && bytes < CHUNK_BYTES {
+                let Some(id) = rest.next() else {
+                    break;
+                };
+                let prepared = self.carried(id, pending, removing)?;
+                bytes = bytes
+                    .saturating_add(usize::try_from(prepared.message.size).unwrap_or(usize::MAX));
+                chunk.push(prepared);
+            }
+            if chunk.is_empty() {
+                return Ok(());
+            }
+            let mut storage = self.shared.lock()?;
+            let settled = self.store_chunk(&mut storage, account, to, pending, chunk)?;
+            if !settled.is_empty() {
+                for source in delete_sources(&self.shared, &mut storage, &settled)? {
+                    self.shared.push_flags(source);
+                }
+            }
+        }
+    }
+
+    /// The message `id`, of another account, as a message to store: its
+    /// bytes, and its flags and date as its account lists them.
+    fn carried(&self, id: MessageId, pending: bool, removing: bool) -> Result<Prepared, Error> {
+        let raw = self.message_source(id)?.raw.0;
+        let size = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+        if size > MAX_IMPORT_MESSAGE {
+            return Err(Error::TooLarge {
+                size,
+                limit: MAX_IMPORT_MESSAGE,
+            });
+        }
+        let summary = self
+            .shared
+            .lock()?
+            .summaries(&[id])?
+            .into_iter()
+            .next()
+            .ok_or(Error::MessageNotFound(id))?;
+        let mut prepared = prepare(raw, summary.flags, summary.date, pending);
+        prepared.message.date = summary.date;
+        prepared.source = removing.then_some(id);
+        Ok(prepared)
     }
 }
 
@@ -236,5 +345,24 @@ fn prepare(raw: Vec<u8>, flags: MessageFlags, now: i64, pending: bool) -> Prepar
             ..NewMessage::default()
         },
         text,
+        source: None,
     }
+}
+
+/// The account of mailbox `mailbox` and how its server takes messages put
+/// into it, when it takes any.
+pub(super) fn import_target(
+    storage: &dyn Storage,
+    mailbox: MailboxId,
+) -> Result<(AccountId, Placement), Error> {
+    let target = storage
+        .mailbox(mailbox)?
+        .ok_or(Error::MailboxNotFound(mailbox))?;
+    let placement = placement_of(storage, target.mailbox.account)?;
+    // A POP3 account's inbox is the maildrop: it holds what the server
+    // delivered.
+    if !target.mailbox.selectable || (placement == Placement::Local && !target.local) {
+        return Err(Error::MailboxUnusable(mailbox));
+    }
+    Ok((target.mailbox.account, placement))
 }

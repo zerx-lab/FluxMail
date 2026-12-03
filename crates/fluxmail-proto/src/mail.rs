@@ -322,12 +322,16 @@ pub enum UnsubscribeMethod {
     /// signature covers it: the command completes it without a browser.
     OneClick,
     /// The command mails the list's address. `address` is the first
-    /// recipient of the `mailto:` link, decoded; `subject` and `body` are
-    /// its parameters (the command also honors `cc`).
+    /// recipient of the `mailto:` link, decoded; `subject`, `body` and `cc`
+    /// are its parameters (RFC 6068), decoded: the command's mail carries
+    /// them, and no other header field of the link.
     Mailto {
         address: String,
         subject: Option<String>,
         body: Option<String>,
+        /// The addresses of its `cc` parameters, which get a copy.
+        #[serde(default)]
+        cc: Vec<String>,
     },
     /// The list offers a page only: the client opens `url` (`https`, else
     /// `http`) in a browser; the command refuses.
