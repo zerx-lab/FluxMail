@@ -134,6 +134,16 @@ pub trait Crypto: Send + Sync {
     /// key can encrypt.
     fn autocrypt_parse(&self, header: &str) -> Result<AutocryptHeader, CryptoError>;
 
+    /// Reads the OpenPGP public keys in `data` (armored or binary, one or
+    /// several) that a Web Key Directory or a keyserver served for
+    /// `address`, and keeps those the engine may offer for it: a user id
+    /// naming `address` with a valid self-signature, and a key that is
+    /// neither revoked nor expired and can encrypt. The answer comes from a
+    /// stranger, so each key is cut down to the user ids that name
+    /// `address`, and secret keys are ignored. Empty when no key qualifies;
+    /// [`CryptoError::Malformed`] when `data` holds no OpenPGP public key.
+    fn discovered_keys(&self, data: &[u8], address: &str) -> Result<Vec<KeyMaterial>, CryptoError>;
+
     /// A public key as it is shared: the armored OpenPGP key, or the PEM of
     /// an S/MIME certificate and its chain.
     fn export(&self, scheme: CryptoScheme, public: &[u8]) -> Result<String, CryptoError>;

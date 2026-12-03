@@ -50,6 +50,19 @@ gpg --armor --export expired@example.com > expired.pub.asc
 gpg --armor --export-secret-keys expired@example.com > expired.sec.asc
 gpg --armor --export revoked@example.com > revoked.pub.asc
 
+# Key discovery: multi has three user ids (two of them for other addresses,
+# one written with capitals) and an encryption subkey; signonly has no key
+# that can encrypt.
+gpg --passphrase '' --quick-generate-key "Multi Example <multi@example.com>" ed25519 cert,sign never
+MULTI=$(gpg --list-keys --with-colons multi@example.com | awk -F: '/^fpr/ {print $10; exit}')
+gpg --passphrase '' --quick-add-key "$MULTI" cv25519 encr never
+gpg --passphrase '' --quick-add-uid "$MULTI" "Multi Work <multi@work.example.net>"
+gpg --passphrase '' --quick-add-uid "$MULTI" "Multi <Other@Elsewhere.Test>"
+gpg --passphrase '' --quick-generate-key "Signer Example <signer@example.com>" ed25519 cert,sign never
+echo "$MULTI" > multi.fpr
+gpg --armor --export multi@example.com > multi.pub.asc
+gpg --armor --export signer@example.com > signonly.pub.asc
+
 # The Autocrypt keydata of alice: the minimal binary key, base64.
 gpg --export --export-options export-minimal alice@example.com | base64 | tr -d '\n' > alice.autocrypt.keydata
 

@@ -15,11 +15,12 @@ pub trait ListVerifier: Send + Sync {
     fn permits_one_click(&self, raw: &[u8]) -> Result<bool, RemoteError>;
 }
 
-/// Fetches what a certificate points to: an issuer certificate, an OCSP
-/// response, a revocation list. The URLs come from certificates a stranger
-/// may have made, so an implementation must not let them reach into the
-/// person's own network, and must bound the size and the time of an
-/// answer.
+/// Fetches what a certificate points to (an issuer certificate, an OCSP
+/// response, a revocation list) and the OpenPGP keys a Web Key Directory or
+/// a keyserver serves for an address. The URLs come from certificates a
+/// stranger may have made, or from addresses in received mail, so an
+/// implementation must not let them reach into the person's own network, and
+/// must bound the size and the time of an answer.
 pub trait CertificateFetcher: Send + Sync {
     /// The body at `url`, for an `http` or `https` URL.
     fn get(&self, url: &str) -> Result<Vec<u8>, RemoteError>;

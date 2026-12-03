@@ -1,3 +1,5 @@
+mod discovery;
+
 use super::{CryptoError, KeyLookup, KeyMaterial, KeyQuery, Lookup, Protect, Unprotected, render_outgoing};
 use crate::compose::Outgoing;
 use crate::testing::{Fixture, manual_sync, person};
@@ -190,6 +192,31 @@ impl Crypto for CryptoBox {
             entity: decrypted.then(|| CLEAR.to_vec()),
             learned: None,
         }))
+    }
+
+    /// What a directory serves is lines written `key:FINGERPRINT:ADDRESS,ADDRESS`,
+    /// one OpenPGP key each, with a user id per address. Like the real
+    /// reader, this one keeps the keys that name `address`, cut down to it.
+    fn discovered_keys(&self, data: &[u8], address: &str) -> Result<Vec<KeyMaterial>, CryptoError> {
+        let keys: Vec<(&str, Vec<&str>)> = std::str::from_utf8(data)
+            .map_err(|_| CryptoError::Malformed("no OpenPGP public key found".into()))?
+            .lines()
+            .filter_map(|line| line.strip_prefix("key:")?.split_once(':'))
+            .map(|(fingerprint, addresses)| (fingerprint, addresses.split(',').collect()))
+            .collect();
+        if keys.is_empty() {
+            return Err(CryptoError::Malformed("no OpenPGP public key found".into()));
+        }
+        Ok(keys
+            .into_iter()
+            .filter(|(_, addresses)| addresses.contains(&address))
+            .map(|(fingerprint, _)| {
+                let mut found = key(address, CryptoScheme::OpenPgp, false);
+                found.fingerprint = fingerprint.to_owned();
+                found.names = vec![format!("<{address}>")];
+                found
+            })
+            .collect())
     }
 
     fn autocrypt_header(&self, address: &str, _: &[u8], _: bool) -> Result<String, CryptoError> {

@@ -105,19 +105,39 @@ impl Engine {
         Ok(code)
     }
 
+    /// The OpenPGP keys the address's Web Key Directory or the keyserver
+    /// serves for it, found now and not stored.
     pub(super) fn discover_keys(
         &self,
-        _address: &EmailAddress,
+        address: &EmailAddress,
     ) -> Result<Vec<DiscoveredKey>, Error> {
-        Err(CryptoError::Unsupported("key discovery (WKD, keyserver)".into()).into())
+        let found = discovery::lookup(&self.shared, address)?;
+        let storage = self.shared.lock()?;
+        found
+            .into_iter()
+            .map(|found| {
+                let held = storage
+                    .key_by_fingerprint(CryptoScheme::OpenPgp, &found.key.fingerprint)?
+                    .is_some();
+                Ok(DiscoveredKey {
+                    fingerprint: found.key.fingerprint,
+                    addresses: found.key.addresses,
+                    names: found.key.names,
+                    created: found.key.created,
+                    expires: found.key.expires,
+                    origin: found.origin,
+                    held,
+                })
+            })
+            .collect()
     }
 
     pub(super) fn import_discovered_key(
         &self,
-        _address: &EmailAddress,
-        _fingerprint: &str,
+        address: &EmailAddress,
+        fingerprint: &str,
     ) -> Result<(), Error> {
-        Err(CryptoError::Unsupported("importing a discovered key".into()).into())
+        discovery::import(self, address, fingerprint)
     }
 
     pub(super) fn encryption_recommendation(
@@ -1116,6 +1136,8 @@ impl KeyLookup for Lookup<'_> {
 fn lookup_error(error: impl std::fmt::Display) -> CryptoError {
     CryptoError::Lookup(error.to_string())
 }
+
+mod discovery;
 
 #[cfg(test)]
 mod tests;

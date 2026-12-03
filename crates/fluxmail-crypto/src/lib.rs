@@ -202,6 +202,10 @@ impl Crypto for Cryptography {
         pgp::autocrypt::parse(header, self.clock.now())
     }
 
+    fn discovered_keys(&self, data: &[u8], address: &str) -> Result<Vec<KeyMaterial>, CryptoError> {
+        pgp::keys::discovered(data, address, self.clock.now())
+    }
+
     fn export(&self, scheme: CryptoScheme, public: &[u8]) -> Result<String, CryptoError> {
         match scheme {
             CryptoScheme::OpenPgp => pgp::keys::export(public),

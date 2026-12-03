@@ -532,6 +532,70 @@ pub(crate) fn import(
     Ok(out)
 }
 
+/// The keys a Web Key Directory or a keyserver served for `address`, which
+/// the engine may offer: public keys with a valid user id naming `address`,
+/// not revoked or expired at `now`, able to encrypt. Each is cut down to the
+/// user ids naming `address`: the directory vouches for that address only,
+/// and the others must not become addresses the engine finds the key for.
+pub(crate) fn discovered(
+    data: &[u8],
+    address: &str,
+    now: i64,
+) -> Result<Vec<KeyMaterial>, CryptoError> {
+    let address = address.trim().to_lowercase();
+    let mut found = false;
+    let mut out: Vec<KeyMaterial> = Vec::new();
+    for block in blocks(data) {
+        let Block::Public(bytes) = block else {
+            continue;
+        };
+        let Ok((keys, _)) = SignedPublicKey::from_reader_many(Cursor::new(bytes)) else {
+            continue;
+        };
+        for key in keys {
+            // A key that fails to parse ends this block: what follows it
+            // cannot be told apart from its remains.
+            let Ok(key) = key else { break };
+            let Ok(key) = clean_public(key) else { continue };
+            found = true;
+            let users: Vec<SignedUser> = key
+                .details
+                .users
+                .iter()
+                .filter(|user| {
+                    user.id
+                        .as_str()
+                        .and_then(user_id_address)
+                        .is_some_and(|named| named == address)
+                })
+                .cloned()
+                .collect();
+            if users.is_empty() || encryption_target(&key, now).is_none() {
+                continue;
+            }
+            let details = SignedKeyDetails::new(
+                key.details.revocation_signatures.clone(),
+                key.details.direct_signatures.clone(),
+                users,
+                Vec::new(),
+            );
+            let cut =
+                SignedPublicKey::new(key.primary_key.clone(), details, key.public_subkeys.clone());
+            let material = material(&cut, None)?;
+            if !out
+                .iter()
+                .any(|kept| kept.fingerprint == material.fingerprint)
+            {
+                out.push(material);
+            }
+        }
+    }
+    if !found {
+        return Err(CryptoError::Malformed("no OpenPGP public key found".into()));
+    }
+    Ok(out)
+}
+
 /// Removes the passphrase protection of every secret component.
 pub(crate) fn unlock(
     mut key: SignedSecretKey,

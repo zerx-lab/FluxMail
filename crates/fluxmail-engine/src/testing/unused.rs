@@ -171,6 +171,14 @@ impl Crypto for UnusedService {
         unexpected("Crypto::unprotect")
     }
 
+    fn discovered_keys(
+        &self,
+        _data: &[u8],
+        _address: &str,
+    ) -> Result<Vec<KeyMaterial>, CryptoError> {
+        unexpected("Crypto::discovered_keys")
+    }
+
     fn autocrypt_header(
         &self,
         _address: &str,
