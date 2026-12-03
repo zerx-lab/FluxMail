@@ -33,6 +33,17 @@ const MICROSOFT_GRAPH_SCOPE: &str = "https://graph.microsoft.com/Mail.ReadWrite 
      https://graph.microsoft.com/Mail.Send \
      https://graph.microsoft.com/Mail.Send.Shared \
      https://graph.microsoft.com/MailboxSettings.ReadWrite offline_access openid email";
+/// What a Graph sign-in asks consent for: the mail scopes, then the contacts'.
+const MICROSOFT_GRAPH_SIGN_IN_SCOPE: &str = "https://graph.microsoft.com/Mail.ReadWrite \
+     https://graph.microsoft.com/Mail.ReadWrite.Shared \
+     https://graph.microsoft.com/Mail.Send \
+     https://graph.microsoft.com/Mail.Send.Shared \
+     https://graph.microsoft.com/MailboxSettings.ReadWrite offline_access openid email \
+     https://graph.microsoft.com/Contacts.ReadWrite \
+     https://graph.microsoft.com/Contacts.ReadWrite.Shared";
+const MICROSOFT_CONTACTS_SCOPE: &str = "https://graph.microsoft.com/Contacts.ReadWrite \
+     https://graph.microsoft.com/Contacts.ReadWrite.Shared offline_access";
+const GOOGLE_CONTACTS_SCOPE: &str = "https://www.googleapis.com/auth/contacts";
 
 struct TestClock(AtomicI64);
 
@@ -174,7 +185,7 @@ fn authorization_addresses_carry_each_providers_endpoint_scope_and_parameters() 
             Google,
             TokenPurpose::Mail,
             "https://accounts.google.com/o/oauth2/v2/auth",
-            "https://mail.google.com/ https://www.googleapis.com/auth/gmail.settings.basic openid email",
+            "https://mail.google.com/ https://www.googleapis.com/auth/gmail.settings.basic https://www.googleapis.com/auth/contacts openid email",
             "google-id",
             "http://127.0.0.1:",
         ),
@@ -190,7 +201,7 @@ fn authorization_addresses_carry_each_providers_endpoint_scope_and_parameters() 
             Microsoft,
             TokenPurpose::Graph,
             "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
-            MICROSOFT_GRAPH_SCOPE,
+            MICROSOFT_GRAPH_SIGN_IN_SCOPE,
             "ms-id",
             "http://localhost:",
         ),
@@ -265,7 +276,7 @@ fn the_scope_is_percent_encoded_with_spaces_as_percent_20() {
     assert!(
         pending
             .url()
-            .contains("scope=https%3A%2F%2Fmail.google.com%2F%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fgmail.settings.basic%20openid%20email&"),
+            .contains("scope=https%3A%2F%2Fmail.google.com%2F%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fgmail.settings.basic%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcontacts%20openid%20email&"),
         "{}",
         pending.url()
     );
@@ -805,6 +816,77 @@ fn refreshing_with_rotation_returns_the_new_refresh_token() {
     auth.refresh(&Microsoft, TokenPurpose::Graph, "refresh-2")
         .unwrap();
     assert_eq!(server.last().get("scope"), Some(MICROSOFT_GRAPH_SCOPE));
+}
+
+#[test]
+fn the_graph_contacts_scopes_are_consented_at_sign_in_and_only_the_contacts_token_names_them() {
+    let (server, auth) = harness();
+    // Mail refreshes never name the contacts: a grant made before they were
+    // asked for still refreshes (Entra refuses a scope it never consented to).
+    server.reply(
+        200,
+        r#"{"access_token":"graph","expires_in":3600,"refresh_token":"r2"}"#,
+    );
+    auth.refresh(&Microsoft, TokenPurpose::Graph, "r").unwrap();
+    assert_eq!(server.last().get("scope"), Some(MICROSOFT_GRAPH_SCOPE));
+    server.reply(
+        200,
+        r#"{"access_token":"contacts","expires_in":3600,"refresh_token":"r3"}"#,
+    );
+    auth.refresh(&Microsoft, TokenPurpose::GraphContacts, "r2")
+        .unwrap();
+    assert_eq!(server.last().get("scope"), Some(MICROSOFT_CONTACTS_SCOPE));
+    // The code exchange of a Graph sign-in names the mail scopes too, not
+    // the consent-only ones.
+    server.reply(
+        200,
+        &format!(
+            r#"{{"access_token":"graph-token","expires_in":"3600","refresh_token":"r","id_token":"{}"}}"#,
+            jwt(r#"{"preferred_username":"me@outlook.com"}"#)
+        ),
+    );
+    let mut begun = begin(&auth, Microsoft, TokenPurpose::Graph);
+    assert_eq!(begun.params["scope"], MICROSOFT_GRAPH_SIGN_IN_SCOPE);
+    begun
+        .pending
+        .complete(&begun.redirect(&begun.answer("c")))
+        .unwrap();
+    assert_eq!(server.last().get("scope"), Some(MICROSOFT_GRAPH_SCOPE));
+}
+
+#[test]
+fn only_microsoft_has_graph_contacts() {
+    let (server, auth) = harness();
+    for provider in [Google, Yahoo, Aol, Yandex, Fastmail] {
+        let error = auth
+            .begin(&provider, TokenPurpose::GraphContacts, None)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, AuthErrorKind::Invalid, "{error}");
+        let error = auth
+            .refresh(&provider, TokenPurpose::GraphContacts, "r")
+            .unwrap_err();
+        assert_eq!(error.kind, AuthErrorKind::Invalid, "{error}");
+    }
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn a_google_grant_without_the_contacts_scope_still_serves_mail() {
+    let (server, auth) = harness();
+    server.reply(
+        200,
+        &answer_with_scope(&format!(
+            "https://mail.google.com/ {GOOGLE_SETTINGS_SCOPE} openid"
+        )),
+    );
+    auth.refresh(&Google, TokenPurpose::Mail, "r").unwrap();
+    let mail = query_params(auth.begin(&Google, TokenPurpose::Mail, None).unwrap().url());
+    assert!(
+        mail["scope"].contains(GOOGLE_CONTACTS_SCOPE),
+        "{}",
+        mail["scope"]
+    );
 }
 
 #[test]
@@ -1673,7 +1755,7 @@ fn the_pubsub_permission_is_asked_for_only_by_the_pubsub_purpose() {
     assert_eq!(
         push["scope"],
         format!(
-            "https://mail.google.com/ {GOOGLE_SETTINGS_SCOPE} {GOOGLE_PUBSUB_SCOPE} openid email"
+            "https://mail.google.com/ {GOOGLE_SETTINGS_SCOPE} {GOOGLE_CONTACTS_SCOPE} {GOOGLE_PUBSUB_SCOPE} openid email"
         )
     );
 }
@@ -1957,6 +2039,11 @@ fn custom(device: bool, client_auth: OAuthClientAuth) -> OAuthProvider {
         scopes: ["mail", "openid", "email"].map(str::to_owned).to_vec(),
         sasl: OAuthSasl::OAuthBearer,
         client_auth,
+        registration_endpoint: None,
+        auth_methods_supported: Vec::new(),
+        initial_access_token: None,
+        private_key: None,
+        private_key_id: None,
     }))
 }
 
@@ -2253,4 +2340,326 @@ fn a_custom_provider_without_an_id_token_reads_the_address_from_its_user_info_en
     server.reply(200, r#"{"email":"me@example.org","email_verified":false}"#);
     let mut begun = begin(&auth, provider, TokenPurpose::Mail);
     assert_eq!(complete(&mut begun).unwrap().email, None);
+}
+
+// --- dynamic client registration (RFC 7591) ---
+
+/// A custom provider that has no client yet and can register one.
+fn unregistered(methods: &[&str]) -> CustomOAuth {
+    let OAuthProvider::Custom(custom) = edited(&custom(false, OAuthClientAuth::Post), |custom| {
+        custom.client_id.clear();
+        custom.client_secret = None;
+        custom.registration_endpoint = Some("https://id.example.org/register".to_owned());
+        custom.auth_methods_supported = methods.iter().map(|method| (*method).to_owned()).collect();
+    }) else {
+        panic!("not a custom provider");
+    };
+    *custom
+}
+
+fn registered_json(request: &crate::fake::Recorded) -> serde_json::Value {
+    serde_json::from_str(&request.body).unwrap()
+}
+
+#[test]
+fn a_client_is_registered_as_a_public_native_app_when_the_server_allows_it() {
+    let (server, auth) = harness();
+    server.reply(
+        201,
+        r#"{"client_id":"dyn-1","client_secret":"ignored","client_secret_expires_at":0,"token_endpoint_auth_method":"none"}"#,
+    );
+    let provider = unregistered(&["client_secret_basic", "none"]);
+    let registration = auth.register_client(&provider).unwrap();
+    assert_eq!(registration.client_id, "dyn-1");
+    // A public client keeps no secret, whatever the server sent.
+    assert_eq!(registration.client_secret, None);
+    assert_eq!(registration.secret_expires_at, None);
+
+    let request = server.last();
+    assert_eq!(
+        (request.method.as_str(), request.path.as_str()),
+        ("POST", "/register")
+    );
+    assert_eq!(request.header("content-type"), Some("application/json"));
+    assert_eq!(request.header("authorization"), None);
+    assert_eq!(
+        registered_json(&request),
+        serde_json::json!({
+            "client_name": "FluxMail",
+            "redirect_uris": ["http://127.0.0.1/", "http://[::1]/"],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+            "application_type": "native",
+            "scope": "mail openid email",
+        })
+    );
+}
+
+#[test]
+fn a_registration_asks_for_the_secret_method_the_server_lists_and_presents_the_initial_token() {
+    let (server, auth) = harness();
+    let mut provider = unregistered(&["private_key_jwt", "client_secret_post"]);
+    provider.initial_access_token = Some("iat-secret".to_owned());
+    server.reply(
+        201,
+        r#"{"client_id":"dyn-2","client_secret":"s3cret","client_secret_expires_at":1800003600}"#,
+    );
+    let registration = auth.register_client(&provider).unwrap();
+    assert_eq!(registration.client_id, "dyn-2");
+    assert_eq!(registration.client_secret.as_deref(), Some("s3cret"));
+    assert_eq!(registration.client_auth, OAuthClientAuth::Post);
+    assert_eq!(registration.secret_expires_at, Some(1_800_003_600));
+    assert!(!format!("{registration:?}").contains("s3cret"));
+
+    let request = server.last();
+    assert_eq!(request.header("authorization"), Some("Bearer iat-secret"));
+    assert_eq!(
+        registered_json(&request)["token_endpoint_auth_method"],
+        "client_secret_post"
+    );
+
+    // A server that names no method is asked for HTTP Basic, and may answer
+    // with another one: its answer decides.
+    let provider = unregistered(&[]);
+    server.reply(
+        201,
+        r#"{"client_id":"dyn-3","client_secret":"basic-secret","token_endpoint_auth_method":"client_secret_basic"}"#,
+    );
+    let registration = auth.register_client(&provider).unwrap();
+    assert_eq!(
+        registered_json(&server.last())["token_endpoint_auth_method"],
+        "client_secret_basic"
+    );
+    assert_eq!(registration.client_auth, OAuthClientAuth::Basic);
+    assert_eq!(registration.client_secret.as_deref(), Some("basic-secret"));
+}
+
+#[test]
+fn a_refused_or_unusable_registration_fails_without_a_client() {
+    let (server, auth) = harness();
+    let provider = unregistered(&["none"]);
+
+    server.reply(
+        400,
+        r#"{"error":"invalid_redirect_uri","error_description":"loopback redirects are not allowed"}"#,
+    );
+    let error = auth.register_client(&provider).unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::Invalid, "{error}");
+    assert!(error.message.contains("invalid_redirect_uri"), "{error}");
+
+    // A refused initial access token is the person's to correct too.
+    server.reply(401, r#"{"error":"invalid_token"}"#);
+    assert_eq!(
+        auth.register_client(&provider).unwrap_err().kind,
+        AuthErrorKind::Invalid
+    );
+
+    server.reply(503, "");
+    assert_eq!(
+        auth.register_client(&provider).unwrap_err().kind,
+        AuthErrorKind::Unreachable
+    );
+
+    for body in ["not json", "{}", r#"{"client_id":""}"#] {
+        server.reply(201, body);
+        assert_eq!(
+            auth.register_client(&provider).unwrap_err().kind,
+            AuthErrorKind::Invalid,
+            "{body}"
+        );
+    }
+    // A client registered for a method FluxMail cannot do is no use.
+    server.reply(
+        201,
+        r#"{"client_id":"dyn-4","token_endpoint_auth_method":"tls_client_auth"}"#,
+    );
+    assert_eq!(
+        auth.register_client(&provider).unwrap_err().kind,
+        AuthErrorKind::Invalid
+    );
+    assert_eq!(server.requests().len(), 7);
+}
+
+#[test]
+fn a_provider_that_cannot_be_registered_at_sends_nothing() {
+    let (server, auth) = harness();
+    let mut without = unregistered(&["none"]);
+    without.registration_endpoint = None;
+    let mut plain = unregistered(&["none"]);
+    plain.registration_endpoint = Some("http://id.example.org/register".to_owned());
+    for provider in [without, plain] {
+        let error = auth.register_client(&provider).unwrap_err();
+        assert_eq!(error.kind, AuthErrorKind::NotConfigured, "{error}");
+    }
+    // Only methods FluxMail cannot do (private_key_jwt needs a key it holds
+    // before the registration).
+    let error = auth
+        .register_client(&unregistered(&["private_key_jwt"]))
+        .unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::Unsupported, "{error}");
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn the_registration_endpoint_refuses_plain_http_where_it_would_carry_the_token() {
+    let plain = crate::http::Http::new(&Network::new(), true);
+    let error = plain
+        .register("http://127.0.0.1:1/register", b"{}", Some("token"))
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, AuthErrorKind::Invalid, "{error}");
+}
+
+// --- private_key_jwt client authentication (RFC 7523) ---
+
+const RSA_KEY: &str = include_str!("../testdata/rsa.pem");
+const EC_KEY: &str = include_str!("../testdata/ec.pem");
+const EC_384_KEY: &str = include_str!("../testdata/ec384.pem");
+
+fn signing(key: &str, kid: Option<&str>) -> OAuthProvider {
+    edited(&custom(true, OAuthClientAuth::PrivateKeyJwt), |custom| {
+        custom.client_secret = None;
+        custom.private_key = Some(key.to_owned());
+        custom.private_key_id = kid.map(str::to_owned);
+    })
+}
+
+/// The verified claims of the assertion in `request`: the header, the claims,
+/// after checking the signature with the public half of `key`.
+fn verified(request: &crate::fake::Recorded, key: &str) -> (serde_json::Value, serde_json::Value) {
+    use p256::ecdsa::signature::Verifier as _;
+    use p256::pkcs8::DecodePrivateKey as _;
+    use sha2::{Digest as _, Sha256};
+
+    assert_eq!(
+        request.get("client_assertion_type"),
+        Some("urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
+    );
+    assert_eq!(request.get("client_secret"), None);
+    assert_eq!(request.header("authorization"), None);
+    assert_eq!(request.get("client_id"), Some("custom-id"));
+    let assertion = request.get("client_assertion").unwrap();
+    let (signing_input, signature) = assertion.rsplit_once('.').unwrap();
+    let signature = URL_SAFE_NO_PAD.decode(signature).unwrap();
+    let (header, claims) = signing_input.split_once('.').unwrap();
+    let decode = |part: &str| -> serde_json::Value {
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(part).unwrap()).unwrap()
+    };
+    let header = decode(header);
+    if header["alg"] == "RS256" {
+        let public = rsa::RsaPrivateKey::from_pkcs8_pem(key)
+            .unwrap()
+            .to_public_key();
+        public
+            .verify(
+                rsa::Pkcs1v15Sign::new::<Sha256>(),
+                &Sha256::digest(signing_input.as_bytes()),
+                &signature,
+            )
+            .unwrap();
+    } else {
+        assert_eq!(signature.len(), 64);
+        let public = *p256::ecdsa::SigningKey::from_pkcs8_pem(key)
+            .unwrap()
+            .verifying_key();
+        public
+            .verify(
+                signing_input.as_bytes(),
+                &p256::ecdsa::Signature::from_slice(&signature).unwrap(),
+            )
+            .unwrap();
+    }
+    (header, decode(claims))
+}
+
+#[test]
+fn a_private_key_client_signs_an_assertion_for_each_token_request() {
+    for (key, alg) in [(RSA_KEY, "RS256"), (EC_KEY, "ES256")] {
+        let (server, auth) = harness();
+        let provider = signing(key, Some("key-7"));
+        server.reply(200, TOKENS);
+        let mut begun = begin(&auth, provider.clone(), TokenPurpose::Mail);
+        complete(&mut begun).unwrap();
+        let exchange = server.last();
+        assert_eq!(exchange.get("grant_type"), Some("authorization_code"));
+        let (header, claims) = verified(&exchange, key);
+        assert_eq!(header["alg"], alg);
+        assert_eq!(header["typ"], "JWT");
+        assert_eq!(header["kid"], "key-7");
+        assert_eq!(claims["iss"], "custom-id");
+        assert_eq!(claims["sub"], "custom-id");
+        // The server's token endpoint, not the address a test redirects to.
+        assert_eq!(claims["aud"], "https://id.example.org/token");
+        assert_eq!(claims["iat"], NOW);
+        assert_eq!(claims["exp"], NOW + 300);
+
+        server.reply(
+            200,
+            r#"{"access_token":"access-2","expires_in":60,"refresh_token":"refresh-2"}"#,
+        );
+        auth.refresh(&provider, TokenPurpose::Mail, "refresh-1")
+            .unwrap();
+        let refresh = server.last();
+        assert_eq!(refresh.get("grant_type"), Some("refresh_token"));
+        let (_, again) = verified(&refresh, key);
+        // Every assertion is single-use.
+        assert_ne!(again["jti"], claims["jti"]);
+        assert!(claims["jti"].as_str().unwrap().len() >= 16);
+    }
+}
+
+#[test]
+fn a_private_key_client_signs_device_and_revocation_requests_too() {
+    let (server, _clock, auth) = device_harness();
+    let provider = signing(EC_KEY, None);
+    server.reply(200, DEVICE_REPLY);
+    let mut device = auth.begin_device(&provider, TokenPurpose::Mail).unwrap();
+    let (header, _) = verified(&server.last(), EC_KEY);
+    assert_eq!(header.get("kid"), None);
+
+    server.reply(400, PENDING);
+    assert_pending(device.poll().unwrap(), 5);
+    let first = verified(&server.last(), EC_KEY).1;
+    server.reply(200, TOKENS);
+    approved(device.poll().unwrap());
+    let poll = server.last();
+    assert_eq!(poll.get("device_code"), Some("dc-secret"));
+    assert_ne!(verified(&poll, EC_KEY).1["jti"], first["jti"]);
+
+    server.reply(200, "");
+    auth.revoke(&provider, "refresh-1").unwrap();
+    let revoke = server.last();
+    assert_eq!(revoke.path, "/revoke");
+    assert_eq!(revoke.get("token"), Some("refresh-1"));
+    verified(&revoke, EC_KEY);
+}
+
+#[test]
+fn a_private_key_client_without_a_usable_key_is_not_configured() {
+    let (server, auth) = harness();
+    let broken = [
+        // No key at all, an empty one, text that is no PEM, a PKCS #1 key's
+        // label, and a curve ES256 does not name.
+        edited(&signing(RSA_KEY, None), |custom| custom.private_key = None),
+        edited(&signing(RSA_KEY, None), |custom| {
+            custom.private_key = Some("  ".to_owned());
+        }),
+        signing("not a key", None),
+        signing(
+            &RSA_KEY.replace("BEGIN PRIVATE KEY", "BEGIN RSA PRIVATE KEY"),
+            None,
+        ),
+        signing(EC_384_KEY, None),
+    ];
+    for provider in &broken {
+        let error = auth
+            .begin(provider, TokenPurpose::Mail, None)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, AuthErrorKind::NotConfigured, "{error}");
+        let error = auth.refresh(provider, TokenPurpose::Mail, "r").unwrap_err();
+        assert_eq!(error.kind, AuthErrorKind::NotConfigured, "{error}");
+    }
+    assert!(server.requests().is_empty());
 }

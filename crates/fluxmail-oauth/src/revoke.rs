@@ -26,15 +26,22 @@ pub(crate) enum Request {
 }
 
 impl Revocation {
+    /// Whether the request names the client, and so has to prove it.
+    pub(crate) fn names_client(&self) -> bool {
+        self.request != Request::Token
+    }
+
     /// The form to post to revoke `token` for `client`, and the
     /// `Authorization` header value when the client proves itself with HTTP
-    /// Basic. For [`Request::AccessToken`], `token` is an access token; for
+    /// Basic. `assertion` is the client's signed JWT, when it signs in with
+    /// one. For [`Request::AccessToken`], `token` is an access token; for
     /// the other kinds, the refresh token.
     pub(crate) fn form<'a>(
         &self,
         token: &'a str,
         client: &'a ClientConfig,
         auth: OAuthClientAuth,
+        assertion: Option<&'a str>,
     ) -> (Vec<(&'a str, &'a str)>, Option<String>) {
         let mut form = Vec::with_capacity(4);
         let mut basic = None;
@@ -43,11 +50,11 @@ impl Revocation {
             Request::Standard => {
                 form.push(("token", token));
                 form.push(("token_type_hint", "refresh_token"));
-                basic = add_client(&mut form, client, auth);
+                basic = add_client(&mut form, client, auth, assertion);
             }
             Request::AccessToken => {
                 form.push(("access_token", token));
-                basic = add_client(&mut form, client, auth);
+                basic = add_client(&mut form, client, auth, assertion);
             }
         }
         (form, basic)

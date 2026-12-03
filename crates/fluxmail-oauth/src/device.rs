@@ -12,11 +12,13 @@ use std::time::Duration;
 use fluxmail_engine::{AuthError, AuthErrorKind, Clock, DeviceCode, DevicePoll, PendingDevice};
 use fluxmail_proto::OAuthClientAuth;
 
+use crate::assertion::ClientKey;
 use crate::authorizer::{ClientConfig, add_client, grant};
 use crate::error::from_provider;
 use crate::http::{DeviceReply, Http, Polled};
 use crate::id_token;
 use crate::identity::{self, Identity};
+use crate::provider::assertion_of;
 
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
@@ -40,6 +42,9 @@ pub(crate) struct Device {
     token_url: String,
     client: ClientConfig,
     client_auth: OAuthClientAuth,
+    /// Signs the client's assertions when it proves itself with a private
+    /// key.
+    client_key: Option<Arc<ClientKey>>,
     /// Where the address of the account that signed in comes from when the
     /// token answer carries no identity token.
     identity: Identity,
@@ -53,12 +58,12 @@ impl Device {
         name: Cow<'static, str>,
         issued: DeviceReply,
         token_url: String,
-        client: (ClientConfig, OAuthClientAuth),
+        client: (ClientConfig, OAuthClientAuth, Option<Arc<ClientKey>>),
         identity: Identity,
         http: Http,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        let (client, client_auth) = client;
+        let (client, client_auth, client_key) = client;
         // A provider's interval is a minimum; never poll in a tight loop.
         let interval = Duration::from_secs(
             issued
@@ -81,6 +86,7 @@ impl Device {
             token_url,
             client,
             client_auth,
+            client_key,
             identity,
             http,
             clock,
@@ -113,7 +119,18 @@ impl PendingDevice for Device {
             ("grant_type", DEVICE_GRANT),
             ("device_code", self.device_code.as_str()),
         ];
-        let basic = add_client(&mut form, &self.client, self.client_auth);
+        let assertion = assertion_of(
+            self.client_key.as_deref(),
+            &self.client.client_id,
+            self.clock.as_ref(),
+        )
+        .map_err(|error| from_provider(&self.name, error))?;
+        let basic = add_client(
+            &mut form,
+            &self.client,
+            self.client_auth,
+            assertion.as_deref(),
+        );
         match self
             .http
             .poll_device(&self.token_url, &form, basic.as_deref())

@@ -10,10 +10,12 @@
 //! and scopes Thunderbird for Android ships agree.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
-use fluxmail_engine::{AuthError, AuthErrorKind, TokenPurpose, is_https_endpoint};
+use fluxmail_engine::{AuthError, AuthErrorKind, Clock, TokenPurpose, is_https_endpoint};
 use fluxmail_proto::{CustomOAuth, OAuthClientAuth, OAuthProvider};
 
+use crate::assertion::ClientKey;
 use crate::identity::Identity;
 use crate::redirect::encode;
 use crate::revoke::{Request, Revocation};
@@ -21,10 +23,14 @@ use crate::revoke::{Request, Revocation};
 /// Full mail access for Gmail and Google Workspace. Gmail's API requires
 /// the first scope for permanent deletion. It also covers IMAP, POP and
 /// SMTP. The second reads and changes the account's settings (filters,
-/// forwarding, auto-reply). The identity token names the account that
-/// granted access.
+/// forwarding, auto-reply). The third reads and changes the account's
+/// contacts (the People API); a grant without it, made before the app asked
+/// for it or trimmed by the person, still serves mail, and only the
+/// contacts are refused. The identity token names the account that granted
+/// access.
 const GOOGLE_SCOPE: &str = "https://mail.google.com/ \
-     https://www.googleapis.com/auth/gmail.settings.basic openid email";
+     https://www.googleapis.com/auth/gmail.settings.basic \
+     https://www.googleapis.com/auth/contacts openid email";
 
 /// What a Google grant must carry, as Google lists it in token answers
 /// (`openid` and `email` come back under other names).
@@ -37,6 +43,7 @@ const GOOGLE_REQUIRED: &[&str] = &[
 /// subscription for Gmail's push notifications needs.
 const GOOGLE_PUBSUB_SCOPE: &str = "https://mail.google.com/ \
      https://www.googleapis.com/auth/gmail.settings.basic \
+     https://www.googleapis.com/auth/contacts \
      https://www.googleapis.com/auth/pubsub openid email";
 
 /// What a Google grant for Gmail push must carry.
@@ -61,6 +68,20 @@ const MICROSOFT_GRAPH_SCOPE: &str = "https://graph.microsoft.com/Mail.ReadWrite 
      https://graph.microsoft.com/Mail.Send \
      https://graph.microsoft.com/Mail.Send.Shared \
      https://graph.microsoft.com/MailboxSettings.ReadWrite offline_access openid email";
+
+/// What a Graph sign-in asks consent for besides [`MICROSOFT_GRAPH_SCOPE`]:
+/// the contacts. Token requests for Graph mail never name them (see
+/// [`Spec::consent_scope`]), so that a grant made before FluxMail asked for
+/// them still refreshes for mail.
+const MICROSOFT_CONTACTS_CONSENT: &str = "https://graph.microsoft.com/Contacts.ReadWrite \
+     https://graph.microsoft.com/Contacts.ReadWrite.Shared";
+
+/// Microsoft Graph contacts (and the shared and delegated mailboxes'). A
+/// token of its own: Entra refuses a refresh that asks for a scope the
+/// grant never consented to, so an older grant fails here and keeps serving
+/// mail.
+const MICROSOFT_CONTACTS_SCOPE: &str = "https://graph.microsoft.com/Contacts.ReadWrite \
+     https://graph.microsoft.com/Contacts.ReadWrite.Shared offline_access";
 
 /// Yahoo and AOL mail (`mail-w` covers IMAP and SMTP; Yahoo must approve the
 /// app for it) and the identity token with the account's address, which
@@ -119,6 +140,10 @@ pub(crate) struct Spec {
     /// Whether token requests name the scope. Microsoft picks the resource an
     /// access token is for by it, and one refresh token serves several.
     pub(crate) token_scope: bool,
+    /// Scopes a sign-in asks consent for in addition to `scope`: the
+    /// authorization and device requests carry them, token requests do not.
+    /// Empty for most providers.
+    pub(crate) consent_scope: &'static str,
     /// What the `redirect_uri` of a refresh request is, for providers that
     /// insist on one (Yahoo: `oob`, there being no browser on a refresh).
     pub(crate) refresh_redirect: Option<&'static str>,
@@ -139,9 +164,33 @@ pub(crate) struct Spec {
     /// How a client with a secret proves it at the token, device and
     /// revocation endpoints.
     pub(crate) client_auth: OAuthClientAuth,
+    /// The key that signs the client's assertions; set exactly when
+    /// `client_auth` is [`OAuthClientAuth::PrivateKeyJwt`].
+    pub(crate) client_key: Option<Arc<ClientKey>>,
 }
 
 impl Spec {
+    /// The assertion that proves `client_id` to the server in a request now,
+    /// when the client signs in with a private key. Each request needs a
+    /// fresh one (the `jti` is single-use).
+    pub(crate) fn assertion(
+        &self,
+        client_id: &str,
+        clock: &dyn Clock,
+    ) -> Result<Option<String>, AuthError> {
+        assertion_of(self.client_key.as_deref(), client_id, clock)
+    }
+
+    /// The scope an authorization or device request names: `scope`, and
+    /// `consent_scope` after it.
+    pub(crate) fn sign_in_scope(&self) -> Cow<'_, str> {
+        if self.consent_scope.is_empty() {
+            Cow::Borrowed(self.scope.as_ref())
+        } else {
+            Cow::Owned(format!("{} {}", self.scope, self.consent_scope))
+        }
+    }
+
     /// The first of the required scopes that `granted` (the space-separated
     /// scopes of a token answer) lacks.
     pub(crate) fn missing_scope(&self, granted: &str) -> Option<&'static str> {
@@ -162,16 +211,24 @@ pub(crate) fn name(provider: &OAuthProvider) -> Cow<'static, str> {
         OAuthProvider::Aol => "AOL",
         OAuthProvider::Yandex => "Yandex",
         OAuthProvider::Fastmail => "Fastmail",
-        OAuthProvider::Custom(custom) => {
-            return Cow::Owned(
-                custom
-                    .issuer
-                    .as_deref()
-                    .unwrap_or(&custom.token_endpoint)
-                    .to_owned(),
-            );
-        }
+        OAuthProvider::Custom(custom) => return Cow::Owned(custom_name(custom).to_owned()),
     })
+}
+
+/// The name of a custom provider for messages: its issuer, else the address
+/// of its token endpoint.
+pub(crate) fn custom_name(custom: &CustomOAuth) -> &str {
+    custom.issuer.as_deref().unwrap_or(&custom.token_endpoint)
+}
+
+/// The assertion of `key`, if the client has one, for a request now.
+pub(crate) fn assertion_of(
+    key: Option<&ClientKey>,
+    client_id: &str,
+    clock: &dyn Clock,
+) -> Result<Option<String>, AuthError> {
+    key.map(|key| key.assertion(client_id, clock.now()))
+        .transpose()
 }
 
 /// The registry entry for `provider` and `purpose`; `tenant` is the Microsoft
@@ -187,10 +244,15 @@ pub(crate) fn spec(
             Ok(google(GOOGLE_PUBSUB_SCOPE, GOOGLE_PUBSUB_REQUIRED))
         }
         (OAuthProvider::Microsoft, TokenPurpose::Mail) => {
-            Ok(microsoft(tenant, MICROSOFT_MAIL_SCOPE))
+            Ok(microsoft(tenant, MICROSOFT_MAIL_SCOPE, ""))
         }
-        (OAuthProvider::Microsoft, TokenPurpose::Graph) => {
-            Ok(microsoft(tenant, MICROSOFT_GRAPH_SCOPE))
+        (OAuthProvider::Microsoft, TokenPurpose::Graph) => Ok(microsoft(
+            tenant,
+            MICROSOFT_GRAPH_SCOPE,
+            MICROSOFT_CONTACTS_CONSENT,
+        )),
+        (OAuthProvider::Microsoft, TokenPurpose::GraphContacts) => {
+            Ok(microsoft(tenant, MICROSOFT_CONTACTS_SCOPE, ""))
         }
         (OAuthProvider::Yahoo, TokenPurpose::Mail) => Ok(yahoo("api.login.yahoo.com")),
         (OAuthProvider::Aol, TokenPurpose::Mail) => Ok(yahoo("api.login.aol.com")),
@@ -204,6 +266,7 @@ pub(crate) fn spec(
             // the address of the loopback listener has to be the registered one.
             redirect_host: "127.0.0.1",
             token_scope: false,
+            consent_scope: "",
             refresh_redirect: None,
             required_scopes: YANDEX_REQUIRED,
             device_tokens: true,
@@ -215,6 +278,7 @@ pub(crate) fn spec(
                 request: Request::AccessToken,
             }),
             client_auth: OAuthClientAuth::Post,
+            client_key: None,
         }),
         (OAuthProvider::Fastmail, TokenPurpose::Mail) => Ok(Spec {
             authorize_url: "https://api.fastmail.com/oauth/authorize".to_owned(),
@@ -226,6 +290,7 @@ pub(crate) fn spec(
             // any loopback address stand for it.
             redirect_host: "127.0.0.1",
             token_scope: false,
+            consent_scope: "",
             refresh_redirect: None,
             required_scopes: FASTMAIL_REQUIRED,
             device_tokens: false,
@@ -237,6 +302,7 @@ pub(crate) fn spec(
                 request: Request::Standard,
             }),
             client_auth: OAuthClientAuth::Post,
+            client_key: None,
         }),
         (
             OAuthProvider::Google
@@ -245,7 +311,7 @@ pub(crate) fn spec(
             | OAuthProvider::Yandex
             | OAuthProvider::Fastmail
             | OAuthProvider::Custom(_),
-            TokenPurpose::Graph,
+            TokenPurpose::Graph | TokenPurpose::GraphContacts,
         ) => Err(AuthError::new(
             AuthErrorKind::Invalid,
             format!("{} has no Microsoft Graph access", name(provider)),
@@ -274,6 +340,7 @@ fn google(scope: &'static str, required_scopes: &'static [&'static str]) -> Spec
         // Desktop clients accept any loopback address and port.
         redirect_host: "127.0.0.1",
         token_scope: false,
+        consent_scope: "",
         refresh_redirect: None,
         required_scopes,
         device_tokens: false,
@@ -283,10 +350,11 @@ fn google(scope: &'static str, required_scopes: &'static [&'static str]) -> Spec
             request: Request::Token,
         }),
         client_auth: OAuthClientAuth::Post,
+        client_key: None,
     }
 }
 
-fn microsoft(tenant: &str, scope: &'static str) -> Spec {
+fn microsoft(tenant: &str, scope: &'static str, consent_scope: &'static str) -> Spec {
     let tenant = encode(tenant);
     Spec {
         authorize_url: format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize"),
@@ -297,6 +365,7 @@ fn microsoft(tenant: &str, scope: &'static str) -> Spec {
         // whatever the port; the portal refuses `http://127.0.0.1`.
         redirect_host: "localhost",
         token_scope: true,
+        consent_scope,
         refresh_redirect: None,
         // Entra answers a refresh that asks for a scope the grant never
         // consented to with `invalid_grant` or `interaction_required`.
@@ -307,6 +376,7 @@ fn microsoft(tenant: &str, scope: &'static str) -> Spec {
         // client: the grant lives until the person removes the app.
         revocation: None,
         client_auth: OAuthClientAuth::Post,
+        client_key: None,
     }
 }
 
@@ -319,6 +389,7 @@ fn yahoo(host: &str) -> Spec {
         authorize_params: &[],
         redirect_host: "localhost",
         token_scope: false,
+        consent_scope: "",
         refresh_redirect: Some("oob"),
         required_scopes: &[],
         device_tokens: false,
@@ -328,6 +399,7 @@ fn yahoo(host: &str) -> Spec {
             request: Request::Standard,
         }),
         client_auth: OAuthClientAuth::Post,
+        client_key: None,
     }
 }
 
@@ -372,6 +444,7 @@ fn custom_spec(provider: &OAuthProvider, custom: &CustomOAuth) -> Result<Spec, A
         authorize_params: &[],
         redirect_host: "127.0.0.1",
         token_scope: false,
+        consent_scope: "",
         refresh_redirect: None,
         required_scopes: &[],
         device_tokens: false,
@@ -386,6 +459,17 @@ fn custom_spec(provider: &OAuthProvider, custom: &CustomOAuth) -> Result<Spec, A
             }
         }),
         client_auth: custom.client_auth,
+        client_key: match custom.client_auth {
+            OAuthClientAuth::PrivateKeyJwt => Some(Arc::new(
+                ClientKey::parse(
+                    custom.private_key.as_deref(),
+                    custom.private_key_id.as_deref(),
+                    &custom.token_endpoint,
+                )
+                .map_err(|reason| not_configured(format!("{}: {reason}", name(provider))))?,
+            )),
+            OAuthClientAuth::Post | OAuthClientAuth::Basic => None,
+        },
     })
 }
 

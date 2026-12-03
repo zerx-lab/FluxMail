@@ -21,6 +21,8 @@ pub(crate) struct Recorded {
     pub(crate) headers: Vec<(String, String)>,
     /// The decoded form fields of the body.
     pub(crate) form: Vec<(String, String)>,
+    /// The body as sent, for a request that is not a form.
+    pub(crate) body: String,
 }
 
 impl Recorded {
@@ -161,6 +163,7 @@ fn serve(
             })
             .collect(),
         form: redirect::pairs(&body).collect(),
+        body,
     });
     let (status, body) = script
         .lock()

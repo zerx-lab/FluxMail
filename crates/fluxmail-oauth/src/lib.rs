@@ -16,12 +16,19 @@
 //! traded for access tokens the same way. A removed account's refresh token
 //! is revoked (RFC 7009) at the providers that have an endpoint for it.
 //!
+//! A custom provider (a server FluxMail has no entry for) without a client id
+//! is registered at the server's registration endpoint first (RFC 7591,
+//! [`register_client`](fluxmail_engine::Authorizer::register_client)); one
+//! whose client signs in with `private_key_jwt` (RFC 7523) proves itself at
+//! the token endpoint with an assertion signed by its private key.
+//!
 //! Microsoft also signs in through the device authorization grant (RFC
 //! 8628): [`begin_device`](fluxmail_engine::Authorizer::begin_device).
 //!
 //! Access tokens are for one purpose ([`TokenPurpose`](fluxmail_engine::TokenPurpose)):
 //! Microsoft issues separate ones for IMAP, POP and SMTP and for Graph.
 
+mod assertion;
 mod authorizer;
 mod device;
 mod error;
@@ -32,6 +39,7 @@ mod loopback;
 mod pkce;
 mod provider;
 mod redirect;
+mod register;
 mod revoke;
 
 #[cfg(test)]

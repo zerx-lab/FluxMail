@@ -40,6 +40,18 @@ pub(crate) struct Reply {
     pub(crate) scope: Option<String>,
 }
 
+/// What the registration endpoint returns (RFC 7591 section 3.2.1).
+pub(crate) struct Registered {
+    pub(crate) client_id: String,
+    pub(crate) client_secret: Option<String>,
+    /// The `token_endpoint_auth_method` the client was registered with, when
+    /// the answer says.
+    pub(crate) auth_method: Option<String>,
+    /// Unix seconds when the secret expires; `0` (the RFC's spelling of
+    /// "never") is kept as it came.
+    pub(crate) secret_expires_at: Option<i64>,
+}
+
 /// What the device authorization endpoint returns (RFC 8628 section 3.2).
 pub(crate) struct DeviceReply {
     /// What the polls present; never shown to the person.
@@ -136,6 +148,38 @@ impl Http {
             Some("authorization_pending") => Ok(Polled::Pending),
             Some("slow_down") => Ok(Polled::SlowDown),
             _ => Err(refusal("the token endpoint", status, &body)),
+        }
+    }
+
+    /// Posts the JSON `body`, a client's metadata, to the registration
+    /// endpoint `url` (RFC 7591 section 3.1), presenting `token` as the
+    /// initial access token when there is one.
+    pub(crate) fn register(
+        &self,
+        url: &str,
+        body: &[u8],
+        token: Option<&str>,
+    ) -> Result<Registered, AuthError> {
+        let mut request = self
+            .agent
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json");
+        if let Some(token) = token {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+        let response = request.send(body).map_err(transport)?;
+        let (status, body) = read(response)?;
+        if status.is_success() {
+            registered(&body)
+        } else {
+            // A refusal of the metadata or the token is the person's input
+            // to correct, whatever code the server gives it.
+            let mut error = refusal("the registration endpoint", status, &body);
+            if error.kind != AuthErrorKind::Unreachable {
+                error.kind = AuthErrorKind::Invalid;
+            }
+            Err(error)
         }
     }
 
@@ -331,6 +375,41 @@ fn device_reply(body: &[u8]) -> Result<DeviceReply, AuthError> {
         verification_uri,
         lifetime,
         interval: answer.interval.and_then(|seconds| seconds.get()),
+    })
+}
+
+/// The JSON object of a registration answer.
+#[derive(Deserialize)]
+struct RegisteredAnswer {
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    client_secret_expires_at: Option<Seconds>,
+    token_endpoint_auth_method: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+fn registered(body: &[u8]) -> Result<Registered, AuthError> {
+    let answer: RegisteredAnswer = serde_json::from_slice(body).map_err(|error| {
+        invalid(format!(
+            "the registration endpoint did not answer JSON: {error}"
+        ))
+    })?;
+    if let Some(code) = &answer.error {
+        return Err(from_code(code, answer.error_description.as_deref()));
+    }
+    Ok(Registered {
+        client_id: answer
+            .client_id
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| invalid("the registration answer has no client id"))?,
+        client_secret: answer.client_secret.filter(|secret| !secret.is_empty()),
+        auth_method: answer
+            .token_endpoint_auth_method
+            .filter(|method| !method.is_empty()),
+        secret_expires_at: answer
+            .client_secret_expires_at
+            .and_then(|seconds| seconds.get()),
     })
 }
 

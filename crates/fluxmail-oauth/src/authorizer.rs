@@ -13,12 +13,14 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use fluxmail_engine::{
-    AuthError, AuthErrorKind, Authorizer, Clock, Grant, Interrupt, PendingDevice, PendingGrant,
-    Refreshed, Token, TokenPurpose, is_https_endpoint, metadata_urls, parse_metadata,
+    AuthError, AuthErrorKind, Authorizer, ClientRegistration, Clock, Grant, Interrupt,
+    PendingDevice, PendingGrant, Refreshed, Token, TokenPurpose, is_https_endpoint, metadata_urls,
+    parse_metadata,
 };
 use fluxmail_net::Network;
 use fluxmail_proto::{CustomOAuth, OAuthClientAuth, OAuthProvider};
 
+use crate::assertion::ASSERTION_TYPE;
 use crate::device::Device;
 use crate::error::{from_provider, invalid};
 use crate::http::{Http, Reply};
@@ -26,7 +28,7 @@ use crate::loopback::{self, Arrival, Bind, Loopback};
 use crate::pkce::{Pkce, random_state};
 use crate::provider::{self, Spec};
 use crate::revoke::Request;
-use crate::{id_token, identity, redirect};
+use crate::{id_token, identity, redirect, register};
 
 /// The app's registration with one provider, made in the provider's
 /// developer console.
@@ -252,6 +254,21 @@ impl OAuthAuthorizer {
         provider_url
     }
 
+    /// Where a registration is posted: `url`, or in a test `/register` on the
+    /// fake server.
+    #[cfg(test)]
+    fn registration_url(&self, url: String) -> String {
+        match &self.fake {
+            Some(server) => format!("{server}/register"),
+            None => url,
+        }
+    }
+
+    #[cfg(not(test))]
+    fn registration_url(&self, url: String) -> String {
+        url
+    }
+
     /// Where a metadata document is fetched: `url`, or in a test the same
     /// path on the fake server.
     #[cfg(test)]
@@ -326,8 +343,9 @@ impl Authorizer for OAuthAuthorizer {
                 ("code_challenge", pkce.challenge.as_str()),
                 ("code_challenge_method", "S256"),
             ];
-            if !spec.scope.is_empty() {
-                params.push(("scope", spec.scope.as_ref()));
+            let scope = spec.sign_in_scope();
+            if !scope.is_empty() {
+                params.push(("scope", scope.as_ref()));
             }
             params.extend(spec.authorize_params.iter().copied());
             if let Some(device) = &device {
@@ -364,18 +382,21 @@ impl Authorizer for OAuthAuthorizer {
     ) -> Result<Refreshed, AuthError> {
         let client = self.client(provider)?;
         let spec = self.spec(provider, purpose)?;
+        let name = provider::name(provider);
+        let assertion = spec
+            .assertion(&client.client_id, self.clock.as_ref())
+            .map_err(|error| from_provider(&name, error))?;
         let mut form = vec![
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
         ];
-        let basic = add_client(&mut form, &client, spec.client_auth);
+        let basic = add_client(&mut form, &client, spec.client_auth, assertion.as_deref());
         if spec.token_scope {
             form.push(("scope", spec.scope.as_ref()));
         }
         if let Some(redirect_uri) = spec.refresh_redirect {
             form.push(("redirect_uri", redirect_uri));
         }
-        let name = provider::name(provider);
         let reply = self
             .http
             .token(&spec.token_url, &form, basic.as_deref())
@@ -413,11 +434,15 @@ impl Authorizer for OAuthAuthorizer {
         }
         let client = self.client(provider)?;
         let spec = self.spec(provider, purpose)?;
+        let assertion = spec
+            .assertion(&client.client_id, self.clock.as_ref())
+            .map_err(|error| from_provider(&name, error))?;
         let mut form = Vec::with_capacity(3);
-        if !spec.scope.is_empty() {
-            form.push(("scope", spec.scope.as_ref()));
+        let scope = spec.sign_in_scope();
+        if !scope.is_empty() {
+            form.push(("scope", scope.as_ref()));
         }
-        let basic = add_client(&mut form, &client, spec.client_auth);
+        let basic = add_client(&mut form, &client, spec.client_auth, assertion.as_deref());
         let issued = self
             .http
             .device_authorization(&self.device_url(device_url), &form, basic.as_deref())
@@ -426,7 +451,7 @@ impl Authorizer for OAuthAuthorizer {
             name,
             issued,
             spec.token_url,
-            (client.into_owned(), spec.client_auth),
+            (client.into_owned(), spec.client_auth, spec.client_key),
             spec.identity,
             self.http.clone(),
             Arc::clone(&self.clock),
@@ -451,10 +476,49 @@ impl Authorizer for OAuthAuthorizer {
         } else {
             refresh_token
         };
-        let (form, basic) = revocation.form(token, &client, spec.client_auth);
+        let assertion = if revocation.names_client() {
+            spec.assertion(&client.client_id, self.clock.as_ref())
+                .map_err(|error| from_provider(&provider::name(provider), error))?
+        } else {
+            None
+        };
+        let (form, basic) = revocation.form(token, &client, spec.client_auth, assertion.as_deref());
         self.http
             .revoke(&revocation.url, &form, basic.as_deref())
             .map_err(|error| from_provider(&provider::name(provider), error))
+    }
+
+    fn register_client(&self, provider: &CustomOAuth) -> Result<ClientRegistration, AuthError> {
+        let name = provider::custom_name(provider);
+        let url = provider
+            .registration_endpoint
+            .as_deref()
+            .filter(|url| !url.is_empty())
+            .ok_or_else(|| {
+                AuthError::new(
+                    AuthErrorKind::NotConfigured,
+                    format!("{name} has no registration endpoint: register the app at the server and enter its client id"),
+                )
+            })?;
+        // The request carries the initial access token.
+        if !is_https_endpoint(url) {
+            return Err(AuthError::new(
+                AuthErrorKind::NotConfigured,
+                format!("the registration endpoint of {name} is not an https address"),
+            ));
+        }
+        let request = register::Request::new(provider)?;
+        let registered = self
+            .http
+            .register(
+                &self.registration_url(url.to_owned()),
+                &request.body,
+                provider.initial_access_token.as_deref(),
+            )
+            .map_err(|error| from_provider(name, error))?;
+        request
+            .accept(registered)
+            .map_err(|error| from_provider(name, error))
     }
 
     fn discover(&self, issuer: &str) -> Result<CustomOAuth, AuthError> {
@@ -530,7 +594,16 @@ impl Pending {
             ("redirect_uri", self.redirect_uri.as_str()),
             ("code_verifier", self.verifier.as_str()),
         ];
-        let basic = add_client(&mut form, &self.client, self.spec.client_auth);
+        let assertion = self
+            .spec
+            .assertion(&self.client.client_id, self.clock.as_ref())
+            .map_err(|error| from_provider(&self.name, error))?;
+        let basic = add_client(
+            &mut form,
+            &self.client,
+            self.spec.client_auth,
+            assertion.as_deref(),
+        );
         if self.spec.token_scope {
             form.push(("scope", self.spec.scope.as_ref()));
         }
@@ -653,12 +726,21 @@ fn registered_uri<'a>(provider: &OAuthProvider, uri: &'a str) -> Result<&'a str,
 /// request body, which every built-in provider accepts. A client with a
 /// secret that proves itself with HTTP Basic (`auth`) is named in the
 /// returned `Authorization` header value instead; a client without a secret
-/// names itself in the body whichever `auth` says.
+/// names itself in the body whichever `auth` says. A client that signs in
+/// with a private key sends `assertion` (see [`Spec::assertion`]) and no
+/// secret.
 pub(crate) fn add_client<'a>(
     form: &mut Vec<(&'a str, &'a str)>,
     client: &'a ClientConfig,
     auth: OAuthClientAuth,
+    assertion: Option<&'a str>,
 ) -> Option<String> {
+    if let Some(assertion) = assertion {
+        form.push(("client_id", client.client_id.as_str()));
+        form.push(("client_assertion_type", ASSERTION_TYPE));
+        form.push(("client_assertion", assertion));
+        return None;
+    }
     match (&client.client_secret, auth) {
         (Some(secret), OAuthClientAuth::Basic) => {
             // Both parts are form-encoded before they are joined (section 2.3.1).
