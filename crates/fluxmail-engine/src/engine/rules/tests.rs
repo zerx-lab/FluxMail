@@ -51,6 +51,8 @@ fn away() -> Vacation {
         html: None,
         from: None,
         until: Some(1_765_152_000),
+        days: None,
+        identity: None,
     }
 }
 
@@ -566,10 +568,11 @@ fn renaming_a_script_keeps_it_active_and_announces_the_scripts() {
     assert!(matches!(taken, Error::Remote(_)), "{taken:?}");
 }
 
-// -------------------------------------------------------------- no host
+// ------------------------------------------------------------ local host
 
-#[test]
-fn an_account_nobody_runs_rules_for_reads_as_none_and_refuses_changes() {
+/// A running engine for an IMAP account with no ManageSieve server, so that
+/// the engine keeps and runs its rules.
+fn start_local() -> Harness {
     let rig = Rig::new(rig::server());
     let harness = Harness {
         events: rig.events.clone(),
@@ -578,30 +581,110 @@ fn an_account_nobody_runs_rules_for_reads_as_none_and_refuses_changes() {
         _fx: rig.fx,
     };
     harness.drain();
+    harness
+}
 
-    assert_eq!(
-        harness.rules(),
-        RuleSet {
-            host: RuleHost::Unavailable,
-            rules: Vec::new(),
-            editable: false,
-        }
-    );
-    let archive = harness.mailbox("Archive");
-    for result in [
-        harness.set_rules(vec![rule("Filing", vec![RuleAction::MoveTo(archive)])]),
-        harness.set_vacation(away()),
-        harness.vacation().map(drop),
-    ] {
-        assert_eq!(failure(result.unwrap_err()).kind, FailureKind::Unsupported);
+fn local_set(rules: Vec<Rule>) -> RuleSet {
+    RuleSet {
+        host: RuleHost::Local,
+        rules,
+        editable: true,
     }
+}
+
+#[test]
+fn an_account_without_a_rules_server_keeps_its_rules_here() {
+    let harness = start_local();
+    assert_eq!(harness.rules(), local_set(Vec::new()));
+
+    let archive = harness.mailbox("Archive");
+    let filing = rule("Filing", vec![RuleAction::MoveTo(archive)]);
+    harness.set_rules(vec![filing.clone()]).unwrap();
+    assert_eq!(
+        harness.drain(),
+        vec![harness.rules_event(vec![filing.clone()], RuleHost::Local)]
+    );
+    assert_eq!(harness.rules(), local_set(vec![filing]));
+
+    harness.set_rules(Vec::new()).unwrap();
+    assert_eq!(harness.rules(), local_set(Vec::new()));
+}
+
+#[test]
+fn local_rules_that_file_mail_where_the_account_has_no_mailbox_change_nothing() {
+    let harness = start_local();
+    let archive = harness.mailbox("Archive");
+    let kept = rule("Filing", vec![RuleAction::CopyTo(archive)]);
+    harness.set_rules(vec![kept.clone()]).unwrap();
+    harness.drain();
+
+    let nowhere = rule("Lost", vec![RuleAction::MoveTo(MailboxId::new(9_999))]);
+    let refused = harness.set_rules(vec![kept.clone(), nowhere]).unwrap_err();
+    assert_eq!(failure(refused).kind, FailureKind::InvalidInput);
+    assert_eq!(harness.rules(), local_set(vec![kept]));
+    assert!(harness.drain().is_empty());
+}
+
+#[test]
+fn the_local_automatic_reply_is_kept_and_a_changed_one_answers_everybody_again() {
+    let harness = start_local();
+    assert_eq!(harness.vacation().unwrap(), Vacation::default());
+    let mut storage = harness._fx.storage.clone();
+
+    harness.set_vacation(away()).unwrap();
+    assert_eq!(
+        harness.drain(),
+        vec![Event::VacationChanged {
+            account: harness.account,
+            vacation: away(),
+        }]
+    );
+    assert_eq!(harness.vacation().unwrap(), away());
+
+    storage
+        .record_vacation_reply(harness.account, "bob@example.org", 1_764_000_000)
+        .unwrap();
+    // The same reply again changes nothing about whom it went to.
+    harness.set_vacation(away()).unwrap();
+    assert_eq!(
+        storage
+            .vacation_reply_sent(harness.account, "bob@example.org")
+            .unwrap(),
+        Some(1_764_000_000)
+    );
+    // New words: everybody gets them.
+    let mut changed = away();
+    changed.text = "Back on Tuesday.".to_owned();
+    harness.set_vacation(changed.clone()).unwrap();
+    assert_eq!(harness.vacation().unwrap(), changed);
+    assert_eq!(
+        storage
+            .vacation_reply_sent(harness.account, "bob@example.org")
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn a_local_automatic_reply_that_cannot_work_is_refused() {
+    let harness = start_local();
+    let mut never = away();
+    never.days = Some(0);
+    let mut backwards = away();
+    backwards.from = Some(1_765_152_000);
+    backwards.until = Some(1_764_547_200);
+    for vacation in [never, backwards] {
+        let refused = harness.set_vacation(vacation).unwrap_err();
+        assert_eq!(failure(refused).kind, FailureKind::InvalidInput);
+    }
+    assert_eq!(harness.vacation().unwrap(), Vacation::default());
     assert!(harness.drain().is_empty());
 }
 
 #[test]
 fn the_host_follows_the_accounts_server() {
     let mut imap = imap_settings();
-    assert_eq!(host(&ServerSettings::Imap(imap.clone())), Host::None);
+    assert_eq!(host(&ServerSettings::Imap(imap.clone())), Host::Local);
     imap.sieve = Some(Endpoint {
         host: "sieve.example.com".to_owned(),
         port: 4190,
@@ -614,8 +697,9 @@ fn the_host_follows_the_accounts_server() {
         username: imap.username,
         auth: imap.auth,
         retention: Pop3Retention::Keep,
+        sieve: None,
     });
-    assert_eq!(host(&pop3), Host::None);
+    assert_eq!(host(&pop3), Host::Local);
     assert_eq!(host(&ServerSettings::Gmail), Host::Server);
     assert_eq!(
         host(&ServerSettings::Jmap(JmapSettings {

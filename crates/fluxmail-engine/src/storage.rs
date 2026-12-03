@@ -6,8 +6,8 @@ use fluxmail_proto::{
     Account, AccountId, CertificatePin, ComposeId, Correspondent, CryptoScheme, DkimAlgorithm,
     Identity, IdentityFields, IdentityId, KeyId, KeyInfo, KeyOrigin, Mailbox, MailboxId,
     MailboxRights, MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount,
-    OutboxId, OutboxItem, OutboxKind, OutboxState, PartId, Proxy, Scheduled, SearchCriteria,
-    SearchScope, SendUndo, ServerSettings, ThreadId, ThreadSummary,
+    OutboxId, OutboxItem, OutboxKind, OutboxState, PartId, Proxy, ReceiptPolicy, Rule, Scheduled,
+    SearchCriteria, SearchScope, SendUndo, ServerSettings, ThreadId, ThreadSummary, Vacation,
 };
 use serde::{Deserialize, Serialize};
 
@@ -780,6 +780,53 @@ pub trait Storage: Send {
 
     /// Forgets the pin of `host:port`; `Ok(false)` when there is none.
     fn delete_pin(&mut self, host: &str, port: u16) -> Result<bool, StorageError>;
+
+    // Local rules and receipts
+
+    /// The rules and automatic reply the engine runs for the account; empty
+    /// and off when none were set, and for an account that does not exist.
+    fn local_rules(&self, account: AccountId) -> Result<LocalRules, StorageError>;
+
+    /// Keeps the account's local rules, replacing the earlier ones.
+    /// `Ok(false)` when the account is gone.
+    fn set_local_rules(
+        &mut self,
+        account: AccountId,
+        rules: &LocalRules,
+    ) -> Result<bool, StorageError>;
+
+    /// When the automatic reply last went to `sender` (an address, compared
+    /// without regard to letter case), in Unix seconds.
+    fn vacation_reply_sent(
+        &self,
+        account: AccountId,
+        sender: &str,
+    ) -> Result<Option<i64>, StorageError>;
+
+    /// Records that the automatic reply went to `sender` at `at`, replacing
+    /// the earlier time. Records older than a year are forgotten.
+    fn record_vacation_reply(
+        &mut self,
+        account: AccountId,
+        sender: &str,
+        at: i64,
+    ) -> Result<(), StorageError>;
+
+    /// Forgets whom the automatic reply went to, so that everybody gets it
+    /// again.
+    fn clear_vacation_replies(&mut self, account: AccountId) -> Result<(), StorageError>;
+
+    /// What the account does with read receipts it is asked for; asking for
+    /// them (`Ask`) when none was set.
+    fn receipt_policy(&self, account: AccountId) -> Result<ReceiptPolicy, StorageError>;
+
+    /// Keeps the account's receipt policy. `Ok(false)` when the account is
+    /// gone.
+    fn set_receipt_policy(
+        &mut self,
+        account: AccountId,
+        policy: ReceiptPolicy,
+    ) -> Result<bool, StorageError>;
 }
 
 /// What [`Storage::network`] reads.
@@ -788,6 +835,14 @@ pub struct StoredNetwork {
     pub proxy: Option<Proxy>,
     pub authorities: Vec<Authority>,
     pub pins: Vec<CertificatePin>,
+}
+
+/// The rules and the automatic reply the engine runs itself for an account
+/// whose server has none ([`RuleHost::Local`](fluxmail_proto::RuleHost::Local)).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalRules {
+    pub rules: Vec<Rule>,
+    pub vacation: Vacation,
 }
 
 /// What an account's junk filter has learned, as far as judging a message

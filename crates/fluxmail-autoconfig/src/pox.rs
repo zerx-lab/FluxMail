@@ -322,6 +322,7 @@ fn settings(account: Node<'_, '_>, login: &str) -> Option<ServerSettings> {
                     auth: Auth::Password,
                     // Deleting mail from the server is the person's decision.
                     retention: Pop3Retention::Keep,
+                    sieve: None,
                 })
             } else {
                 ServerSettings::Imap(ImapSettings {

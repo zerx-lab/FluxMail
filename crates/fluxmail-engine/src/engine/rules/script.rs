@@ -1146,6 +1146,8 @@ fn vacation(command: Command) -> Option<Vacation> {
         html,
         from,
         until,
+        days: None,
+        identity: None,
     })
 }
 

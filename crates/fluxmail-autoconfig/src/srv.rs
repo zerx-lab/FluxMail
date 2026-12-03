@@ -95,6 +95,7 @@ pub(crate) fn discover(
             username,
             auth: Auth::Password,
             retention: Pop3Retention::Keep,
+            sieve: None,
         }),
     })
 }

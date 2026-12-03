@@ -8,7 +8,7 @@ use fluxmail_engine::{
     BackfillPage, Delta, Envelope, IdleOutcome, Interrupt, RemoteError, RemoteFolder, RemoteItem,
     RemoteReceipt, SearchHits, ServerIdentity, StoreFeatures, StoreSession, SubmissionStatus,
 };
-use fluxmail_proto::{MessageFlags, Quota, Report, SearchCriteria};
+use fluxmail_proto::{MessageFlags, Quota, SearchCriteria};
 
 use crate::client::JmapSession;
 
@@ -180,10 +180,6 @@ impl StoreSession for JmapSession {
 
     fn send_receipt(&mut self, receipt: &RemoteReceipt<'_>) -> Result<(), RemoteError> {
         JmapSession::send_receipt(self, receipt)
-    }
-
-    fn parse_receipt(&mut self, id: &str) -> Result<Option<Report>, RemoteError> {
-        JmapSession::parse_receipt(self, id)
     }
 
     fn server_identities(&mut self) -> Result<Vec<ServerIdentity>, RemoteError> {

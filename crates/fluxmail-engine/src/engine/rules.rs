@@ -6,10 +6,11 @@
 //! * a JMAP, Graph or Gmail account's server runs them itself; its worker
 //!   asks the server ([`Request::Rules`] and the like), folders named by the
 //!   server's ids;
-//! * an IMAP account with a ManageSieve server has one Sieve script FluxMail
-//!   writes (see [`script`]), folders named as Sieve names them;
-//! * any other account has nobody to run rules yet: they read as empty and
-//!   cannot be set.
+//! * an IMAP or POP3 account with a ManageSieve server has one Sieve script
+//!   FluxMail writes (see [`script`]), folders named as Sieve names them;
+//! * any other account has nobody to run rules: the engine keeps them and
+//!   runs them itself on this device (see [`local`]), folders named by
+//!   [`MailboxId`] directly.
 //!
 //! The rules the person sees name folders by [`MailboxId`]; the host's name
 //! for a folder is mapped to and from it through storage ([`Folders`]),
@@ -30,6 +31,7 @@ use crate::driver::{Reply, Request};
 use crate::{Error, RemoteError, RemoteErrorKind, ServerRule, SieveSession, Storage, ops};
 use script::{Refusal, SCRIPT_NAME, Script};
 
+mod local;
 mod script;
 #[cfg(test)]
 mod tests;
@@ -41,29 +43,32 @@ enum Host {
     Server,
     /// A Sieve script on the account's ManageSieve server.
     Sieve,
-    /// Nobody yet.
-    None,
+    /// The engine, on this device, for an account whose server has no
+    /// rules and no ManageSieve server (see [`local`]).
+    Local,
 }
 
 /// Picks the host for an account. Every rule and reply operation goes
-/// through here, so that a new host (rules kept by the engine for accounts
-/// whose server has none) is one more arm and one more implementation.
+/// through here, so that a new host is one more arm and one more
+/// implementation.
 fn host(settings: &ServerSettings) -> Host {
     match settings {
         ServerSettings::Jmap(_) | ServerSettings::Graph(_) | ServerSettings::Gmail => Host::Server,
-        ServerSettings::Imap(imap) if imap.sieve.is_some() => Host::Sieve,
-        ServerSettings::Imap(_) | ServerSettings::Pop3(_) => Host::None,
+        ServerSettings::Imap(_) | ServerSettings::Pop3(_) if settings.sieve().is_some() => {
+            Host::Sieve
+        }
+        ServerSettings::Imap(_) | ServerSettings::Pop3(_) => Host::Local,
     }
 }
 
 impl Engine {
-    /// The account's rules and who runs them. A server without rules, and an
-    /// account without a host, read as no rules that cannot be changed.
+    /// The account's rules and who runs them. A server without rules reads
+    /// as no rules that cannot be changed.
     pub(super) fn rules(&self, account: AccountId) -> Result<RuleSet, Error> {
         match self.rule_host(account)? {
             Host::Server => self.server_rules(account),
             Host::Sieve => self.sieve_rules(account),
-            Host::None => Ok(none_yet()),
+            Host::Local => self.local_rule_set(account),
         }
     }
 
@@ -73,7 +78,7 @@ impl Engine {
         match self.rule_host(account)? {
             Host::Server => self.set_server_rules(account, rules),
             Host::Sieve => self.set_sieve_rules(account, rules),
-            Host::None => Err(no_host()),
+            Host::Local => self.set_local_rules(account, rules),
         }
     }
 
@@ -81,7 +86,7 @@ impl Engine {
         match self.rule_host(account)? {
             Host::Server => self.shared.ask(account, Request::Vacation)?.vacation(),
             Host::Sieve => self.sieve_vacation(account),
-            Host::None => Err(no_host()),
+            Host::Local => self.local_vacation(account),
         }
     }
 
@@ -98,7 +103,7 @@ impl Engine {
                 Ok(())
             }
             Host::Sieve => self.set_sieve_vacation(account, vacation),
-            Host::None => Err(no_host()),
+            Host::Local => self.set_local_vacation(account, vacation),
         }
     }
 
@@ -370,10 +375,6 @@ fn none_yet() -> RuleSet {
 
 fn unsupported(message: &str) -> Error {
     RemoteError::new(RemoteErrorKind::Unsupported, message).into()
-}
-
-fn no_host() -> Error {
-    unsupported("the account's server runs no filter rules and no ManageSieve server is set for it")
 }
 
 fn foreign() -> Error {

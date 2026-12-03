@@ -10,16 +10,16 @@ use fluxmail_proto::{
     Account, AccountId, CertificatePin, Correspondent, CryptoScheme, Identity, IdentityFields,
     IdentityId, KeyId, KeyInfo, Mailbox, MailboxId, MailboxRole, MessageFlags, MessageId,
     MessageScope, MessageSummary, NewAccount, OutboxId, OutboxItem, OutboxState, PartId, Proxy,
-    SearchCriteria, SearchScope, ServerSettings, ThreadId, ThreadSummary,
+    ReceiptPolicy, SearchCriteria, SearchScope, ServerSettings, ThreadId, ThreadSummary,
 };
 
 use super::locked;
 use crate::{
     Authority, AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, JunkModel,
-    JunkTraining, MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced,
-    MessageLocation, MessageRef, MessageText, NewKey, NewMessage, NewOutbox, ObjectRef, OpId,
-    OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Storage, StorageError,
-    StoredMailbox, StoredNetwork, ThreadLinks, TokenCounts, Uid,
+    JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate,
+    MailboxesReplaced, MessageLocation, MessageRef, MessageText, NewKey, NewMessage, NewOutbox,
+    ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Storage,
+    StorageError, StoredMailbox, StoredNetwork, ThreadLinks, TokenCounts, Uid,
 };
 
 #[derive(Clone, Default)]
@@ -41,6 +41,9 @@ struct StorageData {
     uidls: HashMap<AccountId, HashMap<String, i64>>,
     ops: Vec<QueuedOp>,
     junk: HashMap<AccountId, JunkRow>,
+    local_rules: HashMap<AccountId, LocalRules>,
+    vacation_replies: HashMap<(AccountId, String), i64>,
+    receipt_policies: HashMap<AccountId, ReceiptPolicy>,
     last_account: i64,
     last_mailbox: i64,
     last_message: i64,
@@ -626,6 +629,9 @@ impl Storage for MemoryStorage {
         data.peers.retain(|peer| peer.account != id);
         data.uidls.remove(&id);
         data.junk.remove(&id);
+        data.local_rules.remove(&id);
+        data.vacation_replies.retain(|(owner, _), _| *owner != id);
+        data.receipt_policies.remove(&id);
         data.ops.retain(|op| op.account != id);
         let dropped: Vec<KeyId> = data
             .keys
@@ -2697,6 +2703,84 @@ impl Storage for MemoryStorage {
             data.writes += 1;
         }
         Ok(removed)
+    }
+
+    fn local_rules(&self, account: AccountId) -> Result<LocalRules, StorageError> {
+        Ok(locked(&self.0)
+            .local_rules
+            .get(&account)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn set_local_rules(
+        &mut self,
+        account: AccountId,
+        rules: &LocalRules,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        if !data.account_exists(account) {
+            return Ok(false);
+        }
+        data.local_rules.insert(account, rules.clone());
+        data.writes += 1;
+        Ok(true)
+    }
+
+    fn vacation_reply_sent(
+        &self,
+        account: AccountId,
+        sender: &str,
+    ) -> Result<Option<i64>, StorageError> {
+        Ok(locked(&self.0)
+            .vacation_replies
+            .get(&(account, sender.to_lowercase()))
+            .copied())
+    }
+
+    fn record_vacation_reply(
+        &mut self,
+        account: AccountId,
+        sender: &str,
+        at: i64,
+    ) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        data.vacation_replies
+            .retain(|(owner, _), sent| *owner != account || *sent >= at.saturating_sub(31_536_000));
+        data.vacation_replies
+            .insert((account, sender.to_lowercase()), at);
+        data.writes += 1;
+        Ok(())
+    }
+
+    fn clear_vacation_replies(&mut self, account: AccountId) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        data.vacation_replies
+            .retain(|(owner, _), _| *owner != account);
+        data.writes += 1;
+        Ok(())
+    }
+
+    fn receipt_policy(&self, account: AccountId) -> Result<ReceiptPolicy, StorageError> {
+        Ok(locked(&self.0)
+            .receipt_policies
+            .get(&account)
+            .copied()
+            .unwrap_or_default())
+    }
+
+    fn set_receipt_policy(
+        &mut self,
+        account: AccountId,
+        policy: ReceiptPolicy,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        if !data.account_exists(account) {
+            return Ok(false);
+        }
+        data.receipt_policies.insert(account, policy);
+        data.writes += 1;
+        Ok(true)
     }
 }
 

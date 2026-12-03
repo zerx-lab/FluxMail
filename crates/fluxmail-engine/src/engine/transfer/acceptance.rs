@@ -454,6 +454,7 @@ fn a_pop3_account_keeps_an_import_in_its_local_folder_and_refuses_one_into_its_i
                 username: imap.username,
                 auth: Auth::Password,
                 retention: Pop3Retention::Keep,
+                sieve: None,
             }),
             secret: Some(PASSWORD.to_owned()),
         })

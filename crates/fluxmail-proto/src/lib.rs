@@ -52,6 +52,7 @@ mod rules;
 mod search;
 mod server;
 mod settings;
+mod submission;
 
 pub use account::{Account, AccountId, NewAccount};
 pub use address::{AddressError, EmailAddress};
@@ -62,9 +63,9 @@ pub use auth::{
 };
 pub use bytes::Bytes;
 pub use compose::{
-    AttachmentContent, ComposeId, Draft, DsnNotify, DsnRequest, DsnReturn, Identity,
+    AttachmentContent, ComposeId, Draft, DraftHeader, DsnNotify, DsnRequest, DsnReturn, Identity,
     IdentityFields, IdentityId, NewAttachment, OutboxId, OutboxItem, OutboxKind, OutboxState,
-    Protection, Scheduled, SendUndo,
+    Priority, Protection, Scheduled, SendUndo, Sensitivity,
 };
 pub use failure::{Failure, FailureKind};
 pub use junk::JunkFilter;
@@ -94,5 +95,6 @@ pub use search::{
 pub use server::{Quota, QuotaResource, SieveScript};
 pub use settings::{
     Auth, Endpoint, GraphSettings, ImapSettings, JmapSettings, OAuthProvider, Pop3Retention,
-    Pop3Settings, Security, ServerSettings,
+    Pop3Settings, ReceiptPolicy, Security, ServerSettings,
 };
+pub use submission::{HoldLimit, SubmissionCapabilities};

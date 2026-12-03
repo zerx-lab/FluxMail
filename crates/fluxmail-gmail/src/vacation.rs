@@ -66,6 +66,8 @@ pub(crate) fn vacation(http: &Http) -> Result<Vacation, RemoteError> {
         .or_else(|| html.as_deref().map(html_to_text))
         .unwrap_or_default();
     Ok(Vacation {
+        days: None,
+        identity: None,
         enabled: settings.enable_auto_reply,
         subject: settings
             .response_subject
@@ -130,6 +132,8 @@ mod tests {
 
     fn away() -> Vacation {
         Vacation {
+            days: None,
+            identity: None,
             enabled: true,
             subject: Some("Away".to_owned()),
             text: "Back on Monday".to_owned(),
@@ -158,6 +162,8 @@ mod tests {
         let fake = FakeGmail::start();
         let mut session = Session(fake.http());
         let plain = Vacation {
+            days: None,
+            identity: None,
             enabled: true,
             subject: None,
             text: "Out of office".to_owned(),
@@ -236,6 +242,8 @@ mod tests {
         let fake = FakeGmail::start();
         let error = Session(fake.http())
             .set_vacation(&Vacation {
+                days: None,
+                identity: None,
                 enabled: true,
                 subject: None,
                 text: String::new(),

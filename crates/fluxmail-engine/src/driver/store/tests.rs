@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use fluxmail_proto::{
     AccountId, AccountSync, Command, Event, GraphSettings, MailboxRole, MessageFlags,
-    OAuthProvider, PartId, Query, Quota, Report, ReportKind, Response, SearchCriteria,
-    SearchSnippet, ServerSettings, SyncState,
+    OAuthProvider, PartId, Query, Quota, Response, SearchCriteria, SearchSnippet, ServerSettings,
+    SyncState,
 };
 
 use super::*;
@@ -64,8 +64,6 @@ pub(crate) enum Action {
     Quotas(Vec<Quota>),
     /// The identities the server lists, for the sync that mirrors them.
     Identities(Vec<ServerIdentity>),
-    /// What the server's parse of message `id` as a read receipt says.
-    Report(&'static str, Option<Report>),
     /// A read receipt the server is asked to send.
     Receipt {
         message: &'static str,
@@ -528,18 +526,6 @@ impl StoreSession for Script {
                 "the server does not list sender identities",
             )),
         }
-    }
-
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert the scripted receipt parse"
-    )]
-    fn parse_receipt(&mut self, id: &str) -> Result<Option<Report>, RemoteError> {
-        let Some(Action::Report(expected, report)) = self.next() else {
-            panic!("expected a receipt parse")
-        };
-        assert_eq!(id, expected);
-        Ok(report)
     }
 
     #[expect(
@@ -2152,67 +2138,6 @@ fn a_full_sync_mirrors_the_identities_the_server_lists() {
         script.assert_done();
         assert_eq!(identities(), after);
     }
-}
-
-#[test]
-fn a_read_receipt_is_read_by_the_server_when_it_can() {
-    let rig = Rig::new(Placement::Direct);
-    let report = Report {
-        kind: ReportKind::Receipt,
-        reporter: Some("Mail 1.0".to_owned()),
-        original_message_id: Some("abc@example.org".to_owned()),
-        recipients: Vec::new(),
-    };
-    let script = Script::new([
-        Action::Folders(vec![folder("in", "Inbox", None, 2)]),
-        Action::Delta(
-            "in",
-            None,
-            delta(vec![item("a", 30), item("b", 20)], "s", false, false),
-        ),
-        Action::Report("a", Some(report.clone())),
-        Action::Report("b", None),
-    ])
-    .with_features(StoreFeatures {
-        receipts: true,
-        ..StoreFeatures::default()
-    });
-    rig.run(&script, &FULL).unwrap();
-    let inbox = rig.mailbox("in").mailbox.id;
-    let ask = |remote: &str| {
-        let id = rig.message(inbox, remote);
-        let location = rig
-            .shared
-            .lock()
-            .unwrap()
-            .message_location(id)
-            .unwrap()
-            .unwrap();
-        rig.driver(&script)
-            .serve(&rig.ctx(), &Request::Receipt { id, location })
-            .unwrap()
-            .receipt()
-            .unwrap()
-    };
-    assert_eq!(ask("a"), Some(report));
-    assert_eq!(ask("b"), None, "not a read receipt");
-    script.assert_done();
-
-    // Without the feature the server is not asked.
-    let plain = Script::new([]);
-    let id = rig.message(inbox, "a");
-    let location = rig
-        .shared
-        .lock()
-        .unwrap()
-        .message_location(id)
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        rig.driver(&plain)
-            .serve(&rig.ctx(), &Request::Receipt { id, location }),
-        Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Protocol
-    ));
 }
 
 #[test]

@@ -164,6 +164,7 @@ impl Engine {
             });
         }
         storage.publish(Event::AccountUpdated(account));
+        self.shared.submissions.forget(id);
         self.shared.reconnect(id);
         Ok(true)
     }

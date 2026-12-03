@@ -119,6 +119,8 @@ pub(crate) fn vacation(http: &Http) -> Result<Vacation, RemoteError> {
         _ => (None, None),
     };
     Ok(Vacation {
+        days: None,
+        identity: None,
         enabled,
         subject: None,
         text: html.as_deref().map(html_to_text).unwrap_or_default(),
@@ -219,6 +221,8 @@ mod tests {
 
     fn away() -> Vacation {
         Vacation {
+            days: None,
+            identity: None,
             enabled: true,
             subject: None,
             text: "Back on Monday".to_owned(),
@@ -300,6 +304,8 @@ mod tests {
         let mut session = open(&fake);
         session
             .set_vacation(&Vacation {
+                days: None,
+                identity: None,
                 enabled: true,
                 subject: Some("   ".to_owned()),
                 text: "Back on Monday & later\r\nCall <Ada> \"now\"".to_owned(),

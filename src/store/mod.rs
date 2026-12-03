@@ -260,6 +260,8 @@ impl Store {
             | Event::JunkFilterChanged(_)
             | Event::RulesChanged { .. }
             | Event::VacationChanged { .. }
+            | Event::SieveWarnings { .. }
+            | Event::ReceiptPolicyChanged { .. }
             | Event::ServerAlert { .. } => {}
         }
     }

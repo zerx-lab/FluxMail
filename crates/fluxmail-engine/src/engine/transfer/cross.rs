@@ -46,6 +46,7 @@ impl Pair {
                     username: imap.username,
                     auth: Auth::Password,
                     retention: Pop3Retention::Keep,
+                    sieve: None,
                 }),
                 secret: Some(PASSWORD.to_owned()),
             })

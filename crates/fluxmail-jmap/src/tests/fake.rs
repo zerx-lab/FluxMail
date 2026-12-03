@@ -830,7 +830,6 @@ impl Model {
             "Identity/changes" => one(self.identities_log.changes(args, 'i')?),
             "SearchSnippet/get" => one(self.snippet_get(args)?),
             "MDN/send" => self.mdn_send(args),
-            "MDN/parse" => one(self.mdn_parse(args)),
             "EmailSubmission/get" => one(self.submission_get(args)),
             "EmailSubmission/set" => self.submission_set(args, created),
             "Quota/get" => one(json!({
@@ -1196,27 +1195,6 @@ impl Model {
             ));
         }
         Ok(out)
-    }
-
-    /// `MDN/parse` (RFC 9007 §2.2): the blobs that hold a message
-    /// disposition notification are parsed, the rest are not parsable.
-    fn mdn_parse(&self, args: &Value) -> Value {
-        let (mut parsed, mut not_parsable, mut not_found) = (Map::new(), Vec::new(), Vec::new());
-        for blob in strings(args["blobIds"].as_array().map_or(&[], Vec::as_slice)) {
-            match self.blobs.get(&blob) {
-                None => not_found.push(blob),
-                Some(raw) => match parse_mdn(raw) {
-                    Some(mdn) => {
-                        parsed.insert(blob, mdn);
-                    }
-                    None => not_parsable.push(blob),
-                },
-            }
-        }
-        json!({
-            "accountId": ACCOUNT, "parsed": parsed, "notParsable": not_parsable,
-            "notFound": not_found,
-        })
     }
 
     /// Applies a JMAP patch to email `id`.
@@ -2255,36 +2233,4 @@ fn excerpt(text: &str, terms: &[String]) -> Option<String> {
     }
     out.push_str(&escape(text.get(cursor..to).unwrap_or_default()));
     Some(out)
-}
-
-/// What a message disposition notification (RFC 8098) in `raw` says, in
-/// the shape of an `MDN/parse` answer; `None` for anything without a
-/// `Disposition` field.
-fn parse_mdn(raw: &[u8]) -> Option<Value> {
-    let text = String::from_utf8_lossy(raw);
-    let field = |name: &str| {
-        text.lines().find_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            key.trim()
-                .eq_ignore_ascii_case(name)
-                .then(|| value.trim().to_owned())
-        })
-    };
-    let disposition = field("Disposition")?;
-    let (modes, kind) = disposition.split_once(';')?;
-    let (action, sending) = modes.split_once('/').unwrap_or((modes, ""));
-    let body = text.split_once("\r\n\r\n").map_or("", |(_, body)| body);
-    Some(json!({
-        "subject": field("Subject"),
-        "textBody": body.split("\r\n\r\n").next().unwrap_or_default().trim(),
-        "reportingUA": field("Reporting-UA"),
-        "finalRecipient": field("Final-Recipient"),
-        "originalRecipient": field("Original-Recipient"),
-        "originalMessageId": field("Original-Message-ID"),
-        "disposition": {
-            "actionMode": action.trim(),
-            "sendingMode": sending.trim(),
-            "type": kind.trim().split('/').next(),
-        },
-    }))
 }

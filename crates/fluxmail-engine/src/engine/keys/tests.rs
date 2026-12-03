@@ -314,6 +314,9 @@ fn autocrypt_ignores_forged_addresses_and_expires_after_unprotected_mail() {
         message_id: "123@example.com".into(),
         request_receipt: false,
         autocrypt: None,
+        priority: None,
+        sensitivity: None,
+        headers: Vec::new(),
     };
     let choice = Some(Protection {
         scheme: CryptoScheme::OpenPgp,
@@ -389,6 +392,9 @@ fn plain_outgoing() -> Outgoing<'static> {
         message_id: "456@example.com".into(),
         request_receipt: false,
         autocrypt: None,
+        priority: None,
+        sensitivity: None,
+        headers: Vec::new(),
     }
 }
 

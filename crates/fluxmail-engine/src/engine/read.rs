@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use fluxmail_proto::{
     AccountId, Bytes, MailboxId, MessageBody, MessageId, MessageScope, MessageSource,
-    MessageSummary, PartId, Quota, RemoteSearch, Report, Search, SearchCriteria, SearchResult,
-    SearchScope, SearchSnippet, ThreadId, ThreadSummary,
+    MessageSummary, PartId, Quota, RemoteSearch, Report, ReportKind, Search, SearchCriteria,
+    SearchResult, SearchScope, SearchSnippet, ThreadId, ThreadSummary,
 };
 
 use super::{Engine, keys, outgoing};
@@ -316,27 +316,13 @@ impl Engine {
         })
     }
 
-    /// What the read receipt a message carries says, as its account's
-    /// server parses it. A protocol without that refuses without
-    /// connecting.
+    /// What the read receipt a message carries says: read from the
+    /// message's own text, for every account. A server's own parse of the
+    /// receipt (JMAP's `MDN/parse`) shows no more than the text does.
+    /// `None` when the message is no read receipt.
     pub(super) fn receipt_report(&self, message: MessageId) -> Result<Option<Report>, Error> {
-        {
-            let storage = self.shared.lock()?;
-            let location = storage
-                .message_location(message)?
-                .ok_or(Error::MessageNotFound(message))?;
-            let account = storage
-                .account(location.account)?
-                .ok_or(Error::AccountNotFound(location.account))?;
-            let settings = account
-                .settings
-                .ok_or(Error::AccountNotConfigured(location.account))?;
-            if let Some(refusal) = driver::lacks(&settings, Capability::Receipts) {
-                return Err(refusal);
-            }
-        }
-        self.ask_message(message, |id, location| Request::Receipt { id, location })?
-            .receipt()
+        let source = self.message_source(message)?;
+        Ok(parse::report(&source.raw.0).filter(|report| report.kind == ReportKind::Receipt))
     }
 
     /// The account's storage quotas, as its server reports them. A protocol

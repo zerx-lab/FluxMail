@@ -119,6 +119,11 @@ const PROBLEMS_SHOWN: usize = 5;
 /// (in how many of each a token appeared) and `junk_trainings` (how a
 /// message was learned, so that learning it again takes back those counts;
 /// the record goes with the message, what it added to the counts stays).
+///
+/// Step 18 adds what the engine runs itself for an account whose server has
+/// no rules: `local_rules` (its rules and automatic reply, as JSON),
+/// `vacation_replies` (when the automatic reply last went to each sender)
+/// and `receipt_policies` (what it does with read receipts it is asked for).
 pub(crate) const MIGRATIONS: &[&str] = &[
     "CREATE TABLE accounts (
         id INTEGER PRIMARY KEY,
@@ -412,6 +417,21 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         message_id INTEGER PRIMARY KEY REFERENCES messages (id) ON DELETE CASCADE,
         junk INTEGER NOT NULL,
         tokens TEXT NOT NULL
+    ) STRICT;",
+    "CREATE TABLE local_rules (
+        account_id INTEGER PRIMARY KEY REFERENCES accounts (id) ON DELETE CASCADE,
+        rules TEXT NOT NULL,
+        vacation TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE vacation_replies (
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        sender TEXT NOT NULL,
+        replied_at INTEGER NOT NULL,
+        PRIMARY KEY (account_id, sender)
+    ) STRICT, WITHOUT ROWID;
+    CREATE TABLE receipt_policies (
+        account_id INTEGER PRIMARY KEY REFERENCES accounts (id) ON DELETE CASCADE,
+        policy TEXT NOT NULL
     ) STRICT;",
 ];
 

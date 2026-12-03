@@ -429,6 +429,8 @@ fn away() -> Vacation {
         html: None,
         from: None,
         until: None,
+        days: None,
+        identity: None,
     }
 }
 
@@ -469,6 +471,8 @@ fn the_automatic_reply_reads_back_as_written() {
             html: None,
             from: None,
             until: Some(0),
+            days: None,
+            identity: None,
         },
     ];
     for vacation in replies {

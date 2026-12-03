@@ -78,6 +78,10 @@ fn delivery(data: &[u8]) -> Report {
         kind: ReportKind::Delivery,
         reporter,
         original_message_id: None,
+        original_envelope_id: groups
+            .iter()
+            .find_map(|group| field(group, "original-envelope-id"))
+            .map(str::to_owned),
         recipients: groups
             .iter()
             .filter_map(|group| delivery_recipient(group))
@@ -93,6 +97,7 @@ fn receipt(data: &[u8]) -> Report {
         kind: ReportKind::Receipt,
         reporter: field(&fields, "reporting-ua").map(str::to_owned),
         original_message_id: field(&fields, "original-message-id").map(message_id),
+        original_envelope_id: field(&fields, "original-envelope-id").map(str::to_owned),
         recipients: receipt_recipient(&fields).into_iter().collect(),
     }
 }
@@ -218,6 +223,9 @@ fn disposition(value: &str) -> Option<ReceiptDisposition> {
         automatic: modes
             .split('/')
             .any(|mode| mode.trim().eq_ignore_ascii_case("MDN-sent-automatically")),
+        automatic_action: modes
+            .split('/')
+            .any(|mode| mode.trim().eq_ignore_ascii_case("automatic-action")),
         modifiers: modifiers
             .split(',')
             .map(str::trim)

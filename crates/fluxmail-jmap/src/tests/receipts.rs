@@ -1,7 +1,6 @@
-//! Read receipts: `MDN/send` and `MDN/parse` (RFC 9007).
+//! Read receipts: `MDN/send` (RFC 9007).
 
 use fluxmail_engine::{RemoteErrorKind, RemoteReceipt};
-use fluxmail_proto::{ReceiptKind, ReportKind};
 use serde_json::json;
 
 use super::connect;
@@ -143,92 +142,5 @@ fn a_server_without_receipts_is_refused_before_any_request() {
     fake.clear_log();
     let error = session.send_receipt(&receipt(&id, USER)).unwrap_err();
     assert_eq!(error.kind, RemoteErrorKind::Unsupported);
-    let error = session.parse_receipt(&id).unwrap_err();
-    assert_eq!(error.kind, RemoteErrorKind::Unsupported);
     assert!(fake.requests().is_empty());
-}
-
-#[test]
-fn a_receipt_in_the_mailbox_is_parsed_by_the_server() {
-    let fake = Fake::start();
-    let id = fake.with(|model| {
-        model.add_email(
-            &["Inbox"],
-            receipt_mail("manual-action/MDN-sent-automatically; displayed"),
-        )
-    });
-    let mut session = connect(&fake);
-    fake.clear_log();
-    let report = session.parse_receipt(&id).unwrap().unwrap();
-
-    assert_eq!(report.kind, ReportKind::Receipt);
-    assert_eq!(report.reporter.as_deref(), Some("Mail 1.0"));
-    // Without the angle brackets, as every other id the engine reads.
-    assert_eq!(
-        report.original_message_id.as_deref(),
-        Some("abc@example.org")
-    );
-    let [recipient] = report.recipients.as_slice() else {
-        panic!("{:?}", report.recipients);
-    };
-    assert_eq!(recipient.address, "john@example.com");
-    let disposition = recipient.disposition.as_ref().unwrap();
-    assert_eq!(disposition.kind, ReceiptKind::Displayed);
-    assert!(disposition.automatic);
-
-    // The blob id is found through the email, then the server parses it.
-    let methods: Vec<Vec<String>> = fake.api_requests().iter().map(|r| r.methods()).collect();
-    assert_eq!(methods.last().unwrap(), &["MDN/parse"]);
-    assert!(methods.iter().flatten().any(|name| name == "Email/get"));
-}
-
-#[test]
-fn every_disposition_of_rfc_8098_has_a_kind() {
-    let fake = Fake::start();
-    let kinds = [
-        ("displayed", ReceiptKind::Displayed),
-        ("dispatched", ReceiptKind::Dispatched),
-        ("processed", ReceiptKind::Processed),
-        ("deleted", ReceiptKind::Deleted),
-        ("denied", ReceiptKind::Denied),
-        ("failed", ReceiptKind::Failed),
-    ];
-    let ids: Vec<String> = fake.with(|model| {
-        kinds
-            .iter()
-            .map(|(name, _)| {
-                model.add_email(
-                    &["Inbox"],
-                    receipt_mail(&format!("automatic-action/MDN-sent-manually; {name}")),
-                )
-            })
-            .collect()
-    });
-    let mut session = connect(&fake);
-    for ((name, kind), id) in kinds.iter().zip(&ids) {
-        let report = session.parse_receipt(id).unwrap().unwrap();
-        let disposition = report.recipients[0].disposition.clone().unwrap();
-        assert_eq!(disposition.kind, *kind, "{name}");
-        assert!(!disposition.automatic, "{name}");
-    }
-}
-
-#[test]
-fn what_is_not_a_receipt_is_none_and_an_unknown_kind_is_an_error() {
-    let fake = Fake::start();
-    let (plain, odd) = fake.with(|model| {
-        (
-            model.add_email(&["Inbox"], Mail::new("Hello")),
-            model.add_email(
-                &["Inbox"],
-                receipt_mail("manual-action/MDN-sent-manually; teapot"),
-            ),
-        )
-    });
-    let mut session = connect(&fake);
-    assert_eq!(session.parse_receipt(&plain).unwrap(), None);
-    assert_eq!(session.parse_receipt("gone").unwrap(), None);
-    let error = session.parse_receipt(&odd).unwrap_err();
-    assert_eq!(error.kind, RemoteErrorKind::Protocol);
-    assert!(error.message.contains("teapot"), "{}", error.message);
 }

@@ -16,6 +16,7 @@ pub mod entity;
 mod identities;
 mod junk;
 mod keys;
+mod local_rules;
 mod mailboxes;
 mod messages;
 mod migrate;
@@ -36,16 +37,16 @@ use std::path::{Path, PathBuf};
 
 use fluxmail_engine::{
     Authority, AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, JunkModel,
-    JunkTraining, MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced,
-    MessageLocation, MessageRef, MessageText, NewKey, NewMessage, NewOutbox, ObjectRef, OpId,
-    OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Storage, StorageError,
-    StoredMailbox, StoredNetwork, ThreadLinks, Uid,
+    JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate,
+    MailboxesReplaced, MessageLocation, MessageRef, MessageText, NewKey, NewMessage, NewOutbox,
+    ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Storage,
+    StorageError, StoredMailbox, StoredNetwork, ThreadLinks, Uid,
 };
 use fluxmail_proto::{
     Account, AccountId, CertificatePin, CryptoScheme, Failure, FailureKind, Identity,
     IdentityFields, IdentityId, KeyId, KeyInfo, MailboxId, MailboxRole, MessageFlags, MessageId,
-    MessageScope, MessageSummary, NewAccount, OutboxId, OutboxState, PartId, Proxy, SearchCriteria,
-    SearchScope, ServerSettings, ThreadId, ThreadSummary,
+    MessageScope, MessageSummary, NewAccount, OutboxId, OutboxState, PartId, Proxy, ReceiptPolicy,
+    SearchCriteria, SearchScope, ServerSettings, ThreadId, ThreadSummary,
 };
 use rusqlite::Connection;
 
@@ -912,5 +913,60 @@ impl Storage for SqliteStorage {
         let host = host.to_owned();
         self.worker
             .run(move |db| network::delete_pin(db, &host, port))
+    }
+
+    // Local rules and receipts
+
+    fn local_rules(&self, account: AccountId) -> Result<LocalRules, StorageError> {
+        self.worker.run(move |db| local_rules::get(db, account))
+    }
+
+    fn set_local_rules(
+        &mut self,
+        account: AccountId,
+        rules: &LocalRules,
+    ) -> Result<bool, StorageError> {
+        let rules = rules.clone();
+        self.worker
+            .run(move |db| local_rules::set(db, account, &rules))
+    }
+
+    fn vacation_reply_sent(
+        &self,
+        account: AccountId,
+        sender: &str,
+    ) -> Result<Option<i64>, StorageError> {
+        let sender = sender.to_owned();
+        self.worker
+            .run(move |db| local_rules::reply_sent(db, account, &sender))
+    }
+
+    fn record_vacation_reply(
+        &mut self,
+        account: AccountId,
+        sender: &str,
+        at: i64,
+    ) -> Result<(), StorageError> {
+        let sender = sender.to_owned();
+        self.worker
+            .run(move |db| local_rules::record_reply(db, account, &sender, at))
+    }
+
+    fn clear_vacation_replies(&mut self, account: AccountId) -> Result<(), StorageError> {
+        self.worker
+            .run(move |db| local_rules::clear_replies(db, account))
+    }
+
+    fn receipt_policy(&self, account: AccountId) -> Result<ReceiptPolicy, StorageError> {
+        self.worker.run(move |db| local_rules::policy(db, account))
+    }
+
+    fn set_receipt_policy(
+        &mut self,
+        account: AccountId,
+        policy: ReceiptPolicy,
+    ) -> Result<bool, StorageError> {
+        self.worker
+            .run(move |db| local_rules::set_policy(db, account, policy))
     }
 }

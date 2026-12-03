@@ -187,6 +187,10 @@ fn draft(account: AccountId) -> Draft {
         protection: None,
         dsn: None,
         require_tls: false,
+        priority: None,
+        sensitivity: None,
+        reply_to: None,
+        headers: Vec::new(),
     }
 }
 
@@ -930,6 +934,7 @@ fn pop_saves_drafts_and_sent_messages_without_an_incoming_session() {
                 username: imap.username,
                 auth: imap.auth,
                 retention: fluxmail_proto::Pop3Retention::Keep,
+                sieve: None,
             }),
         )
         .unwrap();
@@ -1515,8 +1520,21 @@ fn jmap_settings() -> ServerSettings {
     })
 }
 
-const RECEIPT_RAW: &[u8] =
-    b"Message-ID: <receipt@example.com>\r\nSubject: Read: Hello\r\n\r\nReceipt";
+const RECEIPT_RAW: &[u8] = b"Message-ID: <receipt@example.com>\r\n\
+Subject: Read: Hello\r\n\
+Content-Type: multipart/report; report-type=disposition-notification; boundary=\"b\"\r\n\
+\r\n\
+--b\r\n\
+Content-Type: text/plain\r\n\
+\r\n\
+The message was displayed.\r\n\
+--b\r\n\
+Content-Type: message/disposition-notification\r\n\
+\r\n\
+Final-Recipient: rfc822; ada@example.com\r\n\
+Disposition: manual-action/MDN-sent-manually; displayed\r\n\
+\r\n\
+--b--\r\n";
 
 /// A JMAP account holding the message "Hello" (known to the server as
 /// `remote`, when it is) with the read receipt for it queued, delivered over
@@ -1592,7 +1610,11 @@ fn a_server_that_sends_read_receipts_sends_this_one_and_nothing_else_goes_out() 
         message: "srv-1",
         from: "ada@example.com",
         subject: "Read: Hello",
-        text: crate::compose::receipt_note("Hello", "ada@example.com"),
+        text: crate::compose::receipt_note(
+            fluxmail_proto::ReceiptKind::Displayed,
+            "Hello",
+            "ada@example.com",
+        ),
         result: Ok(()),
     }])
     .with_features(StoreFeatures {

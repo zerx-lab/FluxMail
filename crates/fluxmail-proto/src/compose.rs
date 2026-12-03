@@ -100,6 +100,54 @@ pub struct Draft {
     /// extension; only SMTP submission can carry it.
     #[serde(default)]
     pub require_tls: bool,
+    /// How urgent the message is: the `Importance`, `X-Priority` and
+    /// `Priority` fields, and `MT-PRIORITY` where the submission server
+    /// offers it. `None` is normal.
+    #[serde(default)]
+    pub priority: Option<Priority>,
+    #[serde(default)]
+    pub sensitivity: Option<Sensitivity>,
+    /// Where replies to this message go, instead of its identity's
+    /// `reply_to`; `None` uses the identity's.
+    #[serde(default)]
+    pub reply_to: Option<crate::Correspondent>,
+    /// Further header fields to write, such as `X-Mailer` or a list's
+    /// `List-Unsubscribe`.
+    #[serde(default)]
+    pub headers: Vec<DraftHeader>,
+}
+
+/// How urgent the sender calls a message. A recipient's client may sort or
+/// flag by it, and a submission server that offers `MT-PRIORITY` (RFC
+/// 6710) lets it overtake other mail in its queue. `None` in a draft is
+/// normal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Priority {
+    Low,
+    High,
+}
+
+/// How private a message is (`Sensitivity`, RFC 2156): a hint to the
+/// recipient's client, not protection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sensitivity {
+    Personal,
+    Private,
+    CompanyConfidential,
+}
+
+/// A header field a draft adds to the message as it is, apart from the ones
+/// the engine writes itself. Structural fields (`From`, `To`, `Subject`,
+/// `Date`, `Message-ID`, `Content-*`, the threading, priority, receipt and
+/// signature fields, …) are refused: they have their own draft fields or
+/// belong to the engine. The value is encoded (RFC 2047) when it is not
+/// plain ASCII, and must hold no line break.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftHeader {
+    pub name: String,
+    pub value: String,
 }
 
 /// End-to-end protection of an outgoing message.

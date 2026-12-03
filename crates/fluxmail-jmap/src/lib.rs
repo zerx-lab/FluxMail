@@ -35,8 +35,8 @@
 //!   files it as the sent copy.
 //! - **Identities**: `Identity/get`, kept current with `Identity/changes`,
 //!   become the engine's server identities.
-//! - **Read receipts**: `MDN/send` and `MDN/parse` (RFC 9007) where the
-//!   account has `urn:ietf:params:jmap:mdn`.
+//! - **Read receipts**: `MDN/send` (RFC 9007) where the account has
+//!   `urn:ietf:params:jmap:mdn`.
 
 mod api;
 mod client;

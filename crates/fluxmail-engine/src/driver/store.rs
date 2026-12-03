@@ -60,6 +60,9 @@ impl Driver for StoreDriver {
         scope: &Scope,
         between: &mut Between<'_>,
     ) -> Result<(), Error> {
+        ctx.shared
+            .submissions
+            .store(ctx.account, self.session.features(), ctx.shared.clock.now());
         ctx.signals
             .set_session_interrupt(self.session.interrupter());
         let _active = Active(ctx.signals);

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fluxmail_proto::{
-    Correspondent, MailboxRole, MessageFlags, Quota, Report, Rule, SearchCriteria, Vacation,
+    Correspondent, MailboxRole, MessageFlags, Quota, Rule, SearchCriteria, Vacation,
 };
 
 use crate::{Envelope, IdleOutcome, Interrupt, Login, RemoteError};
@@ -38,8 +38,8 @@ pub struct StoreFeatures {
     pub quota: bool,
     /// The largest message the server accepts, in bytes, when it says.
     pub max_upload: Option<u64>,
-    /// [`StoreSession::send_receipt`] and [`StoreSession::parse_receipt`]
-    /// work: the server sends and reads read receipts (MDN) itself.
+    /// [`StoreSession::send_receipt`] works: the server sends read receipts
+    /// (MDN) itself.
     pub receipts: bool,
     /// [`StoreSession::rules`] and [`StoreSession::set_rules`] work: the
     /// server runs the account's filter rules.
@@ -454,15 +454,6 @@ pub trait StoreSession: Send {
     /// refused unless [`StoreFeatures::receipts`].
     fn send_receipt(&mut self, _receipt: &RemoteReceipt<'_>) -> Result<(), RemoteError> {
         Err(unsupported("the server does not send read receipts"))
-    }
-
-    /// What the read receipt `id` says, parsed by the server (JMAP
-    /// `MDN/parse`) as a [`Report`] of kind
-    /// [`ReportKind::Receipt`](fluxmail_proto::ReportKind::Receipt); `None`
-    /// when the message is not a read receipt. Refused unless
-    /// [`StoreFeatures::receipts`].
-    fn parse_receipt(&mut self, _id: &str) -> Result<Option<Report>, RemoteError> {
-        Err(unsupported("the server does not parse read receipts"))
     }
 
     /// Waits for a push (JMAP EventSource) until `timeout`; refused unless

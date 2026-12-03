@@ -10,6 +10,7 @@ use crate::{EngineOptions, Error, Services};
 mod accounts;
 pub(crate) mod authentication;
 pub(crate) mod authorize;
+pub(crate) mod capabilities;
 mod dkim;
 mod flags;
 mod folders;
@@ -151,6 +152,12 @@ impl Engine {
             }
             Query::Rules { account } => self.rules(account).map(Response::Rules),
             Query::Vacation { account } => self.vacation(account).map(Response::Vacation),
+            Query::SubmissionCapabilities { account } => self
+                .submission_capabilities(account)
+                .map(Response::SubmissionCapabilities),
+            Query::ReceiptPolicy { account } => {
+                self.receipt_policy(account).map(Response::ReceiptPolicy)
+            }
         }
     }
 
@@ -259,6 +266,10 @@ impl Engine {
             Command::SetVacation { account, vacation } => self.set_vacation(account, vacation),
             Command::SetMailboxColor { mailbox, color } => {
                 self.set_mailbox_color(mailbox, color.as_ref())
+            }
+            Command::SendDisposition { message, kind } => self.send_disposition(message, kind),
+            Command::SetReceiptPolicy { account, policy } => {
+                self.set_receipt_policy(account, policy)
             }
         }
     }

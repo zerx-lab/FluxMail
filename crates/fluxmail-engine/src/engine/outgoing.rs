@@ -1,6 +1,7 @@
 //! Identities, offline composition and outbound commands.
 
 mod deliver;
+mod receipt;
 
 use fluxmail_proto::{
     Account, AccountId, AttachmentContent, ComposeId, Correspondent, Draft, EmailAddress, Event,
@@ -10,7 +11,7 @@ use fluxmail_proto::{
 use mail_parser::html_to_text;
 
 use super::{Engine, keys};
-use crate::compose::{self, File, Outgoing, Receipt, Reply};
+use crate::compose::{self, File, Outgoing, Reply};
 use crate::shared::Locked;
 use crate::{
     Error, NewOutbox, OutboxPhase, RemoteError, RemoteErrorKind, Schedule, SecretSlot, Storage,
@@ -164,6 +165,7 @@ impl Engine {
             if sending {
                 check_delivery_options(&account, &draft)?;
             }
+            check_draft_fields(&draft)?;
             let reply = if let Some(id) = draft.reply_of {
                 let links = storage
                     .message_links(id)?
@@ -203,9 +205,11 @@ impl Engine {
         let message_id = compose::new_message_id(&from.address);
         let outgoing = Outgoing {
             from,
-            reply_to: identity.reply_to.map(|address| Correspondent {
-                name: None,
-                address: address.into(),
+            reply_to: draft.reply_to.or_else(|| {
+                identity.reply_to.map(|address| Correspondent {
+                    name: None,
+                    address: address.into(),
+                })
             }),
             to: draft.to,
             cc: draft.cc,
@@ -231,6 +235,9 @@ impl Engine {
             message_id,
             request_receipt: draft.request_receipt,
             autocrypt: None,
+            priority: draft.priority,
+            sensitivity: draft.sensitivity,
+            headers: draft.headers,
         };
         let mut envelope = match identity.remote_id {
             Some(remote) => compose::envelope(&outgoing).with_identity(remote),
@@ -365,44 +372,6 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) fn send_receipt(&self, message: MessageId) -> Result<(), Error> {
-        let (account, from) = self.received_sender(message)?;
-        let source = self.message_source(message)?;
-        let listing = parse::listing(&source.raw);
-        let to = listing
-            .receipt_to
-            .ok_or_else(|| invalid("the message did not request a read receipt"))?;
-        validate_address(&to.address)?;
-        let date = self.shared.clock.now();
-        let message_id = compose::new_message_id(&from.address);
-        let receipt = Receipt {
-            from,
-            to,
-            subject: listing.subject,
-            original_message_id: listing.message_id,
-            original_recipient: listing.original_recipient,
-            reporting_ua: Some("FluxMail".into()),
-            date,
-            message_id,
-        };
-        self.enqueue(NewOutbox {
-            compose: ComposeId(0),
-            account,
-            kind: OutboxKind::Send,
-            phase: OutboxPhase::Ready,
-            raw: compose::receipt(&receipt),
-            envelope: receipt.envelope(),
-            subject: format!("Read: {}", receipt.subject),
-            to: vec![receipt.to],
-            replaces: None,
-            reply_of: None,
-            forward_of: None,
-            receipt_for: Some(message),
-            queued_at: date,
-            schedule: None,
-        })
-    }
-
     pub(super) fn unsubscribe(&self, message: MessageId) -> Result<(), Error> {
         let source = self.message_source(message)?;
         match self.way_out(&source.raw)? {
@@ -502,6 +471,9 @@ impl Engine {
             date,
             request_receipt: false,
             autocrypt: None,
+            priority: None,
+            sensitivity: None,
+            headers: Vec::new(),
         };
         let envelope = compose::envelope(&outgoing);
         let raw = compose::build(&outgoing);
@@ -785,6 +757,20 @@ fn check_delivery_options(account: &Account, draft: &Draft) -> Result<(), Error>
         RemoteErrorKind::Unsupported,
         format!("sending through {name} cannot ask for {unsupported}"),
     )))
+}
+
+/// Refuses a draft whose own header fields or `Reply-To` cannot go into a
+/// message, before anything is queued.
+fn check_draft_fields(draft: &Draft) -> Result<(), Error> {
+    for header in &draft.headers {
+        if let Some(reason) = compose::header_refusal(header) {
+            return Err(Error::OutgoingInvalid(reason));
+        }
+    }
+    if let Some(reply_to) = &draft.reply_to {
+        validate_address(&reply_to.address)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

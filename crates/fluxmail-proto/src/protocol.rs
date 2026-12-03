@@ -6,9 +6,9 @@ use crate::{
     KeyGeneration, KeyId, KeyImport, KeyInfo, Mailbox, MailboxId, MessageAuthentication,
     MessageBody, MessageFormat, MessageId, MessageScope, MessageSource, MessageSummary,
     NetworkSettings, NewAccount, NewProxy, OAuthProvider, OperationId, OutboxId, OutboxItem,
-    PartId, PendingOperation, Quota, Report, Rule, RuleSet, Search, SearchResult, SecretKeyExport,
-    SenderLogo, ServerProtocol, ServerSettings, SieveScript, SyncState, ThreadId, ThreadSummary,
-    UnsubscribeMethod, Vacation,
+    PartId, PendingOperation, Quota, ReceiptPolicy, Report, Rule, RuleSet, Search, SearchResult,
+    SecretKeyExport, SenderLogo, ServerProtocol, ServerSettings, SieveScript,
+    SubmissionCapabilities, SyncState, ThreadId, ThreadSummary, UnsubscribeMethod, Vacation,
 };
 
 /// A read. The engine answers each with exactly one [`Response`] variant:
@@ -133,12 +133,19 @@ pub enum Query {
     Vacation { account: AccountId },
     /// The account's quotas, read from its server.
     Quota { account: AccountId },
-    /// What the read receipt (MDN, RFC 8098) a message carries says, parsed
-    /// by the account's server (JMAP, RFC 9007) as a [`Report`] of kind
-    /// [`ReportKind::Receipt`](crate::ReportKind::Receipt); `None` when the
-    /// message is not a receipt. Refused (unsupported) where the server
-    /// cannot parse receipts.
+    /// What the read receipt (MDN, RFC 8098) a message carries says, as a
+    /// [`Report`] of kind [`ReportKind::Receipt`](crate::ReportKind::Receipt);
+    /// `None` when the message is not a receipt. The engine reads it from
+    /// the stored message for every account; a JMAP server's own `MDN/parse`
+    /// (RFC 9007) only adds what the text does not show.
     ReceiptReport { message: MessageId },
+    /// What sending through the account accepts: DSN, REQUIRETLS, delayed
+    /// release, priority, its size and recipient limits. SMTP accounts
+    /// answer from what the server announced the last time the engine
+    /// connected to it, and connect once to ask when there is none yet.
+    SubmissionCapabilities { account: AccountId },
+    /// What the account does with read receipts it is asked for.
+    ReceiptPolicy { account: AccountId },
 }
 
 /// The answer to a [`Query`].
@@ -176,6 +183,8 @@ pub enum Response {
     Vacation(Vacation),
     Quota(Vec<Quota>),
     ReceiptReport(Option<Report>),
+    SubmissionCapabilities(SubmissionCapabilities),
+    ReceiptPolicy(ReceiptPolicy),
 }
 
 /// A change request. Accepting it returns nothing; its effect arrives as
@@ -544,6 +553,23 @@ pub enum Command {
         mailbox: MailboxId,
         color: Option<crate::MailboxColor>,
     },
+    /// Sends the account's read receipt (MDN, RFC 8098) for a message, with
+    /// `kind` as the disposition: [`Displayed`](crate::ReceiptKind::Displayed)
+    /// is [`Command::SendReceipt`]; `Deleted` says it was deleted unread;
+    /// `Denied` refuses the request; `Dispatched`, `Processed` and `Failed`
+    /// report what became of it. The message must have asked for a receipt
+    /// and none may have been queued or sent for it yet. Refused when the
+    /// account's [`ReceiptPolicy`] is `Never`.
+    SendDisposition {
+        message: MessageId,
+        kind: crate::ReceiptKind,
+    },
+    /// Sets what the account does with read receipts it is asked for.
+    /// Answered with [`Event::ReceiptPolicyChanged`].
+    SetReceiptPolicy {
+        account: AccountId,
+        policy: ReceiptPolicy,
+    },
 }
 
 /// A change to the engine's state, in the order the engine applied it.
@@ -665,6 +691,22 @@ pub enum Event {
         account: AccountId,
         message: String,
     },
+    /// The script's `WARNINGS` (RFC 5804), as the ManageSieve server gave
+    /// them when it stored or checked `script`: it took the script, but
+    /// something in it may not do what was meant. Sent after
+    /// [`Event::SieveScriptsChanged`], [`Event::RulesChanged`] or
+    /// [`Event::VacationChanged`] for the change that produced them, never
+    /// when there are none.
+    SieveWarnings {
+        account: AccountId,
+        script: String,
+        warnings: Vec<String>,
+    },
+    /// The account's receipt policy after a change made here.
+    ReceiptPolicyChanged {
+        account: AccountId,
+        policy: ReceiptPolicy,
+    },
 }
 
 impl Event {
@@ -756,6 +798,8 @@ mod tests {
             html: Some("<p>Back on Monday.</p>".to_owned()),
             from: Some(1_764_547_200),
             until: Some(1_765_152_000),
+            days: Some(3),
+            identity: Some(crate::IdentityId::new(2)),
         }
     }
 
@@ -913,6 +957,13 @@ mod tests {
                 envelope_id: Some("msg-11".to_owned()),
             }),
             require_tls: true,
+            priority: Some(crate::Priority::High),
+            sensitivity: Some(crate::Sensitivity::CompanyConfidential),
+            reply_to: Some(person("replies@example.org")),
+            headers: vec![crate::DraftHeader {
+                name: "X-Mailer".to_owned(),
+                value: "FluxMail".to_owned(),
+            }],
         }
     }
 
@@ -1086,6 +1137,8 @@ mod tests {
         round_trip(&Query::Vacation { account });
         round_trip(&Query::Quota { account });
         round_trip(&Query::ReceiptReport { message: id });
+        round_trip(&Query::SubmissionCapabilities { account });
+        round_trip(&Query::ReceiptPolicy { account });
 
         round_trip(&Response::Accounts(vec![stored_account()]));
         round_trip(&Response::ServerSettings(vec![settings()]));
@@ -1111,6 +1164,7 @@ mod tests {
                 username: "ada".to_owned(),
                 auth: Auth::OAuth2(OAuthProvider::Google),
                 retention: Pop3Retention::Keep,
+                sieve: Some(endpoint("sieve.example.com", 4190, Security::StartTls)),
             },
         )]));
         round_trip(&Response::Mailboxes(vec![mailbox()]));
@@ -1186,9 +1240,11 @@ mod tests {
                     disposition: Some(ReceiptDisposition {
                         kind: ReceiptKind::Displayed,
                         automatic: false,
+                        automatic_action: false,
                         modifiers: vec!["error".to_owned()],
                     }),
                 }],
+                original_envelope_id: None,
             })),
         }));
         // A body stored or sent before reports existed has no `report`.
@@ -1338,14 +1394,30 @@ mod tests {
                 disposition: Some(ReceiptDisposition {
                     kind: ReceiptKind::Displayed,
                     automatic: false,
+                    automatic_action: true,
                     modifiers: Vec::new(),
                 }),
             }],
+            original_envelope_id: Some("msg-11".to_owned()),
         })));
         round_trip(&Response::ReceiptReport(None));
         round_trip(&Response::Rules(rule_set()));
         round_trip(&Response::Vacation(vacation()));
         round_trip(&Response::Vacation(Vacation::default()));
+        round_trip(&Response::SubmissionCapabilities(SubmissionCapabilities {
+            max_size: Some(35_882_577),
+            dsn: true,
+            require_tls: false,
+            future_release: Some(crate::HoldLimit {
+                max_interval: 86_400,
+                max_until: 1_893_553_445,
+            }),
+            priority: true,
+            utf8: true,
+            max_recipients: Some(100),
+            observed_at: Some(1_764_547_200),
+        }));
+        round_trip(&Response::ReceiptPolicy(ReceiptPolicy::Ask));
     }
 
     #[test]
@@ -1562,6 +1634,14 @@ mod tests {
                 account,
                 vacation: vacation(),
             },
+            Command::SendDisposition {
+                message: id,
+                kind: ReceiptKind::Deleted,
+            },
+            Command::SetReceiptPolicy {
+                account,
+                policy: ReceiptPolicy::Never,
+            },
         ];
         for command in &commands {
             round_trip(command);
@@ -1656,6 +1736,15 @@ mod tests {
                 account,
                 message: "Your mailbox is over quota".to_owned(),
             },
+            Event::SieveWarnings {
+                account,
+                script: "fluxmail".to_owned(),
+                warnings: vec!["line 4: redundant action".to_owned()],
+            },
+            Event::ReceiptPolicyChanged {
+                account,
+                policy: ReceiptPolicy::Always,
+            },
         ];
         for event in &events {
             round_trip(event);
@@ -1699,6 +1788,31 @@ mod tests {
         let never: crate::DsnRequest = serde_json::from_value(json).unwrap();
         assert_eq!(never.notify, crate::DsnNotify::Never);
         assert_eq!((never.ret, never.envelope_id), (None, None));
+    }
+
+    #[test]
+    fn a_draft_from_before_priority_and_headers_has_none() {
+        let mut json = serde_json::to_value(draft()).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        for name in ["priority", "sensitivity", "reply_to", "headers"] {
+            assert!(fields.remove(name).is_some(), "{name}");
+        }
+        let old: Draft = serde_json::from_value(json).unwrap();
+        assert_eq!(old.priority, None);
+        assert_eq!(old.sensitivity, None);
+        assert_eq!(old.reply_to, None);
+        assert!(old.headers.is_empty());
+    }
+
+    #[test]
+    fn settings_and_vacations_from_before_local_rules_read_with_defaults() {
+        let stored = r#"{"protocol":"pop3","data":{"incoming":{"host":"pop.example.com","port":995,"security":"tls"},"outgoing":{"host":"smtp.example.com","port":465,"security":"tls"},"username":"ada","auth":{"type":"password"},"retention":"keep"}}"#;
+        let ServerSettings::Pop3(pop3) = serde_json::from_str(stored).unwrap() else {
+            panic!("not POP3 settings");
+        };
+        assert_eq!(pop3.sieve, None);
+        let old: Vacation = serde_json::from_str(r#"{"enabled":true,"text":"Away"}"#).unwrap();
+        assert_eq!((old.days, old.identity), (None, None));
     }
 
     #[test]

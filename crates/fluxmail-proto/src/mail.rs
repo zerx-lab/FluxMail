@@ -366,6 +366,11 @@ pub struct Report {
     pub original_message_id: Option<String>,
     /// What happened to each address, in the order the report lists them.
     pub recipients: Vec<ReportRecipient>,
+    /// The `Original-Envelope-ID` the report quotes: the `ENVID` the
+    /// sender's submission gave the message (RFC 3461), to match the report
+    /// to it.
+    #[serde(default)]
+    pub original_envelope_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -426,6 +431,11 @@ pub struct ReceiptDisposition {
     /// (`MDN-sent-automatically`): it says the message arrived, not that
     /// anyone read it.
     pub automatic: bool,
+    /// The recipient's client acted on its own, with nobody deciding to
+    /// (`automatic-action`, as when a rule filed or forwarded the message);
+    /// `false` is `manual-action`, the person did it.
+    #[serde(default)]
+    pub automatic_action: bool,
     /// The disposition modifiers (`error`, `warning`), as sent.
     pub modifiers: Vec<String>,
 }

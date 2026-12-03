@@ -48,13 +48,11 @@ pub(super) fn answer(
             limit,
         } => search(session, ctx, mailboxes, criteria, *limit).map(Reply::Found),
         Request::Quota => quota(session).map(Reply::Quotas),
-        // The engine refuses these before they reach IMAP (`driver::lacks`,
-        // and rules are hosted by Sieve scripts off this connection).
-        Request::Receipt { .. }
-        | Request::Rules
-        | Request::SetRules(_)
-        | Request::Vacation
-        | Request::SetVacation(_) => Err(unsupported("IMAP does not serve this request")),
+        // The engine refuses these before they reach IMAP: rules are hosted
+        // by Sieve scripts off this connection, or by the engine itself.
+        Request::Rules | Request::SetRules(_) | Request::Vacation | Request::SetVacation(_) => {
+            Err(unsupported("IMAP does not serve this request"))
+        }
         Request::Thread { links } => thread(session, ctx, links).map(|()| Reply::Done),
     }
 }

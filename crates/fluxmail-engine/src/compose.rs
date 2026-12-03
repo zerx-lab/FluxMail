@@ -35,7 +35,7 @@ use std::collections::HashSet;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fluxmail_proto::Correspondent;
+use fluxmail_proto::{Correspondent, DraftHeader, Priority, ReceiptKind, Sensitivity};
 use mail_builder::MessageBuilder;
 use mail_builder::headers::address::Address;
 use mail_builder::headers::content_type::ContentType;
@@ -44,6 +44,7 @@ use mail_builder::headers::message_id::MessageId;
 use mail_builder::headers::raw::Raw;
 use mail_builder::headers::text::Text;
 use mail_builder::mime::{BodyPart, MimePart};
+use mail_parser::html_to_text;
 
 use crate::Envelope;
 use crate::parse::{flowed, is_token_char};
@@ -84,6 +85,14 @@ pub struct Outgoing<'a> {
     /// not, as [`Crypto::autocrypt_header`](crate::Crypto::autocrypt_header)
     /// makes it.
     pub autocrypt: Option<String>,
+    /// How urgent the message is, written as `Importance`, `X-Priority` and
+    /// `Priority`.
+    pub priority: Option<Priority>,
+    /// How private the message is, written as `Sensitivity`.
+    pub sensitivity: Option<Sensitivity>,
+    /// Header fields to write as they are; see [`header_refusal`] for the
+    /// ones that are refused.
+    pub headers: Vec<DraftHeader>,
 }
 
 /// A file of an [`Outgoing`] message.
@@ -325,12 +334,26 @@ pub struct Receipt {
     /// Who asked for the receipt: the first address of the message's
     /// `Disposition-Notification-To`.
     pub to: Correspondent,
-    /// The subject of the message that was displayed.
+    /// The subject of the message the receipt is about.
     pub subject: String,
     /// Its `Message-ID`, without angle brackets.
     pub original_message_id: Option<String>,
     /// Its `Original-Recipient` header, as sent (`rfc822;a@example.com`).
     pub original_recipient: Option<String>,
+    /// The `ENVID` of its submission (RFC 3461), as a gateway recorded it
+    /// in an `Original-Envelope-ID` header: the receipt quotes it so that
+    /// the sender can match the two.
+    pub original_envelope_id: Option<String>,
+    /// What became of the message.
+    pub kind: ReceiptKind,
+    /// The disposition followed an action the mail program took on its own,
+    /// as a rule does (`automatic-action`), and not an instruction of the
+    /// person (`manual-action`; RFC 8098 section 3.2.6.1).
+    pub automatic_action: bool,
+    /// The receipt goes out because the program was set to send them
+    /// (`MDN-sent-automatically`), and not because the person agreed to
+    /// this one (`MDN-sent-manually`).
+    pub sent_automatically: bool,
     /// What to report as the program that sent the receipt (RFC 8098
     /// `Reporting-UA`), or `None` to say nothing.
     pub reporting_ua: Option<String>,
@@ -351,25 +374,69 @@ impl Receipt {
             vec![bare(&self.to.address).into_owned()],
         )
     }
+
+    /// The subject of the receipt: what became of the message, then its
+    /// subject (`Read: Hello`).
+    pub fn title(&self) -> String {
+        let what = match self.kind {
+            ReceiptKind::Displayed => "Read",
+            ReceiptKind::Dispatched => "Dispatched",
+            ReceiptKind::Processed => "Processed",
+            ReceiptKind::Deleted => "Deleted",
+            ReceiptKind::Denied => "Denied",
+            ReceiptKind::Failed => "Failed",
+        };
+        format!("{what}: {}", line(&self.subject))
+    }
 }
 
 /// The note for the reader of a read receipt for the message `subject`,
-/// displayed by `address`.
-pub(crate) fn receipt_note(subject: &str, address: &str) -> String {
-    format!(
-        "The message \"{}\" that you sent to {address} was displayed on the recipient's screen.\r\n\
-         This is no guarantee that the message has been read or understood.\r\n",
-        line(subject),
-    )
+/// that `address` received and `kind` says what became of.
+pub(crate) fn receipt_note(kind: ReceiptKind, subject: &str, address: &str) -> String {
+    let (what, caveat) = match kind {
+        ReceiptKind::Displayed => (
+            "was displayed on the recipient's screen",
+            "This is no guarantee that the message has been read or understood.",
+        ),
+        ReceiptKind::Dispatched => (
+            "was sent on (forwarded or printed, say) without being displayed",
+            "This is no guarantee that the message has been read or understood.",
+        ),
+        ReceiptKind::Processed => (
+            "was processed by the recipient's mail program, a rule for example, without being displayed",
+            "This is no guarantee that the message has been read or understood.",
+        ),
+        ReceiptKind::Deleted => (
+            "was deleted without being displayed",
+            "This is no guarantee that the message was not read by other means.",
+        ),
+        ReceiptKind::Denied => (
+            "was received, but the recipient chose not to tell what became of it",
+            "",
+        ),
+        ReceiptKind::Failed => (
+            "was received, but the recipient's mail program could not process it",
+            "",
+        ),
+    };
+    let mut note = format!(
+        "The message \"{}\" that you sent to {address} {what}.\r\n",
+        line(subject)
+    );
+    if !caveat.is_empty() {
+        note.push_str(caveat);
+        note.push_str("\r\n");
+    }
+    note
 }
 
 /// The receipt as an MDN message: `multipart/report` with a note for the
-/// reader and a `message/disposition-notification` that says the message was
-/// displayed after the reader chose to send it (`manual-action`,
-/// `MDN-sent-manually`). The original message is not returned.
+/// reader and a `message/disposition-notification` that says what became of
+/// the message, and whether the person or the program decided and sent it
+/// (`manual-action` or `automatic-action`, `MDN-sent-manually` or
+/// `MDN-sent-automatically`). The original message is not returned.
 pub fn receipt(mdn: &Receipt) -> Vec<u8> {
-    let subject = line(&mdn.subject);
-    let note = receipt_note(&mdn.subject, &bare(&mdn.from.address));
+    let note = receipt_note(mdn.kind, &mdn.subject, &bare(&mdn.from.address));
     // RFC 8098 asks for 7-bit fields: what is not ASCII stays out.
     let mut fields = String::new();
     if let Some(agent) = &mdn.reporting_ua {
@@ -391,7 +458,40 @@ pub fn receipt(mdn: &Receipt) -> Vec<u8> {
     {
         push_field(&mut fields, "Original-Message-ID", &format!("<{id}>"));
     }
-    fields.push_str("Disposition: manual-action/MDN-sent-manually; displayed");
+    let action = if mdn.automatic_action {
+        "automatic-action"
+    } else {
+        "manual-action"
+    };
+    let sending = if mdn.sent_automatically {
+        "MDN-sent-automatically"
+    } else {
+        "MDN-sent-manually"
+    };
+    let disposition = match mdn.kind {
+        ReceiptKind::Displayed => "displayed",
+        ReceiptKind::Dispatched => "dispatched",
+        ReceiptKind::Processed => "processed",
+        ReceiptKind::Deleted => "deleted",
+        ReceiptKind::Denied => "denied",
+        ReceiptKind::Failed => "failed",
+    };
+    push_field(
+        &mut fields,
+        "Disposition",
+        &format!("{action}/{sending}; {disposition}"),
+    );
+    if mdn.kind == ReceiptKind::Failed {
+        push_field(
+            &mut fields,
+            "Failure",
+            "the message could not be processed by the recipient's mail program",
+        );
+    }
+    if let Some(envelope_id) = &mdn.original_envelope_id {
+        push_field(&mut fields, "Original-Envelope-ID", envelope_id);
+    }
+    let fields = fields.trim_end();
 
     let report = MimePart::new(
         ContentType::new("multipart/report").attribute("report-type", "disposition-notification"),
@@ -406,7 +506,7 @@ pub fn receipt(mdn: &Receipt) -> Vec<u8> {
         .date(Date::new(mdn.date))
         .header("From", mailbox(&mdn.from))
         .header("To", mailbox(&mdn.to))
-        .header("Subject", Text::new(format!("Read: {subject}")))
+        .header("Subject", Text::new(mdn.title()))
         .header("Message-ID", MessageId::new(clean_id(&mdn.message_id)));
     if let Some(id) = mdn
         .original_message_id
@@ -434,6 +534,93 @@ fn push_field(fields: &mut String, name: &str, value: &str) {
             .filter(|ch| ch.is_ascii_graphic() || *ch == ' '),
     );
     fields.push_str("\r\n");
+}
+
+/// The `Importance`, `X-Priority` and `Priority` fields that say a message
+/// is urgent or not (each reader's client knows one of them).
+fn with_priority<'b>(
+    builder: MessageBuilder<'b>,
+    priority: Option<Priority>,
+) -> MessageBuilder<'b> {
+    match priority {
+        None => builder,
+        Some(Priority::High) => builder
+            .header("Importance", Text::new("high"))
+            .header("X-Priority", Text::new("1 (Highest)"))
+            .header("Priority", Text::new("urgent")),
+        Some(Priority::Low) => builder
+            .header("Importance", Text::new("low"))
+            .header("X-Priority", Text::new("5 (Lowest)"))
+            .header("Priority", Text::new("non-urgent")),
+    }
+}
+
+/// Header fields a draft cannot add: the engine writes them from the
+/// draft's own fields, or they say how the message is built or where it
+/// came from.
+const RESERVED_HEADERS: &[&str] = &[
+    "from",
+    "sender",
+    "to",
+    "cc",
+    "bcc",
+    "reply-to",
+    "subject",
+    "date",
+    "message-id",
+    "in-reply-to",
+    "references",
+    "mime-version",
+    "return-path",
+    "received",
+    "delivered-to",
+    "disposition-notification-to",
+    "disposition-notification-options",
+    "original-recipient",
+    "importance",
+    "priority",
+    "x-priority",
+    "x-msmail-priority",
+    "sensitivity",
+    "autocrypt",
+    "autocrypt-setup-message",
+    "dkim-signature",
+    "authentication-results",
+    "received-spf",
+];
+
+/// Header field name prefixes a draft cannot add: the MIME fields, the
+/// resent block and the ARC chain.
+const RESERVED_PREFIXES: &[&str] = &["content-", "resent-", "arc-"];
+
+/// Why the engine cannot write `header` into a message, or `None` when it
+/// can: the name must be a field name of printable characters, not one the
+/// engine writes itself (see [`DraftHeader`]), and the value must hold no
+/// line break or other control character, which would end the field and
+/// start another.
+pub fn header_refusal(header: &DraftHeader) -> Option<String> {
+    let name = header.name.as_str();
+    if name.is_empty() || !name.chars().all(|ch| ch.is_ascii_graphic() && ch != ':') {
+        return Some(format!(
+            "{name:?} is not a header field name: it has no characters, or one that is not printable ASCII or is a colon"
+        ));
+    }
+    let lower = name.to_ascii_lowercase();
+    if RESERVED_HEADERS.contains(&lower.as_str())
+        || RESERVED_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+    {
+        return Some(format!(
+            "the {name} header field is the engine's to write: a draft has its own fields for that"
+        ));
+    }
+    if header.value.chars().any(|ch| ch.is_control() && ch != '\t') {
+        return Some(format!(
+            "the value of the {name} header field holds a line break or another control character"
+        ));
+    }
+    None
 }
 
 fn render(outgoing: &Outgoing<'_>, with_bcc: bool) -> Vec<u8> {
@@ -501,6 +688,20 @@ fn top<'b>(
     if outgoing.request_receipt {
         builder = builder.header("Disposition-Notification-To", mailbox(&outgoing.from));
     }
+    builder = with_priority(builder, outgoing.priority);
+    if let Some(sensitivity) = outgoing.sensitivity {
+        builder = builder.header(
+            "Sensitivity",
+            Text::new(match sensitivity {
+                Sensitivity::Personal => "Personal",
+                Sensitivity::Private => "Private",
+                Sensitivity::CompanyConfidential => "Company-Confidential",
+            }),
+        );
+    }
+    for header in &outgoing.headers {
+        builder = builder.header(header.name.as_str(), Text::new(line(&header.value)));
+    }
     if let Some(autocrypt) = autocrypt {
         // The header writer folds at the spaces; a fold the caller made is
         // kept as one.
@@ -530,13 +731,25 @@ fn with_list<'b>(
 /// `multipart/related` around `multipart/alternative`, each only when the
 /// message needs it.
 fn content<'b>(outgoing: &'b Outgoing<'_>, format: TextFormat) -> MimePart<'b> {
-    let text = outgoing.text.as_deref().map(|text| match format {
-        TextFormat::Verbatim => MimePart::new("text/plain", Cow::Borrowed(text)),
+    // A draft with only HTML gets the same words as plain text, so that a
+    // reader that shows no HTML (and a spam filter) has something to read.
+    let text: Option<Cow<'b, str>> = match outgoing.text.as_deref() {
+        Some(text) if !text.trim().is_empty() => Some(Cow::Borrowed(text)),
+        given => outgoing
+            .html
+            .as_deref()
+            .map(html_to_text)
+            .filter(|text| !text.trim().is_empty())
+            .map(Cow::Owned)
+            .or(given.map(Cow::Borrowed)),
+    };
+    let text = text.map(|text| match format {
+        TextFormat::Verbatim => MimePart::new("text/plain", text),
         TextFormat::Flowed => MimePart::new(
             ContentType::new("text/plain")
                 .attribute("charset", "utf-8")
                 .attribute("format", "flowed"),
-            Cow::<str>::Owned(flowed::encode(text)),
+            Cow::<str>::Owned(flowed::encode(&text)),
         ),
     });
     let html = outgoing
@@ -712,6 +925,9 @@ mod tests {
             message_id: "id1@example.com".to_owned(),
             request_receipt: false,
             autocrypt: None,
+            priority: None,
+            sensitivity: None,
+            headers: Vec::new(),
         }
     }
 
@@ -919,7 +1135,11 @@ mod tests {
         let inline = || file("p.png", "image/png", Some("p"), data);
 
         assert_eq!(shape_of(Some("t"), None, vec![]), "text/plain");
-        assert_eq!(shape_of(None, Some("<p>h</p>"), vec![]), "text/html");
+        // HTML alone gets a plain-text alternative made from it.
+        assert_eq!(
+            shape_of(None, Some("<p>h</p>"), vec![]),
+            "multipart/alternative(text/plain,text/html)"
+        );
         assert_eq!(
             shape_of(Some("t"), Some("<p>h</p>"), vec![]),
             "multipart/alternative(text/plain,text/html)"
@@ -938,7 +1158,7 @@ mod tests {
         );
         assert_eq!(
             shape_of(None, Some("<p>h</p>"), vec![inline()]),
-            "multipart/related(text/html,image/png)"
+            "multipart/related(multipart/alternative(text/plain,text/html),image/png)"
         );
         assert_eq!(
             shape_of(Some("t"), Some("<p>h</p>"), vec![inline(), attached()]),
@@ -946,7 +1166,7 @@ mod tests {
         );
         assert_eq!(
             shape_of(None, Some("<p>h</p>"), vec![attached(), attached()]),
-            "multipart/mixed(text/html,application/pdf,application/pdf)"
+            "multipart/mixed(multipart/alternative(text/plain,text/html),application/pdf,application/pdf)"
         );
         // Without an HTML body nothing can name an image: it is a file.
         assert_eq!(
@@ -977,7 +1197,7 @@ mod tests {
         let root = message.root().root_part();
         assert_eq!(
             root.content_type().unwrap().attribute("type"),
-            Some("text/html")
+            Some("multipart/alternative")
         );
     }
 
@@ -1421,6 +1641,10 @@ mod tests {
             subject: "Quarterly report".to_owned(),
             original_message_id: Some("<orig@example.com>".to_owned()),
             original_recipient: Some("rfc822;bob@example.org".to_owned()),
+            original_envelope_id: None,
+            kind: ReceiptKind::Displayed,
+            automatic_action: false,
+            sent_automatically: false,
             reporting_ua: Some("FluxMail".to_owned()),
             date: 1_764_577_800,
             message_id: "mdn1@example.org".to_owned(),
@@ -1514,5 +1738,250 @@ mod tests {
         let envelope = receipt_input().envelope();
         assert_eq!(envelope.from, "bob@example.org");
         assert_eq!(envelope.recipients, vec!["ada@example.com"]);
+    }
+
+    fn disposition_fields(input: &Receipt) -> Vec<String> {
+        let raw = receipt(input);
+        assert_seven_bit(&raw);
+        let message = MessageParser::default().parse(&raw[..]).unwrap();
+        let parts: Vec<_> = message.root().root_part().children().collect();
+        String::from_utf8(parts[1].decoded().into_owned())
+            .unwrap()
+            .split("\r\n")
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn receipt_says_what_became_of_the_message_and_who_decided() {
+        for (kind, name) in [
+            (ReceiptKind::Displayed, "displayed"),
+            (ReceiptKind::Dispatched, "dispatched"),
+            (ReceiptKind::Processed, "processed"),
+            (ReceiptKind::Deleted, "deleted"),
+            (ReceiptKind::Denied, "denied"),
+            (ReceiptKind::Failed, "failed"),
+        ] {
+            for (automatic_action, sent_automatically, modes) in [
+                (false, false, "manual-action/MDN-sent-manually"),
+                (false, true, "manual-action/MDN-sent-automatically"),
+                (true, true, "automatic-action/MDN-sent-automatically"),
+                (true, false, "automatic-action/MDN-sent-manually"),
+            ] {
+                let mut input = receipt_input();
+                input.kind = kind;
+                input.automatic_action = automatic_action;
+                input.sent_automatically = sent_automatically;
+                let fields = disposition_fields(&input);
+                assert!(
+                    fields.contains(&format!("Disposition: {modes}; {name}")),
+                    "{kind:?} {modes}: {fields:?}"
+                );
+                // What the engine writes, it reads back as it was meant.
+                let report = parse::body(MessageId::new(1), &receipt(&input))
+                    .report
+                    .unwrap();
+                let disposition = report.recipients[0].disposition.as_ref().unwrap();
+                assert_eq!(disposition.kind, kind);
+                assert_eq!(disposition.automatic, sent_automatically);
+                assert_eq!(disposition.automatic_action, automatic_action);
+            }
+        }
+    }
+
+    #[test]
+    fn receipt_subject_and_note_follow_the_disposition() {
+        let mut input = receipt_input();
+        for (kind, title, said) in [
+            (ReceiptKind::Displayed, "Read: ", "was displayed"),
+            (ReceiptKind::Dispatched, "Dispatched: ", "was sent on"),
+            (ReceiptKind::Processed, "Processed: ", "was processed"),
+            (
+                ReceiptKind::Deleted,
+                "Deleted: ",
+                "was deleted without being displayed",
+            ),
+            (ReceiptKind::Denied, "Denied: ", "chose not to tell"),
+            (ReceiptKind::Failed, "Failed: ", "could not process it"),
+        ] {
+            input.kind = kind;
+            let raw = receipt(&input);
+            assert_eq!(input.title(), format!("{title}Quarterly report"));
+            assert_eq!(parse::listing(&raw).subject, input.title());
+            let message = MessageParser::default().parse(&raw[..]).unwrap();
+            let parts: Vec<_> = message.root().root_part().children().collect();
+            let note = parts[0].text().unwrap();
+            assert!(note.contains(said), "{kind:?}: {note}");
+        }
+    }
+
+    #[test]
+    fn a_failed_receipt_says_why_and_a_receipt_quotes_the_envelope_id() {
+        let mut input = receipt_input();
+        input.kind = ReceiptKind::Failed;
+        input.original_envelope_id = Some("QQ314159".to_owned());
+        let fields = disposition_fields(&input);
+        assert_eq!(
+            &fields[4..],
+            [
+                "Disposition: manual-action/MDN-sent-manually; failed",
+                "Failure: the message could not be processed by the recipient's mail program",
+                "Original-Envelope-ID: QQ314159",
+            ]
+        );
+        let report = parse::body(MessageId::new(1), &receipt(&input))
+            .report
+            .unwrap();
+        assert_eq!(report.original_envelope_id.as_deref(), Some("QQ314159"));
+    }
+
+    #[test]
+    fn priority_and_sensitivity_are_written_as_the_fields_readers_know() {
+        let high = {
+            let mut outgoing = draft();
+            outgoing.priority = Some(Priority::High);
+            outgoing.sensitivity = Some(Sensitivity::CompanyConfidential);
+            build(&outgoing)
+        };
+        let block = header_block(&high);
+        for field in [
+            "Importance: high",
+            "X-Priority: 1 (Highest)",
+            "Priority: urgent",
+            "Sensitivity: Company-Confidential",
+        ] {
+            assert!(block.contains(field), "{field}\n{block}");
+        }
+        let low = {
+            let mut outgoing = draft();
+            outgoing.priority = Some(Priority::Low);
+            outgoing.sensitivity = Some(Sensitivity::Private);
+            build(&outgoing)
+        };
+        let block = header_block(&low);
+        for field in [
+            "Importance: low",
+            "X-Priority: 5 (Lowest)",
+            "Priority: non-urgent",
+            "Sensitivity: Private",
+        ] {
+            assert!(block.contains(field), "{field}\n{block}");
+        }
+        let plain = header_block(&build(&draft()));
+        for name in ["Importance", "X-Priority", "Priority", "Sensitivity"] {
+            assert!(!plain.contains(name), "{name}\n{plain}");
+        }
+    }
+
+    #[test]
+    fn custom_headers_are_written_encoded_and_cannot_start_another_field() {
+        let mut outgoing = draft();
+        outgoing.headers = vec![
+            DraftHeader {
+                name: "X-Mailer".to_owned(),
+                value: "FluxMail".to_owned(),
+            },
+            DraftHeader {
+                name: "X-Note".to_owned(),
+                value: "Grüße 北京".to_owned(),
+            },
+            DraftHeader {
+                name: "X-Tag".to_owned(),
+                value: "a".to_owned(),
+            },
+            DraftHeader {
+                name: "X-Tag".to_owned(),
+                value: "b".to_owned(),
+            },
+        ];
+        let raw = build(&outgoing);
+        assert_seven_bit(&raw);
+        let message = MessageParser::default().parse(&raw[..]).unwrap();
+        let headers = message.root().headers();
+        assert_eq!(
+            headers
+                .get("X-Mailer")
+                .and_then(|header| header.value().as_text()),
+            Some("FluxMail")
+        );
+        let block = header_block(&raw);
+        assert!(block.contains("X-Note: =?utf-8?"), "{block}");
+        assert!(!block.contains("北京"), "{block}");
+        let tags: Vec<_> = headers
+            .iter()
+            .filter(|header| header.name().as_str().eq_ignore_ascii_case("x-tag"))
+            .collect();
+        assert_eq!(tags.len(), 2);
+    }
+
+    fn header(name: &str, value: &str) -> DraftHeader {
+        DraftHeader {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        }
+    }
+
+    #[test]
+    fn headers_the_engine_writes_are_refused_whatever_the_case() {
+        for name in [
+            "From",
+            "to",
+            "CC",
+            "Bcc",
+            "Reply-To",
+            "Sender",
+            "Subject",
+            "Date",
+            "Message-ID",
+            "In-Reply-To",
+            "References",
+            "MIME-Version",
+            "Content-Type",
+            "content-transfer-encoding",
+            "Content-ID",
+            "Return-Path",
+            "Received",
+            "Resent-From",
+            "Disposition-Notification-To",
+            "Importance",
+            "X-Priority",
+            "Priority",
+            "Sensitivity",
+            "Autocrypt",
+            "DKIM-Signature",
+            "ARC-Seal",
+        ] {
+            let refusal = header_refusal(&header(name, "x"));
+            assert!(refusal.is_some(), "{name} was taken");
+        }
+    }
+
+    #[test]
+    fn header_names_and_values_that_would_break_the_message_are_refused() {
+        for (name, value) in [
+            ("", "x"),
+            ("X Space", "x"),
+            ("X-Colon:", "x"),
+            ("X-Ünicode", "x"),
+            ("X-Ctl\u{7}", "x"),
+            ("X-Note", "one\r\nBcc: evil@example.com"),
+            ("X-Note", "one\nBcc: evil@example.com"),
+            ("X-Note", "one\rtwo"),
+            ("X-Note", "nul\0"),
+        ] {
+            assert!(
+                header_refusal(&header(name, value)).is_some(),
+                "{name:?}: {value:?}"
+            );
+        }
+        for (name, value) in [
+            ("X-Mailer", "FluxMail 1.0"),
+            ("List-Unsubscribe", "<mailto:u@example.org>"),
+            ("X-Tabbed", "a\tb"),
+            ("X-Empty", ""),
+            ("X-Note", "北京"),
+        ] {
+            assert_eq!(header_refusal(&header(name, value)), None, "{name:?}");
+        }
     }
 }

@@ -125,6 +125,12 @@ pub struct Pop3Settings {
     pub auth: Auth,
     /// What happens to downloaded messages on the server.
     pub retention: Pop3Retention,
+    /// The ManageSieve server (RFC 5804) holding the account's filters;
+    /// `None` when the account has none, and the engine then runs the
+    /// account's rules itself while the app runs
+    /// ([`RuleHost::Local`](crate::RuleHost::Local)).
+    #[serde(default)]
+    pub sieve: Option<Endpoint>,
 }
 
 /// The settings as stored: with `retention`, or in the older form with
@@ -137,6 +143,8 @@ struct StoredPop3Settings {
     auth: Auth,
     retention: Option<Pop3Retention>,
     leave_on_server: Option<bool>,
+    #[serde(default)]
+    sieve: Option<Endpoint>,
 }
 
 impl TryFrom<StoredPop3Settings> for Pop3Settings {
@@ -159,6 +167,7 @@ impl TryFrom<StoredPop3Settings> for Pop3Settings {
             username: stored.username,
             auth: stored.auth,
             retention,
+            sieve: stored.sieve,
         })
     }
 }
@@ -256,8 +265,22 @@ impl ServerSettings {
                     || plain(&imap.outgoing)
                     || imap.sieve.as_ref().is_some_and(plain)
             }
-            Self::Pop3(pop3) => plain(&pop3.incoming) || plain(&pop3.outgoing),
+            Self::Pop3(pop3) => {
+                plain(&pop3.incoming)
+                    || plain(&pop3.outgoing)
+                    || pop3.sieve.as_ref().is_some_and(plain)
+            }
             Self::Jmap(_) | Self::Graph(_) | Self::Gmail => false,
+        }
+    }
+
+    /// The ManageSieve server holding the account's filters; `None` when the
+    /// account has none, or its protocol keeps rules another way.
+    pub const fn sieve(&self) -> Option<&Endpoint> {
+        match self {
+            Self::Imap(imap) => imap.sieve.as_ref(),
+            Self::Pop3(pop3) => pop3.sieve.as_ref(),
+            Self::Jmap(_) | Self::Graph(_) | Self::Gmail => None,
         }
     }
 
@@ -270,6 +293,26 @@ impl ServerSettings {
             Self::Jmap(_) | Self::Graph(_) | Self::Gmail => None,
         }
     }
+}
+
+/// What an account does with a read receipt (MDN, RFC 8098) that a message
+/// it received asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptPolicy {
+    /// Never send one: the engine ignores the request, and
+    /// [`Command::SendReceipt`](crate::Command::SendReceipt) is refused.
+    Never,
+    /// Send one only when the person asks for it
+    /// ([`Command::SendReceipt`](crate::Command::SendReceipt)).
+    #[default]
+    Ask,
+    /// Send one automatically the first time the person opens the message,
+    /// except where RFC 8098 section 2.1 forbids sending without asking: a
+    /// message from a mailing list or bulk sender, an automatic message,
+    /// and one whose `Disposition-Notification-To` address differs from its
+    /// `Return-Path`. Those stay with [`Ask`](Self::Ask).
+    Always,
 }
 
 #[cfg(test)]

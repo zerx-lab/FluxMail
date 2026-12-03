@@ -1,6 +1,6 @@
 //! Server-side filters: ManageSieve scripts.
 
-use fluxmail_proto::{AccountId, Event, ServerSettings, SieveScript};
+use fluxmail_proto::{AccountId, Event, SieveScript};
 
 use super::Engine;
 use super::rules::sieve_events;
@@ -110,15 +110,13 @@ impl Engine {
             .ok_or(Error::AccountNotFound(account))?
             .settings
             .ok_or(Error::AccountNotConfigured(account))?;
-        let ServerSettings::Imap(settings) = settings else {
-            return Err(no_sieve());
-        };
-        let server = settings.sieve.as_ref().ok_or_else(no_sieve)?;
-        let secret = credentials::resolve(&self.shared, account, settings.auth, None)?;
+        let server = settings.sieve().ok_or_else(no_sieve)?;
+        let username = settings.username().ok_or_else(no_sieve)?;
+        let secret = credentials::resolve(&self.shared, account, settings.auth(), None)?;
         let mut session = self.shared.sieve.connect(
             server,
             &Login {
-                username: &settings.username,
+                username,
                 credential: secret.credential(),
             },
         )?;

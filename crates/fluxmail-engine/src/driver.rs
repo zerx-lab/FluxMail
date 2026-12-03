@@ -15,7 +15,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use fluxmail_proto::{
-    AccountId, Event, MailboxId, MessageBody, MessageId, MessageSummary, PartId, Quota, Report,
+    AccountId, Event, MailboxId, MessageBody, MessageId, MessageSummary, PartId, Quota,
     SearchCriteria, SearchSnippet, ServerSettings, Vacation,
 };
 
@@ -104,12 +104,6 @@ pub(crate) enum Request {
     },
     /// The account's quotas.
     Quota,
-    /// What the read receipt a message carries says, as the server parses
-    /// it; `None` when the message is not a receipt.
-    Receipt {
-        id: MessageId,
-        location: MessageLocation,
-    },
     /// The account's filter rules, as its server keeps them.
     Rules,
     /// Replaces the account's filter rules (see
@@ -143,7 +137,6 @@ pub(crate) enum Reply {
         snippets: Vec<SearchSnippet>,
     },
     Quotas(Vec<Quota>),
-    Receipt(Option<Report>),
     Rules(Vec<ServerRule>),
     Vacation(Vacation),
 }
@@ -197,14 +190,6 @@ impl Reply {
         match self {
             Self::Found(found) => Ok((found, Vec::new())),
             Self::Hits { found, snippets } => Ok((found, snippets)),
-            other => Err(other.mismatch()),
-        }
-    }
-
-    /// What this answers a [`Request::Receipt`] with.
-    pub(crate) fn receipt(self) -> Result<Option<Report>, Error> {
-        match self {
-            Self::Receipt(report) => Ok(report),
             other => Err(other.mismatch()),
         }
     }
@@ -427,8 +412,6 @@ pub(crate) enum Capability {
     Quota,
     /// Subscribing to and unsubscribing from folders.
     Subscriptions,
-    /// Having the server parse a read receipt (JMAP's `MDN/parse`).
-    Receipts,
 }
 
 /// The refusal for a request that `settings`' protocol can never serve, so
@@ -446,13 +429,6 @@ pub(crate) fn lacks(settings: &ServerSettings, capability: Capability) -> Option
         (ServerSettings::Gmail, Capability::Subscriptions) => {
             "Gmail labels do not support folder subscriptions"
         }
-        (
-            ServerSettings::Imap(_)
-            | ServerSettings::Pop3(_)
-            | ServerSettings::Graph(_)
-            | ServerSettings::Gmail,
-            Capability::Receipts,
-        ) => "this account's server does not parse read receipts",
         _ => return None,
     };
     Some(Error::Remote(RemoteError::new(
@@ -499,7 +475,6 @@ pub(crate) fn stored_reply(
         Request::Older { .. }
         | Request::Search { .. }
         | Request::Quota
-        | Request::Receipt { .. }
         | Request::Rules
         | Request::SetRules(_)
         | Request::Vacation

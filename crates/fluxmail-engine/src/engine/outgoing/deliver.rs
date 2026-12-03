@@ -2,7 +2,7 @@
 
 use fluxmail_proto::{
     Account, EmailAddress, Endpoint, Event, Failure, FailureKind, MailboxId, MailboxRole,
-    MessageFlags, MessageId, OutboxId, OutboxKind, OutboxState, ServerSettings,
+    MessageFlags, MessageId, OutboxId, OutboxKind, OutboxState, ReceiptKind, ServerSettings,
 };
 
 use super::{MDN_SENT, announce_outbox, configured, finish_cancel};
@@ -639,7 +639,7 @@ fn send_receipt(
     let Some(message) = entry.receipt_for else {
         return Ok(false);
     };
-    if !session.features().receipts {
+    if !session.features().receipts || !is_confirmed_display(ctx, entry)? {
         return Ok(false);
     }
     let (remote, subject) = {
@@ -658,7 +658,7 @@ fn send_receipt(
             .unwrap_or_default();
         (remote, subject)
     };
-    let note = receipt_note(&subject, &entry.envelope.from);
+    let note = receipt_note(ReceiptKind::Displayed, &subject, &entry.envelope.from);
     set_phase(ctx, entry.item.id, &OutboxPhase::Submitting)?;
     session.send_receipt(&RemoteReceipt {
         message: &remote,
@@ -669,6 +669,27 @@ fn send_receipt(
     })?;
     mark_submitted(ctx, entry, &OutboxPhase::Filed(None), None)?;
     Ok(true)
+}
+
+/// Whether the entry's receipt says `displayed`, by the person's own action
+/// and decision to send it: the one thing JMAP's `MDN/send` reports. Any
+/// other receipt (one sent without asking, a notice of deletion) goes out as
+/// the message the engine composed, which says what it means.
+fn is_confirmed_display(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool, Error> {
+    let id = entry.item.id;
+    let raw = ctx
+        .lock()?
+        .outbox_raw(id)?
+        .ok_or(Error::OutboxNotFound(id))?;
+    let disposition = parse::body(MessageId::new(0), &raw)
+        .report
+        .and_then(|report| report.recipients.into_iter().next())
+        .and_then(|recipient| recipient.disposition);
+    Ok(disposition.is_some_and(|disposition| {
+        disposition.kind == ReceiptKind::Displayed
+            && !disposition.automatic
+            && !disposition.automatic_action
+    }))
 }
 
 fn sent_folder(ctx: &Ctx<'_>, session: &mut dyn StoreSession) -> Result<String, Error> {
@@ -1000,13 +1021,17 @@ fn store_session(
         _ => return Err(protocol("the account no longer uses an object store")),
     };
     let secret = credentials::resolve_for(ctx.shared, account.id, settings.auth(), None, purpose)?;
-    Ok(connector.connect(
+    let session = connector.connect(
         endpoint,
         &Login {
             username,
             credential: secret.credential(),
         },
-    )?)
+    )?;
+    ctx.shared
+        .submissions
+        .store(account.id, session.features(), ctx.shared.clock.now());
+    Ok(session)
 }
 
 fn set_phase(ctx: &Ctx<'_>, id: OutboxId, phase: &OutboxPhase) -> Result<(), Error> {
@@ -1031,7 +1056,11 @@ fn smtp_session(
         username: settings.username().unwrap_or(account.address.as_str()),
         credential: secret.credential(),
     };
-    Ok(ctx.shared.submitter.connect(endpoint, &login)?)
+    let session = ctx.shared.submitter.connect(endpoint, &login)?;
+    ctx.shared
+        .submissions
+        .smtp(account.id, session.features(), ctx.shared.clock.now());
+    Ok(session)
 }
 
 fn mark_submitted(

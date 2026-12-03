@@ -1,0 +1,251 @@
+//! What sending through an account accepts ([`Query::SubmissionCapabilities`]):
+//! what the engine saw of the account's server the last time a session opened.
+//!
+//! Nothing here touches the network. An SMTP server tells what it offers
+//! when a session opens, which happens when the engine sends mail, so an
+//! account that never sent one has been observed by nobody and answers with
+//! [`SubmissionCapabilities::observed_at`] `None`. A store (JMAP, Gmail,
+//! Graph) tells with every sync.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
+
+use fluxmail_proto::{AccountId, HoldLimit, ServerSettings, SubmissionCapabilities};
+
+use super::Engine;
+use crate::{Error, FutureRelease, StoreFeatures, SubmissionFeatures};
+
+/// What a server offered when a session opened.
+#[derive(Debug, Clone, Copy)]
+enum Seen {
+    Smtp(SubmissionFeatures),
+    Store(StoreFeatures),
+}
+
+/// What the engine last saw of each account's way of sending, and when, in
+/// Unix seconds.
+#[derive(Default)]
+pub(crate) struct Cache(Mutex<HashMap<AccountId, (Seen, i64)>>);
+
+impl Cache {
+    /// Keeps what the account's SMTP submission server offered at `at`.
+    pub(crate) fn smtp(&self, account: AccountId, features: SubmissionFeatures, at: i64) {
+        self.put(account, Seen::Smtp(features), at);
+    }
+
+    /// Keeps what the account's store server offered at `at`.
+    pub(crate) fn store(&self, account: AccountId, features: StoreFeatures, at: i64) {
+        self.put(account, Seen::Store(features), at);
+    }
+
+    /// Forgets what was seen: the account's servers changed or it is gone.
+    pub(crate) fn forget(&self, account: AccountId) {
+        self.entries().remove(&account);
+    }
+
+    fn put(&self, account: AccountId, seen: Seen, at: i64) {
+        self.entries().insert(account, (seen, at));
+    }
+
+    fn get(&self, account: AccountId) -> Option<(Seen, i64)> {
+        self.entries().get(&account).copied()
+    }
+
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<AccountId, (Seen, i64)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Engine {
+    /// What sending through the account accepts, as far as the engine has
+    /// seen it.
+    pub(super) fn submission_capabilities(
+        &self,
+        account: AccountId,
+    ) -> Result<SubmissionCapabilities, Error> {
+        let settings = self
+            .shared
+            .lock()?
+            .account(account)?
+            .ok_or(Error::AccountNotFound(account))?
+            .settings
+            .ok_or(Error::AccountNotConfigured(account))?;
+        Ok(capabilities(
+            &settings,
+            self.shared.submissions.get(account),
+        ))
+    }
+}
+
+/// The answer for an account with `settings`, from what was `seen` of its
+/// server, if anything. A server seen under other settings counts for
+/// nothing.
+fn capabilities(settings: &ServerSettings, seen: Option<(Seen, i64)>) -> SubmissionCapabilities {
+    if settings.smtp().is_some() {
+        return match seen {
+            Some((Seen::Smtp(features), at)) => from_smtp(&features, at),
+            _ => from_smtp(&SubmissionFeatures::default(), None),
+        };
+    }
+    match seen {
+        Some((Seen::Store(features), at)) => from_store(settings, &features, Some(at)),
+        _ => from_store(settings, &StoreFeatures::default(), None),
+    }
+}
+
+fn from_smtp(features: &SubmissionFeatures, at: impl Into<Option<i64>>) -> SubmissionCapabilities {
+    SubmissionCapabilities {
+        max_size: features.max_size,
+        dsn: features.dsn,
+        require_tls: features.require_tls,
+        future_release: features.future_release.map(hold_limit),
+        // The session does not report these yet.
+        priority: false,
+        utf8: features.eight_bit_mime && features.smtp_utf8,
+        max_recipients: None,
+        observed_at: at.into(),
+    }
+}
+
+fn hold_limit(release: FutureRelease) -> HoldLimit {
+    HoldLimit {
+        max_interval: release.max_interval,
+        max_until: release.max_until,
+    }
+}
+
+/// What a store carries: its messages go as JSON or an upload, so text and
+/// addresses may be any UTF-8. Graph and Gmail refuse DSN and REQUIRETLS (see
+/// the checks of `check_delivery_options`); a JMAP server decides about DSN
+/// when it takes the submission, and is asked.
+fn from_store(
+    settings: &ServerSettings,
+    features: &StoreFeatures,
+    observed_at: Option<i64>,
+) -> SubmissionCapabilities {
+    SubmissionCapabilities {
+        max_size: features.max_upload,
+        dsn: matches!(settings, ServerSettings::Jmap(_)),
+        require_tls: false,
+        // The server states no limit: both bounds are the largest values.
+        future_release: features.deferred_send.then_some(HoldLimit {
+            max_interval: u32::MAX,
+            max_until: i64::MAX,
+        }),
+        priority: false,
+        utf8: true,
+        max_recipients: None,
+        observed_at,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fluxmail_proto::{Endpoint, Pop3Retention, Pop3Settings, Security};
+
+    use super::*;
+
+    fn pop3() -> ServerSettings {
+        let endpoint = Endpoint {
+            host: "mail.example.com".to_owned(),
+            port: 995,
+            security: Security::Tls,
+        };
+        ServerSettings::Pop3(Pop3Settings {
+            incoming: endpoint.clone(),
+            outgoing: endpoint,
+            username: "ada".to_owned(),
+            auth: fluxmail_proto::Auth::Password,
+            retention: Pop3Retention::Keep,
+            sieve: None,
+        })
+    }
+
+    #[test]
+    fn an_smtp_account_nobody_connected_to_says_it_was_not_observed() {
+        let answer = capabilities(&pop3(), None);
+        assert_eq!(answer.observed_at, None);
+        assert_eq!(answer.max_size, None);
+        assert!(!answer.dsn && !answer.require_tls && answer.future_release.is_none());
+    }
+
+    #[test]
+    fn what_the_smtp_server_offered_is_what_the_account_accepts() {
+        let features = SubmissionFeatures {
+            max_size: Some(10_000_000),
+            eight_bit_mime: true,
+            smtp_utf8: true,
+            dsn: true,
+            require_tls: true,
+            future_release: Some(FutureRelease {
+                max_interval: 86_400,
+                max_until: 1_800_000_000,
+            }),
+            ..SubmissionFeatures::default()
+        };
+        let answer = capabilities(&pop3(), Some((Seen::Smtp(features), 1_700_000_000)));
+        assert_eq!(
+            answer,
+            SubmissionCapabilities {
+                max_size: Some(10_000_000),
+                dsn: true,
+                require_tls: true,
+                future_release: Some(HoldLimit {
+                    max_interval: 86_400,
+                    max_until: 1_800_000_000,
+                }),
+                priority: false,
+                utf8: true,
+                max_recipients: None,
+                observed_at: Some(1_700_000_000),
+            }
+        );
+    }
+
+    #[test]
+    fn eight_bit_mail_without_smtputf8_is_no_utf8() {
+        let features = SubmissionFeatures {
+            eight_bit_mime: true,
+            ..SubmissionFeatures::default()
+        };
+        let answer = capabilities(&pop3(), Some((Seen::Smtp(features), 5)));
+        assert!(!answer.utf8);
+    }
+
+    #[test]
+    fn a_store_answers_from_its_features_and_a_server_seen_under_other_settings_counts_for_nothing()
+    {
+        let features = StoreFeatures {
+            max_upload: Some(35_000_000),
+            deferred_send: true,
+            ..StoreFeatures::default()
+        };
+        let answer = capabilities(
+            &ServerSettings::Graph(fluxmail_proto::GraphSettings::default()),
+            Some((Seen::Store(features), 42)),
+        );
+        assert_eq!(answer.max_size, Some(35_000_000));
+        assert!(answer.future_release.is_some());
+        assert!(!answer.dsn && !answer.require_tls && answer.utf8);
+        assert_eq!(answer.observed_at, Some(42));
+
+        // What an SMTP session saw says nothing of a store, nor the reverse.
+        let stale = capabilities(
+            &ServerSettings::Gmail,
+            Some((Seen::Smtp(SubmissionFeatures::default()), 42)),
+        );
+        assert_eq!(stale.observed_at, None);
+        let stale = capabilities(&pop3(), Some((Seen::Store(features), 42)));
+        assert_eq!(stale.observed_at, None);
+    }
+
+    #[test]
+    fn forgetting_an_account_leaves_the_others() {
+        let cache = Cache::default();
+        cache.smtp(AccountId::new(1), SubmissionFeatures::default(), 10);
+        cache.store(AccountId::new(2), StoreFeatures::default(), 11);
+        cache.forget(AccountId::new(1));
+        assert!(cache.get(AccountId::new(1)).is_none());
+        assert_eq!(cache.get(AccountId::new(2)).map(|(_, at)| at), Some(11));
+    }
+}

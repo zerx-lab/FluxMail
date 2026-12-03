@@ -242,6 +242,7 @@ fn settings(retention: Pop3Retention) -> Pop3Settings {
         username: imap.username,
         auth: Auth::Password,
         retention,
+        sieve: None,
     }
 }
 

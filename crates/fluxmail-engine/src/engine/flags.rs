@@ -73,17 +73,33 @@ impl KeywordRules {
 
 impl Engine {
     /// Applies `change` to the messages, marks them to reach the server and
-    /// pushes them at once.
+    /// pushes them at once. One message marked read is the person opening
+    /// it: when it was unread and its account sends read receipts without
+    /// asking, the receipt goes out too.
     pub(super) fn set_flags(
         &self,
         messages: Vec<MessageId>,
         change: &FlagChange,
     ) -> Result<(), Error> {
-        let mut storage = self.shared.lock()?;
-        // Find every message before changing any: one unknown id refuses the
-        // whole command.
-        let placed = place(&*storage, messages)?;
-        change_flags(&self.shared, &mut storage, placed, change)
+        let opened = {
+            let mut storage = self.shared.lock()?;
+            let opened = match messages.as_slice() {
+                [message] if change.seen == Some(true) => storage
+                    .message_location(*message)?
+                    .is_some_and(|location| !location.flags.seen)
+                    .then_some(*message),
+                _ => None,
+            };
+            // Find every message before changing any: one unknown id
+            // refuses the whole command.
+            let placed = place(&*storage, messages)?;
+            change_flags(&self.shared, &mut storage, placed, change)?;
+            opened
+        };
+        if let Some(message) = opened {
+            self.answer_opened(message);
+        }
+        Ok(())
     }
 
     /// Marks every message of the folder read: all at once here, and on the

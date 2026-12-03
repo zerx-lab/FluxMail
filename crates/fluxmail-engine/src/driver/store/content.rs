@@ -43,11 +43,6 @@ pub(super) fn answer(
             limit,
         } => search(session, ctx, mailboxes, criteria, *limit)
             .map(|(found, snippets)| Reply::Hits { found, snippets }),
-        Request::Receipt { id, location } if session.features().receipts => {
-            let remote = remote(*id, location)?;
-            Ok(Reply::Receipt(session.parse_receipt(remote)?))
-        }
-        Request::Receipt { .. } => Err(protocol("the server does not parse read receipts")),
         Request::Quota if session.features().quota => Ok(Reply::Quotas(session.quota()?)),
         Request::Quota => Err(protocol("the server does not report mail quotas")),
         Request::Rules if session.features().rules => Ok(Reply::Rules(session.rules()?)),

@@ -53,6 +53,7 @@ pub(crate) fn parse(xml: &str, identity: &Identity<'_>) -> Option<ServerSettings
         auth: pair.auth,
         // Deleting mail from the server is the person's decision.
         retention: Pop3Retention::Keep,
+        sieve: None,
     }))
 }
 

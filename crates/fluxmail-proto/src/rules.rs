@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{EmailAddress, MailboxId};
+use crate::{EmailAddress, IdentityId, MailboxId};
 
 /// One filter rule: when its conditions hold for an arriving message, its
 /// actions apply, in order. `F` names a folder: a [`MailboxId`] between UI
@@ -102,6 +102,14 @@ pub enum RuleHost {
     /// Nothing runs rules for the account: its server has none and no
     /// ManageSieve server is set. Changing the rules is refused.
     Unavailable,
+    /// The engine, on this device: the account's server has no rules and no
+    /// ManageSieve server is set (an IMAP account without one, a POP3
+    /// account). The engine applies the rules to mail that arrives while it
+    /// runs, and sends the automatic reply itself, so **nothing runs while
+    /// the app is closed**, and mail that arrived then is not filtered
+    /// afterwards. Configure a ManageSieve server where the server offers one
+    /// to have rules run all the time.
+    Local,
 }
 
 /// An account's rules as its host keeps them.
@@ -135,6 +143,18 @@ pub struct Vacation {
     /// When replies stop; `None`: until turned off.
     #[serde(default)]
     pub until: Option<i64>,
+    /// How many days pass before the same sender gets another reply; `None`
+    /// is one day. Whoever sends the reply (the server, a Sieve script, the
+    /// engine) keeps the senders it has answered for that long.
+    #[serde(default)]
+    pub days: Option<u32>,
+    /// The identity the reply goes out as (Sieve `:from`); `None` lets the
+    /// server (or the engine) use the address the message was sent to.
+    /// Every other identity of the account is an address the owner answers
+    /// to (Sieve `:addresses`), so that mail only copied to the owner is
+    /// not answered.
+    #[serde(default)]
+    pub identity: Option<IdentityId>,
 }
 
 #[cfg(test)]

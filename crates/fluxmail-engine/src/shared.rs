@@ -59,6 +59,8 @@ pub(crate) struct Shared {
     /// entry.
     states: Mutex<HashMap<AccountId, (SyncState, Option<i64>)>>,
     workers: Mutex<HashMap<AccountId, Worker>>,
+    /// What each account's servers last said they accept for sending mail.
+    pub(crate) submissions: crate::engine::capabilities::Cache,
     /// Held across a whole account configuration (login check, password,
     /// settings), which spans network and secret-store calls the storage
     /// lock must not.
@@ -271,6 +273,7 @@ impl Shared {
             options,
             states: Mutex::new(HashMap::new()),
             workers: Mutex::new(HashMap::new()),
+            submissions: Default::default(),
             configure: Mutex::new(()),
             snooze_timer: Mutex::new(None),
         }
@@ -487,6 +490,7 @@ impl Shared {
             worker.stop();
         }
         self.states().remove(&account);
+        self.submissions.forget(account);
     }
 
     /// Ends every worker and the snooze timer without waiting for them.

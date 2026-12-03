@@ -14,7 +14,9 @@
 
 use std::{borrow::Cow, sync::LazyLock};
 
-use fluxmail_proto::{Attachment, Correspondent, MessageBody, MessageId, PartId, Unsubscribe};
+use fluxmail_proto::{
+    Attachment, Correspondent, MessageBody, MessageId, PartId, Report, Unsubscribe,
+};
 use http::{Uri, uri::Scheme};
 use mail_parser::{
     AddressList, DateTime, HeaderForm, HeaderName, Headers, Message, MessageParser, MessagePart,
@@ -27,6 +29,7 @@ use crate::{NewMessage, RemoteMessage, ThreadLinks};
 pub(crate) mod flowed;
 #[cfg(test)]
 mod formats;
+pub(crate) mod receipt;
 mod report;
 mod tnef;
 
@@ -271,6 +274,13 @@ pub fn body(id: MessageId, raw: &[u8]) -> MessageBody {
         Some(message) => assemble(id, Some(&message), &message),
         None => empty_body(id),
     }
+}
+
+/// What the report (delivery status or read receipt) a message is says;
+/// `None` when the message is no report. Reads the whole message but makes
+/// nothing of its text.
+pub fn report(raw: &[u8]) -> Option<Report> {
+    report::read(&PARSER.parse(raw)?)
 }
 
 /// The decoded bytes of the part `part` names, from the message's raw
