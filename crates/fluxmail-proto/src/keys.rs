@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{AccountId, Bytes, CryptoScheme};
+use crate::{AccountId, Bytes, CryptoScheme, IdentityId};
 
 id! {
     /// A stored key's or certificate's id, assigned by the engine.
@@ -30,6 +30,19 @@ pub struct KeyInfo {
     pub expires: Option<i64>,
     /// How it came here.
     pub origin: KeyOrigin,
+    /// The secret part is stored protected by a passphrase: the engine
+    /// cannot sign or decrypt with it until [`Command::UnlockKey`] opens it.
+    ///
+    /// [`Command::UnlockKey`]: crate::Command::UnlockKey
+    #[serde(default)]
+    pub protected: bool,
+    /// An S/MIME key pair generated here that awaits its certificate:
+    /// importing the certificate the authority issued for the request
+    /// ([`Query::CertificateRequest`]) completes it.
+    ///
+    /// [`Query::CertificateRequest`]: crate::Query::CertificateRequest
+    #[serde(default)]
+    pub pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -55,4 +68,75 @@ pub struct KeyImport {
     /// For PKCS #12 files and passphrase-protected OpenPGP secret keys. The
     /// engine keeps the secret part unprotected in its secret store.
     pub passphrase: Option<String>,
+}
+
+/// The asymmetric algorithm of a generated key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyAlgorithm {
+    /// OpenPGP: Ed25519 to certify and sign, X25519 to encrypt.
+    Curve25519,
+    Rsa3072,
+    Rsa4096,
+    /// S/MIME only.
+    P256,
+    /// S/MIME only.
+    P384,
+    /// S/MIME only.
+    P521,
+}
+
+/// What to generate with [`Command::GenerateKey`](crate::Command::GenerateKey).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyGeneration {
+    /// The identity the key is for; `None` is the account's default one.
+    #[serde(default)]
+    pub identity: Option<IdentityId>,
+    /// OpenPGP makes a key; S/MIME makes a key pair that awaits the
+    /// certificate a CA issues for its request.
+    pub scheme: CryptoScheme,
+    /// `None`: Curve25519 for OpenPGP, RSA-3072 for S/MIME. OpenPGP also
+    /// offers RSA-3072 and RSA-4096; S/MIME RSA and P-256, P-384 and P-521.
+    #[serde(default)]
+    pub algorithm: Option<KeyAlgorithm>,
+    /// OpenPGP only: the key expires after this many days. `None`: never.
+    #[serde(default)]
+    pub expires_in_days: Option<u32>,
+    /// Keep the secret part protected by this passphrase: the engine
+    /// needs [`Command::UnlockKey`](crate::Command::UnlockKey) to use the key.
+    #[serde(default)]
+    pub passphrase: Option<String>,
+}
+
+impl Default for KeyGeneration {
+    /// An OpenPGP key for the default identity: Curve25519, no expiry, no
+    /// passphrase.
+    fn default() -> Self {
+        Self {
+            identity: None,
+            scheme: CryptoScheme::OpenPgp,
+            algorithm: None,
+            expires_in_days: None,
+            passphrase: None,
+        }
+    }
+}
+
+/// The format of an exported secret key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretKeyFormat {
+    /// An ASCII-armored OpenPGP secret key protected by the passphrase.
+    OpenPgpArmor,
+    /// A PKCS #12 file (`.p12`) of the key and its certificate chain.
+    Pkcs12,
+}
+
+/// A secret key exported as a backup, protected by the person's passphrase.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretKeyExport {
+    pub format: SecretKeyFormat,
+    /// A file name to offer when saving it.
+    pub filename: String,
+    pub data: Bytes,
 }

@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 
 use fluxmail_proto::{AccountId, Pop3Settings};
 
-use super::credentials::{self, check_endpoint, check_username};
+use super::credentials::{self, check_endpoint, check_transport, check_username};
 use super::{Between, Driver, Listen, Reply, Request, Scope, Serve, stored_reply};
 use crate::shared::{Ctx, Shared, Signals};
 use crate::{Error, Login, PopEntry, PopSession, RemoteError, RemoteErrorKind};
@@ -33,8 +33,10 @@ pub(super) fn validate<'a>(
     settings: &'a Pop3Settings,
     secret: Option<&'a str>,
 ) -> Result<Option<&'a str>, Error> {
-    check_endpoint(&settings.incoming)?;
-    check_endpoint(&settings.outgoing)?;
+    for endpoint in [&settings.incoming, &settings.outgoing] {
+        check_endpoint(endpoint)?;
+        check_transport(settings.auth, endpoint)?;
+    }
     check_username(&settings.username)?;
     credentials::kept(settings.auth, secret)
 }
@@ -245,7 +247,7 @@ impl Transaction<'_> {
                 criteria,
                 limit,
             } => Ok(Reply::Found(self.search(ctx, mailboxes, criteria, *limit)?)),
-            Request::Quota => Err(protocol("POP3 does not report account quotas")),
+            Request::Quota => Err(unsupported("POP3 does not report account quotas")),
         }
     }
 }
@@ -267,6 +269,10 @@ fn protocol(message: impl Into<String>) -> Error {
     RemoteError::new(RemoteErrorKind::Protocol, message).into()
 }
 
+fn unsupported(message: impl Into<String>) -> Error {
+    RemoteError::new(RemoteErrorKind::Unsupported, message).into()
+}
+
 fn is_refusal(error: &Error) -> bool {
-    matches!(error, Error::Remote(remote) if remote.kind == RemoteErrorKind::Protocol)
+    matches!(error, Error::Remote(remote) if remote.is_refusal())
 }

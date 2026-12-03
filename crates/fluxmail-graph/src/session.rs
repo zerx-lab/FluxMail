@@ -10,7 +10,7 @@ use fluxmail_engine::{
 use fluxmail_proto::{MessageFlags, Quota, SearchCriteria};
 
 use crate::folders::WellKnown;
-use crate::http::{Http, protocol};
+use crate::http::{Http, unsupported};
 
 /// One session: a bearer token and what the mailbox's well-known folders
 /// are called. Everything it does is a request or a batch to Graph.
@@ -116,7 +116,7 @@ impl StoreSession for GraphSession {
     }
 
     fn set_subscribed(&mut self, _id: &str, _subscribed: bool) -> Result<(), RemoteError> {
-        Err(protocol("folder subscriptions are not offered by Graph"))
+        Err(unsupported("folder subscriptions are not offered by Graph"))
     }
 
     fn append(
@@ -148,11 +148,11 @@ impl StoreSession for GraphSession {
     }
 
     fn quota(&mut self) -> Result<Vec<Quota>, RemoteError> {
-        Err(protocol("Graph has no mail quota to report"))
+        Err(unsupported("Graph has no mail quota to report"))
     }
 
     fn wait(&mut self, _timeout: Duration) -> Result<IdleOutcome, RemoteError> {
-        Err(protocol("Graph offers no push to wait on"))
+        Err(unsupported("Graph offers no push to wait on"))
     }
 
     fn interrupter(&self) -> Option<Arc<dyn Interrupt>> {

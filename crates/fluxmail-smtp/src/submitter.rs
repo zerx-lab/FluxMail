@@ -1,30 +1,35 @@
 use std::time::Duration;
 
-use fluxmail_engine::{Login, RemoteError, Submission, Submitter};
-use fluxmail_net::{Timeouts, TlsConfig};
-use fluxmail_proto::Endpoint;
+use fluxmail_engine::{Credential, Login, RemoteError, Submission, Submitter, sasl};
+use fluxmail_net::{ClientIdentity, Network, Timeouts};
+use fluxmail_proto::{Endpoint, Security};
 
 use crate::error::from_connect;
 use crate::session;
 
-/// Opens SMTP submission sessions over TLS, with certificates verified
-/// against the Mozilla root set and the server's host name.
+/// Opens SMTP submission sessions: over TLS from the first byte, upgraded
+/// with STARTTLS, or, when the person configured it by hand, unencrypted.
+/// The proxy, the trusted certificate authorities and the pins are those of
+/// the [`Network`] it is given.
 ///
-/// Timeouts: 15 seconds to connect to each address of the server, 30
-/// seconds for any single read or write, and ten times that for the
-/// server's answer to the end of a message. Change them with
-/// [`with_timeouts`](Self::with_timeouts).
+/// Timeouts: 10 seconds to resolve the server's name, 15 seconds to connect
+/// to each of its addresses, 30 seconds for any single read or write, and
+/// ten times that for the server's answer to the end of a message. Change
+/// the last two with [`with_timeouts`](Self::with_timeouts).
 #[derive(Debug)]
 pub struct SmtpSubmitter {
+    network: Network,
     timeouts: Timeouts,
-    tls: TlsConfig,
+    /// Where a SCRAM client nonce comes from.
+    nonce: sasl::Nonce<'static>,
 }
 
 impl SmtpSubmitter {
-    pub fn new() -> Self {
+    pub fn new(network: Network) -> Self {
         Self {
+            network,
             timeouts: Timeouts::default(),
-            tls: TlsConfig::default(),
+            nonce: sasl::Nonce::Random,
         }
     }
 
@@ -34,23 +39,16 @@ impl SmtpSubmitter {
     /// message.
     #[must_use]
     pub fn with_timeouts(mut self, connect: Duration, io: Duration) -> Self {
-        self.timeouts = Timeouts { connect, io };
+        self.timeouts = self.timeouts.with(connect, io);
         self
     }
 
-    /// A submitter that trusts `roots` instead of the web's.
+    /// The same submitter with a fixed SCRAM nonce, for the exchanges of an
+    /// RFC's examples.
     #[cfg(test)]
-    pub(crate) fn with_roots(roots: rustls::RootCertStore) -> Self {
-        Self {
-            timeouts: Timeouts::default(),
-            tls: TlsConfig::with_roots(roots),
-        }
-    }
-}
-
-impl Default for SmtpSubmitter {
-    fn default() -> Self {
-        Self::new()
+    pub(crate) fn with_nonce(mut self, nonce: &'static str) -> Self {
+        self.nonce = sasl::Nonce::Fixed(nonce);
+        self
     }
 }
 
@@ -60,9 +58,29 @@ impl Submitter for SmtpSubmitter {
         server: &Endpoint,
         login: &Login<'_>,
     ) -> Result<Box<dyn Submission>, RemoteError> {
-        let tcp =
-            fluxmail_net::connect(&server.host, server.port, self.timeouts).map_err(from_connect)?;
-        let session = session::open(tcp, server, login, &self.tls, self.timeouts)?;
+        login
+            .credential
+            .require_encryption(server.security != Security::Plain)?;
+        let identity = match login.credential {
+            Credential::ClientCertificate(certificate) => Some(
+                ClientIdentity::from_parts(certificate.certificates, certificate.private_key)
+                    .map_err(from_connect)?,
+            ),
+            Credential::Password(_) | Credential::Bearer(_) => None,
+        };
+        let tcp = self
+            .network
+            .connect(&server.host, server.port, self.timeouts)
+            .map_err(from_connect)?;
+        let session = session::open(
+            tcp,
+            server,
+            login,
+            &self.network,
+            identity.as_ref(),
+            self.timeouts,
+            self.nonce,
+        )?;
         Ok(Box::new(session))
     }
 }

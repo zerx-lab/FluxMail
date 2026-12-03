@@ -13,6 +13,8 @@
 //! would name types a `STRICT` table refuses.
 pub mod account;
 pub mod autocrypt_peer;
+pub mod certificate_pin;
+pub mod dkim_key;
 pub mod identity;
 pub mod key;
 pub mod mailbox;
@@ -23,4 +25,6 @@ pub mod message_part;
 pub mod message_structure;
 pub mod outbox;
 pub mod pop_download;
+pub mod proxy;
 pub mod queued_op;
+pub mod trusted_authority;

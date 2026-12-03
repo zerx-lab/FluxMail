@@ -1,12 +1,16 @@
 //! Adapters for services that a test does not exercise. A test must install
 //! an explicit fake before exercising any of these service methods.
 
-use fluxmail_proto::{CryptoScheme, EmailAddress, Endpoint, OAuthProvider, ServerSettings};
+use fluxmail_proto::{
+    CertificateInfo, CryptoScheme, DkimKeySource, EmailAddress, Endpoint, MessageAuthentication,
+    OAuthProvider, SenderLogo, ServerProtocol, ServerSettings,
+};
 
 use super::engine::{
-    AuthError, Authorizer, AutocryptHeader, Connector, Crypto, CryptoError, Discovery,
-    DiscoveryError, KeyLookup, KeyMaterial, Login, MailSession, PendingGrant, PopConnector,
-    PopSession, Protect, Refreshed, RemoteError, SieveConnector, SieveSession, StoreConnector,
+    AuthError, Authority, Authorizer, AutocryptHeader, Connector, Crypto, CryptoError, Discovery,
+    DiscoveryError, DkimSigner, Generate, KeyLookup, KeyMaterial, Login, MailAuth, MailAuthError,
+    MailSession, Network, NetworkConfig, NewDkimKey, PendingGrant, PopConnector, PopSession,
+    Protect, Refreshed, RemoteError, SecretExport, SieveConnector, SieveSession, StoreConnector,
     StoreSession, Submission, Submitter, TokenPurpose, Unprotected, UnsubscribeHttp,
 };
 
@@ -28,7 +32,7 @@ impl Connector for UnusedService {
 }
 
 impl Discovery for UnusedService {
-    fn discover(&self, _address: &EmailAddress) -> Result<Option<ServerSettings>, DiscoveryError> {
+    fn discover(&self, _address: &EmailAddress) -> Result<Vec<ServerSettings>, DiscoveryError> {
         unexpected("Discovery::discover")
     }
 }
@@ -81,6 +85,10 @@ impl Authorizer for UnusedService {
     ) -> Result<Refreshed, AuthError> {
         unexpected("Authorizer::refresh")
     }
+
+    fn revoke(&self, _provider: OAuthProvider, _refresh_token: &str) -> Result<(), AuthError> {
+        unexpected("Authorizer::revoke")
+    }
 }
 
 impl SieveConnector for UnusedService {
@@ -102,8 +110,49 @@ impl Crypto for UnusedService {
         unexpected("Crypto::import")
     }
 
-    fn generate(&self, _name: &str, _address: &str) -> Result<KeyMaterial, CryptoError> {
+    fn generate(&self, _request: &Generate<'_>) -> Result<KeyMaterial, CryptoError> {
         unexpected("Crypto::generate")
+    }
+
+    fn seal(
+        &self,
+        _scheme: CryptoScheme,
+        _secret: &str,
+        _passphrase: &str,
+    ) -> Result<String, CryptoError> {
+        unexpected("Crypto::seal")
+    }
+
+    fn unseal(
+        &self,
+        _scheme: CryptoScheme,
+        _secret: &str,
+        _passphrase: &str,
+    ) -> Result<String, CryptoError> {
+        unexpected("Crypto::unseal")
+    }
+
+    fn export_secret(
+        &self,
+        _scheme: CryptoScheme,
+        _public: &[u8],
+        _secret: &str,
+        _passphrase: &str,
+    ) -> Result<SecretExport, CryptoError> {
+        unexpected("Crypto::export_secret")
+    }
+
+    fn certificate_request(
+        &self,
+        _name: &str,
+        _address: &str,
+        _secret: &str,
+    ) -> Result<String, CryptoError> {
+        unexpected("Crypto::certificate_request")
+    }
+
+    fn certificate_binding(&self, _public: &[u8]) -> Result<Option<String>, CryptoError> {
+        unexpected("Crypto::certificate_binding")
     }
 
     fn protect(&self, _request: &Protect<'_>) -> Result<Vec<u8>, CryptoError> {
@@ -146,5 +195,45 @@ impl UnsubscribeHttp for UnusedService {
 impl super::engine::ListVerifier for UnusedService {
     fn permits_one_click(&self, _raw: &[u8]) -> Result<bool, RemoteError> {
         unexpected("ListVerifier::permits_one_click")
+    }
+}
+
+impl MailAuth for UnusedService {
+    fn authenticate(&self, _raw: &[u8], _receiving: &[String]) -> MessageAuthentication {
+        unexpected("MailAuth::authenticate")
+    }
+
+    fn sender_logo(
+        &self,
+        _raw: &[u8],
+        _authentication: &MessageAuthentication,
+    ) -> Result<Option<SenderLogo>, RemoteError> {
+        unexpected("MailAuth::sender_logo")
+    }
+
+    fn create_dkim_key(&self, _source: &DkimKeySource) -> Result<NewDkimKey, MailAuthError> {
+        unexpected("MailAuth::create_dkim_key")
+    }
+
+    fn dkim_sign(&self, _raw: &[u8], _signer: &DkimSigner<'_>) -> Result<Vec<u8>, MailAuthError> {
+        unexpected("MailAuth::dkim_sign")
+    }
+}
+
+impl Network for UnusedService {
+    /// The engine hands over the stored settings whenever it starts, so
+    /// this call is expected and has nothing to do.
+    fn apply(&self, _config: &NetworkConfig) {}
+
+    fn read_authorities(&self, _pem: &str) -> Result<Vec<Authority>, String> {
+        unexpected("Network::read_authorities")
+    }
+
+    fn server_certificates(
+        &self,
+        _protocol: ServerProtocol,
+        _endpoint: &Endpoint,
+    ) -> Result<Vec<CertificateInfo>, RemoteError> {
+        unexpected("Network::server_certificates")
     }
 }

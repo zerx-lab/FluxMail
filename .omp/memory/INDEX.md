@@ -13,3 +13,6 @@
 - [seaorm-sync-storage](entries/seaorm-sync-storage.md) · decision · 存储选 sea-orm-sync 而非 async sea-orm(Storage 同步、跑在引擎线程);坑:连接 !Send、读不了 u64、STRICT 表 u16 需显式 column_type、schema sync 不发现类型漂移
 - [engine-test-barriers](entries/engine-test-barriers.md) · gotcha · PushFlags 通常不发 Idle；发件箱到期会触发完整同步。发件测试等目标条目的结果事件，IMAP 正文请求用暂停点作屏障
 - [fts-trigram-search](entries/fts-trigram-search.md) · gotcha · message_search 是 FTS5 trigram 虚拟表:<3 字符查询返回空,存储层改走转义 % _ \ 的 LIKE;SeaORM schema sync 不认识虚拟表,只能手写迁移并在实体一致性测试中排除
+- [oauth-provider-quirks](entries/oauth-provider-quirks.md) · fact · OAuth 服务商怪癖:Entra 拒绝 [::1] 回调(重定向主机保持 localhost);设备码只给 Microsoft(Google 禁 Gmail 范围);Fastmail 令牌端点是 /oauth/refresh;Yandex 回调须精确匹配含端口,只能吊销设备令牌
+- [doh-resolver-limits](entries/doh-resolver-limits.md) · fact · DoH JSON 接口差异:doh.pub 不支持 SRV 查询(400),不能作默认解析器;Google/AliDNS 用 /resolve,Cloudflare 用 /dns-query;发现阶段顺序中 Microsoft v2 必须最后(会发送完整地址)
+- [ovnfs-apply-gaps](entries/ovnfs-apply-gaps.md) · gotcha · ovnfs apply 合并子代理 checkout 时可能漏掉重新生成的测试夹具(crypto smime 的 .key/.pem/.p12),解决冲突后不要再跑 apply(会把主区已改动重新标成冲突);合并后对 checkout 改过的目录 diff -rq 核对

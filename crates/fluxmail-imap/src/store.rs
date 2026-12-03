@@ -86,7 +86,9 @@ fn atoms(update: &FlagUpdate) -> Result<(Vec<String>, Vec<String>), RemoteError>
 }
 
 fn has_keyword(keywords: &[String], name: &str) -> bool {
-    keywords.iter().any(|keyword| keyword.eq_ignore_ascii_case(name))
+    keywords
+        .iter()
+        .any(|keyword| keyword.eq_ignore_ascii_case(name))
 }
 
 /// Whether `keyword` is an IMAP atom (RFC 3501 section 9) that is no system

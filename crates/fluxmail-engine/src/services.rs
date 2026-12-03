@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use crate::{
-    Authorizer, Clock, Connector, Crypto, Discovery, PopConnector, RemoteError, Secrets,
-    SieveConnector, Storage, StoreConnector, Submitter,
+    Authorizer, Clock, Connector, Crypto, Discovery, MailAuth, Network, PopConnector, RemoteError,
+    Secrets, SieveConnector, Storage, StoreConnector, Submitter,
 };
 
 /// Posts an RFC 8058 one-click unsubscribe request to an HTTPS endpoint.
@@ -30,16 +30,25 @@ pub struct Services {
     pub crypto: Box<dyn Crypto>,
     pub unsubscribe_http: Box<dyn UnsubscribeHttp>,
     pub list_verifier: Box<dyn ListVerifier>,
+    pub mail_auth: Box<dyn MailAuth>,
     pub discovery: Box<dyn Discovery>,
+    pub network: Box<dyn Network>,
     pub clock: Box<dyn Clock>,
 }
 
 /// How an [`Engine`](crate::Engine) syncs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineOptions {
-    /// The pause between an account's syncs, and before retrying a failed
-    /// one.
+    /// The pause between an account's syncs.
     pub poll_interval: Duration,
+    /// The wait after an account's first failed sync (or failed listener
+    /// connection) before the retry. Each further failure in a row doubles
+    /// it, up to [`retry_cap`](Self::retry_cap), and a success resets it.
+    /// The wait is cut by up to half at random, and is never shorter than
+    /// what the server asked for.
+    pub retry_base: Duration,
+    /// The longest wait between retries of a failing account.
+    pub retry_cap: Duration,
     /// How many of a mailbox's newest messages the first sync fetches, and
     /// how far back later syncs follow flags and deletions.
     pub sync_window: u32,
@@ -69,6 +78,8 @@ impl Default for EngineOptions {
     fn default() -> Self {
         Self {
             poll_interval: Duration::from_secs(120),
+            retry_base: Duration::from_secs(30),
+            retry_cap: Duration::from_secs(30 * 60),
             sync_window: 200,
             fetch_timeout: Duration::from_secs(60),
             idle: true,

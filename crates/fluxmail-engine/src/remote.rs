@@ -621,6 +621,10 @@ pub enum RemoteErrorKind {
     /// asked at all (no QUOTA, no ManageSieve, folders that cannot be
     /// subscribed to). Neither retrying nor new credentials help.
     Unsupported,
+    /// The server's certificate is not trusted, so nothing was sent. The
+    /// message ends with the certificate's SHA-256, which a person pins (or
+    /// whose authority they add) to trust the server. Only that helps.
+    UntrustedCertificate,
 }
 
 #[cfg(test)]

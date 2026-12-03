@@ -347,6 +347,44 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
+/// Quoted-printable (RFC 2045 section 6.7) of `data`: lines of at most 76
+/// characters, joined by soft breaks, hard line breaks kept as CRLF, and the
+/// whitespace that ends a line encoded so a relay cannot strip it.
+pub(crate) fn encode_quoted_printable(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().saturating_add(data.len() / 8));
+    let mut width = 0usize;
+    let mut bytes = data.iter().copied().peekable();
+    while let Some(byte) = bytes.next() {
+        let ends_line = matches!(bytes.peek(), None | Some(b'\r' | b'\n'));
+        if byte == b'\r' && bytes.peek() == Some(&b'\n') {
+            bytes.next();
+            out.push_str("\r\n");
+            width = 0;
+            continue;
+        }
+        if byte == b'\n' {
+            out.push_str("\r\n");
+            width = 0;
+            continue;
+        }
+        let literal = matches!(byte, b'!'..=b'<' | b'>'..=b'~')
+            || (matches!(byte, b' ' | b'\t') && !ends_line);
+        let size = if literal { 1 } else { 3 };
+        // 75 characters and the `=` of a soft break make 76.
+        if width.saturating_add(size) > 75 {
+            out.push_str("=\r\n");
+            width = 0;
+        }
+        if literal {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("={byte:02X}"));
+        }
+        width = width.saturating_add(size);
+    }
+    out
+}
+
 /// Base64 in lines of 76 characters, each ended by CRLF.
 pub(crate) fn base64_lines(data: &[u8]) -> String {
     let encoded = STANDARD.encode(data);
@@ -465,5 +503,18 @@ mod tests {
             STANDARD.decode(text.replace("\r\n", "")).unwrap(),
             vec![7u8; 100]
         );
+    }
+
+    #[test]
+    fn quoted_printable_round_trips_and_keeps_lines_short() {
+        let text = "caf\u{e9} = 100% \u{4f60}\u{597d}  \r\n\ttrailing \r\n".to_owned()
+            + &"word ".repeat(40)
+            + "\r\nlast";
+        let encoded = encode_quoted_printable(text.as_bytes());
+        assert!(encoded.is_ascii());
+        assert!(encoded.split("\r\n").all(|line| line.len() <= 76));
+        assert!(encoded.contains("caf=C3=A9 =3D 100% "));
+        assert!(encoded.contains("trailing=20\r\n"));
+        assert_eq!(decode_quoted_printable(encoded.as_bytes()), text.as_bytes());
     }
 }

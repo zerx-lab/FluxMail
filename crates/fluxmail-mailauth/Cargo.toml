@@ -1,0 +1,38 @@
+[package]
+name = "fluxmail-mailauth"
+description = "Mail authentication for FluxMail: DKIM, ARC, Authentication-Results, DMARC and BIMI checks, and DKIM signing"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+fluxmail-engine.workspace = true
+fluxmail-net.workspace = true
+fluxmail-proto.workspace = true
+base64.workspace = true
+const-oid.workspace = true
+der.workspace = true
+flate2.workspace = true
+log.workspace = true
+mail-parser.workspace = true
+pkcs8.workspace = true
+psl.workspace = true
+rand.workspace = true
+ring.workspace = true
+roxmltree.workspace = true
+rsa.workspace = true
+rustls-pki-types.workspace = true
+rustls-webpki.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+x509-cert.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+
+[lints]
+workspace = true

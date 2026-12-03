@@ -6,9 +6,18 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64.workspace = true
+log.workspace = true
+ring.workspace = true
 rustls.workspace = true
+rustls-native-certs.workspace = true
 thiserror.workspace = true
+ureq.workspace = true
 webpki-roots.workspace = true
+x509-cert.workspace = true
+
+[dev-dependencies]
+rcgen = { workspace = true, features = ["pem"] }
 
 [lints]
 workspace = true

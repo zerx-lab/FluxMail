@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-/// How a connection to a mail server is protected. Plain text is not
-/// offered: passwords never cross the network unencrypted.
+use crate::KeyId;
+
+/// How a connection to a mail server is protected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Security {
@@ -11,6 +12,13 @@ pub enum Security {
     /// anything else is sent (IMAP 143, POP3 110, SMTP 587, ManageSieve
     /// 4190). A server that does not offer it is refused.
     StartTls,
+    /// No encryption at all. Mail, and unless the server offers a
+    /// challenge-response mechanism (SCRAM, CRAM-MD5), the password, cross the
+    /// network readable by anyone on the path. Only for a server the person
+    /// configures by hand, such as one on a trusted LAN or behind a VPN:
+    /// discovery never proposes it, and an OAuth 2.0 token is never sent over
+    /// it.
+    Plain,
 }
 
 /// One server an account talks to.
@@ -30,8 +38,15 @@ pub enum OAuthProvider {
     Google,
     /// Outlook.com, Hotmail and Microsoft 365.
     Microsoft,
-    /// Yahoo Mail and AOL.
+    /// Yahoo Mail.
     Yahoo,
+    /// AOL Mail. It signs in through the same identity infrastructure as
+    /// Yahoo, but with its own endpoints and its own client registration.
+    Aol,
+    /// Yandex Mail.
+    Yandex,
+    /// Fastmail, read and sent over JMAP.
+    Fastmail,
 }
 
 /// How an account proves who it is to its servers. The secret itself is
@@ -47,6 +62,11 @@ pub enum Auth {
     /// OAuth 2.0 with the provider (SASL XOAUTH2 / OAUTHBEARER, HTTP
     /// bearer). Granted with [`Command::Authorize`](crate::Command::Authorize).
     OAuth2(OAuthProvider),
+    /// A TLS client certificate, one of the engine's S/MIME keys with its
+    /// private part held: presented during the handshake (and named by
+    /// SASL EXTERNAL on the mail protocols). No secret is kept for the
+    /// account; the key stays in the key store.
+    ClientCertificate(KeyId),
 }
 
 impl Auth {
@@ -129,6 +149,21 @@ impl ServerSettings {
             Self::Pop3(pop3) => Some(&pop3.username),
             Self::Jmap(jmap) => Some(&jmap.username),
             Self::Graph | Self::Gmail => None,
+        }
+    }
+
+    /// Whether a server of the account is reached without any encryption
+    /// ([`Security::Plain`]).
+    pub fn is_unencrypted(&self) -> bool {
+        let plain = |endpoint: &Endpoint| endpoint.security == Security::Plain;
+        match self {
+            Self::Imap(imap) => {
+                plain(&imap.incoming)
+                    || plain(&imap.outgoing)
+                    || imap.sieve.as_ref().is_some_and(plain)
+            }
+            Self::Pop3(pop3) => plain(&pop3.incoming) || plain(&pop3.outgoing),
+            Self::Jmap(_) | Self::Graph | Self::Gmail => false,
         }
     }
 

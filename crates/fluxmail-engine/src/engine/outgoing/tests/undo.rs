@@ -43,6 +43,7 @@ impl Gate {
 
 struct State {
     max_delay: u32,
+    max_upload: Option<u64>,
     status: SubmissionStatus,
     cancellation: CancelResult,
     calls: Vec<Call>,
@@ -65,6 +66,7 @@ impl Jmap {
     fn new(max_delay: u32) -> Self {
         Self(Arc::new(Mutex::new(State {
             max_delay,
+            max_upload: None,
             status: SubmissionStatus::Pending,
             cancellation: CancelResult::Confirmed,
             calls: Vec::new(),
@@ -91,7 +93,10 @@ impl StoreConnector for Jmap {
 
 impl StoreSession for Jmap {
     fn features(&self) -> StoreFeatures {
-        StoreFeatures::default()
+        StoreFeatures {
+            max_upload: self.0.lock().unwrap().max_upload,
+            ..StoreFeatures::default()
+        }
     }
 
     fn folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError> {
@@ -508,4 +513,67 @@ fn undo_rejection_preserves_submission_until_final_status() {
         Call::Status,
         Call::Status,
     ]);
+}
+
+#[test]
+fn undo_refuses_a_message_over_the_upload_limit_before_submitting() {
+    let (fixture, account) = jmap_fixture();
+    let jmap = Jmap::new(WINDOW);
+    jmap.0.lock().unwrap().max_upload = Some(10);
+    let (engine, events) = start_jmap(&fixture, &jmap);
+    idle(&events);
+    let id = queue_undo(&engine, account);
+    assert_eq!(failed(&events, FailureKind::InvalidInput), id);
+
+    assert!(failure_of(&engine, id).message.contains("10 bytes"));
+    jmap.assert_calls(&[Call::Capability]);
+    assert_eq!(
+        phase(&fixture, id),
+        OutboxPhase::UndoWindow { until: UNTIL }
+    );
+}
+
+/// An IMAP account holds the undo window on this machine. The returned
+/// entry sits in that hold while its engine is gone.
+fn held_across_a_restart() -> (Fixture, AccountId, Smtp, OutboxId) {
+    let (fixture, account, smtp) = setup();
+    fixture.clock.set(START);
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let id = queue_undo(&engine, account);
+    sync(&engine, &events, account);
+    assert_eq!(phase(&fixture, id), OutboxPhase::LocalHold { until: UNTIL });
+    drop(engine);
+    (fixture, account, smtp, id)
+}
+
+#[test]
+fn a_locally_held_undo_send_survives_a_restart_and_is_sent_once_after_its_deadline() {
+    let (fixture, account, smtp, id) = held_across_a_restart();
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    fixture.clock.set(UNTIL - 1);
+    sync(&engine, &events, account);
+    assert_eq!(phase(&fixture, id), OutboxPhase::LocalHold { until: UNTIL });
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+
+    fixture.clock.set(UNTIL);
+    sync(&engine, &events, account);
+    sync(&engine, &events, account);
+    assert_eq!(smtp.0.lock().unwrap().sends.len(), 1);
+    assert!(outbox(&engine).is_empty());
+    assert_eq!(fixture.server.uids_of("Sent"), [1]);
+}
+
+#[test]
+fn a_locally_held_undo_send_can_be_canceled_after_a_restart() {
+    let (fixture, account, smtp, id) = held_across_a_restart();
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    fixture.clock.set(UNTIL - 1);
+    request_cancel(&engine, id);
+    confirmed_cancel(&events, id, account);
+    assert!(outbox(&engine).is_empty());
+
+    fixture.clock.set(UNTIL);
+    sync(&engine, &events, account);
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+    assert!(fixture.server.uids_of("Sent").is_empty());
 }

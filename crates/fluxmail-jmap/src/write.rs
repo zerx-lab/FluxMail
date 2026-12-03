@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 
 use crate::api::{
     Batch, CallId, GetResult, SetResult, plan, pointer_escape, protocol, single, strings,
+    unsupported,
 };
 use crate::client::{JmapSession, SubmitContext};
 use crate::email::{DRAFT, IdentityDoc, MailboxDoc, keyword_object};
@@ -287,7 +288,7 @@ impl JmapSession {
         self.refresh_session()?;
         let max = self.session.max_delayed_send;
         if max == 0 {
-            return Err(protocol(
+            return Err(unsupported(
                 "the account does not support delayed JMAP sending",
             ));
         }

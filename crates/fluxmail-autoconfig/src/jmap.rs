@@ -14,7 +14,7 @@ use serde::Deserialize;
 
 use crate::dns::Resolver;
 use crate::fetch::{Fetch, Request, Response};
-use crate::srv;
+use crate::srv::{self, Random};
 use crate::tally::Tally;
 use crate::template::Identity;
 use crate::valid;
@@ -30,6 +30,7 @@ const HTTPS_PORT: u16 = 443;
 pub(crate) fn discover(
     fetch: &dyn Fetch,
     resolver: Option<&Resolver<'_>>,
+    random: &Random,
     identity: &Identity<'_>,
     tally: &mut Tally,
 ) -> Option<ServerSettings> {
@@ -42,7 +43,7 @@ pub(crate) fn discover(
     ) {
         return Some(settings);
     }
-    let (host, port) = srv::target(resolver?, "_jmap", domain, tally)?;
+    let (host, port) = srv::target(resolver?, "_jmap", domain, random, tally)?;
     let url = if port == HTTPS_PORT {
         format!("https://{host}/.well-known/jmap")
     } else {
@@ -58,9 +59,8 @@ fn probe(
     tally: &mut Tally,
 ) -> Option<ServerSettings> {
     let request = Request {
-        url,
         accept: Some("application/json"),
-        follow_redirects: true,
+        ..Request::get(url)
     };
     let response = tally.note(fetch.send(&request))?;
     let auth = recognise(&response)?;
@@ -110,7 +110,7 @@ mod tests {
     use fluxmail_proto::EmailAddress;
 
     use super::*;
-    use crate::testing::{RESOLVER, Reply, Script, doh};
+    use crate::testing::{RESOLVERS, Reply, Script, doh};
 
     const WELL_KNOWN: &str = "https://example.org/.well-known/jmap";
     const SESSION: &str = "https://jmap.example.org/session";
@@ -118,10 +118,11 @@ mod tests {
     fn run(script: &Script, dns: bool) -> Option<ServerSettings> {
         let address = EmailAddress::parse("ann@example.org").unwrap();
         let identity = Identity::new(&address).unwrap();
-        let resolver = Resolver::new(script, RESOLVER);
+        let resolver = Resolver::new(script, RESOLVERS);
         discover(
             script,
             dns.then_some(&resolver),
+            &|_| 0,
             &identity,
             &mut Tally::default(),
         )

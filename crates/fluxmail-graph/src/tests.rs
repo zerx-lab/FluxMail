@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::thread;
 
 use fluxmail_engine::{
-    Credential, DsnNotify, DsnRequest, Envelope, Login, RemoteError, RemoteErrorKind, RemoteItem,
-    StoreConnector, StoreFeatures, StoreSession,
+    ClientCertificate, Credential, DsnNotify, DsnRequest, Envelope, Login, RemoteError,
+    RemoteErrorKind, RemoteItem, StoreConnector, StoreFeatures, StoreSession,
 };
 use fluxmail_proto::{Correspondent, MailboxRole, MessageFlags, SearchCriteria};
 
@@ -102,6 +102,26 @@ fn a_password_is_refused_without_a_connection() {
     assert_eq!(error.kind, RemoteErrorKind::Rejected);
     assert!(
         error.message.contains("not a password"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn a_client_certificate_is_refused_without_a_connection() {
+    let error = GraphConnector::at("http://127.0.0.1:1/v1.0")
+        .connect(
+            "",
+            &login(Credential::ClientCertificate(ClientCertificate {
+                certificates: b"",
+                private_key: "",
+            })),
+        )
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, RemoteErrorKind::Rejected);
+    assert!(
+        error.message.contains("not a TLS client certificate"),
         "{}",
         error.message
     );
@@ -328,7 +348,7 @@ fn folder_subscriptions_are_not_offered() {
     let fake = FakeGraph::start();
     let mut session = open(&fake);
     let error = session.set_subscribed(INBOX, false).unwrap_err();
-    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert_eq!(error.kind, RemoteErrorKind::Unsupported);
     assert!(
         error.message.contains("not offered by Graph"),
         "{}",
@@ -1200,13 +1220,13 @@ fn an_attachment_search_checks_the_attachment_flag() {
 // ---- what Graph does not offer ---------------------------------------
 
 #[test]
-fn quota_and_push_are_refused_as_protocol_errors() {
+fn quota_and_push_are_refused_as_unsupported() {
     let fake = FakeGraph::start();
     let mut session = open(&fake);
     let quota = session.quota().unwrap_err();
-    assert_eq!(quota.kind, RemoteErrorKind::Protocol);
+    assert_eq!(quota.kind, RemoteErrorKind::Unsupported);
     let wait = session.wait(std::time::Duration::from_secs(1)).unwrap_err();
-    assert_eq!(wait.kind, RemoteErrorKind::Protocol);
+    assert_eq!(wait.kind, RemoteErrorKind::Unsupported);
     assert_eq!(fake.state().requests.len(), 1, "nothing was sent");
 }
 
@@ -1225,6 +1245,7 @@ fn throttling_is_unreachable_and_names_the_wait() {
         "{}",
         error.message
     );
+    assert_eq!(error.retry_after, Some(std::time::Duration::from_secs(7)));
 }
 
 #[test]
@@ -1242,6 +1263,7 @@ fn throttling_inside_a_batch_fails_the_call_with_the_wait() {
         "{}",
         error.message
     );
+    assert_eq!(error.retry_after, Some(std::time::Duration::from_secs(3)));
 }
 
 #[test]
@@ -1255,6 +1277,7 @@ fn throttling_while_connecting_is_unreachable() {
         "{}",
         error.message
     );
+    assert_eq!(error.retry_after, Some(std::time::Duration::from_secs(11)));
 }
 
 #[test]

@@ -1,54 +1,56 @@
 //! The native transport for one-click unsubscribe (RFC 8058).
 
-use std::{
-    io::{self, ErrorKind},
-    net::IpAddr,
-    time::Duration,
-};
+use std::{io::ErrorKind, net::IpAddr, sync::Arc, time::Duration};
 
 use fluxmail_engine::{RemoteError, RemoteErrorKind, UnsubscribeHttp};
+use fluxmail_net::{Network, http::restricted_agent};
 use ureq::{
     Agent, Error,
-    config::Config,
     http::{Uri, uri::Scheme},
-    tls::TlsConfig,
-    unversioned::{
-        resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
-        transport::{DefaultConnector, NextTimeout},
-    },
 };
 
 const FORM: &str = "List-Unsubscribe=One-Click";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-const DNS_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Posts the one-click form without carrying credentials or following redirects.
-pub(super) struct OneClickHttp;
+/// Posts the one-click form without carrying credentials or following
+/// redirects, over the engine's shared network (its proxy, trusted
+/// authorities and pins).
+///
+/// The URL comes from a message anyone can send, so it may point inside the
+/// reader's own network. A direct connection dials only public addresses,
+/// and exactly the ones that were checked. Through a proxy, the proxy
+/// resolves the name (looking it up here would go around the proxy), so
+/// only a URL that is itself an address can be checked: what a name reaches
+/// is up to the proxy the person chose.
+pub(super) struct OneClickHttp {
+    network: Network,
+}
 
-impl UnsubscribeHttp for OneClickHttp {
-    fn post_one_click(&self, url: &str) -> Result<(), RemoteError> {
-        post(
-            url,
-            PublicResolver(DefaultResolver::default()),
-            TlsConfig::default(),
-        )
+impl OneClickHttp {
+    pub(super) fn new(network: Network) -> Self {
+        Self { network }
     }
 }
 
-fn post(url: &str, resolver: impl Resolver, tls: TlsConfig) -> Result<(), RemoteError> {
-    let uri = https_endpoint(url)?;
+impl UnsubscribeHttp for OneClickHttp {
+    fn post_one_click(&self, url: &str) -> Result<(), RemoteError> {
+        let uri = https_endpoint(url)?;
+        if uri.host().is_some_and(is_local_name) {
+            return Err(unsafe_endpoint());
+        }
+        post(&self.network, uri, Arc::new(is_public_ip))
+    }
+}
+
+fn post(network: &Network, uri: Uri, allow: Arc<fluxmail_net::Allow>) -> Result<(), RemoteError> {
     let config = Agent::config_builder()
         .https_only(true)
-        .proxy(None)
         .max_redirects(0)
         .http_status_as_error(false)
-        .timeout_global(Some(REQUEST_TIMEOUT))
-        .timeout_resolve(Some(DNS_TIMEOUT))
-        .tls_config(tls)
-        .build();
-    // An isolated agent cannot attach cookies from another request, even if
-    // a dependency enables ureq's cookie jar through feature unification.
-    let agent = Agent::with_parts(config, DefaultConnector::default(), resolver);
+        .timeout_global(Some(REQUEST_TIMEOUT));
+    // A new agent per request cannot attach cookies from another one, even
+    // if a dependency enables ureq's cookie jar through feature unification.
+    let agent = restricted_agent(network, allow, config);
     let response = agent
         .post(uri)
         .header("content-type", "application/x-www-form-urlencoded")
@@ -95,29 +97,6 @@ fn unsafe_endpoint() -> RemoteError {
         RemoteErrorKind::Protocol,
         "one-click unsubscribe requires a public network destination",
     )
-}
-
-/// The exact addresses approved here are the addresses passed to the TCP connector.
-#[derive(Debug)]
-struct PublicResolver<R>(R);
-
-impl<R: Resolver> Resolver for PublicResolver<R> {
-    fn resolve(
-        &self,
-        uri: &Uri,
-        config: &Config,
-        timeout: NextTimeout,
-    ) -> Result<ResolvedSocketAddrs, Error> {
-        let blocked = || Error::Io(io::Error::from(ErrorKind::PermissionDenied));
-        if uri.host().is_some_and(is_local_name) {
-            return Err(blocked());
-        }
-        let addresses = self.0.resolve(uri, config, timeout)?;
-        if addresses.iter().any(|address| !is_public_ip(address.ip())) {
-            return Err(blocked());
-        }
-        Ok(addresses)
-    }
 }
 
 fn is_local_name(host: &str) -> bool {
@@ -170,59 +149,35 @@ fn is_public_ip(ip: IpAddr) -> bool {
 mod tests {
     use std::{
         io::{BufRead, BufReader, Read, Write},
-        net::{Ipv4Addr, SocketAddr, TcpListener},
-        sync::Arc,
+        net::{Ipv4Addr, TcpListener},
         thread,
     };
 
+    use fluxmail_net::{NetworkConfig, Pin, sha256};
     use rustls::{
         ServerConfig, ServerConnection, StreamOwned,
         crypto::ring,
         pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
     };
-    use ureq::tls::{Certificate, RootCerts};
 
     use super::*;
 
-    #[derive(Debug)]
-    struct LoopbackResolver;
-
-    impl Resolver for LoopbackResolver {
-        fn resolve(
-            &self,
-            uri: &Uri,
-            _config: &Config,
-            _timeout: NextTimeout,
-        ) -> Result<ResolvedSocketAddrs, Error> {
-            let mut addresses = self.empty();
-            addresses.push(SocketAddr::from((
-                Ipv4Addr::LOCALHOST,
-                uri.port_u16().unwrap_or(443),
-            )));
-            Ok(addresses)
-        }
-    }
-
     #[test]
     fn rejects_cleartext_userinfo_and_private_destinations() {
+        let http = OneClickHttp::new(Network::new());
         for url in [
             "http://example.com/unsubscribe",
             "https://user:password@example.com/unsubscribe",
             "https://@example.com/unsubscribe",
             "https://subdomain.localhost./unsubscribe",
+            "https://printer/unsubscribe",
             "https://127.0.0.1/unsubscribe",
             "https://[::1]/unsubscribe",
+            "https://10.0.0.1/unsubscribe",
         ] {
-            let error = OneClickHttp.post_one_click(url).unwrap_err();
-            assert_eq!(error.kind, RemoteErrorKind::Protocol);
+            let error = http.post_one_click(url).unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Protocol, "{url}");
         }
-        let error = post(
-            "https://unsubscribe.example.test/action",
-            PublicResolver(LoopbackResolver),
-            TlsConfig::default(),
-        )
-        .unwrap_err();
-        assert_eq!(error, unsafe_endpoint());
     }
 
     #[test]
@@ -261,15 +216,8 @@ mod tests {
         let redirect = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let origin_port = origin.local_addr().unwrap().port();
         let redirect_port = redirect.local_addr().unwrap().port();
-        let host = "unsubscribe.example.test";
-        let certified = rcgen::generate_simple_self_signed(vec![host.to_owned()]).unwrap();
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         let certificate = certified.cert.der();
-        let tls = TlsConfig::builder()
-            .root_certs(RootCerts::new_with_certs(&[Certificate::from_der(
-                certificate.as_ref(),
-            )
-            .to_owned()]))
-            .build();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             certified.signing_key.serialize_der(),
         ));
@@ -322,14 +270,21 @@ mod tests {
             stream.get_mut().flush().unwrap();
         });
 
-        // Only the fixture bypasses the public-address filter. A redirect
-        // would reach the second listener if ureq tried to apply it.
-        let error = post(
-            &format!("https://{host}:{origin_port}/unsubscribe?token=fixture"),
-            LoopbackResolver,
-            tls,
-        )
-        .unwrap_err();
+        // Only the fixture reaches loopback, and its certificate is pinned.
+        // A redirect would reach the second listener if ureq followed it.
+        let network = Network::new();
+        network.configure(NetworkConfig {
+            pins: vec![Pin {
+                host: "localhost".to_owned(),
+                port: origin_port,
+                sha256: sha256(certificate.as_ref()),
+            }],
+            ..NetworkConfig::default()
+        });
+        let uri = format!("https://localhost:{origin_port}/unsubscribe?token=fixture")
+            .parse()
+            .unwrap();
+        let error = post(&network, uri, Arc::new(|ip: IpAddr| ip.is_loopback())).unwrap_err();
         assert_eq!(error.kind, RemoteErrorKind::Protocol);
         assert_eq!(error.message, "the unsubscribe endpoint returned HTTP 307");
         origin.join().unwrap();

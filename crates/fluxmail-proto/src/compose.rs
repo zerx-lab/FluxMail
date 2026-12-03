@@ -88,6 +88,11 @@ pub struct Protection {
     /// Encrypt to every recipient and to the sender. Refused when a
     /// recipient has no key or certificate here.
     pub encrypt: bool,
+    /// OpenPGP only: sign and encrypt the plain-text body in the message
+    /// itself (inline PGP) rather than as PGP/MIME. Refused for a message
+    /// with an HTML body or attachments.
+    #[serde(default)]
+    pub inline: bool,
 }
 
 /// An attachment of a [`Draft`].

@@ -154,7 +154,7 @@ fn a_server_without_push_refuses_to_wait() {
     assert!(!session.features().push);
     fake.clear_log();
     let error = session.wait(SHORT).unwrap_err();
-    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert_eq!(error.kind, RemoteErrorKind::Unsupported);
     assert!(fake.requests().is_empty());
 }
 

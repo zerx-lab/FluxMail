@@ -16,9 +16,9 @@
 use std::collections::HashSet;
 use std::ops::{ControlFlow, RangeInclusive};
 
-use fluxmail_proto::{Event, MailboxId, MessageFlags, MessageId, MessageSummary};
+use fluxmail_proto::{Event, MailboxId, MailboxRole, MessageFlags, MessageId, MessageSummary};
 
-use crate::driver::Scope;
+use crate::driver::{Scope, unread};
 use crate::shared::Ctx;
 use crate::{
     DirtyMessage, Error, FlagState, FlagUpdate, MailSession, MailboxRecord, MailboxStatus,
@@ -61,7 +61,7 @@ const FLAG_RUN_GAP: Uid = 128;
 /// `between` runs before each of the steps above that talks to the server,
 /// so the caller can use the session in between.
 ///
-/// A request the server refuses (a [`RemoteErrorKind::Protocol`] error) fails
+/// A request the server refuses (see [`RemoteError::is_refusal`]) fails
 /// only its mailbox: the round goes on and returns the first such error at
 /// its end. Any other error ends the round at once.
 pub(crate) fn sync_account(
@@ -178,7 +178,7 @@ impl Round<'_> {
     /// Passes a refused request on as success, remembering the first one.
     fn tolerate(&mut self, result: Result<(), Error>) -> Result<(), Error> {
         match result {
-            Err(Error::Remote(refused)) if refused.kind == RemoteErrorKind::Protocol => {
+            Err(Error::Remote(refused)) if refused.is_refusal() => {
                 log::warn!(
                     "account {}: the server refused a request: {refused}",
                     self.ctx.account
@@ -453,6 +453,15 @@ impl Round<'_> {
     ) -> Result<(), Error> {
         let (selected, resync) = self.select(stored)?;
         let (known, before) = self.known(stored, &selected)?;
+        // Mail is news when it came after what the last sync of the mailbox
+        // saw, and only a mailbox synced before has such a last sync.
+        let new_from = (stored.mailbox.role == MailboxRole::Inbox && before.is_some())
+            .then(|| {
+                before
+                    .and_then(|before| before.uid_next)
+                    .or_else(|| known.last().and_then(|newest| newest.uid.checked_add(1)))
+            })
+            .flatten();
         let arrived = self.fetch_arrived(&known, &selected)?;
         // The selection's count has the messages that were there when it
         // answered; those that came after it, `late`, it lacks.
@@ -498,7 +507,14 @@ impl Round<'_> {
             unseen: status.unseen,
             highest_mod_seq: selected.highest_mod_seq.or(status.highest_mod_seq),
         };
-        self.apply(stored.mailbox.id, messages, window, &recorded, has_older)
+        self.apply(
+            stored.mailbox.id,
+            messages,
+            window,
+            &recorded,
+            has_older,
+            new_from,
+        )
     }
 
     /// Selects the mailbox, asking the server what changed since the last
@@ -659,7 +675,8 @@ impl Round<'_> {
     /// one hold of the storage: the arrived messages, then the expunged
     /// ones deleted and the changed flags and keywords taken over from
     /// those without a change of their own pending. Messages stored now are
-    /// current already.
+    /// current already. Unread arrivals from `new_from` on are announced as
+    /// new mail.
     fn apply(
         &mut self,
         mailbox: MailboxId,
@@ -667,10 +684,27 @@ impl Round<'_> {
         window: Option<Window>,
         recorded: &MailboxStatus,
         has_older: Option<bool>,
+        new_from: Option<Uid>,
     ) -> Result<(), Error> {
         let mut storage = self.ctx.lock()?;
         if !arrived.is_empty() {
             let inserted = storage.insert_messages(mailbox, arrived)?;
+            let news = match new_from {
+                Some(from) if !inserted.added.is_empty() => {
+                    let landed: HashSet<MessageId> = storage
+                        .refs_in(mailbox, from..=Uid::MAX)?
+                        .into_iter()
+                        .map(|stored| stored.id)
+                        .collect();
+                    unread(
+                        inserted
+                            .added
+                            .iter()
+                            .filter(|added| landed.contains(&added.id)),
+                    )
+                }
+                _ => Vec::new(),
+            };
             let stored: Vec<_> = inserted
                 .added
                 .into_iter()
@@ -679,6 +713,7 @@ impl Round<'_> {
             if !stored.is_empty() {
                 storage.publish(Event::MessagesUpserted(stored));
             }
+            storage.publish_new_mail(self.ctx.account, news);
         }
         if let Some(window) = window {
             // The user may have changed flags while the server answered:

@@ -8,7 +8,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::api::ChangesResult;
-use crate::api::{Batch, CallError, GetResult, QueryChangesResult, QueryResult, protocol};
+use crate::api::{
+    Batch, CallError, GetResult, QueryChangesResult, QueryResult, protocol, unsupported,
+};
 use crate::client::JmapSession;
 use crate::email::{EmailDoc, LIST_PROPERTIES, MAILBOX_PROPERTIES, MailboxDoc, QuotaDoc};
 use crate::email::{format_utc, parse_date};
@@ -455,7 +457,7 @@ impl JmapSession {
     /// The account's quotas that count mail.
     pub(crate) fn quotas(&mut self) -> Result<Vec<Quota>, RemoteError> {
         if !self.session.quota {
-            return Err(protocol("the server has no quota support"));
+            return Err(unsupported("the server has no quota support"));
         }
         let account = self.account();
         let mut batch = Batch::new();

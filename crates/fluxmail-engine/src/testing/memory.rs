@@ -7,18 +7,18 @@ use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
 
 use fluxmail_proto::{
-    Account, AccountId, Correspondent, CryptoScheme, Identity, IdentityFields, IdentityId, KeyId,
-    KeyInfo, Mailbox, MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope,
-    MessageSummary, NewAccount, OutboxId, OutboxItem, OutboxState, PartId, SearchCriteria,
-    SearchScope, ServerSettings, ThreadId, ThreadSummary,
+    Account, AccountId, CertificatePin, Correspondent, CryptoScheme, Identity, IdentityFields,
+    IdentityId, KeyId, KeyInfo, Mailbox, MailboxId, MailboxRole, MessageFlags, MessageId,
+    MessageScope, MessageSummary, NewAccount, OutboxId, OutboxItem, OutboxState, PartId, Proxy,
+    SearchCriteria, SearchScope, ServerSettings, ThreadId, ThreadSummary,
 };
 
 use super::locked;
 use crate::{
-    AutocryptPeer, BodyState, DirtyMessage, HeldKey, Inserted, MailboxRecord, MailboxStatus,
-    MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText, NewKey, NewMessage,
-    NewOutbox, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Storage,
-    StorageError, StoredMailbox, ThreadLinks, Uid,
+    Authority, AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, MailboxRecord,
+    MailboxStatus, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText,
+    NewKey, NewMessage, NewOutbox, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated,
+    Relocation, Storage, StorageError, StoredMailbox, StoredNetwork, ThreadLinks, Uid,
 };
 
 #[derive(Clone, Default)]
@@ -27,13 +27,16 @@ pub(crate) struct MemoryStorage(Arc<Mutex<StorageData>>);
 #[derive(Default)]
 struct StorageData {
     accounts: Vec<Account>,
-    account_states: HashMap<AccountId, String>,
     mailboxes: Vec<StoredMailbox>,
     messages: Vec<StoredMessage>,
     identities: Vec<Identity>,
+    dkim_setups: Vec<DkimSetup>,
     outbox: Vec<OutboxRow>,
     keys: Vec<HeldKey>,
     peers: Vec<AutocryptPeer>,
+    proxy: Option<Proxy>,
+    authorities: Vec<Authority>,
+    pins: Vec<CertificatePin>,
     uidls: HashMap<AccountId, HashSet<String>>,
     ops: Vec<QueuedOp>,
     last_account: i64,
@@ -524,7 +527,14 @@ impl Storage for MemoryStorage {
             .map(|mailbox| mailbox.mailbox.id)
             .collect();
         data.delete_mailboxes(&gone);
-        data.account_states.remove(&id);
+        let signing: Vec<IdentityId> = data
+            .identities
+            .iter()
+            .filter(|identity| identity.account == id)
+            .map(|identity| identity.id)
+            .collect();
+        data.dkim_setups
+            .retain(|setup| !signing.contains(&setup.identity));
         data.identities.retain(|identity| identity.account != id);
         data.outbox.retain(|row| row.entry.item.account != id);
         data.peers.retain(|peer| peer.account != id);
@@ -546,25 +556,22 @@ impl Storage for MemoryStorage {
         Ok(deleted)
     }
 
-    fn account_sync_state(&self, id: AccountId) -> Result<Option<String>, StorageError> {
-        Ok(locked(&self.0).account_states.get(&id).cloned())
-    }
-
-    fn set_account_sync_state(
+    fn set_account_display_name(
         &mut self,
         id: AccountId,
-        state: Option<&str>,
-    ) -> Result<bool, StorageError> {
+        display_name: &str,
+    ) -> Result<Option<Account>, StorageError> {
         let mut data = locked(&self.0);
-        if !data.account_exists(id) || data.account_states.get(&id).map(String::as_str) == state {
-            return Ok(false);
-        }
-        match state {
-            Some(state) => data.account_states.insert(id, state.to_owned()),
-            None => data.account_states.remove(&id),
+        let Some(account) = data.accounts.iter_mut().find(|account| account.id == id) else {
+            return Ok(None);
         };
-        data.writes += 1;
-        Ok(true)
+        if account.display_name != display_name {
+            display_name.clone_into(&mut account.display_name);
+            let updated = account.clone();
+            data.writes += 1;
+            return Ok(Some(updated));
+        }
+        Ok(Some(account.clone()))
     }
 
     fn mailboxes(&self, account: Option<AccountId>) -> Result<Vec<StoredMailbox>, StorageError> {
@@ -1701,6 +1708,7 @@ impl Storage for MemoryStorage {
             queued_at,
             attempts: 0,
             failure: None,
+            discarded: false,
         };
         data.ops.push(op.clone());
         data.writes += 1;
@@ -1746,6 +1754,18 @@ impl Storage for MemoryStorage {
             data.writes += 1;
         }
         Ok(finished)
+    }
+
+    fn discard_op(&mut self, id: OpId) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(op) = data.ops.iter_mut().find(|op| op.id == id) else {
+            return Ok(false);
+        };
+        if !op.discarded {
+            op.discarded = true;
+            data.writes += 1;
+        }
+        Ok(true)
     }
 
     fn identities(&self, account: Option<AccountId>) -> Result<Vec<Identity>, StorageError> {
@@ -1853,6 +1873,7 @@ impl Storage for MemoryStorage {
             return Ok(false);
         };
         data.identities.retain(|identity| identity.id != id);
+        data.dkim_setups.retain(|setup| setup.identity != id);
         if gone.is_default
             && let Some(next) = data
                 .identities
@@ -1864,6 +1885,63 @@ impl Storage for MemoryStorage {
         }
         data.writes += 1;
         Ok(true)
+    }
+
+    fn dkim_setup(&self, identity: IdentityId) -> Result<Option<DkimSetup>, StorageError> {
+        Ok(locked(&self.0)
+            .dkim_setups
+            .iter()
+            .find(|setup| setup.identity == identity)
+            .cloned())
+    }
+
+    fn dkim_setups(&self, account: AccountId) -> Result<Vec<DkimSetup>, StorageError> {
+        let data = locked(&self.0);
+        let mut setups: Vec<DkimSetup> = data
+            .dkim_setups
+            .iter()
+            .filter(|setup| {
+                data.identities
+                    .iter()
+                    .any(|identity| identity.id == setup.identity && identity.account == account)
+            })
+            .cloned()
+            .collect();
+        setups.sort_unstable_by_key(|setup| setup.identity);
+        Ok(setups)
+    }
+
+    fn put_dkim_setup(&mut self, setup: &DkimSetup) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        if !data
+            .identities
+            .iter()
+            .any(|identity| identity.id == setup.identity)
+        {
+            return Ok(false);
+        }
+        match data
+            .dkim_setups
+            .iter_mut()
+            .find(|held| held.identity == setup.identity)
+        {
+            Some(held) if held == setup => return Ok(true),
+            Some(held) => *held = setup.clone(),
+            None => data.dkim_setups.push(setup.clone()),
+        }
+        data.writes += 1;
+        Ok(true)
+    }
+
+    fn delete_dkim_setup(&mut self, identity: IdentityId) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let before = data.dkim_setups.len();
+        data.dkim_setups.retain(|setup| setup.identity != identity);
+        let deleted = data.dkim_setups.len() != before;
+        if deleted {
+            data.writes += 1;
+        }
+        Ok(deleted)
     }
 
     fn enqueue_outbox(&mut self, new: NewOutbox) -> Result<OutboxEntry, StorageError> {
@@ -2042,6 +2120,8 @@ impl Storage for MemoryStorage {
                 created: key.created,
                 expires: key.expires,
                 origin: key.origin,
+                protected: key.protected,
+                pending: key.pending,
             },
             public: key.public,
         };
@@ -2052,6 +2132,43 @@ impl Storage for MemoryStorage {
         }
         data.writes += 1;
         Ok(held)
+    }
+
+    fn replace_key(&mut self, id: KeyId, key: NewKey) -> Result<Option<HeldKey>, StorageError> {
+        let mut data = locked(&self.0);
+        if !data.keys.iter().any(|held| held.info.id == id) {
+            return Ok(None);
+        }
+        let fingerprint = key.fingerprint.to_uppercase();
+        if data.keys.iter().any(|held| {
+            held.info.id != id
+                && held.info.scheme == key.scheme
+                && held.info.fingerprint == fingerprint
+        }) {
+            return Err(StorageError::Duplicate);
+        }
+        let held = HeldKey {
+            info: KeyInfo {
+                id,
+                scheme: key.scheme,
+                fingerprint,
+                addresses: key.addresses.iter().map(|a| a.to_lowercase()).collect(),
+                names: key.names,
+                secret: key.secret,
+                account: key.account,
+                created: key.created,
+                expires: key.expires,
+                origin: key.origin,
+                protected: key.protected,
+                pending: key.pending,
+            },
+            public: key.public,
+        };
+        if let Some(slot) = data.keys.iter_mut().find(|slot| slot.info.id == id) {
+            *slot = held.clone();
+        }
+        data.writes += 1;
+        Ok(Some(held))
     }
 
     fn delete_key(&mut self, id: KeyId) -> Result<bool, StorageError> {
@@ -2100,6 +2217,83 @@ impl Storage for MemoryStorage {
         }
         data.writes += 1;
         Ok(())
+    }
+
+    fn network(&self) -> Result<StoredNetwork, StorageError> {
+        let data = locked(&self.0);
+        Ok(StoredNetwork {
+            proxy: data.proxy.clone(),
+            authorities: data.authorities.clone(),
+            pins: data.pins.clone(),
+        })
+    }
+
+    fn set_proxy(&mut self, proxy: Option<&Proxy>) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        if data.proxy.as_ref() == proxy {
+            return Ok(());
+        }
+        data.proxy = proxy.cloned();
+        data.writes += 1;
+        Ok(())
+    }
+
+    fn put_authority(&mut self, authority: &Authority) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        let mut authority = authority.clone();
+        authority.info.sha256 = authority.info.sha256.to_uppercase();
+        match data
+            .authorities
+            .iter_mut()
+            .find(|held| held.info.sha256 == authority.info.sha256)
+        {
+            Some(held) if *held == authority => return Ok(()),
+            Some(held) => *held = authority,
+            None => data.authorities.push(authority),
+        }
+        data.writes += 1;
+        Ok(())
+    }
+
+    fn delete_authority(&mut self, sha256: &str) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let before = data.authorities.len();
+        data.authorities
+            .retain(|held| !held.info.sha256.eq_ignore_ascii_case(sha256));
+        let removed = data.authorities.len() != before;
+        if removed {
+            data.writes += 1;
+        }
+        Ok(removed)
+    }
+
+    fn put_pin(&mut self, pin: &CertificatePin) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        let mut pin = pin.clone();
+        pin.sha256 = pin.sha256.to_uppercase();
+        match data
+            .pins
+            .iter_mut()
+            .find(|held| held.host == pin.host && held.port == pin.port)
+        {
+            Some(held) if *held == pin => return Ok(()),
+            Some(held) => *held = pin,
+            None => data.pins.push(pin),
+        }
+        data.writes += 1;
+        Ok(())
+    }
+
+    fn delete_pin(&mut self, host: &str, port: u16) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let before = data.pins.len();
+        data.pins
+            .retain(|held| !(held.host == host && held.port == port));
+        let removed = data.pins.len() != before;
+        if removed {
+            data.writes += 1;
+        }
+        Ok(removed)
     }
 }
 

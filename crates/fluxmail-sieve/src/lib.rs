@@ -2,14 +2,20 @@
 //!
 //! [`ManageSieveConnector`] implements [`fluxmail_engine::SieveConnector`]:
 //! it connects over TLS from the first byte or upgrades with `STARTTLS`
-//! (port 4190), signs in with `AUTHENTICATE` and returns a
+//! (port 4190) or, only when the person configured it by hand, stays
+//! unencrypted; it signs in with `AUTHENTICATE` and returns a
 //! [`fluxmail_engine::SieveSession`] that lists, reads, checks, stores,
 //! deletes, renames and activates the account's Sieve scripts.
 //!
-//! Sign-in uses SASL with the first response sent along (SASL-IR): `PLAIN`
-//! for a password, `OAUTHBEARER` (else `XOAUTH2`) for an OAuth token. It
-//! never happens over an unencrypted connection: a server that does not
-//! offer `STARTTLS` is refused.
+//! Sign-in uses SASL with the first response sent along (SASL-IR) where the
+//! mechanism has one. A password goes by the best mechanism the server
+//! offers (SCRAM, bound to the TLS channel when it can be, then `PLAIN` and
+//! `LOGIN`; on a connection nothing protects, SCRAM and `CRAM-MD5` before
+//! them); an OAuth token by `OAUTHBEARER` (else `XOAUTH2`); a TLS client
+//! certificate by `EXTERNAL`. A SCRAM server that cannot prove it knows the
+//! password is refused. Nothing but a password goes over an unencrypted
+//! connection, and a server that does not offer `STARTTLS` is refused
+//! before any credential is sent.
 //!
 //! A script the server refuses (`NO`) fails with
 //! [`RemoteErrorKind::Protocol`](fluxmail_engine::RemoteErrorKind::Protocol)
@@ -25,8 +31,10 @@
 //!
 //! TLS is rustls on the `ring` provider, so the crate builds for macOS,
 //! Windows, Linux, iOS and Android without a C toolchain beyond `ring`'s.
-//! Certificates are checked against the roots in `webpki-roots` and the
-//! server's host name; there is no way to switch that off.
+//! The proxy, the trusted certificate authorities (the system's, the ones
+//! the person added) and the certificate pins are those of the
+//! [`fluxmail_net::Network`] the connector is given; there is no way to
+//! switch certificate checks off.
 //!
 //! Sessions block on the network;
 //! [`SieveSession::interrupter`](fluxmail_engine::SieveSession::interrupter)

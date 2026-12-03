@@ -1,11 +1,13 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Account, AccountId, AccountSync, Bytes, Draft, EmailAddress, Failure, FlagChange, Identity,
-    IdentityFields, IdentityId, KeyId, KeyImport, KeyInfo, Mailbox, MailboxId, MessageBody,
-    MessageId, MessageScope, MessageSource, MessageSummary, NewAccount, OAuthProvider, OutboxId,
-    OutboxItem, PartId, Quota, Search, ServerSettings, SieveScript, SyncState, ThreadId,
-    ThreadSummary,
+    Account, AccountId, AccountSync, Bytes, CertificateInfo, DkimKeyConfig, DkimKeySource, Draft,
+    EmailAddress, Endpoint, Failure, FlagChange, Identity, IdentityFields, IdentityId,
+    KeyGeneration, KeyId, KeyImport, KeyInfo, Mailbox, MailboxId, MessageAuthentication,
+    MessageBody, MessageId, MessageScope, MessageSource, MessageSummary, NetworkSettings,
+    NewAccount, NewProxy, OAuthProvider, OperationId, OutboxId, OutboxItem, PartId,
+    PendingOperation, Quota, Search, SearchResult, SecretKeyExport, SenderLogo, ServerProtocol,
+    ServerSettings, SieveScript, SyncState, ThreadId, ThreadSummary,
 };
 
 /// A read. The engine answers each with exactly one [`Response`] variant:
@@ -15,11 +17,24 @@ use crate::{
 pub enum Query {
     /// Every account, in the order they were added.
     Accounts,
-    /// The servers an address most likely uses: a known provider's, else
-    /// what the domain publishes (Mozilla autoconfig, DNS SRV, Microsoft
-    /// autodiscover, JMAP well-known). `None` when nothing is known; the
-    /// person enters them instead.
+    /// The servers an address most likely uses, best first: a known
+    /// provider's, else what the domain publishes (Mozilla autoconfig, DNS
+    /// SRV, Exchange and Microsoft autodiscover, JMAP well-known). Several
+    /// entries mean the address can be set up in more than one way (Microsoft
+    /// 365: Graph, then IMAP); the client tries them in order. Empty when
+    /// nothing is known; the person enters the servers instead.
     ServerSettings { address: EmailAddress },
+    /// The proxy, the certificate authorities and the certificate pins every
+    /// connection uses.
+    NetworkSettings,
+    /// The certificates the server at `endpoint` presents, its own first,
+    /// without trusting them: connects (upgrading to TLS as `protocol`
+    /// does, when the endpoint says STARTTLS) and reads the chain, so a
+    /// person can look at it and pin it.
+    ServerCertificate {
+        protocol: ServerProtocol,
+        endpoint: Endpoint,
+    },
     /// Every account's folders, by account in the order they were added.
     Mailboxes,
     /// Up to `limit` messages of `scope`, newest first, older than `before`
@@ -43,13 +58,26 @@ pub enum Query {
     MessageBody { id: MessageId },
     /// A message's raw source, fetched from the server the first time.
     MessageSource { id: MessageId },
+    /// How a message authenticates: its DKIM signatures, ARC chain, what
+    /// the account's own server reports and the DMARC verdict. Computed on
+    /// demand from the source and DNS.
+    MessageAuthentication { id: MessageId },
+    /// The brand logo (BIMI) the message's author domain earned, if any.
+    SenderLogo { message: MessageId },
+    /// The identity's DKIM signing setup, with the DNS record that
+    /// publishes its key; `None` when the identity does not sign.
+    DkimKey { identity: IdentityId },
     /// One part of a message, decoded (an attachment, an inline image),
     /// fetched from the server the first time.
     Attachment { message: MessageId, part: PartId },
-    /// Messages matching a search, newest first.
+    /// Messages matching a search, newest first, with what asking the
+    /// servers came to.
     Search(Search),
     /// Where every account's synchronization stands.
     SyncStates,
+    /// Every change made here that its account's server has not accepted
+    /// yet, oldest first within each account.
+    PendingOperations,
     /// Every account's identities, by account then as added.
     Identities,
     /// Every message waiting to be sent or stored as a draft, oldest first.
@@ -58,6 +86,14 @@ pub enum Query {
     Keys,
     /// A key's or certificate's public part: armored OpenPGP or PEM X.509.
     ExportKey { id: KeyId },
+    /// A secret key for backup: an armored OpenPGP secret key or a PKCS #12
+    /// file, protected by `passphrase`, which must not be empty. A key
+    /// stored protected needs [`Command::UnlockKey`] first.
+    ExportSecretKey { id: KeyId, passphrase: String },
+    /// The PKCS #10 request (PEM) a certificate authority issues the
+    /// certificate for, from an S/MIME key pair [generated
+    /// here](Command::GenerateKey). Needs the key unlocked when protected.
+    CertificateRequest { id: KeyId },
     /// The account's Sieve scripts, read from its ManageSieve server.
     SieveScripts { account: AccountId },
     /// The account's quotas, read from its server.
@@ -69,20 +105,28 @@ pub enum Query {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Response {
     Accounts(Vec<Account>),
-    ServerSettings(Option<ServerSettings>),
+    ServerSettings(Vec<ServerSettings>),
+    NetworkSettings(NetworkSettings),
+    ServerCertificate(Vec<CertificateInfo>),
     Mailboxes(Vec<Mailbox>),
     Messages(Vec<MessageSummary>),
     Threads(Vec<ThreadSummary>),
     Thread(Vec<MessageSummary>),
     MessageBody(MessageBody),
     MessageSource(MessageSource),
+    MessageAuthentication(MessageAuthentication),
+    SenderLogo(Option<SenderLogo>),
+    DkimKey(Option<DkimKeyConfig>),
     Attachment(Bytes),
-    Search(Vec<MessageSummary>),
+    Search(SearchResult),
     SyncStates(Vec<AccountSync>),
+    PendingOperations(Vec<PendingOperation>),
     Identities(Vec<Identity>),
     Outbox(Vec<OutboxItem>),
     Keys(Vec<KeyInfo>),
     ExportKey(String),
+    ExportSecretKey(SecretKeyExport),
+    CertificateRequest(String),
     SieveScripts(Vec<SieveScript>),
     Quota(Vec<Quota>),
 }
@@ -106,6 +150,24 @@ pub enum Command {
     RemoveAccount {
         id: AccountId,
     },
+    /// Changes the account's display name, validated like the one of
+    /// [`Command::AddAccount`]; the address stays. Answered with
+    /// [`Event::AccountUpdated`].
+    UpdateAccount {
+        id: AccountId,
+        display_name: String,
+    },
+    /// Gives up a queued change that failed (its server keeps refusing it
+    /// or the engine cannot send it): the account's worker drops it and
+    /// puts back what the change did here, as it does for a change the
+    /// server refuses, the next time it replays the queue (which needs a
+    /// connection to the server). A change that has not failed yet is
+    /// refused with [`FailureKind::Conflict`](crate::FailureKind), one that
+    /// is not queued (any more) with [`FailureKind::NotFound`](crate::FailureKind).
+    /// See [`PendingOperation`].
+    DiscardOperation {
+        id: OperationId,
+    },
     /// Starts signing the account in with an OAuth 2.0 provider: the engine
     /// answers with [`Event::AuthorizationRequested`], whose URL the client
     /// opens in a browser. The provider's answer reaches the engine on its
@@ -122,9 +184,51 @@ pub enum Command {
         account: AccountId,
         redirect_url: String,
     },
+    /// Starts signing the account in with an OAuth 2.0 provider through the
+    /// device authorization grant (RFC 8628), for a person who cannot or does
+    /// not want to be redirected back to this app: the engine answers with
+    /// [`Event::DeviceCodeIssued`], whose code the client shows next to the
+    /// address to visit on any other device, and polls the provider until the
+    /// person approves. It ends in [`Event::AuthorizationCompleted`] or
+    /// [`Event::AuthorizationFailed`]; a provider without the grant fails with
+    /// [`FailureKind::Unsupported`](crate::FailureKind::Unsupported).
+    AuthorizeWithDeviceCode {
+        account: AccountId,
+        provider: OAuthProvider,
+    },
     /// Syncs one account now, or every configured account.
     Sync {
         account: Option<AccountId>,
+    },
+    /// Routes every connection through `proxy`, or directly with `None`.
+    /// Takes effect for connections opened from now on; answers with
+    /// [`Event::NetworkSettingsChanged`].
+    SetProxy {
+        proxy: Option<NewProxy>,
+    },
+    /// Trusts the certificate authorities in `pem` (one or several
+    /// certificates, PEM) for every server they sign for, on top of the
+    /// Mozilla roots and the system's. Answers with
+    /// [`Event::NetworkSettingsChanged`].
+    AddTrustedCertificate {
+        pem: String,
+    },
+    /// Stops trusting the authority with this SHA-256 (hex, any case).
+    RemoveTrustedCertificate {
+        sha256: String,
+    },
+    /// Trusts exactly the certificate with this SHA-256 (hex, any case) for
+    /// `host:port`, replacing an earlier pin there. How a server with a
+    /// self-signed certificate is accepted.
+    PinCertificate {
+        host: String,
+        port: u16,
+        sha256: String,
+    },
+    /// Removes the pin of `host:port`.
+    UnpinCertificate {
+        host: String,
+        port: u16,
     },
     /// Downloads up to `count` messages older than the oldest stored one of
     /// the mailbox.
@@ -172,7 +276,10 @@ pub enum Command {
         parent: Option<MailboxId>,
         name: String,
     },
-    /// Deletes a folder with its messages.
+    /// Deletes a folder. On a Gmail account a folder is a label: only the
+    /// label goes, and its messages stay in All Mail and in any other label.
+    /// On every other account the folder's messages are deleted with it (a
+    /// JMAP message also filed in another folder stays there).
     DeleteMailbox {
         id: MailboxId,
     },
@@ -232,13 +339,38 @@ pub enum Command {
     Unsubscribe {
         message: MessageId,
     },
+    /// Makes the identity sign its outgoing mail with DKIM, replacing an
+    /// earlier key. `domain` is the signing domain (`d=`): the address's
+    /// domain or a parent of it. The key's DNS record is read back with
+    /// [`Query::DkimKey`].
+    SetDkimKey {
+        identity: IdentityId,
+        domain: String,
+        selector: String,
+        source: DkimKeySource,
+    },
+    /// Stops the identity signing and forgets its key.
+    RemoveDkimKey {
+        identity: IdentityId,
+    },
     ImportKey(KeyImport),
-    /// Generates an OpenPGP key (Ed25519 / X25519) for the account's
-    /// default identity.
+    /// Generates a key for an identity of the account: an OpenPGP key, or an
+    /// S/MIME key pair that waits for its certificate.
     GenerateKey {
         account: AccountId,
+        #[serde(default)]
+        options: KeyGeneration,
     },
     RemoveKey {
+        id: KeyId,
+    },
+    /// Opens a key stored protected by a passphrase, until [`Command::LockKey`]
+    /// or the engine stops.
+    UnlockKey {
+        id: KeyId,
+        passphrase: String,
+    },
+    LockKey {
         id: KeyId,
     },
     /// Stores a Sieve script on the account's ManageSieve server; makes it
@@ -279,6 +411,21 @@ pub enum Event {
         ids: Vec<MessageId>,
     },
     SyncStateChanged(AccountSync),
+    /// Messages that newly arrived in an inbox, during a sync or from a push.
+    /// Not sent for the first sync of a mailbox, for older mail fetched on
+    /// request, for messages this client moved or saved itself, or for
+    /// messages the server already flags as read. Each message is also
+    /// announced by [`Event::MessagesUpserted`], which comes first.
+    NewMail {
+        account: AccountId,
+        messages: Vec<MessageId>,
+    },
+    /// The account's whole list of queued changes, replacing what was known
+    /// of it, after one was queued, sent, refused, failed or given up.
+    PendingOperationsChanged {
+        account: AccountId,
+        operations: Vec<PendingOperation>,
+    },
     /// The account's whole identity list, replacing what was known of it.
     IdentitiesChanged {
         account: AccountId,
@@ -319,17 +466,34 @@ pub enum Event {
         account: AccountId,
         failure: Failure,
     },
+    /// The client shows `user_code` and asks the person to enter it at
+    /// `verification_uri` on any device; the engine keeps polling until
+    /// the person approves or `expires_at` (Unix seconds, UTC) passes.
+    DeviceCodeIssued {
+        account: AccountId,
+        provider: OAuthProvider,
+        user_code: String,
+        verification_uri: String,
+        expires_at: i64,
+    },
     /// The account's whole Sieve script list, after a change made here.
     SieveScriptsChanged {
         account: AccountId,
         scripts: Vec<SieveScript>,
     },
+    /// The network settings after a change made here, replacing what was
+    /// known.
+    NetworkSettingsChanged(NetworkSettings),
 }
 
 impl Event {
     /// The event that says `account` is now in `state`.
     pub fn sync_state(account: AccountId, state: SyncState) -> Self {
-        Self::SyncStateChanged(AccountSync { account, state })
+        Self::SyncStateChanged(AccountSync {
+            account,
+            state,
+            retry_at: None,
+        })
     }
 }
 
@@ -339,11 +503,13 @@ mod tests {
 
     use super::*;
     use crate::{
-        Attachment, AttachmentContent, Auth, ComposeId, Correspondent, CryptoScheme, Endpoint,
-        FailureKind, ImapSettings, JmapSettings, KeyOrigin, MailboxRole, MessageFlags,
-        MessageSecurity, NewAttachment, OutboxKind, OutboxState, Pop3Settings, Protection,
-        QuotaResource, SearchCriteria, SearchScope, Security, Signature, SignatureStatus,
-        Unsubscribe,
+        ArcResult, Attachment, AttachmentContent, Auth, AuthVerdict, ComposeId, Correspondent,
+        CryptoScheme, DkimAlgorithm, DkimSignatureResult, DmarcAlignment, DmarcPolicy, DmarcResult,
+        Endpoint, FailureKind, ImapSettings, JmapSettings, KeyAlgorithm, KeyOrigin, MailboxRole,
+        MarkCertificate, MessageFlags, MessageSecurity, NewAttachment, OperationKind, OutboxKind,
+        OutboxState, Pop3Settings, Protection, QuotaResource, RemoteSearch, ReportedAuthentication,
+        ReportedDkim, SearchCriteria, SearchScope, SecretKeyFormat, Security, Signature,
+        SignatureStatus, SpfReport, SpfVerdict, Unsubscribe,
     };
 
     fn round_trip<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(value: &T) {
@@ -485,7 +651,20 @@ mod tests {
                 scheme: CryptoScheme::OpenPgp,
                 sign: true,
                 encrypt: false,
+                inline: true,
             }),
+        }
+    }
+
+    fn pending_operation() -> PendingOperation {
+        PendingOperation {
+            id: OperationId::new(12),
+            account: AccountId::new(7),
+            kind: OperationKind::MoveMessages,
+            messages: vec![MessageId::new(9)],
+            mailbox: Some(MailboxId::new(3)),
+            attempts: 2,
+            failure: Some("the server dropped the connection".to_owned()),
         }
     }
 
@@ -518,6 +697,56 @@ mod tests {
             created: 1_700_000_000,
             expires: None,
             origin: KeyOrigin::Imported,
+            protected: true,
+            pending: true,
+        }
+    }
+
+    fn authentication() -> MessageAuthentication {
+        MessageAuthentication {
+            dkim: vec![DkimSignatureResult {
+                domain: "example.org".to_owned(),
+                selector: "s1".to_owned(),
+                identity: Some("@example.org".to_owned()),
+                algorithm: "rsa-sha256".to_owned(),
+                result: AuthVerdict::Fail,
+                reason: Some("body hash did not verify".to_owned()),
+                signed_headers: vec!["from".to_owned(), "subject".to_owned()],
+                body_length_limited: false,
+            }],
+            arc: ArcResult {
+                result: AuthVerdict::Pass,
+                instances: 2,
+                failed_instance: None,
+                reason: None,
+                sealers: vec!["a.example".to_owned(), "b.example".to_owned()],
+            },
+            reported: vec![ReportedAuthentication {
+                authserv_id: "mx.example.com".to_owned(),
+                spf: Some(SpfReport {
+                    result: SpfVerdict::SoftFail,
+                    domain: Some("example.org".to_owned()),
+                }),
+                dkim: vec![ReportedDkim {
+                    result: AuthVerdict::Pass,
+                    domain: Some("example.org".to_owned()),
+                    selector: Some("s1".to_owned()),
+                }],
+                dmarc: Some(AuthVerdict::Fail),
+            }],
+            dmarc: DmarcResult {
+                result: AuthVerdict::Pass,
+                reason: None,
+                from_domain: Some("example.org".to_owned()),
+                record_domain: Some("example.org".to_owned()),
+                policy: Some(DmarcPolicy::Reject),
+                subdomain_policy: Some(DmarcPolicy::Quarantine),
+                percent: Some(100),
+                dkim_alignment: DmarcAlignment::Relaxed,
+                spf_alignment: DmarcAlignment::Strict,
+                dkim_aligned: true,
+                spf_aligned: false,
+            },
         }
     }
 
@@ -543,6 +772,11 @@ mod tests {
         });
         round_trip(&Query::MessageBody { id });
         round_trip(&Query::MessageSource { id });
+        round_trip(&Query::MessageAuthentication { id });
+        round_trip(&Query::SenderLogo { message: id });
+        round_trip(&Query::DkimKey {
+            identity: IdentityId::new(2),
+        });
         round_trip(&Query::Attachment {
             message: id,
             part: PartId("1.2".to_owned()),
@@ -559,25 +793,34 @@ mod tests {
             limit: 100,
         }));
         round_trip(&Query::SyncStates);
+        round_trip(&Query::PendingOperations);
         round_trip(&Query::Identities);
         round_trip(&Query::Outbox);
         round_trip(&Query::Keys);
         round_trip(&Query::ExportKey { id: KeyId::new(1) });
+        round_trip(&Query::ExportSecretKey {
+            id: KeyId::new(1),
+            passphrase: "backup".to_owned(),
+        });
+        round_trip(&Query::CertificateRequest { id: KeyId::new(1) });
         round_trip(&Query::SieveScripts { account });
         round_trip(&Query::Quota { account });
 
         round_trip(&Response::Accounts(vec![stored_account()]));
-        round_trip(&Response::ServerSettings(Some(settings())));
-        round_trip(&Response::ServerSettings(Some(ServerSettings::Graph)));
-        round_trip(&Response::ServerSettings(Some(ServerSettings::Gmail)));
-        round_trip(&Response::ServerSettings(Some(ServerSettings::Jmap(
+        round_trip(&Response::ServerSettings(vec![settings()]));
+        round_trip(&Response::ServerSettings(Vec::new()));
+        round_trip(&Response::ServerSettings(vec![
+            ServerSettings::Graph,
+            ServerSettings::Gmail,
+        ]));
+        round_trip(&Response::ServerSettings(vec![ServerSettings::Jmap(
             JmapSettings {
                 session_url: "https://api.fastmail.com/jmap/session".to_owned(),
                 username: "ada@example.com".to_owned(),
                 auth: Auth::Token,
             },
-        ))));
-        round_trip(&Response::ServerSettings(Some(ServerSettings::Pop3(
+        )]));
+        round_trip(&Response::ServerSettings(vec![ServerSettings::Pop3(
             Pop3Settings {
                 incoming: endpoint("pop.example.com", 995, Security::Tls),
                 outgoing: endpoint("smtp.example.com", 465, Security::Tls),
@@ -585,7 +828,7 @@ mod tests {
                 auth: Auth::OAuth2(OAuthProvider::Google),
                 leave_on_server: true,
             },
-        ))));
+        )]));
         round_trip(&Response::Mailboxes(vec![mailbox()]));
         round_trip(&Response::Messages(vec![summary()]));
         round_trip(&Response::Threads(vec![ThreadSummary {
@@ -619,6 +862,7 @@ mod tests {
                     status: SignatureStatus::Valid,
                     signer: Some("Bob <bob@example.org>".to_owned()),
                     fingerprint: Some("CAFE".to_owned()),
+                    note: Some("the chain is incomplete".to_owned()),
                 }),
             }),
             receipt_to: Some(person("bob@example.org")),
@@ -632,16 +876,55 @@ mod tests {
             id,
             raw: Bytes(b"Subject: x\r\n\r\nbody".to_vec()),
         }));
+        round_trip(&Response::MessageAuthentication(authentication()));
+        round_trip(&Response::SenderLogo(Some(crate::SenderLogo {
+            domain: "example.org".to_owned(),
+            selector: "default".to_owned(),
+            svg: Bytes(b"<svg/>".to_vec()),
+            verified: true,
+            certificate: Some(MarkCertificate {
+                issuer: "DigiCert, Inc.".to_owned(),
+                subject: "Example Org".to_owned(),
+                not_before: 1_700_000_000,
+                not_after: 1_800_000_000,
+            }),
+        })));
+        round_trip(&Response::SenderLogo(None));
+        round_trip(&Response::DkimKey(Some(crate::DkimKeyConfig {
+            identity: IdentityId::new(2),
+            domain: "example.com".to_owned(),
+            selector: "mail".to_owned(),
+            algorithm: DkimAlgorithm::Ed25519,
+            record_name: "mail._domainkey.example.com".to_owned(),
+            record_value: "v=DKIM1; k=ed25519; p=AAAA".to_owned(),
+        })));
         round_trip(&Response::Attachment(Bytes(vec![1, 2, 3])));
-        round_trip(&Response::Search(vec![summary()]));
+        round_trip(&Response::Search(SearchResult {
+            messages: vec![summary()],
+            remote: RemoteSearch::Failed(Failure::new(FailureKind::Unavailable, "offline")),
+        }));
+        round_trip(&Response::Search(SearchResult {
+            messages: Vec::new(),
+            remote: RemoteSearch::NotRequested,
+        }));
         round_trip(&Response::SyncStates(vec![AccountSync {
             account,
-            state: SyncState::Failed(Failure::new(FailureKind::Unauthenticated, "refused")),
+            state: SyncState::Failed(Failure::new(FailureKind::Unavailable, "offline")),
+            retry_at: Some(1_764_547_260),
         }]));
+        round_trip(&Response::PendingOperations(vec![pending_operation()]));
         round_trip(&Response::Identities(vec![identity()]));
         round_trip(&Response::Outbox(vec![outbox_item()]));
         round_trip(&Response::Keys(vec![key()]));
         round_trip(&Response::ExportKey("-----BEGIN PGP".to_owned()));
+        round_trip(&Response::ExportSecretKey(SecretKeyExport {
+            format: SecretKeyFormat::Pkcs12,
+            filename: "ada.p12".to_owned(),
+            data: Bytes(vec![0x30, 0x82]),
+        }));
+        round_trip(&Response::CertificateRequest(
+            "-----BEGIN CERTIFICATE REQUEST-----".to_owned(),
+        ));
         round_trip(&Response::SieveScripts(vec![SieveScript {
             name: "main".to_owned(),
             active: true,
@@ -676,7 +959,18 @@ mod tests {
                 secret: None,
             },
             Command::RemoveAccount { id: account },
+            Command::UpdateAccount {
+                id: account,
+                display_name: "Ada L.".to_owned(),
+            },
+            Command::DiscardOperation {
+                id: OperationId::new(12),
+            },
             Command::Authorize {
+                account,
+                provider: OAuthProvider::Microsoft,
+            },
+            Command::AuthorizeWithDeviceCode {
                 account,
                 provider: OAuthProvider::Microsoft,
             },
@@ -761,13 +1055,44 @@ mod tests {
             },
             Command::SendReceipt { message: id },
             Command::Unsubscribe { message: id },
+            Command::SetDkimKey {
+                identity: IdentityId::new(2),
+                domain: "example.com".to_owned(),
+                selector: "mail".to_owned(),
+                source: crate::DkimKeySource::Generate(DkimAlgorithm::Rsa),
+            },
+            Command::SetDkimKey {
+                identity: IdentityId::new(2),
+                domain: "example.com".to_owned(),
+                selector: "mail".to_owned(),
+                source: crate::DkimKeySource::Import {
+                    private_key: "-----BEGIN PRIVATE KEY-----".to_owned(),
+                },
+            },
+            Command::RemoveDkimKey {
+                identity: IdentityId::new(2),
+            },
             Command::ImportKey(KeyImport {
                 account: Some(account),
                 data: Bytes(vec![1, 2]),
                 passphrase: Some("pw".to_owned()),
             }),
-            Command::GenerateKey { account },
+            Command::GenerateKey {
+                account,
+                options: KeyGeneration {
+                    identity: Some(IdentityId::new(2)),
+                    scheme: CryptoScheme::Smime,
+                    algorithm: Some(KeyAlgorithm::P384),
+                    expires_in_days: Some(365),
+                    passphrase: Some("pw".to_owned()),
+                },
+            },
             Command::RemoveKey { id: KeyId::new(1) },
+            Command::UnlockKey {
+                id: KeyId::new(1),
+                passphrase: "pw".to_owned(),
+            },
+            Command::LockKey { id: KeyId::new(1) },
             Command::PutSieveScript {
                 account,
                 script: SieveScript {
@@ -800,6 +1125,14 @@ mod tests {
             Event::MessagesUpserted(vec![summary()]),
             Event::MessagesRemoved { ids: vec![id] },
             Event::sync_state(account, SyncState::Syncing),
+            Event::NewMail {
+                account,
+                messages: vec![id],
+            },
+            Event::PendingOperationsChanged {
+                account,
+                operations: vec![pending_operation()],
+            },
             Event::IdentitiesChanged {
                 account,
                 identities: vec![identity()],
@@ -832,6 +1165,13 @@ mod tests {
                 account,
                 failure: Failure::new(FailureKind::Unauthenticated, "denied"),
             },
+            Event::DeviceCodeIssued {
+                account,
+                provider: OAuthProvider::Microsoft,
+                user_code: "WDJB-MJHT".to_owned(),
+                verification_uri: "https://microsoft.com/devicelogin".to_owned(),
+                expires_at: 1_764_548_160,
+            },
             Event::SieveScriptsChanged {
                 account,
                 scripts: Vec::new(),
@@ -861,5 +1201,115 @@ mod tests {
         assert_eq!(gmail.auth(), Auth::OAuth2(OAuthProvider::Google));
         assert_eq!(gmail.username(), None);
         assert_eq!(gmail.smtp(), None);
+    }
+
+    fn certificate() -> CertificateInfo {
+        CertificateInfo {
+            sha256: "AB".repeat(32),
+            subject: "CN=mail.example.com".to_owned(),
+            issuer: "CN=Example CA".to_owned(),
+            not_before: 1_700_000_000,
+            not_after: 1_800_000_000,
+            names: vec!["mail.example.com".to_owned()],
+        }
+    }
+
+    fn network_settings() -> NetworkSettings {
+        NetworkSettings {
+            proxy: Some(crate::Proxy {
+                kind: crate::ProxyKind::Socks5,
+                host: "proxy.example.com".to_owned(),
+                port: 1080,
+                username: Some("ada".to_owned()),
+            }),
+            authorities: vec![certificate()],
+            pins: vec![crate::CertificatePin {
+                host: "mail.example.com".to_owned(),
+                port: 993,
+                sha256: "CD".repeat(32),
+            }],
+        }
+    }
+
+    #[test]
+    fn network_requests_and_answers_survive_json() {
+        round_trip(&Query::NetworkSettings);
+        round_trip(&Query::ServerCertificate {
+            protocol: ServerProtocol::ManageSieve,
+            endpoint: endpoint("imap.example.com", 4190, Security::StartTls),
+        });
+        round_trip(&Response::NetworkSettings(network_settings()));
+        round_trip(&Response::NetworkSettings(NetworkSettings::default()));
+        round_trip(&Response::ServerCertificate(vec![certificate()]));
+        for command in [
+            Command::SetProxy { proxy: None },
+            Command::SetProxy {
+                proxy: Some(NewProxy {
+                    kind: crate::ProxyKind::HttpConnect,
+                    host: "proxy.example.com".to_owned(),
+                    port: 3128,
+                    login: Some(crate::ProxyLogin {
+                        username: "ada".to_owned(),
+                        password: "hunter2".to_owned(),
+                    }),
+                }),
+            },
+            Command::AddTrustedCertificate {
+                pem: "-----BEGIN CERTIFICATE-----".to_owned(),
+            },
+            Command::RemoveTrustedCertificate {
+                sha256: "AB".repeat(32),
+            },
+            Command::PinCertificate {
+                host: "mail.example.com".to_owned(),
+                port: 993,
+                sha256: "AB".repeat(32),
+            },
+            Command::UnpinCertificate {
+                host: "mail.example.com".to_owned(),
+                port: 993,
+            },
+        ] {
+            round_trip(&command);
+        }
+        round_trip(&Event::NetworkSettingsChanged(network_settings()));
+    }
+
+    #[test]
+    fn plain_security_and_client_certificates_have_stable_wire_names() {
+        assert_eq!(
+            serde_json::to_value(Security::Plain).unwrap(),
+            serde_json::json!("plain")
+        );
+        let auth = Auth::ClientCertificate(KeyId::new(5));
+        let json = serde_json::to_value(auth).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "type": "client_certificate", "data": 5 })
+        );
+        assert_eq!(serde_json::from_value::<Auth>(json).unwrap(), auth);
+        assert!(!auth.takes_secret());
+        assert_eq!(
+            serde_json::to_value(FailureKind::UntrustedCertificate).unwrap(),
+            serde_json::json!("untrusted_certificate")
+        );
+    }
+
+    #[test]
+    fn a_proxy_password_never_shows_in_debug_output() {
+        let command = Command::SetProxy {
+            proxy: Some(NewProxy {
+                kind: crate::ProxyKind::Socks5,
+                host: "proxy.example.com".to_owned(),
+                port: 1080,
+                login: Some(crate::ProxyLogin {
+                    username: "ada".to_owned(),
+                    password: "hunter2".to_owned(),
+                }),
+            }),
+        };
+        let shown = format!("{command:?}");
+        assert!(shown.contains("ada"));
+        assert!(!shown.contains("hunter2"));
     }
 }

@@ -6,18 +6,35 @@
 //! `_pop3s`, `_submissions`) over the one that upgrades with STARTTLS. A
 //! lookup stops at the first service that has a usable record.
 //!
+//! A service's records are tried in the order RFC 2782 gives: by priority,
+//! and within one priority by a draw weighted by each record's weight.
+//!
 //! SRV answers are not authenticated unless the zone is signed, and they
 //! decide where a password goes, so a target outside the address's own
 //! registrable domain is taken only from an answer the resolver validated
-//! with DNSSEC.
+//! with DNSSEC; the next record in order is used instead.
 
 use fluxmail_proto::Security::{StartTls, Tls};
 use fluxmail_proto::{Auth, Endpoint, ImapSettings, Pop3Settings, Security, ServerSettings};
 
-use crate::dns::Resolver;
+use crate::dns::{Resolver, Srv};
 use crate::tally::Tally;
 use crate::template::Identity;
 use crate::valid;
+
+/// Draws the weighted choice of RFC 2782: a number from 0 to `bound`, both
+/// included, every one as likely as another. Injected so that tests are
+/// deterministic.
+pub(crate) type Random = dyn Fn(u32) -> u32 + Send + Sync;
+
+/// [`Random`] from the operating system. Should the system fail to give
+/// randomness, the draw is 0: the records still come in a valid order, only
+/// without the load spreading.
+pub(crate) fn system_random(bound: u32) -> u32 {
+    let draw = getrandom::u64().unwrap_or(0);
+    let range = u64::from(bound).saturating_add(1);
+    u32::try_from(draw % range).unwrap_or(0)
+}
 
 #[derive(Clone, Copy)]
 enum Protocol {
@@ -40,11 +57,12 @@ const SUBMISSION: [(&str, Security); 2] = [("_submissions", Tls), ("_submission"
 pub(crate) fn discover(
     resolver: &Resolver<'_>,
     identity: &Identity<'_>,
+    random: &Random,
     tally: &mut Tally,
 ) -> Option<ServerSettings> {
     let domain = identity.domain();
     let (protocol, incoming) = INCOMING.iter().find_map(|(label, protocol, security)| {
-        let (host, port) = target(resolver, label, domain, tally)?;
+        let (host, port) = target(resolver, label, domain, random, tally)?;
         let endpoint = Endpoint {
             host,
             port,
@@ -53,7 +71,7 @@ pub(crate) fn discover(
         Some((*protocol, endpoint))
     })?;
     let outgoing = SUBMISSION.iter().find_map(|(label, security)| {
-        let (host, port) = target(resolver, label, domain, tally)?;
+        let (host, port) = target(resolver, label, domain, random, tally)?;
         Some(Endpoint {
             host,
             port,
@@ -79,29 +97,69 @@ pub(crate) fn discover(
     })
 }
 
-/// The host and port to use for `label._tcp.domain`: of the trusted
-/// records, the lowest priority, and among those the heaviest (RFC 2782
-/// asks for a weighted draw; a client configuring one account takes the
-/// favourite).
+/// The ManageSieve server of `domain`, as `_sieve._tcp.domain` names it
+/// (RFC 5804 §1.8). ManageSieve upgrades to TLS with STARTTLS (RFC 5804
+/// §2.2), so the endpoint is never implicit TLS.
+pub(crate) fn sieve(
+    resolver: &Resolver<'_>,
+    domain: &str,
+    random: &Random,
+    tally: &mut Tally,
+) -> Option<Endpoint> {
+    let (host, port) = target(resolver, "_sieve", domain, random, tally)?;
+    Some(Endpoint {
+        host,
+        port,
+        security: StartTls,
+    })
+}
+
+/// The host and port to use for `label._tcp.domain`: the first record, in
+/// the order of [`order`], that may be trusted.
 pub(crate) fn target(
     resolver: &Resolver<'_>,
     label: &str,
     domain: &str,
+    random: &Random,
     tally: &mut Tally,
 ) -> Option<(String, u16)> {
     let answer = tally.note(resolver.srv(&format!("{label}._tcp.{domain}")))?;
     let authenticated = answer.authenticated;
-    answer
-        .records
+    order(answer.records, random)
         .into_iter()
-        .filter(|record| authenticated || valid::same_site(&record.target, domain))
-        .min_by(|first, second| {
-            first
-                .priority
-                .cmp(&second.priority)
-                .then(second.weight.cmp(&first.weight))
-        })
+        .find(|record| authenticated || valid::same_site(&record.target, domain))
         .map(|record| (record.target, record.port))
+}
+
+/// `records` in the order RFC 2782 has a client try them: lowest priority
+/// first, and within a priority one record after another drawn by weight.
+/// Records of weight 0 lead their priority and are drawn only when the
+/// draw is 0, so they are the least likely choice among weighted ones.
+fn order(mut records: Vec<Srv>, random: &Random) -> Vec<Srv> {
+    records.sort_by_key(|record| (record.priority, record.weight != 0));
+    let mut ordered = Vec::with_capacity(records.len());
+    let mut pending = records.into_iter().peekable();
+    while let Some(priority) = pending.peek().map(|record| record.priority) {
+        let mut group = Vec::new();
+        while let Some(record) = pending.next_if(|record| record.priority == priority) {
+            group.push(record);
+        }
+        while !group.is_empty() {
+            let total: u32 = group.iter().map(|record| u32::from(record.weight)).sum();
+            let point = random(total).min(total);
+            let mut running = 0u32;
+            // The first record whose running sum of weights reaches the draw.
+            let index = group
+                .iter()
+                .position(|record| {
+                    running = running.saturating_add(u32::from(record.weight));
+                    running >= point
+                })
+                .unwrap_or(0);
+            ordered.push(group.remove(index));
+        }
+    }
+    ordered
 }
 
 #[cfg(test)]
@@ -109,7 +167,7 @@ mod tests {
     use fluxmail_proto::EmailAddress;
 
     use super::*;
-    use crate::testing::{RESOLVER, Reply, Script, doh};
+    use crate::testing::{RESOLVERS, Reply, Script, doh};
 
     fn records(kind: u16, authenticated: bool, data: &[&str]) -> Reply {
         let records: Vec<String> = data
@@ -126,11 +184,54 @@ mod tests {
         doh(&format!("{label}._tcp.example.org"), "SRV")
     }
 
+    /// A draw that always lands on the first record of a priority.
+    fn first(_: u32) -> u32 {
+        0
+    }
+
     fn run(script: &Script) -> Option<ServerSettings> {
         let address = EmailAddress::parse("ann@example.org").unwrap();
         let identity = Identity::new(&address).unwrap();
-        let resolver = Resolver::new(script, RESOLVER);
-        discover(&resolver, &identity, &mut Tally::default())
+        let resolver = Resolver::new(script, RESOLVERS);
+        discover(&resolver, &identity, &first, &mut Tally::default())
+    }
+
+    /// The draws of `values`, one per call, then the last one again.
+    fn draws(values: &[u32]) -> impl Fn(u32) -> u32 + Send + Sync + use<> {
+        let values = values.to_vec();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        move |_| {
+            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            values
+                .get(index)
+                .or(values.last())
+                .copied()
+                .unwrap_or_default()
+        }
+    }
+
+    fn record(priority: u16, weight: u16, target: &str) -> Srv {
+        Srv {
+            priority,
+            weight,
+            port: 993,
+            target: target.to_owned(),
+        }
+    }
+
+    fn targets(records: Vec<Srv>) -> Vec<String> {
+        records.into_iter().map(|record| record.target).collect()
+    }
+
+    fn own_target(script: &Script, random: &Random) -> Option<(String, u16)> {
+        let resolver = Resolver::new(script, RESOLVERS);
+        target(
+            &resolver,
+            "_imaps",
+            "example.org",
+            random,
+            &mut Tally::default(),
+        )
     }
 
     fn imap(settings: Option<ServerSettings>) -> ImapSettings {
@@ -231,25 +332,138 @@ mod tests {
     }
 
     #[test]
-    fn lowest_priority_then_heaviest_weight_wins() {
-        let script = Script::default()
-            .reply(
-                &srv_url("_imaps"),
-                records(
-                    33,
-                    false,
-                    &[
-                        "20 90 993 backup.example.org.",
-                        "10 10 993 light.example.org.",
-                        "10 70 993 heavy.example.org.",
-                    ],
-                ),
+    fn the_lowest_priority_wins_and_the_weight_decides_within_it() {
+        let published = records(
+            33,
+            false,
+            &[
+                "20 90 993 backup.example.org.",
+                "10 10 993 light.example.org.",
+                "10 70 993 heavy.example.org.",
+            ],
+        );
+        let script = Script::default().reply(&srv_url("_imaps"), published);
+        let host = |draw: u32| own_target(&script, &move |_| draw).map(|(host, _)| host);
+        // The weights 10 and 70 cut the draws 0 to 80 at 10.
+        assert_eq!(host(0).as_deref(), Some("light.example.org"));
+        assert_eq!(host(10).as_deref(), Some("light.example.org"));
+        assert_eq!(host(11).as_deref(), Some("heavy.example.org"));
+        assert_eq!(host(80).as_deref(), Some("heavy.example.org"));
+    }
+
+    #[test]
+    fn records_are_ordered_by_priority_then_by_successive_weighted_draws() {
+        let records = || {
+            vec![
+                record(20, 90, "backup.example.org"),
+                record(10, 10, "light.example.org"),
+                record(10, 70, "heavy.example.org"),
+                record(10, 0, "spare.example.org"),
+            ]
+        };
+        // A draw of 0 takes the first record each time: the weight-0 one
+        // leads its priority.
+        assert_eq!(
+            targets(order(records(), &first)),
+            [
+                "spare.example.org",
+                "light.example.org",
+                "heavy.example.org",
+                "backup.example.org"
+            ]
+        );
+        // The highest draw lands on the last weighted record each time.
+        assert_eq!(
+            targets(order(records(), &|bound| bound)),
+            [
+                "heavy.example.org",
+                "light.example.org",
+                "spare.example.org",
+                "backup.example.org"
+            ]
+        );
+        // A draw in between: 40 of 80 falls in the heavy record's share;
+        // the light one is all that is left with a weight, then the spare.
+        assert_eq!(
+            targets(order(records(), &draws(&[40, 5, 0]))),
+            [
+                "heavy.example.org",
+                "light.example.org",
+                "spare.example.org",
+                "backup.example.org"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_draw_beyond_the_total_weight_is_clamped() {
+        let ordered = order(
+            vec![record(0, 1, "a.example.org"), record(0, 2, "b.example.org")],
+            &|_| u32::MAX,
+        );
+        assert_eq!(targets(ordered), ["b.example.org", "a.example.org"]);
+    }
+
+    #[test]
+    fn the_next_record_is_used_when_the_drawn_one_cannot_be_trusted() {
+        let published = |authenticated| {
+            records(
+                33,
+                authenticated,
+                &["0 100 993 imap.hoster.net.", "0 1 993 imap.example.org."],
             )
-            .reply(
-                &srv_url("_submissions"),
-                records(33, false, &["0 1 465 smtp.example.org."]),
+        };
+        // The draw lands in the foreign record's share of 101.
+        let script = Script::default().reply(&srv_url("_imaps"), published(false));
+        assert_eq!(
+            own_target(&script, &|_| 50),
+            Some(("imap.example.org".into(), 993))
+        );
+        // Signed, the same draw keeps the foreign record.
+        let script = Script::default().reply(&srv_url("_imaps"), published(true));
+        assert_eq!(
+            own_target(&script, &|_| 50),
+            Some(("imap.hoster.net".into(), 993))
+        );
+    }
+
+    #[test]
+    fn the_system_draw_stays_within_its_bound() {
+        assert_eq!(system_random(0), 0);
+        for _ in 0..64 {
+            assert!(system_random(7) <= 7);
+        }
+        let _ = system_random(u32::MAX);
+    }
+
+    #[test]
+    fn the_sieve_record_names_a_starttls_endpoint() {
+        let script = Script::default().reply(
+            &srv_url("_sieve"),
+            records(33, false, &["0 1 4190 sieve.example.org."]),
+        );
+        let resolver = Resolver::new(&script, RESOLVERS);
+        let endpoint = sieve(&resolver, "example.org", &first, &mut Tally::default());
+        assert_eq!(
+            endpoint,
+            Some(Endpoint {
+                host: "sieve.example.org".into(),
+                port: 4190,
+                security: StartTls
+            })
+        );
+        // No record, or one that cannot be trusted: no ManageSieve server.
+        for reply in [
+            Reply::Nothing,
+            records(33, false, &["0 1 4190 sieve.hoster.net."]),
+        ] {
+            let script = Script::default().reply(&srv_url("_sieve"), reply);
+            let resolver = Resolver::new(&script, RESOLVERS);
+            assert_eq!(
+                sieve(&resolver, "example.org", &first, &mut Tally::default()),
+                None
             );
-        assert_eq!(imap(run(&script)).incoming.host, "heavy.example.org");
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@ use std::sync::mpsc;
 use fluxmail_proto::{MailboxId, MailboxRole};
 
 use super::*;
+use crate::EngineOptions;
 use crate::driver::imap::listen::listen;
 use crate::shared::Control;
 use crate::testing::{Call, Fixture, manual_sync};
@@ -128,6 +129,10 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::with(manual_sync(10))
+    }
+
+    fn with(options: EngineOptions) -> Self {
         let fx = Fixture::new();
         fx.server.set_idle(true);
         let account = fx.configured_account("ada@example.com").id;
@@ -135,7 +140,7 @@ impl Rig {
         let inbox = fx
             .storage
             .seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
-        let shared = Shared::new(fx.services(), manual_sync(10));
+        let shared = Shared::new(fx.services(), options);
         let (requests, signals) = shared.attach_worker(account);
         Self {
             fx,
@@ -213,4 +218,25 @@ fn a_listener_of_a_stopped_account_ends_without_logging_in() {
     run(&rig.shared, rig.account, &rig.signals, &stop, listen);
 
     assert_eq!(rig.fx.server.connects(), 0);
+}
+
+#[test]
+fn a_listener_whose_connection_fails_tries_again_after_the_retry_wait_not_the_poll_interval() {
+    let rig = Rig::with(EngineOptions {
+        retry_base: Duration::from_millis(2),
+        retry_cap: Duration::from_millis(8),
+        ..manual_sync(10)
+    });
+    rig.fx.server.set_unreachable(true);
+    let stop = IdleStop::new();
+
+    thread::scope(|scope| {
+        let listener = scope.spawn(|| run(&rig.shared, rig.account, &rig.signals, &stop, listen));
+
+        // The poll interval is an hour: a third attempt shows that the
+        // retry wait decides.
+        rig.fx.server.wait_for_connects(3);
+        stop.stop();
+        listener.join().unwrap();
+    });
 }

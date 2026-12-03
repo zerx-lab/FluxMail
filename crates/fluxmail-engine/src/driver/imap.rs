@@ -12,7 +12,7 @@
 
 use fluxmail_proto::ImapSettings;
 
-use super::credentials::{self, check_endpoint, check_username};
+use super::credentials::{self, check_endpoint, check_transport, check_username};
 use super::{Between, Driver, Listen, Reply, Request, Scope, Serve};
 use crate::shared::{Ctx, Shared};
 use crate::{Error, Login, MailSession};
@@ -50,6 +50,7 @@ pub(super) fn validate<'a>(
         .chain(imap.sieve.iter())
     {
         check_endpoint(endpoint)?;
+        check_transport(imap.auth, endpoint)?;
     }
     check_username(&imap.username)?;
     credentials::kept(imap.auth, secret)

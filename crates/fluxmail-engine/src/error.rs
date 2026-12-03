@@ -1,11 +1,11 @@
 use fluxmail_proto::{
     AccountId, EmailAddress, Failure, FailureKind, IdentityId, KeyId, MailboxId, MailboxRole,
-    MessageId, OutboxId,
+    MessageId, OperationId, OutboxId,
 };
 
 use crate::{
-    AuthError, AuthErrorKind, CryptoError, DiscoveryError, Engine, RemoteError, RemoteErrorKind,
-    SecretsError, StorageError,
+    AuthError, AuthErrorKind, CryptoError, DiscoveryError, Engine, MailAuthError, RemoteError,
+    RemoteErrorKind, SecretsError, StorageError,
 };
 
 /// Why the engine refused or failed a query or command, or a sync round.
@@ -37,12 +37,34 @@ pub enum Error {
     EmptyToken,
     #[error("no key has id {0}")]
     KeyNotFound(KeyId),
+    #[error("the certificate cannot be used: {0}")]
+    InvalidCertificate(String),
+    #[error("a SHA-256 fingerprint is 64 hexadecimal digits")]
+    InvalidFingerprint,
+    #[error("no trusted certificate authority has SHA-256 {0}")]
+    AuthorityNotFound(String),
+    #[error("no certificate is pinned for {host}:{port}")]
+    PinNotFound { host: String, port: u16 },
     #[error("no identity has id {0}")]
     IdentityNotFound(IdentityId),
+    #[error("the secret store has no DKIM key for identity {0}; set the key again")]
+    DkimKeyMissing(IdentityId),
+    #[error("{0}")]
+    InvalidDkimSetup(String),
+    #[error(transparent)]
+    MailAuth(#[from] MailAuthError),
     #[error("no outbox entry has id {0}")]
     OutboxNotFound(OutboxId),
+    #[error("no queued operation has id {0}")]
+    OperationNotFound(OperationId),
+    #[error(
+        "queued operation {0} has not failed yet: it is still being sent, and only a failed one can be given up"
+    )]
+    OperationNotFailed(OperationId),
     #[error("{0}")]
     OutgoingInvalid(String),
+    #[error("the message is {size} bytes, more than the {limit} bytes the server accepts")]
+    TooLarge { size: u64, limit: u64 },
     #[error(transparent)]
     Auth(#[from] AuthError),
     #[error(transparent)]
@@ -108,6 +130,7 @@ fn describe(error: &RemoteError) -> String {
         RemoteErrorKind::Unreachable => format!("the mail server cannot be reached: {error}"),
         RemoteErrorKind::Protocol => format!("the mail server failed a request: {error}"),
         RemoteErrorKind::Unsupported => format!("the mail server cannot do this: {error}"),
+        RemoteErrorKind::UntrustedCertificate => error.message.clone(),
     }
 }
 
@@ -118,14 +141,18 @@ impl From<Error> for Failure {
             | Error::AccountExists(_)
             | Error::GmailProtocolChange
             | Error::PendingSubmission
+            | Error::OperationNotFailed(_)
             | Error::MailboxExists(_) => FailureKind::Conflict,
             Error::AccountNotFound(_)
             | Error::KeyNotFound(_)
+            | Error::AuthorityNotFound(_)
+            | Error::PinNotFound { .. }
             | Error::IdentityNotFound(_)
             | Error::OutboxNotFound(_)
             | Error::MessageNotFound(_)
             | Error::MessageGone(_)
             | Error::MailboxNotFound(_)
+            | Error::OperationNotFound(_)
             | Error::NoRoleMailbox { .. } => FailureKind::NotFound,
             Error::MessageBusy(_) | Error::MailboxBusy(_) => FailureKind::Conflict,
             Error::DisplayNameTooLong
@@ -133,9 +160,13 @@ impl From<Error> for Failure {
             | Error::InvalidHost
             | Error::InvalidPort
             | Error::InvalidUsername
+            | Error::InvalidCertificate(_)
+            | Error::InvalidFingerprint
             | Error::EmptyPassword
             | Error::EmptyToken
             | Error::OutgoingInvalid(_)
+            | Error::TooLarge { .. }
+            | Error::InvalidDkimSetup(_)
             | Error::MailboxUnusable(_)
             | Error::CrossAccount
             | Error::InvalidMailboxName
@@ -148,6 +179,7 @@ impl From<Error> for Failure {
                 AuthErrorKind::Unreachable | AuthErrorKind::NotConfigured => {
                     FailureKind::Unavailable
                 }
+                AuthErrorKind::Unsupported => FailureKind::Unsupported,
             },
             Error::Crypto(error) => match error {
                 CryptoError::PassphraseRequired
@@ -161,11 +193,17 @@ impl From<Error> for Failure {
             Error::Remote(remote) => match remote.kind {
                 RemoteErrorKind::Rejected => FailureKind::Unauthenticated,
                 RemoteErrorKind::Unsupported => FailureKind::Unsupported,
+                RemoteErrorKind::UntrustedCertificate => FailureKind::UntrustedCertificate,
                 RemoteErrorKind::Unreachable | RemoteErrorKind::Protocol => {
                     FailureKind::Unavailable
                 }
             },
-            Error::Secrets(_)
+            Error::MailAuth(error) => match error {
+                MailAuthError::Invalid(_) => FailureKind::InvalidInput,
+                MailAuthError::Failed(_) => FailureKind::Internal,
+            },
+            Error::DkimKeyMissing(_)
+            | Error::Secrets(_)
             | Error::Discovery(_)
             | Error::SyncUnavailable(_)
             | Error::FetchTimedOut

@@ -4,8 +4,8 @@
 //! `UISplitViewController` there. Where the window is compact one column
 //! shows at a time.
 //!
-//! The engine keeps no messages yet (there is no sync), so every mailbox
-//! is empty and nothing is selected; the columns say so.
+//! The engine syncs mail, but this page reads none of it yet, so every
+//! mailbox is empty and nothing is selected; the columns say so.
 
 use nsh_core::prelude::*;
 

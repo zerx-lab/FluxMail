@@ -11,7 +11,7 @@ use fluxmail_proto::{
 use super::{Engine, keys};
 use crate::compose::{self, File, Outgoing, Receipt, Reply};
 use crate::shared::Locked;
-use crate::{Error, NewOutbox, OutboxPhase, Storage, parse};
+use crate::{Error, NewOutbox, OutboxPhase, SecretSlot, Storage, parse};
 
 pub(crate) use deliver::drain;
 
@@ -59,13 +59,24 @@ impl Engine {
     }
 
     pub(super) fn remove_identity(&self, id: IdentityId) -> Result<(), Error> {
+        let _serial = self
+            .shared
+            .key_changes
+            .lock()
+            .map_err(|_| Error::Poisoned)?;
         let mut storage = self.shared.lock()?;
         let identity = storage.identity(id)?.ok_or(Error::IdentityNotFound(id))?;
         if storage.identities(Some(identity.account))?.len() == 1 {
             return Err(invalid("an account's last identity cannot be removed"));
         }
+        let signing = storage.dkim_setup(id)?.is_some();
         storage.delete_identity(id)?;
-        announce_identities(&storage, identity.account)
+        let announced = announce_identities(&storage, identity.account);
+        drop(storage);
+        if signing {
+            keys::forget_secret(&self.shared, SecretSlot::DkimKey(id));
+        }
+        announced
     }
 
     pub(super) fn send_message(
@@ -215,8 +226,12 @@ impl Engine {
         })
     }
 
-    fn enqueue(&self, new: NewOutbox) -> Result<(), Error> {
+    fn enqueue(&self, mut new: NewOutbox) -> Result<(), Error> {
         let account = new.account;
+        // The message is final here, protection included: sign last.
+        if new.kind == OutboxKind::Send {
+            new.raw = self.dkim_sign(account, &new.envelope.from, new.raw)?;
+        }
         let mut storage = self.shared.lock()?;
         configured(&*storage, account)?;
         check_replacement(&*storage, account, new.replaces)?;

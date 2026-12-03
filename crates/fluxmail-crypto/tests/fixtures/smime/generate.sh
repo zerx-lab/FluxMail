@@ -41,6 +41,12 @@ user grace grace@example.com "Grace Example" digitalSignature -newkey ec -pkeyop
 user frank frank@example.com "Frank Example" digitalSignature -newkey rsa:2048
 VALIDITY="-not_before 20200101000000Z -not_after 20200201000000Z" \
   user eve eve@example.com "Eve Example" digitalSignature,keyEncipherment -newkey rsa:2048
+# Ed25519 (RFC 8419) and P-521 certificates, which are read, and a
+# brainpoolP256r1 one, which is not: it shows how an unsupported algorithm is
+# reported.
+user henry henry@example.com "Henry Example" digitalSignature -newkey ed25519
+user ivy ivy@example.com "Ivy Example" digitalSignature,keyAgreement -newkey ec -pkeyopt ec_paramgen_curve:P-521
+user jules jules@example.com "Jules Example" digitalSignature -newkey ec -pkeyopt ec_paramgen_curve:brainpoolP256r1
 
 # Other encodings and containers of the same material.
 openssl rsa -in alice.key -traditional -out alice.key.pkcs1.pem
@@ -65,6 +71,11 @@ sign alice signed-nocerts.eml -md sha256 -nocerts
 sign alice signed-sha1.eml -md sha1
 sign carol signed-p256.eml -md sha256
 sign dave signed-p384.eml -md sha384
+sign ivy signed-p521.eml -md sha512
+sign henry signed-ed25519.eml
+sign jules signed-brainpool.eml -md sha256
+sign alice signed-pss.eml -md sha256 -keyopt rsa_padding_mode:pss
+sign alice signed-pss-mgf.eml -md sha256 -keyopt rsa_padding_mode:pss -keyopt rsa_mgf1_md:sha512
 
 openssl cms -encrypt -noindef -in inner.txt -aes-256-cbc -crlfeol -out enveloped-cbc256.eml alice.pem bob.pem
 openssl cms -encrypt -noindef -in inner.txt -aes-128-cbc -crlfeol -out enveloped-cbc128.eml alice.pem
@@ -72,6 +83,11 @@ openssl cms -encrypt -noindef -in inner.txt -aes-256-cbc -crlfeol -recip alice.p
   -keyopt rsa_padding_mode:oaep -out enveloped-oaep.eml
 openssl cms -encrypt -noindef -in inner.txt -aes-256-gcm -crlfeol -out enveloped-gcm256.eml alice.pem
 openssl cms -encrypt -noindef -in inner.txt -aes-128-gcm -crlfeol -out enveloped-gcm128.eml alice.pem
+
+# ECDH to a P-521 certificate: OpenSSL's default KDF and SHA-512.
+openssl cms -encrypt -noindef -in inner.txt -aes-256-cbc -crlfeol -out enveloped-ec-p521.eml ivy.pem
+openssl cms -encrypt -noindef -in inner.txt -aes-256-cbc -crlfeol -recip ivy.pem \
+  -keyopt ecdh_kdf_md:sha512 -out enveloped-ec-sha512kdf.eml
 
 # ECDH key agreement (RFC 5753) to the EC certificates: P-256 and P-384, the
 # default KDF and an explicit one, AES-GCM content encryption, and a message

@@ -18,7 +18,7 @@ use fluxmail_engine::{IdleOutcome, RemoteError, RemoteErrorKind};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::api::protocol;
+use crate::api::unsupported;
 use crate::client::JmapSession;
 use crate::http::{Http, interrupted};
 use crate::session::{Session, expand};
@@ -55,7 +55,7 @@ impl Push {
         let template = session
             .event_source_url
             .as_deref()
-            .ok_or_else(|| protocol("the server offers no push (no eventSourceUrl)"))?;
+            .ok_or_else(|| unsupported("the server offers no push (no eventSourceUrl)"))?;
         let url = expand(
             template,
             &[
@@ -86,7 +86,7 @@ impl JmapSession {
     /// Waits for news of the account for at most `timeout`.
     pub(crate) fn wait_push(&mut self, timeout: Duration) -> Result<IdleOutcome, RemoteError> {
         if self.session.event_source_url.is_none() {
-            return Err(protocol("the server offers no push (no eventSourceUrl)"));
+            return Err(unsupported("the server offers no push (no eventSourceUrl)"));
         }
         if self.http.interrupted() {
             return Err(interrupted());

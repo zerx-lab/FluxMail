@@ -15,9 +15,6 @@ pub struct Model {
     pub address: String,
     #[sea_orm(column_type = "Text")]
     pub settings: Option<String>,
-    /// The server's state string for the account's mailbox list (JMAP).
-    #[sea_orm(column_type = "Text")]
-    pub sync_state: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

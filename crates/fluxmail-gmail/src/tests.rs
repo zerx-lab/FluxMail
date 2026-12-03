@@ -6,7 +6,8 @@ use std::{
 };
 
 use super::{Http, Session};
-use fluxmail_engine::RemoteErrorKind;
+use fluxmail_engine::{RemoteError, RemoteErrorKind};
+use fluxmail_net::Network;
 use serde_json::{Value, json};
 
 pub(crate) fn serve(steps: Vec<(&str, &str, u16, Value)>) -> (Http, JoinHandle<()>) {
@@ -24,6 +25,7 @@ type Step<'a> = (&'a str, &'a str, Option<Value>, u16, Value);
 pub(crate) fn serve_checked(steps: Vec<Step<'_>>) -> (Http, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let http = Http::new(
+        &Network::new(),
         &format!("http://{}", listener.local_addr().unwrap()),
         "test-token",
         false,
@@ -124,4 +126,86 @@ fn refused_token_and_google_per_user_rate_limit_have_different_recovery_paths() 
         );
         server.join().unwrap();
     }
+}
+
+/// The error of a session opened against an endpoint that answers its one
+/// request with `status`, a Google error for `reason` and these headers.
+fn open_throttled(status: u16, reason: &str, headers: &[(&str, &str)]) -> RemoteError {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http = Http::new(
+        &Network::new(),
+        &format!("http://{}", listener.local_addr().unwrap()),
+        "test-token",
+        false,
+    );
+    let extra: String = headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
+    let body = json!({"error":{"errors":[{"reason":reason}]}}).to_string();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut line = String::new();
+        while line != "\r\n" {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        }
+        write!(
+            socket,
+            "HTTP/1.1 {status} Reply\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    let error = Session::open(http, "ada@example.org").err().unwrap();
+    server.join().unwrap();
+    error
+}
+
+#[test]
+fn a_throttled_answer_carries_the_wait_it_asked_for() {
+    for (status, reason) in [
+        (429, "rateLimitExceeded"),
+        (403, "userRateLimitExceeded"),
+        (503, "backendError"),
+    ] {
+        let error = open_throttled(status, reason, &[("Retry-After", "17")]);
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{status}");
+        assert_eq!(error.retry_after, Some(Duration::from_secs(17)), "{status}");
+    }
+}
+
+#[test]
+fn a_retry_date_counts_from_the_date_of_the_answer() {
+    let error = open_throttled(
+        429,
+        "rateLimitExceeded",
+        &[
+            ("Date", "Sun, 06 Nov 1994 08:49:37 GMT"),
+            ("Retry-After", "Sun, 06 Nov 1994 08:51:07 GMT"),
+        ],
+    );
+    assert_eq!(error.retry_after, Some(Duration::from_secs(90)));
+
+    let undated = open_throttled(
+        429,
+        "rateLimitExceeded",
+        &[("Retry-After", "Sun, 06 Nov 1994 08:51:07 GMT")],
+    );
+    assert_eq!(undated.retry_after, None);
+}
+
+#[test]
+fn only_a_throttle_carries_a_wait() {
+    assert_eq!(
+        open_throttled(429, "rateLimitExceeded", &[]).retry_after,
+        None
+    );
+    let refused = open_throttled(403, "insufficientPermissions", &[("Retry-After", "17")]);
+    assert_eq!(refused.kind, RemoteErrorKind::Protocol);
+    assert_eq!(refused.retry_after, None);
 }

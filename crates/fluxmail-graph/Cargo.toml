@@ -11,6 +11,7 @@ publish.workspace = true
 # its `flate2` backend is pure Rust.
 [dependencies]
 fluxmail-engine.workspace = true
+fluxmail-net.workspace = true
 fluxmail-proto.workspace = true
 base64.workspace = true
 mail-parser.workspace = true

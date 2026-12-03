@@ -274,7 +274,7 @@ pub trait StoreSession: Send {
 
 fn unsupported_undo() -> RemoteError {
     RemoteError::new(
-        crate::RemoteErrorKind::Protocol,
+        crate::RemoteErrorKind::Unsupported,
         "the server does not support cancelable submissions",
     )
 }

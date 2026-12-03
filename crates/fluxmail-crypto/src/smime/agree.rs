@@ -24,7 +24,7 @@ use sha2::Digest;
 use spki::AlgorithmIdentifierOwned;
 
 use super::cert::Cert;
-use super::keys::{EC_PUBLIC_KEY, PrivateKey, PublicKey, SECP384R1};
+use super::keys::{EC_PUBLIC_KEY, PrivateKey, PublicKey, SECP384R1, SECP521R1};
 use super::recipient::{
     KeyAgreeRecipientIdentifier, KeyAgreeRecipientInfo, RecipientEncryptedKey, RecipientInfo,
 };
@@ -209,7 +209,10 @@ pub(crate) fn wrap(
             cert.fingerprint()
         ))
     })?;
-    let kdf = if agreement.curve == SECP384R1 {
+    // The KDF digest grows with the curve (RFC 5753 section 7.2.1).
+    let kdf = if agreement.curve == SECP521R1 {
+        Kdf::Sha512
+    } else if agreement.curve == SECP384R1 {
         Kdf::Sha384
     } else {
         Kdf::Sha256

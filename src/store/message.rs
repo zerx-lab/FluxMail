@@ -78,7 +78,7 @@ pub(crate) fn failure(failure: &Failure) -> Message {
         FailureKind::NotFound => Message::NotFound,
         FailureKind::Unauthenticated => Message::Unauthenticated,
         FailureKind::InvalidInput => Message::Invalid(sentence(&failure.message)),
-        FailureKind::Unavailable | FailureKind::Unsupported => {
+        FailureKind::Unavailable | FailureKind::Unsupported | FailureKind::UntrustedCertificate => {
             Message::Unavailable(failure.message.clone())
         }
         FailureKind::Internal => Message::Internal(failure.message.clone()),

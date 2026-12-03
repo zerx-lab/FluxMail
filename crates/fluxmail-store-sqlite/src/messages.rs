@@ -586,17 +586,33 @@ fn store_links(
     for (id, new) in stored {
         let links = &new.links;
         if let Some(own) = &links.message_id {
-            rows.push((*id, message_link::OWN, std::borrow::Cow::Borrowed(own.as_str())));
+            rows.push((
+                *id,
+                message_link::OWN,
+                std::borrow::Cow::Borrowed(own.as_str()),
+            ));
         }
         for named in links.in_reply_to.iter().chain(&links.references) {
-            rows.push((*id, message_link::REFERENCED, std::borrow::Cow::Borrowed(named.as_str())));
+            rows.push((
+                *id,
+                message_link::REFERENCED,
+                std::borrow::Cow::Borrowed(named.as_str()),
+            ));
         }
         if let Some(thread) = &links.server_thread {
-            rows.push((*id, message_link::SERVER_THREAD, std::borrow::Cow::Borrowed(thread.as_str())));
+            rows.push((
+                *id,
+                message_link::SERVER_THREAD,
+                std::borrow::Cow::Borrowed(thread.as_str()),
+            ));
         }
         if !links.in_reply_to.is_empty() || !links.references.is_empty() {
             let headers = encode(&(&links.in_reply_to, &links.references))?;
-            rows.push((*id, message_link::ORDERED_HEADERS, std::borrow::Cow::Owned(headers)));
+            rows.push((
+                *id,
+                message_link::ORDERED_HEADERS,
+                std::borrow::Cow::Owned(headers),
+            ));
         }
     }
     for chunk in rows.chunks(CHUNK / 2) {

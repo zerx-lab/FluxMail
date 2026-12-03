@@ -1,14 +1,37 @@
 //! Blocking TCP and TLS transport for FluxMail's mail protocols.
+//!
+//! [`Network`] holds what every connection shares (proxy, trusted
+//! authorities, pins) and opens the connections; [`Transport`] is one
+//! connection, plain or encrypted; [`http::agent`] builds HTTP clients on
+//! the same settings.
+
+mod cert;
+mod dial;
+mod dns;
+pub mod http;
+mod inspect;
+mod network;
+mod proxy;
+mod tls;
 
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, Stream};
+use rustls::{ClientConnection, ProtocolVersion, Stream};
 use thiserror::Error;
+
+pub use cert::{
+    CertificateDetails, CertificateError, check_anchor, describe, from_pem, hex, parse_sha256,
+    sha256, split_der,
+};
+pub use dial::Allow;
+pub use inspect::Upgrade;
+pub use network::{Network, NetworkConfig, Pin};
+pub use proxy::{Proxy, ProxyCredentials, ProxyKind};
+pub use tls::{ClientIdentity, TlsConfig, UntrustedCertificate, untrusted, untrusted_in};
 
 /// Failure to open, configure or encrypt a connection.
 #[derive(Debug, Error)]
@@ -21,11 +44,33 @@ pub enum ConnectError {
         /// Resolver failure.
         source: io::Error,
     },
+    /// The resolver did not answer in time.
+    #[error("resolving {host} took longer than {timeout:?}")]
+    ResolveTimeout {
+        /// Host passed to the resolver.
+        host: String,
+        /// How long the lookup was given.
+        timeout: Duration,
+    },
     /// The resolver returned no addresses.
     #[error("{host} has no address")]
     NoAddress {
         /// Host passed to the resolver.
         host: String,
+    },
+    /// The host is not a destination the caller allows connecting to.
+    #[error("{host} is not an allowed destination")]
+    Forbidden {
+        /// Host the caller wanted to reach.
+        host: String,
+    },
+    /// The server did not switch to TLS, or showed no certificate.
+    #[error("{host} did not switch to TLS: {reason}")]
+    NoTls {
+        /// Host the caller wanted to reach.
+        host: String,
+        /// What the server did instead.
+        reason: String,
     },
     /// No address accepted a connection.
     #[error("cannot connect to {host}:{port}: {source}")]
@@ -36,6 +81,13 @@ pub enum ConnectError {
         port: u16,
         /// Failure of the last address tried.
         source: io::Error,
+    },
+    /// The proxy could not be reached or refused the tunnel.
+    #[error("proxy {proxy}: {reason}")]
+    Proxy {
+        /// The proxy's `host:port`.
+        proxy: String,
+        reason: String,
     },
     /// A connected socket could not be configured.
     #[error(transparent)]
@@ -52,11 +104,16 @@ pub enum ConnectError {
     /// A TLS upgrade was requested on a TLS session.
     #[error("the connection is already encrypted")]
     AlreadyEncrypted,
+    /// The client certificate or its key is unusable.
+    #[error("the client certificate is unusable: {0}")]
+    Identity(String),
 }
 
 /// How long a connection waits on the network.
 #[derive(Debug, Clone, Copy)]
 pub struct Timeouts {
+    /// For resolving the host name.
+    pub resolve: Duration,
     /// For each address a host resolves to.
     pub connect: Duration,
     /// For each single read or write. A long transfer can continue as long
@@ -67,83 +124,32 @@ pub struct Timeouts {
 impl Default for Timeouts {
     fn default() -> Self {
         Self {
+            resolve: Duration::from_secs(10),
             connect: Duration::from_secs(15),
             io: Duration::from_secs(30),
         }
     }
 }
 
-/// Connects to the first address of `host` that answers. Sets read and write
-/// timeouts and disables Nagle's algorithm for small commands. Name
-/// resolution itself is not bounded by `timeouts`.
-pub fn connect(host: &str, port: u16, timeouts: Timeouts) -> Result<TcpStream, ConnectError> {
-    let addresses = (host, port)
-        .to_socket_addrs()
-        .map_err(|source| ConnectError::Resolve {
-            host: host.to_owned(),
-            source,
-        })?;
-    let mut last_error = None;
-    for address in addresses {
-        match TcpStream::connect_timeout(&address, timeouts.connect) {
-            Ok(tcp) => {
-                tcp.set_read_timeout(Some(timeouts.io))?;
-                tcp.set_write_timeout(Some(timeouts.io))?;
-                tcp.set_nodelay(true)?;
-                return Ok(tcp);
-            }
-            Err(error) => last_error = Some(error),
+impl Timeouts {
+    /// These timeouts with `connect` and `io` replaced.
+    #[must_use]
+    pub fn with(self, connect: Duration, io: Duration) -> Self {
+        Self {
+            connect,
+            io,
+            ..self
         }
     }
-    Err(match last_error {
-        Some(source) => ConnectError::Dial {
-            host: host.to_owned(),
-            port,
-            source,
-        },
-        None => ConnectError::NoAddress {
-            host: host.to_owned(),
-        },
-    })
 }
 
-/// TLS 1.2 and 1.3 with `ring`, server verification and no client certificate.
-/// Retains any configuration error for the first connection attempt.
-#[derive(Debug)]
-pub struct TlsConfig(Result<Arc<ClientConfig>, rustls::Error>);
-
-impl Default for TlsConfig {
-    /// Trusts the Mozilla root set shipped in `webpki-roots`.
-    fn default() -> Self {
-        Self::with_roots(RootCertStore::from_iter(
-            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-        ))
-    }
-}
-
-impl TlsConfig {
-    /// Trusts exactly `roots` when verifying the server certificate.
-    pub fn with_roots(roots: RootCertStore) -> Self {
-        // Name the provider even if another dependency enables a second one.
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        Self(
-            ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map(|builder| {
-                    Arc::new(builder.with_root_certificates(roots).with_no_client_auth())
-                }),
-        )
-    }
-
-    fn session(&self, host: &str) -> Result<ClientConnection, ConnectError> {
-        let config = self
-            .0
-            .as_ref()
-            .map_err(|error| ConnectError::TlsConfig(error.clone()))?;
-        let name = ServerName::try_from(host.to_owned())
-            .map_err(|_| ConnectError::ServerName(host.to_owned()))?;
-        ClientConnection::new(Arc::clone(config), name).map_err(ConnectError::TlsSetup)
-    }
+/// What a SASL `-PLUS` mechanism binds the authentication to: the TLS
+/// connection it runs inside (RFC 5056).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelBinding {
+    /// `tls-exporter` (RFC 9266) or `tls-server-end-point` (RFC 5929).
+    pub kind: &'static str,
+    pub data: Vec<u8>,
 }
 
 /// A blocking mail connection, plain or encrypted with TLS.
@@ -163,7 +169,7 @@ impl Transport {
     pub fn tls(config: &TlsConfig, host: &str, socket: TcpStream) -> Result<Self, ConnectError> {
         Ok(Self {
             socket,
-            tls: Some(Box::new(config.session(host)?)),
+            tls: Some(Box::new(session(config, host)?)),
         })
     }
 
@@ -173,8 +179,57 @@ impl Transport {
         if self.tls.is_some() {
             return Err(ConnectError::AlreadyEncrypted);
         }
-        self.tls = Some(Box::new(config.session(host)?));
+        self.tls = Some(Box::new(session(config, host)?));
         Ok(())
+    }
+
+    /// Whether the connection is encrypted (a TLS session was started, even
+    /// if its handshake has not run yet).
+    pub fn is_encrypted(&self) -> bool {
+        self.tls.is_some()
+    }
+
+    /// Runs the TLS handshake now instead of with the first read or write.
+    pub fn handshake(&mut self) -> io::Result<()> {
+        if let Some(tls) = &mut self.tls {
+            while tls.is_handshaking() {
+                tls.complete_io(&mut self.socket)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The certificates the server presented, its own first; `None` before
+    /// the handshake or without TLS.
+    pub fn peer_certificates(&self) -> Option<Vec<Vec<u8>>> {
+        let chain = self.tls.as_ref()?.peer_certificates()?;
+        Some(chain.iter().map(|der| der.as_ref().to_vec()).collect())
+    }
+
+    /// What a `-PLUS` SASL mechanism binds to, once the handshake is done:
+    /// `tls-exporter` on TLS 1.3, else `tls-server-end-point`. `None`
+    /// without TLS, before the handshake, or when the server certificate's
+    /// signature algorithm has no hash to bind with.
+    pub fn channel_binding(&self) -> Option<ChannelBinding> {
+        let tls = self.tls.as_ref()?;
+        if tls.is_handshaking() {
+            return None;
+        }
+        if tls.protocol_version() == Some(ProtocolVersion::TLSv1_3) {
+            let data = tls
+                .export_keying_material([0u8; 32], b"EXPORTER-Channel-Binding", Some(&[]))
+                .ok()?
+                .to_vec();
+            return Some(ChannelBinding {
+                kind: "tls-exporter",
+                data,
+            });
+        }
+        let leaf = tls.peer_certificates()?.first()?;
+        Some(ChannelBinding {
+            kind: "tls-server-end-point",
+            data: cert::end_point_digest(leaf.as_ref())?,
+        })
     }
 
     /// Returns the underlying socket for timeout and address queries.
@@ -191,6 +246,12 @@ impl Transport {
         }
         drop(self.socket.shutdown(Shutdown::Both));
     }
+}
+
+fn session(config: &TlsConfig, host: &str) -> Result<ClientConnection, ConnectError> {
+    let name = ServerName::try_from(host.to_owned())
+        .map_err(|_| ConnectError::ServerName(host.to_owned()))?;
+    ClientConnection::new(std::sync::Arc::clone(&config.0), name).map_err(ConnectError::TlsSetup)
 }
 
 impl Read for Transport {
@@ -251,3 +312,6 @@ impl Link {
         self.close();
     }
 }
+
+#[cfg(test)]
+mod tests;

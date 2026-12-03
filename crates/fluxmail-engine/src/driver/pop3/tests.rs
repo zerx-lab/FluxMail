@@ -742,3 +742,58 @@ fn wait_idle(events: &async_channel::Receiver<Event>) {
         }
     }
 }
+
+#[test]
+fn new_mail_follows_the_upsert_of_mail_that_arrives_after_the_first_download_only() {
+    let mut rig = Rig::new(true, 1);
+    let events = rig.shared.subscribe();
+    let drain = || std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    let is_news = |event: &Event| matches!(event, Event::NewMail { .. });
+    for uid in ["a", "b", "c"] {
+        rig.fake.deliver(uid, uid);
+    }
+    rig.sync().unwrap();
+    assert!(
+        !drain().iter().any(is_news),
+        "the first download is no news"
+    );
+
+    rig.fake.deliver("d", "d");
+    rig.sync().unwrap();
+    let round = drain();
+    let inbox = rig.inbox();
+    let arrived = rig
+        .shared
+        .lock()
+        .unwrap()
+        .messages(MessageScope::Mailbox(inbox), None, 10)
+        .unwrap()
+        .into_iter()
+        .find(|message| message.subject == "d")
+        .unwrap()
+        .id;
+    let upserted = round.iter().position(
+        |event| matches!(event, Event::MessagesUpserted(rows) if rows.iter().any(|row| row.id == arrived)),
+    );
+    let announced = round.iter().position(|event| {
+        *event
+            == Event::NewMail {
+                account: rig.account,
+                messages: vec![arrived],
+            }
+    });
+    assert!(upserted.is_some() && upserted < announced, "{round:?}");
+
+    rig.serve(&Request::Older {
+        mailbox: inbox,
+        count: 5,
+    })
+    .unwrap();
+    let older = drain();
+    assert!(
+        older
+            .iter()
+            .any(|event| matches!(event, Event::MessagesUpserted(_)))
+    );
+    assert!(!older.iter().any(is_news), "older mail is no news");
+}

@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use nsh_base::{nav_page, nav_stack, theme, title_bar};
 use nsh_core::{
-    element::{Screen, os},
+    element::{NavPage, os},
     platform::Os,
     prelude::*,
 };
@@ -165,7 +165,7 @@ pub(super) fn window_page(
     header: impl IntoElement,
     body: impl IntoElement,
     over: Option<AnyElement>,
-    page: impl FnOnce(Screen) -> Screen,
+    page: impl FnOnce(NavPage) -> NavPage,
 ) -> AnyElement {
     if is_desktop() {
         return view()

@@ -76,6 +76,13 @@ impl Authorizer for Provider {
             ),
         })
     }
+
+    fn revoke(&self, _: OAuthProvider, _: &str) -> Result<(), AuthError> {
+        Err(AuthError::new(
+            AuthErrorKind::Invalid,
+            "no account is removed here",
+        ))
+    }
 }
 
 #[test]
@@ -126,6 +133,7 @@ fn a_rejected_live_oauth_read_evicts_the_cached_token_and_reconnects_once() {
         pending: Pending::default(),
         rounds: 0,
         failed: false,
+        failures: 0,
         next_poll: None,
         next_outbox: None,
         listening: false,

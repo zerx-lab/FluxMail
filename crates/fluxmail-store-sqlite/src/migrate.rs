@@ -80,6 +80,23 @@ const PROBLEMS_SHOWN: usize = 5;
 /// - `identities` (one default per account, kept by the code that writes
 ///   them), `outbox`, `keys` and `autocrypt_peers`. Accounts that were
 ///   configured get their default identity.
+///
+/// Step 5 drops `accounts.sync_state`, the account-wide state string no
+/// protocol reads or writes any more (every mailbox keeps its own). Step 6
+/// adds `queued_ops.discarded`, set when the person gives a queued
+/// operation up. Step 7 adds `dkim_keys`: how an identity signs its mail
+/// (the private key is in the secret store).
+///
+/// Step 8 keeps the network settings every connection shares: `proxy` (at
+/// most one row, `id` 1; its password is in the secret store),
+/// `trusted_authorities` (the certificate authorities a person added, with
+/// the DER the engine hands to TLS) and `certificate_pins` (one leaf
+/// certificate trusted for one `host:port`). Rows keep the order they were
+/// added in by `id`.
+///
+/// Step 9 adds `keys.protected` (the secret part is stored under a
+/// passphrase) and `keys.pending` (an S/MIME key pair that awaits its
+/// certificate).
 pub(crate) const MIGRATIONS: &[&str] = &[
     "CREATE TABLE accounts (
         id INTEGER PRIMARY KEY,
@@ -302,6 +319,43 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         prefer_encrypt INTEGER NOT NULL,
         PRIMARY KEY (account_id, address)
     ) STRICT, WITHOUT ROWID;",
+    "ALTER TABLE accounts DROP COLUMN sync_state;",
+    "ALTER TABLE queued_ops ADD COLUMN discarded INTEGER NOT NULL DEFAULT 0;",
+    "CREATE TABLE dkim_keys (
+        identity_id INTEGER PRIMARY KEY REFERENCES identities (id) ON DELETE CASCADE,
+        domain TEXT NOT NULL,
+        selector TEXT NOT NULL,
+        algorithm TEXT NOT NULL,
+        record TEXT NOT NULL
+    ) STRICT;",
+    "CREATE TABLE proxy (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        kind TEXT NOT NULL,
+        host TEXT NOT NULL,
+        port INTEGER NOT NULL,
+        username TEXT
+    ) STRICT;
+
+    CREATE TABLE trusted_authorities (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sha256 TEXT NOT NULL UNIQUE,
+        der BLOB NOT NULL,
+        subject TEXT NOT NULL,
+        issuer TEXT NOT NULL,
+        not_before INTEGER NOT NULL,
+        not_after INTEGER NOT NULL,
+        names TEXT NOT NULL
+    ) STRICT;
+
+    CREATE TABLE certificate_pins (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        host TEXT NOT NULL,
+        port INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        UNIQUE (host, port)
+    ) STRICT;",
+    "ALTER TABLE keys ADD COLUMN protected INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE keys ADD COLUMN pending INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// How [`SqliteStorage`](crate::SqliteStorage) brings a database's schema up

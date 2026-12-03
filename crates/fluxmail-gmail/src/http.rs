@@ -2,7 +2,8 @@
 
 use std::{sync::Arc, time::Duration};
 
-use fluxmail_engine::{Interrupt, RemoteError, RemoteErrorKind};
+use fluxmail_engine::{Interrupt, RemoteError, RemoteErrorKind, parse_retry_after};
+use fluxmail_net::Network;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -26,11 +27,51 @@ pub(crate) fn protocol(message: impl Into<String>) -> RemoteError {
     RemoteError::new(RemoteErrorKind::Protocol, message)
 }
 
+/// The account's server cannot do what was asked, however often it is asked.
+pub(crate) fn unsupported(message: impl Into<String>) -> RemoteError {
+    RemoteError::new(RemoteErrorKind::Unsupported, message)
+}
+
 fn transport(error: ureq::Error) -> RemoteError {
+    // A certificate nobody vouches for, with the fingerprint that pins it.
+    if let Some(untrusted) = fluxmail_net::http::untrusted_certificate(&error) {
+        return RemoteError::new(RemoteErrorKind::UntrustedCertificate, untrusted.to_string());
+    }
     RemoteError::new(
         RemoteErrorKind::Unreachable,
         format!("Gmail request failed: {error}"),
     )
+}
+
+/// The error an unsuccessful HTTP status means. `reason` is the first
+/// reason Google's error body gives. A server worth retrying later (and
+/// rate limits, which Google answers with 403 as well as 429) carries the
+/// wait the answer asked for, when it did.
+fn failure(status: u16, reason: &str, retry_after: Option<Duration>) -> RemoteError {
+    let kind = match status {
+        401 => RemoteErrorKind::Rejected,
+        408 | 429 | 500..=599 => RemoteErrorKind::Unreachable,
+        403 if matches!(
+            reason,
+            "rateLimitExceeded" | "userRateLimitExceeded" | "dailyLimitExceeded"
+        ) =>
+        {
+            RemoteErrorKind::Unreachable
+        }
+        _ => RemoteErrorKind::Protocol,
+    };
+    let error = RemoteError::new(kind, format!("Gmail returned HTTP {status} {reason}"));
+    match retry_after {
+        Some(wait) if kind == RemoteErrorKind::Unreachable => error.with_retry_after(wait),
+        _ => error,
+    }
+}
+
+/// The wait the answer's `Retry-After` asks for, counted from the answer's
+/// own `Date` when it names a date.
+fn retry_after(response: &Response<Body>) -> Option<Duration> {
+    let header = |name: &str| response.headers().get(name)?.to_str().ok();
+    parse_retry_after(header("retry-after")?, header("date"))
 }
 
 struct Stop(Agent);
@@ -48,16 +89,16 @@ pub(crate) struct Http {
 }
 
 impl Http {
-    pub(crate) fn new(api: &str, token: &str, https_only: bool) -> Self {
+    /// A client whose connections run through `network`.
+    pub(crate) fn new(network: &Network, api: &str, token: &str, https_only: bool) -> Self {
         let config = Agent::config_builder()
             .https_only(https_only)
             .max_redirects(0)
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_global(Some(Duration::from_secs(120)))
-            .build();
+            .timeout_global(Some(Duration::from_secs(120)));
         Self {
-            agent: Agent::new_with_config(config),
+            agent: fluxmail_net::http::agent(network, None, config),
             api: api.into(),
             authorization: format!("Bearer {token}"),
         }
@@ -100,6 +141,7 @@ impl Http {
             return Ok(response);
         }
         let status = response.status().as_u16();
+        let retry_after = retry_after(&response);
         let body = response
             .body_mut()
             .with_config()
@@ -114,22 +156,7 @@ impl Http {
             .and_then(|v| v.pointer("/error/errors/0/reason"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        let kind = match status {
-            401 => RemoteErrorKind::Rejected,
-            408 | 429 | 500..=599 => RemoteErrorKind::Unreachable,
-            403 if matches!(
-                reason,
-                "rateLimitExceeded" | "userRateLimitExceeded" | "dailyLimitExceeded"
-            ) =>
-            {
-                RemoteErrorKind::Unreachable
-            }
-            _ => RemoteErrorKind::Protocol,
-        };
-        Err(RemoteError::new(
-            kind,
-            format!("Gmail returned HTTP {status} {reason}"),
-        ))
+        Err(failure(status, reason, retry_after))
     }
 
     fn decode<T: DeserializeOwned>(response: Response<Body>) -> Result<T, RemoteError> {

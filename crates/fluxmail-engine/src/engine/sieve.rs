@@ -111,7 +111,7 @@ fn list(session: &mut dyn SieveSession) -> Result<Vec<SieveScript>, RemoteError>
 
 fn no_sieve() -> Error {
     RemoteError::new(
-        RemoteErrorKind::Protocol,
+        RemoteErrorKind::Unsupported,
         "the account has no ManageSieve endpoint",
     )
     .into()

@@ -36,11 +36,24 @@ The engine also exposes server filters through ManageSieve and supports OpenPGP 
 The desktop and mobile screens currently expose a subset of the engine's operations.
 
 OAuth uses an application registration for each provider. Set `FLUXMAIL_OAUTH_CLIENTS` to a JSON
-object containing the registrations available to your installation. Debug builds also support an
-ignored `oauth.local.json` at the repository root. The environment variable takes precedence.
+object containing the registrations available to your installation. A release build can carry the
+registration itself: set `FLUXMAIL_OAUTH_CLIENTS` when you compile it and the value is embedded in
+the binary. Debug builds also support an ignored `oauth.local.json` at the repository root. The
+environment variable at run time takes precedence over the embedded registration, which takes
+precedence over `oauth.local.json`; the sources are not merged.
 Provider keys are `google`, `microsoft` and `yahoo`. Each entry has a `client_id`. Google and Yahoo
 also require `client_secret`, and Microsoft accepts an optional `tenant`. A missing registration
 affects only sign-in through that provider. Keep the configuration outside source control.
+
+By default sign-in listens on the loopback interface (`127.0.0.1`, or `[::1]` when the machine has no
+IPv4 loopback) on a free port. An entry can instead declare how the provider redirects the browser:
+`loopback_port` fixes the listener's port, for a provider that matches the registered redirect
+address exactly, and `redirect_uri` names a private-use scheme or an `https` address the host app
+catches itself. The sign-in then starts no listener, and the caught address goes to
+`CompleteAuthorization`. An entry cannot declare both. Microsoft accounts can also sign in with a
+device code (`AuthorizeWithDeviceCode`): the engine answers with `DeviceCodeIssued`, and the person
+enters the code at the address it carries on any device. Google offers no device code sign-in for
+Gmail scopes, so other providers answer with an unsupported failure.
 
 For Gmail REST, enable the [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com)
 in the Google Cloud project that owns the OAuth client. Sign in with the mailbox's primary Google

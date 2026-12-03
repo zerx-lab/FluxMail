@@ -5,8 +5,8 @@ use fluxmail_engine::{AutocryptPeer, HeldKey, NewKey, StorageError};
 use fluxmail_proto::{AccountId, CryptoScheme, KeyId, KeyInfo};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
-    QueryOrder, Set,
+    ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
+    QueryFilter, QueryOrder, Set,
 };
 
 use crate::convert::{Refused, decode, encode};
@@ -26,6 +26,8 @@ fn convert(row: key::Model) -> Result<HeldKey, StorageError> {
             created: row.created,
             expires: row.expires,
             origin: decode(&row.origin)?,
+            protected: row.protected,
+            pending: row.pending,
         },
         public: row.public,
     })
@@ -85,71 +87,127 @@ pub(crate) fn for_address(
         .collect()
 }
 
-pub(crate) fn put(db: &DatabaseConnection, new: NewKey) -> Result<HeldKey, StorageError> {
-    write(db, |txn| {
-        if let Some(owner) = new.account {
+/// A [`NewKey`] normalized the way the table keeps it: uppercase
+/// fingerprint, lowercase addresses.
+struct Normalized<'a> {
+    new: &'a NewKey,
+    fingerprint: String,
+    addresses: Vec<String>,
+}
+
+impl<'a> Normalized<'a> {
+    fn of(new: &'a NewKey) -> Self {
+        Self {
+            new,
+            fingerprint: new.fingerprint.to_uppercase(),
+            addresses: new
+                .addresses
+                .iter()
+                .map(|address| address.to_lowercase())
+                .collect(),
+        }
+    }
+
+    fn held(&self, id: KeyId) -> HeldKey {
+        HeldKey {
+            info: KeyInfo {
+                id,
+                scheme: self.new.scheme,
+                fingerprint: self.fingerprint.clone(),
+                addresses: self.addresses.clone(),
+                names: self.new.names.clone(),
+                secret: self.new.secret,
+                account: self.new.account,
+                created: self.new.created,
+                expires: self.new.expires,
+                origin: self.new.origin,
+                protected: self.new.protected,
+                pending: self.new.pending,
+            },
+            public: self.new.public.clone(),
+        }
+    }
+
+    fn row(&self) -> Result<key::ActiveModel, StorageError> {
+        Ok(key::ActiveModel {
+            id: ActiveValue::NotSet,
+            scheme: Set(encode(&self.new.scheme)?),
+            fingerprint: Set(self.fingerprint.clone()),
+            addresses: Set(encode(&self.addresses)?),
+            names: Set(encode(&self.new.names)?),
+            secret: Set(self.new.secret),
+            account_id: Set(self.new.account.map(AccountId::get)),
+            created: Set(self.new.created),
+            expires: Set(self.new.expires),
+            origin: Set(encode(&self.new.origin)?),
+            public: Set(self.new.public.clone()),
+            protected: Set(self.new.protected),
+            pending: Set(self.new.pending),
+        })
+    }
+
+    /// Fails when the account that owns the key is unknown.
+    fn check_owner(&self, db: &impl ConnectionTrait) -> Result<(), StorageError> {
+        if let Some(owner) = self.new.account {
             let known = account::Entity::find_by_id(owner.get())
-                .one(txn)
+                .one(db)
                 .map_err(backend)?;
             if known.is_none() {
                 return Err(StorageError::backend(Refused("no such account")));
             }
         }
-        let fingerprint = new.fingerprint.to_uppercase();
-        let addresses: Vec<String> = new
-            .addresses
-            .iter()
-            .map(|address| address.to_lowercase())
-            .collect();
-        let existing = by_fingerprint(txn, new.scheme, &fingerprint)?;
-        let wanted = |id: KeyId| HeldKey {
-            info: KeyInfo {
-                id,
-                scheme: new.scheme,
-                fingerprint: fingerprint.clone(),
-                addresses: addresses.clone(),
-                names: new.names.clone(),
-                secret: new.secret,
-                account: new.account,
-                created: new.created,
-                expires: new.expires,
-                origin: new.origin,
-            },
-            public: new.public.clone(),
-        };
-        let row = |id: Option<i64>| -> Result<key::ActiveModel, StorageError> {
-            Ok(key::ActiveModel {
-                id: id.map_or(sea_orm::ActiveValue::NotSet, Set),
-                scheme: Set(encode(&new.scheme)?),
-                fingerprint: Set(fingerprint.clone()),
-                addresses: Set(encode(&addresses)?),
-                names: Set(encode(&new.names)?),
-                secret: Set(new.secret),
-                account_id: Set(new.account.map(AccountId::get)),
-                created: Set(new.created),
-                expires: Set(new.expires),
-                origin: Set(encode(&new.origin)?),
-                public: Set(new.public.clone()),
-            })
-        };
-        match existing {
+        Ok(())
+    }
+
+    /// Overwrites the row `id` with this key.
+    fn update(&self, db: &impl ConnectionTrait, id: KeyId) -> Result<(), StorageError> {
+        key::Entity::update_many()
+            .set(self.row()?)
+            .filter(key::Column::Id.eq(id.get()))
+            .exec(db)
+            .map_err(backend)?;
+        Ok(())
+    }
+}
+
+pub(crate) fn put(db: &DatabaseConnection, new: NewKey) -> Result<HeldKey, StorageError> {
+    write(db, |txn| {
+        let wanted = Normalized::of(&new);
+        wanted.check_owner(txn)?;
+        match by_fingerprint(txn, new.scheme, &wanted.fingerprint)? {
             Some(held) => {
-                let next = wanted(held.info.id);
+                let next = wanted.held(held.info.id);
                 if next == held {
                     return Ok(held);
                 }
-                key::Entity::update_many()
-                    .set(row(None)?)
-                    .filter(key::Column::Id.eq(held.info.id.get()))
-                    .exec(txn)
-                    .map_err(backend)?;
+                wanted.update(txn, held.info.id)?;
                 Ok(next)
             }
             None => {
-                let inserted = row(None)?.insert(txn).map_err(backend)?;
-                Ok(wanted(KeyId::new(inserted.id)))
+                let inserted = wanted.row()?.insert(txn).map_err(backend)?;
+                Ok(wanted.held(KeyId::new(inserted.id)))
             }
         }
+    })
+}
+
+pub(crate) fn replace(
+    db: &DatabaseConnection,
+    id: KeyId,
+    new: NewKey,
+) -> Result<Option<HeldKey>, StorageError> {
+    write(db, |txn| {
+        if get(txn, id)?.is_none() {
+            return Ok(None);
+        }
+        let wanted = Normalized::of(&new);
+        wanted.check_owner(txn)?;
+        let taken = by_fingerprint(txn, new.scheme, &wanted.fingerprint)?;
+        if taken.is_some_and(|other| other.info.id != id) {
+            return Err(StorageError::Duplicate);
+        }
+        wanted.update(txn, id)?;
+        Ok(Some(wanted.held(id)))
     })
 }
 

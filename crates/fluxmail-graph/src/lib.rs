@@ -38,8 +38,9 @@
 //! [`RemoteErrorKind::Unreachable`](fluxmail_engine::RemoteErrorKind::Unreachable),
 //! naming the wait Graph asked for; a refused token (401) is `Rejected`.
 //! Sessions block on the network; [`StoreSession::interrupter`](fluxmail_engine::StoreSession::interrupter)
-//! ends one from another thread. TLS is rustls on `ring`, with the roots in
-//! `webpki-roots`.
+//! ends one from another thread. TLS is rustls on `ring`; the proxy, the
+//! trusted certificate authorities and the pins are those of the
+//! [`fluxmail_net::Network`] the connector is given.
 
 mod batch;
 mod connector;

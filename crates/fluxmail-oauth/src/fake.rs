@@ -1,5 +1,6 @@
-//! A scripted token endpoint on loopback HTTP: answers the requests it gets
-//! with the replies the test queued, and records what it was asked.
+//! A scripted endpoint on loopback HTTP, standing in for a provider's token,
+//! revocation and account lookup endpoints: answers the requests it gets with
+//! the replies the test queued, and records what it was asked.
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
@@ -16,6 +17,8 @@ use crate::redirect;
 pub(crate) struct Recorded {
     pub(crate) method: String,
     pub(crate) path: String,
+    /// The request headers, names as sent.
+    pub(crate) headers: Vec<(String, String)>,
     /// The decoded form fields of the body.
     pub(crate) form: Vec<(String, String)>,
 }
@@ -26,6 +29,14 @@ impl Recorded {
         self.form
             .iter()
             .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// The value of a header.
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(sent, _)| sent.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
     }
 }
@@ -67,9 +78,10 @@ impl FakeToken {
         }
     }
 
-    /// The address token requests go to.
+    /// The server's address, `http://host:port`: where an authorizer under
+    /// test is pointed.
     pub(crate) fn url(&self) -> String {
-        format!("http://{}/token", self.addr)
+        format!("http://{}", self.addr)
     }
 
     /// Queues the answer to the next request.
@@ -140,6 +152,14 @@ fn serve(
     requests.lock().unwrap().push(Recorded {
         method: words.next().unwrap().to_owned(),
         path: words.next().unwrap().to_owned(),
+        headers: head
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                Some((name.to_owned(), value.trim().to_owned()))
+            })
+            .collect(),
         form: redirect::pairs(&body).collect(),
     });
     let (status, body) = script

@@ -20,8 +20,12 @@ pub(crate) fn protocol(message: impl Into<String>) -> RemoteError {
 
 /// A failed read or write. TLS failures (an untrusted or mismatched
 /// certificate, a bad handshake) arrive here too, as `io::Error`s wrapping
-/// rustls's.
+/// rustls's; a certificate that is not trusted is told apart, with the
+/// fingerprint that pins it.
 pub(crate) fn from_io(error: &io::Error) -> RemoteError {
+    if let Some(untrusted) = fluxmail_net::untrusted(error) {
+        return RemoteError::new(RemoteErrorKind::UntrustedCertificate, untrusted.to_string());
+    }
     match error.kind() {
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
             no_connection("timed out waiting for the server")
@@ -35,6 +39,8 @@ pub(crate) fn from_connect(error: ConnectError) -> RemoteError {
     match error {
         ConnectError::Socket(error) => from_io(&error),
         ConnectError::AlreadyEncrypted => protocol(error.to_string()),
+        // The certificate the account was set up with cannot be used.
+        ConnectError::Identity(_) => RemoteError::new(RemoteErrorKind::Rejected, error.to_string()),
         _ => no_connection(error.to_string()),
     }
 }

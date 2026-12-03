@@ -3,15 +3,15 @@ use std::error::Error as StdError;
 use std::ops::RangeInclusive;
 
 use fluxmail_proto::{
-    Account, AccountId, ComposeId, Correspondent, CryptoScheme, Identity, IdentityFields,
-    IdentityId, KeyId, KeyInfo, KeyOrigin, Mailbox, MailboxId, MailboxRole, MessageFlags,
-    MessageId, MessageScope, MessageSummary, NewAccount, OutboxId, OutboxItem, OutboxKind,
-    OutboxState, PartId, SearchCriteria, SearchScope, SendUndo, ServerSettings, ThreadId,
-    ThreadSummary,
+    Account, AccountId, CertificatePin, ComposeId, Correspondent, CryptoScheme, DkimAlgorithm,
+    Identity, IdentityFields, IdentityId, KeyId, KeyInfo, KeyOrigin, Mailbox, MailboxId,
+    MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount, OutboxId,
+    OutboxItem, OutboxKind, OutboxState, PartId, Proxy, SearchCriteria, SearchScope, SendUndo,
+    ServerSettings, ThreadId, ThreadSummary,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{Envelope, MailboxStatus, Uid};
+use crate::{Authority, Envelope, MailboxStatus, Uid};
 
 /// Where an [`Engine`](crate::Engine) keeps its state.
 ///
@@ -88,17 +88,13 @@ pub trait Storage: Send {
     /// account has `id`.
     fn delete_account(&mut self, id: AccountId) -> Result<bool, StorageError>;
 
-    /// The account's state string (JMAP's mailbox state); `None` when none
-    /// is kept or no account has `id`.
-    fn account_sync_state(&self, id: AccountId) -> Result<Option<String>, StorageError>;
-
-    /// Keeps (or, with `None`, forgets) the account's state string;
-    /// `Ok(false)` when it is the stored one or the account is gone.
-    fn set_account_sync_state(
+    /// Replaces the account's display name and returns the updated account;
+    /// `Ok(None)` when no account has `id`. Identities are left as they are.
+    fn set_account_display_name(
         &mut self,
         id: AccountId,
-        state: Option<&str>,
-    ) -> Result<bool, StorageError>;
+        display_name: &str,
+    ) -> Result<Option<Account>, StorageError>;
 
     // Mailboxes
 
@@ -502,6 +498,10 @@ pub trait Storage: Send {
     /// such operation.
     fn finish_op(&mut self, id: OpId) -> Result<bool, StorageError>;
 
+    /// Marks the operation as given up, so that the driver takes it back
+    /// rather than sends it. `Ok(false)` when there is no such operation.
+    fn discard_op(&mut self, id: OpId) -> Result<bool, StorageError>;
+
     // Identities
 
     /// The identities of `account`, or of every account when `None`: by
@@ -531,10 +531,23 @@ pub trait Storage: Send {
         fields: &IdentityFields,
     ) -> Result<Option<Identity>, StorageError>;
 
-    /// Deletes the identity; `Ok(false)` when there is none with `id`.
-    /// Deleting the default one makes the account's oldest remaining
-    /// identity the default.
+    /// Deletes the identity and its DKIM setup; `Ok(false)` when there is
+    /// none with `id`. Deleting the default one makes the account's oldest
+    /// remaining identity the default.
     fn delete_identity(&mut self, id: IdentityId) -> Result<bool, StorageError>;
+
+    /// The DKIM setup of the identity, if it signs.
+    fn dkim_setup(&self, identity: IdentityId) -> Result<Option<DkimSetup>, StorageError>;
+
+    /// The DKIM setups of the account's identities, by identity id.
+    fn dkim_setups(&self, account: AccountId) -> Result<Vec<DkimSetup>, StorageError>;
+
+    /// Keeps `setup` as its identity's, replacing an earlier one; `Ok(false)`
+    /// when there is no identity with `setup.identity`.
+    fn put_dkim_setup(&mut self, setup: &DkimSetup) -> Result<bool, StorageError>;
+
+    /// Forgets the identity's DKIM setup; `Ok(false)` when it had none.
+    fn delete_dkim_setup(&mut self, identity: IdentityId) -> Result<bool, StorageError>;
 
     // Outbox
 
@@ -603,6 +616,12 @@ pub trait Storage: Send {
     /// addresses lowercase.
     fn put_key(&mut self, key: NewKey) -> Result<HeldKey, StorageError>;
 
+    /// Stores `key` in place of the key `id`, which keeps its id: an S/MIME
+    /// key pair that awaited its certificate gets it. `Ok(None)` when there
+    /// is no key with `id`; [`StorageError::Duplicate`] when another key
+    /// already has the new scheme and fingerprint.
+    fn replace_key(&mut self, id: KeyId, key: NewKey) -> Result<Option<HeldKey>, StorageError>;
+
     /// Deletes the key, and the Autocrypt peers' reference to it;
     /// `Ok(false)` when there is none with `id`.
     fn delete_key(&mut self, id: KeyId) -> Result<bool, StorageError>;
@@ -618,6 +637,39 @@ pub trait Storage: Send {
     /// Stores the peer's state, replacing the earlier one for its account
     /// and address. The account (and the key, when given) must exist.
     fn put_autocrypt_peer(&mut self, peer: &AutocryptPeer) -> Result<(), StorageError>;
+
+    // Network
+
+    /// The proxy, the certificate authorities added and the pins; the
+    /// authorities and the pins in the order added.
+    fn network(&self) -> Result<StoredNetwork, StorageError>;
+
+    /// Keeps `proxy`, or no proxy with `None`.
+    fn set_proxy(&mut self, proxy: Option<&Proxy>) -> Result<(), StorageError>;
+
+    /// Keeps a certificate authority; one with the same SHA-256 is updated
+    /// in place, keeping its place in the order. The fingerprint is kept
+    /// uppercase.
+    fn put_authority(&mut self, authority: &Authority) -> Result<(), StorageError>;
+
+    /// Forgets the authority with this SHA-256 (uppercase hex); `Ok(false)`
+    /// when there is none.
+    fn delete_authority(&mut self, sha256: &str) -> Result<bool, StorageError>;
+
+    /// Keeps a pin, replacing the one of the same host and port. The host is
+    /// kept as given (the engine normalizes it), the fingerprint uppercase.
+    fn put_pin(&mut self, pin: &CertificatePin) -> Result<(), StorageError>;
+
+    /// Forgets the pin of `host:port`; `Ok(false)` when there is none.
+    fn delete_pin(&mut self, host: &str, port: u16) -> Result<bool, StorageError>;
+}
+
+/// What [`Storage::network`] reads.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoredNetwork {
+    pub proxy: Option<Proxy>,
+    pub authorities: Vec<Authority>,
+    pub pins: Vec<CertificatePin>,
 }
 
 /// A mailbox as listed by its server, to store.
@@ -861,6 +913,9 @@ pub struct QueuedOp {
     pub attempts: u32,
     /// Why the last attempt failed.
     pub failure: Option<String>,
+    /// The person gave the operation up: the driver takes back what it did
+    /// here instead of sending it.
+    pub discarded: bool,
 }
 
 /// A message to put in the outbox.
@@ -980,9 +1035,28 @@ pub struct NewKey {
     pub created: i64,
     pub expires: Option<i64>,
     pub origin: KeyOrigin,
+    /// The secret part in the secret store is protected by a passphrase.
+    pub protected: bool,
+    /// An S/MIME key pair that awaits its certificate.
+    pub pending: bool,
     /// The public key (OpenPGP transferable public key) or certificate
-    /// (X.509 DER), as the crypto library wrote it.
+    /// (X.509 DER), as the crypto library wrote it. For a pending key pair
+    /// the DER `SubjectPublicKeyInfo`.
     pub public: Vec<u8>,
+}
+
+/// How an identity signs its outgoing mail (DKIM): everything but the
+/// private key, which the secret store keeps
+/// ([`SecretSlot::DkimKey`](crate::SecretSlot::DkimKey)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DkimSetup {
+    pub identity: IdentityId,
+    /// The signing domain (`d=`), lowercase.
+    pub domain: String,
+    pub selector: String,
+    pub algorithm: DkimAlgorithm,
+    /// The TXT record text that publishes the public key.
+    pub record: String,
 }
 
 /// A stored key or certificate.

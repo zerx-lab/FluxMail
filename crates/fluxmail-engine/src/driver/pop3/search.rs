@@ -9,7 +9,7 @@ use super::Transaction;
 use super::download::message_text;
 use crate::parse::{self, Listing};
 use crate::shared::Ctx;
-use crate::{Error, MessageText, PopEntry, RemoteErrorKind};
+use crate::{Error, MessageText, PopEntry};
 
 const HEADER_BATCH: usize = 64;
 
@@ -67,11 +67,11 @@ impl Transaction<'_> {
                         Ok(headers) if headers.iter().map(|(number, _)| *number).eq(numbers) => {
                             Some(headers)
                         }
-                        Ok(_)
-                        | Err(crate::RemoteError {
-                            kind: RemoteErrorKind::Protocol,
-                            ..
-                        }) => {
+                        Ok(_) => {
+                            top = false;
+                            None
+                        }
+                        Err(error) if error.is_refusal() => {
                             top = false;
                             None
                         }

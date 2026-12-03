@@ -22,6 +22,10 @@ pub struct Model {
     /// Why the last attempt failed.
     #[sea_orm(column_type = "Text")]
     pub failure: Option<String>,
+    /// The person gave the operation up: the driver takes it back instead
+    /// of sending it.
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub discarded: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -577,7 +577,8 @@ fn batch(state: &mut State, body: &[u8]) -> Response {
             "application/json",
             &serde_json::to_vec(&request["body"]).unwrap(),
         );
-        if path.ends_with("/copy") && (200..300).contains(&status)
+        if path.ends_with("/copy")
+            && (200..300).contains(&status)
             && std::mem::take(&mut state.omit_copy_answer)
         {
             continue;

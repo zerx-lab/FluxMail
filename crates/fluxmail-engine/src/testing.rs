@@ -10,15 +10,16 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use fluxmail_proto::{
-    Account, AccountId, Auth, Correspondent, EmailAddress, Endpoint, ImapSettings, MailboxRole,
-    MessageFlags, NewAccount, Security, ServerSettings,
+    Account, AccountId, Auth, CertificateInfo, Correspondent, EmailAddress, Endpoint, ImapSettings,
+    MailboxRole, MessageFlags, NewAccount, Security, ServerProtocol, ServerSettings,
 };
 
 use crate as engine;
 use crate::{
-    Clock, Connector, Credential, Discovery, DiscoveryError, EngineOptions, IdleOutcome, Interrupt,
-    Login, MailSession, MailboxStatus, RemoteError, RemoteErrorKind, RemoteMailbox, RemoteMessage,
-    SecretSlot, Secrets, SecretsError, SelectedMailbox, Services, SessionFeatures, Storage, Uid,
+    Authority, Clock, Connector, Credential, Discovery, DiscoveryError, EngineOptions, IdleOutcome,
+    Interrupt, Login, MailSession, MailboxStatus, Network, NetworkConfig, RemoteError,
+    RemoteErrorKind, RemoteMailbox, RemoteMessage, SecretSlot, Secrets, SecretsError,
+    SelectedMailbox, Services, SessionFeatures, Storage, Uid,
 };
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -86,10 +87,10 @@ impl Secrets for MemorySecrets {
 // -------------------------------------------------------------- discovery
 
 #[derive(Clone, Default)]
-pub(crate) struct FakeDiscovery(Option<Arc<Result<Option<ServerSettings>, String>>>);
+pub(crate) struct FakeDiscovery(Option<Arc<Result<Vec<ServerSettings>, String>>>);
 
 impl FakeDiscovery {
-    pub(crate) fn answering(settings: Option<ServerSettings>) -> Self {
+    pub(crate) fn answering(settings: Vec<ServerSettings>) -> Self {
         Self(Some(Arc::new(Ok(settings))))
     }
 
@@ -99,11 +100,95 @@ impl FakeDiscovery {
 }
 
 impl Discovery for FakeDiscovery {
-    fn discover(&self, _address: &EmailAddress) -> Result<Option<ServerSettings>, DiscoveryError> {
+    fn discover(&self, _address: &EmailAddress) -> Result<Vec<ServerSettings>, DiscoveryError> {
         match &self.0 {
             Some(answer) => answer.as_ref().clone().map_err(DiscoveryError::new),
             None => unused::unexpected("Discovery::discover"),
         }
+    }
+}
+
+// ---------------------------------------------------------------- network
+
+/// A network layer that reads certificates written as lines of names and
+/// shows what the engine hands it. Clones share state.
+#[derive(Clone, Default)]
+pub(crate) struct FakeNetwork(Arc<Mutex<NetworkData>>);
+
+#[derive(Default)]
+struct NetworkData {
+    applied: Vec<NetworkConfig>,
+    presented: HashMap<String, Vec<CertificateInfo>>,
+    inspected: Vec<(ServerProtocol, Endpoint)>,
+}
+
+/// The authority [`FakeNetwork::read_authorities`] makes of the line `name`.
+pub(crate) fn authority(name: &str) -> Authority {
+    let digits: String = name.bytes().map(|byte| format!("{byte:02X}")).collect();
+    Authority {
+        der: name.as_bytes().to_vec(),
+        info: CertificateInfo {
+            sha256: format!("{digits:0>64}"),
+            subject: format!("CN={name}"),
+            issuer: format!("CN={name}"),
+            not_before: 1,
+            not_after: 2,
+            names: Vec::new(),
+        },
+    }
+}
+
+impl FakeNetwork {
+    /// The configuration of the latest `apply`.
+    pub(crate) fn applied(&self) -> Option<NetworkConfig> {
+        locked(&self.0).applied.last().cloned()
+    }
+
+    /// How many times the engine applied a configuration.
+    pub(crate) fn applications(&self) -> usize {
+        locked(&self.0).applied.len()
+    }
+
+    /// The chain the server at `host` presents.
+    pub(crate) fn present(&self, host: &str, chain: Vec<CertificateInfo>) {
+        locked(&self.0).presented.insert(host.to_owned(), chain);
+    }
+
+    /// The servers whose certificates were asked for.
+    pub(crate) fn inspected(&self) -> Vec<(ServerProtocol, Endpoint)> {
+        locked(&self.0).inspected.clone()
+    }
+}
+
+impl Network for FakeNetwork {
+    fn apply(&self, config: &NetworkConfig) {
+        locked(&self.0).applied.push(config.clone());
+    }
+
+    fn read_authorities(&self, pem: &str) -> Result<Vec<Authority>, String> {
+        pem.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                if line.starts_with("BAD") {
+                    Err(format!("{line} is not a certificate"))
+                } else {
+                    Ok(authority(line))
+                }
+            })
+            .collect()
+    }
+
+    fn server_certificates(
+        &self,
+        protocol: ServerProtocol,
+        endpoint: &Endpoint,
+    ) -> Result<Vec<CertificateInfo>, RemoteError> {
+        let mut data = locked(&self.0);
+        data.inspected.push((protocol, endpoint.clone()));
+        data.presented.get(&endpoint.host).cloned().ok_or_else(|| {
+            RemoteError::new(RemoteErrorKind::Unreachable, "no server answers there")
+        })
     }
 }
 
@@ -219,11 +304,16 @@ struct ServerData {
     password: String,
     /// The OAuth 2.0 access token the server accepts, when it takes one.
     bearer: Option<String>,
+    /// The certificates (DER, concatenated) a client certificate login
+    /// must present.
+    client_certificate: Option<Vec<u8>>,
     mailboxes: Vec<FakeMailbox>,
     /// What the server offers.
     features: SessionFeatures,
     quotas: Vec<fluxmail_proto::Quota>,
     unreachable: bool,
+    /// What a refused connection asks the client to wait, while unreachable.
+    retry_after: Option<Duration>,
     break_after_list: bool,
     refusing: Vec<String>,
     /// Messages to deliver right after the next `SELECT` of a mailbox, as
@@ -445,10 +535,12 @@ impl FakeServer {
             data: Mutex::new(ServerData {
                 password: password.to_owned(),
                 bearer: None,
+                client_certificate: None,
                 mailboxes: Vec::new(),
                 features: SessionFeatures::default(),
                 quotas: Vec::new(),
                 unreachable: false,
+                retry_after: None,
                 break_after_list: false,
                 refusing: Vec::new(),
                 arrivals_after_select: Vec::new(),
@@ -516,6 +608,12 @@ impl FakeServer {
     /// The server offers IDLE.
     pub(crate) fn set_idle(&self, idle: bool) {
         self.offer(|features| features.idle = idle);
+    }
+
+    /// The server accepts a login with this client certificate (DER,
+    /// concatenated).
+    pub(crate) fn accept_certificate(&self, certificates: &[u8]) {
+        self.update(|data| data.client_certificate = Some(certificates.to_vec()));
     }
 
     /// The server accepts this OAuth 2.0 access token.
@@ -697,6 +795,12 @@ impl FakeServer {
         self.update(|data| data.unreachable = unreachable);
     }
 
+    /// Connections that fail as unreachable ask the client to wait this
+    /// long before trying again, like a throttled server.
+    pub(crate) fn set_retry_after(&self, wait: Option<Duration>) {
+        self.update(|data| data.retry_after = wait);
+    }
+
     /// Loses every session open now, as when the server or the network
     /// drops idle connections: their calls fail as unreachable, new
     /// connections work.
@@ -805,6 +909,22 @@ impl FakeServer {
             data.calls
         );
     }
+
+    /// Waits until `count` connections were attempted, failed or not; fails
+    /// the test after 30 seconds.
+    pub(crate) fn wait_for_connects(&self, count: usize) {
+        let data = self.data();
+        let (data, _timeout) = self
+            .0
+            .changed
+            .wait_timeout_while(data, Duration::from_secs(30), |data| data.connects < count)
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            data.connects >= count,
+            "timed out waiting for {count} connections; {} were made",
+            data.connects
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -823,11 +943,17 @@ impl Connector for FakeConnector {
         let epoch = self.0.update(|data| {
             data.connects += 1;
             if data.unreachable {
-                return Err(unreachable());
+                return Err(match data.retry_after {
+                    Some(wait) => unreachable().with_retry_after(wait),
+                    None => unreachable(),
+                });
             }
             let accepted = match login.credential {
                 Credential::Password(password) => data.password == password,
                 Credential::Bearer(token) => data.bearer.as_deref() == Some(token),
+                Credential::ClientCertificate(certificate) => {
+                    data.client_certificate.as_deref() == Some(certificate.certificates)
+                }
             };
             if !accepted {
                 return Err(RemoteError::new(
@@ -1785,6 +1911,172 @@ impl Clock for FakeClock {
     }
 }
 
+// ------------------------------------------------------------- mail auth
+
+/// A stand-in for the host's mail authentication: keys and signatures are
+/// readable text, and the results are what a test sets.
+#[derive(Clone)]
+pub(crate) struct FakeMailAuth(Arc<Mutex<MailAuthData>>);
+
+struct MailAuthData {
+    authentication: fluxmail_proto::MessageAuthentication,
+    logo: Option<fluxmail_proto::SenderLogo>,
+    logo_error: bool,
+    receiving: Vec<Vec<String>>,
+    logo_lookups: usize,
+    keys: u32,
+    signed: Vec<Vec<u8>>,
+}
+
+impl Default for FakeMailAuth {
+    fn default() -> Self {
+        Self::answering(Self::authentication(fluxmail_proto::AuthVerdict::None))
+    }
+}
+
+impl FakeMailAuth {
+    pub(crate) fn answering(authentication: fluxmail_proto::MessageAuthentication) -> Self {
+        Self(Arc::new(Mutex::new(MailAuthData {
+            authentication,
+            logo: None,
+            logo_error: false,
+            receiving: Vec::new(),
+            logo_lookups: 0,
+            keys: 0,
+            signed: Vec::new(),
+        })))
+    }
+
+    /// Results whose DKIM list is empty and whose DMARC verdict is `dmarc`.
+    pub(crate) fn authentication(
+        dmarc: fluxmail_proto::AuthVerdict,
+    ) -> fluxmail_proto::MessageAuthentication {
+        use fluxmail_proto::{ArcResult, AuthVerdict, DmarcAlignment, DmarcResult};
+        fluxmail_proto::MessageAuthentication {
+            dkim: Vec::new(),
+            arc: ArcResult {
+                result: AuthVerdict::None,
+                instances: 0,
+                failed_instance: None,
+                reason: None,
+                sealers: Vec::new(),
+            },
+            reported: Vec::new(),
+            dmarc: DmarcResult {
+                result: dmarc,
+                reason: None,
+                from_domain: Some("example.org".to_owned()),
+                record_domain: None,
+                policy: None,
+                subdomain_policy: None,
+                percent: None,
+                dkim_alignment: DmarcAlignment::Relaxed,
+                spf_alignment: DmarcAlignment::Relaxed,
+                dkim_aligned: false,
+                spf_aligned: false,
+            },
+        }
+    }
+
+    pub(crate) fn set_authentication(&self, authentication: fluxmail_proto::MessageAuthentication) {
+        locked(&self.0).authentication = authentication;
+    }
+
+    pub(crate) fn set_logo(&self, logo: Option<fluxmail_proto::SenderLogo>) {
+        locked(&self.0).logo = logo;
+    }
+
+    pub(crate) fn fail_logo_lookups(&self, fails: bool) {
+        locked(&self.0).logo_error = fails;
+    }
+
+    /// The receiving hosts of every `authenticate` call.
+    pub(crate) fn receiving_calls(&self) -> Vec<Vec<String>> {
+        locked(&self.0).receiving.clone()
+    }
+
+    pub(crate) fn logo_lookups(&self) -> usize {
+        locked(&self.0).logo_lookups
+    }
+
+    /// The messages handed to `dkim_sign`, as they were.
+    pub(crate) fn signed(&self) -> Vec<Vec<u8>> {
+        locked(&self.0).signed.clone()
+    }
+}
+
+impl crate::MailAuth for FakeMailAuth {
+    fn authenticate(
+        &self,
+        _: &[u8],
+        receiving: &[String],
+    ) -> fluxmail_proto::MessageAuthentication {
+        let mut data = locked(&self.0);
+        data.receiving.push(receiving.to_vec());
+        data.authentication.clone()
+    }
+
+    fn sender_logo(
+        &self,
+        _: &[u8],
+        _: &fluxmail_proto::MessageAuthentication,
+    ) -> Result<Option<fluxmail_proto::SenderLogo>, RemoteError> {
+        let mut data = locked(&self.0);
+        data.logo_lookups += 1;
+        if data.logo_error {
+            return Err(RemoteError::new(
+                RemoteErrorKind::Unreachable,
+                "test: DNS timeout",
+            ));
+        }
+        Ok(data.logo.clone())
+    }
+
+    fn create_dkim_key(
+        &self,
+        source: &fluxmail_proto::DkimKeySource,
+    ) -> Result<crate::NewDkimKey, crate::MailAuthError> {
+        match source {
+            fluxmail_proto::DkimKeySource::Generate(algorithm) => {
+                let mut data = locked(&self.0);
+                data.keys += 1;
+                Ok(crate::NewDkimKey {
+                    algorithm: *algorithm,
+                    private_key: format!("private-{}", data.keys),
+                    record: format!("v=DKIM1; p=public-{}", data.keys),
+                })
+            }
+            fluxmail_proto::DkimKeySource::Import { private_key } => {
+                if private_key.trim().is_empty() {
+                    return Err(crate::MailAuthError::Invalid(
+                        "not a private key".to_owned(),
+                    ));
+                }
+                Ok(crate::NewDkimKey {
+                    algorithm: fluxmail_proto::DkimAlgorithm::Ed25519,
+                    private_key: private_key.clone(),
+                    record: format!("v=DKIM1; p=public-of-{private_key}"),
+                })
+            }
+        }
+    }
+
+    fn dkim_sign(
+        &self,
+        raw: &[u8],
+        signer: &crate::DkimSigner<'_>,
+    ) -> Result<Vec<u8>, crate::MailAuthError> {
+        locked(&self.0).signed.push(raw.to_vec());
+        let mut signed = format!(
+            "DKIM-Signature: d={}; s={}; a={:?}; k={}\r\n",
+            signer.domain, signer.selector, signer.algorithm, signer.private_key
+        )
+        .into_bytes();
+        signed.extend_from_slice(raw);
+        Ok(signed)
+    }
+}
+
 // ---------------------------------------------------------------- fixture
 
 pub(crate) const PASSWORD: &str = "app password";
@@ -1828,7 +2120,9 @@ pub(crate) struct Fixture {
     pub(crate) secrets: MemorySecrets,
     pub(crate) server: FakeServer,
     pub(crate) discovery: FakeDiscovery,
+    pub(crate) network: FakeNetwork,
     pub(crate) clock: FakeClock,
+    pub(crate) mail_auth: FakeMailAuth,
 }
 
 impl Fixture {
@@ -1838,7 +2132,9 @@ impl Fixture {
             secrets: MemorySecrets::default(),
             server: FakeServer::new(PASSWORD),
             discovery: FakeDiscovery::default(),
+            network: FakeNetwork::default(),
             clock: FakeClock::at(1_764_547_200),
+            mail_auth: FakeMailAuth::default(),
         }
     }
 
@@ -1848,6 +2144,7 @@ impl Fixture {
             secrets: Box::new(self.secrets.clone()),
             connector: Box::new(self.server.connector()),
             discovery: Box::new(self.discovery.clone()),
+            network: Box::new(self.network.clone()),
             clock: Box::new(self.clock.clone()),
             pop3: Box::new(UnusedService),
             jmap: Box::new(UnusedService),
@@ -1859,6 +2156,7 @@ impl Fixture {
             crypto: Box::new(UnusedService),
             unsubscribe_http: Box::new(UnusedService),
             list_verifier: Box::new(UnusedService),
+            mail_auth: Box::new(self.mail_auth.clone()),
         }
     }
 

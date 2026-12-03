@@ -17,11 +17,8 @@ use x509_cert::attr::Attribute;
 use super::cert::Cert;
 use super::keys::{
     AES128_CBC, AES256_CBC, Hash, ID_CONTENT_TYPE, ID_DATA, ID_MESSAGE_DIGEST, ID_SIGNED_DATA,
-    ID_SIGNING_TIME, ID_SMIME_CAPABILITIES, PrivateKey,
+    ID_SIGNING_TIME, ID_SMIME_CAPABILITIES, Method, PrivateKey,
 };
-
-/// RSASSA-PSS, which this build does not check.
-const RSASSA_PSS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
 
 /// The key that signs and the certificates that vouch for it.
 pub(crate) struct Signer {
@@ -170,14 +167,14 @@ pub(crate) fn content(data: &SignedData) -> Option<Vec<u8>> {
 }
 
 /// What checking one signer found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Check {
     /// The signature is valid over the content.
     Verified,
     /// The content or the signature was changed.
     Failed,
-    /// An algorithm this build does not check.
-    Unsupported,
+    /// An algorithm or key type this build does not check: what it is.
+    Unsupported(String),
 }
 
 /// One `SignerInfo` and what became of it.
@@ -244,20 +241,23 @@ fn signing_time(info: &SignerInfo) -> Option<i64> {
 
 fn check(data: &SignedData, info: &SignerInfo, cert: &Cert, candidates: &[&[u8]]) -> Check {
     let Some(hash) = Hash::from_oid(&info.digest_alg.oid) else {
-        return Check::Unsupported;
+        return Check::Unsupported(format!("digest algorithm {}", info.digest_alg.oid));
     };
-    if info.signature_algorithm.oid == RSASSA_PSS {
-        return Check::Unsupported;
-    }
-    let Ok(key) = cert.public_key() else {
-        return Check::Unsupported;
+    let method = match Method::of(&info.signature_algorithm, hash) {
+        Ok(method) => method,
+        Err(error) => return Check::Unsupported(unsupported_text(&error)),
+    };
+    let key = match cert.public_key() {
+        Ok(key) => key,
+        Err(CryptoError::Unsupported(what)) => return Check::Unsupported(what),
+        Err(_) => return Check::Failed,
     };
     let signature = info.signature.as_bytes();
     let Some(attributes) = &info.signed_attrs else {
         // Without signed attributes the signature is over the content itself.
         return if candidates
             .iter()
-            .any(|content| key.verify(hash, content, signature))
+            .any(|content| key.verify(method, content, signature))
         {
             Check::Verified
         } else {
@@ -283,9 +283,17 @@ fn check(data: &SignedData, info: &SignerInfo, cert: &Cert, candidates: &[&[u8]]
     let Ok(signed) = attributes.to_der() else {
         return Check::Failed;
     };
-    if digest_matches && key.verify(hash, &signed, signature) {
+    if digest_matches && key.verify(method, &signed, signature) {
         Check::Verified
     } else {
         Check::Failed
+    }
+}
+
+/// The reason of an [`CryptoError::Unsupported`], without its prefix.
+fn unsupported_text(error: &CryptoError) -> String {
+    match error {
+        CryptoError::Unsupported(what) => what.clone(),
+        other => other.to_string(),
     }
 }

@@ -1,7 +1,8 @@
 //! The plaintext half of STARTTLS (RFC 3501 section 6.2.1).
 //!
-//! The `imap` crate cannot send a command before login and hand its socket
-//! back, so the few lines exchanged before encryption are spoken here.
+//! The session's client starts on an encrypted stream, so the few lines
+//! exchanged before encryption are spoken here, on the bare socket, which is
+//! then handed back for the TLS handshake.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;

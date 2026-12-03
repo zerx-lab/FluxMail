@@ -1,16 +1,28 @@
+use std::borrow::Cow;
+
 use fluxmail_proto::EmailAddress;
 
 /// The parts of an address that autoconfig templates refer to.
 pub(crate) struct Identity<'a> {
     address: &'a str,
     local: &'a str,
-    domain: &'a str,
+    /// The domain in its ASCII form: what DNS, URLs and server names use.
+    domain: Cow<'a, str>,
 }
 
 impl<'a> Identity<'a> {
+    /// `None` when the address has no domain, or its internationalised
+    /// domain has no ASCII form (UTS #46: it breaks a label rule or maps
+    /// to nothing). The address itself stays as written: it is the login
+    /// name and what the person is known as.
     pub(crate) fn new(address: &'a EmailAddress) -> Option<Self> {
         let address = address.as_str();
         let (local, domain) = address.rsplit_once('@')?;
+        let domain = if domain.is_ascii() {
+            Cow::Borrowed(domain)
+        } else {
+            Cow::Owned(idna::domain_to_ascii_strict(domain).ok()?)
+        };
         Some(Self {
             address,
             local,
@@ -22,8 +34,9 @@ impl<'a> Identity<'a> {
         self.address
     }
 
+    /// The domain in ASCII, punycode (`xn--`) for an internationalised one.
     pub(crate) fn domain(&self) -> &str {
-        self.domain
+        &self.domain
     }
 }
 
@@ -32,7 +45,7 @@ pub(crate) fn expand(template: &str, identity: &Identity<'_>) -> String {
     template
         .replace("%EMAILADDRESS%", identity.address)
         .replace("%EMAILLOCALPART%", identity.local)
-        .replace("%EMAILDOMAIN%", identity.domain)
+        .replace("%EMAILDOMAIN%", identity.domain())
 }
 
 /// Escapes everything but RFC 3986 unreserved characters.

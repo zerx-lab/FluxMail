@@ -1,4 +1,6 @@
+use fluxmail_proto::{Failure, FailureKind};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -49,6 +51,7 @@ pub(crate) enum Action {
     },
     Closed(SyncSender<()>),
     Quotas(Vec<Quota>),
+    DeleteFolder(&'static str),
     Submit {
         raw: Vec<u8>,
         envelope: Envelope,
@@ -68,6 +71,7 @@ pub(crate) struct Script {
     actions: Arc<Mutex<VecDeque<Action>>>,
     features: StoreFeatures,
     cancel: Option<Arc<Cancel>>,
+    connects: Arc<AtomicUsize>,
 }
 
 impl Script {
@@ -76,7 +80,19 @@ impl Script {
             actions: Arc::new(Mutex::new(actions.into_iter().collect())),
             features: StoreFeatures::default(),
             cancel: None,
+            connects: Arc::default(),
         }
+    }
+
+    /// The session offers `features`.
+    pub(crate) fn with_features(mut self, features: StoreFeatures) -> Self {
+        self.features = features;
+        self
+    }
+
+    /// How many sessions were opened.
+    pub(crate) fn connects(&self) -> usize {
+        self.connects.load(Ordering::Acquire)
     }
 
     fn next(&self) -> Option<Action> {
@@ -103,6 +119,7 @@ impl StoreConnector for Script {
         endpoint: &str,
         login: &Login<'_>,
     ) -> Result<Box<dyn StoreSession>, RemoteError> {
+        self.connects.fetch_add(1, Ordering::AcqRel);
         let mut actions = self.actions.lock().unwrap();
         if let Some(Action::Connect { username, bearer }) = actions.front() {
             assert_eq!(endpoint, "");
@@ -282,10 +299,14 @@ impl StoreSession for Script {
 
     #[expect(
         clippy::panic_in_result_fn,
-        reason = "Unexpected folder deletions fail the test"
+        reason = "Assert the scripted folder deletion"
     )]
-    fn delete_folder(&mut self, _id: &str) -> Result<(), RemoteError> {
-        panic!("unexpected folder deletion")
+    fn delete_folder(&mut self, id: &str) -> Result<(), RemoteError> {
+        let Some(Action::DeleteFolder(expected)) = self.next() else {
+            panic!("unexpected folder deletion")
+        };
+        assert_eq!(id, expected);
+        Ok(())
     }
 
     #[expect(
@@ -479,7 +500,7 @@ impl Rig {
     }
 
     fn queue(&self, op: Op) {
-        op.enqueue(&mut *self.shared.lock().unwrap(), self.account, 1000)
+        op.enqueue(&mut self.shared.lock().unwrap(), self.account, 1000)
             .unwrap();
     }
 }
@@ -567,6 +588,15 @@ impl Authorizer for NativeGrant {
             },
             refresh_token: None,
         })
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the scripted OAuth token revocation"
+    )]
+    fn revoke(&self, provider: OAuthProvider, refresh_token: &str) -> Result<(), AuthError> {
+        assert_eq!((provider, refresh_token), (self.0, "refresh"));
+        Ok(())
     }
 }
 
@@ -1279,6 +1309,259 @@ fn jmap_copy_has_its_final_id_and_permanent_delete_removes_both_memberships() {
             .message_location(copy)
             .unwrap()
             .is_none()
+    );
+    script.assert_done();
+}
+
+fn news(events: &[Event]) -> Vec<(AccountId, Vec<MessageId>)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::NewMail { account, messages } => Some((*account, messages.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn new_mail_names_unread_items_that_arrive_after_a_folders_first_listing_only() {
+    let rig = Rig::new(Placement::Pending);
+    let events = rig.shared.subscribe();
+    let drain = || std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    let mut read = item("read", 40);
+    read.flags.seen = true;
+    let script = Script::new([
+        Action::Folders(vec![
+            folder("in", "Inbox", None, 1),
+            folder("other", "Other", None, 1),
+        ]),
+        Action::Delta(
+            "in",
+            None,
+            delta(vec![item("first", 10)], "i1", false, false),
+        ),
+        Action::Delta(
+            "other",
+            None,
+            delta(vec![item("o1", 10)], "o1", false, false),
+        ),
+        Action::Delta(
+            "in",
+            Some("i1"),
+            delta(vec![item("fresh", 20), read], "i2", false, false),
+        ),
+        Action::Delta(
+            "other",
+            Some("o1"),
+            delta(vec![item("o2", 20)], "o2", false, false),
+        ),
+        Action::Delta(
+            "in",
+            Some("i2"),
+            delta(vec![item("reborn", 30)], "r1", true, true),
+        ),
+        Action::Delta(
+            "in",
+            Some("r1"),
+            delta(vec![item("rebuilt", 40)], "r2", false, false),
+        ),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    assert!(news(&drain()).is_empty(), "a first listing brings no news");
+    let inbox = rig.mailbox("in").mailbox;
+    assert_eq!(inbox.role, MailboxRole::Inbox);
+    let other = rig.mailbox("other").mailbox.id;
+
+    rig.run(&script, &Scope::Only(vec![inbox.id])).unwrap();
+    let round = drain();
+    let fresh = rig.message(inbox.id, "fresh");
+    assert_eq!(news(&round), [(rig.account, vec![fresh])]);
+    let upserted = round.iter().position(
+        |event| matches!(event, Event::MessagesUpserted(rows) if rows.iter().any(|row| row.id == fresh)),
+    );
+    let announced = round
+        .iter()
+        .position(|event| matches!(event, Event::NewMail { .. }));
+    assert!(upserted < announced, "{round:?}");
+
+    rig.run(&script, &Scope::Only(vec![other])).unwrap();
+    assert!(news(&drain()).is_empty(), "only an inbox has news");
+
+    rig.run(&script, &Scope::Only(vec![inbox.id])).unwrap();
+    assert!(news(&drain()).is_empty(), "a rebuilt folder has no news");
+    script.assert_done();
+}
+
+/// A started engine over a Gmail or Graph account that `script` serves.
+fn started(
+    settings: ServerSettings,
+    script: &Script,
+) -> (Fixture, Engine, async_channel::Receiver<Event>, AccountId) {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let gmail = matches!(settings, ServerSettings::Gmail);
+    let (provider, purpose, refresh) = if gmail {
+        (OAuthProvider::Google, TokenPurpose::Mail, "google\nrefresh")
+    } else {
+        (
+            OAuthProvider::Microsoft,
+            TokenPurpose::Graph,
+            "microsoft\nrefresh",
+        )
+    };
+    fx.secrets
+        .set(SecretSlot::OAuthRefresh(account), refresh)
+        .unwrap();
+    let mut services = fx.services();
+    if gmail {
+        services.gmail = Box::new(script.clone());
+    } else {
+        services.graph = Box::new(script.clone());
+    }
+    services.authorizer = Box::new(NativeGrant(provider, purpose));
+    let engine = Engine::new(services, manual_sync(3));
+    let events = engine.subscribe();
+    engine
+        .execute(Command::ConfigureAccount {
+            id: account,
+            settings,
+            secret: None,
+        })
+        .unwrap();
+    loop {
+        match events.recv_blocking().unwrap() {
+            Event::SyncStateChanged(AccountSync {
+                state: SyncState::Idle,
+                ..
+            }) => break,
+            Event::SyncStateChanged(AccountSync {
+                state: SyncState::Failed(error),
+                ..
+            }) => panic!("{error:?}"),
+            _ => {}
+        }
+    }
+    (fx, engine, events, account)
+}
+
+fn remote_mailbox(fx: &Fixture, account: AccountId, remote: &str) -> MailboxId {
+    fx.storage
+        .mailboxes(Some(account))
+        .unwrap()
+        .into_iter()
+        .find(|stored| stored.remote == remote)
+        .unwrap()
+        .mailbox
+        .id
+}
+
+fn remote_message(fx: &Fixture, mailbox: MailboxId, remote: &str) -> Option<MessageId> {
+    fx.storage
+        .refs_by_remote(mailbox, &[remote.to_owned()])
+        .unwrap()
+        .first()
+        .map(|stored| stored.id)
+}
+
+#[test]
+fn subscriptions_and_quota_are_refused_up_front_for_gmail_and_graph() {
+    for settings in [ServerSettings::Gmail, ServerSettings::Graph] {
+        let script = Script::new([
+            Action::Folders(vec![
+                folder("in", "Inbox", None, 0),
+                folder("work", "Work", None, 0),
+            ]),
+            Action::Delta("in", None, delta(vec![], "i", false, false)),
+            Action::Delta("work", None, delta(vec![], "w", false, false)),
+        ]);
+        let (fx, engine, events, account) = started(settings, &script);
+        let work = remote_mailbox(&fx, account, "work");
+        let connects = script.connects();
+        while events.try_recv().is_ok() {}
+
+        let refused = engine
+            .execute(Command::SetSubscribed {
+                id: work,
+                subscribed: false,
+            })
+            .unwrap_err();
+        assert_eq!(Failure::from(refused).kind, FailureKind::Unsupported);
+        let refused = engine.query(Query::Quota { account }).unwrap_err();
+        assert_eq!(Failure::from(refused).kind, FailureKind::Unsupported);
+
+        assert!(
+            fx.storage
+                .mailbox(work)
+                .unwrap()
+                .unwrap()
+                .mailbox
+                .subscribed
+        );
+        assert!(fx.storage.queued_ops(account).unwrap().is_empty());
+        assert_eq!(script.connects(), connects, "nothing asked the server");
+        assert!(events.try_recv().is_err(), "nothing changed");
+        script.assert_done();
+    }
+}
+
+#[test]
+fn deleting_a_gmail_label_files_its_only_messages_under_all_mail() {
+    let all = RemoteFolder {
+        role: Some(MailboxRole::All),
+        ..folder("all", "All Mail", None, 1)
+    };
+    let script = Script::new([
+        Action::Folders(vec![
+            folder("in", "Inbox", None, 0),
+            all,
+            folder("work", "Work", None, 2),
+        ]),
+        Action::Delta("in", None, delta(vec![], "i", false, false)),
+        Action::Delta(
+            "all",
+            None,
+            delta(vec![item("both", 20)], "a", false, false),
+        ),
+        Action::Delta(
+            "work",
+            None,
+            delta(vec![item("only", 30), item("both", 20)], "w", false, false),
+        ),
+        Action::DeleteFolder("work"),
+    ]);
+    let (fx, engine, events, account) = started(ServerSettings::Gmail, &script);
+    let work = remote_mailbox(&fx, account, "work");
+    let all = remote_mailbox(&fx, account, "all");
+    let only = remote_message(&fx, work, "only").unwrap();
+    let both_in_label = remote_message(&fx, work, "both").unwrap();
+    let both_in_all = remote_message(&fx, all, "both").unwrap();
+
+    engine.execute(Command::DeleteMailbox { id: work }).unwrap();
+    loop {
+        if let Event::PendingOperationsChanged { operations, .. } = events.recv_blocking().unwrap()
+            && operations.is_empty()
+        {
+            break;
+        }
+    }
+
+    assert!(fx.storage.mailbox(work).unwrap().is_none());
+    let kept = fx.storage.message_location(only).unwrap().unwrap();
+    assert_eq!(kept.mailbox, all);
+    assert_eq!(kept.remote_id.as_deref(), Some("only"));
+    assert!(
+        fx.storage
+            .message_location(both_in_label)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        fx.storage
+            .message_location(both_in_all)
+            .unwrap()
+            .unwrap()
+            .mailbox,
+        all
     );
     script.assert_done();
 }

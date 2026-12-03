@@ -13,12 +13,16 @@ publish.workspace = true
 # `Value` tree.
 [dependencies]
 fluxmail-engine.workspace = true
+fluxmail-net.workspace = true
 fluxmail-proto.workspace = true
 base64.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 ureq = { workspace = true, features = ["gzip"] }
+
+[dev-dependencies]
+rcgen = { workspace = true, features = ["pem"] }
 
 [lints]
 workspace = true

@@ -7,7 +7,7 @@ use fluxmail_engine::RemoteError;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::api::{CORE, MAIL, QUOTA, SUBMISSION, protocol};
+use crate::api::{CORE, MAIL, QUOTA, SUBMISSION, protocol, unsupported};
 use crate::http::Http;
 
 /// The RFC 8620 §2 minimums, for a server that leaves a limit out.
@@ -105,7 +105,7 @@ impl Session {
         let core: CoreCapability = doc
             .capabilities
             .get(CORE)
-            .ok_or_else(|| protocol("the server does not speak JMAP core"))
+            .ok_or_else(|| unsupported("the server does not speak JMAP core"))
             .and_then(|value| {
                 CoreCapability::deserialize(value)
                     .map_err(|error| protocol(format!("malformed JMAP core capability: {error}")))
@@ -120,7 +120,7 @@ impl Session {
                     .map(|(id, _)| id.clone());
                 match (with_mail.next(), with_mail.next()) {
                     (Some(only), None) => only,
-                    _ => return Err(protocol("the server offers no JMAP mail account")),
+                    _ => return Err(unsupported("the server offers no JMAP mail account")),
                 }
             }
         };
@@ -129,7 +129,7 @@ impl Session {
             .get(&account_id)
             .ok_or_else(|| protocol("the JMAP mail account is not among the accounts"))?;
         if !account.account_capabilities.contains_key(MAIL) {
-            return Err(protocol("the JMAP account has no mail capability"));
+            return Err(unsupported("the JMAP account has no mail capability"));
         }
         let submission = account.account_capabilities.get(SUBMISSION);
         Ok(Self {

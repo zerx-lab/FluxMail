@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 
 use fluxmail_proto::{
-    AccountId, CryptoScheme, Event, KeyId, KeyImport, KeyInfo, KeyOrigin, MessageBody, MessageId,
-    PartId, Protection,
+    AccountId, Bytes, CryptoScheme, Event, KeyGeneration, KeyId, KeyImport, KeyInfo, KeyOrigin,
+    MessageBody, MessageId, PartId, Protection, SecretKeyExport, SecretKeyFormat,
 };
 
 use super::Engine;
@@ -12,8 +12,8 @@ use crate::compose::{self, Outgoing};
 use crate::parse;
 use crate::shared::{Locked, Shared};
 use crate::{
-    AutocryptPeer, CryptoError, Error, HeldKey, KeyLookup, KeyMaterial, KeyQuery, NewKey, Protect,
-    SecretSlot, Storage, StoredKey, Unprotected,
+    AutocryptPeer, CryptoError, Error, Generate, HeldKey, KeyLookup, KeyMaterial, KeyQuery, NewKey,
+    Protect, SecretSlot, Storage, StoredKey, Unprotected,
 };
 
 const AUTOCRYPT_FRESHNESS: i64 = 35 * 24 * 60 * 60;
@@ -36,6 +36,12 @@ impl Engine {
             .lock()
             .map_err(|_| Error::Poisoned)?;
         let key = self.shared.lock()?.key(id)?.ok_or(Error::KeyNotFound(id))?;
+        if key.info.pending {
+            return Err(CryptoError::Unusable(
+                "the key pair awaits its certificate: there is nothing to share yet".into(),
+            )
+            .into());
+        }
         Ok(self.shared.crypto.export(key.info.scheme, &key.public)?)
     }
 
@@ -47,22 +53,160 @@ impl Engine {
         self.keep_keys(keys, import.account, KeyOrigin::Imported)
     }
 
-    pub(super) fn generate_key(&self, account: AccountId) -> Result<(), Error> {
+    pub(super) fn generate_key(
+        &self,
+        account: AccountId,
+        options: KeyGeneration,
+    ) -> Result<(), Error> {
+        if options.passphrase.as_deref().is_some_and(str::is_empty) {
+            return Err(CryptoError::Malformed("the passphrase is empty".into()).into());
+        }
         let storage = self.shared.lock()?;
         let row = storage
             .account(account)?
             .ok_or(Error::AccountNotFound(account))?;
-        let identity = storage
-            .identities(Some(account))?
-            .into_iter()
-            .find(|identity| identity.is_default);
+        let identities = storage.identities(Some(account))?;
         drop(storage);
-        let (name, address) = match &identity {
+        let identity = match options.identity {
+            Some(id) => Some(
+                identities
+                    .iter()
+                    .find(|identity| identity.id == id)
+                    .ok_or(Error::IdentityNotFound(id))?,
+            ),
+            None => identities.iter().find(|identity| identity.is_default),
+        };
+        let (name, address) = match identity {
             Some(identity) => (&identity.name, &identity.address),
             None => (&row.display_name, &row.address),
         };
-        let key = self.shared.crypto.generate(name, address.as_str())?;
-        self.keep_keys(vec![key], Some(account), KeyOrigin::Generated)
+        let material = self.shared.crypto.generate(&Generate {
+            scheme: options.scheme,
+            name,
+            address: address.as_str(),
+            algorithm: options.algorithm,
+            expires_in_days: options.expires_in_days,
+        })?;
+        let (mut new, secret) = new_key(material, Some(account), KeyOrigin::Generated);
+        new.pending = options.scheme == CryptoScheme::Smime;
+        let secret = match (secret, options.passphrase.as_deref()) {
+            (Some(secret), Some(passphrase)) => {
+                new.protected = true;
+                Some(
+                    self.shared
+                        .crypto
+                        .seal(options.scheme, &secret, passphrase)?,
+                )
+            }
+            (secret, _) => secret,
+        };
+        let _serial = self
+            .shared
+            .key_changes
+            .lock()
+            .map_err(|_| Error::Poisoned)?;
+        store_key(&self.shared, new, secret)?;
+        announce_keys(&self.shared.lock()?)
+    }
+
+    pub(super) fn export_secret_key(
+        &self,
+        id: KeyId,
+        passphrase: &str,
+    ) -> Result<SecretKeyExport, Error> {
+        if passphrase.is_empty() {
+            return Err(CryptoError::Malformed("the backup passphrase is empty".into()).into());
+        }
+        let _serial = self
+            .shared
+            .key_changes
+            .lock()
+            .map_err(|_| Error::Poisoned)?;
+        let key = self.shared.lock()?.key(id)?.ok_or(Error::KeyNotFound(id))?;
+        let secret = require_secret(&self.shared, &key.info)?;
+        let export =
+            self.shared
+                .crypto
+                .export_secret(key.info.scheme, &key.public, &secret, passphrase)?;
+        let extension = match export.format {
+            SecretKeyFormat::OpenPgpArmor => "asc",
+            SecretKeyFormat::Pkcs12 => "p12",
+        };
+        let short: String = key.info.fingerprint.chars().take(16).collect();
+        Ok(SecretKeyExport {
+            format: export.format,
+            filename: format!("{short}-secret.{extension}"),
+            data: Bytes(export.data),
+        })
+    }
+
+    pub(super) fn certificate_request(&self, id: KeyId) -> Result<String, Error> {
+        let _serial = self
+            .shared
+            .key_changes
+            .lock()
+            .map_err(|_| Error::Poisoned)?;
+        let key = self.shared.lock()?.key(id)?.ok_or(Error::KeyNotFound(id))?;
+        if key.info.scheme != CryptoScheme::Smime {
+            return Err(CryptoError::Unsupported(
+                "a certificate request for an OpenPGP key".into(),
+            )
+            .into());
+        }
+        let address = key
+            .info
+            .addresses
+            .first()
+            .ok_or_else(|| CryptoError::Unusable("the key has no address".into()))?;
+        let secret = require_secret(&self.shared, &key.info)?;
+        let name = key.info.names.first().map_or("", String::as_str);
+        Ok(self
+            .shared
+            .crypto
+            .certificate_request(name, address, &secret)?)
+    }
+
+    pub(super) fn unlock_key(&self, id: KeyId, passphrase: &str) -> Result<(), Error> {
+        let key = self.shared.lock()?.key(id)?.ok_or(Error::KeyNotFound(id))?;
+        if !key.info.protected {
+            return Err(
+                CryptoError::Unusable("the key is not protected by a passphrase".into()).into(),
+            );
+        }
+        let sealed = self
+            .shared
+            .secrets
+            .get(SecretSlot::PrivateKey(id))?
+            .ok_or_else(|| CryptoError::Unusable("the key has no secret part".into()))?;
+        // Deriving the key from the passphrase takes a while: nothing is
+        // held meanwhile.
+        let secret = self
+            .shared
+            .crypto
+            .unseal(key.info.scheme, &sealed, passphrase)?;
+        let _serial = self
+            .shared
+            .key_changes
+            .lock()
+            .map_err(|_| Error::Poisoned)?;
+        if self.shared.lock()?.key(id)?.is_none() {
+            return Err(Error::KeyNotFound(id));
+        }
+        self.shared
+            .unlocked
+            .lock()
+            .map_err(|_| Error::Poisoned)?
+            .insert(id, secret);
+        Ok(())
+    }
+
+    pub(super) fn lock_key(&self, id: KeyId) -> Result<(), Error> {
+        self.shared
+            .unlocked
+            .lock()
+            .map_err(|_| Error::Poisoned)?
+            .remove(&id);
+        Ok(())
     }
 
     pub(super) fn remove_key(&self, id: KeyId) -> Result<(), Error> {
@@ -88,6 +232,11 @@ impl Engine {
             }
             return Err(error.into());
         }
+        self.shared
+            .unlocked
+            .lock()
+            .map_err(|_| Error::Poisoned)?
+            .remove(&id);
         announce_keys(&storage)
     }
 
@@ -129,7 +278,41 @@ fn keep_key(
     account: Option<AccountId>,
     origin: KeyOrigin,
 ) -> Result<(), Error> {
+    if material.scheme == CryptoScheme::Smime
+        && material.secret.is_none()
+        && let Some(binding) = shared.crypto.certificate_binding(&material.public)?
+    {
+        let pending = shared
+            .lock()?
+            .key_by_fingerprint(CryptoScheme::Smime, &binding)?
+            .filter(|key| key.info.pending);
+        if let Some(pending) = pending {
+            return attach_certificate(shared, &pending, material);
+        }
+    }
     let (new, secret) = new_key(material, account, origin);
+    store_key(shared, new, secret)
+}
+
+/// Gives an S/MIME key pair that awaited its certificate the certificate the
+/// authority issued: the pair keeps its id, account, origin and secret.
+fn attach_certificate(
+    shared: &Shared,
+    pending: &HeldKey,
+    material: KeyMaterial,
+) -> Result<(), Error> {
+    let (mut new, _) = new_key(material, pending.info.account, pending.info.origin);
+    new.secret = true;
+    new.account = pending.info.account;
+    new.protected = pending.info.protected;
+    shared
+        .lock()?
+        .replace_key(pending.info.id, new)?
+        .ok_or(Error::KeyNotFound(pending.info.id))?;
+    Ok(())
+}
+
+fn store_key(shared: &Shared, new: NewKey, secret: Option<String>) -> Result<(), Error> {
     let mut storage = shared.lock()?;
     let previous = storage.key_by_fingerprint(new.scheme, &new.fingerprint)?;
     if let Some(previous) = &previous
@@ -159,6 +342,11 @@ fn keep_key(
             }
             return Err(error.into());
         }
+        shared
+            .unlocked
+            .lock()
+            .map_err(|_| Error::Poisoned)?
+            .remove(&previous.info.id);
         return Ok(());
     }
     let held = storage.put_key(new)?;
@@ -202,6 +390,8 @@ fn new_key(
             created,
             expires,
             origin,
+            protected: false,
+            pending: false,
             public,
         },
         secret,
@@ -214,7 +404,7 @@ pub(super) fn forget_secret(shared: &Shared, slot: SecretSlot) {
     }
 }
 
-fn restore_secret(shared: &Shared, slot: SecretSlot, secret: &str) {
+pub(super) fn restore_secret(shared: &Shared, slot: SecretSlot, secret: &str) {
     if let Err(error) = shared.secrets.set(slot, secret) {
         log::warn!("cannot restore {slot:?}: {error}");
     }
@@ -289,10 +479,7 @@ fn protect(
     }
     drop(storage);
     let sign = if option.sign {
-        let secret = shared
-            .secrets
-            .get(SecretSlot::PrivateKey(sender.info.id))?
-            .ok_or_else(|| missing_key(from))?;
+        let secret = require_secret(shared, &sender.info)?;
         Some(StoredKey {
             public: sender.public.clone(),
             secret: Some(secret),
@@ -310,11 +497,37 @@ fn protect(
         entity: &entity,
         sign: sign.as_ref(),
         encrypt_to: &encrypt_to,
+        inline: option.inline,
     })?)
 }
 
 fn missing_key(address: &str) -> CryptoError {
     CryptoError::Unusable(format!("no suitable key is available for {address}"))
+}
+
+/// The unprotected secret part of a key: from the secret store, or for a key
+/// protected by a passphrase from those unlocked; `None` when it is locked
+/// or not kept.
+pub(crate) fn secret_of(shared: &Shared, info: &KeyInfo) -> Result<Option<String>, Error> {
+    if info.protected {
+        let unlocked = shared.unlocked.lock().map_err(|_| Error::Poisoned)?;
+        return Ok(unlocked.get(&info.id).cloned());
+    }
+    Ok(shared.secrets.get(SecretSlot::PrivateKey(info.id))?)
+}
+
+/// [`secret_of`] for a caller that needs the secret part: when it is not
+/// there, the error says whether unlocking the key would help.
+fn require_secret(shared: &Shared, info: &KeyInfo) -> Result<String, Error> {
+    if let Some(secret) = secret_of(shared, info)? {
+        return Ok(secret);
+    }
+    Err(if info.protected {
+        CryptoError::PassphraseRequired
+    } else {
+        CryptoError::Unusable("the key has no secret part".into())
+    }
+    .into())
 }
 
 fn active(key: &KeyInfo, now: i64) -> bool {
@@ -323,7 +536,11 @@ fn active(key: &KeyInfo, now: i64) -> bool {
 
 fn own_key(keys: &[HeldKey], account: AccountId, now: i64) -> Option<&HeldKey> {
     keys.iter()
-        .filter(|key| key.info.secret && key.info.account.is_none_or(|owner| owner == account))
+        .filter(|key| {
+            key.info.secret
+                && !key.info.pending
+                && key.info.account.is_none_or(|owner| owner == account)
+        })
         .filter(|key| active(&key.info, now))
         .max_by_key(|key| (key.info.account.is_some(), key.info.created, key.info.id))
 }
@@ -338,7 +555,9 @@ fn recipient_key(
     let imported = storage
         .keys_for_address(address, Some(scheme))?
         .into_iter()
-        .filter(|key| key.info.origin != KeyOrigin::Autocrypt && active(&key.info, now))
+        .filter(|key| {
+            key.info.origin != KeyOrigin::Autocrypt && !key.info.pending && active(&key.info, now)
+        })
         .max_by_key(|key| {
             (
                 key.info.origin != KeyOrigin::Signature,
@@ -530,6 +749,7 @@ impl KeyLookup for Lookup<'_> {
             .filter(|key| {
                 key.scheme == scheme
                     && key.secret
+                    && !key.pending
                     && key.account.is_none_or(|owner| owner == self.account)
             })
             .map(|key| storage.key(key.id).map_err(lookup_error))
@@ -537,12 +757,7 @@ impl KeyLookup for Lookup<'_> {
         drop(storage);
         let mut keys = Vec::new();
         for held in own.into_iter().flatten() {
-            if let Some(secret) = self
-                .shared
-                .secrets
-                .get(SecretSlot::PrivateKey(held.info.id))
-                .map_err(lookup_error)?
-            {
+            if let Some(secret) = secret_of(self.shared, &held.info).map_err(lookup_error)? {
                 keys.push(StoredKey {
                     public: held.public,
                     secret: Some(secret),
@@ -563,12 +778,13 @@ impl KeyLookup for Lookup<'_> {
                 .keys_for_address(address, Some(scheme))
                 .map_err(lookup_error)?
                 .into_iter()
-                .filter(|key| key.info.origin != KeyOrigin::Autocrypt)
+                .filter(|key| key.info.origin != KeyOrigin::Autocrypt && !key.info.pending)
                 .collect(),
             KeyQuery::Fingerprint(fingerprint) => storage
                 .key_by_fingerprint(scheme, fingerprint)
                 .map_err(lookup_error)?
                 .into_iter()
+                .filter(|key| !key.info.pending)
                 .collect(),
         };
         Ok(held

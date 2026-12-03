@@ -14,6 +14,7 @@ use std::time::Duration;
 use fluxmail_proto::AccountId;
 
 use crate::driver::Listen;
+use crate::retry;
 use crate::shared::{Ctx, Shared, Signals};
 use crate::{Error, Interrupt, RemoteErrorKind};
 
@@ -124,8 +125,9 @@ pub(crate) fn start(
     }
 }
 
-/// Listens until stopped or until the server refuses the credentials; a
-/// connection that fails is retried after the poll interval.
+/// Listens until stopped or until the server refuses the credentials. A
+/// connection that fails is retried after a growing wait (see [`retry`]),
+/// one that ends cleanly after the poll interval.
 pub(crate) fn run(
     shared: &Shared,
     account: AccountId,
@@ -138,13 +140,17 @@ pub(crate) fn run(
         account,
         signals,
     };
+    let mut failures = 0_u32;
     loop {
         let outcome = listen(&ctx, stop);
         if stop.is_stopped() {
             return;
         }
-        match outcome {
-            Ok(()) => {}
+        let pause = match outcome {
+            Ok(()) => {
+                failures = 0;
+                shared.options.poll_interval
+            }
             Err(Error::SyncStopped) => return,
             Err(Error::Remote(refused)) if refused.kind == RemoteErrorKind::Rejected => {
                 // Retrying cannot succeed before new credentials arrive,
@@ -152,9 +158,14 @@ pub(crate) fn run(
                 log::warn!("account {account}: the server refused the listener login: {refused}");
                 return;
             }
-            Err(error) => log::warn!("account {account}: listening failed: {error}"),
-        }
-        if stop.sleep(shared.options.poll_interval) {
+            Err(error) => {
+                log::warn!("account {account}: listening failed: {error}");
+                failures = failures.saturating_add(1);
+                let seed = retry::seed(account, failures, shared.clock.now());
+                retry::delay(&shared.options, failures, retry::requested_by(&error), seed)
+            }
+        };
+        if stop.sleep(pause) {
             return;
         }
     }

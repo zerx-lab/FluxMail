@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use fluxmail_proto::{CryptoScheme, MessageSecurity};
+use fluxmail_proto::{CryptoScheme, KeyAlgorithm, MessageSecurity, SecretKeyFormat};
 
 /// Imports and generates keys, protects outgoing MIME entities and opens
 /// received ones. Calls are CPU-bound and may take a while (RSA, key
@@ -38,9 +38,61 @@ pub trait Crypto: Send + Sync {
         passphrase: Option<&str>,
     ) -> Result<Vec<KeyMaterial>, CryptoError>;
 
-    /// Generates an OpenPGP key (Ed25519 for signing and certifying, X25519
-    /// for encryption) for `name` and `address`, created now.
-    fn generate(&self, name: &str, address: &str) -> Result<KeyMaterial, CryptoError>;
+    /// Generates a key as `request` asks, created now. An OpenPGP key has
+    /// both parts unprotected, as [`KeyMaterial::secret`] says. An S/MIME
+    /// request makes a key pair without a certificate: `public` is the DER
+    /// `SubjectPublicKeyInfo`, the fingerprint is its SHA-256 and the
+    /// addresses and names are the request's; [`Crypto::certificate_request`]
+    /// asks a certificate authority for the certificate, and
+    /// [`Crypto::certificate_binding`] tells which pair an issued one is for.
+    ///
+    /// An algorithm the scheme does not offer is [`CryptoError::Unsupported`].
+    fn generate(&self, request: &Generate<'_>) -> Result<KeyMaterial, CryptoError>;
+
+    /// Protects an unprotected secret part with `passphrase` for the secret
+    /// store; [`Crypto::unseal`] reverses it. OpenPGP: the key's own
+    /// passphrase protection; S/MIME: an encrypted PKCS #8 key.
+    fn seal(
+        &self,
+        scheme: CryptoScheme,
+        secret: &str,
+        passphrase: &str,
+    ) -> Result<String, CryptoError>;
+
+    /// Opens a secret part [`Crypto::seal`] protected: the unprotected form,
+    /// or [`CryptoError::WrongPassphrase`].
+    fn unseal(
+        &self,
+        scheme: CryptoScheme,
+        secret: &str,
+        passphrase: &str,
+    ) -> Result<String, CryptoError>;
+
+    /// A secret key for backup, protected by `passphrase`: OpenPGP, the
+    /// armored secret key, rebuilt from `public` and the unprotected
+    /// `secret`; S/MIME, a PKCS #12 file of the key and the certificate chain
+    /// in `public`.
+    fn export_secret(
+        &self,
+        scheme: CryptoScheme,
+        public: &[u8],
+        secret: &str,
+        passphrase: &str,
+    ) -> Result<SecretExport, CryptoError>;
+
+    /// The PKCS #10 request (PEM) for the S/MIME key pair `secret` for
+    /// `name` and `address`.
+    fn certificate_request(
+        &self,
+        name: &str,
+        address: &str,
+        secret: &str,
+    ) -> Result<String, CryptoError>;
+
+    /// For an S/MIME certificate in `public`, the fingerprint a key pair
+    /// that [`Crypto::generate`] made for the same public key has; `None`
+    /// for anything that is not a certificate.
+    fn certificate_binding(&self, public: &[u8]) -> Result<Option<String>, CryptoError>;
 
     /// Wraps an outgoing MIME entity in its protective outer entity. See
     /// [`Protect`] for what is produced.
@@ -81,6 +133,26 @@ pub trait Crypto: Send + Sync {
     /// A public key as it is shared: the armored OpenPGP key, or the PEM of
     /// an S/MIME certificate and its chain.
     fn export(&self, scheme: CryptoScheme, public: &[u8]) -> Result<String, CryptoError>;
+}
+
+/// A key to generate.
+#[derive(Debug, Clone, Copy)]
+pub struct Generate<'a> {
+    pub scheme: CryptoScheme,
+    /// The person's name; may be empty.
+    pub name: &'a str,
+    pub address: &'a str,
+    /// `None`: the scheme's default.
+    pub algorithm: Option<KeyAlgorithm>,
+    /// OpenPGP: the key expires this many days from now.
+    pub expires_in_days: Option<u32>,
+}
+
+/// A secret key as a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretExport {
+    pub format: SecretKeyFormat,
+    pub data: Vec<u8>,
 }
 
 /// One key or certificate, described for the engine's key list.
@@ -178,6 +250,12 @@ pub struct Protect<'a> {
     /// The public parts of the keys to encrypt to: one per recipient.
     /// Empty: do not encrypt.
     pub encrypt_to: &'a [&'a [u8]],
+    /// OpenPGP only: protect the plain-text body in place (inline PGP)
+    /// instead of wrapping the entity. The entity must be a single
+    /// `text/plain` part; anything else is [`CryptoError::Unsupported`].
+    /// The outer entity is then `text/plain` with the cleartext signature
+    /// or the armored message as its body.
+    pub inline: bool,
 }
 
 /// A message [`Crypto::unprotect`] found protected.

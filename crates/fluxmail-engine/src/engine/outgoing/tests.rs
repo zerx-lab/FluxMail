@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use async_channel::Receiver;
 use fluxmail_proto::{
-    AccountId, AccountSync, Command, ComposeId, Draft, EmailAddress, Event, FailureKind,
+    AccountId, AccountSync, Command, ComposeId, Draft, EmailAddress, Event, Failure, FailureKind,
     IdentityFields, JmapSettings, MailboxRole, MessageId, MessageScope, OAuthProvider, OutboxId,
     OutboxItem, OutboxKind, OutboxState, Query, Response, ServerSettings, SyncState,
 };
@@ -14,8 +14,8 @@ use crate::shared::{Ctx, Shared, Signals};
 use crate::testing::{Call, Fixture, manual_sync, person, unseen};
 use crate::{
     Envelope, ListVerifier, Login, MailboxRecord, NewOutbox, OutboxPhase, RemoteError,
-    RemoteErrorKind, SecretSlot, Secrets, Storage, Submission, SubmissionFeatures, Submitter,
-    TokenPurpose, UnsubscribeHttp, parse,
+    RemoteErrorKind, SecretSlot, Secrets, Storage, StoreFeatures, Submission, SubmissionFeatures,
+    Submitter, TokenPurpose, UnsubscribeHttp, parse,
 };
 
 #[derive(Clone, Default)]
@@ -26,6 +26,7 @@ struct SmtpState {
     connect_errors: VecDeque<RemoteErrorKind>,
     send_errors: VecDeque<RemoteErrorKind>,
     sends: Vec<(Envelope, Vec<u8>)>,
+    max_size: Option<u64>,
 }
 
 impl Submitter for Smtp {
@@ -43,7 +44,10 @@ impl Submitter for Smtp {
 
 impl Submission for Smtp {
     fn features(&self) -> SubmissionFeatures {
-        SubmissionFeatures::default()
+        SubmissionFeatures {
+            max_size: self.0.lock().unwrap().max_size,
+            ..SubmissionFeatures::default()
+        }
     }
 
     fn send(&mut self, envelope: &Envelope, raw: &[u8]) -> Result<(), RemoteError> {
@@ -139,6 +143,17 @@ fn sync(engine: &Engine, events: &Receiver<Event>, account: AccountId) {
             account: Some(account),
         })
         .unwrap();
+    // A round already under way may still be ending: its `Idle` does not
+    // answer this request, the round that starts after it does.
+    until(events, |event| {
+        matches!(
+            event,
+            Event::SyncStateChanged(AccountSync {
+                state: SyncState::Syncing,
+                ..
+            })
+        )
+    });
     until(events, |event| {
         matches!(
             event,
@@ -207,6 +222,17 @@ fn latest(engine: &Engine, role: MailboxRole) -> MessageId {
     {
         Response::Messages(items) => items.first().unwrap().id,
         response => panic!("unexpected response: {response:?}"),
+    }
+}
+
+fn failure_of(engine: &Engine, id: OutboxId) -> Failure {
+    match outbox(engine)
+        .into_iter()
+        .find(|item| item.id == id)
+        .map(|item| item.state)
+    {
+        Some(OutboxState::Failed(failure)) => failure,
+        state => panic!("expected a failed entry, found {state:?}"),
     }
 }
 
@@ -726,6 +752,239 @@ fn cancel_removes_a_queued_item_before_any_submission() {
     sync(&engine, &events, account);
     assert!(smtp.0.lock().unwrap().sends.is_empty());
     assert!(fixture.server.uids_of("Sent").is_empty());
+}
+
+#[test]
+fn a_message_over_the_smtp_size_limit_fails_for_good_without_being_sent() {
+    let (fixture, account, smtp) = setup();
+    smtp.0.lock().unwrap().max_size = Some(50);
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    queue(&engine, draft(account));
+    let id = failed(&events, FailureKind::InvalidInput);
+
+    let failure = failure_of(&engine, id);
+    assert!(failure.message.contains("50 bytes"), "{}", failure.message);
+    sync(&engine, &events, account);
+    assert_eq!(failure_of(&engine, id), failure, "no automatic retry");
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+    assert!(fixture.server.uids_of("Sent").is_empty());
+}
+
+#[test]
+fn a_message_over_the_upload_limit_is_refused_before_a_store_submission_or_append() {
+    let fixture = Fixture::new();
+    let account = fixture.configured_account("ada@example.com").id;
+    let mut storage = fixture.storage.clone();
+    storage
+        .set_account_settings(
+            account,
+            &ServerSettings::Jmap(JmapSettings {
+                session_url: "https://mail.example.com/jmap".into(),
+                username: "ada@example.com".into(),
+                auth: fluxmail_proto::Auth::Password,
+            }),
+        )
+        .unwrap();
+    for (remote, name, role) in [
+        ("sent-id", "Sent", MailboxRole::Sent),
+        ("drafts-id", "Drafts", MailboxRole::Drafts),
+    ] {
+        storage
+            .insert_mailbox(
+                account,
+                &MailboxRecord {
+                    remote: remote.into(),
+                    path: vec![name.into()],
+                    role,
+                    subscribed: true,
+                    selectable: true,
+                    parent_remote: None,
+                },
+            )
+            .unwrap();
+    }
+    for kind in [OutboxKind::Send, OutboxKind::SaveDraft] {
+        storage
+            .enqueue_outbox(NewOutbox {
+                compose: ComposeId(42),
+                account,
+                kind,
+                phase: OutboxPhase::Ready,
+                raw: b"Message-ID: <big@example.com>\r\nSubject: big\r\n\r\nBody".to_vec(),
+                envelope: Envelope::new("ada@example.com", vec!["blind@example.org".into()]),
+                subject: "big".into(),
+                to: Vec::new(),
+                replaces: None,
+                reply_of: None,
+                forward_of: None,
+                receipt_for: None,
+                queued_at: 0,
+            })
+            .unwrap();
+    }
+    // The script has no action to answer a submission or an append: the
+    // refusal has to come before either call.
+    let script = Script::new([]).with_features(StoreFeatures {
+        max_upload: Some(10),
+        ..StoreFeatures::default()
+    });
+    let mut services = fixture.services();
+    services.jmap = Box::new(script.clone());
+    let shared = Shared::new(services, manual_sync(20));
+    let signals = Signals::default();
+    let ctx = Ctx {
+        shared: &shared,
+        account,
+        signals: &signals,
+    };
+    super::drain(&ctx, || true).unwrap();
+    super::drain(&ctx, || true).unwrap();
+
+    let items = storage.outbox(Some(account)).unwrap();
+    assert_eq!(items.len(), 2);
+    for entry in items {
+        let item = entry.item;
+        let OutboxState::Failed(failure) = item.state else {
+            panic!("{:?} was not refused: {:?}", item.kind, item.state);
+        };
+        assert_eq!(failure.kind, FailureKind::InvalidInput, "{:?}", item.kind);
+        assert!(failure.message.contains("10 bytes"), "{}", failure.message);
+    }
+    script.assert_done();
+}
+
+fn identity_of(engine: &Engine, address: &str) -> fluxmail_proto::IdentityId {
+    match engine.query(Query::Identities).unwrap() {
+        Response::Identities(items) => {
+            items
+                .into_iter()
+                .find(|identity| identity.address.as_str() == address)
+                .unwrap()
+                .id
+        }
+        response => panic!("unexpected response: {response:?}"),
+    }
+}
+
+fn sign_as(engine: &Engine, identity: fluxmail_proto::IdentityId, selector: &str) {
+    engine
+        .execute(Command::SetDkimKey {
+            identity,
+            domain: "example.com".to_owned(),
+            selector: selector.to_owned(),
+            source: fluxmail_proto::DkimKeySource::Generate(fluxmail_proto::DkimAlgorithm::Ed25519),
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_signing_identity_sends_and_keeps_the_signed_message() {
+    let (fixture, account, smtp) = setup();
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    sign_as(&engine, identity_of(&engine, "ada@example.com"), "mail");
+    queue(&engine, draft(account));
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    let sent = latest(&engine, MailboxRole::Sent);
+    let stored = fixture.storage.message_body(sent).unwrap().unwrap();
+    let state = smtp.0.lock().unwrap();
+    let (envelope, wire) = state.sends.first().unwrap();
+    let text = String::from_utf8_lossy(wire);
+    assert!(
+        text.starts_with("DKIM-Signature: d=example.com; s=mail; a=Ed25519; k=private-1\r\n"),
+        "{text}"
+    );
+    // The signature is the last thing applied: the Sent copy is what went on
+    // the wire, and what was signed had no signature yet and no Bcc.
+    assert_eq!(stored, *wire);
+    let signed = fixture.mail_auth.signed();
+    assert_eq!(signed.len(), 1);
+    let before = String::from_utf8_lossy(signed.first().unwrap());
+    assert!(!before.contains("DKIM-Signature"));
+    assert!(!before.contains("blind@example.org"));
+    assert_eq!(envelope.from, "ada@example.com");
+}
+
+#[test]
+fn an_identity_without_a_key_sends_unsigned() {
+    let (fixture, account, smtp) = setup();
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    queue(&engine, draft(account));
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    let state = smtp.0.lock().unwrap();
+    let (_, wire) = state.sends.first().unwrap();
+    assert!(!String::from_utf8_lossy(wire).contains("DKIM-Signature"));
+    assert!(fixture.mail_auth.signed().is_empty());
+}
+
+#[test]
+fn an_alias_signs_with_its_own_key_and_other_senders_are_left_alone() {
+    let (fixture, account, smtp) = setup();
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    engine
+        .execute(Command::AddIdentity {
+            account,
+            fields: IdentityFields {
+                name: "Alias".into(),
+                address: EmailAddress::parse("alias@example.com").unwrap(),
+                reply_to: None,
+                signature: String::new(),
+                is_default: false,
+            },
+        })
+        .unwrap();
+    let alias = identity_of(&engine, "alias@example.com");
+    sign_as(&engine, alias, "alias");
+    // The default identity has no key: unsigned.
+    queue(&engine, draft(account));
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    let mut from_alias = draft(account);
+    from_alias.compose = ComposeId(43);
+    from_alias.identity = Some(alias);
+    queue(&engine, from_alias);
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    let state = smtp.0.lock().unwrap();
+    let texts: Vec<String> = state
+        .sends
+        .iter()
+        .map(|(_, wire)| String::from_utf8_lossy(wire).into_owned())
+        .collect();
+    assert!(!texts.first().unwrap().contains("DKIM-Signature"));
+    assert!(texts[1].starts_with("DKIM-Signature: d=example.com; s=alias;"));
+}
+
+#[test]
+fn a_key_missing_from_the_secret_store_refuses_the_send_instead_of_sending_unsigned() {
+    let (fixture, account, smtp) = setup();
+    let (engine, _events) = start(&fixture, &smtp, Http::default());
+    let identity = identity_of(&engine, "ada@example.com");
+    sign_as(&engine, identity, "mail");
+    fixture
+        .secrets
+        .delete(SecretSlot::DkimKey(identity))
+        .unwrap();
+    let error = engine
+        .execute(Command::SendMessage {
+            draft: draft(account),
+            replaces: None,
+        })
+        .unwrap_err();
+    assert!(matches!(error, crate::Error::DkimKeyMissing(_)), "{error}");
+    assert!(outbox(&engine).is_empty());
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+}
+
+#[test]
+fn a_saved_draft_is_not_signed() {
+    let (fixture, account, smtp) = setup();
+    let (engine, _events) = start(&fixture, &smtp, Http::default());
+    sign_as(&engine, identity_of(&engine, "ada@example.com"), "mail");
+    engine
+        .execute(Command::SaveDraft {
+            draft: draft(account),
+            replaces: None,
+        })
+        .unwrap();
+    assert!(fixture.mail_auth.signed().is_empty());
 }
 
 mod undo;

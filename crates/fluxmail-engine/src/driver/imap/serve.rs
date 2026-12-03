@@ -42,9 +42,14 @@ pub(super) fn answer(
     }
 }
 
-/// A server error that says the server cannot do what was asked.
-fn unsupported(message: impl Into<String>) -> Error {
+/// A server error that says the server refused what was asked.
+fn protocol(message: impl Into<String>) -> Error {
     Error::Remote(RemoteError::new(RemoteErrorKind::Protocol, message))
+}
+
+/// A server error that says the server lacks what was asked for.
+fn unsupported(message: impl Into<String>) -> Error {
+    Error::Remote(RemoteError::new(RemoteErrorKind::Unsupported, message))
 }
 
 /// Selects the mailbox only for a UID that still belongs to this message.
@@ -222,7 +227,7 @@ fn fetch_part(
     enter_message(session, ctx, id, location)?;
     let root = structure_of(session, ctx, id, location)?;
     let found = structure::find(&root, &part.0)
-        .ok_or_else(|| unsupported(format!("message {id} has no part {}", part.0)))?;
+        .ok_or_else(|| protocol(format!("message {id} has no part {}", part.0)))?;
     let data = session
         .fetch_sections(location.uid, &[found])?
         .into_iter()

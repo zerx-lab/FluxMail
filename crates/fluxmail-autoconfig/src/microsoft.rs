@@ -43,10 +43,10 @@ pub(crate) fn discover(
         percent_encode(identity.address())
     );
     let request = Request {
-        url: &url,
         accept: Some("application/json"),
         // A redirect is the answer for a domain that is not on Microsoft.
         follow_redirects: false,
+        ..Request::get(&url)
     };
     let response = tally.note(fetch.send(&request))?;
     if response.status != 200 {

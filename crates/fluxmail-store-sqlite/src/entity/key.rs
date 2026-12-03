@@ -30,6 +30,12 @@ pub struct Model {
     pub origin: String,
     #[sea_orm(column_type = "Blob")]
     pub public: Vec<u8>,
+    /// The secret part in the secret store is protected by a passphrase.
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub protected: bool,
+    /// An S/MIME key pair that awaits its certificate.
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub pending: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

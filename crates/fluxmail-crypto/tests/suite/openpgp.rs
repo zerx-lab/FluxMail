@@ -2,8 +2,10 @@
 //! PGP, Autocrypt. Messages made by this crate are opened by this crate;
 //! messages made by GnuPG are read from `tests/fixtures/pgp`.
 
-use fluxmail_engine::{Crypto, CryptoError, KeyMaterial, Protect, StoredKey, Unprotected};
-use fluxmail_proto::{CryptoScheme, SignatureStatus};
+use fluxmail_engine::{
+    Crypto, CryptoError, Generate, KeyMaterial, Protect, StoredKey, Unprotected,
+};
+use fluxmail_proto::{CryptoScheme, KeyAlgorithm, SecretKeyFormat, SignatureStatus};
 
 use crate::ring::{
     NOW, Ring, crypto, crypto_at, fixture, fixture_text, import_one, inner, public_only, split,
@@ -11,7 +13,15 @@ use crate::ring::{
 };
 
 fn generate(name: &str, address: &str) -> KeyMaterial {
-    crypto().generate(name, address).unwrap()
+    crypto()
+        .generate(&Generate {
+            scheme: CryptoScheme::OpenPgp,
+            name,
+            address,
+            algorithm: None,
+            expires_in_days: None,
+        })
+        .unwrap()
 }
 
 fn alice() -> KeyMaterial {
@@ -34,6 +44,7 @@ fn protect(
         entity,
         sign: sign.as_ref(),
         encrypt_to: &publics,
+        inline: false,
     })
 }
 
@@ -470,6 +481,7 @@ fn a_recipient_key_that_is_not_a_key_is_refused() {
             entity: &inner(),
             sign: Some(&stored(&bob)),
             encrypt_to: &publics,
+            inline: false,
         })
         .unwrap_err();
     assert!(matches!(error, CryptoError::Malformed(_)), "{error:?}");
@@ -1022,4 +1034,272 @@ fn stored_key_debug_output_hides_secrets() {
     );
     assert!(!text.contains("PRIVATE KEY"));
     assert!(text.contains("<redacted>"));
+}
+
+// ---------------------------------------------------------------------------
+// Inline PGP made here
+// ---------------------------------------------------------------------------
+
+const TEXT: &[u8] =
+    b"Content-Type: text/plain; charset=utf-8\r\n\r\nHello Bob,\r\n- a dashed line\r\nthe end.\r\n";
+
+fn protect_inline(
+    sign: Option<&KeyMaterial>,
+    encrypt_to: &[&KeyMaterial],
+    entity: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let sign = sign.map(stored);
+    let publics: Vec<&[u8]> = encrypt_to.iter().map(|key| key.public.as_slice()).collect();
+    crypto().protect(&Protect {
+        scheme: CryptoScheme::OpenPgp,
+        entity,
+        sign: sign.as_ref(),
+        encrypt_to: &publics,
+        inline: true,
+    })
+}
+
+#[test]
+fn an_inline_signature_is_a_cleartext_signed_text_body() {
+    let alice = alice();
+    let message = protect_inline(Some(&alice), &[], TEXT).unwrap();
+    let (head, body) = split(&message);
+    assert!(head.starts_with("Content-Type: text/plain"), "{head}");
+    assert!(!head.contains("multipart"));
+    assert!(
+        body.starts_with("-----BEGIN PGP SIGNED MESSAGE-----"),
+        "{body}"
+    );
+    assert!(body.contains("Hello Bob,"));
+    // The text is readable, and a dashed line is escaped as the format says.
+    assert!(body.contains("\r\n- - a dashed line\r\n"), "{body}");
+    let ring = Ring::new().held(&public_only(&alice));
+    let found = opened(&message, Some("alice@example.com"), &ring);
+    assert!(!found.security.encrypted);
+    assert_eq!(signature_of(&found).status, SignatureStatus::Valid);
+    let (_, shown) = split(&found.entity.unwrap());
+    assert_eq!(shown, "Hello Bob,\r\n- a dashed line\r\nthe end.\r\n");
+}
+
+#[test]
+fn a_changed_inline_signed_text_is_invalid() {
+    let alice = alice();
+    let message = protect_inline(Some(&alice), &[], TEXT).unwrap();
+    let changed = String::from_utf8(message)
+        .unwrap()
+        .replace("Hello Bob", "Hello Eve");
+    let ring = Ring::new().held(&public_only(&alice));
+    let found = opened(changed.as_bytes(), Some("alice@example.com"), &ring);
+    assert_eq!(signature_of(&found).status, SignatureStatus::Invalid);
+}
+
+#[test]
+fn inline_encryption_is_an_armored_message_every_recipient_opens() {
+    let (alice, bob) = (alice(), bob());
+    let message = protect_inline(None, &[&bob, &alice], TEXT).unwrap();
+    let (head, body) = split(&message);
+    assert!(head.starts_with("Content-Type: text/plain"), "{head}");
+    assert!(body.starts_with("-----BEGIN PGP MESSAGE-----"), "{body}");
+    assert!(!body.contains("Hello Bob"));
+    for reader in [&alice, &bob] {
+        let found = opened(&message, None, &Ring::new().own(reader));
+        assert!(found.security.encrypted && found.security.decrypted);
+        assert!(found.security.signature.is_none());
+        let (_, shown) = split(&found.entity.unwrap());
+        assert_eq!(shown, "Hello Bob,\r\n- a dashed line\r\nthe end.\r\n");
+    }
+    let found = opened(&message, None, &Ring::new());
+    assert!(found.security.encrypted && !found.security.decrypted);
+}
+
+#[test]
+fn an_inline_message_signed_and_encrypted_is_checked_inside() {
+    let (alice, bob) = (alice(), bob());
+    let message = protect_inline(Some(&alice), &[&bob], TEXT).unwrap();
+    assert!(!String::from_utf8_lossy(&message).contains("Hello Bob"));
+    let ring = Ring::new().own(&bob).held(&public_only(&alice));
+    let found = opened(&message, Some("alice@example.com"), &ring);
+    assert!(found.security.decrypted);
+    assert_eq!(signature_of(&found).status, SignatureStatus::Valid);
+    // The sender's copy stays readable.
+    let ring = Ring::new().own(&alice).held(&public_only(&alice));
+    let found = opened(&message, Some("alice@example.com"), &ring);
+    assert!(found.security.decrypted);
+}
+
+#[test]
+fn inline_text_with_other_characters_survives_the_transfer_encoding() {
+    let alice = alice();
+    let entity = "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\nGr\u{fc}\u{df}e aus K\u{f6}ln\r\n";
+    let message = protect_inline(Some(&alice), &[], entity.as_bytes()).unwrap();
+    assert!(message.is_ascii());
+    assert!(String::from_utf8_lossy(&message).contains("quoted-printable"));
+    let ring = Ring::new().held(&public_only(&alice));
+    let found = opened(&message, Some("alice@example.com"), &ring);
+    assert_eq!(signature_of(&found).status, SignatureStatus::Valid);
+    let (_, shown) = split(&found.entity.unwrap());
+    assert_eq!(shown, "Gr\u{fc}\u{df}e aus K\u{f6}ln\r\n");
+}
+
+#[test]
+fn inline_protection_refuses_what_is_not_a_plain_text_body() {
+    let alice = alice();
+    let html = b"Content-Type: text/html; charset=utf-8\r\n\r\n<p>Hi</p>\r\n";
+    let multipart = b"Content-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nHi\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>Hi</p>\r\n--b--\r\n";
+    let latin1 = b"Content-Type: text/plain; charset=iso-8859-1\r\n\r\nHi\r\n";
+    for entity in [html.as_slice(), multipart.as_slice(), latin1.as_slice()] {
+        for encrypt_to in [&[][..], &[&alice][..]] {
+            let error = protect_inline(Some(&alice), encrypt_to, entity).unwrap_err();
+            assert!(matches!(error, CryptoError::Unsupported(_)), "{error:?}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generation options, protected storage and backups
+// ---------------------------------------------------------------------------
+
+fn generate_as(
+    algorithm: Option<KeyAlgorithm>,
+    expires_in_days: Option<u32>,
+) -> Result<KeyMaterial, CryptoError> {
+    crypto().generate(&Generate {
+        scheme: CryptoScheme::OpenPgp,
+        name: "Dana Example",
+        address: "dana@example.com",
+        algorithm,
+        expires_in_days,
+    })
+}
+
+#[test]
+fn a_key_with_an_expiry_works_until_then() {
+    let key = generate_as(None, Some(30)).unwrap();
+    let ends = NOW + 30 * 86_400;
+    assert_eq!(key.expires, Some(ends));
+    let signed = |at: i64| {
+        crypto_at(at).protect(&Protect {
+            scheme: CryptoScheme::OpenPgp,
+            entity: &inner(),
+            sign: Some(&stored(&key)),
+            encrypt_to: &[],
+            inline: false,
+        })
+    };
+    assert!(signed(ends - 60).is_ok());
+    let error = signed(ends + 60).unwrap_err();
+    assert!(matches!(error, CryptoError::Unusable(_)), "{error:?}");
+    // And nobody can encrypt to it afterwards.
+    let bob = bob();
+    let error = crypto_at(ends + 60)
+        .protect(&Protect {
+            scheme: CryptoScheme::OpenPgp,
+            entity: &inner(),
+            sign: Some(&stored(&bob)),
+            encrypt_to: &[key.public.as_slice()],
+            inline: false,
+        })
+        .unwrap_err();
+    assert!(matches!(error, CryptoError::Unusable(_)), "{error:?}");
+}
+
+#[test]
+fn an_expiry_that_cannot_be_expressed_is_refused() {
+    for days in [0, u32::MAX] {
+        let error = generate_as(None, Some(days)).unwrap_err();
+        assert!(
+            matches!(error, CryptoError::Malformed(_)),
+            "{days}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn an_openpgp_key_on_a_nist_curve_is_refused_by_name() {
+    for algorithm in [KeyAlgorithm::P256, KeyAlgorithm::P384, KeyAlgorithm::P521] {
+        let error = generate_as(Some(algorithm), None).unwrap_err();
+        assert!(
+            matches!(&error, CryptoError::Unsupported(text) if text.contains("Curve25519")),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn a_generated_rsa_key_signs_and_receives() {
+    let rsa = generate_as(Some(KeyAlgorithm::Rsa3072), None).unwrap();
+    let bob = bob();
+    let signed = protect(Some(&rsa), &[&bob], &inner()).unwrap();
+    let ring = Ring::new().own(&bob).held(&public_only(&rsa));
+    let found = opened(&signed, Some("dana@example.com"), &ring);
+    assert!(found.security.decrypted);
+    assert_eq!(signature_of(&found).status, SignatureStatus::Valid);
+    let reply = protect(Some(&bob), &[&rsa], &inner()).unwrap();
+    let found = opened(&reply, None, &Ring::new().own(&rsa));
+    assert!(found.security.decrypted);
+}
+
+#[test]
+fn a_sealed_key_opens_only_with_its_passphrase_and_then_works() {
+    let key = alice();
+    let secret = key.secret.as_deref().unwrap();
+    let sealed = crypto()
+        .seal(CryptoScheme::OpenPgp, secret, "correct horse")
+        .unwrap();
+    assert_ne!(sealed, secret);
+    // Sealed, the secret part is a passphrase-protected key.
+    assert!(matches!(
+        crypto().import(sealed.as_bytes(), None),
+        Err(CryptoError::PassphraseRequired)
+    ));
+    assert!(matches!(
+        crypto().unseal(CryptoScheme::OpenPgp, &sealed, "wrong"),
+        Err(CryptoError::WrongPassphrase)
+    ));
+    let opened_secret = crypto()
+        .unseal(CryptoScheme::OpenPgp, &sealed, "correct horse")
+        .unwrap();
+    let unsealed = StoredKey {
+        public: key.public.clone(),
+        secret: Some(opened_secret),
+    };
+    let signed = crypto()
+        .protect(&Protect {
+            scheme: CryptoScheme::OpenPgp,
+            entity: &inner(),
+            sign: Some(&unsealed),
+            encrypt_to: &[],
+            inline: false,
+        })
+        .unwrap();
+    let ring = Ring::new().held(&public_only(&key));
+    let found = opened(&signed, Some("alice@example.com"), &ring);
+    assert_eq!(signature_of(&found).status, SignatureStatus::Valid);
+}
+
+#[test]
+fn a_secret_key_backup_is_an_armored_key_that_imports_under_the_backup_passphrase() {
+    let key = alice();
+    let export = crypto()
+        .export_secret(
+            CryptoScheme::OpenPgp,
+            &key.public,
+            key.secret.as_deref().unwrap(),
+            "backup phrase",
+        )
+        .unwrap();
+    assert_eq!(export.format, SecretKeyFormat::OpenPgpArmor);
+    let text = String::from_utf8(export.data.clone()).unwrap();
+    assert!(text.starts_with("-----BEGIN PGP PRIVATE KEY BLOCK-----"));
+    assert!(matches!(
+        crypto().import(&export.data, None),
+        Err(CryptoError::PassphraseRequired)
+    ));
+    assert!(matches!(
+        crypto().import(&export.data, Some("other")),
+        Err(CryptoError::WrongPassphrase)
+    ));
+    let back = import_one(&export.data, Some("backup phrase"));
+    assert_eq!(back.fingerprint, key.fingerprint);
+    assert!(back.secret.is_some());
 }

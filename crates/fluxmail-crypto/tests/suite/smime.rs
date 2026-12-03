@@ -47,6 +47,7 @@ fn protect(
         entity,
         sign: sign.as_ref(),
         encrypt_to: &publics,
+        inline: false,
     })
 }
 
@@ -575,6 +576,7 @@ fn a_recipient_that_is_not_a_certificate_is_refused() {
             entity: &inner(),
             sign: Some(&stored(&alice)),
             encrypt_to: &publics,
+            inline: false,
         })
         .unwrap_err();
     assert!(matches!(error, CryptoError::Malformed(_)), "{error:?}");
@@ -1081,4 +1083,133 @@ fn an_openssl_message_with_bare_line_feeds_is_still_checked() {
     let lf = crlf.replace("\r\n", "\n");
     let found = opened(lf.as_bytes(), Some("alice@example.com"), &openssl_ring());
     assert_eq!(status_of(&found), SignatureStatus::Valid);
+}
+
+fn algorithm_ring() -> Ring {
+    let mut ring = openssl_ring();
+    for name in ["henry", "ivy", "jules"] {
+        ring = ring.held(&cert_only(name));
+    }
+    ring
+}
+
+#[test]
+fn openssl_ed25519_p521_and_pss_signatures_are_valid() {
+    for (file, signer) in [
+        ("signed-ed25519", "henry"),
+        ("signed-p521", "ivy"),
+        ("signed-pss", "alice"),
+    ] {
+        let found = opened(
+            &fixture(&format!("smime/{file}.eml")),
+            Some(&format!("{signer}@example.com")),
+            &algorithm_ring(),
+        );
+        assert_eq!(status_of(&found), SignatureStatus::Valid, "{file}");
+        assert_eq!(
+            found.entity.as_deref(),
+            Some(inner_txt().as_slice()),
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn a_changed_ed25519_p521_or_pss_signature_input_is_invalid() {
+    for (file, signer) in [
+        ("signed-ed25519", "henry"),
+        ("signed-p521", "ivy"),
+        ("signed-pss", "alice"),
+    ] {
+        let text = fixture_text(&format!("smime/{file}.eml")).replace("Hello Bob", "Hello Eve");
+        let found = opened(
+            text.as_bytes(),
+            Some(&format!("{signer}@example.com")),
+            &algorithm_ring(),
+        );
+        assert_eq!(status_of(&found), SignatureStatus::Invalid, "{file}");
+    }
+}
+
+#[test]
+fn an_algorithm_this_build_cannot_check_names_itself() {
+    for (file, signer, named) in [
+        ("signed-brainpool", "jules", "curve"),
+        ("signed-pss-mgf", "alice", "MGF1"),
+    ] {
+        let found = opened(
+            &fixture(&format!("smime/{file}.eml")),
+            Some(&format!("{signer}@example.com")),
+            &algorithm_ring(),
+        );
+        let signature = found.security.signature.unwrap();
+        assert_eq!(signature.status, SignatureStatus::Unsupported, "{file}");
+        let note = signature.note.unwrap_or_default();
+        assert!(note.contains(named), "{file}: {note}");
+    }
+}
+
+#[test]
+fn openssl_p521_key_agreement_envelopes_are_opened() {
+    let ring = Ring::new().own(&person("ivy"));
+    for name in ["enveloped-ec-p521", "enveloped-ec-sha512kdf"] {
+        let found = opened(&fixture(&format!("smime/{name}.eml")), None, &ring);
+        assert!(
+            found.security.encrypted && found.security.decrypted,
+            "{name}"
+        );
+        assert_eq!(
+            found.entity.as_deref(),
+            Some(inner_txt().as_slice()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_p521_key_signs_and_receives() {
+    let ivy = person("ivy");
+    let signed = protect(Some(&ivy), &[], &inner()).unwrap();
+    let ring = Ring::new().held(&public_only(&ivy));
+    let found = opened(&signed, Some("ivy@example.com"), &ring);
+    assert_eq!(status_of(&found), SignatureStatus::Valid);
+    let message = protect(None, &[&ivy], &inner()).unwrap();
+    let found = opened(&message, None, &Ring::new().own(&ivy));
+    assert_eq!(found.entity.as_deref(), Some(inner().as_slice()));
+}
+
+#[test]
+fn a_key_this_build_cannot_use_is_refused_with_its_reason() {
+    // Ed25519 signatures are checked, not made: the private key is refused.
+    let data = [fixture("smime/henry.pem"), fixture("smime/henry.key")].concat();
+    let error = crypto().import(&data, None).unwrap_err();
+    assert!(
+        matches!(&error, CryptoError::Unsupported(text) if text.contains("Ed25519")),
+        "{error:?}"
+    );
+    let data = [fixture("smime/jules.pem"), fixture("smime/jules.key")].concat();
+    let error = crypto().import(&data, None).unwrap_err();
+    assert!(
+        matches!(&error, CryptoError::Unsupported(text) if text.contains("P-256")),
+        "{error:?}"
+    );
+    // An Ed25519 certificate has no key agreement: it cannot receive.
+    let error = protect(None, &[&cert_only("henry")], &inner()).unwrap_err();
+    assert!(matches!(error, CryptoError::Unusable(_)), "{error:?}");
+}
+
+#[test]
+fn inline_protection_is_not_an_smime_thing() {
+    let alice = person("alice");
+    let sign = stored(&alice);
+    let error = crypto()
+        .protect(&Protect {
+            scheme: CryptoScheme::Smime,
+            entity: &inner(),
+            sign: Some(&sign),
+            encrypt_to: &[],
+            inline: true,
+        })
+        .unwrap_err();
+    assert!(matches!(error, CryptoError::Unsupported(_)), "{error:?}");
 }

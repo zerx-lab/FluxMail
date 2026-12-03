@@ -340,6 +340,8 @@ pub(super) struct Model {
     pub(super) log: Vec<Logged>,
     /// Statuses to answer the next requests with, before anything else.
     pub(super) script: VecDeque<u16>,
+    /// Headers added to the next scripted answer, then forgotten.
+    pub(super) script_headers: Vec<(String, String)>,
     base: String,
     submissions: HashMap<String, Submission>,
     counter: u64,
@@ -385,6 +387,7 @@ impl Model {
             sent: Vec::new(),
             log: Vec::new(),
             script: VecDeque::new(),
+            script_headers: Vec::new(),
             submissions: HashMap::new(),
             base,
             counter: 0,
@@ -1526,7 +1529,11 @@ impl Handler for Handle {
             body,
         });
         if let Some(status) = model.script.pop_front() {
-            return Response::status(status);
+            let mut response = Response::status(status);
+            if let Response::Full { headers, .. } = &mut response {
+                headers.append(&mut model.script_headers);
+            }
+            return response;
         }
         if let Some(expected) = &model.config.auth
             && request.header("authorization") != Some(expected.as_str())

@@ -40,6 +40,10 @@ pub enum FailureKind {
     /// The account's server or protocol cannot do this at all; offer
     /// something else rather than a retry.
     Unsupported,
+    /// A server's certificate is not trusted. The message ends with the
+    /// certificate's SHA-256; `Command::PinCertificate` or
+    /// `Command::AddTrustedCertificate` is how a person decides to trust it.
+    UntrustedCertificate,
     /// A defect in the engine; retrying will not help.
     Internal,
 }
@@ -53,6 +57,7 @@ impl fmt::Display for FailureKind {
             Self::Unauthenticated => "unauthenticated",
             Self::Unavailable => "unavailable",
             Self::Unsupported => "unsupported",
+            Self::UntrustedCertificate => "untrusted certificate",
             Self::Internal => "internal error",
         })
     }

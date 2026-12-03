@@ -15,6 +15,7 @@ mod agree;
 pub(crate) mod cert;
 mod enveloped;
 mod keys;
+mod pair;
 mod recipient;
 mod signed;
 
@@ -59,6 +60,11 @@ fn load_signer(key: &StoredKey, now: i64) -> Result<Signer, CryptoError> {
 }
 
 pub(crate) fn protect(request: &Protect<'_>, now: i64) -> Result<Vec<u8>, CryptoError> {
+    if request.inline {
+        return Err(CryptoError::Unsupported(
+            "inline protection is an OpenPGP convention: S/MIME wraps the entity".into(),
+        ));
+    }
     let signer = request.sign.map(|key| load_signer(key, now)).transpose()?;
     let mut recipients: Vec<Cert> = Vec::new();
     for public in request.encrypt_to {
@@ -314,6 +320,7 @@ fn judge(
                 status: SignatureStatus::UnknownKey,
                 signer: None,
                 fingerprint: None,
+                note: None,
             },
             None,
         ));
@@ -330,15 +337,21 @@ fn judge(
                 status: SignatureStatus::UnknownKey,
                 signer: None,
                 fingerprint: None,
+                note: None,
             },
             None,
         ));
     };
     let cert = *cert;
     let summary = cert.summary();
+    let verified = check == Check::Verified;
+    let mut note = None;
     let status = match check {
         Check::Failed => SignatureStatus::Invalid,
-        Check::Unsupported => SignatureStatus::UnknownKey,
+        Check::Unsupported(what) => {
+            note = Some(what);
+            SignatureStatus::Unsupported
+        }
         Check::Verified => {
             let held_for_sender = held.iter().any(|known| known.der == cert.der);
             let when = signed_at.unwrap_or(now);
@@ -350,7 +363,7 @@ fn judge(
             }
         }
     };
-    let learned = if check == Check::Verified
+    let learned = if verified
         && !held.iter().any(|known| known.der == cert.der)
         && keys
             .find(
@@ -372,9 +385,13 @@ fn judge(
             status,
             signer: Some(summary.name),
             fingerprint: Some(summary.fingerprint),
+            note,
         },
         learned,
     ))
 }
 
 pub(crate) use self::cert::{export, import};
+pub(crate) use self::pair::{
+    binding, export as export_secret, generate, request as certificate_request, seal, unseal,
+};

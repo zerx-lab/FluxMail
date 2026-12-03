@@ -1,6 +1,6 @@
 [package]
 name = "fluxmail-autoconfig"
-description = "Mail server discovery for FluxMail: built-in providers, autoconfig documents, DNS SRV, MX, JMAP and Microsoft autodiscover"
+description = "Mail server discovery for FluxMail: built-in providers, autoconfig documents, DNS SRV, MX, JMAP, Exchange and Microsoft autodiscover"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -9,10 +9,16 @@ publish.workspace = true
 # feature) so the crate cross-builds to iOS and Android without CMake or
 # aws-lc; `ring` still compiles C, so the target's C compiler is needed.
 # DNS goes over HTTPS through the same `ureq` agent (no resolver crate, no
-# async runtime), and `psl` is a compile-time public suffix table.
+# async runtime) whose connections run through the shared network, `psl` is a
+# compile-time public suffix table, `idna` turns an internationalised domain
+# into its ASCII form (UTS #46) and `getrandom` draws the RFC 2782 weighted SRV
+# choice.
 [dependencies]
 fluxmail-engine.workspace = true
+fluxmail-net.workspace = true
 fluxmail-proto.workspace = true
+getrandom.workspace = true
+idna.workspace = true
 psl.workspace = true
 roxmltree.workspace = true
 serde.workspace = true

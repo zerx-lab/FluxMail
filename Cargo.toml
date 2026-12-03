@@ -28,7 +28,7 @@ fluxmail-crypto = { path = "crates/fluxmail-crypto" }
 fluxmail-graph = { path = "crates/fluxmail-graph" }
 fluxmail-gmail = { path = "crates/fluxmail-gmail" }
 fluxmail-jmap = { path = "crates/fluxmail-jmap" }
-fluxmail-dkim = { path = "crates/fluxmail-dkim" }
+fluxmail-mailauth = { path = "crates/fluxmail-mailauth" }
 async-channel = "2.5"
 base64 = "0.22"
 rusqlite = { version = "0.38", features = ["bundled"] }
@@ -53,6 +53,12 @@ getrandom = "0.3"
 sha2 = "0.10"
 percent-encoding = "2.3"
 psl = "2"
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "alloc", "std"] }
+rustls-pki-types = { version = "1", default-features = false, features = ["alloc", "std"] }
+rustls-native-certs = "0.8"
+hmac = "0.12"
+stringprep = "0.1"
+idna = "1"
 
 # fluxmail-crypto: OpenPGP through rPGP; S/MIME on the RustCrypto generation
 # rPGP builds on (der 0.7, rsa 0.9, p256 0.13, sha2 0.10), so each compiles
@@ -68,6 +74,9 @@ const-oid = { version = "0.9", features = ["db"] }
 rsa = { version = "0.9", features = ["sha2"] }
 p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8", "pem"] }
 p384 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8", "pem"] }
+p521 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8", "pem"] }
+ecdsa = { version = "0.16", default-features = false, features = ["der", "pkcs8", "signing", "verifying"] }
+ed25519-dalek = { version = "2", default-features = false }
 sha1 = "0.10"
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc", "block-padding"] }
@@ -125,14 +134,15 @@ async-channel.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 log = "0.4"
-nsh-core = "0.7.2"
-nsh-base = "0.7.2"
+nsh-core = "0.8.0"
+nsh-base = "0.8.0"
 env_logger = "0.11"
 
 # The local engine runs in-process on every native target. The web build
 # talks to a remote engine instead, so these never reach wasm32.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 fluxmail-engine.workspace = true
+fluxmail-net.workspace = true
 fluxmail-store-sqlite.workspace = true
 fluxmail-imap.workspace = true
 fluxmail-autoconfig.workspace = true
@@ -144,29 +154,29 @@ fluxmail-crypto.workspace = true
 fluxmail-graph.workspace = true
 fluxmail-gmail.workspace = true
 fluxmail-jmap.workspace = true
-fluxmail-dkim.workspace = true
+fluxmail-mailauth.workspace = true
 ureq.workspace = true
 keyring-core = "1.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-rcgen.workspace = true
+rcgen = { workspace = true, features = ["pem"] }
 rustls.workspace = true
 
 [dev-dependencies]
-nsh-engine = { version = "0.7.2", default-features = false }
-nsh-testing = { version = "0.7.2", default-features = false }
+nsh-engine = { version = "0.8.0", default-features = false }
+nsh-testing = { version = "0.8.0", default-features = false }
 tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "0.7.2", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg", "net", "sound"] }
+nsh-platform-linux = { version = "0.8.0", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg", "net", "sound"] }
 zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-crypto-rust"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "0.7.2", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg"] }
+nsh-platform-macos = { version = "0.8.0", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg"] }
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "0.7.2", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg", "net"] }
+nsh-platform-windows = { version = "0.8.0", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg", "net"] }
 windows-native-keyring-store = "1"
 
 [target.'cfg(target_os = "ios")'.dependencies]

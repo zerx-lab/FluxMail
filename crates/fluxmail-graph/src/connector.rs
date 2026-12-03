@@ -2,6 +2,8 @@ use fluxmail_engine::{
     Credential, Login, RemoteError, RemoteErrorKind, StoreConnector, StoreSession,
 };
 
+use fluxmail_net::Network;
+
 use crate::http::Http;
 use crate::session::GraphSession;
 
@@ -10,17 +12,21 @@ const GRAPH_API: &str = "https://graph.microsoft.com/v1.0";
 
 /// Opens sessions to the Microsoft Graph mail API of the signed-in user
 /// (`/me`). It signs in with an OAuth 2.0 access token (a
-/// [`Credential::Bearer`]) and has no use for a password.
+/// [`Credential::Bearer`]) and has no use for a password or a certificate.
+/// Connections go through the [`Network`] it is given: its proxy, trusted
+/// certificate authorities and pins.
 #[derive(Debug, Clone)]
 pub struct GraphConnector {
+    network: Network,
     api: String,
     https_only: bool,
 }
 
 impl GraphConnector {
     /// A connector to `https://graph.microsoft.com/v1.0`.
-    pub fn new() -> Self {
+    pub fn new(network: Network) -> Self {
         Self {
+            network,
             api: GRAPH_API.to_owned(),
             https_only: true,
         }
@@ -31,15 +37,10 @@ impl GraphConnector {
     #[cfg(test)]
     pub(crate) fn at(api: &str) -> Self {
         Self {
+            network: Network::new(),
             api: api.to_owned(),
             https_only: false,
         }
-    }
-}
-
-impl Default for GraphConnector {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -64,8 +65,14 @@ impl StoreConnector for GraphConnector {
                     "Graph signs in with an OAuth access token, not a password",
                 ));
             }
+            Credential::ClientCertificate(_) => {
+                return Err(RemoteError::new(
+                    RemoteErrorKind::Rejected,
+                    "Graph signs in with an OAuth access token, not a TLS client certificate",
+                ));
+            }
         };
-        let http = Http::new(&self.api, token, self.https_only);
+        let http = Http::new(&self.network, &self.api, token, self.https_only);
         Ok(Box::new(GraphSession::open(http)?))
     }
 }

@@ -139,7 +139,7 @@ impl Round<'_, '_, '_> {
     fn accept<T>(&mut self, result: Result<T, RemoteError>) -> Result<Option<T>, Error> {
         match result {
             Ok(value) => Ok(Some(value)),
-            Err(error) if error.kind == RemoteErrorKind::Protocol => {
+            Err(error) if error.is_refusal() => {
                 self.refusal.get_or_insert(error);
                 Ok(None)
             }

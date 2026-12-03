@@ -10,9 +10,17 @@ use crate::template::percent_encode;
 /// The DNS-over-HTTPS resolver the tests point discovery at.
 pub(crate) const RESOLVER: &str = "https://dns.example.net/dns-query";
 
+/// The resolver list of a lookup that has just the one.
+pub(crate) const RESOLVERS: &[&str] = &[RESOLVER];
+
 /// The URL asking the resolver for `kind` records at `name`.
 pub(crate) fn doh(name: &str, kind: &str) -> String {
-    format!("{RESOLVER}?name={}&type={kind}", percent_encode(name))
+    doh_at(RESOLVER, name, kind)
+}
+
+/// The URL asking the resolver at `base` for `kind` records at `name`.
+pub(crate) fn doh_at(base: &str, name: &str, kind: &str) -> String {
+    format!("{base}?name={}&type={kind}", percent_encode(name))
 }
 
 /// What a scripted URL does when fetched.
@@ -28,6 +36,8 @@ pub(crate) enum Reply {
         authenticate: Option<String>,
         body: Option<String>,
     },
+    /// A redirect that was not followed: `status` and its `Location`.
+    Redirect { status: u16, location: String },
     /// Answered, but unusably.
     Nothing,
     /// The connection failed.
@@ -40,6 +50,8 @@ pub(crate) struct Asked {
     pub(crate) url: String,
     pub(crate) accept: Option<String>,
     pub(crate) follow_redirects: bool,
+    /// The body of a POST.
+    pub(crate) body: Option<String>,
 }
 
 /// Answers from a script and records every request, in order.
@@ -71,6 +83,7 @@ impl Fetch for Script {
             url: request.url.to_owned(),
             accept: request.accept.map(str::to_owned),
             follow_redirects: request.follow_redirects,
+            body: request.body.map(|body| body.text.to_owned()),
         });
         let reply = self.replies.lock().unwrap().get(request.url).cloned();
         match reply.unwrap_or(Reply::Unreachable) {
@@ -78,6 +91,7 @@ impl Fetch for Script {
                 status: 200,
                 url: request.url.to_owned(),
                 authenticate: None,
+                location: None,
                 body: Some(body),
             })),
             Reply::Status {
@@ -89,7 +103,15 @@ impl Fetch for Script {
                 status,
                 url: url.unwrap_or_else(|| request.url.to_owned()),
                 authenticate,
+                location: None,
                 body,
+            })),
+            Reply::Redirect { status, location } => Ok(Some(Response {
+                status,
+                url: request.url.to_owned(),
+                authenticate: None,
+                location: Some(location),
+                body: None,
             })),
             Reply::Nothing => Ok(None),
             Reply::Unreachable => Err(Unreachable {

@@ -187,6 +187,10 @@ pub struct Signature {
     /// The signing key's fingerprint (OpenPGP) or certificate's SHA-256
     /// fingerprint (S/MIME), uppercase hex.
     pub fingerprint: Option<String>,
+    /// What decided a status other than `Valid`, for the person to read: the
+    /// algorithm that is unsupported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -196,12 +200,15 @@ pub enum SignatureStatus {
     /// sender's address.
     Valid,
     /// It verifies, but the key or certificate does not belong to the
-    /// sender's address, or is expired or untrusted.
+    /// sender's address, may not sign mail, or is untrusted.
     Untrusted,
     /// It does not verify: the message was changed.
     Invalid,
     /// No key or certificate here can check it.
     UnknownKey,
+    /// It uses an algorithm this build cannot check; the signature's note
+    /// names it.
+    Unsupported,
 }
 
 /// An end-to-end encryption standard.
@@ -329,6 +336,11 @@ pub enum SyncState {
 pub struct AccountSync {
     pub account: AccountId,
     pub state: SyncState,
+    /// While `state` is [`SyncState::Failed`] and the engine retries on its
+    /// own: when the next attempt is due, in seconds since the Unix epoch.
+    /// Consecutive failures push it further out. `None` in every other state,
+    /// and when the failure waits for new credentials or for a request.
+    pub retry_at: Option<i64>,
 }
 
 /// A message's raw RFC 5322 source, as [`Query::MessageSource`](crate::Query::MessageSource)

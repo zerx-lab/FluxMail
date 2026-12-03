@@ -17,7 +17,8 @@ pub enum TokenPurpose {
     /// Reading and sending mail over IMAP, POP3 and SMTP, or the Gmail API.
     Mail,
     /// Reading and sending mail over Microsoft Graph (`Mail.ReadWrite`,
-    /// `Mail.Send`, `MailboxSettings.Read`). Only Microsoft has it.
+    /// `Mail.Send`, `MailboxSettings.ReadWrite` and the shared-mailbox
+    /// variants). Only Microsoft has it.
     Graph,
 }
 
@@ -109,6 +110,31 @@ pub trait Authorizer: Send + Sync {
         purpose: TokenPurpose,
         refresh_token: &str,
     ) -> Result<Refreshed, AuthError>;
+
+    /// Starts a sign-in with `provider` through the device authorization
+    /// grant (RFC 8628): asks the provider for the code the person enters at
+    /// the verification address on another device. Fails with
+    /// [`AuthErrorKind::Unsupported`] when the provider has no such grant (an
+    /// authorizer that leaves this method out has it for no provider) and
+    /// with [`AuthErrorKind::NotConfigured`] when the app has no client for
+    /// `provider`.
+    fn begin_device(
+        &self,
+        provider: OAuthProvider,
+        _purpose: TokenPurpose,
+    ) -> Result<Box<dyn PendingDevice>, AuthError> {
+        Err(AuthError::new(
+            AuthErrorKind::Unsupported,
+            format!("{provider:?} has no device code sign-in"),
+        ))
+    }
+
+    /// Tells the provider to invalidate `refresh_token` and every access
+    /// token issued from it, so a removed account leaves no live grant
+    /// behind (RFC 7009). A provider without a revocation endpoint succeeds
+    /// without a request. The engine calls this best effort: a failure is
+    /// logged and never stops the account's removal.
+    fn revoke(&self, provider: OAuthProvider, refresh_token: &str) -> Result<(), AuthError>;
 }
 
 /// A sign-in under way: the person has to open [`url`](Self::url), and the
@@ -129,6 +155,42 @@ pub trait PendingGrant: Send {
     /// A handle that cancels this sign-in from another thread: a `wait` in
     /// progress, and every later call, fails with [`AuthErrorKind::Denied`].
     fn interrupter(&self) -> Arc<dyn Interrupt>;
+}
+
+/// What the person needs to approve a device sign-in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceCode {
+    /// The short code to enter at [`verification_uri`](Self::verification_uri).
+    pub user_code: String,
+    /// The address to visit on another device.
+    pub verification_uri: String,
+    /// Seconds since the Unix epoch, UTC, on the engine's [`Clock`](crate::Clock):
+    /// when the code stops working.
+    pub expires_at: i64,
+    /// How long to wait before the first [`PendingDevice::poll`].
+    pub interval: Duration,
+}
+
+/// What one [`PendingDevice::poll`] found out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DevicePoll {
+    /// The person has not approved yet: poll again after `retry_after`.
+    Pending { retry_after: Duration },
+    /// The person approved.
+    Approved(Grant),
+}
+
+/// A device sign-in under way. The engine waits as long as each poll asks
+/// for, so an implementation only speaks the protocol (the interval, the
+/// provider's `slow_down`) and never sleeps.
+pub trait PendingDevice: Send {
+    /// What to show the person.
+    fn code(&self) -> &DeviceCode;
+
+    /// Asks the provider once whether the person approved. A failure ends the
+    /// sign-in: [`AuthErrorKind::Denied`] when the person said no or the
+    /// code expired.
+    fn poll(&mut self) -> Result<DevicePoll, AuthError>;
 }
 
 /// Why signing in or refreshing failed.
@@ -168,4 +230,6 @@ pub enum AuthErrorKind {
     /// The app has no OAuth client for this provider, or the provider
     /// rejects the one it has.
     NotConfigured,
+    /// The provider does not offer the flow asked for.
+    Unsupported,
 }

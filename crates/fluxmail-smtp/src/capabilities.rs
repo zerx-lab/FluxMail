@@ -18,48 +18,31 @@ pub(crate) struct Capabilities {
     pub(crate) auth: AuthMechanisms,
 }
 
-/// The SASL mechanisms the server offers that a session can speak.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// The SASL mechanisms the server lists in `AUTH`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct AuthMechanisms {
     /// The server lists `AUTH`, with mechanisms the session knows or not.
     pub(crate) advertised: bool,
-    pub(crate) plain: bool,
-    pub(crate) login: bool,
-    pub(crate) xoauth2: bool,
-    pub(crate) oauthbearer: bool,
+    /// Uppercase, in the order listed.
+    names: Vec<String>,
 }
 
 impl AuthMechanisms {
     fn add(&mut self, name: &str) {
-        let known = [
-            ("PLAIN", &mut self.plain),
-            ("LOGIN", &mut self.login),
-            ("XOAUTH2", &mut self.xoauth2),
-            ("OAUTHBEARER", &mut self.oauthbearer),
-        ];
-        for (mechanism, offered) in known {
-            if name.eq_ignore_ascii_case(mechanism) {
-                *offered = true;
-            }
-        }
+        self.names.push(name.to_ascii_uppercase());
+    }
+
+    /// Whether the server offers the mechanism `name`.
+    pub(crate) fn offers(&self, name: &str) -> bool {
+        self.names.iter().any(|offered| offered == name)
     }
 
     /// The offered mechanisms, for an error message.
     pub(crate) fn names(&self) -> String {
-        let all = [
-            ("PLAIN", self.plain),
-            ("LOGIN", self.login),
-            ("XOAUTH2", self.xoauth2),
-            ("OAUTHBEARER", self.oauthbearer),
-        ];
-        let names: Vec<&str> = all
-            .into_iter()
-            .filter_map(|(name, offered)| offered.then_some(name))
-            .collect();
-        if names.is_empty() {
-            "none it knows".to_owned()
+        if self.names.is_empty() {
+            "none".to_owned()
         } else {
-            names.join(", ")
+            self.names.join(", ")
         }
     }
 }
@@ -187,22 +170,25 @@ mod tests {
     fn auth_lists_known_mechanisms_and_notes_unknown_ones() {
         let capabilities = ehlo(&["mx", "AUTH CRAM-MD5 plain XOAUTH2 GSSAPI"]);
         assert!(capabilities.auth.advertised);
-        assert!(capabilities.auth.plain);
-        assert!(capabilities.auth.xoauth2);
-        assert!(!capabilities.auth.login);
-        assert!(!capabilities.auth.oauthbearer);
-        assert_eq!(capabilities.auth.names(), "PLAIN, XOAUTH2");
+        assert!(capabilities.auth.offers("PLAIN"));
+        assert!(capabilities.auth.offers("XOAUTH2"));
+        assert!(capabilities.auth.offers("CRAM-MD5"));
+        assert!(!capabilities.auth.offers("LOGIN"));
+        assert_eq!(
+            capabilities.auth.names(),
+            "CRAM-MD5, PLAIN, XOAUTH2, GSSAPI"
+        );
 
-        let only_unknown = ehlo(&["mx", "AUTH GSSAPI"]);
-        assert!(only_unknown.auth.advertised);
-        assert_eq!(only_unknown.auth.names(), "none it knows");
+        let none = ehlo(&["mx", "PIPELINING"]);
+        assert!(!none.auth.advertised);
+        assert_eq!(none.auth.names(), "none");
     }
 
     #[test]
     fn the_old_auth_equals_form_is_read_too() {
         let capabilities = ehlo(&["mx", "AUTH=LOGIN PLAIN", "AUTH OAUTHBEARER"]);
-        assert!(capabilities.auth.login);
-        assert!(capabilities.auth.plain);
-        assert!(capabilities.auth.oauthbearer);
+        assert!(capabilities.auth.offers("LOGIN"));
+        assert!(capabilities.auth.offers("PLAIN"));
+        assert!(capabilities.auth.offers("OAUTHBEARER"));
     }
 }

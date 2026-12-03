@@ -295,7 +295,10 @@ pub(crate) fn set_progress(
         else {
             return Ok(None);
         };
-        let state_text = state.map(encode).transpose()?.filter(|text| *text != row.state);
+        let state_text = state
+            .map(encode)
+            .transpose()?
+            .filter(|text| *text != row.state);
         let mut envelope_text = None;
         if let Some(phase) = phase {
             let mut envelope: EnvelopeRow = decode(&row.envelope)?;

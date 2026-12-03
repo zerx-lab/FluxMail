@@ -64,6 +64,8 @@ fn user(slot: SecretSlot) -> String {
         SecretSlot::Password(account) => account.to_string(),
         SecretSlot::OAuthRefresh(account) => format!("oauth-{account}"),
         SecretSlot::PrivateKey(key) => format!("key-{key}"),
+        SecretSlot::DkimKey(identity) => format!("dkim-{identity}"),
+        SecretSlot::ProxyPassword => "proxy".to_owned(),
     }
 }
 
@@ -132,7 +134,7 @@ fn open_system_store() -> keyring_core::Result<Arc<CredentialStore>> {
 
 #[cfg(test)]
 mod tests {
-    use fluxmail_proto::{AccountId, KeyId};
+    use fluxmail_proto::{AccountId, IdentityId, KeyId};
     use keyring_core::mock::Store as MockStore;
 
     use super::*;
@@ -182,6 +184,8 @@ mod tests {
         let password = SecretSlot::Password(account);
         let refresh = SecretSlot::OAuthRefresh(account);
         let private_key = SecretSlot::PrivateKey(KeyId::new(7));
+        let dkim = SecretSlot::DkimKey(IdentityId::new(7));
+        let proxy = SecretSlot::ProxyPassword;
         // Seed the existing username directly, as it was stored before slots.
         Entry::new_in_store(&keychain.store().unwrap(), SERVICE, "7")
             .unwrap()
@@ -189,10 +193,16 @@ mod tests {
             .unwrap();
         keychain.set(refresh, "refresh token").unwrap();
         keychain.set(private_key, "private key").unwrap();
+        keychain.set(dkim, "dkim key").unwrap();
+        keychain.set(proxy, "proxy password").unwrap();
 
         assert_eq!(
             keychain.get(password).unwrap().as_deref(),
             Some("old password")
+        );
+        assert_eq!(
+            keychain.get(proxy).unwrap().as_deref(),
+            Some("proxy password")
         );
         assert_eq!(
             keychain.get(refresh).unwrap().as_deref(),
@@ -202,6 +212,8 @@ mod tests {
             keychain.get(private_key).unwrap().as_deref(),
             Some("private key")
         );
+
+        assert_eq!(keychain.get(dkim).unwrap().as_deref(), Some("dkim key"));
 
         keychain.delete(refresh).unwrap();
         assert_eq!(keychain.get(refresh).unwrap(), None);

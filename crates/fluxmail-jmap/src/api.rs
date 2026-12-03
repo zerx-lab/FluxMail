@@ -23,6 +23,12 @@ pub(crate) fn protocol(message: impl Into<String>) -> RemoteError {
     RemoteError::new(RemoteErrorKind::Protocol, message)
 }
 
+/// The server lacks a capability the request needs: a [`RemoteErrorKind::Unsupported`]
+/// error.
+pub(crate) fn unsupported(message: impl Into<String>) -> RemoteError {
+    RemoteError::new(RemoteErrorKind::Unsupported, message)
+}
+
 /// Serde helper: a property the server may send as `null` where the type's
 /// default is meant (`created`, `destroyed`, `keywords`, …).
 pub(crate) fn nullable<'de, D, T>(deserializer: D) -> Result<T, D::Error>

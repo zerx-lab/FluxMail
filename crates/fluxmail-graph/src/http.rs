@@ -1,10 +1,12 @@
-//! HTTPS to Microsoft Graph: one `ureq` agent per session, the bearer token
-//! on every request, and Graph's failures mapped to [`RemoteError`]s.
+//! HTTPS to Microsoft Graph: one `ureq` agent per session on the shared
+//! network, the bearer token on every request, and Graph's failures mapped
+//! to [`RemoteError`]s.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use fluxmail_engine::{Interrupt, RemoteError, RemoteErrorKind};
+use fluxmail_engine::{Interrupt, RemoteError, RemoteErrorKind, parse_retry_after};
+use fluxmail_net::Network;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -69,6 +71,7 @@ pub(crate) struct Reply {
     pub(crate) status: u16,
     pub(crate) body: Vec<u8>,
     retry_after: Option<String>,
+    date: Option<String>,
 }
 
 impl Reply {
@@ -87,7 +90,18 @@ impl Reply {
 
     pub(crate) fn error(&self) -> RemoteError {
         let body = serde_json::from_slice::<Value>(&self.body).ok();
-        failure(self.status, self.retry_after.as_deref(), body.as_ref())
+        failure(self.status, self.retry_after(), body.as_ref())
+    }
+
+    /// The wait the `Retry-After` header asks for, counted from the
+    /// answer's own `Date` when it names a date.
+    pub(crate) fn retry_after(&self) -> Option<Duration> {
+        parse_retry_after(self.retry_after.as_deref()?, self.date.as_deref())
+    }
+
+    /// The answer's `Date` header, as sent.
+    pub(crate) fn date(&self) -> Option<&str> {
+        self.date.as_deref()
     }
 
     /// Graph's error code (`ErrorItemNotFound`), lowercased, when the body
@@ -109,15 +123,26 @@ pub(crate) fn protocol(message: impl Into<String>) -> RemoteError {
     RemoteError::new(RemoteErrorKind::Protocol, message)
 }
 
+/// A [`RemoteErrorKind::Unsupported`] error: Graph cannot do what was asked,
+/// however often it is asked.
+pub(crate) fn unsupported(message: impl Into<String>) -> RemoteError {
+    RemoteError::new(RemoteErrorKind::Unsupported, message)
+}
+
 /// Graph's error code in an error body, lowercased.
 pub(crate) fn error_code(body: &Value) -> Option<String> {
     Some(body.pointer("/error/code")?.as_str()?.to_ascii_lowercase())
 }
 
 /// The error a failed status means: 401 is a refused token, 429 and 5xx a
-/// server worth retrying later (with the wait Graph asks for), the rest a
-/// request Graph refused. `body` is Graph's error object, when it sent one.
-pub(crate) fn failure(status: u16, retry_after: Option<&str>, body: Option<&Value>) -> RemoteError {
+/// server worth retrying later (after the wait Graph asks for, when it does),
+/// the rest a request Graph refused. `body` is Graph's error object, when it
+/// sent one.
+pub(crate) fn failure(
+    status: u16,
+    retry_after: Option<Duration>,
+    body: Option<&Value>,
+) -> RemoteError {
     let code = body
         .and_then(|body| body.pointer("/error/code"))
         .and_then(Value::as_str);
@@ -130,14 +155,14 @@ pub(crate) fn failure(status: u16, retry_after: Option<&str>, body: Option<&Valu
         detail.push_str(part);
     }
 
-    match status {
+    let error = match status {
         401 => RemoteError::new(
             RemoteErrorKind::Rejected,
             format!("Graph rejected the access token (HTTP 401){detail}"),
         ),
         429 | 503 => {
-            let wait = match retry_after.and_then(|text| text.trim().parse::<u64>().ok()) {
-                Some(seconds) => format!("retry after {seconds} s"),
+            let wait = match retry_after {
+                Some(wait) => format!("retry after {} s", wait.as_secs()),
                 None => "retry later".to_owned(),
             };
             let what = if status == 429 {
@@ -155,6 +180,10 @@ pub(crate) fn failure(status: u16, retry_after: Option<&str>, body: Option<&Valu
             format!("Graph failed (HTTP {status}){detail}"),
         ),
         _ => protocol(format!("Graph answered HTTP {status}{detail}")),
+    };
+    match retry_after {
+        Some(wait) if error.kind == RemoteErrorKind::Unreachable => error.with_retry_after(wait),
+        _ => error,
     }
 }
 
@@ -179,9 +208,10 @@ pub(crate) struct Http {
 }
 
 impl Http {
-    /// `api`: the versioned root (`https://graph.microsoft.com/v1.0`).
-    /// `https_only` is off for loopback tests alone.
-    pub(crate) fn new(api: &str, token: &str, https_only: bool) -> Self {
+    /// A client whose connections run through `network`. `api`: the
+    /// versioned root (`https://graph.microsoft.com/v1.0`). `https_only` is
+    /// off for loopback tests alone.
+    pub(crate) fn new(network: &Network, api: &str, token: &str, https_only: bool) -> Self {
         let config = Agent::config_builder()
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .timeout_per_read(Some(IO_TIMEOUT))
@@ -189,8 +219,7 @@ impl Http {
             .https_only(https_only)
             // The token must never follow a redirect to another host.
             .max_redirects(0)
-            .http_status_as_error(false)
-            .build();
+            .http_status_as_error(false);
         let api = api.trim_end_matches('/').to_owned();
         let origin = api
             .find("://")
@@ -202,7 +231,7 @@ impl Http {
             .unwrap_or(&api)
             .to_owned();
         Self {
-            agent: Agent::new_with_config(config),
+            agent: fluxmail_net::http::agent(network, None, config),
             api,
             origin,
             authorization: format!("Bearer {token}"),
@@ -326,6 +355,11 @@ impl Http {
             .get("retry-after")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let date = response
+            .headers()
+            .get("date")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let body = response
             .body_mut()
             .with_config()
@@ -336,6 +370,7 @@ impl Http {
             status,
             body,
             retry_after,
+            date,
         })
     }
 }
@@ -343,6 +378,10 @@ impl Http {
 /// A request that never got an answer: the connection is gone (or was ended
 /// on purpose), except for what is wrong with the request itself.
 fn transport(error: ureq::Error) -> RemoteError {
+    // A certificate nobody vouches for, with the fingerprint that pins it.
+    if let Some(untrusted) = fluxmail_net::http::untrusted_certificate(&error) {
+        return RemoteError::new(RemoteErrorKind::UntrustedCertificate, untrusted.to_string());
+    }
     let kind = match error {
         ureq::Error::BodyExceedsLimit(_) | ureq::Error::BadUri(_) | ureq::Error::Http(_) => {
             RemoteErrorKind::Protocol
@@ -357,7 +396,12 @@ mod tests {
     use super::*;
 
     fn http() -> Http {
-        Http::new("https://graph.microsoft.com/v1.0/", "token", true)
+        Http::new(
+            &Network::new(),
+            "https://graph.microsoft.com/v1.0/",
+            "token",
+            true,
+        )
     }
 
     #[test]
@@ -404,14 +448,32 @@ mod tests {
         assert!(error.message.contains("ErrorItemNotFound: gone"));
 
         assert_eq!(failure(401, None, None).kind, RemoteErrorKind::Rejected);
-        let throttled = failure(429, Some("17"), None);
+        let throttled = failure(429, Some(Duration::from_secs(17)), None);
         assert_eq!(throttled.kind, RemoteErrorKind::Unreachable);
         assert!(throttled.message.contains("retry after 17 s"));
+        assert_eq!(throttled.retry_after, Some(Duration::from_secs(17)));
         assert!(failure(429, None, None).message.contains("retry later"));
+        assert_eq!(failure(429, None, None).retry_after, None);
         assert_eq!(
-            failure(503, Some("3"), None).kind,
+            failure(503, Some(Duration::from_secs(3)), None).kind,
             RemoteErrorKind::Unreachable
         );
         assert_eq!(failure(502, None, None).kind, RemoteErrorKind::Unreachable);
+    }
+
+    #[test]
+    fn a_retry_date_counts_from_the_date_the_answer_carries() {
+        let reply = |date: Option<&str>| Reply {
+            status: 429,
+            body: Vec::new(),
+            retry_after: Some("Sun, 06 Nov 1994 08:51:07 GMT".to_owned()),
+            date: date.map(str::to_owned),
+        };
+
+        let dated = reply(Some("Sun, 06 Nov 1994 08:49:37 GMT")).error();
+        assert_eq!(dated.retry_after, Some(Duration::from_secs(90)));
+        assert!(dated.message.contains("retry after 90 s"));
+        // Counting from this machine's clock instead would be a guess.
+        assert_eq!(reply(None).error().retry_after, None);
     }
 }

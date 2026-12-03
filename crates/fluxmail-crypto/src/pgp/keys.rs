@@ -3,8 +3,8 @@
 
 use std::io::Cursor;
 
-use fluxmail_engine::{CryptoError, KeyMaterial};
-use fluxmail_proto::CryptoScheme;
+use fluxmail_engine::{CryptoError, Generate, KeyMaterial};
+use fluxmail_proto::{CryptoScheme, KeyAlgorithm};
 use pgp::composed::{
     ArmorOptions, Deserializable, EncryptionCaps, KeyType, SecretKeyParamsBuilder,
     SignedKeyDetails, SignedPublicKey, SignedPublicSubKey, SignedSecretKey, SignedSecretSubKey,
@@ -13,7 +13,7 @@ use pgp::composed::{
 use pgp::crypto::ecc_curve::ECCCurve;
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
-use pgp::packet::{KeyFlags, Signature, SignatureType};
+use pgp::packet::{KeyFlags, Signature, SignatureType, Subpacket, SubpacketData};
 use pgp::ser::Serialize;
 use pgp::types::{
     CompressionAlgorithm, KeyDetails, Password, SignedUser, Tag, Timestamp, VerifyingKey,
@@ -533,7 +533,7 @@ pub(crate) fn import(
 }
 
 /// Removes the passphrase protection of every secret component.
-fn unlock(
+pub(crate) fn unlock(
     mut key: SignedSecretKey,
     passphrase: Option<&str>,
 ) -> Result<SignedSecretKey, CryptoError> {
@@ -624,40 +624,49 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-/// Generates a v4 key: Ed25519 to certify and sign, Curve25519 ECDH to
-/// encrypt. These are the "Ed25519/X25519" keys GnuPG, Sequoia, RNP and
-/// Autocrypt know; RFC 9580's native v6 algorithms are not yet read
-/// everywhere.
-pub(crate) fn generate(name: &str, address: &str, now: i64) -> Result<KeyMaterial, CryptoError> {
-    let address = address.trim();
-    let name = name.trim();
-    if !address.contains('@')
-        || address
-            .contains(|ch: char| ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>'))
-    {
-        return Err(CryptoError::Malformed(
-            "the address is not an email address".into(),
-        ));
-    }
-    if name.contains(|ch: char| ch.is_control() || matches!(ch, '<' | '>')) {
-        return Err(CryptoError::Malformed(
-            "the name contains control characters or angle brackets".into(),
-        ));
-    }
+/// Generates a v4 key: by default Ed25519 to certify and sign and
+/// Curve25519 ECDH to encrypt, the "Ed25519/X25519" keys GnuPG, Sequoia, RNP
+/// and Autocrypt know (RFC 9580's native v6 algorithms are not yet read
+/// everywhere); or RSA for both, as `request` asks.
+pub(crate) fn generate(request: &Generate<'_>, now: i64) -> Result<KeyMaterial, CryptoError> {
+    let (name, address) = crate::check_identity(request.name, request.address)?;
     let user_id = if name.is_empty() {
         format!("<{address}>")
     } else {
         format!("{name} <{address}>")
     };
     let created = timestamp(now)?;
+    let (primary_type, subkey_type) = match request.algorithm.unwrap_or(KeyAlgorithm::Curve25519) {
+        KeyAlgorithm::Curve25519 => (
+            KeyType::Ed25519Legacy,
+            KeyType::ECDH(ECCCurve::Curve25519Legacy),
+        ),
+        KeyAlgorithm::Rsa3072 => (KeyType::Rsa(3072), KeyType::Rsa(3072)),
+        KeyAlgorithm::Rsa4096 => (KeyType::Rsa(4096), KeyType::Rsa(4096)),
+        KeyAlgorithm::P256 | KeyAlgorithm::P384 | KeyAlgorithm::P521 => {
+            return Err(CryptoError::Unsupported(
+                "OpenPGP keys on NIST curves: choose Curve25519 or RSA".into(),
+            ));
+        }
+    };
+    let lifetime = request
+        .expires_in_days
+        .map(|days| {
+            days.checked_mul(86_400)
+                .filter(|seconds| *seconds > 0)
+                .ok_or_else(|| {
+                    CryptoError::Malformed("the expiry is zero or too far away for OpenPGP".into())
+                })
+        })
+        .transpose()?;
     let subkey = SubkeyParamsBuilder::default()
-        .key_type(KeyType::ECDH(ECCCurve::Curve25519Legacy))
+        .key_type(subkey_type)
         .can_encrypt(EncryptionCaps::Communication)
         .created_at(created)
         .build()
         .map_err(|error| CryptoError::Failed(error.to_string()))?;
     let params = SecretKeyParamsBuilder::default()
-        .key_type(KeyType::Ed25519Legacy)
+        .key_type(primary_type)
         .can_certify(true)
         .can_sign(true)
         .created_at(created)
@@ -689,14 +698,60 @@ pub(crate) fn generate(name: &str, address: &str, now: i64) -> Result<KeyMateria
         .subkey(subkey)
         .build()
         .map_err(|error| CryptoError::Failed(error.to_string()))?;
-    let secret = params
+    let mut secret = params
         .generate(rand::rngs::OsRng)
         .map_err(|error| CryptoError::Failed(error.to_string()))?;
+    if let Some(lifetime) = lifetime {
+        expire(&mut secret, lifetime)?;
+    }
     let public = secret.to_public_key();
     let armored = secret
         .to_armored_string(armor_options())
         .map_err(malformed)?;
     material(&public, Some(armored))
+}
+
+/// Gives the key a lifetime: the self-signatures that state the key's
+/// properties (the user id certifications and the subkey bindings) are made
+/// again with a `KeyExpirationTime`, which counts from the key's creation.
+fn expire(key: &mut SignedSecretKey, lifetime: u32) -> Result<(), CryptoError> {
+    let failed = |error: pgp::errors::Error| CryptoError::Failed(error.to_string());
+    let expiry = Subpacket::regular(SubpacketData::KeyExpirationTime(
+        pgp::types::Duration::from_secs(lifetime),
+    ))
+    .map_err(failed)?;
+    let primary = key.primary_key.clone();
+    let public = primary.public_key();
+    let password = Password::empty();
+    for user in &mut key.details.users {
+        for signature in &mut user.signatures {
+            let Some(config) = signature.config() else {
+                continue;
+            };
+            let mut config = config.clone();
+            config.hashed_subpackets.push(expiry.clone());
+            *signature = config
+                .sign_certification(&primary, &public, &password, Tag::UserId, &user.id)
+                .map_err(failed)?;
+        }
+    }
+    for subkey in &mut key.secret_subkeys {
+        let public_subkey = subkey.key.public_key();
+        for signature in &mut subkey.signatures {
+            if signature.typ() != Some(SignatureType::SubkeyBinding) {
+                continue;
+            }
+            let Some(config) = signature.config() else {
+                continue;
+            };
+            let mut config = config.clone();
+            config.hashed_subpackets.push(expiry.clone());
+            *signature = config
+                .sign_subkey_binding(&primary, &public, &password, &public_subkey)
+                .map_err(failed)?;
+        }
+    }
+    Ok(())
 }
 
 /// The armored form of a public key.

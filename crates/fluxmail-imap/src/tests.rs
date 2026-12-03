@@ -140,6 +140,11 @@ fn envelope_104() -> String {
     envelope(4, 104, "", "05-Mar-2024 08:30:00 -0500", 512, HEADER_104)
 }
 
+fn b64(text: &str) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(text)
+}
+
 fn flags(seen: bool, flagged: bool) -> MessageFlags {
     MessageFlags {
         seen,
@@ -321,6 +326,186 @@ mod logging_in {
         assert_eq!(error.kind, RemoteErrorKind::Unreachable);
         assert!(error.message.contains("Account busy"), "{error}");
         server.finish();
+    }
+
+    /// The exchange of RFC 7677 section 3 (user `user`, password `pencil`).
+    const SCRAM_NONCE: &str = "rOprNGfwEbeRWgbNEkqO";
+    const SCRAM_CLIENT_FIRST: &str = "n,,n=user,r=rOprNGfwEbeRWgbNEkqO";
+    const SCRAM_SERVER_FIRST: &str = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,\
+s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+    const SCRAM_CLIENT_FINAL: &str = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,\
+p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
+    const SCRAM_SERVER_FINAL: &str = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+
+    fn scram_credentials() -> Credentials<'static> {
+        Credentials::new("user", "pencil")
+            .unwrap()
+            .with_nonce(SCRAM_NONCE)
+    }
+
+    /// A SCRAM-SHA-256 login up to the server's final message `last`.
+    fn scram_steps(extensions: &str, last: &str) -> Vec<Step> {
+        vec![
+            capability(extensions),
+            expect("AUTHENTICATE SCRAM-SHA-256", "+ \r\n"),
+            expect(
+                &b64(SCRAM_CLIENT_FIRST),
+                &format!("+ {}\r\n", b64(SCRAM_SERVER_FIRST)),
+            ),
+            expect(&b64(SCRAM_CLIENT_FINAL), last),
+        ]
+    }
+
+    #[test]
+    fn scram_sha_256_is_preferred_and_the_servers_proof_is_checked() {
+        let mut steps = scram_steps(
+            "AUTH=PLAIN AUTH=SCRAM-SHA-256 UIDPLUS",
+            &format!("+ {}\r\n", b64(SCRAM_SERVER_FINAL)),
+        );
+        steps.push(expect("", "<TAG> OK Authenticated\r\n"));
+        steps.push(capability("UIDPLUS"));
+        let server = FakeServer::start(Transport::Plain, GREETING, steps);
+        drop(login::open(server.connect(), scram_credentials()).unwrap());
+        let seen = server.finish();
+        assert_eq!(seen[1], "AUTHENTICATE SCRAM-SHA-256");
+        // The password itself never went over the wire.
+        assert!(seen.iter().all(|line| !line.contains("pencil")));
+    }
+
+    #[test]
+    fn scram_sends_its_first_message_with_the_command_when_the_server_takes_it() {
+        let server = FakeServer::start(
+            Transport::Plain,
+            GREETING,
+            vec![
+                capability("AUTH=SCRAM-SHA-256 SASL-IR"),
+                expect(
+                    &format!("AUTHENTICATE SCRAM-SHA-256 {}", b64(SCRAM_CLIENT_FIRST)),
+                    &format!("+ {}\r\n", b64(SCRAM_SERVER_FIRST)),
+                ),
+                expect(
+                    &b64(SCRAM_CLIENT_FINAL),
+                    &format!("+ {}\r\n", b64(SCRAM_SERVER_FINAL)),
+                ),
+                expect("", "<TAG> OK Authenticated\r\n"),
+                capability(""),
+            ],
+        );
+        drop(login::open(server.connect(), scram_credentials()).unwrap());
+        server.finish();
+    }
+
+    #[test]
+    fn a_server_that_cannot_prove_the_password_is_refused() {
+        // The proof of another password.
+        let wrong = "v=7rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+        let server = FakeServer::start(
+            Transport::Plain,
+            GREETING,
+            scram_steps("AUTH=SCRAM-SHA-256", &format!("+ {}\r\n", b64(wrong))),
+        );
+        let error = login::open(server.connect(), scram_credentials())
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("prove"), "{error}");
+    }
+
+    #[test]
+    fn a_server_that_logs_in_without_proving_the_password_is_refused() {
+        let server = FakeServer::start(
+            Transport::Plain,
+            GREETING,
+            scram_steps("AUTH=SCRAM-SHA-256", "<TAG> OK Authenticated\r\n"),
+        );
+        let error = login::open(server.connect(), scram_credentials())
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("prove"), "{error}");
+    }
+
+    #[test]
+    fn cram_md5_answers_the_challenge_of_rfc_2195() {
+        let server = FakeServer::start(
+            Transport::Plain,
+            GREETING,
+            vec![
+                capability("AUTH=PLAIN AUTH=CRAM-MD5"),
+                expect(
+                    "AUTHENTICATE CRAM-MD5",
+                    &format!(
+                        "+ {}\r\n",
+                        b64("<1896.697170952@postoffice.reston.mci.net>")
+                    ),
+                ),
+                expect(
+                    &b64("tim b913a602c7eda7a495b4e6e7334d3890"),
+                    "<TAG> OK Authenticated\r\n",
+                ),
+                capability(""),
+            ],
+        );
+        // On a connection nothing protects, the challenge-response goes
+        // before PLAIN, which would show the password.
+        let credentials = Credentials::new("tim", "tanstaaftanstaaf").unwrap();
+        drop(login::open(server.connect(), credentials).unwrap());
+        server.finish();
+    }
+
+    #[test]
+    fn authenticate_login_answers_each_prompt() {
+        let server = FakeServer::start(
+            Transport::Plain,
+            GREETING,
+            vec![
+                capability("AUTH=LOGIN LOGINDISABLED"),
+                expect("AUTHENTICATE LOGIN", &format!("+ {}\r\n", b64("Username:"))),
+                expect(&b64(USERNAME), &format!("+ {}\r\n", b64("Password:"))),
+                expect(&b64(PASSWORD), "<TAG> OK Authenticated\r\n"),
+                capability(""),
+            ],
+        );
+        drop(session_of(&server));
+        server.finish();
+    }
+
+    #[test]
+    fn a_certificate_logs_in_with_external() {
+        for (extensions, steps) in [
+            (
+                "AUTH=EXTERNAL SASL-IR",
+                vec![expect(
+                    "AUTHENTICATE EXTERNAL =",
+                    "<TAG> OK Authenticated\r\n",
+                )],
+            ),
+            (
+                "AUTH=EXTERNAL",
+                vec![
+                    expect("AUTHENTICATE EXTERNAL", "+ \r\n"),
+                    expect("", "<TAG> OK Authenticated\r\n"),
+                ],
+            ),
+        ] {
+            let mut script = vec![capability(extensions)];
+            script.extend(steps);
+            script.push(capability(""));
+            let server = FakeServer::start(Transport::Plain, GREETING, script);
+            drop(login::open(server.connect(), Credentials::certificate()).unwrap());
+            server.finish();
+        }
+    }
+
+    #[test]
+    fn a_certificate_needs_a_server_that_offers_external() {
+        let server = FakeServer::start(Transport::Plain, GREETING, vec![capability("AUTH=PLAIN")]);
+        let error = login::open(server.connect(), Credentials::certificate())
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("EXTERNAL"), "{error}");
+        assert_eq!(server.finish(), ["CAPABILITY"]);
     }
 
     #[test]
@@ -1725,12 +1910,15 @@ mod connecting {
     use std::net::TcpListener;
     use std::sync::mpsc;
 
-    use fluxmail_engine::{Connector, Credential, Login};
+    use fluxmail_engine::{ClientCertificate, Connector, Credential, Login};
+    use fluxmail_net::{Network, NetworkConfig, Pin};
     use fluxmail_proto::{Endpoint, Security};
 
     use super::*;
     use crate::ImapConnector;
-    use crate::fake::self_signed;
+    use crate::fake::{
+        client_identity, self_signed, self_signed_server, self_signed_server_asking_for,
+    };
 
     fn endpoint(host: &str, port: u16, security: Security) -> Endpoint {
         Endpoint {
@@ -1763,7 +1951,7 @@ mod connecting {
 
     #[test]
     fn tls_from_the_first_byte_then_login_and_commands() {
-        let (roots, config) = self_signed("localhost");
+        let (network, config) = self_signed("localhost");
         let mut steps = plain_login();
         steps.push(expect(
             "LIST \"\" \"*\"",
@@ -1773,7 +1961,7 @@ mod connecting {
         steps.push(logout());
         let server = FakeServer::start(Transport::ImplicitTls(config), GREETING, steps);
 
-        let connector = ImapConnector::with_roots(roots);
+        let connector = ImapConnector::new(network);
         let mut session = connector
             .connect(
                 &endpoint("localhost", server.port(), Security::Tls),
@@ -1788,7 +1976,7 @@ mod connecting {
 
     #[test]
     fn starttls_encrypts_before_the_login_is_sent() {
-        let (roots, config) = self_signed("localhost");
+        let (network, config) = self_signed("localhost");
         let mut steps = vec![
             expect("STARTTLS", "<TAG> OK Begin TLS negotiation now\r\n"),
             Step::Upgrade,
@@ -1797,7 +1985,7 @@ mod connecting {
         steps.push(logout());
         let server = FakeServer::start(Transport::StartTls(config), GREETING, steps);
 
-        let connector = ImapConnector::with_roots(roots);
+        let connector = ImapConnector::new(network);
         let mut session = connector
             .connect(
                 &endpoint("localhost", server.port(), Security::StartTls),
@@ -1817,7 +2005,7 @@ mod connecting {
     #[test]
     fn interrupting_reaches_the_socket_under_tls_too() {
         for starttls in [false, true] {
-            let (roots, config) = self_signed("localhost");
+            let (network, config) = self_signed("localhost");
             let mut steps = Vec::new();
             if starttls {
                 steps.push(expect("STARTTLS", "<TAG> OK Begin TLS negotiation now\r\n"));
@@ -1837,7 +2025,7 @@ mod connecting {
             };
             let server = FakeServer::start(transport, GREETING, steps);
 
-            let connector = ImapConnector::with_roots(roots);
+            let connector = ImapConnector::new(network);
             let mut session = connector
                 .connect(
                     &endpoint("localhost", server.port(), security),
@@ -1870,7 +2058,7 @@ mod connecting {
             )],
         );
         let error = connect_error(
-            &ImapConnector::new(),
+            &ImapConnector::new(Network::new()),
             &endpoint("127.0.0.1", server.port(), Security::StartTls),
         );
         assert_eq!(error.kind, RemoteErrorKind::Protocol);
@@ -1890,7 +2078,7 @@ mod connecting {
             )],
         );
         let error = connect_error(
-            &ImapConnector::new(),
+            &ImapConnector::new(Network::new()),
             &endpoint("127.0.0.1", server.port(), Security::StartTls),
         );
         assert_eq!(error.kind, RemoteErrorKind::Protocol);
@@ -1901,28 +2089,196 @@ mod connecting {
         assert_eq!(server.finish(), ["STARTTLS"]);
     }
 
-    #[test]
-    fn a_certificate_nobody_vouches_for_is_unreachable() {
-        let (_roots, config) = self_signed("localhost");
-        let server = FakeServer::start(Transport::ImplicitTls(config), GREETING, vec![]);
-        let error = connect_error(
-            &ImapConnector::new(),
-            &endpoint("localhost", server.port(), Security::Tls),
-        );
-        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
-        assert!(error.message.contains("certificate"), "{error}");
+    /// A network that trusts exactly this certificate, for `host:port`.
+    fn pinned(host: &str, port: u16, der: &[u8]) -> Network {
+        let network = Network::new();
+        network.configure(NetworkConfig {
+            pins: vec![Pin {
+                host: host.to_owned(),
+                port,
+                sha256: fluxmail_net::sha256(der),
+            }],
+            ..NetworkConfig::default()
+        });
+        network
     }
 
     #[test]
-    fn a_certificate_for_another_name_is_unreachable() {
-        let (roots, config) = self_signed("localhost");
+    fn a_certificate_nobody_vouches_for_is_refused_with_its_fingerprint() {
+        let (der, config) = self_signed_server("localhost");
         let server = FakeServer::start(Transport::ImplicitTls(config), GREETING, vec![]);
         let error = connect_error(
-            &ImapConnector::with_roots(roots),
+            &ImapConnector::new(Network::new()),
+            &endpoint("localhost", server.port(), Security::Tls),
+        );
+        assert_eq!(error.kind, RemoteErrorKind::UntrustedCertificate);
+        let fingerprint = fluxmail_net::hex(&fluxmail_net::sha256(&der));
+        assert!(error.message.contains(&fingerprint), "{error}");
+    }
+
+    #[test]
+    fn a_pinned_certificate_is_accepted_whatever_name_it_carries() {
+        let (der, config) = self_signed_server("localhost");
+        let server = FakeServer::start(Transport::ImplicitTls(config), GREETING, plain_login());
+        // The certificate is for `localhost`; the connection goes to the
+        // address, which the pin vouches for all the same.
+        let connector = ImapConnector::new(pinned("127.0.0.1", server.port(), &der));
+        let session = connector
+            .connect(
+                &endpoint("127.0.0.1", server.port(), Security::Tls),
+                &login(USERNAME, PASSWORD),
+            )
+            .unwrap();
+        drop(session);
+        server.finish();
+    }
+
+    #[test]
+    fn a_pin_is_for_one_port_and_one_certificate() {
+        let (der, config) = self_signed_server("localhost");
+        let (_other, other_config) = self_signed_server("localhost");
+        let pinned_server = FakeServer::start(Transport::ImplicitTls(config), GREETING, vec![]);
+        let other_server =
+            FakeServer::start(Transport::ImplicitTls(other_config), GREETING, vec![]);
+        // Pinned for one server's port, not the other's.
+        let network = pinned("localhost", pinned_server.port(), &der);
+        let error = connect_error(
+            &ImapConnector::new(network),
+            &endpoint("localhost", other_server.port(), Security::Tls),
+        );
+        assert_eq!(error.kind, RemoteErrorKind::UntrustedCertificate);
+    }
+
+    #[test]
+    fn a_certificate_for_another_name_is_refused() {
+        let (network, config) = self_signed("localhost");
+        let server = FakeServer::start(Transport::ImplicitTls(config), GREETING, vec![]);
+        let error = connect_error(
+            &ImapConnector::new(network),
             &endpoint("127.0.0.1", server.port(), Security::Tls),
         );
+        assert_eq!(error.kind, RemoteErrorKind::UntrustedCertificate);
+        assert!(error.message.contains("SHA-256"), "{error}");
+    }
+
+    #[test]
+    fn plain_text_logs_in_with_what_the_server_offers_and_never_with_a_token() {
+        let server = FakeServer::start(
+            Transport::Plain,
+            GREETING,
+            vec![
+                capability("AUTH=PLAIN AUTH=CRAM-MD5"),
+                expect(
+                    "AUTHENTICATE CRAM-MD5",
+                    &format!(
+                        "+ {}\r\n",
+                        b64("<1896.697170952@postoffice.reston.mci.net>")
+                    ),
+                ),
+                expect(
+                    &b64("tim b913a602c7eda7a495b4e6e7334d3890"),
+                    "<TAG> OK Authenticated\r\n",
+                ),
+                capability(""),
+                logout(),
+            ],
+        );
+        let connector = ImapConnector::new(Network::new());
+        let mut session = connector
+            .connect(
+                &endpoint("127.0.0.1", server.port(), Security::Plain),
+                &login("tim", "tanstaaftanstaaf"),
+            )
+            .unwrap();
+        session.logout();
+        drop(session);
+        server.finish();
+
+        for credential in [
+            Credential::Bearer("ya29.token"),
+            Credential::ClientCertificate(ClientCertificate {
+                certificates: b"",
+                private_key: "",
+            }),
+        ] {
+            // Refused before a connection is made: port 1 has no listener.
+            let error = ImapConnector::new(Network::new())
+                .connect(
+                    &endpoint("127.0.0.1", 1, Security::Plain),
+                    &Login {
+                        username: USERNAME,
+                        credential,
+                    },
+                )
+                .err()
+                .unwrap();
+            assert_eq!(error.kind, RemoteErrorKind::Unsupported, "{error}");
+        }
+    }
+
+    #[test]
+    fn under_tls_plain_goes_before_the_weakest_mechanism() {
+        let (network, config) = self_signed("localhost");
+        let server = FakeServer::start(
+            Transport::ImplicitTls(config),
+            GREETING,
+            vec![
+                capability("AUTH=CRAM-MD5 AUTH=PLAIN"),
+                expect("AUTHENTICATE PLAIN", "+ \r\n"),
+                expect(PLAIN_RESPONSE, "<TAG> OK Authenticated\r\n"),
+                capability(""),
+            ],
+        );
+        let connector = ImapConnector::new(network);
+        drop(
+            connector
+                .connect(
+                    &endpoint("localhost", server.port(), Security::Tls),
+                    &login(USERNAME, PASSWORD),
+                )
+                .unwrap(),
+        );
+        server.finish();
+    }
+
+    #[test]
+    fn a_client_certificate_is_presented_and_named_by_external() {
+        let (client_der, client_key) = client_identity();
+        let (der, config) = self_signed_server_asking_for("localhost", &client_der);
+        let server = FakeServer::start(
+            Transport::ImplicitTls(config),
+            GREETING,
+            vec![
+                capability("AUTH=EXTERNAL SASL-IR"),
+                expect("AUTHENTICATE EXTERNAL =", "<TAG> OK Authenticated\r\n"),
+                capability(""),
+            ],
+        );
+        let connector = ImapConnector::new(pinned("localhost", server.port(), &der));
+        let session = connector
+            .connect(
+                &endpoint("localhost", server.port(), Security::Tls),
+                &Login {
+                    username: "",
+                    credential: Credential::ClientCertificate(ClientCertificate {
+                        certificates: &client_der,
+                        private_key: &client_key,
+                    }),
+                },
+            )
+            .unwrap();
+        drop(session);
+        server.finish();
+
+        // Without one the server ends the handshake.
+        let (der, config) = self_signed_server_asking_for("localhost", &client_der);
+        let server = FakeServer::start(Transport::ImplicitTls(config), GREETING, vec![]);
+        let connector = ImapConnector::new(pinned("localhost", server.port(), &der));
+        let error = connect_error(
+            &connector,
+            &endpoint("localhost", server.port(), Security::Tls),
+        );
         assert_eq!(error.kind, RemoteErrorKind::Unreachable);
-        assert!(error.message.contains("certificate"), "{error}");
     }
 
     #[test]
@@ -1933,7 +2289,7 @@ mod connecting {
         };
         for security in [Security::Tls, Security::StartTls] {
             let error = connect_error(
-                &ImapConnector::new(),
+                &ImapConnector::new(Network::new()),
                 &endpoint("127.0.0.1", port, security),
             );
             assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{error}");
@@ -1945,8 +2301,8 @@ mod connecting {
         // Connections complete in the kernel's backlog; nobody accepts them.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let connector =
-            ImapConnector::new().with_timeouts(Duration::from_secs(5), Duration::from_millis(300));
+        let connector = ImapConnector::new(Network::new())
+            .with_timeouts(Duration::from_secs(5), Duration::from_millis(300));
         for security in [Security::Tls, Security::StartTls] {
             let error = connect_error(&connector, &endpoint("127.0.0.1", port, security));
             assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{error}");
@@ -1956,7 +2312,7 @@ mod connecting {
 
     #[test]
     fn credentials_that_cannot_be_sent_are_rejected_before_connecting() {
-        let error = ImapConnector::new()
+        let error = ImapConnector::new(Network::new())
             .connect(
                 &endpoint("127.0.0.1", 1, Security::Tls),
                 &login("alice", "pw\r\nA1 LOGOUT"),

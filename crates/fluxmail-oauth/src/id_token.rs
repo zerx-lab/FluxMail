@@ -29,7 +29,7 @@ pub(crate) fn email(id_token: &str) -> Option<String> {
 }
 
 /// Something with a local part and a domain around one `@`.
-fn is_address(text: &str) -> bool {
+pub(crate) fn is_address(text: &str) -> bool {
     text.split_once('@')
         .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty())
 }

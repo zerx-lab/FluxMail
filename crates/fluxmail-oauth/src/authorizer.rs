@@ -1,22 +1,28 @@
 //! [`OAuthAuthorizer`]: the authorization code flow with PKCE and a loopback
-//! redirect (RFC 6749 section 4.1, RFC 7636, RFC 8252), and refresh tokens.
+//! or app-claimed redirect (RFC 6749 section 4.1, RFC 7636, RFC 8252), the
+//! device authorization grant (RFC 8628), and refresh tokens.
 
 use std::fmt;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
 
 use fluxmail_engine::{
-    AuthError, AuthErrorKind, Authorizer, Clock, Grant, Interrupt, PendingGrant, Refreshed, Token,
-    TokenPurpose,
+    AuthError, AuthErrorKind, Authorizer, Clock, Grant, Interrupt, PendingDevice, PendingGrant,
+    Refreshed, Token, TokenPurpose,
 };
+use fluxmail_net::Network;
 use fluxmail_proto::OAuthProvider;
 
+use crate::device::Device;
 use crate::error::{from_provider, invalid};
 use crate::http::{Http, Reply};
-use crate::loopback::{Arrival, Loopback};
+use crate::loopback::{self, Arrival, Bind, Loopback};
 use crate::pkce::{Pkce, random_state};
 use crate::provider::{self, Spec};
-use crate::{id_token, redirect};
+use crate::revoke::Request;
+use crate::{id_token, identity, redirect};
 
 /// The app's registration with one provider, made in the provider's
 /// developer console.
@@ -27,6 +33,26 @@ pub struct ClientConfig {
     /// (which cannot keep it secret) and want it with every token request.
     /// Microsoft's public clients have none.
     pub client_secret: Option<String>,
+    /// The redirect address the registration has on record.
+    pub redirect: Redirect,
+}
+
+/// Where a provider sends the browser back to once the person has decided.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Redirect {
+    /// A listener of the app's own on a free port of the loopback interface
+    /// (RFC 8252 section 7.3). The providers' installed-app registrations
+    /// accept any port.
+    #[default]
+    Loopback,
+    /// A loopback listener on exactly this port, for a provider that matches
+    /// the whole registered address, port included (Yandex).
+    LoopbackPort(NonZeroU16),
+    /// An address the registration names and the host app catches itself: a
+    /// private-use scheme or a claimed `https` address (RFC 8252 sections 7.1
+    /// and 7.2). There is no listener: the host passes what it caught to
+    /// [`PendingGrant::complete`].
+    Uri(String),
 }
 
 impl fmt::Debug for ClientConfig {
@@ -37,6 +63,7 @@ impl fmt::Debug for ClientConfig {
                 "client_secret",
                 &self.client_secret.as_ref().map(|_| "<redacted>"),
             )
+            .field("redirect", &self.redirect)
             .finish()
     }
 }
@@ -53,46 +80,79 @@ pub struct OAuthClients {
     /// `consumers`, a tenant id or a verified domain.
     pub microsoft_tenant: Option<String>,
     pub yahoo: Option<ClientConfig>,
+    /// AOL has its own developer console: a registration of its own, not
+    /// Yahoo's.
+    pub aol: Option<ClientConfig>,
+    pub yandex: Option<ClientConfig>,
+    pub fastmail: Option<ClientConfig>,
 }
 
-/// An [`Authorizer`] speaking to Google, Microsoft and Yahoo over HTTPS.
+/// An [`Authorizer`] speaking to Google, Microsoft, Yahoo, AOL, Yandex and
+/// Fastmail over HTTPS.
 pub struct OAuthAuthorizer {
     clients: OAuthClients,
     clock: Arc<dyn Clock>,
     http: Http,
-    /// Where token requests go instead of the provider's endpoint.
+    /// How the redirect listener's socket is bound.
+    bind: Bind,
+    /// The fake server of a test, standing in for every endpoint of every
+    /// provider.
     #[cfg(test)]
-    token_url: Option<String>,
+    fake: Option<String>,
+    /// Where device authorization requests go instead of the provider's endpoint.
+    #[cfg(test)]
+    device_url: Option<String>,
 }
 
 impl OAuthAuthorizer {
     /// An authorizer for `clients`. `clock` dates the access tokens: the
     /// expiry of a [`Token`] is `clock.now()` plus the lifetime the provider
-    /// grants.
-    pub fn new(clients: OAuthClients, clock: Arc<dyn Clock>) -> Self {
+    /// grants. Token requests go through `network`; the loopback listener
+    /// that receives the browser's redirect does not.
+    pub fn new(clients: OAuthClients, network: &Network, clock: Arc<dyn Clock>) -> Self {
         Self {
             clients,
             clock,
-            http: Http::new(true),
+            http: Http::new(network, true),
+            bind: loopback::bind,
             #[cfg(test)]
-            token_url: None,
+            fake: None,
+            #[cfg(test)]
+            device_url: None,
         }
     }
 
-    /// An authorizer whose token requests go to a plain-http `token_url`
-    /// (a fake server on loopback) whichever provider they are for.
+    /// An authorizer whose requests all go to the plain-http `server` (a
+    /// fake on loopback, as `http://host:port`) whichever provider they are
+    /// for: `/token`, `/revoke` and `/identity`.
     #[cfg(test)]
-    pub(crate) fn with_token_url(
+    pub(crate) fn with_fake_server(
         clients: OAuthClients,
         clock: Arc<dyn Clock>,
-        token_url: String,
+        server: String,
     ) -> Self {
         Self {
             clients,
             clock,
-            http: Http::new(false),
-            token_url: Some(token_url),
+            http: Http::new(&Network::new(), false),
+            bind: loopback::bind,
+            fake: Some(server),
+            device_url: None,
         }
+    }
+
+    /// Sends device authorization requests to a plain-http `device_url`.
+    #[cfg(test)]
+    pub(crate) fn with_device_url(mut self, device_url: String) -> Self {
+        self.device_url = Some(device_url);
+        self
+    }
+
+    /// Binds the redirect listener with `bind`.
+    #[cfg(test)]
+    pub(crate) fn with_bind(mut self, bind: Bind) -> Self {
+        self.bind = bind;
+        self
     }
 
     fn client(&self, provider: OAuthProvider) -> Result<&ClientConfig, AuthError> {
@@ -100,6 +160,9 @@ impl OAuthAuthorizer {
             OAuthProvider::Google => &self.clients.google,
             OAuthProvider::Microsoft => &self.clients.microsoft,
             OAuthProvider::Yahoo => &self.clients.yahoo,
+            OAuthProvider::Aol => &self.clients.aol,
+            OAuthProvider::Yandex => &self.clients.yandex,
+            OAuthProvider::Fastmail => &self.clients.fastmail,
         };
         client
             .as_ref()
@@ -112,27 +175,70 @@ impl OAuthAuthorizer {
             })
     }
 
-    fn spec(&self, provider: OAuthProvider, purpose: TokenPurpose) -> Result<Spec, AuthError> {
-        let tenant = self
-            .clients
+    /// The Microsoft Entra tenant to sign in against.
+    fn tenant(&self) -> &str {
+        self.clients
             .microsoft_tenant
             .as_deref()
             .map(str::trim)
             .filter(|tenant| !tenant.is_empty())
-            .unwrap_or("common");
-        let spec = provider::spec(provider, purpose, tenant)?;
-        let token_url = self.token_url(spec.token_url);
-        Ok(Spec { token_url, ..spec })
+            .unwrap_or("common")
     }
 
-    /// The token endpoint to use, given the provider's own.
+    fn spec(&self, provider: OAuthProvider, purpose: TokenPurpose) -> Result<Spec, AuthError> {
+        let spec = provider::spec(provider, purpose, self.tenant())?;
+        #[cfg(test)]
+        let spec = self.redirect_to_fake(spec);
+        Ok(spec)
+    }
+
+    /// What catches the redirect, and the address the provider is told to
+    /// send the browser to.
+    fn catch_redirect(
+        &self,
+        provider: OAuthProvider,
+        client: &ClientConfig,
+        spec: &Spec,
+        state: &str,
+    ) -> Result<(Loopback, String), AuthError> {
+        let port = match &client.redirect {
+            Redirect::Uri(uri) => {
+                return Ok((
+                    Loopback::detached(),
+                    registered_uri(provider, uri)?.to_owned(),
+                ));
+            }
+            Redirect::Loopback => None,
+            Redirect::LoopbackPort(port) => Some(*port),
+        };
+        let (loopback, listening) = Loopback::start(state.to_owned(), port, self.bind)?;
+        let host = redirect_host(spec.redirect_host, listening);
+        Ok((loopback, format!("http://{host}:{}/", listening.port())))
+    }
+
+    /// Points the endpoints of `spec` at the fake server of a test.
     #[cfg(test)]
-    fn token_url(&self, provider_url: String) -> String {
-        self.token_url.clone().unwrap_or(provider_url)
+    fn redirect_to_fake(&self, mut spec: Spec) -> Spec {
+        if let Some(server) = &self.fake {
+            spec.token_url = format!("{server}/token");
+            if let Some(revocation) = &mut spec.revocation {
+                revocation.url = format!("{server}/revoke");
+            }
+            if let Some(url) = spec.identity.url_mut() {
+                *url = format!("{server}/identity");
+            }
+        }
+        spec
+    }
+
+    /// The device authorization endpoint to use, given the provider's own.
+    #[cfg(test)]
+    fn device_url(&self, provider_url: String) -> String {
+        self.device_url.clone().unwrap_or(provider_url)
     }
 
     #[cfg(not(test))]
-    fn token_url(&self, provider_url: String) -> String {
+    fn device_url(&self, provider_url: String) -> String {
         provider_url
     }
 }
@@ -148,8 +254,13 @@ impl Authorizer for OAuthAuthorizer {
         let spec = self.spec(provider, purpose)?;
         let pkce = Pkce::generate()?;
         let state = random_state()?;
-        let loopback = Loopback::start(state.clone())?;
-        let redirect_uri = format!("http://{}:{}/", spec.redirect_host, loopback.port());
+        let device = if spec.device_tokens {
+            Some(random_state()?)
+        } else {
+            None
+        };
+        let hint = login_hint.map(str::trim).filter(|hint| !hint.is_empty());
+        let (loopback, redirect_uri) = self.catch_redirect(provider, &client, &spec, &state)?;
         let url = {
             let mut params = vec![
                 ("response_type", "code"),
@@ -161,7 +272,11 @@ impl Authorizer for OAuthAuthorizer {
                 ("code_challenge_method", "S256"),
             ];
             params.extend(spec.authorize_params.iter().copied());
-            if let Some(hint) = login_hint.map(str::trim).filter(|hint| !hint.is_empty()) {
+            if let Some(device) = &device {
+                params.push(("device_id", device.as_str()));
+                params.push(("device_name", provider::DEVICE_NAME));
+            }
+            if let Some(hint) = hint {
                 params.push(("login_hint", hint));
             }
             redirect::with_query(&spec.authorize_url, &params)
@@ -174,6 +289,8 @@ impl Authorizer for OAuthAuthorizer {
             verifier: pkce.verifier,
             client,
             spec,
+            device,
+            hint: hint.map(str::to_owned),
             http: self.http.clone(),
             clock: Arc::clone(&self.clock),
             loopback,
@@ -200,10 +317,12 @@ impl Authorizer for OAuthAuthorizer {
         if let Some(redirect_uri) = spec.refresh_redirect {
             form.push(("redirect_uri", redirect_uri));
         }
+        let name = provider::name(provider);
         let reply = self
             .http
             .token(&spec.token_url, &form)
-            .map_err(|error| from_provider(provider::name(provider), error))?;
+            .map_err(|error| from_provider(name, error))?;
+        check_scope(&spec, &reply).map_err(|error| from_provider(name, error))?;
         // Providers that do not rotate omit the refresh token, or repeat it.
         let rotated = reply
             .refresh_token
@@ -213,10 +332,63 @@ impl Authorizer for OAuthAuthorizer {
             refresh_token: rotated,
         })
     }
+
+    fn begin_device(
+        &self,
+        provider: OAuthProvider,
+        purpose: TokenPurpose,
+    ) -> Result<Box<dyn PendingDevice>, AuthError> {
+        let name = provider::name(provider);
+        let Some(device_url) = provider::device_url(provider, self.tenant()) else {
+            return Err(AuthError::new(
+                AuthErrorKind::Unsupported,
+                format!("{name} offers no device code sign-in for mail"),
+            ));
+        };
+        let client = self.client(provider)?;
+        let spec = self.spec(provider, purpose)?;
+        let mut form = vec![("scope", spec.scope)];
+        add_client(&mut form, client);
+        let issued = self
+            .http
+            .device_authorization(&self.device_url(device_url), &form)
+            .map_err(|error| from_provider(name, error))?;
+        Ok(Box::new(Device::new(
+            name,
+            issued,
+            spec.token_url,
+            client.clone(),
+            self.http.clone(),
+            Arc::clone(&self.clock),
+        )))
+    }
+
+    fn revoke(&self, provider: OAuthProvider, refresh_token: &str) -> Result<(), AuthError> {
+        let spec = self.spec(provider, TokenPurpose::Mail)?;
+        let Some(revocation) = &spec.revocation else {
+            return Ok(());
+        };
+        let client = self.client(provider)?;
+        // Yandex takes the access token, and revokes the refresh token issued
+        // with it. Only the refresh token is kept, so trade it for one.
+        let access_token;
+        let token = if revocation.request == Request::AccessToken {
+            access_token = self
+                .refresh(provider, TokenPurpose::Mail, refresh_token)?
+                .token
+                .access_token;
+            access_token.as_str()
+        } else {
+            refresh_token
+        };
+        self.http
+            .revoke(&revocation.url, &revocation.form(token, client))
+            .map_err(|error| from_provider(provider::name(provider), error))
+    }
 }
 
-/// A sign-in under way: the loopback listener is up and the person has the
-/// address to open.
+/// A sign-in under way: what catches the redirect is ready (a listener, or
+/// the host app) and the person has the address to open.
 struct Pending {
     provider: OAuthProvider,
     url: String,
@@ -231,6 +403,11 @@ struct Pending {
     http: Http,
     clock: Arc<dyn Clock>,
     loopback: Loopback,
+    /// The device id sent with the sign-in, for providers that tie a token
+    /// to a device.
+    device: Option<String>,
+    /// The address the person said they sign in with.
+    hint: Option<String>,
     /// The redirect was received: there is no more to wait for.
     finished: bool,
 }
@@ -264,12 +441,27 @@ impl Pending {
         if self.spec.token_scope {
             form.push(("scope", self.spec.scope));
         }
+        if let Some(device) = &self.device {
+            form.push(("device_id", device.as_str()));
+            form.push(("device_name", provider::DEVICE_NAME));
+        }
         let name = provider::name(self.provider);
         let reply = self
             .http
             .token(&self.spec.token_url, &form)
             .map_err(|error| from_provider(name, error))?;
-        grant(self.clock.as_ref(), reply).map_err(|error| from_provider(name, error))
+        check_scope(&self.spec, &reply).map_err(|error| from_provider(name, error))?;
+        let email = match reply.id_token.as_deref().and_then(id_token::email) {
+            Some(email) => Some(email),
+            None => identity::lookup(
+                &self.http,
+                &self.spec.identity,
+                &reply.access_token,
+                self.hint.as_deref(),
+            )
+            .map_err(|error| from_provider(name, error))?,
+        };
+        grant(self.clock.as_ref(), reply, email).map_err(|error| from_provider(name, error))
     }
 }
 
@@ -322,13 +514,71 @@ fn cancelled() -> AuthError {
     AuthError::new(AuthErrorKind::Denied, "the sign-in was cancelled")
 }
 
+/// The host of the loopback redirect address. A provider that has the IPv4
+/// loopback literal on record is given the IPv6 one when the listener ended
+/// up on IPv6 (Google accepts both, RFC 8252 section 7.3); a name such as
+/// `localhost` stays as the provider has it, and the browser resolves it to
+/// whichever interface listens.
+fn redirect_host(registered: &'static str, listening: SocketAddr) -> &'static str {
+    if listening.is_ipv6() && registered.parse::<Ipv4Addr>().is_ok() {
+        "[::1]"
+    } else {
+        registered
+    }
+}
+
+/// The redirect address a registration declares, checked: a private-use
+/// scheme (RFC 8252 section 7.1) or `https` (section 7.2). Plain `http` is
+/// for the loopback listener alone, which a registration asks for with a
+/// port.
+fn registered_uri(provider: OAuthProvider, uri: &str) -> Result<&str, AuthError> {
+    let uri = uri.trim();
+    let scheme = uri.split_once(':').map(|(scheme, _)| scheme);
+    let named = scheme.is_some_and(|scheme| {
+        let mut chars = scheme.chars();
+        chars
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            && !scheme.eq_ignore_ascii_case("http")
+    });
+    if named && !uri.contains('#') && !uri.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        Ok(uri)
+    } else {
+        Err(AuthError::new(
+            AuthErrorKind::NotConfigured,
+            format!(
+                "the redirect address registered for {} is not a private-use scheme or https address",
+                provider::name(provider)
+            ),
+        ))
+    }
+}
+
 /// Adds the client's identity to a token request (RFC 6749 section 2.3.1,
 /// in the request body, which every provider here accepts).
-fn add_client<'a>(form: &mut Vec<(&'a str, &'a str)>, client: &'a ClientConfig) {
+pub(crate) fn add_client<'a>(form: &mut Vec<(&'a str, &'a str)>, client: &'a ClientConfig) {
     form.push(("client_id", client.client_id.as_str()));
     if let Some(secret) = &client.client_secret {
         form.push(("client_secret", secret.as_str()));
     }
+}
+
+/// Fails when the provider lists the scopes of a grant and one the app needs
+/// is not among them: the grant predates the scope, or the person trimmed
+/// it. Only a new sign-in can add it, so the account has to sign in again.
+fn check_scope(spec: &Spec, reply: &Reply) -> Result<(), AuthError> {
+    let Some(missing) = reply
+        .scope
+        .as_deref()
+        .and_then(|granted| spec.missing_scope(granted))
+    else {
+        return Ok(());
+    };
+    Err(AuthError::new(
+        AuthErrorKind::Denied,
+        format!("the grant lacks the permission {missing}: sign in again and allow it"),
+    ))
 }
 
 /// An access token that lives `lifetime` seconds from now.
@@ -341,13 +591,17 @@ fn token_of(clock: &dyn Clock, access_token: String, lifetime: i64) -> Token {
 
 /// What the first token request yields. A grant without a refresh token
 /// cannot keep the account signed in: the provider withheld offline access.
-fn grant(clock: &dyn Clock, reply: Reply) -> Result<Grant, AuthError> {
+pub(crate) fn grant(
+    clock: &dyn Clock,
+    reply: Reply,
+    email: Option<String>,
+) -> Result<Grant, AuthError> {
     let refresh_token = reply.refresh_token.ok_or_else(|| {
         invalid("the provider issued no refresh token (offline access was not granted)")
     })?;
     Ok(Grant {
         refresh_token,
         token: token_of(clock, reply.access_token, reply.lifetime),
-        email: reply.id_token.as_deref().and_then(id_token::email),
+        email,
     })
 }

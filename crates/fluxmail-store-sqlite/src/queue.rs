@@ -22,6 +22,7 @@ fn convert(row: queued_op::Model) -> Result<QueuedOp, StorageError> {
         queued_at: row.queued_at,
         attempts: row.attempts,
         failure: row.failure,
+        discarded: row.discarded,
     })
 }
 
@@ -46,6 +47,7 @@ pub(crate) fn enqueue(
             queued_at: Set(queued_at),
             attempts: Set(0),
             failure: Set(None),
+            discarded: Set(false),
             ..Default::default()
         }
         .insert(txn)
@@ -99,4 +101,13 @@ pub(crate) fn finish(db: &impl ConnectionTrait, id: OpId) -> Result<bool, Storag
         .exec(db)
         .map_err(backend)?;
     Ok(deleted.rows_affected > 0)
+}
+
+pub(crate) fn discard(db: &impl ConnectionTrait, id: OpId) -> Result<bool, StorageError> {
+    let changed = exec(
+        db,
+        "UPDATE queued_ops SET discarded = 1 WHERE id = ?",
+        vec![id.0.into()],
+    )?;
+    Ok(changed > 0)
 }

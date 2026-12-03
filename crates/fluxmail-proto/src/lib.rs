@@ -38,11 +38,14 @@ macro_rules! id {
 
 mod account;
 mod address;
+mod auth;
 mod bytes;
 mod compose;
 mod failure;
 mod keys;
 mod mail;
+mod network;
+mod operation;
 mod protocol;
 mod search;
 mod server;
@@ -50,21 +53,34 @@ mod settings;
 
 pub use account::{Account, AccountId, NewAccount};
 pub use address::{AddressError, EmailAddress};
+pub use auth::{
+    ArcResult, AuthVerdict, DkimAlgorithm, DkimKeyConfig, DkimKeySource, DkimSignatureResult,
+    DmarcAlignment, DmarcPolicy, DmarcResult, MarkCertificate, MessageAuthentication,
+    ReportedAuthentication, ReportedDkim, SenderLogo, SpfReport, SpfVerdict,
+};
 pub use bytes::Bytes;
 pub use compose::{
     AttachmentContent, ComposeId, Draft, Identity, IdentityFields, IdentityId, NewAttachment,
     OutboxId, OutboxItem, OutboxKind, OutboxState, Protection, SendUndo,
 };
 pub use failure::{Failure, FailureKind};
-pub use keys::{KeyId, KeyImport, KeyInfo, KeyOrigin};
+pub use keys::{
+    KeyAlgorithm, KeyGeneration, KeyId, KeyImport, KeyInfo, KeyOrigin, SecretKeyExport,
+    SecretKeyFormat,
+};
 pub use mail::{
     AccountSync, Attachment, Correspondent, CryptoScheme, FlagChange, Mailbox, MailboxId,
     MailboxRole, MessageBody, MessageFlags, MessageId, MessageScope, MessageSecurity,
     MessageSource, MessageSummary, PartId, Signature, SignatureStatus, SyncState, ThreadId,
     Unsubscribe,
 };
+pub use network::{
+    CertificateInfo, CertificatePin, NetworkSettings, NewProxy, Proxy, ProxyKind, ProxyLogin,
+    ServerProtocol,
+};
+pub use operation::{OperationId, OperationKind, PendingOperation};
 pub use protocol::{Command, Event, Query, Response};
-pub use search::{Search, SearchCriteria, SearchScope, ThreadSummary};
+pub use search::{RemoteSearch, Search, SearchCriteria, SearchResult, SearchScope, ThreadSummary};
 pub use server::{Quota, QuotaResource, SieveScript};
 pub use settings::{
     Auth, Endpoint, ImapSettings, JmapSettings, OAuthProvider, Pop3Settings, Security,

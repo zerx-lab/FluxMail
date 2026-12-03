@@ -4,11 +4,12 @@ use std::collections::BTreeMap;
 
 use fluxmail_proto::{
     AccountId, Bytes, MailboxId, MessageBody, MessageId, MessageScope, MessageSource,
-    MessageSummary, PartId, Quota, Search, SearchScope, ThreadId, ThreadSummary,
+    MessageSummary, PartId, Quota, RemoteSearch, Search, SearchResult, SearchScope, ThreadId,
+    ThreadSummary,
 };
 
 use super::{Engine, keys, outgoing};
-use crate::driver::{self, Reply, Request};
+use crate::driver::{self, Capability, Reply, Request};
 use crate::ops;
 use crate::parse;
 use crate::{Error, MessageLocation};
@@ -175,18 +176,27 @@ impl Engine {
         self.shared.ask(account, request)
     }
 
-    /// Messages that match `search`, newest first, at most its limit.
+    /// What matches `search`, newest first, at most its limit.
     ///
     /// Storage answers first, from what it holds: the headers of every
     /// stored message and the text of those whose bodies were downloaded.
     /// With `remote` the servers of the accounts in scope are asked too, for
     /// the messages never downloaded; those are stored (and announced) and
     /// join the answer. A server that cannot answer (offline, slow,
-    /// refusing) leaves the local hits as the answer.
-    pub(super) fn search(&self, search: Search) -> Result<Vec<MessageSummary>, Error> {
+    /// refusing) leaves the other hits as the answer, and the answer says
+    /// so: [`RemoteSearch::Failed`] carries the first failure.
+    pub(super) fn search(&self, search: Search) -> Result<SearchResult, Error> {
+        let remote = if search.remote {
+            RemoteSearch::Complete
+        } else {
+            RemoteSearch::NotRequested
+        };
         let limit = search.limit.min(Self::MAX_PAGE_SIZE);
         if limit == 0 {
-            return Ok(Vec::new());
+            return Ok(SearchResult {
+                messages: Vec::new(),
+                remote,
+            });
         }
         let (mut hits, servers) = {
             let storage = self.shared.lock()?;
@@ -199,8 +209,12 @@ impl Engine {
             (hits, servers)
         };
         if servers.is_empty() {
-            return Ok(hits);
+            return Ok(SearchResult {
+                messages: hits,
+                remote,
+            });
         }
+        let mut remote = RemoteSearch::Complete;
         for (account, mailboxes) in servers {
             let request = Request::Search {
                 mailboxes,
@@ -217,24 +231,34 @@ impl Engine {
                 }
                 Err(
                     error @ (Error::Remote(_) | Error::SyncUnavailable(_) | Error::FetchTimedOut),
-                ) => log::warn!("account {account}: the server search failed: {error}"),
+                ) => {
+                    log::warn!("account {account}: the server search failed: {error}");
+                    if remote == RemoteSearch::Complete {
+                        remote = RemoteSearch::Failed(error.into());
+                    }
+                }
                 Err(error) => return Err(error),
             }
         }
         hits.sort_unstable_by(|a, b| b.date.cmp(&a.date).then(b.id.cmp(&a.id)));
         hits.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-        Ok(hits)
+        Ok(SearchResult {
+            messages: hits,
+            remote,
+        })
     }
 
-    /// The account's storage quotas, as its server reports them.
+    /// The account's storage quotas, as its server reports them. A protocol
+    /// that has none refuses without connecting.
     pub(super) fn quota(&self, account: AccountId) -> Result<Vec<Quota>, Error> {
         {
             let storage = self.shared.lock()?;
             let row = storage
                 .account(account)?
                 .ok_or(Error::AccountNotFound(account))?;
-            if row.settings.is_none() {
-                return Err(Error::AccountNotConfigured(account));
+            let settings = row.settings.ok_or(Error::AccountNotConfigured(account))?;
+            if let Some(refusal) = driver::lacks(&settings, Capability::Quota) {
+                return Err(refusal);
             }
         }
         self.shared.ask(account, Request::Quota)?.quotas()

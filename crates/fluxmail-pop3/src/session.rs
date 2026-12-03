@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use fluxmail_engine::{Interrupt, PopEntry, PopFeatures, PopSession, RemoteError, RemoteErrorKind};
 
-use crate::error::{from_io, no_connection, protocol};
+use crate::error::{from_io, no_connection, protocol, unsupported};
 use crate::transport::Link;
 use crate::wire::{Conn, MAX_LISTING, MAX_MESSAGE};
 
@@ -92,7 +92,7 @@ impl PopSession for Pop3Session {
     fn headers(&mut self, numbers: &[u32]) -> Result<Vec<(u32, Vec<u8>)>, RemoteError> {
         self.guard(|conn, features| {
             if !features.top {
-                return Err(protocol("the server does not support TOP"));
+                return Err(unsupported("the server does not support TOP"));
             }
             batch(
                 conn,

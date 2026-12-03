@@ -1,5 +1,6 @@
-//! The HTTP side of a session: one `ureq` agent, the credential, and the
-//! mapping of HTTP and transport failures to [`RemoteError`]s.
+//! The HTTP side of a session: one `ureq` agent on the shared network, the
+//! credential, and the mapping of HTTP and transport failures to
+//! [`RemoteError`]s.
 
 use std::io::Read;
 use std::sync::Arc;
@@ -8,11 +9,14 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use fluxmail_engine::{Credential, Interrupt, Login, RemoteError, RemoteErrorKind};
+use fluxmail_engine::{
+    Credential, Interrupt, Login, RemoteError, RemoteErrorKind, parse_retry_after,
+};
+use fluxmail_net::{ClientIdentity, Network};
 use serde::Deserialize;
 use ureq::config::RedirectAuthHeaders;
 use ureq::http::{HeaderValue, Response};
-use ureq::{Agent, Body};
+use ureq::{Agent, Body, RequestBuilder};
 
 use crate::api::protocol;
 
@@ -38,8 +42,9 @@ const MAX_PROBLEM: u64 = 64 * 1024;
 #[derive(Clone)]
 pub(crate) struct Http {
     agent: Agent,
-    /// The `Authorization` header value.
-    auth: HeaderValue,
+    /// The `Authorization` header value; none when a TLS client certificate
+    /// is what proves who signs in.
+    auth: Option<HeaderValue>,
     interrupted: Arc<AtomicBool>,
 }
 
@@ -50,24 +55,42 @@ impl std::fmt::Debug for Http {
 }
 
 impl Http {
-    /// A client that signs in with `login`. `https_only` refuses every
-    /// plain-text URL, redirects included.
-    pub(crate) fn new(login: &Login<'_>, https_only: bool) -> Result<Self, RemoteError> {
-        let auth = match login.credential {
+    /// A client whose connections run through `network`, that signs in with
+    /// `login`. `https_only` refuses every plain-text URL, redirects
+    /// included.
+    pub(crate) fn new(
+        network: &Network,
+        login: &Login<'_>,
+        https_only: bool,
+    ) -> Result<Self, RemoteError> {
+        let (auth, identity) = match login.credential {
             Credential::Password(password) => {
                 let pair = format!("{}:{password}", login.username);
-                format!("Basic {}", STANDARD.encode(pair))
+                (Some(format!("Basic {}", STANDARD.encode(pair))), None)
             }
-            Credential::Bearer(token) => format!("Bearer {token}"),
+            Credential::Bearer(token) => (Some(format!("Bearer {token}")), None),
+            Credential::ClientCertificate(certificate) => {
+                let identity =
+                    ClientIdentity::from_parts(certificate.certificates, certificate.private_key)
+                        .map_err(|error| {
+                        RemoteError::new(RemoteErrorKind::Rejected, error.to_string())
+                    })?;
+                (None, Some(identity))
+            }
         };
-        let mut auth = HeaderValue::from_str(&auth).map_err(|_| {
-            RemoteError::new(
-                RemoteErrorKind::Rejected,
-                "the credential cannot be sent in an HTTP header",
-            )
-        })?;
-        auth.set_sensitive(true);
-        let mut config = Agent::config_builder()
+        let auth = auth
+            .map(|auth| {
+                let mut auth = HeaderValue::from_str(&auth).map_err(|_| {
+                    RemoteError::new(
+                        RemoteErrorKind::Rejected,
+                        "the credential cannot be sent in an HTTP header",
+                    )
+                })?;
+                auth.set_sensitive(true);
+                Ok::<_, RemoteError>(auth)
+            })
+            .transpose()?;
+        let config = Agent::config_builder()
             .https_only(https_only)
             .http_status_as_error(false)
             .max_redirects(MAX_REDIRECTS)
@@ -80,15 +103,19 @@ impl Http {
             .timeout_per_write(Some(IO_TIMEOUT))
             .max_idle_connections(2)
             .max_idle_connections_per_host(2);
-        if !https_only {
-            // Plain HTTP is for loopback servers in tests: never via a proxy.
-            config = config.proxy(None);
-        }
         Ok(Self {
-            agent: Agent::new_with_config(config.build()),
+            agent: fluxmail_net::http::agent(network, identity.as_ref(), config),
             auth,
             interrupted: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// `request` with the credential, when it travels in a header.
+    fn signed<B>(&self, request: RequestBuilder<B>) -> RequestBuilder<B> {
+        match &self.auth {
+            Some(auth) => request.header("Authorization", auth.clone()),
+            None => request,
+        }
     }
 
     /// Whether [`Interrupt::interrupt`] ran.
@@ -122,9 +149,7 @@ impl Http {
     /// `GET url` as JSON; the whole body.
     pub(crate) fn get_json(&self, url: &str) -> Result<Vec<u8>, RemoteError> {
         let request = self
-            .agent
-            .get(url)
-            .header("Authorization", self.auth.clone())
+            .signed(self.agent.get(url))
             .header("Accept", "application/json")
             .config()
             .timeout_global(Some(CALL_TIMEOUT))
@@ -136,9 +161,7 @@ impl Http {
     /// `POST body` to the API URL; the whole answer.
     pub(crate) fn post_json(&self, url: &str, body: &[u8]) -> Result<Vec<u8>, RemoteError> {
         let request = self
-            .agent
-            .post(url)
-            .header("Authorization", self.auth.clone())
+            .signed(self.agent.post(url))
             .header("Accept", "application/json")
             .content_type("application/json")
             .config()
@@ -156,9 +179,7 @@ impl Http {
         data: &[u8],
     ) -> Result<Vec<u8>, RemoteError> {
         let request = self
-            .agent
-            .post(url)
-            .header("Authorization", self.auth.clone())
+            .signed(self.agent.post(url))
             .header("Accept", "application/json")
             .content_type(content_type);
         let mut response = checked(request.send(data)).map_err(|error| self.settle(error))?;
@@ -167,10 +188,7 @@ impl Http {
 
     /// Downloads a blob; `None` when it does not exist.
     pub(crate) fn download(&self, url: &str) -> Result<Option<Vec<u8>>, RemoteError> {
-        let request = self
-            .agent
-            .get(url)
-            .header("Authorization", self.auth.clone());
+        let request = self.signed(self.agent.get(url));
         let response = match request.call() {
             Ok(response) => response,
             Err(error) => return Err(self.settle(transport_error(&error))),
@@ -193,9 +211,7 @@ impl Http {
         read_timeout: Duration,
     ) -> Result<Body, RemoteError> {
         let request = self
-            .agent
-            .get(url)
-            .header("Authorization", self.auth.clone())
+            .signed(self.agent.get(url))
             .header("Accept", "text/event-stream")
             .header("Cache-Control", "no-cache")
             .config()
@@ -231,13 +247,22 @@ fn checked(response: Result<Response<Body>, ureq::Error>) -> Result<Response<Bod
     if (200..300).contains(&status) {
         return Ok(response);
     }
+    let header = |name: &str| response.headers().get(name)?.to_str().ok();
+    let retry_after =
+        header("retry-after").and_then(|wait| parse_retry_after(wait, header("date")));
     let detail = read_problem(response.body_mut());
-    Err(status_error(status, detail))
+    Err(status_error(status, retry_after, detail))
 }
 
 /// The error for an unsuccessful HTTP status, with the server's own
-/// explanation when it gave one.
-pub(crate) fn status_error(status: u16, detail: Option<String>) -> RemoteError {
+/// explanation when it gave one. A status worth retrying later (throttling
+/// and failing servers) carries the wait the server asked for, when it did:
+/// `retry_after`.
+pub(crate) fn status_error(
+    status: u16,
+    retry_after: Option<Duration>,
+    detail: Option<String>,
+) -> RemoteError {
     let kind = match status {
         401 | 403 => RemoteErrorKind::Rejected,
         408 | 429 | 500..=599 => RemoteErrorKind::Unreachable,
@@ -247,7 +272,11 @@ pub(crate) fn status_error(status: u16, detail: Option<String>) -> RemoteError {
         Some(detail) => format!("the server answered HTTP {status}: {detail}"),
         None => format!("the server answered HTTP {status}"),
     };
-    RemoteError::new(kind, message)
+    let error = RemoteError::new(kind, message);
+    match retry_after {
+        Some(wait) if kind == RemoteErrorKind::Unreachable => error.with_retry_after(wait),
+        _ => error,
+    }
 }
 
 #[derive(Deserialize)]
@@ -283,6 +312,10 @@ fn read_problem(body: &mut Body) -> Option<String> {
 
 /// The error for a request that failed before or while the server answered.
 fn transport_error(error: &ureq::Error) -> RemoteError {
+    // A certificate nobody vouches for, with the fingerprint that pins it.
+    if let Some(untrusted) = fluxmail_net::http::untrusted_certificate(error) {
+        return RemoteError::new(RemoteErrorKind::UntrustedCertificate, untrusted.to_string());
+    }
     match error {
         ureq::Error::RequireHttpsOnly(url) => protocol(format!(
             "the server sent a plain-text URL ({url}); only HTTPS is used"
@@ -323,16 +356,36 @@ fn read_body(body: &mut Body, limit: u64) -> Result<Vec<u8>, RemoteError> {
 
 #[cfg(test)]
 mod tests {
+    use fluxmail_engine::ClientCertificate;
+
     use super::*;
 
     #[test]
     fn statuses_map_to_what_the_account_should_do() {
-        assert_eq!(status_error(401, None).kind, RemoteErrorKind::Rejected);
-        assert_eq!(status_error(403, None).kind, RemoteErrorKind::Rejected);
-        assert_eq!(status_error(429, None).kind, RemoteErrorKind::Unreachable);
-        assert_eq!(status_error(503, None).kind, RemoteErrorKind::Unreachable);
-        assert_eq!(status_error(400, None).kind, RemoteErrorKind::Protocol);
-        assert_eq!(status_error(413, None).kind, RemoteErrorKind::Protocol);
+        assert_eq!(
+            status_error(401, None, None).kind,
+            RemoteErrorKind::Rejected
+        );
+        assert_eq!(
+            status_error(403, None, None).kind,
+            RemoteErrorKind::Rejected
+        );
+        assert_eq!(
+            status_error(429, None, None).kind,
+            RemoteErrorKind::Unreachable
+        );
+        assert_eq!(
+            status_error(503, None, None).kind,
+            RemoteErrorKind::Unreachable
+        );
+        assert_eq!(
+            status_error(400, None, None).kind,
+            RemoteErrorKind::Protocol
+        );
+        assert_eq!(
+            status_error(413, None, None).kind,
+            RemoteErrorKind::Protocol
+        );
     }
 
     #[test]
@@ -341,10 +394,10 @@ mod tests {
             username: "ada@example.com",
             credential: Credential::Password("hunter2"),
         };
-        let http = Http::new(&login, true).unwrap();
+        let http = Http::new(&Network::new(), &login, true).unwrap();
         assert!(!format!("{http:?}").contains("hunter2"));
         assert_eq!(
-            http.auth.to_str().unwrap(),
+            http.auth.as_ref().unwrap().to_str().unwrap(),
             format!("Basic {}", STANDARD.encode("ada@example.com:hunter2"))
         );
     }
@@ -355,8 +408,40 @@ mod tests {
             username: "ada@example.com",
             credential: Credential::Bearer("ya29.token"),
         };
-        let http = Http::new(&login, true).unwrap();
-        assert_eq!(http.auth.to_str().unwrap(), "Bearer ya29.token");
+        let http = Http::new(&Network::new(), &login, true).unwrap();
+        assert_eq!(
+            http.auth.as_ref().unwrap().to_str().unwrap(),
+            "Bearer ya29.token"
+        );
+    }
+
+    #[test]
+    fn a_client_certificate_signs_in_without_an_authorization_header() {
+        let certified = rcgen::generate_simple_self_signed(vec!["ada.test".to_owned()]).unwrap();
+        let private_key = certified.signing_key.serialize_pem();
+        let login = Login {
+            username: "ada@example.com",
+            credential: Credential::ClientCertificate(ClientCertificate {
+                certificates: certified.cert.der(),
+                private_key: &private_key,
+            }),
+        };
+        let http = Http::new(&Network::new(), &login, true).unwrap();
+        assert!(http.auth.is_none());
+        assert!(!format!("{http:?}").contains("PRIVATE KEY"));
+    }
+
+    #[test]
+    fn an_unusable_client_certificate_is_rejected_up_front() {
+        let login = Login {
+            username: "ada@example.com",
+            credential: Credential::ClientCertificate(ClientCertificate {
+                certificates: b"",
+                private_key: "",
+            }),
+        };
+        let error = Http::new(&Network::new(), &login, true).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Rejected);
     }
 
     #[test]
@@ -365,7 +450,7 @@ mod tests {
             username: "ada@example.com",
             credential: Credential::Bearer("line\nbreak"),
         };
-        let error = Http::new(&login, true).unwrap_err();
+        let error = Http::new(&Network::new(), &login, true).unwrap_err();
         assert_eq!(error.kind, RemoteErrorKind::Rejected);
     }
 }

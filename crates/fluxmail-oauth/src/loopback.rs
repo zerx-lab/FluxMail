@@ -5,9 +5,15 @@
 //! a quick browser is never turned away, and hands the first answer over a
 //! channel. That also gives `wait` its timeout without reading a clock
 //! here, and `interrupt` a way to wake a blocked `wait`.
+//!
+//! A provider that redirects to an address the host app claims (a
+//! private-use scheme, RFC 8252 section 7.1, or a claimed `https` address)
+//! has no listener to start: [`Loopback::detached`] keeps the wait and the
+//! interrupt, and the redirect arrives through `complete`.
 
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -55,7 +61,8 @@ struct Shared {
     closed: AtomicBool,
     /// The sign-in was interrupted; sticky.
     cancelled: AtomicBool,
-    addr: SocketAddr,
+    /// Where the listener listens; `None` when there is no listener.
+    addr: Option<SocketAddr>,
     events: Sender<Event>,
 }
 
@@ -64,7 +71,9 @@ impl Shared {
     /// its own port wakes it. Failing to connect means it already ended.
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        drop(TcpStream::connect_timeout(&self.addr, WAKE_TIMEOUT));
+        if let Some(addr) = self.addr {
+            drop(TcpStream::connect_timeout(&addr, WAKE_TIMEOUT));
+        }
     }
 }
 
@@ -77,45 +86,62 @@ impl Interrupt for Shared {
     }
 }
 
-/// A listening loopback port and the answer it is waiting for.
+/// Binds a listening socket. [`bind`] is the real one; a test passes its own
+/// to simulate a host without an IPv4 loopback interface.
+pub(crate) type Bind = fn(SocketAddr) -> io::Result<TcpListener>;
+
+pub(crate) fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
+    TcpListener::bind(addr)
+}
+
+/// A listening loopback port, or none, and the answer it is waiting for.
 pub(crate) struct Loopback {
     shared: Arc<Shared>,
     events: Receiver<Event>,
-    port: u16,
 }
 
 impl Loopback {
-    /// Listens on a free port of `127.0.0.1` for the redirect carrying
-    /// `state`.
-    pub(crate) fn start(state: String) -> Result<Self, AuthError> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .map_err(|error| local(format!("cannot listen on the loopback address: {error}")))?;
+    /// Listens on the loopback interface for the redirect carrying `state`:
+    /// on `port`, or on a free one when `None`. It listens on `127.0.0.1`,
+    /// or on `[::1]` when `bind` cannot (a host may lack either, and a client
+    /// should not assume which: RFC 8252 section 7.3). The address it
+    /// listens on comes with it: its port is the one the redirect names.
+    pub(crate) fn start(
+        state: String,
+        port: Option<NonZeroU16>,
+        bind: Bind,
+    ) -> Result<(Self, SocketAddr), AuthError> {
+        let listener = bind_loopback(port.map_or(0, NonZeroU16::get), bind)?;
         let addr = listener
             .local_addr()
             .map_err(|error| local(format!("cannot read the loopback address: {error}")))?;
-        let (events, receiver) = mpsc::channel();
-        let shared = Arc::new(Shared {
-            closed: AtomicBool::new(false),
-            cancelled: AtomicBool::new(false),
-            addr,
-            events,
-        });
-        let server = Arc::clone(&shared);
+        let loopback = Self::new(Some(addr));
+        let server = Arc::clone(&loopback.shared);
         // Detached: the thread ends with the first answer or `close`.
         thread::Builder::new()
             .name("fluxmail-oauth-loopback".to_owned())
             .spawn(move || serve(&listener, &state, &server))
             .map_err(|error| local(format!("cannot start the loopback listener: {error}")))?;
-        Ok(Self {
-            shared,
-            events: receiver,
-            port: addr.port(),
-        })
+        Ok((loopback, addr))
     }
 
-    /// The port the redirect address names.
-    pub(crate) fn port(&self) -> u16 {
-        self.port
+    /// No listener: the host catches the redirect and passes it on. Nothing
+    /// ever arrives, so `wait` ends only by its timeout or an interrupt.
+    pub(crate) fn detached() -> Self {
+        Self::new(None)
+    }
+
+    fn new(addr: Option<SocketAddr>) -> Self {
+        let (events, receiver) = mpsc::channel();
+        Self {
+            shared: Arc::new(Shared {
+                closed: AtomicBool::new(false),
+                cancelled: AtomicBool::new(false),
+                addr,
+                events,
+            }),
+            events: receiver,
+        }
     }
 
     /// Whether [`Interrupt::interrupt`] was called.
@@ -155,6 +181,25 @@ impl Drop for Loopback {
     fn drop(&mut self) {
         self.shared.close();
     }
+}
+
+/// Binds `127.0.0.1:port`, or `[::1]:port` when that fails. A port somebody
+/// else holds is no reason to try the other interface: the provider sends
+/// the browser to the address it was given, whoever listens there.
+fn bind_loopback(port: u16, bind: Bind) -> Result<TcpListener, AuthError> {
+    let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let v4_error = match bind(v4) {
+        Ok(listener) => return Ok(listener),
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+            return Err(local(format!("cannot listen on {v4}: {error}")));
+        }
+        Err(error) => error,
+    };
+    bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).map_err(|v6_error| {
+        local(format!(
+            "cannot listen on the loopback address: {v4_error} (IPv4), {v6_error} (IPv6)"
+        ))
+    })
 }
 
 fn local(message: String) -> AuthError {

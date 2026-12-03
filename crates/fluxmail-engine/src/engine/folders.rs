@@ -6,12 +6,13 @@
 //! folders live on this device only. A folder made here carries a
 //! placeholder server name until its server has created it.
 
-use fluxmail_proto::{AccountId, Event, MailboxId, MailboxRole};
+use fluxmail_proto::{AccountId, Event, MailboxId, MailboxRole, MessageId};
 
 use super::Engine;
-use super::place::{announce_mailboxes, placement_of};
-use crate::driver::{self, Placement, Request};
+use super::place::{account_settings, announce_mailboxes};
+use crate::driver::{self, Capability, Placement, Request};
 use crate::ops::{self, Op};
+use crate::shared::Locked;
 use crate::{Error, MailboxRecord, MailboxUpdate, StorageError, StoredMailbox};
 
 /// The longest folder name accepted, counted in Unicode scalar values.
@@ -97,7 +98,7 @@ impl Engine {
                 parent,
                 name: name.to_owned(),
             };
-            if let Err(error) = op.enqueue(&mut *storage, account, self.shared.clock.now()) {
+            if let Err(error) = op.enqueue(&mut storage, account, self.shared.clock.now()) {
                 // The server never hears of it: forget the folder.
                 if let Err(undo) = storage.delete_mailbox(stored.mailbox.id) {
                     log::warn!("cannot take back the folder of a refused creation: {undo}");
@@ -172,7 +173,7 @@ impl Engine {
                 name: name.to_owned(),
                 was: was.clone(),
             }
-            .enqueue(&mut *storage, account, self.shared.clock.now())?;
+            .enqueue(&mut storage, account, self.shared.clock.now())?;
         }
         for below in &all {
             let Some(tail) = below
@@ -205,7 +206,10 @@ impl Engine {
         Ok(())
     }
 
-    /// Deletes the folder with its messages, here and on the server.
+    /// Deletes the folder, here and on the server. Its messages go with it,
+    /// except on an account whose folders are labels (Gmail): deleting a
+    /// label only takes it off its messages, which stay in All Mail and in
+    /// their other labels, so they stay here as well.
     pub(super) fn delete_mailbox(&self, id: MailboxId) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let stored = storage.mailbox(id)?.ok_or(Error::MailboxNotFound(id))?;
@@ -213,16 +217,21 @@ impl Engine {
         if stored.mailbox.role == MailboxRole::Inbox {
             return Err(Error::MailboxUnusable(id));
         }
-        let placement = placement_of(&*storage, account)?;
+        let settings = account_settings(&*storage, account)?;
+        let placement = driver::placement(&settings);
         // A folder its server never made has nothing to delete there.
         let queued = placement != Placement::Local && !ops::is_placeholder(&stored.remote);
         if queued {
             Op::DeleteMailbox {
                 remote: stored.remote,
             }
-            .enqueue(&mut *storage, account, self.shared.clock.now())?;
+            .enqueue(&mut storage, account, self.shared.clock.now())?;
         }
-        let removed = storage.delete_mailbox(id)?.unwrap_or_default();
+        let mut removed = Vec::new();
+        if driver::folders_are_labels(&settings) && stored.mailbox.role == MailboxRole::Other {
+            removed = keep_labeled_messages(&mut storage, account, id)?;
+        }
+        removed.extend(storage.delete_mailbox(id)?.unwrap_or_default());
         if !removed.is_empty() {
             storage.publish(Event::MessagesRemoved { ids: removed });
         }
@@ -267,7 +276,7 @@ impl Engine {
                 known,
                 snapshot,
             }
-            .enqueue(&mut *storage, account, self.shared.clock.now())?;
+            .enqueue(&mut storage, account, self.shared.clock.now())?;
         } else if queued {
             // What the server holds now: the newest message stored, or what
             // the last status said it would number next.
@@ -282,7 +291,7 @@ impl Engine {
             let up_to = newest.max(announced).unwrap_or(0);
             if up_to > 0 {
                 Op::Expunge { mailbox: id, up_to }.enqueue(
-                    &mut *storage,
+                    &mut storage,
                     account,
                     self.shared.clock.now(),
                 )?;
@@ -300,22 +309,27 @@ impl Engine {
         Ok(())
     }
 
-    /// Subscribes to the folder, or unsubscribes from it.
+    /// Subscribes to the folder, or unsubscribes from it. A protocol
+    /// without subscriptions refuses before anything changes.
     pub(super) fn set_subscribed(&self, id: MailboxId, subscribed: bool) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let stored = storage.mailbox(id)?.ok_or(Error::MailboxNotFound(id))?;
+        let account = stored.mailbox.account;
+        let settings = account_settings(&*storage, account)?;
+        if let Some(refusal) = driver::lacks(&settings, Capability::Subscriptions) {
+            return Err(refusal);
+        }
         if stored.mailbox.subscribed == subscribed {
             return Ok(());
         }
-        let account = stored.mailbox.account;
-        let placement = placement_of(&*storage, account)?;
+        let placement = driver::placement(&settings);
         let queued = placement != Placement::Local && !ops::is_placeholder(&stored.remote);
         if queued {
             Op::Subscribe {
                 mailbox: id,
                 subscribed,
             }
-            .enqueue(&mut *storage, account, self.shared.clock.now())?;
+            .enqueue(&mut storage, account, self.shared.clock.now())?;
         }
         let update = MailboxUpdate {
             subscribed: Some(subscribed),
@@ -349,4 +363,47 @@ impl Engine {
             .ask(stored.mailbox.account, Request::Older { mailbox, count })?
             .done()
     }
+}
+
+/// Files the messages of the label `label` under the account's All Mail,
+/// where Gmail keeps them once the label is gone: a message that All Mail
+/// holds already only loses the label (its copy in the label is dropped).
+/// Returns the ids of the messages dropped. Without an All Mail folder
+/// here the messages stay in the label, and go with it.
+fn keep_labeled_messages(
+    storage: &mut Locked<'_>,
+    account: AccountId,
+    label: MailboxId,
+) -> Result<Vec<MessageId>, Error> {
+    let Some(all) = storage
+        .mailboxes(Some(account))?
+        .into_iter()
+        .find(|stored| stored.mailbox.role == MailboxRole::All && stored.mailbox.selectable)
+    else {
+        return Ok(Vec::new());
+    };
+    let ids: Vec<MessageId> = storage
+        .refs_in(label, 1..=crate::Uid::MAX)?
+        .into_iter()
+        .map(|message| message.id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let relocated = storage.move_messages(&ids, all.mailbox.id, false)?;
+    let unread = relocated
+        .moved
+        .iter()
+        .filter(|summary| !summary.flags.seen)
+        .count();
+    ops::shift_counts(
+        &mut **storage,
+        all.mailbox.id,
+        ops::count(relocated.moved.len()),
+        ops::count(unread),
+    )?;
+    if !relocated.moved.is_empty() {
+        storage.publish(Event::MessagesUpserted(relocated.moved));
+    }
+    Ok(relocated.dropped)
 }

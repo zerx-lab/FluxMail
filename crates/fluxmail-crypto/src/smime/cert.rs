@@ -195,6 +195,7 @@ pub(crate) fn check_usable(cert: &Cert, usage: Usage, now: i64) -> Result<(), Cr
         let allowed = match (usage, key) {
             (Usage::Sign, _) => key_usage.digital_signature() || key_usage.non_repudiation(),
             (Usage::Encrypt, PublicKey::Rsa(_)) => key_usage.key_encipherment(),
+            (Usage::Encrypt, PublicKey::Ed25519(_)) => false,
             (Usage::Encrypt, _) => key_usage.key_agreement(),
         };
         if !allowed {
@@ -341,7 +342,7 @@ pub(crate) fn pem(label: &str, der: &[u8]) -> String {
 }
 
 /// The stored form of a private key: PEM PKCS #8.
-fn secret_pem(key: &PrivateKey) -> Result<String, CryptoError> {
+pub(crate) fn secret_pem(key: &PrivateKey) -> Result<String, CryptoError> {
     Ok(pem("PRIVATE KEY", &key.to_pkcs8()?))
 }
 
@@ -353,6 +354,26 @@ pub(crate) fn parse_private(stored: &str) -> Result<PrivateKey, CryptoError> {
         .find(|block| block.label == "PRIVATE KEY")
         .ok_or_else(|| CryptoError::Malformed("no PRIVATE KEY block".into()))?;
     PrivateKey::from_pkcs8(&block.der)
+}
+
+/// A private key from its sealed form, a PEM `ENCRYPTED PRIVATE KEY`.
+pub(crate) fn parse_sealed(stored: &str, passphrase: &str) -> Result<PrivateKey, CryptoError> {
+    let blocks = pem_blocks(stored)?;
+    let block = blocks
+        .iter()
+        .find(|block| block.label == "ENCRYPTED PRIVATE KEY")
+        .ok_or_else(|| CryptoError::Malformed("no ENCRYPTED PRIVATE KEY block".into()))?;
+    decrypt_private(&block.der, passphrase)
+}
+
+fn decrypt_private(der: &[u8], passphrase: &str) -> Result<PrivateKey, CryptoError> {
+    let decrypted = EncryptedPrivateKeyInfo::from_der(der)
+        .map_err(malformed)?
+        .decrypt(passphrase.as_bytes())
+        .map_err(|_| CryptoError::WrongPassphrase)?;
+    // A wrong passphrase that happens to produce valid padding still fails
+    // to parse as a key.
+    PrivateKey::from_pkcs8(decrypted.as_bytes()).map_err(|_| CryptoError::WrongPassphrase)
 }
 
 /// The PEM of a stored chain, for sharing.
@@ -420,16 +441,7 @@ fn read_pem(data: &[u8], passphrase: Option<&str>) -> Result<Bundle, CryptoError
             }
             "ENCRYPTED PRIVATE KEY" => {
                 let passphrase = passphrase.ok_or(CryptoError::PassphraseRequired)?;
-                let decrypted = EncryptedPrivateKeyInfo::from_der(&block.der)
-                    .map_err(malformed)?
-                    .decrypt(passphrase.as_bytes())
-                    .map_err(|_| CryptoError::WrongPassphrase)?;
-                // A wrong passphrase that happens to produce valid padding
-                // still fails to parse as a key.
-                bundle.keys.push(
-                    PrivateKey::from_pkcs8(decrypted.as_bytes())
-                        .map_err(|_| CryptoError::WrongPassphrase)?,
-                );
+                bundle.keys.push(decrypt_private(&block.der, passphrase)?);
             }
             _ => {}
         }

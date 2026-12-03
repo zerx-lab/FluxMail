@@ -1,18 +1,24 @@
 //! IMAP for FluxMail's mail engine.
 //!
 //! [`ImapConnector`] implements [`fluxmail_engine::Connector`]: it connects
-//! over TLS from the first byte or upgrades with STARTTLS and logs in: with
-//! a password by `AUTHENTICATE PLAIN` when offered, else `LOGIN`; with an
-//! OAuth 2.0 access token by `AUTHENTICATE OAUTHBEARER` (RFC 7628) when
-//! offered, else `XOAUTH2`. It returns a [`fluxmail_engine::MailSession`].
+//! over TLS from the first byte, upgrades with STARTTLS, or (only when the
+//! person configured it by hand) stays unencrypted, and logs in. A password
+//! goes by the best SASL mechanism the server offers (SCRAM-SHA-256 and
+//! SCRAM-SHA-1, bound to the TLS channel when the server offers `-PLUS`;
+//! then `PLAIN`, `LOGIN`, `CRAM-MD5`; on an unencrypted connection the
+//! challenge-response ones first), else the `LOGIN` command. An OAuth 2.0
+//! access token goes by `AUTHENTICATE OAUTHBEARER` (RFC 7628) when offered,
+//! else `XOAUTH2`, and never over an unencrypted connection. A TLS client
+//! certificate goes by `EXTERNAL`. It returns a
+//! [`fluxmail_engine::MailSession`].
 //!
 //! TLS is rustls on the `ring` provider, so the crate builds for macOS,
 //! Windows, Linux, iOS and Android without a C toolchain beyond `ring`'s.
-//! Certificates are checked against the roots in `webpki-roots` and the
-//! server's host name; there is no way to switch that off. The protocol
-//! layer is this crate's own, not a library's: it pipelines commands, sends
-//! literals without waiting (LITERAL+), parses the extensions below and
-//! compresses the connection (COMPRESS=DEFLATE, RFC 4978).
+//! Whom it trusts, and the proxy, are the [`fluxmail_net::Network`]'s; there
+//! is no way to switch certificate verification off. The protocol layer is
+//! this crate's own, not a library's: it pipelines commands, sends literals
+//! without waiting (LITERAL+), parses the extensions below and compresses
+//! the connection (COMPRESS=DEFLATE, RFC 4978).
 //!
 //! Beyond IMAP4rev1 a session uses what the server offers: LIST-EXTENDED,
 //! LIST-STATUS, SPECIAL-USE, NAMESPACE, CONDSTORE and QRESYNC, MOVE,

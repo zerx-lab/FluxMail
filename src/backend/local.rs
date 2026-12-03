@@ -10,6 +10,8 @@ use fluxmail_gmail::GmailConnector;
 use fluxmail_graph::GraphConnector;
 use fluxmail_imap::ImapConnector;
 use fluxmail_jmap::JmapConnector;
+use fluxmail_mailauth::{Authenticator, DkimListVerifier, Dns, DohResolver, HttpsClient};
+use fluxmail_net::Network;
 use fluxmail_pop3::Pop3Connector;
 use fluxmail_proto::{Command, Event, Failure, FailureKind, Query, Response};
 use fluxmail_sieve::ManageSieveConnector;
@@ -18,8 +20,8 @@ use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::prelude::{blocking, data_dir};
 
 use super::{
-    Backend, BoxFuture, SharedBackend, keychain::Keychain, oauth::NativeAuthorizer,
-    unsubscribe::OneClickHttp,
+    Backend, BoxFuture, SharedBackend, keychain::Keychain, network::SharedNetwork,
+    oauth::NativeAuthorizer, unsubscribe::OneClickHttp,
 };
 
 /// The database's file name inside the app's data directory.
@@ -55,24 +57,36 @@ impl LocalBackend {
     async fn open(path: PathBuf) -> Result<Self, Failure> {
         let engine = run_blocking(move || {
             let storage = SqliteStorage::open(&path).map_err(Failure::from)?;
+            // One network for the whole process: the engine updates it from
+            // the settings it keeps, and every connector and HTTP client
+            // reads it when it connects.
+            let network = Network::new();
+            let dns: Arc<dyn Dns> = Arc::new(DohResolver::new(&network));
             Ok(Engine::new(
                 Services {
                     storage: Box::new(storage),
                     secrets: Box::new(Keychain::system()),
-                    connector: Box::new(ImapConnector::new()),
-                    pop3: Box::new(Pop3Connector::new()),
-                    jmap: Box::new(JmapConnector::new()),
-                    graph: Box::new(GraphConnector::new()),
-                    gmail: Box::new(GmailConnector::new()),
-                    submitter: Box::new(SmtpSubmitter::new()),
-                    sieve: Box::new(ManageSieveConnector::new()),
-                    authorizer: Box::new(NativeAuthorizer::new()),
+                    connector: Box::new(ImapConnector::new(network.clone())),
+                    pop3: Box::new(Pop3Connector::new(network.clone())),
+                    jmap: Box::new(JmapConnector::new(network.clone())),
+                    graph: Box::new(GraphConnector::new(network.clone())),
+                    gmail: Box::new(GmailConnector::new(network.clone())),
+                    submitter: Box::new(SmtpSubmitter::new(network.clone())),
+                    sieve: Box::new(ManageSieveConnector::new(network.clone())),
+                    authorizer: Box::new(NativeAuthorizer::new(network.clone())),
                     crypto: Box::new(Cryptography::new(Arc::new(SystemClock))),
-                    unsubscribe_http: Box::new(OneClickHttp),
-                    list_verifier: Box::new(fluxmail_dkim::DkimListVerifier::new(Arc::new(
-                        SystemClock,
-                    ))),
-                    discovery: Box::new(Autoconfig::new()),
+                    unsubscribe_http: Box::new(OneClickHttp::new(network.clone())),
+                    list_verifier: Box::new(DkimListVerifier::new(
+                        Arc::new(SystemClock),
+                        Arc::clone(&dns),
+                    )),
+                    mail_auth: Box::new(Authenticator::new(
+                        Arc::new(SystemClock),
+                        dns,
+                        Arc::new(HttpsClient::new(&network)),
+                    )),
+                    discovery: Box::new(Autoconfig::new(&network)),
+                    network: Box::new(SharedNetwork(network)),
                     clock: Box::new(SystemClock),
                 },
                 EngineOptions::default(),

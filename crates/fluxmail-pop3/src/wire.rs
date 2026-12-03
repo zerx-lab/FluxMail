@@ -5,7 +5,7 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::Arc;
 
-use fluxmail_engine::RemoteError;
+use fluxmail_engine::{RemoteError, sasl};
 use fluxmail_net::{TlsConfig, Transport};
 
 use crate::error::{from_connect, from_err, from_io, no_connection, protocol};
@@ -65,6 +65,26 @@ impl Conn {
     /// Whether the server broke the framing of its answers.
     pub(crate) fn desynced(&self) -> bool {
         self.desynced
+    }
+
+    /// What protects the connection, for choosing how to sign in: whether it
+    /// is encrypted, and whether a `-PLUS` mechanism has a channel to bind
+    /// to (once the handshake has run).
+    pub(crate) fn protection(&self) -> sasl::Protection {
+        let transport = self.reader.get_ref();
+        sasl::Protection {
+            encrypted: transport.is_encrypted(),
+            channel_binding: transport.channel_binding().is_some(),
+        }
+    }
+
+    /// What a `-PLUS` mechanism binds to.
+    pub(crate) fn channel_binding(&self) -> Option<sasl::ChannelBinding> {
+        let binding = self.reader.get_ref().channel_binding()?;
+        Some(sasl::ChannelBinding {
+            kind: binding.kind,
+            data: binding.data,
+        })
     }
 
     /// Upgrades after STLS, refusing any plaintext sent ahead of TLS.

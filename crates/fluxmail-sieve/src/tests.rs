@@ -8,13 +8,17 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use fluxmail_engine::{
-    Credential, Login, RemoteError, RemoteErrorKind, SieveConnector, SieveSession, sasl,
+    ClientCertificate, Credential, Login, RemoteError, RemoteErrorKind, SieveConnector,
+    SieveSession, sasl,
 };
+use fluxmail_net::{Network, NetworkConfig, Pin};
 use fluxmail_proto::{Endpoint, Security};
-use rustls::RootCertStore;
 
 use crate::ManageSieveConnector;
-use crate::fake::{FakeServer, Step, Transport, expect, expect_bytes, self_signed};
+use crate::fake::{
+    FakeServer, Step, Transport, client_identity, expect, expect_bytes, self_signed,
+    self_signed_server, self_signed_server_asking_for,
+};
 
 const USER: &str = "ada@example.com";
 
@@ -88,22 +92,37 @@ fn plain_auth() -> String {
     auth("PLAIN", &sasl::plain("", USER, "hunter2"))
 }
 
+/// A network that trusts nothing but the certificate `der` of the server on
+/// `localhost:port`.
+fn pinned(der: &[u8], port: u16) -> Network {
+    let network = Network::new();
+    network.configure(NetworkConfig {
+        pins: vec![Pin {
+            host: "localhost".to_owned(),
+            port,
+            sha256: fluxmail_net::sha256(der),
+        }],
+        ..NetworkConfig::default()
+    });
+    network
+}
+
 fn connect(
-    roots: RootCertStore,
+    network: Network,
     port: u16,
     security: Security,
     login: &Login<'_>,
 ) -> Result<Box<dyn SieveSession>, RemoteError> {
-    ManageSieveConnector::with_roots(roots).connect(&endpoint("localhost", port, security), login)
+    ManageSieveConnector::new(network).connect(&endpoint("localhost", port, security), login)
 }
 
 fn connect_error(
-    roots: RootCertStore,
+    network: Network,
     port: u16,
     security: Security,
     login: &Login<'_>,
 ) -> RemoteError {
-    connect(roots, port, security, login).err().unwrap()
+    connect(network, port, security, login).err().unwrap()
 }
 
 /// A signed-in session over TLS to a server that follows `steps` after the
@@ -113,14 +132,14 @@ fn session_with(
     steps: Vec<Step>,
     io_timeout: Duration,
 ) -> (FakeServer, Box<dyn SieveSession>) {
-    let (roots, config) = self_signed("localhost");
+    let (network, config) = self_signed("localhost");
     let mut script = vec![
         expect(&plain_auth(), "OK\r\n"),
         expect("CAPABILITY", capabilities),
     ];
     script.extend(steps);
     let server = FakeServer::start(Transport::ImplicitTls(config), capabilities, script);
-    let session = ManageSieveConnector::with_roots(roots)
+    let session = ManageSieveConnector::new(network)
         .with_timeouts(Duration::from_secs(5), io_timeout)
         .connect(
             &endpoint("localhost", server.port(), Security::Tls),
@@ -156,7 +175,7 @@ mod connecting {
 
     #[test]
     fn upgrades_with_starttls_and_forgets_the_first_capabilities() {
-        let (roots, config) = self_signed("localhost");
+        let (network, config) = self_signed("localhost");
         // Before the upgrade the server offers no SASL mechanism at all.
         let server = FakeServer::start(
             Transport::StartTls(config),
@@ -169,7 +188,7 @@ mod connecting {
                 expect("CAPABILITY", &modern()),
             ],
         );
-        let session = connect(roots, server.port(), Security::StartTls, &password()).unwrap();
+        let session = connect(network, server.port(), Security::StartTls, &password()).unwrap();
         drop(session);
         let plain = plain_auth();
         assert_eq!(
@@ -180,26 +199,26 @@ mod connecting {
 
     #[test]
     fn refuses_to_sign_in_without_starttls() {
-        let (roots, config) = self_signed("localhost");
+        let (network, config) = self_signed("localhost");
         let server = FakeServer::start(
             Transport::StartTls(config),
             &caps("PLAIN", false, true),
             vec![],
         );
-        let error = connect_error(roots, server.port(), Security::StartTls, &password());
+        let error = connect_error(network, server.port(), Security::StartTls, &password());
         assert!(protocol_error(&error).contains("STARTTLS"), "{error}");
         assert!(server.finish().is_empty());
     }
 
     #[test]
     fn a_refused_starttls_is_a_protocol_error() {
-        let (roots, config) = self_signed("localhost");
+        let (network, config) = self_signed("localhost");
         let server = FakeServer::start(
             Transport::StartTls(config),
             &caps("", true, true),
             vec![expect("STARTTLS", "NO \"TLS is not available\"\r\n")],
         );
-        let error = connect_error(roots, server.port(), Security::StartTls, &password());
+        let error = connect_error(network, server.port(), Security::StartTls, &password());
         assert!(
             protocol_error(&error).contains("TLS is not available"),
             "{error}"
@@ -209,7 +228,7 @@ mod connecting {
 
     #[test]
     fn bytes_sent_ahead_of_the_tls_handshake_are_refused() {
-        let (roots, config) = self_signed("localhost");
+        let (network, config) = self_signed("localhost");
         let server = FakeServer::start(
             Transport::StartTls(config),
             &caps("", true, true),
@@ -218,7 +237,7 @@ mod connecting {
                 "OK \"Begin TLS negotiation now.\"\r\n\"IMPLEMENTATION\" \"injected\"\r\n",
             )],
         );
-        let error = connect_error(roots, server.port(), Security::StartTls, &password());
+        let error = connect_error(network, server.port(), Security::StartTls, &password());
         assert!(
             protocol_error(&error).contains("ahead of the TLS handshake"),
             "{error}"
@@ -228,7 +247,7 @@ mod connecting {
 
     #[test]
     fn oauth_tokens_use_oauthbearer_when_the_server_offers_it() {
-        let (roots, config) = self_signed("localhost");
+        let (network, config) = self_signed("localhost");
         let capabilities = caps("PLAIN OAUTHBEARER XOAUTH2", false, true);
         let bound = FakeServer::bind();
         let expected = auth(
@@ -243,14 +262,14 @@ mod connecting {
                 expect("CAPABILITY", &capabilities),
             ],
         );
-        let session = connect(roots, server.port(), Security::Tls, &bearer()).unwrap();
+        let session = connect(network, server.port(), Security::Tls, &bearer()).unwrap();
         drop(session);
         assert_eq!(server.finish(), [expected, "CAPABILITY".to_owned()]);
     }
 
     #[test]
     fn oauth_tokens_fall_back_to_xoauth2() {
-        let (roots, config) = self_signed("localhost");
+        let (network, config) = self_signed("localhost");
         let capabilities = caps("PLAIN XOAUTH2", false, true);
         let expected = auth("XOAUTH2", &sasl::xoauth2(USER, "ya29.token"));
         let server = FakeServer::start(
@@ -261,7 +280,7 @@ mod connecting {
                 expect("CAPABILITY", &capabilities),
             ],
         );
-        let session = connect(roots, server.port(), Security::Tls, &bearer()).unwrap();
+        let session = connect(network, server.port(), Security::Tls, &bearer()).unwrap();
         drop(session);
         assert_eq!(server.finish(), [expected, "CAPABILITY".to_owned()]);
     }
@@ -269,16 +288,16 @@ mod connecting {
     #[test]
     fn a_server_without_a_fitting_mechanism_is_a_protocol_error() {
         for (offered, login, missing) in [
-            ("PLAIN", bearer(), "XOAUTH2"),
-            ("XOAUTH2", password(), "PLAIN"),
+            ("PLAIN", bearer(), "an OAuth token"),
+            ("XOAUTH2", password(), "a password"),
         ] {
-            let (roots, config) = self_signed("localhost");
+            let (network, config) = self_signed("localhost");
             let server = FakeServer::start(
                 Transport::ImplicitTls(config),
                 &caps(offered, false, true),
                 vec![],
             );
-            let error = connect_error(roots, server.port(), Security::Tls, &login);
+            let error = connect_error(network, server.port(), Security::Tls, &login);
             let message = protocol_error(&error);
             assert!(message.contains(missing), "{error}");
             assert!(message.contains(&format!("offers: {offered}")), "{error}");
@@ -288,13 +307,13 @@ mod connecting {
 
     #[test]
     fn refused_credentials_are_rejected_with_the_servers_words() {
-        let (roots, config) = self_signed("localhost");
+        let (network, config) = self_signed("localhost");
         let server = FakeServer::start(
             Transport::ImplicitTls(config),
             &modern(),
             vec![expect(&plain_auth(), "NO \"Authentication failed.\"\r\n")],
         );
-        let error = connect_error(roots, server.port(), Security::Tls, &password());
+        let error = connect_error(network, server.port(), Security::Tls, &password());
         assert_eq!(error.kind, RemoteErrorKind::Rejected, "{error}");
         assert!(error.message.contains("Authentication failed."), "{error}");
         assert_eq!(server.finish(), [plain_auth()]);
@@ -321,13 +340,13 @@ mod connecting {
             ),
             ("BYE \"Go away\"\r\n", RemoteErrorKind::Unreachable),
         ] {
-            let (roots, config) = self_signed("localhost");
+            let (network, config) = self_signed("localhost");
             let server = FakeServer::start(
                 Transport::ImplicitTls(config),
                 &modern(),
                 vec![expect(&plain_auth(), reply)],
             );
-            let error = connect_error(roots, server.port(), Security::Tls, &password());
+            let error = connect_error(network, server.port(), Security::Tls, &password());
             assert_eq!(error.kind, kind, "{reply}: {error}");
             assert!(
                 error.message.contains(reply.split('"').nth(1).unwrap()),
@@ -339,7 +358,7 @@ mod connecting {
 
     #[test]
     fn a_challenge_is_answered_empty_and_ends_in_the_servers_refusal() {
-        let (roots, config) = self_signed("localhost");
+        let (network, config) = self_signed("localhost");
         let capabilities = caps("XOAUTH2", false, true);
         let initial = auth("XOAUTH2", &sasl::xoauth2(USER, "ya29.token"));
         let server = FakeServer::start(
@@ -352,7 +371,7 @@ mod connecting {
                 expect("\"\"", "NO \"Invalid token\"\r\n"),
             ],
         );
-        let error = connect_error(roots, server.port(), Security::Tls, &bearer());
+        let error = connect_error(network, server.port(), Security::Tls, &bearer());
         assert_eq!(error.kind, RemoteErrorKind::Rejected, "{error}");
         assert!(error.message.contains("Invalid token"), "{error}");
         assert_eq!(server.finish(), [initial, "\"\"".to_owned()]);
@@ -360,7 +379,7 @@ mod connecting {
 
     #[test]
     fn a_second_challenge_cancels_the_exchange() {
-        let (roots, config) = self_signed("localhost");
+        let (network, config) = self_signed("localhost");
         let capabilities = caps("XOAUTH2", false, true);
         let initial = auth("XOAUTH2", &sasl::xoauth2(USER, "ya29.token"));
         let server = FakeServer::start(
@@ -372,52 +391,73 @@ mod connecting {
                 expect("\"*\"", "NO \"Cancelled\"\r\n"),
             ],
         );
-        let error = connect_error(roots, server.port(), Security::Tls, &bearer());
+        let error = connect_error(network, server.port(), Security::Tls, &bearer());
         assert_eq!(error.kind, RemoteErrorKind::Rejected, "{error}");
         server.finish();
     }
 
     #[test]
     fn a_bye_greeting_is_unreachable() {
-        let (roots, config) = self_signed("localhost");
+        let (network, config) = self_signed("localhost");
         let server = FakeServer::start(
             Transport::ImplicitTls(config),
             "BYE (TRYLATER) \"Too many connections\"\r\n",
             vec![],
         );
-        let error = connect_error(roots, server.port(), Security::Tls, &password());
+        let error = connect_error(network, server.port(), Security::Tls, &password());
         assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{error}");
         assert!(error.message.contains("Too many connections"), "{error}");
     }
 
     #[test]
-    fn a_certificate_nobody_vouches_for_is_unreachable() {
-        let (_roots, config) = self_signed("localhost");
-        let server = FakeServer::start(Transport::ImplicitTls(config), &modern(), vec![]);
-        let error = ManageSieveConnector::new()
+    fn a_certificate_nobody_vouches_for_is_refused_with_its_fingerprint_and_accepted_once_pinned() {
+        let (der, config) = self_signed_server("localhost");
+        let fingerprint = fluxmail_net::hex(&fluxmail_net::sha256(&der));
+        let server = FakeServer::start(Transport::ImplicitTls(config.clone()), &modern(), vec![]);
+        let error = ManageSieveConnector::new(Network::new())
             .connect(
                 &endpoint("localhost", server.port(), Security::Tls),
                 &password(),
             )
             .err()
             .unwrap();
-        assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{error}");
-        assert!(error.message.contains("certificate"), "{error}");
+        assert_eq!(error.kind, RemoteErrorKind::UntrustedCertificate, "{error}");
+        assert!(error.message.contains(&fingerprint), "{error}");
+        // The handshake failed before the server could greet.
+        drop(server);
+
+        // The person compares the fingerprint and pins it for this server.
+        let server = FakeServer::start(
+            Transport::ImplicitTls(config),
+            &modern(),
+            vec![
+                expect(&plain_auth(), "OK\r\n"),
+                expect("CAPABILITY", &modern()),
+            ],
+        );
+        let session = ManageSieveConnector::new(pinned(&der, server.port()))
+            .connect(
+                &endpoint("localhost", server.port(), Security::Tls),
+                &password(),
+            )
+            .unwrap();
+        drop(session);
+        server.finish();
     }
 
     #[test]
-    fn a_certificate_for_another_name_is_unreachable() {
-        let (roots, config) = self_signed("localhost");
+    fn a_certificate_for_another_name_is_refused() {
+        let (network, config) = self_signed("localhost");
         let server = FakeServer::start(Transport::ImplicitTls(config), &modern(), vec![]);
-        let error = ManageSieveConnector::with_roots(roots)
+        let error = ManageSieveConnector::new(network)
             .connect(
                 &endpoint("127.0.0.1", server.port(), Security::Tls),
                 &password(),
             )
             .err()
             .unwrap();
-        assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{error}");
-        assert!(error.message.contains("certificate"), "{error}");
+        assert_eq!(error.kind, RemoteErrorKind::UntrustedCertificate, "{error}");
+        assert!(error.message.contains("SHA-256"), "{error}");
     }
 
     #[test]
@@ -427,7 +467,7 @@ mod connecting {
             listener.local_addr().unwrap().port()
         };
         for security in [Security::Tls, Security::StartTls] {
-            let error = ManageSieveConnector::new()
+            let error = ManageSieveConnector::new(Network::new())
                 .connect(&endpoint("127.0.0.1", port, security), &password())
                 .err()
                 .unwrap();
@@ -440,7 +480,7 @@ mod connecting {
         // Connections complete in the kernel's backlog; nobody accepts them.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let connector = ManageSieveConnector::new()
+        let connector = ManageSieveConnector::new(Network::new())
             .with_timeouts(Duration::from_secs(5), Duration::from_millis(300));
         for security in [Security::Tls, Security::StartTls] {
             let error = connector
@@ -450,6 +490,288 @@ mod connecting {
             assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{error}");
             assert!(error.message.contains("timed out"), "{error}");
         }
+    }
+}
+
+mod sign_in {
+    use super::*;
+
+    /// The exchange of RFC 7677 section 3 (user `user`, password `pencil`).
+    const SCRAM_NONCE: &str = "rOprNGfwEbeRWgbNEkqO";
+    const SCRAM_CLIENT_FIRST: &str = "n,,n=user,r=rOprNGfwEbeRWgbNEkqO";
+    const SCRAM_SERVER_FIRST: &str = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,\
+s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+    const SCRAM_CLIENT_FINAL: &str = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,\
+p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
+    const SCRAM_SERVER_FINAL: &str = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+
+    fn b64(text: &str) -> String {
+        STANDARD.encode(text)
+    }
+
+    fn quoted_b64(text: &str) -> String {
+        format!("\"{}\"", b64(text))
+    }
+
+    fn scram_login() -> Login<'static> {
+        Login {
+            username: "user",
+            credential: Credential::Password("pencil"),
+        }
+    }
+
+    /// A SCRAM-SHA-256 sign-in up to the answer `last` to the client's
+    /// final message.
+    fn scram_steps(last: &str) -> Vec<Step> {
+        vec![
+            expect(
+                &format!(
+                    "AUTHENTICATE \"SCRAM-SHA-256\" {}",
+                    quoted_b64(SCRAM_CLIENT_FIRST)
+                ),
+                &format!("{}\r\n", quoted_b64(SCRAM_SERVER_FIRST)),
+            ),
+            expect(&quoted_b64(SCRAM_CLIENT_FINAL), last),
+        ]
+    }
+
+    fn scram_server(last: &str, rest: Vec<Step>) -> (FakeServer, Network) {
+        let (network, config) = self_signed("localhost");
+        let mut steps = scram_steps(last);
+        steps.extend(rest);
+        let capabilities = caps("PLAIN SCRAM-SHA-256", false, true);
+        let server = FakeServer::start(Transport::ImplicitTls(config), &capabilities, steps);
+        (server, network)
+    }
+
+    fn scram_connect(
+        server: &FakeServer,
+        network: Network,
+    ) -> Result<Box<dyn SieveSession>, RemoteError> {
+        ManageSieveConnector::new(network)
+            .with_nonce(SCRAM_NONCE)
+            .connect(
+                &endpoint("localhost", server.port(), Security::Tls),
+                &scram_login(),
+            )
+    }
+
+    #[test]
+    fn scram_is_preferred_and_the_server_proof_in_a_challenge_is_checked() {
+        let (server, network) = scram_server(
+            &format!("{}\r\n", quoted_b64(SCRAM_SERVER_FINAL)),
+            vec![expect("\"\"", "OK\r\n"), expect("CAPABILITY", &modern())],
+        );
+        let session = scram_connect(&server, network).unwrap();
+        drop(session);
+        // The password itself never went over the wire.
+        assert!(server.finish().iter().all(|line| !line.contains("pencil")));
+    }
+
+    #[test]
+    fn scram_takes_the_server_proof_from_a_sasl_response_code() {
+        let (server, network) = scram_server(
+            &format!("OK (SASL {})\r\n", quoted_b64(SCRAM_SERVER_FINAL)),
+            vec![expect("CAPABILITY", &modern())],
+        );
+        let session = scram_connect(&server, network).unwrap();
+        drop(session);
+        server.finish();
+    }
+
+    #[test]
+    fn a_server_that_cannot_prove_the_password_is_refused() {
+        // The proof of another password.
+        let wrong = "v=7rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+        for last in [
+            format!("{}\r\n", quoted_b64(wrong)),
+            format!("OK (SASL {})\r\n", quoted_b64(wrong)),
+        ] {
+            let steps = if last.starts_with("OK") {
+                vec![]
+            } else {
+                vec![expect("\"\"", "OK\r\n")]
+            };
+            let (server, network) = scram_server(&last, steps);
+            let error = scram_connect(&server, network).err().unwrap();
+            assert_eq!(error.kind, RemoteErrorKind::Protocol, "{error}");
+            assert!(error.message.contains("prove"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_signs_in_without_proving_the_password_is_refused() {
+        let (server, network) = scram_server("OK\r\n", vec![]);
+        let error = scram_connect(&server, network).err().unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol, "{error}");
+        assert!(error.message.contains("prove"), "{error}");
+        server.finish();
+    }
+
+    #[test]
+    fn a_challenge_that_is_not_base64_ends_the_sign_in() {
+        let (network, config) = self_signed("localhost");
+        let server = FakeServer::start(
+            Transport::ImplicitTls(config),
+            &caps("SCRAM-SHA-256", false, true),
+            vec![expect(
+                &format!(
+                    "AUTHENTICATE \"SCRAM-SHA-256\" {}",
+                    quoted_b64(SCRAM_CLIENT_FIRST)
+                ),
+                "\"not base64!\"\r\n",
+            )],
+        );
+        let error = scram_connect(&server, network).err().unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol, "{error}");
+        assert!(error.message.contains("base64"), "{error}");
+        server.finish();
+    }
+
+    #[test]
+    fn plain_text_signs_in_without_ever_starting_tls() {
+        // The server offers STARTTLS; a connection the person configured
+        // as plain text does not use it.
+        let capabilities = caps("PLAIN", true, true);
+        let server = FakeServer::start(
+            Transport::Plain,
+            &capabilities,
+            vec![
+                expect(&plain_auth(), "OK\r\n"),
+                expect("CAPABILITY", &capabilities),
+            ],
+        );
+        let session = ManageSieveConnector::new(Network::new())
+            .connect(
+                &endpoint("127.0.0.1", server.port(), Security::Plain),
+                &password(),
+            )
+            .unwrap();
+        drop(session);
+        assert_eq!(server.finish(), [plain_auth(), "CAPABILITY".to_owned()]);
+    }
+
+    #[test]
+    fn plain_text_prefers_the_mechanism_that_keeps_the_password_off_the_wire() {
+        // RFC 2195's example.
+        let capabilities = caps("PLAIN CRAM-MD5", false, true);
+        let server = FakeServer::start(
+            Transport::Plain,
+            &capabilities,
+            vec![
+                expect(
+                    "AUTHENTICATE \"CRAM-MD5\"",
+                    &format!(
+                        "{}\r\n",
+                        quoted_b64("<1896.697170952@postoffice.reston.mci.net>")
+                    ),
+                ),
+                expect(
+                    &quoted_b64("tim b913a602c7eda7a495b4e6e7334d3890"),
+                    "OK\r\n",
+                ),
+                expect("CAPABILITY", &capabilities),
+            ],
+        );
+        let session = ManageSieveConnector::new(Network::new())
+            .connect(
+                &endpoint("127.0.0.1", server.port(), Security::Plain),
+                &Login {
+                    username: "tim",
+                    credential: Credential::Password("tanstaaftanstaaf"),
+                },
+            )
+            .unwrap();
+        drop(session);
+        let seen = server.finish();
+        assert!(seen.iter().all(|line| !line.contains("PLAIN")));
+        assert!(seen.iter().all(|line| !line.contains("tanstaaf")));
+    }
+
+    #[test]
+    fn plain_text_never_carries_a_token_or_a_certificate() {
+        for credential in [
+            Credential::Bearer("ya29.token"),
+            Credential::ClientCertificate(ClientCertificate {
+                certificates: b"",
+                private_key: "",
+            }),
+        ] {
+            // Refused before a connection is made: port 1 has no listener.
+            let error = ManageSieveConnector::new(Network::new())
+                .connect(
+                    &endpoint("127.0.0.1", 1, Security::Plain),
+                    &Login {
+                        username: USER,
+                        credential,
+                    },
+                )
+                .err()
+                .unwrap();
+            assert_eq!(error.kind, RemoteErrorKind::Unsupported, "{error}");
+        }
+    }
+
+    fn certificate_login<'a>(certificates: &'a [u8], private_key: &'a str) -> Login<'a> {
+        Login {
+            username: "",
+            credential: Credential::ClientCertificate(ClientCertificate {
+                certificates,
+                private_key,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_client_certificate_is_presented_and_named_by_external() {
+        let (client_der, client_key) = client_identity();
+        let (der, config) = self_signed_server_asking_for("localhost", &client_der);
+        let capabilities = caps("PLAIN EXTERNAL", false, true);
+        let server = FakeServer::start(
+            Transport::ImplicitTls(config.clone()),
+            &capabilities,
+            vec![
+                expect("AUTHENTICATE \"EXTERNAL\" \"\"", "OK\r\n"),
+                expect("CAPABILITY", &capabilities),
+            ],
+        );
+        let connector = ManageSieveConnector::new(pinned(&der, server.port()));
+        let session = connector
+            .connect(
+                &endpoint("localhost", server.port(), Security::Tls),
+                &certificate_login(&client_der, &client_key),
+            )
+            .unwrap();
+        drop(session);
+        server.finish();
+
+        // Without one the server ends the handshake.
+        let server = FakeServer::start(Transport::ImplicitTls(config), &capabilities, vec![]);
+        let error = ManageSieveConnector::new(pinned(&der, server.port()))
+            .connect(
+                &endpoint("localhost", server.port(), Security::Tls),
+                &password(),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{error}");
+    }
+
+    #[test]
+    fn a_server_that_does_not_take_a_certificate_by_external_is_a_protocol_error() {
+        let (client_der, client_key) = client_identity();
+        let (der, config) = self_signed_server_asking_for("localhost", &client_der);
+        let server = FakeServer::start(Transport::ImplicitTls(config), &modern(), vec![]);
+        let error = ManageSieveConnector::new(pinned(&der, server.port()))
+            .connect(
+                &endpoint("localhost", server.port(), Security::Tls),
+                &certificate_login(&client_der, &client_key),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol, "{error}");
+        assert!(error.message.contains("client certificate"), "{error}");
+        assert!(server.finish().is_empty());
     }
 }
 

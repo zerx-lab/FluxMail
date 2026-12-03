@@ -175,7 +175,7 @@ pub(crate) struct Job {
 pub(crate) trait Serve {
     /// Answers `request`, keeping and announcing what it downloaded. A
     /// capability the server lacks fails with
-    /// [`RemoteErrorKind::Protocol`](crate::RemoteErrorKind).
+    /// [`RemoteErrorKind::Unsupported`](crate::RemoteErrorKind).
     fn serve(&mut self, ctx: &Ctx<'_>, request: &Request) -> Result<Reply, Error>;
 }
 
@@ -318,6 +318,46 @@ pub(crate) fn parent_by_id(settings: &ServerSettings) -> bool {
     )
 }
 
+/// Whether the account's folders are labels on its messages (Gmail): a
+/// message sits in every label it has, and deleting a label leaves the
+/// messages where they are.
+pub(crate) fn folders_are_labels(settings: &ServerSettings) -> bool {
+    matches!(settings, ServerSettings::Gmail)
+}
+
+/// What a request needs of the account's protocol, for those requests whose
+/// answer is known from the protocol alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Capability {
+    /// Reading the account's storage quotas.
+    Quota,
+    /// Subscribing to and unsubscribing from folders.
+    Subscriptions,
+}
+
+/// The refusal for a request that `settings`' protocol can never serve, so
+/// that no connection is made (or operation queued) only to be refused by
+/// the server. `None` when the protocol has the capability, or when the
+/// server decides (IMAP and JMAP servers differ).
+pub(crate) fn lacks(settings: &ServerSettings, capability: Capability) -> Option<Error> {
+    let message = match (settings, capability) {
+        (ServerSettings::Pop3(_), Capability::Quota) => "POP3 does not report account quotas",
+        (ServerSettings::Graph, Capability::Quota) => "Graph has no mail quota to report",
+        (ServerSettings::Gmail, Capability::Quota) => "Gmail REST does not expose storage quota",
+        (ServerSettings::Graph, Capability::Subscriptions) => {
+            "folder subscriptions are not offered by Graph"
+        }
+        (ServerSettings::Gmail, Capability::Subscriptions) => {
+            "Gmail labels do not support folder subscriptions"
+        }
+        _ => return None,
+    };
+    Some(Error::Remote(RemoteError::new(
+        RemoteErrorKind::Unsupported,
+        message,
+    )))
+}
+
 /// What storage already has of what `request` asks for, so that no server
 /// is asked twice for it.
 pub(crate) fn stored_reply(
@@ -373,4 +413,16 @@ pub(crate) fn text_of(body: &MessageBody) -> MessageText {
         text,
         has_attachments: parse::has_files(&body.attachments),
     }
+}
+
+/// The ids of those among `summaries` that are not read yet: the ones that
+/// are news when they arrive in an inbox.
+pub(crate) fn unread<'a>(
+    summaries: impl IntoIterator<Item = &'a MessageSummary>,
+) -> Vec<MessageId> {
+    summaries
+        .into_iter()
+        .filter(|summary| !summary.flags.seen)
+        .map(|summary| summary.id)
+        .collect()
 }

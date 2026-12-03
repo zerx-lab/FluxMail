@@ -24,6 +24,9 @@ enum Secret<'a> {
         host: &'a str,
         port: u16,
     },
+    /// The TLS client certificate of the handshake, named by SASL
+    /// `EXTERNAL`.
+    Certificate,
 }
 
 /// The account's login name and what proves it.
@@ -31,6 +34,8 @@ enum Secret<'a> {
 pub(crate) struct Credentials<'a> {
     username: &'a str,
     secret: Secret<'a>,
+    /// Where a SCRAM client nonce comes from.
+    nonce: sasl::Nonce<'a>,
 }
 
 impl fmt::Debug for Credentials<'_> {
@@ -60,7 +65,26 @@ impl<'a> Credentials<'a> {
         Ok(Self {
             username,
             secret: Secret::Password(password),
+            nonce: sasl::Nonce::Random,
         })
+    }
+
+    /// The same credentials with a fixed SCRAM nonce, for the exchanges of
+    /// an RFC's examples.
+    #[cfg(test)]
+    pub(crate) fn with_nonce(mut self, nonce: &'a str) -> Self {
+        self.nonce = sasl::Nonce::Fixed(nonce);
+        self
+    }
+
+    /// The certificate the TLS handshake presented proves the identity: no
+    /// name or secret is sent.
+    pub(crate) fn certificate() -> Self {
+        Self {
+            username: "",
+            secret: Secret::Certificate,
+            nonce: sasl::Nonce::Random,
+        }
     }
 
     /// A name and an OAuth 2.0 access token for the server at `host:port`.
@@ -78,6 +102,7 @@ impl<'a> Credentials<'a> {
         Ok(Self {
             username,
             secret: Secret::Bearer { token, host, port },
+            nonce: sasl::Nonce::Random,
         })
     }
 }
@@ -192,49 +217,85 @@ pub(crate) fn check_greeting(greeting: &str) -> Result<(), RemoteError> {
 
 /// What the server accepts, and how the client proves itself with it.
 enum Method {
-    /// `AUTHENTICATE` with a mechanism and the client's SASL response.
+    /// `AUTHENTICATE` with a mechanism and the SASL exchange that runs it.
     Sasl {
         mechanism: &'static str,
-        response: Vec<u8>,
+        exchange: sasl::Client,
     },
     Login,
 }
 
-/// For a password: `PLAIN` when the server offers it, else `LOGIN`, never
-/// `LOGIN` on a server that forbids it. For a token: `OAUTHBEARER` when
-/// offered, else `XOAUTH2`.
+/// For a password, the best mechanism the server offers (see
+/// [`sasl::password_mechanisms`]), or the `LOGIN` command when nothing
+/// better is on offer, unless the server forbids it. For a token:
+/// `OAUTHBEARER` when offered, else `XOAUTH2`. For a certificate:
+/// `EXTERNAL`.
 fn method(
     capabilities: &Capabilities,
     credentials: &Credentials<'_>,
+    encrypted: bool,
+    binding: Option<sasl::ChannelBinding>,
 ) -> Result<Method, RemoteError> {
     match credentials.secret {
         Secret::Password(password) => {
-            if capabilities.auth("PLAIN") {
-                Ok(Method::Sasl {
-                    mechanism: "PLAIN",
-                    response: sasl::plain("", credentials.username, password),
-                })
-            } else if capabilities.has("LOGINDISABLED") {
-                Err(protocol("the server offers neither AUTH=PLAIN nor LOGIN"))
-            } else {
-                Ok(Method::Login)
+            let protection = sasl::Protection {
+                encrypted,
+                channel_binding: binding.is_some(),
+            };
+            let mechanisms = sasl::password_mechanisms(|name| capabilities.auth(name), protection);
+            let login_command = !capabilities.has("LOGINDISABLED");
+            match mechanisms.first().copied() {
+                // Under TLS the `LOGIN` command, which is as good as `PLAIN`
+                // there, goes before the weakest mechanism.
+                Some(mechanism)
+                    if !(encrypted && mechanism == sasl::Mechanism::CramMd5 && login_command) =>
+                {
+                    Ok(Method::Sasl {
+                        mechanism: mechanism.name(),
+                        exchange: sasl::Client::password(
+                            mechanism,
+                            credentials.username,
+                            password,
+                            binding,
+                            credentials.nonce,
+                        )?,
+                    })
+                }
+                _ if login_command => Ok(Method::Login),
+                _ => Err(protocol(
+                    "the server offers no way to log in with a password: \
+no usable AUTH= mechanism, and LOGIN is disabled",
+                )),
             }
         }
         Secret::Bearer { token, host, port } => {
             if capabilities.auth("OAUTHBEARER") {
                 Ok(Method::Sasl {
                     mechanism: "OAUTHBEARER",
-                    response: sasl::oauthbearer(credentials.username, host, port, token),
+                    exchange: sasl::Client::oauthbearer(credentials.username, host, port, token)?,
                 })
             } else if capabilities.auth("XOAUTH2") {
                 Ok(Method::Sasl {
                     mechanism: "XOAUTH2",
-                    response: sasl::xoauth2(credentials.username, token),
+                    exchange: sasl::Client::xoauth2(credentials.username, token)?,
                 })
             } else {
                 Err(protocol(
                     "the server offers neither AUTH=OAUTHBEARER nor AUTH=XOAUTH2, \
 so OAuth 2.0 sign-in is not possible",
+                ))
+            }
+        }
+        Secret::Certificate => {
+            if capabilities.auth("EXTERNAL") {
+                Ok(Method::Sasl {
+                    mechanism: "EXTERNAL",
+                    exchange: sasl::Client::external("")?,
+                })
+            } else {
+                Err(protocol(
+                    "the server does not offer AUTH=EXTERNAL, so signing in with a \
+client certificate is not possible",
                 ))
             }
         }
@@ -247,11 +308,17 @@ fn authenticate(
     credentials: Credentials<'_>,
 ) -> Result<ImapSession, RemoteError> {
     let capabilities = capabilities(&mut client)?;
-    let answer = match method(&capabilities, &credentials)? {
+    // After the first command the handshake has run, so the binding exists.
+    let (encrypted, binding) = client.protection();
+    let mut exchange = None;
+    let answer = match method(&capabilities, &credentials, encrypted, binding)? {
         Method::Sasl {
             mechanism,
-            response,
-        } => client.authenticate(mechanism, &response, capabilities.has("SASL-IR"))?,
+            exchange: sasl_client,
+        } => {
+            let sasl_client = exchange.insert(sasl_client);
+            client.authenticate(mechanism, sasl_client, capabilities.has("SASL-IR"))?
+        }
         Method::Login => {
             let Secret::Password(password) = credentials.secret else {
                 return Err(protocol("LOGIN takes a password"));
@@ -270,6 +337,11 @@ fn authenticate(
             response::Status::No | response::Status::Bad => refused_login(&answer.completion),
             _ => refused,
         });
+    }
+    // A server that says `OK` without having proved that it knows the
+    // password (SCRAM) is not the account's server.
+    if let Some(exchange) = exchange {
+        exchange.finish()?;
     }
 
     let mut session = ImapSession::new(client, link);

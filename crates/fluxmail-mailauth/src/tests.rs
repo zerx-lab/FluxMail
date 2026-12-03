@@ -1,0 +1,1702 @@
+use std::collections::HashSet;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use fluxmail_engine::RemoteErrorKind;
+use fluxmail_proto::{DkimAlgorithm, DmarcPolicy, SpfVerdict};
+use rcgen::{
+    BasicConstraints, CertificateParams, CustomExtension, DistinguishedName, DnType,
+    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, date_time_ymd,
+};
+use ring::signature::{Ed25519KeyPair, KeyPair as _};
+use sha2::{Digest, Sha256};
+
+use super::*;
+use crate::bimi::{EvidenceRefused, Refused};
+
+const NOW: i64 = 1_800_000_000;
+const BODY: &str = "Hello\r\n";
+
+struct At(i64);
+
+impl Clock for At {
+    fn now(&self) -> i64 {
+        self.0
+    }
+}
+
+/// DNS answering from memory.
+#[derive(Default)]
+struct Zone {
+    records: Mutex<HashMap<String, Vec<String>>>,
+    broken: Mutex<HashSet<String>>,
+}
+
+impl Zone {
+    fn put(&self, name: &str, record: &str) {
+        self.records
+            .lock()
+            .unwrap()
+            .entry(name.to_owned())
+            .or_default()
+            .push(record.to_owned());
+    }
+
+    fn break_name(&self, name: &str) {
+        self.broken.lock().unwrap().insert(name.to_owned());
+    }
+}
+
+impl Dns for Zone {
+    fn txt(&self, name: &str) -> Result<Vec<String>, RemoteError> {
+        if self.broken.lock().unwrap().contains(name) {
+            return Err(RemoteError::new(
+                RemoteErrorKind::Unreachable,
+                "DNS timeout",
+            ));
+        }
+        Ok(self
+            .records
+            .lock()
+            .unwrap()
+            .get(name)
+            .cloned()
+            .unwrap_or_default())
+    }
+}
+
+/// HTTPS answering from memory; it records what was asked.
+#[derive(Default)]
+struct Web {
+    documents: Mutex<HashMap<String, Result<Vec<u8>, RemoteErrorKind>>>,
+    asked: Mutex<Vec<(String, usize)>>,
+}
+
+impl Web {
+    fn put(&self, url: &str, body: &[u8]) {
+        self.documents
+            .lock()
+            .unwrap()
+            .insert(url.to_owned(), Ok(body.to_vec()));
+    }
+
+    fn fail(&self, url: &str, kind: RemoteErrorKind) {
+        self.documents
+            .lock()
+            .unwrap()
+            .insert(url.to_owned(), Err(kind));
+    }
+
+    fn requests(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+}
+
+impl Https for Web {
+    fn get(&self, url: &str, limit: usize) -> Result<Vec<u8>, RemoteError> {
+        self.asked.lock().unwrap().push((url.to_owned(), limit));
+        match self.documents.lock().unwrap().get(url) {
+            Some(Ok(body)) => Ok(body.clone()),
+            Some(Err(kind)) => Err(RemoteError::new(*kind, "download failed")),
+            None => Err(RemoteError::new(RemoteErrorKind::Protocol, "no such file")),
+        }
+    }
+}
+
+struct World {
+    zone: Arc<Zone>,
+    web: Arc<Web>,
+    auth: Authenticator,
+}
+
+fn world() -> World {
+    let zone = Arc::new(Zone::default());
+    let web = Arc::new(Web::default());
+    let auth = Authenticator::new(Arc::new(At(NOW)), zone.clone(), web.clone());
+    World { zone, web, auth }
+}
+
+/// The hosts of the account's receiving infrastructure.
+fn receiving() -> Vec<String> {
+    vec!["imap.recv.test".to_owned()]
+}
+
+fn mail(extra: &str, from: &str, body: &str) -> Vec<u8> {
+    format!(
+        "{extra}From: {from}\r\nTo: ada@recv.test\r\nSubject: Hello\r\nDate: Tue, 01 Dec 2026 10:00:00 +0000\r\nMessage-ID: <1@example.test>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\n{body}"
+    )
+    .into_bytes()
+}
+
+fn text(raw: &[u8]) -> String {
+    String::from_utf8(raw.to_vec()).unwrap()
+}
+
+/// Generates a key for `algorithm`, publishes its record and signs `raw`
+/// with it.
+fn sign(w: &World, raw: &[u8], domain: &str, selector: &str, algorithm: DkimAlgorithm) -> Vec<u8> {
+    let key = w
+        .auth
+        .create_dkim_key(&DkimKeySource::Generate(algorithm))
+        .unwrap();
+    w.zone
+        .put(&format!("{selector}._domainkey.{domain}."), &key.record);
+    w.auth
+        .dkim_sign(
+            raw,
+            &DkimSigner {
+                domain,
+                selector,
+                algorithm,
+                private_key: &key.private_key,
+            },
+        )
+        .unwrap()
+}
+
+fn check(w: &World, raw: &[u8]) -> MessageAuthentication {
+    w.auth.authenticate(raw, &receiving())
+}
+
+// ---------------------------------------------------------------- DKIM
+
+fn round_trip(algorithm: DkimAlgorithm, name: &str) {
+    let w = world();
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+    let signed = sign(
+        &w,
+        &mail("", "Ada <ada@example.test>", BODY),
+        "example.test",
+        "mail",
+        algorithm,
+    );
+    let result = check(&w, &signed);
+    let [signature] = result.dkim.as_slice() else {
+        panic!("expected one signature, got {:?}", result.dkim);
+    };
+    assert_eq!(signature.result, AuthVerdict::Pass, "{signature:?}");
+    assert_eq!(signature.algorithm, name);
+    assert_eq!(signature.domain, "example.test");
+    assert_eq!(signature.selector, "mail");
+    for covered in [
+        "from",
+        "to",
+        "subject",
+        "date",
+        "message-id",
+        "mime-version",
+        "content-type",
+    ] {
+        assert!(
+            signature.signed_headers.iter().any(|name| name == covered),
+            "{covered} is not covered: {:?}",
+            signature.signed_headers
+        );
+    }
+    assert!(
+        !signature
+            .signed_headers
+            .iter()
+            .any(|name| name == "x-other")
+    );
+    assert_eq!(result.dmarc.result, AuthVerdict::Pass);
+    assert!(result.dmarc.dkim_aligned);
+}
+
+#[test]
+fn an_ed25519_signature_round_trips() {
+    round_trip(DkimAlgorithm::Ed25519, "ed25519-sha256");
+}
+
+#[test]
+fn an_rsa_signature_round_trips() {
+    round_trip(DkimAlgorithm::Rsa, "rsa-sha256");
+}
+
+#[test]
+fn from_is_signed_once_more_than_it_occurs() {
+    let w = world();
+    let signed = text(&sign(
+        &w,
+        &mail("", "ada@example.test", BODY),
+        "example.test",
+        "mail",
+        DkimAlgorithm::Ed25519,
+    ));
+    let field: String = signed
+        .split("\r\n")
+        .take_while(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("")
+        .replace(' ', "");
+    let covered = field
+        .split(';')
+        .find_map(|tag| tag.strip_prefix("h="))
+        .unwrap();
+    assert_eq!(covered.matches("from").count(), 2, "{covered}");
+    assert!(covered.starts_with("from:from:"), "{covered}");
+}
+
+#[test]
+fn a_changed_body_fails_the_body_hash() {
+    let w = world();
+    let signed = text(&sign(
+        &w,
+        &mail("", "ada@example.test", BODY),
+        "example.test",
+        "mail",
+        DkimAlgorithm::Ed25519,
+    ));
+    let tampered = signed.replace("Hello", "Hellp");
+    let result = check(&w, tampered.as_bytes());
+    let [signature] = result.dkim.as_slice() else {
+        panic!("expected one signature");
+    };
+    assert_eq!(signature.result, AuthVerdict::Fail);
+    assert!(signature.reason.as_deref().unwrap().contains("body hash"));
+}
+
+#[test]
+fn a_changed_signed_header_fails_the_signature() {
+    let w = world();
+    let signed = text(&sign(
+        &w,
+        &mail("", "ada@example.test", BODY),
+        "example.test",
+        "mail",
+        DkimAlgorithm::Ed25519,
+    ));
+    let tampered = signed.replace("Subject: Hello", "Subject: Hallo");
+    let result = check(&w, tampered.as_bytes());
+    assert_eq!(result.dkim[0].result, AuthVerdict::Fail);
+    assert!(
+        result.dkim[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("did not verify")
+    );
+}
+
+#[test]
+fn a_second_from_header_added_after_signing_breaks_the_signature() {
+    let w = world();
+    let signed = text(&sign(
+        &w,
+        &mail("", "ada@example.test", BODY),
+        "example.test",
+        "mail",
+        DkimAlgorithm::Ed25519,
+    ));
+    let forged = format!("From: boss@example.test\r\n{signed}");
+    let result = check(&w, forged.as_bytes());
+    assert_eq!(result.dkim[0].result, AuthVerdict::Fail);
+}
+
+#[test]
+fn an_unpublished_key_is_a_permanent_error() {
+    let w = world();
+    let signed = sign(
+        &w,
+        &mail("", "ada@example.test", BODY),
+        "example.test",
+        "mail",
+        DkimAlgorithm::Ed25519,
+    );
+    w.zone.records.lock().unwrap().clear();
+    assert_eq!(check(&w, &signed).dkim[0].result, AuthVerdict::PermError);
+}
+
+#[test]
+fn a_failed_key_lookup_is_a_temporary_error_not_a_verdict() {
+    let w = world();
+    let signed = sign(
+        &w,
+        &mail("", "ada@example.test", BODY),
+        "example.test",
+        "mail",
+        DkimAlgorithm::Ed25519,
+    );
+    w.zone.break_name("mail._domainkey.example.test.");
+    assert_eq!(check(&w, &signed).dkim[0].result, AuthVerdict::TempError);
+}
+
+#[test]
+fn a_message_without_a_signature_has_no_results() {
+    let w = world();
+    let result = check(&w, &mail("", "ada@example.test", BODY));
+    assert!(result.dkim.is_empty());
+    assert_eq!(result.arc.result, AuthVerdict::None);
+    assert_eq!(result.dmarc.result, AuthVerdict::None);
+}
+
+#[test]
+fn an_imported_key_publishes_the_record_it_was_generated_with() {
+    let w = world();
+    let made = w
+        .auth
+        .create_dkim_key(&DkimKeySource::Generate(DkimAlgorithm::Ed25519))
+        .unwrap();
+    assert!(made.private_key.contains("BEGIN PRIVATE KEY"));
+    assert!(made.record.starts_with("v=DKIM1; k=ed25519; p="));
+    let imported = w
+        .auth
+        .create_dkim_key(&DkimKeySource::Import {
+            private_key: made.private_key.clone(),
+        })
+        .unwrap();
+    assert_eq!(imported.algorithm, DkimAlgorithm::Ed25519);
+    assert_eq!(imported.record, made.record);
+}
+
+#[test]
+fn a_key_that_is_not_a_private_key_is_refused() {
+    let w = world();
+    let error = w
+        .auth
+        .create_dkim_key(&DkimKeySource::Import {
+            private_key: "not a key".to_owned(),
+        })
+        .err()
+        .unwrap();
+    assert!(matches!(error, MailAuthError::Invalid(_)), "{error}");
+}
+
+#[test]
+fn signing_refuses_a_domain_that_is_not_a_dns_name() {
+    let w = world();
+    let key = w
+        .auth
+        .create_dkim_key(&DkimKeySource::Generate(DkimAlgorithm::Ed25519))
+        .unwrap();
+    let error = w
+        .auth
+        .dkim_sign(
+            &mail("", "ada@example.test", BODY),
+            &DkimSigner {
+                domain: "bad domain;x=1",
+                selector: "mail",
+                algorithm: DkimAlgorithm::Ed25519,
+                private_key: &key.private_key,
+            },
+        )
+        .err()
+        .unwrap();
+    assert!(matches!(error, MailAuthError::Invalid(_)), "{error}");
+}
+
+// ------------------------------------------------- hand-signed fixtures
+
+fn ed_key() -> Ed25519KeyPair {
+    Ed25519KeyPair::from_seed_unchecked(&[23; 32]).unwrap()
+}
+
+fn ed_record() -> String {
+    format!(
+        "v=DKIM1; k=ed25519; p={}",
+        STANDARD.encode(ed_key().public_key().as_ref())
+    )
+}
+
+/// `name: <tags>b=<signature>` over `covered` (canonical lines) followed by
+/// the field itself with an empty `b=`.
+fn sign_field(name: &str, tags: &str, covered: &str) -> String {
+    let unsigned = format!("{tags}b=");
+    let data = format!("{covered}{}:{unsigned}", name.to_ascii_lowercase());
+    let signature = ed_key().sign(&Sha256::digest(data.as_bytes()));
+    format!(
+        "{name}: {unsigned}{}\r\n",
+        STANDARD.encode(signature.as_ref())
+    )
+}
+
+/// A field in relaxed canonical form, as the header hash takes it.
+fn canon(field: &str) -> String {
+    let (name, value) = field.trim_end().split_once(':').unwrap();
+    format!("{}:{}\r\n", name.to_ascii_lowercase(), value.trim())
+}
+
+fn body_hash(body: &str) -> String {
+    STANDARD.encode(Sha256::digest(body.as_bytes()))
+}
+
+/// A message with one hand-made DKIM signature by `domain` covering `h`.
+fn dkim_signed(
+    extra: &str,
+    domain: &str,
+    from: &str,
+    h: &[&str],
+    values: &[(&str, &str)],
+    body: &str,
+) -> Vec<u8> {
+    let lookup = |name: &str| {
+        values
+            .iter()
+            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+            .map(|(_, value)| *value)
+            .unwrap()
+    };
+    let covered: String = h
+        .iter()
+        .map(|name| canon(&format!("{name}:{}", lookup(name))))
+        .collect();
+    let tags = format!(
+        "v=1; a=ed25519-sha256; c=relaxed/relaxed; d={domain}; s=fixed; t={NOW}; h={}; bh={}; ",
+        h.join(":"),
+        body_hash(body)
+    );
+    let signature = sign_field("DKIM-Signature", &tags, &covered);
+    let headers: String = values
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
+    let _ = from;
+    format!("{signature}{extra}{headers}\r\n{body}").into_bytes()
+}
+
+// ----------------------------------------------------------------- ARC
+
+fn arc_headers() -> String {
+    "From: sender@example.test\r\nTo: ada@recv.test\r\nSubject: Hi\r\n".to_owned()
+}
+
+fn arc_covered() -> String {
+    "from:sender@example.test\r\nto:ada@recv.test\r\nsubject:Hi\r\n".to_owned()
+}
+
+/// A message sealed by `sets` ARC instances, all by the same fixed key.
+fn arc_message(sets: u32, body: &str) -> String {
+    let mut chain = String::new();
+    let mut seals = String::new();
+    let mut previous = String::new();
+    for instance in 1..=sets {
+        let results = format!(
+            "ARC-Authentication-Results: i={instance}; mx.relay.test; spf=pass smtp.mailfrom=example.test\r\n"
+        );
+        let message_signature = sign_field(
+            "ARC-Message-Signature",
+            &format!(
+                "i={instance}; a=ed25519-sha256; c=relaxed/relaxed; d=relay.test; s=arc; t={NOW}; h=from:to:subject; bh={}; ",
+                body_hash(body)
+            ),
+            &arc_covered(),
+        );
+        let cv = if instance == 1 { "none" } else { "pass" };
+        let covered = format!("{previous}{}{}", canon(&results), canon(&message_signature));
+        let seal = sign_field(
+            "ARC-Seal",
+            &format!("i={instance}; a=ed25519-sha256; t={NOW}; cv={cv}; d=relay.test; s=arc; "),
+            &covered,
+        );
+        previous = format!("{covered}{}", canon(&seal));
+        // Newer sets go on top.
+        chain = format!("{seal}{message_signature}{results}{chain}");
+        seals.clear();
+    }
+    format!("{chain}{}\r\n{body}", arc_headers())
+}
+
+fn arc_world() -> World {
+    let w = world();
+    w.zone.put("arc._domainkey.relay.test.", &ed_record());
+    w
+}
+
+#[test]
+fn a_valid_arc_chain_passes() {
+    let w = arc_world();
+    for sets in [1, 2] {
+        let result = check(&w, arc_message(sets, BODY).as_bytes());
+        assert_eq!(result.arc.result, AuthVerdict::Pass, "{:?}", result.arc);
+        assert_eq!(result.arc.instances, sets);
+        assert_eq!(result.arc.sealers, vec!["relay.test"; sets as usize]);
+        assert_eq!(result.arc.failed_instance, None);
+    }
+}
+
+#[test]
+fn a_body_changed_after_sealing_breaks_the_chain() {
+    let w = arc_world();
+    let sealed = arc_message(1, BODY).replace("Hello", "Hellp");
+    let result = check(&w, sealed.as_bytes());
+    assert_eq!(result.arc.result, AuthVerdict::Fail);
+    assert_eq!(result.arc.failed_instance, Some(1));
+    assert!(result.arc.reason.as_deref().unwrap().contains("body hash"));
+}
+
+#[test]
+fn an_arc_results_field_changed_after_sealing_breaks_the_seal() {
+    let w = arc_world();
+    let sealed = arc_message(1, BODY).replace("spf=pass", "spf=fail");
+    let result = check(&w, sealed.as_bytes());
+    assert_eq!(result.arc.result, AuthVerdict::Fail);
+    assert_eq!(result.arc.failed_instance, Some(1));
+}
+
+#[test]
+fn a_seal_that_recorded_a_failed_chain_fails_the_chain() {
+    let w = arc_world();
+    let sealed = arc_message(1, BODY).replace("cv=none", "cv=fail");
+    let result = check(&w, sealed.as_bytes());
+    assert_eq!(result.arc.result, AuthVerdict::Fail);
+}
+
+#[test]
+fn the_first_seal_may_not_claim_a_passing_chain() {
+    let w = arc_world();
+    let sealed = arc_message(1, BODY).replace("cv=none", "cv=pass");
+    assert_eq!(check(&w, sealed.as_bytes()).arc.result, AuthVerdict::Fail);
+}
+
+#[test]
+fn a_chain_with_a_missing_set_fails() {
+    let w = arc_world();
+    let sealed = arc_message(2, BODY);
+    // Drop the first set's seal.
+    let without: String = sealed
+        .split_inclusive("\r\n")
+        .filter(|line| !(line.starts_with("ARC-Seal: i=1;")))
+        .collect();
+    let result = check(&w, without.as_bytes());
+    assert_eq!(result.arc.result, AuthVerdict::Fail);
+}
+
+#[test]
+fn an_arc_key_that_cannot_be_looked_up_is_a_temporary_error() {
+    let w = arc_world();
+    w.zone.break_name("arc._domainkey.relay.test.");
+    let result = check(&w, arc_message(1, BODY).as_bytes());
+    assert_eq!(result.arc.result, AuthVerdict::TempError);
+}
+
+// ------------------------------------------- Authentication-Results
+
+const REPORT: &str = "Authentication-Results: mx.recv.test; spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test header.s=s1; dmarc=pass header.from=example.test\r\n";
+const OWN_HOP: &str =
+    "Received: by mx.recv.test with ESMTP id 7; Tue, 01 Dec 2026 10:00:01 +0000\r\n";
+const UPSTREAM_HOP: &str = "Received: from relay.example.test by mx.upstream.test with SMTP; Tue, 01 Dec 2026 10:00:00 +0000\r\n";
+
+#[test]
+fn the_receiving_servers_report_is_read() {
+    let w = world();
+    let raw = mail(
+        &format!("{REPORT}{OWN_HOP}{UPSTREAM_HOP}"),
+        "ada@example.test",
+        BODY,
+    );
+    let result = check(&w, &raw);
+    let [report] = result.reported.as_slice() else {
+        panic!("expected one report: {:?}", result.reported);
+    };
+    assert_eq!(report.authserv_id, "mx.recv.test");
+    let spf = report.spf.as_ref().unwrap();
+    assert_eq!(spf.result, SpfVerdict::Pass);
+    assert_eq!(spf.domain.as_deref(), Some("example.test"));
+    assert_eq!(report.dkim.len(), 1);
+    assert_eq!(report.dkim[0].result, AuthVerdict::Pass);
+    assert_eq!(report.dkim[0].domain.as_deref(), Some("example.test"));
+    assert_eq!(report.dkim[0].selector.as_deref(), Some("s1"));
+    assert_eq!(report.dmarc, Some(AuthVerdict::Pass));
+}
+
+#[test]
+fn a_report_written_upstream_of_the_receiving_server_is_ignored() {
+    let w = world();
+    // The forged field sits below a hop that another server wrote.
+    let raw = mail(
+        &format!("{OWN_HOP}{UPSTREAM_HOP}{REPORT}"),
+        "ada@example.test",
+        BODY,
+    );
+    assert!(check(&w, &raw).reported.is_empty());
+}
+
+#[test]
+fn a_report_that_names_a_foreign_authserv_id_is_ignored() {
+    let w = world();
+    let forged = REPORT.replace("mx.recv.test", "mx.evil.test");
+    let raw = mail(
+        &format!("{forged}{OWN_HOP}{UPSTREAM_HOP}"),
+        "ada@example.test",
+        BODY,
+    );
+    assert!(check(&w, &raw).reported.is_empty());
+}
+
+#[test]
+fn a_report_with_no_receiving_hop_above_it_is_ignored() {
+    let w = world();
+    let raw = mail(&format!("{UPSTREAM_HOP}{REPORT}"), "ada@example.test", BODY);
+    assert!(check(&w, &raw).reported.is_empty());
+}
+
+#[test]
+fn an_internal_hop_does_not_end_the_receiving_block() {
+    let w = world();
+    let internal = "Received: by 10.0.0.5 with SMTP id 3; Tue, 01 Dec 2026 10:00:02 +0000\r\n";
+    let raw = mail(
+        &format!("{REPORT}{internal}{OWN_HOP}{UPSTREAM_HOP}"),
+        "ada@example.test",
+        BODY,
+    );
+    assert_eq!(check(&w, &raw).reported.len(), 1);
+}
+
+#[test]
+fn a_forged_report_above_the_receiving_block_cannot_beat_the_servers_own() {
+    let w = world();
+    // Two fields claim the server's name; the topmost is the one it wrote.
+    let forged = REPORT.replace("spf=pass", "spf=fail");
+    let raw = mail(
+        &format!("{REPORT}{forged}{OWN_HOP}{UPSTREAM_HOP}"),
+        "ada@example.test",
+        BODY,
+    );
+    let result = check(&w, &raw);
+    assert_eq!(result.reported.len(), 1);
+    assert_eq!(
+        result.reported[0].spf.as_ref().unwrap().result,
+        SpfVerdict::Pass
+    );
+}
+
+// --------------------------------------------------------------- DMARC
+
+#[test]
+fn trusted_spf_alone_aligns_with_the_from_domain() {
+    let w = world();
+    w.zone
+        .put("_dmarc.example.test.", "v=DMARC1; p=quarantine; pct=100");
+    let raw = mail(
+        &format!("{REPORT}{OWN_HOP}"),
+        "Ada <ada@example.test>",
+        BODY,
+    );
+    let result = check(&w, &raw);
+    assert_eq!(result.dmarc.result, AuthVerdict::Pass);
+    assert!(result.dmarc.spf_aligned);
+    assert!(!result.dmarc.dkim_aligned);
+    assert_eq!(result.dmarc.policy, Some(DmarcPolicy::Quarantine));
+    assert_eq!(result.dmarc.percent, Some(100));
+    assert_eq!(result.dmarc.from_domain.as_deref(), Some("example.test"));
+}
+
+#[test]
+fn spf_from_an_untrusted_report_does_not_count() {
+    let w = world();
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+    let raw = mail(
+        &format!("{OWN_HOP}{UPSTREAM_HOP}{REPORT}"),
+        "ada@example.test",
+        BODY,
+    );
+    let result = check(&w, &raw);
+    assert_eq!(result.dmarc.result, AuthVerdict::Fail);
+    assert!(!result.dmarc.spf_aligned);
+}
+
+#[test]
+fn spf_for_another_domain_does_not_align() {
+    let w = world();
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+    let report = REPORT.replace(
+        "smtp.mailfrom=example.test",
+        "smtp.mailfrom=bounce.other.test",
+    );
+    let raw = mail(&format!("{report}{OWN_HOP}"), "ada@example.test", BODY);
+    assert_eq!(check(&w, &raw).dmarc.result, AuthVerdict::Fail);
+}
+
+#[test]
+fn a_signature_by_an_unrelated_domain_passes_dkim_but_fails_dmarc() {
+    let w = world();
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+    let signed = sign(
+        &w,
+        &mail("", "ada@example.test", BODY),
+        "other.test",
+        "mail",
+        DkimAlgorithm::Ed25519,
+    );
+    let result = check(&w, &signed);
+    assert_eq!(result.dkim[0].result, AuthVerdict::Pass);
+    assert_eq!(result.dmarc.result, AuthVerdict::Fail);
+    assert!(!result.dmarc.dkim_aligned);
+}
+
+#[test]
+fn relaxed_alignment_accepts_a_signing_subdomain_and_strict_does_not() {
+    for (record, expected, aligned) in [
+        ("v=DMARC1; p=reject", AuthVerdict::Pass, true),
+        ("v=DMARC1; p=reject; adkim=r", AuthVerdict::Pass, true),
+        ("v=DMARC1; p=reject; adkim=s", AuthVerdict::Fail, false),
+    ] {
+        let w = world();
+        w.zone.put("_dmarc.example.test.", record);
+        let signed = sign(
+            &w,
+            &mail("", "ada@example.test", BODY),
+            "mail.example.test",
+            "mail",
+            DkimAlgorithm::Ed25519,
+        );
+        let result = check(&w, &signed);
+        assert_eq!(result.dmarc.result, expected, "{record}");
+        assert_eq!(result.dmarc.dkim_aligned, aligned, "{record}");
+    }
+}
+
+#[test]
+fn a_failing_signature_does_not_align() {
+    let w = world();
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+    let signed = text(&sign(
+        &w,
+        &mail("", "ada@example.test", BODY),
+        "example.test",
+        "mail",
+        DkimAlgorithm::Ed25519,
+    ))
+    .replace("Hello", "Hellp");
+    let result = check(&w, signed.as_bytes());
+    assert_eq!(result.dmarc.result, AuthVerdict::Fail);
+}
+
+#[test]
+fn a_subdomain_author_uses_the_organizational_record() {
+    let w = world();
+    w.zone.put(
+        "_dmarc.example.test.",
+        "v=DMARC1; p=none; sp=reject; adkim=s; pct=50",
+    );
+    let signed = sign(
+        &w,
+        &mail("", "ada@news.example.test", BODY),
+        "news.example.test",
+        "mail",
+        DkimAlgorithm::Ed25519,
+    );
+    let result = check(&w, &signed);
+    assert_eq!(result.dmarc.record_domain.as_deref(), Some("example.test"));
+    assert_eq!(
+        result.dmarc.from_domain.as_deref(),
+        Some("news.example.test")
+    );
+    assert_eq!(result.dmarc.policy, Some(DmarcPolicy::None));
+    assert_eq!(result.dmarc.subdomain_policy, Some(DmarcPolicy::Reject));
+    assert_eq!(result.dmarc.percent, Some(50));
+    assert_eq!(result.dmarc.dkim_alignment, DmarcAlignment::Strict);
+    assert_eq!(result.dmarc.result, AuthVerdict::Pass);
+}
+
+#[test]
+fn a_domain_without_a_record_has_no_dmarc_result() {
+    let w = world();
+    let signed = sign(
+        &w,
+        &mail("", "ada@example.test", BODY),
+        "example.test",
+        "mail",
+        DkimAlgorithm::Ed25519,
+    );
+    let result = check(&w, &signed);
+    assert_eq!(result.dmarc.result, AuthVerdict::None);
+    assert!(
+        result
+            .dmarc
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("no DMARC record")
+    );
+}
+
+#[test]
+fn a_failed_dmarc_lookup_is_a_temporary_error() {
+    let w = world();
+    w.zone.break_name("_dmarc.example.test.");
+    let result = check(&w, &mail("", "ada@example.test", BODY));
+    assert_eq!(result.dmarc.result, AuthVerdict::TempError);
+}
+
+#[test]
+fn several_dmarc_records_or_a_record_without_a_policy_are_not_enforced() {
+    let w = world();
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=none");
+    let result = check(&w, &mail("", "ada@example.test", BODY));
+    assert_eq!(result.dmarc.result, AuthVerdict::None);
+    assert!(result.dmarc.reason.as_deref().unwrap().contains("several"));
+
+    let w = world();
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; adkim=s");
+    assert_eq!(
+        check(&w, &mail("", "ada@example.test", BODY)).dmarc.result,
+        AuthVerdict::PermError
+    );
+}
+
+#[test]
+fn a_message_with_two_authors_has_no_dmarc_result() {
+    let w = world();
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+    let result = check(&w, &mail("", "ada@example.test, bob@example.org", BODY));
+    assert_eq!(result.dmarc.result, AuthVerdict::None);
+    assert_eq!(result.dmarc.from_domain, None);
+}
+
+#[test]
+fn an_unreadable_message_gets_an_empty_result() {
+    let w = world();
+    let result = w.auth.authenticate(b"no header block at all", &receiving());
+    assert!(result.dkim.is_empty());
+    assert_eq!(result.dmarc.result, AuthVerdict::None);
+}
+
+// ---------------------------------------------------------- one-click
+
+const LIST_VALUES: &[(&str, &str)] = &[
+    ("From", "sender@example.test"),
+    ("List-Unsubscribe", "<https://example.test/u>"),
+    ("List-Unsubscribe-Post", "List-Unsubscribe=One-Click"),
+];
+
+fn verifier(zone: &Arc<Zone>) -> DkimListVerifier {
+    DkimListVerifier::new(Arc::new(At(NOW)), zone.clone())
+}
+
+#[test]
+fn one_click_needs_one_signature_over_from_and_both_list_headers() {
+    let zone = Arc::new(Zone::default());
+    zone.put("fixed._domainkey.example.test.", &ed_record());
+    let covering = dkim_signed(
+        "",
+        "example.test",
+        "",
+        &["from", "list-unsubscribe", "list-unsubscribe-post"],
+        LIST_VALUES,
+        BODY,
+    );
+    assert!(verifier(&zone).permits_one_click(&covering).unwrap());
+    for missing in [
+        &["from", "list-unsubscribe"][..],
+        &["list-unsubscribe", "list-unsubscribe-post"][..],
+    ] {
+        let partial = dkim_signed("", "example.test", "", missing, LIST_VALUES, BODY);
+        assert!(!verifier(&zone).permits_one_click(&partial).unwrap());
+    }
+}
+
+#[test]
+fn one_click_is_not_granted_by_a_forged_authentication_results_field() {
+    let zone = Arc::new(Zone::default());
+    let unsigned = format!(
+        "Authentication-Results: mx.recv.test; dkim=pass header.d=example.test\r\n{}",
+        text(&mail("", "sender@example.test", BODY))
+    )
+    .replace(
+        "Subject: Hello\r\n",
+        "Subject: Hello\r\nList-Unsubscribe: <https://example.test/u>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
+    );
+    assert!(
+        !verifier(&zone)
+            .permits_one_click(unsigned.as_bytes())
+            .unwrap()
+    );
+}
+
+#[test]
+fn one_click_cannot_be_decided_while_the_key_lookup_fails() {
+    let zone = Arc::new(Zone::default());
+    zone.break_name("fixed._domainkey.example.test.");
+    let raw = dkim_signed(
+        "",
+        "example.test",
+        "",
+        &["from", "list-unsubscribe", "list-unsubscribe-post"],
+        LIST_VALUES,
+        BODY,
+    );
+    let error = verifier(&zone).permits_one_click(&raw).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+}
+
+#[test]
+fn a_duplicate_list_header_cannot_stand_in_for_the_signed_one() {
+    let zone = Arc::new(Zone::default());
+    zone.put("fixed._domainkey.example.test.", &ed_record());
+    let raw = dkim_signed(
+        "List-Unsubscribe: <https://evil.test/u>\r\n",
+        "example.test",
+        "",
+        &["from", "list-unsubscribe", "list-unsubscribe-post"],
+        LIST_VALUES,
+        BODY,
+    );
+    assert!(!verifier(&zone).permits_one_click(&raw).unwrap());
+}
+
+// ---------------------------------------------------------------- BIMI
+
+const SVG: &str = r#"<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" version="1.2" baseProfile="tiny-ps" viewBox="0 0 10 10"><title>Example</title><rect width="10" height="10" fill="blue"/></svg>"#;
+const LOGO_URL: &str = "https://logo.example.test/logo.svg";
+const EVIDENCE_URL: &str = "https://logo.example.test/mark.pem";
+const SHA256_OID: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+
+/// A world where `news@example.test` sends mail its receiving server
+/// vouches for and the domain publishes a logo with no evidence.
+fn bimi_world() -> World {
+    let w = world();
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+    w.zone.put(
+        "default._bimi.example.test.",
+        &format!("v=BIMI1; l={LOGO_URL};"),
+    );
+    w.web.put(LOGO_URL, SVG.as_bytes());
+    w
+}
+
+fn passing_mail(extra: &str) -> Vec<u8> {
+    mail(
+        &format!("{REPORT}{OWN_HOP}{extra}"),
+        "News <news@example.test>",
+        BODY,
+    )
+}
+
+fn logo(w: &World, raw: &[u8]) -> Result<Option<SenderLogo>, RemoteError> {
+    w.auth.sender_logo(raw, &check(w, raw))
+}
+
+fn request_refusal(w: &World, raw: &[u8]) -> Refused {
+    let message = Message::parse(raw).unwrap();
+    bimi::request(&message, &check(w, raw)).unwrap_err()
+}
+
+fn discovered(w: &World, raw: &[u8], roots: &BimiRoots) -> Result<bimi::Logo, bimi::Failure> {
+    let message = Message::parse(raw).unwrap();
+    let request = bimi::request(&message, &check(w, raw)).unwrap();
+    bimi::discover(
+        &*w.zone,
+        &*w.web,
+        roots,
+        &request,
+        u64::try_from(NOW).unwrap(),
+    )
+}
+
+fn refused(w: &World, raw: &[u8]) -> Refused {
+    match discovered(w, raw, &BimiRoots::from_der(&[]).unwrap()) {
+        Err(bimi::Failure::Refused(refused)) => refused,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_passing_message_of_a_domain_with_a_logo_gets_it_unverified_without_evidence() {
+    let w = bimi_world();
+    let found = logo(&w, &passing_mail("")).unwrap().unwrap();
+    assert_eq!(found.domain, "example.test");
+    assert_eq!(found.selector, "default");
+    assert_eq!(found.svg.0, SVG.as_bytes());
+    assert!(!found.verified);
+    assert_eq!(found.certificate, None);
+    let asked = w.web.asked.lock().unwrap().clone();
+    assert_eq!(asked, vec![(LOGO_URL.to_owned(), 32 * 1024)]);
+}
+
+#[test]
+fn the_logo_is_cached_per_domain_and_selector() {
+    let w = bimi_world();
+    let raw = passing_mail("");
+    logo(&w, &raw).unwrap().unwrap();
+    logo(&w, &raw).unwrap().unwrap();
+    assert_eq!(w.web.requests(), 1);
+}
+
+#[test]
+fn a_refusal_is_cached_but_a_failed_download_is_retried() {
+    let w = bimi_world();
+    let raw = passing_mail("");
+    w.web.put(LOGO_URL, b"<svg/>");
+    assert_eq!(logo(&w, &raw).unwrap(), None);
+    assert_eq!(logo(&w, &raw).unwrap(), None);
+    assert_eq!(w.web.requests(), 1);
+
+    let w = bimi_world();
+    w.web.fail(LOGO_URL, RemoteErrorKind::Unreachable);
+    assert!(logo(&w, &raw).is_err());
+    w.web.put(LOGO_URL, SVG.as_bytes());
+    assert!(logo(&w, &raw).unwrap().is_some());
+    assert_eq!(w.web.requests(), 2);
+}
+
+#[test]
+fn bimi_needs_dmarc_to_pass() {
+    let w = bimi_world();
+    // The report is forged (below an upstream hop): nothing authenticates.
+    let raw = mail(
+        &format!("{OWN_HOP}{UPSTREAM_HOP}{REPORT}"),
+        "news@example.test",
+        BODY,
+    );
+    assert_eq!(request_refusal(&w, &raw), Refused::DmarcNotPassed);
+    assert_eq!(logo(&w, &raw).unwrap(), None);
+    assert_eq!(w.web.requests(), 0);
+}
+
+#[test]
+fn bimi_needs_an_enforcing_policy() {
+    for record in [
+        "v=DMARC1; p=none",
+        "v=DMARC1; p=none; sp=reject",
+        "v=DMARC1; p=none; rua=mailto:r@example.test",
+    ] {
+        let w = bimi_world();
+        w.zone
+            .records
+            .lock()
+            .unwrap()
+            .remove("_dmarc.example.test.");
+        w.zone.put("_dmarc.example.test.", record);
+        assert_eq!(
+            request_refusal(&w, &passing_mail("")),
+            Refused::PolicyNotEnforcing,
+            "{record}"
+        );
+    }
+}
+
+#[test]
+fn a_subdomain_policy_decides_for_a_subdomain_author() {
+    let w = bimi_world();
+    w.zone
+        .records
+        .lock()
+        .unwrap()
+        .remove("_dmarc.example.test.");
+    w.zone
+        .put("_dmarc.example.test.", "v=DMARC1; p=none; sp=quarantine");
+    let report =
+        "Authentication-Results: mx.recv.test; spf=pass smtp.mailfrom=news.example.test\r\n";
+    let raw = mail(
+        &format!("{report}{OWN_HOP}"),
+        "news@news.example.test",
+        BODY,
+    );
+    assert!(bimi::request(&Message::parse(&raw).unwrap(), &check(&w, &raw)).is_ok());
+    // The author domain's own record is governed by p, not sp.
+    let w2 = bimi_world();
+    w2.zone
+        .records
+        .lock()
+        .unwrap()
+        .remove("_dmarc.example.test.");
+    w2.zone
+        .put("_dmarc.example.test.", "v=DMARC1; p=reject; sp=none");
+    assert!(
+        bimi::request(
+            &Message::parse(&passing_mail("")).unwrap(),
+            &check(&w2, &passing_mail(""))
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn bimi_needs_the_policy_to_cover_all_mail() {
+    for (record, covered) in [
+        ("v=DMARC1; p=reject; pct=50", false),
+        ("v=DMARC1; p=reject; pct=0", false),
+        ("v=DMARC1; p=reject; pct=100", true),
+        ("v=DMARC1; p=quarantine", true),
+    ] {
+        let w = bimi_world();
+        w.zone
+            .records
+            .lock()
+            .unwrap()
+            .remove("_dmarc.example.test.");
+        w.zone.put("_dmarc.example.test.", record);
+        let raw = passing_mail("");
+        let outcome = bimi::request(&Message::parse(&raw).unwrap(), &check(&w, &raw));
+        if covered {
+            assert!(outcome.is_ok(), "{record}");
+        } else {
+            assert_eq!(
+                outcome.unwrap_err(),
+                Refused::PartialEnforcement,
+                "{record}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_domain_without_a_bimi_record_has_no_logo() {
+    let w = bimi_world();
+    w.zone
+        .records
+        .lock()
+        .unwrap()
+        .remove("default._bimi.example.test.");
+    assert_eq!(refused(&w, &passing_mail("")), Refused::NoRecord);
+    assert_eq!(logo(&w, &passing_mail("")).unwrap(), None);
+}
+
+#[test]
+fn several_bimi_records_are_ambiguous() {
+    let w = bimi_world();
+    w.zone.put(
+        "default._bimi.example.test.",
+        "v=BIMI1; l=https://other.example.test/l.svg;",
+    );
+    assert_eq!(refused(&w, &passing_mail("")), Refused::AmbiguousRecords);
+}
+
+#[test]
+fn records_that_are_not_bimi_are_ignored() {
+    let w = bimi_world();
+    w.zone.put("default._bimi.example.test.", "v=spf1 -all");
+    assert!(logo(&w, &passing_mail("")).unwrap().is_some());
+}
+
+#[test]
+fn an_empty_location_declines_and_a_missing_one_names_no_logo() {
+    let w = bimi_world();
+    w.zone
+        .records
+        .lock()
+        .unwrap()
+        .remove("default._bimi.example.test.");
+    w.zone.put("default._bimi.example.test.", "v=BIMI1; l=;");
+    assert_eq!(refused(&w, &passing_mail("")), Refused::Declined);
+
+    let w = bimi_world();
+    w.zone
+        .records
+        .lock()
+        .unwrap()
+        .remove("default._bimi.example.test.");
+    w.zone.put(
+        "default._bimi.example.test.",
+        "v=BIMI1; a=https://logo.example.test/mark.pem;",
+    );
+    assert_eq!(refused(&w, &passing_mail("")), Refused::NoLocation);
+}
+
+#[test]
+fn a_logo_location_must_be_an_https_url_with_a_named_host() {
+    for location in [
+        "http://logo.example.test/logo.svg",
+        "ftp://logo.example.test/logo.svg",
+        "//logo.example.test/logo.svg",
+        "https://127.0.0.1/logo.svg",
+        "https://localhost/logo.svg",
+        "https://logo.example.test:8443/logo.svg",
+        "https:///logo.svg",
+    ] {
+        let w = bimi_world();
+        w.zone
+            .records
+            .lock()
+            .unwrap()
+            .remove("default._bimi.example.test.");
+        w.zone.put(
+            "default._bimi.example.test.",
+            &format!("v=BIMI1; l={location};"),
+        );
+        assert_eq!(
+            refused(&w, &passing_mail("")),
+            Refused::BadLocation,
+            "{location}"
+        );
+        assert_eq!(w.web.requests(), 0, "{location}");
+    }
+}
+
+#[test]
+fn a_logo_that_cannot_be_downloaded_is_refused_or_retried() {
+    let w = bimi_world();
+    w.web.records_clear();
+    assert!(matches!(
+        refused(&w, &passing_mail("")),
+        Refused::LogoUnavailable(_)
+    ));
+
+    let w = bimi_world();
+    w.web.fail(LOGO_URL, RemoteErrorKind::Unreachable);
+    let raw = passing_mail("");
+    assert!(matches!(
+        discovered(&w, &raw, &BimiRoots::from_der(&[]).unwrap()),
+        Err(bimi::Failure::Retry(_))
+    ));
+}
+
+impl Web {
+    fn records_clear(&self) {
+        self.documents.lock().unwrap().clear();
+    }
+}
+
+#[test]
+fn a_logo_over_32_kib_is_refused_even_when_compressed_content_inflates_to_it() {
+    let w = bimi_world();
+    let big = format!("{SVG}{}", " ".repeat(32 * 1024));
+    w.web.put(LOGO_URL, big.as_bytes());
+    assert_eq!(refused(&w, &passing_mail("")), Refused::LogoTooLarge);
+
+    // 100 KiB of SVG that gzip shrinks far below the cap.
+    let w = bimi_world();
+    let huge = format!("{SVG}{}", " ".repeat(100 * 1024));
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    std::io::Write::write_all(&mut encoder, huge.as_bytes()).unwrap();
+    let compressed = encoder.finish().unwrap();
+    assert!(compressed.len() < 32 * 1024);
+    w.web.put(LOGO_URL, &compressed);
+    assert_eq!(refused(&w, &passing_mail("")), Refused::LogoTooLarge);
+}
+
+#[test]
+fn a_gzipped_logo_is_inflated() {
+    let w = bimi_world();
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    std::io::Write::write_all(&mut encoder, SVG.as_bytes()).unwrap();
+    w.web.put(LOGO_URL, &encoder.finish().unwrap());
+    let found = logo(&w, &passing_mail("")).unwrap().unwrap();
+    assert_eq!(found.svg.0, SVG.as_bytes());
+}
+
+#[test]
+fn a_logo_that_is_not_svg_tiny_ps_is_refused() {
+    let wrap = |inner: &str| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" version="1.2" baseProfile="tiny-ps">{inner}</svg>"#
+        )
+    };
+    let cases = [
+        ("not xml", "this is not xml".to_owned()),
+        ("wrong profile", SVG.replace("tiny-ps", "full")),
+        (
+            "wrong version",
+            SVG.replace("version=\"1.2\"", "version=\"1.1\""),
+        ),
+        ("no title", wrap("<rect width=\"1\" height=\"1\"/>")),
+        ("empty title", wrap("<title> </title>")),
+        ("script", wrap("<title>x</title><script>alert(1)</script>")),
+        (
+            "foreignObject",
+            wrap("<title>x</title><foreignObject><p>x</p></foreignObject>"),
+        ),
+        (
+            "raster image",
+            wrap("<title>x</title><image href=\"data:image/png;base64,AA==\"/>"),
+        ),
+        (
+            "external reference",
+            wrap("<title>x</title><use href=\"https://evil.test/a.svg#x\"/>"),
+        ),
+        (
+            "external paint",
+            wrap("<title>x</title><rect fill=\"url(https://evil.test/p)\"/>"),
+        ),
+        (
+            "event handler",
+            wrap("<title>x</title><rect onload=\"alert(1)\"/>"),
+        ),
+        (
+            "animation",
+            wrap("<title>x</title><rect><animate attributeName=\"x\"/></rect>"),
+        ),
+        (
+            "wrong namespace",
+            SVG.replace("http://www.w3.org/2000/svg", "http://example.test/svg"),
+        ),
+    ];
+    for (name, svg) in cases {
+        let w = bimi_world();
+        w.web.put(LOGO_URL, svg.as_bytes());
+        assert!(
+            matches!(refused(&w, &passing_mail("")), Refused::BadLogo(_)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_organizational_domains_record_is_the_fallback() {
+    let w = world();
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+    w.zone.put(
+        "default._bimi.example.test.",
+        &format!("v=BIMI1; l={LOGO_URL};"),
+    );
+    w.web.put(LOGO_URL, SVG.as_bytes());
+    let report =
+        "Authentication-Results: mx.recv.test; spf=pass smtp.mailfrom=news.example.test\r\n";
+    let raw = mail(
+        &format!("{report}{OWN_HOP}"),
+        "news@news.example.test",
+        BODY,
+    );
+    let found = logo(&w, &raw).unwrap().unwrap();
+    assert_eq!(found.domain, "example.test");
+}
+
+#[test]
+fn the_author_domains_own_record_wins_over_the_fallback() {
+    let w = world();
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+    w.zone.put(
+        "default._bimi.example.test.",
+        "v=BIMI1; l=https://logo.example.test/parent.svg;",
+    );
+    w.zone.put(
+        "default._bimi.news.example.test.",
+        &format!("v=BIMI1; l={LOGO_URL};"),
+    );
+    w.web.put(LOGO_URL, SVG.as_bytes());
+    let report =
+        "Authentication-Results: mx.recv.test; spf=pass smtp.mailfrom=news.example.test\r\n";
+    let raw = mail(
+        &format!("{report}{OWN_HOP}"),
+        "news@news.example.test",
+        BODY,
+    );
+    assert_eq!(logo(&w, &raw).unwrap().unwrap().domain, "news.example.test");
+}
+
+fn selector_mail(covered: bool) -> Vec<u8> {
+    let values = [
+        ("From", "news@example.test"),
+        ("BIMI-Selector", "v=BIMI1; s=brand"),
+    ];
+    let h: &[&str] = if covered {
+        &["from", "bimi-selector"]
+    } else {
+        &["from"]
+    };
+    dkim_signed("", "example.test", "", h, &values, BODY)
+}
+
+#[test]
+fn a_bimi_selector_is_honored_only_when_a_dkim_signature_covers_it() {
+    for (covered, expected) in [(true, "brand"), (false, "default")] {
+        let w = bimi_world();
+        w.zone.put("fixed._domainkey.example.test.", &ed_record());
+        w.zone.put(
+            "brand._bimi.example.test.",
+            "v=BIMI1; l=https://logo.example.test/brand.svg;",
+        );
+        w.web
+            .put("https://logo.example.test/brand.svg", SVG.as_bytes());
+        let found = logo(&w, &selector_mail(covered)).unwrap().unwrap();
+        assert_eq!(found.selector, expected, "covered: {covered}");
+    }
+}
+
+// ------------------------------------------------------------ evidence
+
+fn der(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    let length = content.len();
+    if length < 0x80 {
+        out.push(u8::try_from(length).unwrap());
+    } else {
+        let bytes: Vec<u8> = length
+            .to_be_bytes()
+            .into_iter()
+            .skip_while(|byte| *byte == 0)
+            .collect();
+        out.push(0x80 | u8::try_from(bytes.len()).unwrap());
+        out.extend(bytes);
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+/// The RFC 3709 logotype extension with `embedded` as the data URI and a
+/// SHA-256 hash of `hashed`.
+fn logotype(embedded: &[u8], hashed: &[u8]) -> Vec<u8> {
+    let uri = format!("data:image/svg+xml;base64,{}", STANDARD.encode(embedded));
+    let algorithm = der(0x30, &der(0x06, SHA256_OID));
+    let pair = der(
+        0x30,
+        &[algorithm, der(0x04, &Sha256::digest(hashed))].concat(),
+    );
+    let details = der(
+        0x30,
+        &[
+            der(0x16, b"image/svg+xml"),
+            der(0x30, &pair),
+            der(0x30, &der(0x16, uri.as_bytes())),
+        ]
+        .concat(),
+    );
+    let images = der(0x30, &der(0x30, &details));
+    der(0x30, &der(0xA2, &der(0xA0, &images)))
+}
+
+/// What a test mark certificate looks like.
+struct Mark {
+    names: Vec<&'static str>,
+    embedded: Vec<u8>,
+    hashed: Vec<u8>,
+    usage: bool,
+    logotype: bool,
+    expired: bool,
+}
+
+impl Mark {
+    fn valid() -> Self {
+        Self {
+            names: vec!["example.test"],
+            embedded: SVG.as_bytes().to_vec(),
+            hashed: SVG.as_bytes().to_vec(),
+            usage: true,
+            logotype: true,
+            expired: false,
+        }
+    }
+
+    /// The root that signs the certificate and the PEM of the certificate.
+    fn issue(&self) -> (Vec<u8>, String) {
+        let root_key = KeyPair::generate().unwrap();
+        let mut root = CertificateParams::new(Vec::<String>::new()).unwrap();
+        root.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        root.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let mut name = DistinguishedName::new();
+        name.push(DnType::OrganizationName, "Test Mark Root");
+        root.distinguished_name = name;
+        root.not_before = date_time_ymd(2020, 1, 1);
+        root.not_after = date_time_ymd(2040, 1, 1);
+        let root_cert = root.self_signed(&root_key).unwrap();
+        let issuer = Issuer::new(root, &root_key);
+
+        let leaf_key = KeyPair::generate().unwrap();
+        let mut leaf = CertificateParams::new(
+            self.names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mut name = DistinguishedName::new();
+        name.push(DnType::OrganizationName, "Example Brand Inc.");
+        leaf.distinguished_name = name;
+        leaf.not_before = date_time_ymd(2026, 1, 1);
+        leaf.not_after = if self.expired {
+            date_time_ymd(2026, 6, 1)
+        } else {
+            date_time_ymd(2030, 1, 1)
+        };
+        if self.usage {
+            leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::Other(vec![
+                1, 3, 6, 1, 5, 5, 7, 3, 31,
+            ])];
+        } else {
+            leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        }
+        if self.logotype {
+            leaf.custom_extensions = vec![CustomExtension::from_oid_content(
+                &[1, 3, 6, 1, 5, 5, 7, 1, 12],
+                logotype(&self.embedded, &self.hashed),
+            )];
+        }
+        let cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
+        (
+            root_cert.der().to_vec(),
+            format!(
+                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                STANDARD.encode(cert.der())
+            ),
+        )
+    }
+}
+
+/// A world whose record points at the evidence `mark` issues, and the
+/// roots that trust it.
+fn evidence_world(mark: &Mark) -> (World, BimiRoots) {
+    let w = world();
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+    w.zone.put(
+        "default._bimi.example.test.",
+        &format!("v=BIMI1; l={LOGO_URL}; a={EVIDENCE_URL};"),
+    );
+    w.web.put(LOGO_URL, SVG.as_bytes());
+    let (root, pem) = mark.issue();
+    w.web.put(EVIDENCE_URL, pem.as_bytes());
+    (w, BimiRoots::from_der(&[root]).unwrap())
+}
+
+fn evidence_of(mark: &Mark) -> bimi::Evidence {
+    let (w, roots) = evidence_world(mark);
+    discovered(&w, &passing_mail(""), &roots).unwrap().evidence
+}
+
+#[test]
+fn a_mark_certificate_that_vouches_for_the_logo_verifies_it() {
+    let (w, roots) = evidence_world(&Mark::valid());
+    let w = World {
+        auth: Authenticator::new(Arc::new(At(NOW)), w.zone.clone(), w.web.clone())
+            .with_bimi_roots(roots),
+        ..w
+    };
+    let found = logo(&w, &passing_mail("")).unwrap().unwrap();
+    assert!(found.verified);
+    let certificate = found.certificate.unwrap();
+    assert_eq!(certificate.subject, "Example Brand Inc.");
+    assert_eq!(certificate.issuer, "Test Mark Root");
+    assert!(certificate.not_before < NOW && NOW < certificate.not_after);
+    let asked = w.web.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[1].0, EVIDENCE_URL);
+}
+
+#[test]
+fn the_official_roots_do_not_trust_a_test_issuer() {
+    let (w, _) = evidence_world(&Mark::valid());
+    assert!(!BimiRoots::official().is_empty());
+    let found = logo(&w, &passing_mail("")).unwrap().unwrap();
+    assert!(!found.verified);
+    assert_eq!(found.certificate, None);
+    assert!(!found.svg.0.is_empty());
+}
+
+#[test]
+fn evidence_from_an_issuer_outside_the_roots_is_refused() {
+    let (w, _) = evidence_world(&Mark::valid());
+    let (other_root, _) = Mark::valid().issue();
+    let roots = BimiRoots::from_der(&[other_root]).unwrap();
+    assert_eq!(
+        discovered(&w, &passing_mail(""), &roots).unwrap().evidence,
+        bimi::Evidence::Refused(EvidenceRefused::Chain)
+    );
+}
+
+#[test]
+fn a_certificate_without_the_brand_indicator_usage_is_refused() {
+    let mark = Mark {
+        usage: false,
+        ..Mark::valid()
+    };
+    assert_eq!(
+        evidence_of(&mark),
+        bimi::Evidence::Refused(EvidenceRefused::Chain)
+    );
+}
+
+#[test]
+fn an_expired_certificate_is_refused() {
+    let mark = Mark {
+        expired: true,
+        ..Mark::valid()
+    };
+    assert_eq!(
+        evidence_of(&mark),
+        bimi::Evidence::Refused(EvidenceRefused::Chain)
+    );
+}
+
+#[test]
+fn a_certificate_for_another_domain_is_refused() {
+    let mark = Mark {
+        names: vec!["other.test"],
+        ..Mark::valid()
+    };
+    assert_eq!(
+        evidence_of(&mark),
+        bimi::Evidence::Refused(EvidenceRefused::Domain)
+    );
+}
+
+#[test]
+fn the_selector_form_of_a_certificate_name_must_match_the_selector() {
+    let right = Mark {
+        names: vec!["default._bimi.example.test"],
+        ..Mark::valid()
+    };
+    assert!(matches!(evidence_of(&right), bimi::Evidence::Valid(_)));
+    let wrong = Mark {
+        names: vec!["other._bimi.example.test"],
+        ..Mark::valid()
+    };
+    assert_eq!(
+        evidence_of(&wrong),
+        bimi::Evidence::Refused(EvidenceRefused::Domain)
+    );
+}
+
+#[test]
+fn a_certificate_without_a_logotype_is_refused() {
+    let mark = Mark {
+        logotype: false,
+        ..Mark::valid()
+    };
+    assert_eq!(
+        evidence_of(&mark),
+        bimi::Evidence::Refused(EvidenceRefused::NoLogotype)
+    );
+}
+
+#[test]
+fn a_logotype_that_embeds_another_image_is_refused() {
+    let other = SVG.replace("Example", "Other");
+    let mark = Mark {
+        embedded: other.as_bytes().to_vec(),
+        hashed: other.as_bytes().to_vec(),
+        ..Mark::valid()
+    };
+    assert_eq!(
+        evidence_of(&mark),
+        bimi::Evidence::Refused(EvidenceRefused::LogoMismatch)
+    );
+}
+
+#[test]
+fn a_logotype_whose_hash_does_not_match_its_image_is_refused() {
+    let mark = Mark {
+        hashed: b"something else".to_vec(),
+        ..Mark::valid()
+    };
+    assert_eq!(
+        evidence_of(&mark),
+        bimi::Evidence::Refused(EvidenceRefused::LogoMismatch)
+    );
+}
+
+#[test]
+fn evidence_that_is_not_a_certificate_or_cannot_be_fetched_is_refused() {
+    let (w, roots) = evidence_world(&Mark::valid());
+    w.web.put(EVIDENCE_URL, b"not a pem");
+    assert_eq!(
+        discovered(&w, &passing_mail(""), &roots).unwrap().evidence,
+        bimi::Evidence::Refused(EvidenceRefused::NotACertificate)
+    );
+    w.web.records_remove(EVIDENCE_URL);
+    assert_eq!(
+        discovered(&w, &passing_mail(""), &roots).unwrap().evidence,
+        bimi::Evidence::Refused(EvidenceRefused::NotACertificate)
+    );
+}
+
+impl Web {
+    fn records_remove(&self, url: &str) {
+        self.documents.lock().unwrap().remove(url);
+    }
+}
+
+#[test]
+fn an_evidence_location_that_is_not_https_is_refused_without_a_download() {
+    let (w, roots) = evidence_world(&Mark::valid());
+    w.zone.records.lock().unwrap().clear();
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+    w.zone.put(
+        "default._bimi.example.test.",
+        &format!("v=BIMI1; l={LOGO_URL}; a=http://logo.example.test/mark.pem;"),
+    );
+    assert_eq!(
+        discovered(&w, &passing_mail(""), &roots).unwrap().evidence,
+        bimi::Evidence::Refused(EvidenceRefused::BadLocation)
+    );
+    assert_eq!(w.web.requests(), 1);
+}

@@ -8,7 +8,9 @@ use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use fluxmail_net::{Network, NetworkConfig};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
 /// How long the server waits for the client before it gives up: a test that
@@ -45,6 +47,8 @@ pub(crate) fn expect_bytes(command: &str, reply: &[u8]) -> Step {
 
 /// How the server's socket starts out.
 pub(crate) enum Transport {
+    /// No encryption, ever.
+    Plain,
     /// TLS from the first byte.
     ImplicitTls(Arc<ServerConfig>),
     /// Plain until a [`Step::Upgrade`].
@@ -108,24 +112,66 @@ impl FakeServer {
     }
 }
 
-/// A self-signed certificate for `name`: the roots a client needs to trust
-/// it, and the server configuration that presents it.
-pub(crate) fn self_signed(name: &str) -> (RootCertStore, Arc<ServerConfig>) {
+/// A self-signed certificate for `name`: the network that trusts it as an
+/// authority, and the server configuration that presents it.
+pub(crate) fn self_signed(name: &str) -> (Network, Arc<ServerConfig>) {
+    let (der, server) = self_signed_server(name);
+    let network = Network::new();
+    network.configure(NetworkConfig {
+        authorities: vec![der],
+        ..NetworkConfig::default()
+    });
+    (network, server)
+}
+
+/// A server configuration presenting a self-signed certificate for `name`,
+/// and that certificate (DER), which nothing trusts.
+pub(crate) fn self_signed_server(name: &str) -> (Vec<u8>, Arc<ServerConfig>) {
+    server_config(name, None)
+}
+
+/// A client certificate (DER) and its private key (PEM, PKCS #8).
+pub(crate) fn client_identity() -> (Vec<u8>, String) {
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["client.example.test".to_owned()]).unwrap();
+    (
+        certified.cert.der().to_vec(),
+        certified.signing_key.serialize_pem(),
+    )
+}
+
+/// Like [`self_signed_server`], but the server ends the handshake of a client
+/// that does not present `client` (DER).
+pub(crate) fn self_signed_server_asking_for(
+    name: &str,
+    client: &[u8],
+) -> (Vec<u8>, Arc<ServerConfig>) {
+    server_config(name, Some(client))
+}
+
+fn server_config(name: &str, client: Option<&[u8]>) -> (Vec<u8>, Arc<ServerConfig>) {
     let certified = rcgen::generate_simple_self_signed(vec![name.to_owned()]).unwrap();
     let cert = certified.cert.der().clone();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         certified.signing_key.serialize_der(),
     ));
-    let mut roots = RootCertStore::empty();
-    roots.add(cert.clone()).unwrap();
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let server = ServerConfig::builder_with_provider(provider)
+    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
         .unwrap();
-    (roots, Arc::new(server))
+    let builder = match client {
+        Some(client) => {
+            let mut roots = RootCertStore::empty();
+            roots.add(CertificateDer::from(client.to_vec())).unwrap();
+            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .unwrap();
+            builder.with_client_cert_verifier(verifier)
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let server = builder.with_single_cert(vec![cert.clone()], key).unwrap();
+    (cert.to_vec(), Arc::new(server))
 }
 
 enum Wire {
@@ -176,7 +222,7 @@ fn serve(
         .map_err(|e| e.to_string())?;
     let wire = match &transport {
         Transport::ImplicitTls(config) => Wire::tls(config, tcp)?,
-        Transport::StartTls(_) => Wire::Plain(tcp),
+        Transport::StartTls(_) | Transport::Plain => Wire::Plain(tcp),
     };
     let mut reader = BufReader::new(wire);
     if !greeting.is_empty() {

@@ -13,8 +13,8 @@ mod smime;
 use std::sync::Arc;
 
 use fluxmail_engine::{
-    AutocryptHeader, Clock, Crypto, CryptoError, KeyLookup, KeyMaterial, Protect, SystemClock,
-    Unprotected,
+    AutocryptHeader, Clock, Crypto, CryptoError, Generate, KeyLookup, KeyMaterial, Protect,
+    SecretExport, SystemClock, Unprotected,
 };
 use fluxmail_proto::{CryptoScheme, MessageSecurity};
 
@@ -23,6 +23,28 @@ use crate::mime::Entity;
 /// How many protective layers [`Cryptography::unprotect`] peels: a signed
 /// message in an envelope in a signed one is as deep as mail gets.
 const LAYERS: u8 = 3;
+
+/// The name and address of a key to generate, trimmed and checked: the
+/// address is a plain `local@domain`, and neither part carries what could
+/// break a user id, a certificate subject or a header.
+pub(crate) fn check_identity<'a>(
+    name: &'a str,
+    address: &'a str,
+) -> Result<(&'a str, &'a str), CryptoError> {
+    let (name, address) = (name.trim(), address.trim());
+    let bad = |ch: char| ch.is_control() || matches!(ch, '<' | '>');
+    if !address.contains('@') || address.contains(|ch: char| ch.is_whitespace() || bad(ch)) {
+        return Err(CryptoError::Malformed(
+            "the address is not a plain address".into(),
+        ));
+    }
+    if name.contains(bad) {
+        return Err(CryptoError::Malformed(
+            "the name contains control characters or angle brackets".into(),
+        ));
+    }
+    Ok((name, address))
+}
 
 /// The engine's [`Crypto`], on rPGP and the RustCrypto CMS and X.509 crates.
 #[derive(Clone)]
@@ -85,8 +107,62 @@ impl Crypto for Cryptography {
         }
     }
 
-    fn generate(&self, name: &str, address: &str) -> Result<KeyMaterial, CryptoError> {
-        pgp::keys::generate(name, address, self.clock.now())
+    fn generate(&self, request: &Generate<'_>) -> Result<KeyMaterial, CryptoError> {
+        let now = self.clock.now();
+        match request.scheme {
+            CryptoScheme::OpenPgp => pgp::keys::generate(request, now),
+            CryptoScheme::Smime => smime::generate(request, now),
+        }
+    }
+
+    fn seal(
+        &self,
+        scheme: CryptoScheme,
+        secret: &str,
+        passphrase: &str,
+    ) -> Result<String, CryptoError> {
+        match scheme {
+            CryptoScheme::OpenPgp => pgp::secret::seal(secret, passphrase),
+            CryptoScheme::Smime => smime::seal(secret, passphrase),
+        }
+    }
+
+    fn unseal(
+        &self,
+        scheme: CryptoScheme,
+        secret: &str,
+        passphrase: &str,
+    ) -> Result<String, CryptoError> {
+        match scheme {
+            CryptoScheme::OpenPgp => pgp::secret::unseal(secret, passphrase),
+            CryptoScheme::Smime => smime::unseal(secret, passphrase),
+        }
+    }
+
+    fn export_secret(
+        &self,
+        scheme: CryptoScheme,
+        public: &[u8],
+        secret: &str,
+        passphrase: &str,
+    ) -> Result<SecretExport, CryptoError> {
+        match scheme {
+            CryptoScheme::OpenPgp => pgp::secret::export(secret, passphrase),
+            CryptoScheme::Smime => smime::export_secret(public, secret, passphrase),
+        }
+    }
+
+    fn certificate_request(
+        &self,
+        name: &str,
+        address: &str,
+        secret: &str,
+    ) -> Result<String, CryptoError> {
+        smime::certificate_request(name, address, secret)
+    }
+
+    fn certificate_binding(&self, public: &[u8]) -> Result<Option<String>, CryptoError> {
+        smime::binding(public)
     }
 
     fn protect(&self, request: &Protect<'_>) -> Result<Vec<u8>, CryptoError> {

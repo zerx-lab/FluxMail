@@ -7,7 +7,7 @@ use fluxmail_proto::{
     Account, AccountId, AccountSync, Command, EmailAddress, Endpoint, Event, Failure, FailureKind,
     FlagChange, ImapSettings, Mailbox, MailboxRole, MessageBody, MessageId, MessageScope,
     MessageSummary, NewAccount, Query, Quota, QuotaResource, Response, Search, SearchCriteria,
-    SearchScope, ServerSettings, SyncState,
+    SearchScope, Security, ServerSettings, SyncState,
 };
 
 use super::Engine;
@@ -17,8 +17,8 @@ use crate::testing::{
     Call, FakeConnector, Fixture, PASSWORD, imap_settings, manual_sync, seen, settings, unseen,
 };
 use crate::{
-    Connector, EngineOptions, Error, Login, MailSession, RemoteError, RemoteErrorKind, SecretSlot,
-    Secrets, Storage,
+    Clock, Connector, EngineOptions, Error, Login, MailSession, RemoteError, RemoteErrorKind,
+    SecretSlot, Secrets, Storage,
 };
 
 fn engine(fx: &Fixture) -> Engine {
@@ -221,6 +221,44 @@ fn display_name_limits_are_enforced() {
 }
 
 #[test]
+fn renaming_an_account_validates_the_name_and_announces_only_a_change() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    engine.execute(add("Ada", "ada@example.com")).unwrap();
+    let id = accounts(&engine)[0].id;
+    let events = engine.subscribe();
+    let rename = |name: &str| Command::UpdateAccount {
+        id,
+        display_name: name.to_owned(),
+    };
+
+    engine.execute(rename("  Ada Lovelace ")).unwrap();
+    let renamed = accounts(&engine)[0].clone();
+    assert_eq!(renamed.display_name, "Ada Lovelace");
+    assert_eq!(renamed.address.as_str(), "ada@example.com");
+    assert_eq!(pending(&events), [Event::AccountUpdated(renamed)]);
+
+    engine.execute(rename("Ada Lovelace")).unwrap();
+    assert!(pending(&events).is_empty(), "the same name sends nothing");
+
+    let error = engine
+        .execute(rename(&"名".repeat(Engine::MAX_DISPLAY_NAME_CHARS + 1)))
+        .unwrap_err();
+    assert!(matches!(error, Error::DisplayNameTooLong));
+    let error = engine.execute(rename("Eve\r\nBcc: x")).unwrap_err();
+    assert_eq!(kind(error), FailureKind::InvalidInput);
+    let error = engine
+        .execute(Command::UpdateAccount {
+            id: AccountId::new(404),
+            display_name: "Nobody".to_owned(),
+        })
+        .unwrap_err();
+    assert_eq!(kind(error), FailureKind::NotFound);
+    assert_eq!(accounts(&engine)[0].display_name, "Ada Lovelace");
+    assert!(pending(&events).is_empty());
+}
+
+#[test]
 fn dropped_subscribers_are_pruned_and_others_keep_receiving() {
     let fx = Fixture::new();
     let engine = engine(&fx);
@@ -257,19 +295,50 @@ fn server_settings_come_from_discovery() {
         })
     };
 
-    fx.discovery = crate::testing::FakeDiscovery::answering(Some(settings()));
+    fx.discovery =
+        crate::testing::FakeDiscovery::answering(vec![ServerSettings::Graph, settings()]);
     assert_eq!(
         ask(&engine(&fx)).unwrap(),
-        Response::ServerSettings(Some(settings()))
+        Response::ServerSettings(vec![ServerSettings::Graph, settings()])
     );
 
-    fx.discovery = crate::testing::FakeDiscovery::answering(None);
-    assert_eq!(ask(&engine(&fx)).unwrap(), Response::ServerSettings(None));
+    fx.discovery = crate::testing::FakeDiscovery::answering(Vec::new());
+    assert_eq!(
+        ask(&engine(&fx)).unwrap(),
+        Response::ServerSettings(Vec::new())
+    );
 
     fx.discovery = crate::testing::FakeDiscovery::failing("dns is down");
     let error = ask(&engine(&fx)).unwrap_err();
     assert!(error.to_string().contains("dns is down"), "{error}");
     assert_eq!(kind(error), FailureKind::Unavailable);
+}
+
+#[test]
+fn discovery_never_hands_out_an_unencrypted_connection() {
+    let mut fx = Fixture::new();
+    let address = EmailAddress::parse("ada@example.com").unwrap();
+    let mut plain = imap_settings();
+    plain.outgoing.security = Security::Plain;
+    fx.discovery = crate::testing::FakeDiscovery::answering(vec![
+        ServerSettings::Graph,
+        ServerSettings::Imap(plain.clone()),
+    ]);
+    let error = engine(&fx)
+        .query(Query::ServerSettings { address })
+        .unwrap_err();
+    assert!(error.to_string().contains("unencrypted"), "{error}");
+    assert_eq!(kind(error), FailureKind::Unavailable);
+
+    // The same settings are accepted when a person sets them up by hand.
+    let id = fx.account("ada@example.com").id;
+    engine(&fx)
+        .execute(Command::ConfigureAccount {
+            id,
+            settings: ServerSettings::Imap(plain),
+            secret: Some(PASSWORD.to_owned()),
+        })
+        .unwrap();
 }
 
 #[test]
@@ -656,7 +725,7 @@ fn quota_query_reports_the_inbox_root_and_unavailable_extension() {
     let (engine, _, account) = synced(&fx, &[]);
     assert!(matches!(
         engine.query(Query::Quota { account }),
-        Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Protocol
+        Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Unsupported
     ));
 }
 
@@ -970,7 +1039,7 @@ fn answered_and_forwarded_are_kept_here_and_keywords_reach_the_server() {
         }))
         .unwrap();
     assert!(matches!(
-        hits, Response::Search(hits) if matches!(hits.as_slice(), [hit] if hit.id == message)
+        hits, Response::Search(hits) if matches!(hits.messages.as_slice(), [hit] if hit.id == message)
     ));
 
     engine
@@ -1373,6 +1442,77 @@ fn a_server_that_stays_unreachable_fails_the_round_after_one_new_login() {
     ));
 }
 
+/// The `retry_at` of a `SyncStateChanged` event.
+fn retry_at(event: &Event) -> Option<i64> {
+    match event {
+        Event::SyncStateChanged(sync) => sync.retry_at,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The `retry_at` the one account's sync state query reports.
+fn queried_retry_at(engine: &Engine) -> Option<i64> {
+    match engine.query(Query::SyncStates).unwrap() {
+        Response::SyncStates(states) => states[0].retry_at,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Has the account sync and fail again; the seconds until the retry it
+/// announces, at the (frozen) test clock.
+fn failed_again(fx: &Fixture, engine: &Engine, events: &Receiver<Event>, id: AccountId) -> i64 {
+    engine.execute(Command::Sync { account: Some(id) }).unwrap();
+    let seen = wait_for(events, is_failure(FailureKind::Unavailable));
+    let at = retry_at(seen.last().unwrap()).expect("a retry time");
+    assert_eq!(queried_retry_at(engine), Some(at));
+    at - fx.clock.now()
+}
+
+#[test]
+fn a_failing_account_waits_longer_after_each_failure_and_starts_over_after_a_success() {
+    let fx = Fixture::new();
+    let (engine, events, id) = synced(&fx, &["m1"]);
+    fx.server.set_unreachable(true);
+
+    // Base 30 s, doubling, each wait cut by up to half.
+    assert!((15..=30).contains(&failed_again(&fx, &engine, &events, id)));
+    assert!((30..=60).contains(&failed_again(&fx, &engine, &events, id)));
+    assert!((60..=120).contains(&failed_again(&fx, &engine, &events, id)));
+
+    fx.server.set_unreachable(false);
+    engine.execute(Command::Sync { account: Some(id) }).unwrap();
+    let seen = wait_for(&events, is_idle);
+    assert_eq!(retry_at(seen.last().unwrap()), None);
+    assert_eq!(queried_retry_at(&engine), None);
+
+    fx.server.set_unreachable(true);
+    assert!((15..=30).contains(&failed_again(&fx, &engine, &events, id)));
+}
+
+#[test]
+fn the_retry_is_never_announced_earlier_than_the_server_asked() {
+    let fx = Fixture::new();
+    let (engine, events, id) = synced(&fx, &["m1"]);
+    fx.server.set_unreachable(true);
+    fx.server.set_retry_after(Some(Duration::from_secs(3_600)));
+
+    assert_eq!(failed_again(&fx, &engine, &events, id), 3_600);
+}
+
+#[test]
+fn a_refused_login_announces_no_retry() {
+    let fx = Fixture::new();
+    let (engine, events, id) = synced(&fx, &["m1"]);
+    fx.server.set_password("rotated");
+    fx.server.sever();
+
+    engine.execute(Command::Sync { account: Some(id) }).unwrap();
+    let seen = wait_for(&events, is_failure(FailureKind::Unauthenticated));
+
+    assert_eq!(retry_at(seen.last().unwrap()), None);
+    assert_eq!(queried_retry_at(&engine), None);
+}
+
 /// An engine that listens with IDLE, once its first sync is done and the
 /// listener waits. Its poll is an hour away.
 fn idling(fx: &Fixture) -> (Engine, Receiver<Event>, AccountId) {
@@ -1395,17 +1535,38 @@ fn logouts(calls: &[Call]) -> usize {
     calls.iter().filter(|call| **call == Call::Logout).count()
 }
 
+/// What the events announce as new mail, in order.
+fn new_mail(events: &[Event]) -> Vec<(AccountId, Vec<MessageId>)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::NewMail { account, messages } => Some((*account, messages.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn mail_that_arrives_while_listening_is_synced_without_waiting_for_the_poll() {
     let fx = Fixture::new();
-    let (engine, events, _id) = idling(&fx);
+    let (engine, events, id) = idling(&fx);
 
     fx.server.deliver("INBOX", "m2", unseen());
-    wait_for(
-        &events,
-        |event| matches!(event, Event::MessagesUpserted(messages) if messages.iter().any(|m| m.subject == "m2")),
-    );
+    let seen_events = wait_for(&events, |event| matches!(event, Event::NewMail { .. }));
 
+    let arrived = inbox_messages(&engine, 10)
+        .into_iter()
+        .find(|message| message.subject == "m2")
+        .unwrap()
+        .id;
+    assert_eq!(new_mail(&seen_events), [(id, vec![arrived])]);
+    assert!(
+        matches!(
+            seen_events.iter().rev().nth(1),
+            Some(Event::MessagesUpserted(messages)) if messages.iter().any(|m| m.id == arrived)
+        ),
+        "the news follows the message it names: {seen_events:?}"
+    );
     assert_eq!(inbox_messages(&engine, 10).len(), 2);
     let lists = fx
         .server

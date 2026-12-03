@@ -4,11 +4,12 @@
 
 use fluxmail_engine::{CryptoError, Protect, StoredKey};
 use pgp::composed::{
-    DetachedSignature, MessageBuilder, SignedPublicKey, SignedSecretKey, SubpacketConfig,
+    CleartextSignedMessage, DetachedSignature, MessageBuilder, SignedPublicKey, SignedSecretKey,
+    SubpacketConfig,
 };
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
-use pgp::packet::{Subpacket, SubpacketData};
+use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
 use pgp::types::{CompressionAlgorithm, KeyDetails, KeyVersion, Password, SigningKey};
 
 use super::keys::{
@@ -56,18 +57,23 @@ pub(crate) fn protect(request: &Protect<'_>, now: i64) -> Result<Vec<u8>, Crypto
         recipients.push(signer.public.clone());
     }
     let entity = mime::canonicalize(request.entity);
-    match (signer, recipients.is_empty()) {
-        (None, true) => Err(CryptoError::Malformed(
+    match (signer, recipients.is_empty(), request.inline) {
+        (None, true, _) => Err(CryptoError::Malformed(
             "nothing to do: neither signing nor encrypting".into(),
         )),
-        (Some(signer), true) => sign_only(&entity, &signer, now),
-        (signer, false) => encrypt(entity, signer.as_ref(), &recipients, now),
+        (Some(signer), true, false) => sign_only(&entity, &signer, now),
+        (Some(signer), true, true) => inline_signed(&entity, &signer, now),
+        (signer, false, false) => encrypt(entity, signer.as_ref(), &recipients, now),
+        (signer, false, true) => inline_encrypted(&entity, signer.as_ref(), &recipients, now),
     }
 }
 
-/// The subpackets of a signature: creation time from the engine's clock,
-/// issuer fingerprint, and for v4 keys the issuer key id.
-fn subpackets(now: i64, signer: &dyn SigningKey) -> Result<SubpacketConfig, CryptoError> {
+/// The hashed and unhashed subpackets of a signature: creation time from the
+/// engine's clock, issuer fingerprint, and for v4 keys the issuer key id.
+fn signature_subpackets(
+    now: i64,
+    signer: &dyn SigningKey,
+) -> Result<(Vec<Subpacket>, Vec<Subpacket>), CryptoError> {
     let created = timestamp(now)?;
     let hashed = vec![
         Subpacket::critical(SubpacketData::SignatureCreationTime(created)).map_err(malformed)?,
@@ -81,6 +87,11 @@ fn subpackets(now: i64, signer: &dyn SigningKey) -> Result<SubpacketConfig, Cryp
                 .map_err(malformed)?,
         );
     }
+    Ok((hashed, unhashed))
+}
+
+fn subpackets(now: i64, signer: &dyn SigningKey) -> Result<SubpacketConfig, CryptoError> {
+    let (hashed, unhashed) = signature_subpackets(now, signer)?;
     Ok(SubpacketConfig::UserDefined { hashed, unhashed })
 }
 
@@ -88,11 +99,15 @@ fn signing_key(signer: &Signer, now: i64) -> Result<&dyn SigningKey, CryptoError
     match signing_target(&signer.secret, &signer.public, now) {
         Some(SigningTarget::Primary(key)) => Ok(key),
         Some(SigningTarget::Subkey(subkey)) => Ok(&subkey.key),
-        None => Err(CryptoError::Unusable(format!(
-            "the key {} cannot sign: it has no signing key, or is expired or revoked",
-            fingerprint_hex(&signer.public.primary_key)
-        ))),
+        None => Err(cannot_sign(signer)),
     }
+}
+
+fn cannot_sign(signer: &Signer) -> CryptoError {
+    CryptoError::Unusable(format!(
+        "the key {} cannot sign: it has no signing key, or is expired or revoked",
+        fingerprint_hex(&signer.public.primary_key)
+    ))
 }
 
 /// The `micalg` parameter (RFC 3156 section 5) of a hash.
@@ -113,12 +128,7 @@ fn sign_only(entity: &[u8], signer: &Signer, now: i64) -> Result<Vec<u8>, Crypto
             "a signed entity must be 7-bit: encode it as quoted-printable or base64".into(),
         ));
     }
-    let unusable = || {
-        CryptoError::Unusable(format!(
-            "the key {} cannot sign: it has no signing key, or is expired or revoked",
-            fingerprint_hex(&signer.public.primary_key)
-        ))
-    };
+    let unusable = || cannot_sign(signer);
     let (hash, signature) =
         match signing_target(&signer.secret, &signer.public, now).ok_or_else(unusable)? {
             SigningTarget::Primary(key) => {
@@ -194,6 +204,32 @@ fn encrypt(
     recipients: &[SignedPublicKey],
     now: i64,
 ) -> Result<Vec<u8>, CryptoError> {
+    let armored = encrypt_armored(entity, signer, recipients, now)?;
+    let boundary = mime::boundary(&[armored.as_bytes()]);
+    Ok(format!(
+        "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\";\r\n boundary=\"{boundary}\"\r\n\r\n\
+         This is an OpenPGP/MIME encrypted message (RFC 4880 and 3156)\r\n\
+         --{boundary}\r\n\
+         Content-Type: application/pgp-encrypted\r\n\
+         Content-Description: PGP/MIME version identification\r\n\r\n\
+         Version: 1\r\n\r\n\
+         --{boundary}\r\n\
+         Content-Type: application/octet-stream; name=\"encrypted.asc\"\r\n\
+         Content-Description: OpenPGP encrypted message\r\n\
+         Content-Disposition: inline; filename=\"encrypted.asc\"\r\n\r\n\
+         {armored}\r\n--{boundary}--\r\n"
+    )
+    .into_bytes())
+}
+
+/// `entity` as an armored OpenPGP message to every recipient, signed inside
+/// by `signer` when set; CRLF line ends.
+fn encrypt_armored(
+    entity: Vec<u8>,
+    signer: Option<&Signer>,
+    recipients: &[SignedPublicKey],
+    now: i64,
+) -> Result<String, CryptoError> {
     let mut rng = rand::rngs::OsRng;
     let mut builder =
         MessageBuilder::from_bytes("", entity).seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
@@ -223,21 +259,101 @@ fn encrypt(
     let armored = builder
         .to_armored_string(rng, armor_options())
         .map_err(|error| CryptoError::Failed(error.to_string()))?;
-    let armored = String::from_utf8_lossy(&mime::crlf(armored.as_bytes())).into_owned();
+    Ok(String::from_utf8_lossy(&mime::crlf(armored.as_bytes())).into_owned())
+}
 
-    let boundary = mime::boundary(&[armored.as_bytes()]);
-    Ok(format!(
-        "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\";\r\n boundary=\"{boundary}\"\r\n\r\n\
-         This is an OpenPGP/MIME encrypted message (RFC 4880 and 3156)\r\n\
-         --{boundary}\r\n\
-         Content-Type: application/pgp-encrypted\r\n\
-         Content-Description: PGP/MIME version identification\r\n\r\n\
-         Version: 1\r\n\r\n\
-         --{boundary}\r\n\
-         Content-Type: application/octet-stream; name=\"encrypted.asc\"\r\n\
-         Content-Description: OpenPGP encrypted message\r\n\
-         Content-Disposition: inline; filename=\"encrypted.asc\"\r\n\r\n\
-         {armored}\r\n--{boundary}--\r\n"
+/// Inline PGP, signed only: the text of the entity as a cleartext signature
+/// (RFC 9580 section 7).
+fn inline_signed(entity: &[u8], signer: &Signer, now: i64) -> Result<Vec<u8>, CryptoError> {
+    let text = plain_text(entity)?;
+    let armored = match signing_target(&signer.secret, &signer.public, now)
+        .ok_or_else(|| cannot_sign(signer))?
+    {
+        SigningTarget::Primary(key) => cleartext(key, &text, now)?,
+        SigningTarget::Subkey(subkey) => cleartext(&subkey.key, &text, now)?,
+    };
+    Ok(text_entity(&armored))
+}
+
+/// Inline PGP, encrypted, and signed inside when `signer` is set: the text
+/// of the entity as an armored OpenPGP message.
+fn inline_encrypted(
+    entity: &[u8],
+    signer: Option<&Signer>,
+    recipients: &[SignedPublicKey],
+    now: i64,
+) -> Result<Vec<u8>, CryptoError> {
+    let text = plain_text(entity)?;
+    let armored = encrypt_armored(text.into_bytes(), signer, recipients, now)?;
+    Ok(text_entity(&armored))
+}
+
+/// The text of a single `text/plain` entity, decoded; anything else cannot
+/// be protected in place.
+fn plain_text(entity: &[u8]) -> Result<String, CryptoError> {
+    let parsed = mime::Entity::split(entity);
+    let kind = parsed.content_type();
+    if kind.essence != "text/plain" {
+        return Err(CryptoError::Unsupported(format!(
+            "inline OpenPGP protects a text/plain body, not {}",
+            kind.essence
+        )));
+    }
+    if let Some(charset) = kind.param("charset")
+        && !charset.eq_ignore_ascii_case("utf-8")
+        && !charset.eq_ignore_ascii_case("us-ascii")
+    {
+        return Err(CryptoError::Unsupported(format!(
+            "inline OpenPGP in the character set {charset}: use UTF-8"
+        )));
+    }
+    let body = mime::decode_transfer(
+        parsed.body,
+        parsed.header("content-transfer-encoding").as_deref(),
+    );
+    String::from_utf8(body)
+        .map_err(|_| CryptoError::Malformed("the text body is not valid UTF-8".into()))
+}
+
+/// A cleartext signature of `text` by `key`, armored.
+fn cleartext<K: SigningKey>(key: &K, text: &str, now: i64) -> Result<String, CryptoError> {
+    let (hashed, unhashed) = signature_subpackets(now, key)?;
+    let mut config = SignatureConfig::v4(
+        SignatureType::Text,
+        key.algorithm(),
+        signature_hash(key.hash_alg()),
+    );
+    config.hashed_subpackets = hashed;
+    config.unhashed_subpackets = unhashed;
+    CleartextSignedMessage::new(text, config, key, &Password::empty())
+        .map_err(|error| CryptoError::Failed(error.to_string()))?
+        .to_armored_string(armor_options())
+        .map_err(malformed)
+}
+
+/// The outer entity of an inline message: `body` as plain text, in
+/// quoted-printable when it has 8-bit characters or very long lines.
+fn text_entity(body: &str) -> Vec<u8> {
+    let body = mime::crlf(body.as_bytes());
+    let plain = !mime::has_8bit(&body)
+        && body
+            .split(|&byte| byte == b'\n')
+            .all(|line| line.len() <= 990);
+    let (encoding, body) = if plain {
+        ("7bit", body)
+    } else {
+        (
+            "quoted-printable",
+            mime::encode_quoted_printable(&body).into_bytes(),
+        )
+    };
+    let mut out = format!(
+        "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n"
     )
-    .into_bytes())
+    .into_bytes();
+    out.extend_from_slice(&body);
+    if !out.ends_with(b"\r\n") {
+        out.extend_from_slice(b"\r\n");
+    }
+    out
 }

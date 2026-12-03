@@ -11,12 +11,14 @@ mod accounts;
 mod bodies;
 mod convert;
 mod db;
+mod dkim;
 pub mod entity;
 mod identities;
 mod keys;
 mod mailboxes;
 mod messages;
 mod migrate;
+mod network;
 mod outbox;
 mod pop;
 mod queue;
@@ -32,16 +34,16 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use fluxmail_engine::{
-    AutocryptPeer, BodyState, DirtyMessage, HeldKey, Inserted, MailboxRecord, MailboxStatus,
-    MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText, NewKey, NewMessage,
-    NewOutbox, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Storage,
-    StorageError, StoredMailbox, ThreadLinks, Uid,
+    Authority, AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, MailboxRecord,
+    MailboxStatus, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText,
+    NewKey, NewMessage, NewOutbox, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated,
+    Relocation, Storage, StorageError, StoredMailbox, StoredNetwork, ThreadLinks, Uid,
 };
 use fluxmail_proto::{
-    Account, AccountId, CryptoScheme, Failure, FailureKind, Identity, IdentityFields, IdentityId,
-    KeyId, KeyInfo, MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary,
-    NewAccount, OutboxId, OutboxState, PartId, SearchCriteria, SearchScope, ServerSettings,
-    ThreadId, ThreadSummary,
+    Account, AccountId, CertificatePin, CryptoScheme, Failure, FailureKind, Identity,
+    IdentityFields, IdentityId, KeyId, KeyInfo, MailboxId, MailboxRole, MessageFlags, MessageId,
+    MessageScope, MessageSummary, NewAccount, OutboxId, OutboxState, PartId, Proxy, SearchCriteria,
+    SearchScope, ServerSettings, ThreadId, ThreadSummary,
 };
 use rusqlite::Connection;
 
@@ -187,18 +189,14 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| accounts::delete(db, id))
     }
 
-    fn account_sync_state(&self, id: AccountId) -> Result<Option<String>, StorageError> {
-        self.worker.run(move |db| accounts::sync_state(db, id))
-    }
-
-    fn set_account_sync_state(
+    fn set_account_display_name(
         &mut self,
         id: AccountId,
-        state: Option<&str>,
-    ) -> Result<bool, StorageError> {
-        let state = state.map(str::to_owned);
+        display_name: &str,
+    ) -> Result<Option<Account>, StorageError> {
+        let display_name = display_name.to_owned();
         self.worker
-            .run(move |db| accounts::set_sync_state(db, id, state.as_deref()))
+            .run(move |db| accounts::set_display_name(db, id, &display_name))
     }
 
     // Mailboxes
@@ -584,7 +582,8 @@ impl Storage for SqliteStorage {
     }
 
     fn replace_op_payload(&mut self, id: OpId, payload: Vec<u8>) -> Result<bool, StorageError> {
-        self.worker.run(move |db| queue::replace_payload(db, id, payload))
+        self.worker
+            .run(move |db| queue::replace_payload(db, id, payload))
     }
 
     fn fail_op(&mut self, id: OpId, failure: &str) -> Result<bool, StorageError> {
@@ -594,6 +593,10 @@ impl Storage for SqliteStorage {
 
     fn finish_op(&mut self, id: OpId) -> Result<bool, StorageError> {
         self.worker.run(move |db| queue::finish(db, id))
+    }
+
+    fn discard_op(&mut self, id: OpId) -> Result<bool, StorageError> {
+        self.worker.run(move |db| queue::discard(db, id))
     }
 
     // Identities
@@ -628,6 +631,23 @@ impl Storage for SqliteStorage {
 
     fn delete_identity(&mut self, id: IdentityId) -> Result<bool, StorageError> {
         self.worker.run(move |db| identities::delete(db, id))
+    }
+
+    fn dkim_setup(&self, identity: IdentityId) -> Result<Option<DkimSetup>, StorageError> {
+        self.worker.run(move |db| dkim::get(db, identity))
+    }
+
+    fn dkim_setups(&self, account: AccountId) -> Result<Vec<DkimSetup>, StorageError> {
+        self.worker.run(move |db| dkim::list(db, account))
+    }
+
+    fn put_dkim_setup(&mut self, setup: &DkimSetup) -> Result<bool, StorageError> {
+        let setup = setup.clone();
+        self.worker.run(move |db| dkim::put(db, &setup))
+    }
+
+    fn delete_dkim_setup(&mut self, identity: IdentityId) -> Result<bool, StorageError> {
+        self.worker.run(move |db| dkim::delete(db, identity))
     }
 
     // Outbox
@@ -698,6 +718,10 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| keys::put(db, key))
     }
 
+    fn replace_key(&mut self, id: KeyId, key: NewKey) -> Result<Option<HeldKey>, StorageError> {
+        self.worker.run(move |db| keys::replace(db, id, key))
+    }
+
     fn delete_key(&mut self, id: KeyId) -> Result<bool, StorageError> {
         self.worker.run(move |db| keys::delete(db, id))
     }
@@ -715,5 +739,40 @@ impl Storage for SqliteStorage {
     fn put_autocrypt_peer(&mut self, peer: &AutocryptPeer) -> Result<(), StorageError> {
         let peer = peer.clone();
         self.worker.run(move |db| keys::put_peer(db, &peer))
+    }
+
+    // Network
+
+    fn network(&self) -> Result<StoredNetwork, StorageError> {
+        self.worker.run(network::read)
+    }
+
+    fn set_proxy(&mut self, proxy: Option<&Proxy>) -> Result<(), StorageError> {
+        let proxy = proxy.cloned();
+        self.worker
+            .run(move |db| network::set_proxy(db, proxy.as_ref()))
+    }
+
+    fn put_authority(&mut self, authority: &Authority) -> Result<(), StorageError> {
+        let authority = authority.clone();
+        self.worker
+            .run(move |db| network::put_authority(db, &authority))
+    }
+
+    fn delete_authority(&mut self, sha256: &str) -> Result<bool, StorageError> {
+        let sha256 = sha256.to_owned();
+        self.worker
+            .run(move |db| network::delete_authority(db, &sha256))
+    }
+
+    fn put_pin(&mut self, pin: &CertificatePin) -> Result<(), StorageError> {
+        let pin = pin.clone();
+        self.worker.run(move |db| network::put_pin(db, &pin))
+    }
+
+    fn delete_pin(&mut self, host: &str, port: u16) -> Result<bool, StorageError> {
+        let host = host.to_owned();
+        self.worker
+            .run(move |db| network::delete_pin(db, &host, port))
     }
 }

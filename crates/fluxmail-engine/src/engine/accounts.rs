@@ -1,9 +1,9 @@
 //! Commands on accounts: add, configure, remove and sync.
 
-use fluxmail_proto::{AccountId, Auth, Event, NewAccount, ServerSettings};
+use fluxmail_proto::{AccountId, Auth, EmailAddress, Event, NewAccount, ServerSettings};
 
 use super::{Engine, authorize, keys, outgoing};
-use crate::{AuthError, AuthErrorKind, Error, SecretSlot, StorageError, driver};
+use crate::{AuthError, AuthErrorKind, DiscoveryError, Error, SecretSlot, StorageError, driver};
 
 impl Engine {
     pub(super) fn add_account(&self, account: NewAccount) -> Result<(), Error> {
@@ -27,6 +27,39 @@ impl Engine {
             Err(StorageError::Duplicate) => Err(Error::AccountExists(account.address)),
             Err(error) => Err(Error::Storage(error)),
         }
+    }
+
+    /// What discovery knows of `address`, best first. A connection without
+    /// encryption is something a person sets up by hand; no lookup proposes
+    /// one, so an answer with such a candidate is refused rather than
+    /// passed on.
+    pub(super) fn discovered_settings(
+        &self,
+        address: &EmailAddress,
+    ) -> Result<Vec<ServerSettings>, Error> {
+        let found = self.shared.discovery.discover(address)?;
+        if found.iter().any(ServerSettings::is_unencrypted) {
+            return Err(DiscoveryError::new("discovery proposed an unencrypted connection").into());
+        }
+        Ok(found)
+    }
+
+    /// Renames the account as shown to people: the display name is
+    /// validated like the one of [`add_account`](Self::add_account). The
+    /// address and the identities stay as they are; a change that leaves
+    /// the stored name as it is sends nothing.
+    pub(super) fn update_account(&self, id: AccountId, display_name: &str) -> Result<(), Error> {
+        let display_name = self::display_name(display_name)?;
+        let mut storage = self.shared.lock()?;
+        let current = storage.account(id)?.ok_or(Error::AccountNotFound(id))?;
+        if current.display_name == display_name {
+            return Ok(());
+        }
+        let updated = storage
+            .set_account_display_name(id, &display_name)?
+            .ok_or(Error::AccountNotFound(id))?;
+        storage.publish(Event::AccountUpdated(updated));
+        Ok(())
     }
 
     pub(super) fn configure_account(
@@ -137,8 +170,8 @@ impl Engine {
 
     pub(super) fn remove_account(&self, id: AccountId) -> Result<(), Error> {
         let shared = &self.shared;
-        let _keys = shared.key_changes.lock().map_err(|_| Error::Poisoned)?;
-        authorize::remove_with_grant(shared, id, || {
+        let key_changes = shared.key_changes.lock().map_err(|_| Error::Poisoned)?;
+        authorize::remove_with_grant(shared, id, move || {
             let mut storage = shared.lock()?;
             let account = storage.account(id)?.ok_or(Error::AccountNotFound(id))?;
             let private: Vec<_> = storage
@@ -146,6 +179,11 @@ impl Engine {
                 .into_iter()
                 .filter(|key| key.account == Some(id) && key.secret)
                 .map(|key| SecretSlot::PrivateKey(key.id))
+                .collect();
+            let signing: Vec<_> = storage
+                .dkim_setups(id)?
+                .into_iter()
+                .map(|setup| SecretSlot::DkimKey(setup.identity))
                 .collect();
             let had_outbox = !storage.outbox(Some(id))?.is_empty();
             if !storage.delete_account(id)? {
@@ -164,8 +202,19 @@ impl Engine {
             })();
             drop(storage);
 
-            for slot in private {
+            for slot in private.into_iter().chain(signing) {
                 keys::forget_secret(shared, slot);
+            }
+            // The key changes are done; the provider may now take its time.
+            drop(key_changes);
+            // A grant the app holds is given back before it is forgotten.
+            // Only an OAuth account (or one still being signed in) has one.
+            if account
+                .settings
+                .as_ref()
+                .is_none_or(|settings| matches!(settings.auth(), Auth::OAuth2(_)))
+            {
+                authorize::revoke_grant(shared, id);
             }
             if account.settings.is_some() {
                 keys::forget_secret(shared, SecretSlot::Password(id));

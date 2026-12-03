@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-FluxMail:全平台邮件客户端(PC: macOS/Windows/Linux;Android;Web),基于 NSH 0.7.2(Native Shell,Rust 模式)。
+FluxMail:全平台邮件客户端(PC: macOS/Windows/Linux;Android;Web),基于 NSH 0.8.0(Native Shell,Rust 模式)。
 核心目标:**邮件引擎与 UI 解耦**。UI 只说协议(`fluxmail-proto` 的 Query/Command/Event),不认识引擎实现与传输。
 
 判断功能是否已经落地,查 `fluxmail-proto`、对应引擎实现和页面调用者。界面设计见 `DESIGN.md`。
@@ -92,7 +92,7 @@ cargo fmt
 ## Important Files
 
 - `nsh.json`:`"rust": "."` + `"root": "App"`;`id` 仍为占位 `com.example.fluxmail`。
-- `Cargo.toml`:workspace 根 + app crate;`[workspace.dependencies]` 统一版本;**`nsh-*` 版本必须与本机 `nsh` CLI 版本一致**(当前 0.7.2)。引擎与 SQLite 依赖只在 `cfg(not(target_arch = "wasm32"))`。
+- `Cargo.toml`:workspace 根 + app crate;`[workspace.dependencies]` 统一版本;**`nsh-*` 版本必须与本机 `nsh` CLI 版本一致**(当前 0.8.0)。引擎与 SQLite 依赖只在 `cfg(not(target_arch = "wasm32"))`。
 - `src/lib.rs`:`#[native_module("fluxmail/native")]` 注册 `App`。
 - `App.test.tsx`:从 TS 驱动 Rust 根的 headless 冒烟测试。
 

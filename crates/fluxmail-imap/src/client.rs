@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use fluxmail_engine::RemoteError;
+use fluxmail_engine::{RemoteError, sasl};
 
 use crate::command::{Command, Part};
 use crate::error::{from_io, no_connection, protocol, refusal};
@@ -216,22 +216,35 @@ impl Client {
         Ok(answers.into_iter().flatten().collect())
     }
 
-    /// `AUTHENTICATE mechanism` (RFC 3501 section 6.2.2) with the SASL
-    /// `response` of the client: sent with the command when the server
-    /// takes initial responses (SASL-IR, RFC 4959), else after its first
-    /// go-ahead. A further go-ahead is the server's error report (XOAUTH2,
-    /// OAUTHBEARER): the client answers it with an empty line, and the
-    /// server then completes the command with `NO`.
+    /// Whether the connection is encrypted, and what a `-PLUS` mechanism
+    /// binds to (once the handshake has run).
+    pub(crate) fn protection(&self) -> (bool, Option<sasl::ChannelBinding>) {
+        (self.wire.encrypted(), self.wire.channel_binding())
+    }
+
+    /// `AUTHENTICATE mechanism` (RFC 3501 section 6.2.2) running the SASL
+    /// exchange `sasl`: the client's first message goes with the command
+    /// when the server takes initial responses (SASL-IR, RFC 4959) and the
+    /// mechanism speaks first, else after the server's first go-ahead. Each
+    /// further go-ahead carries a server challenge (SCRAM, CRAM-MD5, the
+    /// final proof) or, for XOAUTH2 and OAUTHBEARER, the server's error
+    /// report, which the exchange answers with an empty line before the
+    /// server completes the command with `NO`.
     pub(crate) fn authenticate(
         &mut self,
         mechanism: &str,
-        response: &[u8],
+        exchange: &mut sasl::Client,
         initial_response: bool,
     ) -> Result<Answer, RemoteError> {
         let tag = self.next_tag();
-        let encoded = STANDARD.encode(response);
-        let mut sent = initial_response;
-        if initial_response {
+        if initial_response && exchange.starts_with_client() {
+            let message = exchange.respond(&[])?;
+            // An empty initial response is written `=` (RFC 4959).
+            let encoded = if message.is_empty() {
+                "=".to_owned()
+            } else {
+                STANDARD.encode(message)
+            };
             self.write_all(format!("{tag} AUTHENTICATE {mechanism} {encoded}\r\n").as_bytes())?;
         } else {
             self.write_all(format!("{tag} AUTHENTICATE {mechanism}\r\n").as_bytes())?;
@@ -242,12 +255,9 @@ impl Client {
             let answer = self.read()?;
             match answer.first() {
                 Some(b'+') => {
-                    if sent {
-                        self.write_all(b"\r\n")?;
-                    } else {
-                        sent = true;
-                        self.write_all(format!("{encoded}\r\n").as_bytes())?;
-                    }
+                    let challenge = challenge(&answer)?;
+                    let reply = exchange.respond(&challenge)?;
+                    self.write_all(format!("{}\r\n", STANDARD.encode(reply)).as_bytes())?;
                     self.flush()?;
                 }
                 Some(b'*') => untagged.push(answer),
@@ -554,6 +564,15 @@ fn closed() -> RemoteError {
 
 fn unreadable() -> RemoteError {
     protocol("the server sent an answer that cannot be read")
+}
+
+/// The base64 data of a continuation request (`+ data`), decoded; empty for
+/// a bare `+`.
+fn challenge(line: &[u8]) -> Result<Vec<u8>, RemoteError> {
+    let data = line.get(1..).unwrap_or_default().trim_ascii();
+    STANDARD
+        .decode(data)
+        .map_err(|_| protocol("the server's SASL challenge is not base64"))
 }
 
 /// The size of the literal a line announces by ending in `{n}`.

@@ -77,3 +77,10 @@ them.
 | `enveloped-ec-cofactor.eml` | `dhSinglePass-cofactorDH-sha1kdf-scheme` | `-recip carol.pem -keyopt ecdh_cofactor_mode:1` |
 | `enveloped-mixed.eml` | one envelope, RSA entry for alice and ECDH entries for carol and dave | `openssl cms -encrypt -aes-256-cbc alice.pem carol.pem dave.pem` |
 | `signed-enveloped.eml` | alice's signed entity, enveloped to alice and bob | `openssl cms -sign`, then `openssl cms -encrypt` |
+| `henry.*` | Ed25519, `digitalSignature` only (CMS has no key agreement with Ed25519) | `-newkey ed25519` |
+| `ivy.*` | EC P-521, `digitalSignature` and `keyAgreement` | `-pkeyopt ec_paramgen_curve:P-521` |
+| `jules.*` | EC brainpoolP256r1, `digitalSignature` only: a curve this build does not check | `-newkey ec -pkeyopt ec_paramgen_curve:brainpoolP256r1` |
+| `signed-p521.eml`, `signed-ed25519.eml`, `signed-brainpool.eml` | detached, ECDSA P-521 with SHA-512, pure Ed25519, ECDSA brainpoolP256r1 | `-signer ivy.pem -md sha512`, `-signer henry.pem`, `-signer jules.pem -md sha256` |
+| `signed-pss.eml` | detached, RSASSA-PSS (RFC 4056), SHA-256 | `-md sha256 -keyopt rsa_padding_mode:pss` |
+| `signed-pss-mgf.eml` | RSASSA-PSS whose MGF1 hash (SHA-512) differs from the message digest: not checked | `-keyopt rsa_padding_mode:pss -keyopt rsa_mgf1_md:sha512` |
+| `enveloped-ec-p521.eml`, `enveloped-ec-sha512kdf.eml` | ECDH to ivy, OpenSSL's default KDF and SHA-512 | `openssl cms -encrypt -aes-256-cbc ivy.pem`, `-recip ivy.pem -keyopt ecdh_kdf_md:sha512` |

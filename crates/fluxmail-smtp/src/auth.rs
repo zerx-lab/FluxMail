@@ -13,86 +13,125 @@ use crate::wire::Wire;
 /// Where the answer to a refused sign-in is quoted at most.
 const DETAIL_LIMIT: usize = 300;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mechanism {
-    Plain,
-    Login,
-    Xoauth2,
-    OauthBearer,
+/// A mechanism picked for a login, and the exchange that runs it.
+struct Method {
+    name: &'static str,
+    exchange: sasl::Client,
+    /// How many server challenges the mechanism has an answer to. One more
+    /// is cancelled: a server that keeps asking would keep the client busy.
+    challenges: u32,
+    /// The server explains a refused token in a challenge (RFC 7628
+    /// section 3.2.2), which is worth quoting.
+    explains: bool,
 }
 
-impl Mechanism {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Plain => "PLAIN",
-            Self::Login => "LOGIN",
-            Self::Xoauth2 => "XOAUTH2",
-            Self::OauthBearer => "OAUTHBEARER",
+impl Method {
+    /// The mechanism for `login` among those `offered`.
+    ///
+    /// A password goes by the best of what the server offers (see
+    /// [`sasl::password_mechanisms`]: SCRAM, bound to the TLS channel when it
+    /// can be, before `PLAIN` and `LOGIN` under TLS; the challenge-response
+    /// ones first on a connection nothing protects). An OAuth token goes by
+    /// XOAUTH2 (what Google, Microsoft and Yahoo accept), else OAUTHBEARER
+    /// (RFC 7628). A TLS client certificate goes by `EXTERNAL`.
+    fn choose(
+        login: &Login<'_>,
+        server: &Endpoint,
+        offered: &AuthMechanisms,
+        protection: sasl::Protection,
+        binding: Option<sasl::ChannelBinding>,
+        nonce: sasl::Nonce<'_>,
+    ) -> Result<Self, RemoteError> {
+        match login.credential {
+            Credential::Password(password) => {
+                let mechanisms = sasl::password_mechanisms(|name| offered.offers(name), protection);
+                let mechanism = mechanisms
+                    .first()
+                    .copied()
+                    .ok_or_else(|| no_way("a password", offered))?;
+                let challenges = match mechanism {
+                    sasl::Mechanism::Plain => 0,
+                    sasl::Mechanism::CramMd5 => 1,
+                    _ => 2,
+                };
+                Ok(Self {
+                    name: mechanism.name(),
+                    exchange: sasl::Client::password(
+                        mechanism,
+                        login.username,
+                        password,
+                        binding,
+                        nonce,
+                    )?,
+                    challenges,
+                    explains: false,
+                })
+            }
+            Credential::Bearer(token) if offered.offers("XOAUTH2") => Ok(Self {
+                name: "XOAUTH2",
+                exchange: sasl::Client::xoauth2(login.username, token)?,
+                challenges: 1,
+                explains: true,
+            }),
+            Credential::Bearer(token) if offered.offers("OAUTHBEARER") => Ok(Self {
+                name: "OAUTHBEARER",
+                exchange: sasl::Client::oauthbearer(
+                    login.username,
+                    &server.host,
+                    server.port,
+                    token,
+                )?,
+                challenges: 1,
+                explains: true,
+            }),
+            Credential::Bearer(_) => Err(no_way("an OAuth token", offered)),
+            Credential::ClientCertificate(_) if offered.offers("EXTERNAL") => Ok(Self {
+                name: "EXTERNAL",
+                exchange: sasl::Client::external("")?,
+                challenges: 0,
+                explains: false,
+            }),
+            Credential::ClientCertificate(_) => Err(no_way("a client certificate", offered)),
         }
     }
-
-    /// The mechanism for `credential` among those `offered`. A password goes
-    /// by PLAIN, else LOGIN; an OAuth token by XOAUTH2 (what Google,
-    /// Microsoft and Yahoo accept), else OAUTHBEARER (RFC 7628).
-    fn choose(credential: Credential<'_>, offered: &AuthMechanisms) -> Result<Self, RemoteError> {
-        let chosen = match credential {
-            Credential::Password(_) if offered.plain => Some(Self::Plain),
-            Credential::Password(_) if offered.login => Some(Self::Login),
-            Credential::Bearer(_) if offered.xoauth2 => Some(Self::Xoauth2),
-            Credential::Bearer(_) if offered.oauthbearer => Some(Self::OauthBearer),
-            _ => None,
-        };
-        chosen.ok_or_else(|| {
-            let kind = match credential {
-                Credential::Password(_) => "a password",
-                Credential::Bearer(_) => "an OAuth token",
-            };
-            protocol(format!(
-                "the server offers no way to sign in with {kind} (it offers: {})",
-                offered.names()
-            ))
-        })
-    }
 }
 
-/// Signs in with `login` using a mechanism from `offered`. A server that
-/// refuses fails the call with [`RemoteErrorKind::Rejected`].
+fn no_way(kind: &str, offered: &AuthMechanisms) -> RemoteError {
+    protocol(format!(
+        "the server offers no way to sign in with {kind} (it offers: {})",
+        offered.names()
+    ))
+}
+
+/// Signs in with `login` using a mechanism from `offered`; `nonce` is where a
+/// SCRAM client nonce comes from. A server that refuses fails the call with
+/// [`RemoteErrorKind::Rejected`].
 pub(crate) fn authenticate(
     wire: &mut Wire,
     login: &Login<'_>,
     server: &Endpoint,
     offered: &AuthMechanisms,
+    nonce: sasl::Nonce<'_>,
 ) -> Result<(), RemoteError> {
-    let mechanism = Mechanism::choose(login.credential, offered)?;
-    let (secret, initial) = match (mechanism, login.credential) {
-        (Mechanism::Plain, Credential::Password(password)) => {
-            // A NUL would move the boundary between the fields.
-            if login.username.contains('\0') || password.contains('\0') {
-                return Err(protocol("the sign-in has a NUL character in it"));
-            }
-            (password, Some(sasl::plain("", login.username, password)))
-        }
-        (Mechanism::Xoauth2, Credential::Bearer(token)) => {
-            (token, Some(sasl::xoauth2(login.username, token)))
-        }
-        (Mechanism::OauthBearer, Credential::Bearer(token)) => (
-            token,
-            Some(sasl::oauthbearer(
-                login.username,
-                &server.host,
-                server.port,
-                token,
-            )),
-        ),
-        (_, Credential::Password(password) | Credential::Bearer(password)) => (password, None),
+    // The handshake has run by now: the greeting and `EHLO` were read.
+    let binding = wire.channel_binding();
+    let protection = sasl::Protection {
+        encrypted: wire.encrypted(),
+        channel_binding: binding.is_some(),
     };
+    let mut method = Method::choose(login, server, offered, protection, binding, nonce)?;
 
-    // SMTP always takes the initial response on the AUTH line (RFC 4954
-    // section 4); LOGIN has none to give.
-    let mut command = format!("AUTH {}", mechanism.name());
-    if let Some(initial) = initial {
+    // The client's first message goes on the `AUTH` line (RFC 4954 section
+    // 4); an empty one is written `=`.
+    let mut command = format!("AUTH {}", method.name);
+    if method.exchange.starts_with_client() {
+        let initial = method.exchange.respond(&[])?;
         command.push(' ');
-        command.push_str(&STANDARD.encode(initial));
+        if initial.is_empty() {
+            command.push('=');
+        } else {
+            command.push_str(&STANDARD.encode(initial));
+        }
     }
     command.push_str("\r\n");
     let mut reply = wire.exchange(command.as_bytes())?;
@@ -101,35 +140,34 @@ pub(crate) fn authenticate(
     let mut failure = None;
     loop {
         if reply.code == 235 {
+            // A server that says yes without having proved that it knows
+            // the password (SCRAM) is not the account's server.
+            method.exchange.finish()?;
             return Ok(());
         }
         if reply.code != 334 {
             return Err(refused(&reply, failure.as_deref()));
         }
-        let response = match mechanism {
-            Mechanism::Login if challenges == 0 => STANDARD.encode(login.username),
-            Mechanism::Login if challenges == 1 => STANDARD.encode(secret),
-            // A server that refuses a bearer token sends the reason as a
-            // challenge; the client answers with an empty response (XOAUTH2)
-            // or `^A` (RFC 7628 section 3.2.3) to get the final error reply.
-            Mechanism::Xoauth2 | Mechanism::OauthBearer if failure.is_none() => {
-                failure = Some(describe(&reply));
-                match mechanism {
-                    Mechanism::OauthBearer => STANDARD.encode(b"\x01"),
-                    _ => String::new(),
-                }
-            }
-            _ => {
-                // A challenge this mechanism has no answer to: cancel.
-                let cancelled = wire.exchange(b"*\r\n")?;
-                return Err(protocol(format!(
-                    "the server asked for more than {} can give: {cancelled}",
-                    mechanism.name()
-                )));
-            }
-        };
+        if challenges >= method.challenges {
+            // A challenge this mechanism has no answer to: cancel.
+            let cancelled = wire.exchange(b"*\r\n")?;
+            return Err(protocol(format!(
+                "the server asked for more than {} can give: {cancelled}",
+                method.name
+            )));
+        }
+        // A server that refuses a bearer token sends the reason as a
+        // challenge; the exchange answers as the RFCs ask (an empty line for
+        // XOAUTH2, control-A for OAUTHBEARER) to get the final error reply.
+        if method.explains && failure.is_none() {
+            failure = Some(describe(&reply));
+        }
+        let challenge = STANDARD
+            .decode(reply.lines.concat().trim())
+            .map_err(|_| protocol("the server's SASL challenge is not base64"))?;
+        let response = method.exchange.respond(&challenge)?;
         challenges += 1;
-        reply = wire.exchange(format!("{response}\r\n").as_bytes())?;
+        reply = wire.exchange(format!("{}\r\n", STANDARD.encode(response)).as_bytes())?;
     }
 }
 
@@ -161,59 +199,154 @@ fn refused(reply: &Reply, detail: Option<&str>) -> RemoteError {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use fluxmail_engine::ClientCertificate;
+    use fluxmail_proto::Security;
 
-    fn offered(plain: bool, login: bool, xoauth2: bool, oauthbearer: bool) -> AuthMechanisms {
-        AuthMechanisms {
-            advertised: true,
-            plain,
-            login,
-            xoauth2,
-            oauthbearer,
+    use super::*;
+    use crate::capabilities::Capabilities;
+
+    fn offered(mechanisms: &str) -> AuthMechanisms {
+        Capabilities::parse(&Reply {
+            code: 250,
+            lines: vec!["mx".to_owned(), format!("AUTH {mechanisms}")],
+        })
+        .auth
+    }
+
+    fn server() -> Endpoint {
+        Endpoint {
+            host: "smtp.example.org".to_owned(),
+            port: 587,
+            security: Security::Tls,
         }
     }
 
+    const ENCRYPTED: sasl::Protection = sasl::Protection {
+        encrypted: true,
+        channel_binding: false,
+    };
+    const BOUND: sasl::Protection = sasl::Protection {
+        encrypted: true,
+        channel_binding: true,
+    };
+    const OPEN: sasl::Protection = sasl::Protection {
+        encrypted: false,
+        channel_binding: false,
+    };
+
+    fn binding() -> Option<sasl::ChannelBinding> {
+        Some(sasl::ChannelBinding {
+            kind: "tls-exporter",
+            data: vec![7; 32],
+        })
+    }
+
+    fn chosen(
+        credential: Credential<'_>,
+        mechanisms: &str,
+        protection: sasl::Protection,
+    ) -> Result<&'static str, RemoteError> {
+        let login = Login {
+            username: "alice",
+            credential,
+        };
+        let binding = protection.channel_binding.then(binding).flatten();
+        Method::choose(
+            &login,
+            &server(),
+            &offered(mechanisms),
+            protection,
+            binding,
+            sasl::Nonce::Random,
+        )
+        .map(|method| method.name)
+    }
+
     #[test]
-    fn a_password_goes_by_plain_before_login() {
+    fn a_password_goes_by_plain_before_login_under_tls() {
         let password = Credential::Password("pw");
         assert_eq!(
-            Mechanism::choose(password, &offered(true, true, true, true)).unwrap(),
-            Mechanism::Plain
+            chosen(password, "PLAIN LOGIN XOAUTH2", ENCRYPTED).unwrap(),
+            "PLAIN"
         );
         assert_eq!(
-            Mechanism::choose(password, &offered(false, true, true, true)).unwrap(),
-            Mechanism::Login
+            chosen(password, "LOGIN XOAUTH2", ENCRYPTED).unwrap(),
+            "LOGIN"
         );
+        // The challenge-response mechanism with the weakest hash goes last.
+        assert_eq!(
+            chosen(password, "CRAM-MD5 LOGIN", ENCRYPTED).unwrap(),
+            "LOGIN"
+        );
+    }
+
+    #[test]
+    fn a_password_goes_by_scram_when_offered_and_bound_to_the_channel_when_it_can_be() {
+        let password = Credential::Password("pw");
+        let all = "PLAIN SCRAM-SHA-1 SCRAM-SHA-256 SCRAM-SHA-256-PLUS";
+        assert_eq!(chosen(password, all, ENCRYPTED).unwrap(), "SCRAM-SHA-256");
+        assert_eq!(chosen(password, all, BOUND).unwrap(), "SCRAM-SHA-256-PLUS");
+        assert_eq!(
+            chosen(password, "PLAIN SCRAM-SHA-1", ENCRYPTED).unwrap(),
+            "SCRAM-SHA-1"
+        );
+    }
+
+    #[test]
+    fn on_an_unprotected_connection_the_password_stays_off_the_wire_when_it_can() {
+        let password = Credential::Password("pw");
+        assert_eq!(
+            chosen(password, "PLAIN LOGIN CRAM-MD5", OPEN).unwrap(),
+            "CRAM-MD5"
+        );
+        assert_eq!(
+            chosen(password, "PLAIN CRAM-MD5 SCRAM-SHA-256", OPEN).unwrap(),
+            "SCRAM-SHA-256"
+        );
+        // Only the person's own choice of an unencrypted connection allows
+        // the password to be shown.
+        assert_eq!(chosen(password, "LOGIN PLAIN", OPEN).unwrap(), "PLAIN");
     }
 
     #[test]
     fn a_token_goes_by_xoauth2_before_oauthbearer() {
         let token = Credential::Bearer("t");
         assert_eq!(
-            Mechanism::choose(token, &offered(true, true, true, true)).unwrap(),
-            Mechanism::Xoauth2
+            chosen(token, "PLAIN LOGIN XOAUTH2 OAUTHBEARER", ENCRYPTED).unwrap(),
+            "XOAUTH2"
         );
         assert_eq!(
-            Mechanism::choose(token, &offered(true, true, false, true)).unwrap(),
-            Mechanism::OauthBearer
+            chosen(token, "PLAIN LOGIN OAUTHBEARER", ENCRYPTED).unwrap(),
+            "OAUTHBEARER"
         );
     }
 
     #[test]
+    fn a_client_certificate_goes_by_external() {
+        let certificate = Credential::ClientCertificate(ClientCertificate {
+            certificates: b"",
+            private_key: "",
+        });
+        assert_eq!(
+            chosen(certificate, "PLAIN EXTERNAL", ENCRYPTED).unwrap(),
+            "EXTERNAL"
+        );
+        let error = chosen(certificate, "PLAIN LOGIN", ENCRYPTED).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("client certificate"), "{error}");
+    }
+
+    #[test]
     fn a_credential_the_server_cannot_take_is_a_protocol_error() {
-        let error = Mechanism::choose(
-            Credential::Password("pw"),
-            &offered(false, false, true, true),
-        )
-        .unwrap_err();
+        let error =
+            chosen(Credential::Password("pw"), "XOAUTH2 OAUTHBEARER", ENCRYPTED).unwrap_err();
         assert_eq!(error.kind, RemoteErrorKind::Protocol);
         assert!(
             error.message.contains("XOAUTH2, OAUTHBEARER"),
             "{}",
             error.message
         );
-        let error = Mechanism::choose(Credential::Bearer("t"), &offered(true, true, false, false))
-            .unwrap_err();
+        let error = chosen(Credential::Bearer("t"), "PLAIN LOGIN", ENCRYPTED).unwrap_err();
         assert_eq!(error.kind, RemoteErrorKind::Protocol);
     }
 

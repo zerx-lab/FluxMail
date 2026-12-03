@@ -5,8 +5,16 @@
 //! resolver offers no SRV or MX lookup from portable code (nor on iOS and
 //! Android). The price is privacy: the resolver learns which domains the
 //! person set up mail for (the part after the `@`, never the local part),
-//! and it is a third party that is trusted for the answers. The URL is
-//! configurable, and DNS can be turned off altogether.
+//! and it is a third party that is trusted for the answers. The resolvers
+//! are configurable, and DNS can be turned off altogether.
+//!
+//! Resolvers come as an ordered list. A question goes to the first one; when
+//! its exchange fails (no connection, TLS error, timeout) the next one is
+//! asked, and the rest of the lookup stays with the one that answered, so a
+//! blocked resolver costs one timeout, not one per question. A resolver that
+//! answers, even with "no such name", is believed.
+
+use std::cell::Cell;
 
 use serde::Deserialize;
 
@@ -38,8 +46,16 @@ struct Kind {
 #[error("a DNS-over-HTTPS resolver URL must be https://host[:port]/path without a query: {0:?}")]
 pub struct InvalidResolver(String);
 
-/// Checks that `url` can serve as the base of a DNS-over-HTTPS JSON query.
-pub(crate) fn check(url: &str) -> Result<(), InvalidResolver> {
+/// Checks that every URL of `urls` can serve as the base of a
+/// DNS-over-HTTPS JSON query, and that there is one at least.
+pub(crate) fn check_all(urls: &[&str]) -> Result<(), InvalidResolver> {
+    if urls.is_empty() {
+        return Err(InvalidResolver(String::new()));
+    }
+    urls.iter().try_for_each(|url| check(url))
+}
+
+fn check(url: &str) -> Result<(), InvalidResolver> {
     if valid::https_host(url).is_some() && !url.contains(['?', '#']) {
         Ok(())
     } else {
@@ -70,16 +86,24 @@ pub(crate) struct Answer<T> {
     pub(crate) authenticated: bool,
 }
 
-/// Asks a DNS-over-HTTPS resolver.
+/// Asks DNS-over-HTTPS resolvers, the next one when a resolver cannot be
+/// reached.
 pub(crate) struct Resolver<'a> {
     fetch: &'a dyn Fetch,
-    base: &'a str,
+    /// Never empty; every URL has passed [`check`].
+    bases: &'a [&'a str],
+    /// The resolver the next question goes to: the last one that was
+    /// reached. Resolvers before it failed during this lookup.
+    current: Cell<usize>,
 }
 
 impl<'a> Resolver<'a> {
-    /// `base` has passed [`check`].
-    pub(crate) fn new(fetch: &'a dyn Fetch, base: &'a str) -> Self {
-        Self { fetch, base }
+    pub(crate) fn new(fetch: &'a dyn Fetch, bases: &'a [&'a str]) -> Self {
+        Self {
+            fetch,
+            bases,
+            current: Cell::new(0),
+        }
     }
 
     /// The SRV records at `name`. `Ok(None)` when there are none, or only
@@ -94,22 +118,49 @@ impl<'a> Resolver<'a> {
         self.ask(name, &MX, parse_mx)
     }
 
+    /// Asks the current resolver, and on a failed exchange the ones after
+    /// it. The last failure is the error when none can be reached; the
+    /// last resolver stays current then, so the next question still tries
+    /// something.
     fn ask<T>(
         &self,
         name: &str,
         kind: &Kind,
         parse: fn(&str) -> Option<T>,
     ) -> Result<Option<Answer<T>>, Unreachable> {
-        let url = format!(
-            "{}?name={}&type={}",
-            self.base,
-            percent_encode(name),
-            kind.name
-        );
+        let last = self.bases.len().saturating_sub(1);
+        let mut failure = None;
+        for (index, base) in self
+            .bases
+            .iter()
+            .enumerate()
+            .skip(self.current.get().min(last))
+        {
+            match self.ask_one(base, name, kind, parse) {
+                Err(unreachable) => {
+                    failure = Some(unreachable);
+                    self.current.set(index.saturating_add(1).min(last));
+                }
+                answered => {
+                    self.current.set(index);
+                    return answered;
+                }
+            }
+        }
+        failure.map_or(Ok(None), Err)
+    }
+
+    fn ask_one<T>(
+        &self,
+        base: &str,
+        name: &str,
+        kind: &Kind,
+        parse: fn(&str) -> Option<T>,
+    ) -> Result<Option<Answer<T>>, Unreachable> {
+        let url = format!("{base}?name={}&type={}", percent_encode(name), kind.name);
         let request = Request {
-            url: &url,
             accept: Some(ACCEPT),
-            follow_redirects: true,
+            ..Request::get(&url)
         };
         let Some(response) = self.fetch.send(&request)? else {
             return Ok(None);
@@ -193,7 +244,9 @@ fn parse_mx(data: &str) -> Option<Mx> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{Reply as Scripted, Script, doh};
+    use crate::testing::{RESOLVER, RESOLVERS, Reply as Scripted, Script, doh, doh_at};
+
+    const SECOND: &str = "https://dns.example.org/resolve";
 
     fn answer(records: &[(u16, &str)], authenticated: bool) -> String {
         let records: Vec<String> = records
@@ -220,7 +273,7 @@ mod tests {
                 true,
             )),
         );
-        let resolver = Resolver::new(&script, crate::testing::RESOLVER);
+        let resolver = Resolver::new(&script, RESOLVERS);
         let found = resolver.srv("_imaps._tcp.example.org").unwrap().unwrap();
         assert!(found.authenticated);
         assert_eq!(
@@ -258,7 +311,7 @@ mod tests {
                 &doh("null.example", "MX"),
                 Scripted::Document(answer(&[(15, "0 .")], false)),
             );
-        let resolver = Resolver::new(&script, crate::testing::RESOLVER);
+        let resolver = Resolver::new(&script, RESOLVERS);
         let found = resolver.mx("example.org").unwrap().unwrap();
         assert!(!found.authenticated);
         assert_eq!(found.records.len(), 2);
@@ -285,20 +338,89 @@ mod tests {
         ] {
             let script =
                 Script::default().reply(&doh(name, "SRV"), Scripted::Document(body.clone()));
-            let resolver = Resolver::new(&script, crate::testing::RESOLVER);
+            let resolver = Resolver::new(&script, RESOLVERS);
             assert!(resolver.srv(name).unwrap().is_none(), "{body}");
         }
         let script = Script::default().reply(&doh(name, "SRV"), Scripted::Nothing);
-        let resolver = Resolver::new(&script, crate::testing::RESOLVER);
+        let resolver = Resolver::new(&script, RESOLVERS);
         assert!(resolver.srv(name).unwrap().is_none());
     }
 
     #[test]
     fn a_resolver_that_cannot_be_reached_is_an_error() {
         let script = Script::default();
-        let resolver = Resolver::new(&script, crate::testing::RESOLVER);
+        let resolver = Resolver::new(&script, RESOLVERS);
         let error = resolver.srv("_imaps._tcp.example.org").err().unwrap();
         assert!(error.to_string().contains("connection refused"), "{error}");
+    }
+
+    #[test]
+    fn an_unreachable_resolver_hands_over_to_the_next_and_the_lookup_stays_there() {
+        let (first, second) = ("_imaps._tcp.example.org", "_imap._tcp.example.org");
+        let reply = |data: &str| Scripted::Document(answer(&[(33, data)], false));
+        let script = Script::default()
+            .reply(
+                &doh_at(SECOND, first, "SRV"),
+                reply("0 1 993 imap.example.org."),
+            )
+            .reply(
+                &doh_at(SECOND, second, "SRV"),
+                reply("0 1 143 imap.example.org."),
+            );
+        let bases = [RESOLVER, SECOND];
+        let resolver = Resolver::new(&script, &bases);
+
+        let found = resolver.srv(first).unwrap().unwrap();
+        assert_eq!(found.records.first().map(|record| record.port), Some(993));
+        let found = resolver.srv(second).unwrap().unwrap();
+        assert_eq!(found.records.first().map(|record| record.port), Some(143));
+        // The first resolver was tried once; the second question went
+        // straight to the resolver that had answered.
+        assert_eq!(
+            script.asked(),
+            [
+                doh_at(RESOLVER, first, "SRV"),
+                doh_at(SECOND, first, "SRV"),
+                doh_at(SECOND, second, "SRV"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_resolver_that_answers_is_believed_even_when_it_has_nothing() {
+        let name = "_imaps._tcp.example.org";
+        let script = Script::default()
+            .reply(
+                &doh_at(RESOLVER, name, "SRV"),
+                Scripted::Document(r#"{"Status":3}"#.into()),
+            )
+            .reply(
+                &doh_at(SECOND, name, "SRV"),
+                Scripted::Document(answer(&[(33, "0 1 993 imap.example.org.")], false)),
+            );
+        let bases = [RESOLVER, SECOND];
+        let resolver = Resolver::new(&script, &bases);
+        assert!(resolver.srv(name).unwrap().is_none());
+        assert_eq!(script.asked(), [doh_at(RESOLVER, name, "SRV")]);
+    }
+
+    #[test]
+    fn with_every_resolver_down_the_error_is_the_last_ones_and_the_last_is_retried() {
+        let (first, second) = ("_imaps._tcp.example.org", "_imap._tcp.example.org");
+        let script = Script::default();
+        let bases = [RESOLVER, SECOND];
+        let resolver = Resolver::new(&script, &bases);
+        let error = resolver.srv(first).err().unwrap();
+        assert!(error.url.starts_with(SECOND), "{error}");
+        assert!(resolver.srv(second).is_err());
+        assert_eq!(
+            script.asked(),
+            [
+                doh_at(RESOLVER, first, "SRV"),
+                doh_at(SECOND, first, "SRV"),
+                doh_at(SECOND, second, "SRV"),
+            ]
+        );
     }
 
     #[test]
@@ -311,7 +433,7 @@ mod tests {
             &doh("_imaps._tcp.example.org", "SRV"),
             Scripted::Document(answer(&borrowed, false)),
         );
-        let resolver = Resolver::new(&script, crate::testing::RESOLVER);
+        let resolver = Resolver::new(&script, RESOLVERS);
         let found = resolver.srv("_imaps._tcp.example.org").unwrap().unwrap();
         assert_eq!(found.records.len(), MAX_RECORDS);
     }

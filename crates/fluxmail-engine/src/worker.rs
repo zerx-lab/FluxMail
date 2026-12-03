@@ -21,7 +21,7 @@ use crate::driver::{self, Driver, Job, Reply, Request, Scope, Serve};
 use crate::engine::{authorize, outgoing};
 use crate::idle;
 use crate::shared::{Control, Ctx, Shared, Signals};
-use crate::{AuthError, AuthErrorKind, Error, OutboxPhase, RemoteErrorKind};
+use crate::{AuthError, AuthErrorKind, Error, OutboxPhase, RemoteErrorKind, retry};
 
 type Connection = Option<Box<dyn Driver>>;
 
@@ -35,9 +35,10 @@ const SERVER_PENDING_RETRY: Duration = Duration::from_secs(30);
 /// Runs until the engine stops the worker or drops its end of the inbox:
 /// syncs, waits for the next poll or request, syncs again.
 ///
-/// A failed round retries at the next poll. An authentication failure
-/// stops periodic polling until an explicit request. Outbox deadlines
-/// can still wake the worker to process or reconcile delayed sends.
+/// A failed round retries after a growing wait (see [`retry`]); a success
+/// goes back to the poll interval. An authentication failure stops periodic
+/// polling until an explicit request. Outbox deadlines can still wake the
+/// worker to process or reconcile delayed sends.
 pub(crate) fn run(
     shared: &Arc<Shared>,
     account: AccountId,
@@ -60,6 +61,7 @@ pub(crate) fn run(
         },
         rounds: 0,
         failed: false,
+        failures: 0,
         next_poll: None,
         next_outbox: None,
         listening: false,
@@ -79,6 +81,8 @@ struct Worker<'a> {
     rounds: u32,
     /// The last round failed.
     failed: bool,
+    /// Rounds that failed in a row, for the wait before the next retry.
+    failures: u32,
     /// When the next full round is due; never, while waiting for new
     /// credentials.
     next_poll: Option<Instant>,
@@ -218,6 +222,7 @@ impl Worker<'_> {
         self.signals.clear_idler();
         self.listening = false;
         self.index_due = true;
+        self.failures = 0;
         self.hang_up();
         self.pending.sync = true;
         self.serve_deferred();
@@ -271,6 +276,7 @@ impl Worker<'_> {
         match outcome {
             Ok(()) => {
                 self.failed = false;
+                self.failures = 0;
                 if full {
                     self.next_poll = after(self.ctx.shared.options.poll_interval);
                     self.shared
@@ -281,20 +287,35 @@ impl Worker<'_> {
             }
             Err(error) => {
                 log::warn!("sync of account {account} failed: {error}");
-                if matches!(&error, Error::Remote(remote) if remote.kind != RemoteErrorKind::Protocol)
-                {
+                if matches!(&error, Error::Remote(remote) if !remote.is_refusal()) {
                     self.hang_up();
                 }
+                // The request that started the round is spent even when the
+                // round failed before it read the changed flags: a change
+                // from now on must queue a new one, not wait for a request
+                // nobody holds any more.
+                self.signals.push_started();
+                let requested = retry::requested_by(&error);
                 let failure = Failure::from(error);
                 let credentials_needed = failure.kind == FailureKind::Unauthenticated;
-                self.shared
-                    .set_state(account, SyncState::Failed(failure), self.signals);
                 self.failed = true;
-                self.next_poll = if credentials_needed {
-                    None
+                let mut retry_at = None;
+                if credentials_needed {
+                    self.failures = 0;
+                    self.next_poll = None;
                 } else {
-                    after(self.ctx.shared.options.poll_interval)
-                };
+                    self.failures = self.failures.saturating_add(1);
+                    let now = self.shared.clock.now();
+                    let seed = retry::seed(account, self.failures, now);
+                    let wait =
+                        retry::delay(&self.ctx.shared.options, self.failures, requested, seed);
+                    self.next_poll = after(wait);
+                    if self.next_poll.is_some() {
+                        retry_at = Some(now.saturating_add(ceil_seconds(wait)));
+                    }
+                }
+                self.shared
+                    .set_sync(account, SyncState::Failed(failure), retry_at, self.signals);
             }
         }
     }
@@ -427,7 +448,7 @@ impl Worker<'_> {
     fn serve(&mut self, job: Job) {
         let result = self.answer(&job.request);
         if let Err(Error::Remote(remote)) = &result
-            && remote.kind != RemoteErrorKind::Protocol
+            && !remote.is_refusal()
         {
             self.hang_up();
         }
@@ -594,6 +615,15 @@ fn outbox_wake_delay(
 /// range.
 fn after(interval: Duration) -> Option<Instant> {
     now().checked_add(interval)
+}
+
+/// `wait` in whole seconds, rounded up, so a retry is never announced
+/// before it is due.
+fn ceil_seconds(wait: Duration) -> i64 {
+    let seconds = wait
+        .as_secs()
+        .saturating_add(u64::from(wait.subsec_nanos() > 0));
+    i64::try_from(seconds).unwrap_or(i64::MAX)
 }
 
 // The wait budget is real elapsed time. The engine runs natively only (see

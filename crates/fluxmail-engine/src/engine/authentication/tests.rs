@@ -1,0 +1,264 @@
+use async_channel::Receiver;
+use fluxmail_proto::{
+    AccountSync, Auth, AuthVerdict, Command, Endpoint, Event, FailureKind, ImapSettings,
+    MailboxRole, MessageId, MessageScope, OAuthProvider, Query, Response, Security, SenderLogo,
+    SyncState,
+};
+
+use super::{Engine, receiving_hosts, url_host};
+use crate::testing::{FakeMailAuth, Fixture, imap_settings, manual_sync, unseen};
+use crate::{Clock, Storage};
+
+trait Kind {
+    fn kind(self) -> FailureKind;
+}
+
+impl Kind for crate::Error {
+    fn kind(self) -> FailureKind {
+        fluxmail_proto::Failure::from(self).kind
+    }
+}
+
+fn start(fixture: &Fixture) -> (Engine, MessageId) {
+    fixture
+        .server
+        .add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fixture.configured_account("ada@example.com");
+    fixture.server.deliver_raw(
+        "INBOX",
+        b"From: bob@example.org\r\nSubject: Hi\r\n\r\nBody",
+        unseen(),
+    );
+    let first_connect = fixture.server.hold_next_connect();
+    let engine = Engine::new(fixture.services(), manual_sync(50));
+    let events: Receiver<Event> = engine.subscribe();
+    first_connect.send(()).unwrap();
+    loop {
+        let event = events.recv_blocking().unwrap();
+        if matches!(
+            event,
+            Event::SyncStateChanged(AccountSync {
+                state: SyncState::Idle,
+                ..
+            })
+        ) {
+            break;
+        }
+    }
+    let message = match engine
+        .query(Query::Messages {
+            scope: MessageScope::Role(MailboxRole::Inbox),
+            before: None,
+            limit: 1,
+        })
+        .unwrap()
+    {
+        Response::Messages(items) => items.first().unwrap().id,
+        response => panic!("unexpected response: {response:?}"),
+    };
+    (engine, message)
+}
+
+fn authentication(engine: &Engine, id: MessageId) -> fluxmail_proto::MessageAuthentication {
+    match engine.query(Query::MessageAuthentication { id }).unwrap() {
+        Response::MessageAuthentication(results) => results,
+        response => panic!("unexpected response: {response:?}"),
+    }
+}
+
+fn logo(engine: &Engine, message: MessageId) -> Option<SenderLogo> {
+    match engine.query(Query::SenderLogo { message }).unwrap() {
+        Response::SenderLogo(logo) => logo,
+        response => panic!("unexpected response: {response:?}"),
+    }
+}
+
+fn logo_error(engine: &Engine, message: MessageId) -> crate::Error {
+    engine.query(Query::SenderLogo { message }).unwrap_err()
+}
+
+fn sample_logo() -> SenderLogo {
+    SenderLogo {
+        domain: "example.org".to_owned(),
+        selector: "default".to_owned(),
+        svg: b"<svg/>".to_vec().into(),
+        verified: false,
+        certificate: None,
+    }
+}
+
+#[test]
+fn results_come_from_the_host_and_are_kept_for_ten_minutes() {
+    let fixture = Fixture::new();
+    fixture
+        .mail_auth
+        .set_authentication(FakeMailAuth::authentication(AuthVerdict::Pass));
+    let (engine, message) = start(&fixture);
+    assert_eq!(
+        authentication(&engine, message).dmarc.result,
+        AuthVerdict::Pass
+    );
+    assert_eq!(
+        authentication(&engine, message).dmarc.result,
+        AuthVerdict::Pass
+    );
+    assert_eq!(fixture.mail_auth.receiving_calls().len(), 1);
+    fixture.clock.set(fixture.clock.now() + 599);
+    authentication(&engine, message);
+    assert_eq!(fixture.mail_auth.receiving_calls().len(), 1);
+    fixture.clock.set(fixture.clock.now() + 2);
+    authentication(&engine, message);
+    assert_eq!(fixture.mail_auth.receiving_calls().len(), 2);
+}
+
+#[test]
+fn only_the_accounts_receiving_infrastructure_is_named_as_trusted() {
+    let fixture = Fixture::new();
+    let (engine, message) = start(&fixture);
+    authentication(&engine, message);
+    let calls = fixture.mail_auth.receiving_calls();
+    let hosts = calls.first().unwrap();
+    assert!(hosts.contains(&"example.com".to_owned()), "{hosts:?}");
+    assert!(hosts.contains(&"imap.example.com".to_owned()), "{hosts:?}");
+    assert!(!hosts.contains(&"smtp.example.com".to_owned()), "{hosts:?}");
+}
+
+#[test]
+fn a_lookup_that_failed_to_answer_is_asked_again() {
+    let fixture = Fixture::new();
+    fixture
+        .mail_auth
+        .set_authentication(FakeMailAuth::authentication(AuthVerdict::TempError));
+    let (engine, message) = start(&fixture);
+    authentication(&engine, message);
+    authentication(&engine, message);
+    assert_eq!(fixture.mail_auth.receiving_calls().len(), 2);
+}
+
+#[test]
+fn an_unknown_message_is_not_found() {
+    let fixture = Fixture::new();
+    let (engine, _) = start(&fixture);
+    let unknown = MessageId::new(999);
+    assert_eq!(
+        engine
+            .query(Query::MessageAuthentication { id: unknown })
+            .unwrap_err()
+            .kind(),
+        FailureKind::NotFound
+    );
+    assert_eq!(
+        engine
+            .query(Query::SenderLogo { message: unknown })
+            .unwrap_err()
+            .kind(),
+        FailureKind::NotFound
+    );
+}
+
+#[test]
+fn the_logo_answer_reuses_the_authentication_just_computed() {
+    let fixture = Fixture::new();
+    fixture.mail_auth.set_logo(Some(sample_logo()));
+    let (engine, message) = start(&fixture);
+    authentication(&engine, message);
+    assert_eq!(logo(&engine, message), Some(sample_logo()));
+    assert_eq!(fixture.mail_auth.receiving_calls().len(), 1);
+    assert_eq!(fixture.mail_auth.logo_lookups(), 1);
+}
+
+#[test]
+fn a_message_without_a_logo_answers_none() {
+    let fixture = Fixture::new();
+    let (engine, message) = start(&fixture);
+    assert_eq!(logo(&engine, message), None);
+    assert_eq!(fixture.mail_auth.receiving_calls().len(), 1);
+}
+
+#[test]
+fn a_logo_lookup_that_fails_is_reported_as_unavailable() {
+    let fixture = Fixture::new();
+    fixture.mail_auth.fail_logo_lookups(true);
+    let (engine, message) = start(&fixture);
+    assert_eq!(
+        logo_error(&engine, message).kind(),
+        FailureKind::Unavailable
+    );
+    fixture.mail_auth.fail_logo_lookups(false);
+    assert_eq!(logo(&engine, message), None);
+}
+
+#[test]
+fn removed_accounts_leave_no_results_behind() {
+    let fixture = Fixture::new();
+    let (engine, message) = start(&fixture);
+    authentication(&engine, message);
+    let account = fixture.storage.accounts().unwrap().first().unwrap().id;
+    engine
+        .execute(Command::RemoveAccount { id: account })
+        .unwrap();
+    assert_eq!(
+        engine
+            .query(Query::MessageAuthentication { id: message })
+            .unwrap_err()
+            .kind(),
+        FailureKind::NotFound
+    );
+}
+
+fn account_with(settings: fluxmail_proto::ServerSettings) -> fluxmail_proto::Account {
+    fluxmail_proto::Account {
+        id: fluxmail_proto::AccountId::new(1),
+        display_name: String::new(),
+        address: fluxmail_proto::EmailAddress::parse("ada@example.com").unwrap(),
+        settings: Some(settings),
+    }
+}
+
+#[test]
+fn receiving_hosts_cover_the_incoming_server_the_address_and_the_oauth_provider() {
+    let imap = ImapSettings {
+        incoming: Endpoint {
+            host: "imap.example.net".to_owned(),
+            port: 993,
+            security: Security::Tls,
+        },
+        auth: Auth::OAuth2(OAuthProvider::Google),
+        ..imap_settings()
+    };
+    let hosts = receiving_hosts(&account_with(fluxmail_proto::ServerSettings::Imap(imap)));
+    assert_eq!(
+        hosts,
+        ["example.com", "imap.example.net", "google.com", "gmail.com"]
+    );
+    let gmail = receiving_hosts(&account_with(fluxmail_proto::ServerSettings::Gmail));
+    assert_eq!(gmail, ["example.com", "google.com", "gmail.com"]);
+    let graph = receiving_hosts(&account_with(fluxmail_proto::ServerSettings::Graph));
+    assert_eq!(
+        graph,
+        [
+            "example.com",
+            "outlook.com",
+            "office365.com",
+            "microsoft.com"
+        ]
+    );
+}
+
+#[test]
+fn the_host_of_a_session_url_is_taken_without_credentials_or_port() {
+    assert_eq!(
+        url_host("https://mail.example.com/jmap"),
+        Some("mail.example.com".to_owned())
+    );
+    assert_eq!(
+        url_host("https://user:pw@mail.example.com:8443/jmap?x=1"),
+        Some("mail.example.com".to_owned())
+    );
+    assert_eq!(
+        url_host("https://[2001:db8::1]:8443/jmap"),
+        Some("[2001:db8::1]".to_owned())
+    );
+    assert_eq!(url_host("mail.example.com/jmap"), None);
+    assert_eq!(url_host("https:///jmap"), None);
+}

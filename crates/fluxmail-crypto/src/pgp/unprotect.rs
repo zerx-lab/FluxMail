@@ -93,6 +93,7 @@ fn judge(
                 },
                 signer: summary.names.first().cloned(),
                 fingerprint: Some(summary.fingerprint),
+                note: None,
             };
         }
     }
@@ -109,6 +110,7 @@ fn judge(
         fingerprint: known
             .map(|candidate| summarize(&candidate.key).fingerprint)
             .or_else(|| issuer.fingerprints.first().cloned()),
+        note: None,
     }
 }
 
@@ -429,7 +431,7 @@ fn inline(
                 decrypted: false,
                 signature: Some(signature),
             },
-            entity: Some(wrap(before, message.text().as_bytes(), after)),
+            entity: Some(wrap(before, message.signed_text().as_bytes(), after)),
             learned: None,
         }));
     }

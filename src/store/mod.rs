@@ -243,15 +243,19 @@ impl Store {
             | Event::MessagesUpserted(_)
             | Event::MessagesRemoved { .. }
             | Event::SyncStateChanged(_)
+            | Event::NewMail { .. }
+            | Event::PendingOperationsChanged { .. }
             | Event::IdentitiesChanged { .. }
             | Event::OutboxChanged(_)
             | Event::MessageSent { .. }
             | Event::OutgoingCanceled { .. }
             | Event::DraftSaved { .. }
             | Event::KeysChanged(_)
+            | Event::NetworkSettingsChanged(_)
             | Event::AuthorizationRequested { .. }
             | Event::AuthorizationCompleted { .. }
             | Event::AuthorizationFailed { .. }
+            | Event::DeviceCodeIssued { .. }
             | Event::SieveScriptsChanged { .. } => {}
         }
     }

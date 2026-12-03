@@ -3,13 +3,16 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use fluxmail_proto::{MailboxId, MessageFlags, PartId, Search, SearchCriteria, SearchScope};
+use fluxmail_proto::{
+    Failure, MailboxId, MessageFlags, OperationId, OperationKind, PartId, Search, SearchCriteria,
+    SearchScope,
+};
 
 use super::{
     AccountId, Call, Command, Engine, EngineOptions, Error, Event, FailureKind, Fixture,
     FlagChange, Mailbox, MailboxRole, MessageId, MessageScope, MessageSummary, Query, Response,
-    Storage, body_of, flush, inbox_messages, is_failure, is_idle, mailboxes, manual_sync, pending,
-    seen, start, unseen, wait_for,
+    Storage, body_of, flush, inbox_messages, is_failure, is_idle, mailboxes, manual_sync, new_mail,
+    pending, seen, start, unseen, wait_for,
 };
 use crate::{
     BodyPart, BodyState, Disposition, ListVerifier, PartEncoding, RemoteError, RemoteErrorKind,
@@ -457,9 +460,18 @@ fn remote_search_fetches_only_missing_hits_and_threads_older_headers() {
         };
         hits
     };
-    assert_eq!(search(false, 10).as_slice(), std::slice::from_ref(&newest));
+    assert_eq!(
+        search(false, 10).messages.as_slice(),
+        std::slice::from_ref(&newest)
+    );
+    assert_eq!(
+        search(false, 10).remote,
+        fluxmail_proto::RemoteSearch::NotRequested
+    );
     fx.server.clear_calls();
-    let hits = search(true, 10);
+    let found = search(true, 10);
+    assert_eq!(found.remote, fluxmail_proto::RemoteSearch::Complete);
+    let hits = found.messages;
     assert_eq!(
         hits.iter()
             .map(|hit| hit.subject.as_str())
@@ -490,9 +502,15 @@ fn remote_search_fetches_only_missing_hits_and_threads_older_headers() {
             .any(|event| matches!(event, Event::MessagesUpserted(rows)
         if rows.iter().any(|row| row.subject == "Old report")))
     );
-    assert_eq!(search(false, 1)[0].id, newest.id);
+    assert_eq!(search(false, 1).messages[0].id, newest.id);
     fx.server.set_unreachable(true);
-    assert_eq!(search(true, 10), search(false, 10));
+    let offline = search(true, 10);
+    assert_eq!(offline.messages, search(false, 10).messages);
+    assert!(matches!(
+        &offline.remote,
+        fluxmail_proto::RemoteSearch::Failed(failure)
+            if failure.kind == fluxmail_proto::FailureKind::Unavailable
+    ));
     let response = engine
         .query(Query::Threads {
             scope: MessageScope::Mailbox(inbox),
@@ -645,7 +663,10 @@ fn large_body_keeps_text_then_fetches_and_caches_attachment_and_source() {
     });
     assert_eq!(
         engine.query(query).unwrap(),
-        Response::Search(inbox_messages(&engine, 10))
+        Response::Search(fluxmail_proto::SearchResult {
+            messages: inbox_messages(&engine, 10),
+            remote: fluxmail_proto::RemoteSearch::NotRequested,
+        })
     );
     let attachment = Query::Attachment {
         message: id,
@@ -785,4 +806,213 @@ fn renumbered_mailbox_cannot_return_another_messages_source_for_a_stale_uid() {
             .map(str::trim),
         Some("Body of Private replacement")
     );
+}
+
+#[test]
+fn new_mail_names_unread_inbox_arrivals_after_their_upsert_and_nothing_else() {
+    let fx = Fixture::new();
+    fx.server.offer(|features| features.uidplus = true);
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.add_mailbox("Archive", Some(MailboxRole::Archive));
+    for n in 1..=3 {
+        fx.server.deliver("INBOX", &format!("Old {n}"), unseen());
+    }
+    let account = fx.configured_account("ada@example.com").id;
+    let (engine, events) = start(&fx, manual_sync(2));
+    let first = wait_for(&events, is_idle);
+    assert!(
+        new_mail(&first).is_empty(),
+        "the first sync of a mailbox brings no news: {first:?}"
+    );
+    let inbox = mailbox(&engine, &["INBOX"]).id;
+    let archive = mailbox(&engine, &["Archive"]).id;
+
+    fx.server.deliver("INBOX", "Fresh", unseen());
+    fx.server.deliver("INBOX", "Already read", seen());
+    fx.server.deliver("Archive", "Elsewhere", unseen());
+    engine
+        .execute(Command::Sync {
+            account: Some(account),
+        })
+        .unwrap();
+    let mut round = wait_for(&events, |event| matches!(event, Event::NewMail { .. }));
+    round.extend(wait_for(&events, is_idle));
+    let fresh = messages(&engine, inbox)
+        .into_iter()
+        .find(|message| message.subject == "Fresh")
+        .unwrap()
+        .id;
+    assert_eq!(new_mail(&round), [(account, vec![fresh])]);
+    let upserted = round.iter().position(
+        |event| matches!(event, Event::MessagesUpserted(rows) if rows.iter().any(|row| row.id == fresh)),
+    );
+    let announced = round
+        .iter()
+        .position(|event| matches!(event, Event::NewMail { .. }));
+    assert!(upserted < announced, "{round:?}");
+
+    engine
+        .execute(Command::FetchOlder {
+            mailbox: inbox,
+            count: 5,
+        })
+        .unwrap();
+    let older = pending(&events);
+    assert!(older.iter().any(|event| matches!(
+        event,
+        Event::MessagesUpserted(rows) if rows.iter().any(|row| row.subject == "Old 1")
+    )));
+    assert!(new_mail(&older).is_empty(), "older mail is not news");
+
+    let elsewhere = messages(&engine, archive)[0].id;
+    engine
+        .execute(Command::MoveMessages {
+            messages: vec![elsewhere],
+            to: inbox,
+        })
+        .unwrap();
+    engine
+        .execute(Command::Sync {
+            account: Some(account),
+        })
+        .unwrap();
+    let moved = wait_for(&events, is_idle);
+    assert!(
+        messages(&engine, inbox)
+            .iter()
+            .any(|message| message.id == elsewhere),
+        "the move reached the inbox"
+    );
+    assert!(
+        new_mail(&moved).is_empty(),
+        "a message this client moved is not news: {moved:?}"
+    );
+}
+
+fn synced_with_a_message_to_archive() -> (
+    Fixture,
+    Engine,
+    async_channel::Receiver<Event>,
+    AccountId,
+    MessageId,
+    MailboxId,
+) {
+    let fx = Fixture::new();
+    fx.server.offer(|features| features.uidplus = true);
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.add_mailbox("Archive", Some(MailboxRole::Archive));
+    fx.server.deliver("INBOX", "Keep", unseen());
+    let (engine, events, account) = synced(&fx, manual_sync(50));
+    let archive = mailbox(&engine, &["Archive"]).id;
+    let id = inbox_messages(&engine, 10)[0].id;
+    pending(&events);
+    (fx, engine, events, account, id, archive)
+}
+
+#[test]
+fn a_failed_move_is_listed_with_its_failure_until_given_up_and_then_taken_back() {
+    let (fx, engine, events, account, id, archive) = synced_with_a_message_to_archive();
+    fx.server.set_unreachable(true);
+    engine
+        .execute(Command::MoveMessages {
+            messages: vec![id],
+            to: archive,
+        })
+        .unwrap();
+    let failed = wait_for(&events, |event| {
+        matches!(event, Event::PendingOperationsChanged { operations, .. }
+            if operations.iter().any(|operation| operation.attempts > 0))
+    });
+    let Some(Event::PendingOperationsChanged { operations, .. }) = failed.last() else {
+        panic!("{failed:?}");
+    };
+    let [operation] = operations.as_slice() else {
+        panic!("{operations:?}");
+    };
+    assert_eq!(operation.kind, OperationKind::MoveMessages);
+    assert_eq!(operation.messages, [id]);
+    assert_eq!(operation.mailbox, Some(archive));
+    assert_eq!(operation.attempts, 1);
+    assert!(operation.failure.is_some());
+    assert_eq!(
+        engine.query(Query::PendingOperations).unwrap(),
+        Response::PendingOperations(operations.clone())
+    );
+    assert!(inbox_messages(&engine, 10).is_empty());
+
+    let operation = operation.id;
+    fx.server.set_unreachable(false);
+    engine
+        .execute(Command::DiscardOperation { id: operation })
+        .unwrap();
+    let round = wait_for(&events, is_idle);
+    assert!(round.iter().any(|event| matches!(
+        event,
+        Event::PendingOperationsChanged { operations, .. } if operations.is_empty()
+    )));
+    assert_eq!(
+        engine.query(Query::PendingOperations).unwrap(),
+        Response::PendingOperations(Vec::new())
+    );
+    assert_eq!(
+        inbox_messages(&engine, 10)[0].id,
+        id,
+        "the move was taken back"
+    );
+    assert!(messages(&engine, archive).is_empty());
+    assert_eq!(fx.server.uids_of("INBOX").len(), 1);
+    assert!(fx.server.uids_of("Archive").is_empty());
+    assert!(fx.storage.queued_ops(account).unwrap().is_empty());
+    let error = engine
+        .execute(Command::DiscardOperation { id: operation })
+        .unwrap_err();
+    assert_eq!(Failure::from(error).kind, FailureKind::NotFound);
+}
+
+#[test]
+fn only_a_failed_queued_operation_can_be_given_up() {
+    let (fx, engine, _events, _account, id, archive) = synced_with_a_message_to_archive();
+    drop(engine);
+    let release = fx.server.hold_next_connect();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let events = engine.subscribe();
+    engine
+        .execute(Command::MoveMessages {
+            messages: vec![id],
+            to: archive,
+        })
+        .unwrap();
+    let Response::PendingOperations(listed) = engine.query(Query::PendingOperations).unwrap()
+    else {
+        panic!("not a list of operations");
+    };
+    let [operation] = listed.as_slice() else {
+        panic!("{listed:?}");
+    };
+    assert_eq!(
+        (operation.attempts, operation.failure.as_deref()),
+        (0, None)
+    );
+
+    let error = engine
+        .execute(Command::DiscardOperation { id: operation.id })
+        .unwrap_err();
+    assert_eq!(Failure::from(error).kind, FailureKind::Conflict);
+    assert_eq!(
+        engine.query(Query::PendingOperations).unwrap(),
+        Response::PendingOperations(listed.clone())
+    );
+
+    release.send(()).unwrap();
+    wait_for(
+        &events,
+        |event| matches!(event, Event::PendingOperationsChanged { operations, .. } if operations.is_empty()),
+    );
+    assert_eq!(fx.server.uids_of("Archive").len(), 1, "the move was sent");
+    for unknown in [operation.id, OperationId::new(4_000)] {
+        let error = engine
+            .execute(Command::DiscardOperation { id: unknown })
+            .unwrap_err();
+        assert_eq!(Failure::from(error).kind, FailureKind::NotFound);
+    }
 }

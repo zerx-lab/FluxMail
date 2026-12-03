@@ -14,7 +14,8 @@ use std::thread;
 
 use async_channel::{Receiver, Sender};
 use fluxmail_proto::{
-    Account, AccountId, AccountSync, Event, Failure, FailureKind, MailboxId, SyncState,
+    Account, AccountId, AccountSync, Event, Failure, FailureKind, KeyId, MailboxId, MessageId,
+    SyncState,
 };
 
 use crate::driver::{Job, Reply, Request};
@@ -39,14 +40,23 @@ pub(crate) struct Shared {
     pub(crate) crypto: Box<dyn Crypto>,
     pub(crate) unsubscribe_http: Box<dyn UnsubscribeHttp>,
     pub(crate) list_verifier: Box<dyn crate::ListVerifier>,
+    pub(crate) mail_auth: Box<dyn crate::MailAuth>,
+    pub(crate) authentications: crate::engine::authentication::Cache,
+    /// The secret parts of passphrase-protected keys, while unlocked.
+    pub(crate) unlocked: Mutex<HashMap<KeyId, String>>,
     pub(crate) oauth_state: crate::engine::authorize::OAuthState,
     pub(crate) key_changes: Mutex<()>,
+    /// Held while the network settings are changed, kept and applied, so
+    /// that what connections use is what was stored last.
+    pub(crate) network_changes: Mutex<()>,
     pub(crate) discovery: Box<dyn Discovery>,
+    pub(crate) network: Box<dyn crate::Network>,
     pub(crate) clock: Box<dyn Clock>,
     pub(crate) options: EngineOptions,
-    /// Where each account with a started worker stands. Accounts without
-    /// settings have no entry.
-    states: Mutex<HashMap<AccountId, SyncState>>,
+    /// Where each account with a started worker stands, and when its next
+    /// retry is due while it backs off. Accounts without settings have no
+    /// entry.
+    states: Mutex<HashMap<AccountId, (SyncState, Option<i64>)>>,
     workers: Mutex<HashMap<AccountId, Worker>>,
     /// Held across a whole account configuration (login check, password,
     /// settings), which spans network and secret-store calls the storage
@@ -245,9 +255,14 @@ impl Shared {
             crypto: services.crypto,
             unsubscribe_http: services.unsubscribe_http,
             list_verifier: services.list_verifier,
+            mail_auth: services.mail_auth,
+            authentications: Default::default(),
+            unlocked: Mutex::new(HashMap::new()),
             oauth_state: Default::default(),
             key_changes: Mutex::new(()),
+            network_changes: Mutex::new(()),
             discovery: services.discovery,
+            network: services.network,
             clock: services.clock,
             options,
             states: Mutex::new(HashMap::new()),
@@ -301,7 +316,7 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn states(&self) -> MutexGuard<'_, HashMap<AccountId, SyncState>> {
+    fn states(&self) -> MutexGuard<'_, HashMap<AccountId, (SyncState, Option<i64>)>> {
         self.states.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -339,12 +354,30 @@ impl Shared {
     /// Records and announces the account's new sync state, unless it is the
     /// state already recorded or the worker `signals` belong to was stopped.
     pub(crate) fn set_state(&self, account: AccountId, state: SyncState, signals: &Signals) {
+        self.set_sync(account, state, None, signals);
+    }
+
+    /// Like [`set_state`](Self::set_state), also recording when the retry of
+    /// a failed sync is due (seconds since the Unix epoch).
+    pub(crate) fn set_sync(
+        &self,
+        account: AccountId,
+        state: SyncState,
+        retry_at: Option<i64>,
+        signals: &Signals,
+    ) {
         let mut states = self.states();
-        if signals.is_stopped() || states.get(&account) == Some(&state) {
+        let next = (state, retry_at);
+        if signals.is_stopped() || states.get(&account) == Some(&next) {
             return;
         }
-        states.insert(account, state.clone());
-        self.publish(Event::sync_state(account, state));
+        let (state, retry_at) = next.clone();
+        states.insert(account, next);
+        self.publish(Event::SyncStateChanged(AccountSync {
+            account,
+            state,
+            retry_at,
+        }));
     }
 
     /// The sync state of each of `accounts`, in order.
@@ -353,19 +386,23 @@ impl Shared {
         accounts
             .iter()
             .map(|account| {
-                let state = if account.settings.is_none() {
-                    SyncState::NotConfigured
+                let (state, retry_at) = if account.settings.is_none() {
+                    (SyncState::NotConfigured, None)
                 } else {
                     states.get(&account.id).cloned().unwrap_or_else(|| {
-                        SyncState::Failed(Failure::new(
-                            FailureKind::Unavailable,
-                            "synchronization has not started",
-                        ))
+                        (
+                            SyncState::Failed(Failure::new(
+                                FailureKind::Unavailable,
+                                "synchronization has not started",
+                            )),
+                            None,
+                        )
                     })
                 };
                 AccountSync {
                     account: account.id,
                     state,
+                    retry_at,
                 }
             })
             .collect()
@@ -499,6 +536,15 @@ pub(crate) struct Locked<'a> {
 impl Locked<'_> {
     pub(crate) fn publish(&self, event: Event) {
         self.shared.publish(event);
+    }
+
+    /// Announces messages that newly arrived in an inbox of `account`
+    /// ([`Event::NewMail`]). Call it right after announcing the messages
+    /// themselves with [`Event::MessagesUpserted`].
+    pub(crate) fn publish_new_mail(&self, account: AccountId, messages: Vec<MessageId>) {
+        if !messages.is_empty() {
+            self.publish(Event::NewMail { account, messages });
+        }
     }
 }
 

@@ -1,20 +1,25 @@
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::num::NonZeroU16;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use fluxmail_engine::{AuthErrorKind, Authorizer, Clock, PendingGrant, Token, TokenPurpose};
-use fluxmail_proto::OAuthProvider::{Google, Microsoft, Yahoo};
+use fluxmail_engine::{
+    AuthErrorKind, Authorizer, Clock, DevicePoll, Grant, PendingDevice, PendingGrant, Token,
+    TokenPurpose,
+};
+use fluxmail_net::Network;
+use fluxmail_proto::OAuthProvider::{Aol, Fastmail, Google, Microsoft, Yahoo, Yandex};
 
 use crate::fake::FakeToken;
 use crate::pkce::{Pkce, challenge_of};
-use crate::{ClientConfig, OAuthAuthorizer, OAuthClients, id_token, redirect};
+use crate::{ClientConfig, OAuthAuthorizer, OAuthClients, Redirect, id_token, redirect};
 
 const NOW: i64 = 1_800_000_000;
 const WAIT: Duration = Duration::from_secs(10);
@@ -23,8 +28,10 @@ const MICROSOFT_MAIL_SCOPE: &str = "https://outlook.office.com/IMAP.AccessAsUser
      https://outlook.office.com/POP.AccessAsUser.All \
      https://outlook.office.com/SMTP.Send offline_access openid email";
 const MICROSOFT_GRAPH_SCOPE: &str = "https://graph.microsoft.com/Mail.ReadWrite \
+     https://graph.microsoft.com/Mail.ReadWrite.Shared \
      https://graph.microsoft.com/Mail.Send \
-     https://graph.microsoft.com/MailboxSettings.Read offline_access openid email";
+     https://graph.microsoft.com/Mail.Send.Shared \
+     https://graph.microsoft.com/MailboxSettings.ReadWrite offline_access openid email";
 
 struct TestClock(AtomicI64);
 
@@ -35,9 +42,14 @@ impl Clock for TestClock {
 }
 
 fn client(id: &str, secret: Option<&str>) -> Option<ClientConfig> {
+    client_at(id, secret, Redirect::default())
+}
+
+fn client_at(id: &str, secret: Option<&str>, redirect: Redirect) -> Option<ClientConfig> {
     Some(ClientConfig {
         client_id: id.to_owned(),
         client_secret: secret.map(str::to_owned),
+        redirect,
     })
 }
 
@@ -47,11 +59,14 @@ fn clients() -> OAuthClients {
         microsoft: client("ms-id", None),
         microsoft_tenant: None,
         yahoo: client("yahoo-id", Some("yahoo-secret")),
+        aol: client("aol-id", Some("aol-secret")),
+        yandex: client("yandex-id", Some("yandex-secret")),
+        fastmail: client("fastmail-id", None),
     }
 }
 
-fn authorizer(clients: OAuthClients, token_url: String) -> OAuthAuthorizer {
-    OAuthAuthorizer::with_token_url(clients, Arc::new(TestClock(AtomicI64::new(NOW))), token_url)
+fn authorizer(clients: OAuthClients, server: String) -> OAuthAuthorizer {
+    OAuthAuthorizer::with_fake_server(clients, Arc::new(TestClock(AtomicI64::new(NOW))), server)
 }
 
 fn harness() -> (FakeToken, OAuthAuthorizer) {
@@ -103,6 +118,12 @@ fn begin(
 /// What a browser does: sends `request` (a request line) to the port of
 /// `redirect_uri` and reads the answer as (status line, body).
 fn browser(redirect_uri: &str, request: &str) -> (String, String) {
+    browser_on(Ipv4Addr::LOCALHOST.into(), redirect_uri, request)
+}
+
+/// What a browser does when the redirect address names `localhost`: it
+/// reaches whichever loopback interface (`ip`) the listener is on.
+fn browser_on(ip: IpAddr, redirect_uri: &str, request: &str) -> (String, String) {
     let port: u16 = redirect_uri
         .trim_start_matches("http://")
         .split_once('/')
@@ -113,7 +134,7 @@ fn browser(redirect_uri: &str, request: &str) -> (String, String) {
         .1
         .parse()
         .unwrap();
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let mut stream = TcpStream::connect((ip, port)).unwrap();
     stream.set_read_timeout(Some(WAIT)).unwrap();
     stream
         .write_all(format!("{request}\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes())
@@ -126,6 +147,10 @@ fn browser(redirect_uri: &str, request: &str) -> (String, String) {
 
 fn visit(redirect_uri: &str, query: &str) -> (String, String) {
     browser(redirect_uri, &format!("GET /?{query} HTTP/1.1"))
+}
+
+fn visit_on(ip: IpAddr, redirect_uri: &str, query: &str) -> (String, String) {
+    browser_on(ip, redirect_uri, &format!("GET /?{query} HTTP/1.1"))
 }
 
 fn jwt(claims: &str) -> String {
@@ -148,7 +173,7 @@ fn authorization_addresses_carry_each_providers_endpoint_scope_and_parameters() 
             Google,
             TokenPurpose::Mail,
             "https://accounts.google.com/o/oauth2/v2/auth",
-            "https://mail.google.com/ openid email",
+            "https://mail.google.com/ https://www.googleapis.com/auth/gmail.settings.basic openid email",
             "google-id",
             "http://127.0.0.1:",
         ),
@@ -175,6 +200,30 @@ fn authorization_addresses_carry_each_providers_endpoint_scope_and_parameters() 
             "mail-w openid email",
             "yahoo-id",
             "http://localhost:",
+        ),
+        (
+            Aol,
+            TokenPurpose::Mail,
+            "https://api.login.aol.com/oauth2/request_auth",
+            "mail-w openid email",
+            "aol-id",
+            "http://localhost:",
+        ),
+        (
+            Yandex,
+            TokenPurpose::Mail,
+            "https://oauth.yandex.com/authorize",
+            "mail:imap_full mail:smtp login:email",
+            "yandex-id",
+            "http://127.0.0.1:",
+        ),
+        (
+            Fastmail,
+            TokenPurpose::Mail,
+            "https://api.fastmail.com/oauth/authorize",
+            FASTMAIL_SCOPES,
+            "fastmail-id",
+            "http://127.0.0.1:",
         ),
     ];
     for (provider, purpose, endpoint, scope, client_id, redirect_prefix) in cases {
@@ -215,7 +264,7 @@ fn the_scope_is_percent_encoded_with_spaces_as_percent_20() {
     assert!(
         pending
             .url()
-            .contains("scope=https%3A%2F%2Fmail.google.com%2F%20openid%20email&"),
+            .contains("scope=https%3A%2F%2Fmail.google.com%2F%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fgmail.settings.basic%20openid%20email&"),
         "{}",
         pending.url()
     );
@@ -277,7 +326,7 @@ fn a_provider_without_a_client_is_not_configured() {
         let error = auth.refresh(Google, TokenPurpose::Mail, "r").unwrap_err();
         assert_eq!(error.kind, AuthErrorKind::NotConfigured, "{error}");
     }
-    for provider in [Microsoft, Yahoo] {
+    for provider in [Microsoft, Yahoo, Aol, Yandex, Fastmail] {
         let error = none
             .begin(provider, TokenPurpose::Mail, None)
             .err()
@@ -290,7 +339,7 @@ fn a_provider_without_a_client_is_not_configured() {
 #[test]
 fn only_microsoft_has_graph() {
     let (server, auth) = harness();
-    for provider in [Google, Yahoo] {
+    for provider in [Google, Yahoo, Aol, Yandex, Fastmail] {
         let error = auth
             .begin(provider, TokenPurpose::Graph, None)
             .err()
@@ -840,7 +889,7 @@ fn token_endpoint_failures_map_to_error_kinds() {
 #[test]
 fn a_token_endpoint_that_cannot_be_reached_is_unreachable() {
     let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let url = format!("http://{}/token", closed.local_addr().unwrap());
+    let url = format!("http://{}", closed.local_addr().unwrap());
     drop(closed);
     let auth = authorizer(clients(), url);
     let error = auth.refresh(Google, TokenPurpose::Mail, "r").unwrap_err();
@@ -869,7 +918,7 @@ fn the_registry_uses_https_token_endpoints_and_the_client_refuses_plain_http() {
     );
     // The production client sends nothing to a plain-http endpoint: the
     // request would carry the client secret and the refresh token.
-    let plain = crate::http::Http::new(true);
+    let plain = crate::http::Http::new(&Network::new(), true);
     let error = plain
         .token(
             "http://127.0.0.1:1/token",
@@ -879,7 +928,11 @@ fn the_registry_uses_https_token_endpoints_and_the_client_refuses_plain_http() {
         .unwrap();
     assert_eq!(error.kind, AuthErrorKind::Invalid, "{error}");
     // The public constructor needs no test server to begin a sign-in.
-    let auth = OAuthAuthorizer::new(clients(), Arc::new(TestClock(AtomicI64::new(NOW))));
+    let auth = OAuthAuthorizer::new(
+        clients(),
+        &Network::new(),
+        Arc::new(TestClock(AtomicI64::new(NOW))),
+    );
     let pending = auth.begin(Google, TokenPurpose::Mail, None).unwrap();
     assert!(
         pending
@@ -994,4 +1047,814 @@ fn queries_round_trip_through_encoding() {
             (String::new(), "v".to_owned()),
         ]
     );
+}
+
+// --- redirects the app does not listen for, and where it listens ---
+
+const APP_REDIRECT: &str = "com.example.fluxmail:/oauth2redirect";
+
+fn authorizer_redirecting(google: Redirect, server: &FakeToken) -> OAuthAuthorizer {
+    authorizer(
+        OAuthClients {
+            google: client_at("google-id", Some("google-secret"), google),
+            ..clients()
+        },
+        server.url(),
+    )
+}
+
+fn free_port() -> NonZeroU16 {
+    let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    NonZeroU16::new(probe.local_addr().unwrap().port()).unwrap()
+}
+
+#[test]
+fn a_registered_redirect_address_is_sent_to_the_provider_and_completed_with_the_caught_redirect() {
+    for uri in [APP_REDIRECT, "https://app.example.com/oauth2redirect"] {
+        let server = FakeToken::start();
+        server.reply(200, TOKENS);
+        let auth = authorizer_redirecting(Redirect::Uri(uri.to_owned()), &server);
+        let mut begun = begin(&auth, Google, TokenPurpose::Mail);
+        assert_eq!(begun.redirect_uri(), uri);
+        assert!(
+            begun
+                .pending
+                .url()
+                .starts_with("https://accounts.google.com/o/oauth2/v2/auth?")
+        );
+
+        // Nothing listens: a wait only runs out.
+        let error = begun.pending.wait(Duration::from_millis(20)).unwrap_err();
+        assert_eq!(error.kind, AuthErrorKind::TimedOut, "{error}");
+
+        // A forged or stale redirect is refused before any request is made.
+        let error = begun
+            .pending
+            .complete(&begun.redirect("code=evil&state=other"))
+            .unwrap_err();
+        assert_eq!(error.kind, AuthErrorKind::Invalid, "{error}");
+        assert!(error.message.contains("state"), "{error}");
+        assert!(server.requests().is_empty());
+
+        let grant = begun
+            .pending
+            .complete(&begun.redirect(&begun.answer("the-code")))
+            .unwrap();
+        assert_eq!(grant.refresh_token, "refresh-1");
+        let request = server.last();
+        assert_eq!(request.get("code"), Some("the-code"));
+        assert_eq!(request.get("redirect_uri"), Some(uri));
+    }
+}
+
+#[test]
+fn an_interrupt_cancels_a_sign_in_that_has_no_listener() {
+    let server = FakeToken::start();
+    let auth = authorizer_redirecting(Redirect::Uri(APP_REDIRECT.to_owned()), &server);
+    let mut begun = begin(&auth, Google, TokenPurpose::Mail);
+    begun.pending.interrupter().interrupt();
+    let error = begun.pending.wait(WAIT).unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::Denied, "{error}");
+    let error = begun
+        .pending
+        .complete(&begun.redirect(&begun.answer("c")))
+        .unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::Denied, "{error}");
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn a_registered_redirect_that_is_no_app_address_is_not_configured() {
+    let server = FakeToken::start();
+    for uri in [
+        "",
+        "   ",
+        "no-scheme",
+        "http://127.0.0.1:8080/",
+        "HTTP://localhost/",
+        "1app:/cb",
+        "my app:/cb",
+        "app:/cb#fragment",
+        "app:/c b",
+    ] {
+        let auth = authorizer_redirecting(Redirect::Uri(uri.to_owned()), &server);
+        let error = auth.begin(Google, TokenPurpose::Mail, None).err().unwrap();
+        assert_eq!(error.kind, AuthErrorKind::NotConfigured, "{uri:?}: {error}");
+    }
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn a_registered_loopback_port_is_the_port_listened_on() {
+    let server = FakeToken::start();
+    server.reply(200, TOKENS);
+    server.reply(200, TOKENS);
+    let port = free_port();
+    let auth = authorizer(
+        OAuthClients {
+            google: client_at(
+                "google-id",
+                Some("google-secret"),
+                Redirect::LoopbackPort(port),
+            ),
+            microsoft: client_at("ms-id", None, Redirect::LoopbackPort(port)),
+            ..clients()
+        },
+        server.url(),
+    );
+    let mut google = begin(&auth, Google, TokenPurpose::Mail);
+    assert_eq!(google.redirect_uri(), format!("http://127.0.0.1:{port}/"));
+    visit(&google.redirect_uri(), &google.answer("c"));
+    google.pending.wait(WAIT).unwrap();
+    assert_eq!(
+        server.last().get("redirect_uri"),
+        Some(format!("http://127.0.0.1:{port}/").as_str())
+    );
+    drop(google);
+
+    // The same port, a moment later, for a provider that names `localhost`.
+    let mut microsoft = begin_when_free(&auth, Microsoft);
+    assert_eq!(
+        microsoft.redirect_uri(),
+        format!("http://localhost:{port}/")
+    );
+    visit(&microsoft.redirect_uri(), &microsoft.answer("c"));
+    microsoft.pending.wait(WAIT).unwrap();
+}
+
+/// Begins a sign-in on a fixed port that the previous sign-in's listener
+/// thread may still hold for a moment after it was dropped.
+fn begin_when_free(auth: &OAuthAuthorizer, provider: fluxmail_proto::OAuthProvider) -> Begun {
+    for _ in 0..200_000 {
+        if let Ok(pending) = auth.begin(provider, TokenPurpose::Mail, None) {
+            let params = query_params(pending.url());
+            return Begun { pending, params };
+        }
+        thread::yield_now();
+    }
+    panic!("the fixed port was never released");
+}
+
+#[test]
+fn a_registered_loopback_port_that_is_taken_fails_instead_of_listening_elsewhere() {
+    let server = FakeToken::start();
+    let holder = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = NonZeroU16::new(holder.local_addr().unwrap().port()).unwrap();
+    let auth = authorizer_redirecting(Redirect::LoopbackPort(port), &server);
+    let error = auth.begin(Google, TokenPurpose::Mail, None).err().unwrap();
+    assert_eq!(error.kind, AuthErrorKind::Unreachable, "{error}");
+    assert!(
+        error.message.contains(&format!("127.0.0.1:{port}")),
+        "{error}"
+    );
+}
+
+/// A host with no IPv4 loopback interface.
+fn no_ipv4(addr: SocketAddr) -> io::Result<TcpListener> {
+    if addr.is_ipv4() {
+        Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "no IPv4 loopback",
+        ))
+    } else {
+        TcpListener::bind(addr)
+    }
+}
+
+#[test]
+fn without_an_ipv4_loopback_the_listener_moves_to_ipv6_and_each_provider_gets_its_host() {
+    // Needs `[::1]` on the machine running the tests.
+    let server = FakeToken::start();
+    server.reply(200, TOKENS);
+    server.reply(200, TOKENS);
+    let auth = authorizer(clients(), server.url()).with_bind(no_ipv4);
+
+    // Google has both loopback literals on record.
+    let mut google = begin(&auth, Google, TokenPurpose::Mail);
+    let uri = google.redirect_uri();
+    assert!(uri.starts_with("http://[::1]:"), "{uri}");
+    assert!(uri.ends_with('/'), "{uri}");
+    let (status, _) = visit_on(Ipv6Addr::LOCALHOST.into(), &uri, &google.answer("c"));
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    google.pending.wait(WAIT).unwrap();
+    assert_eq!(server.last().get("redirect_uri"), Some(uri.as_str()));
+
+    // Microsoft's registration matches `localhost` and refuses `[::1]`: the
+    // browser resolves the name to the interface that listens.
+    let mut microsoft = begin(&auth, Microsoft, TokenPurpose::Mail);
+    let uri = microsoft.redirect_uri();
+    assert!(uri.starts_with("http://localhost:"), "{uri}");
+    let (status, _) = visit_on(Ipv6Addr::LOCALHOST.into(), &uri, &microsoft.answer("c"));
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    microsoft.pending.wait(WAIT).unwrap();
+    assert_eq!(server.last().get("redirect_uri"), Some(uri.as_str()));
+}
+
+static IPV6_TRIED: AtomicBool = AtomicBool::new(false);
+
+/// Another process holds the port on IPv4.
+fn ipv4_in_use(addr: SocketAddr) -> io::Result<TcpListener> {
+    if addr.is_ipv4() {
+        Err(io::Error::new(io::ErrorKind::AddrInUse, "in use"))
+    } else {
+        IPV6_TRIED.store(true, Ordering::SeqCst);
+        TcpListener::bind(addr)
+    }
+}
+
+fn no_loopback(_: SocketAddr) -> io::Result<TcpListener> {
+    Err(io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        "no loopback",
+    ))
+}
+
+#[test]
+fn a_taken_ipv4_port_does_not_move_the_listener_and_no_loopback_at_all_fails() {
+    let server = FakeToken::start();
+    let taken = authorizer(clients(), server.url()).with_bind(ipv4_in_use);
+    let error = taken.begin(Google, TokenPurpose::Mail, None).err().unwrap();
+    assert_eq!(error.kind, AuthErrorKind::Unreachable, "{error}");
+    assert!(error.message.contains("127.0.0.1"), "{error}");
+    assert!(!IPV6_TRIED.load(Ordering::SeqCst));
+
+    let none = authorizer(clients(), server.url()).with_bind(no_loopback);
+    let error = none.begin(Google, TokenPurpose::Mail, None).err().unwrap();
+    assert_eq!(error.kind, AuthErrorKind::Unreachable, "{error}");
+    assert!(
+        error.message.contains("IPv4") && error.message.contains("IPv6"),
+        "{error}"
+    );
+}
+
+// --- the device authorization grant ---
+
+const DEVICE_REPLY: &str = r#"{"device_code":"dc-secret","user_code":"WDJB-MJHT","verification_uri":"https://microsoft.com/devicelogin","expires_in":900,"interval":5,"message":"To sign in, use a web browser"}"#;
+const PENDING: &str = r#"{"error":"authorization_pending","error_description":"Not yet"}"#;
+const SLOW_DOWN: &str = r#"{"error":"slow_down"}"#;
+
+/// A server that plays the device authorization and token endpoints, and the
+/// clock the authorizer reads.
+fn device_harness() -> (FakeToken, Arc<TestClock>, OAuthAuthorizer) {
+    let server = FakeToken::start();
+    let clock = Arc::new(TestClock(AtomicI64::new(NOW)));
+    let shared: Arc<dyn Clock> = Arc::<TestClock>::clone(&clock);
+    let auth = OAuthAuthorizer::with_fake_server(clients(), shared, server.url())
+        .with_device_url(server.url());
+    (server, clock, auth)
+}
+
+fn begin_device(server: &FakeToken, auth: &OAuthAuthorizer) -> Box<dyn PendingDevice> {
+    server.reply(200, DEVICE_REPLY);
+    auth.begin_device(Microsoft, TokenPurpose::Mail).unwrap()
+}
+
+fn assert_pending(poll: DevicePoll, seconds: u64) {
+    match poll {
+        DevicePoll::Pending { retry_after } => {
+            assert_eq!(retry_after, Duration::from_secs(seconds));
+        }
+        DevicePoll::Approved(_) => panic!("approved, expected a pause of {seconds} s"),
+    }
+}
+
+fn approved(poll: DevicePoll) -> Grant {
+    match poll {
+        DevicePoll::Approved(grant) => grant,
+        DevicePoll::Pending { retry_after } => panic!("still pending for {retry_after:?}"),
+    }
+}
+
+#[test]
+fn a_device_sign_in_shows_the_code_and_polls_until_the_person_approves() {
+    let (server, _clock, auth) = device_harness();
+    let mut device = begin_device(&server, &auth);
+    let request = server.last();
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.get("client_id"), Some("ms-id"));
+    assert_eq!(request.get("client_secret"), None);
+    assert_eq!(request.get("scope"), Some(MICROSOFT_MAIL_SCOPE));
+
+    let code = device.code();
+    assert_eq!(code.user_code, "WDJB-MJHT");
+    assert_eq!(code.verification_uri, "https://microsoft.com/devicelogin");
+    assert_eq!(code.expires_at, NOW + 900);
+    assert_eq!(code.interval, Duration::from_secs(5));
+
+    server.reply(400, PENDING);
+    assert_pending(device.poll().unwrap(), 5);
+    let poll = server.last();
+    assert_eq!(
+        poll.get("grant_type"),
+        Some("urn:ietf:params:oauth:grant-type:device_code")
+    );
+    assert_eq!(poll.get("device_code"), Some("dc-secret"));
+    assert_eq!(poll.get("client_id"), Some("ms-id"));
+    assert_eq!(poll.get("client_secret"), None);
+
+    server.reply(
+        200,
+        &format!(
+            r#"{{"access_token":"access-1","expires_in":3599,"refresh_token":"refresh-1","id_token":"{}"}}"#,
+            jwt(r#"{"preferred_username":"me@outlook.com"}"#)
+        ),
+    );
+    let grant = approved(device.poll().unwrap());
+    assert_eq!(grant.refresh_token, "refresh-1");
+    assert_eq!(grant.token.access_token, "access-1");
+    assert_eq!(grant.token.expires_at, NOW + 3599);
+    assert_eq!(grant.email.as_deref(), Some("me@outlook.com"));
+}
+
+#[test]
+fn slow_down_adds_five_seconds_to_every_later_poll() {
+    let (server, _clock, auth) = device_harness();
+    let mut device = begin_device(&server, &auth);
+    server.reply(400, SLOW_DOWN);
+    assert_pending(device.poll().unwrap(), 10);
+    server.reply(400, PENDING);
+    assert_pending(device.poll().unwrap(), 10);
+    server.reply(400, SLOW_DOWN);
+    assert_pending(device.poll().unwrap(), 15);
+    server.reply(200, TOKENS);
+    assert_eq!(approved(device.poll().unwrap()).refresh_token, "refresh-1");
+    // The code the person sees keeps its first interval.
+    assert_eq!(device.code().interval, Duration::from_secs(5));
+}
+
+#[test]
+fn the_interval_defaults_to_five_seconds_and_is_never_zero() {
+    let (server, _clock, auth) = device_harness();
+    for (reply, seconds) in [
+        (
+            r#"{"device_code":"d","user_code":"u","verification_uri":"https://v.example/","expires_in":600}"#,
+            5,
+        ),
+        (
+            r#"{"device_code":"d","user_code":"u","verification_uri":"https://v.example/","expires_in":"600","interval":"0"}"#,
+            1,
+        ),
+        (
+            r#"{"device_code":"d","user_code":"u","verification_uri":"https://v.example/","expires_in":600,"interval":"30"}"#,
+            30,
+        ),
+    ] {
+        server.reply(200, reply);
+        let mut device = auth.begin_device(Microsoft, TokenPurpose::Mail).unwrap();
+        assert_eq!(device.code().interval, Duration::from_secs(seconds));
+        assert_eq!(device.code().expires_at, NOW + 600);
+        server.reply(400, PENDING);
+        assert_pending(device.poll().unwrap(), seconds);
+    }
+}
+
+#[test]
+fn an_expired_or_declined_device_code_ends_the_sign_in_as_denied() {
+    let (server, clock, auth) = device_harness();
+    for code in ["expired_token", "access_denied", "authorization_declined"] {
+        let mut device = begin_device(&server, &auth);
+        server.reply(400, &format!(r#"{{"error":"{code}"}}"#));
+        let error = device.poll().err().unwrap();
+        assert_eq!(error.kind, AuthErrorKind::Denied, "{code}: {error}");
+        assert!(error.message.starts_with("Microsoft: "), "{error}");
+    }
+
+    // The clock passing the lifetime ends it without asking the provider.
+    let mut device = begin_device(&server, &auth);
+    let before = server.requests().len();
+    clock.0.store(NOW + 900, Ordering::SeqCst);
+    let error = device.poll().err().unwrap();
+    assert_eq!(error.kind, AuthErrorKind::Denied, "{error}");
+    assert!(error.message.contains("expired"), "{error}");
+    assert_eq!(server.requests().len(), before);
+}
+
+#[test]
+fn a_provider_hiccup_does_not_end_a_device_sign_in_but_a_refusal_does() {
+    let (server, _clock, auth) = device_harness();
+    let mut device = begin_device(&server, &auth);
+    server.reply(503, "upstream down");
+    assert_pending(device.poll().unwrap(), 5);
+    server.reply(400, r#"{"error":"invalid_client"}"#);
+    let error = device.poll().err().unwrap();
+    assert_eq!(error.kind, AuthErrorKind::NotConfigured, "{error}");
+
+    // A grant that cannot keep the account signed in is no grant.
+    let mut device = begin_device(&server, &auth);
+    server.reply(200, r#"{"access_token":"a","expires_in":60}"#);
+    let error = device.poll().err().unwrap();
+    assert_eq!(error.kind, AuthErrorKind::Invalid, "{error}");
+    assert!(error.message.contains("refresh token"), "{error}");
+}
+
+#[test]
+fn a_provider_without_a_device_grant_for_mail_is_unsupported() {
+    let (server, _clock, auth) = device_harness();
+    for provider in [Google, Yahoo] {
+        let error = auth
+            .begin_device(provider, TokenPurpose::Mail)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, AuthErrorKind::Unsupported, "{error}");
+    }
+    assert!(server.requests().is_empty());
+
+    let none = OAuthAuthorizer::new(
+        OAuthClients::default(),
+        &Network::new(),
+        Arc::new(TestClock(AtomicI64::new(NOW))),
+    );
+    let error = none
+        .begin_device(Microsoft, TokenPurpose::Mail)
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, AuthErrorKind::NotConfigured, "{error}");
+}
+
+#[test]
+fn a_bad_device_authorization_answer_is_refused() {
+    let (server, _clock, auth) = device_harness();
+    let cases = [
+        (
+            400,
+            r#"{"error":"invalid_client"}"#,
+            AuthErrorKind::NotConfigured,
+        ),
+        (
+            200,
+            r#"{"device_code":"d","user_code":"u","verification_uri":"http://v.example/","expires_in":600}"#,
+            AuthErrorKind::Invalid,
+        ),
+        (
+            200,
+            r#"{"device_code":"d","verification_uri":"https://v.example/","expires_in":600}"#,
+            AuthErrorKind::Invalid,
+        ),
+        (
+            200,
+            r#"{"device_code":"d","user_code":"u","verification_uri":"https://v.example/"}"#,
+            AuthErrorKind::Invalid,
+        ),
+        (200, "not json", AuthErrorKind::Invalid),
+        (503, "upstream down", AuthErrorKind::Unreachable),
+    ];
+    for (status, body, kind) in cases {
+        server.reply(status, body);
+        let error = auth
+            .begin_device(Microsoft, TokenPurpose::Mail)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, kind, "{status} {body}: {error}");
+        assert!(error.message.starts_with("Microsoft: "), "{error}");
+    }
+}
+
+#[test]
+fn the_device_endpoint_follows_the_microsoft_tenant_and_google_has_none() {
+    assert_eq!(
+        crate::provider::device_url(Microsoft, "contoso.onmicrosoft.com").as_deref(),
+        Some("https://login.microsoftonline.com/contoso.onmicrosoft.com/oauth2/v2.0/devicecode")
+    );
+    assert_eq!(crate::provider::device_url(Google, "common"), None);
+    assert_eq!(crate::provider::device_url(Yahoo, "common"), None);
+}
+
+// --- providers with their own quirks ---
+
+const FASTMAIL_SCOPES: &str =
+    "urn:ietf:params:jmap:core urn:ietf:params:jmap:mail urn:ietf:params:jmap:submission";
+const GOOGLE_SETTINGS_SCOPE: &str = "https://www.googleapis.com/auth/gmail.settings.basic";
+
+/// Yandex's token answer: no identity token, and no scope list when all that
+/// was asked for was granted.
+const YANDEX_TOKENS: &str = r#"{"access_token":"y-access","expires_in":3600,"refresh_token":"y-refresh","token_type":"bearer"}"#;
+
+/// A token answer that lists `scope`.
+fn answer_with_scope(scope: &str) -> String {
+    format!(
+        r#"{{"access_token":"scoped","expires_in":3600,"refresh_token":"r","scope":"{scope}"}}"#
+    )
+}
+
+fn complete(begun: &mut Begun) -> Result<fluxmail_engine::Grant, fluxmail_engine::AuthError> {
+    let redirect = begun.redirect(&begun.answer("code"));
+    begun.pending.complete(&redirect)
+}
+
+#[test]
+fn a_yandex_sign_in_names_a_device_and_reads_the_address_from_its_user_info() {
+    let (server, auth) = harness();
+    server.reply(200, YANDEX_TOKENS);
+    server.reply(
+        200,
+        r#"{"login":"me","default_email":"me@yandex.com","emails":["me@yandex.com","me@yandex.ru","me@ya.ru"]}"#,
+    );
+    // The person signs in with the address they hold the account by, not the
+    // account's default one.
+    let pending = auth
+        .begin(Yandex, TokenPurpose::Mail, Some("Me@Yandex.ru"))
+        .unwrap();
+    let params = query_params(pending.url());
+    let mut begun = Begun { pending, params };
+    let device_id = begun.params["device_id"].clone();
+    assert!((6..=50).contains(&device_id.len()), "{device_id}");
+    assert_eq!(begun.params["device_name"], "FluxMail");
+    assert_eq!(begun.params["login_hint"], "Me@Yandex.ru");
+
+    let grant = complete(&mut begun).unwrap();
+    assert_eq!(grant.email.as_deref(), Some("me@yandex.ru"));
+    assert_eq!(grant.refresh_token, "y-refresh");
+    let requests = server.requests();
+    let [token, info] = requests.as_slice() else {
+        panic!("{requests:?}");
+    };
+    assert_eq!(token.path, "/token");
+    assert_eq!(token.get("device_id"), Some(device_id.as_str()));
+    assert_eq!(token.get("device_name"), Some("FluxMail"));
+    assert_eq!(token.get("client_id"), Some("yandex-id"));
+    assert_eq!(token.get("client_secret"), Some("yandex-secret"));
+    assert_eq!(
+        (info.method.as_str(), info.path.as_str()),
+        ("GET", "/identity")
+    );
+    assert_eq!(info.header("authorization"), Some("OAuth y-access"));
+
+    // Without a hint the account's default address answers, and every
+    // sign-in is a device of its own.
+    server.reply(200, YANDEX_TOKENS);
+    server.reply(
+        200,
+        r#"{"default_email":"me@yandex.com","emails":["me@ya.ru","me@yandex.com"]}"#,
+    );
+    let mut again = begin(&auth, Yandex, TokenPurpose::Mail);
+    assert_ne!(again.params["device_id"], device_id);
+    assert!(!again.params.contains_key("login_hint"));
+    let grant = complete(&mut again).unwrap();
+    assert_eq!(grant.email.as_deref(), Some("me@yandex.com"));
+}
+
+#[test]
+fn a_fastmail_sign_in_reads_the_address_from_the_jmap_session() {
+    let (server, auth) = harness();
+    server.reply(
+        200,
+        &format!(
+            r#"{{"access_token":"fm-access","token_type":"bearer","expires_in":3600,"refresh_token":"fm-refresh","scope":"{FASTMAIL_SCOPES}"}}"#
+        ),
+    );
+    server.reply(
+        200,
+        r#"{"username":"me@fastmail.com","accounts":{},"capabilities":{}}"#,
+    );
+    let mut begun = begin(&auth, Fastmail, TokenPurpose::Mail);
+    assert!(!begun.params.contains_key("device_id"));
+    let grant = complete(&mut begun).unwrap();
+    assert_eq!(grant.email.as_deref(), Some("me@fastmail.com"));
+    assert_eq!(grant.refresh_token, "fm-refresh");
+    let requests = server.requests();
+    let [token, session] = requests.as_slice() else {
+        panic!("{requests:?}");
+    };
+    // A public client: its id, no secret.
+    assert_eq!(token.get("client_id"), Some("fastmail-id"));
+    assert_eq!(token.get("client_secret"), None);
+    assert_eq!(token.get("code_verifier").map(str::len), Some(43));
+    assert_eq!(session.header("authorization"), Some("Bearer fm-access"));
+
+    // A session whose username is no address leaves the sign-in unidentified.
+    server.reply(200, YANDEX_TOKENS);
+    server.reply(200, r#"{"username":"","accounts":{}}"#);
+    let mut begun = begin(&auth, Fastmail, TokenPurpose::Mail);
+    assert_eq!(complete(&mut begun).unwrap().email, None);
+}
+
+#[test]
+fn a_failed_address_lookup_fails_the_sign_in() {
+    let (server, auth) = harness();
+    server.reply(200, YANDEX_TOKENS);
+    server.reply(503, "{}");
+    let mut begun = begin(&auth, Yandex, TokenPurpose::Mail);
+    let error = complete(&mut begun).unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::Unreachable, "{error}");
+    assert!(error.message.starts_with("Yandex: "), "{error}");
+
+    server.reply(200, YANDEX_TOKENS);
+    server.reply(200, "not json");
+    let mut begun = begin(&auth, Yandex, TokenPurpose::Mail);
+    let error = complete(&mut begun).unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::Invalid, "{error}");
+}
+
+// --- a grant that lacks a scope the app needs ---
+
+#[test]
+fn a_grant_lacking_a_needed_scope_must_sign_in_again() {
+    let (server, auth) = harness();
+    // A Google grant made before the settings scope was asked for.
+    server.reply(
+        200,
+        &answer_with_scope(
+            "https://mail.google.com/ openid https://www.googleapis.com/auth/userinfo.email",
+        ),
+    );
+    let error = auth.refresh(Google, TokenPurpose::Mail, "old").unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::Denied, "{error}");
+    assert!(error.message.starts_with("Google: "), "{error}");
+    assert!(error.message.contains(GOOGLE_SETTINGS_SCOPE), "{error}");
+
+    // The same grant, with the scope, refreshes.
+    server.reply(
+        200,
+        &answer_with_scope(&format!(
+            "https://mail.google.com/ {GOOGLE_SETTINGS_SCOPE} openid"
+        )),
+    );
+    let refreshed = auth.refresh(Google, TokenPurpose::Mail, "new").unwrap();
+    assert_eq!(refreshed.token.access_token, "scoped");
+
+    // An answer that lists no scopes says nothing against the grant.
+    server.reply(200, r#"{"access_token":"a","expires_in":3600}"#);
+    auth.refresh(Google, TokenPurpose::Mail, "new").unwrap();
+
+    // The person who trims the permissions at the sign-in is told to allow
+    // them, and gets no grant.
+    server.reply(200, &answer_with_scope("https://mail.google.com/ openid"));
+    let mut begun = begin(&auth, Google, TokenPurpose::Mail);
+    let error = complete(&mut begun).unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::Denied, "{error}");
+    assert!(error.message.contains(GOOGLE_SETTINGS_SCOPE), "{error}");
+
+    // Fastmail and Yandex list scopes too.
+    server.reply(
+        200,
+        &answer_with_scope("urn:ietf:params:jmap:core urn:ietf:params:jmap:mail"),
+    );
+    let error = auth.refresh(Fastmail, TokenPurpose::Mail, "r").unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::Denied, "{error}");
+    assert!(
+        error.message.contains("urn:ietf:params:jmap:submission"),
+        "{error}"
+    );
+    server.reply(200, &answer_with_scope("mail:imap_full login:email"));
+    let error = auth.refresh(Yandex, TokenPurpose::Mail, "r").unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::Denied, "{error}");
+    assert!(error.message.contains("mail:smtp"), "{error}");
+
+    // Microsoft refuses such a refresh itself; what it lists proves nothing.
+    server.reply(200, &answer_with_scope("openid"));
+    auth.refresh(Microsoft, TokenPurpose::Graph, "r").unwrap();
+}
+
+// --- revoking a grant ---
+
+#[test]
+fn google_revokes_the_refresh_token_alone() {
+    let (server, auth) = harness();
+    server.reply(200, "{}");
+    auth.revoke(Google, "refresh-1").unwrap();
+    let request = server.last();
+    assert_eq!(
+        (request.method.as_str(), request.path.as_str()),
+        ("POST", "/revoke")
+    );
+    assert_eq!(request.form, [("token".to_owned(), "refresh-1".to_owned())]);
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
+fn yahoo_aol_and_fastmail_revoke_per_rfc_7009_with_their_client() {
+    let (server, auth) = harness();
+    for (provider, id, secret) in [
+        (Yahoo, "yahoo-id", Some("yahoo-secret")),
+        (Aol, "aol-id", Some("aol-secret")),
+        (Fastmail, "fastmail-id", None),
+    ] {
+        server.reply(200, "");
+        auth.revoke(provider, "refresh-1").unwrap();
+        let request = server.last();
+        assert_eq!(request.path, "/revoke");
+        assert_eq!(request.get("token"), Some("refresh-1"));
+        assert_eq!(request.get("token_type_hint"), Some("refresh_token"));
+        assert_eq!(request.get("client_id"), Some(id));
+        assert_eq!(request.get("client_secret"), secret);
+    }
+}
+
+#[test]
+fn yandex_revokes_an_access_token_traded_for_the_refresh_token() {
+    let (server, auth) = harness();
+    server.reply(
+        200,
+        r#"{"access_token":"y-access-2","expires_in":3600,"refresh_token":"y-refresh-2"}"#,
+    );
+    server.reply(200, r#"{"status":"ok"}"#);
+    auth.revoke(Yandex, "y-refresh").unwrap();
+    let requests = server.requests();
+    let [refresh, revoke] = requests.as_slice() else {
+        panic!("{requests:?}");
+    };
+    assert_eq!(refresh.path, "/token");
+    assert_eq!(refresh.get("grant_type"), Some("refresh_token"));
+    assert_eq!(refresh.get("refresh_token"), Some("y-refresh"));
+    assert_eq!(revoke.path, "/revoke");
+    assert_eq!(revoke.get("access_token"), Some("y-access-2"));
+    assert_eq!(revoke.get("client_id"), Some("yandex-id"));
+    assert_eq!(revoke.get("client_secret"), Some("yandex-secret"));
+    assert_eq!(revoke.get("token"), None);
+}
+
+#[test]
+fn microsoft_has_no_revocation_endpoint_so_nothing_is_sent() {
+    let (server, auth) = harness();
+    auth.revoke(Microsoft, "refresh-1").unwrap();
+    // Not even a registration is needed to find that out.
+    authorizer(OAuthClients::default(), server.url())
+        .revoke(Microsoft, "refresh-1")
+        .unwrap();
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn a_revocation_failure_is_reported_but_a_dead_token_is_as_good_as_revoked() {
+    let (server, auth) = harness();
+    for body in [
+        r#"{"error":"invalid_token"}"#,
+        r#"{"error":"invalid_grant"}"#,
+    ] {
+        server.reply(400, body);
+        auth.revoke(Google, "gone").unwrap();
+    }
+    server.reply(400, r#"{"error":"invalid_client"}"#);
+    let error = auth.revoke(Google, "r").unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::NotConfigured, "{error}");
+    server.reply(503, "");
+    let error = auth.revoke(Google, "r").unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::Unreachable, "{error}");
+    assert!(error.message.starts_with("Google: "), "{error}");
+
+    // No registration, no request.
+    let before = server.requests().len();
+    let none = authorizer(OAuthClients::default(), server.url());
+    let error = none.revoke(Google, "r").unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::NotConfigured, "{error}");
+    assert_eq!(server.requests().len(), before);
+
+    let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let error = authorizer(clients(), url).revoke(Google, "r").unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::Unreachable, "{error}");
+}
+
+#[test]
+fn the_registry_names_each_providers_documented_endpoints() {
+    let spec = |provider| crate::provider::spec(provider, TokenPurpose::Mail, "common").unwrap();
+    let revocation = |provider| spec(provider).revocation.map(|revocation| revocation.url);
+    assert_eq!(
+        revocation(Google).as_deref(),
+        Some("https://oauth2.googleapis.com/revoke")
+    );
+    assert_eq!(revocation(Microsoft), None);
+    assert_eq!(
+        revocation(Yahoo).as_deref(),
+        Some("https://api.login.yahoo.com/oauth2/revoke")
+    );
+    let aol = spec(Aol);
+    assert_eq!(
+        aol.authorize_url,
+        "https://api.login.aol.com/oauth2/request_auth"
+    );
+    assert_eq!(aol.token_url, "https://api.login.aol.com/oauth2/get_token");
+    assert_eq!(
+        revocation(Aol).as_deref(),
+        Some("https://api.login.aol.com/oauth2/revoke")
+    );
+    let yandex = spec(Yandex);
+    assert_eq!(yandex.token_url, "https://oauth.yandex.com/token");
+    assert_eq!(
+        revocation(Yandex).as_deref(),
+        Some("https://oauth.yandex.com/revoke_token")
+    );
+    assert!(yandex.device_tokens);
+    let fastmail = spec(Fastmail);
+    // One endpoint trades codes and refresh tokens alike.
+    assert_eq!(fastmail.token_url, "https://api.fastmail.com/oauth/refresh");
+    assert_eq!(
+        revocation(Fastmail).as_deref(),
+        Some("https://api.fastmail.com/oauth/revoke")
+    );
+    for provider in [Google, Microsoft, Yahoo, Aol, Yandex, Fastmail] {
+        assert!(!spec(provider).device_tokens || provider == Yandex);
+    }
+    // Like the token endpoint, the revocation and lookup endpoints refuse
+    // plain http: they carry the refresh token and the access token.
+    let plain = crate::http::Http::new(&Network::new(), true);
+    let error = plain
+        .revoke("http://127.0.0.1:1/revoke", &[("token", "t")])
+        .unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::Invalid, "{error}");
+    let error = plain
+        .get("http://127.0.0.1:1/identity", "Bearer t")
+        .unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::Invalid, "{error}");
 }

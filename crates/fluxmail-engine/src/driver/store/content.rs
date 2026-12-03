@@ -151,8 +151,8 @@ fn older(
     if protected.emptying {
         return Ok(());
     }
-    let (_, changed) = store_items(&mut storage, &stored, &protected, page.items)?;
-    announce_upserts(&storage, changed);
+    let stored_items = store_items(&mut storage, &stored, &protected, page.items)?;
+    announce_upserts(&storage, stored_items.changed);
     storage.set_mailbox_has_older(mailbox, has_older)?;
     if let Some(state) = &page.state {
         storage.set_mailbox_sync_state(mailbox, Some(state))?;
@@ -181,7 +181,7 @@ fn search(
         }
         let items = match session.search(Some(&stored.remote), criteria, limit) {
             Ok(items) => items,
-            Err(error) if error.kind == crate::RemoteErrorKind::Protocol => {
+            Err(error) if error.is_refusal() => {
                 refusal.get_or_insert(error);
                 continue;
             }
@@ -192,9 +192,9 @@ fn search(
             continue;
         }
         let protected = Protected::of(&*storage, &stored)?;
-        let (hits, changed) = store_items(&mut storage, &stored, &protected, items)?;
-        announce_upserts(&storage, changed);
-        found.extend(storage.summaries(&hits)?);
+        let stored_items = store_items(&mut storage, &stored, &protected, items)?;
+        announce_upserts(&storage, stored_items.changed);
+        found.extend(storage.summaries(&stored_items.hits)?);
     }
     if found.is_empty()
         && let Some(error) = refusal

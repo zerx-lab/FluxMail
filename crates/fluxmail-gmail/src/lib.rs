@@ -12,18 +12,23 @@ use fluxmail_engine::{
     BackfillPage, Credential, Delta, Envelope, IdleOutcome, Interrupt, Login, RemoteError,
     RemoteErrorKind, RemoteFolder, RemoteItem, StoreConnector, StoreFeatures, StoreSession,
 };
+use fluxmail_net::Network;
 use fluxmail_proto::{MessageFlags, Quota, SearchCriteria};
-use http::{Http, protocol};
+use http::{Http, unsupported};
 use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
 
 /// Connects to the Gmail mailbox owned by the signed-in Google user.
-#[derive(Debug, Default)]
-pub struct GmailConnector;
+/// Connections go through the [`Network`] it is given: its proxy, trusted
+/// certificate authorities and pins.
+#[derive(Debug)]
+pub struct GmailConnector {
+    network: Network,
+}
 
 impl GmailConnector {
-    pub fn new() -> Self {
-        Self
+    pub fn new(network: Network) -> Self {
+        Self { network }
     }
 }
 
@@ -40,6 +45,7 @@ impl StoreConnector for GmailConnector {
             return Err(auth_error("the Gmail access token is empty"));
         }
         let http = Http::new(
+            &self.network,
             "https://gmail.googleapis.com/gmail/v1/users/me",
             token,
             true,
@@ -156,7 +162,9 @@ impl StoreSession for Session {
         folders::delete_folder(&self.0, id)
     }
     fn set_subscribed(&mut self, _id: &str, _subscribed: bool) -> Result<(), RemoteError> {
-        Err(protocol("Gmail labels do not support folder subscriptions"))
+        Err(unsupported(
+            "Gmail labels do not support folder subscriptions",
+        ))
     }
     fn append(
         &mut self,
@@ -183,10 +191,10 @@ impl StoreSession for Session {
         sync::search(&self.0, folder, criteria, limit)
     }
     fn quota(&mut self) -> Result<Vec<Quota>, RemoteError> {
-        Err(protocol("Gmail REST does not expose storage quota"))
+        Err(unsupported("Gmail REST does not expose storage quota"))
     }
     fn wait(&mut self, _timeout: Duration) -> Result<IdleOutcome, RemoteError> {
-        Err(protocol(
+        Err(unsupported(
             "Gmail push requires a Google Cloud Pub/Sub subscription",
         ))
     }

@@ -7,14 +7,16 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use fluxmail_engine::{
-    Credential, DsnNotify, DsnRequest, DsnReturn, Envelope, Login, RemoteError, RemoteErrorKind,
-    Submission, SubmissionFeatures, Submitter, sasl,
+    ClientCertificate, Credential, DsnNotify, DsnRequest, DsnReturn, Envelope, Login, RemoteError,
+    RemoteErrorKind, Submission, SubmissionFeatures, Submitter, sasl,
 };
+use fluxmail_net::{Network, NetworkConfig, Pin};
 use fluxmail_proto::{Endpoint, Security};
 
 use crate::SmtpSubmitter;
 use crate::fake::{
-    FakeServer, Listener, Step, Transport, bdat, data, expect, expect_all, self_signed,
+    FakeServer, Listener, Step, Transport, bdat, client_identity, data, expect, expect_all,
+    self_signed, self_signed_server, self_signed_server_asking_for,
 };
 
 const GREETING: &str = "220 mx.test ESMTP ready\r\n";
@@ -116,17 +118,18 @@ fn serve_with(
     greeting: &str,
     steps: impl FnOnce(u16) -> Vec<Step>,
 ) -> (FakeServer, SmtpSubmitter, Endpoint) {
-    let (roots, config) = self_signed("localhost");
+    let (network, config) = self_signed("localhost");
     let transport = match security {
         Security::Tls => Transport::ImplicitTls(config),
         Security::StartTls => Transport::StartTls(config),
+        Security::Plain => Transport::Plain,
     };
     let listener = Listener::bind();
     let port = listener.port();
     let server = listener.serve(transport, greeting, steps(port));
     (
         server,
-        SmtpSubmitter::with_roots(roots),
+        SmtpSubmitter::new(network),
         endpoint(port, security),
     )
 }
@@ -249,15 +252,37 @@ fn data_that_rides_in_with_the_starttls_answer_is_refused() {
 }
 
 #[test]
-fn a_certificate_nobody_vouches_for_is_unreachable() {
-    let (_roots, config) = self_signed("localhost");
-    let server = FakeServer::start(Transport::ImplicitTls(config), GREETING, vec![]);
-    let error = SmtpSubmitter::new()
+fn a_certificate_nobody_vouches_for_is_refused_with_its_fingerprint_and_accepted_once_pinned() {
+    let (der, config) = self_signed_server("localhost");
+    let fingerprint = fluxmail_net::hex(&fluxmail_net::sha256(&der));
+    let server = FakeServer::start(Transport::ImplicitTls(config.clone()), GREETING, vec![]);
+    let error = SmtpSubmitter::new(Network::new())
         .connect(&endpoint(server.port(), Security::Tls), &password_login())
         .err()
         .unwrap();
-    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
-    assert!(error.message.contains("certificate"), "{error}");
+    assert_eq!(error.kind, RemoteErrorKind::UntrustedCertificate);
+    assert!(error.message.contains(&fingerprint), "{error}");
+    // The handshake failed before the server could greet.
+    drop(server);
+
+    // The person compares the fingerprint and pins it for this server.
+    let mut steps = sign_in(&[]);
+    steps.push(quit());
+    let server = FakeServer::start(Transport::ImplicitTls(config), GREETING, steps);
+    let network = Network::new();
+    network.configure(NetworkConfig {
+        pins: vec![Pin {
+            host: "localhost".to_owned(),
+            port: server.port(),
+            sha256: fluxmail_net::sha256(&der),
+        }],
+        ..NetworkConfig::default()
+    });
+    let mut session = SmtpSubmitter::new(network)
+        .connect(&endpoint(server.port(), Security::Tls), &password_login())
+        .unwrap();
+    session.quit();
+    server.finish();
 }
 
 #[test]
@@ -450,6 +475,97 @@ mod sign_in_mechanisms {
         assert_eq!(server.finish().commands.len(), 3);
     }
 
+    /// The exchange of RFC 7677 section 3 (user `user`, password `pencil`).
+    const SCRAM_NONCE: &str = "rOprNGfwEbeRWgbNEkqO";
+    const SCRAM_CLIENT_FIRST: &str = "n,,n=user,r=rOprNGfwEbeRWgbNEkqO";
+    const SCRAM_SERVER_FIRST: &str = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,\
+s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+    const SCRAM_CLIENT_FINAL: &str = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,\
+p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
+    const SCRAM_SERVER_FINAL: &str = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+
+    fn scram_login() -> Login<'static> {
+        Login {
+            username: "user",
+            credential: Credential::Password("pencil"),
+        }
+    }
+
+    /// A SCRAM-SHA-256 sign-in up to the server's final message `last`.
+    fn scram_steps(last: &str) -> Vec<Step> {
+        vec![
+            expect(
+                EHLO,
+                &ehlo_reply(&["AUTH PLAIN LOGIN SCRAM-SHA-256 CRAM-MD5"]),
+            ),
+            expect(
+                &format!("AUTH SCRAM-SHA-256 {}", b64(SCRAM_CLIENT_FIRST)),
+                &format!("334 {}\r\n", b64(SCRAM_SERVER_FIRST)),
+            ),
+            expect(&b64(SCRAM_CLIENT_FINAL), last),
+        ]
+    }
+
+    #[test]
+    fn scram_sha_256_is_preferred_and_the_servers_proof_is_checked() {
+        let mut steps = scram_steps(&format!("334 {}\r\n", b64(SCRAM_SERVER_FINAL)));
+        steps.push(expect("", "235 2.7.0 Authentication successful\r\n"));
+        steps.push(quit());
+        let (server, submitter, endpoint) = serve(steps);
+        let mut session = submitter
+            .with_nonce(SCRAM_NONCE)
+            .connect(&endpoint, &scram_login())
+            .unwrap();
+        session.quit();
+        let seen = server.finish();
+        // The password itself never went over the wire.
+        assert!(seen.commands.iter().all(|line| !line.contains("pencil")));
+    }
+
+    #[test]
+    fn a_server_that_cannot_prove_the_password_is_refused() {
+        // The proof of another password.
+        let wrong = "v=7rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+        let (server, submitter, endpoint) = serve(scram_steps(&format!("334 {}\r\n", b64(wrong))));
+        let error = submitter
+            .with_nonce(SCRAM_NONCE)
+            .connect(&endpoint, &scram_login())
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("prove"), "{error}");
+        server.finish();
+    }
+
+    #[test]
+    fn a_server_that_signs_in_without_proving_the_password_is_refused() {
+        let (server, submitter, endpoint) =
+            serve(scram_steps("235 2.7.0 Authentication successful\r\n"));
+        let error = submitter
+            .with_nonce(SCRAM_NONCE)
+            .connect(&endpoint, &scram_login())
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("prove"), "{error}");
+        server.finish();
+    }
+
+    #[test]
+    fn a_server_that_keeps_challenging_is_cancelled() {
+        let steps = vec![
+            expect(EHLO, &ehlo_reply(&["AUTH LOGIN"])),
+            expect("AUTH LOGIN", "334 VXNlcm5hbWU6\r\n"),
+            expect(&b64(USER), "334 UGFzc3dvcmQ6\r\n"),
+            expect(&b64(PASSWORD), "334 UGFzc3dvcmQ6\r\n"),
+            expect("*", "501 5.0.0 Authentication cancelled\r\n"),
+        ];
+        let (server, error) = connect_error(steps, &password_login());
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("LOGIN"), "{error}");
+        server.finish();
+    }
+
     #[test]
     fn a_refused_password_is_a_rejection() {
         for code in [
@@ -491,7 +607,7 @@ mod sign_in_mechanisms {
             credential: Credential::Password("pass\0word"),
         };
         let (server, error) = connect_error(steps, &login);
-        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert_eq!(error.kind, RemoteErrorKind::Rejected);
         assert_eq!(server.finish().commands, [EHLO]);
     }
 
@@ -1135,7 +1251,7 @@ mod connecting {
             listener.local_addr().unwrap().port()
         };
         for security in [Security::Tls, Security::StartTls] {
-            let error = SmtpSubmitter::new()
+            let error = SmtpSubmitter::new(Network::new())
                 .connect(
                     &Endpoint {
                         host: "127.0.0.1".to_owned(),
@@ -1155,8 +1271,8 @@ mod connecting {
         // Connections complete in the kernel's backlog; nobody accepts them.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let submitter =
-            SmtpSubmitter::new().with_timeouts(Duration::from_secs(5), Duration::from_millis(300));
+        let submitter = SmtpSubmitter::new(Network::new())
+            .with_timeouts(Duration::from_secs(5), Duration::from_millis(300));
         for security in [Security::Tls, Security::StartTls] {
             let error = submitter
                 .connect(
@@ -1175,10 +1291,10 @@ mod connecting {
     }
 
     #[test]
-    fn a_certificate_for_another_name_is_unreachable() {
-        let (roots, config) = self_signed("localhost");
+    fn a_certificate_for_another_name_is_refused() {
+        let (network, config) = self_signed("localhost");
         let server = FakeServer::start(Transport::ImplicitTls(config), GREETING, vec![]);
-        let error = SmtpSubmitter::with_roots(roots)
+        let error = SmtpSubmitter::new(network)
             .connect(
                 &Endpoint {
                     host: "127.0.0.1".to_owned(),
@@ -1189,7 +1305,166 @@ mod connecting {
             )
             .err()
             .unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::UntrustedCertificate);
+        assert!(error.message.contains("SHA-256"), "{error}");
+    }
+
+    #[test]
+    fn plain_text_signs_in_without_ever_starting_tls() {
+        // The server offers STARTTLS; a connection the person configured
+        // as plain text does not use it.
+        let steps = vec![
+            expect(EHLO, &ehlo_reply(&["STARTTLS", "AUTH PLAIN LOGIN"])),
+            expect(&plain_command(), "235 2.7.0 ok\r\n"),
+            quit(),
+        ];
+        let (server, submitter, endpoint) = serve_with(Security::Plain, GREETING, |_| steps);
+        let mut session = submitter.connect(&endpoint, &password_login()).unwrap();
+        session.quit();
+        assert_eq!(server.finish().commands.len(), 3);
+    }
+
+    #[test]
+    fn plain_text_prefers_the_mechanism_that_keeps_the_password_off_the_wire() {
+        // RFC 2195's example.
+        let steps = vec![
+            expect(EHLO, &ehlo_reply(&["AUTH PLAIN CRAM-MD5"])),
+            expect(
+                "AUTH CRAM-MD5",
+                &format!(
+                    "334 {}\r\n",
+                    b64("<1896.697170952@postoffice.reston.mci.net>")
+                ),
+            ),
+            expect(
+                &b64("tim b913a602c7eda7a495b4e6e7334d3890"),
+                "235 2.7.0 ok\r\n",
+            ),
+            quit(),
+        ];
+        let (server, submitter, endpoint) = serve_with(Security::Plain, GREETING, |_| steps);
+        let login = Login {
+            username: "tim",
+            credential: Credential::Password("tanstaaftanstaaf"),
+        };
+        let mut session = submitter.connect(&endpoint, &login).unwrap();
+        session.quit();
+        let seen = server.finish();
+        assert!(seen.commands.iter().all(|line| !line.contains("PLAIN")));
+    }
+
+    #[test]
+    fn plain_text_never_carries_a_token_or_a_certificate() {
+        for credential in [
+            Credential::Bearer(TOKEN),
+            Credential::ClientCertificate(ClientCertificate {
+                certificates: b"",
+                private_key: "",
+            }),
+        ] {
+            // Refused before a connection is made: port 1 has no listener.
+            let error = SmtpSubmitter::new(Network::new())
+                .connect(
+                    &endpoint(1, Security::Plain),
+                    &Login {
+                        username: USER,
+                        credential,
+                    },
+                )
+                .err()
+                .unwrap();
+            assert_eq!(error.kind, RemoteErrorKind::Unsupported, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_client_certificate_is_presented_and_named_by_external() {
+        let (client_der, client_key) = client_identity();
+        let (der, config) = self_signed_server_asking_for("localhost", &client_der);
+        let server = FakeServer::start(
+            Transport::ImplicitTls(config.clone()),
+            GREETING,
+            vec![
+                expect(EHLO, &ehlo_reply(&["AUTH PLAIN EXTERNAL"])),
+                expect("AUTH EXTERNAL =", "235 2.7.0 ok\r\n"),
+                quit(),
+            ],
+        );
+        let network = Network::new();
+        network.configure(NetworkConfig {
+            pins: vec![Pin {
+                host: "localhost".to_owned(),
+                port: server.port(),
+                sha256: fluxmail_net::sha256(&der),
+            }],
+            ..NetworkConfig::default()
+        });
+        let submitter = SmtpSubmitter::new(network.clone());
+        let mut session = submitter
+            .connect(
+                &endpoint(server.port(), Security::Tls),
+                &Login {
+                    username: "",
+                    credential: Credential::ClientCertificate(ClientCertificate {
+                        certificates: &client_der,
+                        private_key: &client_key,
+                    }),
+                },
+            )
+            .unwrap();
+        session.quit();
+        server.finish();
+
+        // Without one the server ends the handshake.
+        let server = FakeServer::start(Transport::ImplicitTls(config), GREETING, vec![]);
+        network.configure(NetworkConfig {
+            pins: vec![Pin {
+                host: "localhost".to_owned(),
+                port: server.port(),
+                sha256: fluxmail_net::sha256(&der),
+            }],
+            ..NetworkConfig::default()
+        });
+        let error = submitter
+            .connect(&endpoint(server.port(), Security::Tls), &password_login())
+            .err()
+            .unwrap();
         assert_eq!(error.kind, RemoteErrorKind::Unreachable);
-        assert!(error.message.contains("certificate"), "{error}");
+    }
+
+    #[test]
+    fn a_certificate_the_server_does_not_take_by_external_is_a_protocol_error() {
+        let (client_der, client_key) = client_identity();
+        let (der, config) = self_signed_server_asking_for("localhost", &client_der);
+        let server = FakeServer::start(
+            Transport::ImplicitTls(config),
+            GREETING,
+            vec![expect(EHLO, &ehlo_reply(&["AUTH PLAIN LOGIN"]))],
+        );
+        let network = Network::new();
+        network.configure(NetworkConfig {
+            pins: vec![Pin {
+                host: "localhost".to_owned(),
+                port: server.port(),
+                sha256: fluxmail_net::sha256(&der),
+            }],
+            ..NetworkConfig::default()
+        });
+        let error = SmtpSubmitter::new(network)
+            .connect(
+                &endpoint(server.port(), Security::Tls),
+                &Login {
+                    username: "",
+                    credential: Credential::ClientCertificate(ClientCertificate {
+                        certificates: &client_der,
+                        private_key: &client_key,
+                    }),
+                },
+            )
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("client certificate"), "{error}");
+        assert_eq!(server.finish().commands, [EHLO]);
     }
 }

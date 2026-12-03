@@ -3,12 +3,13 @@
 use std::collections::{BTreeSet, HashMap};
 use std::ops::ControlFlow;
 
-use fluxmail_proto::{MessageId, MessageSummary};
+use fluxmail_proto::{MailboxRole, MessageId, MessageSummary};
 use serde::{Deserialize, Serialize};
 
 use super::{
     Protected, Round, Step, announce_mailboxes, announce_removals, announce_upserts, protocol,
 };
+use crate::driver::unread;
 use crate::ops::{self, Op};
 use crate::shared::Locked;
 use crate::{
@@ -129,6 +130,9 @@ impl Round<'_, '_, '_> {
         let mailbox = stored.mailbox.id;
         let limit = self.ctx.shared.options.sync_window.max(1);
         self.ctx.signals.mailbox_started(mailbox);
+        // The first listing of a folder, and a rebuilt one, bring in mail
+        // that is not news.
+        let mut baseline = false;
         loop {
             if self.pause() {
                 return Ok(ControlFlow::Break(()));
@@ -173,6 +177,7 @@ impl Round<'_, '_, '_> {
                                 && u32::try_from(delta.upserted.len()).unwrap_or(u32::MAX) >= limit)
                     })
             });
+            baseline |= fresh || delta.reset || reset.is_some();
             let mut storage = self.ctx.lock()?;
             if storage.mailbox(mailbox)?.is_none() {
                 return Ok(ControlFlow::Continue(()));
@@ -195,7 +200,15 @@ impl Round<'_, '_, '_> {
                 reset
             };
             let more = delta.more;
-            apply_delta(&mut storage, &stored, &protected, delta, reset, has_older)?;
+            apply_delta(
+                &mut storage,
+                &stored,
+                &protected,
+                delta,
+                reset,
+                has_older,
+                !baseline,
+            )?;
             if !more {
                 return Ok(ControlFlow::Continue(()));
             }
@@ -224,6 +237,8 @@ fn folder_path(
     Ok(path)
 }
 
+/// Applies a delta of `stored`'s folder; `announce`: the unread mail in it
+/// that is new here is news (when the folder is an inbox).
 fn apply_delta(
     storage: &mut Locked<'_>,
     stored: &StoredMailbox,
@@ -231,9 +246,14 @@ fn apply_delta(
     delta: Delta,
     mut reset: Option<Reset>,
     has_older: Option<bool>,
+    announce: bool,
 ) -> Result<(), Error> {
     let mailbox = stored.mailbox.id;
-    let (hits, updated) = store_items(storage, stored, protected, delta.upserted)?;
+    let Stored {
+        hits,
+        changed: updated,
+        fresh,
+    } = store_items(storage, stored, protected, delta.upserted)?;
     let gone = if delta.removed.is_empty() {
         Vec::new()
     } else {
@@ -267,6 +287,9 @@ fn apply_delta(
         announce_removals(storage, removed);
     }
     announce_upserts(storage, updated);
+    if announce && stored.mailbox.role == MailboxRole::Inbox {
+        storage.publish_new_mail(stored.mailbox.account, fresh);
+    }
     if let Some(has_older) = has_older {
         storage.set_mailbox_has_older(mailbox, has_older)?;
     }
@@ -280,16 +303,27 @@ fn apply_delta(
     Ok(())
 }
 
-/// Store new items, keep local flag changes, and return the ids hit plus
-/// summaries that actually changed, including those that changed thread.
+/// What storing a page of items did.
+#[derive(Default)]
+pub(super) struct Stored {
+    /// The stored messages the server listed, new or known.
+    pub(super) hits: Vec<MessageId>,
+    /// The summaries that actually changed, including those that changed
+    /// thread.
+    pub(super) changed: Vec<MessageSummary>,
+    /// The unread messages stored for the first time.
+    pub(super) fresh: Vec<MessageId>,
+}
+
+/// Stores new items and keeps local flag changes.
 pub(super) fn store_items(
     storage: &mut Locked<'_>,
     stored: &StoredMailbox,
     protected: &Protected,
     mut items: Vec<RemoteItem>,
-) -> Result<(Vec<MessageId>, Vec<MessageSummary>), Error> {
+) -> Result<Stored, Error> {
     if items.is_empty() || protected.emptying {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Stored::default());
     }
     let mailbox = stored.mailbox.id;
     items.retain(|item| !protected.hidden.contains(&item.id));
@@ -338,8 +372,10 @@ pub(super) fn store_items(
                 .map(|item| item.id),
         );
     }
+    let mut fresh = Vec::new();
     if !missing.is_empty() {
         let inserted = storage.insert_messages(mailbox, missing)?;
+        fresh = unread(&inserted.added);
         hits.extend(inserted.added.iter().map(|item| item.id));
         changed.extend(
             inserted
@@ -350,14 +386,15 @@ pub(super) fn store_items(
         );
     }
     let changed: Vec<_> = changed.into_iter().collect();
-    Ok((
+    Ok(Stored {
         hits,
-        if changed.is_empty() {
+        changed: if changed.is_empty() {
             Vec::new()
         } else {
             storage.summaries(&changed)?
         },
-    ))
+        fresh,
+    })
 }
 
 fn new_message(item: RemoteItem) -> NewMessage {

@@ -114,7 +114,9 @@ impl Server {
         match auth {
             Auth::Password => self.password,
             Auth::OAuth2(provider) => self.oauth && self.provider() == Some(provider),
-            Auth::Token => false,
+            // A published document describes a password or an OAuth sign-in,
+            // never a person's own token or certificate.
+            Auth::Token | Auth::ClientCertificate(_) => false,
         }
     }
 

@@ -8,13 +8,17 @@ use crate::shared::Shared;
 use crate::{EngineOptions, Error, Services};
 
 mod accounts;
+pub(crate) mod authentication;
 pub(crate) mod authorize;
+mod dkim;
 mod flags;
 mod folders;
 pub(crate) mod keys;
 mod moves;
+mod network;
 pub(crate) mod outgoing;
 mod place;
+mod queue;
 mod read;
 mod sieve;
 
@@ -33,7 +37,7 @@ mod sieve;
 /// The methods answering queries and commands live in the modules below,
 /// one per area, so that each can grow on its own: `accounts`, `flags`,
 /// `moves`, `folders` and `read` (mail), `outgoing` (sending), `authorize`,
-/// `sieve` and `keys`.
+/// `sieve`, `keys` and `network`.
 pub struct Engine {
     shared: Arc<Shared>,
 }
@@ -52,6 +56,7 @@ impl Engine {
     /// they query.
     pub fn new(services: Services, options: EngineOptions) -> Self {
         let shared = Arc::new(Shared::new(services, options));
+        network::restore(&shared);
         let accounts = shared
             .lock()
             .and_then(|storage| storage.accounts().map_err(Error::from));
@@ -70,9 +75,13 @@ impl Engine {
     pub fn query(&self, query: Query) -> Result<Response, Error> {
         match query {
             Query::Accounts => Ok(Response::Accounts(self.shared.lock()?.accounts()?)),
-            Query::ServerSettings { address } => Ok(Response::ServerSettings(
-                self.shared.discovery.discover(&address)?,
-            )),
+            Query::ServerSettings { address } => self
+                .discovered_settings(&address)
+                .map(Response::ServerSettings),
+            Query::NetworkSettings => self.network_settings().map(Response::NetworkSettings),
+            Query::ServerCertificate { protocol, endpoint } => self
+                .server_certificate(protocol, &endpoint)
+                .map(Response::ServerCertificate),
             Query::Mailboxes => {
                 let stored = self.shared.lock()?.mailboxes(None)?;
                 Ok(Response::Mailboxes(
@@ -92,6 +101,11 @@ impl Engine {
             Query::Thread { id } => self.thread(id).map(Response::Thread),
             Query::MessageBody { id } => self.message_body(id).map(Response::MessageBody),
             Query::MessageSource { id } => self.message_source(id).map(Response::MessageSource),
+            Query::MessageAuthentication { id } => self
+                .message_authentication(id)
+                .map(Response::MessageAuthentication),
+            Query::SenderLogo { message } => self.sender_logo(message).map(Response::SenderLogo),
+            Query::DkimKey { identity } => self.dkim_key(identity).map(Response::DkimKey),
             Query::Attachment { message, part } => {
                 self.attachment(message, part).map(Response::Attachment)
             }
@@ -101,10 +115,17 @@ impl Engine {
                 let accounts = storage.accounts()?;
                 Ok(Response::SyncStates(self.shared.sync_states(&accounts)))
             }
+            Query::PendingOperations => self.pending_operations().map(Response::PendingOperations),
             Query::Identities => self.identities().map(Response::Identities),
             Query::Outbox => self.outbox().map(Response::Outbox),
             Query::Keys => self.keys().map(Response::Keys),
             Query::ExportKey { id } => self.export_key(id).map(Response::ExportKey),
+            Query::ExportSecretKey { id, passphrase } => self
+                .export_secret_key(id, &passphrase)
+                .map(Response::ExportSecretKey),
+            Query::CertificateRequest { id } => self
+                .certificate_request(id)
+                .map(Response::CertificateRequest),
             Query::SieveScripts { account } => {
                 self.sieve_scripts(account).map(Response::SieveScripts)
             }
@@ -126,12 +147,26 @@ impl Engine {
                 secret,
             } => self.configure_account(id, &settings, secret.as_deref()),
             Command::RemoveAccount { id } => self.remove_account(id),
+            Command::UpdateAccount { id, display_name } => self.update_account(id, &display_name),
+            Command::DiscardOperation { id } => self.discard_operation(id),
             Command::Authorize { account, provider } => self.authorize(account, provider),
             Command::CompleteAuthorization {
                 account,
                 redirect_url,
             } => self.complete_authorization(account, redirect_url),
+            Command::AuthorizeWithDeviceCode { account, provider } => {
+                self.authorize_with_device_code(account, provider)
+            }
             Command::Sync { account } => self.sync(account),
+            Command::SetProxy { proxy } => self.set_proxy(proxy),
+            Command::AddTrustedCertificate { pem } => self.add_trusted_certificate(&pem),
+            Command::RemoveTrustedCertificate { sha256 } => {
+                self.remove_trusted_certificate(&sha256)
+            }
+            Command::PinCertificate { host, port, sha256 } => {
+                self.pin_certificate(&host, port, &sha256)
+            }
+            Command::UnpinCertificate { host, port } => self.unpin_certificate(&host, port),
             Command::FetchOlder { mailbox, count } => self.fetch_older(mailbox, count),
             Command::SetFlags { messages, change } => self.set_flags(messages, &change),
             Command::MoveMessages { messages, to } => self.move_messages(messages, to),
@@ -164,9 +199,18 @@ impl Engine {
             Command::RetryOutgoing { id } => self.retry_outgoing(id),
             Command::SendReceipt { message } => self.send_receipt(message),
             Command::Unsubscribe { message } => self.unsubscribe(message),
+            Command::SetDkimKey {
+                identity,
+                domain,
+                selector,
+                source,
+            } => self.set_dkim_key(identity, &domain, &selector, source),
+            Command::RemoveDkimKey { identity } => self.remove_dkim_key(identity),
             Command::ImportKey(import) => self.import_key(import),
-            Command::GenerateKey { account } => self.generate_key(account),
+            Command::GenerateKey { account, options } => self.generate_key(account, options),
             Command::RemoveKey { id } => self.remove_key(id),
+            Command::UnlockKey { id, passphrase } => self.unlock_key(id, &passphrase),
+            Command::LockKey { id } => self.lock_key(id),
             Command::PutSieveScript { account, script } => self.put_sieve_script(account, script),
             Command::DeleteSieveScript { account, name } => self.delete_sieve_script(account, name),
             Command::ActivateSieveScript { account, name } => {

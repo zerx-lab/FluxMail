@@ -1,22 +1,34 @@
 //! SMTP submission for FluxMail's mail engine.
 //!
 //! [`SmtpSubmitter`] implements [`fluxmail_engine::Submitter`]: it connects
-//! over TLS from the first byte (port 465) or upgrades with STARTTLS (port
-//! 587), signs in and returns a [`fluxmail_engine::Submission`] that sends
+//! over TLS from the first byte (port 465), upgrades with STARTTLS (port
+//! 587) or, only when the person configured it by hand, stays unencrypted;
+//! it signs in and returns a [`fluxmail_engine::Submission`] that sends
 //! messages. A server that does not offer STARTTLS is refused before any
-//! credential is sent; there is no plain-text mode.
+//! credential is sent; a connection is unencrypted only when the settings
+//! say [`Security::Plain`](fluxmail_proto::Security::Plain).
 //!
 //! TLS is rustls on the `ring` provider, so the crate builds for macOS,
 //! Windows, Linux, iOS and Android without a C toolchain beyond `ring`'s.
-//! Certificates are checked against the roots in `webpki-roots` and the
-//! server's host name; there is no way to switch that off.
+//! Whom it trusts (the web's roots, the system's, the authorities and pins
+//! the person added) and the proxy are the [`fluxmail_net::Network`]'s; there
+//! is no way to switch certificate verification off. A certificate that is
+//! not trusted fails with
+//! [`RemoteErrorKind::UntrustedCertificate`](fluxmail_engine::RemoteErrorKind::UntrustedCertificate),
+//! whose message carries the fingerprint to pin.
 //!
-//! Sign-in picks the mechanism from the credential and the server's offer:
-//! a password goes by PLAIN, else LOGIN; an OAuth access token by XOAUTH2,
-//! else OAUTHBEARER (RFC 7628). The initial response rides on the `AUTH`
-//! line. When a server refuses a token it explains why in a challenge
-//! (RFC 7628 section 3.2.2); the session answers as the RFCs ask so that the
-//! final error arrives, and quotes the explanation.
+//! Sign-in picks the mechanism from the credential and the server's offer.
+//! A password goes by the best SASL mechanism the server lists: SCRAM-SHA-256
+//! or SCRAM-SHA-1 (bound to the TLS channel when the server offers `-PLUS`),
+//! then `PLAIN`, `LOGIN` and `CRAM-MD5`; on an unencrypted connection the
+//! mechanisms that keep the password off the wire go first. An OAuth access
+//! token goes by XOAUTH2, else OAUTHBEARER (RFC 7628), and never over an
+//! unencrypted connection. A TLS client certificate goes by `EXTERNAL`. The
+//! initial response rides on the `AUTH` line. When a server refuses a token
+//! it explains why in a challenge (RFC 7628 section 3.2.2); the session
+//! answers as the RFCs ask so that the final error arrives, and quotes the
+//! explanation. A SCRAM server that cannot prove it knows the password is
+//! refused.
 //!
 //! Beyond RFC 5321 a session uses what the server offers: PIPELINING (the
 //! sender, recipients and `DATA` in one round trip), CHUNKING (`BDAT`, the

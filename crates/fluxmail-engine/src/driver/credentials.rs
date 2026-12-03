@@ -6,11 +6,14 @@
 
 use std::borrow::Cow;
 
-use fluxmail_proto::{AccountId, Auth, Endpoint};
+use fluxmail_proto::{AccountId, Auth, CryptoScheme, Endpoint, KeyId, Security};
 
 use crate::engine::authorize::resolve_token;
+use crate::engine::keys::secret_of;
 use crate::shared::Shared;
-use crate::{AuthError, AuthErrorKind, Credential, Error, SecretSlot, TokenPurpose};
+use crate::{
+    AuthError, AuthErrorKind, ClientCertificate, Credential, Error, SecretSlot, TokenPurpose,
+};
 
 /// A login secret, borrowed when supplied directly and owned otherwise.
 pub(crate) enum Secret<'a> {
@@ -18,6 +21,13 @@ pub(crate) enum Secret<'a> {
     Password(Cow<'a, str>),
     /// A static API token or an OAuth 2.0 access token.
     Bearer(Cow<'a, str>),
+    /// An S/MIME certificate of the key store and its private key.
+    ClientCertificate {
+        /// The end-entity certificate and its chain, DER, concatenated.
+        certificates: Vec<u8>,
+        /// PEM (PKCS #8).
+        private_key: String,
+    },
 }
 
 impl Secret<'_> {
@@ -26,6 +36,13 @@ impl Secret<'_> {
         match self {
             Self::Password(password) => Credential::Password(password),
             Self::Bearer(token) => Credential::Bearer(token),
+            Self::ClientCertificate {
+                certificates,
+                private_key,
+            } => Credential::ClientCertificate(ClientCertificate {
+                certificates,
+                private_key,
+            }),
         }
     }
 }
@@ -79,7 +96,38 @@ pub(crate) fn resolve_for<'a>(
             resolve_token(shared, account, provider, purpose)
                 .map(|token| Secret::Bearer(Cow::Owned(token)))
         }
+        Auth::ClientCertificate(key) => {
+            reject_certificate_secret(supplied)?;
+            client_certificate(shared, key)
+        }
     }
+}
+
+/// The certificate and private key of the key store's entry `id`, to present
+/// in a TLS handshake. Only an issued S/MIME certificate whose private part
+/// is held can: the others have no X.509 identity or no way to prove it. A
+/// key protected by a passphrase signs in only while it is unlocked.
+fn client_certificate<'a>(shared: &Shared, id: KeyId) -> Result<Secret<'a>, Error> {
+    let held = shared.lock()?.key(id)?.ok_or(Error::KeyNotFound(id))?;
+    if held.info.scheme != CryptoScheme::Smime || !held.info.secret || held.info.pending {
+        return Err(AuthError::new(
+            AuthErrorKind::Invalid,
+            "a TLS client certificate must be an issued S/MIME certificate whose private key is held",
+        )
+        .into());
+    }
+    let private_key = secret_of(shared, &held.info)?.ok_or_else(|| {
+        let message = if held.info.protected {
+            format!("the key of certificate {id} is locked: unlock it to sign in")
+        } else {
+            format!("the private key of certificate {id} is missing from the secret store")
+        };
+        AuthError::new(AuthErrorKind::Denied, message)
+    })?;
+    Ok(Secret::ClientCertificate {
+        certificates: held.public,
+        private_key,
+    })
 }
 
 /// The secret to keep in the secret store for `auth`, of the `secret` that
@@ -97,6 +145,10 @@ pub(crate) fn kept(auth: Auth, secret: Option<&str>) -> Result<Option<&str>, Err
         }
         Auth::OAuth2(_) => {
             reject_oauth_secret(secret)?;
+            Ok(None)
+        }
+        Auth::ClientCertificate(_) => {
+            reject_certificate_secret(secret)?;
             Ok(None)
         }
     }
@@ -127,17 +179,50 @@ fn reject_oauth_secret(secret: Option<&str>) -> Result<(), Error> {
     Ok(())
 }
 
+fn reject_certificate_secret(secret: Option<&str>) -> Result<(), Error> {
+    if secret.is_some() {
+        return Err(AuthError::new(
+            AuthErrorKind::Invalid,
+            "client certificate sign-in does not accept a supplied secret",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// A server host is one token and its port a real one.
 pub(crate) fn check_endpoint(endpoint: &Endpoint) -> Result<(), Error> {
-    if endpoint.host.is_empty()
-        || endpoint
-            .host
-            .chars()
-            .any(|ch| ch.is_whitespace() || ch.is_control())
-    {
+    check_server(&endpoint.host, endpoint.port)
+}
+
+/// Whether `auth` may be used over `endpoint`: an OAuth 2.0 token never
+/// crosses an unencrypted connection, and a TLS client certificate needs TLS.
+/// A password may, as the person configured the endpoint by hand.
+pub(crate) fn check_transport(auth: Auth, endpoint: &Endpoint) -> Result<(), Error> {
+    if endpoint.security != Security::Plain {
+        return Ok(());
+    }
+    match auth {
+        Auth::OAuth2(_) | Auth::Token => Err(AuthError::new(
+            AuthErrorKind::Invalid,
+            "an access token is never sent over an unencrypted connection",
+        )
+        .into()),
+        Auth::ClientCertificate(_) => Err(AuthError::new(
+            AuthErrorKind::Invalid,
+            "a TLS client certificate needs an encrypted connection",
+        )
+        .into()),
+        Auth::Password => Ok(()),
+    }
+}
+
+/// See [`check_endpoint`].
+pub(crate) fn check_server(host: &str, port: u16) -> Result<(), Error> {
+    if host.is_empty() || host.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
         return Err(Error::InvalidHost);
     }
-    if endpoint.port == 0 {
+    if port == 0 {
         return Err(Error::InvalidPort);
     }
     Ok(())
@@ -150,3 +235,6 @@ pub(crate) fn check_username(username: &str) -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

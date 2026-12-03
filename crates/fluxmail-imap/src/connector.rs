@@ -2,7 +2,7 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 use fluxmail_engine::{Connector, Credential, Login, MailSession, RemoteError};
-use fluxmail_net::{Timeouts, TlsConfig, Transport};
+use fluxmail_net::{ClientIdentity, Network, Timeouts, Transport};
 use fluxmail_proto::{Endpoint, Security};
 
 use crate::error::from_connect;
@@ -10,23 +10,25 @@ use crate::login::{self, Credentials};
 use crate::session::ImapSession;
 use crate::starttls;
 
-/// Opens IMAP sessions over TLS, with certificates verified against the
-/// Mozilla root set and the server's host name.
+/// Opens IMAP sessions: over TLS from the first byte, upgraded with
+/// STARTTLS, or, when the person configured it by hand, unencrypted. The
+/// proxy, the trusted certificate authorities and the pins are those of the
+/// [`Network`] it is given.
 ///
-/// Timeouts: 15 seconds to connect to each address of the server, 30
-/// seconds for any single read or write. Change them with
-/// [`with_timeouts`](Self::with_timeouts).
+/// Timeouts: 10 seconds to resolve the server's name, 15 seconds to connect
+/// to each of its addresses, 30 seconds for any single read or write. Change
+/// the last two with [`with_timeouts`](Self::with_timeouts).
 #[derive(Debug)]
 pub struct ImapConnector {
+    network: Network,
     timeouts: Timeouts,
-    tls: TlsConfig,
 }
 
 impl ImapConnector {
-    pub fn new() -> Self {
+    pub fn new(network: Network) -> Self {
         Self {
+            network,
             timeouts: Timeouts::default(),
-            tls: TlsConfig::default(),
         }
     }
 
@@ -35,43 +37,41 @@ impl ImapConnector {
     /// bytes arrive).
     #[must_use]
     pub fn with_timeouts(mut self, connect: Duration, io: Duration) -> Self {
-        self.timeouts = Timeouts { connect, io };
+        self.timeouts = self.timeouts.with(connect, io);
         self
-    }
-
-    /// A connector that trusts `roots` instead of the web's.
-    #[cfg(test)]
-    pub(crate) fn with_roots(roots: rustls::RootCertStore) -> Self {
-        Self {
-            timeouts: Timeouts::default(),
-            tls: TlsConfig::with_roots(roots),
-        }
     }
 
     fn open(
         &self,
         server: &Endpoint,
         credentials: Credentials<'_>,
+        identity: Option<&ClientIdentity>,
     ) -> Result<ImapSession, RemoteError> {
-        let tcp =
-            fluxmail_net::connect(&server.host, server.port, self.timeouts).map_err(from_connect)?;
+        let tcp = self
+            .network
+            .connect(&server.host, server.port, self.timeouts)
+            .map_err(from_connect)?;
         match server.security {
-            Security::Tls => login::open(self.secure(&server.host, tcp)?, credentials),
+            Security::Plain => login::open(Transport::plain(tcp), credentials),
+            Security::Tls => login::open(self.secure(server, tcp, identity)?, credentials),
             Security::StartTls => {
                 let tcp = starttls::negotiate(tcp)?;
-                login::open_greeted(self.secure(&server.host, tcp)?, credentials)
+                login::open_greeted(self.secure(server, tcp, identity)?, credentials)
             }
         }
     }
 
-    fn secure(&self, host: &str, tcp: TcpStream) -> Result<Transport, RemoteError> {
-        Transport::tls(&self.tls, host, tcp).map_err(from_connect)
-    }
-}
-
-impl Default for ImapConnector {
-    fn default() -> Self {
-        Self::new()
+    fn secure(
+        &self,
+        server: &Endpoint,
+        tcp: TcpStream,
+        identity: Option<&ClientIdentity>,
+    ) -> Result<Transport, RemoteError> {
+        let config = self
+            .network
+            .tls(&server.host, server.port, identity)
+            .map_err(from_connect)?;
+        Transport::tls(&config, &server.host, tcp).map_err(from_connect)
     }
 }
 
@@ -81,12 +81,27 @@ impl Connector for ImapConnector {
         server: &Endpoint,
         login: &Login<'_>,
     ) -> Result<Box<dyn MailSession>, RemoteError> {
-        let credentials = match login.credential {
-            Credential::Password(password) => Credentials::new(login.username, password)?,
-            Credential::Bearer(token) => {
-                Credentials::bearer(login.username, token, &server.host, server.port)?
-            }
+        login
+            .credential
+            .require_encryption(server.security != Security::Plain)?;
+        let (credentials, identity) = match login.credential {
+            Credential::Password(password) => (Credentials::new(login.username, password)?, None),
+            Credential::Bearer(token) => (
+                Credentials::bearer(login.username, token, &server.host, server.port)?,
+                None,
+            ),
+            Credential::ClientCertificate(certificate) => (
+                Credentials::certificate(),
+                Some(
+                    ClientIdentity::from_parts(certificate.certificates, certificate.private_key)
+                        .map_err(from_connect)?,
+                ),
+            ),
         };
-        Ok(Box::new(self.open(server, credentials)?))
+        Ok(Box::new(self.open(
+            server,
+            credentials,
+            identity.as_ref(),
+        )?))
     }
 }

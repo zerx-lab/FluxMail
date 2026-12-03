@@ -2,7 +2,6 @@
 
 use fluxmail_engine::StorageError;
 use fluxmail_proto::{Account, AccountId, Identity, IdentityId, NewAccount, ServerSettings};
-use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
     QueryOrder, Set,
@@ -55,9 +54,8 @@ pub(crate) fn insert_with_identity(
 ) -> Result<(Account, Identity), StorageError> {
     write(db, |txn| {
         let account = insert(txn, new)?;
-        let identity = ensure_default_identity(txn, &account)?.ok_or_else(|| {
-            StorageError::backend(Refused("the initial identity was not stored"))
-        })?;
+        let identity = ensure_default_identity(txn, &account)?
+            .ok_or_else(|| StorageError::backend(Refused("the initial identity was not stored")))?;
         Ok((account, identity))
     })
 }
@@ -104,8 +102,7 @@ fn ensure_default_identity(
         vec![account.id.get().into()],
     )?
     .into_iter()
-    .next()
-    else {
+    .next() else {
         return Ok(None);
     };
     Ok(Some(Identity {
@@ -126,29 +123,21 @@ pub(crate) fn delete(db: &impl ConnectionTrait, id: AccountId) -> Result<bool, S
     Ok(deleted.rows_affected > 0)
 }
 
-pub(crate) fn sync_state(
+pub(crate) fn set_display_name(
     db: &impl ConnectionTrait,
     id: AccountId,
-) -> Result<Option<String>, StorageError> {
-    Ok(account::Entity::find_by_id(id.get())
-        .one(db)
-        .map_err(backend)?
-        .and_then(|row| row.sync_state))
-}
-
-pub(crate) fn set_sync_state(
-    db: &impl ConnectionTrait,
-    id: AccountId,
-    state: Option<&str>,
-) -> Result<bool, StorageError> {
-    let updated = account::Entity::update_many()
+    display_name: &str,
+) -> Result<Option<Account>, StorageError> {
+    account::Entity::update_many()
         .set(account::ActiveModel {
-            sync_state: Set(state.map(str::to_owned)),
+            display_name: Set(display_name.to_owned()),
             ..Default::default()
         })
         .filter(account::Column::Id.eq(id.get()))
-        .filter(Expr::col(account::Column::SyncState).is_not(state))
-        .exec(db)
-        .map_err(backend)?;
-    Ok(updated.rows_affected > 0)
+        .exec_with_returning(db)
+        .map_err(backend)?
+        .into_iter()
+        .next()
+        .map(convert::account)
+        .transpose()
 }

@@ -8,17 +8,17 @@ use std::sync::Mutex;
 
 use fluxmail_engine as engine;
 use fluxmail_engine::{
-    AutocryptPeer, BodyState, DirtyMessage, DsnNotify, DsnRequest, DsnReturn, Engine, EngineOptions,
-    Envelope, MailboxRecord, MailboxStatus, MailboxUpdate, MessageText, NewKey, NewMessage, NewOutbox,
-    OpId, OpKind, OutboxPhase, Relocation, SecretSlot, Secrets, SecretsError, Services, Storage,
-    StorageError, StoredMailbox, SystemClock, ThreadLinks,
+    AutocryptPeer, BodyState, DirtyMessage, DsnNotify, DsnRequest, DsnReturn, Engine,
+    EngineOptions, Envelope, MailboxRecord, MailboxStatus, MailboxUpdate, MessageText, NewKey,
+    NewMessage, NewOutbox, OpId, OpKind, OutboxPhase, Relocation, SecretSlot, Secrets,
+    SecretsError, Services, Storage, StorageError, StoredMailbox, SystemClock, ThreadLinks,
 };
 use fluxmail_proto::{
-    Account, AccountId, Auth, Command, ComposeId, Correspondent, CryptoScheme, EmailAddress,
-    Endpoint, Event, Failure, FailureKind, IdentityFields, IdentityId, ImapSettings, KeyId,
-    KeyOrigin, MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope, NewAccount, OutboxId,
-    OutboxKind, OutboxState, PartId, Query, Response, SearchCriteria, SearchScope, Security,
-    SendUndo, ServerSettings, ThreadId,
+    Account, AccountId, Auth, CertificateInfo, CertificatePin, Command, ComposeId, Correspondent,
+    CryptoScheme, EmailAddress, Endpoint, Event, Failure, FailureKind, IdentityFields, IdentityId,
+    ImapSettings, KeyId, KeyOrigin, MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope,
+    NewAccount, OutboxId, OutboxKind, OutboxState, PartId, Proxy, ProxyKind, Query, Response,
+    SearchCriteria, SearchScope, Security, SendUndo, ServerSettings, ThreadId,
 };
 use fluxmail_store_sqlite::{OpenError, SchemaMode, SqliteStorage};
 use rusqlite::Connection;
@@ -283,7 +283,7 @@ fn a_version_one_database_migrates_keeps_its_accounts_and_leaves_a_backup() {
         .unwrap()
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 9);
 
     // The backup is the database as it was: version 1, the account, no
     // new tables.
@@ -372,7 +372,7 @@ fn unknown_roles_and_securities_surface_as_storage_errors() {
 
     connection
         .execute(
-            "UPDATE accounts SET settings = json_set(settings, '$.data.incoming.security', 'plain')",
+            "UPDATE accounts SET settings = json_set(settings, '$.data.incoming.security', 'opportunistic')",
             [],
         )
         .unwrap();
@@ -1576,6 +1576,8 @@ fn engine_over_sqlite_applies_commands_and_publishes_events() {
             crypto: Box::new(UnusedService),
             unsubscribe_http: Box::new(UnusedService),
             list_verifier: Box::new(UnusedService),
+            mail_auth: Box::new(UnusedService),
+            network: Box::new(UnusedService),
         },
         EngineOptions::default(),
     );
@@ -2034,35 +2036,30 @@ fn remote_id_lookups_answer_batches_larger_than_one_statement() {
 }
 
 #[test]
-fn state_strings_and_the_older_marker_are_kept_and_forgotten() {
-    let (mut storage, account, inbox) = with_inbox();
+fn an_accounts_display_name_changes_without_touching_its_identities() {
+    let (mut storage, account, _inbox) = with_inbox();
+    let identities = storage.identities(Some(account.id)).unwrap();
 
-    assert_eq!(storage.account_sync_state(account.id).unwrap(), None);
+    let updated = storage
+        .set_account_display_name(account.id, "Ada L.")
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(updated.display_name, "Ada L.");
+    assert_eq!(updated.address, account.address);
+    assert_eq!(storage.account(account.id).unwrap().unwrap(), updated);
+    assert_eq!(storage.identities(Some(account.id)).unwrap(), identities);
     assert!(
         storage
-            .set_account_sync_state(account.id, Some("s1"))
+            .set_account_display_name(AccountId::new(99), "Nobody")
             .unwrap()
+            .is_none()
     );
-    assert!(
-        !storage
-            .set_account_sync_state(account.id, Some("s1"))
-            .unwrap()
-    );
-    assert_eq!(
-        storage.account_sync_state(account.id).unwrap().as_deref(),
-        Some("s1")
-    );
-    assert!(storage.set_account_sync_state(account.id, None).unwrap());
-    assert!(!storage.set_account_sync_state(account.id, None).unwrap());
-    assert!(
-        !storage
-            .set_account_sync_state(AccountId::new(99), Some("x"))
-            .unwrap()
-    );
-    assert_eq!(
-        storage.account_sync_state(AccountId::new(99)).unwrap(),
-        None
-    );
+}
+
+#[test]
+fn mailbox_state_strings_and_the_older_marker_are_kept_and_forgotten() {
+    let (mut storage, _account, inbox) = with_inbox();
 
     assert!(storage.set_mailbox_sync_state(inbox, Some("m1")).unwrap());
     assert!(!storage.set_mailbox_sync_state(inbox, Some("m1")).unwrap());
@@ -2689,7 +2686,11 @@ fn queued_operations_keep_their_order_payload_and_failures_across_restarts() {
         assert!(storage.fail_op(first.id, "timed out").unwrap());
         assert!(storage.fail_op(first.id, "refused").unwrap());
         assert!(!storage.fail_op(OpId(9_999), "x").unwrap());
-        assert!(storage.replace_op_payload(first.id, b"move remainder".to_vec()).unwrap());
+        assert!(
+            storage
+                .replace_op_payload(first.id, b"move remainder".to_vec())
+                .unwrap()
+        );
         assert!(!storage.replace_op_payload(OpId(9_999), Vec::new()).unwrap());
     }
 
@@ -3943,6 +3944,91 @@ fn an_account_has_exactly_one_default_identity() {
     );
 }
 
+fn dkim_setup(identity: IdentityId, selector: &str) -> engine::DkimSetup {
+    engine::DkimSetup {
+        identity,
+        domain: "example.com".to_owned(),
+        selector: selector.to_owned(),
+        algorithm: fluxmail_proto::DkimAlgorithm::Ed25519,
+        record: "v=DKIM1; k=ed25519; p=AAAA".to_owned(),
+    }
+}
+
+#[test]
+fn dkim_setups_are_replaced_listed_per_account_and_deleted_with_their_identity() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap();
+    let ada_default = storage
+        .insert_identity(ada.id, &identity_fields("Ada", "ada@example.com", true))
+        .unwrap();
+    let ada_alias = storage
+        .insert_identity(ada.id, &identity_fields("Ada", "ada@example.org", false))
+        .unwrap();
+    let bob_default = storage
+        .insert_identity(bob.id, &identity_fields("Bob", "bob@example.com", true))
+        .unwrap();
+
+    assert_eq!(storage.dkim_setup(ada_default.id).unwrap(), None);
+    assert!(
+        storage
+            .put_dkim_setup(&dkim_setup(ada_alias.id, "one"))
+            .unwrap()
+    );
+    assert!(
+        storage
+            .put_dkim_setup(&dkim_setup(ada_default.id, "one"))
+            .unwrap()
+    );
+    assert!(
+        storage
+            .put_dkim_setup(&dkim_setup(bob_default.id, "one"))
+            .unwrap()
+    );
+    // The selector rotates: a second put replaces the setup.
+    let rotated = engine::DkimSetup {
+        algorithm: fluxmail_proto::DkimAlgorithm::Rsa,
+        ..dkim_setup(ada_default.id, "two")
+    };
+    assert!(storage.put_dkim_setup(&rotated).unwrap());
+    assert_eq!(
+        storage.dkim_setup(ada_default.id).unwrap(),
+        Some(rotated.clone())
+    );
+
+    // An account's setups come by identity id and leave other accounts out.
+    assert_eq!(
+        storage.dkim_setups(ada.id).unwrap(),
+        [rotated, dkim_setup(ada_alias.id, "one")]
+    );
+    assert_eq!(
+        storage.dkim_setups(bob.id).unwrap(),
+        [dkim_setup(bob_default.id, "one")]
+    );
+
+    // A setup for an identity that does not exist is refused, not stored.
+    assert!(
+        !storage
+            .put_dkim_setup(&dkim_setup(IdentityId::new(999), "one"))
+            .unwrap()
+    );
+
+    assert!(storage.delete_dkim_setup(ada_alias.id).unwrap());
+    assert!(!storage.delete_dkim_setup(ada_alias.id).unwrap());
+
+    // Deleting the identity deletes its setup with it.
+    assert!(storage.delete_identity(ada_default.id).unwrap());
+    assert_eq!(storage.dkim_setup(ada_default.id).unwrap(), None);
+    assert_eq!(
+        storage.dkim_setups(bob.id).unwrap(),
+        [dkim_setup(bob_default.id, "one")]
+    );
+}
+
 #[test]
 fn updating_identities_keeps_one_default_and_deleting_promotes_the_oldest() {
     let mut storage = SqliteStorage::open_in_memory().unwrap();
@@ -4220,9 +4306,14 @@ fn outbox_acceptance_and_receipt_origin_survive_reopening() {
                 ..queued(account.id, 1, "receipt", 0)
             })
             .unwrap()
-            .item.id;
+            .item
+            .id;
         storage
-            .set_outbox_progress(id, Some(&OutboxState::Working), Some(&engine::OutboxPhase::Submitting))
+            .set_outbox_progress(
+                id,
+                Some(&OutboxState::Working),
+                Some(&engine::OutboxPhase::Submitting),
+            )
             .unwrap();
         storage
             .set_outbox_progress(id, None, Some(&engine::OutboxPhase::Submitted))
@@ -4310,7 +4401,9 @@ fn outbox_reopens_rows_written_before_undo_send() {
         let account = storage
             .insert_account(&new_account("Ada", "ada@example.com"))
             .unwrap();
-        let ready = storage.enqueue_outbox(queued(account.id, 1, "Ready", 10)).unwrap();
+        let ready = storage
+            .enqueue_outbox(queued(account.id, 1, "Ready", 10))
+            .unwrap();
         let submitted = storage
             .enqueue_outbox(queued(account.id, 2, "Submitted", 11))
             .unwrap();
@@ -4352,6 +4445,8 @@ fn new_key(scheme: CryptoScheme, fingerprint: &str, addresses: &[&str]) -> NewKe
         created: 1_000,
         expires: Some(9_000),
         origin: KeyOrigin::Imported,
+        protected: false,
+        pending: false,
         public: vec![1, 2, 3],
     }
 }
@@ -4528,6 +4623,72 @@ fn putting_a_key_again_updates_it_in_place() {
     );
 }
 
+#[test]
+fn replacing_a_pending_key_pair_with_its_certificate_keeps_its_id_and_flags() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let pending = storage
+        .put_key(NewKey {
+            secret: true,
+            account: Some(ada.id),
+            origin: KeyOrigin::Generated,
+            protected: true,
+            pending: true,
+            public: vec![1],
+            ..new_key(CryptoScheme::Smime, "5151", &[])
+        })
+        .unwrap();
+    assert!(pending.info.pending && pending.info.protected);
+    let other = storage
+        .put_key(new_key(CryptoScheme::Smime, "7777", &["bob@example.com"]))
+        .unwrap();
+
+    let issued = storage
+        .replace_key(
+            pending.info.id,
+            NewKey {
+                secret: true,
+                account: Some(ada.id),
+                origin: KeyOrigin::Generated,
+                protected: true,
+                pending: false,
+                public: vec![2, 2],
+                ..new_key(CryptoScheme::Smime, "c3c3", &["ada@example.com"])
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(issued.info.id, pending.info.id);
+    assert_eq!(issued.info.fingerprint, "C3C3");
+    assert_eq!(issued.info.addresses, ["ada@example.com"]);
+    assert!(issued.info.protected && !issued.info.pending);
+    assert_eq!(storage.key(pending.info.id).unwrap(), Some(issued));
+    assert_eq!(storage.keys().unwrap().len(), 2);
+    assert!(
+        storage
+            .key_by_fingerprint(CryptoScheme::Smime, "5151")
+            .unwrap()
+            .is_none()
+    );
+
+    // Another key of the scheme already has that fingerprint.
+    let taken = storage.replace_key(
+        pending.info.id,
+        new_key(CryptoScheme::Smime, "7777", &["ada@example.com"]),
+    );
+    assert!(matches!(taken, Err(StorageError::Duplicate)));
+    assert_eq!(storage.key(other.info.id).unwrap(), Some(other));
+    // No key has that id.
+    assert_eq!(
+        storage
+            .replace_key(KeyId::new(99), new_key(CryptoScheme::Smime, "9999", &[]))
+            .unwrap(),
+        None
+    );
+}
+
 fn peer(account: AccountId, address: &str, key: Option<KeyId>, seen: i64) -> AutocryptPeer {
     AutocryptPeer {
         account,
@@ -4680,4 +4841,162 @@ fn deleting_an_account_deletes_its_identities_outbox_operations_peers_and_secret
             .unwrap()
             .is_some()
     );
+}
+
+fn authority(name: &str, sha256: &str) -> engine::Authority {
+    engine::Authority {
+        der: name.as_bytes().to_vec(),
+        info: CertificateInfo {
+            sha256: sha256.to_owned(),
+            subject: format!("CN={name}"),
+            issuer: "CN=Root".to_owned(),
+            not_before: 1_000,
+            not_after: 2_000,
+            names: vec![format!("{name}.example.com")],
+        },
+    }
+}
+
+fn pin(host: &str, port: u16, sha256: &str) -> CertificatePin {
+    CertificatePin {
+        host: host.to_owned(),
+        port,
+        sha256: sha256.to_owned(),
+    }
+}
+
+#[test]
+fn a_new_database_has_no_proxy_authorities_or_pins() {
+    let storage = SqliteStorage::open_in_memory().unwrap();
+
+    assert_eq!(storage.network().unwrap(), engine::StoredNetwork::default());
+}
+
+#[test]
+fn the_proxy_is_replaced_in_place_and_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let socks = Proxy {
+        kind: ProxyKind::Socks5,
+        host: "proxy.example.com".to_owned(),
+        port: 1080,
+        username: Some("ada".to_owned()),
+    };
+    let tunnel = Proxy {
+        kind: ProxyKind::HttpConnect,
+        host: "10.0.0.2".to_owned(),
+        port: 8080,
+        username: None,
+    };
+    {
+        let mut storage = SqliteStorage::open(&path).unwrap();
+        storage.set_proxy(Some(&socks)).unwrap();
+        assert_eq!(storage.network().unwrap().proxy, Some(socks.clone()));
+        storage.set_proxy(Some(&tunnel)).unwrap();
+    }
+
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    assert_eq!(storage.network().unwrap().proxy, Some(tunnel));
+
+    // Removing it twice is not an error: there is nothing left to remove.
+    storage.set_proxy(None).unwrap();
+    storage.set_proxy(None).unwrap();
+    assert_eq!(storage.network().unwrap().proxy, None);
+    storage.set_proxy(Some(&socks)).unwrap();
+    assert_eq!(storage.network().unwrap().proxy, Some(socks));
+}
+
+#[test]
+fn authorities_keep_the_order_they_were_added_in_and_are_updated_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let first_digest = "AA".repeat(32);
+    let second_digest = "BB".repeat(32);
+    {
+        let mut storage = SqliteStorage::open(&path).unwrap();
+        storage
+            .put_authority(&authority("first", &first_digest))
+            .unwrap();
+        storage
+            .put_authority(&authority("second", &second_digest))
+            .unwrap();
+        // The same fingerprint (in any case) is the same authority: its
+        // details are replaced and its place stays.
+        let mut again = authority("first again", &first_digest.to_lowercase());
+        again.info.not_after = 3_000;
+        storage.put_authority(&again).unwrap();
+    }
+
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let held = storage.network().unwrap().authorities;
+    assert_eq!(held.len(), 2);
+    assert_eq!(held[0].der, b"first again");
+    assert_eq!(held[0].info.sha256, first_digest);
+    assert_eq!(held[0].info.subject, "CN=first again");
+    assert_eq!(held[0].info.not_after, 3_000);
+    assert_eq!(held[0].info.names, ["first again.example.com"]);
+    assert_eq!(held[1], authority("second", &second_digest));
+
+    assert!(
+        storage
+            .delete_authority(&first_digest.to_lowercase())
+            .unwrap()
+    );
+    assert!(!storage.delete_authority(&first_digest).unwrap());
+    assert_eq!(
+        storage.network().unwrap().authorities,
+        [authority("second", &second_digest)]
+    );
+}
+
+#[test]
+fn pins_are_per_host_and_port_and_a_second_pin_replaces_the_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let old = "11".repeat(32);
+    let new = "22".repeat(32);
+    {
+        let mut storage = SqliteStorage::open(&path).unwrap();
+        storage
+            .put_pin(&pin("mail.example.com", 993, &old))
+            .unwrap();
+        storage
+            .put_pin(&pin("mail.example.com", 465, &old))
+            .unwrap();
+        storage
+            .put_pin(&pin("mail.example.com", 993, &new.to_lowercase()))
+            .unwrap();
+    }
+
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    assert_eq!(
+        storage.network().unwrap().pins,
+        [
+            pin("mail.example.com", 993, &new),
+            pin("mail.example.com", 465, &old),
+        ]
+    );
+
+    assert!(storage.delete_pin("mail.example.com", 993).unwrap());
+    assert!(!storage.delete_pin("mail.example.com", 993).unwrap());
+    assert!(!storage.delete_pin("other.example.com", 465).unwrap());
+    assert_eq!(
+        storage.network().unwrap().pins,
+        [pin("mail.example.com", 465, &old)]
+    );
+}
+
+#[test]
+fn network_settings_survive_deleting_every_account() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    storage
+        .put_pin(&pin("mail.example.com", 993, &"33".repeat(32)))
+        .unwrap();
+
+    assert!(storage.delete_account(ada.id).unwrap());
+
+    assert_eq!(storage.network().unwrap().pins.len(), 1);
 }

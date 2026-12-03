@@ -26,24 +26,31 @@ impl Round<'_, '_, '_> {
             if self.pause() {
                 return Ok(ControlFlow::Break(()));
             }
+            if entry.discarded {
+                if self.revert(&op, &mut cancelled)?.is_break() {
+                    return Ok(ControlFlow::Break(()));
+                }
+                ops::finish(&mut self.ctx.lock()?, &entry)?;
+                continue;
+            }
             match self.carry_out(&entry, &mut op) {
                 Ok(ControlFlow::Continue(())) => {
                     // A copy operation can retain uncertain items for the
                     // user while the rest of the queue moves on.
                     if !matches!(op, Op::Copy { items, .. } if !items.is_empty()) {
-                        self.ctx.lock()?.finish_op(entry.id)?;
+                        ops::finish(&mut self.ctx.lock()?, &entry)?;
                     }
                 }
                 Ok(ControlFlow::Break(())) => return Ok(ControlFlow::Break(())),
-                Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Protocol => {
+                Err(Error::Remote(error)) if error.is_refusal() => {
                     if self.revert(&op, &mut cancelled)?.is_break() {
                         return Ok(ControlFlow::Break(()));
                     }
-                    self.ctx.lock()?.finish_op(entry.id)?;
+                    ops::finish(&mut self.ctx.lock()?, &entry)?;
                     self.refusal.get_or_insert(error);
                 }
                 Err(error) => {
-                    self.ctx.lock()?.fail_op(entry.id, &error.to_string())?;
+                    ops::fail(&mut self.ctx.lock()?, &entry, &error.to_string())?;
                     return Err(error);
                 }
             }
@@ -68,7 +75,7 @@ impl Round<'_, '_, '_> {
                     match self.replay_move(item, *to, add_keywords, remove_keywords) {
                         Ok(ControlFlow::Break(())) => return Ok(ControlFlow::Break(())),
                         Ok(ControlFlow::Continue(())) => {}
-                        Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Protocol => {
+                        Err(Error::Remote(error)) if error.is_refusal() => {
                             self.restore_moves(
                                 slice::from_ref(item),
                                 *to,
@@ -86,7 +93,7 @@ impl Round<'_, '_, '_> {
                     if let Some(id) = &item.remote_id {
                         match self.driver.session.destroy(slice::from_ref(id)) {
                             Ok(()) => self.remove_aliases(slice::from_ref(id))?,
-                            Err(error) if error.kind == RemoteErrorKind::Protocol => {
+                            Err(error) if error.is_refusal() => {
                                 if self.pause() {
                                     return Ok(ControlFlow::Break(()));
                                 }
@@ -334,7 +341,7 @@ impl Round<'_, '_, '_> {
                     let remote = item.origin.remote_id.clone();
                     match self.send_copy(entry, op, index, copy, to, remote) {
                         Ok(()) => {}
-                        Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Protocol => {
+                        Err(Error::Remote(error)) if error.is_refusal() => {
                             self.discard(copy, to)?;
                             self.refusal.get_or_insert(error);
                         }
@@ -631,7 +638,7 @@ impl Round<'_, '_, '_> {
         let raw = match self.driver.session.fetch_raw(remote) {
             Ok(Some(raw)) => raw,
             Ok(None) => return Ok(()),
-            Err(error) if error.kind == RemoteErrorKind::Protocol => {
+            Err(error) if error.is_refusal() => {
                 self.ctx
                     .lock()?
                     .set_mailbox_sync_state(item.mailbox, None)?;

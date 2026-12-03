@@ -1,6 +1,6 @@
 use std::error::Error as StdError;
 
-use fluxmail_proto::{AccountId, KeyId};
+use fluxmail_proto::{AccountId, IdentityId, KeyId};
 
 /// One secret the engine keeps in a [`Secrets`] store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -11,6 +11,10 @@ pub enum SecretSlot {
     OAuthRefresh(AccountId),
     /// The secret part of a key or certificate the engine holds.
     PrivateKey(KeyId),
+    /// The DKIM signing key of an identity, as a PKCS #8 PEM.
+    DkimKey(IdentityId),
+    /// The password of the proxy connections go through.
+    ProxyPassword,
 }
 
 /// Where the engine keeps secrets, apart from [`Storage`](crate::Storage):

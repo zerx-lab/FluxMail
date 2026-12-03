@@ -1,7 +1,7 @@
 //! OAuth grants, browser callbacks and per-resource access tokens.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -10,8 +10,8 @@ use fluxmail_proto::{AccountId, Auth, Event, OAuthProvider, ServerSettings};
 use super::Engine;
 use crate::shared::Shared;
 use crate::{
-    AuthError, AuthErrorKind, Error, Grant, Interrupt, PendingGrant, SecretSlot, Token,
-    TokenPurpose,
+    AuthError, AuthErrorKind, DevicePoll, Error, Grant, Interrupt, PendingDevice, PendingGrant,
+    SecretSlot, Token, TokenPurpose,
 };
 
 const BROWSER_TIMEOUT: Duration = Duration::from_secs(300);
@@ -30,8 +30,61 @@ struct AccessTokens {
 }
 
 struct Attempt {
-    manual: mpsc::Sender<Callback>,
+    /// Where [`Command::CompleteAuthorization`](fluxmail_proto::Command::CompleteAuthorization)
+    /// sends the redirect; only a browser sign-in takes one.
+    manual: Option<mpsc::Sender<Callback>>,
     stop: Arc<dyn Interrupt>,
+}
+
+/// A sign-in its authorizer has begun, before the engine's thread runs it.
+enum Flow {
+    Browser(Box<dyn PendingGrant>),
+    Device(Box<dyn PendingDevice>),
+}
+
+/// What a sign-in's thread waits on.
+enum Waiting {
+    Browser(Box<dyn PendingGrant>, mpsc::Receiver<Callback>),
+    Device(Box<dyn PendingDevice>, Arc<DeviceStop>),
+}
+
+impl Waiting {
+    /// Blocks until the sign-in ends; a browser sign-in finished by
+    /// [`Command::CompleteAuthorization`](fluxmail_proto::Command::CompleteAuthorization)
+    /// also names whom to answer.
+    fn run(self) -> (Result<Grant, AuthError>, Option<CallbackReply>) {
+        match self {
+            Self::Browser(grant, incoming) => await_browser(grant, &incoming),
+            Self::Device(device, stop) => (await_device(device, &stop), None),
+        }
+    }
+}
+
+/// Ends a device sign-in's polling and wakes its thread out of the pause
+/// between two polls.
+#[derive(Default)]
+struct DeviceStop {
+    stopped: Mutex<bool>,
+    woken: Condvar,
+}
+
+impl Interrupt for DeviceStop {
+    fn interrupt(&self) {
+        *self.stopped.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.woken.notify_all();
+    }
+}
+
+impl DeviceStop {
+    /// Waits up to `pause` for the stop; `true` when it came.
+    fn sleep(&self, pause: Duration) -> bool {
+        let stopped = self.stopped.lock().unwrap_or_else(PoisonError::into_inner);
+        let (stopped, _timeout) = self
+            .woken
+            .wait_timeout_while(stopped, pause, |stopped| !*stopped)
+            .unwrap_or_else(PoisonError::into_inner);
+        *stopped
+    }
 }
 
 type CallbackReply = mpsc::Sender<Result<(), Error>>;
@@ -65,6 +118,36 @@ impl Engine {
         account: AccountId,
         provider: OAuthProvider,
     ) -> Result<(), Error> {
+        let (address, purpose) = self.sign_in_target(account, provider)?;
+        let begin = self
+            .shared
+            .authorizer
+            .begin(provider, purpose, Some(address.as_str()))
+            .map(Flow::Browser);
+        self.sign_in(account, provider, purpose, begin)
+    }
+
+    /// [`Command::AuthorizeWithDeviceCode`](fluxmail_proto::Command::AuthorizeWithDeviceCode).
+    pub(super) fn authorize_with_device_code(
+        &self,
+        account: AccountId,
+        provider: OAuthProvider,
+    ) -> Result<(), Error> {
+        let (_, purpose) = self.sign_in_target(account, provider)?;
+        let begin = self
+            .shared
+            .authorizer
+            .begin_device(provider, purpose)
+            .map(Flow::Device);
+        self.sign_in(account, provider, purpose, begin)
+    }
+
+    /// The account's address and what its new access tokens are for.
+    fn sign_in_target(
+        &self,
+        account: AccountId,
+        provider: OAuthProvider,
+    ) -> Result<(String, TokenPurpose), Error> {
         let row = self
             .shared
             .lock()?
@@ -74,10 +157,19 @@ impl Engine {
             (OAuthProvider::Microsoft, None | Some(ServerSettings::Graph)) => TokenPurpose::Graph,
             _ => TokenPurpose::Mail,
         };
-        let begin = self
-            .shared
-            .authorizer
-            .begin(provider, purpose, Some(row.address.as_str()));
+        Ok((row.address.as_str().to_owned(), purpose))
+    }
+
+    /// Runs a sign-in `begin` started (without the storage lock, as it may
+    /// reach the network) on a thread of its own, and announces it. The
+    /// result is an event either way.
+    fn sign_in(
+        &self,
+        account: AccountId,
+        provider: OAuthProvider,
+        purpose: TokenPurpose,
+        begin: Result<Flow, AuthError>,
+    ) -> Result<(), Error> {
         let tokens = self.shared.oauth_state.tokens(account)?;
         let _serial = tokens.lock().map_err(|_| Error::Poisoned)?;
         let mut pending = self
@@ -90,24 +182,19 @@ impl Engine {
         if storage.account(account)?.is_none() {
             return Err(Error::AccountNotFound(account));
         }
-        let grant = match begin {
-            Ok(grant) => grant,
+        let flow = match begin {
+            Ok(flow) => flow,
             Err(error) => {
                 return authorization_result(&storage, account, provider, Err(error.into()));
             }
         };
-        let url = grant.url().to_owned();
-        let (manual, incoming) = mpsc::channel();
-        let attempt = Arc::new(Attempt {
-            manual,
-            stop: grant.interrupter(),
-        });
+        let (announcement, attempt, waiting) = start(flow, account, provider);
         let shared = Arc::downgrade(&self.shared);
         let worker_attempt = Arc::clone(&attempt);
         let spawned = thread::Builder::new()
             .name(format!("fluxmail-authorize-{account}"))
             .spawn(move || {
-                let (result, reply) = await_browser(grant, &incoming);
+                let (result, reply) = waiting.run();
                 let result = finish(&shared, account, provider, purpose, &worker_attempt, result);
                 if let Some(reply) = reply {
                     reply.send(result).ok();
@@ -123,11 +210,7 @@ impl Engine {
         if let Some(previous) = pending.insert(account, attempt) {
             previous.stop.interrupt();
         }
-        storage.publish(Event::AuthorizationRequested {
-            account,
-            provider,
-            url,
-        });
+        storage.publish(announcement);
         Ok(())
     }
 
@@ -146,8 +229,13 @@ impl Engine {
                 .lock()
                 .map_err(|_| Error::Poisoned)?;
             let attempt = pending.get(&account).ok_or_else(|| no_attempt(account))?;
-            attempt
-                .manual
+            let manual = attempt.manual.as_ref().ok_or_else(|| {
+                AuthError::new(
+                    AuthErrorKind::Invalid,
+                    format!("account {account} is signing in with a device code, not a redirect"),
+                )
+            })?;
+            manual
                 .send(Callback {
                     url: redirect_url,
                     reply,
@@ -155,6 +243,46 @@ impl Engine {
                 .map_err(|_| no_attempt(account))?;
         }
         result.recv().map_err(|_| no_attempt(account))?
+    }
+}
+
+/// What the client is told about `flow`, the record of it, and what its
+/// thread waits on.
+fn start(
+    flow: Flow,
+    account: AccountId,
+    provider: OAuthProvider,
+) -> (Event, Arc<Attempt>, Waiting) {
+    match flow {
+        Flow::Browser(grant) => {
+            let announcement = Event::AuthorizationRequested {
+                account,
+                provider,
+                url: grant.url().to_owned(),
+            };
+            let (manual, incoming) = mpsc::channel();
+            let attempt = Arc::new(Attempt {
+                manual: Some(manual),
+                stop: grant.interrupter(),
+            });
+            (announcement, attempt, Waiting::Browser(grant, incoming))
+        }
+        Flow::Device(device) => {
+            let code = device.code();
+            let announcement = Event::DeviceCodeIssued {
+                account,
+                provider,
+                user_code: code.user_code.clone(),
+                verification_uri: code.verification_uri.clone(),
+                expires_at: code.expires_at,
+            };
+            let stop = Arc::new(DeviceStop::default());
+            let attempt = Arc::new(Attempt {
+                manual: None,
+                stop: Arc::<DeviceStop>::clone(&stop),
+            });
+            (announcement, attempt, Waiting::Device(device, stop))
+        }
     }
 }
 
@@ -174,6 +302,24 @@ fn await_browser(
             || !matches!(&result, Err(error) if error.kind == AuthErrorKind::TimedOut)
         {
             return (result, None);
+        }
+    }
+}
+
+/// Polls as the provider asks until the person approves, the code expires
+/// (the poll fails) or `stop` comes.
+fn await_device(mut device: Box<dyn PendingDevice>, stop: &DeviceStop) -> Result<Grant, AuthError> {
+    let mut pause = device.code().interval;
+    loop {
+        if stop.sleep(pause) {
+            return Err(AuthError::new(
+                AuthErrorKind::Denied,
+                "the sign-in was cancelled",
+            ));
+        }
+        match device.poll()? {
+            DevicePoll::Approved(grant) => return Ok(grant),
+            DevicePoll::Pending { retry_after } => pause = retry_after,
         }
     }
 }
@@ -332,6 +478,46 @@ fn provider_name(provider: OAuthProvider) -> &'static str {
         OAuthProvider::Google => "google",
         OAuthProvider::Microsoft => "microsoft",
         OAuthProvider::Yahoo => "yahoo",
+        OAuthProvider::Aol => "aol",
+        OAuthProvider::Yandex => "yandex",
+        OAuthProvider::Fastmail => "fastmail",
+    }
+}
+
+/// The provider a stored grant names: the inverse of [`provider_name`], which
+/// spells the same snake_case names the settings are serialized with.
+fn provider_of(name: &str) -> Option<OAuthProvider> {
+    use serde::Deserialize as _;
+    use serde::de::{IntoDeserializer, value::Error};
+    OAuthProvider::deserialize(IntoDeserializer::<Error>::into_deserializer(name)).ok()
+}
+
+/// Tells the provider to drop the grant kept for `account`, before the engine
+/// forgets it. Best effort: whatever goes wrong is logged, never returned,
+/// because a removed account must not stay behind for want of the network.
+/// Callers hold no storage lock: the provider may take its time.
+pub(super) fn revoke_grant(shared: &Shared, account: AccountId) {
+    let saved = match shared.secrets.get(SecretSlot::OAuthRefresh(account)) {
+        Ok(Some(saved)) => saved,
+        Ok(None) => return,
+        Err(error) => {
+            log::warn!("cannot look up the OAuth grant of removed account {account}: {error}");
+            return;
+        }
+    };
+    let Some((provider, refresh)) = saved
+        .split_once('\n')
+        .and_then(|(name, refresh)| Some((provider_of(name)?, refresh)))
+        .filter(|(_, refresh)| !refresh.is_empty())
+    else {
+        log::warn!("the OAuth grant of removed account {account} is not in a known format");
+        return;
+    };
+    if let Err(error) = shared.authorizer.revoke(provider, refresh) {
+        log::warn!(
+            "cannot revoke the {} grant of removed account {account}: {error}",
+            provider_name(provider)
+        );
     }
 }
 

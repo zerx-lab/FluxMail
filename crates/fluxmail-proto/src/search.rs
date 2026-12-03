@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{AccountId, MailboxId, MessageSummary, ThreadId};
+use crate::{AccountId, Failure, MailboxId, MessageSummary, ThreadId};
 
 /// Where a search looks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -44,6 +44,28 @@ pub struct Search {
     pub remote: bool,
     /// At most this many results, newest first.
     pub limit: u32,
+}
+
+/// What asking the servers of a [`Search`] came to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum RemoteSearch {
+    /// The search did not ask the servers ([`Search::remote`] is `false`).
+    NotRequested,
+    /// Every server asked answered; the messages include what they found.
+    Complete,
+    /// A server could not answer (offline, slow, refusing): the messages
+    /// hold what is stored here and what the other servers found. The
+    /// failure is the first one; the search can be repeated once it clears.
+    Failed(Failure),
+}
+
+/// The answer to [`Query::Search`](crate::Query::Search).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchResult {
+    /// The matches, newest first, at most [`Search::limit`].
+    pub messages: Vec<MessageSummary>,
+    pub remote: RemoteSearch,
 }
 
 /// A conversation as a list shows it.

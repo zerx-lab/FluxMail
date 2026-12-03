@@ -4,7 +4,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use fluxmail_proto::{AccountId, Event, MailboxId, MailboxRole, MessageId, MessageSummary};
+use fluxmail_proto::{
+    AccountId, Event, MailboxId, MailboxRole, MessageId, MessageSummary, ServerSettings,
+};
 
 use crate::driver::{self, Placement};
 use crate::ops::Origin;
@@ -55,14 +57,21 @@ pub(super) fn by_mailbox(origins: Vec<Origin>) -> BTreeMap<MailboxId, Vec<Origin
     groups
 }
 
-/// How the account's server takes changes of where a message lives.
-pub(super) fn placement_of(storage: &dyn Storage, account: AccountId) -> Result<Placement, Error> {
-    let settings = storage
+/// The account's server settings.
+pub(super) fn account_settings(
+    storage: &dyn Storage,
+    account: AccountId,
+) -> Result<ServerSettings, Error> {
+    storage
         .account(account)?
         .ok_or(Error::AccountNotFound(account))?
         .settings
-        .ok_or(Error::AccountNotConfigured(account))?;
-    Ok(driver::placement(&settings))
+        .ok_or(Error::AccountNotConfigured(account))
+}
+
+/// How the account's server takes changes of where a message lives.
+pub(super) fn placement_of(storage: &dyn Storage, account: AccountId) -> Result<Placement, Error> {
+    Ok(driver::placement(&account_settings(storage, account)?))
 }
 
 /// The account's mailbox for `role`, as the server marks it.

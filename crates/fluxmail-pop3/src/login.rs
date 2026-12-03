@@ -28,26 +28,38 @@ pub(crate) fn capabilities(conn: &mut Conn) -> Result<Option<Capabilities>, Remo
     }
 }
 
-/// Signs in by `method`. `timestamp` is the greeting's, for `APOP`.
+/// Signs in by `method`. `timestamp` is the greeting's, for `APOP`; `nonce`
+/// is where a SCRAM client nonce comes from.
 pub(crate) fn authenticate(
     conn: &mut Conn,
     method: Method,
     login: &Login<'_>,
     server: &Endpoint,
     timestamp: Option<&str>,
+    nonce: sasl::Nonce<'_>,
 ) -> Result<(), RemoteError> {
-    let (Credential::Password(secret) | Credential::Bearer(secret)) = login.credential;
+    let secret = match login.credential {
+        Credential::Password(secret) | Credential::Bearer(secret) => secret,
+        // `EXTERNAL` sends no secret: the handshake presented it.
+        Credential::ClientCertificate(_) => "",
+    };
     let user = login.username;
     match method {
-        Method::Plain => sasl_exchange(conn, "PLAIN", &sasl::plain("", user, secret), b""),
-        Method::XOAuth2 => sasl_exchange(conn, "XOAUTH2", &sasl::xoauth2(user, secret), b""),
-        // RFC 7628: after an error challenge the client sends a single 0x01.
+        Method::Password(mechanism) => {
+            let exchange =
+                sasl::Client::password(mechanism, user, secret, conn.channel_binding(), nonce)?;
+            sasl_exchange(conn, mechanism.name(), exchange, false)
+        }
+        Method::XOAuth2 => {
+            sasl_exchange(conn, "XOAUTH2", sasl::Client::xoauth2(user, secret)?, true)
+        }
         Method::OAuthBearer => sasl_exchange(
             conn,
             "OAUTHBEARER",
-            &sasl::oauthbearer(user, &server.host, server.port, secret),
-            b"\x01",
+            sasl::Client::oauthbearer(user, &server.host, server.port, secret)?,
+            true,
         ),
+        Method::External => sasl_exchange(conn, "EXTERNAL", sasl::Client::external("")?, false),
         Method::UserPass => {
             line_safe(user)?;
             line_safe(secret)?;
@@ -72,52 +84,60 @@ pub(crate) fn authenticate(
     }
 }
 
-/// `AUTH mechanism` (RFC 5034), the response sent after the server's empty
-/// challenge: servers differ on taking it with the command, and this works
-/// with all of them. A server that answers with a second challenge is
-/// explaining a failure (XOAUTH2, OAUTHBEARER); `abort` acknowledges it so
-/// that the server goes on to say `-ERR`.
+/// The most challenges a server may send in one exchange: SCRAM needs three.
+const MAX_ROUNDS: usize = 8;
+
+/// `AUTH mechanism` (RFC 5034) running the SASL exchange `exchange`. The
+/// command goes without an initial response, which every server takes: the
+/// server's empty challenge is answered with the client's first message
+/// (see [`sasl::Client::starts_with_client`]), and each further challenge
+/// (SCRAM's, `CRAM-MD5`'s, SCRAM's closing proof) is answered in turn.
+///
+/// For the OAuth mechanisms (`explains_errors`) a challenge after the first
+/// response is the server explaining a failure (XOAUTH2, OAUTHBEARER); the
+/// exchange acknowledges it so that the server goes on to say `-ERR`, and
+/// the explanation joins the error.
 fn sasl_exchange(
     conn: &mut Conn,
     mechanism: &str,
-    response: &[u8],
-    abort: &[u8],
+    mut exchange: sasl::Client,
+    explains_errors: bool,
 ) -> Result<(), RemoteError> {
     conn.send(&format!("AUTH {mechanism}"))?;
-    match conn.reply()? {
-        Reply::Continue(_) => {}
-        Reply::Err(text) => return Err(from_err(&text, true)),
-        Reply::Ok(_) => {
-            return Err(conn.violation("the server signed in without waiting for a response"));
-        }
-    }
-    conn.send(&BASE64.encode(response))?;
-    match conn.reply()? {
-        Reply::Ok(_) => Ok(()),
-        Reply::Err(text) => Err(from_err(&text, true)),
-        Reply::Continue(challenge) => {
-            conn.send(&BASE64.encode(abort))?;
-            match conn.reply()? {
-                Reply::Err(text) => {
-                    let mut error = from_err(&text, true);
-                    error.message = format!("{} ({})", error.message, explanation(&challenge));
-                    Err(error)
+    let mut explanation = None;
+    for round in 0..MAX_ROUNDS {
+        match conn.reply()? {
+            Reply::Continue(challenge) => {
+                let challenge = BASE64
+                    .decode(challenge.trim())
+                    .map_err(|_| conn.violation("the server's SASL challenge is not base64"))?;
+                if explains_errors && round > 0 {
+                    explanation = Some(describe(&challenge));
                 }
-                Reply::Ok(_) | Reply::Continue(_) => {
-                    Err(conn.violation("the server went on after a failed sign-in"))
+                let response = exchange.respond(&challenge)?;
+                conn.send(&BASE64.encode(response))?;
+            }
+            Reply::Ok(_) if round == 0 => {
+                return Err(conn.violation("the server signed in without waiting for a response"));
+            }
+            // A server that says `+OK` without having proved that it knows
+            // the password (SCRAM) is not the account's server.
+            Reply::Ok(_) => return exchange.finish().map_err(RemoteError::from),
+            Reply::Err(text) => {
+                let mut error = from_err(&text, true);
+                if let Some(explanation) = explanation {
+                    error.message = format!("{} ({explanation})", error.message);
                 }
+                return Err(error);
             }
         }
     }
+    Err(conn.violation("the server went on and on with its challenges"))
 }
 
-/// The error challenge of an OAuth mechanism: a base64 JSON text.
-fn explanation(challenge: &str) -> String {
-    BASE64
-        .decode(challenge)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .unwrap_or_else(|| challenge.to_owned())
+/// The error challenge of an OAuth mechanism: a JSON text.
+fn describe(challenge: &[u8]) -> String {
+    String::from_utf8_lossy(challenge).into_owned()
 }
 
 /// A name or secret with a line break would end the command early and let

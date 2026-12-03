@@ -18,9 +18,12 @@
 
 use std::collections::HashSet;
 
-use fluxmail_proto::{AccountId, MailboxId, MessageId};
+use fluxmail_proto::{
+    AccountId, Event, MailboxId, MessageId, OperationId, OperationKind, PendingOperation,
+};
 use serde::{Deserialize, Serialize};
 
+use crate::shared::Locked;
 use crate::{Error, MessageLocation, OpId, OpKind, QueuedOp, Storage, StorageError, Uid};
 
 /// Where a message was on its server when a change to it was queued, and
@@ -161,15 +164,68 @@ impl Op {
         }
     }
 
-    /// Appends the operation to the account's queue.
+    /// Appends the operation to the account's queue and tells subscribers.
     pub(crate) fn enqueue(
         &self,
-        storage: &mut dyn Storage,
+        storage: &mut Locked<'_>,
         account: AccountId,
         now: i64,
     ) -> Result<QueuedOp, Error> {
         let payload = serde_json::to_vec(self).map_err(StorageError::backend)?;
-        Ok(storage.enqueue_op(account, self.kind(), payload, now)?)
+        let queued = storage.enqueue_op(account, self.kind(), payload, now)?;
+        announce(storage, account);
+        Ok(queued)
+    }
+
+    /// What `queued`, which holds this operation, shows of it to people.
+    fn describe(
+        &self,
+        queued: &QueuedOp,
+        storage: &dyn Storage,
+    ) -> Result<PendingOperation, Error> {
+        let (kind, messages, mailbox) = match self {
+            Self::Move { items, to, .. } => (
+                OperationKind::MoveMessages,
+                items.iter().map(|origin| origin.id).collect(),
+                Some(*to),
+            ),
+            Self::Copy { items, to } => (
+                OperationKind::CopyMessages,
+                items.iter().map(|copied| copied.origin.id).collect(),
+                Some(*to),
+            ),
+            Self::Delete { items } => (
+                OperationKind::DeleteMessages,
+                items.iter().map(|origin| origin.id).collect(),
+                None,
+            ),
+            Self::Expunge { mailbox, .. } | Self::StoreExpunge { mailbox, .. } => {
+                (OperationKind::EmptyMailbox, Vec::new(), Some(*mailbox))
+            }
+            Self::CreateMailbox { mailbox, .. } => {
+                (OperationKind::CreateMailbox, Vec::new(), Some(*mailbox))
+            }
+            Self::RenameMailbox { mailbox, .. } => {
+                (OperationKind::RenameMailbox, Vec::new(), Some(*mailbox))
+            }
+            Self::DeleteMailbox { .. } => (OperationKind::DeleteMailbox, Vec::new(), None),
+            Self::Subscribe { mailbox, .. } => {
+                (OperationKind::SetSubscribed, Vec::new(), Some(*mailbox))
+            }
+        };
+        let mailbox = match mailbox {
+            Some(id) if storage.mailbox(id)?.is_some() => Some(id),
+            _ => None,
+        };
+        Ok(PendingOperation {
+            id: OperationId::new(queued.id.0),
+            account: queued.account,
+            kind,
+            messages,
+            mailbox,
+            attempts: queued.attempts,
+            failure: queued.failure.clone(),
+        })
     }
 
     /// Checkpoints progress without moving this operation behind later ones.
@@ -294,6 +350,58 @@ pub(crate) fn tally(origins: &[Origin]) -> (i64, i64) {
     )
 }
 
+/// Tells subscribers the account's queued operations as they stand now. A
+/// notice that cannot be made is logged: the queue itself is intact.
+pub(crate) fn announce(storage: &Locked<'_>, account: AccountId) {
+    match pending(&**storage, account) {
+        Ok(operations) => storage.publish(Event::PendingOperationsChanged {
+            account,
+            operations,
+        }),
+        Err(error) => {
+            log::warn!("account {account}: cannot list the queued operations: {error}");
+        }
+    }
+}
+
+/// What the account's queue holds that its server has not accepted: the
+/// operations in the order they were queued, without those given up.
+pub(crate) fn pending(
+    storage: &dyn Storage,
+    account: AccountId,
+) -> Result<Vec<PendingOperation>, Error> {
+    let mut pending = Vec::new();
+    for queued in storage.queued_ops(account)? {
+        if queued.discarded {
+            continue;
+        }
+        let Some(op) = Op::decode(&queued) else {
+            continue;
+        };
+        pending.push(op.describe(&queued, storage)?);
+    }
+    Ok(pending)
+}
+
+/// Removes an operation the driver has carried out (or taken back) from the
+/// queue.
+pub(crate) fn finish(storage: &mut Locked<'_>, queued: &QueuedOp) -> Result<(), Error> {
+    storage.finish_op(queued.id)?;
+    announce(storage, queued.account);
+    Ok(())
+}
+
+/// Records why an attempt at an operation failed, on the entry that stays.
+pub(crate) fn fail(
+    storage: &mut Locked<'_>,
+    queued: &QueuedOp,
+    failure: &str,
+) -> Result<(), Error> {
+    storage.fail_op(queued.id, failure)?;
+    announce(storage, queued.account);
+    Ok(())
+}
+
 /// Moves the mailbox's counts by `total` and `unread` messages (negative to
 /// lower them), never below zero or the unread count above the total.
 /// `Ok(false)` when they did not change or the mailbox is gone.
@@ -381,6 +489,7 @@ mod tests {
                 queued_at: 0,
                 attempts: 0,
                 failure: None,
+                discarded: false,
             };
             assert_eq!(Op::decode(&queued), Some(op));
         }
@@ -396,6 +505,7 @@ mod tests {
             queued_at: 0,
             attempts: 0,
             failure: None,
+            discarded: false,
         };
         assert_eq!(Op::decode(&queued), None);
     }

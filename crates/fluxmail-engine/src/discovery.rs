@@ -4,10 +4,11 @@ use fluxmail_proto::{EmailAddress, ServerSettings};
 
 /// Finds the servers an address most likely uses.
 pub trait Discovery: Send + Sync {
-    /// The settings for `address`: a known provider's, else what its domain
-    /// publishes. `Ok(None)` when nothing is known. May block on the
-    /// network.
-    fn discover(&self, address: &EmailAddress) -> Result<Option<ServerSettings>, DiscoveryError>;
+    /// The candidate settings for `address`, best first: a known provider's,
+    /// else what its domain publishes. Several entries mean the address can
+    /// be set up in more than one way (Microsoft 365: Graph, then IMAP).
+    /// Empty when nothing is known. May block on the network.
+    fn discover(&self, address: &EmailAddress) -> Result<Vec<ServerSettings>, DiscoveryError>;
 }
 
 /// Why discovery could not answer (the network, not a lack of settings).

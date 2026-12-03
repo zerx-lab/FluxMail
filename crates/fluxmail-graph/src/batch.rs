@@ -1,8 +1,9 @@
 //! JSON batching: up to 20 requests in one HTTP round trip.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
-use fluxmail_engine::RemoteError;
+use fluxmail_engine::{RemoteError, parse_retry_after};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -64,7 +65,7 @@ impl Call {
 /// What Graph answered to one request of a batch.
 pub(crate) struct Answer {
     pub(crate) status: u16,
-    retry_after: Option<String>,
+    retry_after: Option<Duration>,
     body: Option<Value>,
 }
 
@@ -83,7 +84,7 @@ impl Answer {
     }
 
     pub(crate) fn error(&self) -> RemoteError {
-        failure(self.status, self.retry_after.as_deref(), self.body.as_ref())
+        failure(self.status, self.retry_after, self.body.as_ref())
     }
 
     /// The body as `T`.
@@ -151,7 +152,7 @@ impl Http {
                         .headers
                         .iter()
                         .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
-                        .map(|(_, value)| value.clone()),
+                        .and_then(|(_, value)| parse_retry_after(value, reply.date())),
                     body: response.body,
                 });
             }

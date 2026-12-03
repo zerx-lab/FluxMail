@@ -145,7 +145,11 @@ impl GraphSession {
         })?;
         for (id, answer) in ids.iter().zip(answers) {
             let Id { id: new } = answer.ok()?.json().map_err(|error| {
-                if action == "copy" { uncertain_copy(error) } else { error }
+                if action == "copy" {
+                    uncertain_copy(error)
+                } else {
+                    error
+                }
             })?;
             placed.push((id.clone(), new));
         }
@@ -214,7 +218,10 @@ impl GraphSession {
 }
 
 fn uncertain_copy(error: RemoteError) -> RemoteError {
-    RemoteError::new(RemoteErrorKind::Unreachable, format!("Microsoft Graph's copy result is unknown: {error}"))
+    RemoteError::new(
+        RemoteErrorKind::Unreachable,
+        format!("Microsoft Graph's copy result is unknown: {error}"),
+    )
 }
 
 #[cfg(test)]

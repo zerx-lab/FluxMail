@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use nsh_base::{nav_page, theme};
-use nsh_core::{element::Screen, prelude::*};
+use nsh_core::{element::NavPage, prelude::*};
 
 use super::{
     button::{Variant, button},
@@ -35,7 +35,7 @@ impl<T: Fn() -> String + Copy + 'static> Page<T> {
     }
 
     /// The page with `content` in a reading column.
-    pub(crate) fn content(self, content: impl IntoElement) -> Screen {
+    pub(crate) fn content(self, content: impl IntoElement) -> NavPage {
         let Self { title, back } = self;
         nav_page()
             .title(title)

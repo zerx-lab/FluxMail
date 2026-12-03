@@ -237,6 +237,11 @@ fn start_undo(
         let Some(raw) = storage.outbox_raw(id)? else {
             return Ok(false); // Canceled during the capability check.
         };
+        if let Err(error) = within_limit(&raw, session.features().max_upload) {
+            drop(storage);
+            session.close();
+            return Err(error);
+        }
         checkpoint(&mut storage, id, &OutboxPhase::Submitting)?;
         (raw, seconds)
     };
@@ -386,6 +391,10 @@ fn submit(
             credential: secret.credential(),
         };
         let mut smtp = ctx.shared.submitter.connect(endpoint, &login)?;
+        if let Err(error) = within_limit(raw, smtp.features().max_size) {
+            smtp.quit();
+            return Err(error);
+        }
         set_phase(ctx, id, &OutboxPhase::Submitting)?;
         smtp.send(&entry.envelope, raw)?;
         mark_submitted(ctx, entry, &OutboxPhase::Submitted)?;
@@ -393,6 +402,10 @@ fn submit(
         return Ok(true);
     }
     let mut session = store_session(ctx, account, settings)?;
+    if let Err(error) = within_limit(raw, session.features().max_upload) {
+        session.close();
+        return Err(error);
+    }
     let sent = if matches!(settings, ServerSettings::Jmap(_)) {
         Some(sent_folder(ctx, session.as_mut())?)
     } else {
@@ -419,6 +432,16 @@ fn sent_folder(ctx: &Ctx<'_>, session: &mut dyn StoreSession) -> Result<String, 
             account: ctx.account,
             role: MailboxRole::Sent,
         })
+}
+
+/// Refuses a message over the server's size limit before any of it is sent,
+/// so the failure is final instead of a retry of a certain refusal.
+fn within_limit(raw: &[u8], limit: Option<u64>) -> Result<(), Error> {
+    let size = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+    match limit {
+        Some(limit) if size > limit => Err(Error::TooLarge { size, limit }),
+        _ => Ok(()),
+    }
 }
 
 fn append(
@@ -462,6 +485,10 @@ fn append(
         }
         ServerSettings::Jmap(_) | ServerSettings::Graph | ServerSettings::Gmail => {
             let mut session = store_session(ctx, account, settings)?;
+            if let Err(error) = within_limit(raw, session.features().max_upload) {
+                session.close();
+                return Err(error);
+            }
             set_phase(ctx, id, &OutboxPhase::Appending(None))?;
             let remote_id = session.append(&mailbox.remote, raw, flags)?;
             let copy = OutboxCopy::Store {
@@ -818,7 +845,7 @@ fn finish(
             Op::Delete {
                 items: vec![Origin::of(replaces, &location)],
             }
-            .enqueue(&mut **storage, account.id, now)?;
+            .enqueue(storage, account.id, now)?;
         }
         storage.delete_messages(&[replaces])?;
         ops::shift_counts(

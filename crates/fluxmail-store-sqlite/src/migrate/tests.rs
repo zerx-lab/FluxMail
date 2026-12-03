@@ -152,7 +152,7 @@ fn the_migrated_columns_and_keys_are_those_the_entities_declare() {
         "a column differs between the steps and the entities"
     );
     let migrated_references = read(&by_steps.worker, references);
-    assert_eq!(migrated_references.len(), 13);
+    assert_eq!(migrated_references.len(), 14);
     assert_eq!(migrated_references, read(&by_entities, references));
     let migrated = read(&by_steps.worker, indexes);
     for index in read(&by_entities, indexes) {
@@ -350,7 +350,10 @@ fn step_four_keeps_the_rows_of_a_released_database_and_fills_what_it_adds() {
 
     let mut storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
 
-    assert_eq!(user_version_of(&path), 4);
+    assert_eq!(
+        user_version_of(&path),
+        i64::try_from(MIGRATIONS.len()).unwrap()
+    );
     assert_eq!(user_version_of(&backup_path(&path, 3)), 3);
 
     // The account's own address became its default identity; an account
@@ -432,6 +435,178 @@ fn step_four_keeps_the_rows_of_a_released_database_and_fills_what_it_adds() {
     let location = storage.message_location(added[0].id).unwrap().unwrap();
     assert_eq!(location.uid, 7);
     assert_eq!(location.remote_id.as_deref(), Some("jmap-1"));
+}
+
+#[test]
+fn dropping_the_account_state_string_keeps_the_accounts_and_their_mailboxes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    {
+        let connection = Connection::open(&path).unwrap();
+        for step in &MIGRATIONS[..4] {
+            connection.execute_batch(step).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO accounts (display_name, address, sync_state)
+                 VALUES ('Ada', 'ada@example.com', 'jmap-state')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO mailboxes (account_id, remote, path, role, total, unread, uid_validity, sync_state)
+                 VALUES (1, 'INBOX', '[\"INBOX\"]', 'inbox', 2, 1, 7, 'mailbox-state')",
+                [],
+            )
+            .unwrap();
+        connection.pragma_update(None, "user_version", 4).unwrap();
+    }
+
+    let storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+
+    let accounts = storage.accounts().unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].display_name, "Ada");
+    let inbox = storage.mailboxes(None).unwrap().remove(0);
+    assert_eq!(inbox.sync_state.as_deref(), Some("mailbox-state"));
+    let columns: Vec<String> = Connection::open(&path)
+        .unwrap()
+        .prepare("SELECT name FROM pragma_table_info('accounts')")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(!columns.iter().any(|name| name == "sync_state"));
+    assert!(columns.iter().any(|name| name == "settings"));
+}
+
+#[test]
+fn the_dkim_keys_table_is_added_to_a_released_database_and_follows_its_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    {
+        let connection = Connection::open(&path).unwrap();
+        for step in &MIGRATIONS[..4] {
+            connection.execute_batch(step).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO accounts (display_name, address) VALUES ('Ada', 'ada@example.com')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO identities (account_id, name, address, signature, is_default)
+                 VALUES (1, 'Ada', 'ada@example.com', '', 1)",
+                [],
+            )
+            .unwrap();
+        connection.pragma_update(None, "user_version", 4).unwrap();
+    }
+    assert!(!object_exists(&path, "dkim_keys"));
+
+    let storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+    drop(storage);
+
+    assert!(object_exists(&path, "dkim_keys"));
+    let connection = Connection::open(&path).unwrap();
+    connection
+        .pragma_update(None, "foreign_keys", true)
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO dkim_keys (identity_id, domain, selector, algorithm, record)
+             VALUES (1, 'example.com', 'mail', '\"ed25519\"', 'v=DKIM1; k=ed25519; p=AA==')",
+            [],
+        )
+        .unwrap();
+    connection
+        .execute("DELETE FROM identities WHERE id = 1", [])
+        .unwrap();
+    let left: i64 = connection
+        .query_row("SELECT COUNT(*) FROM dkim_keys", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn adding_the_network_tables_keeps_the_accounts_and_starts_with_no_proxy_authority_or_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    {
+        let connection = Connection::open(&path).unwrap();
+        for step in &MIGRATIONS[..7] {
+            connection.execute_batch(step).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO accounts (display_name, address) VALUES ('Ada', 'ada@example.com')",
+                [],
+            )
+            .unwrap();
+        connection.pragma_update(None, "user_version", 7).unwrap();
+    }
+
+    let storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+
+    assert_eq!(storage.accounts().unwrap().len(), 1);
+    assert_eq!(
+        storage.network().unwrap(),
+        fluxmail_engine::StoredNetwork::default()
+    );
+    assert_eq!(user_version_of(&backup_path(&path, 7)), 7);
+    drop(storage);
+    for table in ["proxy", "trusted_authorities", "certificate_pins"] {
+        assert!(object_exists(&path, table), "no {table}");
+        assert!(!object_exists(&backup_path(&path, 7), table));
+    }
+}
+
+#[test]
+fn the_proxy_table_holds_one_row() {
+    let storage = SqliteStorage::open_in_memory_with(SchemaMode::Migrate).unwrap();
+
+    let second = storage.worker.run(|db| {
+        crate::db::exec(
+            db,
+            "INSERT INTO proxy (id, kind, host, port) VALUES (2, '\"socks5\"', 'h', 1)",
+            Vec::new(),
+        )
+    });
+
+    assert!(second.is_err(), "a second proxy row was accepted");
+}
+
+#[test]
+fn adding_the_key_flags_keeps_stored_keys_unprotected_and_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    {
+        let connection = Connection::open(&path).unwrap();
+        for step in &MIGRATIONS[..8] {
+            connection.execute_batch(step).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO keys (scheme, fingerprint, addresses, names, secret, created, origin, public)
+                 VALUES ('\"smime\"', 'AB12', '[\"ada@example.com\"]', '[\"Ada\"]', 1, 10, '\"imported\"', x'3082')",
+                [],
+            )
+            .unwrap();
+        connection.pragma_update(None, "user_version", 8).unwrap();
+    }
+
+    let storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+
+    let keys = storage.keys().unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].fingerprint, "AB12");
+    assert!(keys[0].secret);
+    assert!(!keys[0].protected);
+    assert!(!keys[0].pending);
 }
 
 #[test]
@@ -620,4 +795,45 @@ fn opening_applies_the_pragmas_the_storage_relies_on() {
     assert_eq!(synchronous, 1, "NORMAL");
     assert_eq!(foreign_keys, 1);
     assert_eq!(busy, 5_000);
+}
+
+#[test]
+fn step_six_keeps_queued_operations_and_none_of_them_is_discarded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    {
+        let connection = Connection::open(&path).unwrap();
+        for step in &MIGRATIONS[..5] {
+            connection.execute_batch(step).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO accounts (display_name, address) VALUES ('Ada', 'ada@example.com')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO queued_ops (account_id, kind, payload, queued_at, attempts, failure)
+                 VALUES (1, 'move', X'7B7D', 100, 2, 'connection lost')",
+                [],
+            )
+            .unwrap();
+        connection.pragma_update(None, "user_version", 5).unwrap();
+    }
+
+    let mut storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+
+    let account = storage.accounts().unwrap()[0].id;
+    let queued = storage.queued_ops(account).unwrap();
+    let [op] = queued.as_slice() else {
+        panic!("{queued:?}");
+    };
+    assert_eq!(
+        (op.attempts, op.failure.as_deref()),
+        (2, Some("connection lost"))
+    );
+    assert!(!op.discarded);
+    assert!(storage.discard_op(op.id).unwrap());
+    assert!(storage.queued_ops(account).unwrap()[0].discarded);
 }

@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fluxmail_engine::{
-    Envelope, Interrupt, Login, RemoteError, RemoteErrorKind, Submission, SubmissionFeatures,
+    Envelope, Interrupt, Login, RemoteError, RemoteErrorKind, Submission, SubmissionFeatures, sasl,
 };
-use fluxmail_net::{Timeouts, TlsConfig, Transport};
+use fluxmail_net::{ClientIdentity, Network, Timeouts, Transport};
 use fluxmail_proto::{Endpoint, Security};
 
 use crate::auth;
@@ -38,21 +38,30 @@ pub(crate) struct SmtpSession {
     closed: bool,
 }
 
-/// Connects over `tcp` as `server` says, and signs in with `login`.
+/// Connects over `tcp` as `server` says, and signs in with `login`. TLS is
+/// configured by `network` and offers `identity` to a server that asks for
+/// a client certificate.
 pub(crate) fn open(
     tcp: TcpStream,
     server: &Endpoint,
     login: &Login<'_>,
-    tls: &TlsConfig,
+    network: &Network,
+    identity: Option<&ClientIdentity>,
     timeouts: Timeouts,
+    nonce: sasl::Nonce<'_>,
 ) -> Result<SmtpSession, RemoteError> {
     // The name this client gives itself: the local address, not the host's
     // name, which says more about the person than the server needs (RFC
     // 5321 section 4.1.3).
     let name = address_literal(tcp.local_addr().map_err(|e| from_io(&e))?.ip());
+    let tls = || {
+        network
+            .tls(&server.host, server.port, identity)
+            .map_err(from_connect)
+    };
     let (mut wire, capabilities) = match server.security {
         Security::Tls => {
-            let secure = Transport::tls(tls, &server.host, tcp).map_err(from_connect)?;
+            let secure = Transport::tls(&tls()?, &server.host, tcp).map_err(from_connect)?;
             let mut wire = Wire::new(secure, timeouts)?;
             greeting(&mut wire)?;
             let capabilities = ehlo(&mut wire, &name)?;
@@ -74,8 +83,16 @@ pub(crate) fn open(
                     &reply,
                 ));
             }
-            wire.start_tls(tls, &server.host)?;
+            wire.start_tls(&tls()?, &server.host)?;
             // What the server offered in the clear counts for nothing now.
+            let capabilities = ehlo(&mut wire, &name)?;
+            (wire, capabilities)
+        }
+        // Only a person's own configuration gets here: nothing encrypts the
+        // connection, whatever the server offers.
+        Security::Plain => {
+            let mut wire = Wire::new(Transport::plain(tcp), timeouts)?;
+            greeting(&mut wire)?;
             let capabilities = ehlo(&mut wire, &name)?;
             (wire, capabilities)
         }
@@ -83,7 +100,7 @@ pub(crate) fn open(
     // A server that lists no AUTH takes mail without sign-in (a relay for
     // the local network, say); one that needs it says so at `MAIL`.
     if capabilities.auth.advertised {
-        auth::authenticate(&mut wire, login, server, &capabilities.auth)?;
+        auth::authenticate(&mut wire, login, server, &capabilities.auth, nonce)?;
     }
     Ok(SmtpSession {
         link: wire.link(),

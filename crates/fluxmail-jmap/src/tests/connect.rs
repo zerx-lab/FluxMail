@@ -1,8 +1,11 @@
 //! Signing in, the session resource, errors and interruption.
 
+use std::time::Duration;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use fluxmail_engine::{Credential, Login, RemoteErrorKind, StoreConnector};
+use fluxmail_net::Network;
 use fluxmail_proto::{QuotaResource, SearchCriteria};
 
 use super::fake::{Fake, USER};
@@ -78,6 +81,60 @@ fn server_trouble_and_throttling_are_unreachable() {
     }
 }
 
+/// The error of a connection attempt the server answers with `status` and
+/// these headers.
+fn throttled(fake: &Fake, status: u16, headers: &[(&str, &str)]) -> fluxmail_engine::RemoteError {
+    fake.with(|model| {
+        model.script.push_back(status);
+        model.script_headers = headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+    });
+    refused(&fake.session_url(), &login())
+}
+
+#[test]
+fn a_throttled_answer_carries_the_wait_it_asked_for() {
+    let fake = Fake::start();
+    for status in [429, 503] {
+        let error = throttled(&fake, status, &[("Retry-After", "42")]);
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable, "status {status}");
+        assert_eq!(error.retry_after, Some(Duration::from_secs(42)), "{status}");
+    }
+    assert_eq!(throttled(&fake, 429, &[]).retry_after, None);
+}
+
+#[test]
+fn a_retry_date_counts_from_the_date_of_the_answer() {
+    let fake = Fake::start();
+    let error = throttled(
+        &fake,
+        503,
+        &[
+            ("Date", "Sun, 06 Nov 1994 08:49:37 GMT"),
+            ("Retry-After", "Sun, 06 Nov 1994 08:51:07 GMT"),
+        ],
+    );
+    assert_eq!(error.retry_after, Some(Duration::from_secs(90)));
+
+    // Without the server's own clock there is nothing to count from.
+    let undated = throttled(
+        &fake,
+        503,
+        &[("Retry-After", "Sun, 06 Nov 1994 08:51:07 GMT")],
+    );
+    assert_eq!(undated.retry_after, None);
+}
+
+#[test]
+fn a_refusal_carries_no_wait() {
+    let fake = Fake::start();
+    let error = throttled(&fake, 403, &[("Retry-After", "42")]);
+    assert_eq!(error.kind, RemoteErrorKind::Rejected);
+    assert_eq!(error.retry_after, None);
+}
+
 #[test]
 fn a_closed_port_is_unreachable() {
     let port = {
@@ -98,7 +155,7 @@ fn a_missing_session_resource_is_a_protocol_error() {
 
 #[test]
 fn the_production_connector_refuses_plain_http() {
-    let error = JmapConnector::new()
+    let error = JmapConnector::new(Network::new())
         .connect("http://127.0.0.1:1/jmap/session", &login())
         .err()
         .unwrap();
@@ -242,7 +299,7 @@ fn quota_is_refused_when_the_server_has_none() {
     let mut session = connect(&fake);
     fake.clear_log();
     let error = session.quota().unwrap_err();
-    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert_eq!(error.kind, RemoteErrorKind::Unsupported);
     assert!(fake.requests().is_empty());
 }
 

@@ -5,7 +5,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
-use fluxmail_engine::RemoteError;
+use fluxmail_engine::{RemoteError, sasl};
 use fluxmail_net::{Timeouts, TlsConfig, Transport};
 
 use crate::error::{from_connect, from_io, no_connection, protocol};
@@ -60,6 +60,21 @@ impl Wire {
     /// Declares the conversation out of step; see the field.
     pub(crate) fn poison(&mut self) {
         self.poisoned = true;
+    }
+
+    /// Whether the connection is encrypted.
+    pub(crate) fn encrypted(&self) -> bool {
+        self.reader.get_ref().is_encrypted()
+    }
+
+    /// What a `-PLUS` mechanism binds to; `None` on a plain connection or
+    /// before the handshake has run.
+    pub(crate) fn channel_binding(&self) -> Option<sasl::ChannelBinding> {
+        let binding = self.reader.get_ref().channel_binding()?;
+        Some(sasl::ChannelBinding {
+            kind: binding.kind,
+            data: binding.data,
+        })
     }
 
     /// Upgrades the connection to TLS, after the server has agreed to

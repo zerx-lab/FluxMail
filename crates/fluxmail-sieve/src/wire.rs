@@ -4,7 +4,7 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::Arc;
 
-use fluxmail_engine::RemoteError;
+use fluxmail_engine::{RemoteError, sasl};
 use fluxmail_net::{TlsConfig, Transport};
 
 use crate::error::{from_connect, from_io, no_connection, protocol};
@@ -51,6 +51,9 @@ pub(crate) struct Status {
     /// The response code's name in upper case (`QUOTA/MAXSIZE`,
     /// `NONEXISTENT`); its arguments are dropped.
     pub(crate) code: Option<String>,
+    /// The data of a `SASL` response code (RFC 5804 section 2.1): what a
+    /// server adds to its success, as the exchange's last message.
+    pub(crate) sasl: Option<Vec<u8>>,
     pub(crate) text: String,
 }
 
@@ -170,6 +173,21 @@ impl Channel {
 
     pub(crate) fn link(&self) -> &Arc<Link> {
         &self.link
+    }
+
+    /// Whether the connection is encrypted.
+    pub(crate) fn encrypted(&self) -> bool {
+        self.reader.get_ref().is_encrypted()
+    }
+
+    /// What a `-PLUS` mechanism binds to; `None` on a plain connection or
+    /// before the handshake has run.
+    pub(crate) fn channel_binding(&self) -> Option<sasl::ChannelBinding> {
+        let binding = self.reader.get_ref().channel_binding()?;
+        Some(sasl::ChannelBinding {
+            kind: binding.kind,
+            data: binding.data,
+        })
     }
 
     /// Upgrades after STARTTLS. Bytes sent ahead of the handshake are
@@ -374,11 +392,18 @@ impl Channel {
     /// [SP string]`.
     fn status(&mut self, verdict: Verdict) -> Result<Status, RemoteError> {
         let mut code = None;
+        let mut sasl = None;
         let mut text = String::new();
         loop {
             match self.token()? {
                 Token::Eol => break,
-                Token::Open if code.is_none() => code = Some(self.code()?),
+                Token::Open if code.is_none() => {
+                    let (name, argument) = self.code()?;
+                    if name == "SASL" {
+                        sasl = argument;
+                    }
+                    code = Some(name);
+                }
                 Token::Text(bytes) => text = String::from_utf8_lossy(&bytes).into_owned(),
                 _ => {}
             }
@@ -386,28 +411,31 @@ impl Channel {
         Ok(Status {
             verdict,
             code,
+            sasl,
             text,
         })
     }
 
     /// A response code after its opening parenthesis: the name, in upper
-    /// case, then arguments (dropped, nested lists included) up to the
-    /// matching parenthesis.
-    fn code(&mut self) -> Result<String, RemoteError> {
+    /// case, and its first string argument; the other arguments (nested
+    /// lists included) are dropped up to the matching parenthesis.
+    fn code(&mut self) -> Result<(String, Option<Vec<u8>>), RemoteError> {
         let name = match self.token()? {
             Token::Atom(name) => name.to_ascii_uppercase(),
             _ => return Err(malformed("a response code has no name")),
         };
+        let mut argument = None;
         let mut depth = 1_usize;
         while depth > 0 {
             match self.token()? {
                 Token::Open => depth += 1,
                 Token::Close => depth -= 1,
                 Token::Eol => return Err(malformed("a response code is not closed")),
+                Token::Text(bytes) if depth == 1 && argument.is_none() => argument = Some(bytes),
                 Token::Atom(_) | Token::Text(_) => {}
             }
         }
-        Ok(name)
+        Ok((name, argument))
     }
 
     /// Reads data lines up to and including the status line.

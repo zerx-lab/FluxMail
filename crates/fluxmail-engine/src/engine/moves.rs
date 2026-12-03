@@ -117,7 +117,7 @@ impl Engine {
         }
         let now = self.shared.clock.now();
         for (_, items) in groups {
-            Op::Copy { items, to }.enqueue(&mut **storage, account, now)?;
+            Op::Copy { items, to }.enqueue(storage, account, now)?;
         }
         Ok(())
     }
@@ -234,7 +234,7 @@ impl Engine {
                     add_keywords: retag.add_keywords.clone(),
                     remove_keywords: retag.remove_keywords.clone(),
                 }
-                .enqueue(&mut **storage, account, now)?;
+                .enqueue(storage, account, now)?;
             }
         }
         let relocated = storage.move_messages(&ids, to, placement == Placement::Pending)?;
@@ -301,7 +301,7 @@ impl Engine {
                 Op::Delete {
                     items: items.clone(),
                 }
-                .enqueue(&mut **storage, account, now)?;
+                .enqueue(storage, account, now)?;
             }
         }
         storage.delete_messages(&ids)?;

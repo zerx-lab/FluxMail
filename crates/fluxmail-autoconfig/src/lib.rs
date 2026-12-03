@@ -4,8 +4,8 @@
 //! [`Autoconfig`] asks, in order, until one source answers with settings:
 //!
 //! 1. the built-in providers (offline): Gmail over its API; Outlook.com,
-//!    Yahoo and AOL with OAuth 2.0; Fastmail over JMAP; iCloud and the
-//!    Chinese providers with a password;
+//!    Yahoo, AOL and Yandex with OAuth 2.0; Fastmail over JMAP with OAuth
+//!    2.0; iCloud and the Chinese providers with a password;
 //! 2. `https://autoconfig.<domain>/mail/config-v1.1.xml?emailaddress=<address>`;
 //! 3. `https://<domain>/.well-known/autoconfig/mail/config-v1.1.xml`;
 //! 4. Thunderbird's database, `https://autoconfig.thunderbird.net/v1.1/<domain>`;
@@ -17,30 +17,43 @@
 //! 7. the domain's mail exchanger: a known hosting provider (Google
 //!    Workspace, Microsoft 365, Yahoo, Fastmail) by name, else Thunderbird's
 //!    database for the exchanger's registrable domain;
-//! 8. Microsoft Autodiscover v2, which tells whether the domain is on
+//! 8. Exchange Autodiscover (POX), asked without credentials, which servers
+//!    that imitate Exchange answer: `https://<domain>/autodiscover/autodiscover.xml`,
+//!    `https://autodiscover.<domain>/autodiscover/autodiscover.xml`, the HTTPS
+//!    URL that `http://autodiscover.<domain>/autodiscover/autodiscover.xml`
+//!    redirects to, then the host of the `_autodiscover._tcp.<domain>` SRV
+//!    record;
+//! 9. Microsoft Autodiscover v2, which tells whether the domain is on
 //!    Microsoft 365.
 //!
 //! IMAP is preferred over POP3: a POP3 account is returned only when no
 //! source has anything better, so it comes last whichever source found it.
 //! Only encrypted servers are returned. A password account is offered
 //! where the servers take one; OAuth 2.0 where the provider is known and
-//! the servers offer it.
+//! the servers offer it. An IMAP account found by any of the sources
+//! after the built-in providers also gets the domain's ManageSieve server,
+//! from the `_sieve._tcp.<domain>` SRV record (RFC 5804 §1.8).
+//!
+//! An internationalised domain is looked up by its ASCII form (UTS #46,
+//! punycode); the address stays as written for the login name.
 //!
 //! # Privacy
 //!
-//! Steps 5 to 7 ask DNS, which has no portable synchronous API: no resolver
-//! crate fits every platform FluxMail ships on without an async runtime.
-//! Questions go to a DNS-over-HTTPS resolver instead
-//! ([`Autoconfig::DEFAULT_RESOLVER`], Cloudflare, replaceable with
-//! [`Autoconfig::with_resolver`]). It sees the domain of the address (not
-//! the part before the `@`) and is trusted for the answers; SRV answers
-//! naming a host outside the address's own domain are refused unless the
-//! resolver validated them with DNSSEC. [`Autoconfig::without_dns`] drops
-//! these steps.
+//! Steps 5 to 8 and the ManageSieve lookup ask DNS, which has no portable
+//! synchronous API: no resolver crate fits every platform FluxMail ships
+//! on without an async runtime. Questions go to DNS-over-HTTPS resolvers
+//! instead ([`Autoconfig::DEFAULT_RESOLVERS`]: Cloudflare, then Google, then
+//! AliDNS when the one before cannot be reached; replaceable with
+//! [`Autoconfig::with_resolvers`]). A resolver sees the domain of the
+//! address (not the part before the `@`) and is trusted for the answers;
+//! SRV answers naming a host outside the address's own domain are refused
+//! unless the resolver validated them with DNSSEC. [`Autoconfig::without_dns`]
+//! drops these steps.
 //!
 //! The other sources see the domain too (the domain's own servers, and
 //! Thunderbird's database), and the first of them also the whole address.
-//! Step 8 sends the whole address to Microsoft, which is why it is last.
+//! Steps 8 and 9 send the whole address to the servers they ask, to Microsoft
+//! in the last, which is why it is last.
 //!
 //! Every host and port from the network is validated: fully qualified
 //! names or public IPv4 addresses only, ports 1 to 65535, session URLs
@@ -51,6 +64,7 @@ mod fetch;
 mod jmap;
 mod microsoft;
 mod parse;
+mod pox;
 mod presets;
 mod srv;
 mod tally;
@@ -62,11 +76,13 @@ mod valid;
 use std::time::Duration;
 
 use fluxmail_engine::{Discovery, DiscoveryError};
+use fluxmail_net::Network;
 use fluxmail_proto::{Auth, EmailAddress, OAuthProvider, ServerSettings};
 
 pub use crate::dns::InvalidResolver;
 use crate::dns::Resolver;
 use crate::fetch::{Fetch, Https, Unreachable};
+use crate::srv::Random;
 use crate::tally::Tally;
 use crate::template::{Identity, percent_encode};
 
@@ -78,57 +94,84 @@ const MX_SITES: usize = 3;
 /// documents, DNS and the providers' own discovery services.
 pub struct Autoconfig {
     fetcher: Box<dyn Fetch>,
-    /// The DNS-over-HTTPS resolver; `None` turns the DNS sources off.
-    resolver: Option<String>,
+    /// The DNS-over-HTTPS resolvers, in the order to ask; `None` turns the
+    /// DNS sources off. Never an empty list.
+    resolvers: Option<Vec<String>>,
+    /// The draw for choosing among SRV records of equal priority.
+    random: Box<Random>,
 }
 
 impl Autoconfig {
     /// How long one HTTP request may take, redirects included.
     pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
-    /// The DNS-over-HTTPS JSON resolver asked for SRV and MX records.
-    pub const DEFAULT_RESOLVER: &'static str = "https://cloudflare-dns.com/dns-query";
+    /// The DNS-over-HTTPS JSON resolvers asked for SRV and MX records, in
+    /// order: Cloudflare, Google and AliDNS. The next is asked only when the
+    /// exchange with the one before fails.
+    ///
+    /// DNSPod (`doh.pub`) is not among them: its JSON API answers `400` to
+    /// SRV questions.
+    pub const DEFAULT_RESOLVERS: &'static [&'static str] = &[
+        "https://cloudflare-dns.com/dns-query",
+        "https://dns.google/resolve",
+        "https://dns.alidns.com/resolve",
+    ];
 
-    pub fn new() -> Self {
-        Self::with_timeout(Self::DEFAULT_TIMEOUT)
+    /// Discovery whose requests (documents and DNS over HTTPS) run through
+    /// `network`: its proxy, trusted certificate authorities and pins.
+    pub fn new(network: &Network) -> Self {
+        Self::with_timeout(network, Self::DEFAULT_TIMEOUT)
     }
 
     /// Like [`Autoconfig::new`] with `timeout` as the limit for each HTTP
     /// request. A lookup makes its requests one after another, up to a
     /// dozen when no early source answers.
-    pub fn with_timeout(timeout: Duration) -> Self {
-        Self::with_fetcher(Box::new(Https::new(timeout)))
+    pub fn with_timeout(network: &Network, timeout: Duration) -> Self {
+        Self::with_fetcher(Box::new(Https::new(network, timeout)))
     }
 
-    /// Asks the DNS-over-HTTPS resolver at `url` (the JSON API Cloudflare
-    /// and Google serve, `application/dns-json`) for SRV and MX records.
-    /// `url` must be `https://host[:port]/path` without a query.
-    pub fn with_resolver(mut self, url: &str) -> Result<Self, InvalidResolver> {
-        dns::check(url)?;
-        self.resolver = Some(url.to_owned());
+    /// Asks only the DNS-over-HTTPS resolver at `url` (the JSON API
+    /// Cloudflare and Google serve, `application/dns-json`) for SRV and MX
+    /// records. `url` must be `https://host[:port]/path` without a query.
+    pub fn with_resolver(self, url: &str) -> Result<Self, InvalidResolver> {
+        self.with_resolvers(&[url])
+    }
+
+    /// Asks the DNS-over-HTTPS resolvers at `urls` (see
+    /// [`Autoconfig::with_resolver`] for the form), the first one that can
+    /// be reached. A resolver that answers, even with "no such name", is
+    /// believed; the next one is asked only when the exchange fails (no
+    /// connection, TLS error, timeout). `urls` must not be empty.
+    ///
+    /// A resolver has to answer SRV questions in the JSON API: DNSPod's
+    /// (`doh.pub`) does not.
+    pub fn with_resolvers(mut self, urls: &[&str]) -> Result<Self, InvalidResolver> {
+        dns::check_all(urls)?;
+        self.resolvers = Some(urls.iter().map(|url| (*url).to_owned()).collect());
         Ok(self)
     }
 
-    /// Skips every source that needs DNS: SRV records (RFC 6186, JMAP) and
-    /// the mail exchanger lookup. The domain's own servers, Thunderbird's
-    /// database and the providers' services are still asked.
+    /// Skips every source that needs DNS: SRV records (RFC 6186, JMAP,
+    /// Autodiscover, ManageSieve) and the mail exchanger lookup. The
+    /// domain's own servers, Thunderbird's database and the providers'
+    /// services are still asked.
     #[must_use]
     pub fn without_dns(mut self) -> Self {
-        self.resolver = None;
+        self.resolvers = None;
         self
     }
 
     fn with_fetcher(fetcher: Box<dyn Fetch>) -> Self {
         Self {
             fetcher,
-            resolver: Some(Self::DEFAULT_RESOLVER.to_owned()),
+            resolvers: Some(
+                Self::DEFAULT_RESOLVERS
+                    .iter()
+                    .map(|url| (*url).to_owned())
+                    .collect(),
+            ),
+            random: Box::new(srv::system_random),
         }
-    }
-}
-
-impl Default for Autoconfig {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -138,34 +181,65 @@ impl Default for Autoconfig {
 struct NoSourceReachable(Unreachable);
 
 impl Discovery for Autoconfig {
-    fn discover(&self, address: &EmailAddress) -> Result<Option<ServerSettings>, DiscoveryError> {
+    /// The most likely settings first; Microsoft 365 and Outlook.com offer
+    /// Graph before IMAP.
+    ///
+    /// Graph comes first because it needs no IMAP or SMTP AUTH access
+    /// enabled on the mailbox or tenant (Microsoft documents SMTP AUTH as
+    /// off where security defaults apply), works for personal and
+    /// organizational accounts alike, and carries the mailbox settings
+    /// later features need. IMAP with OAuth 2.0 stays as the second choice
+    /// for tenants whose consent policy blocks the Graph permissions.
+    fn discover(&self, address: &EmailAddress) -> Result<Vec<ServerSettings>, DiscoveryError> {
+        Ok(candidates(self.best(address)?))
+    }
+}
+
+/// The settings to offer for the one `best` answer: a Microsoft IMAP
+/// preset gets the Graph alternative in front of it.
+fn candidates(best: Option<ServerSettings>) -> Vec<ServerSettings> {
+    match best {
+        Some(imap @ ServerSettings::Imap(_))
+            if imap.auth() == Auth::OAuth2(OAuthProvider::Microsoft) =>
+        {
+            vec![ServerSettings::Graph, imap]
+        }
+        Some(settings) => vec![settings],
+        None => Vec::new(),
+    }
+}
+
+impl Autoconfig {
+    /// The single most likely settings for `address`, from the first source
+    /// that has any.
+    fn best(&self, address: &EmailAddress) -> Result<Option<ServerSettings>, DiscoveryError> {
         let Some(identity) = Identity::new(address) else {
             return Ok(None);
         };
         if let Some(settings) = presets::lookup(&identity) {
             return Ok(Some(settings));
         }
-        // An internationalised domain would need its ASCII form first, which
-        // is not computed here: only the built-in providers answer for it.
         let domain = identity.domain();
-        if !domain.is_ascii() || !valid::is_host(domain) {
+        if !valid::is_host(domain) {
             return Ok(None);
         }
 
         let fetch = &*self.fetcher;
-        let resolver = self
-            .resolver
-            .as_deref()
-            .map(|base| Resolver::new(fetch, base));
+        let bases: Option<Vec<&str>> = self
+            .resolvers
+            .as_ref()
+            .map(|urls| urls.iter().map(String::as_str).collect());
+        let resolver = bases.as_deref().map(|bases| Resolver::new(fetch, bases));
         let mut search = Search {
             fetch,
             resolver: resolver.as_ref(),
+            random: &*self.random,
             identity: &identity,
             tally: Tally::default(),
             pop3: None,
         };
         match search.run() {
-            Some(settings) => Ok(Some(settings)),
+            Some(settings) => Ok(Some(search.with_sieve(settings))),
             None => match search.tally.into_failure() {
                 Some(failure) => Err(DiscoveryError::new(NoSourceReachable(failure))),
                 None => Ok(None),
@@ -178,6 +252,7 @@ impl Discovery for Autoconfig {
 struct Search<'a> {
     fetch: &'a dyn Fetch,
     resolver: Option<&'a Resolver<'a>>,
+    random: &'a Random,
     identity: &'a Identity<'a>,
     tally: Tally,
     /// The first POP3 account a source offered, kept in case nothing better
@@ -187,11 +262,12 @@ struct Search<'a> {
 
 impl Search<'_> {
     fn run(&mut self) -> Option<ServerSettings> {
-        let stages: [fn(&mut Self) -> Option<ServerSettings>; 5] = [
+        let stages: [fn(&mut Self) -> Option<ServerSettings>; 6] = [
             Self::documents,
             Self::jmap,
             Self::srv,
             Self::mx,
+            Self::autodiscover,
             Self::microsoft,
         ];
         for stage in stages {
@@ -241,11 +317,37 @@ impl Search<'_> {
     }
 
     fn jmap(&mut self) -> Option<ServerSettings> {
-        jmap::discover(self.fetch, self.resolver, self.identity, &mut self.tally)
+        jmap::discover(
+            self.fetch,
+            self.resolver,
+            self.random,
+            self.identity,
+            &mut self.tally,
+        )
     }
 
     fn srv(&mut self) -> Option<ServerSettings> {
-        srv::discover(self.resolver?, self.identity, &mut self.tally)
+        srv::discover(self.resolver?, self.identity, self.random, &mut self.tally)
+    }
+
+    /// An IMAP account without a ManageSieve server gets the one the domain
+    /// advertises. The lookup never fails the discovery: the account works
+    /// without it.
+    fn with_sieve(&mut self, settings: ServerSettings) -> ServerSettings {
+        match settings {
+            ServerSettings::Imap(mut imap) if imap.sieve.is_none() => {
+                if let Some(resolver) = self.resolver {
+                    imap.sieve = srv::sieve(
+                        resolver,
+                        self.identity.domain(),
+                        self.random,
+                        &mut self.tally,
+                    );
+                }
+                ServerSettings::Imap(imap)
+            }
+            other => other,
+        }
     }
 
     /// The domain's most preferred mail exchangers say who hosts its mail:
@@ -295,6 +397,17 @@ impl Search<'_> {
     fn microsoft(&mut self) -> Option<ServerSettings> {
         microsoft::discover(self.fetch, self.identity, &mut self.tally)
     }
+
+    /// Exchange Autodiscover (POX) on the domain's own servers.
+    fn autodiscover(&mut self) -> Option<ServerSettings> {
+        pox::discover(
+            self.fetch,
+            self.resolver,
+            self.random,
+            self.identity,
+            &mut self.tally,
+        )
+    }
 }
 
 fn ispdb_url(domain: &str) -> String {
@@ -316,10 +429,10 @@ fn document_urls(identity: &Identity<'_>) -> [String; 3] {
 
 #[cfg(test)]
 mod tests {
-    use fluxmail_proto::{ImapSettings, Security};
+    use fluxmail_proto::{Endpoint, ImapSettings, Security};
 
     use super::*;
-    use crate::testing::{RESOLVER, Reply, Script, doh};
+    use crate::testing::{RESOLVER, Reply, Script, doh, doh_at};
 
     const OWN: &str =
         "https://autoconfig.example.org/mail/config-v1.1.xml?emailaddress=ann%40example.org";
@@ -351,15 +464,15 @@ mod tests {
     }
 
     fn discovery(script: &Script) -> Autoconfig {
-        Autoconfig::with_fetcher(Box::new(script.clone()))
+        let mut discovery = Autoconfig::with_fetcher(Box::new(script.clone()))
             .with_resolver(RESOLVER)
-            .unwrap()
+            .unwrap();
+        discovery.random = Box::new(|_| 0);
+        discovery
     }
 
     fn discover(script: &Script) -> Option<ServerSettings> {
-        discovery(script)
-            .discover(&address("ann@example.org"))
-            .unwrap()
+        discovery(script).best(&address("ann@example.org")).unwrap()
     }
 
     /// The IMAP account `settings` describes.
@@ -406,6 +519,10 @@ mod tests {
             )
     }
 
+    const POX: &str = "https://example.org/autodiscover/autodiscover.xml";
+    const POX_HOST: &str = "https://autodiscover.example.org/autodiscover/autodiscover.xml";
+    const POX_PROBE: &str = "http://autodiscover.example.org/autodiscover/autodiscover.xml";
+
     /// Every URL asked when no source has anything: each fails to connect.
     fn full_chain() -> Vec<String> {
         vec![
@@ -419,6 +536,10 @@ mod tests {
             srv_url("_pop3s"),
             srv_url("_pop3"),
             doh("example.org", "MX"),
+            POX.into(),
+            POX_HOST.into(),
+            POX_PROBE.into(),
+            srv_url("_autodiscover"),
             AUTODISCOVER.into(),
         ]
     }
@@ -427,7 +548,7 @@ mod tests {
     fn built_in_providers_answer_without_a_request() {
         let script = Script::default();
         let discovery = discovery(&script);
-        let found = |text: &str| discovery.discover(&address(text)).unwrap().unwrap();
+        let found = |text: &str| discovery.best(&address(text)).unwrap().unwrap();
 
         for domain in ["gmail.com", "googlemail.com"] {
             assert_eq!(found(&format!("ann@{domain}")), ServerSettings::Gmail);
@@ -441,11 +562,16 @@ mod tests {
         assert_eq!(outlook.outgoing.security, Security::StartTls);
         assert_eq!(outlook.auth, Auth::OAuth2(OAuthProvider::Microsoft));
 
-        for domain in ["yahoo.com", "aol.com"] {
-            let ServerSettings::Imap(yahoo) = found(&format!("ann@{domain}")) else {
+        for (domain, provider) in [
+            ("yahoo.com", OAuthProvider::Yahoo),
+            ("aol.com", OAuthProvider::Aol),
+            ("yandex.com", OAuthProvider::Yandex),
+            ("yandex.ru", OAuthProvider::Yandex),
+        ] {
+            let ServerSettings::Imap(imap) = found(&format!("ann@{domain}")) else {
                 panic!("{domain}");
             };
-            assert_eq!(yahoo.auth, Auth::OAuth2(OAuthProvider::Yahoo), "{domain}");
+            assert_eq!(imap.auth, Auth::OAuth2(provider), "{domain}");
         }
 
         let ServerSettings::Imap(icloud) = found("Ann@iCloud.com") else {
@@ -461,7 +587,7 @@ mod tests {
             fastmail.session_url,
             "https://api.fastmail.com/jmap/session"
         );
-        assert_eq!(fastmail.auth, Auth::Token);
+        assert_eq!(fastmail.auth, Auth::OAuth2(OAuthProvider::Fastmail));
         assert_eq!(fastmail.username, "ann@fastmail.com");
 
         let ServerSettings::Imap(mailbox) = found("ann@mailbox.org") else {
@@ -483,7 +609,10 @@ mod tests {
         assert_eq!(settings.incoming.host, "imap.wellknown.example.org");
         assert_eq!(settings.outgoing.security, Security::StartTls);
         assert_eq!(settings.auth, Auth::Password);
-        assert_eq!(script.asked(), [OWN, WELL_KNOWN]);
+        assert_eq!(
+            script.asked(),
+            [OWN.to_owned(), WELL_KNOWN.to_owned(), srv_url("_sieve")]
+        );
     }
 
     #[test]
@@ -491,7 +620,7 @@ mod tests {
         let script = Script::default().reply(OWN, Reply::Document(config("own.example.org")));
         let settings = imap(discover(&script));
         assert_eq!(settings.incoming.host, "imap.own.example.org");
-        assert_eq!(script.asked(), [OWN]);
+        assert_eq!(script.asked(), [OWN.to_owned(), srv_url("_sieve")]);
     }
 
     #[test]
@@ -513,7 +642,15 @@ mod tests {
             .reply(ISPDB, Reply::Document(config("ispdb.example.org")));
         let settings = imap(discover(&script));
         assert_eq!(settings.incoming.host, "imap.ispdb.example.org");
-        assert_eq!(script.asked(), [OWN, WELL_KNOWN, ISPDB]);
+        assert_eq!(
+            script.asked(),
+            [
+                OWN.to_owned(),
+                WELL_KNOWN.to_owned(),
+                ISPDB.to_owned(),
+                srv_url("_sieve")
+            ]
+        );
     }
 
     #[test]
@@ -613,7 +750,7 @@ mod tests {
             panic!("expected JMAP");
         };
         assert_eq!(jmap.session_url, "https://api.fastmail.com/jmap/session");
-        assert_eq!(jmap.auth, Auth::Token);
+        assert_eq!(jmap.auth, Auth::OAuth2(OAuthProvider::Fastmail));
         assert_eq!(jmap.username, "ann@example.org");
     }
 
@@ -686,7 +823,9 @@ mod tests {
         assert_eq!(settings.incoming.host, "outlook.office365.com");
         assert_eq!(settings.auth, Auth::OAuth2(OAuthProvider::Microsoft));
         assert_eq!(settings.username, "ann@example.org");
-        assert_eq!(script.asked(), full_chain());
+        let mut asked = full_chain();
+        asked.push(srv_url("_sieve"));
+        assert_eq!(script.asked(), asked);
     }
 
     #[test]
@@ -745,23 +884,74 @@ mod tests {
         let script = Script::default().reply(OWN, Reply::Nothing);
         let found = Autoconfig::with_fetcher(Box::new(script.clone()))
             .without_dns()
-            .discover(&address("ann@example.org"))
+            .best(&address("ann@example.org"))
             .unwrap();
         assert_eq!(found, None);
-        assert_eq!(script.asked(), [OWN, WELL_KNOWN, ISPDB, JMAP, AUTODISCOVER]);
+        assert_eq!(
+            script.asked(),
+            [
+                OWN,
+                WELL_KNOWN,
+                ISPDB,
+                JMAP,
+                POX,
+                POX_HOST,
+                POX_PROBE,
+                AUTODISCOVER
+            ]
+        );
     }
 
     #[test]
-    fn the_default_resolver_is_cloudflares() {
-        let script = Script::default();
-        drop(
-            Autoconfig::with_fetcher(Box::new(script.clone()))
-                .discover(&address("ann@example.org")),
+    fn the_default_resolvers_are_cloudflare_google_and_alidns_in_that_order() {
+        let hosts: Vec<&str> = Autoconfig::DEFAULT_RESOLVERS
+            .iter()
+            .filter_map(|url| valid::https_host(url))
+            .collect();
+        assert_eq!(
+            hosts,
+            ["cloudflare-dns.com", "dns.google", "dns.alidns.com"]
         );
-        assert!(script.asked().contains(&format!(
-            "{}?name=example.org&type=MX",
-            Autoconfig::DEFAULT_RESOLVER
-        )));
+        assert!(dns::check_all(Autoconfig::DEFAULT_RESOLVERS).is_ok());
+
+        // With none reachable, the first question goes to each in turn.
+        let script = Script::default();
+        drop(Autoconfig::with_fetcher(Box::new(script.clone())).best(&address("ann@example.org")));
+        let questions: Vec<String> = script
+            .asked()
+            .into_iter()
+            .filter(|url| url.contains("name=_jmap._tcp.example.org"))
+            .collect();
+        let expected: Vec<String> = Autoconfig::DEFAULT_RESOLVERS
+            .iter()
+            .map(|base| doh_at(base, "_jmap._tcp.example.org", "SRV"))
+            .collect();
+        assert_eq!(questions, expected);
+    }
+
+    #[test]
+    fn dns_goes_on_with_the_second_resolver_when_the_first_cannot_be_reached() {
+        let (first, second) = ("https://dns1.example.net/q", "https://dns2.example.net/q");
+        let script = Script::default()
+            .reply(
+                &doh_at(second, "_imaps._tcp.example.org", "SRV"),
+                records(33, &["0 1 993 imap.srv.example.org."]),
+            )
+            .reply(
+                &doh_at(second, "_submissions._tcp.example.org", "SRV"),
+                records(33, &["0 1 465 smtp.srv.example.org."]),
+            );
+        let found = Autoconfig::with_fetcher(Box::new(script.clone()))
+            .with_resolvers(&[first, second])
+            .unwrap()
+            .best(&address("ann@example.org"))
+            .unwrap();
+        assert_eq!(imap(found).incoming.host, "imap.srv.example.org");
+        // The first resolver was tried once, for the first question; the
+        // rest of the run stayed with the one that answered.
+        let asked = script.asked();
+        assert_eq!(asked.iter().filter(|url| url.starts_with(first)).count(), 1);
+        assert!(asked.iter().any(|url| url.starts_with(second)));
     }
 
     #[test]
@@ -777,7 +967,18 @@ mod tests {
                     .is_err(),
                 "{bad}"
             );
+            assert!(
+                Autoconfig::with_fetcher(Box::new(Script::default()))
+                    .with_resolvers(&[RESOLVER, bad])
+                    .is_err(),
+                "{bad}"
+            );
         }
+        assert!(
+            Autoconfig::with_fetcher(Box::new(Script::default()))
+                .with_resolvers(&[])
+                .is_err()
+        );
     }
 
     #[test]
@@ -802,31 +1003,174 @@ mod tests {
     fn all_sources_unreachable_is_an_error() {
         let script = Script::default();
         let error = discovery(&script)
-            .discover(&address("ann@example.org"))
+            .best(&address("ann@example.org"))
             .unwrap_err();
         assert!(error.to_string().contains("connection refused"), "{error}");
         assert_eq!(script.asked(), full_chain());
     }
 
     #[test]
-    fn internationalised_domains_make_no_requests() {
-        let script = Script::default();
-        let found = discovery(&script)
-            .discover(&address("ann@bücher.example"))
+    fn an_internationalised_domain_is_discovered_by_its_punycode_domain() {
+        let own = "https://autoconfig.xn--bcher-kva.example/mail/config-v1.1.xml?emailaddress=ann%40b%C3%BCcher.example";
+        let script = Script::default().reply(own, Reply::Document(config("bucher.example")));
+        let settings = imap(
+            discovery(&script)
+                .best(&address("ann@bücher.example"))
+                .unwrap(),
+        );
+        assert_eq!(settings.incoming.host, "imap.bucher.example");
+        // The login is the address as written.
+        assert_eq!(settings.username, "ann@bücher.example");
+        assert_eq!(
+            script.asked(),
+            [
+                own.to_owned(),
+                doh("_sieve._tcp.xn--bcher-kva.example", "SRV")
+            ]
+        );
+    }
+
+    #[test]
+    fn dns_questions_for_an_internationalised_domain_use_punycode() {
+        let srv = |label: &str| doh(&format!("{label}._tcp.xn--bcher-kva.example"), "SRV");
+        let script = Script::default()
+            .reply(
+                &srv("_imaps"),
+                records(33, &["0 1 993 imap.xn--bcher-kva.example."]),
+            )
+            .reply(
+                &srv("_submissions"),
+                records(33, &["0 1 465 smtp.xn--bcher-kva.example."]),
+            );
+        let settings = imap(
+            discovery(&script)
+                .best(&address("ann@bücher.example"))
+                .unwrap(),
+        );
+        assert_eq!(settings.incoming.host, "imap.xn--bcher-kva.example");
+        assert_eq!(settings.username, "ann@bücher.example");
+    }
+
+    #[test]
+    fn an_imap_account_gets_the_managesieve_server_the_domain_advertises() {
+        let script = Script::default()
+            .reply(OWN, Reply::Document(config("own.example.org")))
+            .reply(
+                &srv_url("_sieve"),
+                records(33, &["0 1 4190 sieve.example.org."]),
+            );
+        let settings = imap(discover(&script));
+        assert_eq!(
+            settings.sieve,
+            Some(Endpoint {
+                host: "sieve.example.org".into(),
+                port: 4190,
+                security: Security::StartTls,
+            })
+        );
+        assert_eq!(script.asked(), [OWN.to_owned(), srv_url("_sieve")]);
+    }
+
+    #[test]
+    fn managesieve_is_left_out_without_a_trusted_record_or_without_dns() {
+        // No record.
+        let script = Script::default().reply(OWN, Reply::Document(config("own.example.org")));
+        assert_eq!(imap(discover(&script)).sieve, None);
+
+        // A server on another site, in an answer DNSSEC did not validate.
+        let script = Script::default()
+            .reply(OWN, Reply::Document(config("own.example.org")))
+            .reply(
+                &srv_url("_sieve"),
+                records(33, &["0 1 4190 sieve.hoster.net."]),
+            );
+        assert_eq!(imap(discover(&script)).sieve, None);
+
+        // DNS off: not asked.
+        let script = Script::default().reply(OWN, Reply::Document(config("own.example.org")));
+        let found = Autoconfig::with_fetcher(Box::new(script.clone()))
+            .without_dns()
+            .best(&address("ann@example.org"))
             .unwrap();
-        assert_eq!(found, None);
-        assert!(script.asked().is_empty());
+        assert_eq!(imap(found).sieve, None);
+        assert_eq!(script.asked(), [OWN]);
     }
 
     #[test]
     fn the_address_is_escaped_in_the_query() {
         let script = Script::default();
-        drop(discovery(&script).discover(&address("a+b@example.org")));
+        drop(discovery(&script).best(&address("a+b@example.org")));
         assert_eq!(
             script.asked().first().map(String::as_str),
             Some(
                 "https://autoconfig.example.org/mail/config-v1.1.xml?emailaddress=a%2Bb%40example.org"
             )
+        );
+    }
+
+    fn mx(host: &str) -> Reply {
+        Reply::Document(format!(
+            r#"{{"Status":0,"Answer":[{{"name":"x.","type":15,"TTL":60,"data":"0 {host}."}}]}}"#
+        ))
+    }
+
+    fn microsoft_imap(candidate: &ServerSettings) -> bool {
+        matches!(candidate, ServerSettings::Imap(_))
+            && candidate.auth() == Auth::OAuth2(OAuthProvider::Microsoft)
+    }
+
+    #[test]
+    fn outlook_com_offers_graph_before_imap() {
+        let script = Script::default();
+        let found = discovery(&script)
+            .discover(&address("ann@outlook.com"))
+            .unwrap();
+        let [first, second] = found.as_slice() else {
+            panic!("expected two candidates: {found:?}");
+        };
+        assert_eq!(*first, ServerSettings::Graph);
+        assert!(microsoft_imap(second), "{second:?}");
+        assert!(script.asked().is_empty());
+    }
+
+    #[test]
+    fn a_microsoft_365_domain_found_by_its_exchanger_offers_graph_first() {
+        let script = Script::default().reply(
+            &doh("example.org", "MX"),
+            mx("example-org.mail.protection.outlook.com"),
+        );
+        let found = discovery(&script)
+            .discover(&address("ann@example.org"))
+            .unwrap();
+        let [first, second] = found.as_slice() else {
+            panic!("expected two candidates: {found:?}");
+        };
+        assert_eq!(*first, ServerSettings::Graph);
+        assert!(microsoft_imap(second), "{second:?}");
+    }
+
+    #[test]
+    fn other_providers_get_one_candidate_and_unknown_domains_none() {
+        // A domain nothing knows: its only answering source has nothing.
+        let unknown = Script::default().reply(ISPDB, Reply::Nothing);
+        assert_eq!(
+            discovery(&unknown)
+                .discover(&address("ann@example.org"))
+                .unwrap(),
+            []
+        );
+
+        let script = Script::default();
+        let discovery = discovery(&script);
+        assert_eq!(
+            discovery.discover(&address("ann@gmail.com")).unwrap(),
+            [ServerSettings::Gmail]
+        );
+        let yahoo = discovery.discover(&address("ann@yahoo.com")).unwrap();
+        assert_eq!(yahoo.len(), 1);
+        assert_eq!(
+            yahoo.first().map(ServerSettings::auth),
+            Some(Auth::OAuth2(OAuthProvider::Yahoo))
         );
     }
 }

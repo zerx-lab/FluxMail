@@ -45,18 +45,24 @@ impl Round<'_> {
             if self.pause() {
                 break;
             }
+            if entry.discarded {
+                let later = queued.get(index.saturating_add(1)..).unwrap_or_default();
+                self.take_back(op, later, &mut taken_back)?;
+                ops::finish(&mut self.ctx.lock()?, entry)?;
+                continue;
+            }
             match self.carry_out(op) {
                 Ok(()) => {
-                    self.ctx.lock()?.finish_op(entry.id)?;
+                    ops::finish(&mut self.ctx.lock()?, entry)?;
                 }
-                Err(Error::Remote(refusal)) if refusal.kind == RemoteErrorKind::Protocol => {
+                Err(Error::Remote(refusal)) if refusal.is_refusal() => {
                     log::warn!(
                         "account {account}: the server refused a queued {:?}: {refusal}",
                         entry.kind
                     );
                     let later = queued.get(index.saturating_add(1)..).unwrap_or_default();
                     self.take_back(op, later, &mut taken_back)?;
-                    self.ctx.lock()?.finish_op(entry.id)?;
+                    ops::finish(&mut self.ctx.lock()?, entry)?;
                     self.tolerated.get_or_insert(Error::Remote(refusal));
                 }
                 Err(error) => {
@@ -70,9 +76,10 @@ impl Round<'_> {
 
     /// Records why an attempt failed, on the queue entry that stays.
     fn note_failure(&self, entry: &QueuedOp, error: &Error) {
-        let noted = self.ctx.lock().and_then(|mut storage| {
-            Ok::<bool, Error>(storage.fail_op(entry.id, &error.to_string())?)
-        });
+        let noted = self
+            .ctx
+            .lock()
+            .and_then(|mut storage| ops::fail(&mut storage, entry, &error.to_string()));
         if let Err(noted) = noted {
             log::warn!(
                 "account {}: cannot record why queued operation {} failed: {noted}",
@@ -232,7 +239,7 @@ impl Round<'_> {
         let remote = self.session.create(&full)?;
         // A folder made by the person is one they follow.
         if let Err(error) = self.session.subscribe(&remote) {
-            if error.kind != RemoteErrorKind::Protocol {
+            if !error.is_refusal() {
                 return Err(error.into());
             }
             log::warn!(

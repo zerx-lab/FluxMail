@@ -1,13 +1,13 @@
 //! RFC 6376 wire header selection and SHA-256 canonicalization.
 
-use sha2::{Digest, Sha256};
+use std::ops::Range;
 
-use crate::Signature;
+use sha2::{Digest, Sha256};
 
 const CRLF: &[u8] = b"\r\n";
 
 pub(crate) struct Header<'a> {
-    name: &'a str,
+    pub(crate) name: &'a str,
     pub(crate) value: &'a [u8],
 }
 
@@ -96,14 +96,18 @@ impl Canonicalization {
 /// For each h= entry, select the last unused instance with that name.
 /// Missing entries count as oversigning. The signature under test cannot
 /// select itself even when h= includes DKIM-Signature (RFC 6376 §5.4).
+/// `signing` is the index of the signature field; `b` the byte range of its
+/// b= value.
 pub(crate) fn header_hash(
     fields: &[Header<'_>],
     signing: usize,
-    signature: &Signature<'_>,
+    signed: &[&str],
+    canon: Canonicalization,
+    b: Range<usize>,
 ) -> [u8; 32] {
     let mut hash = Sha256::new();
     let mut used = vec![false; fields.len()];
-    for name in &signature.signed {
+    for name in signed {
         if let Some((field, used)) =
             fields
                 .iter()
@@ -115,25 +119,25 @@ pub(crate) fn header_hash(
                 })
         {
             *used = true;
-            header(
-                &mut hash,
-                field.name,
-                field.value,
-                &[],
-                signature.header_canon,
-            );
+            header(&mut hash, field.name, field.value, &[], canon);
             hash.update(CRLF);
         }
     }
     if let Some(field) = fields.get(signing) {
-        let before = field.value.get(..signature.b_start).unwrap_or_default();
-        let after = field.value.get(signature.b_end..).unwrap_or_default();
-        header(&mut hash, field.name, before, after, signature.header_canon);
+        let before = field.value.get(..b.start).unwrap_or_default();
+        let after = field.value.get(b.end..).unwrap_or_default();
+        header(&mut hash, field.name, before, after, canon);
     }
     hash.finalize().into()
 }
 
-fn header(hash: &mut Sha256, name: &str, before: &[u8], after: &[u8], canon: Canonicalization) {
+pub(crate) fn header(
+    hash: &mut Sha256,
+    name: &str,
+    before: &[u8],
+    after: &[u8],
+    canon: Canonicalization,
+) {
     match canon {
         Canonicalization::Simple => {
             hash.update(name);

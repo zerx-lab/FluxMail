@@ -11,12 +11,15 @@ use fluxmail_engine::{
     Credential, Login, PopConnector, PopEntry, PopFeatures, PopSession, RemoteError,
     RemoteErrorKind, sasl,
 };
-use fluxmail_net::Transport as ClientTransport;
+use fluxmail_net::{Network, NetworkConfig, Pin, Transport as ClientTransport};
 use fluxmail_proto::{Endpoint, Security};
-use rustls::RootCertStore;
 
 use crate::Pop3Connector;
-use crate::fake::{FakeServer, Step, Transport, self_signed};
+use crate::fake::{
+    FakeServer, Step, Transport, client_identity, self_signed, self_signed_server,
+    self_signed_server_asking_for,
+};
+use crate::session::Pop3Session;
 use crate::transport::Link;
 use crate::wire::Conn;
 
@@ -94,10 +97,10 @@ fn connect_with(
     steps: impl FnOnce(u16) -> Vec<Step>,
     login: &Login<'_>,
 ) -> (FakeServer, Result<Box<dyn PopSession>, RemoteError>) {
-    let (roots, config) = self_signed("localhost");
+    let (network, config) = self_signed("localhost");
     let server = FakeServer::start(Transport::ImplicitTls(config), steps);
     let result =
-        Pop3Connector::with_roots(roots).connect(&endpoint(server.port(), Security::Tls), login);
+        Pop3Connector::new(network).connect(&endpoint(server.port(), Security::Tls), login);
     (server, result)
 }
 
@@ -163,7 +166,7 @@ fn features_follow_what_the_server_announces_after_sign_in() {
 
 #[test]
 fn stls_upgrades_before_any_credential_is_sent() {
-    let (roots, config) = self_signed("localhost");
+    let (network, config) = self_signed("localhost");
     let steps = join(vec![
         vec![send(READY)],
         talk("STLS", "+OK begin TLS negotiation\r\n"),
@@ -173,7 +176,7 @@ fn stls_upgrades_before_any_credential_is_sent() {
         capa(FULL),
     ]);
     let server = FakeServer::start(Transport::StartTls(config), |_| steps);
-    let session = Pop3Connector::with_roots(roots)
+    let session = Pop3Connector::new(network)
         .connect(
             &endpoint(server.port(), Security::StartTls),
             &password_login(),
@@ -201,7 +204,7 @@ fn a_server_without_stls_is_refused_and_no_credential_is_sent() {
         vec![Step::Drain],
     ]);
     let server = FakeServer::start(Transport::Plain, |_| steps);
-    let error = failure(Pop3Connector::with_roots(RootCertStore::empty()).connect(
+    let error = failure(Pop3Connector::new(Network::new()).connect(
         &endpoint(server.port(), Security::StartTls),
         &password_login(),
     ));
@@ -211,26 +214,69 @@ fn a_server_without_stls_is_refused_and_no_credential_is_sent() {
 }
 
 #[test]
-fn untrusted_certificates_and_wrong_names_are_refused() {
-    let (_, config) = self_signed("localhost");
-    let (other_roots, _) = self_signed("mail.example.com");
-    for connector in [Pop3Connector::new(), Pop3Connector::with_roots(other_roots)] {
-        let server = FakeServer::start(Transport::ImplicitTls(Arc::clone(&config)), |_| {
-            vec![send(READY)]
+fn a_certificate_nobody_vouches_for_is_refused_with_its_fingerprint() {
+    let (der, config) = self_signed_server("localhost");
+    let server = FakeServer::start(Transport::ImplicitTls(config), |_| vec![send(READY)]);
+    let error = failure(
+        Pop3Connector::new(Network::new())
+            .connect(&endpoint(server.port(), Security::Tls), &password_login()),
+    );
+    assert_eq!(error.kind, RemoteErrorKind::UntrustedCertificate);
+    let fingerprint = fluxmail_net::hex(&fluxmail_net::sha256(&der));
+    assert!(error.message.contains(&fingerprint), "{error}");
+    // The server's handshake fails too; its thread ends with that.
+    drop(server);
+}
+
+#[test]
+fn a_pinned_certificate_is_accepted_and_one_for_another_port_is_not() {
+    let (der, config) = self_signed_server("localhost");
+    let steps = ready(FULL);
+    let server = FakeServer::start(Transport::ImplicitTls(Arc::clone(&config)), |_| steps);
+    let pinned = |port| {
+        let network = Network::new();
+        network.configure(NetworkConfig {
+            pins: vec![Pin {
+                host: "localhost".to_owned(),
+                port,
+                sha256: fluxmail_net::sha256(&der),
+            }],
+            ..NetworkConfig::default()
         });
-        let error =
-            failure(connector.connect(&endpoint(server.port(), Security::Tls), &password_login()));
-        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
-        // The server's handshake fails too; its thread ends with that.
-        drop(server);
-    }
+        network
+    };
+    let session = Pop3Connector::new(pinned(server.port()))
+        .connect(&endpoint(server.port(), Security::Tls), &password_login())
+        .unwrap();
+    drop(session);
+    server.finish();
+
+    let other = FakeServer::start(Transport::ImplicitTls(config), |_| vec![send(READY)]);
+    let error = failure(
+        Pop3Connector::new(pinned(other.port().wrapping_add(1)))
+            .connect(&endpoint(other.port(), Security::Tls), &password_login()),
+    );
+    assert_eq!(error.kind, RemoteErrorKind::UntrustedCertificate);
+    drop(other);
+}
+
+#[test]
+fn a_certificate_for_another_name_is_refused() {
+    let (network, config) = self_signed("mail.example.com");
+    let server = FakeServer::start(Transport::ImplicitTls(config), |_| vec![send(READY)]);
+    let error = failure(
+        Pop3Connector::new(network)
+            .connect(&endpoint(server.port(), Security::Tls), &password_login()),
+    );
+    assert_eq!(error.kind, RemoteErrorKind::UntrustedCertificate);
+    drop(server);
 }
 
 #[test]
 fn a_silent_server_times_out() {
-    let (roots, config) = self_signed("localhost");
+    let (network, config) = self_signed("localhost");
     let server = FakeServer::start(Transport::ImplicitTls(config), |_| vec![Step::Drain]);
-    let connector = Pop3Connector::with_roots(roots)
+    let connector = Pop3Connector::new(network)
         .with_timeouts(Duration::from_secs(5), Duration::from_millis(200));
     let error =
         failure(connector.connect(&endpoint(server.port(), Security::Tls), &password_login()));
@@ -327,6 +373,139 @@ fn a_token_needs_an_oauth_mechanism() {
     ]);
     let (server, result) = connect_with(|_| steps, &bearer_login("token"));
     assert_eq!(failure(result).kind, RemoteErrorKind::Protocol);
+    server.finish();
+}
+
+const SCRAM_NONCE: &str = "rOprNGfwEbeRWgbNEkqO";
+const SCRAM_SERVER_FIRST: &str = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,\
+s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+const SCRAM_CLIENT_FINAL: &str = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,\
+p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
+const SCRAM_SERVER_FINAL: &str = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+
+fn scram_steps(final_challenge: &str) -> Vec<Step> {
+    join(vec![
+        vec![send(READY)],
+        capa("USER\r\nSASL PLAIN SCRAM-SHA-256\r\n"),
+        talk("AUTH SCRAM-SHA-256", "+ \r\n"),
+        talk(
+            &b64(b"n,,n=user,r=rOprNGfwEbeRWgbNEkqO"),
+            &format!("+ {}\r\n", b64(SCRAM_SERVER_FIRST.as_bytes())),
+        ),
+        talk(
+            &b64(SCRAM_CLIENT_FINAL.as_bytes()),
+            &format!("+ {}\r\n", b64(final_challenge.as_bytes())),
+        ),
+    ])
+}
+
+fn open_scram(steps: Vec<Step>) -> (FakeServer, Result<Pop3Session, RemoteError>) {
+    let (network, config) = self_signed("localhost");
+    let server = FakeServer::start(Transport::ImplicitTls(config), |_| steps);
+    let login = Login {
+        username: "user",
+        credential: Credential::Password("pencil"),
+    };
+    let result = Pop3Connector::new(network).open(
+        &endpoint(server.port(), Security::Tls),
+        &login,
+        sasl::Nonce::Fixed(SCRAM_NONCE),
+    );
+    (server, result)
+}
+
+#[test]
+fn scram_is_preferred_and_the_servers_proof_is_checked() {
+    let mut steps = scram_steps(SCRAM_SERVER_FINAL);
+    steps.extend(talk("", "+OK welcome\r\n"));
+    steps.extend(capa(FULL));
+    let (server, result) = open_scram(steps);
+    drop(result.unwrap());
+    // The password itself never went over the wire.
+    assert!(server.finish().iter().all(|line| !line.contains("pencil")));
+}
+
+#[test]
+fn a_server_that_cannot_prove_the_password_is_refused() {
+    let wrong = "v=7rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+    let (server, result) = open_scram(scram_steps(wrong));
+    let error = failure(result);
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    drop(server);
+}
+
+#[test]
+fn plain_text_signs_in_by_cram_md5_before_it_sends_the_password() {
+    // The example of RFC 2195.
+    let challenge = "<1896.697170952@postoffice.reston.mci.net>";
+    let steps = join(vec![
+        vec![send(READY)],
+        capa("USER\r\nSASL PLAIN CRAM-MD5\r\n"),
+        talk(
+            "AUTH CRAM-MD5",
+            &format!("+ {}\r\n", b64(challenge.as_bytes())),
+        ),
+        talk(
+            &b64(b"tim b913a602c7eda7a495b4e6e7334d3890"),
+            "+OK welcome\r\n",
+        ),
+        capa(FULL),
+    ]);
+    let server = FakeServer::start(Transport::Plain, |_| steps);
+    let login = Login {
+        username: "tim",
+        credential: Credential::Password("tanstaaftanstaaf"),
+    };
+    let session = Pop3Connector::new(Network::new())
+        .connect(&endpoint(server.port(), Security::Plain), &login)
+        .map_err(|e| e.to_string())
+        .unwrap();
+    drop(session);
+    server.finish();
+}
+
+#[test]
+fn plain_text_never_carries_a_token() {
+    let error = failure(
+        Pop3Connector::new(Network::new())
+            .connect(&endpoint(1, Security::Plain), &bearer_login("ya29.token")),
+    );
+    assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+}
+
+#[test]
+fn a_client_certificate_is_presented_and_named_by_external() {
+    let (client_der, client_key) = client_identity();
+    let (der, config) = self_signed_server_asking_for("localhost", &client_der);
+    let steps = join(vec![
+        vec![send(READY)],
+        capa("SASL EXTERNAL\r\n"),
+        talk("AUTH EXTERNAL", "+ \r\n"),
+        talk("", "+OK welcome\r\n"),
+        capa(FULL),
+    ]);
+    let server = FakeServer::start(Transport::ImplicitTls(config), |_| steps);
+    let network = Network::new();
+    network.configure(NetworkConfig {
+        pins: vec![Pin {
+            host: "localhost".to_owned(),
+            port: server.port(),
+            sha256: fluxmail_net::sha256(&der),
+        }],
+        ..NetworkConfig::default()
+    });
+    let login = Login {
+        username: "",
+        credential: Credential::ClientCertificate(fluxmail_engine::ClientCertificate {
+            certificates: &client_der,
+            private_key: &client_key,
+        }),
+    };
+    let session = Pop3Connector::new(network)
+        .connect(&endpoint(server.port(), Security::Tls), &login)
+        .map_err(|e| e.to_string())
+        .unwrap();
+    drop(session);
     server.finish();
 }
 
@@ -624,7 +803,7 @@ fn headers_need_top_and_send_nothing_without_it() {
     let (server, mut session) = session_with(steps);
     assert_eq!(
         session.headers(&[1]).unwrap_err().kind,
-        RemoteErrorKind::Protocol
+        RemoteErrorKind::Unsupported
     );
     drop(session);
     // Sign-in only: the refused call never reached the wire.

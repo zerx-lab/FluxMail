@@ -14,7 +14,7 @@ fluxmail-net.workspace = true
 base64.workspace = true
 
 [dev-dependencies]
-rcgen.workspace = true
+rcgen = { workspace = true, features = ["pem"] }
 rustls.workspace = true
 
 [lints]

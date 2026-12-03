@@ -17,6 +17,9 @@ mod local;
 mod keychain;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod network;
+
+#[cfg(not(target_arch = "wasm32"))]
 mod oauth;
 
 #[cfg(not(target_arch = "wasm32"))]

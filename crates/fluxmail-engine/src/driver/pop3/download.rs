@@ -6,7 +6,8 @@ use fluxmail_proto::{Event, MailboxId, MailboxRole, MessageId};
 use sha2::{Digest, Sha256};
 
 use super::super::{Between, Reply, Request, Scope};
-use super::{Transaction, is_refusal, protocol};
+use super::{Transaction, is_refusal, protocol, unsupported};
+use crate::driver::unread;
 use crate::ops;
 use crate::parse::{self, Listing};
 use crate::shared::{Ctx, Locked};
@@ -16,6 +17,9 @@ use crate::{
 };
 
 const INBOX: &str = "INBOX";
+/// Kept as the inbox's sync state once its first download is done: mail that
+/// arrives after that is news.
+const SYNCED: &str = "synced";
 const LOCAL_ROLES: [(MailboxRole, &str); 5] = [
     (MailboxRole::Drafts, "Drafts"),
     (MailboxRole::Sent, "Sent"),
@@ -110,7 +114,7 @@ pub(super) fn local_reply(ctx: &Ctx<'_>, request: &Request) -> Result<Option<Rep
         Request::Search {
             mailboxes, limit, ..
         } if mailboxes.is_empty() || *limit == 0 => Ok(Some(Reply::Found(Vec::new()))),
-        Request::Quota => Err(protocol("POP3 does not report account quotas")),
+        Request::Quota => Err(unsupported("POP3 does not report account quotas")),
         _ => Ok(None),
     }
 }
@@ -123,13 +127,17 @@ impl Transaction<'_> {
         between: &mut Between<'_>,
     ) -> Result<ControlFlow<(), Option<Error>>, Error> {
         self.listing()?;
+        let announce = ctx
+            .lock()?
+            .mailbox(inbox)?
+            .is_some_and(|stored| stored.sync_state.is_some());
         let mut refusal = None;
         let entries = self.candidates(ctx.shared.options.sync_window.max(1), false);
         for entry in entries {
             if between(self).is_break() || self.signals.is_stopped() {
                 return Ok(ControlFlow::Break(()));
             }
-            if let Err(error) = self.download_one(ctx, inbox, entry) {
+            if let Err(error) = self.download_one(ctx, inbox, entry, announce) {
                 if !is_refusal(&error) {
                     return Err(error);
                 }
@@ -137,6 +145,9 @@ impl Transaction<'_> {
             }
         }
         self.update_older(ctx, inbox)?;
+        if !announce {
+            ctx.lock()?.set_mailbox_sync_state(inbox, Some(SYNCED))?;
+        }
         Ok(ControlFlow::Continue(refusal))
     }
 
@@ -149,7 +160,7 @@ impl Transaction<'_> {
         self.listing()?;
         let entries = self.candidates(count, true);
         for entry in entries {
-            self.download_one(ctx, inbox, entry)?;
+            self.download_one(ctx, inbox, entry, false)?;
         }
         self.update_older(ctx, inbox)
     }
@@ -198,6 +209,7 @@ impl Transaction<'_> {
         ctx: &Ctx<'_>,
         inbox: MailboxId,
         entry: PopEntry,
+        announce: bool,
     ) -> Result<(), Error> {
         // A request served between sync steps may have downloaded this UIDL.
         if self.downloaded.contains(&entry.uid) {
@@ -206,9 +218,15 @@ impl Transaction<'_> {
         let raw = self.session.retrieve(entry.number)?;
         let listing = parse::listing(&raw);
         let text = message_text(&raw);
-        self.store(ctx, inbox, entry, raw, listing, text)
+        let news = self.store(ctx, inbox, entry, raw, listing, text)?;
+        if announce {
+            ctx.lock()?.publish_new_mail(ctx.account, news);
+        }
+        Ok(())
     }
 
+    /// Stores a downloaded message in the inbox. Returns the ids of the
+    /// unread messages that were stored (none when it was stored before).
     pub(super) fn store(
         &mut self,
         ctx: &Ctx<'_>,
@@ -217,7 +235,7 @@ impl Transaction<'_> {
         raw: Vec<u8>,
         listing: Listing,
         text: MessageText,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<MessageId>, Error> {
         let key = self.key(&entry.uid);
         // POP3 can reuse a UIDL once its old message leaves the maildrop.
         // Keep both local messages when that happens, even after moves.
@@ -245,11 +263,13 @@ impl Transaction<'_> {
                 ..NewMessage::default()
             }],
         )?;
+        let mut news = Vec::new();
         if let Some(summary) = inserted.added.first_mut() {
             if let Some(updated) = storage.set_message_text(summary.id, &text)? {
                 *summary = updated;
             }
             ops::shift_counts(&mut *storage, inbox, 1, 1)?;
+            news = unread(&inserted.added);
             inserted.added.append(&mut inserted.rethreaded);
             storage.publish(Event::MessagesUpserted(inserted.added));
             announce_mailboxes(&storage, ctx)?;
@@ -257,7 +277,7 @@ impl Transaction<'_> {
         // The whole message is durable before this UIDL becomes eligible for DELE.
         storage.mark_downloaded(ctx.account, &[key])?;
         self.downloaded.insert(entry.uid);
-        Ok(())
+        Ok(news)
     }
 
     pub(super) fn content(
