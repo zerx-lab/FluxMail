@@ -51,6 +51,45 @@ pub enum RuleCondition {
     /// The whole message is smaller than this many bytes.
     SmallerThan(u64),
     HasAttachment,
+    /// The envelope sender (`MAIL FROM`) as the receiving server saw it
+    /// (Sieve `envelope :… "from"`).
+    EnvelopeFrom(TextMatch),
+    /// The envelope recipient the message was delivered to (`RCPT TO`; Sieve
+    /// `envelope :… "to"`).
+    EnvelopeTo(TextMatch),
+    /// The message's spam score, 1 (certainly not spam) to 10 (certainly
+    /// spam), is at least `at_least` (Sieve `spamtest`, RFC 5235). A message
+    /// nobody tested has no score and never holds, negated or not.
+    SpamScore {
+        at_least: u8,
+        /// The condition holds when the score is below `at_least`.
+        #[serde(default)]
+        negated: bool,
+    },
+    /// Whoever scans for viruses found one in the message, or suspects one
+    /// (Sieve `virustest`, RFC 5235). A message nobody scanned never holds,
+    /// negated or not.
+    Virus {
+        /// The condition holds when no virus was found.
+        #[serde(default)]
+        negated: bool,
+    },
+    /// The message was seen before (Sieve `duplicate`, RFC 7352): a message
+    /// with the same unique id was delivered within `seconds`.
+    Duplicate {
+        /// The header whose value identifies a message; `None`: the
+        /// `Message-ID`.
+        #[serde(default)]
+        header: Option<String>,
+        /// How long an id is remembered, in seconds; `None`: as long as the
+        /// host remembers by default (seven days where RFC 7352 says
+        /// nothing else).
+        #[serde(default)]
+        seconds: Option<u32>,
+        /// The condition holds when the message is new.
+        #[serde(default)]
+        negated: bool,
+    },
 }
 
 /// How a text condition matches. Letter case never matters.
@@ -70,6 +109,12 @@ pub enum MatchKind {
     Contains,
     /// The text is the value.
     Is,
+    /// The text matches the value as a wildcard pattern, where `*` is any
+    /// run of characters and `?` any one (Sieve `:matches`); a backslash
+    /// takes the next character literally.
+    Matches,
+    /// The text matches the value as a regular expression (Sieve `:regex`).
+    Regex,
 }
 
 /// What a rule does with a message.
@@ -88,6 +133,45 @@ pub enum RuleAction<F = MailboxId> {
     Delete,
     /// Sends the message on to the address.
     Forward(EmailAddress),
+    /// Refuses the message and tells its sender why (Sieve `reject`, RFC
+    /// 5429): the text is the reason.
+    Reject(String),
+    /// Refuses the message while it is still being received, so that nobody
+    /// has to bounce it (Sieve `ereject`, RFC 5429); the text is the reason.
+    Ereject(String),
+    /// Drops the message without a trace (Sieve `discard`), where `Delete`
+    /// keeps it in the trash.
+    Discard,
+    /// Adds a header field, at the top or, with `last`, at the end of the
+    /// header (Sieve `addheader`, RFC 5293).
+    AddHeader {
+        name: String,
+        value: String,
+        #[serde(default)]
+        last: bool,
+    },
+    /// Removes the header fields called `name` (case-insensitive), or only
+    /// those whose value matches (Sieve `deleteheader`, RFC 5293).
+    DeleteHeader {
+        name: String,
+        #[serde(default)]
+        value: Option<TextMatch>,
+    },
+    /// Tells the address that the message arrived, in a short message of its
+    /// own (Sieve `notify` with a `mailto:` method, RFC 5435); `message` is
+    /// its text.
+    Notify {
+        to: EmailAddress,
+        #[serde(default)]
+        message: Option<String>,
+    },
+    /// Sends the message on to the address and does not keep it (Sieve
+    /// `redirect`), where `Forward` leaves a copy.
+    Redirect(EmailAddress),
+    /// Sends the message on as an attachment of a new message to the
+    /// address, where `Forward` sends it on in the body (Outlook's "forward
+    /// as attachment").
+    ForwardAsAttachment(EmailAddress),
 }
 
 /// Who runs an account's rules.
@@ -155,6 +239,15 @@ pub struct Vacation {
     /// not answered.
     #[serde(default)]
     pub identity: Option<IdentityId>,
+    /// How many seconds pass before the same sender gets another reply
+    /// (Sieve `vacation-seconds`, RFC 6131); when set it takes the place of
+    /// `days`, which is then `None`.
+    #[serde(default)]
+    pub seconds: Option<u32>,
+    /// The folder a copy of every reply sent is filed in (Sieve `:fcc`,
+    /// RFC 8580).
+    #[serde(default)]
+    pub fcc: Option<MailboxId>,
 }
 
 #[cfg(test)]
@@ -203,5 +296,66 @@ mod tests {
         };
         let json = serde_json::to_string(&server).unwrap();
         assert_eq!(serde_json::from_str::<Rule<String>>(&json).unwrap(), server);
+    }
+
+    #[test]
+    fn the_newer_rule_parts_round_trip_and_older_json_still_reads() {
+        let address = EmailAddress::parse("ada@example.com").unwrap();
+        let rule: Rule = Rule {
+            id: None,
+            name: String::new(),
+            enabled: true,
+            all: true,
+            conditions: vec![
+                RuleCondition::EnvelopeFrom(TextMatch {
+                    how: MatchKind::Regex,
+                    value: "^a+@".to_owned(),
+                    negated: false,
+                }),
+                RuleCondition::EnvelopeTo(TextMatch {
+                    how: MatchKind::Matches,
+                    value: "*@example.com".to_owned(),
+                    negated: true,
+                }),
+                RuleCondition::SpamScore {
+                    at_least: 5,
+                    negated: false,
+                },
+                RuleCondition::Virus { negated: true },
+                RuleCondition::Duplicate {
+                    header: Some("X-Id".to_owned()),
+                    seconds: Some(60),
+                    negated: false,
+                },
+            ],
+            actions: vec![
+                RuleAction::Reject("no".to_owned()),
+                RuleAction::Ereject("no".to_owned()),
+                RuleAction::Discard,
+                RuleAction::AddHeader {
+                    name: "X-Seen".to_owned(),
+                    value: "yes".to_owned(),
+                    last: true,
+                },
+                RuleAction::DeleteHeader {
+                    name: "X-Seen".to_owned(),
+                    value: None,
+                },
+                RuleAction::Notify {
+                    to: address.clone(),
+                    message: Some("mail".to_owned()),
+                },
+                RuleAction::Redirect(address.clone()),
+                RuleAction::ForwardAsAttachment(address),
+            ],
+            stop: false,
+        };
+        let json = serde_json::to_string(&rule).unwrap();
+        assert_eq!(serde_json::from_str::<Rule>(&json).unwrap(), rule);
+
+        // A reply stored before `seconds` and `fcc` existed has neither.
+        let old = serde_json::json!({ "enabled": true, "text": "Away" });
+        let vacation: Vacation = serde_json::from_value(old).unwrap();
+        assert_eq!((vacation.seconds, vacation.fcc), (None, None));
     }
 }

@@ -25,6 +25,16 @@ pub struct Quota {
     pub limit: Option<u64>,
 }
 
+/// A limit to set on one resource of a quota root
+/// ([`Command::SetQuota`](crate::Command::SetQuota)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct QuotaLimit {
+    pub resource: QuotaResource,
+    /// The hard limit, in the unit [`Quota`] reports the resource in: bytes
+    /// for storage and annotation storage, a count for the others.
+    pub limit: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuotaResource {

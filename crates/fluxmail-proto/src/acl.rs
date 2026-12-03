@@ -26,3 +26,26 @@ pub struct AclRights {
     /// each string holds the letters of one group.
     pub optional: Vec<String>,
 }
+
+/// A principal of a JMAP server (RFC 9670): a person, group, resource or
+/// place a mailbox can be shared with. The `id` is the identifier of the
+/// [`AclEntry`] a JMAP mailbox's list holds.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SharingPrincipal {
+    pub id: String,
+    pub kind: PrincipalKind,
+    pub name: String,
+    /// The principal's main address, when it has one.
+    pub email: Option<String>,
+}
+
+/// What a [`SharingPrincipal`] is, as its server types it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrincipalKind {
+    Individual,
+    Group,
+    Resource,
+    Location,
+    Other,
+}

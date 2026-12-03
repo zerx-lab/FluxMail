@@ -5,7 +5,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::Security;
+use crate::{KeyId, Security};
 
 id!(
     /// An LDAP directory the person added.
@@ -26,8 +26,46 @@ pub struct Directory {
     pub security: Security,
     /// The entry searches start from, such as `dc=example,dc=com`.
     pub base_dn: String,
-    /// The entry the engine binds as; `None` searches anonymously.
+    /// The entry the engine binds as; `None` searches anonymously unless
+    /// [`client_certificate`](Self::client_certificate) is set.
     pub bind_dn: Option<String>,
+    /// The issued S/MIME certificate of the key store the engine
+    /// authenticates with: presented in the TLS handshake and named by the
+    /// SASL `EXTERNAL` bind. Needs [`Security::Tls`] or
+    /// [`Security::StartTls`]; excludes a bind DN.
+    #[serde(default)]
+    pub client_certificate: Option<KeyId>,
+    /// How searches are made. A directory kept before these settings
+    /// existed has the defaults.
+    #[serde(default)]
+    pub search: DirectorySearch,
+}
+
+/// How a directory is searched. The defaults suit a directory that follows
+/// RFC 4519: a search for an address is `(mail=<address>)`, one for text is
+/// `(|(cn=*<text>*)(displayName=*<text>*)(mail=*<text>*))`, and the search
+/// asks for `cn`, `displayName`, `mail`, `userCertificate` and
+/// `userSMIMECertificate`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DirectorySearch {
+    /// Entries a search returns at most; `None` is 20 for a search for one
+    /// address and 50 for a search for text.
+    #[serde(default)]
+    pub result_limit: Option<u32>,
+    /// The filter of a search, in the string form of RFC 4515 with `%s`
+    /// where the text or address goes (each `%s` is replaced by the value
+    /// with `*`, `(`, `)`, `\` and NUL escaped, so a value never changes the
+    /// filter's shape). `None` is the default filter. A search for an
+    /// address uses it too, and the engine keeps only the entries that hold
+    /// that address.
+    #[serde(default)]
+    pub filter: Option<String>,
+    /// Attributes to ask for besides the defaults. A value of one that is an
+    /// e-mail address (optionally prefixed `smtp:`) counts as one of the
+    /// entry's addresses; a binary value that is a DER `SEQUENCE` counts as
+    /// a certificate.
+    #[serde(default)]
+    pub attributes: Vec<String>,
 }
 
 /// The name and password a directory binds with.
@@ -58,6 +96,11 @@ pub struct NewDirectory {
     pub security: Security,
     pub base_dn: String,
     pub login: Option<DirectoryLogin>,
+    /// The key store's certificate to authenticate with instead of a login.
+    #[serde(default)]
+    pub client_certificate: Option<KeyId>,
+    #[serde(default)]
+    pub search: DirectorySearch,
 }
 
 /// One person a directory search found.

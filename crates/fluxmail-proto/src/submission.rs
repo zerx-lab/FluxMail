@@ -39,6 +39,18 @@ pub struct SubmissionCapabilities {
     /// RFC 9422); the engine splits a larger message over several
     /// transactions. `None` when it states no limit.
     pub max_recipients: Option<u32>,
+    /// The server delivers a message within a time asked or says it could
+    /// not (`DELIVERBY`, RFC 2852): the shortest deadline in seconds it
+    /// accepts for [`DeliverByMode::Return`](crate::DeliverByMode::Return),
+    /// `Some(0)` for no minimum. `None` when it does not offer the
+    /// extension.
+    #[serde(default)]
+    pub deliver_by: Option<u32>,
+    /// The server's refusals lead with an enhanced status code
+    /// (`ENHANCEDSTATUSCODES`, RFC 2034), which a [`Failure`](crate::Failure)
+    /// then carries in its `status`.
+    #[serde(default)]
+    pub enhanced_status_codes: bool,
     /// When the engine last connected to the server, in Unix seconds; `None`
     /// for a protocol that has no submission server to ask.
     pub observed_at: Option<i64>,

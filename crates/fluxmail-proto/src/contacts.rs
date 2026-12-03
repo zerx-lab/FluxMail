@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::AccountId;
+use crate::{AccountId, Bytes};
 
 id!(
     /// A contact in the address book.
@@ -32,11 +32,103 @@ pub struct ContactPhone {
     pub label: Option<String>,
 }
 
+/// One postal address of a contact: the seven parts of a vCard `ADR`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ContactAddress {
+    /// What the address is for, lowercase (`home`, `work`, ...): the `TYPE`
+    /// of a vCard `ADR`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub po_box: String,
+    /// The apartment, suite or floor.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub extended: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub street: String,
+    /// The city.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub locality: String,
+    /// The state or province.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub region: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub postal_code: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub country: String,
+}
+
+impl ContactAddress {
+    /// Whether every part is empty.
+    pub fn is_empty(&self) -> bool {
+        [
+            &self.po_box,
+            &self.extended,
+            &self.street,
+            &self.locality,
+            &self.region,
+            &self.postal_code,
+            &self.country,
+        ]
+        .into_iter()
+        .all(|part| part.is_empty())
+    }
+}
+
+/// One web address of a contact.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ContactUrl {
+    pub url: String,
+    /// What the page is for, lowercase (`home`, `work`, ...): the `TYPE` of
+    /// a vCard `URL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// A calendar date that may lack its year: a birthday or an anniversary
+/// (`BDAY`, `ANNIVERSARY`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ContactDate {
+    /// `None` when the person does not know or does not give the year.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u16>,
+    /// 1 to 12.
+    pub month: u8,
+    /// 1 to 31.
+    pub day: u8,
+}
+
+impl ContactDate {
+    /// Whether the month is 1 to 12 and the day is one that month has (29
+    /// for February, whatever the year).
+    pub fn is_valid(&self) -> bool {
+        let longest = match self.month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 => 29,
+            _ => return false,
+        };
+        (1..=longest).contains(&self.day)
+    }
+}
+
+/// The picture a card carries inside it (vCard `PHOTO` as base64 or a
+/// `data:` URI). A photo the card only links to is kept on the card but not
+/// shown here: the engine downloads nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ContactPhoto {
+    /// The media type (`image/jpeg`, `image/png`, ...), lowercase.
+    pub media_type: String,
+    pub data: Bytes,
+}
+
 /// What a person edits about a contact.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ContactFields {
     /// The name to show (`FN`). May be empty for a contact that is only an
-    /// address.
+    /// address. An edit that changes only this, leaving `given_name` and
+    /// `family_name` as they were, gives the contact the given and family
+    /// name of the new name.
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -47,6 +139,49 @@ pub struct ContactFields {
     pub organization: String,
     #[serde(default)]
     pub notes: String,
+    /// The given name (the second part of `N`); empty when the card has
+    /// none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub given_name: String,
+    /// The family name (the first part of `N`); empty when the card has
+    /// none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub family_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub nickname: String,
+    /// The job title (`TITLE`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<ContactAddress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub birthday: Option<ContactDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anniversary: Option<ContactDate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub urls: Vec<ContactUrl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photo: Option<ContactPhoto>,
+    /// The tags of `CATEGORIES`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+}
+
+/// A named set of contacts: a vCard with `KIND:group` (RFC 6350) or Apple's
+/// `X-ADDRESSBOOKSERVER-KIND:group`. On a CardDAV server it is a card of its
+/// own. Its id comes from the same sequence as contact ids.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ContactGroup {
+    pub id: ContactId,
+    /// The vCard `UID`.
+    pub uid: String,
+    pub name: String,
+    /// The contacts in the group, in the order of their ids. A member the
+    /// card names that is not in this address book is left out.
+    pub members: Vec<ContactId>,
+    /// The CardDAV address book the group is synced with; `None` for a
+    /// group of this device.
+    pub source: Option<ContactSource>,
 }
 
 /// Where a synced contact lives.

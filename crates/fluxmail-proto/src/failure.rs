@@ -10,6 +10,11 @@ pub struct Failure {
     pub kind: FailureKind,
     /// Human-readable detail for logs and error states.
     pub message: String,
+    /// The enhanced status code (RFC 3463, such as `5.1.1`) a mail server
+    /// answered with, when it gave one: it tells a wrong address from a
+    /// policy refusal and a temporary condition from a final one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
 }
 
 impl Failure {
@@ -17,7 +22,15 @@ impl Failure {
         Self {
             kind,
             message: message.into(),
+            status: None,
         }
+    }
+
+    /// The same failure, carrying the server's enhanced status code.
+    #[must_use]
+    pub fn with_status(mut self, status: impl Into<String>) -> Self {
+        self.status = Some(status.into());
+        self
     }
 }
 

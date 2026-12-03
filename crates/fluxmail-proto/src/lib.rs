@@ -53,21 +53,24 @@ mod mail;
 mod network;
 mod operation;
 mod protocol;
+mod reminder;
+mod retention;
 mod rules;
 mod search;
 mod server;
 mod settings;
 mod submission;
+mod template;
+mod transfer;
 mod trust;
 
-pub use account::{Account, AccountId, NewAccount};
-pub use acl::{AclEntry, AclRights};
+pub use account::{Account, AccountId, JmapAccount, NewAccount};
+pub use acl::{AclEntry, AclRights, PrincipalKind, SharingPrincipal};
 pub use address::{AddressError, EmailAddress};
 pub use auth::{
     ArcResult, AuthVerdict, DkimAlgorithm, DkimKeyConfig, DkimKeySource, DkimSignatureResult,
     DmarcAlignment, DmarcPolicy, DmarcPsd, DmarcResult, MarkCertificate, MessageAuthentication,
-    ReportedAuthentication, ReportedDkim, SenderLogo, SpfCheck, SpfIdentity, SpfReport,
-    SpfVerdict,
+    ReportedAuthentication, ReportedDkim, SenderLogo, SpfCheck, SpfIdentity, SpfReport, SpfVerdict,
 };
 pub use autocrypt::{AutocryptPreference, DiscoveredKey, EncryptionRecommendation};
 pub use bytes::Bytes;
@@ -76,25 +79,34 @@ pub use calendar::{
     InvitationState, NewInvitation, Participant, ParticipantRole, ParticipationStatus,
 };
 pub use compose::{
-    AttachmentContent, ComposeId, Draft, DraftHeader, DsnNotify, DsnRequest, DsnReturn, Identity,
-    IdentityFields, IdentityId, NewAttachment, OutboxId, OutboxItem, OutboxKind, OutboxState,
-    Priority, Protection, Scheduled, SendUndo, Sensitivity,
+    AttachmentContent, ComposeId, DeliverBy, DeliverByMode, Draft, DraftHeader, DsnNotify,
+    DsnRequest, DsnReturn, Identity, IdentityFields, IdentityId, NewAttachment, OutboxId,
+    OutboxItem, OutboxKind, OutboxState, Priority, Protection, QuoteKind, QuoteLabels,
+    QuoteRequest, QuoteStyle, Scheduled, SendUndo, Sensitivity, SignaturePosition,
 };
 pub use contacts::{
-    CardDavSettings, Contact, ContactEmail, ContactFields, ContactId, ContactPhone, ContactSource,
+    CardDavSettings, Contact, ContactAddress, ContactDate, ContactEmail, ContactFields,
+    ContactGroup, ContactId, ContactPhone, ContactPhoto, ContactSource, ContactUrl,
+};
+pub use directory::{
+    Directory, DirectoryEntry, DirectoryId, DirectoryLogin, DirectorySearch, NewDirectory,
 };
 pub use failure::{Failure, FailureKind};
 pub use junk::JunkFilter;
 pub use keys::{
-    KeyAlgorithm, KeyGeneration, KeyId, KeyImport, KeyInfo, KeyOrigin, KeyVerification,
-    SecretKeyExport, SecretKeyFormat,
+    AddressVerification, KeyAlgorithm, KeyGeneration, KeyId, KeyImport, KeyInfo, KeyOrigin,
+    KeyPublication, KeyPublicationState, KeyPublishTarget, KeyRevocationReason, KeyVerification,
+    Keyserver, KeyserverProtocol, OpenPgpVersion, SecretKeyExport, SecretKeyFormat,
+    VerificationStatus,
 };
 pub use mail::{
-    AccountSync, Attachment, Correspondent, CryptoScheme, DeliveryAction, FlagChange, Mailbox,
-    MailboxColor, MailboxId, MailboxRights, MailboxRole, MessageBody, MessageFlags, MessageFormat,
-    MessageId, MessageScope, MessageSecurity, MessageSource, MessageSummary, PartId,
-    ProtectedHeaders, ReceiptDisposition, ReceiptKind, Report, ReportKind, ReportRecipient,
-    Signature, SignatureStatus, SyncState, ThreadId, Unsubscribe, UnsubscribeMethod,
+    AbuseKind, AccountSync, Attachment, Correspondent, CryptoScheme, DeliveryAction, FlagChange,
+    FollowUp, JunkState, KEYWORD_JUNK, KEYWORD_MDN_SENT, KEYWORD_NOT_JUNK, KEYWORD_PHISHING,
+    KeywordColor, KeywordHue, ListInfo, Mailbox, MailboxColor, MailboxId, MailboxRights,
+    MailboxRole, MessageBody, MessageFlags, MessageFormat, MessageId, MessageScope,
+    MessageSecurity, MessageSource, MessageSummary, PartId, ProtectedHeaders, ReceiptDisposition,
+    ReceiptKind, RemoteContentRule, Report, ReportKind, ReportRecipient, Signature,
+    SignatureStatus, SyncState, ThreadId, Unsubscribe, UnsubscribeMethod,
 };
 pub use network::{
     AccountProxy, CertificateInfo, CertificatePin, NetworkSettings, NewProxy, NewProxyRoute,
@@ -102,18 +114,25 @@ pub use network::{
 };
 pub use operation::{OperationId, OperationKind, PendingOperation};
 pub use protocol::{Command, Event, Query, Response};
+pub use reminder::ReplyReminder;
+pub use retention::{RetentionAction, RetentionPolicy};
 pub use rules::{
     MatchKind, Rule, RuleAction, RuleCondition, RuleHost, RuleSet, TextMatch, Vacation,
 };
 pub use search::{
-    RemoteSearch, Search, SearchCriteria, SearchResult, SearchScope, SearchSnippet, ThreadSummary,
+    RemoteSearch, SavedSearch, SavedSearchId, Search, SearchCriteria, SearchCursor, SearchResult,
+    SearchScope, SearchSnippet, ThreadNode, ThreadSummary,
 };
-pub use server::{Quota, QuotaResource, SieveScript};
+pub use server::{Quota, QuotaLimit, QuotaResource, SieveScript};
 pub use settings::{
     Auth, CustomOAuth, Endpoint, GmailPubSub, GmailSettings, GraphSettings, ImapSettings,
     JmapSettings, OAuthClientAuth, OAuthProvider, OAuthSasl, Pop3Retention, Pop3Settings,
     ReceiptPolicy, Security, ServerSettings,
 };
 pub use submission::{HoldLimit, SubmissionCapabilities};
-pub use directory::{Directory, DirectoryEntry, DirectoryId, DirectoryLogin, NewDirectory};
+pub use template::{MergeRequest, MergeRow, Template, TemplateDraft, TemplateId, TemplateRequest};
+pub use transfer::{
+    ArchiveFormat, BackupExport, ExportReport, MailboxNotify, NewMailSettings, RestoreReport,
+    RestoredAccount, RestoredAccountOutcome,
+};
 pub use trust::{SmimeTrust, TrustedCertificate};

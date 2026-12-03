@@ -1,17 +1,25 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Account, AccountId, AccountSync, AclEntry, AclRights, AutocryptPreference, Bytes,
-    CardDavSettings, CertificateInfo, Contact, ContactFields, ContactId, CustomOAuth, Directory,
-    DirectoryEntry, DirectoryId, DiscoveredKey, DkimKeyConfig, DkimKeySource, Draft, EmailAddress,
-    EncryptionRecommendation, Endpoint, Failure, FlagChange, Identity, IdentityFields, IdentityId,
-    InvitationResponse, JunkFilter, KeyGeneration, KeyId, KeyImport, KeyInfo, Mailbox, MailboxId,
-    MessageAuthentication, MessageBody, MessageFormat, MessageId, MessageScope, MessageSource,
-    MessageSummary, NetworkSettings, NewAccount, NewDirectory, NewProxy, NewProxyRoute,
-    OAuthProvider, OperationId, OutboxId, OutboxItem, PartId, PendingOperation, ProxyMode, Quota,
-    ReceiptPolicy, Report, RevocationPolicy, Rule, RuleSet, Search, SearchResult, SecretKeyExport,
-    SenderLogo, ServerProtocol, ServerSettings, SieveScript, SmimeTrust, SubmissionCapabilities,
-    SyncState, ThreadId, ThreadSummary, UnsubscribeMethod, Vacation,
+    AbuseKind, Account, AccountId, AccountSync, AclEntry, AclRights, AutocryptPreference, Bytes,
+    CardDavSettings, CertificateInfo, Contact, ContactFields, ContactGroup, ContactId, CustomOAuth,
+    Directory, DirectoryEntry, DirectoryId, DiscoveredKey, DkimKeyConfig, DkimKeySource, Draft,
+    EmailAddress, EncryptionRecommendation, Endpoint, Failure, FlagChange, Identity,
+    IdentityFields, IdentityId, InvitationResponse, JmapAccount, JunkFilter, KeyGeneration, KeyId,
+    KeyImport, KeyInfo, KeyPublication, KeyPublishTarget, KeyRevocationReason, Keyserver, Mailbox,
+    MailboxId, MailboxRole, MessageAuthentication, MessageBody, MessageFormat, MessageId,
+    MessageScope, MessageSource, MessageSummary, NetworkSettings, NewAccount, NewDirectory,
+    NewProxy, NewProxyRoute, OAuthProvider, OperationId, OutboxId, OutboxItem, PartId,
+    PendingOperation, ProxyMode, Quota, QuotaLimit, QuoteRequest, ReceiptPolicy, RemoteContentRule,
+    Report, RevocationPolicy, Rule, RuleSet, SavedSearch, SavedSearchId, Search, SearchResult,
+    SecretKeyExport, SenderLogo, ServerProtocol, ServerSettings, SharingPrincipal, SieveScript,
+    SmimeTrust, SubmissionCapabilities, SyncState, ThreadId, ThreadNode, ThreadSummary,
+    UnsubscribeMethod, Vacation,
+};
+
+use crate::{
+    MergeRequest, ReplyReminder, RetentionPolicy, Template, TemplateDraft, TemplateId,
+    TemplateRequest,
 };
 
 /// A read. The engine answers each with exactly one [`Response`] variant:
@@ -55,8 +63,12 @@ pub enum Query {
         before: Option<ThreadId>,
         limit: u32,
     },
-    /// Every stored message of a conversation, oldest first, across the
-    /// account's folders.
+    /// Every stored message of a conversation as a tree of replies, across
+    /// the account's folders: depth first, the first message of each branch
+    /// at depth 0, the replies to a message right after it, siblings oldest
+    /// first. The tree follows the `References` and `In-Reply-To` headers
+    /// (JWZ threading); a message that names a parent never stored hangs
+    /// from its nearest stored ancestor, or starts a branch.
     Thread { id: ThreadId },
     /// How the message's list can be left, as [`Command::Unsubscribe`] would
     /// act on it now. Reads the source and, for a one-click offer, checks the
@@ -177,9 +189,9 @@ pub enum Query {
     /// that answers. Empty when none is configured or none finds anyone.
     DirectorySearch { query: String },
     /// OpenPGP keys published for an address: Web Key Directory (the
-    /// advanced, then the direct method), then the keys.openpgp.org
-    /// keyserver. Reads the network; nothing is imported. Only keys with a
-    /// user id for the address are found.
+    /// advanced, then the direct method), then each keyserver of
+    /// [`Query::Keyservers`] in order. Reads the network; nothing is
+    /// imported. Only keys with a user id for the address are found.
     DiscoverKeys { address: EmailAddress },
     /// What an account tells correspondents about encrypting to it.
     AutocryptPreference { account: AccountId },
@@ -220,12 +232,102 @@ pub enum Query {
     /// One contact. Refused with
     /// [`FailureKind::NotFound`](crate::FailureKind) when there is none.
     Contact { id: ContactId },
-    /// The contacts as one vCard 4.0 file (RFC 6350), in the order of `ids`;
-    /// an id that does not exist is refused. An empty `ids` exports every
-    /// contact the person saved (not the collected ones).
+    /// The contacts and contact groups as one vCard file (RFC 6350), in the
+    /// order of `ids`; an id that does not exist is refused. An empty `ids`
+    /// exports every contact the person saved (not the collected ones) and
+    /// every group.
     ExportVcard { ids: Vec<ContactId> },
     /// The CardDAV server of an account; `None` when it has none.
     CardDav { account: AccountId },
+    /// A draft that quotes a stored message, to answer or forward it: the
+    /// recipients, the subject, the quoted text and HTML, and for a forward
+    /// the original's files. Nothing is saved: the client edits the draft
+    /// and sends it back with [`Command::SendMessage`] or
+    /// [`Command::SaveDraft`].
+    QuotedDraft { request: QuoteRequest },
+    /// The senders and domains whose messages may load remote content.
+    RemoteContentRules,
+    /// The revocation certificate of a revoked key, armored: the public
+    /// key's primary key with its revocation signature, which a keyserver
+    /// or a correspondent takes to learn the revocation. Refused when the
+    /// key is not revoked ([`Command::RevokeKey`]).
+    RevocationCertificate { id: KeyId },
+    /// The mail accounts of the JMAP server `account` is signed in to that
+    /// the signed-in person may open: their own and those shared with them,
+    /// with the ids that [`JmapSettings::account_id`](crate::JmapSettings)
+    /// names. Refused with [`FailureKind::Unsupported`](crate::FailureKind)
+    /// for an account that is not a JMAP one.
+    JmapAccounts { account: AccountId },
+    /// The principals (RFC 9670) a mailbox of the JMAP account can be shared
+    /// with, whose ids are the identifiers of
+    /// [`Query::MailboxAcl`] entries. Refused with
+    /// [`FailureKind::Unsupported`](crate::FailureKind) for an account whose
+    /// server has no principals.
+    SharingPrincipals { account: AccountId },
+    /// The colors the account's server gives its keywords (Outlook
+    /// categories). A server without keyword colors is refused with
+    /// [`FailureKind::Unsupported`](crate::FailureKind).
+    KeywordColors { account: AccountId },
+    /// The saved searches (smart folders), by name regardless of case.
+    SavedSearches,
+    /// The contact groups of the address book, by name. Ask again after
+    /// [`Event::ContactsChanged`].
+    ContactGroups,
+    /// The keyservers the engine looks keys up on, in the order it asks
+    /// them ([`Query::DiscoverKeys`]) and publishes to
+    /// ([`Command::PublishKey`]). Until [`Command::SetKeyservers`] is used,
+    /// the one default: `https://keys.openpgp.org`, a verifying keyserver.
+    Keyservers,
+    /// Every key the person published and how far each came, in the order
+    /// the publications were started.
+    KeyPublications,
+    /// The message templates, by name regardless of case.
+    Templates,
+    /// A draft made of a template: its subject and bodies with the
+    /// request's values filled in. Nothing is saved; the draft is sent back
+    /// as [`Command::SendMessage`] or kept as a draft.
+    TemplateDraft { request: TemplateRequest },
+    /// The reply reminders, soonest first.
+    ReplyReminders,
+    /// The retention policies, by folder.
+    RetentionPolicies,
+    /// Writes every message of a folder to `path` through the host the
+    /// engine runs in, a piece at a time, so that a folder larger than memory
+    /// exports: [`ArchiveFormat::Mbox`](crate::ArchiveFormat) makes one mbox
+    /// file, [`ArchiveFormat::Maildir`](crate::ArchiveFormat) a Maildir
+    /// directory. A message whose text is not stored is fetched from its
+    /// server first, like [`Query::MessageSource`]. A file that is half
+    /// written when the export fails is not left behind. Refused with
+    /// [`FailureKind::Unsupported`](crate::FailureKind) by a host that cannot
+    /// write files.
+    ExportMailbox {
+        mailbox: MailboxId,
+        format: crate::ArchiveFormat,
+        path: String,
+    },
+    /// As [`Query::ExportMailbox`] for every selectable folder of an
+    /// account: with `Mbox` into the directory `path`, one file per folder;
+    /// with `Maildir` as a Maildir++ tree below `path`.
+    ExportAccount {
+        account: AccountId,
+        format: crate::ArchiveFormat,
+        path: String,
+    },
+    /// A backup of the engine's settings as one JSON file with a format
+    /// version: the accounts with their server settings (never a password
+    /// or token), identities, rules and automatic replies, the proxy and
+    /// trust settings, local contacts, saved searches, junk filter switches,
+    /// the public keys and certificates with their verification, and the
+    /// new mail settings. Secret keys are in it only with a
+    /// `secret_key_passphrase`, protected by it (a locked key, or one the
+    /// engine cannot export, is left out and named in the warnings). Mail is
+    /// not part of it: see [`Query::ExportAccount`].
+    ExportBackup {
+        #[serde(default)]
+        secret_key_passphrase: Option<String>,
+    },
+    /// Which folders announce new mail and which senders are marked.
+    NewMailSettings,
 }
 
 /// The answer to a [`Query`].
@@ -239,7 +341,7 @@ pub enum Response {
     Mailboxes(Vec<Mailbox>),
     Messages(Vec<MessageSummary>),
     Threads(Vec<ThreadSummary>),
-    Thread(Vec<MessageSummary>),
+    Thread(Vec<ThreadNode>),
     UnsubscribeMethod(UnsubscribeMethod),
     ExportMessages(Bytes),
     MessageBody(MessageBody),
@@ -279,6 +381,24 @@ pub enum Response {
     Contact(Contact),
     ExportVcard(Bytes),
     CardDav(Option<CardDavSettings>),
+    QuotedDraft(Draft),
+    RemoteContentRules(Vec<RemoteContentRule>),
+    RevocationCertificate(String),
+    JmapAccounts(Vec<JmapAccount>),
+    SharingPrincipals(Vec<SharingPrincipal>),
+    KeywordColors(Vec<crate::KeywordColor>),
+    SavedSearches(Vec<SavedSearch>),
+    ContactGroups(Vec<ContactGroup>),
+    Keyservers(Vec<Keyserver>),
+    KeyPublications(Vec<KeyPublication>),
+    Templates(Vec<Template>),
+    TemplateDraft(Draft),
+    ReplyReminders(Vec<ReplyReminder>),
+    RetentionPolicies(Vec<RetentionPolicy>),
+    ExportMailbox(crate::ExportReport),
+    ExportAccount(crate::ExportReport),
+    ExportBackup(crate::BackupExport),
+    NewMailSettings(crate::NewMailSettings),
 }
 
 /// A change request. Accepting it returns nothing; its effect arrives as
@@ -468,10 +588,18 @@ pub enum Command {
         format: MessageFormat,
         data: Bytes,
     },
+    /// Makes a folder. With a `role` the folder is a special one (Sent,
+    /// Archive, …) and the account's server is asked to give it that role:
+    /// only a JMAP server can, any other refuses with
+    /// [`FailureKind::Unsupported`](crate::FailureKind); a role the account
+    /// already has in another folder is refused with
+    /// [`FailureKind::Conflict`](crate::FailureKind).
     CreateMailbox {
         account: AccountId,
         parent: Option<MailboxId>,
         name: String,
+        #[serde(default)]
+        role: Option<MailboxRole>,
     },
     /// Renames a folder or moves it under another parent (`None`: the top).
     RenameMailbox {
@@ -835,9 +963,11 @@ pub enum Command {
     RemoveContact {
         id: ContactId,
     },
-    /// Imports the contacts of vCard text (versions 3.0 and 4.0, one card
-    /// or many). A card whose `UID` matches a contact held here replaces
-    /// that contact. Answered with [`Event::ContactsChanged`]; a text that
+    /// Imports the contacts of vCard text (versions 2.1, 3.0 and 4.0, one
+    /// card or many). A card whose `UID` matches a contact held here
+    /// replaces that contact. A card with `KIND:group` (or Apple's
+    /// `X-ADDRESSBOOKSERVER-KIND:group`) becomes a contact group. Answered
+    /// with [`Event::ContactsChanged`]; a text that
     /// holds no card is refused with
     /// [`FailureKind::InvalidInput`](crate::FailureKind).
     ImportVcard {
@@ -860,6 +990,304 @@ pub enum Command {
     /// Answered with [`Event::ContactsChanged`].
     SyncContacts {
         account: AccountId,
+    },
+    /// Sets the limits of a quota root of an IMAP account (`SETQUOTA`,
+    /// RFC 9208): each resource in `limits` gets its limit, and a resource
+    /// the list leaves out loses the one it had. A root is named in the
+    /// [`Quota`]s of [`Query::Quota`]. Needs a server with QUOTA and the
+    /// right to administer it; a refusal comes back as the failure. The
+    /// server changes it at once; nothing is queued, so the account must be
+    /// reachable. Ask [`Query::Quota`] again for the new figures.
+    SetQuota {
+        account: AccountId,
+        root: String,
+        limits: Vec<QuotaLimit>,
+    },
+    /// Reports messages as phishing: like [`Command::MarkJunk`] with
+    /// `junk`, they go to the junk folder, and they also get `$Phishing`
+    /// (RFC 5788), so that clients warn about them. [`Command::MarkJunk`]
+    /// with `junk` false takes the mark back along with `$Junk`.
+    ReportPhishing {
+        messages: Vec<MessageId>,
+    },
+    /// Lets the messages of a sender, or of every sender at a domain, load
+    /// their remote content: [`MessageBody::safe_html`] keeps it from then
+    /// on. Answered with [`Event::RemoteContentRulesChanged`]. An address
+    /// or domain that is not one is refused with
+    /// [`FailureKind::InvalidInput`](crate::FailureKind).
+    AllowRemoteContent {
+        rule: RemoteContentRule,
+    },
+    /// Takes a rule back. Answered with
+    /// [`Event::RemoteContentRulesChanged`]; a rule that was not there
+    /// changes nothing.
+    RevokeRemoteContent {
+        rule: RemoteContentRule,
+    },
+    /// Reports a message to the party that can act on it, as an abuse
+    /// report (RFC 5965): a `multipart/report` with a
+    /// `message/feedback-report` and the message itself, sent through the
+    /// message's account like any other mail. Without `to` the report goes
+    /// to the address the message's `X-Report-Abuse`, `Abuse-Reports-To` or
+    /// `List-Abuse` field names; a message with none is refused with
+    /// [`FailureKind::InvalidInput`](crate::FailureKind).
+    ReportAbuse {
+        message: MessageId,
+        kind: AbuseKind,
+        #[serde(default)]
+        to: Option<EmailAddress>,
+        /// A line of explanation for the human reader of the report.
+        #[serde(default)]
+        comment: Option<String>,
+    },
+    /// Revokes an OpenPGP key of the person's own: signs a revocation with
+    /// its secret part and keeps it in the key. A revoked key signs and
+    /// encrypts no more, and a copy of its revocation certificate
+    /// ([`Query::RevocationCertificate`]) tells others. The key must be
+    /// unlocked when it is protected by a passphrase. Answered with
+    /// [`Event::KeysChanged`].
+    RevokeKey {
+        id: KeyId,
+        reason: KeyRevocationReason,
+        /// What readers of the revocation are told; may be empty.
+        #[serde(default)]
+        description: String,
+    },
+    /// Sets when an OpenPGP key of the person's own expires: `expires_in_days`
+    /// from now, or never with `None`. This extends a key that expired or
+    /// is about to as well as shortens one. The key must be unlocked when
+    /// it is protected by a passphrase. Answered with
+    /// [`Event::KeysChanged`].
+    SetKeyExpiry {
+        id: KeyId,
+        expires_in_days: Option<u32>,
+    },
+    /// Protects the secret part of a key of the person's own with `new`,
+    /// or with `None` takes the protection off. `current` opens a key that
+    /// is protected now. The key is locked afterwards: a protected one needs
+    /// [`Command::UnlockKey`] again. Answered with [`Event::KeysChanged`].
+    ChangeKeyPassphrase {
+        id: KeyId,
+        #[serde(default)]
+        current: Option<String>,
+        #[serde(default)]
+        new: Option<String>,
+    },
+    /// Moves messages to Outlook's Focused tab (`true`) or Other tab
+    /// (`false`) on the server, at once; the change comes back as
+    /// [`Event::MessagesUpserted`]. Messages of an account without Focused
+    /// Inbox are refused with [`FailureKind::Unsupported`](crate::FailureKind).
+    SetFocused {
+        messages: Vec<MessageId>,
+        focused: bool,
+    },
+    /// Gives a keyword (an Outlook category) a color on the server, making
+    /// the keyword when the server does not list it yet. A server without
+    /// keyword colors is refused with
+    /// [`FailureKind::Unsupported`](crate::FailureKind).
+    SetKeywordColor {
+        account: AccountId,
+        keyword: String,
+        color: crate::KeywordHue,
+    },
+    /// Keeps a search under `name` (trimmed, not empty, unique regardless of
+    /// case); its cursor is dropped. Answered with
+    /// [`Event::SavedSearchesChanged`]; a name already taken is refused with
+    /// [`FailureKind::Conflict`](crate::FailureKind).
+    AddSavedSearch {
+        name: String,
+        search: Search,
+    },
+    /// Replaces the name and the search of a saved search, as
+    /// [`Command::AddSavedSearch`] checks them. Answered with
+    /// [`Event::SavedSearchesChanged`].
+    UpdateSavedSearch {
+        id: SavedSearchId,
+        name: String,
+        search: Search,
+    },
+    /// Forgets a saved search. Answered with
+    /// [`Event::SavedSearchesChanged`].
+    RemoveSavedSearch {
+        id: SavedSearchId,
+    },
+    /// Adds a contact group named `name` (empty names are refused) holding
+    /// `members`. With `account`, the group is created as a card of its own
+    /// in that account's first CardDAV address book at the next sync of its
+    /// contacts; the account must have a CardDAV server. Answered with
+    /// [`Event::ContactsChanged`].
+    AddContactGroup {
+        name: String,
+        #[serde(default)]
+        members: Vec<ContactId>,
+        #[serde(default)]
+        account: Option<AccountId>,
+    },
+    /// Renames a contact group. Answered with [`Event::ContactsChanged`].
+    RenameContactGroup {
+        id: ContactId,
+        name: String,
+    },
+    /// Puts contacts into a group; those already in it stay. Answered with
+    /// [`Event::ContactsChanged`].
+    AddContactGroupMembers {
+        id: ContactId,
+        members: Vec<ContactId>,
+    },
+    /// Takes contacts out of a group; the contacts themselves stay. Answered
+    /// with [`Event::ContactsChanged`].
+    RemoveContactGroupMembers {
+        id: ContactId,
+        members: Vec<ContactId>,
+    },
+    /// Removes a group, not its members. A synced group's card is removed
+    /// from its server at the next sync of its contacts. Answered with
+    /// [`Event::ContactsChanged`].
+    RemoveContactGroup {
+        id: ContactId,
+    },
+    /// Replaces the keyserver list [`Query::DiscoverKeys`] asks in order
+    /// after the Web Key Directory, and [`Command::PublishKey`] chooses
+    /// from. An empty list asks no keyserver. A URL that is not `https`, or
+    /// that has a path, a query or userinfo, or that appears twice, is
+    /// refused with [`FailureKind::InvalidInput`](crate::FailureKind).
+    /// Answered with [`Event::KeyserversChanged`].
+    SetKeyservers {
+        servers: Vec<Keyserver>,
+    },
+    /// Publishes the public part of a key of the person's own, and never
+    /// anything else. The key must have a secret part, belong to an account
+    /// and name that account's address (or one of its identities'); the
+    /// scheme must be OpenPGP.
+    ///
+    /// - [`KeyPublishTarget::Keyserver`]: a verifying keyserver is sent the
+    ///   key, then asked to mail each of the key's addresses that belong to
+    ///   the person's accounts; the server's token and each address's status
+    ///   come back in the publication ([`KeyPublicationState::Uploaded`](crate::KeyPublicationState::Uploaded)).
+    ///   An HKP server is sent the key with `pks/add`
+    ///   ([`KeyPublicationState::Submitted`](crate::KeyPublicationState::Submitted)).
+    /// - [`KeyPublishTarget::WebKeyDirectory`]: the key is mailed, through
+    ///   the address's account like any other mail and encrypted to the
+    ///   provider's key, to the submission address the domain's directory
+    ///   names. The provider's confirmation request is answered when the
+    ///   person opens it.
+    ///
+    /// Answered with [`Event::KeyPublicationsChanged`]. A key that is not
+    /// the person's own, a server that cannot be reached or refuses it, and
+    /// a provider without a submission address are refused.
+    PublishKey {
+        key: KeyId,
+        target: KeyPublishTarget,
+    },
+    /// Keeps a template under `name` (trimmed, not empty, unique regardless
+    /// of case). Only attachments that hold their bytes are accepted.
+    /// Answered with [`Event::TemplatesChanged`]; a name already taken is
+    /// refused with [`FailureKind::Conflict`](crate::FailureKind).
+    AddTemplate {
+        name: String,
+        draft: TemplateDraft,
+    },
+    /// Replaces the name and the content of a template, as
+    /// [`Command::AddTemplate`] checks them. Answered with
+    /// [`Event::TemplatesChanged`].
+    UpdateTemplate {
+        id: TemplateId,
+        name: String,
+        draft: TemplateDraft,
+    },
+    /// Forgets a template. Answered with [`Event::TemplatesChanged`].
+    RemoveTemplate {
+        id: TemplateId,
+    },
+    /// Sends a template to many people, one message each: for every row the
+    /// template's subject and bodies are filled with the row's values, and
+    /// the message goes to the row's address alone (the template's own
+    /// recipients are not used). Each message is queued in the outbox as
+    /// [`Command::SendMessage`] queues one, and the rows are queued in
+    /// order; a row the engine refuses stops the merge there and leaves the
+    /// messages queued before it, which [`Command::CancelOutgoing`] takes
+    /// back. The request is checked as a whole first: an unknown template,
+    /// no rows, too many rows or an address that is no address queues
+    /// nothing.
+    SendMerge {
+        request: MergeRequest,
+    },
+    /// Asks to be reminded to follow up on a sent message when `due` (Unix
+    /// seconds, in the future) passes without an answer from anyone else in
+    /// its conversation; setting it again replaces the reminder. Only a
+    /// message in a Sent folder is accepted. Answered with
+    /// [`Event::ReplyRemindersChanged`] and the message's new
+    /// [`follow_up`](MessageSummary::follow_up); when the time comes,
+    /// [`Event::FollowUpNeeded`].
+    SetReplyReminder {
+        message: MessageId,
+        due: i64,
+    },
+    /// Takes back a reminder, and the follow-up date it set. Refused when
+    /// the message has no reminder. Answered with
+    /// [`Event::ReplyRemindersChanged`].
+    CancelReplyReminder {
+        message: MessageId,
+    },
+    /// Keeps a folder tidy with a policy (replacing the folder's earlier
+    /// one); the engine applies it from now on, and at once. Refused when
+    /// the folder cannot be kept that way: the policy's target folder is
+    /// missing, or is the folder itself. Answered with
+    /// [`Event::RetentionChanged`].
+    SetRetention {
+        policy: RetentionPolicy,
+    },
+    /// Takes a folder's policy back; refused when it has none. Answered
+    /// with [`Event::RetentionChanged`].
+    RemoveRetention {
+        mailbox: MailboxId,
+    },
+    /// Imports the messages of the Maildir at `path` (its `cur` and `new`
+    /// directories) into `mailbox`, as [`Command::ImportMessages`] imports a
+    /// file: stored at once, queued for the server in batches, no
+    /// [`Event::NewMail`]. The flags come from the letters after `:2,` in
+    /// each name of `cur`; a message in `new` is unread. A message over the
+    /// engine's size limit refuses the import. Refused with
+    /// [`FailureKind::Unsupported`](crate::FailureKind) by a host that cannot
+    /// read files.
+    ImportMaildir {
+        mailbox: MailboxId,
+        path: String,
+    },
+    /// Imports a Maildir++ tree: the Maildir at `path` itself into the
+    /// account's inbox, and each `.Parent.Child` Maildir below it into the
+    /// folder of that path, made when the account lacks it.
+    ImportMaildirTree {
+        account: AccountId,
+        path: String,
+    },
+    /// Restores the settings of a backup ([`Query::ExportBackup`]). Accounts
+    /// are matched by address: one the engine lacks is made, with its server
+    /// settings and no credentials; one it has keeps its server settings,
+    /// name and credentials and only gains what it lacks (identities by
+    /// address, rules and automatic reply when it has none). Contacts, saved
+    /// searches (by name), keys, trust, proxy and new mail settings are
+    /// added the same way, never removed. A backup of a higher format version
+    /// is refused with [`FailureKind::Unsupported`](crate::FailureKind).
+    /// `secret_key_passphrase` opens the backup's secret keys. Answered with
+    /// [`Event::BackupRestored`] besides the events of each change.
+    RestoreBackup {
+        data: Bytes,
+        #[serde(default)]
+        secret_key_passphrase: Option<String>,
+    },
+    /// Decides whether new mail in a folder is announced
+    /// ([`Event::NewMail`]); `None` goes back to the default, which announces
+    /// an inbox's and no other folder's. Answered with
+    /// [`Event::NewMailSettingsChanged`].
+    SetMailboxNotify {
+        mailbox: MailboxId,
+        notify: Option<bool>,
+    },
+    /// Replaces the list of senders whose new mail [`Event::NewMail`]
+    /// marks. Answered with [`Event::NewMailSettingsChanged`].
+    SetVipSenders {
+        addresses: Vec<EmailAddress>,
     },
 }
 
@@ -884,8 +1312,11 @@ pub enum Event {
         ids: Vec<MessageId>,
     },
     SyncStateChanged(AccountSync),
-    /// Messages that newly arrived in an inbox, during a sync or from a push,
-    /// or whose [snooze](Command::Snooze) ended. Not sent for the first sync
+    /// Messages that newly arrived in a folder that announces new mail (an
+    /// inbox, unless [`Command::SetMailboxNotify`] says otherwise, and any
+    /// other folder it names, which is where a rule that files mail
+    /// elsewhere delivers it), during a sync or from a push, or whose
+    /// [snooze](Command::Snooze) ended. Not sent for the first sync
     /// of a mailbox, for older mail fetched on request, for messages this
     /// client moved, saved or imported itself, or for messages the server
     /// already flags as read. Each message is also announced by
@@ -894,6 +1325,10 @@ pub enum Event {
     NewMail {
         account: AccountId,
         messages: Vec<MessageId>,
+        /// The messages from a sender of [`Command::SetVipSenders`]; they
+        /// are among `messages` too.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        vip: Vec<MessageId>,
     },
     /// An account's junk filter after its switch moved or it learned from
     /// marked messages, replacing what was known of it.
@@ -1012,6 +1447,37 @@ pub enum Event {
         account: AccountId,
         settings: Option<CardDavSettings>,
     },
+    /// The remote content rules after a change made here, replacing what
+    /// was known.
+    RemoteContentRulesChanged(Vec<RemoteContentRule>),
+    /// The saved searches after a change made here, by name, replacing what
+    /// was known.
+    SavedSearchesChanged(Vec<SavedSearch>),
+    /// The keyserver list after a change made here, replacing what was
+    /// known.
+    KeyserversChanged(Vec<Keyserver>),
+    /// Every publication of a key after one started or moved on, replacing
+    /// what was known.
+    KeyPublicationsChanged(Vec<KeyPublication>),
+    /// The message templates after a change made here, by name, replacing
+    /// what was known.
+    TemplatesChanged(Vec<Template>),
+    /// The reply reminders after a change made here, replacing what was
+    /// known.
+    ReplyRemindersChanged(Vec<ReplyReminder>),
+    /// The reminders of these sent messages came due without an answer: the
+    /// messages are flagged for follow-up (see [`ReplyReminder`]).
+    FollowUpNeeded {
+        messages: Vec<MessageId>,
+    },
+    /// The retention policies after a change made here, replacing what was
+    /// known.
+    RetentionChanged(Vec<RetentionPolicy>),
+    /// What a restored backup did, after the events of its changes.
+    BackupRestored(crate::RestoreReport),
+    /// The new mail settings after a change made here, replacing what was
+    /// known.
+    NewMailSettingsChanged(crate::NewMailSettings),
 }
 
 impl Event {
@@ -1029,16 +1495,18 @@ impl Event {
 mod tests {
     use super::*;
     use crate::{
-        ArcResult, Attachment, AttachmentContent, Auth, AuthVerdict, ComposeId, Correspondent,
-        CryptoScheme, DeliveryAction, DkimAlgorithm, DkimSignatureResult, DmarcAlignment,
-        DmarcPolicy, DmarcPsd, DmarcResult, Endpoint, FailureKind, GmailSettings, GraphSettings,
-        ImapSettings, JmapSettings, KeyAlgorithm, KeyOrigin, MailboxRole, MarkCertificate,
-        MatchKind, MessageFlags, MessageSecurity, NewAttachment, OperationKind, OutboxKind,
-        OutboxState, Pop3Retention, Pop3Settings, ProtectedHeaders, Protection, QuotaResource,
-        ReceiptDisposition, ReceiptKind, RemoteSearch, Report, ReportKind, ReportRecipient,
-        ReportedAuthentication, ReportedDkim, RuleAction, RuleCondition, RuleHost, SearchCriteria,
-        SearchScope, SearchSnippet, SecretKeyFormat, Security, Signature, SignatureStatus,
-        SpfCheck, SpfIdentity, SpfReport, SpfVerdict, TextMatch, Unsubscribe,
+        AddressVerification, ArcResult, Attachment, AttachmentContent, Auth, AuthVerdict,
+        ComposeId, Correspondent, CryptoScheme, DeliveryAction, DkimAlgorithm, DkimSignatureResult,
+        DmarcAlignment, DmarcPolicy, DmarcPsd, DmarcResult, Endpoint, FailureKind, GmailSettings,
+        GraphSettings, ImapSettings, JmapSettings, KeyAlgorithm, KeyOrigin, KeyPublicationState,
+        KeyserverProtocol, MailboxRole, MarkCertificate, MatchKind, MessageFlags, MessageSecurity,
+        NewAttachment, OperationKind, OutboxKind, OutboxState, Pop3Retention, Pop3Settings,
+        ProtectedHeaders, Protection, QuotaLimit, QuotaResource, QuoteKind, QuoteLabels,
+        QuoteStyle, ReceiptDisposition, ReceiptKind, RemoteSearch, Report, ReportKind,
+        ReportRecipient, ReportedAuthentication, ReportedDkim, RuleAction, RuleCondition, RuleHost,
+        SearchCriteria, SearchCursor, SearchScope, SearchSnippet, SecretKeyFormat, Security,
+        Signature, SignatureStatus, SpfCheck, SpfIdentity, SpfReport, SpfVerdict, TextMatch,
+        Unsubscribe, VerificationStatus,
     };
     use serde::de::DeserializeOwned;
 
@@ -1060,7 +1528,12 @@ mod tests {
             client_secret: Some("secret".to_owned()),
             scopes: vec!["openid".to_owned(), "email".to_owned()],
             sasl: crate::OAuthSasl::OAuthBearer,
-            client_auth: crate::OAuthClientAuth::Basic,
+            client_auth: crate::OAuthClientAuth::PrivateKeyJwt,
+            registration_endpoint: Some("https://id.example.org/register".to_owned()),
+            auth_methods_supported: vec!["none".to_owned()],
+            initial_access_token: Some("token".to_owned()),
+            private_key: Some("key".to_owned()),
+            private_key_id: Some("kid".to_owned()),
         }
     }
 
@@ -1105,6 +1578,9 @@ mod tests {
                 actions: vec![
                     RuleAction::MoveTo(MailboxId::new(3)),
                     RuleAction::Forward(address()),
+                    RuleAction::ForwardAsAttachment(address()),
+                    RuleAction::Redirect(address()),
+                    RuleAction::Discard,
                 ],
                 stop: true,
             }],
@@ -1122,6 +1598,8 @@ mod tests {
             until: Some(1_765_152_000),
             days: Some(3),
             identity: Some(crate::IdentityId::new(2)),
+            seconds: Some(90),
+            fcc: Some(MailboxId::new(5)),
         }
     }
 
@@ -1204,6 +1682,13 @@ mod tests {
             preview: Some("Hello".to_owned()),
             snoozed_until: Some(1_764_633_600),
             focused: Some(true),
+            priority: Some(crate::Priority::High),
+            sensitivity: Some(crate::Sensitivity::Private),
+            list_id: Some("dev.lists.example.org".to_owned()),
+            follow_up: Some(crate::FollowUp {
+                due: Some(1_764_600_000),
+                completed: None,
+            }),
         }
     }
 
@@ -1218,6 +1703,7 @@ mod tests {
             signature_html: None,
             is_default: true,
             remote_id: None,
+            signature_position: crate::SignaturePosition::Above,
         }
     }
 
@@ -1229,6 +1715,7 @@ mod tests {
             signature: String::new(),
             signature_html: Some("<b>Ada</b>".to_owned()),
             is_default: false,
+            signature_position: crate::SignaturePosition::Below,
         }
     }
 
@@ -1287,6 +1774,11 @@ mod tests {
                 value: "FluxMail".to_owned(),
             }],
             invitation: Some(new_invitation()),
+            deliver_by: Some(crate::DeliverBy {
+                seconds: 3600,
+                mode: crate::DeliverByMode::Notify,
+                trace: true,
+            }),
         }
     }
 
@@ -1336,7 +1828,9 @@ mod tests {
             subject: "Re: Notes".to_owned(),
             to: vec![person("bob@example.org")],
             queued_at: 1_764_547_300,
-            state: OutboxState::Failed(Failure::new(FailureKind::Unavailable, "offline")),
+            state: OutboxState::Failed(
+                Failure::new(FailureKind::Unavailable, "offline").with_status("4.4.1"),
+            ),
             undo: Some(crate::SendUndo {
                 until: 1_764_547_320,
                 cancellation_requested: true,
@@ -1365,6 +1859,7 @@ mod tests {
             protected: true,
             pending: true,
             verification: crate::KeyVerification::Verified { at: 1_700_000_100 },
+            revoked: true,
         }
     }
 
@@ -1477,10 +1972,31 @@ mod tests {
                 text: Some("invoice".to_owned()),
                 since: Some(1_700_000_000),
                 unread: Some(true),
+                saved_since: Some(1_700_100_000),
+                saved_before: Some(1_700_200_000),
+                older_than: Some(86_400),
+                younger_than: Some(604_800),
+                fuzzy: true,
                 ..SearchCriteria::default()
             },
             remote: true,
             limit: 100,
+            cursor: Some(SearchCursor::after(&summary())),
+        }));
+        assert_eq!(
+            SearchCursor::after(&summary()).position(),
+            Some((1_764_547_200, MessageId::new(9)))
+        );
+        round_trip(&Query::Search(Search {
+            scope: SearchScope::Role(MailboxRole::Inbox),
+            criteria: SearchCriteria {
+                attachment_name: Some("report".to_owned()),
+                attachment_type: Some("application/pdf".to_owned()),
+                ..SearchCriteria::default()
+            },
+            remote: false,
+            limit: 20,
+            cursor: None,
         }));
         round_trip(&Query::JunkFilter { account });
         round_trip(&Query::SyncStates);
@@ -1489,6 +2005,7 @@ mod tests {
         round_trip(&Query::Outbox);
         round_trip(&Query::Keys);
         round_trip(&Query::ExportKey { id: KeyId::new(1) });
+        round_trip(&Query::RevocationCertificate { id: KeyId::new(1) });
         round_trip(&Query::ExportSecretKey {
             id: KeyId::new(1),
             passphrase: "backup".to_owned(),
@@ -1508,6 +2025,22 @@ mod tests {
         round_trip(&Query::Rules { account });
         round_trip(&Query::Vacation { account });
         round_trip(&Query::Quota { account });
+        round_trip(&Query::JmapAccounts { account });
+        round_trip(&Query::SharingPrincipals { account });
+        round_trip(&Response::JmapAccounts(vec![crate::JmapAccount {
+            id: "A2".to_owned(),
+            name: "Team".to_owned(),
+            is_personal: false,
+            is_read_only: true,
+        }]));
+        round_trip(&Response::SharingPrincipals(vec![
+            crate::SharingPrincipal {
+                id: "p1".to_owned(),
+                kind: crate::PrincipalKind::Group,
+                name: "Staff".to_owned(),
+                email: Some("staff@example.com".to_owned()),
+            },
+        ]));
         round_trip(&Query::MailboxAcl {
             account,
             mailbox: MailboxId::new(4),
@@ -1536,6 +2069,21 @@ mod tests {
             mailbox: MailboxId::new(4),
             identifier: "bob".to_owned(),
         });
+        round_trip(&Command::SetQuota {
+            account,
+            root: "user".to_owned(),
+            limits: vec![
+                QuotaLimit {
+                    resource: QuotaResource::Storage,
+                    limit: 10 * 1024 * 1024,
+                },
+                QuotaLimit {
+                    resource: QuotaResource::Messages,
+                    limit: 5000,
+                },
+            ],
+        });
+        round_trip(&Command::ReportPhishing { messages: vec![id] });
         round_trip(&Query::ReceiptReport { message: id });
         round_trip(&Query::SubmissionCapabilities { account });
         round_trip(&Query::ReceiptPolicy { account });
@@ -1580,7 +2128,11 @@ mod tests {
             unread: 1,
             flagged: false,
         }]));
-        round_trip(&Response::Thread(vec![summary()]));
+        round_trip(&Response::Thread(vec![crate::ThreadNode {
+            message: summary(),
+            parent: Some(MessageId::new(8)),
+            depth: 1,
+        }]));
         for method in [
             UnsubscribeMethod::OneClick,
             UnsubscribeMethod::Mailto {
@@ -1699,6 +2251,16 @@ mod tests {
                     response: Some(InvitationResponse::Tentative),
                 },
             })),
+            safe_html: Some("<p>Hello</p>".to_owned()),
+            blocked_remote: 2,
+            remote_allowed: false,
+            priority: Some(crate::Priority::Low),
+            sensitivity: Some(crate::Sensitivity::Personal),
+            list: Some(Box::new(crate::ListInfo {
+                id: "dev.lists.example.org".to_owned(),
+                post: Some("mailto:dev@example.org".to_owned()),
+                archive: None,
+            })),
         }));
         // A body stored or sent before reports existed has no `report`.
         let older = serde_json::json!({
@@ -1751,6 +2313,7 @@ mod tests {
         round_trip(&Response::Search(SearchResult {
             messages: vec![summary()],
             remote: RemoteSearch::Failed(Failure::new(FailureKind::Unavailable, "offline")),
+            next: Some(SearchCursor::after(&summary())),
             snippets: vec![SearchSnippet {
                 message: id,
                 text: "the <mark>invoice</mark> is due".to_owned(),
@@ -1759,6 +2322,7 @@ mod tests {
         round_trip(&Response::Search(SearchResult {
             messages: Vec::new(),
             remote: RemoteSearch::NotRequested,
+            next: None,
             snippets: Vec::new(),
         }));
         let junk_filter = JunkFilter {
@@ -1788,7 +2352,11 @@ mod tests {
             snoozed_until: None,
             ..summary()
         };
-        round_trip(&Response::Thread(vec![unsnoozed.clone()]));
+        round_trip(&Response::Thread(vec![crate::ThreadNode {
+            message: unsnoozed.clone(),
+            parent: None,
+            depth: 0,
+        }]));
         let mut json = serde_json::to_value(&unsnoozed).unwrap();
         json.as_object_mut().unwrap().remove("snoozed_until");
         assert_eq!(
@@ -1807,6 +2375,9 @@ mod tests {
         round_trip(&Response::Outbox(vec![outbox_item()]));
         round_trip(&Response::Keys(vec![key()]));
         round_trip(&Response::ExportKey("-----BEGIN PGP".to_owned()));
+        round_trip(&Response::RevocationCertificate(
+            "-----BEGIN PGP".to_owned(),
+        ));
         round_trip(&Response::ExportSecretKey(SecretKeyExport {
             format: SecretKeyFormat::Pkcs12,
             filename: "ada.p12".to_owned(),
@@ -1887,6 +2458,8 @@ mod tests {
             priority: true,
             utf8: true,
             max_recipients: Some(100),
+            deliver_by: Some(0),
+            enhanced_status_codes: true,
             observed_at: Some(1_764_547_200),
         }));
         round_trip(&Response::ReceiptPolicy(ReceiptPolicy::Ask));
@@ -1986,6 +2559,7 @@ mod tests {
                 account,
                 parent: Some(mailbox_id),
                 name: "Receipts".to_owned(),
+                role: Some(MailboxRole::Archive),
             },
             Command::RenameMailbox {
                 id: mailbox_id,
@@ -2075,7 +2649,26 @@ mod tests {
                     algorithm: Some(KeyAlgorithm::P384),
                     expires_in_days: Some(365),
                     passphrase: Some("pw".to_owned()),
+                    version: crate::OpenPgpVersion::V6,
                 },
+            },
+            Command::RevokeKey {
+                id: KeyId::new(1),
+                reason: crate::KeyRevocationReason::Compromised,
+                description: "laptop lost".to_owned(),
+            },
+            Command::SetKeyExpiry {
+                id: KeyId::new(1),
+                expires_in_days: Some(90),
+            },
+            Command::SetKeyExpiry {
+                id: KeyId::new(1),
+                expires_in_days: None,
+            },
+            Command::ChangeKeyPassphrase {
+                id: KeyId::new(1),
+                current: Some("old".to_owned()),
+                new: None,
             },
             Command::RemoveKey { id: KeyId::new(1) },
             Command::UnlockKey {
@@ -2163,6 +2756,7 @@ mod tests {
             Event::NewMail {
                 account,
                 messages: vec![id],
+                vip: vec![id],
             },
             Event::JunkFilterChanged(JunkFilter {
                 account,
@@ -2262,6 +2856,12 @@ mod tests {
                 security: Security::Tls,
                 base_dn: "dc=example,dc=com".to_owned(),
                 bind_dn: Some("cn=reader,dc=example,dc=com".to_owned()),
+                client_certificate: None,
+                search: crate::DirectorySearch {
+                    result_limit: Some(100),
+                    filter: Some("(|(cn=*%s*)(uid=%s))".to_owned()),
+                    attributes: vec!["proxyAddresses".to_owned()],
+                },
             }]),
         ];
         for event in &events {
@@ -2576,6 +3176,8 @@ mod tests {
             security: Security::StartTls,
             base_dn: "dc=example,dc=com".to_owned(),
             bind_dn: None,
+            client_certificate: Some(crate::KeyId::new(4)),
+            search: crate::DirectorySearch::default(),
         };
         let trust = SmimeTrust {
             authorities: vec![],
@@ -2621,6 +3223,8 @@ mod tests {
                     dn: "cn=reader,dc=example,dc=com".to_owned(),
                     password: "hunter2".to_owned(),
                 }),
+                client_certificate: None,
+                search: crate::DirectorySearch::default(),
             }),
             Command::RemoveDirectory {
                 id: DirectoryId::new(3),
@@ -2644,6 +3248,22 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_kept_before_search_settings_reads_with_the_defaults() {
+        let old = serde_json::json!({
+            "id": 1,
+            "name": "Corp",
+            "host": "ldap.example.com",
+            "port": 636,
+            "security": "tls",
+            "base_dn": "dc=example,dc=com",
+            "bind_dn": null,
+        });
+        let directory: Directory = serde_json::from_value(old).unwrap();
+        assert_eq!(directory.client_certificate, None);
+        assert_eq!(directory.search, crate::DirectorySearch::default());
+    }
+
+    #[test]
     fn the_revoked_status_and_directory_origin_round_trip() {
         round_trip(&SignatureStatus::Revoked);
         round_trip(&KeyOrigin::Directory);
@@ -2652,8 +3272,8 @@ mod tests {
     #[test]
     fn contacts_and_card_dav_round_trip() {
         use crate::{
-            CardDavSettings, Contact, ContactEmail, ContactFields, ContactId, ContactPhone,
-            ContactSource,
+            CardDavSettings, Contact, ContactAddress, ContactDate, ContactEmail, ContactFields,
+            ContactGroup, ContactId, ContactPhone, ContactPhoto, ContactSource, ContactUrl,
         };
 
         let fields = ContactFields {
@@ -2674,6 +3294,7 @@ mod tests {
             }],
             organization: "Analytical Engines".to_owned(),
             notes: "Wrote the first program.\nLikes poetry.".to_owned(),
+            ..ContactFields::default()
         };
         let contact = Contact {
             id: ContactId::new(7),
@@ -2759,5 +3380,466 @@ mod tests {
                 account: None,
             }
         );
+
+        // The new fields round-trip; an old payload without them reads as
+        // having none, and a card without them writes no key for them.
+        let full = ContactFields {
+            name: "Ada Lovelace".to_owned(),
+            given_name: "Ada".to_owned(),
+            family_name: "Lovelace".to_owned(),
+            nickname: "Countess".to_owned(),
+            title: "Programmer".to_owned(),
+            addresses: vec![ContactAddress {
+                label: Some("home".to_owned()),
+                street: "12 St James's Square".to_owned(),
+                locality: "London".to_owned(),
+                postal_code: "SW1Y 4JH".to_owned(),
+                country: "UK".to_owned(),
+                ..ContactAddress::default()
+            }],
+            birthday: Some(ContactDate {
+                year: Some(1815),
+                month: 12,
+                day: 10,
+            }),
+            anniversary: Some(ContactDate {
+                year: None,
+                month: 7,
+                day: 8,
+            }),
+            urls: vec![ContactUrl {
+                url: "https://example.com/ada".to_owned(),
+                label: Some("work".to_owned()),
+            }],
+            photo: Some(ContactPhoto {
+                media_type: "image/png".to_owned(),
+                data: Bytes(vec![0x89, b'P', b'N', b'G']),
+            }),
+            categories: vec!["friends".to_owned(), "math".to_owned()],
+            ..ContactFields::default()
+        };
+        round_trip(&full);
+        let json = serde_json::to_value(&full).unwrap();
+        assert_eq!(json["photo"]["data"], "iVBORw==");
+        assert_eq!(
+            json["anniversary"],
+            serde_json::json!({"month": 7, "day": 8})
+        );
+        let bare = serde_json::to_value(ContactFields::default()).unwrap();
+        assert!(bare.get("photo").is_none() && bare.get("addresses").is_none());
+        let old: ContactFields = serde_json::from_str(
+            r#"{"name":"Ada","emails":[],"phones":[],"organization":"","notes":""}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            old,
+            ContactFields {
+                name: "Ada".to_owned(),
+                ..ContactFields::default()
+            }
+        );
+
+        let group = ContactGroup {
+            id: ContactId::new(11),
+            uid: "urn:uuid:9f2c".to_owned(),
+            name: "Friends".to_owned(),
+            members: vec![ContactId::new(7), ContactId::new(9)],
+            source: None,
+        };
+        round_trip(&Query::ContactGroups);
+        round_trip(&Response::ContactGroups(vec![group]));
+        for command in [
+            Command::AddContactGroup {
+                name: "Friends".to_owned(),
+                members: vec![ContactId::new(7)],
+                account: Some(AccountId::new(2)),
+            },
+            Command::RenameContactGroup {
+                id: ContactId::new(11),
+                name: "Family".to_owned(),
+            },
+            Command::AddContactGroupMembers {
+                id: ContactId::new(11),
+                members: vec![ContactId::new(9)],
+            },
+            Command::RemoveContactGroupMembers {
+                id: ContactId::new(11),
+                members: vec![ContactId::new(9)],
+            },
+            Command::RemoveContactGroup {
+                id: ContactId::new(11),
+            },
+        ] {
+            round_trip(&command);
+        }
+        let command: Command =
+            serde_json::from_str(r#"{"type":"add_contact_group","data":{"name":"Friends"}}"#)
+                .unwrap();
+        assert_eq!(
+            command,
+            Command::AddContactGroup {
+                name: "Friends".to_owned(),
+                members: Vec::new(),
+                account: None,
+            }
+        );
+    }
+
+    #[test]
+    fn quoting_remote_content_and_abuse_reports_round_trip() {
+        let rule = RemoteContentRule::Domain("example.org".to_owned());
+        round_trip(&Query::QuotedDraft {
+            request: QuoteRequest {
+                message: MessageId::new(9),
+                kind: QuoteKind::ReplyAll,
+                compose: ComposeId(12),
+                identity: Some(IdentityId::new(2)),
+                style: QuoteStyle {
+                    attribution: "On {date}, {name} wrote:".to_owned(),
+                    forward_banner: "---------- Forwarded message ----------".to_owned(),
+                    labels: QuoteLabels {
+                        from: "From".to_owned(),
+                        date: "Date".to_owned(),
+                        subject: "Subject".to_owned(),
+                        to: "To".to_owned(),
+                        cc: "Cc".to_owned(),
+                    },
+                    utc_offset_minutes: 480,
+                },
+            },
+        });
+        round_trip(&Query::RemoteContentRules);
+        round_trip(&Response::QuotedDraft(draft()));
+        round_trip(&Response::RemoteContentRules(vec![
+            rule.clone(),
+            RemoteContentRule::Sender("bob@example.org".to_owned()),
+        ]));
+        round_trip(&Command::AllowRemoteContent { rule: rule.clone() });
+        round_trip(&Command::RevokeRemoteContent { rule: rule.clone() });
+        round_trip(&Command::ReportAbuse {
+            message: MessageId::new(9),
+            kind: AbuseKind::Fraud,
+            to: Some(address()),
+            comment: Some("phishing".to_owned()),
+        });
+        round_trip(&Event::RemoteContentRulesChanged(vec![rule]));
+        round_trip(&Query::KeywordColors {
+            account: AccountId::new(1),
+        });
+        round_trip(&Response::KeywordColors(vec![crate::KeywordColor {
+            keyword: "Red category".to_owned(),
+            color: crate::KeywordHue::DarkCranberry,
+        }]));
+        round_trip(&Command::SetFocused {
+            messages: vec![MessageId::new(9)],
+            focused: false,
+        });
+        round_trip(&Command::SetKeywordColor {
+            account: AccountId::new(1),
+            keyword: "Red category".to_owned(),
+            color: crate::KeywordHue::Red,
+        });
+        let saved = SavedSearch {
+            id: SavedSearchId::new(4),
+            name: "Unread invoices".to_owned(),
+            search: Search {
+                scope: SearchScope::Role(MailboxRole::Inbox),
+                criteria: SearchCriteria {
+                    text: Some("invoice".to_owned()),
+                    unread: Some(true),
+                    attachment_type: Some("application/pdf".to_owned()),
+                    ..SearchCriteria::default()
+                },
+                remote: false,
+                limit: 50,
+                cursor: None,
+            },
+        };
+        round_trip(&Query::SavedSearches);
+        round_trip(&Response::SavedSearches(vec![saved.clone()]));
+        round_trip(&Command::AddSavedSearch {
+            name: saved.name.clone(),
+            search: saved.search.clone(),
+        });
+        round_trip(&Command::UpdateSavedSearch {
+            id: saved.id,
+            name: saved.name.clone(),
+            search: saved.search.clone(),
+        });
+        round_trip(&Command::RemoveSavedSearch { id: saved.id });
+        round_trip(&Event::SavedSearchesChanged(vec![saved]));
+        round_trip(&Query::Keyservers);
+        round_trip(&Query::KeyPublications);
+        let published = KeyPublication {
+            key: KeyId::new(1),
+            target: KeyPublishTarget::Keyserver {
+                url: "https://keys.openpgp.org".to_owned(),
+            },
+            state: KeyPublicationState::Uploaded {
+                token: "tok".to_owned(),
+                addresses: vec![AddressVerification {
+                    address: "ada@example.com".to_owned(),
+                    status: VerificationStatus::Pending,
+                }],
+            },
+            updated: 1_764_547_200,
+        };
+        round_trip(&Response::Keyservers(vec![Keyserver {
+            url: "https://keys.example.org".to_owned(),
+            protocol: KeyserverProtocol::Hkp,
+        }]));
+        round_trip(&Response::KeyPublications(vec![
+            published.clone(),
+            KeyPublication {
+                target: KeyPublishTarget::WebKeyDirectory { address: address() },
+                state: KeyPublicationState::AwaitingConfirmation {
+                    submission: address(),
+                },
+                ..published.clone()
+            },
+        ]));
+        round_trip(&Command::SetKeyservers {
+            servers: vec![Keyserver {
+                url: "https://keys.openpgp.org".to_owned(),
+                protocol: KeyserverProtocol::Vks,
+            }],
+        });
+        round_trip(&Command::PublishKey {
+            key: KeyId::new(1),
+            target: published.target.clone(),
+        });
+        round_trip(&Event::KeyserversChanged(Vec::new()));
+        round_trip(&Event::KeyPublicationsChanged(vec![published]));
+        round_trip(&Command::SendMessage {
+            draft: Draft {
+                attachments: vec![NewAttachment {
+                    name: "original.eml".to_owned(),
+                    mime_type: "message/rfc822".to_owned(),
+                    content_id: None,
+                    content: AttachmentContent::Message(MessageId::new(9)),
+                }],
+                ..draft()
+            },
+            replaces: None,
+        });
+        // An identity stored before signature positions existed signs below.
+        let mut json = serde_json::to_value(identity()).unwrap();
+        json.as_object_mut().unwrap().remove("signature_position");
+        assert_eq!(
+            serde_json::from_value::<Identity>(json)
+                .unwrap()
+                .signature_position,
+            crate::SignaturePosition::Below
+        );
+    }
+
+    #[test]
+    fn a_folder_made_by_an_older_client_has_no_role() {
+        let command: Command = serde_json::from_str(
+            r#"{"type":"create_mailbox","data":{"account":1,"parent":null,"name":"Receipts"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            command,
+            Command::CreateMailbox {
+                account: AccountId::new(1),
+                parent: None,
+                name: "Receipts".to_owned(),
+                role: None,
+            }
+        );
+    }
+
+    #[test]
+    fn templates_reminders_and_retention_round_trip() {
+        use crate::{Correspondent, MergeRow, RetentionAction, TemplateDraft};
+        use std::collections::BTreeMap;
+
+        let ada = Correspondent {
+            name: Some("Ada".to_owned()),
+            address: "ada@example.com".to_owned(),
+        };
+        let template = Template {
+            id: TemplateId::new(3),
+            name: "Invoice reminder".to_owned(),
+            draft: TemplateDraft {
+                identity: Some(IdentityId::new(2)),
+                to: vec![ada.clone()],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "Invoice {{number}}".to_owned(),
+                text: Some("Hello {{name}}".to_owned()),
+                html: Some("<p>Hello {{name}}</p>".to_owned()),
+                attachments: vec![NewAttachment {
+                    name: "terms.txt".to_owned(),
+                    mime_type: "text/plain".to_owned(),
+                    content_id: None,
+                    content: AttachmentContent::Bytes(Bytes::from(b"terms".to_vec())),
+                }],
+            },
+        };
+        let values: BTreeMap<String, String> = [("name".to_owned(), "Ada".to_owned())]
+            .into_iter()
+            .collect();
+        let request = TemplateRequest {
+            template: template.id,
+            account: AccountId::new(1),
+            compose: ComposeId(7),
+            identity: None,
+            values: values.clone(),
+        };
+        round_trip(&Query::Templates);
+        round_trip(&Response::Templates(vec![template.clone()]));
+        round_trip(&Query::TemplateDraft {
+            request: request.clone(),
+        });
+        round_trip(&Response::TemplateDraft(draft()));
+        round_trip(&Command::AddTemplate {
+            name: template.name.clone(),
+            draft: template.draft.clone(),
+        });
+        round_trip(&Command::UpdateTemplate {
+            id: template.id,
+            name: template.name.clone(),
+            draft: template.draft.clone(),
+        });
+        round_trip(&Command::RemoveTemplate { id: template.id });
+        round_trip(&Command::SendMerge {
+            request: crate::MergeRequest {
+                template: template.id,
+                account: AccountId::new(1),
+                identity: Some(IdentityId::new(2)),
+                compose: ComposeId(100),
+                rows: vec![MergeRow { to: ada, values }],
+            },
+        });
+        round_trip(&Event::TemplatesChanged(vec![template]));
+        // A request without values or identity, as an older client writes it.
+        let bare: TemplateRequest =
+            serde_json::from_str(r#"{"template":3,"account":1,"compose":7}"#).unwrap();
+        assert_eq!(bare.identity, None);
+        assert!(bare.values.is_empty());
+
+        let reminder = ReplyReminder {
+            message: MessageId::new(9),
+            account: AccountId::new(1),
+            due: 1_764_547_200,
+            fired: false,
+        };
+        round_trip(&Query::ReplyReminders);
+        round_trip(&Response::ReplyReminders(vec![reminder]));
+        round_trip(&Command::SetReplyReminder {
+            message: reminder.message,
+            due: reminder.due,
+        });
+        round_trip(&Command::CancelReplyReminder {
+            message: reminder.message,
+        });
+        round_trip(&Event::ReplyRemindersChanged(vec![reminder]));
+        round_trip(&Event::FollowUpNeeded {
+            messages: vec![reminder.message],
+        });
+
+        let policy = RetentionPolicy {
+            mailbox: MailboxId::new(4),
+            older_than_days: 90,
+            action: RetentionAction::Archive,
+            only_read: true,
+            skip_flagged: true,
+        };
+        round_trip(&Query::RetentionPolicies);
+        round_trip(&Response::RetentionPolicies(vec![policy]));
+        round_trip(&Command::SetRetention { policy });
+        round_trip(&Command::RemoveRetention {
+            mailbox: policy.mailbox,
+        });
+        round_trip(&Event::RetentionChanged(vec![policy]));
+        assert_eq!(
+            serde_json::to_string(&RetentionAction::Delete).unwrap(),
+            r#""delete""#
+        );
+    }
+
+    #[test]
+    fn transfer_queries_commands_and_events_round_trip_through_json() {
+        use crate::{
+            ArchiveFormat, BackupExport, ExportReport, MailboxNotify, NewMailSettings,
+            RestoreReport,
+        };
+
+        let mailbox = MailboxId::new(3);
+        let account = AccountId::new(1);
+        round_trip(&Query::ExportMailbox {
+            mailbox,
+            format: ArchiveFormat::Maildir,
+            path: "/tmp/inbox".to_owned(),
+        });
+        round_trip(&Query::ExportAccount {
+            account,
+            format: ArchiveFormat::Mbox,
+            path: "/tmp/ada".to_owned(),
+        });
+        round_trip(&Query::ExportBackup {
+            secret_key_passphrase: Some("correct horse".to_owned()),
+        });
+        round_trip(&Query::NewMailSettings);
+        round_trip(&Response::ExportMailbox(ExportReport::default()));
+        round_trip(&Response::ExportAccount(ExportReport {
+            folders: 2,
+            messages: 9,
+            skipped: 0,
+            bytes: 1234,
+        }));
+        round_trip(&Response::ExportBackup(BackupExport {
+            data: Bytes(b"{}".to_vec()),
+            warnings: Vec::new(),
+        }));
+        round_trip(&Response::NewMailSettings(NewMailSettings::default()));
+        round_trip(&Command::ImportMaildir {
+            mailbox,
+            path: "/tmp/inbox".to_owned(),
+        });
+        round_trip(&Command::ImportMaildirTree {
+            account,
+            path: "/tmp/ada".to_owned(),
+        });
+        round_trip(&Command::RestoreBackup {
+            data: Bytes(b"{}".to_vec()),
+            secret_key_passphrase: None,
+        });
+        round_trip(&Command::SetMailboxNotify {
+            mailbox,
+            notify: Some(true),
+        });
+        round_trip(&Command::SetMailboxNotify {
+            mailbox,
+            notify: None,
+        });
+        round_trip(&Command::SetVipSenders {
+            addresses: vec![EmailAddress::parse("boss@example.com").unwrap()],
+        });
+        round_trip(&Event::BackupRestored(RestoreReport::default()));
+        round_trip(&Event::NewMailSettingsChanged(NewMailSettings {
+            folders: vec![MailboxNotify {
+                mailbox,
+                notify: true,
+            }],
+            vip: Vec::new(),
+        }));
+    }
+
+    #[test]
+    fn new_mail_without_vip_senders_omits_the_list_and_reads_without_it() {
+        let event = Event::NewMail {
+            account: AccountId::new(1),
+            messages: vec![MessageId::new(2)],
+            vip: Vec::new(),
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(!json.contains("vip"), "{json}");
+        assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), event);
+        // A client from before the list existed sent none.
+        let old = r#"{"type":"new_mail","data":{"account":1,"messages":[2]}}"#;
+        assert_eq!(serde_json::from_str::<Event>(old).unwrap(), event);
     }
 }

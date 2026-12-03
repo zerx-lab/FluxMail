@@ -91,6 +91,60 @@ pub struct MailboxColor {
     pub background: String,
 }
 
+/// The color an Outlook category has: one of the 25 named presets the
+/// server offers, in the order its `preset0` to `preset24` give them.
+/// Interfaces paint each with a color of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeywordHue {
+    Red,
+    Orange,
+    Brown,
+    Yellow,
+    Green,
+    Teal,
+    Olive,
+    Blue,
+    Purple,
+    Cranberry,
+    Steel,
+    DarkSteel,
+    Gray,
+    DarkGray,
+    Black,
+    DarkRed,
+    DarkOrange,
+    DarkBrown,
+    DarkYellow,
+    DarkGreen,
+    DarkTeal,
+    DarkOlive,
+    DarkBlue,
+    DarkPurple,
+    DarkCranberry,
+}
+
+/// The color a server gives a keyword (an Outlook category).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeywordColor {
+    /// The keyword as the server names it (the category's name).
+    pub keyword: String,
+    pub color: KeywordHue,
+}
+
+/// When a message is due for follow-up, and when that was done: Outlook's
+/// flag with its start-to-completion dates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowUp {
+    /// Until when the flagged message is to be dealt with (seconds since the
+    /// Unix epoch).
+    #[serde(default)]
+    pub due: Option<i64>,
+    /// When the flag was marked complete (seconds since the Unix epoch).
+    #[serde(default)]
+    pub completed: Option<i64>,
+}
+
 /// What an account may do in a mailbox, as its server's access rights say
 /// (RFC 4314 letters, folded to what FluxMail acts on).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -159,6 +213,45 @@ pub struct MessageFlags {
     pub forwarded: bool,
 }
 
+/// The keyword that marks a message as junk (RFC 5788, RFC 8621).
+pub const KEYWORD_JUNK: &str = "$Junk";
+/// The keyword that marks a message as not junk: the person overruled a
+/// filter that took it for junk.
+pub const KEYWORD_NOT_JUNK: &str = "$NotJunk";
+/// The keyword that marks a message as a phishing attempt (RFC 5788). It
+/// comes with [`KEYWORD_JUNK`]: a client shows a warning, not just a
+/// folder.
+pub const KEYWORD_PHISHING: &str = "$Phishing";
+/// The keyword a client sets once it has sent the read receipt a message
+/// asked for (RFC 3503): the receipt is answered, and asked for no more.
+pub const KEYWORD_MDN_SENT: &str = "$MDNSent";
+
+/// Whether `keyword` is one of the keywords above, which servers treat
+/// without regard to ASCII case.
+fn is_shared_keyword(keyword: &str) -> bool {
+    [
+        KEYWORD_JUNK,
+        KEYWORD_NOT_JUNK,
+        KEYWORD_PHISHING,
+        KEYWORD_MDN_SENT,
+    ]
+    .iter()
+    .any(|shared| shared.eq_ignore_ascii_case(keyword))
+}
+
+/// What the keywords of a message say of its being junk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JunkState {
+    /// Neither `$Junk` nor `$NotJunk`: nobody has judged the message.
+    #[default]
+    Unjudged,
+    /// `$Junk`: a person or a filter took it for junk.
+    Junk,
+    /// `$NotJunk` without `$Junk`: it was judged and is mail.
+    NotJunk,
+}
+
 /// A message as a list shows it. Its body is read with
 /// [`Query::MessageBody`](crate::Query::MessageBody).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +289,56 @@ pub struct MessageSummary {
     /// Absent from summaries older versions wrote, which read as `None`.
     #[serde(default)]
     pub focused: Option<bool>,
+
+    /// How urgent the sender calls the message: `Importance`, `X-Priority`
+    /// or `Priority`, read as one of three levels. `None` is normal. Absent
+    /// from summaries older versions wrote, which read as `None`.
+    #[serde(default)]
+    pub priority: Option<crate::Priority>,
+    /// The message's `Sensitivity` (RFC 2156); `None` is normal.
+    #[serde(default)]
+    pub sensitivity: Option<crate::Sensitivity>,
+    /// The `List-Id` of the mailing list the message came through, without
+    /// angle brackets.
+    #[serde(default)]
+    pub list_id: Option<String>,
+    /// The due and completion dates of the message's follow-up flag, when
+    /// the server keeps them (Outlook's flag). `None` when it has none.
+    #[serde(default)]
+    pub follow_up: Option<FollowUp>,
+}
+
+impl MessageSummary {
+    /// Whether the message holds the keyword `name`, without regard to
+    /// ASCII case (IMAP keywords are case-insensitive).
+    pub fn has_keyword(&self, name: &str) -> bool {
+        self.keywords
+            .iter()
+            .any(|keyword| keyword.eq_ignore_ascii_case(name))
+    }
+
+    /// The message's junk verdict: `$Junk` wins over `$NotJunk` on a
+    /// message that holds both (another client left the first unmarked).
+    pub fn junk_state(&self) -> JunkState {
+        if self.has_keyword(KEYWORD_JUNK) {
+            JunkState::Junk
+        } else if self.has_keyword(KEYWORD_NOT_JUNK) {
+            JunkState::NotJunk
+        } else {
+            JunkState::Unjudged
+        }
+    }
+
+    /// Whether the message is marked as a phishing attempt (`$Phishing`).
+    pub fn phishing(&self) -> bool {
+        self.has_keyword(KEYWORD_PHISHING)
+    }
+
+    /// Whether the read receipt the message asked for has been sent
+    /// (`$MDNSent`).
+    pub fn receipt_sent(&self) -> bool {
+        self.has_keyword(KEYWORD_MDN_SENT)
+    }
 }
 
 /// One part of a message's MIME tree, named the way its protocol fetches it:
@@ -243,6 +386,73 @@ pub struct MessageBody {
     /// same reason as `report`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protected_headers: Option<Box<ProtectedHeaders>>,
+    /// The HTML body as the client may show it: scripts, event handlers,
+    /// forms, frames, dangerous links and styles are gone, and every
+    /// resource that lives on a remote server (images, background images,
+    /// style sheets, fonts) is replaced by an inert placeholder, unless the
+    /// sender is on the [remote content](crate::Command::AllowRemoteContent)
+    /// list. Inline images that `cid:` names stay: they are among
+    /// `attachments`. `None` when the message has no HTML body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_html: Option<String>,
+    /// How many remote resources `safe_html` replaced; the number a "load
+    /// remote content" prompt shows. Zero when nothing was blocked or
+    /// remote content is allowed for the sender.
+    #[serde(default)]
+    pub blocked_remote: u32,
+    /// The sender (or the sender's domain) is on the allow list, so
+    /// `safe_html` keeps its remote resources.
+    #[serde(default)]
+    pub remote_allowed: bool,
+    /// How urgent the sender calls the message; `None` is normal.
+    #[serde(default)]
+    pub priority: Option<crate::Priority>,
+    #[serde(default)]
+    pub sensitivity: Option<crate::Sensitivity>,
+    /// The mailing list the message came through. Boxed for the reason
+    /// `report` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<Box<ListInfo>>,
+}
+
+/// The mailing list a message came through: what its `List-Id`, `List-Post`
+/// and `List-Archive` fields (RFC 2919, 2369) say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListInfo {
+    /// The `List-Id` without angle brackets (`dev.lists.example.org`).
+    pub id: String,
+    /// The first target of `List-Post`, such as `mailto:dev@example.org`;
+    /// `None` when the list takes no posts (`NO`) or says nothing.
+    pub post: Option<String>,
+    /// The first target of `List-Archive`, usually a web page.
+    pub archive: Option<String>,
+}
+
+/// Who may load the remote resources of the messages they sent: a sender's
+/// address, or every sender of a domain.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum RemoteContentRule {
+    /// One address, compared without regard to case.
+    Sender(String),
+    /// Every address at the domain and at its subdomains.
+    Domain(String),
+}
+
+/// What an abuse report (RFC 5965) says the message is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AbuseKind {
+    /// Unsolicited bulk mail.
+    Abuse,
+    /// A phishing or other fraudulent message.
+    Fraud,
+    /// A message that carries a virus.
+    Virus,
+    /// Not spam after all: the message was wrongly filed as junk.
+    NotSpam,
+    /// Any other complaint.
+    Other,
 }
 
 /// The headers a message carries inside its cryptographic payload (RFC 9788
@@ -552,13 +762,12 @@ impl FlagChange {
         }
     }
 
-    /// Applies the change and sorts the result. `$Junk` and `$NotJunk`
-    /// match in any ASCII case. Other names match exactly.
+    /// Applies the change and sorts the result. The shared keywords
+    /// (`$Junk`, `$NotJunk`, `$Phishing`, `$MDNSent`) match in any ASCII
+    /// case. Other names match exactly.
     pub fn apply_keywords(&self, keywords: &[String]) -> Vec<String> {
         self.apply_keywords_with(keywords, |left, right| {
-            left == right
-                || ((left.eq_ignore_ascii_case("$Junk") || left.eq_ignore_ascii_case("$NotJunk"))
-                    && left.eq_ignore_ascii_case(right))
+            left == right || (is_shared_keyword(left) && left.eq_ignore_ascii_case(right))
         })
     }
 
@@ -680,6 +889,65 @@ mod tests {
             ..FlagChange::default()
         };
         assert!(remove.apply_keywords(&["$junk".to_owned()]).is_empty());
+    }
+
+    fn summary_with(keywords: &[&str]) -> MessageSummary {
+        MessageSummary {
+            id: MessageId::new(1),
+            account: AccountId::new(1),
+            mailbox: MailboxId::new(1),
+            thread: ThreadId::new(1),
+            subject: String::new(),
+            from: None,
+            to: Vec::new(),
+            cc: Vec::new(),
+            date: 0,
+            flags: MessageFlags::default(),
+            keywords: keywords
+                .iter()
+                .map(|keyword| (*keyword).to_owned())
+                .collect(),
+            size: 0,
+            has_attachments: false,
+            preview: None,
+            snoozed_until: None,
+            focused: None,
+            priority: None,
+            sensitivity: None,
+            list_id: None,
+            follow_up: None,
+        }
+    }
+
+    #[test]
+    fn keywords_read_back_as_junk_phishing_and_receipt_states() {
+        assert_eq!(summary_with(&[]).junk_state(), JunkState::Unjudged);
+        assert_eq!(summary_with(&["$junk"]).junk_state(), JunkState::Junk);
+        assert_eq!(summary_with(&["$NOTJUNK"]).junk_state(), JunkState::NotJunk);
+        // A message another client left with both marks counts as junk.
+        assert_eq!(
+            summary_with(&["$NotJunk", "$Junk"]).junk_state(),
+            JunkState::Junk
+        );
+        let reported = summary_with(&["$junk", "$PHISHING", "$mdnsent"]);
+        assert!(reported.phishing());
+        assert!(reported.receipt_sent());
+        let plain = summary_with(&["Work"]);
+        assert!(!plain.phishing());
+        assert!(!plain.receipt_sent());
+    }
+
+    #[test]
+    fn phishing_and_receipt_keywords_fold_like_the_junk_ones() {
+        let change = FlagChange {
+            add_keywords: vec!["$Phishing".to_owned(), "$MDNSent".to_owned()],
+            remove_keywords: vec!["$PHISHING".to_owned()],
+            ..FlagChange::default()
+        };
+        assert_eq!(
+            change.apply_keywords(&["$phishing".to_owned(), "$mdnsent".to_owned()]),
+            ["$mdnsent"]
+        );
     }
 
     #[test]

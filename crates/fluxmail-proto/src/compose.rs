@@ -46,6 +46,21 @@ pub struct Identity {
     /// The server identity this entry represents, scoped to its account.
     #[serde(default)]
     pub remote_id: Option<String>,
+    /// Where the signature goes in a reply or a forward: above the quoted
+    /// message or below it. A new message ends with its signature either way.
+    #[serde(default)]
+    pub signature_position: SignaturePosition,
+}
+
+/// Where an identity's signature sits in a message that quotes another.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignaturePosition {
+    /// After the quoted message, at the end of the body.
+    #[default]
+    Below,
+    /// Between what the person writes and the quoted message (top posting).
+    Above,
 }
 
 /// An identity to add, or the new fields of one to update.
@@ -60,6 +75,8 @@ pub struct IdentityFields {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_html: Option<String>,
     pub is_default: bool,
+    #[serde(default)]
+    pub signature_position: SignaturePosition,
 }
 
 /// A message being written. The engine builds the MIME message from it
@@ -121,6 +138,109 @@ pub struct Draft {
     /// draft; the people the event invites are the invitation's own list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invitation: Option<crate::NewInvitation>,
+    /// Ask the submission server to deliver the message within a time, or
+    /// say it could not (`DELIVERBY`, RFC 2852). Refused, never sent
+    /// without it, when the submission server does not offer the
+    /// extension; only SMTP submission can carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliver_by: Option<DeliverBy>,
+}
+
+/// A delivery deadline a draft asks of the submission server (`DELIVERBY`,
+/// RFC 2852). The time counts from the moment the engine hands the message
+/// to the server, so an undo window or a scheduled send does not use it up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DeliverBy {
+    /// The seconds the message may take to reach its recipients: 1 to
+    /// 999 999 999. A server that states a minimum refuses less than that
+    /// for [`DeliverByMode::Return`].
+    pub seconds: u32,
+    pub mode: DeliverByMode,
+    /// Have every server that relays the message add a trace field (`T`).
+    #[serde(default)]
+    pub trace: bool,
+}
+
+impl DeliverBy {
+    /// The most seconds the extension carries (RFC 2852 section 3).
+    pub const MAX_SECONDS: u32 = 999_999_999;
+}
+
+/// What the servers do with a message that misses its [`DeliverBy`] time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliverByMode {
+    /// Return it to the sender as undeliverable (`R`).
+    Return,
+    /// Deliver it all the same and tell the sender it was late (`N`).
+    Notify,
+}
+
+/// What [`Query::QuotedDraft`](crate::Query::QuotedDraft) makes of a stored
+/// message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuoteKind {
+    /// An answer to the sender (to the `Reply-To` address when there is
+    /// one), quoting the message.
+    Reply,
+    /// An answer to the sender and everyone the message went to, except the
+    /// account's own addresses.
+    ReplyAll,
+    /// The message's text and files carried in the body of a new message.
+    ForwardInline,
+    /// The whole message attached as `message/rfc822`.
+    ForwardAttachment,
+}
+
+/// How a quoted message is introduced. The engine writes no wording of its
+/// own: the client passes the lines, in the person's language, and the
+/// engine fills in the message's data.
+///
+/// Placeholders, in `attribution` and `forward_banner`: `{name}` (the
+/// sender's display name, else the address), `{address}`, `{from}` (name and
+/// address as `Name <address>`), `{date}` (`2026-12-03 15:30 +08:00`: the
+/// date in the client's offset, in a form that does not depend on a locale)
+/// and `{subject}`. `{{` and `}}` write a brace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuoteStyle {
+    /// The line before a quoted reply: `On {date}, {name} wrote:`.
+    pub attribution: String,
+    /// The line that opens the header block of an inline forward:
+    /// `---------- Forwarded message ----------`.
+    pub forward_banner: String,
+    /// The names of the header lines of an inline forward.
+    pub labels: QuoteLabels,
+    /// The client's offset from UTC in minutes, for `{date}` and the `Date`
+    /// line of a forward.
+    #[serde(default)]
+    pub utc_offset_minutes: i32,
+}
+
+/// The names a forwarded message's header lines carry (`From`, `Date`, ...),
+/// each written before a colon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuoteLabels {
+    pub from: String,
+    pub date: String,
+    pub subject: String,
+    pub to: String,
+    pub cc: String,
+}
+
+/// A request for a draft that quotes a stored message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuoteRequest {
+    /// The message to answer or forward.
+    pub message: MessageId,
+    pub kind: QuoteKind,
+    /// The compose window the draft is for.
+    pub compose: ComposeId,
+    /// The identity to send as; `None` picks the account's identity the
+    /// message was addressed to, else its default.
+    #[serde(default)]
+    pub identity: Option<IdentityId>,
+    pub style: QuoteStyle,
 }
 
 /// How urgent the sender calls a message. A recipient's client may sort or
@@ -165,9 +285,12 @@ pub struct Protection {
     /// Encrypt to every recipient and to the sender. Refused when a
     /// recipient has no key or certificate here.
     pub encrypt: bool,
-    /// OpenPGP only: sign and encrypt the plain-text body in the message
-    /// itself (inline PGP) rather than as PGP/MIME. Refused for a message
-    /// with an HTML body or attachments.
+    /// OpenPGP only: sign and encrypt the text of the message in the
+    /// message itself (inline PGP) rather than as PGP/MIME. An HTML body
+    /// is protected as the text made of it; each attachment is protected
+    /// on its own: encrypted as `<name>.pgp`, or, when only signed, sent
+    /// as it is with a detached signature `<name>.sig`. Refused for a
+    /// message with an invitation.
     #[serde(default)]
     pub inline: bool,
 }
@@ -235,6 +358,9 @@ pub enum AttachmentContent {
     /// A part of a stored message (forwarding, editing a draft): the engine
     /// fetches it, so the client need not hold it.
     Part { message: MessageId, part: PartId },
+    /// A whole stored message, attached as `message/rfc822`: the engine
+    /// fetches its source when the draft is queued.
+    Message(MessageId),
 }
 
 /// What an outbox entry does once it reaches the server.

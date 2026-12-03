@@ -57,6 +57,21 @@ pub struct NewAccount {
     pub address: EmailAddress,
 }
 
+/// A mail account of a JMAP server's session resource (RFC 8620 §2): the
+/// signed-in person's own, or one another person shares with them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JmapAccount {
+    /// The server's id for it, which a JMAP account's settings name to open
+    /// exactly this account.
+    pub id: String,
+    /// What the server calls it.
+    pub name: String,
+    /// The account is the person's own, not one shared with them.
+    pub is_personal: bool,
+    /// The person may read it but not change it.
+    pub is_read_only: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

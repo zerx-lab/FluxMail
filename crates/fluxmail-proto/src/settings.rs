@@ -67,6 +67,11 @@ pub enum OAuthClientAuth {
     /// With HTTP Basic (`client_secret_basic`), the method every server has
     /// to support.
     Basic,
+    /// A signed JWT (`private_key_jwt`, RFC 7523 section 2.2, OpenID Connect
+    /// Core section 9): each token, refresh and revocation request carries
+    /// an assertion signed with [`CustomOAuth::private_key`], and no secret
+    /// is sent. The server holds the matching public key.
+    PrivateKeyJwt,
 }
 
 /// An OAuth 2.0 authorization server FluxMail has no built-in entry for: a
@@ -120,6 +125,40 @@ pub struct CustomOAuth {
     pub sasl: OAuthSasl,
     #[serde(default)]
     pub client_auth: OAuthClientAuth,
+    /// Where the server registers clients on request (RFC 7591), from its
+    /// metadata. A provider that has no [`client_id`](Self::client_id) is
+    /// registered here before the first sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_endpoint: Option<String>,
+    /// The `token_endpoint_auth_methods_supported` of the server's metadata
+    /// (RFC 8414 section 2); empty when it names none. Registration picks
+    /// the method the new client authenticates with from it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_methods_supported: Vec<String>,
+    /// The bearer token the server requires for registering clients (RFC
+    /// 7591 section 3.1). Like the client secret it is used for the
+    /// sign-in's registration and kept out of settings and events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_access_token: Option<String>,
+    /// The private key of a [`OAuthClientAuth::PrivateKeyJwt`] client, a
+    /// PKCS #8 PEM (RSA, signing `RS256`, or P-256, signing `ES256`). Kept
+    /// in the secret store with the grant, never in settings or events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key: Option<String>,
+    /// The `kid` the server knows the public key of
+    /// [`private_key`](Self::private_key) by, when it needs one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key_id: Option<String>,
+}
+
+impl CustomOAuth {
+    /// Whether the client holds a credential that belongs in the secret
+    /// store and nowhere else.
+    pub fn holds_secret(&self) -> bool {
+        self.client_secret.is_some()
+            || self.initial_access_token.is_some()
+            || self.private_key.is_some()
+    }
 }
 
 impl fmt::Debug for CustomOAuth {
@@ -142,6 +181,17 @@ impl fmt::Debug for CustomOAuth {
             .field("scopes", &self.scopes)
             .field("sasl", &self.sasl)
             .field("client_auth", &self.client_auth)
+            .field("registration_endpoint", &self.registration_endpoint)
+            .field("auth_methods_supported", &self.auth_methods_supported)
+            .field(
+                "initial_access_token",
+                &self.initial_access_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "private_key",
+                &self.private_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("private_key_id", &self.private_key_id)
             .finish()
     }
 }
@@ -169,13 +219,16 @@ pub enum OAuthProvider {
 
 impl OAuthProvider {
     /// This provider as the account settings and events hold it: a custom
-    /// client's secret is kept in the secret store and shown nowhere else.
-    /// Borrowed when there is no secret to leave out.
+    /// client's secrets (its client secret, registration token and private
+    /// key) are kept in the secret store and shown nowhere else. Borrowed
+    /// when there is nothing to leave out.
     pub fn without_secret(&self) -> Cow<'_, Self> {
         match self {
-            Self::Custom(custom) if custom.client_secret.is_some() => {
+            Self::Custom(custom) if custom.holds_secret() => {
                 Cow::Owned(Self::Custom(Box::new(CustomOAuth {
                     client_secret: None,
+                    initial_access_token: None,
+                    private_key: None,
                     ..(**custom).clone()
                 })))
             }
@@ -584,6 +637,11 @@ mod tests {
             scopes: vec!["mail".to_owned()],
             sasl: OAuthSasl::Auto,
             client_auth: OAuthClientAuth::Post,
+            registration_endpoint: Some("https://id.example.org/register".to_owned()),
+            auth_methods_supported: vec!["none".to_owned(), "client_secret_basic".to_owned()],
+            initial_access_token: Some("registration-token".to_owned()),
+            private_key: Some("-----BEGIN PRIVATE KEY-----".to_owned()),
+            private_key_id: Some("key-1".to_owned()),
         }
     }
 
@@ -610,6 +668,9 @@ mod tests {
         assert_eq!(provider.scopes, Vec::<String>::new());
         assert_eq!(provider.sasl, OAuthSasl::Auto);
         assert_eq!(provider.client_auth, OAuthClientAuth::Post);
+        assert_eq!(provider.registration_endpoint, None);
+        assert!(provider.auth_methods_supported.is_empty());
+        assert!(!provider.holds_secret());
     }
 
     #[test]
@@ -617,6 +678,28 @@ mod tests {
         let auth = Auth::OAuth2(OAuthProvider::Custom(Box::new(custom())));
         let json = serde_json::to_string(&auth).unwrap();
         assert_eq!(serde_json::from_str::<Auth>(&json).unwrap(), auth);
-        assert!(!format!("{auth:?}").contains("hunter2"));
+        let debug = format!("{auth:?}");
+        for secret in ["hunter2", "registration-token", "BEGIN PRIVATE KEY"] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+    }
+
+    #[test]
+    fn every_credential_of_a_custom_provider_is_left_out_of_the_settings() {
+        let provider = OAuthProvider::Custom(Box::new(custom()));
+        let OAuthProvider::Custom(bare) = provider.without_secret().into_owned() else {
+            panic!("not a custom provider");
+        };
+        assert!(!bare.holds_secret());
+        assert_eq!(bare.client_id, "app");
+        assert_eq!(bare.private_key_id.as_deref(), Some("key-1"));
+        assert_eq!(
+            bare.registration_endpoint.as_deref(),
+            Some("https://id.example.org/register")
+        );
+        let json = serde_json::to_string(&Auth::OAuth2(OAuthProvider::Custom(bare))).unwrap();
+        for secret in ["hunter2", "registration-token", "PRIVATE KEY"] {
+            assert!(!json.contains(secret), "{json}");
+        }
     }
 }
