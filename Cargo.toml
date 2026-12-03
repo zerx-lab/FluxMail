@@ -51,10 +51,15 @@ rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 log = "0.4"
 mail-parser = { version = "1", features = ["full_encoding"] }
 mail-builder = { version = "2", default-features = false }
+# fluxmail-engine: HTML sanitizing of message bodies (pure Rust, html5ever based, builds for every target).
+ammonia = "4"
 md-5 = "0.10"
+# fluxmail-engine: the NT hash of NTLMv2 (MD4), pure Rust on the same digest generation as md-5.
+md4 = "0.10"
 getrandom = "0.3"
 sha2 = "0.10"
 percent-encoding = "2.3"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 psl = "2"
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "alloc", "std"] }
 rustls-pki-types = { version = "1", default-features = false, features = ["alloc", "std"] }
