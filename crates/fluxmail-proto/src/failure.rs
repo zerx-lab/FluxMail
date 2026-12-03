@@ -37,6 +37,9 @@ pub enum FailureKind {
     /// The engine, its storage, the secret store or a mail server cannot be
     /// reached now; retrying may help.
     Unavailable,
+    /// The account's server or protocol cannot do this at all; offer
+    /// something else rather than a retry.
+    Unsupported,
     /// A defect in the engine; retrying will not help.
     Internal,
 }
@@ -49,6 +52,7 @@ impl fmt::Display for FailureKind {
             Self::Conflict => "conflict",
             Self::Unauthenticated => "unauthenticated",
             Self::Unavailable => "unavailable",
+            Self::Unsupported => "unsupported",
             Self::Internal => "internal error",
         })
     }

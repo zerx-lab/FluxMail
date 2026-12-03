@@ -575,6 +575,9 @@ pub struct RemoteError {
     pub kind: RemoteErrorKind,
     /// Detail for logs and error states, in English.
     pub message: String,
+    /// How long the server asked the client to wait before trying again
+    /// (HTTP `Retry-After`, a throttling reply); `None` when it did not say.
+    pub retry_after: Option<Duration>,
 }
 
 impl RemoteError {
@@ -582,7 +585,25 @@ impl RemoteError {
         Self {
             kind,
             message: message.into(),
+            retry_after: None,
         }
+    }
+
+    /// The same error, carrying the server's requested wait.
+    #[must_use]
+    pub fn with_retry_after(mut self, wait: Duration) -> Self {
+        self.retry_after = Some(wait);
+        self
+    }
+
+    /// Whether the server refused the request itself (as opposed to the
+    /// connection or the login failing): retrying the same request will not
+    /// help, and a change made here ahead of it is reverted.
+    pub const fn is_refusal(&self) -> bool {
+        matches!(
+            self.kind,
+            RemoteErrorKind::Protocol | RemoteErrorKind::Unsupported
+        )
     }
 }
 
@@ -596,6 +617,10 @@ pub enum RemoteErrorKind {
     Rejected,
     /// The server answered something unexpected or refused a command.
     Protocol,
+    /// The server, or the protocol the account uses, cannot do what was
+    /// asked at all (no QUOTA, no ManageSieve, folders that cannot be
+    /// subscribed to). Neither retrying nor new credentials help.
+    Unsupported,
 }
 
 #[cfg(test)]

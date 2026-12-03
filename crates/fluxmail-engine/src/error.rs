@@ -107,6 +107,7 @@ fn describe(error: &RemoteError) -> String {
         RemoteErrorKind::Rejected => format!("the mail server refused the login: {error}"),
         RemoteErrorKind::Unreachable => format!("the mail server cannot be reached: {error}"),
         RemoteErrorKind::Protocol => format!("the mail server failed a request: {error}"),
+        RemoteErrorKind::Unsupported => format!("the mail server cannot do this: {error}"),
     }
 }
 
@@ -153,11 +154,13 @@ impl From<Error> for Failure {
                 | CryptoError::WrongPassphrase
                 | CryptoError::Malformed(_)
                 | CryptoError::Unusable(_) => FailureKind::InvalidInput,
-                CryptoError::Unsupported(_) | CryptoError::Lookup(_) => FailureKind::Unavailable,
+                CryptoError::Unsupported(_) => FailureKind::Unsupported,
+                CryptoError::Lookup(_) => FailureKind::Unavailable,
                 CryptoError::Failed(_) => FailureKind::Internal,
             },
             Error::Remote(remote) => match remote.kind {
                 RemoteErrorKind::Rejected => FailureKind::Unauthenticated,
+                RemoteErrorKind::Unsupported => FailureKind::Unsupported,
                 RemoteErrorKind::Unreachable | RemoteErrorKind::Protocol => {
                     FailureKind::Unavailable
                 }
