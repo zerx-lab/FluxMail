@@ -5,13 +5,17 @@ use std::time::Duration;
 
 use fluxmail_engine::{
     BackfillPage, Delta, Envelope, IdleOutcome, Interrupt, RemoteError, RemoteFolder, RemoteItem,
-    ServerRule, StoreFeatures, StoreSession,
+    ServerIdentity, ServerRule, StoreFeatures, StoreSession, SubmissionStatus,
 };
-use fluxmail_proto::{MessageFlags, Quota, SearchCriteria, Vacation};
+use fluxmail_proto::{KeywordColor, KeywordHue, MessageFlags, Quota, SearchCriteria, Vacation};
 
 use crate::folders::{FolderTree, WellKnown};
 use crate::http::{Http, unsupported};
-use crate::{rules, vacation};
+use crate::outbox::MAX_DELAYED_SEND;
+use crate::{categories, identities, rules, vacation};
+
+/// The largest message Exchange Online takes, in bytes (150 MB).
+const MAX_MESSAGE: u64 = 150 * 1024 * 1024;
 
 /// One session: a bearer token and what the mailbox's well-known folders
 /// are called. Everything it does is a request or a batch to Graph.
@@ -39,9 +43,11 @@ impl GraphSession {
 impl StoreSession for GraphSession {
     fn features(&self) -> StoreFeatures {
         // No push (change notifications need a public endpoint), no
-        // subscriptions, no quota resource, and no stated size limit. A draft
-        // carries a deferred send time, which Graph honors.
+        // subscriptions, no quota resource. A draft carries a deferred send
+        // time, which Graph honors. Exchange Online takes a message of 150 MB
+        // at most.
         StoreFeatures {
+            max_upload: Some(MAX_MESSAGE),
             deferred_send: true,
             rules: true,
             vacation: true,
@@ -124,7 +130,12 @@ impl StoreSession for GraphSession {
         GraphSession::destroy(self, ids)
     }
 
-    fn create_folder(&mut self, parent: Option<&str>, name: &str) -> Result<String, RemoteError> {
+    fn create_folder(
+        &mut self,
+        parent: Option<&str>,
+        name: &str,
+        _role: Option<fluxmail_proto::MailboxRole>,
+    ) -> Result<String, RemoteError> {
         GraphSession::create_folder(self, parent, name)
     }
 
@@ -184,6 +195,47 @@ impl StoreSession for GraphSession {
         replaces: &str,
     ) -> Result<bool, RemoteError> {
         GraphSession::submit_replacing(self, raw, envelope, replaces)
+    }
+
+    /// Graph keeps the sent copy in Sent Items, so `sent_folder` goes
+    /// unused. The moment to send at is `envelope.hold_until`: Graph counts
+    /// in clock time, not in a wait.
+    fn submit_delayed(
+        &mut self,
+        raw: &[u8],
+        envelope: &Envelope,
+        _sent_folder: Option<&str>,
+        _seconds: u32,
+    ) -> Result<(String, SubmissionStatus), RemoteError> {
+        GraphSession::submit_delayed(self, raw, envelope).map(|id| (id, SubmissionStatus::Pending))
+    }
+
+    fn max_delayed_send(&self) -> u32 {
+        MAX_DELAYED_SEND
+    }
+
+    fn submission_status(&mut self, id: &str) -> Result<SubmissionStatus, RemoteError> {
+        GraphSession::submission_status(self, id)
+    }
+
+    fn cancel_submission(&mut self, id: &str) -> Result<(), RemoteError> {
+        GraphSession::cancel_submission(self, id)
+    }
+
+    fn server_identities(&mut self) -> Result<Vec<ServerIdentity>, RemoteError> {
+        identities::server_identities(&self.http)
+    }
+
+    fn set_focused(&mut self, ids: &[String], focused: bool) -> Result<(), RemoteError> {
+        GraphSession::set_focused(self, ids, focused)
+    }
+
+    fn keyword_colors(&mut self) -> Result<Vec<KeywordColor>, RemoteError> {
+        categories::keyword_colors(&self.http)
+    }
+
+    fn set_keyword_color(&mut self, keyword: &str, color: KeywordHue) -> Result<(), RemoteError> {
+        categories::set_keyword_color(&self.http, keyword, color)
     }
 
     fn search(

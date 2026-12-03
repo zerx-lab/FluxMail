@@ -165,12 +165,14 @@ fn connecting_resolves_the_well_known_folders_in_one_batch() {
 }
 
 #[test]
-fn graph_offers_rules_automatic_replies_and_deferred_sends_but_no_push_quota_or_upload_limit() {
+fn graph_offers_rules_automatic_replies_and_deferred_sends_but_no_push_or_quota() {
     let fake = FakeGraph::start();
     let session = open(&fake);
     assert_eq!(
         session.features(),
         StoreFeatures {
+            // Exchange Online's documented limit: 150 MB.
+            max_upload: Some(150 * 1024 * 1024),
             rules: true,
             vacation: true,
             deferred_send: true,
@@ -268,8 +270,8 @@ fn folders_are_created_renamed_moved_and_deleted() {
     let fake = FakeGraph::start();
     let mut session = open(&fake);
 
-    let work = session.create_folder(None, "Work").unwrap();
-    let sub = session.create_folder(Some(&work), "Sub").unwrap();
+    let work = session.create_folder(None, "Work", None).unwrap();
+    let sub = session.create_folder(Some(&work), "Sub", None).unwrap();
     {
         let state = fake.state();
         let created = state.folders.iter().find(|f| f.id == sub).unwrap();
@@ -1436,7 +1438,7 @@ fn later_folder_reads_ask_only_what_changed() {
     assert_eq!(session.folders().unwrap().len(), 9);
 
     // Changes made through the session and elsewhere.
-    let created = session.create_folder(Some("work"), "New").unwrap();
+    let created = session.create_folder(Some("work"), "New", None).unwrap();
     session.rename_folder("work", None, "Projects").unwrap();
     session
         .rename_folder("moving", Some("work"), "Moving")
@@ -1527,7 +1529,9 @@ fn a_shared_mailbox_is_read_and_written_under_users() {
     let id = add(&fake, INBOX, "Ticket", T0);
     let mut session = open_mailbox(&fake, "support@example.com").unwrap();
 
-    assert_eq!(session.folders().unwrap().len(), 5);
+    let folders = session.folders().unwrap();
+    assert_eq!(folders.len(), 5);
+    assert!(folders.iter().all(|folder| folder.shared));
     session.changes(INBOX, None, 50).unwrap();
     session
         .set_flags(&[(id.clone(), flags(true, false), vec![])])
@@ -2251,4 +2255,296 @@ fn a_replacing_submit_that_fails_to_send_leaves_the_draft_alone() {
 
     assert_eq!(error.kind, RemoteErrorKind::Protocol);
     assert!(fake.state().messages.iter().any(|m| m.id == draft));
+}
+
+// ---- sending identities -----------------------------------------------
+
+fn identity_addresses(session: &mut dyn StoreSession) -> Vec<(String, bool)> {
+    session
+        .server_identities()
+        .unwrap()
+        .into_iter()
+        .map(|identity| (identity.address.as_str().to_owned(), identity.is_default))
+        .collect()
+}
+
+#[test]
+fn the_identities_are_the_primary_address_and_the_smtp_proxy_addresses() {
+    let fake = FakeGraph::start();
+    fake.state().profile = Some(serde_json::json!({
+        "mail": "ada@example.com",
+        "proxyAddresses": [
+            "SMTP:ada@example.com", "smtp:ada@alias.example.com",
+            "X500:/o=Org/cn=ada", "sip:ada@example.com"
+        ],
+        "displayName": "Ada Lovelace",
+    }));
+    let mut session = open(&fake);
+    let mark = mark(&fake);
+
+    let identities = session.server_identities().unwrap();
+
+    assert_eq!(
+        identities
+            .iter()
+            .map(|identity| (identity.address.as_str(), identity.is_default))
+            .collect::<Vec<_>>(),
+        [("ada@example.com", true), ("ada@alias.example.com", false)]
+    );
+    assert!(
+        identities
+            .iter()
+            .all(|identity| identity.name == "Ada Lovelace")
+    );
+    assert_eq!(calls_since(&fake, mark), ["GET /v1.0/me"]);
+    let state = fake.state();
+    assert_eq!(
+        state.requests.last().unwrap().target,
+        "/v1.0/me?$select=mail,proxyAddresses,displayName"
+    );
+    drop(state);
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_sign_in_that_may_not_read_the_user_has_no_identities_to_mirror() {
+    let fake = FakeGraph::start();
+    fake.state().profile = None;
+    let mut session = open(&fake);
+    let error = session.server_identities().unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+}
+
+#[test]
+fn a_shared_mailbox_sends_only_as_itself() {
+    let fake = FakeGraph::start();
+    fake.state().shared.push("support@example.com".into());
+    let mut session = open_mailbox(&fake, "support@example.com").unwrap();
+    let mark = mark(&fake);
+    assert_eq!(
+        identity_addresses(session.as_mut()),
+        [("support@example.com".to_owned(), true)]
+    );
+    assert!(calls_since(&fake, mark).is_empty());
+}
+
+// ---- importance and follow-up -----------------------------------------
+
+#[test]
+fn importance_and_the_flags_dates_are_read_into_the_item() {
+    let fake = FakeGraph::start();
+    let urgent = add(&fake, INBOX, "urgent", T0);
+    let plain = add(&fake, INBOX, "plain", T0 + 1);
+    fake.state().update(&urgent, |m| {
+        m.importance = Some("high".into());
+        m.flagged = true;
+        m.flag_due = Some(("2024-05-01T08:30:00.0000000".into(), "UTC".into()));
+        m.flag_completed = Some(("2024-05-02T08:30:00.0000000".into(), "UTC".into()));
+    });
+    let mut session = open(&fake);
+
+    let delta = session.changes(INBOX, None, 50).unwrap();
+
+    let find = |id: &str| delta.upserted.iter().find(|item| item.id == id).unwrap();
+    assert_eq!(find(&urgent).priority, Some(fluxmail_proto::Priority::High));
+    assert_eq!(
+        find(&urgent).follow_up,
+        Some(fluxmail_proto::FollowUp {
+            due: Some(1_714_552_200),
+            completed: Some(1_714_552_200 + 86_400),
+        })
+    );
+    assert_eq!(find(&plain).priority, None);
+    assert_eq!(find(&plain).follow_up, None);
+    assert_clean(&fake);
+}
+
+// ---- focused inbox: writing it ----------------------------------------
+
+#[test]
+fn messages_move_between_the_focused_and_other_tabs_in_one_batch() {
+    let fake = FakeGraph::start();
+    let a = add(&fake, INBOX, "a", T0);
+    let b = add(&fake, INBOX, "b", T0 + 1);
+    fake.state()
+        .update(&a, |m| m.classification = Some("focused".into()));
+    let mut session = open(&fake);
+    let first = session.changes(INBOX, None, 50).unwrap();
+    let sub_mark = fake.state().sub_requests.len();
+
+    session.set_focused(&[a.clone(), b.clone()], false).unwrap();
+
+    let state = fake.state();
+    let sent: Vec<&str> = state.sub_requests[sub_mark..]
+        .iter()
+        .map(|call| call.method.as_str())
+        .collect();
+    assert_eq!(sent, ["PATCH", "PATCH"]);
+    for id in [&a, &b] {
+        assert_eq!(
+            state.message_ref(id).classification.as_deref(),
+            Some("other")
+        );
+    }
+    drop(state);
+    // The next delta carries the classification the server holds now.
+    let second = session.changes(INBOX, Some(&first.state), 50).unwrap();
+    assert!(
+        second
+            .upserted
+            .iter()
+            .all(|item| item.focused == Some(false))
+    );
+    session.set_focused(std::slice::from_ref(&b), true).unwrap();
+    assert_eq!(
+        fake.state().message_ref(&b).classification.as_deref(),
+        Some("focused")
+    );
+    assert_clean(&fake);
+}
+
+// ---- category colors --------------------------------------------------
+
+#[test]
+fn category_colors_are_listed_made_and_changed() {
+    use fluxmail_proto::{KeywordColor, KeywordHue};
+    let fake = FakeGraph::start();
+    fake.state().categories = vec![
+        serde_json::json!({"id": "c1", "displayName": "Red category", "color": "preset0"}),
+        serde_json::json!({"id": "c2", "displayName": "No color", "color": "none"}),
+        serde_json::json!({"id": "c3", "displayName": "Plans", "color": "preset24"}),
+    ];
+    let mut session = open(&fake);
+    let color = |keyword: &str, color| KeywordColor {
+        keyword: keyword.to_owned(),
+        color,
+    };
+
+    assert_eq!(
+        session.keyword_colors().unwrap(),
+        [
+            color("Red category", KeywordHue::Red),
+            color("Plans", KeywordHue::DarkCranberry)
+        ]
+    );
+
+    // A name Outlook already has (letter case aside) is recolored, not made twice.
+    session
+        .set_keyword_color("plans", KeywordHue::Teal)
+        .unwrap();
+    session
+        .set_keyword_color("Travel", KeywordHue::DarkBlue)
+        .unwrap();
+    assert_eq!(
+        session.keyword_colors().unwrap(),
+        [
+            color("Red category", KeywordHue::Red),
+            color("Plans", KeywordHue::Teal),
+            color("Travel", KeywordHue::DarkBlue),
+        ]
+    );
+    assert_eq!(fake.state().categories.len(), 4);
+    assert_clean(&fake);
+}
+
+// ---- holding a message the person can take back -----------------------
+
+const HELD: &[u8] =
+    b"From: me@example.com\r\nTo: to@example.com\r\nMessage-ID: <held-1@example.com>\r\nSubject: Later\r\n\r\nhello\r\n";
+
+fn held_until() -> Envelope {
+    // 2030-01-01T00:30:00Z
+    Envelope::new("me@example.com", vec!["to@example.com".into()]).with_hold_until(1_893_457_800)
+}
+
+#[test]
+fn a_held_message_waits_in_the_outbox_and_deleting_it_there_takes_it_back() {
+    use fluxmail_engine::SubmissionStatus;
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    assert_eq!(session.max_delayed_send(), 30 * 86_400);
+
+    let (submission, status) = session
+        .submit_delayed(HELD, &held_until(), Some(SENT), 3600)
+        .unwrap();
+
+    assert_eq!(submission, "<held-1@example.com>");
+    assert_eq!(status, SubmissionStatus::Pending);
+    {
+        let state = fake.state();
+        let held = state
+            .messages
+            .iter()
+            .find(|m| m.message_id == "<held-1@example.com>")
+            .unwrap();
+        assert_eq!(held.folder, crate::fake::OUTBOX);
+        assert_eq!(held.deferred.as_deref(), Some("2030-01-01T00:30:00Z"));
+        assert_eq!(state.count("/sendMail"), 0);
+    }
+    assert_eq!(
+        session.submission_status(&submission).unwrap(),
+        SubmissionStatus::Pending
+    );
+
+    session.cancel_submission(&submission).unwrap();
+
+    assert!(
+        fake.state()
+            .messages
+            .iter()
+            .all(|m| m.message_id != submission)
+    );
+    assert_eq!(
+        session.submission_status(&submission).unwrap(),
+        SubmissionStatus::Canceled
+    );
+    // A message the Outbox no longer holds cannot be taken back.
+    let error = session.cancel_submission(&submission).unwrap_err();
+    assert_eq!(
+        (error.kind, error.message.as_str()),
+        (RemoteErrorKind::Protocol, "cannotUnsend")
+    );
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_held_message_that_left_the_outbox_is_sent_and_cannot_be_taken_back() {
+    use fluxmail_engine::SubmissionStatus;
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let (submission, _) = session
+        .submit_delayed(HELD, &held_until(), Some(SENT), 3600)
+        .unwrap();
+
+    fake.state().deliver_outbox();
+
+    assert_eq!(
+        session.submission_status(&submission).unwrap(),
+        SubmissionStatus::Final
+    );
+    let error = session.cancel_submission(&submission).unwrap_err();
+    assert_eq!(error.message, "cannotUnsend");
+    assert!(
+        fake.state()
+            .messages
+            .iter()
+            .any(|m| m.message_id == submission)
+    );
+}
+
+#[test]
+fn a_held_send_needs_the_time_to_send_at() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let envelope = Envelope::new("me@example.com", vec!["to@example.com".into()]);
+    let error = session
+        .submit_delayed(HELD, &envelope, Some(SENT), 3600)
+        .unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+    assert!(
+        fake.state()
+            .requests
+            .iter()
+            .all(|r| !r.target.contains("/messages"))
+    );
 }

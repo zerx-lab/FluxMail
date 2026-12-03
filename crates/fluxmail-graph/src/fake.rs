@@ -17,6 +17,8 @@ use serde_json::{Map, Value, json};
 
 use crate::stamp;
 
+pub(crate) mod contacts;
+
 /// The only access token the server accepts.
 pub(crate) const TOKEN: &str = "test-token";
 
@@ -26,6 +28,7 @@ pub(crate) const DRAFTS: &str = "drafts-id";
 pub(crate) const SENT: &str = "sent-id";
 pub(crate) const TRASH: &str = "trash-id";
 pub(crate) const JUNK: &str = "junk-id";
+pub(crate) const OUTBOX: &str = "outbox-id";
 
 pub(crate) struct Folder {
     pub(crate) id: String,
@@ -62,6 +65,12 @@ pub(crate) struct Msg {
     /// `inferenceClassification`: `focused` or `other`; `None` for a mailbox
     /// without Focused Inbox.
     pub(crate) classification: Option<String>,
+    /// `importance`: `low` or `high`; `None` is normal.
+    pub(crate) importance: Option<String>,
+    /// `flag.dueDateTime` and `flag.completedDateTime`, as `(dateTime,
+    /// timeZone)`.
+    pub(crate) flag_due: Option<(String, String)>,
+    pub(crate) flag_completed: Option<(String, String)>,
 }
 
 /// An upload session: the bytes of one attachment as they arrive.
@@ -221,6 +230,13 @@ pub(crate) struct State {
     pub(crate) rules: Vec<Value>,
     /// `mailboxSettings.automaticRepliesSetting`.
     pub(crate) automatic_replies: Value,
+    /// The signed-in user (`/me`): `mail`, `proxyAddresses`, `displayName`.
+    /// `None`: the token may not read it (403).
+    pub(crate) profile: Option<Value>,
+    /// `outlook/masterCategories`, in the order they were made.
+    pub(crate) categories: Vec<Value>,
+    /// Outlook contacts: folders, contacts, photos and what happened to them.
+    pub(crate) contacts: contacts::Contacts,
 }
 
 impl State {
@@ -250,6 +266,13 @@ impl State {
             uploads: Vec::new(),
             put_faults: Vec::new(),
             rules: Vec::new(),
+            profile: Some(json!({
+                "mail": "me@example.com",
+                "proxyAddresses": ["SMTP:me@example.com"],
+                "displayName": "Me",
+            })),
+            categories: Vec::new(),
+            contacts: contacts::Contacts::default(),
             automatic_replies: json!({
                 "status": "disabled",
                 "externalAudience": "all",
@@ -319,6 +342,9 @@ impl State {
             raw: format!("Subject: {subject}\r\n\r\nbody of {id}\r\n").into_bytes(),
             conversation: format!("conv-{id}"),
             classification: None,
+            importance: None,
+            flag_due: None,
+            flag_completed: None,
         });
         self.record(folder, &id, Event::Upsert);
         id
@@ -331,6 +357,31 @@ impl State {
         change(message);
         let folder = message.folder.clone();
         self.record(&folder, id, Event::Upsert);
+    }
+
+    /// The Outbox, made when the first message is held (Exchange has it from
+    /// the start; the tests that list folders need not know of it).
+    fn ensure_outbox(&mut self) {
+        if self.folders.iter().all(|f| f.id != OUTBOX) {
+            self.folder(OUTBOX, "Outbox", ROOT);
+            self.well_known.insert("outbox", OUTBOX.to_owned());
+            self.folder_changed(OUTBOX);
+        }
+    }
+
+    /// Delivers what waits in the Outbox: the messages move to Sent Items,
+    /// as Exchange does at their deferred send time.
+    pub(crate) fn deliver_outbox(&mut self) {
+        let waiting: Vec<String> = self
+            .messages
+            .iter()
+            .filter(|m| m.folder == OUTBOX)
+            .map(|m| m.id.clone())
+            .collect();
+        for id in waiting {
+            self.update(&id, |m| m.folder = SENT.to_owned());
+            self.record(SENT, &id, Event::Upsert);
+        }
     }
 
     /// Deletes a message the way a mailbox owner would elsewhere.
@@ -814,7 +865,23 @@ fn route(
         segments = own;
     }
     let json_body = || serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+    if let Some(response) =
+        contacts::route(state, method, &segments, query, prefer, content_type, body)
+    {
+        return (response.status, response);
+    }
     let response = match (method, segments.as_slice()) {
+        ("GET", ["me"]) => match state.profile.clone() {
+            Some(profile) => Response::json(200, &select(profile, query)),
+            None => Response::error(403, "ErrorAccessDenied", "Access is denied."),
+        },
+        ("GET", ["me", "outlook", "masterCategories"]) => {
+            Response::json(200, &json!({ "value": state.categories }))
+        }
+        ("POST", ["me", "outlook", "masterCategories"]) => create_category(state, &json_body()),
+        ("PATCH", ["me", "outlook", "masterCategories", id]) => {
+            patch_category(state, id, &json_body())
+        }
         ("GET", ["me", "mailFolders", "delta"]) => folder_delta(state, query, prefer),
         ("POST", ["me", "mailFolders"]) => create_folder(state, ROOT, &json_body()),
         ("GET", ["me", "mailFolders", id]) => match state.resolve_folder(id) {
@@ -1034,7 +1101,8 @@ fn message_json(m: &Msg, query: &HashMap<String, String>) -> Value {
         "isRead": m.read,
         "isDraft": m.draft,
         "hasAttachments": !m.attachments.is_empty(),
-        "flag": {"flagStatus": if m.flagged { "flagged" } else { "notFlagged" }},
+        "flag": flag_json(m),
+        "importance": m.importance.as_deref().unwrap_or("normal"),
         "categories": m.categories,
         "parentFolderId": m.folder,
         "inferenceClassification": m.classification,
@@ -1070,6 +1138,11 @@ fn passes(m: &Msg, filter: &str) -> bool {
             m.read == (value == "true")
         } else if let Some(value) = clause.strip_prefix("hasAttachments eq ") {
             !m.attachments.is_empty() == (value == "true")
+        } else if let Some(wanted) = clause
+            .strip_prefix("internetMessageId eq '")
+            .and_then(|rest| rest.strip_suffix('\''))
+        {
+            m.message_id == wanted.replace("''", "'")
         } else if clause == "flag/flagStatus eq 'flagged'" {
             m.flagged
         } else if clause == "flag/flagStatus ne 'flagged'" {
@@ -1211,11 +1284,56 @@ fn create_message(state: &mut State, folder: &str, content_type: &str, body: &[u
     let subject = subject_of(&raw);
     let id = state.message(&folder, &subject, 1_700_000_000);
     let message = state.messages.iter_mut().find(|m| m.id == id).unwrap();
+    if let Some(id) = message_id_of(&raw) {
+        message.message_id = id;
+    }
     message.raw = raw;
     // Graph files an uploaded message as a draft, and a draft counts as read.
     message.draft = true;
     message.read = true;
     Response::json(201, &message_json(message, &HashMap::new()))
+}
+
+fn create_category(state: &mut State, body: &Value) -> Response {
+    state.counter += 1;
+    let category = json!({
+        "id": format!("cat{}", state.counter),
+        "displayName": body["displayName"],
+        "color": body["color"],
+    });
+    state.categories.push(category.clone());
+    Response::json(201, &category)
+}
+
+fn patch_category(state: &mut State, id: &str, body: &Value) -> Response {
+    let Some(category) = state.categories.iter_mut().find(|c| c["id"] == id) else {
+        return Response::not_found();
+    };
+    category["color"] = body["color"].clone();
+    Response::json(200, category)
+}
+
+fn flag_json(m: &Msg) -> Value {
+    let mut flag = json!({"flagStatus": if m.flagged { "flagged" } else { "notFlagged" }});
+    for (key, moment) in [
+        ("dueDateTime", &m.flag_due),
+        ("completedDateTime", &m.flag_completed),
+    ] {
+        if let Some((date_time, time_zone)) = moment {
+            flag[key] = json!({"dateTime": date_time, "timeZone": time_zone});
+        }
+    }
+    flag
+}
+
+/// The `Message-ID` of a MIME message: what Graph reports as the message's
+/// `internetMessageId`, with the angle brackets.
+fn message_id_of(raw: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(raw);
+    text.lines()
+        .take_while(|line| !line.is_empty())
+        .find_map(|line| line.strip_prefix("Message-ID: "))
+        .map(|id| id.trim().to_owned())
 }
 
 fn send_mail(state: &mut State, content_type: &str, body: &[u8]) -> Response {
@@ -1239,6 +1357,12 @@ fn patch_message(state: &mut State, id: &str, body: &Value) -> Response {
     }
     if let Some(status) = body["flag"]["flagStatus"].as_str() {
         message.flagged = status == "flagged";
+    }
+    if let Some(class) = body["inferenceClassification"].as_str() {
+        if !["focused", "other"].contains(&class) {
+            return Response::error(400, "ErrorInvalidRequest", "not a classification");
+        }
+        message.classification = Some(class.to_owned());
     }
     if let Some(categories) = body["categories"].as_array() {
         message.categories = categories
@@ -1509,6 +1633,8 @@ fn upload(state: &mut State, request: &Request) -> Response {
 }
 
 /// Sends a draft: the message moves to Sent Items and stops being a draft.
+/// One with a deferred send time waits in the Outbox instead, until a test
+/// calls [`State::deliver_outbox`] (the fake has no clock).
 fn send_draft(state: &mut State, id: &str) -> Response {
     let Some(at) = state.messages.iter().position(|m| m.id == id) else {
         return Response::not_found();
@@ -1518,12 +1644,18 @@ fn send_draft(state: &mut State, id: &str) -> Response {
     }
     let old_folder = state.messages[at].folder.clone();
     state.record(&old_folder, id, Event::Removed);
+    let target = if state.messages[at].deferred.is_some() {
+        state.ensure_outbox();
+        OUTBOX
+    } else {
+        SENT
+    };
     let message = &mut state.messages[at];
-    message.folder = SENT.to_owned();
+    message.folder = target.to_owned();
     message.draft = false;
     let raw = message.raw.clone();
     state.sent_mail.push(raw);
-    state.record(SENT, id, Event::Upsert);
+    state.record(target, id, Event::Upsert);
     Response::empty(202)
 }
 

@@ -138,6 +138,22 @@ impl GraphSession {
         self.first_failure(calls, &[404, 424])
     }
 
+    /// Moves the messages to the Focused tab or the Other tab of the Inbox
+    /// (`inferenceClassification`). A message that is gone has none to set.
+    pub(crate) fn set_focused(&self, ids: &[String], focused: bool) -> Result<(), RemoteError> {
+        let class = if focused { "focused" } else { "other" };
+        let calls = ids
+            .iter()
+            .map(|id| {
+                Call::patch(
+                    self.message_target(id),
+                    json!({ "inferenceClassification": class }),
+                )
+            })
+            .collect();
+        self.first_failure(calls, &[404])
+    }
+
     /// Marks the messages read: one `PATCH` each, in `$batch` requests.
     pub(crate) fn mark_read(&self, ids: &[String]) -> Result<(), RemoteError> {
         let calls = ids
@@ -343,11 +359,7 @@ impl GraphSession {
     /// copy in Sent Items itself. A message too large for `sendMail` is made
     /// a draft first, its attachments uploaded to it, and then sent.
     pub(crate) fn submit(&self, raw: &[u8], envelope: &Envelope) -> Result<(), RemoteError> {
-        if envelope.dsn.is_some() {
-            return Err(unsupported(
-                "Graph's sendMail cannot ask for delivery status notifications",
-            ));
-        }
+        refuse_dsn(envelope)?;
         let raw = with_bcc(raw, envelope)?;
         if let Some(at) = envelope.hold_until {
             return self.send_deferred(&raw, at);
@@ -364,9 +376,32 @@ impl GraphSession {
         Ok(())
     }
 
+    /// Holds `raw` until `envelope.hold_until` like [`Self::submit`] does, and
+    /// returns the name that [`Self::submission_status`] and
+    /// [`Self::cancel_submission`] find the message by: its `Message-ID`.
+    /// Until that time the message waits in the Outbox, and deleting it there
+    /// takes it back.
+    pub(crate) fn submit_delayed(
+        &self,
+        raw: &[u8],
+        envelope: &Envelope,
+    ) -> Result<String, RemoteError> {
+        refuse_dsn(envelope)?;
+        let at = envelope
+            .hold_until
+            .ok_or_else(|| unsupported("a held send needs the time it is sent at"))?;
+        let raw = with_bcc(raw, envelope)?;
+        let message_id = MessageParser::default()
+            .parse_headers(raw.as_ref())
+            .and_then(|message| message.message_id().map(|id| format!("<{id}>")))
+            .ok_or_else(|| unsupported("a held message needs a Message-ID to be found by"))?;
+        self.send_deferred(&raw, at)?;
+        Ok(message_id)
+    }
+
     /// Makes `raw` a draft, sets its deferred send time and sends it: Graph
-    /// holds the message until then, and nothing takes it back. A draft left
-    /// by a step that failed is deleted, so a retry does not pile them up.
+    /// holds the message until then. A draft left by a step that failed is
+    /// deleted, so a retry does not pile them up.
     fn send_deferred(&self, raw: &[u8], at: i64) -> Result<(), RemoteError> {
         let id = self.create_message(&self.http.under("/messages"), raw)?;
         let target = self.http.under(&format!("/messages/{}", segment(&id)));
@@ -385,6 +420,16 @@ impl GraphSession {
         }
         self.send_draft(&id)
     }
+}
+
+/// Graph's `sendMail` has no way to ask for delivery status notifications.
+fn refuse_dsn(envelope: &Envelope) -> Result<(), RemoteError> {
+    if envelope.dsn.is_some() {
+        return Err(unsupported(
+            "Graph's sendMail cannot ask for delivery status notifications",
+        ));
+    }
+    Ok(())
 }
 
 fn uncertain_copy(error: RemoteError) -> RemoteError {

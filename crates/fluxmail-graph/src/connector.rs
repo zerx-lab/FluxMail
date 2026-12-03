@@ -1,9 +1,11 @@
 use fluxmail_engine::{
-    Credential, Login, RemoteError, RemoteErrorKind, StoreConnector, StoreSession,
+    AddressBookSession, Credential, Login, RemoteError, RemoteErrorKind, StoreConnector,
+    StoreSession,
 };
 
 use fluxmail_net::Network;
 
+use crate::contacts::ContactSession;
 use crate::http::Http;
 use crate::session::GraphSession;
 
@@ -43,17 +45,10 @@ impl GraphConnector {
             https_only: false,
         }
     }
-}
 
-impl StoreConnector for GraphConnector {
-    /// `endpoint` is not used: Graph has one address. `login.username` is
-    /// the shared mailbox to open; empty opens the signed-in person's own.
-    /// A mailbox the person cannot open fails here, before any mail is read.
-    fn connect(
-        &self,
-        _endpoint: &str,
-        login: &Login<'_>,
-    ) -> Result<Box<dyn StoreSession>, RemoteError> {
+    /// A signed-in `Http` for `login`: the OAuth access token it carries,
+    /// for the mailbox its username names.
+    fn http(&self, login: &Login<'_>) -> Result<Http, RemoteError> {
         let token = match login.credential {
             Credential::Bearer(token) | Credential::OAuth { token, .. } if !token.is_empty() => {
                 token
@@ -77,13 +72,36 @@ impl StoreConnector for GraphConnector {
                 ));
             }
         };
-        let http = Http::new(
+        Ok(Http::new(
             &self.network,
             &self.api,
             token,
             self.https_only,
             login.username,
-        );
-        Ok(Box::new(GraphSession::open(http)?))
+        ))
+    }
+}
+
+impl StoreConnector for GraphConnector {
+    /// `endpoint` is not used: Graph has one address. `login.username` is
+    /// the shared mailbox to open; empty opens the signed-in person's own.
+    /// A mailbox the person cannot open fails here, before any mail is read.
+    fn connect(
+        &self,
+        _endpoint: &str,
+        login: &Login<'_>,
+    ) -> Result<Box<dyn StoreSession>, RemoteError> {
+        Ok(Box::new(GraphSession::open(self.http(login)?)?))
+    }
+
+    /// The contacts of the mailbox `login` names, in its contact folders.
+    /// The token needs the Contacts scope; one without it is refused as
+    /// unsupported, when connecting.
+    fn address_book(
+        &self,
+        _endpoint: &str,
+        login: &Login<'_>,
+    ) -> Result<Box<dyn AddressBookSession>, RemoteError> {
+        Ok(Box::new(ContactSession::open(self.http(login)?)?))
     }
 }

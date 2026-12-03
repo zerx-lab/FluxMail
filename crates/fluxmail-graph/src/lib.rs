@@ -49,6 +49,10 @@
 //!   `mailboxSettings.automaticRepliesSetting` (the `MailboxSettings.ReadWrite`
 //!   scope); `rules.rs` and `vacation.rs` say what of FluxMail's model each
 //!   can hold and refuse the rest as unsupported.
+//! - **Contacts** are Outlook's contact folders as address books (the
+//!   `Contacts.ReadWrite` scope, `StoreConnector::address_book`), read with
+//!   `contacts/delta`; `contacts.rs` says how a contact maps to a card and
+//!   what Graph cannot hold. Outlook has no contact groups.
 //!
 //! Throttling (429, 503) and server failures (5xx) are
 //! [`RemoteErrorKind::Unreachable`](fluxmail_engine::RemoteErrorKind::Unreachable),
@@ -59,10 +63,14 @@
 //! [`fluxmail_net::Network`] the connector is given.
 
 mod batch;
+mod categories;
 mod connector;
+mod contacts;
 mod folders;
 mod http;
+mod identities;
 mod large;
+mod outbox;
 mod rules;
 mod search;
 mod session;

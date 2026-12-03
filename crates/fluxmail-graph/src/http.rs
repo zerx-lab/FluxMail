@@ -66,6 +66,8 @@ pub(crate) enum Body<'a> {
     Json(&'a Value),
     /// A base64 MIME message (`Content-Type: text/plain`).
     Mime(&'a str),
+    /// Raw bytes of the given media type (`image/jpeg`): a contact's photo.
+    Bytes(&'a str, &'a [u8]),
 }
 
 /// What Graph answered.
@@ -74,6 +76,7 @@ pub(crate) struct Reply {
     pub(crate) body: Vec<u8>,
     retry_after: Option<String>,
     date: Option<String>,
+    content_type: Option<String>,
 }
 
 impl Reply {
@@ -104,6 +107,12 @@ impl Reply {
     /// The answer's `Date` header, as sent.
     pub(crate) fn date(&self) -> Option<&str> {
         self.date.as_deref()
+    }
+
+    /// The answer's `Content-Type` header without its parameters, as sent.
+    pub(crate) fn content_type(&self) -> Option<&str> {
+        let text = self.content_type.as_deref()?;
+        Some(text.split(';').next().unwrap_or(text).trim())
     }
 
     /// Graph's error code (`ErrorItemNotFound`), lowercased, when the body
@@ -422,6 +431,9 @@ impl Http {
                 builder.header("Content-Type", "text/plain"),
                 text.as_bytes(),
             )?,
+            Body::Bytes(media_type, bytes) => {
+                self.run(builder.header("Content-Type", *media_type), *bytes)?
+            }
         };
         Ok(reply)
     }
@@ -443,6 +455,11 @@ impl Http {
             .get("date")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let body = response
             .body_mut()
             .with_config()
@@ -454,6 +471,7 @@ impl Http {
             body,
             retry_after,
             date,
+            content_type,
         })
     }
 }
@@ -517,6 +535,7 @@ mod tests {
             body: serde_json::to_vec(&serde_json::json!({"error": {"code": code}})).unwrap(),
             retry_after: None,
             date: None,
+            content_type: None,
         };
         assert!(reply(410, "Gone").is_expired_delta());
         assert!(reply(400, "syncStateNotFound").is_expired_delta());
@@ -590,6 +609,7 @@ mod tests {
             body: Vec::new(),
             retry_after: Some("Sun, 06 Nov 1994 08:51:07 GMT".to_owned()),
             date: date.map(str::to_owned),
+            content_type: None,
         };
 
         let dated = reply(Some("Sun, 06 Nov 1994 08:49:37 GMT")).error();

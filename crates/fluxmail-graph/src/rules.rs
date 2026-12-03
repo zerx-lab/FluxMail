@@ -24,7 +24,9 @@
 //!   message the size asked it to leave, and a size reads back as a
 //!   multiple of 1024. `SmallerThan` under 1 KB is refused. `Header` is
 //!   refused: `headerContains` looks for its words anywhere in the headers,
-//!   not in the one header the condition names.
+//!   not in the one header the condition names. `Matches` and `Regex`
+//!   matches, the envelope, spam score, virus and duplicate conditions are
+//!   refused: no predicate of an Outlook rule says them.
 //! - **All or any.** Outlook's conditions all have to hold, and the several
 //!   words of one condition (`senderContains: ["a", "b"]`) mean any of
 //!   them. So two conditions of one kind (two `From` with `Contains`) cannot
@@ -38,11 +40,17 @@
 //! - **Actions.** `MoveTo` is `moveToFolder` and `CopyTo` is `copyToFolder`
 //!   (a folder id; one of each), `MarkRead` is `markAsRead`, `AddKeyword`
 //!   is `assignCategories`, `Delete` is `delete` (to Deleted Items; with
-//!   `MoveTo` it contradicts and is refused), `Forward` is `forwardTo`, and
-//!   `stop` is `stopProcessingRules`. `Flag` is refused: no action of an
-//!   Outlook rule flags a message (`markImportance` sets the importance, not
-//!   the flag). Outlook runs the actions in its own order, so they read back
-//!   as: mark read, categories, copy, move, delete, forward.
+//!   `MoveTo` it contradicts and is refused), `Discard` is `permanentDelete`
+//!   (no trace in Deleted Items; with any other way of filing the message
+//!   it contradicts and is refused), `Forward` is `forwardTo`,
+//!   `ForwardAsAttachment` is `forwardAsAttachmentTo`, `Redirect` is
+//!   `redirectTo` and `stop` is `stopProcessingRules`. `Flag` is refused: no
+//!   action of an Outlook rule flags a message (`markImportance` sets the
+//!   importance, not the flag), and so are `Reject`, `Ereject`, `AddHeader`,
+//!   `DeleteHeader` and `Notify`, which Outlook rules have no action for.
+//!   Outlook runs the actions in its own order, so they read back as: mark
+//!   read, categories, copy, move, delete, discard, forward, forward as
+//!   attachment, redirect.
 //! - **Updates.** A rule whose id the server knows is changed by a `PATCH`,
 //!   which replaces each of `conditions`, `exceptions` and `actions` it
 //!   names as a whole; a rule that is unchanged costs no request. An id the
@@ -50,10 +58,9 @@
 //!   out is deleted last. A failure on the way undoes, as far as Graph lets
 //!   it, the rules created and the ones changed so far.
 //! - **Not modelled.** Rules that are read-only, or that use a condition or
-//!   action FluxMail has no word for (importance, `redirectTo`,
-//!   `permanentDelete`, a header or sensitivity condition, an "any of"
-//!   across kinds), are left out of [`rules`] and left alone by
-//!   [`set_rules`].
+//!   action FluxMail has no word for (importance, a header or sensitivity
+//!   condition, an "any of" across kinds), are left out of [`rules`] and
+//!   left alone by [`set_rules`].
 
 use std::collections::HashSet;
 
@@ -158,7 +165,16 @@ impl Predicates {
         if value.is_empty() {
             return Err(unsupported("a condition has no text"));
         }
-        let whole = how.how == MatchKind::Is;
+        let whole = match how.how {
+            MatchKind::Contains => false,
+            MatchKind::Is => true,
+            MatchKind::Matches | MatchKind::Regex => {
+                return Err(unsupported(
+                    "Outlook matches words and whole addresses, not wildcard patterns \
+                     or regular expressions",
+                ));
+            }
+        };
         if !many && self.has_text(field, whole) {
             return Err(unsupported(
                 "an Outlook rule cannot require two conditions of one kind: \
@@ -241,11 +257,17 @@ struct Actions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delete: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    forward_as_attachment_to: Vec<Recipient>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     forward_to: Vec<Recipient>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mark_as_read: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     move_to_folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    permanent_delete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    redirect_to: Vec<Recipient>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stop_processing_rules: Option<bool>,
 }
@@ -354,6 +376,21 @@ fn content_of(rule: &ServerRule) -> Result<Content, RemoteError> {
                 range.maximum_size = Some(limit);
             }
             RuleCondition::HasAttachment => builder.conditions.has_attachments = Some(true),
+            RuleCondition::EnvelopeFrom(_) | RuleCondition::EnvelopeTo(_) => {
+                return Err(unsupported(
+                    "an Outlook rule cannot test the envelope of a message",
+                ));
+            }
+            RuleCondition::SpamScore { .. } | RuleCondition::Virus { .. } => {
+                return Err(unsupported(
+                    "an Outlook rule cannot test a message's spam score or virus scan",
+                ));
+            }
+            RuleCondition::Duplicate { .. } => {
+                return Err(unsupported(
+                    "an Outlook rule cannot tell whether a message was seen before",
+                ));
+            }
         }
     }
     Ok(Content {
@@ -379,6 +416,14 @@ fn folder(slot: &mut Option<String>, id: &str) -> Result<(), RemoteError> {
             *slot = Some(id.to_owned());
             Ok(())
         }
+    }
+}
+
+/// Adds a recipient to an action's list once.
+fn add_recipient(list: &mut Vec<Recipient>, address: &EmailAddress) {
+    let recipient = Recipient::new(address);
+    if !list.contains(&recipient) {
+        list.push(recipient);
     }
 }
 
@@ -408,13 +453,33 @@ fn actions_to(actions: &[RuleAction<String>], stop: bool) -> Result<Actions, Rem
                 }
             }
             RuleAction::Delete => out.delete = Some(true),
-            RuleAction::Forward(address) => {
-                let recipient = Recipient::new(address);
-                if !out.forward_to.contains(&recipient) {
-                    out.forward_to.push(recipient);
-                }
+            RuleAction::Discard => out.permanent_delete = Some(true),
+            RuleAction::Forward(address) => add_recipient(&mut out.forward_to, address),
+            RuleAction::ForwardAsAttachment(address) => {
+                add_recipient(&mut out.forward_as_attachment_to, address);
+            }
+            RuleAction::Redirect(address) => add_recipient(&mut out.redirect_to, address),
+            RuleAction::Reject(_) | RuleAction::Ereject(_) => {
+                return Err(unsupported("an Outlook rule cannot refuse a message"));
+            }
+            RuleAction::AddHeader { .. } | RuleAction::DeleteHeader { .. } => {
+                return Err(unsupported(
+                    "an Outlook rule cannot add or remove a header of a message",
+                ));
+            }
+            RuleAction::Notify { .. } => {
+                return Err(unsupported(
+                    "an Outlook rule cannot send a notification of its own",
+                ));
             }
         }
+    }
+    if out.permanent_delete.is_some()
+        && (out.delete.is_some() || out.move_to_folder.is_some() || out.copy_to_folder.is_some())
+    {
+        return Err(unsupported(
+            "a rule cannot both delete a message for good and move, copy or delete it",
+        ));
     }
     if out.delete.is_some() && out.move_to_folder.is_some() {
         return Err(unsupported(
@@ -510,8 +575,17 @@ fn actions_of(actions: &Actions) -> Option<Vec<RuleAction<String>>> {
     if actions.delete == Some(true) {
         out.push(RuleAction::Delete);
     }
+    if actions.permanent_delete == Some(true) {
+        out.push(RuleAction::Discard);
+    }
     for recipient in &actions.forward_to {
         out.push(RuleAction::Forward(recipient.address()?));
+    }
+    for recipient in &actions.forward_as_attachment_to {
+        out.push(RuleAction::ForwardAsAttachment(recipient.address()?));
+    }
+    for recipient in &actions.redirect_to {
+        out.push(RuleAction::Redirect(recipient.address()?));
     }
     Some(out)
 }
@@ -1081,6 +1155,65 @@ mod tests {
     }
 
     #[test]
+    fn discard_redirect_and_forward_as_attachment_are_the_outlook_actions_of_the_same_name() {
+        let fake = FakeGraph::start();
+        let mut session = open(&fake);
+        let discarding = named(
+            "Discard",
+            rule(
+                vec![RuleCondition::From(contains("spam"))],
+                vec![RuleAction::Discard],
+            ),
+        );
+        let redirecting = named(
+            "Redirect",
+            rule(
+                vec![RuleCondition::From(contains("boss"))],
+                vec![
+                    RuleAction::MarkRead,
+                    RuleAction::Redirect(address("desk@example.com")),
+                ],
+            ),
+        );
+        let attaching = named(
+            "Attach",
+            rule(
+                vec![RuleCondition::From(contains("legal"))],
+                vec![RuleAction::ForwardAsAttachment(address("law@example.com"))],
+            ),
+        );
+        let stored = session
+            .set_rules(&[discarding, redirecting, attaching])
+            .unwrap();
+        assert_eq!(stored.len(), 3);
+        assert_eq!(stored[0].actions, vec![RuleAction::Discard]);
+        assert_eq!(
+            stored[1].actions,
+            vec![
+                RuleAction::MarkRead,
+                RuleAction::Redirect(address("desk@example.com")),
+            ]
+        );
+        assert_eq!(
+            stored[2].actions,
+            vec![RuleAction::ForwardAsAttachment(address("law@example.com"))]
+        );
+        assert_eq!(session.rules().unwrap(), stored);
+
+        let sent = fake.state().rules.clone();
+        assert_eq!(sent[0]["actions"], json!({"permanentDelete": true}));
+        assert_eq!(
+            sent[1]["actions"]["redirectTo"][0]["emailAddress"]["address"],
+            "desk@example.com"
+        );
+        assert_eq!(
+            sent[2]["actions"]["forwardAsAttachmentTo"][0]["emailAddress"]["address"],
+            "law@example.com"
+        );
+        assert!(fake.state().violations.is_empty());
+    }
+
+    #[test]
     fn rules_that_fluxmail_cannot_model_are_hidden_and_their_numbers_are_kept_free() {
         let fake = FakeGraph::start();
         {
@@ -1097,14 +1230,14 @@ mod tests {
                     json!({"conditions": {"importance": "high"}, "actions": {"markAsRead": true}}),
                 ),
                 (
-                    "redirect",
+                    "importance action",
                     3,
-                    json!({"conditions": {"senderContains": ["a"]}, "actions": {"redirectTo": [recipient("x@example.org")]}}),
+                    json!({"conditions": {"senderContains": ["a"]}, "actions": {"markImportance": "high"}}),
                 ),
                 (
-                    "permanent",
+                    "unknown action",
                     4,
-                    json!({"conditions": {"senderContains": ["a"]}, "actions": {"permanentDelete": true}}),
+                    json!({"conditions": {"senderContains": ["a"]}, "actions": {"pickUpTheMail": true}}),
                 ),
                 (
                     "read-only",
@@ -1344,6 +1477,111 @@ mod tests {
             (
                 "size beyond Int32",
                 rule(vec![RuleCondition::LargerThan(u64::MAX)], mark()),
+            ),
+            (
+                "wildcard match",
+                rule(
+                    vec![RuleCondition::Subject(TextMatch {
+                        how: MatchKind::Matches,
+                        value: "a*".to_owned(),
+                        negated: false,
+                    })],
+                    mark(),
+                ),
+            ),
+            (
+                "regular expression",
+                rule(
+                    vec![RuleCondition::From(TextMatch {
+                        how: MatchKind::Regex,
+                        value: "^a".to_owned(),
+                        negated: false,
+                    })],
+                    mark(),
+                ),
+            ),
+            (
+                "envelope sender",
+                rule(vec![RuleCondition::EnvelopeFrom(contains("a"))], mark()),
+            ),
+            (
+                "envelope recipient",
+                rule(vec![RuleCondition::EnvelopeTo(contains("a"))], mark()),
+            ),
+            (
+                "spam score",
+                rule(
+                    vec![RuleCondition::SpamScore {
+                        at_least: 5,
+                        negated: false,
+                    }],
+                    mark(),
+                ),
+            ),
+            (
+                "virus",
+                rule(vec![RuleCondition::Virus { negated: false }], mark()),
+            ),
+            (
+                "duplicate",
+                rule(
+                    vec![RuleCondition::Duplicate {
+                        header: None,
+                        seconds: None,
+                        negated: false,
+                    }],
+                    mark(),
+                ),
+            ),
+            (
+                "reject",
+                rule(seen(), vec![RuleAction::Reject("no".to_owned())]),
+            ),
+            (
+                "early reject",
+                rule(seen(), vec![RuleAction::Ereject("no".to_owned())]),
+            ),
+            (
+                "add header",
+                rule(
+                    seen(),
+                    vec![RuleAction::AddHeader {
+                        name: "X-Seen".to_owned(),
+                        value: "yes".to_owned(),
+                        last: false,
+                    }],
+                ),
+            ),
+            (
+                "delete header",
+                rule(
+                    seen(),
+                    vec![RuleAction::DeleteHeader {
+                        name: "X-Seen".to_owned(),
+                        value: None,
+                    }],
+                ),
+            ),
+            (
+                "notify",
+                rule(
+                    seen(),
+                    vec![RuleAction::Notify {
+                        to: address("a@example.com"),
+                        message: None,
+                    }],
+                ),
+            ),
+            (
+                "discard and move",
+                rule(
+                    seen(),
+                    vec![RuleAction::Discard, RuleAction::MoveTo(JUNK.to_owned())],
+                ),
+            ),
+            (
+                "discard and delete",
+                rule(seen(), vec![RuleAction::Discard, RuleAction::Delete]),
             ),
         ];
         for (name, bad) in cases {

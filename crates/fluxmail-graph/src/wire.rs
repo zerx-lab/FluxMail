@@ -1,12 +1,13 @@
 //! Graph's JSON as far as FluxMail reads it, and what it becomes in the
 //! engine's terms.
 
-use fluxmail_engine::RemoteItem;
-use fluxmail_proto::{Correspondent, MessageFlags};
+use fluxmail_engine::{RemoteError, RemoteItem};
+use fluxmail_proto::{Correspondent, FollowUp, MessageFlags, Priority};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
 
-use crate::http::value;
+use crate::http::{protocol, unsupported, value};
 use crate::stamp;
 
 /// `PidTagMessageSize`: what Exchange stores for the message.
@@ -18,12 +19,51 @@ const PROP_IN_REPLY_TO: &str = "String 0x1042";
 /// `PidTagInternetReferences`.
 const PROP_REFERENCES: &str = "String 0x1039";
 
+/// The last second of year 9999: Graph's times stop there.
+const LAST_SECOND: i64 = 253_402_300_799;
+
+/// `dateTimeTimeZone`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Moment {
+    date_time: String,
+    time_zone: String,
+}
+
+impl Moment {
+    /// Seconds since the Unix epoch. Graph answers in UTC for a schedule it
+    /// was given in UTC; any other zone is not guessed at.
+    pub(crate) fn seconds(&self) -> Result<i64, RemoteError> {
+        if !self.time_zone.eq_ignore_ascii_case("UTC") {
+            return Err(protocol(format!(
+                "Graph answered a time in the time zone {}",
+                self.time_zone
+            )));
+        }
+        // `2024-05-01T08:00:00.0000000`: the zone is the other property.
+        let text = self.date_time.trim_end_matches(['Z', 'z']);
+        stamp::parse(&format!("{text}Z")).ok_or_else(|| protocol("Graph answered an invalid time"))
+    }
+
+    /// The `dateTimeTimeZone` for `seconds`.
+    pub(crate) fn of(seconds: i64) -> Result<Value, RemoteError> {
+        if !(0..=LAST_SECOND).contains(&seconds) {
+            return Err(unsupported("the time is out of Outlook's range"));
+        }
+        let text = stamp::format(seconds);
+        Ok(json!({
+            "dateTime": format!("{}.0000000", text.trim_end_matches('Z')),
+            "timeZone": "UTC",
+        }))
+    }
+}
+
 /// The folder properties FluxMail reads.
 pub(crate) const FOLDER_SELECT: &str =
     "id,displayName,parentFolderId,totalItemCount,unreadItemCount,isHidden";
 
 /// The message properties FluxMail reads.
-const MESSAGE_SELECT: &str = "id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,isRead,isDraft,hasAttachments,flag,categories,parentFolderId,inferenceClassification";
+const MESSAGE_SELECT: &str = "id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,isRead,isDraft,hasAttachments,flag,categories,parentFolderId,inferenceClassification,importance";
 
 /// The MAPI properties that carry what the message resource lacks: size,
 /// reply and forward state, and the threading headers.
@@ -114,6 +154,7 @@ pub(crate) struct WireMessage {
     categories: Vec<String>,
     parent_folder_id: Option<String>,
     inference_classification: Option<String>,
+    importance: Option<String>,
     #[serde(default, deserialize_with = "or_default")]
     single_value_extended_properties: Vec<ExtendedProperty>,
 }
@@ -134,6 +175,8 @@ struct EmailAddress {
 #[serde(rename_all = "camelCase")]
 struct Flag {
     flag_status: Option<String>,
+    due_date_time: Option<Moment>,
+    completed_date_time: Option<Moment>,
 }
 
 #[derive(Deserialize)]
@@ -143,7 +186,7 @@ struct ExtendedProperty {
 }
 
 /// `null` where a collection is expected reads as empty.
-fn or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub(crate) fn or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: Default + Deserialize<'de>,
@@ -193,6 +236,18 @@ impl WireMessage {
             draft: self.is_draft.unwrap_or(false),
             forwarded: verb == Some(104),
         };
+        // A time in a zone other than UTC is not guessed at: it reads as none.
+        let follow_up = self.flag.as_ref().and_then(|flag| {
+            let at =
+                |moment: &Option<Moment>| moment.as_ref().and_then(|moment| moment.seconds().ok());
+            let (due, completed) = (at(&flag.due_date_time), at(&flag.completed_date_time));
+            (due.is_some() || completed.is_some()).then_some(FollowUp { due, completed })
+        });
+        let priority = match self.importance.as_deref() {
+            Some("high") => Some(Priority::High),
+            Some("low") => Some(Priority::Low),
+            _ => None,
+        };
         let date = self
             .sent_date_time
             .as_deref()
@@ -228,6 +283,8 @@ impl WireMessage {
                 Some("other") => Some(false),
                 _ => None,
             },
+            priority,
+            follow_up,
             preview: self.body_preview.filter(|text| !text.is_empty()),
             id: self.id,
         }
@@ -409,5 +466,57 @@ mod tests {
         assert_eq!(kept.is_hidden, Some(false));
         assert!(!kept.is_removed());
         assert!(folder(json!({"id": "f", "@removed": {"reason": "deleted"}})).is_removed());
+    }
+
+    fn item_of(extra: Value) -> RemoteItem {
+        let mut body = json!({"id": "m1", "parentFolderId": "inbox-id"});
+        if let (Some(map), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+            map.extend(extra.clone());
+        }
+        serde_json::from_value::<WireMessage>(body)
+            .unwrap()
+            .into_item("inbox-id")
+    }
+
+    #[test]
+    fn importance_is_the_priority_and_normal_is_none() {
+        assert!(MESSAGE_SELECT.contains("importance"));
+        assert_eq!(
+            item_of(json!({"importance": "high"})).priority,
+            Some(Priority::High)
+        );
+        assert_eq!(
+            item_of(json!({"importance": "low"})).priority,
+            Some(Priority::Low)
+        );
+        assert_eq!(item_of(json!({"importance": "normal"})).priority, None);
+        assert_eq!(item_of(json!({})).priority, None);
+    }
+
+    #[test]
+    fn the_follow_up_flag_keeps_its_due_and_completion_dates() {
+        let moment = |text: &str, zone: &str| json!({"dateTime": text, "timeZone": zone});
+        let item = item_of(json!({"flag": {
+            "flagStatus": "flagged",
+            "dueDateTime": moment("2024-05-01T08:30:00.0000000", "UTC"),
+            "completedDateTime": moment("2024-05-02T08:30:00.0000000", "utc"),
+        }}));
+        assert_eq!(
+            item.follow_up,
+            Some(FollowUp {
+                due: Some(1_714_552_200),
+                completed: Some(1_714_552_200 + 86_400),
+            })
+        );
+        // No dates: no follow-up to keep. A zone other than UTC is not guessed.
+        assert_eq!(
+            item_of(json!({"flag": {"flagStatus": "flagged"}})).follow_up,
+            None
+        );
+        let local = item_of(json!({"flag": {
+            "flagStatus": "flagged",
+            "dueDateTime": moment("2024-05-01T08:30:00.0000000", "Pacific Standard Time"),
+        }}));
+        assert_eq!(local.follow_up, None);
     }
 }

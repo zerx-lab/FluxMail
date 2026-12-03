@@ -26,51 +26,11 @@ use fluxmail_engine::RemoteError;
 use fluxmail_proto::Vacation;
 use mail_parser::decoders::html::html_to_text;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use ureq::http::Method;
 
 use crate::http::{Http, protocol, unsupported};
-use crate::stamp;
-
-/// The last second of year 9999: Graph's times stop there.
-const LAST_SECOND: i64 = 253_402_300_799;
-
-/// `dateTimeTimeZone`.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Moment {
-    date_time: String,
-    time_zone: String,
-}
-
-impl Moment {
-    /// Seconds since the Unix epoch. Graph answers in UTC for a schedule it
-    /// was given in UTC; any other zone is not guessed at.
-    fn seconds(&self) -> Result<i64, RemoteError> {
-        if !self.time_zone.eq_ignore_ascii_case("UTC") {
-            return Err(protocol(format!(
-                "Graph answered a vacation time in the time zone {}",
-                self.time_zone
-            )));
-        }
-        // `2024-05-01T08:00:00.0000000`: the zone is the other property.
-        let text = self.date_time.trim_end_matches(['Z', 'z']);
-        stamp::parse(&format!("{text}Z"))
-            .ok_or_else(|| protocol("Graph answered an invalid vacation time"))
-    }
-
-    /// The `dateTimeTimeZone` for `seconds`.
-    fn of(seconds: i64) -> Result<Value, RemoteError> {
-        if !(0..=LAST_SECOND).contains(&seconds) {
-            return Err(unsupported("the vacation time is out of Outlook's range"));
-        }
-        let text = stamp::format(seconds);
-        Ok(json!({
-            "dateTime": format!("{}.0000000", text.trim_end_matches('Z')),
-            "timeZone": "UTC",
-        }))
-    }
-}
+use crate::wire::Moment;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,6 +84,8 @@ pub(crate) fn vacation(http: &Http) -> Result<Vacation, RemoteError> {
     Ok(Vacation {
         days: None,
         identity: None,
+        seconds: None,
+        fcc: None,
         enabled,
         subject: None,
         text: html.as_deref().map(html_to_text).unwrap_or_default(),
@@ -162,9 +124,13 @@ pub(crate) fn set_vacation(http: &Http, vacation: &Vacation) -> Result<(), Remot
     {
         return Err(unsupported("Outlook automatic replies have no subject"));
     }
-    if vacation.days.is_some() || vacation.identity.is_some() {
+    if vacation.days.is_some()
+        || vacation.identity.is_some()
+        || vacation.seconds.is_some()
+        || vacation.fcc.is_some()
+    {
         return Err(unsupported(
-            "Outlook automatic replies have no waiting period and no sending identity of their own",
+            "Outlook automatic replies have no waiting period, no sending identity and no folder for copies of their own",
         ));
     }
     let mut reply = serde_json::Map::new();
@@ -231,6 +197,8 @@ mod tests {
         Vacation {
             days: None,
             identity: None,
+            seconds: None,
+            fcc: None,
             enabled: true,
             subject: None,
             text: "Back on Monday".to_owned(),
@@ -314,6 +282,8 @@ mod tests {
             .set_vacation(&Vacation {
                 days: None,
                 identity: None,
+                seconds: None,
+                fcc: None,
                 enabled: true,
                 subject: Some("   ".to_owned()),
                 text: "Back on Monday & later\r\nCall <Ada> \"now\"".to_owned(),
@@ -398,6 +368,20 @@ mod tests {
                 "a sending identity",
                 Vacation {
                     identity: Some(fluxmail_proto::IdentityId::new(1)),
+                    ..away()
+                },
+            ),
+            (
+                "a waiting period in seconds",
+                Vacation {
+                    seconds: Some(3_600),
+                    ..away()
+                },
+            ),
+            (
+                "a folder for copies",
+                Vacation {
+                    fcc: Some(fluxmail_proto::MailboxId::new(1)),
                     ..away()
                 },
             ),

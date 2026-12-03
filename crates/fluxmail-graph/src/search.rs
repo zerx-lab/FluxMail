@@ -234,6 +234,8 @@ mod tests {
             has_attachments: false,
             preview: None,
             focused: None,
+            priority: None,
+            follow_up: None,
         };
         let want = SearchCriteria {
             unread: Some(true),
