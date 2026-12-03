@@ -658,6 +658,13 @@ pub enum Event {
     /// The network settings after a change made here, replacing what was
     /// known.
     NetworkSettingsChanged(NetworkSettings),
+    /// Text the account's server says MUST be shown to the person (an IMAP
+    /// `[ALERT]` response code, RFC 3501), verbatim and in the order the
+    /// server sent it.
+    ServerAlert {
+        account: AccountId,
+        message: String,
+    },
 }
 
 impl Event {
@@ -1644,6 +1651,10 @@ mod tests {
             Event::VacationChanged {
                 account,
                 vacation: vacation(),
+            },
+            Event::ServerAlert {
+                account,
+                message: "Your mailbox is over quota".to_owned(),
             },
         ];
         for event in &events {

@@ -133,7 +133,6 @@ fn implicit_tls_signs_in_with_user_and_pass_and_reports_features() {
         PopFeatures {
             pipelining: true,
             top: true,
-            uidl: true,
             ..PopFeatures::default()
         }
     );
@@ -155,10 +154,7 @@ fn features_follow_what_the_server_announces_after_sign_in() {
     let (server, session) = session_with(ready("UIDL\r\n"));
     assert_eq!(
         session.features(),
-        PopFeatures {
-            uidl: true,
-            ..PopFeatures::default()
-        }
+        PopFeatures::default()
     );
     drop(session);
     server.finish();
@@ -544,10 +540,7 @@ fn a_server_without_capa_gets_user_and_pass_and_a_uidl_probe() {
     let (server, session) = session_with(steps);
     assert_eq!(
         session.features(),
-        PopFeatures {
-            uidl: true,
-            ..PopFeatures::default()
-        }
+        PopFeatures::default()
     );
     drop(session);
     server.finish();
@@ -560,7 +553,6 @@ fn login_delay_and_expire_are_features_of_the_signed_in_session() {
     assert_eq!(
         session.features(),
         PopFeatures {
-            uidl: true,
             login_delay: Some(Duration::from_secs(900)),
             expire: Some(PopExpire::Days(0)),
             ..PopFeatures::default()

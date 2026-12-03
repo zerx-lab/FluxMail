@@ -144,6 +144,8 @@ pub enum Error {
 fn describe(error: &RemoteError) -> String {
     match error.kind {
         RemoteErrorKind::Rejected => format!("the mail server refused the login: {error}"),
+        RemoteErrorKind::Denied => format!("the mail server denied the account this: {error}"),
+        RemoteErrorKind::OverQuota => format!("the mail server's quota is reached: {error}"),
         RemoteErrorKind::Unreachable => format!("the mail server cannot be reached: {error}"),
         RemoteErrorKind::Protocol => format!("the mail server failed a request: {error}"),
         RemoteErrorKind::Unsupported => format!("the mail server cannot do this: {error}"),
@@ -198,7 +200,7 @@ impl From<Error> for Failure {
             | Error::InvalidRule(_)
             | Error::AccountNotConfigured(_) => FailureKind::InvalidInput,
             Error::PasswordMissing(_) => FailureKind::Unauthenticated,
-            Error::NotPermitted { .. } => FailureKind::Unsupported,
+            Error::NotPermitted { .. } => FailureKind::PermissionDenied,
             Error::Auth(error) => match error.kind {
                 AuthErrorKind::Denied | AuthErrorKind::TimedOut => FailureKind::Unauthenticated,
                 AuthErrorKind::Invalid => FailureKind::InvalidInput,
@@ -219,6 +221,8 @@ impl From<Error> for Failure {
             Error::Remote(remote) => match remote.kind {
                 RemoteErrorKind::Rejected => FailureKind::Unauthenticated,
                 RemoteErrorKind::Unsupported => FailureKind::Unsupported,
+                RemoteErrorKind::Denied => FailureKind::PermissionDenied,
+                RemoteErrorKind::OverQuota => FailureKind::QuotaExceeded,
                 RemoteErrorKind::UntrustedCertificate => FailureKind::UntrustedCertificate,
                 RemoteErrorKind::InvalidInput => FailureKind::InvalidInput,
                 RemoteErrorKind::Unreachable

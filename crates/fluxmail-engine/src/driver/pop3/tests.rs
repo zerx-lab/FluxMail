@@ -139,7 +139,6 @@ impl PopSession for Session {
         let state = self.fake.0.lock().unwrap();
         PopFeatures {
             top: state.top,
-            uidl: true,
             pipelining: true,
             login_delay: state.login_delay,
             expire: state.expire,

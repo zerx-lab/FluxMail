@@ -329,10 +329,13 @@ impl Transaction<'_> {
                 limit,
             } => Ok(Reply::Found(self.search(ctx, mailboxes, criteria, *limit)?)),
             Request::Quota => Err(unsupported("POP3 does not report account quotas")),
-            Request::Receipt { .. } => Err(unsupported("POP3 cannot parse read receipts")),
-            Request::Rules | Request::SetRules(_) | Request::Vacation | Request::SetVacation(_) => {
-                Err(unsupported("POP3 has no server-side filter rules"))
-            }
+            // The engine refuses these before they reach POP3 (`driver::lacks`,
+            // and rules have no server host here).
+            Request::Receipt { .. }
+            | Request::Rules
+            | Request::SetRules(_)
+            | Request::Vacation
+            | Request::SetVacation(_) => Err(unsupported("POP3 does not serve this request")),
             // A POP3 account keeps every message of its maildrop: a
             // conversation is as complete here as it can be.
             Request::Thread { .. } => Ok(Reply::Done),

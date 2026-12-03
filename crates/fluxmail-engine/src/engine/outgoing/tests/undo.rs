@@ -250,7 +250,13 @@ impl StoreSession for Jmap {
         unexpected()
     }
 
-    fn append(&mut self, _: &str, _: &[u8], _: MessageFlags) -> Result<String, RemoteError> {
+    fn append(
+        &mut self,
+        _: &str,
+        _: &[u8],
+        _: MessageFlags,
+        _: Option<i64>,
+    ) -> Result<String, RemoteError> {
         unexpected()
     }
 

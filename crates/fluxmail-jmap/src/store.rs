@@ -124,6 +124,7 @@ impl StoreSession for JmapSession {
         folder: &str,
         raw: &[u8],
         flags: MessageFlags,
+        _received: Option<i64>,
     ) -> Result<String, RemoteError> {
         self.append(folder, raw, flags)
     }

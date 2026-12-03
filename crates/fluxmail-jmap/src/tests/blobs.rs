@@ -124,7 +124,7 @@ fn appending_uploads_then_imports_with_the_flags() {
         seen: true,
         ..MessageFlags::default()
     };
-    let id = session.append(&inbox(&fake), RAW, flags).unwrap();
+    let id = session.append(&inbox(&fake), RAW, flags, None).unwrap();
 
     let requests = fake.requests();
     assert_eq!(requests.len(), 2);
@@ -152,10 +152,10 @@ fn appending_the_same_message_again_finds_the_copy_that_is_there() {
     let fake = Fake::start();
     let mut session = connect(&fake);
     let first = session
-        .append(&inbox(&fake), RAW, MessageFlags::default())
+        .append(&inbox(&fake), RAW, MessageFlags::default(), None)
         .unwrap();
     let second = session
-        .append(&inbox(&fake), RAW, MessageFlags::default())
+        .append(&inbox(&fake), RAW, MessageFlags::default(), None)
         .unwrap();
     assert_eq!(first, second);
     assert_eq!(fake.with(|model| model.emails.len()), 1);
@@ -168,7 +168,7 @@ fn a_message_too_large_for_the_server_is_refused_before_uploading() {
     let mut session = connect(&fake);
     fake.clear_log();
     let error = session
-        .append(&inbox(&fake), RAW, MessageFlags::default())
+        .append(&inbox(&fake), RAW, MessageFlags::default(), None)
         .unwrap_err();
     assert_eq!(error.kind, RemoteErrorKind::Protocol);
     assert!(fake.requests().is_empty());
@@ -179,7 +179,7 @@ fn appending_to_a_folder_that_is_gone_is_a_protocol_error() {
     let fake = Fake::start();
     let mut session = connect(&fake);
     let error = session
-        .append("no-such-folder", RAW, MessageFlags::default())
+        .append("no-such-folder", RAW, MessageFlags::default(), None)
         .unwrap_err();
     assert_eq!(error.kind, RemoteErrorKind::Protocol);
     assert!(

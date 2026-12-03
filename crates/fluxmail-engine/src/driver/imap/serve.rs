@@ -48,15 +48,13 @@ pub(super) fn answer(
             limit,
         } => search(session, ctx, mailboxes, criteria, *limit).map(Reply::Found),
         Request::Quota => quota(session).map(Reply::Quotas),
-        Request::Receipt { .. } => Err(crate::Error::Remote(crate::RemoteError::new(
-            crate::RemoteErrorKind::Unsupported,
-            "IMAP cannot parse read receipts",
-        ))),
-        Request::Rules | Request::SetRules(_) | Request::Vacation | Request::SetVacation(_) => {
-            Err(unsupported(
-                "IMAP keeps its filters in Sieve scripts, which are not on this connection",
-            ))
-        }
+        // The engine refuses these before they reach IMAP (`driver::lacks`,
+        // and rules are hosted by Sieve scripts off this connection).
+        Request::Receipt { .. }
+        | Request::Rules
+        | Request::SetRules(_)
+        | Request::Vacation
+        | Request::SetVacation(_) => Err(unsupported("IMAP does not serve this request")),
         Request::Thread { links } => thread(session, ctx, links).map(|()| Reply::Done),
     }
 }

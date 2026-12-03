@@ -259,7 +259,8 @@ impl Store {
             | Event::SieveScriptsChanged { .. }
             | Event::JunkFilterChanged(_)
             | Event::RulesChanged { .. }
-            | Event::VacationChanged { .. } => {}
+            | Event::VacationChanged { .. }
+            | Event::ServerAlert { .. } => {}
         }
     }
 }

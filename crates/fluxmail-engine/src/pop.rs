@@ -74,9 +74,6 @@ pub struct PopFeatures {
     pub pipelining: bool,
     /// `TOP` (RFC 1939): [`PopSession::headers`] works.
     pub top: bool,
-    /// `UIDL` (RFC 1939). Always set: a server without it is refused at
-    /// connect.
-    pub uidl: bool,
     /// `LOGIN-DELAY` (RFC 2449): the least time the server wants between two
     /// sign-ins of this account. A poll more often than this is refused.
     pub login_delay: Option<Duration>,

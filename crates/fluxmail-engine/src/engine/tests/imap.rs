@@ -1391,7 +1391,7 @@ fn shared_mailboxes_refuse_early_what_their_rights_forbid() {
                 if *at == mailbox && *what == action),
             "{error:?}"
         );
-        assert_eq!(Failure::from(error).kind, FailureKind::Unsupported);
+        assert_eq!(Failure::from(error).kind, FailureKind::PermissionDenied);
     };
     // Reading is allowed: the message copies out, and the rest does not go.
     refused(

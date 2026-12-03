@@ -758,9 +758,9 @@ fn append(
             let (remote_id, removed) = if flags.draft
                 && let Some(replaces) = replacement_id(ctx, entry)?
             {
-                session.append_replacing(&mailbox.remote, raw, flags, &replaces)?
+                session.append_replacing(&mailbox.remote, raw, flags, None, &replaces)?
             } else {
-                (session.append(&mailbox.remote, raw, flags)?, false)
+                (session.append(&mailbox.remote, raw, flags, None)?, false)
             };
             let copy = OutboxCopy::Store {
                 mailbox: target,

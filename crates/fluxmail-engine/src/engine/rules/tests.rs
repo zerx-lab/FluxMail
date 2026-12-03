@@ -800,6 +800,7 @@ impl StoreSession for Store {
         _: &str,
         _: &[u8],
         _: fluxmail_proto::MessageFlags,
+        _: Option<i64>,
     ) -> Result<String, RemoteError> {
         unexpected()
     }

@@ -112,4 +112,8 @@ impl Driver for ImapDriver {
     fn hang_up(&mut self) {
         self.session.logout();
     }
+
+    fn take_alerts(&mut self) -> Vec<String> {
+        self.session.take_alerts()
+    }
 }

@@ -188,7 +188,6 @@ pub(crate) fn features(conn: &mut Conn) -> Result<PopFeatures, RemoteError> {
             Ok(PopFeatures {
                 pipelining: capabilities.pipelining,
                 top: capabilities.top,
-                uidl: true,
                 login_delay: capabilities.login_delay,
                 expire: capabilities.expire,
             })
@@ -201,10 +200,7 @@ pub(crate) fn features(conn: &mut Conn) -> Result<PopFeatures, RemoteError> {
     match conn.reply()? {
         Reply::Ok(_) => {
             conn.body(0, MAX_LISTING)?;
-            Ok(PopFeatures {
-                uidl: true,
-                ..PopFeatures::default()
-            })
+            Ok(PopFeatures::default())
         }
         Reply::Err(text) => {
             let error = conn.refusal(&text, false);

@@ -18,6 +18,10 @@ pub(crate) enum Message {
     NotFound,
     /// The account's password is refused by its mail server or missing.
     Unauthenticated,
+    /// The server says the account may not do this.
+    Denied(String),
+    /// The server's storage or sending limit is reached.
+    OverQuota(String),
     GoogleBrowser,
     GoogleSignIn(String),
     /// The engine's own sentence. The engine words its messages in English
@@ -43,6 +47,8 @@ impl Message {
             Self::Conflict => "errors.failure.conflict",
             Self::NotFound => "errors.failure.not_found",
             Self::Unauthenticated => "errors.failure.unauthenticated",
+            Self::Denied(_) => "errors.failure.denied",
+            Self::OverQuota(_) => "errors.failure.over_quota",
             Self::GoogleBrowser => "accounts.form.google_browser",
             Self::GoogleSignIn(_) => "accounts.form.google_failed",
             Self::Invalid(_) => "errors.failure.invalid",
@@ -57,6 +63,8 @@ impl Message {
             Self::Invalid(detail)
             | Self::Unavailable(detail)
             | Self::Internal(detail)
+            | Self::Denied(detail)
+            | Self::OverQuota(detail)
             | Self::GoogleSignIn(detail) => Some(detail),
             _ => None,
         }
@@ -77,6 +85,8 @@ pub(crate) fn failure(failure: &Failure) -> Message {
         FailureKind::Conflict => Message::Conflict,
         FailureKind::NotFound => Message::NotFound,
         FailureKind::Unauthenticated => Message::Unauthenticated,
+        FailureKind::PermissionDenied => Message::Denied(failure.message.clone()),
+        FailureKind::QuotaExceeded => Message::OverQuota(failure.message.clone()),
         FailureKind::InvalidInput => Message::Invalid(sentence(&failure.message)),
         FailureKind::Unavailable | FailureKind::Unsupported | FailureKind::UntrustedCertificate => {
             Message::Unavailable(failure.message.clone())

@@ -125,6 +125,10 @@ impl Driver for StoreDriver {
     fn hang_up(&mut self) {
         self.session.close();
     }
+
+    fn take_alerts(&mut self) -> Vec<String> {
+        self.session.take_alerts()
+    }
 }
 
 struct Round<'a, 'ctx, 'between> {

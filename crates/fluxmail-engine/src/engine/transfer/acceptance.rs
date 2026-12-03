@@ -405,10 +405,7 @@ impl PopConnector for Maildrop {
 
 impl PopSession for Maildrop {
     fn features(&self) -> PopFeatures {
-        PopFeatures {
-            uidl: true,
-            ..PopFeatures::default()
-        }
+        PopFeatures::default()
     }
 
     fn list(&mut self) -> Result<Vec<PopEntry>, RemoteError> {

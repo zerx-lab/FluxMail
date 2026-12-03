@@ -190,6 +190,12 @@ pub trait StoreSession: Send {
     /// What the server offers.
     fn features(&self) -> StoreFeatures;
 
+    /// Takes the texts the server said must be shown to the person since the
+    /// last call, in the order received.
+    fn take_alerts(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Every folder of the account.
     fn folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError>;
 
@@ -290,24 +296,30 @@ pub trait StoreSession: Send {
     /// subscriptions ([`StoreFeatures::subscriptions`]) refuses it.
     fn set_subscribed(&mut self, id: &str, subscribed: bool) -> Result<(), RemoteError>;
 
-    /// Stores a message in a folder; returns its id.
+    /// Stores a message in a folder; returns its id. `received` is the
+    /// time (Unix seconds) the server should keep as the message's received
+    /// date, where it can; `None` is now.
     fn append(
         &mut self,
         folder: &str,
         raw: &[u8],
         flags: MessageFlags,
+        received: Option<i64>,
     ) -> Result<String, RemoteError>;
 
-    /// Stores a replacement for `replaces`. The boolean is true if the
-    /// server already removed the old message.
+    /// Stores a replacement for `replaces`, with `received` as in
+    /// [`append`](Self::append). The boolean is true if the server already
+    /// removed the old message.
     fn append_replacing(
         &mut self,
         folder: &str,
         raw: &[u8],
         flags: MessageFlags,
+        received: Option<i64>,
         _replaces: &str,
     ) -> Result<(String, bool), RemoteError> {
-        self.append(folder, raw, flags).map(|id| (id, false))
+        self.append(folder, raw, flags, received)
+            .map(|id| (id, false))
     }
 
     /// Sends `raw` to `envelope`; the server keeps the sent copy (JMAP: in

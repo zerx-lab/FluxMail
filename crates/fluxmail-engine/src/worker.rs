@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use fluxmail_proto::{AccountId, Failure, FailureKind, MailboxId, SyncState};
+use fluxmail_proto::{AccountId, Event, Failure, FailureKind, MailboxId, SyncState};
 
 use crate::driver::{self, Driver, Job, Reply, Request, Scope, Serve};
 use crate::engine::{authorize, outgoing};
@@ -407,9 +407,11 @@ impl Worker<'_> {
             ..
         } = self;
         let live = connected(ctx, driver)?;
-        live.sync(ctx, scope, &mut |serve| {
+        let outcome = live.sync(ctx, scope, &mut |serve| {
             interlude(ctx, inbox, pending, serve)
-        })
+        });
+        announce_alerts(ctx, live);
+        outcome
     }
 
     /// Starts the account's listener once its server is known to push.
@@ -496,7 +498,9 @@ impl Worker<'_> {
 
     fn dispatch(&mut self, request: &Request) -> Result<Reply, Error> {
         let live = connected(&self.ctx, &mut self.driver)?;
-        live.serve(&self.ctx, request)
+        let result = live.serve(&self.ctx, request);
+        announce_alerts(&self.ctx, live);
+        result
     }
 }
 
@@ -660,10 +664,36 @@ fn connected<'s>(
     Ok(&mut **connection.insert(live))
 }
 
+/// Announces the texts the server said must be shown, in the order it said
+/// them.
+fn announce_alerts(ctx: &Ctx<'_>, driver: &mut dyn Driver) {
+    let alerts = driver.take_alerts();
+    if alerts.is_empty() {
+        return;
+    }
+    match ctx.lock() {
+        Ok(locked) => {
+            for message in alerts {
+                locked.publish(Event::ServerAlert {
+                    account: ctx.account,
+                    message,
+                });
+            }
+        }
+        Err(error) => log::warn!(
+            "account {}: cannot announce a server alert: {error}",
+            ctx.account
+        ),
+    }
+}
+
 /// What storage already has of what `request` asks for.
 fn stored(ctx: &Ctx<'_>, request: &Request) -> Result<Option<Reply>, Error> {
     driver::stored_reply(&*ctx.lock()?, request)
 }
+
+#[cfg(test)]
+mod alert_tests;
 
 #[cfg(test)]
 mod oauth_tests;

@@ -76,13 +76,6 @@ pub trait SieveSession: Send {
     /// session's memory, without a round trip.
     fn capabilities(&self) -> &SieveCapabilities;
 
-    /// Does nothing, round trip included: proves that the session and the
-    /// server are alive. A server that predates the command (RFC 5804
-    /// without `VERSION`) fails with [`RemoteErrorKind::Unsupported`].
-    ///
-    /// [`RemoteErrorKind::Unsupported`]: crate::RemoteErrorKind::Unsupported
-    fn noop(&mut self) -> Result<(), RemoteError>;
-
     /// Ends the session from another thread: a call blocked on it, and every
     /// later one, fails with [`RemoteErrorKind::Unreachable`] at once.
     ///

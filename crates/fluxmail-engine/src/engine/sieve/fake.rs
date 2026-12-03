@@ -210,10 +210,6 @@ impl SieveSession for Session {
         &self.capabilities
     }
 
-    fn noop(&mut self) -> Result<(), RemoteError> {
-        Ok(())
-    }
-
     fn interrupter(&self) -> Option<Arc<dyn Interrupt>> {
         None
     }

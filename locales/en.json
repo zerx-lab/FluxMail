@@ -54,6 +54,8 @@
   "errors.failure.conflict": "That address is already added.",
   "errors.failure.not_found": "That account no longer exists.",
   "errors.failure.unauthenticated": "The account needs its password again.",
+  "errors.failure.denied": "This account isn’t allowed to do that: %{detail}.",
+  "errors.failure.over_quota": "The mail server’s storage or sending limit is reached: %{detail}.",
   "errors.failure.invalid": "%{detail}",
   "errors.failure.unavailable": "FluxMail couldn’t finish this right now: %{detail}.",
   "errors.failure.internal": "Something went wrong inside FluxMail: %{detail}.",

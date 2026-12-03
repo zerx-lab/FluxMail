@@ -54,6 +54,8 @@
   "errors.failure.conflict": "该地址已添加。",
   "errors.failure.not_found": "该账户已不存在。",
   "errors.failure.unauthenticated": "需要重新输入该账户的密码。",
+  "errors.failure.denied": "该账户无权执行此操作：%{detail}。",
+  "errors.failure.over_quota": "邮件服务器的存储或发送额度已满：%{detail}。",
   "errors.failure.invalid": "%{detail}",
   "errors.failure.unavailable": "FluxMail 暂时无法完成该操作：%{detail}。",
   "errors.failure.internal": "FluxMail 内部出错：%{detail}。",

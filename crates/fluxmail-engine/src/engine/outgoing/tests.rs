@@ -766,6 +766,7 @@ fn gmail_draft_is_cached_under_its_message_id_with_blind_recipients() {
             folder: "DRAFT",
             raw: raw.to_vec(),
             flags,
+            received: None,
             id: "draft-message",
         },
     ]);
@@ -869,6 +870,7 @@ fn replacing_store_draft(native: bool) {
                 folder: "DRAFT",
                 raw: raw.to_vec(),
                 flags,
+                received: None,
                 id: "new-draft",
             }
         },

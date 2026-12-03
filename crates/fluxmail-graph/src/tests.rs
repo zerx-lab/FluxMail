@@ -948,7 +948,7 @@ fn an_appended_message_is_uploaded_as_mime_and_gets_its_flags() {
         answered: true,
         ..flags(false, true)
     };
-    let id = session.append(INBOX, raw, wanted).unwrap();
+    let id = session.append(INBOX, raw, wanted, None).unwrap();
 
     assert_eq!(
         calls_since(&fake, mark),
@@ -1846,7 +1846,9 @@ fn a_large_draft_is_saved_with_its_attachments_uploaded() {
     let raw = with_attachments(&[("big.bin", &big)]);
 
     let mark = mark(&fake);
-    let id = session.append(DRAFTS, &raw, flags(true, false)).unwrap();
+    let id = session
+        .append(DRAFTS, &raw, flags(true, false), None)
+        .unwrap();
 
     assert_eq!(
         calls_since(&fake, mark),

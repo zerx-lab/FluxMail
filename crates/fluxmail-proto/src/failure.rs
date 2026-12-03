@@ -40,6 +40,12 @@ pub enum FailureKind {
     /// The account's server or protocol cannot do this at all; offer
     /// something else rather than a retry.
     Unsupported,
+    /// The account lacks the rights this needs on the server's object (a
+    /// shared folder it may not change, an ACL); the account's login is fine.
+    PermissionDenied,
+    /// The server's storage or sending limit is reached; free space or wait
+    /// before trying again.
+    QuotaExceeded,
     /// A server's certificate is not trusted. The message ends with the
     /// certificate's SHA-256; `Command::PinCertificate` or
     /// `Command::AddTrustedCertificate` is how a person decides to trust it.
@@ -57,6 +63,8 @@ impl fmt::Display for FailureKind {
             Self::Unauthenticated => "unauthenticated",
             Self::Unavailable => "unavailable",
             Self::Unsupported => "unsupported",
+            Self::PermissionDenied => "permission denied",
+            Self::QuotaExceeded => "quota exceeded",
             Self::UntrustedCertificate => "untrusted certificate",
             Self::Internal => "internal error",
         })

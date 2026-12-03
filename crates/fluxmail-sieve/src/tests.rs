@@ -1054,26 +1054,6 @@ mod scripts {
     }
 
     #[test]
-    fn noop_round_trips() {
-        let (server, mut session) = session(
-            &modern(),
-            vec![expect("NOOP", "OK (TAG \"x\") \"Done\"\r\n")],
-        );
-        session.noop().unwrap();
-        drop(session);
-        assert_eq!(after_sign_in(server.finish()), ["NOOP"]);
-    }
-
-    #[test]
-    fn noop_on_a_server_that_predates_it_is_unsupported_and_never_sent() {
-        let (server, mut session) = session(&legacy(), vec![]);
-        let error = session.noop().unwrap_err();
-        assert_eq!(error.kind, RemoteErrorKind::Unsupported, "{error}");
-        drop(session);
-        assert!(after_sign_in(server.finish()).is_empty());
-    }
-
-    #[test]
     fn capabilities_report_everything_the_server_announced_after_sign_in() {
         let announced = "\"IMPLEMENTATION\" \"Dovecot Pigeonhole\"\r\n\
             \"SASL\" \"PLAIN\"\r\n\

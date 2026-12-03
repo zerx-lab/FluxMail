@@ -294,6 +294,13 @@ pub trait MailSession: Send {
     /// transport cannot be interrupted.
     fn interrupter(&self) -> Option<Arc<dyn Interrupt>>;
 
+    /// Takes the texts the server said must be shown to the person (an
+    /// `[ALERT]` response code, RFC 3501) since the last call, in the order
+    /// received.
+    fn take_alerts(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Ends the session politely; errors are of no interest any more.
     fn logout(&mut self);
 }
@@ -797,6 +804,8 @@ impl RemoteError {
             RemoteErrorKind::Protocol
                 | RemoteErrorKind::Unsupported
                 | RemoteErrorKind::InvalidInput
+                | RemoteErrorKind::Denied
+                | RemoteErrorKind::OverQuota
         )
     }
 }
@@ -828,6 +837,13 @@ pub enum RemoteErrorKind {
     /// 4yz reply, a greylisting): it did nothing, and the same request may
     /// be tried again later.
     Deferred,
+    /// The server refused this request because the account lacks the right
+    /// to it (IMAP NOPERM, an ACL): the login is fine and retrying will not
+    /// help.
+    Denied,
+    /// The server's storage or sending limit is reached (IMAP OVERQUOTA,
+    /// SMTP 552): retrying will not help until space is freed.
+    OverQuota,
 }
 
 #[cfg(test)]

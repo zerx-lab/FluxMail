@@ -85,6 +85,7 @@ pub(crate) enum Action {
         folder: &'static str,
         raw: Vec<u8>,
         flags: MessageFlags,
+        received: Option<i64>,
         id: &'static str,
     },
     AppendReplacing {
@@ -387,19 +388,26 @@ impl StoreSession for Script {
         folder: &str,
         raw: &[u8],
         flags: MessageFlags,
+        received: Option<i64>,
     ) -> Result<String, RemoteError> {
         let Some(Action::Append {
             folder: expected_folder,
             raw: expected_raw,
             flags: expected_flags,
+            received: expected_received,
             id,
         }) = self.next()
         else {
             panic!("unexpected append")
         };
         assert_eq!(
-            (folder, raw, flags),
-            (expected_folder, expected_raw.as_slice(), expected_flags)
+            (folder, raw, flags, received),
+            (
+                expected_folder,
+                expected_raw.as_slice(),
+                expected_flags,
+                expected_received
+            )
         );
         Ok(id.to_owned())
     }
@@ -409,6 +417,7 @@ impl StoreSession for Script {
         folder: &str,
         raw: &[u8],
         flags: MessageFlags,
+        received: Option<i64>,
         replaces: &str,
     ) -> Result<(String, bool), RemoteError> {
         let native = {
@@ -428,7 +437,8 @@ impl StoreSession for Script {
             }
             Ok((new.into(), true))
         } else {
-            self.append(folder, raw, flags).map(|id| (id, false))
+            self.append(folder, raw, flags, received)
+                .map(|id| (id, false))
         }
     }
 
@@ -965,6 +975,44 @@ fn reset_resumes_at_checkpoint_and_keeps_matching_mime_and_dirty_flags() {
     assert!(storage.message_location(dirty).unwrap().unwrap().flags.seen);
     assert!(storage.message_location(gone).unwrap().is_none());
     script.assert_done();
+}
+
+#[test]
+fn an_imported_message_is_stored_with_its_own_date() {
+    let rig = Rig::new(Placement::Pending);
+    let first = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 1)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(vec![item("a", 1_700_000_000)], "s1", false, false),
+        ),
+    ]);
+    rig.run(&first, &FULL).unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let message = rig.message(inbox, "a");
+    rig.shared
+        .lock()
+        .unwrap()
+        .set_message_body(message, RAW.to_vec(), "text".to_owned())
+        .unwrap();
+    rig.queue(Op::Append {
+        mailbox: inbox,
+        items: vec![message],
+        sources: Vec::new(),
+    });
+    let second = Script::new([
+        Action::Append {
+            folder: "in",
+            raw: RAW.to_vec(),
+            flags: MessageFlags::default(),
+            received: Some(1_700_000_000),
+            id: "stored",
+        },
+        Action::Delta("in", Some("s1"), delta(vec![], "s2", false, false)),
+    ]);
+    rig.run(&second, &Scope::Only(vec![inbox])).unwrap();
+    second.assert_done();
 }
 
 #[test]

@@ -116,7 +116,6 @@ pub(super) fn local_reply(ctx: &Ctx<'_>, request: &Request) -> Result<Option<Rep
             mailboxes, limit, ..
         } if mailboxes.is_empty() || *limit == 0 => Ok(Some(Reply::Found(Vec::new()))),
         Request::Quota => Err(unsupported("POP3 does not report account quotas")),
-        Request::Receipt { .. } => Err(unsupported("POP3 cannot parse read receipts")),
         _ => Ok(None),
     }
 }

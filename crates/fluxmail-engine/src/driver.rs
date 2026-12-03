@@ -287,6 +287,14 @@ pub(crate) trait Driver: Serve + Send {
         None
     }
 
+    /// Takes the texts the server said must be shown to the person
+    /// (IMAP `[ALERT]`) since the last call, in the order received. The
+    /// worker announces them as [`Event::ServerAlert`] after each round
+    /// and request.
+    fn take_alerts(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Ends the connection politely.
     fn hang_up(&mut self);
 }

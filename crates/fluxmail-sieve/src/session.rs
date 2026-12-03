@@ -213,13 +213,6 @@ impl SieveSession for ManageSieveSession {
         &self.capabilities.sieve
     }
 
-    fn noop(&mut self) -> Result<(), RemoteError> {
-        if !self.capabilities.rfc5804() {
-            return Err(unsupported("the server does not support NOOP"));
-        }
-        self.call_ok("NOOP", Command::new("NOOP")).map(drop)
-    }
-
     fn interrupter(&self) -> Option<Arc<dyn Interrupt>> {
         let link: Arc<dyn Interrupt> = Arc::clone(self.channel.link()) as Arc<dyn Interrupt>;
         Some(link)

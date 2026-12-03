@@ -42,7 +42,6 @@ pub(crate) enum Code {
     UidValidity(u32),
     UidNext(u32),
     HighestModSeq(u64),
-    NoModSeq,
     /// `APPENDUID uidvalidity uids`: the uids of the messages stored, in the
     /// order they were sent (one for an `APPEND`, a set for MULTIAPPEND).
     AppendUid {
@@ -70,7 +69,6 @@ impl Code {
             "UIDVALIDITY" => number(words.next()).map_or(Self::Other(name), Self::UidValidity),
             "UIDNEXT" => number(words.next()).map_or(Self::Other(name), Self::UidNext),
             "HIGHESTMODSEQ" => number(words.next()).map_or(Self::Other(name), Self::HighestModSeq),
-            "NOMODSEQ" => Self::NoModSeq,
             "APPENDUID" => {
                 let uid_validity = number(words.next());
                 let uids = words.next().and_then(uid_set);

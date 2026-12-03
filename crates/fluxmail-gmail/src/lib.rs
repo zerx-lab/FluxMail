@@ -242,6 +242,7 @@ impl StoreSession for Session {
         folder: &str,
         raw: &[u8],
         flags: MessageFlags,
+        _received: Option<i64>,
     ) -> Result<String, RemoteError> {
         write::append(&self.0, folder, raw, flags)
     }
@@ -250,6 +251,7 @@ impl StoreSession for Session {
         folder: &str,
         raw: &[u8],
         flags: MessageFlags,
+        _received: Option<i64>,
         replaces: &str,
     ) -> Result<(String, bool), RemoteError> {
         write::append_replacing(&self.0, folder, raw, flags, replaces)

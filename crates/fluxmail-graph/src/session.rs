@@ -150,6 +150,7 @@ impl StoreSession for GraphSession {
         folder: &str,
         raw: &[u8],
         flags: MessageFlags,
+        _received: Option<i64>,
     ) -> Result<String, RemoteError> {
         GraphSession::append(self, folder, raw, flags)
     }
