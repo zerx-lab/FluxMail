@@ -27,6 +27,20 @@ pub(crate) fn path(url: &str) -> &str {
     }
 }
 
+/// What the request line names for `url`: its path and query, `/` when it
+/// has neither.
+pub(crate) fn request_target(url: &str) -> String {
+    let rest = origin_len(url)
+        .and_then(|length| url.get(length..))
+        .unwrap_or(url);
+    let rest = rest.split('#').next().unwrap_or_default();
+    if rest.is_empty() || rest.starts_with('?') {
+        format!("/{rest}")
+    } else {
+        rest.to_owned()
+    }
+}
+
 /// Scheme, host and port of `url`, lowercase and with the scheme's default
 /// port made explicit.
 fn canonical(url: &str) -> Option<(String, String, u16)> {

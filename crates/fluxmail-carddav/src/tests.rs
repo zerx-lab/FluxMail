@@ -278,6 +278,7 @@ fn an_edit_is_uploaded_only_to_the_version_it_was_made_from() {
 
     // A new card goes only where there is none.
     let Stored::Saved {
+        href: None,
         etag: Some(created),
     } = session.put(&href, &first, &Condition::Create).unwrap()
     else {
@@ -293,7 +294,10 @@ fn an_edit_is_uploaded_only_to_the_version_it_was_made_from() {
 
     // An edit goes to the version it was made from.
     let second = vcard("ada", "Ada King");
-    let Stored::Saved { etag: Some(edited) } = session
+    let Stored::Saved {
+        href: None,
+        etag: Some(edited),
+    } = session
         .put(&href, &second, &Condition::Match(created.clone()))
         .unwrap()
     else {
@@ -347,7 +351,10 @@ fn a_server_that_does_not_say_the_new_entity_tag_is_not_held_to_one() {
         session
             .put(&href, &vcard("ada", "Ada"), &Condition::Create)
             .unwrap(),
-        Stored::Saved { etag: None }
+        Stored::Saved {
+            href: None,
+            etag: None
+        }
     );
     // The engine reads the card again and has the tag; an empty one (a
     // server that never says) still lets an edit through.
@@ -359,7 +366,10 @@ fn a_server_that_does_not_say_the_new_entity_tag_is_not_held_to_one() {
                 &Condition::Match(String::new())
             )
             .unwrap(),
-        Stored::Saved { etag: None }
+        Stored::Saved {
+            href: None,
+            etag: None
+        }
     );
     assert_eq!(dav.card("ada.vcf").unwrap().1, vcard("ada", "Ada King"));
 }
@@ -397,6 +407,93 @@ fn the_login_is_what_the_server_checks() {
         .unwrap();
     let error = wrong.address_books().unwrap_err();
     assert_eq!(error.kind, RemoteErrorKind::Rejected);
+}
+
+#[test]
+fn a_digest_challenge_is_answered_with_md5_or_sha_256() {
+    for algorithm in ["MD5", "SHA-256"] {
+        let dav = Dav::start();
+        dav.require_digest(algorithm);
+        let mut session = open(&dav.url);
+        assert_eq!(session.address_books().unwrap().len(), 1, "{algorithm}");
+        // Basic went first, the server asked for Digest, and Digest is what
+        // every request after the first one used.
+        let schemes = dav.schemes();
+        assert_eq!(schemes.first().map(String::as_str), Some("Basic"));
+        assert!(schemes.len() > 2, "{schemes:?}");
+        assert!(schemes[1..].iter().all(|scheme| scheme == "Digest"));
+        // The nonce counts rise by one per request.
+        let counts = dav.digest_counts();
+        assert!(counts.len() > 1, "{counts:?}");
+        assert!(
+            counts.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "{counts:?}"
+        );
+    }
+}
+
+#[test]
+fn a_stale_digest_nonce_is_replaced_and_the_request_repeated() {
+    let dav = Dav::start();
+    dav.require_digest("SHA-256");
+    let mut session = open(&dav.url);
+    assert_eq!(session.address_books().unwrap().len(), 1);
+    dav.expire_digest_nonce();
+    assert_eq!(session.address_books().unwrap().len(), 1);
+    // The fresh nonce starts its count over.
+    assert_eq!(dav.digest_counts().first(), Some(&1));
+}
+
+#[test]
+fn a_wrong_password_is_refused_under_digest_and_ntlm() {
+    for ntlm in [false, true] {
+        let dav = Dav::start();
+        if ntlm {
+            dav.require_ntlm();
+        } else {
+            dav.require_digest("MD5");
+        }
+        let mut wrong = CardDavConnector::plain_http()
+            .connect(
+                &dav.url,
+                &Login {
+                    username: if ntlm { "Domain\\User" } else { "ada" },
+                    credential: Credential::Password("guess"),
+                },
+            )
+            .unwrap();
+        let error = wrong.address_books().unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Rejected, "ntlm: {ntlm}");
+    }
+}
+
+#[test]
+fn an_ntlm_challenge_runs_the_three_messages_on_one_connection() {
+    let dav = Dav::start();
+    dav.require_ntlm();
+    let login = Login {
+        username: "Domain\\User",
+        credential: Credential::Password("Password"),
+    };
+    let mut session = CardDavConnector::plain_http()
+        .connect(&dav.url, &login)
+        .unwrap();
+    assert_eq!(session.address_books().unwrap().len(), 1);
+    let href = dav.card_url("ada.vcf");
+    let etag = dav.write("ada.vcf", &vcard("ada", "Ada King"));
+    assert!(dav.card("ada.vcf").is_some_and(|(tag, _)| tag == etag));
+    let cards = session.fetch(&dav.book(), &[href]).unwrap();
+    assert_eq!(cards.len(), 1);
+    // Basic went first; NTLM's two messages follow each request after the
+    // server asked for it, the second one only on the connection the server
+    // was challenging (the fake refuses it anywhere else).
+    let schemes = dav.schemes();
+    assert_eq!(schemes.first().map(String::as_str), Some("Basic"));
+    assert!(
+        schemes[1..].iter().all(|scheme| scheme == "NTLM"),
+        "{schemes:?}"
+    );
+    assert!(schemes.len() >= 4 && schemes.len() % 2 == 1, "{schemes:?}");
 }
 
 #[test]

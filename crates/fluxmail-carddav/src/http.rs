@@ -1,18 +1,29 @@
 //! The HTTP side of a session: one `ureq` agent on the shared network, the
 //! credential, redirects that stay on the server's host, and the mapping of
 //! HTTP and transport failures to [`RemoteError`]s.
+//!
+//! A password goes out as Basic until the server answers `401` with a
+//! challenge for something stronger: `Digest` (RFC 7616; MD5 and SHA-256,
+//! `qop=auth`) or `NTLM` (NTLMv2). The scheme the server asked for is kept
+//! for the requests after. NTLM authenticates the connection, so its three
+//! messages must travel on one: the agent keeps one idle connection per
+//! server, and an exchange holds the client until it is done.
 
 use std::io::Read;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use fluxmail_engine::sasl::Nonce;
+use fluxmail_engine::sasl::ntlm::Ntlm;
 use fluxmail_engine::{Credential, Login, RemoteError, RemoteErrorKind, parse_retry_after};
 use fluxmail_net::{ClientIdentity, Network};
 use ureq::http::{HeaderValue, Method, Request};
 use ureq::{Agent, Body};
 
-use crate::url::{origin, resolve, same_origin};
+use crate::auth::{self, Challenge, Digest};
+use crate::url::{origin, request_target, resolve, same_origin};
 
 /// How long a name lookup may take.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -42,6 +53,10 @@ pub(crate) struct Reply {
     location: Option<String>,
     retry_after: Option<Duration>,
     pub(crate) body: Vec<u8>,
+    /// What a `401` asks for.
+    challenges: Vec<Challenge>,
+    /// The server ends the connection after this answer.
+    closes: bool,
 }
 
 impl Reply {
@@ -98,6 +113,29 @@ pub(crate) struct Http {
     /// The `Authorization` header value; none when a TLS client certificate
     /// is what proves who signs in.
     auth: Option<HeaderValue>,
+    /// The name and password, when the server may ask for a scheme that
+    /// needs them (Digest, NTLM) instead of Basic.
+    secret: Option<Secret>,
+    /// What the server asked for so far.
+    scheme: Mutex<Scheme>,
+    /// Held by an NTLM exchange, whose messages need the connection to
+    /// themselves.
+    exchange: Mutex<()>,
+}
+
+struct Secret {
+    username: String,
+    password: String,
+}
+
+/// How requests are signed.
+#[derive(Debug, Clone)]
+enum Scheme {
+    /// With `Http::auth`: Basic or Bearer, the way a server that has asked
+    /// for nothing else gets it.
+    Preset,
+    Digest(Digest),
+    Ntlm,
 }
 
 impl Http {
@@ -110,9 +148,14 @@ impl Http {
         login: &Login<'_>,
         https_only: bool,
     ) -> Result<Self, RemoteError> {
+        let mut secret = None;
         let (auth, identity) = match login.credential {
             Credential::Password(password) => {
                 let pair = format!("{}:{password}", login.username);
+                secret = Some(Secret {
+                    username: login.username.to_owned(),
+                    password: password.to_owned(),
+                });
                 (Some(format!("Basic {}", STANDARD.encode(pair))), None)
             }
             Credential::Bearer(token) | Credential::OAuth { token, .. } => {
@@ -151,13 +194,18 @@ impl Http {
             .timeout_per_read(Some(IO_TIMEOUT))
             .timeout_per_write(Some(IO_TIMEOUT))
             .timeout_global(Some(CALL_TIMEOUT))
-            .max_idle_connections(2)
-            .max_idle_connections_per_host(2);
+            // One, so that the next request finds the connection an NTLM
+            // message was sent on.
+            .max_idle_connections(1)
+            .max_idle_connections_per_host(1);
         let agent = fluxmail_net::http::agent(network, identity.as_ref(), config);
         Ok(Self {
             agent,
             home: home.to_owned(),
             auth,
+            secret,
+            scheme: Mutex::new(Scheme::Preset),
+            exchange: Mutex::new(()),
         })
     }
 
@@ -193,7 +241,7 @@ impl Http {
         let mut target = url.to_owned();
         for _ in 0..=MAX_REDIRECTS {
             self.allowed(&target)?;
-            let reply = self.once(&method, &target, headers, body)?;
+            let reply = self.authorized(&method, &target, headers, body)?;
             if matches!(reply.status, 301 | 302 | 307 | 308)
                 && let Some(location) = &reply.location
             {
@@ -205,16 +253,128 @@ impl Http {
         Err(protocol("the server redirects in circles"))
     }
 
-    fn once(
+    /// The request, signed the way the server wants it, and, when it
+    /// answers `401` with a challenge this client can meet, again.
+    fn authorized(
         &self,
         method: &Method,
         url: &str,
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<Reply, RemoteError> {
+        let Some(secret) = &self.secret else {
+            return self.send(method, url, headers, body, self.auth.clone());
+        };
+        if matches!(*self.scheme(), Scheme::Ntlm) {
+            return self.ntlm(secret, method, url, headers, body);
+        }
+        let auth = self.signed(secret, method, url)?;
+        let mut reply = self.send(method, url, headers, body, auth)?;
+        // At most a new nonce after the first challenge, and another after
+        // a stale one.
+        for _ in 0..2 {
+            if reply.status != 401 {
+                break;
+            }
+            let digest = Digest::pick(&reply.challenges);
+            let signed_with_digest = matches!(*self.scheme(), Scheme::Digest(_));
+            if let Some((digest, stale)) = digest
+                && (stale || !signed_with_digest)
+            {
+                *self.scheme() = Scheme::Digest(digest);
+                let auth = self.signed(secret, method, url)?;
+                reply = self.send(method, url, headers, body, auth)?;
+            } else if !signed_with_digest
+                && reply
+                    .challenges
+                    .iter()
+                    .any(|challenge| challenge.scheme == "ntlm")
+            {
+                *self.scheme() = Scheme::Ntlm;
+                return self.ntlm(secret, method, url, headers, body);
+            } else {
+                break;
+            }
+        }
+        Ok(reply)
+    }
+
+    fn scheme(&self) -> std::sync::MutexGuard<'_, Scheme> {
+        self.scheme.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The `Authorization` header for a request under the scheme in use.
+    fn signed(
+        &self,
+        secret: &Secret,
+        method: &Method,
+        url: &str,
+    ) -> Result<Option<HeaderValue>, RemoteError> {
+        let mut scheme = self.scheme();
+        let Scheme::Digest(digest) = &mut *scheme else {
+            return Ok(self.auth.clone());
+        };
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random)
+            .map_err(|_| protocol("the system has no random numbers for a Digest nonce"))?;
+        let cnonce: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let header = digest.authorization(
+            &secret.username,
+            &secret.password,
+            method.as_str(),
+            &request_target(url),
+            &cnonce,
+        );
+        sensitive(HeaderValue::from_bytes(header.as_bytes())).map(Some)
+    }
+
+    /// The three messages of an NTLM login in front of the request: the
+    /// first and the server's challenge go with the request's method and no
+    /// body, the last with the request itself, all on one connection.
+    fn ntlm(
+        &self,
+        secret: &Secret,
+        method: &Method,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<Reply, RemoteError> {
+        let _exchange = self.exchange.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut ntlm = Ntlm::new(&secret.username, &secret.password, Nonce::Random)?;
+        let negotiate = ntlm.respond(&[])?;
+        let first = self.send(method, url, headers, &[], ntlm_header(&negotiate)?)?;
+        let challenge = first
+            .challenges
+            .iter()
+            .find(|challenge| challenge.scheme == "ntlm")
+            .and_then(|challenge| challenge.token.as_deref());
+        let (401, Some(challenge)) = (first.status, challenge) else {
+            // Signed in already, or refused outright.
+            return Ok(first);
+        };
+        if first.closes {
+            return Err(protocol(
+                "the server ends the connection after its NTLM challenge, so NTLM cannot complete",
+            ));
+        }
+        let challenge = STANDARD
+            .decode(challenge)
+            .map_err(|_| protocol("the server's NTLM challenge is not base64"))?;
+        let authenticate = ntlm.respond(&challenge)?;
+        self.send(method, url, headers, body, ntlm_header(&authenticate)?)
+    }
+
+    fn send(
+        &self,
+        method: &Method,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+        auth: Option<HeaderValue>,
+    ) -> Result<Reply, RemoteError> {
         let mut builder = Request::builder().method(method.clone()).uri(url);
-        if let Some(auth) = &self.auth {
-            builder = builder.header("Authorization", auth.clone());
+        if let Some(auth) = auth {
+            builder = builder.header("Authorization", auth);
         }
         for (name, value) in headers {
             builder = builder.header(*name, *value);
@@ -228,7 +388,23 @@ impl Http {
         let location = header("location").map(str::to_owned);
         let retry_after =
             header("retry-after").and_then(|wait| parse_retry_after(wait, header("date")));
+        let closes = header("connection").is_some_and(|value| {
+            value
+                .split(',')
+                .any(|option| option.trim().eq_ignore_ascii_case("close"))
+        });
         let status = response.status().as_u16();
+        let challenges = if status == 401 {
+            auth::challenges(
+                response
+                    .headers()
+                    .get_all("www-authenticate")
+                    .iter()
+                    .filter_map(|value| value.to_str().ok()),
+            )
+        } else {
+            Vec::new()
+        };
         let body = read_body(response.body_mut())?;
         Ok(Reply {
             status,
@@ -236,8 +412,33 @@ impl Http {
             location,
             retry_after,
             body,
+            challenges,
+            closes,
         })
     }
+}
+
+/// `NTLM` and `message` as an `Authorization` value.
+fn ntlm_header(message: &[u8]) -> Result<Option<HeaderValue>, RemoteError> {
+    sensitive(HeaderValue::from_str(&format!(
+        "NTLM {}",
+        STANDARD.encode(message)
+    )))
+    .map(Some)
+}
+
+/// The header value, marked so that logs leave it out.
+fn sensitive(
+    value: Result<HeaderValue, ureq::http::header::InvalidHeaderValue>,
+) -> Result<HeaderValue, RemoteError> {
+    let mut value = value.map_err(|_| {
+        RemoteError::new(
+            RemoteErrorKind::Rejected,
+            "the credential cannot be sent in an HTTP header",
+        )
+    })?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 /// The error for a request that failed before or while the server answered.

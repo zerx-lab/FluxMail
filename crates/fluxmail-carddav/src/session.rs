@@ -420,7 +420,10 @@ impl AddressBookSession for CardDavSession {
             vcard.as_bytes(),
         )?;
         match reply.status {
-            200 | 201 | 204 => Ok(Stored::Saved { etag: reply.etag }),
+            200 | 201 | 204 => Ok(Stored::Saved {
+                href: None,
+                etag: reply.etag,
+            }),
             412 => Ok(Stored::Conflict),
             _ => Err(reply.error()),
         }

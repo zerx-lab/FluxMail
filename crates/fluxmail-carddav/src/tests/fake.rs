@@ -12,6 +12,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use hmac::{Hmac, Mac};
+use md4::{Digest as _, Md4};
+use md5::Md5;
+use sha2::Sha256;
+
 pub(crate) const HOME: &str = "/dav/books/ada/";
 pub(crate) const BOOK: &str = "/dav/books/ada/main/";
 
@@ -36,6 +43,36 @@ struct State {
     silent_puts: bool,
     /// `METHOD path` of every request.
     log: Vec<String>,
+    /// A Digest login every request must carry.
+    digest: Option<DigestRule>,
+    /// An NTLM login every connection must complete.
+    ntlm: Option<NtlmRule>,
+    /// Keeps connections open after an answer, as NTLM needs.
+    keep_alive: bool,
+    /// The `Authorization` header of every request that had one.
+    authorizations: Vec<String>,
+}
+
+struct DigestRule {
+    /// `MD5` or `SHA-256`.
+    algorithm: &'static str,
+    nonce: String,
+    /// The nonce counts that went by, to see them rise.
+    counts: Vec<u32>,
+}
+
+struct NtlmRule {
+    user: &'static str,
+    domain: &'static str,
+    password: &'static str,
+}
+
+/// What the server knows of one connection.
+#[derive(Default)]
+struct Conn {
+    /// The NEGOTIATE and CHALLENGE messages of a login under way.
+    pending: Option<(Vec<u8>, Vec<u8>)>,
+    authenticated: bool,
 }
 
 struct Request {
@@ -92,6 +129,10 @@ impl Dav {
             authorization: None,
             silent_puts: false,
             log: Vec::new(),
+            digest: None,
+            ntlm: None,
+            keep_alive: false,
+            authorizations: Vec::new(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
         {
@@ -176,6 +217,55 @@ impl Dav {
         locked(&self.state).silent_puts = true;
     }
 
+    /// Answers 401 with a Digest challenge (and a Basic one before it) unless
+    /// the request is signed for `ada` with the app password.
+    pub(crate) fn require_digest(&self, algorithm: &'static str) {
+        locked(&self.state).digest = Some(DigestRule {
+            algorithm,
+            nonce: "nonce-1".to_owned(),
+            counts: Vec::new(),
+        });
+    }
+
+    /// The server forgets its Digest nonce: the next request, signed with
+    /// the old one, is answered `stale=true` with a new one.
+    pub(crate) fn expire_digest_nonce(&self) {
+        if let Some(rule) = &mut locked(&self.state).digest {
+            rule.nonce = "nonce-2".to_owned();
+            rule.counts.clear();
+        }
+    }
+
+    /// The nonce counts of the Digest requests that passed.
+    pub(crate) fn digest_counts(&self) -> Vec<u32> {
+        locked(&self.state)
+            .digest
+            .as_ref()
+            .map(|rule| rule.counts.clone())
+            .unwrap_or_default()
+    }
+
+    /// Answers 401 `NTLM` until a connection has completed an NTLMv2 login of
+    /// `Domain\User` with the password `Password`.
+    pub(crate) fn require_ntlm(&self) {
+        let mut state = locked(&self.state);
+        state.keep_alive = true;
+        state.ntlm = Some(NtlmRule {
+            user: "User",
+            domain: "Domain",
+            password: "Password",
+        });
+    }
+
+    /// The `Authorization` scheme of every request that had one.
+    pub(crate) fn schemes(&self) -> Vec<String> {
+        locked(&self.state)
+            .authorizations
+            .iter()
+            .map(|value| value.split(' ').next().unwrap_or_default().to_owned())
+            .collect()
+    }
+
     /// Answers 401 unless the request has this `Authorization` header.
     pub(crate) fn require_authorization(&self, value: &str) {
         locked(&self.state).authorization = Some(value.to_owned());
@@ -192,62 +282,75 @@ impl Drop for Dav {
 
 fn serve(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or_default().to_owned();
-    let path = parts.next().unwrap_or_default().to_owned();
-    let mut headers = BTreeMap::new();
+    let mut conn = Conn::default();
+    let mut stream = stream;
     loop {
         let mut line = String::new();
-        reader.read_line(&mut line)?;
-        let line = line.trim_end();
-        if line.is_empty() {
-            break;
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(());
         }
-        if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+        let mut parts = line.split_whitespace();
+        let method = parts.next().unwrap_or_default().to_owned();
+        let path = parts.next().unwrap_or_default().to_owned();
+        let mut headers = BTreeMap::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line)?;
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+            }
+        }
+        let length: usize = headers
+            .get("content-length")
+            .and_then(|length| length.parse().ok())
+            .unwrap_or(0);
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body)?;
+        let request = Request {
+            method,
+            path,
+            headers,
+            body: String::from_utf8_lossy(&body).into_owned(),
+        };
+        let (answer, keep_alive) = {
+            let mut state = locked(state);
+            let answer = route(&mut state, &mut conn, &request);
+            (answer, state.keep_alive)
+        };
+        let reason = match answer.status {
+            200 => "OK",
+            201 => "Created",
+            204 => "No Content",
+            207 => "Multi-Status",
+            301 => "Moved Permanently",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            412 => "Precondition Failed",
+            501 => "Not Implemented",
+            _ => "Status",
+        };
+        let mut out = format!(
+            "HTTP/1.1 {} {reason}\r\nContent-Length: {}\r\nConnection: {}\r\n",
+            answer.status,
+            answer.body.len(),
+            if keep_alive { "keep-alive" } else { "close" },
+        );
+        for (name, value) in &answer.headers {
+            out.push_str(&format!("{name}: {value}\r\n"));
+        }
+        out.push_str("\r\n");
+        out.push_str(&answer.body);
+        stream.write_all(out.as_bytes())?;
+        stream.flush()?;
+        if !keep_alive {
+            return Ok(());
         }
     }
-    let length: usize = headers
-        .get("content-length")
-        .and_then(|length| length.parse().ok())
-        .unwrap_or(0);
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body)?;
-    let request = Request {
-        method,
-        path,
-        headers,
-        body: String::from_utf8_lossy(&body).into_owned(),
-    };
-    let answer = route(&mut locked(state), &request);
-    let reason = match answer.status {
-        200 => "OK",
-        201 => "Created",
-        204 => "No Content",
-        207 => "Multi-Status",
-        301 => "Moved Permanently",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        412 => "Precondition Failed",
-        501 => "Not Implemented",
-        _ => "Status",
-    };
-    let mut out = format!(
-        "HTTP/1.1 {} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        answer.status,
-        answer.body.len()
-    );
-    for (name, value) in &answer.headers {
-        out.push_str(&format!("{name}: {value}\r\n"));
-    }
-    out.push_str("\r\n");
-    out.push_str(&answer.body);
-    let mut stream = stream;
-    stream.write_all(out.as_bytes())?;
-    stream.flush()
 }
 
 impl State {
@@ -296,10 +399,16 @@ fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
     rest.get(..to)
 }
 
-fn route(state: &mut State, request: &Request) -> Reply {
+fn route(state: &mut State, conn: &mut Conn, request: &Request) -> Reply {
     state
         .log
         .push(format!("{} {}", request.method, request.path));
+    if let Some(header) = request.headers.get("authorization") {
+        state.authorizations.push(header.clone());
+    }
+    if let Some(refusal) = authenticate(state, conn, request) {
+        return refusal;
+    }
     if let Some(required) = &state.authorization
         && request.headers.get("authorization") != Some(required)
     {
@@ -533,4 +642,199 @@ fn card(state: &mut State, request: &Request, name: &str) -> Reply {
         }
         _ => plain(501),
     }
+}
+
+fn unauthorized(challenges: &[String]) -> Reply {
+    let mut answer = plain(401);
+    for challenge in challenges {
+        answer
+            .headers
+            .push(("WWW-Authenticate".to_owned(), challenge.clone()));
+    }
+    answer
+}
+
+/// The `401` for a request that does not meet a Digest or NTLM requirement.
+fn authenticate(state: &mut State, conn: &mut Conn, request: &Request) -> Option<Reply> {
+    let header = request.headers.get("authorization");
+    if let Some(rule) = &mut state.digest {
+        let challenge = |stale: bool| {
+            format!(
+                "Digest realm=\"dav\", qop=\"auth, auth-int\", algorithm={}, nonce=\"{}\"{}",
+                rule.algorithm,
+                rule.nonce,
+                if stale { ", stale=true" } else { "" }
+            )
+        };
+        let challenges = |stale: bool| vec!["Basic realm=\"dav\"".to_owned(), challenge(stale)];
+        let Some(value) = header.and_then(|value| value.strip_prefix("Digest ")) else {
+            return Some(unauthorized(&challenges(false)));
+        };
+        let params: BTreeMap<&str, &str> = value
+            .split(", ")
+            .filter_map(|pair| pair.split_once('='))
+            .map(|(name, value)| (name, value.trim_matches('"')))
+            .collect();
+        let get = |name: &str| params.get(name).copied().unwrap_or_default();
+        if get("nonce") != rule.nonce {
+            return Some(unauthorized(&challenges(get("nonce").starts_with("nonce"))));
+        }
+        let hash = |data: String| -> String {
+            let bytes = if rule.algorithm == "SHA-256" {
+                Sha256::digest(&data).to_vec()
+            } else {
+                Md5::digest(&data).to_vec()
+            };
+            bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        };
+        let ha1 = hash(format!("ada:dav:{}", super::PASSWORD));
+        let ha2 = hash(format!("{}:{}", request.method, get("uri")));
+        let expected = hash(format!(
+            "{ha1}:{}:{}:{}:auth:{ha2}",
+            rule.nonce,
+            get("nc"),
+            get("cnonce")
+        ));
+        let count = u32::from_str_radix(get("nc"), 16).unwrap_or(0);
+        let fresh = rule.counts.last().is_none_or(|last| *last < count);
+        let fitting = get("username") == "ada"
+            && get("realm") == "dav"
+            && get("algorithm") == rule.algorithm
+            && get("qop") == "auth"
+            && get("uri") == request.path
+            && get("response") == expected;
+        if !(fitting && fresh) {
+            return Some(unauthorized(&challenges(false)));
+        }
+        rule.counts.push(count);
+        return None;
+    }
+    let rule = state.ntlm.as_ref()?;
+    let message = header
+        .and_then(|value| value.strip_prefix("NTLM "))
+        .and_then(|token| STANDARD.decode(token).ok());
+    let bare = vec!["Negotiate".to_owned(), "NTLM".to_owned()];
+    match message {
+        Some(message) if message.get(8) == Some(&1) => {
+            conn.authenticated = false;
+            let challenge = ntlm_challenge();
+            let answer = unauthorized(&[format!("NTLM {}", STANDARD.encode(&challenge))]);
+            conn.pending = Some((message, challenge));
+            Some(answer)
+        }
+        Some(message) if message.get(8) == Some(&3) => {
+            let verified = conn.pending.take().is_some_and(|(negotiate, challenge)| {
+                verify_ntlm(rule, &negotiate, &challenge, &message)
+            });
+            conn.authenticated = verified;
+            if verified {
+                None
+            } else {
+                Some(unauthorized(&bare))
+            }
+        }
+        _ if conn.authenticated => None,
+        _ => Some(unauthorized(&bare)),
+    }
+}
+
+const SERVER_CHALLENGE: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+const SERVER_TIME: [u8; 8] = [9, 8, 7, 6, 5, 4, 3, 2];
+
+fn utf16(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+fn av_pair(id: u16, value: &[u8]) -> Vec<u8> {
+    let mut pair = id.to_le_bytes().to_vec();
+    pair.extend_from_slice(&u16::try_from(value.len()).unwrap().to_le_bytes());
+    pair.extend_from_slice(value);
+    pair
+}
+
+/// A CHALLENGE message with a target info of two names and a timestamp.
+fn ntlm_challenge() -> Vec<u8> {
+    let mut info = av_pair(2, &utf16("Domain"));
+    info.extend(av_pair(1, &utf16("Server")));
+    info.extend(av_pair(7, &SERVER_TIME));
+    info.extend(av_pair(0, &[]));
+    let mut message = b"NTLMSSP\0\x02\0\0\0".to_vec();
+    message.extend_from_slice(&[0, 0, 0, 0, 48, 0, 0, 0]);
+    // Unicode, NTLM, target info, extended session security.
+    message.extend_from_slice(&0x0088_8201u32.to_le_bytes());
+    message.extend_from_slice(&SERVER_CHALLENGE);
+    message.extend_from_slice(&[0; 8]);
+    let length = u16::try_from(info.len()).unwrap().to_le_bytes();
+    message.extend_from_slice(&length);
+    message.extend_from_slice(&length);
+    message.extend_from_slice(&48u32.to_le_bytes());
+    message.extend_from_slice(&info);
+    message
+}
+
+fn hmac_md5(key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+    let mut mac = <Hmac<Md5> as Mac>::new_from_slice(key).unwrap();
+    for part in parts {
+        mac.update(part);
+    }
+    mac.finalize().into_bytes().to_vec()
+}
+
+/// The payload field of an AUTHENTICATE message whose descriptor is at `at`.
+fn ntlm_field(message: &[u8], at: usize) -> Option<&[u8]> {
+    let length = usize::from(u16::from_le_bytes(
+        message.get(at..at + 2)?.try_into().ok()?,
+    ));
+    let offset = usize::try_from(u32::from_le_bytes(
+        message.get(at + 4..at + 8)?.try_into().ok()?,
+    ))
+    .ok()?;
+    message.get(offset..offset + length)
+}
+
+/// Whether `authenticate` is a good NTLMv2 answer to `challenge`, MIC
+/// included (MS-NLMP 3.3.2 and 2.2.1.3).
+fn verify_ntlm(rule: &NtlmRule, negotiate: &[u8], challenge: &[u8], authenticate: &[u8]) -> bool {
+    let (Some(lm), Some(nt), Some(domain), Some(user)) = (
+        ntlm_field(authenticate, 12),
+        ntlm_field(authenticate, 20),
+        ntlm_field(authenticate, 28),
+        ntlm_field(authenticate, 36),
+    ) else {
+        return false;
+    };
+    // A server timestamp: no LM response.
+    if lm != [0; 24] || domain != utf16(rule.domain) || user != utf16(rule.user) {
+        return false;
+    }
+    let (Some(proof), Some(blob)) = (nt.get(..16), nt.get(16..)) else {
+        return false;
+    };
+    let nt_hash = Md4::digest(utf16(rule.password));
+    let key = hmac_md5(
+        &nt_hash,
+        &[&utf16(&format!(
+            "{}{}",
+            rule.user.to_uppercase(),
+            rule.domain
+        ))],
+    );
+    if proof != hmac_md5(&key, &[&SERVER_CHALLENGE, blob]) {
+        return false;
+    }
+    // The blob carries the server's time and says that a MIC follows.
+    let mut flagged = av_pair(6, &2u32.to_le_bytes());
+    flagged.extend(av_pair(0, &[]));
+    let carries = |part: &[u8]| blob.windows(part.len()).any(|window| window == part);
+    if blob.get(8..16) != Some(&SERVER_TIME[..]) || !carries(&flagged) {
+        return false;
+    }
+    let session_key = hmac_md5(&key, &[proof]);
+    let mut zeroed = authenticate.to_vec();
+    let Some(mic) = zeroed.get_mut(72..88) else {
+        return false;
+    };
+    let sent = mic.to_vec();
+    mic.fill(0);
+    sent == hmac_md5(&session_key, &[negotiate, challenge, &zeroed])
 }

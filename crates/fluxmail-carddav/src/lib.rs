@@ -28,6 +28,7 @@
 //! [`Network`](fluxmail_net::Network) it is given: its proxy, trusted
 //! certificate authorities and pins.
 
+mod auth;
 mod connector;
 mod http;
 mod session;
