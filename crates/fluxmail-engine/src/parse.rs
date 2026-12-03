@@ -595,6 +595,7 @@ fn assemble(id: MessageId, head: Option<&Message<'_>>, content: &Message<'_>) ->
         receipt_to: receipt_to(&headers),
         unsubscribe: unsubscribe(&headers),
         report,
+        protected_headers: None,
     }
 }
 
@@ -611,6 +612,7 @@ fn empty_body(id: MessageId) -> MessageBody {
         receipt_to: None,
         unsubscribe: None,
         report: None,
+        protected_headers: None,
     }
 }
 

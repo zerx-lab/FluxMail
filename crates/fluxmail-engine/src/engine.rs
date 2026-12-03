@@ -176,6 +176,22 @@ impl Engine {
             Query::ReceiptPolicy { account } => {
                 self.receipt_policy(account).map(Response::ReceiptPolicy)
             }
+            Query::DiscoverKeys { address } => {
+                self.discover_keys(&address).map(Response::DiscoveredKeys)
+            }
+            Query::AutocryptPreference { account } => self
+                .autocrypt_preference(account)
+                .map(Response::AutocryptPreference),
+            Query::EncryptionRecommendation {
+                account,
+                recipients,
+                reply_to,
+            } => self
+                .encryption_recommendation(account, &recipients, reply_to)
+                .map(Response::EncryptionRecommendation),
+            Query::AutocryptSetupCode => self
+                .autocrypt_setup_code()
+                .map(Response::AutocryptSetupCode),
         }
     }
 
@@ -321,6 +337,26 @@ impl Engine {
                 mailbox,
                 identifier,
             } => self.delete_mailbox_acl(account, mailbox, &identifier),
+            Command::ImportDiscoveredKey {
+                address,
+                fingerprint,
+            } => self.import_discovered_key(&address, &fingerprint),
+            Command::SetKeyVerified {
+                fingerprint,
+                verified,
+            } => self.set_key_verified(&fingerprint, verified),
+            Command::SetAutocryptPreference {
+                account,
+                preference,
+            } => self.set_autocrypt_preference(account, preference),
+            Command::SendAutocryptSetupMessage {
+                account,
+                setup_code,
+            } => self.send_autocrypt_setup_message(account, &setup_code),
+            Command::ImportAutocryptSetupMessage {
+                message,
+                setup_code,
+            } => self.import_autocrypt_setup_message(message, &setup_code),
         }
     }
 

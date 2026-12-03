@@ -223,6 +223,35 @@ pub struct MessageBody {
     /// by value in every [`Response`](crate::Response).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<Box<Report>>,
+    /// The headers the sender protected inside the signed or encrypted
+    /// content (RFC 9788); they stand in for the outer ones. Boxed for the
+    /// same reason as `report`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_headers: Option<Box<ProtectedHeaders>>,
+}
+
+/// The headers a message carries inside its cryptographic payload (RFC 9788
+/// "Header Protection for Cryptographically Protected Email"): what the
+/// sender signed or encrypted, as opposed to what any relay could change or
+/// read. Only headers the payload has are set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectedHeaders {
+    /// The payload's `Content-Type` said `hp="cipher"`: the headers were
+    /// encrypted, and the outer `Subject` hides the real one.
+    pub encrypted: bool,
+    pub subject: Option<String>,
+    /// Shown only when its address is the outer `From`'s: a sender cannot
+    /// speak in another's name through the payload.
+    pub from: Option<Correspondent>,
+    pub to: Vec<Correspondent>,
+    pub cc: Vec<Correspondent>,
+    pub reply_to: Vec<Correspondent>,
+    /// Seconds since the Unix epoch, UTC.
+    pub date: Option<i64>,
+    /// Without angle brackets.
+    pub message_id: Option<String>,
+    pub in_reply_to: Vec<String>,
+    pub references: Vec<String>,
 }
 
 /// A file attached to a message, or an inline part of it.
@@ -276,9 +305,11 @@ pub struct Signature {
 #[serde(rename_all = "snake_case")]
 pub enum SignatureStatus {
     /// It verifies, with a key or certificate this engine trusts for the
-    /// sender's address: an OpenPGP key held for it, or for S/MIME a
-    /// certificate that chains to a trusted authority or that the person
-    /// trusted for the address.
+    /// sender's address: an OpenPGP key the person imported, generated or
+    /// verified (not one the engine learned by itself: that is
+    /// [`SignatureStatus::Unverified`]), or for S/MIME a certificate that
+    /// chains to a trusted authority or that the person trusted for the
+    /// address.
     Valid,
     /// It verifies, but the key or certificate does not belong to the
     /// sender's address, may not sign mail, or is untrusted (for S/MIME: no
@@ -294,6 +325,11 @@ pub enum SignatureStatus {
     /// It verifies, but the signer's certificate (or one that vouches for
     /// it) was revoked by its issuer; the signature's note says which.
     Revoked,
+    /// It verifies with a key held for the sender's address that the engine
+    /// learned by itself (Autocrypt, WKD, a keyserver) and the person has
+    /// not [verified](crate::Command::SetKeyVerified): the message was not
+    /// changed, but nothing vouches that the key is the sender's.
+    Unverified,
 }
 
 /// An end-to-end encryption standard.

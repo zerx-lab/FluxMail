@@ -109,6 +109,35 @@ pub(crate) fn set_text(
     })
 }
 
+pub(crate) fn set_subject(
+    db: &DatabaseConnection,
+    id: MessageId,
+    subject: &str,
+) -> Result<Option<MessageSummary>, StorageError> {
+    write(db, |txn| {
+        let Some(current) = summary(txn, id)? else {
+            return Ok(None);
+        };
+        if current.subject == subject {
+            return Ok(None);
+        }
+        message::Entity::update_many()
+            .set(message::ActiveModel {
+                subject: Set(subject.to_owned()),
+                ..Default::default()
+            })
+            .filter(message::Column::Id.eq(id.get()))
+            .exec(txn)
+            .map_err(backend)?;
+        exec(
+            txn,
+            "UPDATE message_search SET subject = ? WHERE rowid = ?",
+            vec![subject.into(), id.get().into()],
+        )?;
+        summary(txn, id)
+    })
+}
+
 pub(crate) fn state(
     db: &impl ConnectionTrait,
     id: MessageId,

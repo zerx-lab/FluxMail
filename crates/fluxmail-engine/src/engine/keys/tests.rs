@@ -1,4 +1,4 @@
-use super::{CryptoError, KeyLookup, KeyMaterial, Lookup, Protect, Unprotected, render_outgoing};
+use super::{CryptoError, KeyLookup, KeyMaterial, KeyQuery, Lookup, Protect, Unprotected, render_outgoing};
 use crate::compose::Outgoing;
 use crate::testing::{Fixture, manual_sync, person};
 use crate::{
@@ -6,10 +6,10 @@ use crate::{
     NewMessage, Revocation, SecretExport, SecretSlot, Secrets, Storage,
 };
 use fluxmail_proto::{
-    AccountId, Bytes, Command, CryptoScheme, Directory, DirectoryEntry, DirectoryId,
-    DirectoryLogin, Event, KeyGeneration, KeyId, KeyImport, KeyInfo, KeyOrigin, MailboxRole,
-    MessageId, MessageSecurity, NewDirectory, Protection, Query, Response, SecretKeyFormat,
-    Security, SmimeTrust, TrustedCertificate,
+    AccountId, AutocryptPreference, Bytes, Command, CryptoScheme, Directory, DirectoryEntry,
+    DirectoryId, DirectoryLogin, Event, KeyGeneration, KeyId, KeyImport, KeyInfo, KeyOrigin,
+    KeyVerification, MailboxRole, MessageId, MessageSecurity, NewDirectory, Protection, Query,
+    Response, SecretKeyFormat, Security, SmimeTrust, TrustedCertificate,
 };
 
 const PRIVATE: &str = "test private key";
@@ -1323,4 +1323,193 @@ fn mail_is_not_encrypted_to_a_revoked_certificate() {
     // An answer that cannot be had does not stop the mail.
     render("unreachable-carol@example.com").unwrap();
     render("dave@example.com").unwrap();
+}
+
+#[test]
+fn a_key_is_verified_only_when_the_person_says_so() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let engine = engine(&fx);
+    // A key the person generated is theirs from the start.
+    let key = generate_with(&engine, account, KeyGeneration::default());
+    assert!(key.verification.is_verified());
+    let events = engine.subscribe();
+    engine
+        .execute(Command::SetKeyVerified {
+            fingerprint: key.fingerprint.clone(),
+            verified: false,
+        })
+        .unwrap();
+    assert_eq!(
+        keys_of(&engine).pop().unwrap().verification,
+        KeyVerification::Unverified
+    );
+    assert!(matches!(events.try_recv(), Ok(Event::KeysChanged(_))));
+    engine
+        .execute(Command::SetKeyVerified {
+            fingerprint: key.fingerprint.to_lowercase(),
+            verified: true,
+        })
+        .unwrap();
+    assert!(keys_of(&engine).pop().unwrap().verification.is_verified());
+    assert!(
+        engine
+            .execute(Command::SetKeyVerified {
+                fingerprint: "NOPE".to_owned(),
+                verified: true,
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn the_autocrypt_preference_is_kept_per_account() {
+    let fx = Fixture::new();
+    let ada = fx.account("ada@example.com").id;
+    let eve = fx.account("eve@example.com").id;
+    let engine = engine(&fx);
+    let preference = |account| {
+        let Response::AutocryptPreference(preference) = engine
+            .query(Query::AutocryptPreference { account })
+            .unwrap()
+        else {
+            panic!("wrong response")
+        };
+        preference
+    };
+    assert_eq!(preference(ada), AutocryptPreference::NoPreference);
+    engine
+        .execute(Command::SetAutocryptPreference {
+            account: ada,
+            preference: AutocryptPreference::Mutual,
+        })
+        .unwrap();
+    assert_eq!(preference(ada), AutocryptPreference::Mutual);
+    assert_eq!(preference(eve), AutocryptPreference::NoPreference);
+    assert!(
+        engine
+            .execute(Command::SetAutocryptPreference {
+                account: AccountId::new(999),
+                preference: AutocryptPreference::Mutual,
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn a_setup_code_is_nine_blocks_of_four_digits() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    let Response::AutocryptSetupCode(first) = engine.query(Query::AutocryptSetupCode).unwrap()
+    else {
+        panic!("wrong response")
+    };
+    let Response::AutocryptSetupCode(second) = engine.query(Query::AutocryptSetupCode).unwrap()
+    else {
+        panic!("wrong response")
+    };
+    for code in [&first, &second] {
+        let blocks: Vec<&str> = code.split('-').collect();
+        assert_eq!(blocks.len(), 9, "{code}");
+        assert!(
+            blocks
+                .iter()
+                .all(|block| block.len() == 4 && block.bytes().all(|byte| byte.is_ascii_digit()))
+        );
+    }
+    assert_ne!(first, second);
+}
+
+#[test]
+fn only_keys_the_person_chose_or_confirmed_are_verified_for_signatures() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let engine = engine(&fx);
+    let lookup = Lookup::unscoped(&engine.shared);
+    let verified = |scheme, fingerprint: &str| lookup.verified(scheme, fingerprint).unwrap();
+
+    // Generated and imported by the person: verified.
+    let own = generate_with(&engine, account, KeyGeneration::default());
+    assert!(verified(own.scheme, &own.fingerprint));
+    engine
+        .execute(Command::ImportKey(KeyImport {
+            account: None,
+            data: Bytes(b"carol@example.com".to_vec()),
+            passphrase: None,
+        }))
+        .unwrap();
+    assert!(verified(CryptoScheme::Smime, "CAROL@EXAMPLE.COM"));
+    // A key nobody holds is not.
+    assert!(!verified(CryptoScheme::OpenPgp, "NOBODY"));
+
+    // Learned from an Autocrypt header: not, until the person confirms it.
+    let learned = b"From: bob@example.com\r\nDate: 1 Jan 2025 00:00:00 +0000\r\nAutocrypt: bob@example.com\r\n\r\nhello\r\n";
+    super::received_headers(&engine.shared, account, learned).unwrap();
+    let peer = fx
+        .storage
+        .autocrypt_peer(account, "bob@example.com")
+        .unwrap()
+        .unwrap();
+    let bob = fx.storage.key(peer.key.unwrap()).unwrap().unwrap().info;
+    assert_eq!(bob.origin, KeyOrigin::Autocrypt);
+    assert!(!verified(bob.scheme, &bob.fingerprint));
+    // The held key is found for its address, so a signature by it can be
+    // judged against the sender.
+    let found = lookup
+        .find(bob.scheme, KeyQuery::Address("bob@example.com"))
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    engine
+        .execute(Command::SetKeyVerified {
+            fingerprint: bob.fingerprint.clone(),
+            verified: true,
+        })
+        .unwrap();
+    assert!(verified(bob.scheme, &bob.fingerprint));
+}
+
+#[test]
+fn mail_is_not_encrypted_to_an_expired_certificate() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let engine = engine(&fx);
+    for (account, address, passphrase) in [
+        (Some(account), "ada@example.com", Some("pw")),
+        (None, "expired-erin@example.com", None),
+        (None, "frank@example.com", None),
+    ] {
+        engine
+            .execute(Command::ImportKey(KeyImport {
+                account,
+                data: Bytes(address.as_bytes().to_vec()),
+                passphrase: passphrase.map(Into::into),
+            }))
+            .unwrap();
+    }
+    let smime = Protection {
+        scheme: CryptoScheme::Smime,
+        sign: false,
+        encrypt: true,
+        inline: false,
+    };
+    let render = |address: &str| {
+        let outgoing = Outgoing {
+            to: vec![person(None, address)],
+            ..plain_outgoing()
+        };
+        render_outgoing(&engine.shared, account, &outgoing, Some(smime), false)
+    };
+    let error = render("expired-erin@example.com").unwrap_err();
+    assert!(
+        matches!(&error, Error::Crypto(CryptoError::Unusable(why))
+            if why.contains("expired-erin@example.com") && why.contains("expired")),
+        "{error:?}"
+    );
+    render("frank@example.com").unwrap();
+    // No certificate at all stays the ordinary "no suitable key" refusal.
+    let error = render("nobody@example.com").unwrap_err();
+    assert!(
+        matches!(&error, Error::Crypto(CryptoError::Unusable(why)) if why.contains("no suitable key")),
+        "{error:?}"
+    );
 }

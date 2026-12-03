@@ -124,6 +124,11 @@ const PROBLEMS_SHOWN: usize = 5;
 /// no rules: `local_rules` (its rules and automatic reply, as JSON),
 /// `vacation_replies` (when the automatic reply last went to each sender)
 /// and `receipt_policies` (what it does with read receipts it is asked for).
+/// Step 21 completes Autocrypt and key trust: `keys.verified_at` (when the
+/// person verified the key), `autocrypt_peers.gossip_key_id` and
+/// `gossip_timestamp` (the key a third party's `Autocrypt-Gossip` header
+/// carried, and the date of that message) and
+/// `accounts.autocrypt_prefer_encrypt` (what the account's own header says).
 pub(crate) const MIGRATIONS: &[&str] = &[
     "CREATE TABLE accounts (
         id INTEGER PRIMARY KEY,
@@ -487,6 +492,11 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         base_dn TEXT NOT NULL,
         bind_dn TEXT
     ) STRICT;",
+    // Autocrypt gossip and key verification.
+    "ALTER TABLE keys ADD COLUMN verified_at INTEGER;
+    ALTER TABLE autocrypt_peers ADD COLUMN gossip_key_id INTEGER REFERENCES keys (id) ON DELETE SET NULL;
+    ALTER TABLE autocrypt_peers ADD COLUMN gossip_timestamp INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE accounts ADD COLUMN autocrypt_prefer_encrypt INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// How [`SqliteStorage`](crate::SqliteStorage) brings a database's schema up

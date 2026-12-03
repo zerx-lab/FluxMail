@@ -43,6 +43,33 @@ pub struct KeyInfo {
     /// [`Query::CertificateRequest`]: crate::Query::CertificateRequest
     #[serde(default)]
     pub pending: bool,
+    /// Whether the person confirmed that the key belongs to the owner its
+    /// addresses name ([`Command::SetKeyVerified`]). Keys learned by
+    /// themselves (Autocrypt, WKD, a keyserver) start unverified.
+    ///
+    /// [`Command::SetKeyVerified`]: crate::Command::SetKeyVerified
+    #[serde(default)]
+    pub verification: KeyVerification,
+}
+
+/// Whether the person verified a key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum KeyVerification {
+    /// Nobody confirmed the key: a signature it made is not vouched for.
+    #[default]
+    Unverified,
+    /// The person compared the fingerprint with its owner.
+    Verified {
+        /// Seconds since the Unix epoch.
+        at: i64,
+    },
+}
+
+impl KeyVerification {
+    pub const fn is_verified(self) -> bool {
+        matches!(self, Self::Verified { .. })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -58,6 +85,24 @@ pub enum KeyOrigin {
     Signature,
     /// Found in an LDAP directory.
     Directory,
+    /// Found by Web Key Directory lookup for the address
+    /// ([`Query::DiscoverKeys`]).
+    ///
+    /// [`Query::DiscoverKeys`]: crate::Query::DiscoverKeys
+    Wkd,
+    /// Found on a keyserver (keys.openpgp.org) for the address
+    /// ([`Query::DiscoverKeys`]).
+    ///
+    /// [`Query::DiscoverKeys`]: crate::Query::DiscoverKeys
+    Keyserver,
+}
+
+impl KeyOrigin {
+    /// The engine learned the key by itself, from a source the person did
+    /// not choose: the key stays unverified until the person confirms it.
+    pub const fn is_discovered(self) -> bool {
+        matches!(self, Self::Autocrypt | Self::Wkd | Self::Keyserver)
+    }
 }
 
 /// A key or certificate to import: armored or binary OpenPGP, PEM or DER

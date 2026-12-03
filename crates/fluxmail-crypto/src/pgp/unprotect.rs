@@ -16,11 +16,13 @@ use super::keys::{
 };
 use crate::mime::{self, Entity};
 
-/// A key that may have made a signature, and whether the engine holds it for
-/// the sender's address.
+/// A key that may have made a signature, whether the engine holds it for
+/// the sender's address, and whether the person vouches for it (only asked
+/// of a key held for the sender).
 struct Candidate {
     key: SignedPublicKey,
     for_sender: bool,
+    verified: bool,
 }
 
 /// Who a signature says made it.
@@ -86,10 +88,12 @@ fn judge(
             let summary = summarize(&candidate.key);
             let trusted = candidate.for_sender && usable_at(&candidate.key, now);
             return Signature {
-                status: if trusted {
+                status: if !trusted {
+                    SignatureStatus::Untrusted
+                } else if candidate.verified {
                     SignatureStatus::Valid
                 } else {
-                    SignatureStatus::Untrusted
+                    SignatureStatus::Unverified
                 },
                 signer: summary.names.first().cloned(),
                 fingerprint: Some(summary.fingerprint),
@@ -122,19 +126,28 @@ fn candidates(
     issuer: &Issuer,
 ) -> Result<Vec<Candidate>, CryptoError> {
     let mut found: Vec<Candidate> = Vec::new();
-    let mut add = |stored: Vec<fluxmail_engine::StoredKey>, for_sender: bool| {
+    let mut add = |stored: Vec<fluxmail_engine::StoredKey>,
+                   for_sender: bool|
+     -> Result<(), CryptoError> {
         for stored in stored {
             match parse_public(&stored.public) {
                 Ok(key) => {
                     if !found.iter().any(|known| {
                         known.key.primary_key.fingerprint() == key.primary_key.fingerprint()
                     }) {
-                        found.push(Candidate { key, for_sender });
+                        let verified = !for_sender
+                            || keys.verified(CryptoScheme::OpenPgp, &summarize(&key).fingerprint)?;
+                        found.push(Candidate {
+                            key,
+                            for_sender,
+                            verified,
+                        });
                     }
                 }
                 Err(error) => log::warn!("a stored OpenPGP key is unreadable: {error}"),
             }
         }
+        Ok(())
     };
     if let Some(sender) = sender {
         add(
@@ -143,13 +156,13 @@ fn candidates(
                 KeyQuery::Address(&sender.to_lowercase()),
             )?,
             true,
-        );
+        )?;
     }
     for fingerprint in &issuer.fingerprints {
         add(
             keys.find(CryptoScheme::OpenPgp, KeyQuery::Fingerprint(fingerprint))?,
             false,
-        );
+        )?;
     }
     Ok(found)
 }
@@ -336,7 +349,7 @@ fn verify_message(
         // first verdict stands.
         let verified = matches!(
             current.status,
-            SignatureStatus::Valid | SignatureStatus::Untrusted
+            SignatureStatus::Valid | SignatureStatus::Unverified | SignatureStatus::Untrusted
         );
         if verdict.is_none() || verified {
             verdict = Some(current);

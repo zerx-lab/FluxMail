@@ -2,7 +2,7 @@
 //! the secret store) and what accounts learned from `Autocrypt` headers.
 
 use fluxmail_engine::{AutocryptPeer, HeldKey, NewKey, StorageError};
-use fluxmail_proto::{AccountId, CryptoScheme, KeyId, KeyInfo};
+use fluxmail_proto::{AccountId, CryptoScheme, KeyId, KeyInfo, KeyVerification};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
@@ -28,6 +28,9 @@ fn convert(row: key::Model) -> Result<HeldKey, StorageError> {
             origin: decode(&row.origin)?,
             protected: row.protected,
             pending: row.pending,
+            verification: row.verified_at.map_or(KeyVerification::Unverified, |at| {
+                KeyVerification::Verified { at }
+            }),
         },
         public: row.public,
     })
@@ -108,7 +111,9 @@ impl<'a> Normalized<'a> {
         }
     }
 
-    fn held(&self, id: KeyId) -> HeldKey {
+    /// The key as stored under `id`; the person's verdict is not part of a
+    /// [`NewKey`] and stays what it was.
+    fn held(&self, id: KeyId, verification: KeyVerification) -> HeldKey {
         HeldKey {
             info: KeyInfo {
                 id,
@@ -123,6 +128,7 @@ impl<'a> Normalized<'a> {
                 origin: self.new.origin,
                 protected: self.new.protected,
                 pending: self.new.pending,
+                verification,
             },
             public: self.new.public.clone(),
         }
@@ -143,6 +149,7 @@ impl<'a> Normalized<'a> {
             public: Set(self.new.public.clone()),
             protected: Set(self.new.protected),
             pending: Set(self.new.pending),
+            verified_at: ActiveValue::NotSet,
         })
     }
 
@@ -176,7 +183,7 @@ pub(crate) fn put(db: &DatabaseConnection, new: NewKey) -> Result<HeldKey, Stora
         wanted.check_owner(txn)?;
         match by_fingerprint(txn, new.scheme, &wanted.fingerprint)? {
             Some(held) => {
-                let next = wanted.held(held.info.id);
+                let next = wanted.held(held.info.id, held.info.verification);
                 if next == held {
                     return Ok(held);
                 }
@@ -185,7 +192,7 @@ pub(crate) fn put(db: &DatabaseConnection, new: NewKey) -> Result<HeldKey, Stora
             }
             None => {
                 let inserted = wanted.row()?.insert(txn).map_err(backend)?;
-                Ok(wanted.held(KeyId::new(inserted.id)))
+                Ok(wanted.held(KeyId::new(inserted.id), KeyVerification::Unverified))
             }
         }
     })
@@ -197,9 +204,9 @@ pub(crate) fn replace(
     new: NewKey,
 ) -> Result<Option<HeldKey>, StorageError> {
     write(db, |txn| {
-        if get(txn, id)?.is_none() {
+        let Some(current) = get(txn, id)? else {
             return Ok(None);
-        }
+        };
         let wanted = Normalized::of(&new);
         wanted.check_owner(txn)?;
         let taken = by_fingerprint(txn, new.scheme, &wanted.fingerprint)?;
@@ -207,7 +214,7 @@ pub(crate) fn replace(
             return Err(StorageError::Duplicate);
         }
         wanted.update(txn, id)?;
-        Ok(Some(wanted.held(id)))
+        Ok(Some(wanted.held(id, current.info.verification)))
     })
 }
 
@@ -219,6 +226,47 @@ pub(crate) fn delete(db: &impl ConnectionTrait, id: KeyId) -> Result<bool, Stora
     Ok(deleted.rows_affected > 0)
 }
 
+/// Records when the person verified the key, or that they did not.
+pub(crate) fn set_verified(
+    db: &DatabaseConnection,
+    id: KeyId,
+    verified_at: Option<i64>,
+) -> Result<Option<HeldKey>, StorageError> {
+    write(db, |txn| {
+        key::Entity::update_many()
+            .col_expr(key::Column::VerifiedAt, Expr::value(verified_at))
+            .filter(key::Column::Id.eq(id.get()))
+            .exec(txn)
+            .map_err(backend)?;
+        get(txn, id)
+    })
+}
+
+/// Whether the account's own `Autocrypt` header asks for mutual encryption.
+pub(crate) fn prefers_encryption(
+    db: &impl ConnectionTrait,
+    account: AccountId,
+) -> Result<bool, StorageError> {
+    Ok(account::Entity::find_by_id(account.get())
+        .one(db)
+        .map_err(backend)?
+        .is_some_and(|row| row.autocrypt_prefer_encrypt))
+}
+
+/// `Ok(false)` when there is no such account.
+pub(crate) fn set_prefers_encryption(
+    db: &DatabaseConnection,
+    account: AccountId,
+    prefer: bool,
+) -> Result<bool, StorageError> {
+    let updated = account::Entity::update_many()
+        .col_expr(account::Column::AutocryptPreferEncrypt, Expr::value(prefer))
+        .filter(account::Column::Id.eq(account.get()))
+        .exec(db)
+        .map_err(backend)?;
+    Ok(updated.rows_affected > 0)
+}
+
 fn peer(row: autocrypt_peer::Model) -> AutocryptPeer {
     AutocryptPeer {
         account: AccountId::new(row.account_id),
@@ -227,6 +275,8 @@ fn peer(row: autocrypt_peer::Model) -> AutocryptPeer {
         last_seen: row.last_seen,
         autocrypt_timestamp: row.autocrypt_timestamp,
         prefer_encrypt: row.prefer_encrypt,
+        gossip_key: row.gossip_key_id.map(KeyId::new),
+        gossip_timestamp: row.gossip_timestamp,
     }
 }
 
@@ -254,10 +304,10 @@ pub(crate) fn put_peer(
         if known.is_none() {
             return Err(StorageError::backend(Refused("no such account")));
         }
-        if let Some(held) = wanted.key
-            && get(txn, held)?.is_none()
-        {
-            return Err(StorageError::backend(Refused("no such key")));
+        for held in [wanted.key, wanted.gossip_key].into_iter().flatten() {
+            if get(txn, held)?.is_none() {
+                return Err(StorageError::backend(Refused("no such key")));
+            }
         }
         let mut wanted = wanted.clone();
         wanted.address = wanted.address.to_lowercase();
@@ -271,6 +321,8 @@ pub(crate) fn put_peer(
             last_seen: Set(wanted.last_seen),
             autocrypt_timestamp: Set(wanted.autocrypt_timestamp),
             prefer_encrypt: Set(wanted.prefer_encrypt),
+            gossip_key_id: Set(wanted.gossip_key.map(KeyId::get)),
+            gossip_timestamp: Set(wanted.gossip_timestamp),
         })
         .on_conflict(
             OnConflict::columns([
@@ -282,6 +334,8 @@ pub(crate) fn put_peer(
                 autocrypt_peer::Column::LastSeen,
                 autocrypt_peer::Column::AutocryptTimestamp,
                 autocrypt_peer::Column::PreferEncrypt,
+                autocrypt_peer::Column::GossipKeyId,
+                autocrypt_peer::Column::GossipTimestamp,
             ])
             .to_owned(),
         )

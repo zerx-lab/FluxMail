@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use fluxmail_proto::{
     Account, AccountId, AccountProxy, CertificatePin, Correspondent, CryptoScheme, Directory,
-    DirectoryId, Identity, IdentityFields, IdentityId, KeyId, KeyInfo, Mailbox, MailboxId,
-    MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount, OutboxId,
-    OutboxItem, OutboxState, PartId, Proxy, ProxyRoute, ReceiptPolicy, SearchCriteria,
+    DirectoryId, Identity, IdentityFields, IdentityId, KeyId, KeyInfo, KeyVerification, Mailbox,
+    MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount,
+    OutboxId, OutboxItem, OutboxState, PartId, Proxy, ProxyRoute, ReceiptPolicy, SearchCriteria,
     SearchScope, ServerSettings, ThreadId, ThreadSummary, TrustedCertificate,
 };
 
@@ -37,6 +37,8 @@ struct StorageData {
     outbox: Vec<OutboxRow>,
     keys: Vec<HeldKey>,
     peers: Vec<AutocryptPeer>,
+    /// The accounts whose `Autocrypt` header says `prefer-encrypt=mutual`.
+    prefer_encrypt: HashSet<AccountId>,
     proxy: Option<Proxy>,
     options: NetworkOptions,
     account_proxies: Vec<AccountProxy>,
@@ -1645,6 +1647,24 @@ impl Storage for MemoryStorage {
         Ok(Some(summary))
     }
 
+    fn set_message_subject(
+        &mut self,
+        id: MessageId,
+        subject: &str,
+    ) -> Result<Option<MessageSummary>, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(message) = data.message_mut(id) else {
+            return Ok(None);
+        };
+        if message.summary.subject == subject {
+            return Ok(None);
+        }
+        subject.clone_into(&mut message.summary.subject);
+        let summary = message.summary.clone();
+        data.writes += 1;
+        Ok(Some(summary))
+    }
+
     fn body_state(&self, id: MessageId) -> Result<Option<BodyState>, StorageError> {
         Ok(locked(&self.0).location(id).map(|(message, _)| {
             if message.raw.is_some() {
@@ -2522,6 +2542,10 @@ impl Storage for MemoryStorage {
             .iter()
             .find(|held| held.info.scheme == key.scheme && held.info.fingerprint == fingerprint)
             .map(|held| held.info.id);
+        let verification = existing
+            .and_then(|id| data.keys.iter().find(|held| held.info.id == id))
+            .map(|held| held.info.verification)
+            .unwrap_or_default();
         let id = existing.unwrap_or_else(|| {
             data.last_key += 1;
             KeyId::new(data.last_key)
@@ -2540,6 +2564,7 @@ impl Storage for MemoryStorage {
                 origin: key.origin,
                 protected: key.protected,
                 pending: key.pending,
+                verification,
             },
             public: key.public,
         };
@@ -2565,6 +2590,12 @@ impl Storage for MemoryStorage {
         }) {
             return Err(StorageError::Duplicate);
         }
+        let verification = data
+            .keys
+            .iter()
+            .find(|held| held.info.id == id)
+            .map(|held| held.info.verification)
+            .unwrap_or_default();
         let held = HeldKey {
             info: KeyInfo {
                 id,
@@ -2579,6 +2610,7 @@ impl Storage for MemoryStorage {
                 origin: key.origin,
                 protected: key.protected,
                 pending: key.pending,
+                verification,
             },
             public: key.public,
         };
@@ -2617,10 +2649,10 @@ impl Storage for MemoryStorage {
         if !data.account_exists(peer.account) {
             return Err(failure("no such account"));
         }
-        if let Some(key) = peer.key
-            && !data.keys.iter().any(|held| held.info.id == key)
-        {
-            return Err(failure("no such key"));
+        for key in [peer.key, peer.gossip_key].into_iter().flatten() {
+            if !data.keys.iter().any(|held| held.info.id == key) {
+                return Err(failure("no such key"));
+            }
         }
         let mut peer = peer.clone();
         peer.address = peer.address.to_lowercase();
@@ -2635,6 +2667,52 @@ impl Storage for MemoryStorage {
         }
         data.writes += 1;
         Ok(())
+    }
+
+    fn set_key_verified(
+        &mut self,
+        id: KeyId,
+        verified_at: Option<i64>,
+    ) -> Result<Option<HeldKey>, StorageError> {
+        let mut data = locked(&self.0);
+        let verification = verified_at.map_or(KeyVerification::Unverified, |at| {
+            KeyVerification::Verified { at }
+        });
+        let Some(held) = data.keys.iter_mut().find(|held| held.info.id == id) else {
+            return Ok(None);
+        };
+        let changed = held.info.verification != verification;
+        held.info.verification = verification;
+        let held = held.clone();
+        if changed {
+            data.writes += 1;
+        }
+        Ok(Some(held))
+    }
+
+    fn autocrypt_prefer_encrypt(&self, account: AccountId) -> Result<bool, StorageError> {
+        let data = locked(&self.0);
+        Ok(data.account_exists(account) && data.prefer_encrypt.contains(&account))
+    }
+
+    fn set_autocrypt_prefer_encrypt(
+        &mut self,
+        account: AccountId,
+        prefer_encrypt: bool,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        if !data.account_exists(account) {
+            return Ok(false);
+        }
+        let changed = if prefer_encrypt {
+            data.prefer_encrypt.insert(account)
+        } else {
+            data.prefer_encrypt.remove(&account)
+        };
+        if changed {
+            data.writes += 1;
+        }
+        Ok(true)
     }
 
     fn network(&self) -> Result<StoredNetwork, StorageError> {
@@ -2957,6 +3035,9 @@ fn forget_key(data: &mut StorageData, id: KeyId) {
     for peer in &mut data.peers {
         if peer.key == Some(id) {
             peer.key = None;
+        }
+        if peer.gossip_key == Some(id) {
+            peer.gossip_key = None;
         }
     }
 }

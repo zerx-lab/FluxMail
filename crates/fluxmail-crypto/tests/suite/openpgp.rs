@@ -274,6 +274,25 @@ fn a_signature_from_a_trusted_key_is_valid() {
 }
 
 #[test]
+fn a_signature_from_a_key_the_person_never_verified_is_unverified() {
+    let alice = alice();
+    let signed = protect(Some(&alice), &[], &inner()).unwrap();
+    let alice_public = public_only(&alice);
+    let ring = Ring::new().held(&alice_public).unverified(&alice_public);
+    let found = opened(&signed, Some("alice@example.com"), &ring);
+    let signature = signature_of(&found);
+    assert_eq!(signature.status, SignatureStatus::Unverified);
+    assert_eq!(
+        signature.fingerprint.as_deref(),
+        Some(alice.fingerprint.as_str())
+    );
+    assert_eq!(found.entity.as_deref(), Some(inner().as_slice()));
+    // The same key held for another address is untrusted, verified or not.
+    let found = opened(&signed, Some("mallory@example.com"), &ring);
+    assert_eq!(signature_of(&found).status, SignatureStatus::Untrusted);
+}
+
+#[test]
 fn a_signed_entity_with_bare_line_feeds_is_signed_as_crlf() {
     let alice = alice();
     let lf = b"Content-Type: text/plain\n\nline one  \nline two\n";

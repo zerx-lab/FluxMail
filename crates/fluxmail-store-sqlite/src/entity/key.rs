@@ -36,6 +36,9 @@ pub struct Model {
     /// An S/MIME key pair that awaits its certificate.
     #[sea_orm(column_type = "Integer", default_value = 0)]
     pub pending: bool,
+    /// When the person verified the key (seconds since the Unix epoch);
+    /// `NULL` while they have not.
+    pub verified_at: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

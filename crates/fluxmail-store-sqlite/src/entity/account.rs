@@ -15,6 +15,9 @@ pub struct Model {
     pub address: String,
     #[sea_orm(column_type = "Text")]
     pub settings: Option<String>,
+    /// The account's `Autocrypt` header says `prefer-encrypt=mutual`.
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub autocrypt_prefer_encrypt: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

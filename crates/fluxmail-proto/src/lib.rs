@@ -40,6 +40,7 @@ mod account;
 mod acl;
 mod address;
 mod auth;
+mod autocrypt;
 mod bytes;
 mod compose;
 mod directory;
@@ -65,6 +66,7 @@ pub use auth::{
     DmarcAlignment, DmarcPolicy, DmarcResult, MarkCertificate, MessageAuthentication,
     ReportedAuthentication, ReportedDkim, SenderLogo, SpfReport, SpfVerdict,
 };
+pub use autocrypt::{AutocryptPreference, DiscoveredKey, EncryptionRecommendation};
 pub use bytes::Bytes;
 pub use compose::{
     AttachmentContent, ComposeId, Draft, DraftHeader, DsnNotify, DsnRequest, DsnReturn, Identity,
@@ -74,15 +76,15 @@ pub use compose::{
 pub use failure::{Failure, FailureKind};
 pub use junk::JunkFilter;
 pub use keys::{
-    KeyAlgorithm, KeyGeneration, KeyId, KeyImport, KeyInfo, KeyOrigin, SecretKeyExport,
-    SecretKeyFormat,
+    KeyAlgorithm, KeyGeneration, KeyId, KeyImport, KeyInfo, KeyOrigin, KeyVerification,
+    SecretKeyExport, SecretKeyFormat,
 };
 pub use mail::{
     AccountSync, Attachment, Correspondent, CryptoScheme, DeliveryAction, FlagChange, Mailbox,
     MailboxColor, MailboxId, MailboxRights, MailboxRole, MessageBody, MessageFlags, MessageFormat,
     MessageId, MessageScope, MessageSecurity, MessageSource, MessageSummary, PartId,
-    ReceiptDisposition, ReceiptKind, Report, ReportKind, ReportRecipient, Signature,
-    SignatureStatus, SyncState, ThreadId, Unsubscribe, UnsubscribeMethod,
+    ProtectedHeaders, ReceiptDisposition, ReceiptKind, Report, ReportKind, ReportRecipient,
+    Signature, SignatureStatus, SyncState, ThreadId, Unsubscribe, UnsubscribeMethod,
 };
 pub use network::{
     AccountProxy, CertificateInfo, CertificatePin, NetworkSettings, NewProxy, NewProxyRoute,

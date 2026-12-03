@@ -536,6 +536,16 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| bodies::set_text(db, id, &text))
     }
 
+    fn set_message_subject(
+        &mut self,
+        id: MessageId,
+        subject: &str,
+    ) -> Result<Option<MessageSummary>, StorageError> {
+        let subject = subject.to_owned();
+        self.worker
+            .run(move |db| bodies::set_subject(db, id, &subject))
+    }
+
     fn body_state(&self, id: MessageId) -> Result<Option<BodyState>, StorageError> {
         self.worker.run(move |db| bodies::state(db, id))
     }
@@ -881,6 +891,29 @@ impl Storage for SqliteStorage {
     fn put_autocrypt_peer(&mut self, peer: &AutocryptPeer) -> Result<(), StorageError> {
         let peer = peer.clone();
         self.worker.run(move |db| keys::put_peer(db, &peer))
+    }
+
+    fn set_key_verified(
+        &mut self,
+        id: KeyId,
+        verified_at: Option<i64>,
+    ) -> Result<Option<HeldKey>, StorageError> {
+        self.worker
+            .run(move |db| keys::set_verified(db, id, verified_at))
+    }
+
+    fn autocrypt_prefer_encrypt(&self, account: AccountId) -> Result<bool, StorageError> {
+        self.worker
+            .run(move |db| keys::prefers_encryption(db, account))
+    }
+
+    fn set_autocrypt_prefer_encrypt(
+        &mut self,
+        account: AccountId,
+        prefer_encrypt: bool,
+    ) -> Result<bool, StorageError> {
+        self.worker
+            .run(move |db| keys::set_prefers_encryption(db, account, prefer_encrypt))
     }
 
     // Network

@@ -15,6 +15,10 @@ pub struct Model {
     pub autocrypt_timestamp: i64,
     #[sea_orm(column_type = "Integer")]
     pub prefer_encrypt: bool,
+    /// The key an `Autocrypt-Gossip` header of a third party carried.
+    pub gossip_key_id: Option<i64>,
+    #[sea_orm(default_value = 0)]
+    pub gossip_timestamp: i64,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -33,6 +37,13 @@ pub enum Relation {
         on_delete = "SetNull"
     )]
     Key,
+    #[sea_orm(
+        belongs_to = "super::key::Entity",
+        from = "Column::GossipKeyId",
+        to = "super::key::Column::Id",
+        on_delete = "SetNull"
+    )]
+    GossipKey,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

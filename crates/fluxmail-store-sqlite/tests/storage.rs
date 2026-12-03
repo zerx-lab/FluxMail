@@ -17,10 +17,10 @@ use fluxmail_engine::{
 use fluxmail_proto::{
     Account, AccountId, Auth, CertificateInfo, CertificatePin, Command, ComposeId, Correspondent,
     CryptoScheme, EmailAddress, Endpoint, Event, Failure, FailureKind, IdentityFields, IdentityId,
-    ImapSettings, KeyId, KeyOrigin, MailboxId, MailboxRights, MailboxRole, MessageFlags, MessageId,
-    MessageScope, NewAccount, OutboxId, OutboxKind, OutboxState, PartId, Proxy, ProxyKind, Query,
-    Response, Scheduled, SearchCriteria, SearchScope, Security, SendUndo, ServerSettings, ThreadId,
-    TrustedCertificate,
+    ImapSettings, KeyId, KeyOrigin, KeyVerification, MailboxId, MailboxRights, MailboxRole,
+    MessageFlags, MessageId, MessageScope, NewAccount, OutboxId, OutboxKind, OutboxState, PartId,
+    Proxy, ProxyKind, Query, Response, Scheduled, SearchCriteria, SearchScope, Security, SendUndo,
+    ServerSettings, ThreadId, TrustedCertificate,
 };
 use fluxmail_store_sqlite::{OpenError, SchemaMode, SqliteStorage};
 use rusqlite::Connection;
@@ -5167,6 +5167,8 @@ fn peer(account: AccountId, address: &str, key: Option<KeyId>, seen: i64) -> Aut
         last_seen: seen,
         autocrypt_timestamp: seen - 5,
         prefer_encrypt: true,
+        gossip_key: None,
+        gossip_timestamp: 0,
     }
 }
 
@@ -6160,4 +6162,127 @@ fn deleting_a_message_drops_how_it_was_learned_and_deleting_the_account_drops_th
         .unwrap();
     assert_eq!(model.junk_messages, 1);
     assert_eq!(model.tokens.len(), 2);
+}
+
+#[test]
+fn a_keys_verdict_survives_storing_it_again_and_gossip_lets_go_of_deleted_keys() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let key = storage
+        .put_key(new_key(
+            CryptoScheme::OpenPgp,
+            "BBBB",
+            &["grace@example.com"],
+        ))
+        .unwrap();
+    assert_eq!(key.info.verification, KeyVerification::Unverified);
+    assert!(
+        storage
+            .set_key_verified(KeyId::new(999), Some(5))
+            .unwrap()
+            .is_none()
+    );
+    let verified = storage
+        .set_key_verified(key.info.id, Some(1_700_000_000))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        verified.info.verification,
+        KeyVerification::Verified { at: 1_700_000_000 }
+    );
+    // The same key stored again is still verified, here and on reading.
+    let again = storage
+        .put_key(new_key(
+            CryptoScheme::OpenPgp,
+            "BBBB",
+            &["grace@example.com", "g@example.com"],
+        ))
+        .unwrap();
+    assert!(again.info.verification.is_verified());
+    assert_eq!(
+        storage.key(key.info.id).unwrap().unwrap().info.verification,
+        KeyVerification::Verified { at: 1_700_000_000 }
+    );
+    storage.set_key_verified(key.info.id, None).unwrap();
+    assert_eq!(
+        storage.keys().unwrap()[0].verification,
+        KeyVerification::Unverified
+    );
+
+    let gossiped = AutocryptPeer {
+        gossip_key: Some(key.info.id),
+        gossip_timestamp: 77,
+        ..peer(ada.id, "grace@example.com", None, 100)
+    };
+    storage.put_autocrypt_peer(&gossiped).unwrap();
+    assert_eq!(
+        storage
+            .autocrypt_peer(ada.id, "grace@example.com")
+            .unwrap()
+            .unwrap(),
+        gossiped
+    );
+    storage.delete_key(key.info.id).unwrap();
+    let found = storage
+        .autocrypt_peer(ada.id, "grace@example.com")
+        .unwrap()
+        .unwrap();
+    assert_eq!((found.gossip_key, found.gossip_timestamp), (None, 77));
+    assert!(
+        storage
+            .put_autocrypt_peer(&AutocryptPeer {
+                gossip_key: Some(KeyId::new(12_345)),
+                ..gossiped
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn an_accounts_autocrypt_preference_is_kept_and_unknown_accounts_have_none() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    assert!(!storage.autocrypt_prefer_encrypt(ada.id).unwrap());
+    assert!(storage.set_autocrypt_prefer_encrypt(ada.id, true).unwrap());
+    assert!(storage.autocrypt_prefer_encrypt(ada.id).unwrap());
+    assert!(storage.set_autocrypt_prefer_encrypt(ada.id, false).unwrap());
+    assert!(!storage.autocrypt_prefer_encrypt(ada.id).unwrap());
+    let unknown = AccountId::new(4_242);
+    assert!(!storage.set_autocrypt_prefer_encrypt(unknown, true).unwrap());
+    assert!(!storage.autocrypt_prefer_encrypt(unknown).unwrap());
+}
+
+#[test]
+fn a_decrypted_subject_replaces_the_stored_one_and_is_searchable() {
+    let (mut storage, _account, inbox) = with_inbox();
+    let message = storage
+        .insert_messages(inbox, vec![remote_message("outer", 10)])
+        .unwrap()
+        .added
+        .remove(0);
+    let changed = storage
+        .set_message_subject(message.id, "Quarterly plans")
+        .unwrap()
+        .unwrap();
+    assert_eq!(changed.subject, "Quarterly plans");
+    assert!(
+        storage
+            .set_message_subject(message.id, "Quarterly plans")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        storage
+            .set_message_subject(MessageId::new(9_999), "x")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        storage.thread(message.thread).unwrap()[0].subject,
+        "Quarterly plans"
+    );
 }

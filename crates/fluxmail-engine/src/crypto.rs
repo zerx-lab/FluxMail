@@ -316,6 +316,19 @@ pub trait KeyLookup {
         query: KeyQuery<'_>,
     ) -> Result<Vec<StoredKey>, CryptoError>;
 
+    /// Whether the person vouches that the key with this fingerprint
+    /// (uppercase hex, as [`KeyMaterial::fingerprint`]) belongs to the
+    /// addresses it names: they imported or generated it, or confirmed it
+    /// with [`Command::SetKeyVerified`](fluxmail_proto::Command::SetKeyVerified).
+    /// A key the engine learned by itself (Autocrypt, Web Key Directory, a
+    /// keyserver) is not verified until they do. A signature by a held key
+    /// that is not verified reads
+    /// [`SignatureStatus::Unverified`](fluxmail_proto::SignatureStatus::Unverified).
+    /// Every key by default.
+    fn verified(&self, _scheme: CryptoScheme, _fingerprint: &str) -> Result<bool, CryptoError> {
+        Ok(true)
+    }
+
     /// What the person decided about S/MIME certificates: the authorities
     /// they added and the certificates they trust for an address. Nothing
     /// by default.

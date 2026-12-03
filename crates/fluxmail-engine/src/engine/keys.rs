@@ -3,7 +3,8 @@
 use std::collections::HashSet;
 
 use fluxmail_proto::{
-    AccountId, Bytes, CryptoScheme, Event, KeyGeneration, KeyId, KeyImport, KeyInfo, KeyOrigin,
+    AccountId, AutocryptPreference, Bytes, CryptoScheme, DiscoveredKey, EmailAddress,
+    EncryptionRecommendation, Event, KeyGeneration, KeyId, KeyImport, KeyInfo, KeyOrigin,
     MessageBody, MessageId, PartId, Protection, SecretKeyExport, SecretKeyFormat,
 };
 
@@ -28,6 +29,120 @@ impl Engine {
             .lock()
             .map_err(|_| Error::Poisoned)?;
         Ok(self.shared.lock()?.keys()?)
+    }
+
+    /// Records that the person verified the key with this fingerprint (an
+    /// OpenPGP fingerprint or an S/MIME certificate's SHA-256), or takes it
+    /// back.
+    pub(super) fn set_key_verified(&self, fingerprint: &str, verified: bool) -> Result<(), Error> {
+        let _serial = self
+            .shared
+            .key_changes
+            .lock()
+            .map_err(|_| Error::Poisoned)?;
+        let now = self.shared.clock.now();
+        let mut storage = self.shared.lock()?;
+        let found = [CryptoScheme::OpenPgp, CryptoScheme::Smime]
+            .into_iter()
+            .find_map(|scheme| storage.key_by_fingerprint(scheme, fingerprint).transpose())
+            .transpose()?;
+        let held = found.ok_or_else(|| {
+            CryptoError::Unusable(format!("no key with the fingerprint {fingerprint}"))
+        })?;
+        let verified_at = verified.then_some(now);
+        if held.info.verification.is_verified() == verified {
+            return Ok(());
+        }
+        storage
+            .set_key_verified(held.info.id, verified_at)?
+            .ok_or(Error::KeyNotFound(held.info.id))?;
+        announce_keys(&storage)
+    }
+
+    /// What the account's own `Autocrypt` header says about mutual
+    /// encryption.
+    pub(super) fn autocrypt_preference(
+        &self,
+        account: AccountId,
+    ) -> Result<AutocryptPreference, Error> {
+        let storage = self.shared.lock()?;
+        if storage.account(account)?.is_none() {
+            return Err(Error::AccountNotFound(account));
+        }
+        Ok(if storage.autocrypt_prefer_encrypt(account)? {
+            AutocryptPreference::Mutual
+        } else {
+            AutocryptPreference::NoPreference
+        })
+    }
+
+    pub(super) fn set_autocrypt_preference(
+        &self,
+        account: AccountId,
+        preference: AutocryptPreference,
+    ) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        let mutual = preference == AutocryptPreference::Mutual;
+        if storage.set_autocrypt_prefer_encrypt(account, mutual)? {
+            Ok(())
+        } else {
+            Err(Error::AccountNotFound(account))
+        }
+    }
+
+    /// A new Setup Code for an Autocrypt Setup Message: 36 digits in nine
+    /// blocks of four, joined by dashes (Autocrypt Level 1, section 4.4).
+    pub(super) fn autocrypt_setup_code(&self) -> Result<String, Error> {
+        let mut code = String::with_capacity(44);
+        for block in 0..9 {
+            if block > 0 {
+                code.push('-');
+            }
+            for _ in 0..4 {
+                code.push(random_digit()?);
+            }
+        }
+        Ok(code)
+    }
+
+    pub(super) fn discover_keys(
+        &self,
+        _address: &EmailAddress,
+    ) -> Result<Vec<DiscoveredKey>, Error> {
+        Err(CryptoError::Unsupported("key discovery (WKD, keyserver)".into()).into())
+    }
+
+    pub(super) fn import_discovered_key(
+        &self,
+        _address: &EmailAddress,
+        _fingerprint: &str,
+    ) -> Result<(), Error> {
+        Err(CryptoError::Unsupported("importing a discovered key".into()).into())
+    }
+
+    pub(super) fn encryption_recommendation(
+        &self,
+        _account: AccountId,
+        _recipients: &[EmailAddress],
+        _reply_to: Option<MessageId>,
+    ) -> Result<EncryptionRecommendation, Error> {
+        Err(CryptoError::Unsupported("the Autocrypt encryption recommendation".into()).into())
+    }
+
+    pub(super) fn send_autocrypt_setup_message(
+        &self,
+        _account: AccountId,
+        _setup_code: &str,
+    ) -> Result<(), Error> {
+        Err(CryptoError::Unsupported("creating an Autocrypt Setup Message".into()).into())
+    }
+
+    pub(super) fn import_autocrypt_setup_message(
+        &self,
+        _message: MessageId,
+        _setup_code: &str,
+    ) -> Result<(), Error> {
+        Err(CryptoError::Unsupported("importing an Autocrypt Setup Message".into()).into())
     }
 
     pub(super) fn export_key(&self, id: KeyId) -> Result<String, Error> {
@@ -268,6 +383,22 @@ impl Engine {
     }
 }
 
+/// One decimal digit, uniformly: bytes of 250 and above are discarded so
+/// that no digit is likelier than another.
+fn random_digit() -> Result<char, Error> {
+    loop {
+        let mut byte = [0u8; 1];
+        getrandom::fill(&mut byte)
+            .map_err(|error| CryptoError::Failed(format!("no random numbers: {error}")))?;
+        let [value] = byte;
+        if value < 250 {
+            let digit = u32::from(value % 10);
+            return char::from_digit(digit, 10)
+                .ok_or_else(|| CryptoError::Failed("a digit out of range".into()).into());
+        }
+    }
+}
+
 pub(super) fn announce_keys(storage: &Locked<'_>) -> Result<(), Error> {
     storage.publish(Event::KeysChanged(storage.keys()?));
     Ok(())
@@ -313,7 +444,25 @@ fn attach_certificate(
     Ok(())
 }
 
+/// Keeps a key. One the person imported or generated is verified from the
+/// start: they chose it. One the engine learned by itself is not.
 fn store_key(shared: &Shared, new: NewKey, secret: Option<String>) -> Result<(), Error> {
+    let chosen = matches!(new.origin, KeyOrigin::Imported | KeyOrigin::Generated)
+        .then(|| (new.scheme, new.fingerprint.clone()));
+    put_key_and_secret(shared, new, secret)?;
+    if let Some((scheme, fingerprint)) = chosen {
+        let now = shared.clock.now();
+        let mut storage = shared.lock()?;
+        if let Some(held) = storage.key_by_fingerprint(scheme, &fingerprint)?
+            && !held.info.verification.is_verified()
+        {
+            storage.set_key_verified(held.info.id, Some(now))?;
+        }
+    }
+    Ok(())
+}
+
+fn put_key_and_secret(shared: &Shared, new: NewKey, secret: Option<String>) -> Result<(), Error> {
     let mut storage = shared.lock()?;
     let previous = storage.key_by_fingerprint(new.scheme, &new.fingerprint)?;
     if let Some(previous) = &previous
@@ -425,8 +574,13 @@ pub(super) fn render_outgoing(
     let pgp = shared
         .lock()?
         .keys_for_address(from, Some(CryptoScheme::OpenPgp))?;
+    let prefer_encrypt = shared.lock()?.autocrypt_prefer_encrypt(account)?;
     let autocrypt = own_key(&pgp, account, now)
-        .map(|key| shared.crypto.autocrypt_header(from, &key.public, false))
+        .map(|key| {
+            shared
+                .crypto
+                .autocrypt_header(from, &key.public, prefer_encrypt)
+        })
         .transpose();
     // A key may be signing-only, in which case it cannot advertise Autocrypt.
     let autocrypt = match autocrypt {
@@ -572,6 +726,16 @@ fn require_secret(shared: &Shared, info: &KeyInfo) -> Result<String, Error> {
     .into())
 }
 
+fn has_expired(key: &KeyInfo, now: i64) -> bool {
+    key.expires.is_some_and(|expires| expires <= now)
+}
+
+fn expired_key(address: &str) -> CryptoError {
+    CryptoError::Unusable(format!(
+        "the key held for {address} has expired, so mail cannot be encrypted to it"
+    ))
+}
+
 fn active(key: &KeyInfo, now: i64) -> bool {
     key.created <= now && key.expires.is_none_or(|expires| expires > now)
 }
@@ -594,12 +758,15 @@ fn recipient_key(
     scheme: CryptoScheme,
     now: i64,
 ) -> Result<Option<HeldKey>, Error> {
-    let imported = storage
+    let held: Vec<HeldKey> = storage
         .keys_for_address(address, Some(scheme))?
         .into_iter()
-        .filter(|key| {
-            key.info.origin != KeyOrigin::Autocrypt && !key.info.pending && active(&key.info, now)
-        })
+        .filter(|key| key.info.origin != KeyOrigin::Autocrypt && !key.info.pending)
+        .collect();
+    let expired = held.iter().any(|key| has_expired(&key.info, now));
+    let imported = held
+        .into_iter()
+        .filter(|key| active(&key.info, now))
         .max_by_key(|key| {
             (
                 key.info.origin != KeyOrigin::Signature,
@@ -608,7 +775,10 @@ fn recipient_key(
             )
         });
     if imported.is_some() || scheme != CryptoScheme::OpenPgp {
-        return Ok(imported);
+        return match imported {
+            None if expired => Err(expired_key(address).into()),
+            imported => Ok(imported),
+        };
     }
     let Some(peer) = storage.autocrypt_peer(account, address)? else {
         return Ok(None);
@@ -619,7 +789,11 @@ fn recipient_key(
     else {
         return Ok(None);
     };
-    Ok(storage.key(id)?.filter(|key| active(&key.info, now)))
+    match storage.key(id)? {
+        Some(key) if active(&key.info, now) => Ok(Some(key)),
+        Some(key) if has_expired(&key.info, now) => Err(expired_key(address).into()),
+        _ => Ok(None),
+    }
 }
 
 /// Learns the sender's Autocrypt state from an already downloaded header block.
@@ -749,6 +923,8 @@ fn learn_peer(
         last_seen: date,
         autocrypt_timestamp: i64::MIN,
         prefer_encrypt: false,
+        gossip_key: None,
+        gossip_timestamp: 0,
     });
     let old = (peer.last_seen, peer.autocrypt_timestamp, peer.key);
     peer.last_seen = peer.last_seen.max(date);
@@ -837,7 +1013,7 @@ impl KeyLookup for Lookup<'_> {
                 .keys_for_address(address, Some(scheme))
                 .map_err(lookup_error)?
                 .into_iter()
-                .filter(|key| key.info.origin != KeyOrigin::Autocrypt && !key.info.pending)
+                .filter(|key| !key.info.pending)
                 .collect(),
             KeyQuery::Fingerprint(fingerprint) => storage
                 .key_by_fingerprint(scheme, fingerprint)
@@ -853,6 +1029,16 @@ impl KeyLookup for Lookup<'_> {
                 secret: None,
             })
             .collect())
+    }
+
+    fn verified(&self, scheme: CryptoScheme, fingerprint: &str) -> Result<bool, CryptoError> {
+        Ok(self
+            .shared
+            .lock()
+            .map_err(lookup_error)?
+            .key_by_fingerprint(scheme, fingerprint)
+            .map_err(lookup_error)?
+            .is_some_and(|key| key.info.verification.is_verified()))
     }
 
     fn trust(&self) -> Result<CertificateTrust, CryptoError> {

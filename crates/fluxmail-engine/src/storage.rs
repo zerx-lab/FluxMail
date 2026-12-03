@@ -434,6 +434,16 @@ pub trait Storage: Send {
         text: &MessageText,
     ) -> Result<Option<MessageSummary>, StorageError>;
 
+    /// Keeps the subject a decrypted message carries inside, in place of the
+    /// one it arrived with (see RFC 9788), and returns the updated message;
+    /// `Ok(None)` when there is no such message or its subject already is
+    /// `subject`.
+    fn set_message_subject(
+        &mut self,
+        id: MessageId,
+        subject: &str,
+    ) -> Result<Option<MessageSummary>, StorageError>;
+
     /// How much of the message's body is stored; `Ok(None)` when there is
     /// no such message.
     fn body_state(&self, id: MessageId) -> Result<Option<BodyState>, StorageError>;
@@ -757,6 +767,28 @@ pub trait Storage: Send {
     /// Stores the peer's state, replacing the earlier one for its account
     /// and address. The account (and the key, when given) must exist.
     fn put_autocrypt_peer(&mut self, peer: &AutocryptPeer) -> Result<(), StorageError>;
+
+    /// Records when the person verified the key (`Some`) or that they did
+    /// not (`None`), and returns the key; `Ok(None)` when there is none with
+    /// `id`. [`put_key`](Storage::put_key) and
+    /// [`replace_key`](Storage::replace_key) keep the verdict.
+    fn set_key_verified(
+        &mut self,
+        id: KeyId,
+        verified_at: Option<i64>,
+    ) -> Result<Option<HeldKey>, StorageError>;
+
+    /// Whether the account's own `Autocrypt` header asks for mutual
+    /// encryption (`prefer-encrypt=mutual`); `false` for an unknown account.
+    fn autocrypt_prefer_encrypt(&self, account: AccountId) -> Result<bool, StorageError>;
+
+    /// Keeps whether the account's `Autocrypt` header asks for mutual
+    /// encryption; `Ok(false)` when there is no such account.
+    fn set_autocrypt_prefer_encrypt(
+        &mut self,
+        account: AccountId,
+        prefer_encrypt: bool,
+    ) -> Result<bool, StorageError>;
 
     // Network
 
@@ -1453,6 +1485,11 @@ pub struct AutocryptPeer {
     pub autocrypt_timestamp: i64,
     /// The peer asked for mutual encryption (`prefer-encrypt=mutual`).
     pub prefer_encrypt: bool,
+    /// The key a third party's `Autocrypt-Gossip` header gave for the peer,
+    /// once stored (Autocrypt Level 1, section 2.3).
+    pub gossip_key: Option<KeyId>,
+    /// The date of the newest message whose gossip header carried the key.
+    pub gossip_timestamp: i64,
 }
 
 /// Why a [`Storage`] call failed.

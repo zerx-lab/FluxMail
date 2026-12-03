@@ -1,14 +1,15 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Account, AccountId, AccountSync, AclEntry, AclRights, Bytes, CertificateInfo, DkimKeyConfig,
-    DkimKeySource, Directory, DirectoryEntry, DirectoryId, Draft, EmailAddress, Endpoint, Failure,
-    FlagChange, Identity, IdentityFields, IdentityId, JunkFilter, KeyGeneration, KeyId, KeyImport,
-    KeyInfo, Mailbox, MailboxId, MessageAuthentication, MessageBody, MessageFormat, MessageId,
-    MessageScope, MessageSource, MessageSummary, NetworkSettings, NewAccount, NewDirectory,
-    NewProxy, NewProxyRoute, OAuthProvider, OperationId, OutboxId, OutboxItem, PartId,
-    PendingOperation, ProxyMode, Quota, ReceiptPolicy, Report, RevocationPolicy, Rule, RuleSet,
-    Search, SearchResult, SecretKeyExport, SenderLogo, ServerProtocol, ServerSettings, SieveScript,
+    Account, AccountId, AccountSync, AclEntry, AclRights, AutocryptPreference, Bytes,
+    CertificateInfo, Directory, DirectoryEntry, DirectoryId, DiscoveredKey, DkimKeyConfig,
+    DkimKeySource, Draft, EmailAddress, EncryptionRecommendation, Endpoint, Failure, FlagChange,
+    Identity, IdentityFields, IdentityId, JunkFilter, KeyGeneration, KeyId, KeyImport, KeyInfo,
+    Mailbox, MailboxId, MessageAuthentication, MessageBody, MessageFormat, MessageId, MessageScope,
+    MessageSource, MessageSummary, NetworkSettings, NewAccount, NewDirectory, NewProxy,
+    NewProxyRoute, OAuthProvider, OperationId, OutboxId, OutboxItem, PartId, PendingOperation,
+    ProxyMode, Quota, ReceiptPolicy, Report, RevocationPolicy, Rule, RuleSet, Search,
+    SearchResult, SecretKeyExport, SenderLogo, ServerProtocol, ServerSettings, SieveScript,
     SmimeTrust, SubmissionCapabilities, SyncState, ThreadId, ThreadSummary, UnsubscribeMethod,
     Vacation,
 };
@@ -172,6 +173,29 @@ pub enum Query {
     /// People whose name or address contains `query`, from every directory
     /// that answers. Empty when none is configured or none finds anyone.
     DirectorySearch { query: String },
+    /// OpenPGP keys published for an address: Web Key Directory (the
+    /// advanced, then the direct method), then the keys.openpgp.org
+    /// keyserver. Reads the network; nothing is imported. Only keys with a
+    /// user id for the address are found.
+    DiscoverKeys { address: EmailAddress },
+    /// What an account tells correspondents about encrypting to it.
+    AutocryptPreference { account: AccountId },
+    /// Whether a message from `account` to `recipients` should be
+    /// encrypted, by Autocrypt's recommendation algorithm: from what the
+    /// account learned of each recipient's key and how fresh it is, and
+    /// from the account's own preference. `reply_to` is the message being
+    /// answered: an answer to an encrypted message is encrypted by default.
+    EncryptionRecommendation {
+        account: AccountId,
+        recipients: Vec<EmailAddress>,
+        #[serde(default)]
+        reply_to: Option<MessageId>,
+    },
+    /// A fresh Autocrypt Setup Code: 36 digits in nine blocks of four, made
+    /// from the system's random numbers. Show it to the person before
+    /// [`Command::SendAutocryptSetupMessage`] uses it; the engine does not
+    /// keep it.
+    AutocryptSetupCode,
 }
 
 /// The answer to a [`Query`].
@@ -216,6 +240,10 @@ pub enum Response {
     SmimeTrust(SmimeTrust),
     Directories(Vec<Directory>),
     DirectorySearch(Vec<DirectoryEntry>),
+    DiscoveredKeys(Vec<DiscoveredKey>),
+    AutocryptPreference(AutocryptPreference),
+    EncryptionRecommendation(EncryptionRecommendation),
+    AutocryptSetupCode(String),
 }
 
 /// A change request. Accepting it returns nothing; its effect arrives as
@@ -695,6 +723,48 @@ pub enum Command {
     DiscoverCertificate {
         address: String,
     },
+    /// Imports the key a lookup found for `address` ([`Query::DiscoverKeys`]
+    /// lists them): looks the address up again and keeps the key with
+    /// `fingerprint`, as an unverified correspondent's key. Answered with
+    /// [`Event::KeysChanged`]. Refused when the lookup no longer finds it.
+    ImportDiscoveredKey {
+        address: EmailAddress,
+        fingerprint: String,
+    },
+    /// Records that the person confirmed (or no longer confirms) that the
+    /// key with `fingerprint` belongs to the owner its addresses name.
+    /// Messages signed by a verified key read [`SignatureStatus::Valid`]
+    /// (crate::SignatureStatus); by a key the engine learned by itself and
+    /// the person never verified, [`SignatureStatus::Unverified`]
+    /// (crate::SignatureStatus). Answered with [`Event::KeysChanged`].
+    SetKeyVerified {
+        fingerprint: String,
+        verified: bool,
+    },
+    /// Sets the `prefer-encrypt` attribute the account's `Autocrypt` header
+    /// carries.
+    SetAutocryptPreference {
+        account: AccountId,
+        preference: AutocryptPreference,
+    },
+    /// Makes an Autocrypt Setup Message (Autocrypt Level 1) of the account's
+    /// OpenPGP secret key, encrypted with `setup_code` (from
+    /// [`Query::AutocryptSetupCode`]), and sends it to the account's own
+    /// address through the outbox. Another device imports it with
+    /// [`Command::ImportAutocryptSetupMessage`]. Needs the key unlocked when
+    /// protected.
+    SendAutocryptSetupMessage {
+        account: AccountId,
+        setup_code: String,
+    },
+    /// Opens the Autocrypt Setup Message `message` with `setup_code` and
+    /// keeps the secret key it carries for the message's account. Answered
+    /// with [`Event::KeysChanged`]. A wrong code is
+    /// [`FailureKind::InvalidInput`](crate::FailureKind).
+    ImportAutocryptSetupMessage {
+        message: MessageId,
+        setup_code: String,
+    },
 }
 
 /// A change to the engine's state, in the order the engine applied it.
@@ -860,11 +930,11 @@ mod tests {
         DmarcPolicy, DmarcResult, Endpoint, FailureKind, GmailSettings, GraphSettings,
         ImapSettings, JmapSettings, KeyAlgorithm, KeyOrigin, MailboxRole, MarkCertificate,
         MatchKind, MessageFlags, MessageSecurity, NewAttachment, OperationKind, OutboxKind,
-        OutboxState, Pop3Retention, Pop3Settings, Protection, QuotaResource, ReceiptDisposition,
-        ReceiptKind, RemoteSearch, Report, ReportKind, ReportRecipient, ReportedAuthentication,
-        ReportedDkim, RuleAction, RuleCondition, RuleHost, SearchCriteria, SearchScope,
-        SearchSnippet, SecretKeyFormat, Security, Signature, SignatureStatus, SpfReport,
-        SpfVerdict, TextMatch, Unsubscribe,
+        OutboxState, Pop3Retention, Pop3Settings, ProtectedHeaders, Protection, QuotaResource,
+        ReceiptDisposition, ReceiptKind, RemoteSearch, Report, ReportKind, ReportRecipient,
+        ReportedAuthentication, ReportedDkim, RuleAction, RuleCondition, RuleHost, SearchCriteria,
+        SearchScope, SearchSnippet, SecretKeyFormat, Security, Signature, SignatureStatus,
+        SpfReport, SpfVerdict, TextMatch, Unsubscribe,
     };
     use serde::de::DeserializeOwned;
 
@@ -1148,6 +1218,7 @@ mod tests {
             origin: KeyOrigin::Imported,
             protected: true,
             pending: true,
+            verification: crate::KeyVerification::Verified { at: 1_700_000_100 },
         }
     }
 
@@ -1264,6 +1335,16 @@ mod tests {
             passphrase: "backup".to_owned(),
         });
         round_trip(&Query::CertificateRequest { id: KeyId::new(1) });
+        round_trip(&Query::DiscoverKeys {
+            address: EmailAddress::parse("bob@example.org").unwrap(),
+        });
+        round_trip(&Query::AutocryptPreference { account });
+        round_trip(&Query::EncryptionRecommendation {
+            account,
+            recipients: vec![EmailAddress::parse("bob@example.org").unwrap()],
+            reply_to: Some(id),
+        });
+        round_trip(&Query::AutocryptSetupCode);
         round_trip(&Query::SieveScripts { account });
         round_trip(&Query::Rules { account });
         round_trip(&Query::Vacation { account });
@@ -1406,6 +1487,18 @@ mod tests {
                 }],
                 original_envelope_id: None,
             })),
+            protected_headers: Some(Box::new(ProtectedHeaders {
+                encrypted: true,
+                subject: Some("Plans".to_owned()),
+                from: Some(person("bob@example.org")),
+                to: vec![person("ada@example.org")],
+                cc: Vec::new(),
+                reply_to: Vec::new(),
+                date: Some(1_700_000_000),
+                message_id: Some("m1@example.org".to_owned()),
+                in_reply_to: vec!["m0@example.org".to_owned()],
+                references: vec!["m0@example.org".to_owned()],
+            })),
         }));
         // A body stored or sent before reports existed has no `report`.
         let older = serde_json::json!({
@@ -1422,6 +1515,7 @@ mod tests {
         });
         let body: MessageBody = serde_json::from_value(older).unwrap();
         assert_eq!(body.report, None);
+        assert_eq!(body.protected_headers, None);
         assert!(
             !serde_json::to_string(&body).unwrap().contains("report"),
             "an absent report is not written"
@@ -1519,6 +1613,22 @@ mod tests {
         }));
         round_trip(&Response::CertificateRequest(
             "-----BEGIN CERTIFICATE REQUEST-----".to_owned(),
+        ));
+        round_trip(&Response::DiscoveredKeys(vec![DiscoveredKey {
+            fingerprint: "AB12".to_owned(),
+            addresses: vec!["bob@example.org".to_owned()],
+            names: vec!["Bob <bob@example.org>".to_owned()],
+            created: 1_700_000_000,
+            expires: None,
+            origin: KeyOrigin::Wkd,
+            held: false,
+        }]));
+        round_trip(&Response::AutocryptPreference(AutocryptPreference::Mutual));
+        round_trip(&Response::EncryptionRecommendation(
+            EncryptionRecommendation::Discourage,
+        ));
+        round_trip(&Response::AutocryptSetupCode(
+            "1234-5678-9012-3456-7890-1234-5678-9012-3456".to_owned(),
         ));
         round_trip(&Response::SieveScripts(vec![SieveScript {
             name: "main".to_owned(),
@@ -1801,6 +1911,26 @@ mod tests {
             Command::SetReceiptPolicy {
                 account,
                 policy: ReceiptPolicy::Never,
+            },
+            Command::ImportDiscoveredKey {
+                address: EmailAddress::parse("bob@example.org").unwrap(),
+                fingerprint: "AB12".to_owned(),
+            },
+            Command::SetKeyVerified {
+                fingerprint: "AB12".to_owned(),
+                verified: true,
+            },
+            Command::SetAutocryptPreference {
+                account,
+                preference: AutocryptPreference::Mutual,
+            },
+            Command::SendAutocryptSetupMessage {
+                account,
+                setup_code: "1234-5678-9012-3456-7890-1234-5678-9012-3456".to_owned(),
+            },
+            Command::ImportAutocryptSetupMessage {
+                message: id,
+                setup_code: "1234-5678-9012-3456-7890-1234-5678-9012-3456".to_owned(),
             },
         ];
         for command in &commands {

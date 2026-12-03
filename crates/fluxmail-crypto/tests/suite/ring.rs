@@ -69,6 +69,8 @@ pub struct Ring {
     /// What the host's fetcher answers by URL, and the URLs it was asked.
     served: HashMap<String, Vec<u8>>,
     requested: RefCell<Vec<String>>,
+    /// Fingerprints of held keys the person never verified.
+    unverified: Vec<String>,
 }
 
 impl Ring {
@@ -126,6 +128,12 @@ impl Ring {
         self.requested.borrow().clone()
     }
 
+    /// A held key the engine learned by itself and the person did not verify.
+    pub fn unverified(mut self, material: &KeyMaterial) -> Self {
+        self.unverified.push(material.fingerprint.clone());
+        self
+    }
+
     /// A key found by fingerprint only (it rode along with a message).
     pub fn known(mut self, material: &KeyMaterial) -> Self {
         self.known.push(Self::entry(material));
@@ -167,6 +175,10 @@ impl KeyLookup for Ring {
             .filter(|entry| entry.scheme == scheme)
             .map(|entry| entry.key.clone())
             .collect())
+    }
+
+    fn verified(&self, _: CryptoScheme, fingerprint: &str) -> Result<bool, CryptoError> {
+        Ok(!self.unverified.iter().any(|known| known == fingerprint))
     }
 
     fn trust(&self) -> Result<CertificateTrust, CryptoError> {
