@@ -1,21 +1,26 @@
 //! Gmail REST v1 sessions for the engine's object-store driver.
 
 mod batch;
+#[cfg(test)]
+mod fake;
 mod folders;
 mod http;
 mod message;
+mod rules;
 mod sync;
 #[cfg(test)]
 mod tests;
 mod upload;
+mod vacation;
 mod write;
 
 use fluxmail_engine::{
     BackfillPage, Credential, Delta, Envelope, IdleOutcome, Interrupt, Login, RemoteError,
-    RemoteErrorKind, RemoteFolder, RemoteItem, StoreConnector, StoreFeatures, StoreSession,
+    RemoteErrorKind, RemoteFolder, RemoteItem, ServerRule, StoreConnector, StoreFeatures,
+    StoreSession,
 };
 use fluxmail_net::Network;
-use fluxmail_proto::{MessageFlags, Quota, SearchCriteria};
+use fluxmail_proto::{MessageFlags, Quota, SearchCriteria, Vacation};
 use http::{Http, unsupported};
 use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
@@ -146,7 +151,11 @@ fn same_mailbox(left: &str, right: &str) -> bool {
 
 impl StoreSession for Session {
     fn features(&self) -> StoreFeatures {
-        StoreFeatures::default()
+        StoreFeatures {
+            rules: true,
+            vacation: true,
+            ..StoreFeatures::default()
+        }
     }
     fn folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError> {
         folders::folders(&self.0)
@@ -262,6 +271,18 @@ impl StoreSession for Session {
     }
     fn server_identities(&mut self) -> Result<Vec<fluxmail_engine::ServerIdentity>, RemoteError> {
         server_identities(&self.0)
+    }
+    fn rules(&mut self) -> Result<Vec<ServerRule>, RemoteError> {
+        rules::rules(&self.0)
+    }
+    fn set_rules(&mut self, rules: &[ServerRule]) -> Result<Vec<ServerRule>, RemoteError> {
+        rules::set_rules(&self.0, rules)
+    }
+    fn vacation(&mut self) -> Result<Vacation, RemoteError> {
+        vacation::vacation(&self.0)
+    }
+    fn set_vacation(&mut self, vacation: &Vacation) -> Result<(), RemoteError> {
+        vacation::set_vacation(&self.0, vacation)
     }
     fn search(
         &mut self,

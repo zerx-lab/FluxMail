@@ -141,7 +141,7 @@ fn a_sender_no_identity_covers_is_refused_before_anything_is_stored() {
 fn a_domain_wide_identity_covers_its_addresses() {
     let fake = Fake::start();
     let (_, sent) = ids(&fake);
-    fake.with(|model| model.identities.push(("i2".into(), "*@example.net".into())));
+    fake.with(|model| model.add_identity("i2", "*@example.net"));
     let mut session = connect(&fake);
     session
         .submit(
@@ -161,11 +161,7 @@ fn an_identity_added_later_is_found_when_the_known_ones_do_not_fit() {
     let mut session = connect(&fake);
     let late = envelope("late@example.net", &["bob@example.org"]);
     assert!(session.submit(RAW, &late, Some(&sent)).is_err());
-    fake.with(|model| {
-        model
-            .identities
-            .push(("i9".into(), "late@example.net".into()))
-    });
+    fake.with(|model| model.add_identity("i9", "late@example.net"));
     session.submit(RAW, &late, Some(&sent)).unwrap();
     assert_eq!(fake.with(|model| model.sent.len()), 1);
 }

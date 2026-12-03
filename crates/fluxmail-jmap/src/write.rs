@@ -400,7 +400,7 @@ impl JmapSession {
                 "the server does not offer delivery status notifications (no DSN extension)",
             ));
         }
-        let (identity, drafts) = self.sender(&envelope.from)?;
+        let (identity, drafts) = self.sender(&envelope.from, envelope.identity.as_deref())?;
         let Some(staging) = drafts.as_deref().or(sent_folder) else {
             return Err(protocol(
                 "the account has no drafts folder and no sent folder to stage the message in",
@@ -485,16 +485,29 @@ impl JmapSession {
         }
     }
 
-    /// The identity that sends as `from`, and the drafts mailbox.
-    fn sender(&mut self, from: &str) -> Result<(String, Option<String>), RemoteError> {
+    /// The identity that sends the message, and the drafts mailbox: the
+    /// server's identity `wanted` when there is one, else the one that sends
+    /// as `from`.
+    pub(crate) fn sender(
+        &mut self,
+        from: &str,
+        wanted: Option<&str>,
+    ) -> Result<(String, Option<String>), RemoteError> {
+        let pick = |identities: &[IdentityDoc]| match wanted {
+            Some(id) => identities
+                .iter()
+                .find(|identity| identity.id == id)
+                .map(|identity| identity.id.clone()),
+            None => pick_identity(identities, from),
+        };
         if let Some(context) = &self.submit
-            && let Some(id) = pick_identity(&context.identities, from)
+            && let Some(id) = pick(&context.identities)
         {
             return Ok((id, context.drafts.clone()));
         }
         // Unknown, or a new identity since the last look: ask the server.
         let context = self.load_submit_context()?;
-        let found = pick_identity(&context.identities, from).map(|id| (id, context.drafts.clone()));
+        let found = pick(&context.identities).map(|id| (id, context.drafts.clone()));
         let known: Vec<&str> = context
             .identities
             .iter()
@@ -503,9 +516,10 @@ impl JmapSession {
         let known = known.join(", ");
         self.submit = Some(context);
         found.ok_or_else(|| {
-            protocol(format!(
-                "no identity of the account sends as {from} (it has: {known})"
-            ))
+            protocol(match wanted {
+                Some(id) => format!("the account has no identity {id} (it has: {known})"),
+                None => format!("no identity of the account sends as {from} (it has: {known})"),
+            })
         })
     }
 
@@ -664,10 +678,7 @@ mod tests {
     use super::*;
 
     fn identity(id: &str, email: &str) -> IdentityDoc {
-        IdentityDoc {
-            id: id.to_owned(),
-            email: email.to_owned(),
-        }
+        serde_json::from_value(json!({ "id": id, "email": email })).unwrap()
     }
 
     #[test]

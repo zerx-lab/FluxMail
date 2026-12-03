@@ -24,6 +24,8 @@ struct EnvelopeRow {
     #[serde(default)]
     require_tls: bool,
     #[serde(default)]
+    identity: Option<String>,
+    #[serde(default)]
     receipt_for: Option<MessageId>,
     #[serde(default)]
     phase: OutboxPhase,
@@ -63,6 +65,7 @@ fn envelope_text(
         from: envelope.from,
         recipients: envelope.recipients,
         require_tls: envelope.require_tls,
+        identity: envelope.identity,
         receipt_for,
         phase,
         dsn: envelope.dsn.map(|dsn| DsnRow {
@@ -93,6 +96,7 @@ impl EnvelopeRow {
             from: self.from,
             recipients: self.recipients,
             require_tls: self.require_tls,
+            identity: self.identity,
             dsn: self.dsn.map(|dsn| DsnRequest {
                 notify: match dsn.notify {
                     NotifyRow::Never => DsnNotify::Never,

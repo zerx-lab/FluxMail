@@ -66,7 +66,18 @@ pub(crate) fn failure(status: u16, body: &[u8], retry_after: Option<Duration>) -
         }
         _ => RemoteErrorKind::Protocol,
     };
-    let error = RemoteError::new(kind, format!("Gmail returned HTTP {status} {reason}"));
+    let message = error
+        .as_ref()
+        .and_then(|v| v.pointer("/error/message"))
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty());
+    let error = RemoteError::new(
+        kind,
+        match message {
+            Some(message) => format!("Gmail returned HTTP {status} {reason}: {message}"),
+            None => format!("Gmail returned HTTP {status} {reason}"),
+        },
+    );
     match retry_after {
         Some(wait) if kind == RemoteErrorKind::Unreachable => error.with_retry_after(wait),
         _ => error,
@@ -232,6 +243,14 @@ impl Http {
         body: &Value,
     ) -> Result<T, RemoteError> {
         Self::decode(self.request(Method::PATCH, path, Some(body))?)
+    }
+
+    pub(crate) fn put<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &Value,
+    ) -> Result<T, RemoteError> {
+        Self::decode(self.request(Method::PUT, path, Some(body))?)
     }
 
     pub(crate) fn post_empty(&self, path: &str, body: &Value) -> Result<(), RemoteError> {

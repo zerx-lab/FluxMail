@@ -715,7 +715,7 @@ fn quota_query_reports_the_inbox_root_and_unavailable_extension() {
         root: "whole-account".into(),
         resource: QuotaResource::Storage,
         used: 1024,
-        limit: 8192,
+        limit: Some(8192),
     }];
     fx.server.offer(|features| features.quota = true);
     fx.server.set_quotas(quotas.clone());

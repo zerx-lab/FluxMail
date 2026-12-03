@@ -5531,3 +5531,65 @@ fn shared_mailboxes_and_their_rights_are_recorded_and_forgotten() {
     assert_eq!(own.rights, None);
     assert!(!storage.set_mailbox_access(account.id, &[]).unwrap());
 }
+
+#[test]
+fn a_snippet_marks_the_match_and_escapes_the_rest_as_html() {
+    let mut c = corpus();
+    let (m1, m2, m5) = (c.m[0], c.m[1], c.m[4]);
+    c.storage
+        .set_message_text(
+            m5,
+            &MessageText {
+                text: "<script>alert(1)</script> pay the invoice & oblige".to_owned(),
+                preview: String::new(),
+                has_attachments: false,
+            },
+        )
+        .unwrap();
+    let snippets = |criteria: SearchCriteria, ids: &[MessageId]| {
+        c.storage.search_snippets(&criteria, ids).unwrap()
+    };
+
+    // The body, escaped: nothing of the message becomes markup but the mark.
+    assert_eq!(
+        snippets(text("invoice"), &[m5]),
+        [(
+            m5,
+            "&lt;script&gt;alert(1)&lt;/script&gt; pay the <mark>invoice</mark> &amp; oblige"
+                .to_owned()
+        )]
+    );
+    // The subject when that is where it matches; case as stored.
+    let [(id, excerpt)] = snippets(text("QUARTERLY"), &[m1]).try_into().unwrap();
+    assert_eq!(id, m1);
+    assert!(excerpt.contains("<mark>Quarterly</mark>"), "{excerpt}");
+    // A criterion for one field looks only there.
+    let [(_, excerpt)] = snippets(
+        SearchCriteria {
+            body: Some("revenue".to_owned()),
+            ..SearchCriteria::default()
+        },
+        &[m1],
+    )
+    .try_into()
+    .unwrap();
+    assert!(excerpt.contains("<mark>Revenue</mark>"), "{excerpt}");
+    // Characters FTS cares about in the text are plain text.
+    let [(_, excerpt)] = snippets(text("100% sure & "), &[m2]).try_into().unwrap();
+    assert!(excerpt.contains("<mark>"), "{excerpt}");
+    assert!(excerpt.contains("&amp;"), "{excerpt}");
+    assert!(!excerpt.contains(" & "), "{excerpt}");
+    // Chinese, with no word boundaries to mark by.
+    let m4 = c.m[3];
+    let [(_, excerpt)] = snippets(text("收入增长"), &[m4]).try_into().unwrap();
+    assert!(excerpt.contains("<mark>"), "{excerpt}");
+
+    // Only the ids asked for; none without a match.
+    assert!(snippets(text("invoice"), &[m1, m2]).is_empty());
+    assert_eq!(snippets(text("grace"), &[m1, m5, m2]).len(), 2);
+    assert!(snippets(text("invoice"), &[]).is_empty());
+    // Under three characters the trigram index cannot mark; no text, no mark.
+    assert!(snippets(text("in"), &[m5]).is_empty());
+    assert!(snippets(SearchCriteria::default(), &[m5]).is_empty());
+    assert!(snippets(text("   "), &[m5]).is_empty());
+}

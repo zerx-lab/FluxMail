@@ -7,7 +7,7 @@ use fluxmail_engine::RemoteError;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::api::{CORE, MAIL, QUOTA, SUBMISSION, protocol, unsupported};
+use crate::api::{CORE, MAIL, MDN, QUOTA, SUBMISSION, WEBSOCKET, protocol, unsupported};
 use crate::http::Http;
 
 /// The RFC 8620 §2 minimums, for a server that leaves a limit out.
@@ -53,6 +53,13 @@ pub(crate) struct Session {
     pub(crate) smtp_extensions: Option<Vec<String>>,
     /// The account has quotas (`urn:ietf:params:jmap:quota`).
     pub(crate) quota: bool,
+    /// The account sends and parses read receipts
+    /// (`urn:ietf:params:jmap:mdn`, RFC 9007).
+    pub(crate) mdn: bool,
+    /// The server's JMAP-over-WebSocket endpoint, when it pushes state
+    /// changes over it (`urn:ietf:params:jmap:websocket` with
+    /// `supportsPush`, RFC 8887).
+    pub(crate) web_socket_push: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -149,6 +156,18 @@ impl Session {
                 }),
             quota: account.account_capabilities.contains_key(QUOTA)
                 || doc.capabilities.contains_key(QUOTA),
+            mdn: account.account_capabilities.contains_key(MDN)
+                || doc.capabilities.contains_key(MDN),
+            web_socket_push: doc
+                .capabilities
+                .get(WEBSOCKET)
+                .filter(|capability| {
+                    capability.get("supportsPush").and_then(Value::as_bool) == Some(true)
+                })
+                .and_then(|capability| capability.get("url"))
+                .and_then(Value::as_str)
+                .filter(|url| !url.is_empty())
+                .map(str::to_owned),
             account_id,
             api_url: doc.api_url,
             download_url: doc.download_url,

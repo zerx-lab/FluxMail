@@ -6,7 +6,7 @@ use crate::{
     KeyGeneration, KeyId, KeyImport, KeyInfo, Mailbox, MailboxId, MessageAuthentication,
     MessageBody, MessageFormat, MessageId, MessageScope, MessageSource, MessageSummary,
     NetworkSettings, NewAccount, NewProxy, OAuthProvider, OperationId, OutboxId, OutboxItem,
-    PartId, PendingOperation, Quota, Search, SearchResult, SecretKeyExport, SenderLogo,
+    PartId, PendingOperation, Quota, Report, Search, SearchResult, SecretKeyExport, SenderLogo,
     ServerProtocol, ServerSettings, SieveScript, SyncState, ThreadId, ThreadSummary,
     UnsubscribeMethod,
 };
@@ -122,6 +122,12 @@ pub enum Query {
     SieveScripts { account: AccountId },
     /// The account's quotas, read from its server.
     Quota { account: AccountId },
+    /// What the read receipt (MDN, RFC 8098) a message carries says, parsed
+    /// by the account's server (JMAP, RFC 9007) as a [`Report`] of kind
+    /// [`ReportKind::Receipt`](crate::ReportKind::Receipt); `None` when the
+    /// message is not a receipt. Refused (unsupported) where the server
+    /// cannot parse receipts.
+    ReceiptReport { message: MessageId },
 }
 
 /// The answer to a [`Query`].
@@ -155,6 +161,7 @@ pub enum Response {
     CertificateRequest(String),
     SieveScripts(Vec<SieveScript>),
     Quota(Vec<Quota>),
+    ReceiptReport(Option<Report>),
 }
 
 /// A change request. Accepting it returns nothing; its effect arrives as
@@ -569,8 +576,8 @@ mod tests {
         NewAttachment, OperationKind, OutboxKind, OutboxState, Pop3Retention, Pop3Settings,
         Protection, QuotaResource, ReceiptDisposition, ReceiptKind, RemoteSearch, Report,
         ReportKind, ReportRecipient, ReportedAuthentication, ReportedDkim, SearchCriteria,
-        SearchScope, SecretKeyFormat, Security, Signature, SignatureStatus, SpfReport, SpfVerdict,
-        Unsubscribe,
+        SearchScope, SearchSnippet, SecretKeyFormat, Security, Signature, SignatureStatus,
+        SpfReport, SpfVerdict, Unsubscribe,
     };
     use serde::de::DeserializeOwned;
 
@@ -919,6 +926,7 @@ mod tests {
         round_trip(&Query::CertificateRequest { id: KeyId::new(1) });
         round_trip(&Query::SieveScripts { account });
         round_trip(&Query::Quota { account });
+        round_trip(&Query::ReceiptReport { message: id });
 
         round_trip(&Response::Accounts(vec![stored_account()]));
         round_trip(&Response::ServerSettings(vec![settings()]));
@@ -1072,10 +1080,15 @@ mod tests {
         round_trip(&Response::Search(SearchResult {
             messages: vec![summary()],
             remote: RemoteSearch::Failed(Failure::new(FailureKind::Unavailable, "offline")),
+            snippets: vec![SearchSnippet {
+                message: id,
+                text: "the <mark>invoice</mark> is due".to_owned(),
+            }],
         }));
         round_trip(&Response::Search(SearchResult {
             messages: Vec::new(),
             remote: RemoteSearch::NotRequested,
+            snippets: Vec::new(),
         }));
         round_trip(&Response::SyncStates(vec![AccountSync {
             account,
@@ -1128,12 +1141,40 @@ mod tests {
             active: true,
             content: "keep;".to_owned(),
         }]));
-        round_trip(&Response::Quota(vec![Quota {
-            root: String::new(),
-            resource: QuotaResource::Storage,
-            used: 1,
-            limit: 2,
-        }]));
+        round_trip(&Response::Quota(vec![
+            Quota {
+                root: String::new(),
+                resource: QuotaResource::Storage,
+                used: 1,
+                limit: Some(2),
+            },
+            Quota {
+                root: "q2".to_owned(),
+                resource: QuotaResource::Messages,
+                used: 3,
+                limit: None,
+            },
+        ]));
+        round_trip(&Response::ReceiptReport(Some(Report {
+            kind: ReportKind::Receipt,
+            reporter: Some("FluxMail".to_owned()),
+            original_message_id: Some("199509192301.23456@example.org".to_owned()),
+            recipients: vec![ReportRecipient {
+                address: "john@example.com".to_owned(),
+                original_recipient: None,
+                action: None,
+                status: None,
+                diagnostic: None,
+                remote_server: None,
+                retry_until: None,
+                disposition: Some(ReceiptDisposition {
+                    kind: ReceiptKind::Displayed,
+                    automatic: false,
+                    modifiers: Vec::new(),
+                }),
+            }],
+        })));
+        round_trip(&Response::ReceiptReport(None));
     }
 
     #[test]

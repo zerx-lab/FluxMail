@@ -4,11 +4,16 @@ mod blobs;
 mod connect;
 mod delta;
 mod fake;
+mod folders;
+mod identities;
 mod listing;
 mod mutate;
 mod push;
+mod receipts;
 mod server;
+mod snippets;
 mod submit;
+mod web_socket;
 
 use fluxmail_engine::{Credential, Login, RemoteError, StoreConnector, StoreSession};
 

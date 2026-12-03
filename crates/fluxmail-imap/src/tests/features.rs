@@ -1000,9 +1000,12 @@ mod account {
             let quotas = session.quota("INBOX").unwrap();
             assert_eq!(quotas.len(), 2);
             assert_eq!(quotas[0].resource, QuotaResource::Storage);
-            assert_eq!((quotas[0].used, quotas[0].limit), (10 * 1024, 512 * 1024));
+            assert_eq!(
+                (quotas[0].used, quotas[0].limit),
+                (10 * 1024, Some(512 * 1024))
+            );
             assert_eq!(quotas[1].resource, QuotaResource::Messages);
-            assert_eq!((quotas[1].used, quotas[1].limit), (3, 100));
+            assert_eq!((quotas[1].used, quotas[1].limit), (3, Some(100)));
         });
     }
 
@@ -1637,14 +1640,19 @@ mod quotas {
             assert_eq!(
                 quotas,
                 [
-                    (String::new(), QuotaResource::Storage, 10 * 1024, 512 * 1024),
-                    (String::new(), QuotaResource::Messages, 3, 100),
-                    ("user".to_owned(), QuotaResource::Mailboxes, 2, 10),
+                    (
+                        String::new(),
+                        QuotaResource::Storage,
+                        10 * 1024,
+                        Some(512 * 1024)
+                    ),
+                    (String::new(), QuotaResource::Messages, 3, Some(100)),
+                    ("user".to_owned(), QuotaResource::Mailboxes, 2, Some(10)),
                     (
                         "user".to_owned(),
                         QuotaResource::AnnotationStorage,
                         4 * 1024,
-                        8 * 1024
+                        Some(8 * 1024)
                     ),
                 ]
             );
@@ -1670,7 +1678,7 @@ mod quotas {
             assert_eq!(quotas[0].root, "user");
             assert_eq!(quotas[1].root, "");
             assert_eq!(quotas[1].resource, QuotaResource::Messages);
-            assert_eq!((quotas[1].used, quotas[1].limit), (5, 50));
+            assert_eq!((quotas[1].used, quotas[1].limit), (5, Some(50)));
         });
     }
 

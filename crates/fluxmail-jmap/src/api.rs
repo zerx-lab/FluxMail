@@ -17,6 +17,10 @@ pub(crate) const MAIL: &str = "urn:ietf:params:jmap:mail";
 pub(crate) const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 /// Quotas (RFC 9425).
 pub(crate) const QUOTA: &str = "urn:ietf:params:jmap:quota";
+/// Message disposition notifications, or read receipts (RFC 9007).
+pub(crate) const MDN: &str = "urn:ietf:params:jmap:mdn";
+/// JMAP over WebSocket (RFC 8887).
+pub(crate) const WEBSOCKET: &str = "urn:ietf:params:jmap:websocket";
 
 /// A server answer the engine cannot make sense of, or a refused command.
 pub(crate) fn protocol(message: impl Into<String>) -> RemoteError {
@@ -75,6 +79,7 @@ pub(crate) struct Batch {
     calls: Vec<Value>,
     submission: bool,
     quota: bool,
+    mdn: bool,
 }
 
 impl Batch {
@@ -96,9 +101,11 @@ impl Batch {
             _ => Map::new(),
         };
         args.insert("accountId".to_owned(), Value::String(account.to_owned()));
-        self.submission |=
-            method.starts_with("Identity/") || method.starts_with("EmailSubmission/");
+        self.submission |= method.starts_with("Identity/") || method.starts_with("EmailSubmission/")
+            // The identity an MDN is sent as is a submission object.
+            || method == "MDN/send";
         self.quota |= method.starts_with("Quota/");
+        self.mdn |= method.starts_with("MDN/");
         self.calls.push(Value::Array(vec![
             Value::String(method.to_owned()),
             Value::Object(args),
@@ -115,6 +122,9 @@ impl Batch {
         }
         if self.quota {
             using.push(QUOTA);
+        }
+        if self.mdn {
+            using.push(MDN);
         }
         serde_json::to_vec(&json!({ "using": using, "methodCalls": self.calls }))
             .map_err(|error| protocol(format!("cannot encode the JMAP request: {error}")))

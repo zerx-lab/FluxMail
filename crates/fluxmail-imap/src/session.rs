@@ -1630,7 +1630,7 @@ impl QuotaAnswers {
                             root: root.clone(),
                             resource,
                             used: used.saturating_mul(unit),
-                            limit: limit.saturating_mul(unit),
+                            limit: Some(limit.saturating_mul(unit)),
                         });
                     }
                     if !self.reported.contains(&root) {

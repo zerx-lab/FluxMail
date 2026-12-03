@@ -353,17 +353,23 @@ impl Receipt {
     }
 }
 
+/// The note for the reader of a read receipt for the message `subject`,
+/// displayed by `address`.
+pub(crate) fn receipt_note(subject: &str, address: &str) -> String {
+    format!(
+        "The message \"{}\" that you sent to {address} was displayed on the recipient's screen.\r\n\
+         This is no guarantee that the message has been read or understood.\r\n",
+        line(subject),
+    )
+}
+
 /// The receipt as an MDN message: `multipart/report` with a note for the
 /// reader and a `message/disposition-notification` that says the message was
 /// displayed after the reader chose to send it (`manual-action`,
 /// `MDN-sent-manually`). The original message is not returned.
 pub fn receipt(mdn: &Receipt) -> Vec<u8> {
     let subject = line(&mdn.subject);
-    let note = format!(
-        "The message \"{subject}\" that you sent to {} was displayed on the recipient's screen.\r\n\
-         This is no guarantee that the message has been read or understood.\r\n",
-        bare(&mdn.from.address),
-    );
+    let note = receipt_note(&mdn.subject, &bare(&mdn.from.address));
     // RFC 8098 asks for 7-bit fields: what is not ASCII stays out.
     let mut fields = String::new();
     if let Some(agent) = &mdn.reporting_ua {

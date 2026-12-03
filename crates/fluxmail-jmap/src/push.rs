@@ -1,5 +1,7 @@
-//! Push: the EventSource stream of RFC 8620 §7.3.
+//! Push: the WebSocket of RFC 8887 when the session offers one (see
+//! [`web_socket`]), else the EventSource stream of RFC 8620 §7.3.
 //!
+//! EventSource:
 //! A reader thread owns the stream and turns its `state` events into
 //! [`Frame`]s on a channel. [`JmapSession::wait_push`] waits on the channel,
 //! so a wait honors its timeout without a clock and ends at once when the
@@ -22,6 +24,7 @@ use crate::api::unsupported;
 use crate::client::JmapSession;
 use crate::http::{Http, interrupted};
 use crate::session::{Session, expand};
+use crate::web_socket;
 
 /// How often the server is asked to send a keep-alive `ping` event, in
 /// seconds. Servers may raise it (Stalwart never goes below 30).
@@ -50,12 +53,25 @@ pub(crate) struct Push {
 }
 
 impl Push {
-    /// Opens the stream and starts its reader.
+    pub(crate) fn new(events: Receiver<Frame>, heard: Arc<AtomicBool>) -> Self {
+        Self { events, heard }
+    }
+
+    /// Opens the push connection: the WebSocket when the server offers one,
+    /// else (or when it cannot be opened) the EventSource stream.
     fn open(http: &Http, session: &Session) -> Result<Self, RemoteError> {
-        let template = session
-            .event_source_url
-            .as_deref()
-            .ok_or_else(|| unsupported("the server offers no push (no eventSourceUrl)"))?;
+        if let Some(url) = &session.web_socket_push {
+            match web_socket::open(http, url, &session.account_id) {
+                Ok(push) => return Ok(push),
+                Err(error) if session.event_source_url.is_some() && !http.interrupted() => {
+                    log::warn!("the JMAP WebSocket push failed, using EventSource: {error}");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let template = session.event_source_url.as_deref().ok_or_else(|| {
+            unsupported("the server offers no push (no WebSocket and no eventSourceUrl)")
+        })?;
         let url = expand(
             template,
             &[
@@ -85,8 +101,10 @@ impl Push {
 impl JmapSession {
     /// Waits for news of the account for at most `timeout`.
     pub(crate) fn wait_push(&mut self, timeout: Duration) -> Result<IdleOutcome, RemoteError> {
-        if self.session.event_source_url.is_none() {
-            return Err(unsupported("the server offers no push (no eventSourceUrl)"));
+        if self.session.event_source_url.is_none() && self.session.web_socket_push.is_none() {
+            return Err(unsupported(
+                "the server offers no push (no WebSocket and no eventSourceUrl)",
+            ));
         }
         if self.http.interrupted() {
             return Err(interrupted());

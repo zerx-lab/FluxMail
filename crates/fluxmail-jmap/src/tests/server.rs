@@ -43,6 +43,12 @@ pub(super) enum Response {
     /// `200` with the headers of an event stream; the closure writes the
     /// body for as long as it likes, and the connection closes after it.
     Stream(Box<dyn FnOnce(&mut TcpStream) + Send>),
+    /// `101 Switching Protocols` with the headers of a WebSocket handshake
+    /// answer; the closure owns the connection from then on.
+    Upgrade {
+        headers: Vec<(String, String)>,
+        then: Box<dyn FnOnce(TcpStream) + Send>,
+    },
 }
 
 impl Response {
@@ -117,6 +123,19 @@ fn connection(stream: TcpStream, handler: &dyn Handler) {
                             Cache-Control: no-cache\r\nConnection: close\r\n\r\n";
                 if writer.write_all(head.as_bytes()).is_ok() {
                     body(&mut writer);
+                }
+                return;
+            }
+            Response::Upgrade { headers, then } => {
+                let mut head = String::from(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n",
+                );
+                for (name, value) in headers {
+                    head.push_str(&format!("{name}: {value}\r\n"));
+                }
+                head.push_str("\r\n");
+                if writer.write_all(head.as_bytes()).is_ok() && writer.flush().is_ok() {
+                    then(writer);
                 }
                 return;
             }

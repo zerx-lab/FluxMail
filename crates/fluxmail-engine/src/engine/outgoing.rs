@@ -209,7 +209,10 @@ impl Engine {
             request_receipt: draft.request_receipt,
             autocrypt: None,
         };
-        let mut envelope = compose::envelope(&outgoing);
+        let mut envelope = match identity.remote_id {
+            Some(remote) => compose::envelope(&outgoing).with_identity(remote),
+            None => compose::envelope(&outgoing),
+        };
         if sending {
             envelope.dsn = draft.dsn;
             envelope.require_tls = draft.require_tls;

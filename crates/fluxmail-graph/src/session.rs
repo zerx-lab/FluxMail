@@ -5,12 +5,13 @@ use std::time::Duration;
 
 use fluxmail_engine::{
     BackfillPage, Delta, Envelope, IdleOutcome, Interrupt, RemoteError, RemoteFolder, RemoteItem,
-    StoreFeatures, StoreSession,
+    ServerRule, StoreFeatures, StoreSession,
 };
-use fluxmail_proto::{MessageFlags, Quota, SearchCriteria};
+use fluxmail_proto::{MessageFlags, Quota, SearchCriteria, Vacation};
 
 use crate::folders::{FolderTree, WellKnown};
 use crate::http::{Http, unsupported};
+use crate::{rules, vacation};
 
 /// One session: a bearer token and what the mailbox's well-known folders
 /// are called. Everything it does is a request or a batch to Graph.
@@ -39,7 +40,11 @@ impl StoreSession for GraphSession {
     fn features(&self) -> StoreFeatures {
         // No push (change notifications need a public endpoint), no
         // subscriptions, no quota resource, and no stated size limit.
-        StoreFeatures::default()
+        StoreFeatures {
+            rules: true,
+            vacation: true,
+            ..StoreFeatures::default()
+        }
     }
 
     fn folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError> {
@@ -152,6 +157,22 @@ impl StoreSession for GraphSession {
         limit: u32,
     ) -> Result<Vec<RemoteItem>, RemoteError> {
         GraphSession::search(self, folder, criteria, limit)
+    }
+
+    fn rules(&mut self) -> Result<Vec<ServerRule>, RemoteError> {
+        rules::rules(&self.http)
+    }
+
+    fn set_rules(&mut self, rules: &[ServerRule]) -> Result<Vec<ServerRule>, RemoteError> {
+        rules::set_rules(&self.http, rules)
+    }
+
+    fn vacation(&mut self) -> Result<Vacation, RemoteError> {
+        vacation::vacation(&self.http)
+    }
+
+    fn set_vacation(&mut self, vacation: &Vacation) -> Result<(), RemoteError> {
+        vacation::set_vacation(&self.http, vacation)
     }
 
     fn quota(&mut self) -> Result<Vec<Quota>, RemoteError> {

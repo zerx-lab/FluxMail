@@ -190,6 +190,11 @@ pub(crate) struct State {
     pub(crate) uploads: Vec<Upload>,
     /// Failures for the next `PUT`s of uploads, first first.
     pub(crate) put_faults: Vec<PutFault>,
+    /// The Inbox's rules as Graph stores them (`messageRule` objects), in
+    /// the order they were made.
+    pub(crate) rules: Vec<Value>,
+    /// `mailboxSettings.automaticRepliesSetting`.
+    pub(crate) automatic_replies: Value,
 }
 
 impl State {
@@ -216,6 +221,15 @@ impl State {
             shared: Vec::new(),
             uploads: Vec::new(),
             put_faults: Vec::new(),
+            rules: Vec::new(),
+            automatic_replies: json!({
+                "status": "disabled",
+                "externalAudience": "all",
+                "internalReplyMessage": "",
+                "externalReplyMessage": "",
+                "scheduledStartDateTime": {"dateTime": "2024-01-01T00:00:00.0000000", "timeZone": "UTC"},
+                "scheduledEndDateTime": {"dateTime": "2024-01-01T00:00:00.0000000", "timeZone": "UTC"},
+            }),
         };
         state.folder(ROOT, "Top of Information Store", "");
         for (name, id, title) in [
@@ -744,6 +758,22 @@ fn route(
             create_upload_session(state, id, &json_body())
         }
         ("POST", ["me", "messages", id, "send"]) => send_draft(state, id),
+        ("GET", ["me", "mailFolders", folder, "messageRules"]) => {
+            list_rules(state, folder, query, path)
+        }
+        ("POST", ["me", "mailFolders", folder, "messageRules"]) => {
+            create_rule(state, folder, &json_body())
+        }
+        ("PATCH", ["me", "mailFolders", folder, "messageRules", id]) => {
+            patch_rule(state, folder, id, &json_body())
+        }
+        ("DELETE", ["me", "mailFolders", folder, "messageRules", id]) => {
+            delete_rule(state, folder, id)
+        }
+        ("GET", ["me", "mailboxSettings", "automaticRepliesSetting"]) => {
+            Response::json(200, &automatic_replies_json(state))
+        }
+        ("PATCH", ["me", "mailboxSettings"]) => patch_mailbox_settings(state, &json_body()),
         _ => Response::error(400, "BadRequest", &format!("no route for {method} {path}")),
     };
     (response.status, response)
@@ -1668,4 +1698,389 @@ fn delta(
         out["@odata.deltaLink"] = json!(link(&token, "$deltatoken"));
     }
     Response::json(200, &out)
+}
+
+impl State {
+    /// Adds a rule the way another client would: `rule` holds what the
+    /// server would store (`displayName`, `sequence`, `conditions`,
+    /// `exceptions`, `actions`, and `isReadOnly` when it is). Returns its id.
+    pub(crate) fn add_rule(&mut self, rule: Value) -> String {
+        self.counter += 1;
+        let id = format!("rule{}", self.counter);
+        let Value::Object(mut stored) = rule else {
+            panic!("a rule is an object");
+        };
+        stored.insert("id".to_owned(), json!(id));
+        stored.entry("isEnabled").or_insert(json!(true));
+        stored.entry("hasError").or_insert(json!(false));
+        stored.entry("isReadOnly").or_insert(json!(false));
+        stored.entry("conditions").or_insert(json!({}));
+        stored.entry("exceptions").or_insert(json!({}));
+        self.rules.push(Value::Object(stored));
+        id
+    }
+
+    /// The ids of the stored rules, in the order they were made.
+    pub(crate) fn rule_ids(&self) -> Vec<String> {
+        self.rules
+            .iter()
+            .filter_map(|rule| rule["id"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// `METHOD target` of every request since the first `skip`, for the
+    /// ones that change rules or settings.
+    pub(crate) fn writes_since(&self, skip: usize) -> Vec<String> {
+        self.requests
+            .iter()
+            .skip(skip)
+            .filter(|request| request.method != "GET")
+            .map(|request| format!("{} {}", request.method, request.target))
+            .collect()
+    }
+}
+
+/// The properties of `messageRulePredicates`, as the resource page names
+/// them; the server refuses any other.
+const PREDICATES: &[&str] = &[
+    "bodyContains",
+    "bodyOrSubjectContains",
+    "categories",
+    "fromAddresses",
+    "hasAttachments",
+    "headerContains",
+    "importance",
+    "isApprovalRequest",
+    "isAutomaticForward",
+    "isAutomaticReply",
+    "isEncrypted",
+    "isMeetingRequest",
+    "isMeetingResponse",
+    "isNonDeliveryReport",
+    "isPermissionControlled",
+    "isReadReceipt",
+    "isSigned",
+    "isVoicemail",
+    "messageActionFlag",
+    "notSentToMe",
+    "recipientContains",
+    "senderContains",
+    "sensitivity",
+    "sentCcMe",
+    "sentOnlyToMe",
+    "sentToAddresses",
+    "sentToMe",
+    "sentToOrCcMe",
+    "subjectContains",
+    "withinSizeRange",
+];
+
+/// The properties of `messageRuleActions`.
+const ACTIONS: &[&str] = &[
+    "assignCategories",
+    "copyToFolder",
+    "delete",
+    "forwardAsAttachmentTo",
+    "forwardTo",
+    "markAsRead",
+    "markImportance",
+    "moveToFolder",
+    "permanentDelete",
+    "redirectTo",
+    "stopProcessingRules",
+];
+
+fn invalid(message: &str) -> Response {
+    Response::error(400, "ErrorInvalidRequest", message)
+}
+
+/// Rules live in the Inbox alone.
+fn in_inbox(state: &State, folder: &str) -> bool {
+    state
+        .resolve_folder(folder)
+        .is_some_and(|folder| folder.id == INBOX)
+}
+
+/// Whether `value` is a list of `recipient` objects with an address.
+fn recipients(value: &Value) -> bool {
+    value.as_array().is_some_and(|list| {
+        list.iter().all(|item| {
+            item["emailAddress"]["address"]
+                .as_str()
+                .is_some_and(|address| !address.is_empty())
+        })
+    })
+}
+
+/// Checks one `messageRulePredicates` or `messageRuleActions` object as the
+/// schema does: only known properties, each of its type. A folder must
+/// exist.
+fn check_properties(state: &State, value: &Value, known: &[&str]) -> Result<(), Response> {
+    let Some(object) = value.as_object() else {
+        return Err(invalid("a rule part is not an object"));
+    };
+    for (key, value) in object {
+        if !known.contains(&key.as_str()) {
+            return Err(invalid(&format!("there is no rule property {key}")));
+        }
+        let fits = match key.as_str() {
+            "bodyContains"
+            | "bodyOrSubjectContains"
+            | "categories"
+            | "headerContains"
+            | "recipientContains"
+            | "senderContains"
+            | "subjectContains"
+            | "assignCategories" => value.as_array().is_some_and(|list| {
+                list.iter()
+                    .all(|text| text.as_str().is_some_and(|text| !text.is_empty()))
+            }),
+            "fromAddresses"
+            | "sentToAddresses"
+            | "forwardAsAttachmentTo"
+            | "forwardTo"
+            | "redirectTo" => recipients(value),
+            "withinSizeRange" => value.as_object().is_some_and(|range| {
+                range.iter().all(|(key, size)| {
+                    matches!(key.as_str(), "minimumSize" | "maximumSize")
+                        && size.as_i64().is_some_and(|size| size >= 0)
+                })
+            }),
+            "importance" | "markImportance" | "sensitivity" | "messageActionFlag" => {
+                value.is_string()
+            }
+            "moveToFolder" | "copyToFolder" => {
+                let Some(id) = value.as_str() else {
+                    return Err(invalid("a folder is named by its id"));
+                };
+                if state.folders.iter().all(|folder| folder.id != id) {
+                    return Err(Response::error(
+                        404,
+                        "ErrorFolderNotFound",
+                        "The specified folder could not be found in the store.",
+                    ));
+                }
+                true
+            }
+            _ => value.is_boolean(),
+        };
+        if !fits {
+            return Err(invalid(&format!(
+                "the rule property {key} has the wrong type"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether an `actions` object asks for something.
+fn acts(actions: &Value) -> bool {
+    actions.as_object().is_some_and(|actions| {
+        actions.iter().any(|(_, value)| match value {
+            Value::Bool(set) => *set,
+            Value::Array(list) => !list.is_empty(),
+            Value::Null => false,
+            _ => true,
+        })
+    })
+}
+
+/// Checks a `messageRule` request body. `create`: the required properties
+/// must be there.
+fn check_rule(state: &State, body: &Value, create: bool) -> Result<(), Response> {
+    let Some(object) = body.as_object() else {
+        return Err(invalid("the body is not an object"));
+    };
+    for key in object.keys() {
+        if !matches!(
+            key.as_str(),
+            "displayName" | "sequence" | "isEnabled" | "conditions" | "exceptions" | "actions"
+        ) {
+            return Err(invalid(&format!("there is no rule property {key}")));
+        }
+    }
+    if create && (!object.contains_key("displayName") || !object.contains_key("sequence")) {
+        return Err(invalid("a rule needs a displayName and a sequence"));
+    }
+    if object
+        .get("displayName")
+        .is_some_and(|name| name.as_str().is_none_or(str::is_empty))
+    {
+        return Err(invalid("a rule needs a name"));
+    }
+    if object.get("sequence").is_some_and(|sequence| {
+        sequence
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .is_none()
+    }) {
+        return Err(invalid("the sequence is not an Int32"));
+    }
+    if object
+        .get("isEnabled")
+        .is_some_and(|enabled| !enabled.is_boolean())
+    {
+        return Err(invalid("isEnabled is not a boolean"));
+    }
+    for (key, known) in [
+        ("conditions", PREDICATES),
+        ("exceptions", PREDICATES),
+        ("actions", ACTIONS),
+    ] {
+        if let Some(part) = object.get(key) {
+            check_properties(state, part, known)?;
+        }
+    }
+    if (create || object.contains_key("actions")) && !object.get("actions").is_some_and(acts) {
+        return Err(invalid("a rule needs an action"));
+    }
+    Ok(())
+}
+
+fn list_rules(
+    state: &State,
+    folder: &str,
+    query: &HashMap<String, String>,
+    path: &str,
+) -> Response {
+    if !in_inbox(state, folder) {
+        return Response::not_found();
+    }
+    Response::json(200, &paged(state.rules.clone(), query, path, state))
+}
+
+fn create_rule(state: &mut State, folder: &str, body: &Value) -> Response {
+    if !in_inbox(state, folder) {
+        return Response::not_found();
+    }
+    if let Err(response) = check_rule(state, body, true) {
+        return response;
+    }
+    let id = state.add_rule(body.clone());
+    let rule = state.rules.last().cloned().unwrap_or(Value::Null);
+    debug_assert_eq!(rule["id"], id);
+    Response::json(201, &rule)
+}
+
+fn patch_rule(state: &mut State, folder: &str, id: &str, body: &Value) -> Response {
+    if !in_inbox(state, folder) {
+        return Response::not_found();
+    }
+    let Some(at) = state.rules.iter().position(|rule| rule["id"] == id) else {
+        return Response::not_found();
+    };
+    if state.rules[at]["isReadOnly"] == true {
+        return Response::error(403, "ErrorAccessDenied", "The rule is read-only.");
+    }
+    if let Err(response) = check_rule(state, body, false) {
+        return response;
+    }
+    // A part sent again replaces the whole part: forwarding that a rule
+    // had is gone when `actions` names something else.
+    if let (Some(rule), Some(update)) = (state.rules[at].as_object_mut(), body.as_object()) {
+        for (key, value) in update {
+            rule.insert(key.clone(), value.clone());
+        }
+    }
+    Response::json(200, &state.rules[at])
+}
+
+fn delete_rule(state: &mut State, folder: &str, id: &str) -> Response {
+    if !in_inbox(state, folder) {
+        return Response::not_found();
+    }
+    let Some(at) = state.rules.iter().position(|rule| rule["id"] == id) else {
+        return Response::not_found();
+    };
+    if state.rules[at]["isReadOnly"] == true {
+        return Response::error(403, "ErrorAccessDenied", "The rule is read-only.");
+    }
+    state.rules.remove(at);
+    Response::empty(204)
+}
+
+fn automatic_replies_json(state: &State) -> Value {
+    let mut out = state.automatic_replies.clone();
+    out["@odata.context"] = json!(
+        "https://graph.microsoft.com/v1.0/$metadata#Me/mailboxSettings/automaticRepliesSetting"
+    );
+    out
+}
+
+/// Seconds since the epoch of a `dateTimeTimeZone` in UTC, when it is one:
+/// `dateTime` carries no zone designator (the zone is its own property).
+fn moment(value: &Value) -> Option<i64> {
+    if value["timeZone"] != "UTC" {
+        return None;
+    }
+    let text = value["dateTime"].as_str()?;
+    if text.ends_with(['Z', 'z']) {
+        return None;
+    }
+    stamp::parse(&format!("{text}Z"))
+}
+
+fn patch_mailbox_settings(state: &mut State, body: &Value) -> Response {
+    let Some(object) = body.as_object() else {
+        return invalid("the body is not an object");
+    };
+    for key in object.keys() {
+        if key != "automaticRepliesSetting" {
+            return invalid(&format!("the fake does not know the setting {key}"));
+        }
+    }
+    let Some(update) = object
+        .get("automaticRepliesSetting")
+        .and_then(Value::as_object)
+    else {
+        return invalid("automaticRepliesSetting is not an object");
+    };
+    let mut merged = state.automatic_replies.clone();
+    for (key, value) in update {
+        let canonical = |names: &[&'static str]| {
+            value
+                .as_str()
+                .and_then(|text| names.iter().find(|name| name.eq_ignore_ascii_case(text)))
+                .map(|name| json!(name))
+        };
+        let accepted = match key.as_str() {
+            "status" => canonical(&["disabled", "alwaysEnabled", "scheduled"]),
+            "externalAudience" => canonical(&["none", "contactsOnly", "all"]),
+            "internalReplyMessage" | "externalReplyMessage" => {
+                value.is_string().then(|| value.clone())
+            }
+            "scheduledStartDateTime" | "scheduledEndDateTime" => {
+                moment(value).map(|_| value.clone())
+            }
+            _ => return invalid(&format!("there is no automatic reply property {key}")),
+        };
+        let Some(accepted) = accepted else {
+            return invalid(&format!("the automatic reply property {key} is not valid"));
+        };
+        merged[key] = accepted;
+    }
+    if merged["status"] == "scheduled" {
+        let (start, end) = (
+            moment(&merged["scheduledStartDateTime"]),
+            moment(&merged["scheduledEndDateTime"]),
+        );
+        match (start, end) {
+            (Some(start), Some(end)) if start < end => {}
+            _ => {
+                return Response::error(
+                    400,
+                    "ErrorInvalidRequest",
+                    "The scheduled start time must be before the end time.",
+                );
+            }
+        }
+    }
+    state.automatic_replies = merged;
+    Response::json(
+        200,
+        &json!({
+            "@odata.context": "https://graph.microsoft.com/v1.0/$metadata#Me/mailboxSettings",
+            "automaticRepliesSetting": state.automatic_replies,
+        }),
+    )
 }

@@ -588,7 +588,8 @@ fn remote_search_uses_top_or_retr_and_keeps_only_whole_hits() {
                 limit: 10,
             })
             .unwrap()
-            .found()
+            .hits()
+            .map(|(found, _)| found)
             .unwrap();
         let hit = found.first().unwrap();
         assert_eq!(hit.subject, "search target");

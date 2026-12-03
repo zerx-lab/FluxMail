@@ -142,6 +142,15 @@ fn folder_labels(http: &Http) -> Result<Vec<Label>, RemoteError> {
     Ok(http.get::<Labels>("/labels")?.labels)
 }
 
+/// The account's own labels as `(id, name)`; the system labels are left out.
+pub(crate) fn user_labels(http: &Http) -> Result<Vec<(String, String)>, RemoteError> {
+    Ok(folder_labels(http)?
+        .into_iter()
+        .filter(|label| label.kind == "user")
+        .map(|label| (label.id, label.name))
+        .collect())
+}
+
 pub(crate) fn folders(http: &Http) -> Result<Vec<RemoteFolder>, RemoteError> {
     let labels = folder_labels(http)?;
     let by_name: HashMap<_, _> = labels

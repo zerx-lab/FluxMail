@@ -3133,7 +3133,7 @@ mod fake_server_tests {
             root: String::new(),
             resource: QuotaResource::Storage,
             used: 10 * 1024,
-            limit: 512 * 1024,
+            limit: Some(512 * 1024),
         };
         server.offer(|features| features.quota = true);
         server.set_quotas(vec![storage.clone()]);

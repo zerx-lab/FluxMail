@@ -19,7 +19,10 @@ pub struct Quota {
     pub root: String,
     pub resource: QuotaResource,
     pub used: u64,
-    pub limit: u64,
+    /// The hard limit; `None` when the server sets none (a JMAP quota may
+    /// have no `hardLimit`): only `used` is known.
+    #[serde(default)]
+    pub limit: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

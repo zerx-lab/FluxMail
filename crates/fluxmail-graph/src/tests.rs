@@ -163,10 +163,17 @@ fn connecting_resolves_the_well_known_folders_in_one_batch() {
 }
 
 #[test]
-fn graph_offers_no_push_subscriptions_quota_or_upload_limit() {
+fn graph_offers_rules_and_automatic_replies_but_no_push_quota_or_upload_limit() {
     let fake = FakeGraph::start();
     let session = open(&fake);
-    assert_eq!(session.features(), StoreFeatures::default());
+    assert_eq!(
+        session.features(),
+        StoreFeatures {
+            rules: true,
+            vacation: true,
+            ..StoreFeatures::default()
+        }
+    );
 }
 
 // ---- folders ----------------------------------------------------------

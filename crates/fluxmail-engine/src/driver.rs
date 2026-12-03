@@ -15,8 +15,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use fluxmail_proto::{
-    AccountId, Event, MailboxId, MessageBody, MessageId, MessageSummary, PartId, Quota,
-    SearchCriteria, ServerSettings,
+    AccountId, Event, MailboxId, MessageBody, MessageId, MessageSummary, PartId, Quota, Report,
+    SearchCriteria, SearchSnippet, ServerSettings,
 };
 
 use crate::idle::IdleStop;
@@ -104,6 +104,12 @@ pub(crate) enum Request {
     },
     /// The account's quotas.
     Quota,
+    /// What the read receipt a message carries says, as the server parses
+    /// it; `None` when the message is not a receipt.
+    Receipt {
+        id: MessageId,
+        location: MessageLocation,
+    },
 }
 
 /// The answer to a [`Request`].
@@ -117,7 +123,13 @@ pub(crate) enum Reply {
     /// Done; there is nothing to return.
     Done,
     Found(Vec<MessageSummary>),
+    /// Hits with the excerpts the server marked.
+    Hits {
+        found: Vec<MessageSummary>,
+        snippets: Vec<SearchSnippet>,
+    },
     Quotas(Vec<Quota>),
+    Receipt(Option<Report>),
 }
 
 impl Reply {
@@ -163,10 +175,20 @@ impl Reply {
         }
     }
 
-    /// The hits this answers a [`Request::Search`] with.
-    pub(crate) fn found(self) -> Result<Vec<MessageSummary>, Error> {
+    /// The hits, and the excerpts the server marked, this answers a
+    /// [`Request::Search`] with.
+    pub(crate) fn hits(self) -> Result<(Vec<MessageSummary>, Vec<SearchSnippet>), Error> {
         match self {
-            Self::Found(found) => Ok(found),
+            Self::Found(found) => Ok((found, Vec::new())),
+            Self::Hits { found, snippets } => Ok((found, snippets)),
+            other => Err(other.mismatch()),
+        }
+    }
+
+    /// What this answers a [`Request::Receipt`] with.
+    pub(crate) fn receipt(self) -> Result<Option<Report>, Error> {
+        match self {
+            Self::Receipt(report) => Ok(report),
             other => Err(other.mismatch()),
         }
     }
@@ -363,6 +385,8 @@ pub(crate) enum Capability {
     Quota,
     /// Subscribing to and unsubscribing from folders.
     Subscriptions,
+    /// Having the server parse a read receipt (JMAP's `MDN/parse`).
+    Receipts,
 }
 
 /// The refusal for a request that `settings`' protocol can never serve, so
@@ -380,6 +404,13 @@ pub(crate) fn lacks(settings: &ServerSettings, capability: Capability) -> Option
         (ServerSettings::Gmail, Capability::Subscriptions) => {
             "Gmail labels do not support folder subscriptions"
         }
+        (
+            ServerSettings::Imap(_)
+            | ServerSettings::Pop3(_)
+            | ServerSettings::Graph(_)
+            | ServerSettings::Gmail,
+            Capability::Receipts,
+        ) => "this account's server does not parse read receipts",
         _ => return None,
     };
     Some(Error::Remote(RemoteError::new(
@@ -423,7 +454,10 @@ pub(crate) fn stored_reply(
             };
             Ok(whole.map(|whole| Reply::Range(cut(whole, *offset, *length))))
         }
-        Request::Older { .. } | Request::Search { .. } | Request::Quota => Ok(None),
+        Request::Older { .. }
+        | Request::Search { .. }
+        | Request::Quota
+        | Request::Receipt { .. } => Ok(None),
     }
 }
 

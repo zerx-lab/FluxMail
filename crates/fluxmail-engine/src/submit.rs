@@ -24,6 +24,10 @@ pub struct Envelope {
     /// sending it without, when the server does not offer the extension
     /// or the connection is not encrypted.
     pub require_tls: bool,
+    /// The server's id of the identity that sends the message, for a server
+    /// that keeps identities (JMAP); `None` leaves the server to pick one
+    /// by `from`.
+    pub identity: Option<String>,
 }
 
 impl Envelope {
@@ -35,7 +39,15 @@ impl Envelope {
             recipients,
             dsn: None,
             require_tls: false,
+            identity: None,
         }
+    }
+
+    /// The same envelope, sent as the server's identity `identity`.
+    #[must_use]
+    pub fn with_identity(mut self, identity: impl Into<String>) -> Self {
+        self.identity = Some(identity.into());
+        self
     }
 
     /// The same envelope, asking for `dsn`. A submission server that does

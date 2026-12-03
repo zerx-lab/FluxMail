@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fluxmail_proto::{
-    Correspondent, MailboxRole, MessageFlags, Quota, Rule, SearchCriteria, Vacation,
+    Correspondent, MailboxRole, MessageFlags, Quota, Report, Rule, SearchCriteria, Vacation,
 };
 
 use crate::{Envelope, IdleOutcome, Interrupt, Login, RemoteError};
@@ -38,6 +38,9 @@ pub struct StoreFeatures {
     pub quota: bool,
     /// The largest message the server accepts, in bytes, when it says.
     pub max_upload: Option<u64>,
+    /// [`StoreSession::send_receipt`] and [`StoreSession::parse_receipt`]
+    /// work: the server sends and reads read receipts (MDN) itself.
+    pub receipts: bool,
     /// [`StoreSession::rules`] and [`StoreSession::set_rules`] work: the
     /// server runs the account's filter rules.
     pub rules: bool,
@@ -146,6 +149,34 @@ pub enum SubmissionStatus {
     Pending,
     Final,
     Canceled,
+}
+
+/// What a server search found: the items, and the excerpts the server marked
+/// for some of them.
+#[derive(Debug, Default)]
+pub struct SearchHits {
+    /// Newest first.
+    pub items: Vec<RemoteItem>,
+    /// `(item id, excerpt)`: the excerpt is HTML-ready, with every `&`, `<`
+    /// and `>` of the original escaped and each run that matched wrapped in
+    /// `<mark>` and `</mark>` (see [`fluxmail_proto::SearchSnippet`]).
+    pub snippets: Vec<(String, String)>,
+}
+
+/// A read receipt (RFC 8098) for the server to build and send, as JMAP's
+/// `MDN/send` (RFC 9007) does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteReceipt<'a> {
+    /// The server's id of the message that asked for the receipt.
+    pub message: &'a str,
+    /// The address the receipt is sent as, bare.
+    pub from: &'a str,
+    /// The subject of the receipt.
+    pub subject: &'a str,
+    /// The human-readable part of the receipt.
+    pub text: &'a str,
+    /// The name the receipt gives for the program that sent it.
+    pub reporting_ua: Option<&'a str>,
 }
 
 /// One signed-in connection to an object-store mail server. Calls block on
@@ -362,8 +393,39 @@ pub trait StoreSession: Send {
         limit: u32,
     ) -> Result<Vec<RemoteItem>, RemoteError>;
 
+    /// Like [`search`](Self::search), with the excerpts the server marked
+    /// for the items it found. A server that cannot mark any leaves them
+    /// out.
+    fn search_hits(
+        &mut self,
+        folder: Option<&str>,
+        criteria: &SearchCriteria,
+        limit: u32,
+    ) -> Result<SearchHits, RemoteError> {
+        self.search(folder, criteria, limit)
+            .map(|items| SearchHits {
+                items,
+                snippets: Vec::new(),
+            })
+    }
+
     /// The account's quotas; refused unless [`StoreFeatures::quota`].
     fn quota(&mut self) -> Result<Vec<Quota>, RemoteError>;
+
+    /// Has the server send a read receipt for a message (JMAP `MDN/send`);
+    /// refused unless [`StoreFeatures::receipts`].
+    fn send_receipt(&mut self, _receipt: &RemoteReceipt<'_>) -> Result<(), RemoteError> {
+        Err(unsupported("the server does not send read receipts"))
+    }
+
+    /// What the read receipt `id` says, parsed by the server (JMAP
+    /// `MDN/parse`) as a [`Report`] of kind
+    /// [`ReportKind::Receipt`](fluxmail_proto::ReportKind::Receipt); `None`
+    /// when the message is not a read receipt. Refused unless
+    /// [`StoreFeatures::receipts`].
+    fn parse_receipt(&mut self, _id: &str) -> Result<Option<Report>, RemoteError> {
+        Err(unsupported("the server does not parse read receipts"))
+    }
 
     /// Waits for a push (JMAP EventSource) until `timeout`; refused unless
     /// [`StoreFeatures::push`].
@@ -378,10 +440,11 @@ pub trait StoreSession: Send {
 }
 
 fn unsupported_undo() -> RemoteError {
-    RemoteError::new(
-        crate::RemoteErrorKind::Unsupported,
-        "the server does not support cancelable submissions",
-    )
+    unsupported("the server does not support cancelable submissions")
+}
+
+fn unsupported(message: &str) -> RemoteError {
+    RemoteError::new(crate::RemoteErrorKind::Unsupported, message)
 }
 
 fn no_rules() -> RemoteError {

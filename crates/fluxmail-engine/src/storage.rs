@@ -509,6 +509,17 @@ pub trait Storage: Send {
         limit: u32,
     ) -> Result<Vec<MessageSummary>, StorageError>;
 
+    /// Where the text criteria of `criteria` hit each of the stored messages
+    /// `ids`, as `(id, excerpt)`; a message they do not hit, or a search
+    /// without text criteria, yields none. The excerpt is HTML-ready (see
+    /// [`SearchSnippet`](fluxmail_proto::SearchSnippet)): `&`, `<` and `>`
+    /// escaped, each match wrapped in `<mark>` and `</mark>`.
+    fn search_snippets(
+        &self,
+        criteria: &SearchCriteria,
+        ids: &[MessageId],
+    ) -> Result<Vec<(MessageId, String)>, StorageError>;
+
     // POP3
 
     /// The UIDLs the account has downloaded so far, whether the messages

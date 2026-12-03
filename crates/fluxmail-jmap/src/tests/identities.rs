@@ -1,0 +1,200 @@
+//! The account's identities: what the engine imports and keeps in step
+//! (`Identity/get`, `Identity/changes`), and sending as one of them by id.
+
+use fluxmail_engine::{Envelope, RemoteErrorKind, ServerIdentity};
+
+use super::connect;
+use super::fake::{Fake, USER};
+
+const RAW: &[u8] =
+    b"From: Ada <ada@example.com>\r\nTo: bob@example.org\r\nSubject: Hi\r\nMessage-ID: <i1@client.test>\r\n\r\nHello Bob";
+
+fn addresses(identities: &[ServerIdentity]) -> Vec<(&str, &str)> {
+    identities
+        .iter()
+        .map(|identity| (identity.remote_id.as_str(), identity.address.as_str()))
+        .collect()
+}
+
+fn calls(fake: &Fake) -> Vec<Vec<String>> {
+    fake.api_requests()
+        .iter()
+        .map(|request| request.methods())
+        .collect()
+}
+
+#[test]
+fn identities_come_as_the_engine_keeps_them() {
+    let fake = Fake::start();
+    fake.with(|model| {
+        model.add_identity("i2", "alias@example.com");
+        model.edit_identity("i2", |identity| {
+            identity.name = "Ada Alias".to_owned();
+            identity.reply_to = Some("replies@example.org".to_owned());
+            identity.text_signature = "-- \nAda".to_owned();
+            identity.html_signature = "<b>Ada</b>".to_owned();
+        });
+        // Not a mailbox: the engine cannot send as it.
+        model.add_identity("i3", "*@example.net");
+    });
+    let mut session = connect(&fake);
+    let identities = session.server_identities().unwrap();
+
+    assert_eq!(
+        addresses(&identities),
+        [("i1", USER), ("i2", "alias@example.com")]
+    );
+    assert_eq!(identities[0].name, "Ada");
+    assert_eq!(identities[0].reply_to, None);
+    assert_eq!(identities[0].signature_html, None);
+    let alias = &identities[1];
+    assert_eq!(alias.name, "Ada Alias");
+    assert_eq!(
+        alias.reply_to.as_ref().map(|address| address.as_str()),
+        Some("replies@example.org")
+    );
+    assert_eq!(alias.signature, "-- \nAda");
+    assert_eq!(alias.signature_html.as_deref(), Some("<b>Ada</b>"));
+    // JMAP has no default: the engine keeps the one the account has.
+    assert!(identities.iter().all(|identity| !identity.is_default));
+}
+
+#[test]
+fn a_later_look_fetches_only_what_changed() {
+    let fake = Fake::start();
+    fake.with(|model| model.add_identity("i2", "alias@example.com"));
+    let mut session = connect(&fake);
+    session.server_identities().unwrap();
+    fake.clear_log();
+
+    fake.with(|model| {
+        model.edit_identity("i2", |identity| identity.name = "Renamed".to_owned());
+        model.add_identity("i4", "new@example.com");
+        model.remove_identity("i1");
+    });
+    let identities = session.server_identities().unwrap();
+    assert_eq!(
+        addresses(&identities),
+        [("i2", "alias@example.com"), ("i4", "new@example.com")]
+    );
+    assert_eq!(identities[0].name, "Renamed");
+
+    // One request: what changed, and the gets of the changed ids by
+    // back-reference; never everything again.
+    assert_eq!(
+        calls(&fake),
+        [["Identity/changes", "Identity/get", "Identity/get"]]
+    );
+    let request = &fake.api_requests()[0];
+    for (_, args) in &request.calls()[1..] {
+        assert!(args["ids"].is_null() && args["#ids"].is_object(), "{args}");
+    }
+}
+
+#[test]
+fn an_unchanged_account_is_one_cheap_request() {
+    let fake = Fake::start();
+    let mut session = connect(&fake);
+    let first = session.server_identities().unwrap();
+    fake.clear_log();
+    let second = session.server_identities().unwrap();
+    assert_eq!(first, second);
+    assert_eq!(calls(&fake).len(), 1);
+}
+
+#[test]
+fn a_server_that_cannot_say_what_changed_is_asked_for_everything() {
+    let fake = Fake::start();
+    let mut session = connect(&fake);
+    session.server_identities().unwrap();
+    fake.with(|model| {
+        model.add_identity("i2", "alias@example.com");
+        model.forget_history();
+    });
+    fake.clear_log();
+
+    let identities = session.server_identities().unwrap();
+    assert_eq!(
+        addresses(&identities),
+        [("i1", USER), ("i2", "alias@example.com")]
+    );
+    let calls = calls(&fake);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0][0], "Identity/changes");
+    assert_eq!(calls[1], ["Identity/get"]);
+    let asked = fake.api_requests();
+    assert!(asked[1].calls()[0].1["ids"].is_null());
+}
+
+#[test]
+fn a_server_that_cannot_send_has_no_identities_to_import() {
+    let fake = Fake::start();
+    fake.with(|model| model.config.submission = false);
+    let mut session = connect(&fake);
+    fake.clear_log();
+    let error = session.server_identities().unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+    assert!(fake.requests().is_empty());
+}
+
+#[test]
+fn the_identity_the_engine_names_sends_the_message() {
+    let fake = Fake::start();
+    // The address alone would pick i1; the engine's choice wins.
+    fake.with(|model| model.add_identity("i2", "*@example.com"));
+    let mut session = connect(&fake);
+    let envelope = Envelope::new(USER, vec!["bob@example.org".to_owned()]).with_identity("i2");
+    session.submit(RAW, &envelope, None).unwrap();
+    let request = fake.api_requests().pop().unwrap();
+    let (name, args) = request
+        .calls()
+        .into_iter()
+        .find(|(name, _)| name == "EmailSubmission/set")
+        .unwrap();
+    assert_eq!(name, "EmailSubmission/set");
+    assert_eq!(args["create"]["s"]["identityId"], "i2");
+}
+
+#[test]
+fn an_identity_the_account_does_not_have_is_refused_before_anything_is_stored() {
+    let fake = Fake::start();
+    let mut session = connect(&fake);
+    fake.clear_log();
+    let envelope = Envelope::new(USER, vec!["bob@example.org".to_owned()]).with_identity("i9");
+    let error = session.submit(RAW, &envelope, None).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(error.message.contains("i9"), "{}", error.message);
+    assert!(
+        fake.requests()
+            .iter()
+            .all(|request| !request.path.starts_with("/jmap/upload/"))
+    );
+    fake.with(|model| assert!(model.sent.is_empty() && model.emails.is_empty()));
+}
+
+#[test]
+fn a_changed_identity_is_not_sent_as_from_a_stale_list() {
+    let fake = Fake::start();
+    fake.with(|model| model.add_identity("i2", "alias@example.com"));
+    let mut session = connect(&fake);
+    let as_alias = Envelope::new("alias@example.com", vec!["bob@example.org".to_owned()]);
+    session.submit(RAW, &as_alias, None).unwrap();
+    session.server_identities().unwrap();
+
+    fake.with(|model| {
+        model.edit_identity("i2", |identity| {
+            identity.email = "moved@example.com".to_owned();
+        });
+    });
+    // Seeing the change is what makes sending look at the identities again.
+    session.server_identities().unwrap();
+    let error = session.submit(RAW, &as_alias, None).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(
+        error.message.contains("alias@example.com"),
+        "{}",
+        error.message
+    );
+    let as_moved = Envelope::new("moved@example.com", vec!["bob@example.org".to_owned()]);
+    session.submit(RAW, &as_moved, None).unwrap();
+}

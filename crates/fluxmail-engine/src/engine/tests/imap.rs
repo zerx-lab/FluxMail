@@ -664,6 +664,10 @@ fn large_body_keeps_text_then_fetches_and_caches_attachment_and_source() {
     assert_eq!(
         engine.query(query).unwrap(),
         Response::Search(fluxmail_proto::SearchResult {
+            snippets: vec![fluxmail_proto::SearchSnippet {
+                message: id,
+                text: "<mark>Needle</mark> text".to_owned(),
+            }],
             messages: inbox_messages(&engine, 10),
             remote: fluxmail_proto::RemoteSearch::NotRequested,
         })

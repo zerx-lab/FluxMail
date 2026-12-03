@@ -6,19 +6,20 @@ use std::time::Duration;
 
 use fluxmail_engine::{
     BackfillPage, Delta, Envelope, IdleOutcome, Interrupt, RemoteError, RemoteFolder, RemoteItem,
-    StoreFeatures, StoreSession, SubmissionStatus,
+    RemoteReceipt, SearchHits, ServerIdentity, StoreFeatures, StoreSession, SubmissionStatus,
 };
-use fluxmail_proto::{MessageFlags, Quota, SearchCriteria};
+use fluxmail_proto::{MessageFlags, Quota, Report, SearchCriteria};
 
 use crate::client::JmapSession;
 
 impl StoreSession for JmapSession {
     fn features(&self) -> StoreFeatures {
         StoreFeatures {
-            push: self.session.event_source_url.is_some(),
+            push: self.session.event_source_url.is_some() || self.session.web_socket_push.is_some(),
             subscriptions: true,
             quota: self.session.quota,
             max_upload: self.session.limits.max_upload,
+            receipts: self.session.mdn,
             ..StoreFeatures::default()
         }
     }
@@ -153,6 +154,27 @@ impl StoreSession for JmapSession {
         limit: u32,
     ) -> Result<Vec<RemoteItem>, RemoteError> {
         self.search(folder, criteria, limit)
+    }
+
+    fn search_hits(
+        &mut self,
+        folder: Option<&str>,
+        criteria: &SearchCriteria,
+        limit: u32,
+    ) -> Result<SearchHits, RemoteError> {
+        JmapSession::search_hits(self, folder, criteria, limit)
+    }
+
+    fn send_receipt(&mut self, receipt: &RemoteReceipt<'_>) -> Result<(), RemoteError> {
+        JmapSession::send_receipt(self, receipt)
+    }
+
+    fn parse_receipt(&mut self, id: &str) -> Result<Option<Report>, RemoteError> {
+        JmapSession::parse_receipt(self, id)
+    }
+
+    fn server_identities(&mut self) -> Result<Vec<ServerIdentity>, RemoteError> {
+        JmapSession::server_identities(self)
     }
 
     fn quota(&mut self) -> Result<Vec<Quota>, RemoteError> {

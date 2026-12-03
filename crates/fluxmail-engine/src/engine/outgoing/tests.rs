@@ -1495,3 +1495,123 @@ fn a_draft_asking_for_what_its_way_of_sending_cannot_carry_is_refused_before_que
 }
 
 mod unsubscribe;
+
+fn jmap_settings() -> ServerSettings {
+    ServerSettings::Jmap(JmapSettings {
+        session_url: "https://mail.example.com/jmap".into(),
+        username: "ada@example.com".into(),
+        auth: fluxmail_proto::Auth::Password,
+    })
+}
+
+const RECEIPT_RAW: &[u8] =
+    b"Message-ID: <receipt@example.com>\r\nSubject: Read: Hello\r\n\r\nReceipt";
+
+/// A JMAP account holding the message "Hello" (known to the server as
+/// `remote`, when it is) with the read receipt for it queued, delivered over
+/// a session that follows `script`. What is left in the outbox.
+fn deliver_receipt(script: &Script, remote: Option<&str>) -> usize {
+    let fixture = Fixture::new();
+    let account = fixture.configured_account("ada@example.com").id;
+    let mut storage = fixture.storage.clone();
+    storage
+        .set_account_settings(account, &jmap_settings())
+        .unwrap();
+    let record = |remote: &str, name: &str, role| MailboxRecord {
+        remote: remote.into(),
+        path: vec![name.into()],
+        role,
+        subscribed: true,
+        selectable: true,
+        parent_remote: None,
+    };
+    let inbox = storage
+        .insert_mailbox(account, &record("inbox-id", "Inbox", MailboxRole::Inbox))
+        .unwrap();
+    storage
+        .insert_mailbox(account, &record("sent-id", "Sent", MailboxRole::Sent))
+        .unwrap();
+    let message = storage
+        .insert_messages(
+            inbox.mailbox.id,
+            vec![crate::NewMessage {
+                remote_id: remote.map(str::to_owned),
+                subject: "Hello".into(),
+                ..crate::NewMessage::default()
+            }],
+        )
+        .unwrap()
+        .added
+        .remove(0)
+        .id;
+    storage
+        .enqueue_outbox(NewOutbox {
+            compose: ComposeId(0),
+            account,
+            kind: OutboxKind::Send,
+            phase: OutboxPhase::Ready,
+            raw: RECEIPT_RAW.to_vec(),
+            envelope: Envelope::new("ada@example.com", vec!["bob@example.org".into()]),
+            subject: "Read: Hello".into(),
+            to: Vec::new(),
+            replaces: None,
+            reply_of: None,
+            forward_of: None,
+            receipt_for: Some(message),
+            queued_at: 0,
+        })
+        .unwrap();
+    let mut services = fixture.services();
+    services.jmap = Box::new(script.clone());
+    let shared = Shared::new(services, manual_sync(20));
+    let signals = Signals::default();
+    let ctx = Ctx {
+        shared: &shared,
+        account,
+        signals: &signals,
+    };
+    super::drain(&ctx, || true).unwrap();
+    storage.outbox(Some(account)).unwrap().len()
+}
+
+#[test]
+fn a_server_that_sends_read_receipts_sends_this_one_and_nothing_else_goes_out() {
+    let script = Script::new([Action::Receipt {
+        message: "srv-1",
+        from: "ada@example.com",
+        subject: "Read: Hello",
+        text: crate::compose::receipt_note("Hello", "ada@example.com"),
+        result: Ok(()),
+    }])
+    .with_features(StoreFeatures {
+        receipts: true,
+        ..StoreFeatures::default()
+    });
+    // No submission is scripted: one would fail the test.
+    assert_eq!(deliver_receipt(&script, Some("srv-1")), 0);
+    script.assert_done();
+}
+
+#[test]
+fn a_receipt_the_server_cannot_send_goes_out_as_an_ordinary_message() {
+    let envelope = Envelope::new("ada@example.com", vec!["bob@example.org".into()]);
+    let submit = || {
+        Script::new([Action::Submit {
+            raw: RECEIPT_RAW.to_vec(),
+            envelope: envelope.clone(),
+            sent_folder: Some("sent-id".to_owned()),
+            result: Ok(()),
+        }])
+    };
+    // The server does not send receipts.
+    let plain = submit();
+    assert_eq!(deliver_receipt(&plain, Some("srv-1")), 0);
+    plain.assert_done();
+    // The server does, but never held the message the receipt answers.
+    let unknown = submit().with_features(StoreFeatures {
+        receipts: true,
+        ..StoreFeatures::default()
+    });
+    assert_eq!(deliver_receipt(&unknown, None), 0);
+    unknown.assert_done();
+}

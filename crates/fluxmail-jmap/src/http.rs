@@ -3,8 +3,8 @@
 //! [`RemoteError`]s.
 
 use std::io::Read;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -12,7 +12,7 @@ use base64::engine::general_purpose::STANDARD;
 use fluxmail_engine::{
     Credential, Interrupt, Login, RemoteError, RemoteErrorKind, parse_retry_after,
 };
-use fluxmail_net::{ClientIdentity, Network};
+use fluxmail_net::{ClientIdentity, Link, Network};
 use serde::Deserialize;
 use ureq::config::RedirectAuthHeaders;
 use ureq::http::{HeaderValue, Response};
@@ -42,6 +42,12 @@ const MAX_PROBLEM: u64 = 64 * 1024;
 #[derive(Clone)]
 pub(crate) struct Http {
     agent: Agent,
+    network: Network,
+    identity: Option<Arc<ClientIdentity>>,
+    https_only: bool,
+    /// Sockets of connections the agent does not own (the WebSocket push),
+    /// ended with it.
+    links: Arc<Mutex<Vec<Arc<Link>>>>,
     /// The `Authorization` header value; none when a TLS client certificate
     /// is what proves who signs in.
     auth: Option<HeaderValue>,
@@ -103,10 +109,15 @@ impl Http {
             .timeout_per_write(Some(IO_TIMEOUT))
             .max_idle_connections(2)
             .max_idle_connections_per_host(2);
+        let agent = fluxmail_net::http::agent(network, identity.as_ref(), config);
         Ok(Self {
-            agent: fluxmail_net::http::agent(network, identity.as_ref(), config),
+            agent,
             auth,
             interrupted: Arc::new(AtomicBool::new(false)),
+            network: network.clone(),
+            identity: identity.map(Arc::new),
+            https_only,
+            links: Arc::default(),
         })
     }
 
@@ -128,12 +139,50 @@ impl Http {
         Arc::new(Interrupter {
             agent: self.agent.clone(),
             flag: Arc::clone(&self.interrupted),
+            links: Arc::clone(&self.links),
         })
     }
 
     /// Ends every call in flight and refuses new ones.
     pub(crate) fn shutdown(&self) {
         self.agent.clone().shutdown();
+        for link in self
+            .links
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+        {
+            link.close();
+        }
+    }
+
+    /// The `Authorization` header value, when the credential travels in one.
+    pub(crate) fn authorization(&self) -> Option<&HeaderValue> {
+        self.auth.as_ref()
+    }
+
+    /// The network every connection of this client goes through.
+    pub(crate) fn network(&self) -> &Network {
+        &self.network
+    }
+
+    /// The TLS client certificate, when that is the credential.
+    pub(crate) fn client_identity(&self) -> Option<&ClientIdentity> {
+        self.identity.as_deref()
+    }
+
+    /// Whether plain-text URLs are refused.
+    pub(crate) fn https_only(&self) -> bool {
+        self.https_only
+    }
+
+    /// Has [`shutdown`](Self::shutdown) and an interruption close `link`
+    /// too: a connection the agent does not own.
+    pub(crate) fn register_link(&self, link: Arc<Link>) {
+        self.links
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(link);
     }
 
     /// What a failed call reports: the interruption, when that is what
@@ -231,12 +280,21 @@ pub(crate) fn interrupted() -> RemoteError {
 struct Interrupter {
     agent: Agent,
     flag: Arc<AtomicBool>,
+    links: Arc<Mutex<Vec<Arc<Link>>>>,
 }
 
 impl Interrupt for Interrupter {
     fn interrupt(&self) {
         self.flag.store(true, Ordering::SeqCst);
         self.agent.clone().shutdown();
+        for link in self
+            .links
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
+            link.interrupt();
+        }
     }
 }
 

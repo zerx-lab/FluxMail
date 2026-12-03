@@ -48,6 +48,10 @@ pub(super) fn answer(
             limit,
         } => search(session, ctx, mailboxes, criteria, *limit).map(Reply::Found),
         Request::Quota => quota(session).map(Reply::Quotas),
+        Request::Receipt { .. } => Err(crate::Error::Remote(crate::RemoteError::new(
+            crate::RemoteErrorKind::Unsupported,
+            "IMAP cannot parse read receipts",
+        ))),
     }
 }
 

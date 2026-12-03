@@ -9,7 +9,7 @@
 //! [`Storage::search`](fluxmail_engine::Storage::search) comes from.
 
 use fluxmail_engine::StorageError;
-use fluxmail_proto::{MessageSummary, SearchCriteria, SearchScope};
+use fluxmail_proto::{MessageId, MessageSummary, SearchCriteria, SearchScope};
 use sea_orm::ConnectionTrait;
 use sea_orm::sea_query::Value;
 
@@ -82,22 +82,7 @@ pub(crate) fn search(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let mut text = Text::default();
-    if let Some(needle) = needle(criteria.text.as_ref()) {
-        text.add(needle, &ALL);
-    }
-    if let Some(needle) = needle(criteria.from.as_ref()) {
-        text.add(needle, &["sender"]);
-    }
-    if let Some(needle) = needle(criteria.to.as_ref()) {
-        text.add(needle, &["recipients"]);
-    }
-    if let Some(needle) = needle(criteria.subject.as_ref()) {
-        text.add(needle, &["subject"]);
-    }
-    if let Some(needle) = needle(criteria.body.as_ref()) {
-        text.add(needle, &["body"]);
-    }
+    let text = text_of(criteria);
 
     let mut joins = String::new();
     let mut conditions: Vec<String> = Vec::new();
@@ -173,4 +158,101 @@ pub(crate) fn search(
         ids.push(column::<i64>(row, "id")?);
     }
     summaries_in_order(db, &ids)
+}
+
+/// The text criteria of `criteria`, as the index and the scans take them.
+fn text_of(criteria: &SearchCriteria) -> Text {
+    let mut text = Text::default();
+    if let Some(needle) = needle(criteria.text.as_ref()) {
+        text.add(needle, &ALL);
+    }
+    if let Some(needle) = needle(criteria.from.as_ref()) {
+        text.add(needle, &["sender"]);
+    }
+    if let Some(needle) = needle(criteria.to.as_ref()) {
+        text.add(needle, &["recipients"]);
+    }
+    if let Some(needle) = needle(criteria.subject.as_ref()) {
+        text.add(needle, &["subject"]);
+    }
+    if let Some(needle) = needle(criteria.body.as_ref()) {
+        text.add(needle, &["body"]);
+    }
+    text
+}
+
+/// What FTS5's `snippet()` wraps a match in: private-use characters, so that
+/// the text between them can be escaped before they become tags.
+const MARK_OPEN: &str = "\u{E000}";
+const MARK_CLOSE: &str = "\u{E001}";
+/// Tokens in an excerpt, the most FTS5 allows. The trigram index makes a
+/// token one character, so this is about 66 characters of context.
+const EXCERPT_TOKENS: i64 = 64;
+
+/// An excerpt of each of the stored messages `ids` that the index matches
+/// for the text criteria, best-matching column first. Criteria too short
+/// for the trigram index (under three characters) are not marked.
+pub(crate) fn snippets(
+    db: &impl ConnectionTrait,
+    criteria: &SearchCriteria,
+    ids: &[MessageId],
+) -> Result<Vec<(MessageId, String)>, StorageError> {
+    let text = text_of(criteria);
+    if text.matches.is_empty() || ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let marks = vec!["?"; ids.len()].join(", ");
+    let mut values: Vec<Value> = vec![
+        MARK_OPEN.into(),
+        MARK_CLOSE.into(),
+        EXCERPT_TOKENS.into(),
+        text.matches.join(" AND ").into(),
+    ];
+    values.extend(ids.iter().map(|id| Value::from(id.get())));
+    let rows = query(
+        db,
+        &format!(
+            "SELECT rowid AS id, snippet(message_search, -1, ?, ?, '…', ?) AS excerpt
+             FROM message_search WHERE message_search MATCH ? AND rowid IN ({marks})"
+        ),
+        values,
+    )?;
+    let mut found = Vec::with_capacity(rows.len());
+    for row in &rows {
+        found.push((
+            MessageId::new(column::<i64>(row, "id")?),
+            mark_up(&column::<String>(row, "excerpt")?),
+        ));
+    }
+    Ok(found)
+}
+
+/// `excerpt` with `&`, `<` and `>` escaped and the match markers turned into
+/// `<mark>` tags.
+fn mark_up(excerpt: &str) -> String {
+    let mut out = String::with_capacity(excerpt.len() + 16);
+    for ch in excerpt.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\u{E000}' => out.push_str("<mark>"),
+            '\u{E001}' => out.push_str("</mark>"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mark_up;
+
+    #[test]
+    fn markers_become_tags_after_the_text_is_escaped() {
+        assert_eq!(
+            mark_up("a <b> \u{E000}x & y\u{E001} done"),
+            "a &lt;b&gt; <mark>x &amp; y</mark> done"
+        );
+    }
 }

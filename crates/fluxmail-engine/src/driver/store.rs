@@ -90,6 +90,8 @@ impl Driver for StoreDriver {
                 return Ok(());
             }
             let identities = round.driver.session.server_identities();
+            // A server without identities has nothing to mirror, and is no
+            // reason to fail the round.
             if !matches!(&identities, Err(error) if error.kind == RemoteErrorKind::Unsupported)
                 && let Some(identities) = round.accept(identities)?
             {
@@ -136,21 +138,26 @@ struct Round<'a, 'ctx, 'between> {
 }
 
 impl Round<'_, '_, '_> {
-    fn sync_server_identities(
-        &self,
-        mut identities: Vec<crate::ServerIdentity>,
-    ) -> Result<(), Error> {
-        if identities.is_empty() {
+    /// Makes the account's identities mirror the server's: each server
+    /// identity is added or updated (one made here with the same address is
+    /// adopted instead of duplicated), and one that left the server is
+    /// removed, unless it is the account's last.
+    fn sync_server_identities(&self, mut listed: Vec<crate::ServerIdentity>) -> Result<(), Error> {
+        if listed.is_empty() {
             return Ok(());
         }
         let account = self.ctx.account;
         let mut storage = self.ctx.lock()?;
         let before = storage.identities(Some(account))?;
         let mut available = before.clone();
-        // Apply the server default last so it takes precedence over the
-        // default a newly created local account already has.
-        identities.sort_by_key(|identity| identity.is_default);
-        for remote in identities {
+        // The server's default goes last, so that it takes over from the
+        // default a new local account starts with.
+        listed.sort_by_key(|identity| identity.is_default);
+        let kept: HashSet<String> = listed
+            .iter()
+            .map(|identity| identity.remote_id.clone())
+            .collect();
+        for remote in listed {
             let existing = available
                 .iter()
                 .position(|identity| {
@@ -182,6 +189,15 @@ impl Round<'_, '_, '_> {
             } else {
                 let identity = storage.insert_identity(account, &fields)?;
                 storage.bind_server_identity(identity.id, &remote.remote_id)?;
+            }
+        }
+        for gone in storage.identities(Some(account))? {
+            let left_server = gone
+                .remote_id
+                .as_deref()
+                .is_some_and(|remote| !kept.contains(remote));
+            if left_server && storage.identities(Some(account))?.len() > 1 {
+                storage.delete_identity(gone.id)?;
             }
         }
         let identities = storage.identities(Some(account))?;

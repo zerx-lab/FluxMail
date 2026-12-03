@@ -317,3 +317,67 @@ fn remote_id_collision_keeps_the_existing_message_instead_of_the_pending_copy() 
     assert_eq!(store.listing(archive), [existing]);
     assert_eq!(store.listing(incoming), [original]);
 }
+
+#[test]
+fn a_snippet_marks_the_match_and_escapes_the_rest_as_html() {
+    let mut store = MemoryStorage::default();
+    let owner = account(&mut store, "owner@example.com");
+    let incoming = inbox(&store, owner);
+    let message = |uid, subject: &str| NewMessage {
+        uid,
+        subject: subject.into(),
+        ..NewMessage::default()
+    };
+    let added = store
+        .insert_messages(
+            incoming,
+            vec![
+                message(1, "Weekly <digest> & news"),
+                message(2, "Lunch"),
+                message(3, "Quiet"),
+            ],
+        )
+        .unwrap()
+        .added;
+    let (subject, body, none) = (added[0].id, added[1].id, added[2].id);
+    store
+        .set_message_text(
+            body,
+            &MessageText {
+                text: "Please pay the INVOICE <today> & oblige".into(),
+                preview: String::new(),
+                has_attachments: false,
+            },
+        )
+        .unwrap();
+    let criteria = |text: &str| SearchCriteria {
+        text: Some(text.into()),
+        ..SearchCriteria::default()
+    };
+    let snippets = |criteria: &SearchCriteria, ids: &[MessageId]| {
+        store.search_snippets(criteria, ids).unwrap()
+    };
+
+    // The text keeps its case, the tags and ampersands are escaped, and
+    // only the match is wrapped.
+    assert_eq!(
+        snippets(&criteria("digest"), &[subject, body, none]),
+        [(
+            subject,
+            "Weekly &lt;<mark>digest</mark>&gt; &amp; news".to_owned()
+        )]
+    );
+    assert_eq!(
+        snippets(&criteria("  invoice "), &[subject, body, none]),
+        [(
+            body,
+            "Please pay the <mark>INVOICE</mark> &lt;today&gt; &amp; oblige".to_owned()
+        )]
+    );
+    // Only the ids asked for; a message without a match has none.
+    assert!(snippets(&criteria("invoice"), &[subject, none]).is_empty());
+    assert!(snippets(&criteria("invoice"), &[]).is_empty());
+    // No text to look for, nothing to mark.
+    assert!(snippets(&SearchCriteria::default(), &[subject, body]).is_empty());
+    assert!(snippets(&criteria("   "), &[subject, body]).is_empty());
+}

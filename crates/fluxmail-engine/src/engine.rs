@@ -143,6 +143,9 @@ impl Engine {
                 self.sieve_scripts(account).map(Response::SieveScripts)
             }
             Query::Quota { account } => self.quota(account).map(Response::Quota),
+            Query::ReceiptReport { message } => {
+                self.receipt_report(message).map(Response::ReceiptReport)
+            }
         }
     }
 

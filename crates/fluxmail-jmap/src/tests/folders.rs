@@ -1,0 +1,223 @@
+//! The mailbox list, kept in step with `Mailbox/changes`.
+
+use fluxmail_engine::RemoteFolder;
+use serde_json::json;
+
+use super::fake::{Fake, Mail};
+use super::{connect, seed};
+
+fn names(folders: &[RemoteFolder]) -> Vec<&str> {
+    let mut names: Vec<&str> = folders.iter().map(|f| f.name.as_str()).collect();
+    names.sort_unstable();
+    names
+}
+
+fn folder<'a>(folders: &'a [RemoteFolder], name: &str) -> &'a RemoteFolder {
+    folders.iter().find(|f| f.name == name).unwrap()
+}
+
+/// The methods of the API requests so far, one list per request.
+fn methods(fake: &Fake) -> Vec<Vec<String>> {
+    fake.api_requests().iter().map(|r| r.methods()).collect()
+}
+
+#[test]
+fn the_first_listing_reads_everything_and_a_quiet_one_asks_what_changed() {
+    let fake = Fake::start();
+    let mut session = connect(&fake);
+    fake.clear_log();
+    let first = session.folders().unwrap();
+    assert_eq!(names(&first), ["Archive", "Drafts", "Inbox", "Sent"]);
+    assert_eq!(methods(&fake), [["Mailbox/get"]]);
+
+    // Nothing changed: one request, answered with no mailbox at all.
+    fake.clear_log();
+    assert_eq!(session.folders().unwrap(), first);
+    assert_eq!(
+        methods(&fake),
+        [["Mailbox/changes", "Mailbox/get", "Mailbox/get"]]
+    );
+    let calls = fake.api_requests()[0].calls();
+    assert!(calls[0].1["sinceState"].is_string());
+    // The mailboxes to fetch are the answer's created and updated ones,
+    // by back-reference.
+    assert_eq!(
+        calls[1].1["#ids"],
+        json!({ "resultOf": "c0", "name": "Mailbox/changes", "path": "/created" })
+    );
+    assert_eq!(
+        calls[2].1["#ids"],
+        json!({ "resultOf": "c0", "name": "Mailbox/changes", "path": "/updated" })
+    );
+}
+
+#[test]
+fn what_another_client_created_renamed_and_removed_is_picked_up() {
+    let fake = Fake::start();
+    let mut session = connect(&fake);
+    session.folders().unwrap();
+    let (projects, archive, drafts) = fake.with(|model| {
+        let archive = model.mailbox("Archive");
+        let drafts = model.mailbox("Drafts");
+        let projects = model.add_mailbox("Projects", None, None);
+        model.edit_mailbox(&archive, |mailbox| "Old".clone_into(&mut mailbox.name));
+        model.remove_mailbox(&drafts);
+        (projects, archive, drafts)
+    });
+
+    fake.clear_log();
+    let folders = session.folders().unwrap();
+    assert_eq!(names(&folders), ["Inbox", "Old", "Projects", "Sent"]);
+    assert_eq!(folder(&folders, "Projects").id, projects);
+    assert_eq!(folder(&folders, "Old").id, archive);
+    assert!(folders.iter().all(|f| f.id != drafts));
+    // One request brought all of it.
+    assert_eq!(
+        methods(&fake),
+        [["Mailbox/changes", "Mailbox/get", "Mailbox/get"]]
+    );
+}
+
+#[test]
+fn counts_follow_the_emails_the_server_gains_and_loses() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 3);
+    let mut session = connect(&fake);
+    let before = session.folders().unwrap();
+    assert_eq!(
+        (
+            folder(&before, "Inbox").total,
+            folder(&before, "Inbox").unread
+        ),
+        (3, 3)
+    );
+
+    fake.with(|model| {
+        model.add_email(&["Inbox"], Mail::new("fresh"));
+        model.edit(&ids[0], |email| {
+            email.keywords.insert("$seen".to_owned());
+        });
+        let archive = model.mailbox("Archive");
+        model.edit(&ids[1], |email| email.mailboxes = [archive].into());
+    });
+    let after = session.folders().unwrap();
+    // One more arrived, one was read, one left for the archive.
+    assert_eq!(
+        (
+            folder(&after, "Inbox").total,
+            folder(&after, "Inbox").unread
+        ),
+        (3, 2)
+    );
+    assert_eq!(
+        (
+            folder(&after, "Archive").total,
+            folder(&after, "Archive").unread
+        ),
+        (1, 1)
+    );
+}
+
+#[test]
+fn changes_the_client_made_itself_are_not_missed() {
+    let fake = Fake::start();
+    let mut session = connect(&fake);
+    session.folders().unwrap();
+    let id = session.create_folder(None, "Mine").unwrap();
+    session.rename_folder(&id, None, "Mine too").unwrap();
+
+    fake.clear_log();
+    let folders = session.folders().unwrap();
+    assert_eq!(folder(&folders, "Mine too").id, id);
+    assert!(folders.iter().all(|f| f.name != "Mine"));
+    assert_eq!(
+        methods(&fake),
+        [["Mailbox/changes", "Mailbox/get", "Mailbox/get"]]
+    );
+
+    session.delete_folder(&id).unwrap();
+    assert_eq!(
+        names(&session.folders().unwrap()),
+        ["Archive", "Drafts", "Inbox", "Sent"]
+    );
+}
+
+#[test]
+fn a_server_that_forgot_its_history_is_asked_for_everything_again() {
+    let fake = Fake::start();
+    let mut session = connect(&fake);
+    session.folders().unwrap();
+    fake.with(|model| {
+        model.add_mailbox("Later", None, None);
+        model.forget_history();
+    });
+
+    fake.clear_log();
+    let folders = session.folders().unwrap();
+    assert_eq!(
+        names(&folders),
+        ["Archive", "Drafts", "Inbox", "Later", "Sent"]
+    );
+    // The changes could not be calculated, so the list was read whole.
+    assert_eq!(
+        methods(&fake),
+        [
+            vec!["Mailbox/changes", "Mailbox/get", "Mailbox/get"],
+            vec!["Mailbox/get"],
+        ]
+    );
+
+    // And the list is current again afterwards.
+    fake.with(|model| {
+        model.add_mailbox("Latest", None, None);
+    });
+    fake.clear_log();
+    assert_eq!(session.folders().unwrap().len(), 6);
+    assert_eq!(
+        methods(&fake),
+        [["Mailbox/changes", "Mailbox/get", "Mailbox/get"]]
+    );
+}
+
+#[test]
+fn more_changes_than_an_answer_holds_are_fetched_in_rounds() {
+    let fake = Fake::start();
+    fake.with(|model| model.config.max_get = 2);
+    let mut session = connect(&fake);
+    session.folders().unwrap();
+    fake.with(|model| {
+        for n in 0..5 {
+            model.add_mailbox(&format!("New {n}"), None, None);
+        }
+    });
+
+    fake.clear_log();
+    let folders = session.folders().unwrap();
+    assert_eq!(folders.len(), 9);
+    for n in 0..5 {
+        assert!(folders.iter().any(|f| f.name == format!("New {n}")));
+    }
+    // Two mailboxes a round: 2 + 2 + 1.
+    let requests = fake.api_requests();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.calls()[0].1["maxChanges"] == json!(2))
+    );
+}
+
+#[test]
+fn a_mailbox_created_and_removed_between_two_looks_never_shows() {
+    let fake = Fake::start();
+    let mut session = connect(&fake);
+    session.folders().unwrap();
+    fake.with(|model| {
+        let id = model.add_mailbox("Blink", None, None);
+        model.remove_mailbox(&id);
+    });
+    assert_eq!(
+        names(&session.folders().unwrap()),
+        ["Archive", "Drafts", "Inbox", "Sent"]
+    );
+}

@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use fluxmail_engine::{RemoteFolder, RemoteItem};
-use fluxmail_proto::{Correspondent, MailboxRole, MessageFlags};
+use fluxmail_engine::{RemoteFolder, RemoteItem, ServerIdentity};
+use fluxmail_proto::{Correspondent, EmailAddress, MailboxRole, MessageFlags};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -51,7 +51,7 @@ pub(crate) const DRAFT: &str = "$draft";
 const FORWARDED: &str = "$forwarded";
 
 /// An `EmailAddress` (RFC 8621 §4.1.2.3).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct AddressDoc {
     #[serde(default)]
     name: Option<String>,
@@ -207,10 +207,45 @@ pub(crate) fn role(role: &str) -> Option<MailboxRole> {
 
 /// An `Identity` (RFC 8621 §6).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct IdentityDoc {
     pub(crate) id: String,
+    #[serde(default, deserialize_with = "nullable")]
+    name: String,
     #[serde(default)]
     pub(crate) email: String,
+    #[serde(default)]
+    reply_to: Option<Vec<AddressDoc>>,
+    #[serde(default, deserialize_with = "nullable")]
+    text_signature: String,
+    #[serde(default, deserialize_with = "nullable")]
+    html_signature: String,
+}
+
+impl IdentityDoc {
+    /// The identity as the engine keeps it; `None` for one that is not a
+    /// mailbox the engine can send as (a wildcard such as `*@example.com`).
+    pub(crate) fn into_server_identity(self) -> Option<ServerIdentity> {
+        // RFC 8621 §6: `*@example.com` stands for every address of a domain.
+        if self.email.starts_with('*') {
+            return None;
+        }
+        let address = EmailAddress::parse(&self.email).ok()?;
+        let reply_to = correspondents(self.reply_to)
+            .into_iter()
+            .find_map(|reply| EmailAddress::parse(&reply.address).ok());
+        Some(ServerIdentity {
+            remote_id: self.id,
+            name: self.name,
+            address,
+            reply_to,
+            signature: self.text_signature,
+            signature_html: Some(self.html_signature).filter(|html| !html.trim().is_empty()),
+            // JMAP has no default identity: the one the account already
+            // sends as stays the default.
+            is_default: false,
+        })
+    }
 }
 
 /// A `Quota` (RFC 9425 §4).

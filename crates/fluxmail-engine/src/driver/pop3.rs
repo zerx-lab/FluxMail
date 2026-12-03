@@ -329,6 +329,7 @@ impl Transaction<'_> {
                 limit,
             } => Ok(Reply::Found(self.search(ctx, mailboxes, criteria, *limit)?)),
             Request::Quota => Err(unsupported("POP3 does not report account quotas")),
+            Request::Receipt { .. } => Err(unsupported("POP3 cannot parse read receipts")),
         }
     }
 }

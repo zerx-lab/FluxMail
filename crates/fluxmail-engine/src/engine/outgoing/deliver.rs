@@ -6,14 +6,15 @@ use fluxmail_proto::{
 };
 
 use super::{MDN_SENT, announce_outbox, configured, finish_cancel};
+use crate::compose::receipt_note;
 use crate::driver::{self, credentials};
 use crate::engine::place::announce_mailboxes;
 use crate::ops::{self, Op, Origin};
 use crate::shared::{Ctx, Locked};
 use crate::{
     AuthErrorKind, Error, Login, MailSession, MailboxRecord, NewMessage, OutboxCopy, OutboxEntry,
-    OutboxPhase, RemoteError, RemoteErrorKind, StoreSession, StoredMailbox, SubmissionStatus,
-    ThreadLinks, TokenPurpose, Uid, parse,
+    OutboxPhase, RemoteError, RemoteErrorKind, RemoteReceipt, StoreSession, StoredMailbox,
+    SubmissionStatus, ThreadLinks, TokenPurpose, Uid, parse,
 };
 
 struct Delivery {
@@ -417,6 +418,10 @@ fn submit(
         return Ok(true);
     }
     let mut session = store_session(ctx, account, settings)?;
+    if send_receipt(ctx, entry, session.as_mut())? {
+        session.close();
+        return Ok(false);
+    }
     if let Err(error) = within_limit(raw, session.features().max_upload) {
         session.close();
         return Err(error);
@@ -470,6 +475,50 @@ fn filed(copy: Option<OutboxCopy>, removed: bool) -> OutboxPhase {
     } else {
         OutboxPhase::Filed(copy)
     }
+}
+
+/// Has the server send the read receipt this entry stands for (JMAP's
+/// `MDN/send`), so that it also marks the message as answered. `false` when
+/// the entry is no receipt, or the server or the message does not allow it:
+/// the composed receipt goes out as an ordinary message then.
+fn send_receipt(
+    ctx: &Ctx<'_>,
+    entry: &OutboxEntry,
+    session: &mut dyn StoreSession,
+) -> Result<bool, Error> {
+    let Some(message) = entry.receipt_for else {
+        return Ok(false);
+    };
+    if !session.features().receipts {
+        return Ok(false);
+    }
+    let (remote, subject) = {
+        let storage = ctx.lock()?;
+        let Some(remote) = storage
+            .message_location(message)?
+            .and_then(|location| location.remote_id)
+        else {
+            return Ok(false);
+        };
+        let subject = storage
+            .summaries(&[message])?
+            .into_iter()
+            .next()
+            .map(|summary| summary.subject)
+            .unwrap_or_default();
+        (remote, subject)
+    };
+    let note = receipt_note(&subject, &entry.envelope.from);
+    set_phase(ctx, entry.item.id, &OutboxPhase::Submitting)?;
+    session.send_receipt(&RemoteReceipt {
+        message: &remote,
+        from: &entry.envelope.from,
+        subject: &entry.item.subject,
+        text: &note,
+        reporting_ua: Some("FluxMail"),
+    })?;
+    mark_submitted(ctx, entry, &OutboxPhase::Filed(None))?;
+    Ok(true)
 }
 
 fn sent_folder(ctx: &Ctx<'_>, session: &mut dyn StoreSession) -> Result<String, Error> {

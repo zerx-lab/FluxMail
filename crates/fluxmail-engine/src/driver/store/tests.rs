@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use fluxmail_proto::{
     AccountId, AccountSync, Command, Event, GraphSettings, MailboxRole, MessageFlags,
-    OAuthProvider, PartId, Query, Quota, Response, SearchCriteria, ServerSettings, SyncState,
+    OAuthProvider, PartId, Query, Quota, Report, ReportKind, Response, SearchCriteria,
+    SearchSnippet, ServerSettings, SyncState,
 };
 
 use super::*;
@@ -16,8 +17,8 @@ use crate::shared::Shared;
 use crate::testing::{Fixture, manual_sync};
 use crate::{
     AuthError, Authorizer, BackfillPage, Delta, Engine, Envelope, IdleOutcome, Interrupt, Login,
-    PendingGrant, Refreshed, RemoteFolder, RemoteItem, SecretSlot, Secrets, StoreConnector,
-    StoreFeatures, Token, TokenPurpose,
+    PendingGrant, Refreshed, RemoteFolder, RemoteItem, RemoteReceipt, SearchHits, SecretSlot,
+    Secrets, ServerIdentity, StoreConnector, StoreFeatures, Token, TokenPurpose,
 };
 
 pub(crate) enum Action {
@@ -30,6 +31,13 @@ pub(crate) enum Action {
     Older(&'static str, &'static str, Vec<RemoteItem>),
     Backfill(&'static str, &'static str, Vec<RemoteItem>, &'static str),
     Search(&'static str, SearchCriteria, Vec<RemoteItem>),
+    /// A search answered with the excerpts the server marked: `(item id, excerpt)`.
+    Hits(
+        &'static str,
+        SearchCriteria,
+        Vec<RemoteItem>,
+        Vec<(&'static str, &'static str)>,
+    ),
     Raw(&'static str, Vec<u8>),
     Flags(Vec<(String, MessageFlags, Vec<String>)>),
     Move(
@@ -51,6 +59,18 @@ pub(crate) enum Action {
     },
     Closed(SyncSender<()>),
     Quotas(Vec<Quota>),
+    /// The identities the server lists, for the sync that mirrors them.
+    Identities(Vec<ServerIdentity>),
+    /// What the server's parse of message `id` as a read receipt says.
+    Report(&'static str, Option<Report>),
+    /// A read receipt the server is asked to send.
+    Receipt {
+        message: &'static str,
+        from: &'static str,
+        subject: &'static str,
+        text: String,
+        result: Result<(), RemoteError>,
+    },
     DeleteFolder(&'static str),
     Submit {
         raw: Vec<u8>,
@@ -101,6 +121,16 @@ impl Script {
 
     fn next(&self) -> Option<Action> {
         self.actions.lock().unwrap().pop_front()
+    }
+
+    /// The next action when `wanted` holds of it; it stays queued otherwise.
+    fn next_if(&self, wanted: impl Fn(&Action) -> bool) -> Option<Action> {
+        let mut actions = self.actions.lock().unwrap();
+        if actions.front().is_some_and(wanted) {
+            actions.pop_front()
+        } else {
+            None
+        }
     }
 
     pub(crate) fn assert_done(&self) {
@@ -418,6 +448,84 @@ impl StoreSession for Script {
             (Some(expected_folder), &expected_criteria)
         );
         Ok(result)
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the scripted search request"
+    )]
+    fn search_hits(
+        &mut self,
+        folder: Option<&str>,
+        criteria: &SearchCriteria,
+        limit: u32,
+    ) -> Result<SearchHits, RemoteError> {
+        let Some(Action::Hits(expected_folder, expected_criteria, items, snippets)) =
+            self.next_if(|action| matches!(action, Action::Hits(..)))
+        else {
+            return self
+                .search(folder, criteria, limit)
+                .map(|items| SearchHits {
+                    items,
+                    snippets: Vec::new(),
+                });
+        };
+        assert_eq!(
+            (folder, criteria),
+            (Some(expected_folder), &expected_criteria)
+        );
+        Ok(SearchHits {
+            items,
+            snippets: snippets
+                .into_iter()
+                .map(|(id, text)| (id.to_owned(), text.to_owned()))
+                .collect(),
+        })
+    }
+
+    fn server_identities(&mut self) -> Result<Vec<ServerIdentity>, RemoteError> {
+        match self.next_if(|action| matches!(action, Action::Identities(_))) {
+            Some(Action::Identities(identities)) => Ok(identities),
+            _ => Err(RemoteError::new(
+                RemoteErrorKind::Unsupported,
+                "the server does not list sender identities",
+            )),
+        }
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the scripted receipt parse"
+    )]
+    fn parse_receipt(&mut self, id: &str) -> Result<Option<Report>, RemoteError> {
+        let Some(Action::Report(expected, report)) = self.next() else {
+            panic!("expected a receipt parse")
+        };
+        assert_eq!(id, expected);
+        Ok(report)
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the scripted read receipt"
+    )]
+    fn send_receipt(&mut self, receipt: &RemoteReceipt<'_>) -> Result<(), RemoteError> {
+        let Some(Action::Receipt {
+            message,
+            from,
+            subject,
+            text,
+            result,
+        }) = self.next()
+        else {
+            panic!("expected a read receipt")
+        };
+        assert_eq!(
+            (receipt.message, receipt.from, receipt.subject, receipt.text),
+            (message, from, subject, text.as_str())
+        );
+        assert_eq!(receipt.reporting_ua, Some("FluxMail"));
+        result
     }
 
     #[expect(
@@ -867,7 +975,8 @@ fn checkpoint_backfill_ignores_search_and_survives_reconnect_and_history() {
                 },
             )
             .unwrap()
-            .found()
+            .hits()
+            .map(|(found, _)| found)
             .unwrap();
         assert_eq!(found.first().unwrap().subject, "last");
         let mut fetched = false;
@@ -950,7 +1059,8 @@ fn search_older_and_mime_parts_are_available_through_store_requests() {
             },
         )
         .unwrap()
-        .found()
+        .hits()
+        .map(|(found, _)| found)
         .unwrap();
     let hit = found.first().unwrap().id;
     let location = rig
@@ -1298,7 +1408,7 @@ fn quota_enabled_session_returns_server_limits() {
         root: "account".to_owned(),
         resource: fluxmail_proto::QuotaResource::Storage,
         used: 20,
-        limit: 100,
+        limit: Some(100),
     };
     let mut script = Script::new([Action::Quotas(vec![quota.clone()])]);
     script.features.quota = true;
@@ -1611,5 +1721,333 @@ fn deleting_a_gmail_label_files_its_only_messages_under_all_mail() {
             .mailbox,
         all
     );
+    script.assert_done();
+}
+
+#[test]
+fn a_servers_excerpts_follow_their_messages_and_unknown_ones_are_dropped() {
+    let rig = Rig::new(Placement::Direct);
+    let criteria = SearchCriteria {
+        text: Some("invoice".to_owned()),
+        ..SearchCriteria::default()
+    };
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 2)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(vec![item("a", 30), item("b", 20)], "s", false, false),
+        ),
+        Action::Hits(
+            "in",
+            criteria.clone(),
+            vec![item("a", 30), item("c", 10)],
+            vec![
+                ("a", "<mark>Invoice</mark> &lt;due&gt;"),
+                ("c", "an <mark>invoice</mark>"),
+                // Not among the items: nothing here to attach it to.
+                ("ghost", "<mark>invoice</mark>"),
+            ],
+        ),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let a = rig.message(inbox, "a");
+
+    let (found, snippets) = rig
+        .driver(&script)
+        .serve(
+            &rig.ctx(),
+            &Request::Search {
+                mailboxes: vec![inbox],
+                criteria,
+                limit: 10,
+            },
+        )
+        .unwrap()
+        .hits()
+        .unwrap();
+    // "c" was never listed by the sync: the search stores it, and its
+    // excerpt goes with it.
+    let c = rig.message(inbox, "c");
+    assert_eq!(
+        found.iter().map(|message| message.id).collect::<Vec<_>>(),
+        [a, c]
+    );
+    assert_eq!(
+        snippets,
+        [
+            SearchSnippet {
+                message: a,
+                text: "<mark>Invoice</mark> &lt;due&gt;".to_owned()
+            },
+            SearchSnippet {
+                message: c,
+                text: "an <mark>invoice</mark>".to_owned()
+            },
+        ]
+    );
+    script.assert_done();
+}
+
+fn server_identity(remote_id: &str, name: &str, address: &str) -> ServerIdentity {
+    ServerIdentity {
+        remote_id: remote_id.to_owned(),
+        name: name.to_owned(),
+        address: fluxmail_proto::EmailAddress::parse(address).unwrap(),
+        reply_to: None,
+        signature: String::new(),
+        signature_html: None,
+        is_default: false,
+    }
+}
+
+#[test]
+fn a_full_sync_mirrors_the_identities_the_server_lists() {
+    let rig = Rig::new(Placement::Direct);
+    let identities = || {
+        rig.shared
+            .lock()
+            .unwrap()
+            .identities(Some(rig.account))
+            .unwrap()
+    };
+    // The identity the account was made with.
+    rig.shared
+        .lock()
+        .unwrap()
+        .insert_identity(
+            rig.account,
+            &fluxmail_proto::IdentityFields {
+                name: String::new(),
+                address: fluxmail_proto::EmailAddress::parse("ada@example.com").unwrap(),
+                reply_to: None,
+                signature: String::new(),
+                signature_html: None,
+                is_default: true,
+            },
+        )
+        .unwrap();
+    let local = identities();
+    assert_eq!(local.len(), 1);
+
+    let alias = ServerIdentity {
+        reply_to: Some(fluxmail_proto::EmailAddress::parse("replies@example.org").unwrap()),
+        signature: "-- Ada".to_owned(),
+        signature_html: Some("<b>Ada</b>".to_owned()),
+        ..server_identity("s2", "Ada Alias", "alias@example.com")
+    };
+    let first = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 0)]),
+        // The same address as the identity made here: adopted, not doubled.
+        Action::Identities(vec![
+            server_identity("s1", "Ada Lovelace", "ADA@example.com"),
+            alias.clone(),
+        ]),
+        Action::Delta("in", None, delta(vec![], "s", false, false)),
+    ]);
+    rig.run(&first, &FULL).unwrap();
+    first.assert_done();
+
+    let mirrored = identities();
+    assert_eq!(mirrored.len(), 2);
+    let adopted = mirrored
+        .iter()
+        .find(|identity| identity.remote_id.as_deref() == Some("s1"))
+        .unwrap();
+    assert_eq!(adopted.id, local[0].id);
+    assert_eq!(adopted.name, "Ada Lovelace");
+    assert!(adopted.is_default, "the account keeps its default");
+    let added = mirrored
+        .iter()
+        .find(|identity| identity.remote_id.as_deref() == Some("s2"))
+        .unwrap();
+    assert_eq!(added.name, "Ada Alias");
+    assert_eq!(added.address.as_str(), "alias@example.com");
+    assert_eq!(
+        added.reply_to.as_ref().map(|address| address.as_str()),
+        Some("replies@example.org")
+    );
+    assert_eq!(added.signature, "-- Ada");
+    assert_eq!(added.signature_html.as_deref(), Some("<b>Ada</b>"));
+    assert!(!added.is_default);
+
+    // One that left the server is removed.
+    let second = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 0)]),
+        Action::Identities(vec![ServerIdentity {
+            name: "Renamed".to_owned(),
+            ..alias
+        }]),
+        Action::Delta("in", Some("s"), delta(vec![], "s", false, false)),
+    ]);
+    rig.run(&second, &FULL).unwrap();
+    second.assert_done();
+    let after = identities();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].remote_id.as_deref(), Some("s2"));
+    assert_eq!(after[0].name, "Renamed");
+    assert!(after[0].is_default, "the default passes to the one left");
+
+    // A server that lists none, or cannot list, changes nothing.
+    for listed in [Some(Vec::new()), None] {
+        let script = Script::new(
+            [Action::Folders(vec![folder("in", "Inbox", None, 0)])]
+                .into_iter()
+                .chain(listed.map(Action::Identities))
+                .chain([Action::Delta(
+                    "in",
+                    Some("s"),
+                    delta(vec![], "s", false, false),
+                )]),
+        );
+        rig.run(&script, &FULL).unwrap();
+        script.assert_done();
+        assert_eq!(identities(), after);
+    }
+}
+
+#[test]
+fn a_read_receipt_is_read_by_the_server_when_it_can() {
+    let rig = Rig::new(Placement::Direct);
+    let report = Report {
+        kind: ReportKind::Receipt,
+        reporter: Some("Mail 1.0".to_owned()),
+        original_message_id: Some("abc@example.org".to_owned()),
+        recipients: Vec::new(),
+    };
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 2)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(vec![item("a", 30), item("b", 20)], "s", false, false),
+        ),
+        Action::Report("a", Some(report.clone())),
+        Action::Report("b", None),
+    ])
+    .with_features(StoreFeatures {
+        receipts: true,
+        ..StoreFeatures::default()
+    });
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let ask = |remote: &str| {
+        let id = rig.message(inbox, remote);
+        let location = rig
+            .shared
+            .lock()
+            .unwrap()
+            .message_location(id)
+            .unwrap()
+            .unwrap();
+        rig.driver(&script)
+            .serve(&rig.ctx(), &Request::Receipt { id, location })
+            .unwrap()
+            .receipt()
+            .unwrap()
+    };
+    assert_eq!(ask("a"), Some(report));
+    assert_eq!(ask("b"), None, "not a read receipt");
+    script.assert_done();
+
+    // Without the feature the server is not asked.
+    let plain = Script::new([]);
+    let id = rig.message(inbox, "a");
+    let location = rig
+        .shared
+        .lock()
+        .unwrap()
+        .message_location(id)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        rig.driver(&plain)
+            .serve(&rig.ctx(), &Request::Receipt { id, location }),
+        Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Protocol
+    ));
+}
+
+#[test]
+fn a_search_shows_the_servers_excerpt_and_falls_back_to_the_local_text() {
+    let criteria = SearchCriteria {
+        text: Some("invoice".to_owned()),
+        ..SearchCriteria::default()
+    };
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 3)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(
+                vec![item("a", 30), item("b", 20), item("c", 10)],
+                "s",
+                false,
+                false,
+            ),
+        ),
+        Action::Hits(
+            "in",
+            criteria.clone(),
+            vec![item("a", 30), item("c", 10)],
+            vec![("c", "an <mark>invoice</mark> from the server")],
+        ),
+    ]);
+    let (fx, engine, _events, account) = started(ServerSettings::Gmail, &script);
+    let inbox = remote_mailbox(&fx, account, "in");
+    let (a, b, c) = (
+        remote_message(&fx, inbox, "a").unwrap(),
+        remote_message(&fx, inbox, "b").unwrap(),
+        remote_message(&fx, inbox, "c").unwrap(),
+    );
+    let mut storage = fx.storage.clone();
+    for (id, text) in [
+        (a, "The INVOICE <is> due"),
+        (b, "Another invoice & its copy"),
+        (c, "no match in the local text"),
+    ] {
+        storage
+            .set_message_text(
+                id,
+                &crate::MessageText {
+                    text: text.to_owned(),
+                    preview: String::new(),
+                    has_attachments: false,
+                },
+            )
+            .unwrap();
+    }
+
+    let Response::Search(result) = engine
+        .query(Query::Search(fluxmail_proto::Search {
+            scope: fluxmail_proto::SearchScope::Account(account),
+            criteria,
+            remote: true,
+            limit: 10,
+        }))
+        .unwrap()
+    else {
+        panic!("not a search answer")
+    };
+    assert_eq!(result.remote, fluxmail_proto::RemoteSearch::Complete);
+    let mut found: Vec<MessageId> = result.messages.iter().map(|message| message.id).collect();
+    found.sort_unstable();
+    assert_eq!(found, [a, b, c]);
+    let excerpt = |id| {
+        result
+            .snippets
+            .iter()
+            .find(|snippet| snippet.message == id)
+            .map(|snippet| snippet.text.as_str())
+    };
+    // The server's wins where it gave one; the rest are cut from the text
+    // kept here, escaped; a message the text does not match has none.
+    assert_eq!(excerpt(c), Some("an <mark>invoice</mark> from the server"));
+    assert_eq!(excerpt(a), Some("The <mark>INVOICE</mark> &lt;is&gt; due"));
+    assert_eq!(
+        excerpt(b),
+        Some("Another <mark>invoice</mark> &amp; its copy")
+    );
+    assert_eq!(result.snippets.len(), 3);
     script.assert_done();
 }

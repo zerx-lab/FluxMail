@@ -10,7 +10,9 @@ publish.workspace = true
 # cross-builds to iOS and Android. `gzip` is pure Rust (`miniz_oxide`) and
 # shrinks `Email/get` answers several times over. `raw_value` lets a method
 # response be parsed straight into its typed form, without an intermediate
-# `Value` tree.
+# `Value` tree. `tungstenite` speaks only the WebSocket protocol (RFC 6455)
+# over the `fluxmail-net` transport it is handed: no TLS or runtime of its
+# own.
 [dependencies]
 fluxmail-engine.workspace = true
 fluxmail-net.workspace = true
@@ -19,6 +21,7 @@ base64.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
+tungstenite.workspace = true
 ureq = { workspace = true, features = ["gzip"] }
 
 [dev-dependencies]

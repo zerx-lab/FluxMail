@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use fluxmail_proto::{
     AccountId, Bytes, MailboxId, MessageBody, MessageId, MessageScope, MessageSource,
-    MessageSummary, PartId, Quota, RemoteSearch, Search, SearchResult, SearchScope, ThreadId,
-    ThreadSummary,
+    MessageSummary, PartId, Quota, RemoteSearch, Report, Search, SearchCriteria, SearchResult,
+    SearchScope, SearchSnippet, ThreadId, ThreadSummary,
 };
 
 use super::{Engine, keys, outgoing};
@@ -216,6 +216,7 @@ impl Engine {
             return Ok(SearchResult {
                 messages: Vec::new(),
                 remote,
+                snippets: Vec::new(),
             });
         }
         let (mut hits, servers) = {
@@ -229,20 +230,19 @@ impl Engine {
             (hits, servers)
         };
         if servers.is_empty() {
-            return Ok(SearchResult {
-                messages: hits,
-                remote,
-            });
+            return self.with_snippets(hits, remote, &search.criteria, Vec::new());
         }
         let mut remote = RemoteSearch::Complete;
+        let mut snippets = Vec::new();
         for (account, mailboxes) in servers {
             let request = Request::Search {
                 mailboxes,
                 criteria: search.criteria.clone(),
                 limit,
             };
-            match self.shared.ask(account, request).and_then(Reply::found) {
-                Ok(found) => {
+            match self.shared.ask(account, request).and_then(Reply::hits) {
+                Ok((found, marked)) => {
+                    snippets.extend(marked);
                     for summary in found {
                         if !hits.iter().any(|known| known.id == summary.id) {
                             hits.push(summary);
@@ -262,10 +262,61 @@ impl Engine {
         }
         hits.sort_unstable_by(|a, b| b.date.cmp(&a.date).then(b.id.cmp(&a.id)));
         hits.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        self.with_snippets(hits, remote, &search.criteria, snippets)
+    }
+
+    /// The answer to a search: `hits` with an excerpt for each that has one.
+    /// The server's (`snippets`) are preferred; the rest come from the text
+    /// kept here.
+    fn with_snippets(
+        &self,
+        hits: Vec<MessageSummary>,
+        remote: RemoteSearch,
+        criteria: &SearchCriteria,
+        mut snippets: Vec<SearchSnippet>,
+    ) -> Result<SearchResult, Error> {
+        snippets.retain(|snippet| hits.iter().any(|hit| hit.id == snippet.message));
+        let missing: Vec<MessageId> = hits
+            .iter()
+            .map(|hit| hit.id)
+            .filter(|id| !snippets.iter().any(|snippet| snippet.message == *id))
+            .collect();
+        if !missing.is_empty() {
+            let local = self.shared.lock()?.search_snippets(criteria, &missing)?;
+            snippets.extend(
+                local
+                    .into_iter()
+                    .map(|(message, text)| SearchSnippet { message, text }),
+            );
+        }
         Ok(SearchResult {
             messages: hits,
             remote,
+            snippets,
         })
+    }
+
+    /// What the read receipt a message carries says, as its account's
+    /// server parses it. A protocol without that refuses without
+    /// connecting.
+    pub(super) fn receipt_report(&self, message: MessageId) -> Result<Option<Report>, Error> {
+        {
+            let storage = self.shared.lock()?;
+            let location = storage
+                .message_location(message)?
+                .ok_or(Error::MessageNotFound(message))?;
+            let account = storage
+                .account(location.account)?
+                .ok_or(Error::AccountNotFound(location.account))?;
+            let settings = account
+                .settings
+                .ok_or(Error::AccountNotConfigured(location.account))?;
+            if let Some(refusal) = driver::lacks(&settings, Capability::Receipts) {
+                return Err(refusal);
+            }
+        }
+        self.ask_message(message, |id, location| Request::Receipt { id, location })?
+            .receipt()
     }
 
     /// The account's storage quotas, as its server reports them. A protocol

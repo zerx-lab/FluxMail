@@ -104,7 +104,7 @@ fn a_rejected_live_oauth_read_evicts_the_cached_token_and_reconnects_once() {
         root: "account".into(),
         resource: QuotaResource::Messages,
         used: 3,
-        limit: 50,
+        limit: Some(50),
     };
     fx.server.set_quotas(vec![quota.clone()]);
     fx.server.set_bearer("fresh");

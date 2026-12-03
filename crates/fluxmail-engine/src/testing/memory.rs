@@ -116,6 +116,29 @@ fn needle(criterion: Option<&String>) -> Option<&str> {
     (!text.is_empty()).then_some(text)
 }
 
+/// `text` escaped for HTML, with the first needle it holds (regardless of
+/// ASCII case) wrapped in `<mark>`; `None` when it holds none.
+fn marked(text: &str, needles: &[&str]) -> Option<String> {
+    let lowered = text.to_ascii_lowercase();
+    needles.iter().find_map(|needle| {
+        let at = lowered.find(&needle.to_ascii_lowercase())?;
+        let (head, rest) = text.split_at_checked(at)?;
+        let (hit, tail) = rest.split_at_checked(needle.len())?;
+        Some(format!(
+            "{}<mark>{}</mark>{}",
+            escape_html(head),
+            escape_html(hit),
+            escape_html(tail)
+        ))
+    })
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// Whether `text` holds `needle` regardless of case. A needle shorter than
 /// three characters folds ASCII letters only, as the SQLite implementation's
 /// index-free path does.
@@ -1798,6 +1821,32 @@ impl Storage for MemoryStorage {
             .into_iter()
             .take(usize::try_from(limit).unwrap())
             .map(|message| message.summary.clone())
+            .collect())
+    }
+
+    fn search_snippets(
+        &self,
+        criteria: &SearchCriteria,
+        ids: &[MessageId],
+    ) -> Result<Vec<(MessageId, String)>, StorageError> {
+        let needles: Vec<&str> = [&criteria.text, &criteria.subject, &criteria.body]
+            .into_iter()
+            .filter_map(|criterion| needle(criterion.as_ref()))
+            .collect();
+        let data = locked(&self.0);
+        Ok(ids
+            .iter()
+            .filter_map(|id| {
+                let message = data
+                    .messages
+                    .iter()
+                    .find(|message| message.summary.id == *id)?;
+                let body = message.text.as_deref().unwrap_or_default();
+                [message.summary.subject.as_str(), body]
+                    .into_iter()
+                    .find_map(|text| marked(text, &needles))
+                    .map(|excerpt| (*id, excerpt))
+            })
             .collect())
     }
 

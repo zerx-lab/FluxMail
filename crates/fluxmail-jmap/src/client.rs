@@ -7,7 +7,9 @@ use fluxmail_engine::{RemoteError, RemoteItem};
 
 use crate::api::{Batch, CallId, GetResult, Reply, protocol};
 use crate::email::{EmailDoc, IdentityDoc, LIST_PROPERTIES};
+use crate::folders::Mailboxes;
 use crate::http::Http;
+use crate::identities::Identities;
 use crate::push::Push;
 use crate::session::Session;
 
@@ -38,6 +40,12 @@ pub(crate) struct JmapSession {
     blobs: HashMap<String, String>,
     pub(crate) submit: Option<SubmitContext>,
     pub(crate) push: Option<Push>,
+    /// The account's mailboxes as of the state `Mailbox/changes` continues
+    /// from.
+    pub(crate) mailboxes: Option<Mailboxes>,
+    /// The account's identities as of the state `Identity/changes` continues
+    /// from.
+    pub(crate) identities: Option<Identities>,
 }
 
 impl JmapSession {
@@ -50,6 +58,8 @@ impl JmapSession {
             blobs: HashMap::new(),
             submit: None,
             push: None,
+            mailboxes: None,
+            identities: None,
         }
     }
 
@@ -69,6 +79,8 @@ impl JmapSession {
             let refreshed = Session::fetch(&self.http, &self.session_url)?;
             if refreshed.account_id != self.session.account_id {
                 self.submit = None;
+                self.mailboxes = None;
+                self.identities = None;
             }
             self.session = refreshed;
             self.stale = false;

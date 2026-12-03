@@ -79,7 +79,7 @@ pub use storage::{
     ThreadLinks,
 };
 pub use store_remote::{
-    BackfillPage, Delta, RemoteFolder, RemoteItem, ServerIdentity, ServerRule, StoreConnector,
-    StoreFeatures, StoreSession, SubmissionStatus,
+    BackfillPage, Delta, RemoteFolder, RemoteItem, RemoteReceipt, SearchHits, ServerIdentity,
+    ServerRule, StoreConnector, StoreFeatures, StoreSession, SubmissionStatus,
 };
 pub use submit::{Envelope, Submission, SubmissionFeatures, Submitter};

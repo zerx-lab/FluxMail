@@ -45,6 +45,10 @@
 //!   a failed one (see `large.rs`). A large message is sent as that draft.
 //! - **Focused Inbox**: `inferenceClassification` is read into the item's
 //!   `focused` flag, and a change of it is a change of the message.
+//! - **Rules and automatic replies** are the Inbox's `messageRules` and
+//!   `mailboxSettings.automaticRepliesSetting` (the `MailboxSettings.ReadWrite`
+//!   scope); `rules.rs` and `vacation.rs` say what of FluxMail's model each
+//!   can hold and refuse the rest as unsupported.
 //!
 //! Throttling (429, 503) and server failures (5xx) are
 //! [`RemoteErrorKind::Unreachable`](fluxmail_engine::RemoteErrorKind::Unreachable),
@@ -59,10 +63,12 @@ mod connector;
 mod folders;
 mod http;
 mod large;
+mod rules;
 mod search;
 mod session;
 mod stamp;
 mod sync;
+mod vacation;
 mod wire;
 mod write;
 

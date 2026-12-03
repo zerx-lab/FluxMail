@@ -604,6 +604,17 @@ impl Storage for SqliteStorage {
             .run(move |db| search::search(db, scope, &criteria, limit))
     }
 
+    fn search_snippets(
+        &self,
+        criteria: &SearchCriteria,
+        ids: &[MessageId],
+    ) -> Result<Vec<(MessageId, String)>, StorageError> {
+        let criteria = criteria.clone();
+        let ids = ids.to_vec();
+        self.worker
+            .run(move |db| search::snippets(db, &criteria, &ids))
+    }
+
     // POP3
 
     fn downloaded_uidls(&self, account: AccountId) -> Result<HashMap<String, i64>, StorageError> {

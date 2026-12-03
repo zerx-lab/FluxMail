@@ -11,6 +11,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
+use tungstenite::handshake::derive_accept_key;
+use tungstenite::protocol::Role;
+use tungstenite::{Bytes, Error, Message, WebSocket};
 
 use super::server::{Handler, Request, Response, serve};
 use crate::email::format_utc;
@@ -244,6 +247,55 @@ pub(super) struct Sent {
     pub(super) email: String,
 }
 
+/// A read receipt the server sent (`MDN/send`).
+#[derive(Clone, Debug)]
+pub(super) struct SentReceipt {
+    pub(super) identity: String,
+    pub(super) email: String,
+    pub(super) subject: String,
+    pub(super) text: String,
+    pub(super) reporting_ua: Option<String>,
+}
+
+/// An identity as the server keeps it.
+#[derive(Clone, Debug)]
+pub(super) struct Identity {
+    pub(super) name: String,
+    /// An address, or `*@domain` for every address of a domain.
+    pub(super) email: String,
+    pub(super) reply_to: Option<String>,
+    pub(super) text_signature: String,
+    pub(super) html_signature: String,
+}
+
+impl Identity {
+    fn json(&self, id: &str) -> Value {
+        json!({
+            "id": id, "name": self.name, "email": self.email,
+            "replyTo": self.reply_to.as_ref().map(|address| json!([{ "name": null, "email": address }])),
+            "bcc": null,
+            "textSignature": self.text_signature, "htmlSignature": self.html_signature,
+            "mayDelete": false,
+        })
+    }
+}
+
+/// A WebSocket the server accepted.
+#[derive(Clone, Debug)]
+pub(super) struct Socket {
+    /// The sub-protocol the client asked for.
+    pub(super) protocol: Option<String>,
+    /// The text messages the client sent.
+    pub(super) messages: Vec<String>,
+}
+
+/// News for push clients: the text an event stream carries and what a
+/// WebSocket carries for the same news.
+struct Pushed {
+    event: String,
+    socket: Option<Message>,
+}
+
 enum Submission {
     Pending(Sent),
     Final,
@@ -267,6 +319,76 @@ enum Kind {
     Destroyed,
 }
 
+/// What changed in one kind of object, numbered: `Email/changes`,
+/// `Mailbox/changes` and `Identity/changes` (RFC 8620 §5.2) are computed
+/// from it.
+#[derive(Default)]
+struct History {
+    state: u64,
+    /// States older than this cannot be calculated from.
+    oldest: u64,
+    entries: Vec<(u64, String, Kind)>,
+}
+
+impl History {
+    fn record(&mut self, id: &str, kind: Kind) {
+        self.state += 1;
+        self.entries.push((self.state, id.to_owned(), kind));
+    }
+
+    fn forget(&mut self) {
+        self.oldest = self.state;
+    }
+
+    /// The answer to a `/changes` call whose states are `prefix` and a
+    /// number.
+    fn changes(&self, args: &Value, prefix: char) -> Result<Value, Fault> {
+        let since = args["sinceState"]
+            .as_str()
+            .and_then(|s| state_number(s, prefix));
+        let Some(since) = since.filter(|s| *s <= self.state && *s >= self.oldest) else {
+            return Err(fault("cannotCalculateChanges", "unknown or too old state"));
+        };
+        let max = args["maxChanges"]
+            .as_u64()
+            .and_then(|m| usize::try_from(m).ok())
+            .unwrap_or(usize::MAX);
+        let mut order: Vec<String> = Vec::new();
+        let mut kinds: HashMap<String, Vec<Kind>> = HashMap::new();
+        let mut new_state = since;
+        let mut more = false;
+        for (state, id, kind) in self.entries.iter().filter(|(state, _, _)| *state > since) {
+            if !kinds.contains_key(id) {
+                if order.len() >= max {
+                    more = true;
+                    break;
+                }
+                order.push(id.clone());
+            }
+            kinds.entry(id.clone()).or_default().push(*kind);
+            new_state = *state;
+        }
+        let (mut created, mut updated, mut destroyed) = (Vec::new(), Vec::new(), Vec::new());
+        for id in order {
+            let kinds = kinds.remove(&id).unwrap_or_default();
+            if kinds.last() == Some(&Kind::Destroyed) {
+                if kinds.first() != Some(&Kind::Created) {
+                    destroyed.push(id);
+                }
+            } else if kinds.first() == Some(&Kind::Created) {
+                created.push(id);
+            } else {
+                updated.push(id);
+            }
+        }
+        Ok(json!({
+            "accountId": ACCOUNT, "oldState": format!("{prefix}{since}"),
+            "newState": format!("{prefix}{new_state}"),
+            "hasMoreChanges": more, "created": created, "updated": updated, "destroyed": destroyed,
+        }))
+    }
+}
+
 /// The knobs of the fake server.
 pub(super) struct Config {
     pub(super) max_calls: u64,
@@ -277,8 +399,6 @@ pub(super) struct Config {
     pub(super) max_query_limit: Option<usize>,
     /// `canCalculateChanges` of every query.
     pub(super) query_changes: bool,
-    /// Changes since an older email state are refused.
-    pub(super) min_state: u64,
     pub(super) submission: bool,
     pub(super) max_delayed_send: u32,
     pub(super) omit_created_undo_status: bool,
@@ -292,6 +412,16 @@ pub(super) struct Config {
     pub(super) dsn: bool,
     /// The `Authorization` value every request must carry.
     pub(super) auth: Option<String>,
+    /// The account offers read receipts (RFC 9007).
+    pub(super) mdn: bool,
+    /// The server answers `SearchSnippet/get`.
+    pub(super) snippets: bool,
+    /// The session offers a WebSocket (RFC 8887).
+    pub(super) web_socket: bool,
+    /// The WebSocket capability says `supportsPush`.
+    pub(super) web_socket_push: bool,
+    /// The WebSocket endpoint accepts connections.
+    pub(super) web_socket_accepts: bool,
 }
 
 /// One request the server saw.
@@ -334,9 +464,11 @@ pub(super) struct Model {
     pub(super) mailboxes: BTreeMap<String, Mailbox>,
     pub(super) emails: BTreeMap<String, Email>,
     pub(super) blobs: HashMap<String, Vec<u8>>,
-    pub(super) identities: Vec<(String, String)>,
+    pub(super) identities: BTreeMap<String, Identity>,
     pub(super) quotas: Vec<Value>,
     pub(super) sent: Vec<Sent>,
+    pub(super) receipts: Vec<SentReceipt>,
+    pub(super) sockets: Vec<Socket>,
     pub(super) log: Vec<Logged>,
     /// Statuses to answer the next requests with, before anything else.
     pub(super) script: VecDeque<u16>,
@@ -346,10 +478,11 @@ pub(super) struct Model {
     submissions: HashMap<String, Submission>,
     counter: u64,
     clock: i64,
-    state: u64,
-    changes: Vec<(u64, String, Kind)>,
+    mail: History,
+    mailboxes_log: History,
+    identities_log: History,
     snapshots: Vec<BTreeMap<String, Email>>,
-    pushes: Vec<String>,
+    pushes: Vec<Pushed>,
     epoch: u64,
     streams: usize,
 }
@@ -364,7 +497,6 @@ impl Model {
                 max_upload: 1 << 20,
                 max_query_limit: None,
                 query_changes: true,
-                min_state: 0,
                 submission: true,
                 max_delayed_send: 0,
                 omit_created_undo_status: false,
@@ -375,16 +507,23 @@ impl Model {
                 refuse_submission: None,
                 dsn: true,
                 auth: None,
+                mdn: true,
+                snippets: true,
+                web_socket: false,
+                web_socket_push: true,
+                web_socket_accepts: true,
             },
             mailboxes: BTreeMap::new(),
             emails: BTreeMap::new(),
             blobs: HashMap::new(),
-            identities: vec![("i1".to_owned(), USER.to_owned())],
+            identities: BTreeMap::new(),
             quotas: vec![json!({
                 "id": "q1", "resourceType": "octets", "used": 2048, "hardLimit": 10_000,
                 "scope": "account", "name": "storage", "types": ["Mail"]
             })],
             sent: Vec::new(),
+            receipts: Vec::new(),
+            sockets: Vec::new(),
             log: Vec::new(),
             script: VecDeque::new(),
             script_headers: Vec::new(),
@@ -392,8 +531,9 @@ impl Model {
             base,
             counter: 0,
             clock: 1_700_000_000,
-            state: 0,
-            changes: Vec::new(),
+            mail: History::default(),
+            mailboxes_log: History::default(),
+            identities_log: History::default(),
             snapshots: vec![BTreeMap::new()],
             pushes: Vec::new(),
             epoch: 0,
@@ -403,6 +543,7 @@ impl Model {
         model.add_mailbox("Drafts", None, Some("drafts"));
         model.add_mailbox("Sent", None, Some("sent"));
         model.add_mailbox("Archive", None, Some("archive"));
+        model.add_identity("i1", USER);
         model
     }
 
@@ -427,6 +568,7 @@ impl Model {
                 subscribed: true,
             },
         );
+        self.mailboxes_log.record(&id, Kind::Created);
         id
     }
 
@@ -512,17 +654,39 @@ impl Model {
 
     /// The state number every change moves on.
     fn touch(&mut self, id: &str, kind: Kind) {
-        self.state += 1;
-        self.changes.push((self.state, id.to_owned(), kind));
+        self.mail.record(id, kind);
+        // Counts move with the email: so does every mailbox it was in or
+        // is in now.
+        let held = |emails: &BTreeMap<String, Email>| {
+            emails
+                .get(id)
+                .map(|email| email.mailboxes.clone())
+                .unwrap_or_default()
+        };
+        let before = self.snapshots.last().map(held).unwrap_or_default();
+        let after = held(&self.emails);
+        for mailbox in before.union(&after) {
+            if self.mailboxes.contains_key(mailbox) {
+                self.mailboxes_log.record(mailbox, Kind::Updated);
+            }
+        }
         self.snapshots.push(self.emails.clone());
     }
 
     fn email_state(&self) -> String {
-        format!("e{}", self.state)
+        format!("e{}", self.mail.state)
     }
 
     fn query_state(&self) -> String {
-        format!("q{}", self.state)
+        format!("q{}", self.mail.state)
+    }
+
+    fn mailbox_state(&self) -> String {
+        format!("m{}", self.mailboxes_log.state)
+    }
+
+    fn identity_state(&self) -> String {
+        format!("i{}", self.identities_log.state)
     }
 
     // ---- filters and queries ----
@@ -631,9 +795,10 @@ impl Model {
         created: &mut HashMap<String, String>,
     ) -> Outcome {
         let needs = match name.split_once('/').map(|(kind, _)| kind) {
-            Some("Email" | "Mailbox") => "urn:ietf:params:jmap:mail",
+            Some("Email" | "Mailbox" | "SearchSnippet") => "urn:ietf:params:jmap:mail",
             Some("Identity" | "EmailSubmission") => "urn:ietf:params:jmap:submission",
             Some("Quota") => "urn:ietf:params:jmap:quota",
+            Some("MDN") => "urn:ietf:params:jmap:mdn",
             _ => return Err(fault("unknownMethod", name)),
         };
         if !using.iter().any(|capability| capability == needs) {
@@ -655,12 +820,16 @@ impl Model {
             "Email/changes" => one(self.email_changes(args)?),
             "Email/set" => one(self.email_set(args)?),
             "Email/import" => one(self.email_import(args, created)?),
-            "Identity/get" => one(json!({
-                "accountId": ACCOUNT, "state": "i1", "notFound": [],
-                "list": self.identities.iter().map(|(id, email)| json!({
-                    "id": id, "name": "Ada", "email": email, "mayDelete": false
-                })).collect::<Vec<_>>(),
-            })),
+            "Mailbox/changes" => {
+                let mut changes = self.mailboxes_log.changes(args, 'm')?;
+                changes["updatedProperties"] = Value::Null;
+                one(changes)
+            }
+            "Identity/get" => one(self.identity_get(args)),
+            "Identity/changes" => one(self.identities_log.changes(args, 'i')?),
+            "SearchSnippet/get" => one(self.snippet_get(args)?),
+            "MDN/send" => self.mdn_send(args),
+            "MDN/parse" => one(self.mdn_parse(args)),
             "EmailSubmission/get" => one(self.submission_get(args)),
             "EmailSubmission/set" => self.submission_set(args, created),
             "Quota/get" => one(json!({
@@ -693,10 +862,19 @@ impl Model {
                 "isSubscribed": mailbox.subscribed, "sortOrder": 0,
             }));
         }
-        Ok(json!({ "accountId": ACCOUNT, "state": "m1", "list": list, "notFound": [] }))
+        let not_found: Vec<&String> = wanted
+            .iter()
+            .flatten()
+            .filter(|id| !self.mailboxes.contains_key(*id))
+            .collect();
+        Ok(json!({
+            "accountId": ACCOUNT, "state": self.mailbox_state(), "list": list,
+            "notFound": not_found,
+        }))
     }
 
     fn mailbox_set(&mut self, args: &Value) -> Result<Value, Fault> {
+        let old = self.mailbox_state();
         let (mut created, mut updated, mut destroyed) = (Map::new(), Map::new(), Vec::new());
         let (mut not_created, mut not_updated, mut not_destroyed) =
             (Map::new(), Map::new(), Map::new());
@@ -738,6 +916,7 @@ impl Model {
                 if let Some(subscribed) = patch.get("isSubscribed").and_then(Value::as_bool) {
                     mailbox.subscribed = subscribed;
                 }
+                self.mailboxes_log.record(id, Kind::Updated);
                 updated.insert(id.clone(), Value::Null);
             }
         }
@@ -773,11 +952,12 @@ impl Model {
                     }
                 }
                 self.mailboxes.remove(&id);
+                self.mailboxes_log.record(&id, Kind::Destroyed);
                 destroyed.push(id);
             }
         }
         Ok(json!({
-            "accountId": ACCOUNT, "oldState": "m1", "newState": "m2",
+            "accountId": ACCOUNT, "oldState": old, "newState": self.mailbox_state(),
             "created": created, "updated": updated, "destroyed": destroyed,
             "notCreated": not_created, "notUpdated": not_updated, "notDestroyed": not_destroyed,
         }))
@@ -853,7 +1033,7 @@ impl Model {
         else {
             return Err(cannot());
         };
-        if since < self.config.min_state {
+        if since < self.mail.oldest {
             return Err(cannot());
         }
         let filter = args.get("filter").cloned().unwrap_or(Value::Null);
@@ -874,46 +1054,145 @@ impl Model {
     }
 
     fn email_changes(&self, args: &Value) -> Result<Value, Fault> {
-        let since = args["sinceState"]
-            .as_str()
-            .and_then(|s| state_number(s, 'e'));
-        let Some(since) = since.filter(|s| *s <= self.state && *s >= self.config.min_state) else {
-            return Err(fault("cannotCalculateChanges", "unknown or too old state"));
-        };
-        let max = args["maxChanges"]
-            .as_u64()
-            .and_then(|m| usize::try_from(m).ok())
-            .unwrap_or(usize::MAX);
-        let mut order: Vec<String> = Vec::new();
-        let mut kinds: HashMap<String, Vec<Kind>> = HashMap::new();
-        let mut new_state = since;
-        let mut more = false;
-        for (state, id, kind) in self.changes.iter().filter(|(state, _, _)| *state > since) {
-            if !kinds.contains_key(id) {
-                if order.len() >= max {
-                    more = true;
-                    break;
+        self.mail.changes(args, 'e')
+    }
+
+    fn identity_get(&self, args: &Value) -> Value {
+        let list = |ids: Option<Vec<String>>| {
+            let (mut list, mut not_found) = (Vec::new(), Vec::new());
+            match ids {
+                None => list.extend(self.identities.iter().map(|(id, i)| i.json(id))),
+                Some(ids) => {
+                    for id in ids {
+                        match self.identities.get(&id) {
+                            Some(identity) => list.push(identity.json(&id)),
+                            None => not_found.push(id),
+                        }
+                    }
                 }
-                order.push(id.clone());
             }
-            kinds.entry(id.clone()).or_default().push(*kind);
-            new_state = *state;
+            (list, not_found)
+        };
+        let (list, not_found) = list(match args.get("ids") {
+            Some(Value::Array(ids)) => Some(strings(ids)),
+            _ => None,
+        });
+        json!({
+            "accountId": ACCOUNT, "state": self.identity_state(), "list": list,
+            "notFound": not_found,
+        })
+    }
+
+    /// `SearchSnippet/get` (RFC 8621 §5.1): the subject and the body
+    /// excerpt of each email with the filter's text marked, `null` where
+    /// it does not match.
+    fn snippet_get(&self, args: &Value) -> Result<Value, Fault> {
+        if !self.config.snippets {
+            return Err(fault("unknownMethod", "SearchSnippet/get"));
         }
-        let (mut created, mut updated, mut destroyed) = (Vec::new(), Vec::new(), Vec::new());
-        for id in order {
-            let kinds = kinds.remove(&id).unwrap_or_default();
-            if kinds.last() == Some(&Kind::Destroyed) {
-                destroyed.push(id);
-            } else if kinds.first() == Some(&Kind::Created) {
-                created.push(id);
-            } else {
-                updated.push(id);
+        let ids = strings(args["emailIds"].as_array().map_or(&[], Vec::as_slice));
+        if u64::try_from(ids.len()).unwrap_or(u64::MAX) > self.config.max_get {
+            return Err(fault("requestTooLarge", "too many ids"));
+        }
+        let mut terms = Vec::new();
+        marked_terms(&args["filter"], &mut terms);
+        let (mut list, mut not_found) = (Vec::new(), Vec::new());
+        for id in ids {
+            match self.emails.get(&id) {
+                Some(email) => list.push(json!({
+                    "emailId": id,
+                    "subject": excerpt(&email.subject, &terms),
+                    "preview": excerpt(&email.body, &terms),
+                })),
+                None => not_found.push(id),
             }
         }
-        Ok(json!({
-            "accountId": ACCOUNT, "oldState": format!("e{since}"), "newState": format!("e{new_state}"),
-            "hasMoreChanges": more, "created": created, "updated": updated, "destroyed": destroyed,
-        }))
+        Ok(json!({ "accountId": ACCOUNT, "list": list, "notFound": not_found }))
+    }
+
+    /// `MDN/send` (RFC 9007 §2.1). The receipt is kept in `receipts`; the
+    /// implicit `Email/set` of `onSuccessUpdateEmail` follows.
+    fn mdn_send(&mut self, args: &Value) -> Outcome {
+        let old = self.email_state();
+        let Some(identity) = args["identityId"]
+            .as_str()
+            .filter(|id| self.identities.contains_key(*id))
+            .map(str::to_owned)
+        else {
+            return Err(fault("invalidArguments", "no such identity"));
+        };
+        let (mut sent, mut not_sent) = (Map::new(), Map::new());
+        let mut answered: HashMap<String, String> = HashMap::new();
+        for (key, spec) in args["send"].as_object().cloned().unwrap_or_default() {
+            let email_id = spec["forEmailId"].as_str().unwrap_or_default().to_owned();
+            let Some(email) = self.emails.get(&email_id) else {
+                not_sent.insert(key, json!({"type": "notFound"}));
+                continue;
+            };
+            if email.keywords.contains("$mdnsent") {
+                not_sent.insert(key, json!({"type": "mdnAlreadySent"}));
+                continue;
+            }
+            let text = |field: &str| spec[field].as_str().unwrap_or_default().to_owned();
+            self.receipts.push(SentReceipt {
+                identity: identity.clone(),
+                email: email_id.clone(),
+                subject: text("subject"),
+                text: text("textBody"),
+                reporting_ua: spec["reportingUA"].as_str().map(str::to_owned),
+            });
+            sent.insert(key.clone(), json!({ "forEmailId": email_id }));
+            answered.insert(key, email_id);
+        }
+        let mut out = vec![(
+            "MDN/send".to_owned(),
+            json!({ "accountId": ACCOUNT, "sent": sent, "notSent": not_sent }),
+        )];
+        let mut updated = Map::new();
+        if let Some(patches) = args["onSuccessUpdateEmail"].as_object() {
+            for (key, patch) in patches {
+                let Some(email_id) = answered.get(key.trim_start_matches('#')).cloned() else {
+                    continue;
+                };
+                if self
+                    .patch(&email_id, patch.as_object().unwrap_or(&Map::new()))
+                    .is_ok()
+                {
+                    updated.insert(email_id, Value::Null);
+                }
+            }
+        }
+        if !updated.is_empty() {
+            out.push((
+                "Email/set".to_owned(),
+                json!({
+                    "accountId": ACCOUNT, "oldState": old, "newState": self.email_state(),
+                    "updated": updated,
+                }),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// `MDN/parse` (RFC 9007 §2.2): the blobs that hold a message
+    /// disposition notification are parsed, the rest are not parsable.
+    fn mdn_parse(&self, args: &Value) -> Value {
+        let (mut parsed, mut not_parsable, mut not_found) = (Map::new(), Vec::new(), Vec::new());
+        for blob in strings(args["blobIds"].as_array().map_or(&[], Vec::as_slice)) {
+            match self.blobs.get(&blob) {
+                None => not_found.push(blob),
+                Some(raw) => match parse_mdn(raw) {
+                    Some(mdn) => {
+                        parsed.insert(blob, mdn);
+                    }
+                    None => not_parsable.push(blob),
+                },
+            }
+        }
+        json!({
+            "accountId": ACCOUNT, "parsed": parsed, "notParsable": not_parsable,
+            "notFound": not_found,
+        })
     }
 
     /// Applies a JMAP patch to email `id`.
@@ -1097,11 +1376,10 @@ impl Model {
                 }
                 other => other.map(str::to_owned),
             };
-            let identity = self
-                .identities
-                .iter()
-                .find(|(id, _)| spec["identityId"] == id.as_str())
-                .map(|(_, email)| email.clone());
+            let identity = spec["identityId"]
+                .as_str()
+                .and_then(|id| self.identities.get(id))
+                .map(|identity| identity.email.clone());
             let mail_from = spec["envelope"]["mailFrom"]["email"]
                 .as_str()
                 .unwrap_or_default();
@@ -1303,6 +1581,9 @@ impl Model {
             if self.config.quota {
                 map.insert("urn:ietf:params:jmap:quota".into(), json!({}));
             }
+            if self.config.mdn {
+                map.insert("urn:ietf:params:jmap:mdn".into(), json!({}));
+            }
         }
         let mut session = json!({
             "capabilities": {
@@ -1331,6 +1612,12 @@ impl Model {
                 "{}/jmap/events?types={{types}}&closeafter={{closeafter}}&ping={{ping}}",
                 self.base
             ));
+        }
+        if self.config.web_socket {
+            session["capabilities"]["urn:ietf:params:jmap:websocket"] = json!({
+                "url": format!("ws{}/jmap/ws", self.base.trim_start_matches("http")),
+                "supportsPush": self.config.web_socket_push,
+            });
         }
         session
     }
@@ -1496,7 +1783,13 @@ impl Shared {
                     Err(poisoned) => poisoned.into_inner().0,
                 };
             }
-            let pending: Vec<String> = model.pushes.get(next..).unwrap_or_default().to_vec();
+            let pending: Vec<String> = model
+                .pushes
+                .get(next..)
+                .unwrap_or_default()
+                .iter()
+                .map(|push| push.event.clone())
+                .collect();
             next = model.pushes.len();
             let done = model.epoch != epoch || self.stop.load(Ordering::SeqCst);
             drop(model);
@@ -1506,6 +1799,71 @@ impl Shared {
                 }
             }
             if done {
+                return;
+            }
+        }
+    }
+
+    /// Serves one accepted WebSocket (RFC 8887): records what the client
+    /// sends and, once it enables push, writes the pushes that come up,
+    /// until the sockets are closed (`epoch` moved on) or the server stops.
+    fn socket(&self, stream: TcpStream, index: usize, epoch: u64) {
+        // A short timeout lets the loop look for pushes between messages.
+        drop(stream.set_read_timeout(Some(Duration::from_millis(20))));
+        let mut socket = WebSocket::from_raw_socket(stream, Role::Server, None);
+        let mut next: Option<usize> = None;
+        loop {
+            match socket.read() {
+                Ok(Message::Text(text)) => {
+                    let mut model = self.lock();
+                    if let Some(opened) = model.sockets.get_mut(index) {
+                        opened.messages.push(text.as_str().to_owned());
+                    }
+                    if text.as_str().contains("WebSocketPushEnable") {
+                        next = Some(model.pushes.len());
+                    }
+                    drop(model);
+                    self.changed.notify_all();
+                }
+                Ok(Message::Close(_)) | Err(Error::ConnectionClosed | Error::AlreadyClosed) => {
+                    return;
+                }
+                Ok(_) => {}
+                Err(Error::Io(error))
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => return,
+            }
+            let (pending, done) = {
+                let model = self.lock();
+                let pending: Vec<Message> = match next.as_mut() {
+                    Some(from) => {
+                        let found = model
+                            .pushes
+                            .get(*from..)
+                            .unwrap_or_default()
+                            .iter()
+                            .filter_map(|push| push.socket.clone())
+                            .collect();
+                        *from = model.pushes.len();
+                        found
+                    }
+                    None => Vec::new(),
+                };
+                (
+                    pending,
+                    model.epoch != epoch || self.stop.load(Ordering::SeqCst),
+                )
+            };
+            for message in pending {
+                if socket.send(message).is_err() {
+                    return;
+                }
+            }
+            if done {
+                drop(socket.close(None));
                 return;
             }
         }
@@ -1583,6 +1941,29 @@ impl Handler for Handle {
                 let shared = Arc::clone(shared);
                 Response::Stream(Box::new(move |stream| shared.stream(stream, epoch, next)))
             }
+            ("GET", "/jmap/ws") if model.config.web_socket && model.config.web_socket_accepts => {
+                let Some(key) = request.header("sec-websocket-key") else {
+                    return Response::status(400);
+                };
+                let accept = derive_accept_key(key.as_bytes());
+                let protocol = request.header("sec-websocket-protocol").map(str::to_owned);
+                let (epoch, index) = (model.epoch, model.sockets.len());
+                model.sockets.push(Socket {
+                    protocol: protocol.clone(),
+                    messages: Vec::new(),
+                });
+                shared.changed.notify_all();
+                drop(model);
+                let shared = Arc::clone(shared);
+                let mut headers = vec![("Sec-WebSocket-Accept".to_owned(), accept)];
+                if let Some(protocol) = protocol {
+                    headers.push(("Sec-WebSocket-Protocol".to_owned(), protocol));
+                }
+                Response::Upgrade {
+                    headers,
+                    then: Box::new(move |stream| shared.socket(stream, index, epoch)),
+                }
+            }
             _ => Response::status(404),
         }
     }
@@ -1641,23 +2022,35 @@ impl Fake {
         self.with(|model| model.log.clear());
     }
 
-    /// Sends `text` to every open event stream.
-    pub(super) fn push_raw(&self, text: &str) {
-        self.with(|model| model.pushes.push(text.to_owned()));
+    /// Sends news to every open event stream and WebSocket.
+    fn push(&self, event: &str, socket: Option<Message>) {
+        self.with(|model| {
+            model.pushes.push(Pushed {
+                event: event.to_owned(),
+                socket,
+            });
+        });
         self.shared.changed.notify_all();
     }
 
-    /// A `StateChange` event for `account`.
+    /// A `StateChange` for `account`.
     pub(super) fn push_state(&self, account: &str) {
         let state = self.with(|model| model.email_state());
-        self.push_raw(&format!(
-            "event: state\ndata: {{\"@type\":\"StateChange\",\"changed\":{{\"{account}\":{{\"Email\":\"{state}\"}}}}}}\n\n"
-        ));
+        let change = format!(
+            "{{\"@type\":\"StateChange\",\"changed\":{{\"{account}\":{{\"Email\":\"{state}\"}}}}}}"
+        );
+        self.push(
+            &format!("event: state\ndata: {change}\n\n"),
+            Some(Message::text(change)),
+        );
     }
 
-    /// A keep-alive event.
+    /// A keep-alive: a `ping` event, a ping frame.
     pub(super) fn push_ping(&self) {
-        self.push_raw("event: ping\ndata: {\"interval\": 60}\n\n");
+        self.push(
+            "event: ping\ndata: {\"interval\": 60}\n\n",
+            Some(Message::Ping(Bytes::new())),
+        );
     }
 
     /// Ends every open event stream.
@@ -1666,18 +2059,35 @@ impl Fake {
         self.shared.changed.notify_all();
     }
 
-    /// Blocks until `count` event streams have been opened in all.
-    pub(super) fn await_streams(&self, count: usize) {
+    /// Blocks until `ready` holds of the server's data.
+    pub(super) fn await_model(&self, what: &str, ready: impl Fn(&Model) -> bool) {
         let mut model = self.shared.lock();
-        while model.streams < count {
+        while !ready(&model) {
             let (guard, result) = self
                 .shared
                 .changed
                 .wait_timeout(model, Duration::from_secs(10))
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             model = guard;
-            assert!(!result.timed_out(), "no event stream was opened");
+            assert!(!result.timed_out(), "{what}");
         }
+    }
+
+    /// Blocks until `count` event streams have been opened in all.
+    pub(super) fn await_streams(&self, count: usize) {
+        self.await_model("no event stream was opened", |model| model.streams >= count);
+    }
+
+    /// Blocks until `count` WebSockets have been accepted in all and each
+    /// has sent its first message: the one that enables push.
+    pub(super) fn await_sockets(&self, count: usize) {
+        self.await_model("no WebSocket enabled push", |model| {
+            model.sockets.len() >= count
+                && model
+                    .sockets
+                    .iter()
+                    .all(|socket| !socket.messages.is_empty())
+        });
     }
 }
 
@@ -1694,6 +2104,163 @@ impl Model {
     /// The server forgets its change history: states older than now can
     /// no longer be calculated from.
     pub(super) fn forget_history(&mut self) {
-        self.config.min_state = self.state;
+        self.mail.forget();
+        self.mailboxes_log.forget();
+        self.identities_log.forget();
     }
+
+    /// Adds an identity, as a second client would.
+    pub(super) fn add_identity(&mut self, id: &str, email: &str) {
+        self.identities.insert(
+            id.to_owned(),
+            Identity {
+                name: "Ada".to_owned(),
+                email: email.to_owned(),
+                reply_to: None,
+                text_signature: String::new(),
+                html_signature: String::new(),
+            },
+        );
+        self.identities_log.record(id, Kind::Created);
+    }
+
+    pub(super) fn edit_identity(&mut self, id: &str, change: impl FnOnce(&mut Identity)) {
+        let Some(identity) = self.identities.get_mut(id) else {
+            panic!("no identity {id}");
+        };
+        change(identity);
+        self.identities_log.record(id, Kind::Updated);
+    }
+
+    pub(super) fn remove_identity(&mut self, id: &str) {
+        assert!(self.identities.remove(id).is_some(), "no identity {id}");
+        self.identities_log.record(id, Kind::Destroyed);
+    }
+
+    pub(super) fn edit_mailbox(&mut self, id: &str, change: impl FnOnce(&mut Mailbox)) {
+        let Some(mailbox) = self.mailboxes.get_mut(id) else {
+            panic!("no mailbox {id}");
+        };
+        change(mailbox);
+        self.mailboxes_log.record(id, Kind::Updated);
+    }
+
+    /// Removes an empty mailbox, as a second client would.
+    pub(super) fn remove_mailbox(&mut self, id: &str) {
+        assert!(
+            !self
+                .emails
+                .values()
+                .any(|email| email.mailboxes.contains(id)),
+            "mailbox {id} is not empty"
+        );
+        assert!(self.mailboxes.remove(id).is_some(), "no mailbox {id}");
+        self.mailboxes_log.record(id, Kind::Destroyed);
+    }
+}
+
+/// The texts of the `text`, `subject` and `body` conditions of `filter`
+/// (those under `NOT` excepted): what a snippet marks.
+fn marked_terms(filter: &Value, terms: &mut Vec<String>) {
+    let Some(map) = filter.as_object() else {
+        return;
+    };
+    match map.get("operator").and_then(Value::as_str) {
+        Some("NOT") => {}
+        Some(_) => {
+            for condition in map
+                .get("conditions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                marked_terms(condition, terms);
+            }
+        }
+        None => {
+            for key in ["text", "subject", "body"] {
+                if let Some(term) = map.get(key).and_then(Value::as_str) {
+                    terms.push(term.to_owned());
+                }
+            }
+        }
+    }
+}
+
+/// `text` as RFC 8621 §5.1 has a snippet show it: `&`, `<` and `>`
+/// escaped, every match of `terms` (ASCII case aside) wrapped in `<mark>`,
+/// at most 255 bytes around the first match. `None` when nothing matches.
+fn excerpt(text: &str, terms: &[String]) -> Option<String> {
+    let lowered = text.to_ascii_lowercase();
+    let mut hits: Vec<(usize, usize)> = terms
+        .iter()
+        .filter(|term| !term.is_empty())
+        .flat_map(|term| {
+            lowered
+                .match_indices(&term.to_ascii_lowercase())
+                .map(|(at, hit)| (at, at + hit.len()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    hits.sort_unstable();
+    let first = hits.first()?.0;
+    let mut from = first.saturating_sub(40);
+    while !text.is_char_boundary(from) {
+        from -= 1;
+    }
+    let mut to = (from + 255).min(text.len());
+    while !text.is_char_boundary(to) {
+        to -= 1;
+    }
+    let escape = |part: &str| {
+        part.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let mut out = String::new();
+    let mut cursor = from;
+    for (start, end) in hits {
+        if start < cursor || end > to {
+            continue;
+        }
+        out.push_str(&escape(text.get(cursor..start).unwrap_or_default()));
+        out.push_str("<mark>");
+        out.push_str(&escape(text.get(start..end).unwrap_or_default()));
+        out.push_str("</mark>");
+        cursor = end;
+    }
+    out.push_str(&escape(text.get(cursor..to).unwrap_or_default()));
+    Some(out)
+}
+
+/// What a message disposition notification (RFC 8098) in `raw` says, in
+/// the shape of an `MDN/parse` answer; `None` for anything without a
+/// `Disposition` field.
+fn parse_mdn(raw: &[u8]) -> Option<Value> {
+    let text = String::from_utf8_lossy(raw);
+    let field = |name: &str| {
+        text.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_owned())
+        })
+    };
+    let disposition = field("Disposition")?;
+    let (modes, kind) = disposition.split_once(';')?;
+    let (action, sending) = modes.split_once('/').unwrap_or((modes, ""));
+    let body = text.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    Some(json!({
+        "subject": field("Subject"),
+        "textBody": body.split("\r\n\r\n").next().unwrap_or_default().trim(),
+        "reportingUA": field("Reporting-UA"),
+        "finalRecipient": field("Final-Recipient"),
+        "originalRecipient": field("Original-Recipient"),
+        "originalMessageId": field("Original-Message-ID"),
+        "disposition": {
+            "actionMode": action.trim(),
+            "sendingMode": sending.trim(),
+            "type": kind.trim().split('/').next(),
+        },
+    }))
 }

@@ -1,6 +1,8 @@
 //! Message content, older mail, search and quota over an object store.
 
-use fluxmail_proto::{MailboxId, MessageId, MessageSummary, PartId, SearchCriteria};
+use std::collections::HashMap;
+
+use fluxmail_proto::{MailboxId, MessageId, MessageSummary, PartId, SearchCriteria, SearchSnippet};
 
 use super::{Protected, Reply, Request, announce_upserts, protocol, sync::store_items, usable};
 use crate::driver::text_of;
@@ -37,7 +39,13 @@ pub(super) fn answer(
             mailboxes,
             criteria,
             limit,
-        } => search(session, ctx, mailboxes, criteria, *limit).map(Reply::Found),
+        } => search(session, ctx, mailboxes, criteria, *limit)
+            .map(|(found, snippets)| Reply::Hits { found, snippets }),
+        Request::Receipt { id, location } if session.features().receipts => {
+            let remote = remote(*id, location)?;
+            Ok(Reply::Receipt(session.parse_receipt(remote)?))
+        }
+        Request::Receipt { .. } => Err(protocol("the server does not parse read receipts")),
         Request::Quota if session.features().quota => Ok(Reply::Quotas(session.quota()?)),
         Request::Quota => Err(protocol("the server does not report mail quotas")),
     }
@@ -167,11 +175,12 @@ fn search(
     mailboxes: &[MailboxId],
     criteria: &SearchCriteria,
     limit: u32,
-) -> Result<Vec<MessageSummary>, Error> {
+) -> Result<(Vec<MessageSummary>, Vec<SearchSnippet>), Error> {
     let mut found = Vec::new();
+    let mut snippets = Vec::new();
     let mut refusal = None;
     if limit == 0 {
-        return Ok(found);
+        return Ok((found, snippets));
     }
     for &mailbox in mailboxes {
         let Some(stored) = ctx.lock()?.mailbox(mailbox)? else {
@@ -180,8 +189,8 @@ fn search(
         if !usable(&stored) || stored.mailbox.account != ctx.account {
             continue;
         }
-        let items = match session.search(Some(&stored.remote), criteria, limit) {
-            Ok(items) => items,
+        let hits = match session.search_hits(Some(&stored.remote), criteria, limit) {
+            Ok(hits) => hits,
             Err(error) if error.is_refusal() => {
                 refusal.get_or_insert(error);
                 continue;
@@ -193,9 +202,23 @@ fn search(
             continue;
         }
         let protected = Protected::of(&*storage, &stored)?;
-        let stored_items = store_items(&mut storage, &stored, &protected, items)?;
+        let stored_items = store_items(&mut storage, &stored, &protected, hits.items)?;
         announce_upserts(&storage, stored_items.changed);
         found.extend(storage.summaries(&stored_items.hits)?);
+        if !hits.snippets.is_empty() {
+            let remote: Vec<String> = hits.snippets.iter().map(|(id, _)| id.clone()).collect();
+            let ids: HashMap<String, MessageId> = storage
+                .refs_by_remote(mailbox, &remote)?
+                .into_iter()
+                .filter_map(|entry| Some((entry.remote_id?, entry.id)))
+                .collect();
+            snippets.extend(hits.snippets.into_iter().filter_map(|(remote, text)| {
+                Some(SearchSnippet {
+                    message: *ids.get(&remote)?,
+                    text,
+                })
+            }));
+        }
     }
     if found.is_empty()
         && let Some(error) = refusal
@@ -204,5 +227,5 @@ fn search(
     }
     found.sort_unstable_by(|left, right| right.date.cmp(&left.date).then(right.id.cmp(&left.id)));
     found.dedup_by_key(|item| item.id);
-    Ok(found)
+    Ok((found, snippets))
 }

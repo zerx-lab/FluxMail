@@ -277,15 +277,17 @@ fn quotas_map_to_the_engines_values() {
     fake.clear_log();
     let quotas = session.quota().unwrap();
     assert_eq!(fake.api_requests().len(), 1);
-    let summary: Vec<(&str, QuotaResource, u64, u64)> = quotas
+    let summary: Vec<(&str, QuotaResource, u64, Option<u64>)> = quotas
         .iter()
         .map(|q| (q.root.as_str(), q.resource, q.used, q.limit))
         .collect();
     assert_eq!(
         summary,
         [
-            ("bytes", QuotaResource::Storage, 2048, 10_000),
-            ("count", QuotaResource::Messages, 7, 500)
+            ("bytes", QuotaResource::Storage, 2048, Some(10_000)),
+            ("count", QuotaResource::Messages, 7, Some(500)),
+            // No hardLimit: only what is used is known.
+            ("soft", QuotaResource::Storage, 1, None),
         ]
     );
     let using = fake.api_requests()[0].body["using"].to_string();

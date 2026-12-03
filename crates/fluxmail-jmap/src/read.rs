@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use fluxmail_engine::{Delta, RemoteError, RemoteFolder, RemoteItem};
+use fluxmail_engine::{Delta, RemoteError, RemoteItem};
 use fluxmail_proto::{Quota, QuotaResource, SearchCriteria};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -12,7 +12,7 @@ use crate::api::{
     Batch, CallError, GetResult, QueryChangesResult, QueryResult, protocol, unsupported,
 };
 use crate::client::JmapSession;
-use crate::email::{EmailDoc, LIST_PROPERTIES, MAILBOX_PROPERTIES, MailboxDoc, QuotaDoc};
+use crate::email::{EmailDoc, LIST_PROPERTIES, QuotaDoc};
 use crate::email::{format_utc, parse_date};
 use crate::filter::{email_filter, sort};
 use crate::session::expand;
@@ -55,20 +55,6 @@ fn usize_of(value: u32) -> usize {
 }
 
 impl JmapSession {
-    /// Every mailbox of the account.
-    pub(crate) fn list_folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError> {
-        let account = self.account();
-        let mut batch = Batch::new();
-        let get = batch.call(
-            "Mailbox/get",
-            &account,
-            json!({ "ids": null, "properties": MAILBOX_PROPERTIES }),
-        );
-        let reply = self.run(&batch)?;
-        let got: GetResult<MailboxDoc> = reply.require(&get)?;
-        Ok(got.list.into_iter().map(MailboxDoc::into_folder).collect())
-    }
-
     /// The newest `limit` emails matching `filter` (older than `anchor`
     /// when given), with their listing properties, newest first. `limit`
     /// is paged by the server's limits: one request when it fits.
@@ -412,7 +398,7 @@ impl JmapSession {
     }
 
     /// The blob of email `id`; `None` when the email is gone.
-    fn lookup_blob(&mut self, id: &str) -> Result<Option<String>, RemoteError> {
+    pub(crate) fn lookup_blob(&mut self, id: &str) -> Result<Option<String>, RemoteError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Blob {
@@ -478,7 +464,7 @@ impl JmapSession {
                     root: quota.id,
                     resource,
                     used: quota.used,
-                    limit: quota.hard_limit?,
+                    limit: quota.hard_limit,
                 })
             })
             .collect())
