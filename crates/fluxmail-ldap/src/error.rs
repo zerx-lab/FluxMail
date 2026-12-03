@@ -19,6 +19,12 @@ pub(crate) fn rejected(message: impl Into<String>) -> RemoteError {
     RemoteError::new(RemoteErrorKind::Rejected, message)
 }
 
+/// The request cannot be made as it is configured, such as a search filter
+/// that is not one.
+pub(crate) fn invalid_input(message: impl Into<String>) -> RemoteError {
+    RemoteError::new(RemoteErrorKind::InvalidInput, message)
+}
+
 /// The directory said something unexpected or refused an operation.
 pub(crate) fn protocol(message: impl Into<String>) -> RemoteError {
     RemoteError::new(RemoteErrorKind::Protocol, message)
@@ -60,11 +66,17 @@ pub(crate) fn from_result(what: &str, result: &LdapResult) -> RemoteError {
     };
     let (kind, reason) = match result.code {
         // inappropriateAuthentication, invalidCredentials
-        48 | 49 => (RemoteErrorKind::Rejected, "the directory does not accept the login"),
+        48 | 49 => (
+            RemoteErrorKind::Rejected,
+            "the directory does not accept the login",
+        ),
         // insufficientAccessRights
         50 => (RemoteErrorKind::Denied, "the directory does not allow it"),
         // busy, unavailable
-        51 | 52 => (RemoteErrorKind::Deferred, "the directory cannot take it now"),
+        51 | 52 => (
+            RemoteErrorKind::Deferred,
+            "the directory cannot take it now",
+        ),
         // timeLimitExceeded
         3 => (RemoteErrorKind::Deferred, "the directory ran out of time"),
         // noSuchObject
@@ -75,12 +87,15 @@ pub(crate) fn from_result(what: &str, result: &LdapResult) -> RemoteError {
         // referral
         10 => (
             RemoteErrorKind::Protocol,
-            "the directory refers elsewhere, and referrals are not followed",
+            "the directory refers the request elsewhere, which a bind cannot follow",
         ),
         _ => (RemoteErrorKind::Protocol, "the directory refused it"),
     };
     RemoteError::new(
         kind,
-        format!("{what} failed (LDAP result {}): {reason}{detail}", result.code),
+        format!(
+            "{what} failed (LDAP result {}): {reason}{detail}",
+            result.code
+        ),
     )
 }

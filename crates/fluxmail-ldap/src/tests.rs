@@ -3,20 +3,29 @@
 
 use std::time::Duration;
 
-use fluxmail_engine::{DirectoryConnector, DirectoryQuery, RemoteError, RemoteErrorKind};
+use fluxmail_engine::{
+    DirectoryAuth, DirectoryConnector, DirectoryQuery, RemoteError, RemoteErrorKind,
+};
 use fluxmail_net::Network;
-use fluxmail_proto::{Directory, DirectoryId, Security};
+use fluxmail_proto::{Directory, DirectoryId, DirectorySearch, Security};
 
 use crate::LdapConnector;
 use crate::ber::{ENUMERATED, INTEGER, SEQUENCE, SET, constructed, integer, octet_string};
 use crate::fake::{FakeServer, Step, Transport, expect, self_signed};
-use crate::message::{Filter, Search, bind_request, search_request, start_tls_request, unbind_request};
-use crate::record::ATTRIBUTES;
+use crate::filter::Filter;
+use crate::message::{
+    Page, Scope, Search, bind_request, search_request, start_tls_request, unbind_request,
+};
+use crate::record::requested;
 
-const BASE: &str = "dc=example,dc=com";
-const READER: &str = "cn=reader,dc=example,dc=com";
+mod external;
+mod paging;
+mod referrals;
 
-fn directory(port: u16, security: Security, bind_dn: Option<&str>) -> Directory {
+pub(super) const BASE: &str = "dc=example,dc=com";
+pub(super) const READER: &str = "cn=reader,dc=example,dc=com";
+
+pub(super) fn directory(port: u16, security: Security, bind_dn: Option<&str>) -> Directory {
     Directory {
         id: DirectoryId::new(1),
         name: "Corp".to_owned(),
@@ -25,19 +34,21 @@ fn directory(port: u16, security: Security, bind_dn: Option<&str>) -> Directory 
         security,
         base_dn: BASE.to_owned(),
         bind_dn: bind_dn.map(str::to_owned),
+        client_certificate: None,
+        search: DirectorySearch::default(),
     }
 }
 
-fn connector(network: Network) -> LdapConnector {
+pub(super) fn connector(network: Network) -> LdapConnector {
     LdapConnector::new(network).with_timeouts(Duration::from_secs(5), Duration::from_secs(5))
 }
 
 /// What the server answers: an LDAPMessage holding `operation`.
-fn message(id: u32, operation: Vec<u8>) -> Vec<u8> {
+pub(super) fn message(id: u32, operation: Vec<u8>) -> Vec<u8> {
     constructed(SEQUENCE, &[integer(INTEGER, id), operation])
 }
 
-fn result(tag: u8, id: u32, code: u32, diagnostic: &str) -> Vec<u8> {
+pub(super) fn result(tag: u8, id: u32, code: u32, diagnostic: &str) -> Vec<u8> {
     message(
         id,
         constructed(
@@ -51,15 +62,15 @@ fn result(tag: u8, id: u32, code: u32, diagnostic: &str) -> Vec<u8> {
     )
 }
 
-fn bind_done(id: u32, code: u32) -> Vec<u8> {
+pub(super) fn bind_done(id: u32, code: u32) -> Vec<u8> {
     result(0x61, id, code, "")
 }
 
-fn search_done(id: u32, code: u32) -> Vec<u8> {
+pub(super) fn search_done(id: u32, code: u32) -> Vec<u8> {
     result(0x65, id, code, "")
 }
 
-fn entry(id: u32, dn: &str, attributes: &[(&str, Vec<Vec<u8>>)]) -> Vec<u8> {
+pub(super) fn entry(id: u32, dn: &str, attributes: &[(&str, Vec<Vec<u8>>)]) -> Vec<u8> {
     let attributes: Vec<Vec<u8>> = attributes
         .iter()
         .map(|(name, values)| {
@@ -82,29 +93,47 @@ fn entry(id: u32, dn: &str, attributes: &[(&str, Vec<Vec<u8>>)]) -> Vec<u8> {
     )
 }
 
-fn address_search(id: u32, address: &str) -> Vec<u8> {
+/// The request for the default search for `address`, as the first page.
+pub(super) fn address_search(id: u32, address: &str) -> Vec<u8> {
     search_request(
         id,
         &Search {
             base: BASE,
-            filter: &Filter::Equals("mail", address),
-            attributes: &ATTRIBUTES,
+            scope: Scope::Sub,
+            filter: &Filter::Equals("mail".to_owned(), address.as_bytes().to_vec()),
+            attributes: &requested(&[]),
             size_limit: 20,
             time_limit: 15,
+            page: Some(Page {
+                size: 20,
+                cookie: &[],
+            }),
         },
     )
 }
 
-fn ask_address(
+pub(super) fn ask_address(
     connector: &LdapConnector,
     directory: &Directory,
     password: Option<&str>,
 ) -> Result<Vec<fluxmail_engine::DirectoryRecord>, RemoteError> {
-    connector.search(directory, password, &DirectoryQuery::Address("ada@example.com"))
+    ask_address_with(
+        connector,
+        directory,
+        password.map_or(DirectoryAuth::Anonymous, DirectoryAuth::Password),
+    )
+}
+
+pub(super) fn ask_address_with(
+    connector: &LdapConnector,
+    directory: &Directory,
+    auth: DirectoryAuth<'_>,
+) -> Result<Vec<fluxmail_engine::DirectoryRecord>, RemoteError> {
+    connector.search(directory, auth, &DirectoryQuery::Address("ada@example.com"))
 }
 
 /// A certificate-sized value: long enough for a BER length of two octets.
-fn certificate() -> Vec<u8> {
+pub(super) fn certificate() -> Vec<u8> {
     let mut der = vec![0x30, 0x82, 0x01, 0x2c];
     der.extend((0..300_u32).map(|byte| u8::try_from(byte % 251).unwrap()));
     der
@@ -130,15 +159,18 @@ fn an_anonymous_search_returns_names_addresses_and_certificates() {
                             ("userCertificate;binary", vec![cert.clone()]),
                         ],
                     ),
-                    // A referral to another server is not followed.
-                    message(2, constructed(0x73, &[octet_string(b"ldap://elsewhere/")])),
+                    // A reference that is not an LDAP URL is skipped.
+                    message(2, constructed(0x73, &[octet_string(b"nonsense")])),
                     entry(
                         2,
                         "uid=ada2,dc=example,dc=com",
                         &[
                             ("cn", vec![b"Ada Two".to_vec()]),
                             ("mail", vec![b"ada@example.com".to_vec()]),
-                            ("userSMIMECertificate", vec![vec![0x30, 0x03, 0x02, 0x01, 0x01]]),
+                            (
+                                "userSMIMECertificate",
+                                vec![vec![0x30, 0x03, 0x02, 0x01, 0x01]],
+                            ),
                         ],
                     ),
                     // The server stopped at the limit: what it sent counts.
@@ -159,17 +191,26 @@ fn an_anonymous_search_returns_names_addresses_and_certificates() {
     assert_eq!(records[0].addresses, ["ada@example.com"]);
     assert_eq!(records[0].certificates, [cert]);
     assert_eq!(records[1].name, "Ada Two");
-    assert_eq!(records[1].certificates, [vec![0x30, 0x03, 0x02, 0x01, 0x01]]);
+    assert_eq!(
+        records[1].certificates,
+        [vec![0x30, 0x03, 0x02, 0x01, 0x01]]
+    );
     assert_eq!(server.finish().len(), 3);
 }
 
 #[test]
 fn a_text_search_over_ldaps_binds_with_the_password() {
     let (network, config) = self_signed("localhost");
+    let contains = |attribute: &str| Filter::Substrings {
+        attribute: attribute.to_owned(),
+        initial: None,
+        any: vec![b"lovel".to_vec()],
+        last: None,
+    };
     let filter = Filter::Or(vec![
-        Filter::Contains("cn", "lovel"),
-        Filter::Contains("displayName", "lovel"),
-        Filter::Contains("mail", "lovel"),
+        contains("cn"),
+        contains("displayName"),
+        contains("mail"),
     ]);
     let server = FakeServer::start(
         Transport::ImplicitTls(config),
@@ -180,10 +221,15 @@ fn a_text_search_over_ldaps_binds_with_the_password() {
                     2,
                     &Search {
                         base: BASE,
+                        scope: Scope::Sub,
                         filter: &filter,
-                        attributes: &ATTRIBUTES,
+                        attributes: &requested(&[]),
                         size_limit: 50,
                         time_limit: 15,
+                        page: Some(Page {
+                            size: 50,
+                            cookie: &[],
+                        }),
                     },
                 ),
                 vec![
@@ -204,7 +250,7 @@ fn a_text_search_over_ldaps_binds_with_the_password() {
     let records = connector(network)
         .search(
             &directory(server.port(), Security::Tls, Some(READER)),
-            Some("hunter2"),
+            DirectoryAuth::Password("hunter2"),
             &DirectoryQuery::Text("  lovel "),
         )
         .unwrap();
@@ -310,7 +356,7 @@ fn a_blank_text_search_asks_nobody() {
     let records = connector(Network::new())
         .search(
             &directory(1, Security::Plain, None),
-            None,
+            DirectoryAuth::Anonymous,
             &DirectoryQuery::Text("   "),
         )
         .unwrap();

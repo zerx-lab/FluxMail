@@ -9,8 +9,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use fluxmail_net::{Network, NetworkConfig};
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::server::WebPkiClientVerifier;
+use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
 /// How long the server waits for the client before it gives up: a test that
 /// hangs fails instead.
@@ -48,13 +49,56 @@ pub(crate) struct FakeServer {
     thread: JoinHandle<Result<Vec<Vec<u8>>, String>>,
 }
 
+/// A port taken before the script is known, for a script that names its own
+/// port (a referral to itself).
+pub(crate) struct Reserved(TcpListener);
+
+impl Reserved {
+    pub(crate) fn port(&self) -> u16 {
+        self.0.local_addr().unwrap().port()
+    }
+
+    /// Serves one connection with `steps`.
+    pub(crate) fn serve(self, transport: Transport, steps: Vec<Step>) -> FakeServer {
+        let address = self.0.local_addr().unwrap();
+        let thread = std::thread::spawn(move || serve(&self.0, &transport, steps));
+        FakeServer { address, thread }
+    }
+}
+
+/// A port that nothing may connect to: [`finish`](Self::finish) fails the
+/// test if something did.
+pub(crate) struct Silent(TcpListener);
+
+impl Silent {
+    pub(crate) fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        Self(listener)
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.0.local_addr().unwrap().port()
+    }
+
+    pub(crate) fn finish(self) {
+        match self.0.accept() {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => panic!("the silent listener failed: {error}"),
+            Ok((_, from)) => panic!("{from} connected to a port nothing may connect to"),
+        }
+    }
+}
+
 impl FakeServer {
+    /// Takes an ephemeral port on 127.0.0.1 to serve one connection on.
+    pub(crate) fn reserve() -> Reserved {
+        Reserved(TcpListener::bind("127.0.0.1:0").unwrap())
+    }
+
     /// Listens on an ephemeral port and serves one connection.
     pub(crate) fn start(transport: Transport, steps: Vec<Step>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let thread = std::thread::spawn(move || serve(&listener, &transport, steps));
-        Self { address, thread }
+        Self::reserve().serve(transport, steps)
     }
 
     pub(crate) fn port(&self) -> u16 {
@@ -72,18 +116,47 @@ impl FakeServer {
 /// A self-signed certificate for `name`: the network that trusts it as an
 /// authority, and the server configuration that presents it.
 pub(crate) fn self_signed(name: &str) -> (Network, Arc<ServerConfig>) {
+    server_config(name, None)
+}
+
+/// Like [`self_signed`], but the server ends the handshake of a client that
+/// does not present the certificate `client` (DER).
+pub(crate) fn self_signed_asking_for(name: &str, client: &[u8]) -> (Network, Arc<ServerConfig>) {
+    server_config(name, Some(client))
+}
+
+/// A client certificate (DER) and its private key (PEM, PKCS #8).
+pub(crate) fn client_identity() -> (Vec<u8>, String) {
+    let certified =
+        rcgen::generate_simple_self_signed(vec!["client.example.test".to_owned()]).unwrap();
+    (
+        certified.cert.der().to_vec(),
+        certified.signing_key.serialize_pem(),
+    )
+}
+
+fn server_config(name: &str, client: Option<&[u8]>) -> (Network, Arc<ServerConfig>) {
     let certified = rcgen::generate_simple_self_signed(vec![name.to_owned()]).unwrap();
     let cert = certified.cert.der().clone();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         certified.signing_key.serialize_der(),
     ));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let server = ServerConfig::builder_with_provider(provider)
+    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert.clone()], key)
         .unwrap();
+    let builder = match client {
+        Some(client) => {
+            let mut roots = RootCertStore::empty();
+            roots.add(CertificateDer::from(client.to_vec())).unwrap();
+            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .unwrap();
+            builder.with_client_cert_verifier(verifier)
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let server = builder.with_single_cert(vec![cert.clone()], key).unwrap();
     let network = Network::new();
     network.configure(NetworkConfig {
         authorities: vec![cert.to_vec()],

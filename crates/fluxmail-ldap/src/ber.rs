@@ -131,7 +131,9 @@ impl<'a> Reader<'a> {
         if found == tag {
             Ok(content)
         } else {
-            Err(Malformed("an element is not the kind the protocol puts here"))
+            Err(Malformed(
+                "an element is not the kind the protocol puts here",
+            ))
         }
     }
 
@@ -226,7 +228,10 @@ mod tests {
         }
         assert_eq!(&element(OCTET_STRING, &[0; 127])[..2], &[0x04, 0x7f]);
         assert_eq!(&element(OCTET_STRING, &[0; 128])[..3], &[0x04, 0x81, 0x80]);
-        assert_eq!(&element(OCTET_STRING, &[0; 256])[..4], &[0x04, 0x82, 0x01, 0x00]);
+        assert_eq!(
+            &element(OCTET_STRING, &[0; 256])[..4],
+            &[0x04, 0x82, 0x01, 0x00]
+        );
     }
 
     #[test]
@@ -242,17 +247,17 @@ mod tests {
         );
         for value in [0, 1, 127, 128, 255, 256, 65_535, 2_147_483_647, u32::MAX] {
             let encoded = integer(INTEGER, value);
-            assert_eq!(
-                Reader::new(&encoded).integer().unwrap(),
-                i64::from(value)
-            );
+            assert_eq!(Reader::new(&encoded).integer().unwrap(), i64::from(value));
         }
     }
 
     #[test]
     fn negative_integers_are_read_with_their_sign() {
         assert_eq!(Reader::new(&[0x02, 0x01, 0xff]).integer().unwrap(), -1);
-        assert_eq!(Reader::new(&[0x02, 0x02, 0xff, 0x00]).integer().unwrap(), -256);
+        assert_eq!(
+            Reader::new(&[0x02, 0x02, 0xff, 0x00]).integer().unwrap(),
+            -256
+        );
         assert!(Reader::new(&[0x0a, 0x01, 0xff]).enumerated().is_err());
     }
 
@@ -271,7 +276,11 @@ mod tests {
         // A different kind of element than the one asked for.
         assert!(Reader::new(&[0x02, 0x01, 0x00]).octet_string().is_err());
         // Numbers wider than 64 bits.
-        assert!(Reader::new(&[0x02, 0x09, 1, 0, 0, 0, 0, 0, 0, 0, 0]).integer().is_err());
+        assert!(
+            Reader::new(&[0x02, 0x09, 1, 0, 0, 0, 0, 0, 0, 0, 0])
+                .integer()
+                .is_err()
+        );
     }
 
     #[test]
