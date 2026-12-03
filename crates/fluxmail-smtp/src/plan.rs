@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use fluxmail_engine::{DsnNotify, DsnRequest, DsnReturn, Envelope, RemoteError};
-use fluxmail_proto::Priority;
+use fluxmail_proto::{DeliverByMode, Priority};
 
 use crate::body::Body;
 use crate::capabilities::{Capabilities, PriorityPolicy};
@@ -110,6 +110,22 @@ impl<'a> Plan<'a> {
                 Some(_) => {}
             }
         }
+        if let Some(by) = envelope.deliver_by {
+            match server.deliver_by {
+                None => {
+                    return Err(unsupported(
+                        "the message has a delivery deadline (DELIVERBY) and the server does not offer the extension",
+                    ));
+                }
+                Some(minimum) if by.mode == DeliverByMode::Return && by.seconds < minimum => {
+                    return Err(unsupported(format!(
+                        "the message must be delivered within {} seconds or be returned and the server returns a message only after {minimum} seconds or more (DELIVERBY)",
+                        by.seconds
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
         if envelope.require_tls {
             // A server offers REQUIRETLS over TLS only (RFC 8689 section 4.1),
             // so on a plain connection the message would go unprotected.
@@ -149,6 +165,17 @@ impl<'a> Plan<'a> {
         }
         if let Some(at) = envelope.hold_until {
             mail.push_str(&format!(" HOLDUNTIL={}", stamp::format(at)));
+        }
+        if let Some(by) = envelope.deliver_by {
+            mail.push_str(&format!(
+                " BY={};{}{}",
+                by.seconds,
+                match by.mode {
+                    DeliverByMode::Return => 'R',
+                    DeliverByMode::Notify => 'N',
+                },
+                if by.trace { "T" } else { "" }
+            ));
         }
         // A server that does not rank its queue by priority ignores it; the
         // message's own header fields still say it.
@@ -494,6 +521,41 @@ mod tests {
             plan_lines(&ordinary, b"x\r\n", &["REQUIRETLS"])[0],
             "MAIL FROM:<a@x.org>\r\n"
         );
+    }
+
+    #[test]
+    fn by_is_a_mail_parameter_that_the_server_must_offer() {
+        use fluxmail_proto::DeliverBy;
+        let by = |seconds, mode, trace| DeliverBy {
+            seconds,
+            mode,
+            trace,
+        };
+        let returned = envelope("a@x.org", &["b@y.org"]).with_deliver_by(by(
+            600,
+            DeliverByMode::Return,
+            false,
+        ));
+        assert_eq!(
+            plan_lines(&returned, b"x\r\n", &["DELIVERBY 300"]),
+            ["MAIL FROM:<a@x.org> BY=600;R\r\n", "RCPT TO:<b@y.org>\r\n"]
+        );
+        let traced =
+            envelope("a@x.org", &["b@y.org"]).with_deliver_by(by(30, DeliverByMode::Notify, true));
+        assert_eq!(
+            plan_lines(&traced, b"x\r\n", &["DELIVERBY"])[0],
+            "MAIL FROM:<a@x.org> BY=30;NT\r\n"
+        );
+        // The minimum binds only the mode that returns the message.
+        assert!(plan_lines(&traced, b"x\r\n", &["DELIVERBY 300"])[0].contains("BY=30;NT"));
+        let early =
+            envelope("a@x.org", &["b@y.org"]).with_deliver_by(by(60, DeliverByMode::Return, false));
+        let too_soon = refused(&early, b"x\r\n", &["DELIVERBY 300"], true);
+        assert_eq!(too_soon.kind, RemoteErrorKind::Unsupported);
+        assert!(too_soon.message.contains("300 seconds"), "{too_soon}");
+        let missing = refused(&early, b"x\r\n", &["8BITMIME"], true);
+        assert_eq!(missing.kind, RemoteErrorKind::Unsupported);
+        assert!(missing.message.contains("DELIVERBY"), "{missing}");
     }
 
     #[test]

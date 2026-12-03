@@ -607,6 +607,59 @@ p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
             )
     }
 
+    /// The exchange of MS-NLMP 4.2.4 (user `Domain\User`, password
+    /// `Password`, server challenge `0123456789abcdef`, client challenge
+    /// `aaaaaaaa`, no server timestamp), as base64.
+    const NTLM_NEGOTIATE: &str = "TlRMTVNTUAABAAAABYKIoAAAAAAgAAAAAAAAACAAAAA=";
+    const NTLM_CHALLENGE: &str = "TlRMTVNTUAACAAAAAAAAADAAAAAFgoigASNFZ4mrze8AAAAAAAAAACQAJAAwAAAAAgAMAEQAbwBtAGEAaQBuAAEADABTAGUAcgB2AGUAcgAAAAAA";
+    const NTLM_AUTHENTICATE: &str = "TlRMTVNTUAADAAAAGAAYAEAAAABUAFQAWAAAAAwADACsAAAACAAIALgAAAAAAAAAwAAAAAAAAADAAAAABYKIoDFGF8cj32VDW/a6OVMcCLlhYWFhYWFhYZEMb0ViojTnwL+31v6o0d0BAQAAAAAAAAAAAAAAAAAAYWFhYWFhYWEAAAAAAgAMAEQAbwBtAGEAaQBuAAEADABTAGUAcgB2AGUAcgAAAAAAAAAAAEQAbwBtAGEAaQBuAFUAcwBlAHIA";
+
+    fn ntlm_connect(
+        last: &str,
+        rest: Vec<Step>,
+    ) -> (FakeServer, Result<Box<dyn SieveSession>, RemoteError>) {
+        let (network, config) = self_signed("localhost");
+        let mut steps = vec![
+            expect("AUTHENTICATE \"NTLM\"", "\"\"\r\n"),
+            expect(
+                &format!("\"{NTLM_NEGOTIATE}\""),
+                &format!("\"{NTLM_CHALLENGE}\"\r\n"),
+            ),
+            expect(&format!("\"{NTLM_AUTHENTICATE}\""), last),
+        ];
+        steps.extend(rest);
+        let capabilities = caps("PLAIN NTLM", false, true);
+        let server = FakeServer::start(Transport::ImplicitTls(config), &capabilities, steps);
+        let login = Login {
+            username: "Domain\\User",
+            credential: Credential::Password("Password"),
+        };
+        let result = ManageSieveConnector::new(network)
+            .with_nonce("aaaaaaaa")
+            .connect(&endpoint("localhost", server.port(), Security::Tls), &login);
+        (server, result)
+    }
+
+    #[test]
+    fn ntlm_signs_in_by_three_messages() {
+        let (server, result) = ntlm_connect("OK\r\n", vec![expect("CAPABILITY", &modern())]);
+        drop(result.unwrap());
+        // The password itself never went over the wire.
+        assert!(
+            server
+                .finish()
+                .iter()
+                .all(|line| !line.contains("Password"))
+        );
+    }
+
+    #[test]
+    fn a_refused_ntlm_login_is_rejected() {
+        let (server, result) = ntlm_connect("NO \"Authentication failed\"\r\n", vec![]);
+        assert_eq!(result.err().unwrap().kind, RemoteErrorKind::Rejected);
+        drop(server);
+    }
+
     #[test]
     fn scram_is_preferred_and_the_server_proof_in_a_challenge_is_checked() {
         let (server, network) = scram_server(
@@ -1686,5 +1739,50 @@ mod signing_out {
         // Nothing was sent, and the session is as it was.
         drop(session);
         assert!(after_sign_in(server.finish()).is_empty());
+    }
+}
+
+mod probing {
+    use super::*;
+
+    #[test]
+    fn noop_asks_the_server_and_keeps_the_session_usable() {
+        let (server, mut session) = session(
+            &modern(),
+            vec![
+                expect("NOOP", "OK\r\n"),
+                expect("LISTSCRIPTS", "OK\r\n"),
+                expect("LOGOUT", "OK \"Bye\"\r\n"),
+            ],
+        );
+        session.noop().unwrap();
+        assert!(session.list().unwrap().is_empty());
+        session.logout();
+        drop(session);
+        assert_eq!(
+            after_sign_in(server.finish()),
+            ["NOOP", "LISTSCRIPTS", "LOGOUT"]
+        );
+    }
+
+    #[test]
+    fn noop_on_a_server_that_predates_rfc_5804_sends_nothing() {
+        let (server, mut session) = session(&legacy(), vec![]);
+        let error = session.noop().unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Unsupported, "{error}");
+        assert!(error.message.contains("NOOP"), "{error}");
+        drop(session);
+        assert!(after_sign_in(server.finish()).is_empty());
+    }
+
+    #[test]
+    fn noop_on_a_dropped_connection_ends_the_session() {
+        let (server, mut session) = session(&modern(), vec![expect("NOOP", "BYE \"Idle\"\r\n")]);
+        let error = session.noop().unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{error}");
+        let again = session.list().unwrap_err();
+        assert_eq!(again.kind, RemoteErrorKind::Unreachable, "{again}");
+        drop(session);
+        assert_eq!(after_sign_in(server.finish()), ["NOOP"]);
     }
 }

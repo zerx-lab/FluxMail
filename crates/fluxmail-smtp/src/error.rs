@@ -72,7 +72,10 @@ pub(crate) fn kind_of(code: u16) -> RemoteErrorKind {
 /// A reply that refuses the command it answers, or is not the one the
 /// exchange needs. `what` says what was refused.
 pub(crate) fn refusal(what: &str, reply: &Reply) -> RemoteError {
-    RemoteError::new(kind_of(reply.code), format!("{what}: {reply}"))
+    with_status_of(
+        RemoteError::new(kind_of(reply.code), format!("{what}: {reply}")),
+        reply,
+    )
 }
 
 /// The step of a mail transaction that a refusing reply answers.
@@ -140,7 +143,46 @@ pub(crate) fn classify(reply: &Reply, stage: Stage) -> RemoteErrorKind {
 /// A reply that refuses a step of the mail transaction. `what` says what
 /// was refused.
 pub(crate) fn transaction_refusal(what: &str, reply: &Reply, stage: Stage) -> RemoteError {
-    RemoteError::new(classify(reply, stage), format!("{what}: {reply}"))
+    with_status_of(
+        RemoteError::new(classify(reply, stage), format!("{what}: {reply}")),
+        reply,
+    )
+}
+
+/// The reply to `BURL ... LAST` (RFC 4468 section 4) when it refuses. The
+/// server's 554 says it cannot fetch the URL or does not trust the IMAP
+/// server it names: it refused nothing of the message, so sending the text
+/// itself may work, which is [`RemoteErrorKind::Unsupported`]. Any other
+/// refusal answers the message, as at the end of `DATA`.
+pub(crate) fn url_refusal(reply: &Reply) -> RemoteError {
+    if reply.code == 554 {
+        with_status_of(
+            unsupported(format!(
+                "the server cannot take the message from its URL: {reply}"
+            )),
+            reply,
+        )
+    } else {
+        transaction_refusal("the server refused the message", reply, Stage::Message)
+    }
+}
+
+/// The enhanced status code (RFC 3463) the reply leads with, as the text
+/// `class.subject.detail`. A code counts when its class agrees with the
+/// reply code's, as for [`classify`].
+pub(crate) fn status_of(reply: &Reply) -> Option<String> {
+    reply
+        .enhanced()
+        .filter(|code| u16::from(code.class) == reply.code / 100)
+        .map(|code| format!("{}.{}.{}", code.class, code.subject, code.detail))
+}
+
+/// `error` carrying the enhanced status code of `reply`, when it has one.
+fn with_status_of(error: RemoteError, reply: &Reply) -> RemoteError {
+    match status_of(reply) {
+        Some(status) => error.with_status(status),
+        None => error,
+    }
 }
 
 #[cfg(test)]
@@ -251,5 +293,24 @@ mod tests {
         assert_eq!(classify(&odd, Stage::Recipient), RemoteErrorKind::Deferred);
         let odd = reply(550, "4.7.1 odd");
         assert_eq!(classify(&odd, Stage::Recipient), RemoteErrorKind::Protocol);
+    }
+
+    #[test]
+    fn a_refusal_carries_the_enhanced_status_code_it_leads_with() {
+        let wrong_address = transaction_refusal(
+            "the server refused the recipient",
+            &reply(550, "5.1.1 no such user"),
+            Stage::Recipient,
+        );
+        assert_eq!(wrong_address.kind, RemoteErrorKind::InvalidInput);
+        assert_eq!(wrong_address.status.as_deref(), Some("5.1.1"));
+        let policy = transaction_refusal("refused", &reply(554, "5.7.1 blocked"), Stage::Message);
+        assert_eq!(policy.kind, RemoteErrorKind::Denied);
+        assert_eq!(policy.status.as_deref(), Some("5.7.1"));
+        let later = refusal("refused", &reply(451, "4.3.0 try later"));
+        assert_eq!(later.status.as_deref(), Some("4.3.0"));
+        // A code of another class than the reply's, and no code at all, say nothing.
+        assert_eq!(refusal("refused", &reply(451, "5.1.1 odd")).status, None);
+        assert_eq!(refusal("refused", &reply(554, "no code")).status, None);
     }
 }

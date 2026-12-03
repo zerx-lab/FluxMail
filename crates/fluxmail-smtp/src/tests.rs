@@ -699,10 +699,67 @@ p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
 
     #[test]
     fn a_server_with_only_mechanisms_nobody_speaks_is_a_protocol_error() {
-        let steps = vec![expect(EHLO, &ehlo_reply(&["AUTH GSSAPI NTLM"]))];
+        let steps = vec![expect(EHLO, &ehlo_reply(&["AUTH GSSAPI DIGEST-MD5"]))];
         let (server, error) = connect_error(steps, &password_login());
         assert_eq!(error.kind, RemoteErrorKind::Protocol);
         assert_eq!(server.finish().commands, [EHLO]);
+    }
+
+    /// The exchange of MS-NLMP 4.2.4 (user `Domain\User`, password
+    /// `Password`, server challenge `0123456789abcdef`, client challenge
+    /// `aaaaaaaa`, no server timestamp), as base64.
+    const NTLM_NEGOTIATE: &str = "TlRMTVNTUAABAAAABYKIoAAAAAAgAAAAAAAAACAAAAA=";
+    const NTLM_CHALLENGE: &str = "TlRMTVNTUAACAAAAAAAAADAAAAAFgoigASNFZ4mrze8AAAAAAAAAACQAJAAwAAAAAgAMAEQAbwBtAGEAaQBuAAEADABTAGUAcgB2AGUAcgAAAAAA";
+    const NTLM_AUTHENTICATE: &str = "TlRMTVNTUAADAAAAGAAYAEAAAABUAFQAWAAAAAwADACsAAAACAAIALgAAAAAAAAAwAAAAAAAAADAAAAABYKIoDFGF8cj32VDW/a6OVMcCLlhYWFhYWFhYZEMb0ViojTnwL+31v6o0d0BAQAAAAAAAAAAAAAAAAAAYWFhYWFhYWEAAAAAAgAMAEQAbwBtAGEAaQBuAAEADABTAGUAcgB2AGUAcgAAAAAAAAAAAEQAbwBtAGEAaQBuAFUAcwBlAHIA";
+
+    fn ntlm_steps(last: &str) -> Vec<Step> {
+        vec![
+            expect(EHLO, &ehlo_reply(&["AUTH PLAIN LOGIN NTLM"])),
+            expect("AUTH NTLM", "334 \r\n"),
+            expect(NTLM_NEGOTIATE, &format!("334 {NTLM_CHALLENGE}\r\n")),
+            expect(NTLM_AUTHENTICATE, last),
+        ]
+    }
+
+    fn ntlm_login() -> Login<'static> {
+        Login {
+            username: "Domain\\User",
+            credential: Credential::Password("Password"),
+        }
+    }
+
+    #[test]
+    fn ntlm_signs_in_by_three_messages() {
+        let mut steps = ntlm_steps("235 2.7.0 Authentication successful\r\n");
+        steps.push(quit());
+        let (server, submitter, endpoint) = serve(steps);
+        let mut session = submitter
+            .with_nonce("aaaaaaaa")
+            .connect(&endpoint, &ntlm_login())
+            .unwrap();
+        session.quit();
+        // The password itself never went over the wire.
+        assert!(
+            server
+                .finish()
+                .commands
+                .iter()
+                .all(|line| !line.contains("Password"))
+        );
+    }
+
+    #[test]
+    fn a_refused_ntlm_login_is_a_rejection() {
+        let (server, submitter, endpoint) = serve(ntlm_steps(
+            "535 5.7.8 Authentication credentials invalid\r\n",
+        ));
+        let error = submitter
+            .with_nonce("aaaaaaaa")
+            .connect(&endpoint, &ntlm_login())
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Rejected);
+        server.finish();
     }
 }
 
@@ -781,6 +838,133 @@ mod transactions {
         session.send(&envelope(&[BOB]), MESSAGE).unwrap();
         drop(session);
         server.finish();
+    }
+
+    const URL: &str = "imap://alice@example.org/Sent;UIDVALIDITY=7/;UID=42;URLAUTH=submit+alice:internal:0123456789abcdef0123456789abcdef01234567";
+
+    fn burl() -> String {
+        format!("BURL {URL} LAST")
+    }
+
+    #[test]
+    fn burl_has_the_server_fetch_the_message_and_sends_none_of_it() {
+        let mut steps = sign_in(&["BURL imap"]);
+        steps.push(expect(&mail(), OK));
+        steps.push(expect(&rcpt(BOB), OK));
+        steps.push(expect(&rcpt(CAROL), OK));
+        steps.push(expect(&burl(), QUEUED));
+        steps.push(quit());
+        let (server, mut session) = session(steps);
+        assert!(session.features().burl_imap);
+        session
+            .send_url(&envelope(&[BOB, CAROL]), URL, MESSAGE)
+            .unwrap();
+        session.quit();
+        let seen = server.finish();
+        assert!(seen.bodies.is_empty(), "{:?}", seen.bodies);
+        assert!(
+            !seen
+                .commands
+                .iter()
+                .any(|line| line == "DATA" || line.starts_with("BDAT")),
+            "{:?}",
+            seen.commands
+        );
+    }
+
+    #[test]
+    fn burl_goes_after_a_pipelined_envelope_whatever_chunking_offers() {
+        let mut steps = sign_in(&["PIPELINING", "CHUNKING", "BURL imap"]);
+        steps.push(expect_all(&[&mail(), &rcpt(BOB)], &format!("{OK}{OK}")));
+        steps.push(expect(&burl(), QUEUED));
+        steps.push(quit());
+        let (server, mut session) = session(steps);
+        session.send_url(&envelope(&[BOB]), URL, MESSAGE).unwrap();
+        session.quit();
+        let seen = server.finish();
+        assert!(seen.bodies.is_empty(), "{:?}", seen.bodies);
+    }
+
+    #[test]
+    fn a_refused_burl_leaves_the_session_ready_for_the_text_itself() {
+        let mut steps = sign_in(&["BURL imap"]);
+        steps.push(expect(&mail(), OK));
+        steps.push(expect(&rcpt(BOB), OK));
+        steps.push(expect(&burl(), "554 5.7.0 Cannot fetch the URL\r\n"));
+        steps.push(expect("RSET", OK));
+        steps.extend(data_transaction(&[BOB]));
+        let (server, mut session) = session(steps);
+        let error = session
+            .send_url(&envelope(&[BOB]), URL, MESSAGE)
+            .unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+        assert_eq!(error.status.as_deref(), Some("5.7.0"));
+        session.send(&envelope(&[BOB]), MESSAGE).unwrap();
+        drop(session);
+        assert_eq!(server.finish().bodies, [MESSAGE.to_vec()]);
+    }
+
+    #[test]
+    fn a_temporary_failure_at_burl_ends_the_session_as_deferred() {
+        let mut steps = sign_in(&["BURL imap"]);
+        steps.push(expect(&mail(), OK));
+        steps.push(expect(&rcpt(BOB), OK));
+        steps.push(expect(&burl(), "451 4.4.1 IMAP server unreachable\r\n"));
+        steps.push(expect("RSET", OK));
+        steps.push(quit());
+        let (server, mut session) = session(steps);
+        let error = session
+            .send_url(&envelope(&[BOB]), URL, MESSAGE)
+            .unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Deferred);
+        drop(session);
+        server.finish();
+    }
+
+    #[test]
+    fn a_refused_recipient_stops_the_transaction_before_burl() {
+        let mut steps = sign_in(&["BURL imap"]);
+        steps.push(expect(&mail(), OK));
+        steps.push(expect(&rcpt(BOB), "550 5.1.1 No such user\r\n"));
+        steps.push(expect("RSET", OK));
+        let (server, mut session) = session(steps);
+        let error = session
+            .send_url(&envelope(&[BOB]), URL, MESSAGE)
+            .unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::InvalidInput);
+        drop(session);
+        assert!(
+            !server
+                .finish()
+                .commands
+                .iter()
+                .any(|line| line.starts_with("BURL"))
+        );
+    }
+
+    #[test]
+    fn burl_is_refused_before_anything_is_sent_when_the_server_does_not_offer_it_for_imap() {
+        for extensions in [&[][..], &["BURL"][..], &["BURL imaps"][..]] {
+            let (server, mut session) = session(sign_in(extensions));
+            assert!(!session.features().burl_imap);
+            let error = session
+                .send_url(&envelope(&[BOB]), URL, MESSAGE)
+                .unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Unsupported, "{extensions:?}");
+            drop(session);
+            assert_eq!(server.finish().commands.len(), 2, "{extensions:?}");
+        }
+    }
+
+    #[test]
+    fn a_url_with_a_line_break_is_never_written() {
+        let (server, mut session) = session(sign_in(&["BURL imap"]));
+        let error = session
+            .send_url(&envelope(&[BOB]), "imap://x/INBOX;UID=1\r\nQUIT", MESSAGE)
+            .unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::InvalidInput);
+        drop(session);
+        assert_eq!(server.finish().commands.len(), 2);
     }
 
     #[test]

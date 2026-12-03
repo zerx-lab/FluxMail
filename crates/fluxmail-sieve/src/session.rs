@@ -243,6 +243,13 @@ impl SieveSession for ManageSieveSession {
         Ok(())
     }
 
+    fn noop(&mut self) -> Result<(), RemoteError> {
+        if !self.capabilities.rfc5804() {
+            return Err(unsupported("the server does not support NOOP"));
+        }
+        self.call_ok("NOOP", Command::new("NOOP")).map(drop)
+    }
+
     fn logout(&mut self) {
         if !self.closed {
             // The goodbye is a courtesy: whether it arrives changes nothing.

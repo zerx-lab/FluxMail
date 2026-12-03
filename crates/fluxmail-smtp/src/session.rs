@@ -16,7 +16,8 @@ use crate::auth;
 use crate::body::Body;
 use crate::capabilities::Capabilities;
 use crate::error::{
-    Stage, classify, from_connect, from_io, no_connection, protocol, refusal, transaction_refusal,
+    Stage, classify, from_connect, from_io, invalid, no_connection, protocol, refusal, status_of,
+    transaction_refusal, unsupported, url_refusal,
 };
 use crate::plan::Plan;
 use crate::reply::Reply;
@@ -164,14 +165,32 @@ impl Submission for SmtpSession {
             return Err(no_connection("the session is closed"));
         }
         let outcome = self.transact(envelope, message);
-        match &outcome {
-            Ok(()) => self.used = true,
-            // A refusal of this message leaves the session ready for the
-            // next, unless the conversation fell out of step.
-            Err(error) if keeps_session(error.kind) && !self.wire.is_poisoned() => {}
-            Err(_) => self.quit(),
+        self.settle(outcome)
+    }
+
+    fn send_url(
+        &mut self,
+        envelope: &Envelope,
+        url: &str,
+        message: &[u8],
+    ) -> Result<(), RemoteError> {
+        if self.closed {
+            return Err(no_connection("the session is closed"));
         }
-        outcome
+        if !self.capabilities.burl_imap {
+            return Err(unsupported("the server does not offer BURL with IMAP URLs"));
+        }
+        if !url.is_ascii()
+            || url
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte == b' ')
+        {
+            return Err(invalid(
+                "the URL has a space, a control or a non-ASCII character",
+            ));
+        }
+        let outcome = self.transact_url(envelope, url, message);
+        self.settle(outcome)
     }
 
     fn interrupter(&self) -> Option<Arc<dyn Interrupt>> {
@@ -206,13 +225,26 @@ struct Opening {
 }
 
 impl SmtpSession {
+    /// What a message sent leaves behind: the session is used, stays ready
+    /// for the next message when the server only refused this one, or ends.
+    fn settle(&mut self, outcome: Result<(), RemoteError>) -> Result<(), RemoteError> {
+        match &outcome {
+            Ok(()) => self.used = true,
+            // A refusal of this message leaves the session ready for the
+            // next, unless the conversation fell out of step.
+            Err(error) if keeps_session(error.kind) && !self.wire.is_poisoned() => {}
+            Err(_) => self.quit(),
+        }
+        outcome
+    }
+
     /// Sends one message. The recipients are all or nothing: one refusal
     /// stops the transaction before any of the message is sent.
     fn transact(&mut self, envelope: &Envelope, message: &[u8]) -> Result<(), RemoteError> {
         let body = Body::new(message);
         let plan = Plan::new(envelope, &body, &self.capabilities, self.wire.encrypted())?;
         let opening = if self.capabilities.pipelining {
-            self.open_pipelined(&plan)?
+            self.open_pipelined(&plan, !self.capabilities.chunking)?
         } else {
             self.open_in_turn(&plan)?
         };
@@ -225,11 +257,40 @@ impl SmtpSession {
         }
     }
 
-    /// Sends the sender, the recipients and (without CHUNKING) `DATA` in
+    /// Sends one message the server fetches from `url` (RFC 4468). The
+    /// envelope goes as for [`transact`](Self::transact); no `DATA` is
+    /// asked for, and `BURL` follows the replies to the recipients, so a
+    /// refused recipient is known before the server is told to fetch.
+    /// `message` is what the URL names: its size and bytes shape `MAIL FROM`.
+    fn transact_url(
+        &mut self,
+        envelope: &Envelope,
+        url: &str,
+        message: &[u8],
+    ) -> Result<(), RemoteError> {
+        let body = Body::new(message);
+        let plan = Plan::new(envelope, &body, &self.capabilities, self.wire.encrypted())?;
+        let opening = if self.capabilities.pipelining {
+            self.open_pipelined(&plan, false)?
+        } else {
+            self.open_in_turn(&plan)?
+        };
+        self.check_opening(&plan, &opening)?;
+        self.wire
+            .write_with(|out| write!(out, "BURL {url} LAST\r\n"))?;
+        let reply = self.read_delivery_reply()?;
+        if reply.is_positive() {
+            return Ok(());
+        }
+        let error = url_refusal(&reply);
+        self.reset();
+        Err(error)
+    }
+
+    /// Sends the sender, the recipients and, when `with_data`, `DATA` in
     /// one go, and reads all the replies (RFC 2920).
-    fn open_pipelined(&mut self, plan: &Plan<'_>) -> Result<Opening, RemoteError> {
+    fn open_pipelined(&mut self, plan: &Plan<'_>, with_data: bool) -> Result<Opening, RemoteError> {
         let reset = self.used;
-        let with_data = !self.capabilities.chunking;
         self.wire.write_with(|out| {
             if reset {
                 out.write_all(b"RSET\r\n")?;
@@ -433,14 +494,27 @@ fn recipients_error(refused: &[(&str, &Reply)], asked: usize) -> RemoteError {
         .iter()
         .map(|(address, reply)| format!("{address} ({reply})"))
         .collect();
-    RemoteError::new(
+    let error = RemoteError::new(
         kind,
         format!(
             "the server refused {} of {asked} recipients: {}",
             refused.len(),
             named.join("; ")
         ),
-    )
+    );
+    // The code the refusals share; refusals that differ have no one code.
+    let status = refused
+        .first()
+        .and_then(|(_, reply)| status_of(reply))
+        .filter(|first| {
+            refused
+                .iter()
+                .all(|(_, reply)| status_of(reply).as_ref() == Some(first))
+        });
+    match status {
+        Some(status) => error.with_status(status),
+        None => error,
+    }
 }
 
 /// Whether a session stays usable after a failed message of this `kind`:

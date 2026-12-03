@@ -15,11 +15,12 @@ use crate::valid;
 const NODES_LIMIT: u32 = 10_000;
 
 /// Authentication methods a stored password can satisfy.
-const PASSWORD_AUTH: [&str; 4] = [
+const PASSWORD_AUTH: [&str; 5] = [
     "password-cleartext",
     "password-encrypted",
     "plain",
     "secure",
+    "ntlm",
 ];
 
 /// What a document offers: the settings to use, and, when they sign in with
@@ -133,6 +134,11 @@ fn oauth2(document: &Document<'_>) -> Option<OAuthProvider> {
         scopes,
         sasl: OAuthSasl::Auto,
         client_auth: OAuthClientAuth::Post,
+        registration_endpoint: None,
+        auth_methods_supported: Vec::new(),
+        initial_access_token: None,
+        private_key: None,
+        private_key_id: None,
     })))
 }
 
@@ -795,7 +801,7 @@ mod tests {
                 "ntlm.example.com",
                 993,
                 "SSL",
-                "<authentication>NTLM</authentication>"
+                "<authentication>GSSAPI</authentication>"
             ),
             incoming("imap.example.com", 993, "SSL", "%EMAILADDRESS%"),
             outgoing("smtp.example.com", 465, "SSL"),

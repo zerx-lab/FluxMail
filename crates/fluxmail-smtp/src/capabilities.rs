@@ -35,6 +35,10 @@ pub(crate) struct Capabilities {
     /// `ENHANCEDSTATUSCODES` (RFC 2034): replies lead with a status code
     /// that says more than the reply code does.
     pub(crate) enhanced_status_codes: bool,
+    /// `BURL imap` (RFC 4468): the server takes a message from an IMAP URL
+    /// in place of its text. A `BURL` line that names no `imap` scheme
+    /// counts as no offer.
+    pub(crate) burl_imap: bool,
     pub(crate) limits: Limits,
 }
 
@@ -154,6 +158,8 @@ impl Capabilities {
                     Some(words.next().and_then(|n| n.parse().ok()).unwrap_or(0));
             } else if keyword.eq_ignore_ascii_case("ENHANCEDSTATUSCODES") {
                 capabilities.enhanced_status_codes = true;
+            } else if keyword.eq_ignore_ascii_case("BURL") {
+                capabilities.burl_imap = words.any(|scheme| scheme.eq_ignore_ascii_case("imap"));
             } else if keyword.eq_ignore_ascii_case("LIMITS") {
                 capabilities.limits = Limits::parse(words);
             } else if keyword.eq_ignore_ascii_case("FUTURERELEASE") {
@@ -204,6 +210,7 @@ impl Capabilities {
             enhanced_status_codes: self.enhanced_status_codes,
             max_recipients: self.limits.rcpt_max,
             max_transactions: self.limits.mail_max,
+            burl_imap: self.burl_imap,
             max_recipient_domains: self.limits.rcpt_domain_max,
         }
     }
@@ -294,6 +301,16 @@ mod tests {
         let alone = ehlo(&["mx", "BINARYMIME"]);
         assert!(!alone.binary());
         assert!(!alone.features().binary_mime);
+    }
+
+    #[test]
+    fn burl_counts_only_when_it_names_the_imap_scheme() {
+        assert!(ehlo(&["mx", "BURL imap"]).features().burl_imap);
+        assert!(ehlo(&["mx", "burl imaps IMAP"]).burl_imap);
+        for line in ["BURL", "BURL imaps"] {
+            assert!(!ehlo(&["mx", line]).burl_imap, "{line}");
+        }
+        assert!(!ehlo(&["mx"]).burl_imap);
     }
 
     #[test]

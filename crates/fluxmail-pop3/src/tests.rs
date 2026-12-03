@@ -1308,3 +1308,58 @@ fn interrupt_ends_a_blocked_call_and_every_later_one() {
     drop(session);
     server.finish();
 }
+
+mod ntlm {
+    use super::*;
+
+    /// The exchange of MS-NLMP 4.2.4 (user `Domain\User`, password
+    /// `Password`, server challenge `0123456789abcdef`, client challenge
+    /// `aaaaaaaa`, no server timestamp), as base64.
+    const NEGOTIATE: &str = "TlRMTVNTUAABAAAABYKIoAAAAAAgAAAAAAAAACAAAAA=";
+    const CHALLENGE: &str = "TlRMTVNTUAACAAAAAAAAADAAAAAFgoigASNFZ4mrze8AAAAAAAAAACQAJAAwAAAAAgAMAEQAbwBtAGEAaQBuAAEADABTAGUAcgB2AGUAcgAAAAAA";
+    const AUTHENTICATE: &str = "TlRMTVNTUAADAAAAGAAYAEAAAABUAFQAWAAAAAwADACsAAAACAAIALgAAAAAAAAAwAAAAAAAAADAAAAABYKIoDFGF8cj32VDW/a6OVMcCLlhYWFhYWFhYZEMb0ViojTnwL+31v6o0d0BAQAAAAAAAAAAAAAAAAAAYWFhYWFhYWEAAAAAAgAMAEQAbwBtAGEAaQBuAAEADABTAGUAcgB2AGUAcgAAAAAAAAAAAEQAbwBtAGEAaQBuAFUAcwBlAHIA";
+
+    fn open(last: &str) -> (FakeServer, Result<Pop3Session, RemoteError>) {
+        let mut steps = join(vec![
+            vec![send(READY)],
+            capa("USER\r\nSASL PLAIN NTLM\r\n"),
+            talk("AUTH NTLM", "+ \r\n"),
+            talk(NEGOTIATE, &format!("+ {CHALLENGE}\r\n")),
+            talk(AUTHENTICATE, last),
+        ]);
+        if last.starts_with("+OK") {
+            steps.extend(capa(FULL));
+        }
+        let (network, config) = self_signed("localhost");
+        let server = FakeServer::start(Transport::ImplicitTls(config), |_| steps);
+        let login = Login {
+            username: "Domain\\User",
+            credential: Credential::Password("Password"),
+        };
+        let result = Pop3Connector::new(network).open(
+            &endpoint(server.port(), Security::Tls),
+            &login,
+            sasl::Nonce::Fixed("aaaaaaaa"),
+        );
+        (server, result)
+    }
+
+    #[test]
+    fn ntlm_signs_in_by_three_messages_under_tls() {
+        let (server, result) = open("+OK welcome\r\n");
+        drop(result.unwrap());
+        assert!(
+            server
+                .finish()
+                .iter()
+                .all(|line| !line.contains("Password"))
+        );
+    }
+
+    #[test]
+    fn a_refused_ntlm_login_is_rejected() {
+        let (server, result) = open("-ERR [AUTH] denied\r\n");
+        assert_eq!(failure(result).kind, RemoteErrorKind::Rejected);
+        drop(server);
+    }
+}
