@@ -1,14 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fluxmail_proto::{
-    Auth, Command, Endpoint, Event, FlagChange, MailboxId, MailboxRole, MessageScope, PartId,
-    Query, Response, SearchCriteria, ServerSettings, SyncState,
+    Auth, Command, Endpoint, Event, FlagChange, MailboxId, MailboxRole, MessageId, MessageScope,
+    PartId, Query, Response, SearchCriteria, ServerSettings, SyncState,
 };
 
 use super::*;
-use crate::testing::{Fixture, PASSWORD, imap_settings, manual_sync};
+use crate::Clock;
+use crate::testing::{FakeClock, Fixture, PASSWORD, imap_settings, manual_sync};
 use crate::{Credential, Engine, Interrupt, PopConnector, PopFeatures, Storage};
 
 const ATTACHMENT: &[u8] = b"From: sender@example.test\r\nSubject: retained\r\n\
@@ -39,6 +40,8 @@ struct FakeState {
     quit_refused: bool,
     lost_quit_response: bool,
     delete_refused: bool,
+    expire: Option<PopExpire>,
+    login_delay: Option<Duration>,
     interrupt: Option<Arc<Stopped>>,
 }
 
@@ -133,10 +136,13 @@ impl Session {
 
 impl PopSession for Session {
     fn features(&self) -> PopFeatures {
+        let state = self.fake.0.lock().unwrap();
         PopFeatures {
-            top: self.fake.0.lock().unwrap().top,
+            top: state.top,
             uidl: true,
             pipelining: true,
+            login_delay: state.login_delay,
+            expire: state.expire,
         }
     }
 
@@ -195,6 +201,8 @@ impl PopSession for Session {
             let uid = self.message(number)?.0.clone();
             self.pending.insert(uid);
             if refused {
+                // A session that fails a batch takes its marks back.
+                self.pending.clear();
                 return Err(refusal("partial DELE batch refused"));
             }
         }
@@ -227,14 +235,14 @@ fn refusal(message: &str) -> RemoteError {
     RemoteError::new(RemoteErrorKind::Protocol, message)
 }
 
-fn settings(leave_on_server: bool) -> Pop3Settings {
+fn settings(retention: Pop3Retention) -> Pop3Settings {
     let imap = imap_settings();
     Pop3Settings {
         incoming: imap.incoming,
         outgoing: imap.outgoing,
         username: imap.username,
         auth: Auth::Password,
-        leave_on_server,
+        retention,
     }
 }
 
@@ -244,10 +252,11 @@ struct Rig {
     shared: Shared,
     signals: Signals,
     account: AccountId,
+    clock: FakeClock,
 }
 
 impl Rig {
-    fn new(leave_on_server: bool, window: u32) -> Self {
+    fn new(retention: Pop3Retention, window: u32) -> Self {
         let fixture = Fixture::new();
         let account = fixture.account("ada@example.com").id;
         fixture.secrets.put_password(account, PASSWORD);
@@ -255,14 +264,17 @@ impl Rig {
         let mut services = fixture.services();
         services.pop3 = Box::new(fake.clone());
         let shared = Shared::new(services, manual_sync(window));
+        let clock = fixture.clock.clone();
         Self {
             driver: PopDriver {
-                settings: settings(leave_on_server),
+                settings: settings(retention),
+                login_delay: None,
             },
             fake,
             shared,
             signals: Signals::default(),
             account,
+            clock,
         }
     }
 
@@ -302,7 +314,7 @@ impl Rig {
         )
     }
 
-    fn downloaded(&self) -> HashSet<String> {
+    fn downloaded(&self) -> HashMap<String, i64> {
         self.shared
             .lock()
             .unwrap()
@@ -313,7 +325,7 @@ impl Rig {
 
 #[test]
 fn sync_fetches_a_window_then_older_and_does_not_confuse_session_numbers() {
-    let mut rig = Rig::new(true, 2);
+    let mut rig = Rig::new(Pop3Retention::Keep, 2);
     for uid in ["a", "b", "c", "d"] {
         rig.fake.deliver(uid, uid);
     }
@@ -331,7 +343,7 @@ fn sync_fetches_a_window_then_older_and_does_not_confuse_session_numbers() {
     assert_eq!(
         rig.fake.calls(),
         [
-            Call::Connect(settings(true).username),
+            Call::Connect(settings(Pop3Retention::Keep).username),
             Call::List,
             Call::Retr(3),
             Call::Retr(4),
@@ -379,7 +391,7 @@ fn sync_fetches_a_window_then_older_and_does_not_confuse_session_numbers() {
 
 #[test]
 fn failed_dele_and_quit_retain_the_ledger_and_retry_without_retrieving() {
-    let mut rig = Rig::new(false, 10);
+    let mut rig = Rig::new(Pop3Retention::DeleteAfterDownload, 10);
     rig.fake.deliver("a", "a");
     rig.fake.deliver("b", "b");
     rig.fake.0.lock().unwrap().delete_refused = true;
@@ -399,7 +411,7 @@ fn failed_dele_and_quit_retain_the_ledger_and_retry_without_retrieving() {
     assert_eq!(
         rig.fake.calls(),
         [
-            Call::Connect(settings(false).username),
+            Call::Connect(settings(Pop3Retention::DeleteAfterDownload).username),
             Call::List,
             Call::Dele(vec![1, 2]),
             Call::Quit
@@ -423,7 +435,7 @@ fn failed_dele_and_quit_retain_the_ledger_and_retry_without_retrieving() {
 
 #[test]
 fn a_lost_quit_response_rechecks_uidls_without_redownloading() {
-    let mut rig = Rig::new(false, 10);
+    let mut rig = Rig::new(Pop3Retention::DeleteAfterDownload, 10);
     rig.fake.deliver("a", "stored before QUIT");
     rig.fake.0.lock().unwrap().lost_quit_response = true;
     let error = rig.sync().unwrap_err();
@@ -437,7 +449,7 @@ fn a_lost_quit_response_rechecks_uidls_without_redownloading() {
     assert_eq!(
         rig.fake.calls(),
         [
-            Call::Connect(settings(false).username),
+            Call::Connect(settings(Pop3Retention::DeleteAfterDownload).username),
             Call::List,
             Call::Quit
         ]
@@ -455,7 +467,7 @@ fn a_lost_quit_response_rechecks_uidls_without_redownloading() {
 
 #[test]
 fn stopping_after_dele_interrupts_and_aborts_without_quit() {
-    let mut rig = Rig::new(false, 10);
+    let mut rig = Rig::new(Pop3Retention::DeleteAfterDownload, 10);
     rig.fake.deliver("a", "a");
     let ctx = Ctx {
         shared: &rig.shared,
@@ -487,14 +499,14 @@ fn stopping_after_dele_interrupts_and_aborts_without_quit() {
 
 #[test]
 fn reconfiguration_never_applies_a_different_maildrops_uidl() {
-    let mut rig = Rig::new(true, 10);
+    let mut rig = Rig::new(Pop3Retention::Keep, 10);
     rig.fake.deliver("same", "first account");
     rig.sync().unwrap();
     drop(rig.fake.calls());
     rig.fake.0.lock().unwrap().mail.clear();
     rig.fake.deliver("same", "second account");
     rig.driver.settings.username = "second@example.test".to_owned();
-    rig.driver.settings.leave_on_server = false;
+    rig.driver.settings.retention = Pop3Retention::DeleteAfterDownload;
     rig.sync().unwrap();
     assert_eq!(
         rig.fake.calls(),
@@ -522,7 +534,7 @@ fn reconfiguration_never_applies_a_different_maildrops_uidl() {
 
 #[test]
 fn uidl_reuse_after_removal_keeps_both_local_copies() {
-    let mut rig = Rig::new(true, 10);
+    let mut rig = Rig::new(Pop3Retention::Keep, 10);
     rig.fake.deliver("reused", "first message");
     rig.sync().unwrap();
     drop(rig.fake.calls());
@@ -534,7 +546,7 @@ fn uidl_reuse_after_removal_keeps_both_local_copies() {
     assert!(rig.downloaded().is_empty());
 
     rig.fake.deliver("reused", "another message");
-    rig.driver.settings.leave_on_server = false;
+    rig.driver.settings.retention = Pop3Retention::DeleteAfterDownload;
     rig.sync().unwrap();
     assert!(rig.fake.remaining().is_empty());
     let inbox = rig.inbox();
@@ -554,7 +566,7 @@ fn uidl_reuse_after_removal_keeps_both_local_copies() {
 #[test]
 fn remote_search_uses_top_or_retr_and_keeps_only_whole_hits() {
     for (top, refused) in [(true, false), (true, true), (false, false)] {
-        let mut rig = Rig::new(true, 1);
+        let mut rig = Rig::new(Pop3Retention::Keep, 1);
         rig.fake.deliver("a", "search target");
         rig.fake.deliver("b", "skip this");
         rig.fake.deliver("c", "new");
@@ -608,7 +620,7 @@ fn local_flags_moves_and_content_survive_without_connection_and_never_redownload
     engine
         .execute(Command::ConfigureAccount {
             id: account,
-            settings: ServerSettings::Pop3(settings(true)),
+            settings: ServerSettings::Pop3(settings(Pop3Retention::Keep)),
             secret: Some(PASSWORD.to_owned()),
         })
         .unwrap();
@@ -688,8 +700,24 @@ fn local_flags_moves_and_content_survive_without_connection_and_never_redownload
     assert_eq!(source.raw.0, ATTACHMENT);
     let part = PartId("2".to_owned());
     assert_eq!(
-        engine.query(Query::Attachment { message, part }).unwrap(),
+        engine
+            .query(Query::Attachment {
+                message,
+                part,
+                range: None,
+            })
+            .unwrap(),
         Response::Attachment(fluxmail_proto::Bytes(vec![0, 1, 2]))
+    );
+    assert_eq!(
+        engine
+            .query(Query::Attachment {
+                message,
+                part: PartId("2".to_owned()),
+                range: Some((1, 5)),
+            })
+            .unwrap(),
+        Response::Attachment(fluxmail_proto::Bytes(vec![1, 2]))
     );
     let location = fixture.storage.message_location(message).unwrap().unwrap();
     assert_eq!(location.mailbox, archive);
@@ -745,7 +773,7 @@ fn wait_idle(events: &async_channel::Receiver<Event>) {
 
 #[test]
 fn new_mail_follows_the_upsert_of_mail_that_arrives_after_the_first_download_only() {
-    let mut rig = Rig::new(true, 1);
+    let mut rig = Rig::new(Pop3Retention::Keep, 1);
     let events = rig.shared.subscribe();
     let drain = || std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
     let is_news = |event: &Event| matches!(event, Event::NewMail { .. });
@@ -796,4 +824,226 @@ fn new_mail_follows_the_upsert_of_mail_that_arrives_after_the_first_download_onl
             .any(|event| matches!(event, Event::MessagesUpserted(_)))
     );
     assert!(!older.iter().any(is_news), "older mail is no news");
+}
+
+/// A day in seconds, for the clock.
+const DAY_SECONDS: i64 = 24 * 60 * 60;
+
+fn local_messages(rig: &Rig, role: MailboxRole) -> Vec<MessageId> {
+    let storage = rig.shared.lock().unwrap();
+    let mailbox = storage
+        .mailboxes(Some(rig.account))
+        .unwrap()
+        .into_iter()
+        .find(|row| row.mailbox.role == role)
+        .unwrap()
+        .mailbox
+        .id;
+    storage
+        .messages(MessageScope::Mailbox(mailbox), None, 50)
+        .unwrap()
+        .into_iter()
+        .map(|message| message.id)
+        .collect()
+}
+
+fn deleted(calls: &[Call]) -> Vec<u32> {
+    calls
+        .iter()
+        .filter_map(|call| match call {
+            Call::Dele(numbers) => Some(numbers.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// The UIDLs the ledger holds, without the maildrop's prefix.
+fn ledger(rig: &Rig) -> Vec<String> {
+    let prefix = maildrop_prefix(&rig.driver.settings);
+    let mut uids: Vec<String> = rig
+        .downloaded()
+        .keys()
+        .filter_map(|key| key.strip_prefix(prefix.as_str()).map(str::to_owned))
+        .collect();
+    uids.sort();
+    uids
+}
+
+#[test]
+fn keep_never_deletes_and_forgets_only_what_the_server_dropped() {
+    let mut rig = Rig::new(Pop3Retention::Keep, 10);
+    rig.fake.deliver("a", "a");
+    rig.fake.deliver("b", "b");
+    rig.sync().unwrap();
+    rig.clock.set(rig.clock.now() + 400 * DAY_SECONDS);
+    rig.sync().unwrap();
+    assert!(deleted(&rig.fake.calls()).is_empty());
+    assert_eq!(rig.fake.remaining(), ["a", "b"]);
+    assert_eq!(ledger(&rig), ["a", "b"]);
+
+    rig.fake
+        .0
+        .lock()
+        .unwrap()
+        .mail
+        .retain(|(uid, _)| uid != "a");
+    rig.sync().unwrap();
+    assert_eq!(ledger(&rig), ["b"]);
+}
+
+#[test]
+fn delete_after_days_waits_for_the_age_counted_from_the_download() {
+    let mut rig = Rig::new(Pop3Retention::DeleteAfterDays(3), 10);
+    rig.fake.deliver("old", "old");
+    rig.sync().unwrap();
+    assert!(deleted(&rig.fake.calls()).is_empty());
+    let first = rig.clock.now();
+
+    // A message that arrives later is counted from its own download.
+    rig.clock.set(first + 2 * DAY_SECONDS);
+    rig.fake.deliver("new", "new");
+    rig.sync().unwrap();
+    assert!(deleted(&rig.fake.calls()).is_empty());
+    assert_eq!(rig.fake.remaining(), ["old", "new"]);
+
+    // Exactly three days after the first download: it is due, the second
+    // one is not. Another sync does not redownload what is left.
+    rig.clock.set(first + 3 * DAY_SECONDS - 1);
+    rig.sync().unwrap();
+    assert!(deleted(&rig.fake.calls()).is_empty());
+    rig.clock.set(first + 3 * DAY_SECONDS);
+    rig.sync().unwrap();
+    let calls = rig.fake.calls();
+    assert_eq!(deleted(&calls), [1]);
+    assert!(calls.contains(&Call::Quit));
+    assert_eq!(rig.fake.remaining(), ["new"]);
+    assert_eq!(ledger(&rig), ["new"]);
+
+    rig.clock.set(first + 5 * DAY_SECONDS);
+    rig.sync().unwrap();
+    let calls = rig.fake.calls();
+    assert!(!calls.iter().any(|call| matches!(call, Call::Retr(_))));
+    assert_eq!(deleted(&calls), [1]);
+    assert!(rig.fake.remaining().is_empty());
+    assert!(ledger(&rig).is_empty());
+    assert_eq!(local_messages(&rig, MailboxRole::Inbox).len(), 2);
+}
+
+#[test]
+fn a_ledger_older_than_the_timestamps_does_not_make_mail_due_at_once() {
+    // Rows from before downloads were timed carry the time of the migration,
+    // which the ledger hands back as the download time: nothing is due until
+    // the policy's days have passed from there.
+    let mut rig = Rig::new(Pop3Retention::Keep, 10);
+    rig.fake.deliver("a", "a");
+    rig.sync().unwrap();
+    rig.driver.settings.retention = Pop3Retention::DeleteAfterDays(30);
+    rig.sync().unwrap();
+    assert!(deleted(&rig.fake.calls()).is_empty());
+    rig.clock.set(rig.clock.now() + 30 * DAY_SECONDS);
+    rig.sync().unwrap();
+    assert_eq!(deleted(&rig.fake.calls()), [1]);
+}
+
+#[test]
+fn delete_when_deleted_locally_follows_trash_and_removal_but_not_other_folders() {
+    let mut rig = Rig::new(Pop3Retention::DeleteWhenDeletedLocally, 10);
+    for uid in ["a", "b", "c", "d"] {
+        rig.fake.deliver(uid, uid);
+    }
+    rig.sync().unwrap();
+    assert!(deleted(&rig.fake.calls()).is_empty());
+    assert_eq!(rig.fake.remaining(), ["a", "b", "c", "d"]);
+
+    let inbox = local_messages(&rig, MailboxRole::Inbox);
+    assert_eq!(inbox.len(), 4);
+    let subject = |rig: &Rig, id: MessageId| {
+        rig.shared
+            .lock()
+            .unwrap()
+            .summaries(&[id])
+            .unwrap()
+            .remove(0)
+            .subject
+    };
+    let by_subject = |name: &str| *inbox.iter().find(|id| subject(&rig, **id) == name).unwrap();
+    let role_id = |role| {
+        rig.shared
+            .lock()
+            .unwrap()
+            .mailboxes(Some(rig.account))
+            .unwrap()
+            .into_iter()
+            .find(|row| row.mailbox.role == role)
+            .unwrap()
+            .mailbox
+            .id
+    };
+    let (a, b, c) = (by_subject("a"), by_subject("b"), by_subject("c"));
+    let (archive, trash) = (role_id(MailboxRole::Archive), role_id(MailboxRole::Trash));
+    {
+        let mut storage = rig.shared.lock().unwrap();
+        // `a` is archived (still kept), `b` trashed, `c` removed for good.
+        storage.move_messages(&[a], archive, false).unwrap();
+        storage.move_messages(&[b], trash, false).unwrap();
+        storage.delete_messages(&[c]).unwrap();
+    }
+    rig.sync().unwrap();
+    let calls = rig.fake.calls();
+    assert_eq!(deleted(&calls), [2, 3]);
+    assert!(!calls.iter().any(|call| matches!(call, Call::Retr(_))));
+    assert_eq!(rig.fake.remaining(), ["a", "d"]);
+    assert_eq!(ledger(&rig), ["a", "d"]);
+}
+
+#[test]
+fn a_server_that_expires_at_once_makes_every_policy_delete_after_download() {
+    for chosen in [
+        Pop3Retention::Keep,
+        Pop3Retention::DeleteAfterDays(30),
+        Pop3Retention::DeleteWhenDeletedLocally,
+        Pop3Retention::DeleteAfterDownload,
+    ] {
+        let mut rig = Rig::new(chosen, 10);
+        rig.fake.0.lock().unwrap().expire = Some(PopExpire::Days(0));
+        rig.fake.deliver("a", "a");
+        rig.sync().unwrap();
+        assert_eq!(deleted(&rig.fake.calls()), [1], "{chosen:?}");
+        assert!(rig.fake.remaining().is_empty(), "{chosen:?}");
+        assert!(ledger(&rig).is_empty(), "{chosen:?}");
+    }
+}
+
+#[test]
+fn other_expire_announcements_leave_the_policy_alone() {
+    for expire in [None, Some(PopExpire::Never), Some(PopExpire::Days(30))] {
+        let mut rig = Rig::new(Pop3Retention::Keep, 10);
+        rig.fake.0.lock().unwrap().expire = expire;
+        rig.fake.deliver("a", "a");
+        rig.sync().unwrap();
+        assert!(deleted(&rig.fake.calls()).is_empty(), "{expire:?}");
+        assert_eq!(rig.fake.remaining(), ["a"], "{expire:?}");
+    }
+    assert_eq!(
+        effective_retention(Pop3Retention::DeleteAfterDays(7), Some(PopExpire::Days(1))),
+        Pop3Retention::DeleteAfterDays(7)
+    );
+}
+
+#[test]
+fn the_login_delay_the_server_announces_is_the_least_poll_interval() {
+    let mut rig = Rig::new(Pop3Retention::Keep, 10);
+    assert_eq!(rig.driver.min_poll_interval(), None);
+    rig.fake.0.lock().unwrap().login_delay = Some(Duration::from_secs(900));
+    rig.fake.deliver("a", "a");
+    rig.sync().unwrap();
+    assert_eq!(
+        rig.driver.min_poll_interval(),
+        Some(Duration::from_secs(900))
+    );
+    // A server that stops announcing it stops asking.
+    rig.fake.0.lock().unwrap().login_delay = None;
+    rig.sync().unwrap();
+    assert_eq!(rig.driver.min_poll_interval(), None);
 }

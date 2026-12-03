@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fluxmail_proto::{Endpoint, MailboxRole, MessageFlags, Quota, SearchCriteria};
+use fluxmail_proto::{Endpoint, MailboxRights, MailboxRole, MessageFlags, Quota, SearchCriteria};
 
 use crate::Login;
 
@@ -108,6 +108,35 @@ pub trait MailSession: Send {
     /// the `text` criterion is Gmail's own search (`X-GM-RAW`).
     fn search(&mut self, criteria: &SearchCriteria) -> Result<Vec<Uid>, RemoteError>;
 
+    /// The uids of the newest `count` messages of the selected mailbox that
+    /// match `criteria`, ascending, without the server listing the others
+    /// when it can avoid it: `ESEARCH` with `PARTIAL` (RFC 9394) when
+    /// offered, else `SORT` by reverse date (RFC 5256), else the whole
+    /// [`search`](Self::search) cut to its highest uids. "Newest" is the
+    /// highest uids on the first and last paths, the latest dates on the
+    /// second. A criterion the server cannot search for itself (attachments
+    /// outside Gmail) takes the last path.
+    fn search_newest(
+        &mut self,
+        criteria: &SearchCriteria,
+        count: u32,
+    ) -> Result<Vec<Uid>, RemoteError>;
+
+    /// The envelopes of the newest `count` messages of the selected mailbox
+    /// that match `criteria`, uid ascending, in one round trip and without
+    /// a uid list in either direction: the server saves the hits of a
+    /// `PARTIAL` search (`SEARCHRES`, RFC 5182) and the `FETCH` names them
+    /// by that. `None` when the session cannot chain them (the server
+    /// lacks [`SessionFeatures::searchres`], [`SessionFeatures::partial`]
+    /// or ESEARCH, or a criterion needs a filter the server cannot apply):
+    /// nothing was sent, and [`search_newest`](Self::search_newest) with
+    /// [`fetch_uids`](Self::fetch_uids) gets the same answer.
+    fn search_fetch(
+        &mut self,
+        criteria: &SearchCriteria,
+        count: u32,
+    ) -> Result<Option<Vec<RemoteMessage>>, RemoteError>;
+
     /// The raw RFC 5322 bytes of a message of the selected mailbox, without
     /// marking it seen; `None` when it is gone.
     fn fetch_raw(&mut self, uid: Uid) -> Result<Option<Vec<u8>>, RemoteError>;
@@ -126,6 +155,20 @@ pub trait MailSession: Send {
         uid: Uid,
         parts: &[&BodyPart],
     ) -> Result<Vec<Option<Vec<u8>>>, RemoteError>;
+
+    /// At most `length` bytes from `offset` of the decoded content of the
+    /// leaf `part` of a message of the selected mailbox; fewer, or none,
+    /// when the content ends sooner. The server cuts the range itself
+    /// (`BINARY.PEEK[part]<offset.length>`, RFC 3516) when it decodes the
+    /// part's encoding or the encoding is the identity; otherwise the whole
+    /// part is read, decoded here and cut. `None` when the message is gone.
+    fn fetch_section_range(
+        &mut self,
+        uid: Uid,
+        part: &BodyPart,
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<Vec<u8>>, RemoteError>;
 
     /// Changes flags and keywords of messages of the selected mailbox.
     /// Messages needing the same change share one command. Returns the uids
@@ -161,6 +204,36 @@ pub trait MailSession: Send {
         internal_date: Option<i64>,
     ) -> Result<Option<(u32, Uid)>, RemoteError>;
 
+    /// The largest message mailbox `remote` (a server name) takes
+    /// (APPENDLIMIT, RFC 7889): the server's own limit, or the mailbox's
+    /// when the server states limits per mailbox. `None` when there is no
+    /// limit stated. [`append`](Self::append) and the calls like it refuse
+    /// a larger message before sending any of it.
+    fn append_limit(&mut self, remote: &str) -> Result<Option<u64>, RemoteError>;
+
+    /// Stores `messages` in mailbox `remote` (a server name), in order: one
+    /// `APPEND` when the server offers MULTIAPPEND, else one after the
+    /// other. A message over the limit of [`append_limit`](Self::append_limit)
+    /// is refused with [`RemoteErrorKind::Protocol`], before it is sent.
+    fn append_many(
+        &mut self,
+        remote: &str,
+        messages: &[AppendMessage<'_>],
+    ) -> Result<Appended, RemoteError>;
+
+    /// Replaces message `uid` of the selected mailbox with `message`,
+    /// stored in mailbox `remote` (a server name): the server adds the new
+    /// message and removes the old one in one step (REPLACE, RFC 8508).
+    /// Returns the `(UIDVALIDITY, uid)` of the new message when the server
+    /// reports it (UIDPLUS). Servers without REPLACE refuse it with
+    /// [`RemoteErrorKind::Unsupported`]; the caller appends and deletes.
+    fn replace(
+        &mut self,
+        uid: Uid,
+        remote: &str,
+        message: &AppendMessage<'_>,
+    ) -> Result<Option<(u32, Uid)>, RemoteError>;
+
     /// Creates the mailbox `name`: its whole name, with the server's
     /// hierarchy delimiter between the levels, in UTF-8. Returns the name to
     /// send back to the server for it (modified UTF-7 unless the server
@@ -180,9 +253,10 @@ pub trait MailSession: Send {
     /// Ends the subscription to mailbox `remote` (a server name).
     fn unsubscribe(&mut self, remote: &str) -> Result<(), RemoteError>;
 
-    /// The quotas that apply to mailbox `remote` (a server name), with their
-    /// roots (RFC 9208). Servers without QUOTA refuse it with
-    /// [`RemoteErrorKind::Protocol`].
+    /// Every quota that applies to mailbox `remote` (a server name), under
+    /// each quota root of it and for each resource the server reports
+    /// (STORAGE, MESSAGE, MAILBOX, ANNOTATION-STORAGE; RFC 9208). Servers
+    /// without QUOTA refuse it with [`RemoteErrorKind::Protocol`].
     fn quota(&mut self, remote: &str) -> Result<Vec<Quota>, RemoteError>;
 
     /// Asks the server to report changes (NOTIFY, RFC 5465): in `selected`
@@ -260,6 +334,37 @@ pub struct SessionFeatures {
     /// LITERAL+ (RFC 7888): messages are sent without waiting for the
     /// server's go-ahead.
     pub literal_plus: bool,
+    /// LITERAL- (RFC 7888): messages and names up to 4096 bytes are sent
+    /// without waiting for the server's go-ahead. LITERAL+ implies it.
+    pub literal_minus: bool,
+    /// UNSELECT (RFC 3691): the session leaves a mailbox without expunging.
+    pub unselect: bool,
+    /// STATUS=SIZE (RFC 8438): [`MailboxStatus::size`].
+    pub status_size: bool,
+    /// APPENDLIMIT (RFC 7889): the largest message the server takes into
+    /// any mailbox. `None` when it names none, or names one per mailbox:
+    /// [`MailSession::append_limit`] asks for that.
+    pub max_upload: Option<u64>,
+    /// MULTIAPPEND (RFC 3502): [`MailSession::append_many`] stores
+    /// messages with one command.
+    pub multiappend: bool,
+    /// REPLACE (RFC 8508): [`MailSession::replace`] works.
+    pub replace: bool,
+    /// PREVIEW (RFC 8970): [`RemoteMessage::preview`] is filled.
+    pub preview: bool,
+    /// OBJECTID (RFC 8474): messages and threads have object ids
+    /// (`EMAILID`, `THREADID`), which survive a move.
+    pub objectid: bool,
+    /// PARTIAL (RFC 9394): a search returns a window of its hits.
+    pub partial: bool,
+    /// SEARCHRES (RFC 5182): a search's hits can be saved and named in the
+    /// next command.
+    pub searchres: bool,
+    /// SORT (RFC 5256): the server orders search hits.
+    pub sort: bool,
+    /// ACL (RFC 4314): [`RemoteMailbox::rights`] of shared folders are
+    /// known.
+    pub acl: bool,
 }
 
 /// How an [`MailSession::idle`] wait ended.
@@ -290,6 +395,12 @@ pub struct RemoteMailbox {
     pub subscribed: bool,
     /// Its status, when the listing carried it (LIST-STATUS).
     pub status: Option<MailboxStatus>,
+    /// It lies in the namespace of another user's or a shared mailboxes
+    /// (RFC 2342).
+    pub shared: bool,
+    /// What the account may do in it (`MYRIGHTS`, RFC 4314), asked of
+    /// shared mailboxes when the server offers ACL; `None` when unknown.
+    pub rights: Option<MailboxRights>,
 }
 
 /// The namespaces of an account (RFC 2342).
@@ -326,6 +437,9 @@ pub struct MailboxStatus {
     pub unseen: u32,
     /// HIGHESTMODSEQ, CONDSTORE servers only.
     pub highest_mod_seq: Option<u64>,
+    /// `SIZE` (RFC 8438): the bytes of all its messages; `None` when the
+    /// server does not report it.
+    pub size: Option<u64>,
 }
 
 /// What selecting a mailbox reports.
@@ -437,6 +551,54 @@ pub struct RemoteMessage {
     pub gmail_thread: Option<u64>,
     /// Gmail's labels (`X-GM-LABELS`), Gmail only.
     pub gmail_labels: Vec<String>,
+    /// The server's own preview of the body (`PREVIEW`, RFC 8970): a few
+    /// words of its text, for lists. `None` when the server has no
+    /// extension for it or had none ready.
+    pub preview: Option<String>,
+    /// The message's object id (`EMAILID`, RFC 8474): the same for the
+    /// message wherever it lies in the account, and after a move.
+    pub email_id: Option<String>,
+    /// The object id of its thread (`THREADID`, RFC 8474).
+    pub thread_id: Option<String>,
+}
+
+/// A message to store on the server with [`MailSession::append_many`] or
+/// [`MailSession::replace`].
+#[derive(Debug, Clone, Copy)]
+pub struct AppendMessage<'a> {
+    /// The finished RFC 5322 message.
+    pub raw: &'a [u8],
+    pub flags: MessageFlags,
+    /// Keywords besides the system flags.
+    pub keywords: &'a [String],
+    /// The date the server records as its arrival, seconds since the Unix
+    /// epoch.
+    pub internal_date: Option<i64>,
+}
+
+/// What [`MailSession::append_many`] stored.
+#[derive(Debug)]
+pub struct Appended {
+    /// For each message stored, in the order given, its `(UIDVALIDITY,
+    /// uid)` when the server reports it (UIDPLUS).
+    pub stored: Vec<Option<(u32, Uid)>>,
+    /// Why the messages after `stored` were not stored: a server with
+    /// MULTIAPPEND stores all or none, one without it stores the messages
+    /// before the one it refused.
+    pub failure: Option<RemoteError>,
+}
+
+/// The bytes of `data` from `offset` on, at most `length` of them; fewer
+/// when `data` ends sooner, none when `offset` lies past its end. What a
+/// range of a decoded part reads, for a server that cannot cut it itself.
+pub fn cut(mut data: Vec<u8>, offset: u64, length: u64) -> Vec<u8> {
+    let start = usize::try_from(offset).map_or(data.len(), |offset| offset.min(data.len()));
+    let end = usize::try_from(length).map_or(data.len(), |length| {
+        start.saturating_add(length).min(data.len())
+    });
+    data.truncate(end);
+    data.drain(..start);
+    data
 }
 
 /// One part of a message's MIME structure, with its IMAP section number.
@@ -602,7 +764,9 @@ impl RemoteError {
     pub const fn is_refusal(&self) -> bool {
         matches!(
             self.kind,
-            RemoteErrorKind::Protocol | RemoteErrorKind::Unsupported
+            RemoteErrorKind::Protocol
+                | RemoteErrorKind::Unsupported
+                | RemoteErrorKind::InvalidInput
         )
     }
 }
@@ -625,6 +789,15 @@ pub enum RemoteErrorKind {
     /// message ends with the certificate's SHA-256, which a person pins (or
     /// whose authority they add) to trust the server. Only that helps.
     UntrustedCertificate,
+    /// The server found something in the request wrong, such as an address
+    /// it cannot deliver to; the message names it. Retrying the same
+    /// request will not help, and no new credentials will either: the
+    /// request has to change.
+    InvalidInput,
+    /// The server answered that it cannot take the request now (an SMTP
+    /// 4yz reply, a greylisting): it did nothing, and the same request may
+    /// be tried again later.
+    Deferred,
 }
 
 #[cfg(test)]

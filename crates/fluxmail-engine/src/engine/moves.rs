@@ -13,9 +13,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use fluxmail_proto::{AccountId, Event, FlagChange, MailboxId, MailboxRole, MessageId};
 
 use super::Engine;
-use super::flags::KeywordRules;
+use super::flags::{KeywordRules, change_flags};
 use super::place::{
-    Placed, announce_mailboxes, by_account, by_mailbox, place, placement_of, role_mailbox, upsert,
+    Needs, Placed, announce_mailboxes, by_account, by_mailbox, ensure_rights, place, placement_of,
+    role_mailbox, upsert,
 };
 use crate::driver::Placement;
 use crate::ops::{self, Copied, Op, Origin};
@@ -59,6 +60,12 @@ impl Engine {
         if copying.is_empty() {
             return Ok(());
         }
+        ensure_rights(
+            &*storage,
+            copying.iter().map(|message| message.location.mailbox),
+            Needs::Read,
+        )?;
+        ensure_rights(&*storage, [to], Needs::Insert)?;
         ensure_settled(&*storage, account, &copying)?;
         let placement = placement_of(&*storage, account)?;
         let origins: HashMap<MessageId, Origin> = copying
@@ -187,7 +194,7 @@ impl Engine {
                 .into_iter()
                 .partition(|message| message.location.mailbox == to);
             // Those already there only change their keywords.
-            self.change_flags(&mut storage, home, &change)?;
+            change_flags(&self.shared, &mut storage, home, &change)?;
             self.move_placed(&mut storage, away, to, &change)?;
         }
         Ok(())
@@ -215,6 +222,12 @@ impl Engine {
         if moving.is_empty() {
             return Ok(());
         }
+        // A move reads the messages, deletes them from where they were and
+        // adds them to `to`.
+        let sources = || moving.iter().map(|message| message.location.mailbox);
+        ensure_rights(&**storage, sources(), Needs::Read)?;
+        ensure_rights(&**storage, sources(), Needs::Delete)?;
+        ensure_rights(&**storage, [to], Needs::Insert)?;
         ensure_settled(&**storage, account, &moving)?;
         let placement = placement_of(&**storage, account)?;
         let rules = (!retag.add_keywords.is_empty() || !retag.remove_keywords.is_empty())
@@ -287,6 +300,11 @@ impl Engine {
         if placed.is_empty() {
             return Ok(());
         }
+        ensure_rights(
+            &**storage,
+            placed.iter().map(|message| message.location.mailbox),
+            Needs::Delete,
+        )?;
         ensure_settled(&**storage, account, &placed)?;
         let placement = placement_of(&**storage, account)?;
         let ids: Vec<MessageId> = placed.iter().map(|message| message.id).collect();

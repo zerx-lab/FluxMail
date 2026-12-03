@@ -1,0 +1,175 @@
+use fluxmail_proto::{
+    Command, Event, Failure, FailureKind, MailboxRole, MessageId, MessageScope, Query, Response,
+    UnsubscribeMethod,
+};
+
+use super::{Http, setup, start, start_with_verifier, until};
+use crate::engine::Engine;
+use crate::parse;
+use crate::testing::{person, unseen};
+
+const ONE_CLICK: &[u8] = b"Subject: one-click\r\nList-Unsubscribe: <https://lists.example.org/u/abc>, <mailto:list@example.org?subject=remove>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nBody";
+const ONE_CLICK_PAGE_ONLY: &[u8] = b"Subject: one-click page\r\nList-Unsubscribe: <https://lists.example.org/u/def>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nBody";
+const MAILTO: &[u8] = b"Subject: mailto\r\nList-Unsubscribe: <mailto:leave%2Bme@example.org?subject=Stop%20now&body=please%0Aquickly>\r\n\r\nBody";
+const PAGE: &[u8] =
+    b"Subject: page\r\nList-Unsubscribe: <https://lists.example.org/page>\r\n\r\nBody";
+const NOTHING: &[u8] = b"Subject: plain\r\n\r\nBody";
+
+fn method_of(engine: &Engine, subject: &str) -> UnsubscribeMethod {
+    let message = by_subject(engine, subject);
+    match engine.query(Query::UnsubscribeMethod { message }).unwrap() {
+        Response::UnsubscribeMethod(method) => method,
+        response => panic!("unexpected response: {response:?}"),
+    }
+}
+
+fn by_subject(engine: &Engine, subject: &str) -> MessageId {
+    let Response::Messages(messages) = engine
+        .query(Query::Messages {
+            scope: MessageScope::Role(MailboxRole::Inbox),
+            before: None,
+            limit: 50,
+        })
+        .unwrap()
+    else {
+        panic!("not messages");
+    };
+    messages
+        .into_iter()
+        .find(|message| message.subject == subject)
+        .unwrap_or_else(|| panic!("no message {subject}"))
+        .id
+}
+
+#[test]
+fn a_signed_one_click_list_is_named_one_click_and_the_rest_by_what_they_offer() {
+    let (fixture, _, smtp) = setup();
+    for raw in [ONE_CLICK, MAILTO, PAGE, NOTHING] {
+        fixture.server.deliver_raw("INBOX", raw, unseen());
+    }
+    let http = Http::default();
+    let (engine, _events) = start(&fixture, &smtp, http.clone());
+
+    assert_eq!(method_of(&engine, "one-click"), UnsubscribeMethod::OneClick);
+    assert_eq!(
+        method_of(&engine, "mailto"),
+        UnsubscribeMethod::Mailto {
+            address: "leave+me@example.org".to_owned(),
+            subject: Some("Stop now".to_owned()),
+            body: Some("please\nquickly".to_owned()),
+        }
+    );
+    assert_eq!(
+        method_of(&engine, "page"),
+        UnsubscribeMethod::Web {
+            url: "https://lists.example.org/page".to_owned()
+        }
+    );
+    assert_eq!(method_of(&engine, "plain"), UnsubscribeMethod::None);
+    // Asking is not doing: nothing was posted or mailed.
+    assert!(http.0.lock().unwrap().is_empty());
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+}
+
+#[test]
+fn a_one_click_list_whose_signature_does_not_cover_it_falls_back_to_what_else_it_offers() {
+    let (fixture, _, smtp) = setup();
+    for raw in [ONE_CLICK, ONE_CLICK_PAGE_ONLY] {
+        fixture.server.deliver_raw("INBOX", raw, unseen());
+    }
+    let (engine, _events) = start_with_verifier(&fixture, &smtp, Http::default(), false);
+
+    assert_eq!(
+        method_of(&engine, "one-click"),
+        UnsubscribeMethod::Mailto {
+            address: "list@example.org".to_owned(),
+            subject: Some("remove".to_owned()),
+            body: None,
+        }
+    );
+    // Only a page is left, and the command refuses to open it: the client does.
+    assert_eq!(
+        method_of(&engine, "one-click page"),
+        UnsubscribeMethod::Web {
+            url: "https://lists.example.org/u/def".to_owned()
+        }
+    );
+    let message = by_subject(&engine, "one-click page");
+    let refused = engine
+        .execute(Command::Unsubscribe { message })
+        .unwrap_err();
+    assert_eq!(Failure::from(refused).kind, FailureKind::InvalidInput);
+}
+
+#[test]
+fn a_mailto_list_gets_its_mail_with_the_addresses_it_asks_to_copy_and_no_others() {
+    let (fixture, _, smtp) = setup();
+    fixture.server.deliver_raw(
+        "INBOX",
+        b"Subject: copies\r\nList-Unsubscribe: <mailto:list@example.org?cc=a%40example.com,%20b@example.com&CC=c@example.com&subject=remove&bcc=spy@example.net&to=other@example.net>\r\n\r\nBody",
+        unseen(),
+    );
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+
+    // The method names the address the mail goes to; the copies are honored
+    // by the command.
+    assert_eq!(
+        method_of(&engine, "copies"),
+        UnsubscribeMethod::Mailto {
+            address: "list@example.org".to_owned(),
+            subject: Some("remove".to_owned()),
+            body: None,
+        }
+    );
+    let message = by_subject(&engine, "copies");
+    engine.execute(Command::Unsubscribe { message }).unwrap();
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+
+    let sends = smtp.0.lock().unwrap();
+    let (envelope, wire) = sends.sends.first().unwrap();
+    assert_eq!(
+        envelope.recipients,
+        [
+            "list@example.org",
+            "a@example.com",
+            "b@example.com",
+            "c@example.com"
+        ]
+    );
+    let body = parse::body(message, wire);
+    assert_eq!(
+        body.cc,
+        [
+            person(None, "a@example.com"),
+            person(None, "b@example.com"),
+            person(None, "c@example.com")
+        ]
+    );
+    assert!(body.bcc.is_empty());
+    let text = String::from_utf8_lossy(wire);
+    assert!(!text.contains("spy@example.net"), "{text}");
+    assert!(!text.contains("other@example.net"), "{text}");
+    assert_eq!(parse::listing(wire).subject, "remove");
+}
+
+#[test]
+fn a_mailto_list_with_an_invalid_copy_address_is_refused_and_nothing_is_sent() {
+    let (fixture, _, smtp) = setup();
+    fixture.server.deliver_raw(
+        "INBOX",
+        b"Subject: bad copy\r\nList-Unsubscribe: <mailto:list@example.org?cc=not-an-address>\r\n\r\nBody",
+        unseen(),
+    );
+    let (engine, _events) = start(&fixture, &smtp, Http::default());
+    let message = by_subject(&engine, "bad copy");
+    let refused = engine
+        .execute(Command::Unsubscribe { message })
+        .unwrap_err();
+    assert_eq!(Failure::from(refused).kind, FailureKind::InvalidInput);
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+    assert!(
+        engine
+            .query(Query::Outbox)
+            .is_ok_and(|outbox| outbox == Response::Outbox(Vec::new()))
+    );
+}

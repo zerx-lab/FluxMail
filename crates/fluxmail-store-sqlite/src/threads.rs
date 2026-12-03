@@ -155,12 +155,12 @@ fn scope_sql(scope: MessageScope, alias: &str) -> (String, String, Value) {
     match scope {
         MessageScope::Mailbox(mailbox) => (
             String::new(),
-            format!("{alias}.mailbox_id = ?"),
+            format!("{alias}.mailbox_id = ? AND {alias}.snoozed_until IS NULL"),
             mailbox.get().into(),
         ),
         MessageScope::Role(role) => (
             format!("JOIN mailboxes AS {alias}b ON {alias}b.id = {alias}.mailbox_id"),
-            format!("{alias}b.role = ?"),
+            format!("{alias}b.role = ? AND {alias}.snoozed_until IS NULL"),
             role_text(role).into(),
         ),
     }

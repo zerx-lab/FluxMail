@@ -4,8 +4,8 @@ use std::sync::{
 };
 
 use fluxmail_proto::{
-    Failure, MailboxId, MessageFlags, OperationId, OperationKind, PartId, Search, SearchCriteria,
-    SearchScope,
+    Failure, MailboxId, MailboxRights, MessageFlags, OperationId, OperationKind, PartId, Search,
+    SearchCriteria, SearchScope,
 };
 
 use super::{
@@ -671,6 +671,7 @@ fn large_body_keeps_text_then_fetches_and_caches_attachment_and_source() {
     let attachment = Query::Attachment {
         message: id,
         part: attachment.part.clone(),
+        range: None,
     };
     let cached = Response::Attachment(fluxmail_proto::Bytes(file.to_vec()));
     assert_eq!(engine.query(attachment.clone()).unwrap(), cached);
@@ -1015,4 +1016,459 @@ fn only_a_failed_queued_operation_can_be_given_up() {
             .unwrap_err();
         assert_eq!(Failure::from(error).kind, FailureKind::NotFound);
     }
+}
+
+#[test]
+fn the_server_size_and_previews_land_in_the_mailbox_and_its_messages() {
+    let fx = Fixture::new();
+    fx.server.offer(|features| {
+        features.status_size = true;
+        features.preview = true;
+    });
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    let first = b"Subject: With preview\r\n\r\nA long body the server read already";
+    let second = b"Subject: Without preview\r\n\r\nShort";
+    let uid = fx.server.deliver_raw("INBOX", first, unseen());
+    fx.server.deliver_raw("INBOX", second, unseen());
+    fx.server
+        .set_preview("INBOX", uid, "  The server's \r\n  own words ");
+    let (engine, _events, _account) = synced(&fx, manual_sync(50));
+    let inbox = mailbox(&engine, &["INBOX"]);
+    assert_eq!(
+        inbox.size,
+        Some(u64::try_from(first.len() + second.len()).unwrap())
+    );
+    let listed = messages(&engine, inbox.id);
+    let preview_of = |subject: &str| {
+        listed
+            .iter()
+            .find(|message| message.subject == subject)
+            .and_then(|message| message.preview.clone())
+    };
+    assert_eq!(
+        preview_of("With preview").as_deref(),
+        Some("The server's own words")
+    );
+    assert_eq!(preview_of("Without preview"), None);
+}
+
+#[test]
+fn a_server_without_status_size_or_preview_leaves_both_empty() {
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    let uid = fx
+        .server
+        .deliver_raw("INBOX", b"Subject: Plain\r\n\r\nBody", unseen());
+    fx.server.set_preview("INBOX", uid, "never sent");
+    let (engine, _events, _account) = synced(&fx, manual_sync(50));
+    let inbox = mailbox(&engine, &["INBOX"]);
+    assert_eq!(inbox.size, None);
+    assert_eq!(messages(&engine, inbox.id)[0].preview, None);
+}
+
+/// A message another client moved between mailboxes of the server: gone
+/// from `from`, a message with the same object id (and a uid of its own)
+/// in `to`. Returns the engine and the message that arrived in `to`, after
+/// the sync that found out, with the calls to the server cleared before it.
+fn after_another_client_moved(
+    fx: &Fixture,
+    from: (&str, MailboxRole),
+    to: (&str, MailboxRole),
+) -> (Engine, MessageId) {
+    fx.server.add_mailbox(from.0, Some(from.1));
+    fx.server.add_mailbox(to.0, Some(to.1));
+    let uid = fx.server.deliver(from.0, "Moving", unseen());
+    fx.server.set_object_ids(from.0, uid, "E1", Some("T1"));
+    let (engine, events, account) = synced(fx, manual_sync(50));
+    let old = messages(&engine, mailbox(&engine, &[from.0]).id)[0].id;
+    body_of(&engine, old).unwrap();
+    pending(&events);
+
+    fx.server.expunge(from.0, uid);
+    let moved = fx.server.deliver(to.0, "Moving", unseen());
+    fx.server.set_object_ids(to.0, moved, "E1", Some("T1"));
+    fx.server.clear_calls();
+    engine
+        .execute(Command::Sync {
+            account: Some(account),
+        })
+        .unwrap();
+    wait_for(&events, is_idle);
+    let landed = messages(&engine, mailbox(&engine, &[to.0]).id);
+    let [landed] = landed.as_slice() else {
+        panic!("{landed:?}");
+    };
+    assert_ne!(landed.id, old);
+    assert!(messages(&engine, mailbox(&engine, &[from.0]).id).is_empty());
+    (engine, landed.id)
+}
+
+fn downloads(fx: &Fixture) -> usize {
+    fx.server
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, Call::FetchRaw(_) | Call::FetchSections { .. }))
+        .count()
+}
+
+#[test]
+fn a_message_moved_out_of_a_synced_mailbox_keeps_its_body_by_object_id() {
+    let fx = Fixture::new();
+    fx.server.offer(|features| {
+        features.uidplus = true;
+        features.objectid = true;
+    });
+    let (engine, landed) = after_another_client_moved(
+        &fx,
+        ("INBOX", MailboxRole::Inbox),
+        ("Archive", MailboxRole::Archive),
+    );
+    assert_eq!(
+        fx.storage.body_state(landed).unwrap(),
+        Some(BodyState::Complete)
+    );
+    assert_eq!(
+        body_of(&engine, landed)
+            .unwrap()
+            .text
+            .as_deref()
+            .map(str::trim),
+        Some("Body of Moving")
+    );
+    assert_eq!(downloads(&fx), 0);
+}
+
+#[test]
+fn a_message_moved_into_a_mailbox_synced_first_keeps_its_body_by_object_id() {
+    let fx = Fixture::new();
+    fx.server.offer(|features| {
+        features.uidplus = true;
+        features.objectid = true;
+    });
+    // INBOX syncs before Archive: the message shows up in INBOX while the
+    // old one still lies in Archive.
+    let (_engine, landed) = after_another_client_moved(
+        &fx,
+        ("Archive", MailboxRole::Archive),
+        ("INBOX", MailboxRole::Inbox),
+    );
+    assert_eq!(
+        fx.storage.body_state(landed).unwrap(),
+        Some(BodyState::Complete)
+    );
+    assert_eq!(downloads(&fx), 0);
+}
+
+#[test]
+fn a_server_without_objectid_downloads_a_moved_message_again() {
+    let fx = Fixture::new();
+    fx.server.offer(|features| features.uidplus = true);
+    let (engine, landed) = after_another_client_moved(
+        &fx,
+        ("INBOX", MailboxRole::Inbox),
+        ("Archive", MailboxRole::Archive),
+    );
+    assert_eq!(
+        fx.storage.body_state(landed).unwrap(),
+        Some(BodyState::Missing)
+    );
+    body_of(&engine, landed).unwrap();
+    assert_eq!(fx.server.raw_fetches(), 1);
+}
+
+#[test]
+fn messages_the_server_threads_together_share_a_thread_across_mailboxes() {
+    for objectid in [true, false] {
+        let fx = Fixture::new();
+        fx.server.offer(|features| features.objectid = objectid);
+        fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+        fx.server.add_mailbox("Archive", Some(MailboxRole::Archive));
+        let alpha = fx.server.deliver("INBOX", "Alpha", unseen());
+        let beta = fx.server.deliver("INBOX", "Beta", unseen());
+        let delta = fx.server.deliver("INBOX", "Delta", unseen());
+        let gamma = fx.server.deliver("Archive", "Gamma", unseen());
+        fx.server.set_object_ids("INBOX", alpha, "E1", Some("T1"));
+        fx.server.set_object_ids("INBOX", beta, "E2", Some("T1"));
+        // The server cannot say where this one belongs.
+        fx.server.set_object_ids("INBOX", delta, "E3", None);
+        fx.server.set_object_ids("Archive", gamma, "E4", Some("T1"));
+        let (engine, _events, _account) = synced(&fx, manual_sync(50));
+        let thread_of = |remote: &str, subject: &str| {
+            messages(&engine, mailbox(&engine, &[remote]).id)
+                .into_iter()
+                .find(|message| message.subject == subject)
+                .unwrap()
+                .thread
+        };
+        let alpha = thread_of("INBOX", "Alpha");
+        assert_eq!(thread_of("INBOX", "Beta") == alpha, objectid);
+        assert_eq!(thread_of("Archive", "Gamma") == alpha, objectid);
+        assert_ne!(thread_of("INBOX", "Delta"), alpha);
+    }
+}
+
+#[test]
+fn an_attachment_range_is_cut_by_the_server_and_not_cached() {
+    const RAW: &[u8] = b"From: Ada <ada@example.com>\r\nSubject: Multipart\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nText\r\n--x\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=report.bin\r\nContent-Transfer-Encoding: base64\r\n\r\nABEiMw==\r\n--x--\r\n";
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    let uid = fx.server.deliver_raw("INBOX", RAW, unseen());
+    let file = [0, 17, 34, 51];
+    fx.server.set_structure(
+        "INBOX",
+        uid,
+        BodyPart {
+            parts: vec![
+                part("1", "text/plain", 4),
+                BodyPart {
+                    disposition: Some(Disposition {
+                        kind: "attachment".into(),
+                        params: vec![("filename".into(), "report.bin".into())],
+                    }),
+                    encoding: PartEncoding::Base64,
+                    ..part("2", "application/octet-stream", 8)
+                },
+            ],
+            ..part("", "multipart/mixed", 0)
+        },
+        vec![("1".into(), b"Text".to_vec()), ("2".into(), file.to_vec())],
+    );
+    let (engine, _events, _account) = synced(
+        &fx,
+        EngineOptions {
+            whole_message_bytes: 8,
+            ..manual_sync(50)
+        },
+    );
+    let id = inbox_messages(&engine, 10)[0].id;
+    let part_id = PartId("2".into());
+    let ask = |range| {
+        engine
+            .query(Query::Attachment {
+                message: id,
+                part: part_id.clone(),
+                range,
+            })
+            .unwrap()
+    };
+    let bytes = |data: &[u8]| Response::Attachment(fluxmail_proto::Bytes(data.to_vec()));
+    body_of(&engine, id).unwrap();
+    fx.server.clear_calls();
+
+    assert_eq!(ask(Some((1, 2))), bytes(&[17, 34]));
+    // A range reaching past the end answers what exists, and none at all
+    // when it starts there.
+    assert_eq!(ask(Some((2, 100))), bytes(&[34, 51]));
+    assert_eq!(ask(Some((4, 10))), bytes(&[]));
+    let ranges: Vec<(u64, u64)> = fx
+        .server
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::FetchSectionRange {
+                section,
+                offset,
+                length,
+                ..
+            } if section == "2" => Some((offset, length)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ranges, [(1, 2), (2, 100), (4, 10)]);
+    assert_eq!(downloads(&fx), 0);
+    assert_eq!(fx.storage.message_part(id, &part_id).unwrap(), None);
+
+    // The whole part is cached, and then a range is cut from the cache.
+    assert_eq!(ask(None), bytes(&file));
+    fx.server.set_unreachable(true);
+    fx.server.clear_calls();
+    assert_eq!(ask(Some((1, 2))), bytes(&[17, 34]));
+    assert!(fx.server.calls().is_empty());
+}
+
+#[test]
+fn a_remote_search_chains_into_one_call_only_on_a_server_that_can() {
+    for searchres in [true, false] {
+        let fx = Fixture::new();
+        fx.server.offer(|features| features.searchres = searchres);
+        fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+        fx.server.deliver("INBOX", "Report one", seen());
+        fx.server.deliver("INBOX", "Report two", seen());
+        let (engine, _events, _account) = synced(&fx, manual_sync(1));
+        fx.server.clear_calls();
+        let response = engine
+            .query(Query::Search(Search {
+                scope: SearchScope::All,
+                criteria: SearchCriteria {
+                    subject: Some("report".into()),
+                    ..SearchCriteria::default()
+                },
+                remote: true,
+                limit: 10,
+            }))
+            .unwrap();
+        let Response::Search(found) = response else {
+            panic!("{response:?}");
+        };
+        let subjects: Vec<&str> = found
+            .messages
+            .iter()
+            .map(|message| message.subject.as_str())
+            .collect();
+        assert_eq!(subjects, ["Report two", "Report one"]);
+        let calls = fx.server.calls();
+        let chained = calls
+            .iter()
+            .any(|call| matches!(call, Call::SearchFetch { .. }));
+        let listed = calls.iter().any(|call| matches!(call, Call::Search(_)));
+        let fetched = calls.iter().any(|call| matches!(call, Call::FetchUids(_)));
+        assert_eq!(chained, searchres, "{calls:?}");
+        assert_eq!(listed, !searchres, "{calls:?}");
+        assert_eq!(fetched, !searchres, "{calls:?}");
+    }
+}
+
+fn changes_to_the_server(fx: &Fixture) -> bool {
+    fx.server.calls().iter().any(|call| {
+        matches!(
+            call,
+            Call::Move { .. }
+                | Call::Copy { .. }
+                | Call::Store { .. }
+                | Call::Keywords { .. }
+                | Call::Expunge { .. }
+        )
+    })
+}
+
+#[test]
+fn shared_mailboxes_refuse_early_what_their_rights_forbid() {
+    let fx = Fixture::new();
+    fx.server.offer(|features| features.uidplus = true);
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.add_container("Shared");
+    for name in ["Shared/Team", "Shared/Open", "Shared/Told-nothing"] {
+        fx.server.add_mailbox(name, None);
+        fx.server.deliver(name, name, unseen());
+    }
+    fx.server.deliver("INBOX", "Mine", unseen());
+    let read_only = MailboxRights {
+        read: true,
+        ..MailboxRights::default()
+    };
+    fx.server.set_access("Shared/Team", true, Some(read_only));
+    fx.server
+        .set_access("Shared/Open", true, Some(MailboxRights::ALL));
+    fx.server.set_access("Shared/Told-nothing", true, None);
+    let (engine, events, account) = synced(&fx, manual_sync(50));
+
+    let team = mailbox(&engine, &["Shared", "Team"]);
+    assert!(team.shared);
+    assert_eq!(team.rights, Some(read_only));
+    let open = mailbox(&engine, &["Shared", "Open"]);
+    assert_eq!(open.rights, Some(MailboxRights::ALL));
+    let unknown = mailbox(&engine, &["Shared", "Told-nothing"]);
+    assert!(unknown.shared);
+    assert_eq!(unknown.rights, None);
+    let inbox = mailbox(&engine, &["INBOX"]);
+    assert!(!inbox.shared);
+    assert_eq!(inbox.rights, None);
+
+    let mine = messages(&engine, inbox.id)[0].id;
+    let theirs = messages(&engine, team.id)[0].id;
+    fx.server.clear_calls();
+    let refused = |result: Result<(), Error>, mailbox: MailboxId, action: &str| {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, Error::NotPermitted { mailbox: at, action: what }
+                if *at == mailbox && *what == action),
+            "{error:?}"
+        );
+        assert_eq!(Failure::from(error).kind, FailureKind::Unsupported);
+    };
+    // Reading is allowed: the message copies out, and the rest does not go.
+    refused(
+        engine.execute(Command::MoveMessages {
+            messages: vec![theirs],
+            to: inbox.id,
+        }),
+        team.id,
+        "delete messages from",
+    );
+    refused(
+        engine.execute(Command::MoveMessages {
+            messages: vec![mine],
+            to: team.id,
+        }),
+        team.id,
+        "add messages to",
+    );
+    refused(
+        engine.execute(Command::CopyMessages {
+            messages: vec![mine],
+            to: team.id,
+        }),
+        team.id,
+        "add messages to",
+    );
+    refused(
+        engine.execute(Command::SetFlags {
+            messages: vec![theirs],
+            change: FlagChange {
+                seen: Some(true),
+                ..FlagChange::default()
+            },
+        }),
+        team.id,
+        "change flags of messages in",
+    );
+    refused(
+        engine.execute(Command::DeleteMessages {
+            messages: vec![theirs],
+            permanently: true,
+        }),
+        team.id,
+        "delete messages from",
+    );
+    // Nothing was applied, queued or sent.
+    assert!(fx.storage.queued_ops(account).unwrap().is_empty());
+    assert!(!changes_to_the_server(&fx));
+    assert_eq!(messages(&engine, team.id).len(), 1);
+    assert!(!messages(&engine, team.id)[0].flags.seen);
+    assert_eq!(messages(&engine, inbox.id).len(), 1);
+
+    engine
+        .execute(Command::CopyMessages {
+            messages: vec![theirs],
+            to: inbox.id,
+        })
+        .unwrap();
+    // A server that did not tell its rights decides itself, and so does a
+    // folder with every right.
+    let told_nothing = messages(&engine, unknown.id)[0].id;
+    engine
+        .execute(Command::SetFlags {
+            messages: vec![told_nothing],
+            change: FlagChange {
+                seen: Some(true),
+                ..FlagChange::default()
+            },
+        })
+        .unwrap();
+    let open_message = messages(&engine, open.id)[0].id;
+    engine
+        .execute(Command::MoveMessages {
+            messages: vec![open_message],
+            to: inbox.id,
+        })
+        .unwrap();
+    flush(&engine, &events, account);
+    assert!(fx.server.uids_of("Shared/Open").is_empty());
+    assert_eq!(fx.server.uids_of("Shared/Team").len(), 1);
+    assert_eq!(
+        fx.server
+            .flags_of("Shared/Told-nothing", 1)
+            .map(|flags| flags.seen),
+        Some(true)
+    );
 }

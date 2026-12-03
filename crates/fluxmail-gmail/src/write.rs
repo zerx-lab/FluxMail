@@ -3,16 +3,16 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use fluxmail_engine::{Envelope, RemoteError, RemoteErrorKind};
 use fluxmail_proto::MessageFlags;
 use mail_parser::{Header, HeaderName, MessageParser};
 use serde::Deserialize;
 use serde_json::json;
+use ureq::http::Method;
 
 use crate::folders::ALL;
-use crate::http::{Http, protocol, segment};
+use crate::http::{Http, protocol, segment, unsupported};
+use crate::{batch, upload::upload};
 
 /// These mutable system labels round-trip as keywords, not as mailbox placements.
 pub(crate) const KEYWORD_LABELS: &[&str] = &[
@@ -45,18 +45,41 @@ impl Labels {
     }
 }
 
-fn labels(http: &Http, path: &str) -> Result<Option<Labels>, RemoteError> {
-    http.get_optional(&format!("{path}?format=minimal"))
+fn labels(http: &Http, ids: &[&str]) -> Result<Vec<Option<Labels>>, RemoteError> {
+    let path = |id: &str| format!("/messages/{}?format=minimal", segment(id));
+    if let [id] = ids {
+        return Ok(vec![http.get_optional(&path(id))?]);
+    }
+    let paths: Vec<_> = ids.iter().map(|id| path(id)).collect();
+    batch::request(http, Method::GET, &paths)?
+        .into_iter()
+        .map(batch::Part::optional)
+        .collect()
 }
 
-fn modify(http: &Http, path: &str, add: &[&str], remove: &[&str]) -> Result<(), RemoteError> {
-    if add.is_empty() && remove.is_empty() {
-        return Ok(());
+type Modifications<'a> = std::collections::BTreeMap<(Vec<&'a str>, Vec<&'a str>), Vec<&'a str>>;
+
+fn modify(http: &Http, groups: Modifications<'_>) -> Result<(), RemoteError> {
+    for ((add, remove), ids) in groups {
+        for ids in ids.chunks(BATCH_SIZE) {
+            http.post_empty(
+                "/messages/batchModify",
+                &json!({"ids":ids,"addLabelIds":add,"removeLabelIds":remove}),
+            )?;
+        }
     }
-    http.post_empty(
-        &format!("{path}/modify"),
-        &json!({"addLabelIds": add, "removeLabelIds": remove}),
-    )
+    Ok(())
+}
+
+fn change<'a>(
+    groups: &mut Modifications<'a>,
+    id: &'a str,
+    add: Vec<&'a str>,
+    remove: Vec<&'a str>,
+) {
+    if !add.is_empty() || !remove.is_empty() {
+        groups.entry((add, remove)).or_default().push(id);
+    }
 }
 
 fn flag_labels(flags: MessageFlags) -> [(&'static str, bool); 2] {
@@ -67,33 +90,34 @@ pub(crate) fn set_flags(
     http: &Http,
     changes: &[(String, MessageFlags, Vec<String>)],
 ) -> Result<(), RemoteError> {
-    for (id, flags, keywords) in changes {
-        let path = format!("/messages/{}", segment(id));
-        let Some(current) = labels(http, &path)? else {
-            continue;
-        };
-        // Gmail drafts can have no label besides DRAFT. Answered and
-        // forwarded also have no writable Gmail message label.
-        if current.has(DRAFT) {
-            continue;
-        }
-        let mut add = Vec::new();
-        let mut remove = Vec::new();
-        let desired = flag_labels(*flags).into_iter().chain(
-            KEYWORD_LABELS
-                .iter()
-                .map(|&label| (label, keywords.iter().any(|keyword| keyword == label))),
-        );
-        for (label, enabled) in desired {
-            match (enabled, current.has(label)) {
-                (true, false) => add.push(label),
-                (false, true) => remove.push(label),
-                _ => {}
+    let mut groups = Modifications::new();
+    for chunk in changes.chunks(batch::LIMIT) {
+        let ids: Vec<_> = chunk.iter().map(|(id, _, _)| id.as_str()).collect();
+        for ((id, flags, keywords), current) in chunk.iter().zip(labels(http, &ids)?) {
+            let Some(current) = current else { continue };
+            // Gmail drafts can have no label besides DRAFT. Answered and
+            // forwarded also have no writable Gmail message label.
+            if current.has(DRAFT) {
+                continue;
             }
+            let mut add = Vec::new();
+            let mut remove = Vec::new();
+            let desired = flag_labels(*flags).into_iter().chain(
+                KEYWORD_LABELS
+                    .iter()
+                    .map(|&label| (label, keywords.iter().any(|keyword| keyword == label))),
+            );
+            for (label, enabled) in desired {
+                match (enabled, current.has(label)) {
+                    (true, false) => add.push(label),
+                    (false, true) => remove.push(label),
+                    _ => {}
+                }
+            }
+            change(&mut groups, id, add, remove);
         }
-        modify(http, &path, &add, &remove)?;
     }
-    Ok(())
+    modify(http, groups)
 }
 
 pub(crate) fn move_items(
@@ -124,50 +148,97 @@ fn relocate(
     to: &str,
 ) -> Result<Vec<(String, String)>, RemoteError> {
     let mut placed = Vec::with_capacity(ids.len());
-    for id in ids {
-        let path = format!("/messages/{}", segment(id));
-        let Some(current) = labels(http, &path)? else {
-            continue;
-        };
-        let source = from.filter(|&folder| folder != to && folder != ALL);
-        let in_hidden_view = current.has(SPAM) || current.has(TRASH);
-        let add = (to != ALL && !current.has(to)).then_some(to);
-        let mut remove = Vec::new();
+    let mut actions = Vec::new();
+    let mut groups = Modifications::new();
+    for chunk in ids.chunks(batch::LIMIT) {
+        let refs: Vec<_> = chunk.iter().map(String::as_str).collect();
+        for (id, current) in chunk.iter().zip(labels(http, &refs)?) {
+            let Some(current) = current else { continue };
+            let source = from.filter(|&folder| folder != to && folder != ALL);
+            let in_hidden_view = current.has(SPAM) || current.has(TRASH);
+            let add = (to != ALL && !current.has(to)).then_some(to);
+            let mut remove = Vec::new();
 
-        if add.is_some() && (matches!(to, SENT | DRAFT) || current.has(DRAFT)) {
-            return Err(protocol(
-                "Gmail does not let messages be labeled as Sent or Drafts, or labels be applied to drafts",
-            ));
-        }
-        if from.is_none() && (hidden(to) && add.is_some() || !hidden(to) && in_hidden_view) {
-            return Err(protocol(
-                "Gmail cannot copy a message into or out of Spam or Trash without moving it",
-            ));
-        }
-        if !hidden(to) && in_hidden_view {
-            if !source.is_some_and(hidden) {
-                return Err(protocol("the Gmail message is in Spam or Trash"));
+            if add.is_some() && (matches!(to, SENT | DRAFT) || current.has(DRAFT)) {
+                return Err(protocol(
+                    "Gmail does not let messages be labeled as Sent or Drafts, or labels be applied to drafts",
+                ));
             }
-            remove.extend([SPAM, TRASH].into_iter().filter(|label| current.has(label)));
-        }
-        if let Some(source) = source.filter(|source| current.has(source)) {
-            match source {
-                SENT if hidden(to) => {} // Gmail hides Sent messages that go to Spam or Trash.
-                SENT | DRAFT => {
-                    return Err(protocol("Gmail cannot remove the Sent or Drafts label"));
+            if from.is_none() && (hidden(to) && add.is_some() || !hidden(to) && in_hidden_view) {
+                return Err(protocol(
+                    "Gmail cannot copy a message into or out of Spam or Trash without moving it",
+                ));
+            }
+            if !hidden(to) && in_hidden_view {
+                if !source.is_some_and(hidden) {
+                    return Err(protocol("the Gmail message is in Spam or Trash"));
                 }
-                _ if !remove.contains(&source) => remove.push(source),
-                _ => {}
+                if current.has(SPAM) {
+                    remove.push(SPAM);
+                }
+            }
+            if let Some(source) = source.filter(|source| current.has(source)) {
+                match source {
+                    SENT if hidden(to) => {} // Gmail hides Sent messages that go to Spam or Trash.
+                    TRASH => {}
+                    SENT | DRAFT => {
+                        return Err(protocol("Gmail cannot remove the Sent or Drafts label"));
+                    }
+                    _ if !remove.contains(&source) => remove.push(source),
+                    _ => {}
+                }
+            }
+            if to == TRASH && !current.has(TRASH) {
+                actions.push((id, format!("/messages/{}/trash", segment(id))));
+            } else if source == Some(TRASH) && current.has(TRASH) {
+                actions.push((id, format!("/messages/{}/untrash", segment(id))));
+            }
+            change(
+                &mut groups,
+                id,
+                add.into_iter().filter(|label| *label != TRASH).collect(),
+                remove,
+            );
+            placed.push(id);
+        }
+    }
+    let mut gone = std::collections::HashSet::new();
+    for chunk in actions.chunks(batch::LIMIT) {
+        let paths: Vec<_> = chunk.iter().map(|(_, path)| path.clone()).collect();
+        for ((id, _), part) in chunk
+            .iter()
+            .zip(batch::request(http, Method::POST, &paths)?)
+        {
+            if part.status == 404 {
+                gone.insert(id.as_str());
+            } else {
+                part.success()?;
             }
         }
-        modify(http, &path, add.as_slice(), &remove)?;
-        placed.push((id.clone(), id.clone()));
     }
-    Ok(placed)
+    groups.retain(|_, ids| {
+        ids.retain(|id| !gone.contains(id));
+        !ids.is_empty()
+    });
+    modify(http, groups)?;
+    Ok(placed
+        .into_iter()
+        .filter(|id| !gone.contains(id.as_str()))
+        .map(|id| (id.clone(), id.clone()))
+        .collect())
 }
 
 pub(crate) fn destroy(http: &Http, ids: &[String]) -> Result<(), RemoteError> {
-    for ids in ids.chunks(BATCH_SIZE) {
+    let mut drafts = draft_index(http, ids.iter().map(String::as_str))?;
+    let mut messages = Vec::new();
+    for id in ids {
+        if let Some(draft) = drafts.remove(id.as_str()) {
+            http.delete_optional(&format!("/drafts/{}", segment(&draft.id)))?;
+        } else {
+            messages.push(id);
+        }
+    }
+    for ids in messages.chunks(BATCH_SIZE) {
         // Unlike trash, batchDelete is permanent and tolerates already-gone IDs.
         http.post_empty("/messages/batchDelete", &json!({"ids": ids}))?;
     }
@@ -179,12 +250,78 @@ pub(crate) fn destroy(http: &Http, ids: &[String]) -> Result<(), RemoteError> {
 struct MessageId {
     id: String,
     #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
     label_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Draft {
+    id: String,
     message: MessageId,
+}
+
+fn draft_index<'a>(
+    http: &Http,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<HashMap<String, Draft>, RemoteError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Page {
+        #[serde(default)]
+        drafts: Vec<Draft>,
+        next_page_token: Option<String>,
+    }
+    let ids: std::collections::HashSet<_> = ids.into_iter().collect();
+    let mut found = HashMap::new();
+    let mut path = "/drafts?maxResults=500".to_owned();
+    while found.len() < ids.len() {
+        let page: Page = http.get(&path)?;
+        for draft in page.drafts {
+            if ids.contains(draft.message.id.as_str()) {
+                found.insert(draft.message.id.clone(), draft);
+            }
+        }
+        let Some(token) = page.next_page_token else {
+            break;
+        };
+        path = format!("/drafts?maxResults=500&pageToken={}", segment(&token));
+    }
+    Ok(found)
+}
+
+fn draft_message(draft: &Draft) -> serde_json::Value {
+    match &draft.message.thread_id {
+        Some(thread) => json!({"threadId":thread}),
+        None => json!({}),
+    }
+}
+
+fn update_draft(http: &Http, draft: &Draft, raw: &[u8]) -> Result<Option<Draft>, RemoteError> {
+    upload(
+        http,
+        Method::PUT,
+        &format!("/drafts/{}", segment(&draft.id)),
+        &json!({"message": draft_message(draft)}),
+        raw,
+    )
+}
+
+pub(crate) fn append_replacing(
+    http: &Http,
+    folder: &str,
+    raw: &[u8],
+    flags: MessageFlags,
+    replaces: &str,
+) -> Result<(String, bool), RemoteError> {
+    if folder == DRAFT
+        && let Some(draft) = draft_index(http, [replaces])?.remove(replaces)
+        && let Some(updated) = update_draft(http, &draft, raw)?
+    {
+        return Ok((updated.message.id, true));
+    }
+    append(http, folder, raw, flags).map(|id| (id, false))
 }
 
 pub(crate) fn append(
@@ -196,12 +333,10 @@ pub(crate) fn append(
     if flags.draft && folder != DRAFT {
         return Err(protocol("Gmail drafts can only be appended to Drafts"));
     }
-    let raw = URL_SAFE_NO_PAD.encode(raw);
     if folder == DRAFT {
-        return Ok(http
-            .post::<Draft>("/drafts", &json!({"message": {"raw": raw}}))?
-            .message
-            .id);
+        return upload::<Draft>(http, Method::POST, "/drafts", &json!({"message":{}}), raw)?
+            .map(|draft| draft.message.id)
+            .ok_or_else(|| protocol("Gmail draft upload endpoint was not found"));
     }
     let mut label_ids = Vec::with_capacity(3);
     if !matches!(folder, ALL | SENT) {
@@ -212,7 +347,14 @@ pub(crate) fn append(
             .into_iter()
             .filter_map(|(label, on)| on.then_some(label)),
     );
-    let message: MessageId = http.post("/messages", &json!({"raw": raw, "labelIds": label_ids}))?;
+    let message: MessageId = upload(
+        http,
+        Method::POST,
+        "/messages",
+        &json!({"labelIds":label_ids}),
+        raw,
+    )?
+    .ok_or_else(|| protocol("Gmail message upload endpoint was not found"))?;
     // Gmail applies SENT itself when an inserted message is from this account.
     if folder == SENT && !message.label_ids.iter().any(|id| id == SENT) {
         return Err(protocol(
@@ -344,20 +486,33 @@ pub(crate) fn submit(
     http: &Http,
     raw: &[u8],
     envelope: &Envelope,
-    _sent_folder: Option<&str>,
-) -> Result<(), RemoteError> {
+    replaces: Option<&str>,
+) -> Result<bool, RemoteError> {
     if envelope.dsn.is_some() {
-        return Err(protocol(
+        return Err(unsupported(
             "Gmail submission cannot request delivery status notifications",
         ));
     }
     let raw = with_bcc(raw, envelope)?;
-    // Gmail files the sent copy itself. Only issue one send request.
-    http.post_empty(
-        "/messages/send",
-        &json!({"raw": URL_SAFE_NO_PAD.encode(&raw)}),
-    )
-    .map_err(|error| {
+    let result = (|| {
+        if let Some(replaces) = replaces
+            && let Some(draft) = draft_index(http, [replaces])?.remove(replaces)
+            && upload::<MessageId>(
+                http,
+                Method::POST,
+                "/drafts/send",
+                &json!({"id":draft.id,"message":draft_message(&draft)}),
+                &raw,
+            )?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        upload::<MessageId>(http, Method::POST, "/messages/send", &json!({}), &raw)?
+            .ok_or_else(|| protocol("Gmail send upload endpoint was not found"))?;
+        Ok(false)
+    })();
+    result.map_err(|error: RemoteError| {
         if error.kind == RemoteErrorKind::Unreachable {
             protocol(format!(
                 "Gmail delivery could not be confirmed. Retrying may send a duplicate. {error}"
@@ -371,7 +526,35 @@ pub(crate) fn submit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{serve, serve_checked};
+    use crate::tests::{Wire, batch_wire, json_wire, serve, serve_checked, serve_wire, wire};
+
+    fn media(
+        method: &str,
+        path: &str,
+        metadata: serde_json::Value,
+        raw: &'static [u8],
+        status: u16,
+        reply: serde_json::Value,
+    ) -> Wire {
+        wire(
+            method,
+            &format!("/upload/gmail/v1/users/me{path}?uploadType=multipart"),
+            status,
+            "Content-Type: application/json\r\n",
+            reply.to_string(),
+            move |headers, body| {
+                assert!(headers.contains("multipart/related"));
+                let (prefix, part) = std::str::from_utf8(body)
+                    .unwrap()
+                    .split_once("Content-Type: message/rfc822\r\n\r\n")
+                    .unwrap();
+                let actual: serde_json::Value =
+                    serde_json::from_str(prefix.lines().nth(3).unwrap()).unwrap();
+                assert_eq!(actual, metadata);
+                assert!(part.as_bytes().starts_with(raw));
+            },
+        )
+    }
 
     const RAW: &[u8] = b"From: me@example.org\r\nTo: team: Ann <ann@example.org>;\r\nCc: cc@example.org\r\nSubject: hi\r\n\r\nBcc: body content\r\n";
 
@@ -416,10 +599,11 @@ mod tests {
     #[test]
     fn submits_blind_recipient_once_when_google_response_is_ambiguous() {
         let expected = b"Bcc: blind@example.org\r\nFrom: me@example.org\r\nTo: team: Ann <ann@example.org>;\r\nCc: cc@example.org\r\nSubject: hi\r\n\r\nBcc: body content\r\n";
-        let (http, server) = serve_checked(vec![(
+        let (http, server) = serve_wire(vec![media(
             "POST",
             "/messages/send",
-            Some(json!({"raw": URL_SAFE_NO_PAD.encode(expected)})),
+            json!({}),
+            expected,
             503,
             json!({}),
         )]);
@@ -447,9 +631,9 @@ mod tests {
             ),
             (
                 "POST",
-                "/messages/m1/modify",
-                Some(json!({"addLabelIds": [], "removeLabelIds": ["INBOX"]})),
-                200,
+                "/messages/batchModify",
+                Some(json!({"ids":["m1"],"addLabelIds": [], "removeLabelIds": ["INBOX"]})),
+                204,
                 json!({}),
             ),
         ]);
@@ -460,29 +644,34 @@ mod tests {
 
     #[test]
     fn updates_only_owned_keywords_and_flags() {
-        let (http, server) = serve_checked(vec![
-            (
+        let (http, server) = serve_wire(vec![
+            batch_wire(
                 "GET",
-                "/messages/m1?format=minimal",
-                None,
-                200,
-                json!({"labelIds": ["UNREAD", "INBOX", "Label_1", "IMPORTANT"]}),
+                &[
+                    (
+                        "/messages/m1?format=minimal",
+                        200,
+                        json!({"labelIds":["UNREAD","INBOX","Label_1","IMPORTANT"]}),
+                    ),
+                    (
+                        "/messages/m2?format=minimal",
+                        200,
+                        json!({"labelIds":["DRAFT"]}),
+                    ),
+                ],
             ),
-            (
+            wire(
                 "POST",
-                "/messages/m1/modify",
-                Some(
-                    json!({"addLabelIds": ["STARRED", "CATEGORY_PERSONAL"], "removeLabelIds": ["UNREAD", "IMPORTANT"]}),
-                ),
-                200,
-                json!({}),
-            ),
-            (
-                "GET",
-                "/messages/m2?format=minimal",
-                None,
-                200,
-                json!({"labelIds": ["DRAFT"]}),
+                "/messages/batchModify",
+                204,
+                "",
+                String::new(),
+                |_, body| {
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(body).unwrap(),
+                        json!({"ids":["m1"],"addLabelIds":["STARRED","CATEGORY_PERSONAL"],"removeLabelIds":["UNREAD","IMPORTANT"]})
+                    );
+                },
             ),
         ]);
         let flags = MessageFlags {
@@ -506,22 +695,48 @@ mod tests {
     }
 
     #[test]
-    fn appends_drafts_and_permanently_deletes_their_message_id() {
-        let (http, server) = serve_checked(vec![
-            (
+    fn creates_replaces_sends_and_deletes_using_draft_resource_ids() {
+        let draft = |message| json!({"id":"d1","message":{"id":message,"threadId":"t1"}});
+        let list = |message| {
+            json_wire(
+                "GET",
+                "/drafts?maxResults=500",
+                200,
+                json!({"drafts":[draft(message)]}),
+            )
+        };
+        let update = |reply| {
+            media(
+                "PUT",
+                "/drafts/d1",
+                json!({"message":{"threadId":"t1"}}),
+                RAW,
+                200,
+                reply,
+            )
+        };
+        let (http, server) = serve_wire(vec![
+            media(
                 "POST",
                 "/drafts",
-                Some(json!({"message": {"raw": URL_SAFE_NO_PAD.encode(RAW)}})),
+                json!({"message":{}}),
+                RAW,
                 200,
-                json!({"id": "draft1", "message": {"id": "m1"}}),
+                draft("m1"),
             ),
-            (
+            list("m1"),
+            update(draft("m2")),
+            list("m2"),
+            media(
                 "POST",
-                "/messages/batchDelete",
-                Some(json!({"ids": ["m1"]})),
-                204,
-                json!(null),
+                "/drafts/send",
+                json!({"id":"d1","message":{"threadId":"t1"}}),
+                RAW,
+                200,
+                json!({"id":"sent"}),
             ),
+            list("other"),
+            json_wire("DELETE", "/drafts/d1", 204, json!(null)),
         ]);
         let flags = MessageFlags {
             seen: true,
@@ -530,7 +745,19 @@ mod tests {
             ..MessageFlags::default()
         };
         let id = append(&http, DRAFT, RAW, flags).unwrap();
-        destroy(&http, &[id]).unwrap();
+        let (id, replaced) = append_replacing(&http, DRAFT, RAW, flags, &id).unwrap();
+        assert!(replaced);
+        assert_eq!(id, "m2");
+        assert!(
+            submit(
+                &http,
+                RAW,
+                &envelope(&["ann@example.org", "cc@example.org"]),
+                Some(&id)
+            )
+            .unwrap()
+        );
+        destroy(&http, &["other".into()]).unwrap();
         server.join().unwrap();
     }
 
@@ -546,9 +773,9 @@ mod tests {
             ),
             (
                 "POST",
-                "/messages/m1/modify",
-                Some(json!({"addLabelIds": ["Label_2"], "removeLabelIds": []})),
-                200,
+                "/messages/batchModify",
+                Some(json!({"ids":["m1"],"addLabelIds": ["Label_2"], "removeLabelIds": []})),
+                204,
                 json!({}),
             ),
         ]);
@@ -573,25 +800,29 @@ mod tests {
     }
     #[test]
     fn sent_message_moves_to_trash_with_its_protected_label_intact() {
-        let (http, server) = serve_checked(vec![
-            (
+        let (http, server) = serve_wire(vec![
+            json_wire(
                 "GET",
                 "/messages/m1?format=minimal",
-                None,
                 200,
-                json!({"labelIds": ["SENT", "Label_7"]}),
+                json!({"labelIds":["SENT","Label_7"]}),
             ),
-            (
-                "POST",
-                "/messages/m1/modify",
-                Some(json!({"addLabelIds": ["TRASH"], "removeLabelIds": []})),
+            batch_wire("POST", &[("/messages/m1/trash", 200, json!({}))]),
+            json_wire(
+                "GET",
+                "/messages/m1?format=minimal",
                 200,
-                json!({}),
+                json!({"labelIds":["TRASH","SENT","Label_7"]}),
             ),
+            batch_wire("POST", &[("/messages/m1/untrash", 200, json!({}))]),
         ]);
         assert_eq!(
             move_items(&http, &["m1".into()], SENT, TRASH).unwrap(),
             [("m1".to_owned(), "m1".to_owned())],
+        );
+        assert_eq!(
+            move_items(&http, &["m1".into()], TRASH, SENT).unwrap(),
+            [("m1".into(), "m1".into())]
         );
         server.join().unwrap();
     }

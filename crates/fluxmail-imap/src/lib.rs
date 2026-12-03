@@ -21,9 +21,11 @@
 //! the connection (COMPRESS=DEFLATE, RFC 4978).
 //!
 //! Beyond IMAP4rev1 a session uses what the server offers: LIST-EXTENDED,
-//! LIST-STATUS, SPECIAL-USE, NAMESPACE, CONDSTORE and QRESYNC, MOVE,
-//! UIDPLUS, ESEARCH, BINARY, UTF8=ACCEPT, QUOTA, NOTIFY, IDLE and Gmail's
-//! `X-GM-EXT-1`.
+//! LIST-STATUS, SPECIAL-USE, NAMESPACE and ACL (shared folders and what the
+//! account may do in them), CONDSTORE and QRESYNC, MOVE, UIDPLUS, ESEARCH
+//! with PARTIAL (the newest hits of a search), SORT and SEARCHRES, OBJECTID
+//! (a message's id across folders), BINARY (also for byte ranges of a part),
+//! UTF8=ACCEPT, QUOTA, NOTIFY, IDLE and Gmail's `X-GM-EXT-1`.
 //!
 //! Sessions block on the network;
 //! [`MailSession::interrupter`](fluxmail_engine::MailSession::interrupter)

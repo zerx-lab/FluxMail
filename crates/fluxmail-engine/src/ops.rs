@@ -24,7 +24,10 @@ use fluxmail_proto::{
 use serde::{Deserialize, Serialize};
 
 use crate::shared::Locked;
-use crate::{Error, MessageLocation, OpId, OpKind, QueuedOp, Storage, StorageError, Uid};
+use crate::{
+    Error, MessageLocation, OpId, OpKind, QueuedOp, RemoteError, RemoteErrorKind, Storage,
+    StorageError, Uid,
+};
 
 /// Where a message was on its server when a change to it was queued, and
 /// what it looked like then, so a refused change can be taken back.
@@ -142,6 +145,14 @@ pub(crate) enum Op {
     /// Delete the mailbox the server knows as `remote`; storage has deleted
     /// it already. Kind [`OpKind::DeleteMailbox`].
     DeleteMailbox { remote: String },
+    /// Store messages that were imported from a file, which storage already
+    /// shows (pending) in `mailbox`, on the server. Each is taken off
+    /// `items` once the server has it, so a retry sends only the rest. Kind
+    /// [`OpKind::Append`].
+    Append {
+        mailbox: MailboxId,
+        items: Vec<MessageId>,
+    },
     /// Subscribe to, or unsubscribe from, a mailbox. Kind
     /// [`OpKind::Subscribe`].
     Subscribe {
@@ -155,6 +166,7 @@ impl Op {
         match self {
             Self::Move { .. } => OpKind::Move,
             Self::Copy { .. } => OpKind::Copy,
+            Self::Append { .. } => OpKind::Append,
             Self::Delete { .. } => OpKind::Delete,
             Self::Expunge { .. } | Self::StoreExpunge { .. } => OpKind::Expunge,
             Self::CreateMailbox { .. } => OpKind::CreateMailbox,
@@ -199,6 +211,9 @@ impl Op {
                 items.iter().map(|origin| origin.id).collect(),
                 None,
             ),
+            Self::Append { mailbox, items } => {
+                (OperationKind::ImportMessages, items.clone(), Some(*mailbox))
+            }
             Self::Expunge { mailbox, .. } | Self::StoreExpunge { mailbox, .. } => {
                 (OperationKind::EmptyMailbox, Vec::new(), Some(*mailbox))
             }
@@ -263,6 +278,7 @@ impl Op {
                 .filter(|copied| copied.phase != CopyPhase::Uncertain)
                 .flat_map(|copied| [copied.origin.id, copied.copy])
                 .collect(),
+            Self::Append { items, .. } => items.clone(),
             _ => Vec::new(),
         }
     }
@@ -273,6 +289,9 @@ impl Op {
     pub(crate) fn needs(&self, mailbox: MailboxId) -> bool {
         match self {
             Self::Move { to, .. } | Self::Copy { to, .. } => *to == mailbox,
+            Self::Append {
+                mailbox: target, ..
+            } => *target == mailbox,
             Self::CreateMailbox { parent, .. } => *parent == Some(mailbox),
             Self::RenameMailbox {
                 mailbox: renamed,
@@ -335,6 +354,19 @@ pub(crate) fn placeholder_remote(path: &[String]) -> String {
 /// mailbox yet.
 pub(crate) fn is_placeholder(remote: &str) -> bool {
     remote.starts_with(PLACEHOLDER)
+}
+
+/// Refuses a message over the server's size limit before any of it is sent,
+/// as the server would: the message is not retried, it is taken back.
+pub(crate) fn within_upload_limit(raw: &[u8], limit: Option<u64>) -> Result<(), RemoteError> {
+    let size = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+    match limit {
+        Some(limit) if size > limit => Err(RemoteError::new(
+            RemoteErrorKind::Protocol,
+            Error::TooLarge { size, limit }.to_string(),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// A number of messages as the signed count [`shift_counts`] takes.

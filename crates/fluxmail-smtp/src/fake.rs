@@ -34,8 +34,8 @@ pub(crate) enum Step {
     /// holds a dot alone. The server keeps it as it came (dot-stuffed) and
     /// answers `reply`.
     Data { reply: String },
-    /// The client sends `BDAT <n> LAST` and `n` bytes. The server keeps the
-    /// bytes and answers `reply`.
+    /// The client sends `BDAT <n>` (with ` LAST` or without) and `n` bytes.
+    /// The server keeps the bytes as one body and answers `reply`.
     Bdat { reply: String },
     /// Sends `text` without being asked.
     Send(String),
@@ -310,9 +310,9 @@ fn serve(
                 transcript.commands.push(line.clone());
                 let size = line
                     .strip_prefix("BDAT ")
-                    .and_then(|rest| rest.strip_suffix(" LAST"))
+                    .map(|rest| rest.strip_suffix(" LAST").unwrap_or(rest))
                     .and_then(|size| size.parse::<usize>().ok())
-                    .ok_or_else(|| format!("expected BDAT <n> LAST, got {line:?}"))?;
+                    .ok_or_else(|| format!("expected BDAT <n> [LAST], got {line:?}"))?;
                 let mut chunk = vec![0; size];
                 reader
                     .read_exact(&mut chunk)

@@ -15,7 +15,9 @@
 //! with DNSSEC; the next record in order is used instead.
 
 use fluxmail_proto::Security::{StartTls, Tls};
-use fluxmail_proto::{Auth, Endpoint, ImapSettings, Pop3Settings, Security, ServerSettings};
+use fluxmail_proto::{
+    Auth, Endpoint, ImapSettings, Pop3Retention, Pop3Settings, Security, ServerSettings,
+};
 
 use crate::dns::{Resolver, Srv};
 use crate::tally::Tally;
@@ -92,7 +94,7 @@ pub(crate) fn discover(
             outgoing,
             username,
             auth: Auth::Password,
-            leave_on_server: true,
+            retention: Pop3Retention::Keep,
         }),
     })
 }
@@ -315,7 +317,7 @@ mod tests {
         };
         assert_eq!(pop3.incoming.host, "pop.example.org");
         assert_eq!(pop3.incoming.security, Tls);
-        assert!(pop3.leave_on_server);
+        assert_eq!(pop3.retention, Pop3Retention::Keep);
         assert_eq!(pop3.username, "ann@example.org");
     }
 

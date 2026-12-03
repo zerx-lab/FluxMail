@@ -4,10 +4,11 @@ use crate::{
     Account, AccountId, AccountSync, Bytes, CertificateInfo, DkimKeyConfig, DkimKeySource, Draft,
     EmailAddress, Endpoint, Failure, FlagChange, Identity, IdentityFields, IdentityId,
     KeyGeneration, KeyId, KeyImport, KeyInfo, Mailbox, MailboxId, MessageAuthentication,
-    MessageBody, MessageId, MessageScope, MessageSource, MessageSummary, NetworkSettings,
-    NewAccount, NewProxy, OAuthProvider, OperationId, OutboxId, OutboxItem, PartId,
-    PendingOperation, Quota, Search, SearchResult, SecretKeyExport, SenderLogo, ServerProtocol,
-    ServerSettings, SieveScript, SyncState, ThreadId, ThreadSummary,
+    MessageBody, MessageFormat, MessageId, MessageScope, MessageSource, MessageSummary,
+    NetworkSettings, NewAccount, NewProxy, OAuthProvider, OperationId, OutboxId, OutboxItem,
+    PartId, PendingOperation, Quota, Search, SearchResult, SecretKeyExport, SenderLogo,
+    ServerProtocol, ServerSettings, SieveScript, SyncState, ThreadId, ThreadSummary,
+    UnsubscribeMethod,
 };
 
 /// A read. The engine answers each with exactly one [`Response`] variant:
@@ -54,6 +55,19 @@ pub enum Query {
     /// Every stored message of a conversation, oldest first, across the
     /// account's folders.
     Thread { id: ThreadId },
+    /// How the message's list can be left, as [`Command::Unsubscribe`] would
+    /// act on it now. Reads the source and, for a one-click offer, checks the
+    /// message's DKIM signature (which asks DNS).
+    UnsubscribeMethod { message: MessageId },
+    /// The raw sources of `messages`, in the order given, as one file:
+    /// [`MessageFormat::Mbox`] holds them all, [`MessageFormat::Eml`]
+    /// exactly one message (more are refused with
+    /// [`FailureKind::InvalidInput`](crate::FailureKind)). Fetched from the
+    /// servers the first time, like [`Query::MessageSource`].
+    ExportMessages {
+        messages: Vec<MessageId>,
+        format: MessageFormat,
+    },
     /// A message's content, fetched from the server the first time.
     MessageBody { id: MessageId },
     /// A message's raw source, fetched from the server the first time.
@@ -68,8 +82,18 @@ pub enum Query {
     /// publishes its key; `None` when the identity does not sign.
     DkimKey { identity: IdentityId },
     /// One part of a message, decoded (an attachment, an inline image),
-    /// fetched from the server the first time.
-    Attachment { message: MessageId, part: PartId },
+    /// fetched from the server the first time. With `range`, only the
+    /// decoded bytes at `(offset, length)` of the part: an IMAP server is
+    /// asked for just those (`BINARY.PEEK[part]<offset.length>`), and a
+    /// range beyond the part's end answers the bytes that exist, none at
+    /// all when `offset` is past it. Requests that leave `range` out get
+    /// the whole part.
+    Attachment {
+        message: MessageId,
+        part: PartId,
+        #[serde(default)]
+        range: Option<(u64, u64)>,
+    },
     /// Messages matching a search, newest first, with what asking the
     /// servers came to.
     Search(Search),
@@ -112,6 +136,8 @@ pub enum Response {
     Messages(Vec<MessageSummary>),
     Threads(Vec<ThreadSummary>),
     Thread(Vec<MessageSummary>),
+    UnsubscribeMethod(UnsubscribeMethod),
+    ExportMessages(Bytes),
     MessageBody(MessageBody),
     MessageSource(MessageSource),
     MessageAuthentication(MessageAuthentication),
@@ -265,6 +291,35 @@ pub enum Command {
         messages: Vec<MessageId>,
         junk: bool,
     },
+    /// Hides messages from the lists of their folder and of every role
+    /// scope (the unified inbox) until `until`, seconds since the Unix epoch;
+    /// `None` brings them back at once. A time that has passed already ends
+    /// the snooze at once. When the time comes the engine marks each message
+    /// unread and announces it with [`Event::MessagesUpserted`], then
+    /// [`Event::NewMail`]. The snooze is kept on this device only: it
+    /// survives restarts, follows a message moved to another folder and is
+    /// gone with the message. Conversation and search results keep showing
+    /// snoozed messages, with [`MessageSummary::snoozed_until`] set.
+    Snooze {
+        messages: Vec<MessageId>,
+        until: Option<i64>,
+    },
+    /// Appends the messages of `data` to the folder, with the read, answered,
+    /// flagged, draft and forwarded state their `Status`, `X-Status` and
+    /// `X-Mozilla-Status` headers carry (a deleted mark is not carried over:
+    /// the message is imported). [`MessageFormat::Mbox`] holds any number of
+    /// messages (mboxo and mboxrd files are read alike), [`MessageFormat::Eml`]
+    /// exactly one. A message over the engine's size limit refuses the whole
+    /// import ([`FailureKind::InvalidInput`](crate::FailureKind)) before any
+    /// of it is stored. Messages of a POP3 account are stored here at once;
+    /// those of every other account are queued durably, in batches, and
+    /// reach the server the next time the account syncs (see
+    /// [`OperationKind::ImportMessages`](crate::OperationKind)).
+    ImportMessages {
+        mailbox: MailboxId,
+        format: MessageFormat,
+        data: Bytes,
+    },
     CreateMailbox {
         account: AccountId,
         parent: Option<MailboxId>,
@@ -388,6 +443,10 @@ pub enum Command {
         account: AccountId,
         name: Option<String>,
     },
+    SetMailboxColor {
+        mailbox: MailboxId,
+        color: Option<crate::MailboxColor>,
+    },
 }
 
 /// A change to the engine's state, in the order the engine applied it.
@@ -411,11 +470,13 @@ pub enum Event {
         ids: Vec<MessageId>,
     },
     SyncStateChanged(AccountSync),
-    /// Messages that newly arrived in an inbox, during a sync or from a push.
-    /// Not sent for the first sync of a mailbox, for older mail fetched on
-    /// request, for messages this client moved or saved itself, or for
-    /// messages the server already flags as read. Each message is also
-    /// announced by [`Event::MessagesUpserted`], which comes first.
+    /// Messages that newly arrived in an inbox, during a sync or from a push,
+    /// or whose [snooze](Command::Snooze) ended. Not sent for the first sync
+    /// of a mailbox, for older mail fetched on request, for messages this
+    /// client moved, saved or imported itself, or for messages the server
+    /// already flags as read. Each message is also announced by
+    /// [`Event::MessagesUpserted`], which comes first. A snooze that ends
+    /// announces its messages whatever folder they are in.
     NewMail {
         account: AccountId,
         messages: Vec<MessageId>,
@@ -499,23 +560,46 @@ impl Event {
 
 #[cfg(test)]
 mod tests {
-    use serde::de::DeserializeOwned;
-
     use super::*;
     use crate::{
         ArcResult, Attachment, AttachmentContent, Auth, AuthVerdict, ComposeId, Correspondent,
-        CryptoScheme, DkimAlgorithm, DkimSignatureResult, DmarcAlignment, DmarcPolicy, DmarcResult,
-        Endpoint, FailureKind, ImapSettings, JmapSettings, KeyAlgorithm, KeyOrigin, MailboxRole,
-        MarkCertificate, MessageFlags, MessageSecurity, NewAttachment, OperationKind, OutboxKind,
-        OutboxState, Pop3Settings, Protection, QuotaResource, RemoteSearch, ReportedAuthentication,
-        ReportedDkim, SearchCriteria, SearchScope, SecretKeyFormat, Security, Signature,
-        SignatureStatus, SpfReport, SpfVerdict, Unsubscribe,
+        CryptoScheme, DeliveryAction, DkimAlgorithm, DkimSignatureResult, DmarcAlignment,
+        DmarcPolicy, DmarcResult, Endpoint, FailureKind, GraphSettings, ImapSettings, JmapSettings,
+        KeyAlgorithm, KeyOrigin, MailboxRole, MarkCertificate, MessageFlags, MessageSecurity,
+        NewAttachment, OperationKind, OutboxKind, OutboxState, Pop3Retention, Pop3Settings,
+        Protection, QuotaResource, ReceiptDisposition, ReceiptKind, RemoteSearch, Report,
+        ReportKind, ReportRecipient, ReportedAuthentication, ReportedDkim, SearchCriteria,
+        SearchScope, SecretKeyFormat, Security, Signature, SignatureStatus, SpfReport, SpfVerdict,
+        Unsubscribe,
     };
+    use serde::de::DeserializeOwned;
 
     fn round_trip<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(value: &T) {
         let json = serde_json::to_string(value).unwrap();
         let back: T = serde_json::from_str(&json).unwrap();
         assert_eq!(&back, value, "through {json}");
+    }
+
+    /// A client that has no byte ranges or shared folders yet keeps working.
+    #[test]
+    fn older_json_without_a_range_or_shared_mailbox_fields_still_reads() {
+        let query: Query =
+            serde_json::from_str(r#"{"type":"attachment","data":{"message":4,"part":"1.2"}}"#)
+                .unwrap();
+        assert_eq!(
+            query,
+            Query::Attachment {
+                message: MessageId::new(4),
+                part: PartId("1.2".to_owned()),
+                range: None,
+            }
+        );
+        let mut json = serde_json::to_value(mailbox()).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        fields.remove("shared");
+        fields.remove("rights");
+        let read: Mailbox = serde_json::from_value(json).unwrap();
+        assert_eq!(read, mailbox());
     }
 
     fn address() -> EmailAddress {
@@ -556,9 +640,13 @@ mod tests {
             path: vec!["Work".to_owned(), "账单".to_owned()],
             role: MailboxRole::Other,
             total: 12,
+            size: Some(4_096),
             unread: 2,
             subscribed: true,
             selectable: true,
+            color: None,
+            shared: false,
+            rights: None,
         }
     }
 
@@ -591,6 +679,8 @@ mod tests {
             size: 2048,
             has_attachments: true,
             preview: Some("Hello".to_owned()),
+            snoozed_until: Some(1_764_633_600),
+            focused: Some(true),
         }
     }
 
@@ -602,7 +692,9 @@ mod tests {
             address: address(),
             reply_to: None,
             signature: "-- \nAda".to_owned(),
+            signature_html: None,
             is_default: true,
+            remote_id: None,
         }
     }
 
@@ -612,6 +704,7 @@ mod tests {
             address: address(),
             reply_to: Some(address()),
             signature: String::new(),
+            signature_html: Some("<b>Ada</b>".to_owned()),
             is_default: false,
         }
     }
@@ -653,6 +746,16 @@ mod tests {
                 encrypt: false,
                 inline: true,
             }),
+            dsn: Some(crate::DsnRequest {
+                notify: crate::DsnNotify::On {
+                    success: true,
+                    failure: true,
+                    delay: false,
+                },
+                ret: Some(crate::DsnReturn::Headers),
+                envelope_id: Some("msg-11".to_owned()),
+            }),
+            require_tls: true,
         }
     }
 
@@ -770,6 +873,11 @@ mod tests {
         round_trip(&Query::Thread {
             id: ThreadId::new(4),
         });
+        round_trip(&Query::UnsubscribeMethod { message: id });
+        round_trip(&Query::ExportMessages {
+            messages: vec![id],
+            format: MessageFormat::Mbox,
+        });
         round_trip(&Query::MessageBody { id });
         round_trip(&Query::MessageSource { id });
         round_trip(&Query::MessageAuthentication { id });
@@ -780,6 +888,12 @@ mod tests {
         round_trip(&Query::Attachment {
             message: id,
             part: PartId("1.2".to_owned()),
+            range: None,
+        });
+        round_trip(&Query::Attachment {
+            message: id,
+            part: PartId("1.2".to_owned()),
+            range: Some((1024, 512)),
         });
         round_trip(&Query::Search(Search {
             scope: SearchScope::Account(account),
@@ -810,7 +924,10 @@ mod tests {
         round_trip(&Response::ServerSettings(vec![settings()]));
         round_trip(&Response::ServerSettings(Vec::new()));
         round_trip(&Response::ServerSettings(vec![
-            ServerSettings::Graph,
+            ServerSettings::Graph(GraphSettings::default()),
+            ServerSettings::Graph(GraphSettings {
+                mailbox: Some(EmailAddress::parse("support@example.com").unwrap()),
+            }),
             ServerSettings::Gmail,
         ]));
         round_trip(&Response::ServerSettings(vec![ServerSettings::Jmap(
@@ -826,7 +943,7 @@ mod tests {
                 outgoing: endpoint("smtp.example.com", 465, Security::Tls),
                 username: "ada".to_owned(),
                 auth: Auth::OAuth2(OAuthProvider::Google),
-                leave_on_server: true,
+                retention: Pop3Retention::Keep,
             },
         )]));
         round_trip(&Response::Mailboxes(vec![mailbox()]));
@@ -839,6 +956,21 @@ mod tests {
             flagged: false,
         }]));
         round_trip(&Response::Thread(vec![summary()]));
+        for method in [
+            UnsubscribeMethod::OneClick,
+            UnsubscribeMethod::Mailto {
+                address: "list@example.org".to_owned(),
+                subject: Some("remove".to_owned()),
+                body: None,
+            },
+            UnsubscribeMethod::Web {
+                url: "https://list.example.org/u/1".to_owned(),
+            },
+            UnsubscribeMethod::None,
+        ] {
+            round_trip(&Response::UnsubscribeMethod(method));
+        }
+        round_trip(&Response::ExportMessages(Bytes(b"From a b\n".to_vec())));
         round_trip(&Response::MessageBody(MessageBody {
             id,
             cc: Vec::new(),
@@ -871,7 +1003,45 @@ mod tests {
                 url: Some("https://list.example.org/u/1".to_owned()),
                 mailto: None,
             }),
+            report: Some(Box::new(Report {
+                kind: ReportKind::Delivery,
+                reporter: Some("mail.example.org".to_owned()),
+                original_message_id: Some("sent@example.com".to_owned()),
+                recipients: vec![ReportRecipient {
+                    address: "ada@example.org".to_owned(),
+                    original_recipient: None,
+                    action: Some(DeliveryAction::Failed),
+                    status: Some("5.1.1".to_owned()),
+                    diagnostic: Some("smtp; 550 5.1.1 no such user".to_owned()),
+                    remote_server: Some("mx.example.org".to_owned()),
+                    retry_until: None,
+                    disposition: Some(ReceiptDisposition {
+                        kind: ReceiptKind::Displayed,
+                        automatic: false,
+                        modifiers: vec!["error".to_owned()],
+                    }),
+                }],
+            })),
         }));
+        // A body stored or sent before reports existed has no `report`.
+        let older = serde_json::json!({
+            "id": id,
+            "cc": [],
+            "bcc": [],
+            "reply_to": [],
+            "text": "Hello",
+            "html": null,
+            "attachments": [],
+            "security": null,
+            "receipt_to": null,
+            "unsubscribe": null,
+        });
+        let body: MessageBody = serde_json::from_value(older).unwrap();
+        assert_eq!(body.report, None);
+        assert!(
+            !serde_json::to_string(&body).unwrap().contains("report"),
+            "an absent report is not written"
+        );
         round_trip(&Response::MessageSource(MessageSource {
             id,
             raw: Bytes(b"Subject: x\r\n\r\nbody".to_vec()),
@@ -912,7 +1082,35 @@ mod tests {
             state: SyncState::Failed(Failure::new(FailureKind::Unavailable, "offline")),
             retry_at: Some(1_764_547_260),
         }]));
-        round_trip(&Response::PendingOperations(vec![pending_operation()]));
+        round_trip(&Response::PendingOperations(vec![
+            pending_operation(),
+            PendingOperation {
+                kind: OperationKind::ImportMessages,
+                messages: vec![MessageId::new(9), MessageId::new(10)],
+                ..pending_operation()
+            },
+        ]));
+        // A summary without the field, as an older engine writes it, reads
+        // back as not snoozed.
+        let unsnoozed = MessageSummary {
+            snoozed_until: None,
+            ..summary()
+        };
+        round_trip(&Response::Thread(vec![unsnoozed.clone()]));
+        let mut json = serde_json::to_value(&unsnoozed).unwrap();
+        json.as_object_mut().unwrap().remove("snoozed_until");
+        assert_eq!(
+            serde_json::from_value::<MessageSummary>(json).unwrap(),
+            unsnoozed
+        );
+        round_trip(&Query::ExportMessages {
+            messages: vec![MessageId::new(9)],
+            format: MessageFormat::Eml,
+        });
+        assert_eq!(
+            serde_json::to_string(&[MessageFormat::Mbox, MessageFormat::Eml]).unwrap(),
+            r#"["mbox","eml"]"#
+        );
         round_trip(&Response::Identities(vec![identity()]));
         round_trip(&Response::Outbox(vec![outbox_item()]));
         round_trip(&Response::Keys(vec![key()]));
@@ -1006,6 +1204,19 @@ mod tests {
             Command::MarkJunk {
                 messages: vec![id],
                 junk: true,
+            },
+            Command::Snooze {
+                messages: vec![id],
+                until: Some(1_764_633_600),
+            },
+            Command::Snooze {
+                messages: vec![id],
+                until: None,
+            },
+            Command::ImportMessages {
+                mailbox: mailbox_id,
+                format: MessageFormat::Eml,
+                data: Bytes(b"Subject: x\r\n\r\nbody".to_vec()),
             },
             Command::CreateMailbox {
                 account,
@@ -1192,8 +1403,8 @@ mod tests {
             json,
             serde_json::json!({ "type": "remove_account", "data": { "id": 7 } })
         );
-        let json = serde_json::to_value(ServerSettings::Graph).unwrap();
-        assert_eq!(json, serde_json::json!({ "protocol": "graph" }));
+        let json = serde_json::to_value(ServerSettings::Graph(GraphSettings::default())).unwrap();
+        assert_eq!(json, serde_json::json!({ "protocol": "graph", "data": {} }));
         let json = serde_json::json!({ "protocol": "gmail" });
         let gmail: ServerSettings = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(gmail, ServerSettings::Gmail);
@@ -1201,6 +1412,75 @@ mod tests {
         assert_eq!(gmail.auth(), Auth::OAuth2(OAuthProvider::Google));
         assert_eq!(gmail.username(), None);
         assert_eq!(gmail.smtp(), None);
+    }
+
+    #[test]
+    fn a_draft_from_before_delivery_options_asks_for_neither() {
+        let mut json = serde_json::to_value(draft()).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        assert!(fields.remove("dsn").is_some());
+        assert!(fields.remove("require_tls").is_some());
+        let old: Draft = serde_json::from_value(json).unwrap();
+        assert_eq!(old.dsn, None);
+        assert!(!old.require_tls);
+
+        let json = serde_json::json!({
+            "notify": { "type": "never" },
+        });
+        let never: crate::DsnRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(never.notify, crate::DsnNotify::Never);
+        assert_eq!((never.ret, never.envelope_id), (None, None));
+    }
+
+    #[test]
+    fn a_mailbox_without_a_size_reads_as_unknown_and_a_known_one_round_trips() {
+        let mut json = serde_json::to_value(mailbox()).unwrap();
+        assert_eq!(json["size"], 4_096);
+        json.as_object_mut().unwrap().remove("size");
+        let old: Mailbox = serde_json::from_value(json).unwrap();
+        assert_eq!(old.size, None);
+        round_trip(&mailbox());
+    }
+
+    #[test]
+    fn graph_settings_written_before_shared_mailboxes_still_read() {
+        let own = ServerSettings::Graph(GraphSettings::default());
+        // What older versions stored for Graph, a variant without data.
+        for json in [
+            serde_json::json!({ "protocol": "graph" }),
+            serde_json::json!({ "protocol": "graph", "data": null }),
+            serde_json::json!({ "protocol": "graph", "data": {} }),
+        ] {
+            let read: ServerSettings = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(read, own, "from {json}");
+        }
+        let text: ServerSettings = serde_json::from_str(r#"{"protocol":"graph"}"#).unwrap();
+        assert_eq!(text, own);
+
+        let shared: ServerSettings = serde_json::from_value(
+            serde_json::json!({ "protocol": "graph", "data": { "mailbox": "support@example.com" } }),
+        )
+        .unwrap();
+        assert_eq!(
+            shared,
+            ServerSettings::Graph(GraphSettings {
+                mailbox: Some(EmailAddress::parse("support@example.com").unwrap()),
+            })
+        );
+        assert_eq!(shared.auth(), Auth::OAuth2(OAuthProvider::Microsoft));
+        round_trip(&shared);
+
+        let bad = serde_json::json!({ "protocol": "graph", "data": { "mailbox": "no address" } });
+        assert!(serde_json::from_value::<ServerSettings>(bad).is_err());
+    }
+
+    #[test]
+    fn summaries_written_before_the_focused_inbox_read_as_unclassified() {
+        let mut json = serde_json::to_value(summary()).unwrap();
+        assert_eq!(json["focused"], serde_json::json!(true));
+        json.as_object_mut().unwrap().remove("focused");
+        let old: MessageSummary = serde_json::from_value(json).unwrap();
+        assert_eq!(old.focused, None);
     }
 
     fn certificate() -> CertificateInfo {
@@ -1311,5 +1591,33 @@ mod tests {
         let shown = format!("{command:?}");
         assert!(shown.contains("ada"));
         assert!(!shown.contains("hunter2"));
+    }
+
+    #[test]
+    fn an_identity_from_before_html_signatures_reads_without_one() {
+        let older = serde_json::json!({
+            "id": 2,
+            "account": 7,
+            "name": "Ada",
+            "address": "ada@example.com",
+            "reply_to": null,
+            "signature": "-- \nAda",
+            "is_default": true,
+        });
+        let identity: Identity = serde_json::from_value(older).unwrap();
+        assert_eq!(identity.signature_html, None);
+        let fields = serde_json::json!({
+            "name": "Ada",
+            "address": "ada@example.com",
+            "reply_to": null,
+            "signature": "",
+            "is_default": true,
+        });
+        assert_eq!(
+            serde_json::from_value::<IdentityFields>(fields)
+                .unwrap()
+                .signature_html,
+            None
+        );
     }
 }

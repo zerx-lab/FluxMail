@@ -108,6 +108,7 @@ impl StoreSession for Jmap {
             total: 0,
             unread: 0,
             subscribed: true,
+            color: None,
         }])
     }
 

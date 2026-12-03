@@ -1,6 +1,7 @@
 //! Changing the flags and keywords of messages.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::sync::Arc;
 
 use fluxmail_proto::{
     AccountId, Event, FlagChange, MailboxId, MessageFlags, MessageId, MessageSummary,
@@ -8,8 +9,8 @@ use fluxmail_proto::{
 };
 
 use super::Engine;
-use super::place::{Placed, announce_mailboxes, place, upsert};
-use crate::shared::Locked;
+use super::place::{Needs, Placed, announce_mailboxes, ensure_rights, place, upsert};
+use crate::shared::{Locked, Shared};
 use crate::{Error, Storage};
 
 /// The longest keyword a server takes (IMAP's longest atom in practice).
@@ -39,7 +40,7 @@ impl KeywordRules {
             .ok_or(Error::AccountNotFound(account))?;
         Ok(match account.settings {
             Some(ServerSettings::Imap(_)) => Self::Imap,
-            Some(ServerSettings::Graph) => Self::Graph,
+            Some(ServerSettings::Graph(_)) => Self::Graph,
             _ => Self::Other,
         })
     }
@@ -78,49 +79,54 @@ impl Engine {
         // Find every message before changing any: one unknown id refuses the
         // whole command.
         let placed = place(&*storage, messages)?;
-        self.change_flags(&mut storage, placed, change)
+        change_flags(&self.shared, &mut storage, placed, change)
     }
+}
 
-    /// Applies `change` to `placed`, which `storage` was asked for.
-    pub(super) fn change_flags(
-        &self,
-        storage: &mut Locked<'_>,
-        placed: Vec<Placed>,
-        change: &FlagChange,
-    ) -> Result<(), Error> {
-        let mut by_mailbox: BTreeMap<MailboxId, Located> = BTreeMap::new();
-        for message in placed {
-            by_mailbox
-                .entry(message.location.mailbox)
-                .or_insert_with(|| Located {
-                    account: message.location.account,
-                    messages: Vec::new(),
-                })
-                .messages
-                .push((
-                    message.id,
-                    message.location.flags,
-                    message.location.keywords,
-                ));
-        }
-        let mut applied = Applied::default();
-        let outcome = apply_flags(&mut **storage, by_mailbox, change, &mut applied);
-        // Announce what was applied even when a storage call failed midway.
-        if !applied.messages.is_empty() {
-            storage.publish(Event::MessagesUpserted(applied.messages));
-        }
-        let announced = applied
-            .recounted
-            .iter()
-            .try_for_each(|&account| announce_mailboxes(storage, account));
-        // The server learns of the new flags at once, without a sync. Still
-        // under the storage lock: a removal between releasing it and the
-        // push would start a worker for a removed account.
-        for account in applied.changed {
-            self.shared.push_flags(account);
-        }
-        outcome.and(announced)
+/// Applies `change` to `placed`, which `storage` was asked for.
+pub(super) fn change_flags(
+    shared: &Arc<Shared>,
+    storage: &mut Locked<'_>,
+    placed: Vec<Placed>,
+    change: &FlagChange,
+) -> Result<(), Error> {
+    ensure_rights(
+        &**storage,
+        placed.iter().map(|message| message.location.mailbox),
+        Needs::Write,
+    )?;
+    let mut by_mailbox: BTreeMap<MailboxId, Located> = BTreeMap::new();
+    for message in placed {
+        by_mailbox
+            .entry(message.location.mailbox)
+            .or_insert_with(|| Located {
+                account: message.location.account,
+                messages: Vec::new(),
+            })
+            .messages
+            .push((
+                message.id,
+                message.location.flags,
+                message.location.keywords,
+            ));
     }
+    let mut applied = Applied::default();
+    let outcome = apply_flags(&mut **storage, by_mailbox, change, &mut applied);
+    // Announce what was applied even when a storage call failed midway.
+    if !applied.messages.is_empty() {
+        storage.publish(Event::MessagesUpserted(applied.messages));
+    }
+    let announced = applied
+        .recounted
+        .iter()
+        .try_for_each(|&account| announce_mailboxes(storage, account));
+    // The server learns of the new flags at once, without a sync. Still
+    // under the storage lock: a removal between releasing it and the
+    // push would start a worker for a removed account.
+    for account in applied.changed {
+        shared.push_flags(account);
+    }
+    outcome.and(announced)
 }
 
 /// What a flag change did so far.

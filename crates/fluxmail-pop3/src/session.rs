@@ -123,12 +123,26 @@ impl PopSession for Pop3Session {
     }
 
     fn delete(&mut self, numbers: &[u32]) -> Result<(), RemoteError> {
-        self.guard(|conn, features| {
+        let result = self.guard(|conn, features| {
             batch(conn, features.pipelining, numbers, "DELE", "", |conn, _| {
                 conn.ok(false).map(drop)
             })
             .map(drop)
-        })
+        });
+        if result.is_err() && !self.closed {
+            // The server accepted some of the DELEs before it refused one.
+            // QUIT would remove those: take every mark back (`RSET`, RFC
+            // 1939). A server that fails even that cannot be trusted to
+            // keep the messages, so the session ends without a QUIT.
+            let reset = self.guard(|conn, _| {
+                conn.send("RSET")?;
+                conn.ok(false).map(drop)
+            });
+            if reset.is_err() {
+                self.closed = true;
+            }
+        }
+        result
     }
 
     fn quit(&mut self) -> Result<(), RemoteError> {

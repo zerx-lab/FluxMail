@@ -154,7 +154,9 @@ impl Engine {
             .account(account)?
             .ok_or(Error::AccountNotFound(account))?;
         let purpose = match (provider, row.settings.as_ref()) {
-            (OAuthProvider::Microsoft, None | Some(ServerSettings::Graph)) => TokenPurpose::Graph,
+            (OAuthProvider::Microsoft, None | Some(ServerSettings::Graph(_))) => {
+                TokenPurpose::Graph
+            }
             _ => TokenPurpose::Mail,
         };
         Ok((row.address.as_str().to_owned(), purpose))
@@ -588,7 +590,7 @@ pub(crate) fn forget_access(ctx: &crate::shared::Ctx<'_>) -> Result<bool, Error>
     let Auth::OAuth2(provider) = settings.auth() else {
         return Ok(false);
     };
-    let purpose = if settings == ServerSettings::Graph {
+    let purpose = if matches!(settings, ServerSettings::Graph(_)) {
         TokenPurpose::Graph
     } else {
         TokenPurpose::Mail

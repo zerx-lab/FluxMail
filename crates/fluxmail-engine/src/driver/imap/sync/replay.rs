@@ -15,13 +15,33 @@ use fluxmail_proto::{Event, MailboxId, MessageId, MessageSummary};
 use super::Round;
 use crate::ops::{self, Copied, Op, Origin};
 use crate::{
-    Error, FlagUpdate, MailboxUpdate, NewMessage, OpId, QueuedOp, Relocation, RemoteError,
-    RemoteErrorKind, StorageError, Uid, parse,
+    AppendMessage, Error, FlagUpdate, MailboxUpdate, NewMessage, OpId, QueuedOp, Relocation,
+    RemoteError, RemoteErrorKind, StorageError, StoredMailbox, Uid, parse,
 };
 
 /// An error that says the server refused a request.
 fn refused(message: impl Into<String>) -> Error {
     Error::Remote(RemoteError::new(RemoteErrorKind::Protocol, message))
+}
+
+/// Imported messages sent in one `APPEND` at most (MULTIAPPEND), and the
+/// bytes after which a batch takes no more: a large import goes in several
+/// commands, each a checkpoint of the queued operation.
+const APPEND_BATCH: usize = 50;
+const APPEND_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+/// An imported message to store on the server, with its stored summary.
+struct Import {
+    raw: Vec<u8>,
+    summary: MessageSummary,
+}
+
+/// The uid the server gave a message stored in `stored`, when it reported
+/// one for the mailbox as this account knows it.
+fn settled_uid(stored: &StoredMailbox, appended: Option<(u32, Uid)>) -> Option<Uid> {
+    appended
+        .filter(|(validity, _)| stored.uid_validity == Some(*validity))
+        .map(|(_, uid)| uid)
 }
 
 /// The uids a server move or copy reported, by the uid they had.
@@ -51,7 +71,7 @@ impl Round<'_> {
                 ops::finish(&mut self.ctx.lock()?, entry)?;
                 continue;
             }
-            match self.carry_out(op) {
+            match self.carry_out(entry, op) {
                 Ok(()) => {
                     ops::finish(&mut self.ctx.lock()?, entry)?;
                 }
@@ -89,7 +109,7 @@ impl Round<'_> {
         }
     }
 
-    fn carry_out(&mut self, op: &Op) -> Result<(), Error> {
+    fn carry_out(&mut self, entry: &QueuedOp, op: &Op) -> Result<(), Error> {
         match op {
             Op::Move {
                 items,
@@ -98,6 +118,7 @@ impl Round<'_> {
                 remove_keywords,
             } => self.replay_move(items, *to, add_keywords, remove_keywords),
             Op::Copy { items, to } => self.replay_copy(items, *to),
+            Op::Append { mailbox, items } => self.replay_append(entry, *mailbox, items),
             Op::Delete { items } => self.replay_delete(items),
             Op::Expunge { mailbox, up_to } => self.replay_expunge(*mailbox, *up_to),
             Op::StoreExpunge { .. } => Err(refused("an object store operation cannot run on IMAP")),
@@ -427,6 +448,7 @@ impl Round<'_> {
                 !add_keywords.is_empty() || !remove_keywords.is_empty(),
             ),
             Op::Copy { items, to } => self.undo_copies(items, *to),
+            Op::Append { mailbox, items } => self.forget_imports(items, *mailbox),
             Op::Delete { items } => self.refetch(items),
             Op::Expunge { mailbox, .. } => self.forget_mailbox(*mailbox),
             Op::StoreExpunge { .. } => Ok(()),
@@ -512,6 +534,172 @@ impl Round<'_> {
         storage.delete_messages(&ids)?;
         storage.publish(Event::MessagesRemoved { ids });
         ops::shift_counts(&mut *storage, to, -total, -unread)?;
+        self.touched = true;
+        Ok(())
+    }
+
+    /// Stores imported messages on the server, a batch at a time: each
+    /// message takes the uid the server gave it and the batch leaves the
+    /// queued operation, so a retry after a lost connection sends only the
+    /// rest. A server with MULTIAPPEND takes a batch in one command; one
+    /// without takes a message per command. A message the server refuses is
+    /// forgotten here, and the round goes on.
+    fn replay_append(
+        &mut self,
+        entry: &QueuedOp,
+        mailbox: MailboxId,
+        items: &[MessageId],
+    ) -> Result<(), Error> {
+        let Some(stored) = self.ctx.lock()?.mailbox(mailbox)? else {
+            // Deleted here since, with the messages that were to go in.
+            return Ok(());
+        };
+        if ops::is_placeholder(&stored.remote) {
+            return Err(refused(format!(
+                "folder {mailbox} was never made on the server"
+            )));
+        }
+        let together = if self.session.features().multiappend {
+            APPEND_BATCH
+        } else {
+            1
+        };
+        // After a refused batch, its messages go one by one, each its own
+        // checkpoint, so that only the refused one is lost.
+        let mut alone = 0;
+        let mut remaining = items.to_vec();
+        while !remaining.is_empty() {
+            let most = if alone > 0 { 1 } else { together };
+            let (batch, taken) = self.load_imports(&remaining, most)?;
+            if !self.append_batch(&stored, batch)? {
+                alone = taken;
+                continue;
+            }
+            alone = alone.saturating_sub(taken);
+            remaining.drain(..taken);
+            Op::Append {
+                mailbox,
+                items: remaining.clone(),
+            }
+            .checkpoint(&mut *self.ctx.lock()?, entry.id)?;
+        }
+        Ok(())
+    }
+
+    /// The first imports of `items` to send together: at most `most`, and
+    /// past [`APPEND_BATCH_BYTES`] no more. Also returns how many of `items`
+    /// they account for, counting the ones gone with their folder.
+    fn load_imports(
+        &self,
+        items: &[MessageId],
+        most: usize,
+    ) -> Result<(Vec<Import>, usize), Error> {
+        let storage = self.ctx.lock()?;
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        let mut taken = 0;
+        for &id in items {
+            if batch.len() == most || bytes >= APPEND_BATCH_BYTES {
+                break;
+            }
+            taken += 1;
+            let raw = storage.message_body(id)?;
+            let summary = storage.summaries(&[id])?.into_iter().next();
+            // `None`: gone with its folder.
+            if let (Some(raw), Some(summary)) = (raw, summary) {
+                bytes += raw.len();
+                batch.push(Import { raw, summary });
+            }
+        }
+        Ok((batch, taken))
+    }
+
+    /// Stores `batch` in `stored`. Several messages go in one command, which
+    /// the server takes whole or not at all (MULTIAPPEND). `false` when it
+    /// refused them: nothing was stored, and the caller sends them one by
+    /// one. A single message the server refuses is forgotten.
+    fn append_batch(&mut self, stored: &StoredMailbox, batch: Vec<Import>) -> Result<bool, Error> {
+        if batch.len() < 2 {
+            for import in batch {
+                self.append_one(stored, import)?;
+            }
+            return Ok(true);
+        }
+        let messages: Vec<AppendMessage<'_>> = batch
+            .iter()
+            .map(|import| AppendMessage {
+                raw: &import.raw,
+                flags: import.summary.flags,
+                keywords: &import.summary.keywords,
+                internal_date: Some(import.summary.date),
+            })
+            .collect();
+        let appended = self.session.append_many(&stored.remote, &messages)?;
+        match appended.failure {
+            None => {
+                let placed = batch
+                    .iter()
+                    .zip(appended.stored)
+                    .map(|(import, uid)| (import.summary.id, settled_uid(stored, uid)));
+                self.settle(stored.mailbox.id, placed)?;
+                Ok(true)
+            }
+            Some(failure) if failure.is_refusal() => {
+                log::info!(
+                    "account {}: the server refused {} imported messages together, \
+                     sending them one by one: {failure}",
+                    self.ctx.account,
+                    batch.len()
+                );
+                Ok(false)
+            }
+            Some(failure) => Err(failure.into()),
+        }
+    }
+
+    fn append_one(&mut self, stored: &StoredMailbox, import: Import) -> Result<(), Error> {
+        let Import { raw, summary } = import;
+        match self.session.append(
+            &stored.remote,
+            &raw,
+            summary.flags,
+            &summary.keywords,
+            Some(summary.date),
+        ) {
+            Ok(appended) => self.settle(
+                stored.mailbox.id,
+                std::iter::once((summary.id, settled_uid(stored, appended))),
+            ),
+            Err(refusal) if refusal.is_refusal() => {
+                log::warn!(
+                    "account {}: the server refused an imported message: {refusal}",
+                    self.ctx.account
+                );
+                self.forget_imports(&[summary.id], stored.mailbox.id)?;
+                self.tolerated.get_or_insert(Error::Remote(refusal));
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Deletes imported messages that the server did not take.
+    fn forget_imports(&mut self, items: &[MessageId], mailbox: MailboxId) -> Result<(), Error> {
+        let mut storage = self.ctx.lock()?;
+        let held = storage.summaries(items)?;
+        if held.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<MessageId> = held.iter().map(|summary| summary.id).collect();
+        let unread = held.iter().filter(|summary| !summary.flags.seen).count();
+        storage.delete_messages(&ids)?;
+        ops::shift_counts(
+            &mut *storage,
+            mailbox,
+            -ops::count(ids.len()),
+            -ops::count(unread),
+        )?;
+        storage.publish(Event::MessagesRemoved { ids });
         self.touched = true;
         Ok(())
     }

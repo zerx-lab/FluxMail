@@ -233,7 +233,9 @@ fn receiving_hosts_cover_the_incoming_server_the_address_and_the_oauth_provider(
     );
     let gmail = receiving_hosts(&account_with(fluxmail_proto::ServerSettings::Gmail));
     assert_eq!(gmail, ["example.com", "google.com", "gmail.com"]);
-    let graph = receiving_hosts(&account_with(fluxmail_proto::ServerSettings::Graph));
+    let graph = receiving_hosts(&account_with(fluxmail_proto::ServerSettings::Graph(
+        Default::default(),
+    )));
     assert_eq!(
         graph,
         [

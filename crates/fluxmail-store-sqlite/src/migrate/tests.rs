@@ -74,6 +74,38 @@ fn migrations_produce_the_entity_schema() {
     );
 }
 
+#[test]
+fn migration_preserves_local_identities_and_adds_mailbox_colors() {
+    let mut db = Connection::open_in_memory().unwrap();
+    let previous = &MIGRATIONS[..10];
+    prepare(&mut db, previous, None).unwrap();
+    db.execute_batch(
+        "INSERT INTO accounts (id, display_name, address) VALUES (1, 'Ada', 'ada@example.com');
+         INSERT INTO identities (id, account_id, name, address, signature, is_default)
+            VALUES (1, 1, 'Ada', 'ada@example.com', '', 1);
+         INSERT INTO mailboxes (id, account_id, remote, path, role)
+            VALUES (1, 1, 'Label_1', '[\"Work\"]', 'other');",
+    )
+    .unwrap();
+    prepare(&mut db, MIGRATIONS, None).unwrap();
+    let identity: (String, Option<String>) = db
+        .query_row(
+            "SELECT name, remote_id FROM identities WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(identity, ("Ada".into(), None));
+    let mailbox: (String, Option<String>) = db
+        .query_row(
+            "SELECT remote, color FROM mailboxes WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(mailbox, ("Label_1".into(), None));
+}
+
 /// The check above passes trivially when the registry finds no entity.
 #[test]
 fn the_entity_registry_holds_every_table() {
@@ -87,6 +119,121 @@ fn the_entity_registry_holds_every_table() {
     for table in ["accounts", "mailboxes", "messages", "message_bodies"] {
         assert!(schema.contains_key(table), "no {table} in {schema:?}");
     }
+}
+
+/// The step that adds `messages.snoozed_until`, found by what it does: steps
+/// that other work appends before it move its number.
+fn snooze_step() -> usize {
+    MIGRATIONS
+        .iter()
+        .position(|step| step.contains("snoozed_until"))
+        .unwrap()
+}
+
+#[test]
+fn the_snooze_step_keeps_the_messages_of_a_released_database_listed_and_indexes_the_snoozed() {
+    use fluxmail_proto::MessageScope;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let step = snooze_step();
+    let version = i64::try_from(step).unwrap();
+    {
+        let connection = Connection::open(&path).unwrap();
+        for earlier in &MIGRATIONS[..step] {
+            connection.execute_batch(earlier).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO accounts (display_name, address) VALUES ('Ada', 'ada@example.com')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO mailboxes (account_id, remote, path, role, total, unread, uid_validity)
+                 VALUES (1, 'INBOX', '[\"INBOX\"]', 'inbox', 2, 1, 7)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO messages (mailbox_id, uid, subject, sender, recipients, date,
+                    seen, flagged, answered, draft, size, dirty, preview)
+                 VALUES
+                    (1, 5, 'Quarterly report', NULL, '[]', 1000, 1, 0, 0, 0, 2048, 0, NULL),
+                    (1, 6, 'Lunch', NULL, '[]', 2000, 0, 0, 0, 0, 100, 0, NULL)",
+                [],
+            )
+            .unwrap();
+        connection
+            .pragma_update(None, "user_version", version)
+            .unwrap();
+    }
+
+    let mut storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+    let account = storage.accounts().unwrap()[0].id;
+    let inbox = storage.mailboxes(Some(account)).unwrap()[0].mailbox.id;
+    let subjects = |storage: &SqliteStorage| -> Vec<String> {
+        storage
+            .messages(MessageScope::Mailbox(inbox), None, 10)
+            .unwrap()
+            .into_iter()
+            .map(|message| message.subject)
+            .collect()
+    };
+
+    // Nothing of what was there is snoozed or hidden.
+    assert_eq!(subjects(&storage), ["Lunch", "Quarterly report"]);
+    assert_eq!(storage.next_snooze().unwrap(), None);
+    let held = storage
+        .messages(MessageScope::Mailbox(inbox), None, 10)
+        .unwrap();
+    assert!(held.iter().all(|message| message.snoozed_until.is_none()));
+
+    // And the new column works on them.
+    storage.set_snoozed(&[held[1].id], Some(5_000)).unwrap();
+    assert_eq!(storage.next_snooze().unwrap(), Some(5_000));
+    assert_eq!(subjects(&storage), ["Lunch"]);
+    drop(storage);
+
+    assert_eq!(
+        user_version_of(&path),
+        i64::try_from(MIGRATIONS.len()).unwrap()
+    );
+    assert_eq!(user_version_of(&backup_path(&path, version)), version);
+
+    // The index lists only the snoozed rows, and the due-time query uses it.
+    assert!(object_exists(&path, "messages_snoozed"));
+    let connection = Connection::open(&path).unwrap();
+    let index_sql: String = connection
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name = 'messages_snoozed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        index_sql.contains("snoozed_until IS NOT NULL"),
+        "{index_sql}"
+    );
+    let mut plan = connection
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT id FROM messages
+             WHERE snoozed_until <= 100 ORDER BY snoozed_until, id",
+        )
+        .unwrap();
+    let details: Vec<String> = plan
+        .query_map([], |row| row.get(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        details
+            .iter()
+            .any(|detail| detail.contains("messages_snoozed")),
+        "{details:?}"
+    );
 }
 
 /// What the schema sync cannot see: it never compares types, nullability,
@@ -607,6 +754,220 @@ fn adding_the_key_flags_keeps_stored_keys_unprotected_and_complete() {
     assert!(keys[0].secret);
     assert!(!keys[0].protected);
     assert!(!keys[0].pending);
+}
+
+#[test]
+fn pop3_ledger_rows_from_before_download_times_take_the_migration_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    {
+        let connection = Connection::open(&path).unwrap();
+        for step in &MIGRATIONS[..9] {
+            connection.execute_batch(step).unwrap();
+        }
+        connection
+            .execute_batch(
+                "INSERT INTO accounts (id, display_name, address) VALUES (1, 'Ada', 'ada@example.com');
+                 INSERT INTO pop_downloads (account_id, uidl) VALUES (1, 'old');",
+            )
+            .unwrap();
+        connection.pragma_update(None, "user_version", 9).unwrap();
+    }
+
+    let mut storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+    let account = storage.accounts().unwrap()[0].id;
+    let held = storage.downloaded_uidls(account).unwrap();
+    assert_eq!(held.len(), 1);
+    // Not the epoch: a retention in days must not find old mail due at once.
+    assert!(held["old"] > 1_700_000_000, "{held:?}");
+    // Rows written afterwards carry their own time.
+    storage
+        .mark_downloaded(account, &["new".to_owned()], 77)
+        .unwrap();
+    assert_eq!(storage.downloaded_uidls(account).unwrap()["new"], 77);
+    assert_eq!(user_version_of(&backup_path(&path, 9)), 9);
+}
+
+#[test]
+fn adding_the_mailbox_size_keeps_stored_mailboxes_with_an_unknown_size() {
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| step.contains("status_size"))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    {
+        let connection = Connection::open(&path).unwrap();
+        for step in &MIGRATIONS[..step] {
+            connection.execute_batch(step).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO accounts (display_name, address) VALUES ('Ada', 'ada@example.com')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO mailboxes (account_id, remote, path, role, total, unread, uid_validity,
+                    status_uid_validity, status_uid_next, status_exists, status_unseen)
+                 VALUES (1, 'INBOX', '[\"INBOX\"]', 'inbox', 2, 1, 7, 7, 3, 2, 1)",
+                [],
+            )
+            .unwrap();
+        connection
+            .pragma_update(None, "user_version", i64::try_from(step).unwrap())
+            .unwrap();
+    }
+
+    let storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+
+    let inbox = storage.mailboxes(None).unwrap().remove(0);
+    let status = inbox.status.unwrap();
+    assert_eq!((status.exists, status.unseen), (2, 1));
+    assert_eq!(status.size, None);
+    assert_eq!(inbox.mailbox.size, None);
+}
+
+#[test]
+fn adding_the_focused_column_keeps_stored_messages_unclassified() {
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| step.contains("ADD COLUMN focused"))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    {
+        let connection = Connection::open(&path).unwrap();
+        for step in &MIGRATIONS[..step] {
+            connection.execute_batch(step).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO accounts (display_name, address) VALUES ('Ada', 'ada@example.com')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO mailboxes (account_id, remote, path, role, total, unread)
+                 VALUES (1, 'inbox-id', '[\"Inbox\"]', 'inbox', 1, 0)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO messages (mailbox_id, uid, subject, recipients, date,
+                    seen, flagged, answered, draft, size, remote_id)
+                 VALUES (1, 1, 'Quarterly report', '[]', 1000, 1, 0, 0, 0, 2048, 'AAMk-1')",
+                [],
+            )
+            .unwrap();
+        connection
+            .pragma_update(None, "user_version", i64::try_from(step).unwrap())
+            .unwrap();
+    }
+
+    let storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+
+    let mailbox = fluxmail_proto::MailboxId::new(1);
+    let refs = storage.newest_refs(mailbox, 10).unwrap();
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].remote_id.as_deref(), Some("AAMk-1"));
+    assert_eq!(refs[0].focused, None);
+    let summaries = storage
+        .summaries(&[fluxmail_proto::MessageId::new(1)])
+        .unwrap();
+    assert_eq!(summaries[0].subject, "Quarterly report");
+    assert_eq!(summaries[0].focused, None);
+}
+
+#[test]
+fn identities_from_before_html_signatures_read_with_a_plain_text_signature_only() {
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| step.contains("signature_html"))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    {
+        let connection = Connection::open(&path).unwrap();
+        for step in &MIGRATIONS[..step] {
+            connection.execute_batch(step).unwrap();
+        }
+        connection
+            .execute_batch(
+                "INSERT INTO accounts (id, display_name, address) VALUES (1, 'Ada', 'ada@example.com');
+                 INSERT INTO identities (id, account_id, name, address, signature, is_default)
+                    VALUES (1, 1, 'Ada', 'ada@example.com', '-- ' || char(10) || 'Ada', 1);",
+            )
+            .unwrap();
+        connection
+            .pragma_update(None, "user_version", i64::try_from(step).unwrap())
+            .unwrap();
+    }
+
+    let storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+    let account = storage.accounts().unwrap()[0].id;
+    let identities = storage.identities(Some(account)).unwrap();
+    assert_eq!(identities.len(), 1);
+    assert_eq!(identities[0].signature, "-- \nAda");
+    assert_eq!(identities[0].signature_html, None);
+    let version = i64::try_from(step).unwrap();
+    assert_eq!(user_version_of(&backup_path(&path, version)), version);
+}
+
+#[test]
+fn adding_object_ids_and_folder_rights_keeps_stored_mail_without_either() {
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| step.contains("ADD COLUMN email_id"))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    {
+        let connection = Connection::open(&path).unwrap();
+        for step in &MIGRATIONS[..step] {
+            connection.execute_batch(step).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO accounts (display_name, address) VALUES ('Ada', 'ada@example.com')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO mailboxes (account_id, remote, path, role, uid_validity)
+                 VALUES (1, 'INBOX', '[\"INBOX\"]', 'inbox', 7)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO messages (mailbox_id, uid, subject, recipients, date,
+                    seen, flagged, answered, draft, size, dirty)
+                 VALUES (1, 5, 'Report', '[]', 1000, 1, 0, 0, 0, 10, 0)",
+                [],
+            )
+            .unwrap();
+        connection
+            .pragma_update(None, "user_version", i64::try_from(step).unwrap())
+            .unwrap();
+    }
+
+    let storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+
+    let account = storage.accounts().unwrap()[0].id;
+    let inbox = storage.mailboxes(Some(account)).unwrap().remove(0);
+    assert!(!inbox.mailbox.shared);
+    assert_eq!(inbox.mailbox.rights, None);
+    let refs = storage.newest_refs(inbox.mailbox.id, 10).unwrap();
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].uid, 5);
+    assert_eq!(refs[0].email_id, None);
+    let version = i64::try_from(step).unwrap();
+    assert_eq!(user_version_of(&backup_path(&path, version)), version);
 }
 
 #[test]

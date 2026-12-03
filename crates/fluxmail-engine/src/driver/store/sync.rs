@@ -103,6 +103,9 @@ impl Round<'_, '_, '_> {
                 continue;
             };
             let id = stored.mailbox.id;
+            if stored.mailbox.color != folder.color {
+                changed |= storage.set_mailbox_color(id, folder.color.clone())?;
+            }
             let optimistic = queued.iter().any(|(_, op)| match op {
                 Op::Move { items, to, .. } => {
                     *to == id || items.iter().any(|item| item.mailbox == id)
@@ -336,6 +339,7 @@ pub(super) fn store_items(
     let mut hits = Vec::with_capacity(items.len());
     let mut statuses = Vec::new();
     let mut keywords = Vec::new();
+    let mut focus = Vec::new();
     let mut missing = Vec::new();
     for mut item in items {
         let Some(entry) = known.get(&item.id) else {
@@ -354,6 +358,9 @@ pub(super) fn store_items(
         if entry.keywords != item.keywords {
             keywords.push((entry.id, item.keywords));
         }
+        if item.focused.is_some() && entry.focused != item.focused {
+            focus.push((entry.id, item.focused));
+        }
     }
     let mut changed = BTreeSet::new();
     if !statuses.is_empty() {
@@ -371,6 +378,9 @@ pub(super) fn store_items(
                 .into_iter()
                 .map(|item| item.id),
         );
+    }
+    if !focus.is_empty() {
+        changed.extend(storage.set_focused(&focus)?.into_iter().map(|item| item.id));
     }
     let mut fresh = Vec::new();
     if !missing.is_empty() {
@@ -409,6 +419,7 @@ fn new_message(item: RemoteItem) -> NewMessage {
         keywords: item.keywords,
         has_attachments: item.has_attachments,
         preview: item.preview,
+        focused: item.focused,
         size: item.size,
         links: ThreadLinks {
             message_id: item.message_id,

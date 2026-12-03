@@ -28,16 +28,17 @@ mod threads;
 mod uids;
 mod worker;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use fluxmail_engine::{
-    Authority, AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, MailboxRecord,
-    MailboxStatus, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText,
-    NewKey, NewMessage, NewOutbox, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated,
-    Relocation, Storage, StorageError, StoredMailbox, StoredNetwork, ThreadLinks, Uid,
+    Authority, AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, MailboxAccess,
+    MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef,
+    MessageText, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase,
+    QueuedOp, Relocated, Relocation, Storage, StorageError, StoredMailbox, StoredNetwork,
+    ThreadLinks, Uid,
 };
 use fluxmail_proto::{
     Account, AccountId, CertificatePin, CryptoScheme, Failure, FailureKind, Identity,
@@ -263,6 +264,22 @@ impl Storage for SqliteStorage {
             .run(move |db| mailboxes::set_counts(db, id, total, unread))
     }
 
+    fn set_mailbox_color(
+        &mut self,
+        id: MailboxId,
+        color: Option<fluxmail_proto::MailboxColor>,
+    ) -> Result<bool, StorageError> {
+        let color = color.as_ref().map(convert::encode).transpose()?;
+        self.worker.run(move |db| {
+            db::exec(
+                db,
+                "UPDATE mailboxes SET color = ? WHERE id = ? AND color IS NOT ?",
+                vec![color.clone().into(), id.get().into(), color.into()],
+            )
+            .map(|changed| changed != 0)
+        })
+    }
+
     fn set_mailbox_status(
         &mut self,
         id: MailboxId,
@@ -305,6 +322,16 @@ impl Storage for SqliteStorage {
             .run(move |db| mailboxes::set_has_older(db, id, has_older))
     }
 
+    fn set_mailbox_access(
+        &mut self,
+        account: AccountId,
+        access: &[MailboxAccess],
+    ) -> Result<bool, StorageError> {
+        let access = access.to_vec();
+        self.worker
+            .run(move |db| mailboxes::set_access(db, account, &access))
+    }
+
     // Messages
 
     fn messages(
@@ -339,6 +366,16 @@ impl Storage for SqliteStorage {
         let remote_ids = remote_ids.to_vec();
         self.worker
             .run(move |db| messages::refs_by_remote(db, mailbox, &remote_ids))
+    }
+
+    fn refs_by_email_id(
+        &self,
+        account: AccountId,
+        email_ids: &[String],
+    ) -> Result<Vec<ObjectRef>, StorageError> {
+        let email_ids = email_ids.to_vec();
+        self.worker
+            .run(move |db| messages::refs_by_email_id(db, account, &email_ids))
     }
 
     fn lowest_uid(&self, mailbox: MailboxId) -> Result<Option<Uid>, StorageError> {
@@ -377,6 +414,33 @@ impl Storage for SqliteStorage {
         let changes = changes.to_vec();
         self.worker
             .run(move |db| messages::set_keywords(db, &changes, dirty))
+    }
+
+    fn set_snoozed(
+        &mut self,
+        ids: &[MessageId],
+        until: Option<i64>,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let ids = ids.to_vec();
+        self.worker
+            .run(move |db| messages::set_snoozed(db, &ids, until))
+    }
+
+    fn snoozed_until(&self, now: i64) -> Result<Vec<MessageId>, StorageError> {
+        self.worker.run(move |db| messages::snoozed_until(db, now))
+    }
+
+    fn next_snooze(&self) -> Result<Option<i64>, StorageError> {
+        self.worker.run(messages::next_snooze)
+    }
+
+    fn set_focused(
+        &mut self,
+        changes: &[(MessageId, Option<bool>)],
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let changes = changes.to_vec();
+        self.worker
+            .run(move |db| messages::set_focused(db, &changes))
     }
 
     fn clear_dirty(&mut self, sent: &[DirtyMessage]) -> Result<(), StorageError> {
@@ -542,7 +606,7 @@ impl Storage for SqliteStorage {
 
     // POP3
 
-    fn downloaded_uidls(&self, account: AccountId) -> Result<HashSet<String>, StorageError> {
+    fn downloaded_uidls(&self, account: AccountId) -> Result<HashMap<String, i64>, StorageError> {
         self.worker.run(move |db| pop::downloaded(db, account))
     }
 
@@ -550,9 +614,11 @@ impl Storage for SqliteStorage {
         &mut self,
         account: AccountId,
         uidls: &[String],
+        at: i64,
     ) -> Result<(), StorageError> {
         let uidls = uidls.to_vec();
-        self.worker.run(move |db| pop::mark(db, account, &uidls))
+        self.worker
+            .run(move |db| pop::mark(db, account, &uidls, at))
     }
 
     fn forget_downloaded(
@@ -562,6 +628,10 @@ impl Storage for SqliteStorage {
     ) -> Result<(), StorageError> {
         let uidls = uidls.to_vec();
         self.worker.run(move |db| pop::forget(db, account, &uidls))
+    }
+
+    fn remote_ids_outside_trash(&self, account: AccountId) -> Result<Vec<String>, StorageError> {
+        self.worker.run(move |db| pop::outside_trash(db, account))
     }
 
     // Pending operations
@@ -603,6 +673,22 @@ impl Storage for SqliteStorage {
 
     fn identities(&self, account: Option<AccountId>) -> Result<Vec<Identity>, StorageError> {
         self.worker.run(move |db| identities::list(db, account))
+    }
+
+    fn bind_server_identity(
+        &mut self,
+        id: IdentityId,
+        remote_id: &str,
+    ) -> Result<(), StorageError> {
+        let remote_id = remote_id.to_owned();
+        self.worker.run(move |db| {
+            db::exec(
+                db,
+                "UPDATE identities SET remote_id = ? WHERE id = ?",
+                vec![remote_id.into(), id.get().into()],
+            )
+            .map(|_| ())
+        })
     }
 
     fn identity(&self, id: IdentityId) -> Result<Option<Identity>, StorageError> {

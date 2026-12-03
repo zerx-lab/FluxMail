@@ -182,10 +182,10 @@ pub(crate) fn copy_messages(
                 txn,
                 "INSERT INTO messages (mailbox_id, uid, subject, sender, recipients, cc, date,
                      seen, flagged, answered, draft, forwarded, keywords, size, has_attachments,
-                     preview, thread, remote_id, pending, dirty)
+                     preview, focused, thread, remote_id, email_id, pending, dirty)
                  SELECT ?, ?, subject, sender, recipients, cc, date,
                      seen, flagged, answered, draft, forwarded, keywords, size, has_attachments,
-                     preview, thread, ?, ?, 0
+                     preview, focused, thread, ?, email_id, ?, 0
                  FROM messages WHERE id = ?
                  RETURNING id",
                 vec![

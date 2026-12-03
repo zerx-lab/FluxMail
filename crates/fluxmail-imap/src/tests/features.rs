@@ -1157,3 +1157,976 @@ mod utf8 {
         });
     }
 }
+
+mod revisions {
+    use super::*;
+
+    #[test]
+    fn enabling_imap4rev2_brings_what_it_folds_in_without_it_being_offered() {
+        let mut script = login_without_uidplus("IMAP4rev2");
+        script.push(expect(
+            "ENABLE IMAP4rev2",
+            "* ENABLED IMAP4rev2\r\n<TAG> OK Enabled\r\n",
+        ));
+        let server = FakeServer::start(Transport::Plain, GREETING, script);
+        let session = session_of(&server);
+        let features = session.features();
+        assert!(features.uid_move && features.uidplus && features.list_extended);
+        assert!(features.list_status && features.special_use && features.namespace);
+        assert!(features.esearch && features.idle && features.binary);
+        assert!(features.unselect && features.literal_minus && features.status_size);
+        // What rev2 leaves to extensions stays with them.
+        assert!(!features.condstore && !features.literal_plus && !features.quota);
+        drop(session);
+        server.finish();
+    }
+
+    #[test]
+    fn a_server_that_keeps_rev1_has_only_what_it_offers() {
+        let mut script = login_without_uidplus("IMAP4rev2 UNSELECT");
+        script.push(expect("ENABLE IMAP4rev2", "<TAG> NO Not now\r\n"));
+        let server = FakeServer::start(Transport::Plain, GREETING, script);
+        let session = session_of(&server);
+        let features = session.features();
+        assert!(features.unselect);
+        assert!(!features.literal_minus && !features.status_size && !features.uid_move);
+        drop(session);
+        server.finish();
+    }
+}
+
+mod literals {
+    use super::*;
+
+    #[test]
+    fn literal_minus_sends_a_small_literal_without_waiting() {
+        let steps = vec![
+            expect("APPEND \"Sent\" {5+}", ""),
+            expect("Hello", "<TAG> OK [APPENDUID 42 109] Appended\r\n"),
+        ];
+        after_login_with("LITERAL-", steps, |session| {
+            assert!(session.features().literal_minus);
+            let stored = session
+                .append("Sent", b"Hello", MessageFlags::default(), &[], None)
+                .unwrap();
+            assert_eq!(stored, Some((42, 109)));
+        });
+    }
+
+    #[test]
+    fn literal_minus_waits_for_the_go_ahead_of_a_literal_over_4096_bytes() {
+        let big = "x".repeat(4097);
+        let steps = vec![
+            expect("APPEND \"Sent\" {4097}", "+ go\r\n"),
+            expect(&big, "<TAG> OK [APPENDUID 42 110] Appended\r\n"),
+        ];
+        after_login_with("LITERAL-", steps, |session| {
+            let stored = session
+                .append("Sent", big.as_bytes(), MessageFlags::default(), &[], None)
+                .unwrap();
+            assert_eq!(stored, Some((42, 110)));
+        });
+    }
+
+    #[test]
+    fn literal_minus_sends_a_literal_of_4096_bytes_without_waiting() {
+        let edge = "y".repeat(4096);
+        let steps = vec![
+            expect("APPEND \"Sent\" {4096+}", ""),
+            expect(&edge, "<TAG> OK Appended\r\n"),
+        ];
+        after_login_with("LITERAL-", steps, |session| {
+            session
+                .append("Sent", edge.as_bytes(), MessageFlags::default(), &[], None)
+                .unwrap();
+        });
+    }
+}
+
+mod unselecting {
+    use super::*;
+
+    #[test]
+    fn the_selected_mailbox_is_unselected_before_it_is_deleted() {
+        let mut steps = select_inbox(4);
+        steps.extend([
+            expect("UNSELECT", "<TAG> OK Unselected\r\n"),
+            expect("DELETE \"INBOX\"", "<TAG> OK Done\r\n"),
+        ]);
+        after_login_with("UNSELECT", steps, |session| {
+            session.select("INBOX").unwrap();
+            session.delete("INBOX").unwrap();
+        });
+    }
+
+    #[test]
+    fn the_selected_mailbox_is_unselected_before_it_is_renamed() {
+        let mut steps = select_inbox(4);
+        steps.extend([
+            expect("UNSELECT", "<TAG> OK Unselected\r\n"),
+            expect("RENAME \"INBOX\" \"Old\"", "<TAG> OK Done\r\n"),
+        ]);
+        after_login_with("UNSELECT", steps, |session| {
+            session.select("INBOX").unwrap();
+            assert_eq!(session.rename("INBOX", "Old").unwrap(), "Old");
+        });
+    }
+
+    #[test]
+    fn another_mailbox_is_deleted_without_leaving_the_selection() {
+        let mut steps = select_inbox(4);
+        steps.push(expect("DELETE \"Archive\"", "<TAG> OK Done\r\n"));
+        after_login_with("UNSELECT", steps, |session| {
+            session.select("INBOX").unwrap();
+            session.delete("Archive").unwrap();
+        });
+    }
+
+    #[test]
+    fn without_unselect_the_mailbox_is_deleted_as_it_is() {
+        let mut steps = select_inbox(4);
+        steps.push(expect("DELETE \"INBOX\"", "<TAG> OK Done\r\n"));
+        let seen = after_login(steps, |session| {
+            session.select("INBOX").unwrap();
+            session.delete("INBOX").unwrap();
+        });
+        assert!(seen.iter().all(|command| command != "UNSELECT"));
+    }
+}
+
+mod sizes {
+    use super::*;
+
+    #[test]
+    fn status_asks_for_the_size_when_the_server_offers_it() {
+        let steps = vec![expect(
+            "STATUS \"INBOX\" (MESSAGES UIDNEXT UIDVALIDITY UNSEEN SIZE)",
+            "* STATUS INBOX (MESSAGES 4 UIDNEXT 105 UIDVALIDITY 3857529045 UNSEEN 2 SIZE 90210)\r\n\
+<TAG> OK Status completed\r\n",
+        )];
+        after_login_with("STATUS=SIZE", steps, |session| {
+            assert_eq!(
+                session.status("INBOX").unwrap(),
+                MailboxStatus {
+                    size: Some(90_210),
+                    ..status(3_857_529_045, Some(105), 4, 2, None)
+                }
+            );
+        });
+    }
+
+    #[test]
+    fn without_the_extension_status_reports_no_size() {
+        let steps = vec![expect(
+            "STATUS \"INBOX\" (MESSAGES UIDNEXT UIDVALIDITY UNSEEN)",
+            "* STATUS INBOX (MESSAGES 4 UIDNEXT 105 UIDVALIDITY 3857529045 UNSEEN 2)\r\n\
+<TAG> OK Status completed\r\n",
+        )];
+        after_login(steps, |session| {
+            assert_eq!(session.status("INBOX").unwrap().size, None);
+        });
+    }
+}
+
+mod append_limits {
+    use super::*;
+
+    #[test]
+    fn a_message_over_the_limit_is_refused_before_any_of_it_is_sent() {
+        let seen = after_login_with("APPENDLIMIT=4", Vec::new(), |session| {
+            assert_eq!(session.features().max_upload, Some(4));
+            assert_eq!(session.append_limit("Sent").unwrap(), Some(4));
+            let error = session
+                .append("Sent", b"Hello", MessageFlags::default(), &[], None)
+                .unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Protocol);
+            assert!(error.message.contains("5 bytes"));
+        });
+        assert_eq!(seen.len(), 4, "nothing but the login went out");
+    }
+
+    #[test]
+    fn a_message_within_the_limit_is_sent() {
+        let steps = vec![
+            expect("APPEND \"Sent\" {5}", "+ go\r\n"),
+            expect("Hello", "<TAG> OK [APPENDUID 42 111] Appended\r\n"),
+        ];
+        after_login_with("APPENDLIMIT=5", steps, |session| {
+            let stored = session
+                .append("Sent", b"Hello", MessageFlags::default(), &[], None)
+                .unwrap();
+            assert_eq!(stored, Some((42, 111)));
+        });
+    }
+
+    #[test]
+    fn a_server_without_a_limit_states_none() {
+        after_login(Vec::new(), |session| {
+            assert_eq!(session.features().max_upload, None);
+            assert_eq!(session.append_limit("Sent").unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn a_limit_stated_per_mailbox_is_asked_once_for_each() {
+        let steps = vec![
+            expect(
+                "STATUS \"Sent\" (APPENDLIMIT)",
+                "* STATUS Sent (APPENDLIMIT 4)\r\n<TAG> OK Status completed\r\n",
+            ),
+            expect(
+                "STATUS \"Drafts\" (APPENDLIMIT)",
+                "* STATUS Drafts (APPENDLIMIT 100)\r\n<TAG> OK Status completed\r\n",
+            ),
+            expect("APPEND \"Drafts\" {5}", "+ go\r\n"),
+            expect("Hello", "<TAG> OK [APPENDUID 42 112] Appended\r\n"),
+        ];
+        after_login_with("APPENDLIMIT", steps, |session| {
+            assert_eq!(session.features().max_upload, None);
+            assert_eq!(session.append_limit("Sent").unwrap(), Some(4));
+            // The second ask and the check of the append use what was said.
+            let error = session
+                .append("Sent", b"Hello", MessageFlags::default(), &[], None)
+                .unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Protocol);
+            assert_eq!(session.append_limit("Drafts").unwrap(), Some(100));
+            session
+                .append("Drafts", b"Hello", MessageFlags::default(), &[], None)
+                .unwrap();
+        });
+    }
+}
+
+mod appending_together {
+    use fluxmail_engine::AppendMessage;
+
+    use super::*;
+
+    fn message<'a>(raw: &'a [u8], flags: MessageFlags) -> AppendMessage<'a> {
+        AppendMessage {
+            raw,
+            flags,
+            keywords: &[],
+            internal_date: None,
+        }
+    }
+
+    #[test]
+    fn multiappend_sends_every_message_in_one_command() {
+        let steps = vec![
+            expect("APPEND \"Sent\" (\\Seen) {5}", "+ go\r\n"),
+            expect("Hello {5}", "+ go\r\n"),
+            expect("World", "<TAG> OK [APPENDUID 42 300:301] Appended\r\n"),
+        ];
+        after_login_with("MULTIAPPEND", steps, |session| {
+            let seen = MessageFlags {
+                seen: true,
+                ..MessageFlags::default()
+            };
+            let appended = session
+                .append_many(
+                    "Sent",
+                    &[
+                        message(b"Hello", seen),
+                        message(b"World", MessageFlags::default()),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(appended.stored, [Some((42, 300)), Some((42, 301))]);
+            assert!(appended.failure.is_none());
+        });
+    }
+
+    #[test]
+    fn multiappend_stores_all_or_none() {
+        let steps = vec![
+            expect("APPEND \"Sent\" {5}", "+ go\r\n"),
+            expect("Hello {5}", "+ go\r\n"),
+            expect("World", "<TAG> NO [OVERQUOTA] Over quota\r\n"),
+        ];
+        after_login_with("MULTIAPPEND", steps, |session| {
+            let appended = session
+                .append_many(
+                    "Sent",
+                    &[
+                        message(b"Hello", MessageFlags::default()),
+                        message(b"World", MessageFlags::default()),
+                    ],
+                )
+                .unwrap();
+            assert!(appended.stored.is_empty());
+            assert_eq!(appended.failure.unwrap().kind, RemoteErrorKind::Protocol);
+        });
+    }
+
+    #[test]
+    fn without_multiappend_the_messages_go_one_after_the_other() {
+        let steps = vec![
+            expect("APPEND \"Sent\" {5}", "+ go\r\n"),
+            expect("Hello", "<TAG> OK [APPENDUID 42 300] Appended\r\n"),
+            expect("APPEND \"Sent\" {5}", "+ go\r\n"),
+            expect("World", "<TAG> OK [APPENDUID 42 301] Appended\r\n"),
+        ];
+        after_login(steps, |session| {
+            let appended = session
+                .append_many(
+                    "Sent",
+                    &[
+                        message(b"Hello", MessageFlags::default()),
+                        message(b"World", MessageFlags::default()),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(appended.stored, [Some((42, 300)), Some((42, 301))]);
+            assert!(appended.failure.is_none());
+        });
+    }
+
+    #[test]
+    fn without_multiappend_a_refusal_keeps_what_came_before_it() {
+        let steps = vec![
+            expect("APPEND \"Sent\" {5}", "+ go\r\n"),
+            expect("Hello", "<TAG> OK [APPENDUID 42 300] Appended\r\n"),
+            expect("APPEND \"Sent\" {5}", "<TAG> NO [OVERQUOTA] Over quota\r\n"),
+        ];
+        after_login(steps, |session| {
+            let appended = session
+                .append_many(
+                    "Sent",
+                    &[
+                        message(b"Hello", MessageFlags::default()),
+                        message(b"World", MessageFlags::default()),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(appended.stored, [Some((42, 300))]);
+            assert_eq!(appended.failure.unwrap().kind, RemoteErrorKind::Protocol);
+        });
+    }
+
+    #[test]
+    fn a_message_over_the_limit_refuses_the_whole_command_unsent() {
+        let seen = after_login_with("MULTIAPPEND APPENDLIMIT=5", Vec::new(), |session| {
+            let appended = session
+                .append_many(
+                    "Sent",
+                    &[
+                        message(b"Hello", MessageFlags::default()),
+                        message(b"Too long", MessageFlags::default()),
+                    ],
+                )
+                .unwrap();
+            assert!(appended.stored.is_empty());
+            assert_eq!(appended.failure.unwrap().kind, RemoteErrorKind::Protocol);
+        });
+        assert_eq!(seen.len(), 4, "nothing but the login went out");
+    }
+
+    #[test]
+    fn replace_swaps_a_message_of_the_selected_mailbox_in_one_command() {
+        let mut steps = select_inbox(4);
+        steps.extend([
+            expect("UID REPLACE 101 \"Drafts\" (\\Draft) {5}", "+ go\r\n"),
+            expect(
+                "Hello",
+                "* 1 EXPUNGE\r\n<TAG> OK [APPENDUID 42 108] Replace completed\r\n",
+            ),
+        ]);
+        after_login_with("REPLACE", steps, |session| {
+            session.select("INBOX").unwrap();
+            let draft = MessageFlags {
+                draft: true,
+                ..MessageFlags::default()
+            };
+            let stored = session
+                .replace(101, "Drafts", &message(b"Hello", draft))
+                .unwrap();
+            assert_eq!(stored, Some((42, 108)));
+        });
+    }
+
+    #[test]
+    fn replace_is_unsupported_without_the_extension() {
+        let seen = after_login(Vec::new(), |session| {
+            let error = session
+                .replace(101, "Drafts", &message(b"Hello", MessageFlags::default()))
+                .unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+        });
+        assert_eq!(seen.len(), 4, "nothing but the login went out");
+    }
+}
+
+mod previews {
+    use super::*;
+
+    fn with_preview(envelope: String, preview: &str) -> String {
+        format!(
+            "{} PREVIEW {preview})\r\n",
+            envelope.trim_end_matches(")\r\n")
+        )
+    }
+
+    #[test]
+    fn the_server_preview_is_fetched_with_the_envelope() {
+        let query = format!("{} PREVIEW (LAZY))", ENVELOPE_QUERY.trim_end_matches(')'));
+        let mut steps = select_inbox(4);
+        steps.push(expect(
+            &format!("FETCH 3:* {query}"),
+            &format!(
+                "{}{}<TAG> OK Fetch completed\r\n",
+                with_preview(envelope_104(), "\"Hello there\""),
+                with_preview(envelope_103(), "NIL"),
+            ),
+        ));
+        after_login_with("PREVIEW", steps, |session| {
+            session.select("INBOX").unwrap();
+            let messages = session.fetch_newest(2).unwrap();
+            assert_eq!(messages[0].uid, 103);
+            assert_eq!(messages[0].preview, None);
+            assert_eq!(messages[1].uid, 104);
+            assert_eq!(messages[1].preview.as_deref(), Some("Hello there"));
+        });
+    }
+
+    #[test]
+    fn without_the_extension_no_preview_is_asked_for() {
+        let mut steps = select_inbox(4);
+        steps.push(expect(
+            &format!("FETCH 3:* {ENVELOPE_QUERY}"),
+            &format!(
+                "{}{}<TAG> OK Fetch completed\r\n",
+                envelope_104(),
+                envelope_103()
+            ),
+        ));
+        after_login(steps, |session| {
+            session.select("INBOX").unwrap();
+            let messages = session.fetch_newest(2).unwrap();
+            assert!(messages.iter().all(|message| message.preview.is_none()));
+        });
+    }
+}
+
+mod quotas {
+    use super::*;
+
+    #[test]
+    fn every_resource_of_every_root_of_the_mailbox_is_reported() {
+        let steps = vec![
+            expect(
+                "GETQUOTAROOT \"INBOX\"",
+                "* QUOTAROOT INBOX \"\" \"user\"\r\n\
+* QUOTA \"\" (STORAGE 10 512 MESSAGE 3 100 X-OTHER 1 2)\r\n\
+<TAG> OK Getquotaroot completed\r\n",
+            ),
+            // `user` was named without being reported.
+            expect(
+                "GETQUOTA \"user\"",
+                "* QUOTA \"user\" (MAILBOX 2 10 ANNOTATION-STORAGE 4 8)\r\n\
+<TAG> OK Getquota completed\r\n",
+            ),
+        ];
+        after_login_with("QUOTA", steps, |session| {
+            let quotas: Vec<_> = session
+                .quota("INBOX")
+                .unwrap()
+                .into_iter()
+                .map(|quota| (quota.root, quota.resource, quota.used, quota.limit))
+                .collect();
+            assert_eq!(
+                quotas,
+                [
+                    (String::new(), QuotaResource::Storage, 10 * 1024, 512 * 1024),
+                    (String::new(), QuotaResource::Messages, 3, 100),
+                    ("user".to_owned(), QuotaResource::Mailboxes, 2, 10),
+                    (
+                        "user".to_owned(),
+                        QuotaResource::AnnotationStorage,
+                        4 * 1024,
+                        8 * 1024
+                    ),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn the_account_quota_is_asked_for_when_the_mailbox_roots_lack_it() {
+        let steps = vec![
+            expect(
+                "GETQUOTAROOT \"INBOX\"",
+                "* QUOTAROOT INBOX \"user\"\r\n* QUOTA \"user\" (STORAGE 1 2)\r\n\
+<TAG> OK Getquotaroot completed\r\n",
+            ),
+            expect(
+                "GETQUOTA \"\"",
+                "* QUOTA \"\" (MESSAGE 5 50)\r\n<TAG> OK Getquota completed\r\n",
+            ),
+        ];
+        after_login_with("QUOTA", steps, |session| {
+            let quotas = session.quota("INBOX").unwrap();
+            assert_eq!(quotas.len(), 2);
+            assert_eq!(quotas[0].root, "user");
+            assert_eq!(quotas[1].root, "");
+            assert_eq!(quotas[1].resource, QuotaResource::Messages);
+            assert_eq!((quotas[1].used, quotas[1].limit), (5, 50));
+        });
+    }
+
+    #[test]
+    fn a_root_the_server_refuses_to_report_is_left_out() {
+        let steps = vec![
+            expect(
+                "GETQUOTAROOT \"INBOX\"",
+                "* QUOTAROOT INBOX \"\" \"user\"\r\n* QUOTA \"\" (STORAGE 10 512)\r\n\
+<TAG> OK Getquotaroot completed\r\n",
+            ),
+            expect("GETQUOTA \"user\"", "<TAG> NO Permission denied\r\n"),
+        ];
+        after_login_with("QUOTA", steps, |session| {
+            assert_eq!(session.quota("INBOX").unwrap().len(), 1);
+        });
+    }
+}
+
+mod object_ids {
+    use super::*;
+
+    /// `envelope` with the object ids OBJECTID adds to a `FETCH` answer.
+    fn with_ids(envelope: String, email: &str, thread: &str) -> String {
+        envelope.replacen(
+            " BODY[",
+            &format!(" EMAILID ({email}) THREADID {thread} BODY["),
+            1,
+        )
+    }
+
+    /// `ENVELOPE_QUERY` with the object ids a server with OBJECTID is asked.
+    fn query_with_ids() -> String {
+        let query = ENVELOPE_QUERY.strip_suffix(')').unwrap();
+        format!("{query} EMAILID THREADID)")
+    }
+
+    #[test]
+    fn a_server_with_objectid_is_asked_for_and_gives_the_email_and_thread_ids() {
+        let steps = vec![expect(
+            &format!("UID FETCH 41:42 {}", query_with_ids()),
+            &format!(
+                "{}{}<TAG> OK Fetch completed\r\n",
+                with_ids(
+                    envelope(4, 41, "", "06-Feb-2024 21:52:25 +0100", 20, HEADER_104),
+                    "M41",
+                    "NIL"
+                ),
+                with_ids(
+                    envelope(5, 42, "", "07-Feb-2024 21:52:25 +0100", 30, HEADER_104),
+                    "M42",
+                    "(T9)"
+                ),
+            ),
+        )];
+        after_login_with("OBJECTID", steps, |session| {
+            assert!(session.features().objectid);
+            let found = session.fetch_uids(&[41, 42]).unwrap();
+            assert_eq!(found.len(), 2);
+            assert_eq!(found[0].email_id.as_deref(), Some("M41"));
+            // `THREADID NIL`: the server cannot say.
+            assert_eq!(found[0].thread_id, None);
+            assert_eq!(found[1].email_id.as_deref(), Some("M42"));
+            assert_eq!(found[1].thread_id.as_deref(), Some("T9"));
+        });
+    }
+
+    #[test]
+    fn a_server_without_objectid_is_not_asked_and_messages_carry_no_ids() {
+        let steps = vec![expect(
+            &format!("UID FETCH 42 {ENVELOPE_QUERY}"),
+            &format!(
+                "{}<TAG> OK Fetch completed\r\n",
+                envelope(5, 42, "", "07-Feb-2024 21:52:25 +0100", 30, HEADER_104),
+            ),
+        )];
+        after_login(steps, |session| {
+            assert!(!session.features().objectid);
+            let found = session.fetch_uids(&[42]).unwrap();
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].email_id, None);
+            assert_eq!(found[0].thread_id, None);
+        });
+    }
+}
+
+mod part_ranges {
+    use super::*;
+
+    fn fetched(section: &str, window: u32, data: &str) -> String {
+        format!(
+            "* 1 FETCH (UID 104 BINARY[{section}]<{window}> {})\r\n<TAG> OK Fetch completed\r\n",
+            literal(data)
+        )
+    }
+
+    #[test]
+    fn binary_cuts_and_decodes_on_the_server() {
+        let steps = vec![expect(
+            "UID FETCH 104 (BINARY.PEEK[2]<6.5>)",
+            &fetched("2", 6, "world"),
+        )];
+        after_login_with("BINARY", steps, |session| {
+            let pdf = part("2", "application/pdf", PartEncoding::Base64);
+            assert_eq!(
+                session.fetch_section_range(104, &pdf, 6, 5).unwrap(),
+                Some(b"world".to_vec())
+            );
+        });
+    }
+
+    #[test]
+    fn a_part_in_no_encoding_is_cut_by_body_peek_even_with_binary() {
+        let steps = vec![expect(
+            "UID FETCH 104 (BODY.PEEK[1]<2.3>)",
+            &format!(
+                "* 1 FETCH (UID 104 BODY[1]<2> {})\r\n<TAG> OK Fetch completed\r\n",
+                literal("llo")
+            ),
+        )];
+        after_login_with("BINARY", steps, |session| {
+            let text = part("1", "text/plain", PartEncoding::SevenBit);
+            assert_eq!(
+                session.fetch_section_range(104, &text, 2, 3).unwrap(),
+                Some(b"llo".to_vec())
+            );
+        });
+    }
+
+    #[test]
+    fn without_binary_an_encoded_part_is_read_whole_decoded_and_cut_here() {
+        let steps = vec![expect(
+            "UID FETCH 104 (BODY.PEEK[2])",
+            &format!(
+                "* 1 FETCH (UID 104 BODY[2] {})\r\n<TAG> OK Fetch completed\r\n",
+                literal("aGVsbG8gd29ybGQ=")
+            ),
+        )];
+        after_login(steps, |session| {
+            let pdf = part("2", "application/pdf", PartEncoding::Base64);
+            assert_eq!(
+                session.fetch_section_range(104, &pdf, 6, 5).unwrap(),
+                Some(b"world".to_vec())
+            );
+        });
+    }
+
+    #[test]
+    fn a_part_the_server_cannot_decode_is_read_whole_and_cut_here() {
+        let steps = vec![
+            expect(
+                "UID FETCH 104 (BINARY.PEEK[2]<6.5>)",
+                "<TAG> NO [UNKNOWN-CTE] Cannot decode\r\n",
+            ),
+            expect(
+                "UID FETCH 104 (BODY.PEEK[2])",
+                &format!(
+                    "* 1 FETCH (UID 104 BODY[2] {})\r\n<TAG> OK Fetch completed\r\n",
+                    literal("aGVsbG8gd29ybGQ=")
+                ),
+            ),
+        ];
+        after_login_with("BINARY", steps, |session| {
+            let pdf = part("2", "application/pdf", PartEncoding::Base64);
+            assert_eq!(
+                session.fetch_section_range(104, &pdf, 6, 5).unwrap(),
+                Some(b"world".to_vec())
+            );
+        });
+    }
+
+    #[test]
+    fn a_range_past_the_end_is_empty_and_a_missing_message_has_none() {
+        let steps = vec![
+            expect(
+                "UID FETCH 104 (BINARY.PEEK[2]<500.5>)",
+                &fetched("2", 500, ""),
+            ),
+            expect(
+                "UID FETCH 999 (BINARY.PEEK[2]<0.5>)",
+                "<TAG> OK Fetch completed\r\n",
+            ),
+        ];
+        after_login_with("BINARY", steps, |session| {
+            let pdf = part("2", "application/pdf", PartEncoding::Base64);
+            assert_eq!(
+                session.fetch_section_range(104, &pdf, 500, 5).unwrap(),
+                Some(Vec::new())
+            );
+            assert_eq!(session.fetch_section_range(999, &pdf, 0, 5).unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn an_empty_range_asks_nothing() {
+        after_login_with("BINARY", Vec::new(), |session| {
+            let pdf = part("2", "application/pdf", PartEncoding::Base64);
+            assert_eq!(
+                session.fetch_section_range(104, &pdf, 0, 0).unwrap(),
+                Some(Vec::new())
+            );
+        });
+    }
+}
+
+mod newest_hits {
+    use fluxmail_proto::SearchCriteria;
+
+    use super::*;
+
+    fn unread() -> SearchCriteria {
+        SearchCriteria {
+            unread: Some(true),
+            ..SearchCriteria::default()
+        }
+    }
+
+    #[test]
+    fn partial_esearch_returns_only_the_newest_window() {
+        let steps = vec![expect(
+            "UID SEARCH RETURN (COUNT PARTIAL -1:-2) UNSEEN",
+            "* ESEARCH (TAG \"x\") UID COUNT 5 PARTIAL (-1:-2 104:105)\r\n\
+<TAG> OK Search completed\r\n",
+        )];
+        after_login_with("ESEARCH PARTIAL SORT", steps, |session| {
+            assert_eq!(session.search_newest(&unread(), 2).unwrap(), [104, 105]);
+        });
+    }
+
+    #[test]
+    fn a_partial_window_with_no_hits_is_empty() {
+        let steps = vec![expect(
+            "UID SEARCH RETURN (COUNT PARTIAL -1:-2) UNSEEN",
+            "* ESEARCH (TAG \"x\") UID COUNT 0 PARTIAL (-1:-2 NIL)\r\n<TAG> OK Search completed\r\n",
+        )];
+        after_login_with("ESEARCH PARTIAL", steps, |session| {
+            assert!(session.search_newest(&unread(), 2).unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn sort_by_date_keeps_the_newest_and_hands_them_back_ascending() {
+        let steps = vec![expect(
+            "UID SORT (REVERSE DATE) UTF-8 UNSEEN",
+            "* SORT 9 4 7 2\r\n<TAG> OK Sort completed\r\n",
+        )];
+        // ESEARCH without PARTIAL cannot cut: SORT does.
+        after_login_with("ESEARCH SORT", steps, |session| {
+            assert_eq!(session.search_newest(&unread(), 3).unwrap(), [4, 7, 9]);
+        });
+    }
+
+    #[test]
+    fn a_server_with_neither_cuts_a_full_search_here() {
+        let steps = vec![expect(
+            "UID SEARCH UNSEEN",
+            "* SEARCH 2 4 9 10\r\n<TAG> OK Search completed\r\n",
+        )];
+        after_login(steps, |session| {
+            assert_eq!(session.search_newest(&unread(), 2).unwrap(), [9, 10]);
+            assert!(session.search_newest(&unread(), 0).unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn a_filter_the_server_cannot_apply_runs_before_the_cut() {
+        let with = |uid: u32| {
+            format!(
+                "* {uid} FETCH (UID {uid} BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 10 1)\
+(\"APPLICATION\" \"PDF\" (\"NAME\" \"a.pdf\") NIL NIL \"BASE64\" 20 NIL \
+(\"ATTACHMENT\" (\"FILENAME\" \"a.pdf\")) NIL) \"MIXED\"))\r\n"
+            )
+        };
+        let steps = vec![
+            expect(
+                "UID SEARCH RETURN (ALL) ALL",
+                "* ESEARCH (TAG \"x\") UID ALL 5:6\r\n<TAG> OK Search completed\r\n",
+            ),
+            expect(
+                "UID FETCH 5:6 BODYSTRUCTURE",
+                &format!("{}{}<TAG> OK Fetch completed\r\n", with(5), with(6)),
+            ),
+        ];
+        after_login_with("ESEARCH PARTIAL SORT", steps, |session| {
+            let criteria = SearchCriteria {
+                has_attachments: Some(true),
+                ..SearchCriteria::default()
+            };
+            assert_eq!(session.search_newest(&criteria, 1).unwrap(), [6]);
+        });
+    }
+
+    fn envelopes() -> String {
+        format!(
+            "{}{}<TAG> OK Fetch completed\r\n",
+            envelope(8, 105, "", "08-Feb-2024 21:52:25 +0100", 40, HEADER_104),
+            envelope(7, 104, "", "07-Feb-2024 21:52:25 +0100", 30, HEADER_104),
+        )
+    }
+
+    #[test]
+    fn searchres_chains_the_search_into_the_fetch_without_a_uid_list() {
+        let steps = vec![
+            expect(
+                "UID SEARCH RETURN (SAVE PARTIAL -1:-2) UNSEEN",
+                "* ESEARCH (TAG \"x\") UID PARTIAL (-1:-2 104:105)\r\n<TAG> OK Search completed\r\n",
+            ),
+            expect(&format!("UID FETCH $ {ENVELOPE_QUERY}"), &envelopes()),
+        ];
+        after_login_with("ESEARCH PARTIAL SEARCHRES", steps, |session| {
+            let found = session.search_fetch(&unread(), 2).unwrap().unwrap();
+            let uids: Vec<u32> = found.iter().map(|message| message.uid).collect();
+            assert_eq!(uids, [104, 105]);
+            assert!(
+                session
+                    .search_fetch(&unread(), 0)
+                    .unwrap()
+                    .unwrap()
+                    .is_empty()
+            );
+        });
+    }
+
+    #[test]
+    fn without_searchres_partial_or_esearch_nothing_is_chained() {
+        for extensions in [
+            "",
+            "ESEARCH PARTIAL",
+            "ESEARCH SEARCHRES",
+            "PARTIAL SEARCHRES",
+        ] {
+            after_login_with(extensions, Vec::new(), |session| {
+                assert!(session.search_fetch(&unread(), 2).unwrap().is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn a_filter_the_server_cannot_apply_is_not_chained() {
+        after_login_with("ESEARCH PARTIAL SEARCHRES", Vec::new(), |session| {
+            let criteria = SearchCriteria {
+                has_attachments: Some(false),
+                ..SearchCriteria::default()
+            };
+            assert!(session.search_fetch(&criteria, 2).unwrap().is_none());
+        });
+    }
+}
+
+mod shared_mailboxes {
+    use fluxmail_proto::MailboxRights;
+
+    use super::*;
+
+    const LISTING: &str = "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
+* LIST (\\Noselect \\HasChildren) \"/\" \"Other Users\"\r\n\
+* LIST (\\HasNoChildren) \"/\" \"Other Users/bob\"\r\n\
+* LIST (\\HasNoChildren) \"/\" \"Shared/Team\"\r\n\
+<TAG> OK List completed\r\n";
+    const NAMESPACES: &str = "* NAMESPACE ((\"\" \"/\")) ((\"Other Users/\" \"/\")) \
+((\"Shared/\" \"/\"))\r\n<TAG> OK Namespace completed\r\n";
+
+    fn listing() -> Vec<Step> {
+        vec![
+            expect("LIST \"\" \"*\"", LISTING),
+            expect("LSUB \"\" \"*\"", "<TAG> OK Lsub completed\r\n"),
+            expect("NAMESPACE", NAMESPACES),
+        ]
+    }
+
+    fn named<'a>(mailboxes: &'a [RemoteMailbox], remote: &str) -> &'a RemoteMailbox {
+        mailboxes
+            .iter()
+            .find(|mailbox| mailbox.remote == remote)
+            .unwrap()
+    }
+
+    #[test]
+    fn other_users_and_shared_mailboxes_are_marked_with_their_rights() {
+        let mut steps = listing();
+        steps.push(expect(
+            "MYRIGHTS \"Other Users/bob\"",
+            "* MYRIGHTS \"Other Users/bob\" lr\r\n<TAG> OK Myrights completed\r\n",
+        ));
+        steps.push(expect(
+            "MYRIGHTS \"Shared/Team\"",
+            "* MYRIGHTS \"Shared/Team\" lrswipkxtea\r\n<TAG> OK Myrights completed\r\n",
+        ));
+        after_login_with("NAMESPACE ACL", steps, |session| {
+            let mailboxes = session.list().unwrap();
+
+            let inbox = named(&mailboxes, "INBOX");
+            assert!(!inbox.shared);
+            assert_eq!(inbox.rights, None);
+
+            // The folder that only holds the namespace is not asked about.
+            let container = named(&mailboxes, "Other Users");
+            assert!(container.shared);
+            assert_eq!(container.rights, None);
+
+            let bob = named(&mailboxes, "Other Users/bob");
+            assert!(bob.shared);
+            assert_eq!(
+                bob.rights,
+                Some(MailboxRights {
+                    read: true,
+                    ..MailboxRights::default()
+                })
+            );
+            let team = named(&mailboxes, "Shared/Team");
+            assert!(team.shared);
+            assert_eq!(team.rights, Some(MailboxRights::ALL));
+        });
+    }
+
+    #[test]
+    fn without_acl_the_mailboxes_are_marked_and_no_right_is_known() {
+        let seen = after_login_with("NAMESPACE", listing(), |session| {
+            let mailboxes = session.list().unwrap();
+            let bob = named(&mailboxes, "Other Users/bob");
+            assert!(bob.shared);
+            assert_eq!(bob.rights, None);
+        });
+        assert!(!seen.iter().any(|command| command.contains("MYRIGHTS")));
+    }
+
+    #[test]
+    fn a_server_that_refuses_myrights_leaves_the_rights_unknown() {
+        let mut steps = listing();
+        steps.push(expect(
+            "MYRIGHTS \"Other Users/bob\"",
+            "<TAG> NO Permission denied\r\n",
+        ));
+        steps.push(expect(
+            "MYRIGHTS \"Shared/Team\"",
+            "* MYRIGHTS \"Shared/Team\" lr\r\n<TAG> OK Myrights completed\r\n",
+        ));
+        after_login_with("NAMESPACE ACL", steps, |session| {
+            let mailboxes = session.list().unwrap();
+            let bob = named(&mailboxes, "Other Users/bob");
+            assert!(bob.shared);
+            assert_eq!(bob.rights, None);
+            assert!(named(&mailboxes, "Shared/Team").rights.is_some());
+        });
+    }
+
+    #[test]
+    fn without_namespace_nothing_is_shared() {
+        let steps = vec![
+            expect("LIST \"\" \"*\"", LISTING),
+            expect("LSUB \"\" \"*\"", "<TAG> OK Lsub completed\r\n"),
+        ];
+        after_login_with("ACL", steps, |session| {
+            let mailboxes = session.list().unwrap();
+            assert!(mailboxes.iter().all(|mailbox| !mailbox.shared));
+            assert!(mailboxes.iter().all(|mailbox| mailbox.rights.is_none()));
+        });
+    }
+}

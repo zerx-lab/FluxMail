@@ -39,15 +39,6 @@ fn page_size(limit: u32) -> u32 {
     limit.clamp(25, ITEM_PAGE)
 }
 
-/// Whether Graph says it no longer knows the state a delta link carries.
-fn expired(reply: &Reply) -> bool {
-    reply.status == 410
-        || (matches!(reply.status, 400 | 404)
-            && reply
-                .error_code()
-                .is_some_and(|code| code.contains("syncstate") || code.contains("resync")))
-}
-
 impl GraphSession {
     pub(crate) fn changes(
         &self,
@@ -62,7 +53,7 @@ impl GraphSession {
         let reply = self
             .http
             .get_url(&self.http.link_of(state)?, Some(page_size(limit)))?;
-        if expired(&reply) {
+        if reply.is_expired_delta() {
             return self.first_sync(folder, limit, true);
         }
         self.delta_page(folder, &reply.ok()?)
@@ -71,12 +62,12 @@ impl GraphSession {
     /// The newest `limit` messages and a delta link, as the first page of a
     /// delta; `reset` tells the engine the state it held was no good.
     fn first_sync(&self, folder: &str, limit: u32, reset: bool) -> Result<Delta, RemoteError> {
-        let mut target = format!(
-            "/me/mailFolders/{}/messages/delta?{}&$orderby={}",
+        let mut target = self.http.under(&format!(
+            "/mailFolders/{}/messages/delta?{}&$orderby={}",
             segment(folder),
             message_options(),
             value("receivedDateTime desc"),
-        );
+        ));
         if let Some(cutoff) = self.cutoff(folder, limit)? {
             target.push_str("&$filter=");
             target.push_str(&value(&format!("receivedDateTime ge {cutoff}")));
@@ -90,12 +81,12 @@ impl GraphSession {
     /// The `receivedDateTime` of the `limit`-th newest message of the
     /// folder; `None` when the folder holds fewer.
     fn cutoff(&self, folder: &str, limit: u32) -> Result<Option<String>, RemoteError> {
-        let target = format!(
-            "/me/mailFolders/{}/messages?$select=receivedDateTime&$orderby={}&$top={}",
+        let target = self.http.under(&format!(
+            "/mailFolders/{}/messages?$select=receivedDateTime&$orderby={}&$top={}",
             segment(folder),
             value("receivedDateTime desc"),
             limit.min(PROBE_PAGE),
-        );
+        ));
         let mut reply = self.http.get(&target, None)?.ok()?;
         let mut seen = 0;
         loop {
@@ -150,7 +141,10 @@ impl GraphSession {
         count: u32,
     ) -> Result<Vec<RemoteItem>, RemoteError> {
         let reply = self.http.get(
-            &format!("/me/messages/{}?$select=receivedDateTime", segment(oldest)),
+            &self.http.under(&format!(
+                "/messages/{}?$select=receivedDateTime",
+                segment(oldest)
+            )),
             None,
         )?;
         if reply.status == 404 {
@@ -165,13 +159,13 @@ impl GraphSession {
 
         // `lt`, not `le`: messages of the same second would come back
         // again and again, and a page of them would never get past.
-        let target = format!(
-            "/me/mailFolders/{}/messages?$filter={}&$orderby={}&{}",
+        let target = self.http.under(&format!(
+            "/mailFolders/{}/messages?$filter={}&$orderby={}&{}",
             segment(folder),
             value(&format!("receivedDateTime lt {received}")),
             value("receivedDateTime desc"),
             message_options(),
-        );
+        ));
         self.collect(&target, folder, count, &|_| true)
     }
 
@@ -182,8 +176,10 @@ impl GraphSession {
         limit: u32,
     ) -> Result<Vec<RemoteItem>, RemoteError> {
         let scope = match folder {
-            Some(folder) => format!("/me/mailFolders/{}/messages", segment(folder)),
-            None => "/me/messages".to_owned(),
+            Some(folder) => self
+                .http
+                .under(&format!("/mailFolders/{}/messages", segment(folder))),
+            None => self.http.under("/messages"),
         };
         let options = message_options();
         let owner = folder.unwrap_or("");
@@ -243,9 +239,12 @@ impl GraphSession {
     }
 
     pub(crate) fn fetch_raw(&self, id: &str) -> Result<Option<Vec<u8>>, RemoteError> {
-        let reply = self
-            .http
-            .get(&format!("/me/messages/{}/$value", segment(id)), None)?;
+        let reply = self.http.get(
+            &self
+                .http
+                .under(&format!("/messages/{}/$value", segment(id))),
+            None,
+        )?;
         if reply.status == 404 {
             return Ok(None);
         }
@@ -254,11 +253,11 @@ impl GraphSession {
 
     pub(crate) fn fetch_part(&self, id: &str, part: &str) -> Result<Option<Vec<u8>>, RemoteError> {
         let reply = self.http.get(
-            &format!(
-                "/me/messages/{}/attachments/{}/$value",
+            &self.http.under(&format!(
+                "/messages/{}/attachments/{}/$value",
                 segment(id),
                 segment(part)
-            ),
+            )),
             None,
         )?;
         // A part id Graph does not know is gone, not a failure of the call.

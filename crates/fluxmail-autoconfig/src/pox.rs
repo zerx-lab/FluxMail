@@ -31,7 +31,8 @@
 
 use fluxmail_proto::Security::{StartTls, Tls};
 use fluxmail_proto::{
-    Auth, EmailAddress, Endpoint, ImapSettings, Pop3Settings, Security, ServerSettings,
+    Auth, EmailAddress, Endpoint, ImapSettings, Pop3Retention, Pop3Settings, Security,
+    ServerSettings,
 };
 use roxmltree::{Document, Node, ParsingOptions};
 
@@ -320,7 +321,7 @@ fn settings(account: Node<'_, '_>, login: &str) -> Option<ServerSettings> {
                     username,
                     auth: Auth::Password,
                     // Deleting mail from the server is the person's decision.
-                    leave_on_server: true,
+                    retention: Pop3Retention::Keep,
                 })
             } else {
                 ServerSettings::Imap(ImapSettings {
@@ -564,7 +565,7 @@ mod tests {
         assert_eq!(pop3.incoming.security, Tls);
         assert_eq!(pop3.outgoing.port, 465);
         assert_eq!(pop3.username, "ann");
-        assert!(pop3.leave_on_server);
+        assert_eq!(pop3.retention, Pop3Retention::Keep);
     }
 
     #[test]

@@ -19,6 +19,7 @@ use fluxmail_proto::{
 };
 
 use crate::driver::{Job, Reply, Request};
+use crate::engine::snooze::{self, Tick};
 use crate::idle::IdleStop;
 use crate::{
     Authorizer, Clock, Connector, Crypto, Discovery, EngineOptions, Error, PopConnector, Secrets,
@@ -62,6 +63,9 @@ pub(crate) struct Shared {
     /// settings), which spans network and secret-store calls the storage
     /// lock must not.
     configure: Mutex<()>,
+    /// The channel to the thread that ends snoozes when they come due; a
+    /// leaf lock, held only to send.
+    snooze_timer: Mutex<Option<mpsc::Sender<Tick>>>,
 }
 
 /// What the engine asks of an account's sync worker thread.
@@ -268,6 +272,7 @@ impl Shared {
             states: Mutex::new(HashMap::new()),
             workers: Mutex::new(HashMap::new()),
             configure: Mutex::new(()),
+            snooze_timer: Mutex::new(None),
         }
     }
 
@@ -471,12 +476,46 @@ impl Shared {
         self.states().remove(&account);
     }
 
-    /// Ends every worker without waiting for them.
+    /// Ends every worker and the snooze timer without waiting for them.
     pub(crate) fn stop_all(&self) {
         let workers = std::mem::take(&mut *self.workers());
         for worker in workers.into_values() {
             worker.stop();
         }
+        if let Some(timer) = self.snooze_timer().take()
+            && timer.send(Tick::Stop).is_err()
+        {
+            log::debug!("the snooze timer has ended already");
+        }
+    }
+
+    /// Ends the snoozes that ran out while the engine was off, then starts
+    /// the thread that ends each later one when it comes due.
+    pub(crate) fn start_snooze_timer(self: &Arc<Self>) {
+        let first = snooze::pass(self);
+        let (sender, inbox) = mpsc::channel();
+        let shared = Arc::clone(self);
+        let spawned = thread::Builder::new()
+            .name("fluxmail-snooze".to_owned())
+            .spawn(move || snooze::run(&shared, &inbox, first));
+        match spawned {
+            Ok(_detached) => *self.snooze_timer() = Some(sender),
+            Err(error) => log::error!("cannot start the snooze timer: {error}"),
+        }
+    }
+
+    /// Tells the snooze timer to look at the snoozes again: one was added, or
+    /// the clock moved. `false` when the timer has ended.
+    pub(crate) fn wake_snooze_timer(&self) -> bool {
+        self.snooze_timer()
+            .as_ref()
+            .is_some_and(|timer| timer.send(Tick::Rescan).is_ok())
+    }
+
+    fn snooze_timer(&self) -> MutexGuard<'_, Option<mpsc::Sender<Tick>>> {
+        self.snooze_timer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn spawn(self: &Arc<Self>, workers: &mut HashMap<AccountId, Worker>, account: AccountId) {

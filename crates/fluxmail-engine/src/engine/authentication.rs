@@ -136,7 +136,7 @@ fn receiving_hosts(account: &Account) -> Vec<String> {
         ServerSettings::Imap(imap) => hosts.push(imap.incoming.host.clone()),
         ServerSettings::Pop3(pop3) => hosts.push(pop3.incoming.host.clone()),
         ServerSettings::Jmap(jmap) => hosts.extend(url_host(&jmap.session_url)),
-        ServerSettings::Graph | ServerSettings::Gmail => {}
+        ServerSettings::Graph(_) | ServerSettings::Gmail => {}
     }
     if let fluxmail_proto::Auth::OAuth2(provider) = settings.auth() {
         let domains: &[&str] = match provider {

@@ -12,7 +12,9 @@ use crate::{Envelope, IdleOutcome, Interrupt, Login, RemoteError};
 /// Opens sessions to an object-store mail server (JMAP, Microsoft Graph, Gmail).
 pub trait StoreConnector: Send + Sync {
     /// Connects and signs in. `endpoint`: the JMAP session URL; ignored by
-    /// Graph and Gmail. Blocks for at most the implementation's own timeouts.
+    /// Graph and Gmail. `login.username`: Graph's mailbox to open (a shared
+    /// one; empty for the signed-in person's own), Gmail's address.
+    /// Blocks for at most the implementation's own timeouts.
     fn connect(
         &self,
         endpoint: &str,
@@ -50,6 +52,21 @@ pub struct RemoteFolder {
     /// Messages in it without the seen flag.
     pub unread: u32,
     pub subscribed: bool,
+    pub color: Option<fluxmail_proto::MailboxColor>,
+}
+
+/// An identity configured on the mail server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerIdentity {
+    pub remote_id: String,
+    pub name: String,
+    pub address: fluxmail_proto::EmailAddress,
+    pub reply_to: Option<fluxmail_proto::EmailAddress>,
+    /// The signature as text, for plain-text bodies.
+    pub signature: String,
+    /// The signature as the server keeps it in HTML; `None` when it has none.
+    pub signature_html: Option<String>,
+    pub is_default: bool,
 }
 
 /// A message as listed, parsed by the server.
@@ -83,6 +100,10 @@ pub struct RemoteItem {
     pub has_attachments: bool,
     /// The start of the text, when the server provides one.
     pub preview: Option<String>,
+    /// Outlook's Focused Inbox: `Some(true)` for Focused, `Some(false)` for
+    /// Other; `None` when the server has no such classification or did not
+    /// say (a stored classification then stays).
+    pub focused: Option<bool>,
 }
 
 /// What changed in a folder since a state.
@@ -212,6 +233,18 @@ pub trait StoreSession: Send {
         flags: MessageFlags,
     ) -> Result<String, RemoteError>;
 
+    /// Stores a replacement for `replaces`. The boolean is true if the
+    /// server already removed the old message.
+    fn append_replacing(
+        &mut self,
+        folder: &str,
+        raw: &[u8],
+        flags: MessageFlags,
+        _replaces: &str,
+    ) -> Result<(String, bool), RemoteError> {
+        self.append(folder, raw, flags).map(|id| (id, false))
+    }
+
     /// Sends `raw` to `envelope`; the server keeps the sent copy (JMAP: in
     /// `sent_folder`). When submission uses recipient headers rather than a
     /// separate envelope (Gmail), restore the blind recipients from `envelope`.
@@ -221,6 +254,39 @@ pub trait StoreSession: Send {
         envelope: &Envelope,
         sent_folder: Option<&str>,
     ) -> Result<(), RemoteError>;
+
+    /// Submits a replacement for `replaces`. Returns true if the server
+    /// already removed the old message.
+    fn submit_replacing(
+        &mut self,
+        raw: &[u8],
+        envelope: &Envelope,
+        sent_folder: Option<&str>,
+        _replaces: &str,
+    ) -> Result<bool, RemoteError> {
+        self.submit(raw, envelope, sent_folder).map(|()| false)
+    }
+
+    /// Identities available for submission on this server.
+    fn server_identities(&mut self) -> Result<Vec<ServerIdentity>, RemoteError> {
+        Err(RemoteError::new(
+            crate::RemoteErrorKind::Unsupported,
+            "the server does not expose sending identities",
+        ))
+    }
+
+    /// Sets a mailbox color and returns the value accepted by the server.
+    fn set_mailbox_color(
+        &mut self,
+        _id: &str,
+        _color: Option<&fluxmail_proto::MailboxColor>,
+    ) -> Result<Option<fluxmail_proto::MailboxColor>, crate::Error> {
+        Err(RemoteError::new(
+            crate::RemoteErrorKind::Unsupported,
+            "the server does not support mailbox colors",
+        )
+        .into())
+    }
 
     /// Maximum delay in seconds for a server-held, cancelable submission.
     fn max_delayed_send(&self) -> u32 {

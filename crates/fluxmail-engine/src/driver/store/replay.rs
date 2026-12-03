@@ -106,6 +106,19 @@ impl Round<'_, '_, '_> {
                     items.pop();
                     !items.is_empty()
                 }
+                Op::Append { mailbox, items } => {
+                    let Some(&id) = items.first() else { break };
+                    match self.replay_append(id, *mailbox) {
+                        Ok(()) => {}
+                        Err(Error::Remote(error)) if error.is_refusal() => {
+                            self.discard(id, *mailbox)?;
+                            self.refusal.get_or_insert(error);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    items.remove(0);
+                    !items.is_empty()
+                }
                 _ => return self.folder_op(entry, op),
             };
             if !completed {
@@ -228,7 +241,7 @@ impl Round<'_, '_, '_> {
                     "a UID-based expunge cannot run on an object store",
                 ));
             }
-            Op::Move { .. } | Op::Copy { .. } | Op::Delete { .. } => {}
+            Op::Move { .. } | Op::Copy { .. } | Op::Delete { .. } | Op::Append { .. } => {}
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -301,6 +314,38 @@ impl Round<'_, '_, '_> {
             .move_items(slice::from_ref(id), &from, &target)?;
         self.settle(item.id, id, to, moved)?;
         Ok(ControlFlow::Continue(()))
+    }
+
+    /// Stores one imported message on the server; it takes the id the server
+    /// gave it.
+    fn replay_append(&mut self, id: MessageId, mailbox: MailboxId) -> Result<(), Error> {
+        let Some(target) = self.target(mailbox)? else {
+            // Deleted here since, with the messages that were to go in.
+            return Ok(());
+        };
+        let (raw, summary) = {
+            let storage = self.ctx.lock()?;
+            (
+                storage.message_body(id)?,
+                storage.summaries(&[id])?.into_iter().next(),
+            )
+        };
+        let (Some(raw), Some(summary)) = (raw, summary) else {
+            // Gone with its folder.
+            return Ok(());
+        };
+        ops::within_upload_limit(&raw, self.driver.session.features().max_upload)?;
+        let remote = self.driver.session.append(&target, &raw, summary.flags)?;
+        let mut storage = self.ctx.lock()?;
+        let relocated = storage.relocate_messages(&[Relocation {
+            id,
+            mailbox,
+            uid: None,
+            remote_id: Some(remote),
+        }])?;
+        announce_upserts(&storage, relocated.moved);
+        announce_removals(&storage, relocated.dropped);
+        Ok(())
     }
 
     fn replay_copies(&mut self, entry: &QueuedOp, op: &mut Op) -> Step {
@@ -526,6 +571,11 @@ impl Round<'_, '_, '_> {
             Op::Copy { items, to } => {
                 for item in items {
                     self.discard(item.copy, *to)?;
+                }
+            }
+            Op::Append { mailbox, items } => {
+                for &id in items {
+                    self.discard(id, *mailbox)?;
                 }
             }
             Op::Delete { items } => {

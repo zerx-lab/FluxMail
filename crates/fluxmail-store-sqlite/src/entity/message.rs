@@ -58,6 +58,18 @@ pub struct Model {
     /// `Storage::relocate_messages`.
     #[sea_orm(column_type = "Integer", default_value = 0)]
     pub pending: bool,
+    /// Until when the message is snoozed, seconds since the Unix epoch: lists
+    /// leave it out until then. `NULL` when it is not snoozed.
+    pub snoozed_until: Option<i64>,
+    /// Outlook's Focused Inbox classification: `1` Focused, `0` Other,
+    /// `NULL` for a message that has none.
+    #[sea_orm(column_type = "Integer")]
+    pub focused: Option<bool>,
+    /// The object id an IMAP server with OBJECTID (RFC 8474) gives the
+    /// message, the same wherever the server keeps it: sync recognizes a
+    /// message moved by another client by it.
+    #[sea_orm(column_type = "Text")]
+    pub email_id: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

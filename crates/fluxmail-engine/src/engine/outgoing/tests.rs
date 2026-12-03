@@ -3,9 +3,10 @@ use std::sync::{Arc, Mutex};
 
 use async_channel::Receiver;
 use fluxmail_proto::{
-    AccountId, AccountSync, Command, ComposeId, Draft, EmailAddress, Event, Failure, FailureKind,
-    IdentityFields, JmapSettings, MailboxRole, MessageId, MessageScope, OAuthProvider, OutboxId,
-    OutboxItem, OutboxKind, OutboxState, Query, Response, ServerSettings, SyncState,
+    Account, AccountId, AccountSync, Command, ComposeId, Draft, DsnNotify, DsnRequest, DsnReturn,
+    EmailAddress, Event, Failure, FailureKind, GraphSettings, IdentityFields, JmapSettings,
+    MailboxRole, MessageId, MessageScope, OAuthProvider, OutboxId, OutboxItem, OutboxKind,
+    OutboxState, Query, Response, ServerSettings, SyncState,
 };
 
 use super::Engine;
@@ -13,7 +14,7 @@ use crate::driver::store::tests::{Action, NativeGrant, Script};
 use crate::shared::{Ctx, Shared, Signals};
 use crate::testing::{Call, Fixture, manual_sync, person, unseen};
 use crate::{
-    Envelope, ListVerifier, Login, MailboxRecord, NewOutbox, OutboxPhase, RemoteError,
+    Envelope, Error, ListVerifier, Login, MailboxRecord, NewOutbox, OutboxPhase, RemoteError,
     RemoteErrorKind, SecretSlot, Secrets, Storage, StoreFeatures, Submission, SubmissionFeatures,
     Submitter, TokenPurpose, UnsubscribeHttp, parse,
 };
@@ -181,6 +182,8 @@ fn draft(account: AccountId) -> Draft {
         forward_of: None,
         request_receipt: false,
         protection: None,
+        dsn: None,
+        require_tls: false,
     }
 }
 
@@ -401,6 +404,114 @@ fn replaces_a_draft_after_success_and_recovers_appended_uid_without_uidplus() {
     assert!(smtp.0.lock().unwrap().sends.is_empty());
 }
 
+fn save_draft(
+    engine: &Engine,
+    events: &Receiver<Event>,
+    account: AccountId,
+    subject: &str,
+    replaces: Option<MessageId>,
+) -> MessageId {
+    let mut draft = draft(account);
+    draft.to.clear();
+    draft.bcc.clear();
+    draft.subject = subject.into();
+    engine
+        .execute(Command::SaveDraft { draft, replaces })
+        .unwrap();
+    match until(events, |event| matches!(event, Event::DraftSaved { .. })) {
+        Event::DraftSaved { message, .. } => message,
+        event => panic!("unexpected event: {event:?}"),
+    }
+}
+
+#[test]
+fn a_replaced_draft_is_swapped_in_one_step_when_the_server_offers_replace() {
+    let (fixture, account, smtp) = setup();
+    fixture.server.offer(|features| features.replace = true);
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let first = save_draft(&engine, &events, account, "First", None);
+    let replacement = save_draft(&engine, &events, account, "Second", Some(first));
+    assert_ne!(replacement, first);
+    assert!(fixture.storage.message_location(first).unwrap().is_none());
+    assert_eq!(latest(&engine, MailboxRole::Drafts), replacement);
+    sync(&engine, &events, account);
+    let calls = fixture.server.calls();
+    let replaces = |call: &&Call| matches!(call, Call::Replace { uid: 1, .. });
+    assert_eq!(calls.iter().filter(replaces).count(), 1);
+    assert!(
+        !calls
+            .iter()
+            .any(|call| matches!(call, Call::Expunge { .. })),
+        "the swap leaves nothing to delete: {calls:?}"
+    );
+    assert_eq!(fixture.server.uids_of("Drafts"), [2]);
+}
+
+#[test]
+fn without_replace_the_old_draft_is_appended_over_and_deleted() {
+    let (fixture, account, smtp) = setup();
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let first = save_draft(&engine, &events, account, "First", None);
+    save_draft(&engine, &events, account, "Second", Some(first));
+    sync(&engine, &events, account);
+    let calls = fixture.server.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|call| matches!(call, Call::Replace { .. }))
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| matches!(call, Call::Expunge { .. }))
+    );
+    assert_eq!(fixture.server.uids_of("Drafts"), [2]);
+}
+
+#[test]
+fn a_draft_the_server_no_longer_has_is_not_replaced_but_appended() {
+    let (fixture, account, smtp) = setup();
+    fixture.server.offer(|features| features.replace = true);
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let first = save_draft(&engine, &events, account, "First", None);
+    fixture.server.expunge("Drafts", 1);
+    let replacement = save_draft(&engine, &events, account, "Second", Some(first));
+    assert_eq!(latest(&engine, MailboxRole::Drafts), replacement);
+    sync(&engine, &events, account);
+    let calls = fixture.server.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|call| matches!(call, Call::Replace { .. })),
+        "{calls:?}"
+    );
+    assert!(calls.iter().any(|call| matches!(call, Call::Append { .. })));
+    assert_eq!(fixture.server.uids_of("Drafts"), [2]);
+}
+
+#[test]
+fn a_draft_over_the_append_limit_fails_for_good_without_being_uploaded() {
+    let (fixture, account, smtp) = setup();
+    fixture
+        .server
+        .offer(|features| features.max_upload = Some(50));
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    engine
+        .execute(Command::SaveDraft {
+            draft: draft(account),
+            replaces: None,
+        })
+        .unwrap();
+    let id = failed(&events, FailureKind::InvalidInput);
+    let failure = failure_of(&engine, id);
+    assert!(failure.message.contains("50 bytes"), "{}", failure.message);
+    sync(&engine, &events, account);
+    assert_eq!(failure_of(&engine, id), failure, "no automatic retry");
+    let calls = fixture.server.calls();
+    assert!(!calls.iter().any(|call| matches!(call, Call::Append { .. })));
+    assert!(fixture.server.uids_of("Drafts").is_empty());
+}
+
 #[test]
 fn sends_one_receipt_and_uses_one_click_before_mailto() {
     let (fixture, _, smtp) = setup();
@@ -467,6 +578,7 @@ fn removing_default_alias_promotes_account_identity_and_last_one_stays() {
                 address: EmailAddress::parse("alias@example.org").unwrap(),
                 reply_to: None,
                 signature: String::new(),
+                signature_html: None,
                 is_default: true,
             },
         })
@@ -499,7 +611,7 @@ fn object_stores_submit_once_and_keep_their_own_sent_copy() {
             username: "ada@example.com".into(),
             auth: fluxmail_proto::Auth::Password,
         }),
-        ServerSettings::Graph,
+        ServerSettings::Graph(GraphSettings::default()),
         ServerSettings::Gmail,
     ] {
         let fixture = Fixture::new();
@@ -676,6 +788,124 @@ fn gmail_draft_is_cached_under_its_message_id_with_blind_recipients() {
     script.assert_done();
 }
 
+fn replacing_store_draft(native: bool) {
+    let fixture = Fixture::new();
+    let account = fixture.account("ada@gmail.com").id;
+    fixture
+        .secrets
+        .set(SecretSlot::OAuthRefresh(account), "google\nrefresh")
+        .unwrap();
+    let mut storage = fixture.storage.clone();
+    storage
+        .set_account_settings(account, &ServerSettings::Gmail)
+        .unwrap();
+    let drafts = storage
+        .insert_mailbox(
+            account,
+            &MailboxRecord {
+                remote: "DRAFT".into(),
+                path: vec!["Drafts".into()],
+                role: MailboxRole::Drafts,
+                subscribed: true,
+                selectable: true,
+                parent_remote: None,
+            },
+        )
+        .unwrap();
+    let flags = fluxmail_proto::MessageFlags {
+        seen: true,
+        draft: true,
+        ..Default::default()
+    };
+    let old = storage
+        .insert_messages(
+            drafts.mailbox.id,
+            vec![crate::NewMessage {
+                remote_id: Some("old-draft".into()),
+                flags,
+                ..Default::default()
+            }],
+        )
+        .unwrap()
+        .added[0]
+        .id;
+    let raw = b"Message-ID: <new@example.com>\r\nSubject: Draft\r\n\r\nBody";
+    storage
+        .enqueue_outbox(NewOutbox {
+            compose: ComposeId(43),
+            account,
+            kind: OutboxKind::SaveDraft,
+            raw: raw.to_vec(),
+            envelope: Envelope::new("ada@gmail.com", vec![]),
+            subject: "Draft".into(),
+            to: vec![],
+            replaces: Some(old),
+            reply_of: None,
+            forward_of: None,
+            receipt_for: None,
+            queued_at: 0,
+            phase: crate::OutboxPhase::Ready,
+        })
+        .unwrap();
+    let script = Script::new([
+        Action::Connect {
+            username: "ada@gmail.com",
+            bearer: "access",
+        },
+        if native {
+            Action::AppendReplacing {
+                old: "old-draft",
+                new: "new-draft",
+            }
+        } else {
+            Action::Append {
+                folder: "DRAFT",
+                raw: raw.to_vec(),
+                flags,
+                id: "new-draft",
+            }
+        },
+    ]);
+    let mut services = fixture.services();
+    services.gmail = Box::new(script.clone());
+    services.authorizer = Box::new(NativeGrant(OAuthProvider::Google, TokenPurpose::Mail));
+    let shared = Shared::new(services, manual_sync(20));
+    let signals = Signals::default();
+    let ctx = Ctx {
+        shared: &shared,
+        account,
+        signals: &signals,
+    };
+    super::drain(&ctx, || true).unwrap();
+    script.assert_done();
+    assert!(storage.outbox(Some(account)).unwrap().is_empty());
+    assert!(storage.message_location(old).unwrap().is_none());
+    assert_eq!(
+        storage
+            .refs_by_remote(drafts.mailbox.id, &["new-draft".into()])
+            .unwrap()
+            .len(),
+        1
+    );
+    let ops = storage.queued_ops(account).unwrap();
+    if native {
+        assert!(ops.is_empty());
+    } else {
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].kind, crate::OpKind::Delete);
+    }
+}
+
+#[test]
+fn native_draft_replacement_removes_the_local_draft_without_queuing_delete() {
+    replacing_store_draft(true);
+}
+
+#[test]
+fn default_draft_replacement_removes_the_local_draft_and_queues_delete() {
+    replacing_store_draft(false);
+}
+
 #[test]
 fn pop_saves_drafts_and_sent_messages_without_an_incoming_session() {
     let fixture = Fixture::new();
@@ -690,7 +920,7 @@ fn pop_saves_drafts_and_sent_messages_without_an_incoming_session() {
                 outgoing: imap.outgoing,
                 username: imap.username,
                 auth: imap.auth,
-                leave_on_server: true,
+                retention: fluxmail_proto::Pop3Retention::Keep,
             }),
         )
         .unwrap();
@@ -928,6 +1158,7 @@ fn an_alias_signs_with_its_own_key_and_other_senders_are_left_alone() {
                 address: EmailAddress::parse("alias@example.com").unwrap(),
                 reply_to: None,
                 signature: String::new(),
+                signature_html: None,
                 is_default: false,
             },
         })
@@ -987,4 +1218,280 @@ fn a_saved_draft_is_not_signed() {
     assert!(fixture.mail_auth.signed().is_empty());
 }
 
+const HTML_SIGNATURE: &str = "Ada <b>Lovelace</b><br>Analytical Engines Ltd.";
+const TEXT_SIGNATURE: &str = "Ada Lovelace\nAnalytical Engines Ltd.";
+
+/// Gives the account's default identity a signature; returns the identity
+/// as the engine stored it.
+fn sign_with(engine: &Engine, signature: &str, html: Option<&str>) -> fluxmail_proto::Identity {
+    let id = identity_of(engine, "ada@example.com");
+    engine
+        .execute(Command::UpdateIdentity {
+            id,
+            fields: IdentityFields {
+                name: "Ada".into(),
+                address: EmailAddress::parse("ada@example.com").unwrap(),
+                reply_to: None,
+                signature: signature.into(),
+                signature_html: html.map(str::to_owned),
+                is_default: true,
+            },
+        })
+        .unwrap();
+    engine
+        .identities()
+        .unwrap()
+        .into_iter()
+        .find(|identity| identity.id == id)
+        .unwrap()
+}
+
+/// The message the SMTP server received, read as a person sees it.
+fn received(smtp: &Smtp) -> fluxmail_proto::MessageBody {
+    let state = smtp.0.lock().unwrap();
+    let (_, wire) = state.sends.first().unwrap();
+    parse::body(MessageId::new(0), wire)
+}
+
+#[test]
+fn an_html_signature_goes_below_html_bodies_and_its_text_below_text_bodies() {
+    let (fixture, account, smtp) = setup();
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let identity = sign_with(&engine, "", Some(HTML_SIGNATURE));
+    assert_eq!(identity.signature, TEXT_SIGNATURE);
+    let mut message = draft(account);
+    message.html = Some("<p>Hello</p>".into());
+    queue(&engine, message);
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    let body = received(&smtp);
+    assert_eq!(
+        body.text.unwrap().replace("\r\n", "\n"),
+        format!("Some body text\n\n-- \n{TEXT_SIGNATURE}")
+    );
+    assert_eq!(
+        body.html.unwrap(),
+        format!("<p>Hello</p><div>-- <br>{HTML_SIGNATURE}</div>")
+    );
+}
+
+#[test]
+fn a_text_only_message_gets_the_text_rendering_of_an_html_signature() {
+    let (fixture, account, smtp) = setup();
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    sign_with(&engine, "", Some(HTML_SIGNATURE));
+    queue(&engine, draft(account));
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    let body = received(&smtp);
+    assert_eq!(body.html, None);
+    assert_eq!(
+        body.text.unwrap().replace("\r\n", "\n"),
+        format!("Some body text\n\n-- \n{TEXT_SIGNATURE}")
+    );
+}
+
+#[test]
+fn the_plain_signature_follows_the_html_one_and_a_blank_html_signature_is_none() {
+    let (fixture, _account, smtp) = setup();
+    let (engine, _events) = start(&fixture, &smtp, Http::default());
+    let both = sign_with(&engine, "stale words", Some("<p>Fresh <i>words</i></p>"));
+    assert_eq!(
+        both.signature_html.as_deref(),
+        Some("<p>Fresh <i>words</i></p>")
+    );
+    assert_eq!(both.signature, "Fresh words");
+    let blank = sign_with(&engine, "plain only", Some(" \n "));
+    assert_eq!(blank.signature_html, None);
+    assert_eq!(blank.signature, "plain only");
+}
+
+#[test]
+fn a_saved_draft_carries_the_signature_and_sending_it_does_not_add_it_again() {
+    let (fixture, account, smtp) = setup();
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    sign_with(&engine, "", Some(HTML_SIGNATURE));
+    let mut message = draft(account);
+    message.html = Some("<p>Hello</p>".into());
+    engine
+        .execute(Command::SaveDraft {
+            draft: message,
+            replaces: None,
+        })
+        .unwrap();
+    let saved = match until(&events, |event| matches!(event, Event::DraftSaved { .. })) {
+        Event::DraftSaved { message, .. } => message,
+        event => panic!("unexpected event: {event:?}"),
+    };
+    let raw = fixture.storage.message_body(saved).unwrap().unwrap();
+    let kept = parse::body(saved, &raw);
+    let text = kept.text.unwrap().replace("\r\n", "\n");
+    let html = kept.html.unwrap();
+    assert_eq!(text, format!("Some body text\n\n-- \n{TEXT_SIGNATURE}"));
+    assert_eq!(
+        html,
+        format!("<p>Hello</p><div>-- <br>{HTML_SIGNATURE}</div>")
+    );
+
+    // The compose window sends what it holds, signature included.
+    let mut message = draft(account);
+    message.text = Some(text.clone());
+    message.html = Some(html.clone());
+    queue(&engine, message);
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    let body = received(&smtp);
+    assert_eq!(body.text.unwrap().replace("\r\n", "\n"), text);
+    assert_eq!(body.html.unwrap(), html);
+}
+
+#[test]
+fn a_signature_with_trailing_blanks_is_not_added_again_after_a_draft_round_trip() {
+    let (fixture, account, smtp) = setup();
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    sign_with(&engine, "Ada  \nAnalytical Engines Ltd. ", None);
+    engine
+        .execute(Command::SaveDraft {
+            draft: draft(account),
+            replaces: None,
+        })
+        .unwrap();
+    let saved = match until(&events, |event| matches!(event, Event::DraftSaved { .. })) {
+        Event::DraftSaved { message, .. } => message,
+        event => panic!("unexpected event: {event:?}"),
+    };
+    let raw = fixture.storage.message_body(saved).unwrap().unwrap();
+    let text = parse::body(saved, &raw).text.unwrap().replace("\r\n", "\n");
+    assert_eq!(text, "Some body text\n\n-- \nAda\nAnalytical Engines Ltd.");
+    let mut message = draft(account);
+    message.text = Some(text.clone());
+    queue(&engine, message);
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    assert_eq!(received(&smtp).text.unwrap().replace("\r\n", "\n"), text);
+}
+
 mod undo;
+
+#[test]
+fn delivery_options_travel_in_the_envelope_to_the_submission() {
+    let (fixture, account, smtp) = setup();
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let dsn = DsnRequest {
+        notify: DsnNotify::On {
+            success: true,
+            failure: true,
+            delay: false,
+        },
+        ret: Some(DsnReturn::Headers),
+        envelope_id: Some("job-7".to_owned()),
+    };
+    let mut asking = draft(account);
+    asking.dsn = Some(dsn.clone());
+    asking.require_tls = true;
+    queue(&engine, asking);
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    let state = smtp.0.lock().unwrap();
+    let (envelope, _) = state.sends.first().unwrap();
+    assert_eq!(envelope.dsn, Some(dsn));
+    assert!(envelope.require_tls);
+}
+
+#[test]
+fn a_message_without_delivery_options_goes_with_none() {
+    let (fixture, account, smtp) = setup();
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    queue(&engine, draft(account));
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    let state = smtp.0.lock().unwrap();
+    let (envelope, _) = state.sends.first().unwrap();
+    assert_eq!(envelope.dsn, None);
+    assert!(!envelope.require_tls);
+}
+
+#[test]
+fn a_refusal_by_the_server_is_told_from_a_lost_connection() {
+    // A lost connection leaves it open whether the message arrived (a
+    // conflict until the person decides); a server that said no, or asked
+    // to try later, did not take the message.
+    for (kind, expected) in [
+        (RemoteErrorKind::Deferred, FailureKind::Unavailable),
+        (RemoteErrorKind::InvalidInput, FailureKind::InvalidInput),
+        (RemoteErrorKind::Unsupported, FailureKind::Unsupported),
+    ] {
+        let (fixture, account, smtp) = setup();
+        smtp.0.lock().unwrap().send_errors.push_back(kind);
+        let (engine, events) = start(&fixture, &smtp, Http::default());
+        queue(&engine, draft(account));
+        let id = failed(&events, expected);
+        let failure = failure_of(&engine, id);
+        assert!(
+            !failure.message.contains("could not be confirmed"),
+            "{kind:?}: {}",
+            failure.message
+        );
+        // Sending it again is safe, and the server takes it this time.
+        engine.execute(Command::RetryOutgoing { id }).unwrap();
+        until(
+            &events,
+            |event| matches!(event, Event::MessageSent { id: sent, .. } if *sent == id),
+        );
+        assert_eq!(smtp.0.lock().unwrap().sends.len(), 2, "{kind:?}");
+    }
+}
+
+#[test]
+fn a_draft_asking_for_what_its_way_of_sending_cannot_carry_is_refused_before_queueing() {
+    let fixture = Fixture::new();
+    let smtp_account = fixture.configured_account("ada@example.com");
+    let jmap = ServerSettings::Jmap(JmapSettings {
+        session_url: "https://mail.example.com/jmap".into(),
+        username: "ada@example.com".into(),
+        auth: fluxmail_proto::Auth::Password,
+    });
+    let asking = |dsn: bool, require_tls: bool| {
+        let mut asking = draft(smtp_account.id);
+        asking.dsn = dsn.then_some(DsnRequest {
+            notify: DsnNotify::Never,
+            ret: None,
+            envelope_id: None,
+        });
+        asking.require_tls = require_tls;
+        asking
+    };
+    let smtp_settings = smtp_account.settings.clone().unwrap();
+    // (the account's settings, asks for DSN, asks for REQUIRETLS, refused)
+    let cases = [
+        (smtp_settings, true, true, false),
+        (ServerSettings::Gmail, true, false, true),
+        (
+            ServerSettings::Graph(GraphSettings::default()),
+            true,
+            false,
+            true,
+        ),
+        (ServerSettings::Gmail, false, true, true),
+        (
+            ServerSettings::Graph(GraphSettings::default()),
+            false,
+            true,
+            true,
+        ),
+        (jmap.clone(), false, true, true),
+        // A JMAP server may offer DSN: its submission says.
+        (jmap, true, false, false),
+        (ServerSettings::Gmail, false, false, false),
+    ];
+    for (settings, dsn, require_tls, refused) in cases {
+        let account = Account {
+            settings: Some(settings.clone()),
+            ..smtp_account.clone()
+        };
+        match super::check_delivery_options(&account, &asking(dsn, require_tls)) {
+            Ok(()) => assert!(!refused, "{settings:?} dsn={dsn} tls={require_tls}"),
+            Err(Error::Remote(error)) => {
+                assert!(refused, "{settings:?} dsn={dsn} tls={require_tls}");
+                assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+            }
+            Err(error) => panic!("unexpected error: {error:?}"),
+        }
+    }
+}
+
+mod unsubscribe;

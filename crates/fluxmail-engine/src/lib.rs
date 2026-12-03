@@ -52,6 +52,7 @@ pub use crypto::{
 pub use discovery::{Discovery, DiscoveryError};
 pub use engine::Engine;
 pub use error::Error;
+pub use fluxmail_proto::{DsnNotify, DsnRequest, DsnReturn};
 pub use login::{ClientCertificate, Credential, Login};
 pub use mailauth::{DkimSigner, MailAuth, MailAuthError, NewDkimKey};
 pub use network::{Authority, Network, NetworkConfig};
@@ -59,26 +60,26 @@ pub use oauth::{
     AuthError, AuthErrorKind, Authorizer, DeviceCode, DevicePoll, Grant, PendingDevice,
     PendingGrant, Refreshed, Token, TokenPurpose,
 };
-pub use pop::{PopConnector, PopEntry, PopFeatures, PopSession};
+pub use pop::{PopConnector, PopEntry, PopExpire, PopFeatures, PopSession};
 pub use remote::{
-    BodyPart, Connector, Disposition, FlagState, FlagUpdate, IdleOutcome, Interrupt, MailSession,
-    MailboxStatus, Namespace, Namespaces, PartEncoding, QresyncSelect, QresyncState, RemoteError,
-    RemoteErrorKind, RemoteMailbox, RemoteMessage, SelectedMailbox, SessionFeatures, Uid,
+    AppendMessage, Appended, BodyPart, Connector, Disposition, FlagState, FlagUpdate, IdleOutcome,
+    Interrupt, MailSession, MailboxStatus, Namespace, Namespaces, PartEncoding, QresyncSelect,
+    QresyncState, RemoteError, RemoteErrorKind, RemoteMailbox, RemoteMessage, SelectedMailbox,
+    SessionFeatures, Uid, cut,
 };
 pub use retry_after::parse_retry_after;
 pub use secrets::{SecretSlot, Secrets, SecretsError};
 pub use services::{EngineOptions, ListVerifier, Services, UnsubscribeHttp};
 pub use sieve::{SieveConnector, SieveSession};
 pub use storage::{
-    AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, MailboxRecord,
-    MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText, NewKey, NewMessage,
-    NewOutbox, OpId, OpKind, OutboxCopy, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation,
-    Storage, StorageError, StoredMailbox, StoredNetwork, ThreadLinks,
+    AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, MailboxAccess,
+    MailboxRecord, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText,
+    NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxCopy, OutboxEntry, OutboxPhase,
+    QueuedOp, Relocated, Relocation, Storage, StorageError, StoredMailbox, StoredNetwork,
+    ThreadLinks,
 };
 pub use store_remote::{
-    BackfillPage, Delta, RemoteFolder, RemoteItem, StoreConnector, StoreFeatures, StoreSession,
-    SubmissionStatus,
+    BackfillPage, Delta, RemoteFolder, RemoteItem, ServerIdentity, StoreConnector, StoreFeatures,
+    StoreSession, SubmissionStatus,
 };
-pub use submit::{
-    DsnNotify, DsnRequest, DsnReturn, Envelope, Submission, SubmissionFeatures, Submitter,
-};
+pub use submit::{Envelope, Submission, SubmissionFeatures, Submitter};

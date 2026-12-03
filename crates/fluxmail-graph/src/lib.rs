@@ -2,18 +2,23 @@
 //!
 //! [`GraphConnector`] implements [`fluxmail_engine::StoreConnector`] over the
 //! Microsoft Graph v1.0 mail API of the signed-in user
-//! (`https://graph.microsoft.com/v1.0/me`). A session signs in with an OAuth
-//! 2.0 access token only; a password is refused as
+//! (`https://graph.microsoft.com/v1.0/me`), or of a shared mailbox that user
+//! may open (`/users/{address}`, named by the login's username). A session
+//! signs in with an OAuth 2.0 access token only; a password is refused as
 //! [`RemoteErrorKind::Rejected`](fluxmail_engine::RemoteErrorKind::Rejected).
+//! A shared mailbox the person was not given is refused when connecting.
 //!
 //! What a session does, and how:
 //!
-//! - **Folders** come from `mailFolders` and `childFolders`, a batch per
-//!   level of the tree; hidden folders are left out. The inbox, drafts, sent,
-//!   deleted, junk and archive folders get their roles from Graph's
-//!   well-known names, resolved once per session (at connect) in one batch.
-//!   Graph has no folder subscriptions, so every folder reports as
-//!   subscribed and subscribing is refused.
+//! - **Folders** come from `mailFolders/delta`: the first read pages through
+//!   the whole tree, and the delta link that ends it is kept with the tree,
+//!   so later reads ask only what changed (renamed, moved, deleted folders,
+//!   and counts as Graph reports them). A link Graph no longer knows (HTTP
+//!   410) starts the tree over. Hidden folders, and what lies below them, are
+//!   left out. The inbox, drafts, sent, deleted, junk and archive folders get
+//!   their roles from Graph's well-known names, resolved once per session
+//!   (at connect) in one batch. Graph has no folder subscriptions, so every
+//!   folder reports as subscribed and subscribing is refused.
 //! - **Changes** use `messages/delta`. The first round asks for the newest
 //!   `limit` messages (see `sync.rs` for how a delta is limited to them); the
 //!   state the engine keeps is Graph's own next or delta link without its
@@ -32,7 +37,14 @@
 //!   20, one HTTP round trip each. Every request opts in to immutable ids
 //!   (`Prefer: IdType="ImmutableId"`), so a move keeps a message's id.
 //! - **Sending** posts the MIME message to `sendMail`; Graph keeps the sent
-//!   copy. **Appending** uploads MIME, which Graph files as a draft.
+//!   copy. **Appending** uploads MIME, which Graph files as a draft. Graph
+//!   takes at most 4 MB of base64 MIME per request, so a larger message (sent
+//!   or appended) is made as a draft without its attachments, which then go
+//!   onto it: under 3 MB as a plain request, larger ones through an upload
+//!   session, in ranges that pick up where the server holds the upload after
+//!   a failed one (see `large.rs`). A large message is sent as that draft.
+//! - **Focused Inbox**: `inferenceClassification` is read into the item's
+//!   `focused` flag, and a change of it is a change of the message.
 //!
 //! Throttling (429, 503) and server failures (5xx) are
 //! [`RemoteErrorKind::Unreachable`](fluxmail_engine::RemoteErrorKind::Unreachable),
@@ -46,6 +58,7 @@ mod batch;
 mod connector;
 mod folders;
 mod http;
+mod large;
 mod search;
 mod session;
 mod stamp;

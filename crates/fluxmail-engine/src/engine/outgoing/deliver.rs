@@ -1,8 +1,8 @@
 //! Runs queued work. Checkpoint every operation that can succeed despite a lost reply.
 
 use fluxmail_proto::{
-    Account, Event, Failure, FailureKind, MailboxId, MailboxRole, MessageFlags, MessageId,
-    OutboxId, OutboxKind, OutboxState, ServerSettings,
+    Account, EmailAddress, Event, Failure, FailureKind, MailboxId, MailboxRole, MessageFlags,
+    MessageId, OutboxId, OutboxKind, OutboxState, ServerSettings,
 };
 
 use super::{MDN_SENT, announce_outbox, configured, finish_cancel};
@@ -114,19 +114,20 @@ fn deliver(ctx: &Ctx<'_>, account: &Account, entry: &OutboxEntry) -> Result<bool
                     MailboxRole::Drafts
                 };
                 let mailbox = destination(ctx, account, settings, role)?;
-                Some(append(
-                    ctx, account, entry, &raw, settings, &mailbox, flags,
-                )?)
+                let copy = append(ctx, account, entry, &raw, settings, &mailbox, flags)?;
+                Some(copy)
             } else {
                 None
             };
             (raw, copy)
         }
-        OutboxPhase::Filed(None) => {
+        OutboxPhase::Filed(None) | OutboxPhase::FiledReplacing(None) => {
             complete(ctx, account, entry, settings, None)?;
             return Ok(true);
         }
-        OutboxPhase::Filed(Some(copy)) => (read_raw()?, Some(copy.clone())),
+        OutboxPhase::Filed(Some(copy)) | OutboxPhase::FiledReplacing(Some(copy)) => {
+            (read_raw()?, Some(copy.clone()))
+        }
         OutboxPhase::Appending(Some(copy @ OutboxCopy::Imap { .. })) => {
             let raw = read_raw()?;
             let copy = resolve_imap(ctx, account, &raw, settings, copy.clone())?;
@@ -156,7 +157,12 @@ fn deliver(ctx: &Ctx<'_>, account: &Account, entry: &OutboxEntry) -> Result<bool
                 .is_some_and(|current| current != validity) =>
         {
             let copy = resolve_imap(ctx, account, &raw, settings, copy)?;
-            set_phase(ctx, id, &OutboxPhase::Filed(Some(copy.clone())))?;
+            // A swap the server already made stays recorded across the fix-up.
+            let replacing = ctx
+                .lock()?
+                .outbox_entry(id)?
+                .is_some_and(|entry| matches!(entry.phase, OutboxPhase::FiledReplacing(_)));
+            set_phase(ctx, id, &filed(Some(copy.clone()), replacing))?;
             Some(copy)
         }
         copy => copy,
@@ -396,7 +402,16 @@ fn submit(
             return Err(error);
         }
         set_phase(ctx, id, &OutboxPhase::Submitting)?;
-        smtp.send(&entry.envelope, raw)?;
+        if let Err(error) = smtp.send(&entry.envelope, raw) {
+            smtp.quit();
+            // Only a lost connection leaves it open whether the message
+            // arrived: any other failure is the server's answer that it did
+            // not take the message, so the entry stays safe to send again.
+            if error.kind != RemoteErrorKind::Unreachable {
+                set_phase(ctx, id, &OutboxPhase::Ready)?;
+            }
+            return Err(error.into());
+        }
         mark_submitted(ctx, entry, &OutboxPhase::Submitted)?;
         smtp.quit();
         return Ok(true);
@@ -412,11 +427,49 @@ fn submit(
         None
     };
     set_phase(ctx, id, &OutboxPhase::Submitting)?;
-    session.submit(raw, &entry.envelope, sent.as_deref())?;
-    let phase = OutboxPhase::Filed(None);
+    let submitted = match replacement_id(ctx, entry)? {
+        Some(replaces) => {
+            session.submit_replacing(raw, &entry.envelope, sent.as_deref(), &replaces)
+        }
+        None => session
+            .submit(raw, &entry.envelope, sent.as_deref())
+            .map(|()| false),
+    };
+    let removed = match submitted {
+        Ok(removed) => removed,
+        Err(error) => {
+            session.close();
+            // A driver that cannot do what the envelope asks refuses before it
+            // sends anything.
+            if error.kind == RemoteErrorKind::Unsupported {
+                set_phase(ctx, id, &OutboxPhase::Ready)?;
+            }
+            return Err(error.into());
+        }
+    };
+    let phase = filed(None, removed);
     mark_submitted(ctx, entry, &phase)?;
     session.close();
     Ok(false)
+}
+
+fn replacement_id(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<Option<String>, Error> {
+    let Some(replaces) = entry.replaces else {
+        return Ok(None);
+    };
+    Ok(ctx
+        .lock()?
+        .message_location(replaces)?
+        .filter(|location| location.account == ctx.account && !location.local)
+        .and_then(|location| location.remote_id))
+}
+
+fn filed(copy: Option<OutboxCopy>, removed: bool) -> OutboxPhase {
+    if removed {
+        OutboxPhase::FiledReplacing(copy)
+    } else {
+        OutboxPhase::Filed(copy)
+    }
 }
 
 fn sent_folder(ctx: &Ctx<'_>, session: &mut dyn StoreSession) -> Result<String, Error> {
@@ -444,6 +497,8 @@ fn within_limit(raw: &[u8], limit: Option<u64>) -> Result<(), Error> {
     }
 }
 
+/// Files the message in `mailbox`. Also whether the server took it in
+/// place of the draft it replaces (REPLACE), which then needs no delete.
 fn append(
     ctx: &Ctx<'_>,
     account: &Account,
@@ -459,6 +514,10 @@ fn append(
         ServerSettings::Pop3(_) => OutboxCopy::Local(target),
         ServerSettings::Imap(_) => {
             let mut imap = imap_session(ctx, account, settings)?;
+            if let Err(error) = within_limit(raw, imap.append_limit(&mailbox.remote)?) {
+                imap.logout();
+                return Err(error);
+            }
             let status = imap.status(&mailbox.remote)?;
             let first = status.uid_next.unwrap_or(1);
             set_phase(
@@ -471,37 +530,114 @@ fn append(
                     uid: None,
                 })),
             )?;
-            let appended =
-                imap.append(&mailbox.remote, raw, flags, &[], Some(entry.item.queued_at))?;
+            let (appended, replaced) = store_imap(
+                ctx,
+                account,
+                entry,
+                imap.as_mut(),
+                &mailbox.remote,
+                raw,
+                flags,
+            )?;
             let copy = OutboxCopy::Imap {
                 mailbox: target,
                 validity: appended.map_or(status.uid_validity, |(validity, _)| validity),
                 first,
                 uid: appended.map(|(_, uid)| uid),
             };
-            set_phase(ctx, id, &OutboxPhase::Filed(Some(copy.clone())))?;
+            set_phase(ctx, id, &filed(Some(copy.clone()), replaced))?;
             imap.logout();
             return Ok(copy);
         }
-        ServerSettings::Jmap(_) | ServerSettings::Graph | ServerSettings::Gmail => {
+        ServerSettings::Jmap(_) | ServerSettings::Graph(_) | ServerSettings::Gmail => {
             let mut session = store_session(ctx, account, settings)?;
             if let Err(error) = within_limit(raw, session.features().max_upload) {
                 session.close();
                 return Err(error);
             }
             set_phase(ctx, id, &OutboxPhase::Appending(None))?;
-            let remote_id = session.append(&mailbox.remote, raw, flags)?;
+            let (remote_id, removed) = if flags.draft
+                && let Some(replaces) = replacement_id(ctx, entry)?
+            {
+                session.append_replacing(&mailbox.remote, raw, flags, &replaces)?
+            } else {
+                (session.append(&mailbox.remote, raw, flags)?, false)
+            };
             let copy = OutboxCopy::Store {
                 mailbox: target,
                 id: remote_id,
             };
-            set_phase(ctx, id, &OutboxPhase::Filed(Some(copy.clone())))?;
+            set_phase(ctx, id, &filed(Some(copy.clone()), removed))?;
             session.close();
             return Ok(copy);
         }
     };
     set_phase(ctx, id, &OutboxPhase::Filed(Some(copy.clone())))?;
     Ok(copy)
+}
+
+/// Stores the message in `remote` with an IMAP server: in place of the
+/// draft it replaces when the server offers REPLACE and that draft is still
+/// there, else with an `APPEND`. Also whether the draft was replaced.
+fn store_imap(
+    ctx: &Ctx<'_>,
+    account: &Account,
+    entry: &OutboxEntry,
+    imap: &mut dyn MailSession,
+    remote: &str,
+    raw: &[u8],
+    flags: MessageFlags,
+) -> Result<(Option<(u32, Uid)>, bool), Error> {
+    if imap.features().replace
+        && let Some((uid, old, validity)) = replaceable_draft(ctx, account, entry)?
+        && imap.enter(&old).is_ok_and(|current| current == validity)
+    {
+        let message = crate::AppendMessage {
+            raw,
+            flags,
+            keywords: &[],
+            internal_date: Some(entry.item.queued_at),
+        };
+        match imap.replace(uid, remote, &message) {
+            Ok(appended) => return Ok((appended, true)),
+            // The draft is gone from the server, or the server will not
+            // swap it: the message is stored as a new one.
+            Err(refused) if refused.is_refusal() => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let appended = imap.append(remote, raw, flags, &[], Some(entry.item.queued_at))?;
+    Ok((appended, false))
+}
+
+/// The draft a saved draft replaces, when it is on the server: its uid, its
+/// mailbox's server name and the UIDVALIDITY the uid belongs to.
+fn replaceable_draft(
+    ctx: &Ctx<'_>,
+    account: &Account,
+    entry: &OutboxEntry,
+) -> Result<Option<(Uid, String, u32)>, Error> {
+    let Some(replaces) = entry
+        .replaces
+        .filter(|_| entry.item.kind == OutboxKind::SaveDraft)
+    else {
+        return Ok(None);
+    };
+    let storage = ctx.lock()?;
+    let Some(location) = storage.message_location(replaces)? else {
+        return Ok(None);
+    };
+    if location.account != account.id || location.local || ops::is_placeholder(&location.remote) {
+        return Ok(None);
+    }
+    let Some(stored) = storage.mailbox(location.mailbox)? else {
+        return Ok(None);
+    };
+    let is_draft = location.flags.draft || stored.mailbox.role == MailboxRole::Drafts;
+    Ok(stored
+        .uid_validity
+        .filter(|_| is_draft)
+        .map(|validity| (location.uid, location.remote, validity)))
 }
 
 /// Find the result of an APPEND that returned no UID or lost its tagged reply.
@@ -653,10 +789,10 @@ fn store_session(
             jmap.username.as_str(),
             TokenPurpose::Mail,
         ),
-        ServerSettings::Graph => (
+        ServerSettings::Graph(graph) => (
             &ctx.shared.graph,
             "",
-            account.address.as_str(),
+            graph.mailbox.as_ref().map_or("", EmailAddress::as_str),
             TokenPurpose::Graph,
         ),
         ServerSettings::Gmail => {
@@ -721,7 +857,7 @@ fn mark_failed(ctx: &Ctx<'_>, entry: &OutboxEntry, error: Error) -> Result<(), E
         ),
         _ => {
             let temporary = matches!(&error,
-                Error::Remote(remote) if remote.kind == RemoteErrorKind::Unreachable
+                Error::Remote(remote) if matches!(remote.kind, RemoteErrorKind::Unreachable | RemoteErrorKind::Deferred)
             ) || matches!(&error, Error::Auth(auth) if auth.kind == AuthErrorKind::Unreachable)
                 || matches!(&error, Error::Storage(_) | Error::Poisoned);
             let failure = Failure::from(error);
@@ -841,7 +977,11 @@ fn finish(
                 .mailbox(location.mailbox)?
                 .is_some_and(|mailbox| mailbox.mailbox.role == MailboxRole::Drafts))
     {
-        if !location.local {
+        if !location.local
+            && !storage
+                .outbox_entry(id)?
+                .is_some_and(|entry| matches!(entry.phase, OutboxPhase::FiledReplacing(_)))
+        {
             Op::Delete {
                 items: vec![Origin::of(replaces, &location)],
             }

@@ -491,7 +491,13 @@ fn protect(
     if option.encrypt && (!option.sign || encrypt_to.is_empty()) {
         encrypt_to.push(&sender.public);
     }
-    let entity = compose::inner_entity(outgoing);
+    // A text signature covers the text as written: wrapping would change it.
+    let text = if option.inline {
+        compose::TextFormat::Verbatim
+    } else {
+        compose::TextFormat::Flowed
+    };
+    let entity = compose::inner_entity(outgoing, text);
     Ok(shared.crypto.protect(&Protect {
         scheme,
         entity: &entity,

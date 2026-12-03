@@ -1,6 +1,6 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::KeyId;
+use crate::{EmailAddress, KeyId};
 
 /// How a connection to a mail server is protected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -90,19 +90,77 @@ pub struct ImapSettings {
     pub sieve: Option<Endpoint>,
 }
 
+/// What happens to a message on the POP3 server once it is stored here.
+/// A server that deletes messages on its own (`EXPIRE 0`, RFC 2449) makes
+/// every policy act as [`DeleteAfterDownload`](Self::DeleteAfterDownload).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pop3Retention {
+    /// Delete it from the server as soon as it is stored here.
+    DeleteAfterDownload,
+    /// Never delete it from the server.
+    Keep,
+    /// Delete it from the server this many days after it was downloaded.
+    DeleteAfterDays(u16),
+    /// Delete it from the server once it is deleted here: gone, or in the
+    /// account's trash.
+    DeleteWhenDeletedLocally,
+}
+
 /// A POP3 account: mail downloaded from one inbox over POP3, sent over
 /// SMTP. Every other folder (sent, drafts, trash, the person's own) exists
 /// only on this device.
+///
+/// Settings stored before [`Pop3Retention`] existed carry
+/// `"leave_on_server": bool` instead of `retention`: `true` reads as
+/// [`Keep`](Pop3Retention::Keep), `false` as
+/// [`DeleteAfterDownload`](Pop3Retention::DeleteAfterDownload).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "StoredPop3Settings")]
 pub struct Pop3Settings {
     pub incoming: Endpoint,
     /// The SMTP submission server.
     pub outgoing: Endpoint,
     pub username: String,
     pub auth: Auth,
-    /// Keep downloaded messages on the server. When `false`, a message is
-    /// deleted from the server once it is stored here.
-    pub leave_on_server: bool,
+    /// What happens to downloaded messages on the server.
+    pub retention: Pop3Retention,
+}
+
+/// The settings as stored: with `retention`, or in the older form with
+/// `leave_on_server`.
+#[derive(Deserialize)]
+struct StoredPop3Settings {
+    incoming: Endpoint,
+    outgoing: Endpoint,
+    username: String,
+    auth: Auth,
+    retention: Option<Pop3Retention>,
+    leave_on_server: Option<bool>,
+}
+
+impl TryFrom<StoredPop3Settings> for Pop3Settings {
+    type Error = &'static str;
+
+    fn try_from(stored: StoredPop3Settings) -> Result<Self, Self::Error> {
+        let retention = stored
+            .retention
+            .or(stored.leave_on_server.map(|keep| {
+                if keep {
+                    Pop3Retention::Keep
+                } else {
+                    Pop3Retention::DeleteAfterDownload
+                }
+            }))
+            .ok_or("missing field `retention`")?;
+        Ok(Self {
+            incoming: stored.incoming,
+            outgoing: stored.outgoing,
+            username: stored.username,
+            auth: stored.auth,
+            retention,
+        })
+    }
 }
 
 /// A JMAP account (RFC 8620, 8621): mail read and sent over JMAP.
@@ -115,6 +173,42 @@ pub struct JmapSettings {
     pub auth: Auth,
 }
 
+/// A Microsoft Graph account (Outlook.com, Microsoft 365): mail read and
+/// sent over Graph.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize)]
+pub struct GraphSettings {
+    /// The mailbox to open: a shared mailbox, or another person's, that the
+    /// signed-in person has been given access to. `None` opens the
+    /// signed-in person's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mailbox: Option<EmailAddress>,
+}
+
+impl<'de> Deserialize<'de> for GraphSettings {
+    /// Reads `{"mailbox": …}`, and reads a missing or `null` `data` as
+    /// "no fields": older versions wrote Graph as a variant without data
+    /// (`{"protocol": "graph"}`), and stored settings still look like that.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields {
+            #[serde(default)]
+            mailbox: Option<EmailAddress>,
+        }
+        Ok(
+            Option::<Fields>::deserialize(deserializer)?.map_or_else(Self::default, |fields| {
+                Self {
+                    mailbox: fields.mailbox,
+                }
+            }),
+        )
+    }
+}
+
+impl GraphSettings {
+    /// How a Graph account signs in.
+    pub const AUTH: Auth = Auth::OAuth2(OAuthProvider::Microsoft);
+}
+
 /// Where an account's mail lives and how the engine reaches it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "protocol", content = "data", rename_all = "snake_case")]
@@ -124,7 +218,7 @@ pub enum ServerSettings {
     Jmap(JmapSettings),
     /// Microsoft Graph (Outlook.com, Microsoft 365): mail read and sent over
     /// Graph, always signed in with [`OAuthProvider::Microsoft`].
-    Graph,
+    Graph(GraphSettings),
     /// Gmail and Google Workspace: mail read and sent over the Gmail API,
     /// always signed in with [`OAuthProvider::Google`].
     Gmail,
@@ -137,7 +231,7 @@ impl ServerSettings {
             Self::Imap(imap) => imap.auth,
             Self::Pop3(pop3) => pop3.auth,
             Self::Jmap(jmap) => jmap.auth,
-            Self::Graph => Auth::OAuth2(OAuthProvider::Microsoft),
+            Self::Graph(_) => GraphSettings::AUTH,
             Self::Gmail => Auth::OAuth2(OAuthProvider::Google),
         }
     }
@@ -148,7 +242,7 @@ impl ServerSettings {
             Self::Imap(imap) => Some(&imap.username),
             Self::Pop3(pop3) => Some(&pop3.username),
             Self::Jmap(jmap) => Some(&jmap.username),
-            Self::Graph | Self::Gmail => None,
+            Self::Graph(_) | Self::Gmail => None,
         }
     }
 
@@ -163,7 +257,7 @@ impl ServerSettings {
                     || imap.sieve.as_ref().is_some_and(plain)
             }
             Self::Pop3(pop3) => plain(&pop3.incoming) || plain(&pop3.outgoing),
-            Self::Jmap(_) | Self::Graph | Self::Gmail => false,
+            Self::Jmap(_) | Self::Graph(_) | Self::Gmail => false,
         }
     }
 
@@ -173,7 +267,75 @@ impl ServerSettings {
         match self {
             Self::Imap(imap) => Some(&imap.outgoing),
             Self::Pop3(pop3) => Some(&pop3.outgoing),
-            Self::Jmap(_) | Self::Graph | Self::Gmail => None,
+            Self::Jmap(_) | Self::Graph(_) | Self::Gmail => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SERVERS: &str = r#""incoming":{"host":"pop.example.com","port":995,"security":"tls"},
+        "outgoing":{"host":"smtp.example.com","port":465,"security":"tls"},
+        "username":"ada","auth":{"type":"password"}"#;
+
+    fn parse(extra: &str) -> Result<Pop3Settings, serde_json::Error> {
+        serde_json::from_str(&format!("{{{SERVERS}{extra}}}"))
+    }
+
+    #[test]
+    fn settings_stored_with_leave_on_server_read_as_a_retention() {
+        assert_eq!(
+            parse(r#","leave_on_server":true"#).unwrap().retention,
+            Pop3Retention::Keep
+        );
+        assert_eq!(
+            parse(r#","leave_on_server":false"#).unwrap().retention,
+            Pop3Retention::DeleteAfterDownload
+        );
+        // The older form inside a whole account's settings.
+        let stored =
+            format!(r#"{{"protocol":"pop3","data":{{{SERVERS},"leave_on_server":true}}}}"#);
+        let ServerSettings::Pop3(settings) = serde_json::from_str(&stored).unwrap() else {
+            panic!("not POP3 settings");
+        };
+        assert_eq!(settings.retention, Pop3Retention::Keep);
+    }
+
+    #[test]
+    fn a_retention_wins_over_a_leftover_leave_on_server() {
+        let settings =
+            parse(r#","retention":{"delete_after_days":30},"leave_on_server":true"#).unwrap();
+        assert_eq!(settings.retention, Pop3Retention::DeleteAfterDays(30));
+    }
+
+    #[test]
+    fn settings_without_any_retention_are_refused() {
+        let error = parse("").unwrap_err().to_string();
+        assert!(error.contains("retention"), "{error}");
+    }
+
+    #[test]
+    fn every_retention_round_trips_and_is_written_as_retention() {
+        for retention in [
+            Pop3Retention::DeleteAfterDownload,
+            Pop3Retention::Keep,
+            Pop3Retention::DeleteAfterDays(14),
+            Pop3Retention::DeleteWhenDeletedLocally,
+        ] {
+            let settings = parse(&format!(
+                r#","retention":{}"#,
+                serde_json::to_string(&retention).unwrap()
+            ))
+            .unwrap();
+            assert_eq!(settings.retention, retention);
+            let text = serde_json::to_string(&settings).unwrap();
+            assert!(!text.contains("leave_on_server"), "{text}");
+            assert_eq!(
+                serde_json::from_str::<Pop3Settings>(&text).unwrap(),
+                settings
+            );
         }
     }
 }

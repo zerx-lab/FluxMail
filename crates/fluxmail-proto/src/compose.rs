@@ -32,11 +32,20 @@ pub struct Identity {
     pub address: EmailAddress,
     /// Where replies should go instead of `address`.
     pub reply_to: Option<EmailAddress>,
-    /// Plain text appended to new messages; empty for none.
+    /// Plain text appended to the text bodies of new messages; empty for
+    /// none. With [`signature_html`](Self::signature_html) set, the engine
+    /// keeps this the plain-text rendering of it.
     pub signature: String,
+    /// The signature as HTML, appended to the HTML bodies of new messages;
+    /// `None` for a plain-text signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_html: Option<String>,
     /// The identity new messages of the account use. Exactly one per
     /// account.
     pub is_default: bool,
+    /// The server identity this entry represents, scoped to its account.
+    #[serde(default)]
+    pub remote_id: Option<String>,
 }
 
 /// An identity to add, or the new fields of one to update.
@@ -46,6 +55,10 @@ pub struct IdentityFields {
     pub address: EmailAddress,
     pub reply_to: Option<EmailAddress>,
     pub signature: String,
+    /// The HTML signature; the engine derives the plain text from it and
+    /// replaces `signature`. `None` or blank for a plain-text signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_html: Option<String>,
     pub is_default: bool,
 }
 
@@ -77,6 +90,16 @@ pub struct Draft {
     pub request_receipt: bool,
     /// Sign or encrypt end to end; `None` sends it as it is.
     pub protection: Option<Protection>,
+    /// Ask the mail servers on the way to report on delivery (RFC 3461).
+    /// Only SMTP submission and JMAP can carry the request: an account on
+    /// Gmail's API or Microsoft Graph refuses a draft that has it.
+    #[serde(default)]
+    pub dsn: Option<DsnRequest>,
+    /// Deliver only over TLS all the way (REQUIRETLS, RFC 8689). Refused,
+    /// never sent without it, when the submission server does not offer the
+    /// extension; only SMTP submission can carry it.
+    #[serde(default)]
+    pub require_tls: bool,
 }
 
 /// End-to-end protection of an outgoing message.
@@ -93,6 +116,48 @@ pub struct Protection {
     /// with an HTML body or attachments.
     #[serde(default)]
     pub inline: bool,
+}
+
+/// What a sender asks the mail servers on the way to report about delivery
+/// (RFC 3461). A submission server that does not offer DSN refuses a
+/// message that asks for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DsnRequest {
+    /// Which outcomes to be told about, for every recipient.
+    pub notify: DsnNotify,
+    /// How much of the message a failure report carries; `None` leaves it
+    /// to the server.
+    #[serde(default)]
+    pub ret: Option<DsnReturn>,
+    /// An identifier the reports quote back, to match them to the message
+    /// (`ENVID`).
+    #[serde(default)]
+    pub envelope_id: Option<String>,
+}
+
+/// The `NOTIFY` choice of a [`DsnRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum DsnNotify {
+    /// No report at all, not even for a failure.
+    Never,
+    /// Report the outcomes set here. With none set, the choice is left to
+    /// the server (which reports failures and delays).
+    On {
+        success: bool,
+        failure: bool,
+        delay: bool,
+    },
+}
+
+/// The `RET` choice of a [`DsnRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DsnReturn {
+    /// A failure report returns the whole message.
+    Full,
+    /// A failure report returns the headers only.
+    Headers,
 }
 
 /// An attachment of a [`Draft`].

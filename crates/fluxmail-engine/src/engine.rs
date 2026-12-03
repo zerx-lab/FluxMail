@@ -21,6 +21,8 @@ mod place;
 mod queue;
 mod read;
 mod sieve;
+pub(crate) mod snooze;
+mod transfer;
 
 /// One engine instance: its storage and services, the subscribers to its
 /// events and a sync worker thread for each configured account.
@@ -68,6 +70,7 @@ impl Engine {
             }
             Err(error) => log::error!("cannot list the accounts to sync: {error}"),
         }
+        shared.start_snooze_timer();
         Self { shared }
     }
 
@@ -101,14 +104,24 @@ impl Engine {
             Query::Thread { id } => self.thread(id).map(Response::Thread),
             Query::MessageBody { id } => self.message_body(id).map(Response::MessageBody),
             Query::MessageSource { id } => self.message_source(id).map(Response::MessageSource),
+            Query::UnsubscribeMethod { message } => self
+                .unsubscribe_method(message)
+                .map(Response::UnsubscribeMethod),
+            Query::ExportMessages { messages, format } => self
+                .export_messages(&messages, format)
+                .map(Response::ExportMessages),
             Query::MessageAuthentication { id } => self
                 .message_authentication(id)
                 .map(Response::MessageAuthentication),
             Query::SenderLogo { message } => self.sender_logo(message).map(Response::SenderLogo),
             Query::DkimKey { identity } => self.dkim_key(identity).map(Response::DkimKey),
-            Query::Attachment { message, part } => {
-                self.attachment(message, part).map(Response::Attachment)
-            }
+            Query::Attachment {
+                message,
+                part,
+                range,
+            } => self
+                .attachment(message, part, range)
+                .map(Response::Attachment),
             Query::Search(search) => self.search(search).map(Response::Search),
             Query::SyncStates => {
                 let storage = self.shared.lock()?;
@@ -176,6 +189,12 @@ impl Engine {
                 permanently,
             } => self.delete_messages(messages, permanently),
             Command::MarkJunk { messages, junk } => self.mark_junk(messages, junk),
+            Command::Snooze { messages, until } => self.snooze(messages, until),
+            Command::ImportMessages {
+                mailbox,
+                format,
+                data,
+            } => self.import_messages(mailbox, format, &data),
             Command::CreateMailbox {
                 account,
                 parent,
@@ -216,6 +235,9 @@ impl Engine {
             Command::ActivateSieveScript { account, name } => {
                 self.activate_sieve_script(account, name)
             }
+            Command::SetMailboxColor { mailbox, color } => {
+                self.set_mailbox_color(mailbox, color.as_ref())
+            }
         }
     }
 
@@ -241,6 +263,9 @@ impl fmt::Debug for Engine {
             .finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+mod rig;
 
 #[cfg(test)]
 mod tests;

@@ -29,4 +29,8 @@ pub enum QuotaResource {
     Storage,
     /// Messages stored.
     Messages,
+    /// Mailboxes counted under the root (IMAP `MAILBOX`, RFC 9208).
+    Mailboxes,
+    /// Bytes of annotations stored (IMAP `ANNOTATION-STORAGE`, RFC 9208).
+    AnnotationStorage,
 }

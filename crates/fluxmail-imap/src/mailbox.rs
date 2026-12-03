@@ -18,13 +18,18 @@ use crate::message;
 use crate::response::{self, Code, ListEntry, Response, StatusData};
 use crate::utf7;
 
-/// What `STATUS` is asked for: enough to tell whether a mailbox changed.
-pub(crate) fn status_items(features: SessionFeatures) -> &'static str {
+/// What `STATUS` is asked for: enough to tell whether a mailbox changed, and
+/// with STATUS=SIZE (RFC 8438) how much it holds.
+pub(crate) fn status_items(features: SessionFeatures) -> String {
+    let mut items = String::from("(MESSAGES UIDNEXT UIDVALIDITY UNSEEN");
     if features.condstore {
-        "(MESSAGES UIDNEXT UIDVALIDITY UNSEEN HIGHESTMODSEQ)"
-    } else {
-        "(MESSAGES UIDNEXT UIDVALIDITY UNSEEN)"
+        items.push_str(" HIGHESTMODSEQ");
     }
+    if features.status_size {
+        items.push_str(" SIZE");
+    }
+    items.push(')');
+    items
 }
 
 /// Every mailbox. `RETURN` options (RFC 5258, 5819, 6154) carry what the
@@ -200,6 +205,7 @@ fn status_of(data: &StatusData) -> Result<MailboxStatus, &'static str> {
             .and_then(|value| u32::try_from(value).ok())
             .ok_or("UNSEEN")?,
         highest_mod_seq: data.get("HIGHESTMODSEQ"),
+        size: data.get("SIZE"),
     })
 }
 
@@ -233,6 +239,8 @@ pub(crate) fn describe(entry: &ListEntry, utf8: bool) -> RemoteMailbox {
         role: role(&entry.name, entry),
         selectable: !(entry.has("\\Noselect") || entry.has("\\NonExistent")),
         subscribed: entry.has("\\Subscribed"),
+        shared: false,
+        rights: None,
         status: None,
     }
 }

@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fluxmail_proto::{
-    AccountId, AccountSync, Command, Event, MailboxRole, MessageFlags, OAuthProvider, PartId,
-    Query, Quota, Response, SearchCriteria, ServerSettings, SyncState,
+    AccountId, AccountSync, Command, Event, GraphSettings, MailboxRole, MessageFlags,
+    OAuthProvider, PartId, Query, Quota, Response, SearchCriteria, ServerSettings, SyncState,
 };
 
 use super::*;
@@ -63,6 +63,10 @@ pub(crate) enum Action {
         raw: Vec<u8>,
         flags: MessageFlags,
         id: &'static str,
+    },
+    AppendReplacing {
+        old: &'static str,
+        new: &'static str,
     },
 }
 
@@ -343,6 +347,34 @@ impl StoreSession for Script {
         Ok(id.to_owned())
     }
 
+    fn append_replacing(
+        &mut self,
+        folder: &str,
+        raw: &[u8],
+        flags: MessageFlags,
+        replaces: &str,
+    ) -> Result<(String, bool), RemoteError> {
+        let native = {
+            let mut actions = self.actions.lock().unwrap();
+            if matches!(actions.front(), Some(Action::AppendReplacing { .. })) {
+                actions.pop_front()
+            } else {
+                None
+            }
+        };
+        if let Some(Action::AppendReplacing { old, new }) = native {
+            if old != replaces {
+                return Err(RemoteError::new(
+                    RemoteErrorKind::Protocol,
+                    "unexpected replacement id",
+                ));
+            }
+            Ok((new.into(), true))
+        } else {
+            self.append(folder, raw, flags).map(|id| (id, false))
+        }
+    }
+
     #[expect(
         clippy::panic_in_result_fn,
         reason = "Assert the scripted submission request"
@@ -517,6 +549,7 @@ fn folder(id: &str, name: &str, parent: Option<&str>, total: u32) -> RemoteFolde
         total,
         unread: total,
         subscribed: true,
+        color: None,
     }
 }
 
@@ -538,6 +571,7 @@ fn item(id: &str, date: i64) -> RemoteItem {
         keywords: vec![],
         has_attachments: false,
         preview: None,
+        focused: None,
     }
 }
 
@@ -671,9 +705,11 @@ fn gmail_configuration_syncs_and_keeps_cached_attachments_across_deltas() {
     else {
         panic!("expected a Gmail message body");
     };
+    let part = body.attachments.first().unwrap().part.clone();
     let attachment = Query::Attachment {
         message,
-        part: body.attachments.first().unwrap().part.clone(),
+        part: part.clone(),
+        range: None,
     };
     configure().unwrap();
     wait_idle();
@@ -684,6 +720,15 @@ fn gmail_configuration_syncs_and_keeps_cached_attachments_across_deltas() {
         panic!("expected a Gmail attachment");
     };
     assert_eq!(bytes.0, [1, 2, 3]);
+    let ranged = Query::Attachment {
+        message,
+        part,
+        range: Some((1, 1)),
+    };
+    assert_eq!(
+        engine.query(ranged).unwrap(),
+        Response::Attachment(fluxmail_proto::Bytes(vec![2]))
+    );
     script.assert_done();
 }
 
@@ -1465,7 +1510,10 @@ fn remote_message(fx: &Fixture, mailbox: MailboxId, remote: &str) -> Option<Mess
 
 #[test]
 fn subscriptions_and_quota_are_refused_up_front_for_gmail_and_graph() {
-    for settings in [ServerSettings::Gmail, ServerSettings::Graph] {
+    for settings in [
+        ServerSettings::Gmail,
+        ServerSettings::Graph(GraphSettings::default()),
+    ] {
         let script = Script::new([
             Action::Folders(vec![
                 folder("in", "Inbox", None, 0),

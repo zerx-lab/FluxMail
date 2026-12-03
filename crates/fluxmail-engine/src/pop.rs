@@ -2,6 +2,7 @@
 //! message number and tracked by the server's unique ids.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use fluxmail_proto::Endpoint;
 
@@ -47,7 +48,10 @@ pub trait PopSession: Send {
     fn retrieve(&mut self, number: u32) -> Result<Vec<u8>, RemoteError>;
 
     /// Marks messages for deletion. The server removes them when the session
-    /// ends with [`quit`](Self::quit).
+    /// ends with [`quit`](Self::quit). When the call fails, nothing is
+    /// marked any more: the session has reset (`RSET`) the marks of the
+    /// messages that were accepted, so a [`quit`](Self::quit) after the
+    /// failure removes nothing.
     fn delete(&mut self, numbers: &[u32]) -> Result<(), RemoteError>;
 
     /// Ends the session (RFC 1939 update state): the server removes the
@@ -73,6 +77,22 @@ pub struct PopFeatures {
     /// `UIDL` (RFC 1939). Always set: a server without it is refused at
     /// connect.
     pub uidl: bool,
+    /// `LOGIN-DELAY` (RFC 2449): the least time the server wants between two
+    /// sign-ins of this account. A poll more often than this is refused.
+    pub login_delay: Option<Duration>,
+    /// `EXPIRE` (RFC 2449): how long the server keeps messages.
+    pub expire: Option<PopExpire>,
+}
+
+/// How long a server keeps a message, as it announces with `EXPIRE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopExpire {
+    /// `EXPIRE NEVER`: messages stay until deleted.
+    Never,
+    /// `EXPIRE n`: the server deletes a message `n` days after it arrived.
+    /// `Days(0)` means a message may not stay on the server after it is
+    /// retrieved.
+    Days(u32),
 }
 
 /// A message in the inbox.

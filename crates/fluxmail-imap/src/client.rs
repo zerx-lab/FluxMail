@@ -30,6 +30,10 @@ const MAX_RESERVE: usize = 64 * 1024 * 1024;
 /// A literal up to this size is sent in the same write as its command.
 const SMALL_LITERAL: usize = 64 * 1024;
 
+/// The largest literal a server that offers LITERAL- (RFC 7888) takes
+/// without a go-ahead.
+const NON_SYNC_LITERAL_MINUS: usize = 4096;
+
 /// What a command produced: the untagged answers that came before its
 /// completion, as framed (literals inside), and the completion.
 pub(crate) struct Answer {
@@ -77,6 +81,9 @@ pub(crate) struct Client {
     literal_left: usize,
     tag: u32,
     literal_plus: bool,
+    /// Whether literals up to [`NON_SYNC_LITERAL_MINUS`] bytes may be sent
+    /// without waiting for the server's go-ahead (LITERAL-).
+    literal_minus: bool,
 }
 
 impl Client {
@@ -90,13 +97,16 @@ impl Client {
             literal_left: 0,
             tag: 0,
             literal_plus: false,
+            literal_minus: false,
         }
     }
 
     /// Whether literals may be sent without waiting for the server's
-    /// go-ahead (LITERAL+).
-    pub(crate) fn set_literal_plus(&mut self, enabled: bool) {
-        self.literal_plus = enabled;
+    /// go-ahead: all of them with LITERAL+, those of at most 4096 bytes
+    /// with LITERAL- (RFC 7888).
+    pub(crate) fn set_literals(&mut self, plus: bool, minus: bool) {
+        self.literal_plus = plus;
+        self.literal_minus = minus;
     }
 
     /// Compresses the connection from now on. Call it right after the
@@ -350,11 +360,13 @@ impl Client {
                 Part::Text(text) => out.extend_from_slice(text.as_bytes()),
                 Part::Literal { bytes, binary } => {
                     let tilde = if *binary { "~" } else { "" };
-                    let plus = if self.literal_plus { "+" } else { "" };
+                    let non_sync = self.literal_plus
+                        || (self.literal_minus && bytes.len() <= NON_SYNC_LITERAL_MINUS);
+                    let plus = if non_sync { "+" } else { "" };
                     out.extend_from_slice(
                         format!("{tilde}{{{}{plus}}}\r\n", bytes.len()).as_bytes(),
                     );
-                    if self.literal_plus {
+                    if non_sync {
                         if bytes.len() <= SMALL_LITERAL {
                             out.extend_from_slice(bytes);
                         } else {

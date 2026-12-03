@@ -278,7 +278,12 @@ impl Worker<'_> {
                 self.failed = false;
                 self.failures = 0;
                 if full {
-                    self.next_poll = after(self.ctx.shared.options.poll_interval);
+                    self.next_poll = after(poll_wait(
+                        self.ctx.shared.options.poll_interval,
+                        self.driver
+                            .as_ref()
+                            .and_then(|driver| driver.min_poll_interval()),
+                    ));
                     self.shared
                         .set_state(account, SyncState::Idle, self.signals);
                     self.start_listener();
@@ -617,6 +622,12 @@ fn after(interval: Duration) -> Option<Instant> {
     now().checked_add(interval)
 }
 
+/// The wait between two polls: the configured interval, or the least the
+/// server asked for if that is longer.
+fn poll_wait(configured: Duration, least: Option<Duration>) -> Duration {
+    least.map_or(configured, |least| least.max(configured))
+}
+
 /// `wait` in whole seconds, rounded up, so a retry is never announced
 /// before it is due.
 fn ceil_seconds(wait: Duration) -> i64 {
@@ -655,6 +666,21 @@ fn stored(ctx: &Ctx<'_>, request: &Request) -> Result<Option<Reply>, Error> {
 
 #[cfg(test)]
 mod oauth_tests;
+
+#[cfg(test)]
+mod poll_tests {
+    use super::*;
+
+    #[test]
+    fn a_server_that_wants_more_time_between_polls_gets_it() {
+        let minute = Duration::from_secs(60);
+        let quarter_hour = Duration::from_secs(15 * 60);
+        assert_eq!(poll_wait(minute, None), minute);
+        assert_eq!(poll_wait(minute, Some(quarter_hour)), quarter_hour);
+        // The configured interval is never shortened.
+        assert_eq!(poll_wait(quarter_hour, Some(minute)), quarter_hour);
+    }
+}
 
 #[cfg(test)]
 mod deadline_tests {

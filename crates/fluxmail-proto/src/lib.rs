@@ -60,8 +60,9 @@ pub use auth::{
 };
 pub use bytes::Bytes;
 pub use compose::{
-    AttachmentContent, ComposeId, Draft, Identity, IdentityFields, IdentityId, NewAttachment,
-    OutboxId, OutboxItem, OutboxKind, OutboxState, Protection, SendUndo,
+    AttachmentContent, ComposeId, Draft, DsnNotify, DsnRequest, DsnReturn, Identity,
+    IdentityFields, IdentityId, NewAttachment, OutboxId, OutboxItem, OutboxKind, OutboxState,
+    Protection, SendUndo,
 };
 pub use failure::{Failure, FailureKind};
 pub use keys::{
@@ -69,10 +70,11 @@ pub use keys::{
     SecretKeyFormat,
 };
 pub use mail::{
-    AccountSync, Attachment, Correspondent, CryptoScheme, FlagChange, Mailbox, MailboxId,
-    MailboxRole, MessageBody, MessageFlags, MessageId, MessageScope, MessageSecurity,
-    MessageSource, MessageSummary, PartId, Signature, SignatureStatus, SyncState, ThreadId,
-    Unsubscribe,
+    AccountSync, Attachment, Correspondent, CryptoScheme, DeliveryAction, FlagChange, Mailbox,
+    MailboxColor, MailboxId, MailboxRights, MailboxRole, MessageBody, MessageFlags, MessageFormat,
+    MessageId, MessageScope, MessageSecurity, MessageSource, MessageSummary, PartId,
+    ReceiptDisposition, ReceiptKind, Report, ReportKind, ReportRecipient, Signature,
+    SignatureStatus, SyncState, ThreadId, Unsubscribe, UnsubscribeMethod,
 };
 pub use network::{
     CertificateInfo, CertificatePin, NetworkSettings, NewProxy, Proxy, ProxyKind, ProxyLogin,
@@ -83,6 +85,6 @@ pub use protocol::{Command, Event, Query, Response};
 pub use search::{RemoteSearch, Search, SearchCriteria, SearchResult, SearchScope, ThreadSummary};
 pub use server::{Quota, QuotaResource, SieveScript};
 pub use settings::{
-    Auth, Endpoint, ImapSettings, JmapSettings, OAuthProvider, Pop3Settings, Security,
-    ServerSettings,
+    Auth, Endpoint, GraphSettings, ImapSettings, JmapSettings, OAuthProvider, Pop3Retention,
+    Pop3Settings, Security, ServerSettings,
 };

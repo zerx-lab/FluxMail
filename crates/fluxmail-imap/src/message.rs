@@ -16,8 +16,8 @@ CONTENT-TYPE LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST DISPOSITION-NOTIFICATION-TO 
 
 /// What a list needs of a message and nothing of the body: the header
 /// fields, the structure (for the paperclip), and what the server offers
-/// beyond that (mod-sequences, Gmail's thread and labels). `PEEK` keeps the
-/// fetch from marking anything seen.
+/// beyond that (mod-sequences, Gmail's thread and labels, object ids).
+/// `PEEK` keeps the fetch from marking anything seen.
 pub(crate) fn envelope_items(features: SessionFeatures) -> String {
     let mut items = format!(
         "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS ({HEADER_FIELDS})]"
@@ -27,6 +27,14 @@ pub(crate) fn envelope_items(features: SessionFeatures) -> String {
     }
     if features.gmail {
         items.push_str(" X-GM-THRID X-GM-LABELS");
+    }
+    if features.preview {
+        // `LAZY` lets a server answer `NIL` for a preview it has not made
+        // yet, instead of reading the message to make it (RFC 8970).
+        items.push_str(" PREVIEW (LAZY)");
+    }
+    if features.objectid {
+        items.push_str(" EMAILID THREADID");
     }
     items.push(')');
     items
@@ -109,6 +117,14 @@ fn envelope(fetch: &Fetch<'_>, utf8: bool) -> Option<RemoteMessage> {
         mod_seq: fetch.mod_seq,
         gmail_thread: fetch.gmail_thread,
         gmail_labels,
+        preview: fetch
+            .preview
+            .as_deref()
+            .map(str::trim)
+            .filter(|preview| !preview.is_empty())
+            .map(str::to_owned),
+        email_id: fetch.email_id.clone(),
+        thread_id: fetch.thread_id.clone(),
     })
 }
 
@@ -245,6 +261,11 @@ mod tests {
             ..SessionFeatures::default()
         });
         assert!(rich.ends_with("AUTOCRYPT)] MODSEQ X-GM-THRID X-GM-LABELS)"));
+        let previewing = envelope_items(SessionFeatures {
+            preview: true,
+            ..SessionFeatures::default()
+        });
+        assert!(previewing.ends_with("AUTOCRYPT)] PREVIEW (LAZY))"));
     }
 
     #[test]

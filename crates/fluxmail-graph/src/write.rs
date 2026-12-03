@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use ureq::http::Method;
 
 use crate::batch::Call;
-use crate::http::{Body, protocol, segment};
+use crate::http::{Body, protocol, segment, unsupported};
+use crate::large::MIME_LIMIT;
 use crate::session::GraphSession;
 use crate::wire::{Id, PROP_VERB};
 
@@ -92,7 +93,7 @@ impl GraphSession {
     ) -> Result<(), RemoteError> {
         let mut calls = Vec::with_capacity(changes.len());
         for (id, flags, keywords) in changes {
-            let target = format!("/me/messages/{}", segment(id));
+            let target = self.http.under(&format!("/messages/{}", segment(id)));
             let fields = flag_fields(*flags, Some(keywords));
             calls.push(Call::patch(target.clone(), fields));
             // Its own request: a server that refuses the verb must not
@@ -129,7 +130,8 @@ impl GraphSession {
             .iter()
             .map(|id| {
                 Call::post(
-                    format!("/me/messages/{}/{action}", segment(id)),
+                    self.http
+                        .under(&format!("/messages/{}/{action}", segment(id))),
                     Some(json!({ "destinationId": to })),
                 )
             })
@@ -161,7 +163,8 @@ impl GraphSession {
             .iter()
             .map(|id| {
                 Call::post(
-                    format!("/me/messages/{}/permanentDelete", segment(id)),
+                    self.http
+                        .under(&format!("/messages/{}/permanentDelete", segment(id))),
                     None,
                 )
             })
@@ -179,37 +182,39 @@ impl GraphSession {
         raw: &[u8],
         flags: MessageFlags,
     ) -> Result<String, RemoteError> {
-        let encoded = STANDARD.encode(raw);
-        let url = self
-            .http
-            .url(&format!("/me/mailFolders/{}/messages", segment(folder)));
-        let created: Id = self
-            .http
-            .send(Method::POST, &url, &Body::Mime(&encoded), None)?
-            .ok()?
-            .json()?;
+        let id = self.create_message(
+            &self
+                .http
+                .under(&format!("/mailFolders/{}/messages", segment(folder))),
+            raw,
+        )?;
 
-        let target = format!("/me/messages/{}", segment(&created.id));
+        let target = self.http.under(&format!("/messages/{}", segment(&id)));
         let mut calls = vec![Call::patch(target.clone(), flag_fields(flags, None))];
         if let Some(verb) = verb(flags) {
             calls.push(Call::patch(target, verb));
         }
         self.first_failure(calls, &[])?;
-        Ok(created.id)
+        Ok(id)
     }
 
-    /// Sends `raw` as the signed-in user: Graph takes the sender from the
+    /// Sends `raw` as the mailbox's owner: Graph takes the sender from the
     /// message's `From`, so the envelope's is not used. Graph files the sent
-    /// copy in Sent Items itself.
+    /// copy in Sent Items itself. A message too large for `sendMail` is made
+    /// a draft first, its attachments uploaded to it, and then sent.
     pub(crate) fn submit(&self, raw: &[u8], envelope: &Envelope) -> Result<(), RemoteError> {
         if envelope.dsn.is_some() {
-            return Err(protocol(
+            return Err(unsupported(
                 "Graph's sendMail cannot ask for delivery status notifications",
             ));
         }
         let raw = with_bcc(raw, envelope)?;
+        if raw.len() > MIME_LIMIT {
+            let id = self.create_message(&self.http.under("/messages"), &raw)?;
+            return self.send_draft(&id);
+        }
         let encoded = STANDARD.encode(raw.as_ref());
-        let url = self.http.url("/me/sendMail");
+        let url = self.http.url(&self.http.under("/sendMail"));
         self.http
             .send(Method::POST, &url, &Body::Mime(&encoded), None)?
             .ok()?;

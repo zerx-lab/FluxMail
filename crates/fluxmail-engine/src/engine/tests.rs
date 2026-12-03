@@ -5,9 +5,9 @@ use std::time::Duration;
 use async_channel::Receiver;
 use fluxmail_proto::{
     Account, AccountId, AccountSync, Command, EmailAddress, Endpoint, Event, Failure, FailureKind,
-    FlagChange, ImapSettings, Mailbox, MailboxRole, MessageBody, MessageId, MessageScope,
-    MessageSummary, NewAccount, Query, Quota, QuotaResource, Response, Search, SearchCriteria,
-    SearchScope, Security, ServerSettings, SyncState,
+    FlagChange, GraphSettings, ImapSettings, Mailbox, MailboxRole, MessageBody, MessageId,
+    MessageScope, MessageSummary, NewAccount, Query, Quota, QuotaResource, Response, Search,
+    SearchCriteria, SearchScope, Security, ServerSettings, SyncState,
 };
 
 use super::Engine;
@@ -295,11 +295,16 @@ fn server_settings_come_from_discovery() {
         })
     };
 
-    fx.discovery =
-        crate::testing::FakeDiscovery::answering(vec![ServerSettings::Graph, settings()]);
+    fx.discovery = crate::testing::FakeDiscovery::answering(vec![
+        ServerSettings::Graph(GraphSettings::default()),
+        settings(),
+    ]);
     assert_eq!(
         ask(&engine(&fx)).unwrap(),
-        Response::ServerSettings(vec![ServerSettings::Graph, settings()])
+        Response::ServerSettings(vec![
+            ServerSettings::Graph(GraphSettings::default()),
+            settings()
+        ])
     );
 
     fx.discovery = crate::testing::FakeDiscovery::answering(Vec::new());
@@ -321,7 +326,7 @@ fn discovery_never_hands_out_an_unencrypted_connection() {
     let mut plain = imap_settings();
     plain.outgoing.security = Security::Plain;
     fx.discovery = crate::testing::FakeDiscovery::answering(vec![
-        ServerSettings::Graph,
+        ServerSettings::Graph(GraphSettings::default()),
         ServerSettings::Imap(plain.clone()),
     ]);
     let error = engine(&fx)

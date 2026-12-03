@@ -7,7 +7,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::RangeInclusive;
 
 use fluxmail_engine::{
-    DirtyMessage, Inserted, MessageLocation, MessageRef, NewMessage, StorageError, ThreadLinks, Uid,
+    DirtyMessage, Inserted, MessageLocation, MessageRef, NewMessage, ObjectRef, StorageError,
+    ThreadLinks, Uid,
 };
 use fluxmail_proto::{AccountId, MailboxId, MessageFlags, MessageId, MessageScope, MessageSummary};
 use sea_orm::sea_query::{Expr, ExprTrait, Query};
@@ -87,6 +88,8 @@ pub(crate) fn summary_select() -> Select<message::Entity> {
             Column::Size,
             Column::HasAttachments,
             Column::Preview,
+            Column::SnoozedUntil,
+            Column::Focused,
         ])
         .column(mailbox::Column::AccountId)
         .join(JoinType::InnerJoin, message::Relation::Mailbox.def())
@@ -150,6 +153,7 @@ pub(crate) fn page_query(
             summary_select().filter(mailbox::Column::Role.eq(role_text(role)))
         }
     };
+    query = query.filter(Column::SnoozedUntil.is_null());
     if let Some((date, id)) = cursor {
         query = query.filter(
             Expr::tuple([Column::Date.into_expr(), Column::Id.into_expr()])
@@ -208,12 +212,14 @@ struct RefRow {
     id: i64,
     uid: u32,
     remote_id: Option<String>,
+    email_id: Option<String>,
     seen: bool,
     flagged: bool,
     answered: bool,
     draft: bool,
     forwarded: bool,
     keywords: String,
+    focused: Option<bool>,
     dirty: bool,
 }
 
@@ -223,6 +229,7 @@ impl RefRow {
             id: MessageId::new(self.id),
             uid: self.uid,
             remote_id: self.remote_id,
+            email_id: self.email_id,
             flags: flags(
                 self.seen,
                 self.flagged,
@@ -231,6 +238,7 @@ impl RefRow {
                 self.forwarded,
             ),
             keywords: decode(&self.keywords)?,
+            focused: self.focused,
             dirty: self.dirty,
         })
     }
@@ -247,12 +255,14 @@ fn ref_select(mailbox: MailboxId) -> Select<message::Entity> {
             Column::Id,
             Column::Uid,
             Column::RemoteId,
+            Column::EmailId,
             Column::Seen,
             Column::Flagged,
             Column::Answered,
             Column::Draft,
             Column::Forwarded,
             Column::Keywords,
+            Column::Focused,
             Column::Dirty,
         ])
         .filter(Column::MailboxId.eq(mailbox.get()))
@@ -331,6 +341,36 @@ pub(crate) fn refs_by_remote(
         found.extend(refs(rows)?);
     }
     found.sort_by_key(|message| message.uid);
+    Ok(found)
+}
+
+/// The account's settled messages that have one of `email_ids` as their
+/// object id.
+pub(crate) fn refs_by_email_id(
+    db: &impl ConnectionTrait,
+    account: AccountId,
+    email_ids: &[String],
+) -> Result<Vec<ObjectRef>, StorageError> {
+    use message::Column;
+
+    let mut found = Vec::new();
+    for chunk in email_ids.chunks(CHUNK) {
+        let rows = message::Entity::find()
+            .select_only()
+            .columns([Column::Id, Column::MailboxId, Column::EmailId])
+            .join(JoinType::InnerJoin, message::Relation::Mailbox.def())
+            .filter(mailbox::Column::AccountId.eq(account.get()))
+            .filter(Column::Pending.eq(false))
+            .filter(Column::EmailId.is_in(chunk.iter().cloned()))
+            .into_tuple::<(i64, i64, String)>()
+            .all(db)
+            .map_err(backend)?;
+        found.extend(rows.into_iter().map(|(id, mailbox, email_id)| ObjectRef {
+            id: MessageId::new(id),
+            mailbox: MailboxId::new(mailbox),
+            email_id,
+        }));
+    }
     Ok(found)
 }
 
@@ -419,6 +459,7 @@ pub(crate) fn insert(
             );
         }
         let mut top: Option<Uid> = None;
+        let mut bottom: Option<Uid> = None;
         let mut todo = Vec::with_capacity(messages.len());
         for new in messages {
             if let Some(remote) = &new.remote_id
@@ -426,7 +467,9 @@ pub(crate) fn insert(
             {
                 continue;
             }
-            let uid = if local || new.remote_id.is_some() {
+            let uid = if new.pending {
+                uids::placeholder(txn, mailbox, &mut bottom)?
+            } else if local || new.remote_id.is_some() {
                 uids::ascending(txn, mailbox, &mut top)?
             } else {
                 new.uid
@@ -461,9 +504,11 @@ pub(crate) fn insert(
                         size: Set(new.size),
                         has_attachments: Set(new.has_attachments),
                         remote_id: Set(new.remote_id.clone()),
+                        email_id: Set(new.email_id.clone()),
                         preview: Set(new.preview.clone()),
+                        focused: Set(new.focused),
                         thread: Set(0),
-                        pending: Set(false),
+                        pending: Set(new.pending),
                         dirty: Set(false),
                         ..Default::default()
                     })
@@ -706,6 +751,95 @@ pub(crate) fn set_keywords(
                         .add(Expr::col(Column::Keywords).is_not(keywords))
                         .add(Expr::col(Column::Dirty).is_not(dirty)),
                 )
+                .exec(txn)
+                .map_err(backend)?;
+        }
+        let ids: Vec<i64> = changes.iter().map(|(id, _)| id.get()).collect();
+        summaries_in_order(txn, &ids)
+    })
+}
+
+/// Snoozes the messages until `until`, or ends their snooze with `None`.
+/// Returns the messages that exist as stored, in the order given.
+pub(crate) fn set_snoozed(
+    db: &DatabaseConnection,
+    ids: &[MessageId],
+    until: Option<i64>,
+) -> Result<Vec<MessageSummary>, StorageError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
+    write(db, |txn| {
+        for chunk in ids.chunks(CHUNK) {
+            message::Entity::update_many()
+                .set(message::ActiveModel {
+                    snoozed_until: Set(until),
+                    ..Default::default()
+                })
+                .filter(message::Column::Id.is_in(chunk.iter().copied()))
+                .exec(txn)
+                .map_err(backend)?;
+        }
+        summaries_in_order(txn, &ids)
+    })
+}
+
+/// The messages whose snooze ends at `now` or before, by the time it ends,
+/// then by id. The partial index `messages_snoozed` answers it.
+pub(crate) fn snoozed_until(
+    db: &DatabaseConnection,
+    now: i64,
+) -> Result<Vec<MessageId>, StorageError> {
+    use message::Column;
+
+    let ids = message::Entity::find()
+        .select_only()
+        .column(Column::Id)
+        .filter(Column::SnoozedUntil.lte(now))
+        .order_by_asc(Column::SnoozedUntil)
+        .order_by_asc(Column::Id)
+        .into_tuple::<i64>()
+        .all(db)
+        .map_err(backend)?;
+    Ok(ids.into_iter().map(MessageId::new).collect())
+}
+
+/// When the first snooze ends.
+pub(crate) fn next_snooze(db: &DatabaseConnection) -> Result<Option<i64>, StorageError> {
+    use message::Column;
+
+    message::Entity::find()
+        .select_only()
+        .column(Column::SnoozedUntil)
+        .filter(Column::SnoozedUntil.is_not_null())
+        .order_by_asc(Column::SnoozedUntil)
+        .limit(1)
+        .into_tuple::<i64>()
+        .one(db)
+        .map_err(backend)
+}
+
+/// Sets each message's Focused Inbox classification: the server's, so no
+/// dirty mark.
+pub(crate) fn set_focused(
+    db: &DatabaseConnection,
+    changes: &[(MessageId, Option<bool>)],
+) -> Result<Vec<MessageSummary>, StorageError> {
+    use message::Column;
+
+    if changes.is_empty() {
+        return Ok(Vec::new());
+    }
+    write(db, |txn| {
+        for (id, focused) in changes {
+            message::Entity::update_many()
+                .set(message::ActiveModel {
+                    focused: Set(*focused),
+                    ..Default::default()
+                })
+                .filter(Column::Id.eq(id.get()))
+                .filter(Expr::col(Column::Focused).is_not(*focused))
                 .exec(txn)
                 .map_err(backend)?;
         }

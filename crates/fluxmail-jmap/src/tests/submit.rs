@@ -292,7 +292,7 @@ fn a_server_without_dsn_is_not_asked_for_it() {
     };
     let asking = envelope(USER, &["bob@example.org"]).with_dsn(dsn);
     let error = session.submit(RAW, &asking, None).unwrap_err();
-    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert_eq!(error.kind, RemoteErrorKind::Unsupported);
     assert!(error.message.contains("DSN"), "{}", error.message);
     assert!(fake.requests().is_empty());
     // Without the request the same server sends fine.

@@ -2,9 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use fluxmail_engine::{RemoteError, RemoteFolder};
-use fluxmail_proto::MailboxRole;
-use serde::Deserialize;
+use fluxmail_engine::{Error, RemoteError, RemoteFolder};
+use fluxmail_proto::{MailboxColor, MailboxRole};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::http::{Http, protocol, segment};
@@ -31,7 +31,76 @@ struct Label {
     #[serde(rename = "type")]
     kind: String,
     messages_total: Option<u32>,
+    color: Option<Color>,
     messages_unread: Option<u32>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Color {
+    text_color: String,
+    background_color: String,
+}
+
+impl From<Color> for MailboxColor {
+    fn from(color: Color) -> Self {
+        Self {
+            text: color.text_color,
+            background: color.background_color,
+        }
+    }
+}
+
+// Gmail REST label Color values, shared by textColor and backgroundColor.
+const PALETTE: &str = "\
+000000 434343 666666 999999 cccccc efefef f3f3f3 ffffff \
+fb4c2f ffad47 fad165 16a766 43d692 4a86e8 a479e2 f691b3 \
+f6c5be ffe6c7 fef1d1 b9e4d0 c6f3de c9daf8 e4d7f5 fcdee8 \
+efa093 ffd6a2 fce8b3 89d3b2 a0eac9 a4c2f4 d0bcf1 fbc8d9 \
+e66550 ffbc6b fcda83 44b984 68dfa9 6d9eeb b694e8 f7a7c0 \
+cc3a21 eaa041 f2c960 149e60 3dc789 3c78d8 8e63ce e07798 \
+ac2b16 cf8933 d5ae49 0b804b 2a9c68 285bac 653e9b b65775 \
+822111 a46a21 aa8831 076239 1a764d 1c4587 41236d 83334c \
+464646 e7e7e7 0d3472 b6cff5 0d3b44 98d7e4 3d188e e3d7ff \
+711a36 fbd3e0 8a1c0a f2b2a8 7a2e0b ffc8af 7a4706 ffdeb5 \
+594c05 fbe983 684e07 fdedc1 0b4f30 b3efd3 04502e a2dcc1 \
+c2c2c2 4986e7 2da2bb b99aff 994a64 f691b2 ff7537 ffad46 \
+662e37 ebdbde cca6ac 094228 42d692 16a765";
+
+fn palette(value: &str) -> Result<String, Error> {
+    let valid = value.strip_prefix('#').is_some_and(|value| {
+        PALETTE
+            .split_ascii_whitespace()
+            .any(|entry| value.eq_ignore_ascii_case(entry))
+    });
+    if !valid {
+        return Err(Error::InvalidMailboxColor);
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+pub(crate) fn set_color(
+    http: &Http,
+    id: &str,
+    color: Option<&MailboxColor>,
+) -> Result<Option<MailboxColor>, Error> {
+    if !id.starts_with("Label_") {
+        return Err(crate::http::unsupported("Gmail system labels cannot have colors").into());
+    }
+    let color = color
+        .map(|color| -> Result<_, Error> {
+            Ok(Color {
+                text_color: palette(&color.text)?,
+                background_color: palette(&color.background)?,
+            })
+        })
+        .transpose()?;
+    #[derive(Deserialize)]
+    struct Updated {
+        color: Option<Color>,
+    }
+    let updated: Updated = http.patch(&label_path(id), &json!({"color":color}))?;
+    Ok(updated.color.map(Into::into))
 }
 
 impl Label {
@@ -94,14 +163,15 @@ pub(crate) fn folders(http: &Http) -> Result<Vec<RemoteFolder>, RemoteError> {
         };
         // labels.list normally omits message counts. A label can disappear
         // between the listing and the detail request.
-        let (total, unread) = if label.messages_total.is_some() && label.messages_unread.is_some() {
-            label.counts()
-        } else {
-            let Some(details) = http.get_optional::<Label>(&label_path(&label.id))? else {
-                continue;
+        let ((total, unread), color) =
+            if label.messages_total.is_some() && label.messages_unread.is_some() {
+                (label.counts(), label.color.clone())
+            } else {
+                let Some(details) = http.get_optional::<Label>(&label_path(&label.id))? else {
+                    continue;
+                };
+                (details.counts(), label.color.clone().or(details.color))
             };
-            details.counts()
-        };
         folders.push(RemoteFolder {
             id: label.id.clone(),
             parent: parent.map(str::to_owned),
@@ -110,6 +180,7 @@ pub(crate) fn folders(http: &Http) -> Result<Vec<RemoteFolder>, RemoteError> {
             total,
             unread,
             subscribed: true,
+            color: color.map(Into::into),
         });
     }
 
@@ -129,6 +200,7 @@ pub(crate) fn folders(http: &Http) -> Result<Vec<RemoteFolder>, RemoteError> {
         total,
         unread: unread.min(total),
         subscribed: true,
+        color: None,
     });
     Ok(folders)
 }
@@ -238,6 +310,33 @@ mod tests {
     use crate::tests::{serve, serve_checked};
 
     #[test]
+    fn patches_palette_colors_and_rejects_unknown_colors() {
+        let text = format!("#{}", "ffffff");
+        let background = format!("#{}", "16a766");
+        let wire = json!({"color":{"textColor":text,"backgroundColor":background}});
+        let color = MailboxColor { text, background };
+        let invalid = MailboxColor {
+            text: "red".into(),
+            background: color.background.clone(),
+        };
+        let (http, server) = serve_checked(vec![(
+            "PATCH",
+            "/labels/Label_1",
+            Some(wire.clone()),
+            200,
+            wire,
+        )]);
+        let failure =
+            fluxmail_proto::Failure::from(set_color(&http, "Label_1", Some(&invalid)).unwrap_err());
+        assert_eq!(failure.kind, fluxmail_proto::FailureKind::InvalidInput);
+        assert_eq!(
+            set_color(&http, "Label_1", Some(&color)).unwrap(),
+            Some(color)
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
     fn user_label_paths_and_system_roles_are_listed_as_mailboxes() {
         let (http, server) = serve(vec![
             (
@@ -248,7 +347,8 @@ mod tests {
                     {"id": "INBOX", "name": "INBOX", "type": "system"},
                     {"id": "UNREAD", "name": "UNREAD", "type": "system"},
                     {"id": "Label_1", "name": "Projects", "type": "user"},
-                    {"id": "Label_2", "name": "Projects/Dec", "type": "user"}
+                    {"id": "Label_2", "name": "Projects/Dec", "type": "user",
+                     "color": {"textColor": format!("#{}", "ffffff"), "backgroundColor": format!("#{}", "16a766")}}
                 ]}),
             ),
             (
@@ -289,6 +389,10 @@ mod tests {
         let folder = |id| folders.iter().find(|folder| folder.id == id).unwrap();
         assert_eq!(folder("INBOX").role, Some(MailboxRole::Inbox));
         assert_eq!(folder("INBOX").unread, 3);
+        assert_eq!(
+            folder("Label_2").color.as_ref().unwrap().background,
+            format!("#{}", "16a766")
+        );
         assert_eq!(folder("Label_2").parent.as_deref(), Some("Label_1"));
         assert_eq!(folder("Label_2").name, "Dec");
         assert_eq!(folder(ALL).role, Some(MailboxRole::All));

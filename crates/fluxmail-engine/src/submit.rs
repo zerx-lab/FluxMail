@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use fluxmail_proto::Endpoint;
+use fluxmail_proto::{DsnRequest, Endpoint};
 
 use crate::{Interrupt, Login, RemoteError};
 
@@ -19,61 +19,40 @@ pub struct Envelope {
     /// Delivery status notifications to ask for (RFC 3461); `None` leaves
     /// them to the server's defaults.
     pub dsn: Option<DsnRequest>,
+    /// Deliver over TLS all the way (REQUIRETLS, RFC 8689). Only SMTP
+    /// submission carries it, and a session refuses the message, never
+    /// sending it without, when the server does not offer the extension
+    /// or the connection is not encrypted.
+    pub require_tls: bool,
 }
 
 impl Envelope {
-    /// An envelope that asks for no delivery status notifications.
+    /// An envelope that asks for no delivery status notifications and no
+    /// REQUIRETLS.
     pub fn new(from: impl Into<String>, recipients: Vec<String>) -> Self {
         Self {
             from: from.into(),
             recipients,
             dsn: None,
+            require_tls: false,
         }
     }
 
-    /// The same envelope, asking for `dsn`.
+    /// The same envelope, asking for `dsn`. A submission server that does
+    /// not offer DSN refuses a message that asks for it: check
+    /// [`SubmissionFeatures::dsn`] first.
     #[must_use]
     pub fn with_dsn(mut self, dsn: DsnRequest) -> Self {
         self.dsn = Some(dsn);
         self
     }
-}
 
-/// What a sender asks the servers on the way to report about delivery
-/// (RFC 3461). A submission server that does not offer DSN refuses a
-/// message that asks for it: check [`SubmissionFeatures::dsn`] first.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DsnRequest {
-    /// Which outcomes to be told about, for every recipient.
-    pub notify: DsnNotify,
-    /// How much of the message a failure report carries; `None` leaves it
-    /// to the server.
-    pub ret: Option<DsnReturn>,
-    /// An identifier the reports quote back, to match them to the message.
-    pub envelope_id: Option<String>,
-}
-
-/// The `NOTIFY` choice of a [`DsnRequest`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DsnNotify {
-    /// No report at all, not even for a failure.
-    Never,
-    /// Report the outcomes set here. With none set, the choice is left to
-    /// the server (which reports failures and delays).
-    On {
-        success: bool,
-        failure: bool,
-        delay: bool,
-    },
-}
-
-/// The `RET` choice of a [`DsnRequest`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DsnReturn {
-    /// A failure report returns the whole message.
-    Full,
-    /// A failure report returns the headers only.
-    Headers,
+    /// The same envelope, asking for REQUIRETLS.
+    #[must_use]
+    pub fn with_require_tls(mut self) -> Self {
+        self.require_tls = true;
+        self
+    }
 }
 
 /// Opens logged-in sessions to SMTP submission servers.
@@ -91,10 +70,14 @@ pub trait Submitter: Send + Sync {
 }
 
 /// One signed-in submission connection. Calls block on the network; a call
-/// that fails with [`RemoteErrorKind::Unreachable`](crate::RemoteErrorKind::Unreachable)
-/// or [`RemoteErrorKind::Rejected`](crate::RemoteErrorKind::Rejected) leaves
-/// the session unusable. A [`RemoteErrorKind::Protocol`](crate::RemoteErrorKind::Protocol)
-/// failure of [`send`](Self::send) leaves it ready for the next message.
+/// that fails with [`RemoteErrorKind::Unreachable`](crate::RemoteErrorKind::Unreachable),
+/// [`Rejected`](crate::RemoteErrorKind::Rejected) or
+/// [`Deferred`](crate::RemoteErrorKind::Deferred) leaves the session
+/// unusable. A failure of [`send`](Self::send) that is
+/// [`Protocol`](crate::RemoteErrorKind::Protocol),
+/// [`Unsupported`](crate::RemoteErrorKind::Unsupported) or
+/// [`InvalidInput`](crate::RemoteErrorKind::InvalidInput) leaves it ready
+/// for the next message.
 pub trait Submission: Send {
     /// What the server accepts, as it announced after sign-in.
     fn features(&self) -> SubmissionFeatures;
@@ -103,12 +86,21 @@ pub trait Submission: Send {
     /// RFC 5322 text with CRLF line ends and, unless the server offers
     /// 8BITMIME, only 7-bit bytes.
     ///
-    /// Either every recipient takes the message or none does: a refused
-    /// recipient fails the call with [`RemoteErrorKind::Protocol`](crate::RemoteErrorKind::Protocol)
-    /// (or [`Unreachable`](crate::RemoteErrorKind::Unreachable) when every
-    /// refusal is temporary), naming each of them, and nothing is
-    /// delivered. A message over the server's size limit fails the same way
-    /// before any of it is sent.
+    /// Either every recipient takes the message or none does. A refusal
+    /// fails the call, naming each refused recipient, and nothing is
+    /// delivered. The kind says what the server answered:
+    /// [`InvalidInput`](crate::RemoteErrorKind::InvalidInput) for an
+    /// address it found wrong, [`Unsupported`](crate::RemoteErrorKind::Unsupported)
+    /// for an envelope that asks for what the server or the connection
+    /// cannot do, [`Rejected`](crate::RemoteErrorKind::Rejected) for a
+    /// sender or recipient it will not serve this login, [`Deferred`](crate::RemoteErrorKind::Deferred)
+    /// for a temporary refusal, [`Protocol`](crate::RemoteErrorKind::Protocol)
+    /// for any other final one. All of these mean the server did not take
+    /// the message, so sending it again is safe once the cause is gone.
+    /// [`Unreachable`](crate::RemoteErrorKind::Unreachable) means the
+    /// connection was lost: whether the message arrived is unknown. A
+    /// message over the server's size limit is refused before any of it is
+    /// sent.
     fn send(&mut self, envelope: &Envelope, message: &[u8]) -> Result<(), RemoteError>;
 
     /// Ends the session from another thread: a call blocked on the network,
@@ -132,7 +124,10 @@ pub struct SubmissionFeatures {
     pub smtp_utf8: bool,
     /// DSN (RFC 3461): the envelope may carry a [`DsnRequest`].
     pub dsn: bool,
-    /// CHUNKING (RFC 3030): the message goes in a `BDAT` chunk, with no
+    /// REQUIRETLS (RFC 8689): the server takes a message that must travel
+    /// over TLS all the way, and the connection is encrypted.
+    pub require_tls: bool,
+    /// CHUNKING (RFC 3030): the message goes in `BDAT` chunks, with no
     /// dot-stuffing.
     pub chunking: bool,
     /// PIPELINING (RFC 2920): the envelope goes out in one round trip.

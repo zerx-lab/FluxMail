@@ -15,7 +15,9 @@ use fluxmail_proto::{Endpoint, Security};
 use crate::auth;
 use crate::body::Body;
 use crate::capabilities::Capabilities;
-use crate::error::{from_connect, from_io, kind_of, no_connection, protocol, refusal};
+use crate::error::{
+    Stage, classify, from_connect, from_io, no_connection, protocol, refusal, transaction_refusal,
+};
 use crate::plan::Plan;
 use crate::reply::Reply;
 use crate::transport::Link;
@@ -26,6 +28,11 @@ const QUIT_WAIT: Duration = Duration::from_secs(5);
 
 /// Multiplier for the final delivery reply (RFC 5321 section 4.5.3.2.6).
 const DELIVERY_TIMEOUT_MULTIPLIER: u32 = 10;
+
+/// The most bytes one `BDAT` chunk (RFC 3030) carries. The server takes
+/// each in turn and may refuse the message after any of them, so a large
+/// message is not sent in full to a server that has already said no.
+pub(crate) const CHUNK_SIZE: usize = 256 * 1024;
 
 pub(crate) struct SmtpSession {
     wire: Wire,
@@ -161,7 +168,7 @@ impl Submission for SmtpSession {
             Ok(()) => self.used = true,
             // A refusal of this message leaves the session ready for the
             // next, unless the conversation fell out of step.
-            Err(error) if error.kind == RemoteErrorKind::Protocol && !self.wire.is_poisoned() => {}
+            Err(error) if keeps_session(error.kind) && !self.wire.is_poisoned() => {}
             Err(_) => self.quit(),
         }
         outcome
@@ -203,7 +210,7 @@ impl SmtpSession {
     /// stops the transaction before any of the message is sent.
     fn transact(&mut self, envelope: &Envelope, message: &[u8]) -> Result<(), RemoteError> {
         let body = Body::new(message);
-        let plan = Plan::new(envelope, &body, &self.capabilities)?;
+        let plan = Plan::new(envelope, &body, &self.capabilities, self.wire.encrypted())?;
         let opening = if self.capabilities.pipelining {
             self.open_pipelined(&plan)?
         } else {
@@ -212,7 +219,7 @@ impl SmtpSession {
         self.check_opening(&plan, &opening)?;
 
         if self.capabilities.chunking {
-            self.send_chunk(&body)
+            self.send_chunks(&body)
         } else {
             self.send_data(&body, opening.data)
         }
@@ -305,7 +312,11 @@ impl SmtpSession {
             }
             recipients_error(&refused, plan.recipients.len())
         } else {
-            refusal("the server refused the sender", &opening.mail)
+            transaction_refusal(
+                "the server refused the sender",
+                &opening.mail,
+                Stage::Sender,
+            )
         };
         // A `DATA` the server has accepted can only end with the message:
         // there is no way back to the start of a transaction but to hang
@@ -326,7 +337,8 @@ impl SmtpSession {
             None => self.wire.exchange(b"DATA\r\n")?,
         };
         if go_ahead.code != 354 {
-            let error = refusal("the server refused the message", &go_ahead);
+            let error =
+                transaction_refusal("the server refused the message", &go_ahead, Stage::Message);
             self.reset();
             return Err(error);
         }
@@ -335,24 +347,47 @@ impl SmtpSession {
         if reply.is_positive() {
             Ok(())
         } else {
-            Err(refusal("the server refused the message", &reply))
+            Err(transaction_refusal(
+                "the server refused the message",
+                &reply,
+                Stage::Message,
+            ))
         }
     }
 
-    /// `BDAT` (RFC 3030): the message as one last chunk, as it is, with no
-    /// dot-stuffing.
-    fn send_chunk(&mut self, body: &Body<'_>) -> Result<(), RemoteError> {
+    /// `BDAT` (RFC 3030): the message in chunks as it is, with no
+    /// dot-stuffing, the last of them marked as such. An empty message is
+    /// one empty last chunk.
+    fn send_chunks(&mut self, body: &Body<'_>) -> Result<(), RemoteError> {
+        let mut chunks = body.as_bytes().chunks(CHUNK_SIZE).peekable();
+        if chunks.peek().is_none() {
+            return self.send_chunk(&[], true);
+        }
+        while let Some(chunk) = chunks.next() {
+            self.send_chunk(chunk, chunks.peek().is_none())?;
+        }
+        Ok(())
+    }
+
+    /// One `BDAT` command with its chunk, and the reply to it. The reply
+    /// to the last one is the delivery reply.
+    fn send_chunk(&mut self, chunk: &[u8], last: bool) -> Result<(), RemoteError> {
         self.wire.write_with(|out| {
-            write!(out, "BDAT {} LAST\r\n", body.as_bytes().len())?;
-            out.write_all(body.as_bytes())
+            let end = if last { " LAST" } else { "" };
+            write!(out, "BDAT {}{end}\r\n", chunk.len())?;
+            out.write_all(chunk)
         })?;
-        let reply = self.read_delivery_reply()?;
+        let reply = if last {
+            self.read_delivery_reply()?
+        } else {
+            self.wire.read_reply()?
+        };
         if reply.is_positive() {
             return Ok(());
         }
         // A failed chunk leaves the server refusing every `BDAT` until it
         // is reset.
-        let error = refusal("the server refused the message", &reply);
+        let error = transaction_refusal("the server refused the message", &reply, Stage::Message);
         self.reset();
         Err(error)
     }
@@ -383,11 +418,12 @@ impl SmtpSession {
 
 /// The error for recipients the server refused. All of them are named;
 /// the kind is that of the refusals when they agree, and a plain
-/// [`RemoteErrorKind::Protocol`] when a temporary refusal meets a final one.
+/// [`RemoteErrorKind::Protocol`] when they differ, such as a temporary
+/// refusal meeting a final one.
 fn recipients_error(refused: &[(&str, &Reply)], asked: usize) -> RemoteError {
     let kinds: Vec<RemoteErrorKind> = refused
         .iter()
-        .map(|(_, reply)| kind_of(reply.code))
+        .map(|(_, reply)| classify(reply, Stage::Recipient))
         .collect();
     let kind = match kinds.first() {
         Some(first) if kinds.iter().all(|kind| kind == first) => *first,
@@ -404,6 +440,17 @@ fn recipients_error(refused: &[(&str, &Reply)], asked: usize) -> RemoteError {
             refused.len(),
             named.join("; ")
         ),
+    )
+}
+
+/// Whether a session stays usable after a failed message of this `kind`:
+/// it does for what the server or the message refused, but not when the
+/// connection is lost or the server asked the client to go away or come
+/// back later.
+fn keeps_session(kind: RemoteErrorKind) -> bool {
+    matches!(
+        kind,
+        RemoteErrorKind::Protocol | RemoteErrorKind::Unsupported | RemoteErrorKind::InvalidInput
     )
 }
 
@@ -433,14 +480,18 @@ mod tests {
         };
         let unknown = reply(550, "5.1.1 no such user");
         let busy = reply(451, "4.2.1 mailbox busy");
+        let full = reply(552, "5.2.2 mailbox full");
         let error = recipients_error(&[("a@x.org", &unknown), ("b@y.org", &unknown)], 3);
-        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert_eq!(error.kind, RemoteErrorKind::InvalidInput);
         assert!(error.message.contains("2 of 3"), "{}", error.message);
         assert!(error.message.contains("a@x.org (550 5.1.1 no such user)"));
         assert!(error.message.contains("b@y.org"));
         let error = recipients_error(&[("a@x.org", &busy)], 1);
-        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+        assert_eq!(error.kind, RemoteErrorKind::Deferred);
+        // Refusals of different kinds are only a refusal.
         let error = recipients_error(&[("a@x.org", &busy), ("b@y.org", &unknown)], 2);
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        let error = recipients_error(&[("a@x.org", &full), ("b@y.org", &unknown)], 2);
         assert_eq!(error.kind, RemoteErrorKind::Protocol);
     }
 }

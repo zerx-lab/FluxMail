@@ -77,7 +77,7 @@ use std::time::Duration;
 
 use fluxmail_engine::{Discovery, DiscoveryError};
 use fluxmail_net::Network;
-use fluxmail_proto::{Auth, EmailAddress, OAuthProvider, ServerSettings};
+use fluxmail_proto::{Auth, EmailAddress, GraphSettings, OAuthProvider, ServerSettings};
 
 pub use crate::dns::InvalidResolver;
 use crate::dns::Resolver;
@@ -202,7 +202,7 @@ fn candidates(best: Option<ServerSettings>) -> Vec<ServerSettings> {
         Some(imap @ ServerSettings::Imap(_))
             if imap.auth() == Auth::OAuth2(OAuthProvider::Microsoft) =>
         {
-            vec![ServerSettings::Graph, imap]
+            vec![ServerSettings::Graph(GraphSettings::default()), imap]
         }
         Some(settings) => vec![settings],
         None => Vec::new(),
@@ -856,7 +856,7 @@ mod tests {
         };
         assert_eq!(pop3.incoming.host, "pop.own.example.org");
         assert_eq!(pop3.incoming.port, 995);
-        assert!(pop3.leave_on_server);
+        assert_eq!(pop3.retention, fluxmail_proto::Pop3Retention::Keep);
         assert_eq!(script.asked(), full_chain());
     }
 
@@ -1128,7 +1128,7 @@ mod tests {
         let [first, second] = found.as_slice() else {
             panic!("expected two candidates: {found:?}");
         };
-        assert_eq!(*first, ServerSettings::Graph);
+        assert_eq!(*first, ServerSettings::Graph(GraphSettings::default()));
         assert!(microsoft_imap(second), "{second:?}");
         assert!(script.asked().is_empty());
     }
@@ -1145,7 +1145,7 @@ mod tests {
         let [first, second] = found.as_slice() else {
             panic!("expected two candidates: {found:?}");
         };
-        assert_eq!(*first, ServerSettings::Graph);
+        assert_eq!(*first, ServerSettings::Graph(GraphSettings::default()));
         assert!(microsoft_imap(second), "{second:?}");
     }
 

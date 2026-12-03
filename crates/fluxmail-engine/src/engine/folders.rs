@@ -343,6 +343,40 @@ impl Engine {
         Ok(())
     }
 
+    pub(super) fn set_mailbox_color(
+        &self,
+        id: MailboxId,
+        color: Option<&fluxmail_proto::MailboxColor>,
+    ) -> Result<(), Error> {
+        let (mailbox, account) = {
+            let storage = self.shared.lock()?;
+            let mailbox = storage.mailbox(id)?.ok_or(Error::MailboxNotFound(id))?;
+            let account = storage
+                .account(mailbox.mailbox.account)?
+                .ok_or(Error::AccountNotFound(mailbox.mailbox.account))?;
+            (mailbox, account)
+        };
+        if account.settings != Some(fluxmail_proto::ServerSettings::Gmail) {
+            return Err(crate::RemoteError::new(
+                crate::RemoteErrorKind::Unsupported,
+                "the account does not support mailbox colors",
+            )
+            .into());
+        }
+        if ops::is_placeholder(&mailbox.remote) {
+            return Err(Error::MailboxUnusable(id));
+        }
+        let mut session = driver::open_gmail(&self.shared, account.id, account.address.as_str())?;
+        let color = session.set_mailbox_color(&mailbox.remote, color);
+        session.close();
+        let color = color?;
+        let mut storage = self.shared.lock()?;
+        if storage.set_mailbox_color(id, color)? {
+            announce_mailboxes(&mut storage, account.id)?;
+        }
+        Ok(())
+    }
+
     /// Has the folder's account read up to `count` messages older than the
     /// oldest stored one from its server.
     pub(super) fn fetch_older(&self, mailbox: MailboxId, count: u32) -> Result<(), Error> {

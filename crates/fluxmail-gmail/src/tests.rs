@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::{Http, Session};
-use fluxmail_engine::{RemoteError, RemoteErrorKind};
+use fluxmail_engine::{DsnNotify, DsnRequest, Envelope, RemoteError, RemoteErrorKind};
 use fluxmail_net::Network;
 use serde_json::{Value, json};
 
@@ -23,6 +23,103 @@ type Step<'a> = (&'a str, &'a str, Option<Value>, u16, Value);
 
 /// Scripted loopback endpoint. `expected` checks the JSON request body when supplied.
 pub(crate) fn serve_checked(steps: Vec<Step<'_>>) -> (Http, JoinHandle<()>) {
+    serve_wire(
+        steps
+            .into_iter()
+            .map(|(method, path, expected, status, reply)| {
+                let payload = if status == 204 {
+                    String::new()
+                } else {
+                    reply.to_string()
+                };
+                wire(
+                    method,
+                    path,
+                    status,
+                    "Content-Type: application/json\r\n",
+                    payload,
+                    move |_, body| {
+                        if let Some(expected) = expected {
+                            assert_eq!(serde_json::from_slice::<Value>(body).unwrap(), expected);
+                        }
+                    },
+                )
+            })
+            .collect(),
+    )
+}
+
+type Inspect = Box<dyn FnOnce(&str, &[u8]) + Send>;
+pub(crate) struct Wire {
+    request: String,
+    inspect: Inspect,
+    status: u16,
+    headers: String,
+    payload: String,
+}
+
+pub(crate) fn wire(
+    method: &str,
+    path: &str,
+    status: u16,
+    headers: &str,
+    payload: String,
+    inspect: impl FnOnce(&str, &[u8]) + Send + 'static,
+) -> Wire {
+    Wire {
+        request: format!("{method} {path} HTTP/1.1"),
+        inspect: Box::new(inspect),
+        status,
+        headers: headers.to_owned(),
+        payload,
+    }
+}
+
+pub(crate) fn json_wire(method: &str, path: &str, status: u16, reply: Value) -> Wire {
+    wire(
+        method,
+        path,
+        status,
+        "Content-Type: application/json\r\n",
+        if status == 204 {
+            String::new()
+        } else {
+            reply.to_string()
+        },
+        |_, _| {},
+    )
+}
+
+pub(crate) fn batch_wire(method: &str, parts: &[(&str, u16, Value)]) -> Wire {
+    use std::fmt::Write as _;
+    let mut response = String::new();
+    for (index, (_, status, reply)) in parts.iter().enumerate().rev() {
+        write!(response, "--reply\r\nContent-Type: application/http\r\nContent-ID: <response-{index}>\r\n\r\nHTTP/1.1 {status} Reply\r\nContent-Type: application/json\r\n\r\n{reply}\r\n").unwrap();
+    }
+    response.push_str("--reply--\r\n");
+    let requests: Vec<_> = parts
+        .iter()
+        .map(|(path, _, _)| format!("{method} /gmail/v1/users/me{path} HTTP/1.1"))
+        .collect();
+    wire(
+        "POST",
+        "/batch/gmail/v1",
+        200,
+        "Content-Type: multipart/mixed; boundary=reply\r\n",
+        response,
+        move |headers, body| {
+            assert!(headers.contains("multipart/mixed; boundary="));
+            let body = std::str::from_utf8(body).unwrap();
+            let actual: Vec<_> = body
+                .lines()
+                .filter(|line| line.ends_with(" HTTP/1.1"))
+                .collect();
+            assert_eq!(actual, requests);
+        },
+    )
+}
+
+pub(crate) fn serve_wire(steps: Vec<Wire>) -> (Http, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let http = Http::new(
         &Network::new(),
@@ -30,14 +127,15 @@ pub(crate) fn serve_checked(steps: Vec<Step<'_>>) -> (Http, JoinHandle<()>) {
         "test-token",
         false,
     );
-    let steps: Vec<_> = steps
-        .into_iter()
-        .map(|(method, path, expected, status, reply)| {
-            (format!("{method} {path} HTTP/1.1"), expected, status, reply)
-        })
-        .collect();
     let server = thread::spawn(move || {
-        for (request, expected, status, reply) in steps {
+        for Wire {
+            request,
+            inspect,
+            status,
+            headers,
+            payload,
+        } in steps
+        {
             let (mut socket, _) = listener.accept().unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(3)))
@@ -48,12 +146,14 @@ pub(crate) fn serve_checked(steps: Vec<Step<'_>>) -> (Http, JoinHandle<()>) {
             assert_eq!(line.trim_end(), request);
             let mut authorized = false;
             let mut length = 0;
+            let mut actual_headers = String::new();
             loop {
                 line.clear();
                 assert_ne!(reader.read_line(&mut line).unwrap(), 0);
                 if line == "\r\n" {
                     break;
                 }
+                actual_headers.push_str(&line);
                 if let Some((name, value)) = line.split_once(':') {
                     if name.eq_ignore_ascii_case("authorization") {
                         authorized = value.trim() == "Bearer test-token";
@@ -66,18 +166,45 @@ pub(crate) fn serve_checked(steps: Vec<Step<'_>>) -> (Http, JoinHandle<()>) {
             assert!(authorized);
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
-            if let Some(expected) = expected {
-                assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
-            }
-            let payload = if status == 204 {
-                String::new()
-            } else {
-                reply.to_string()
-            };
-            write!(socket, "HTTP/1.1 {status} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
+            inspect(&actual_headers, &body);
+            write!(socket, "HTTP/1.1 {status} Reply\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
         }
     });
     (http, server)
+}
+
+#[test]
+fn imports_send_as_aliases_with_default_reply_to_and_signature() {
+    use fluxmail_engine::StoreSession as _;
+    let (http, server) = serve(vec![(
+        "GET",
+        "/settings/sendAs",
+        200,
+        json!({"sendAs":[
+            {"sendAsEmail":"me@example.org", "replyToAddress":"replies@example.org",
+             "displayName":"Ada", "signature":"<b>Thanks, Ada</b>", "isDefault":true},
+            {"sendAsEmail":"alias@example.org", "replyToAddress":""}
+        ]}),
+    )]);
+    let identities = Session(http).server_identities().unwrap();
+    assert_eq!(identities[0].remote_id, "me@example.org");
+    assert_eq!(identities[0].address.as_str(), "me@example.org");
+    assert_eq!(identities[0].name, "Ada");
+    assert_eq!(identities[0].signature.trim(), "Thanks, Ada");
+    assert_eq!(
+        identities[0].signature_html.as_deref(),
+        Some("<b>Thanks, Ada</b>")
+    );
+    assert_eq!(
+        identities[0].reply_to.as_ref().unwrap().as_str(),
+        "replies@example.org"
+    );
+    assert!(identities[0].is_default);
+    assert_eq!(identities[1].remote_id, "alias@example.org");
+    assert!(identities[1].reply_to.is_none());
+    assert_eq!(identities[1].signature_html, None);
+    assert!(!identities[1].is_default);
+    server.join().unwrap();
 }
 
 #[test]
@@ -208,4 +335,18 @@ fn only_a_throttle_carries_a_wait() {
     let refused = open_throttled(403, "insufficientPermissions", &[("Retry-After", "17")]);
     assert_eq!(refused.kind, RemoteErrorKind::Protocol);
     assert_eq!(refused.retry_after, None);
+}
+
+#[test]
+fn a_delivery_status_request_is_refused_because_gmail_cannot_carry_it() {
+    let (http, server) = serve(Vec::new());
+    let envelope =
+        Envelope::new("ada@example.org", vec!["bob@example.org".into()]).with_dsn(DsnRequest {
+            notify: DsnNotify::Never,
+            ret: None,
+            envelope_id: None,
+        });
+    let error = crate::write::submit(&http, b"Subject: x\r\n\r\n", &envelope, None).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+    server.join().unwrap();
 }

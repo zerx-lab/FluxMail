@@ -12,6 +12,7 @@
 
 use std::ops::ControlFlow;
 use std::sync::mpsc;
+use std::time::Duration;
 
 use fluxmail_proto::{
     AccountId, Event, MailboxId, MessageBody, MessageId, MessageSummary, PartId, Quota,
@@ -22,7 +23,7 @@ use crate::idle::IdleStop;
 use crate::shared::{Ctx, Shared};
 use crate::{
     Error, Login, MessageLocation, MessageText, RemoteError, RemoteErrorKind, Storage,
-    StoreSession, parse,
+    StoreSession, cut, parse,
 };
 
 pub(crate) mod credentials;
@@ -79,6 +80,17 @@ pub(crate) enum Request {
         location: MessageLocation,
         part: PartId,
     },
+    /// The decoded bytes of one part from `offset`, at most `length` of
+    /// them. A driver that can cut the range itself answers with
+    /// [`Reply::Range`] and keeps no cache; one that cannot answers the
+    /// whole part with [`Reply::Part`], as for [`Request::Part`].
+    PartRange {
+        id: MessageId,
+        location: MessageLocation,
+        part: PartId,
+        offset: u64,
+        length: u64,
+    },
     /// Up to `count` messages older than the oldest stored one of the
     /// mailbox, stored and announced.
     Older { mailbox: MailboxId, count: u32 },
@@ -100,6 +112,8 @@ pub(crate) enum Reply {
     Body(Box<MessageBody>),
     Source(Vec<u8>),
     Part(Vec<u8>),
+    /// Just the bytes a [`Request::PartRange`] asked for.
+    Range(Vec<u8>),
     /// Done; there is nothing to return.
     Done,
     Found(Vec<MessageSummary>),
@@ -127,6 +141,16 @@ impl Reply {
     pub(crate) fn part(self) -> Result<Vec<u8>, Error> {
         match self {
             Self::Part(data) => Ok(data),
+            other => Err(other.mismatch()),
+        }
+    }
+
+    /// The bytes of the range this answers a [`Request::PartRange`] with,
+    /// cutting a whole part the driver could not cut itself.
+    pub(crate) fn range(self, offset: u64, length: u64) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::Range(data) => Ok(data),
+            Self::Part(whole) => Ok(cut(whole, offset, length)),
             other => Err(other.mismatch()),
         }
     }
@@ -201,6 +225,12 @@ pub(crate) trait Driver: Serve + Send {
     /// when it can.
     fn listener(&self) -> Option<Listen>;
 
+    /// The least time the server wants between two polls, when it says so
+    /// (a POP3 server's `LOGIN-DELAY`). The worker polls no sooner.
+    fn min_poll_interval(&self) -> Option<Duration> {
+        None
+    }
+
     /// Ends the connection politely.
     fn hang_up(&mut self);
 }
@@ -214,7 +244,7 @@ pub(crate) fn connect(ctx: &Ctx<'_>) -> Result<Box<dyn Driver>, Error> {
         ServerSettings::Imap(imap) => imap::connect(ctx, imap),
         ServerSettings::Pop3(pop3) => pop3::connect(ctx, pop3),
         ServerSettings::Jmap(jmap) => jmap::connect(ctx, jmap),
-        ServerSettings::Graph => graph::connect(ctx),
+        ServerSettings::Graph(graph) => graph::connect(ctx, graph),
         ServerSettings::Gmail => {
             let session = open_gmail(ctx.shared, id, account.address.as_str())?;
             Ok(Box::new(store::StoreDriver::new(
@@ -238,7 +268,7 @@ pub(crate) fn validate<'a>(
         ServerSettings::Imap(imap) => imap::validate(imap, secret),
         ServerSettings::Pop3(pop3) => pop3::validate(pop3, secret),
         ServerSettings::Jmap(jmap) => jmap::validate(jmap, secret),
-        ServerSettings::Graph => graph::validate(secret),
+        ServerSettings::Graph(_) => graph::validate(secret),
         ServerSettings::Gmail => credentials::kept(settings.auth(), secret),
     }
 }
@@ -256,7 +286,7 @@ pub(crate) fn verify(
         ServerSettings::Imap(imap) => imap::verify(shared, account, imap, secret),
         ServerSettings::Pop3(pop3) => pop3::verify(shared, account, pop3, secret),
         ServerSettings::Jmap(jmap) => jmap::verify(shared, account, jmap, secret),
-        ServerSettings::Graph => graph::verify(shared, account, secret),
+        ServerSettings::Graph(graph) => graph::verify(shared, account, graph, secret),
         ServerSettings::Gmail => {
             let address = shared
                 .lock()?
@@ -303,7 +333,7 @@ pub(crate) enum Placement {
 /// the folder tree.
 pub(crate) fn placement(settings: &ServerSettings) -> Placement {
     match settings {
-        ServerSettings::Imap(_) | ServerSettings::Graph => Placement::Pending,
+        ServerSettings::Imap(_) | ServerSettings::Graph(_) => Placement::Pending,
         ServerSettings::Jmap(_) | ServerSettings::Gmail => Placement::Direct,
         ServerSettings::Pop3(_) => Placement::Local,
     }
@@ -314,7 +344,7 @@ pub(crate) fn placement(settings: &ServerSettings) -> Placement {
 pub(crate) fn parent_by_id(settings: &ServerSettings) -> bool {
     matches!(
         settings,
-        ServerSettings::Jmap(_) | ServerSettings::Graph | ServerSettings::Gmail
+        ServerSettings::Jmap(_) | ServerSettings::Graph(_) | ServerSettings::Gmail
     )
 }
 
@@ -342,9 +372,9 @@ pub(crate) enum Capability {
 pub(crate) fn lacks(settings: &ServerSettings, capability: Capability) -> Option<Error> {
     let message = match (settings, capability) {
         (ServerSettings::Pop3(_), Capability::Quota) => "POP3 does not report account quotas",
-        (ServerSettings::Graph, Capability::Quota) => "Graph has no mail quota to report",
+        (ServerSettings::Graph(_), Capability::Quota) => "Graph has no mail quota to report",
         (ServerSettings::Gmail, Capability::Quota) => "Gmail REST does not expose storage quota",
-        (ServerSettings::Graph, Capability::Subscriptions) => {
+        (ServerSettings::Graph(_), Capability::Subscriptions) => {
             "folder subscriptions are not offered by Graph"
         }
         (ServerSettings::Gmail, Capability::Subscriptions) => {
@@ -377,6 +407,21 @@ pub(crate) fn stored_reply(
                 .message_body(*id)?
                 .and_then(|raw| parse::part(&raw, part))
                 .map(Reply::Part))
+        }
+        Request::PartRange {
+            id,
+            part,
+            offset,
+            length,
+            ..
+        } => {
+            let whole = match storage.message_part(*id, part)? {
+                Some(cached) => Some(cached),
+                None => storage
+                    .message_body(*id)?
+                    .and_then(|raw| parse::part(&raw, part)),
+            };
+            Ok(whole.map(|whole| Reply::Range(cut(whole, *offset, *length))))
         }
         Request::Older { .. } | Request::Search { .. } | Request::Quota => Ok(None),
     }

@@ -170,12 +170,12 @@ impl Transaction<'_> {
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         let oldest = entries
             .iter()
-            .position(|entry| self.downloaded.contains(&entry.uid));
+            .position(|entry| self.downloaded.contains_key(&entry.uid));
         if !older && let Some(index) = oldest {
             return entries
                 .iter()
                 .skip(index + 1)
-                .filter(|entry| !self.downloaded.contains(&entry.uid))
+                .filter(|entry| !self.downloaded.contains_key(&entry.uid))
                 .take(limit)
                 .cloned()
                 .collect();
@@ -199,7 +199,7 @@ impl Transaction<'_> {
             .as_deref()
             .unwrap_or_default()
             .first()
-            .is_some_and(|entry| !self.downloaded.contains(&entry.uid));
+            .is_some_and(|entry| !self.downloaded.contains_key(&entry.uid));
         ctx.lock()?.set_mailbox_has_older(inbox, has_older)?;
         Ok(())
     }
@@ -212,7 +212,7 @@ impl Transaction<'_> {
         announce: bool,
     ) -> Result<(), Error> {
         // A request served between sync steps may have downloaded this UIDL.
-        if self.downloaded.contains(&entry.uid) {
+        if self.downloaded.contains_key(&entry.uid) {
             return Ok(());
         }
         let raw = self.session.retrieve(entry.number)?;
@@ -275,8 +275,9 @@ impl Transaction<'_> {
             announce_mailboxes(&storage, ctx)?;
         }
         // The whole message is durable before this UIDL becomes eligible for DELE.
-        storage.mark_downloaded(ctx.account, &[key])?;
-        self.downloaded.insert(entry.uid);
+        let now = ctx.shared.clock.now();
+        storage.mark_downloaded(ctx.account, &[key], now)?;
+        self.downloaded.entry(entry.uid).or_insert(now);
         Ok(news)
     }
 
@@ -310,8 +311,9 @@ impl Transaction<'_> {
         if let Some(summary) = storage.set_message_text(id, &text)? {
             storage.publish(Event::MessagesUpserted(vec![summary]));
         }
-        storage.mark_downloaded(ctx.account, &[self.key(uid)])?;
-        self.downloaded.insert(uid.to_owned());
+        let now = ctx.shared.clock.now();
+        storage.mark_downloaded(ctx.account, &[self.key(uid)], now)?;
+        self.downloaded.entry(uid.to_owned()).or_insert(now);
         Ok(raw)
     }
 }

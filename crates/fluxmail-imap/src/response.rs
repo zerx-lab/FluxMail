@@ -43,10 +43,11 @@ pub(crate) enum Code {
     UidNext(u32),
     HighestModSeq(u64),
     NoModSeq,
-    /// `APPENDUID uidvalidity uid`.
+    /// `APPENDUID uidvalidity uids`: the uids of the messages stored, in the
+    /// order they were sent (one for an `APPEND`, a set for MULTIAPPEND).
     AppendUid {
         uid_validity: u32,
-        uid: u32,
+        uids: Vec<RangeInclusive<u32>>,
     },
     /// `COPYUID uidvalidity from to`.
     CopyUid {
@@ -72,12 +73,9 @@ impl Code {
             "NOMODSEQ" => Self::NoModSeq,
             "APPENDUID" => {
                 let uid_validity = number(words.next());
-                let uid = words
-                    .next()
-                    .and_then(uid_set)
-                    .and_then(|set| set.first().map(|range| *range.start()));
-                match (uid_validity, uid) {
-                    (Some(uid_validity), Some(uid)) => Self::AppendUid { uid_validity, uid },
+                let uids = words.next().and_then(uid_set);
+                match (uid_validity, uids) {
+                    (Some(uid_validity), Some(uids)) => Self::AppendUid { uid_validity, uids },
                     _ => Self::Other(name),
                 }
             }
@@ -151,6 +149,13 @@ pub(crate) enum Response<'a> {
         /// `(resource, usage, limit)`, the resource in uppercase.
         resources: Vec<(String, u64, u64)>,
     },
+    /// `* QUOTAROOT "mailbox" "root" ...`: the roots of a mailbox.
+    QuotaRoot(Vec<String>),
+    /// `* SORT 5 2 9` (RFC 5256): uids (or numbers) in the order sorted.
+    Sort(Vec<u32>),
+    /// `* MYRIGHTS "Other Users/bob" lrs` (RFC 4314): what the account may
+    /// do in the mailbox asked about, as the server's rights letters.
+    MyRights(String),
     /// Something this crate has no use for (`FLAGS`, `ID`, ...).
     Other,
 }
@@ -200,6 +205,9 @@ pub(crate) struct Esearch {
     pub(crate) count: Option<u32>,
     pub(crate) all: Vec<RangeInclusive<u32>>,
     pub(crate) mod_seq: Option<u64>,
+    /// `PARTIAL (range results)` (RFC 9394): the results in the range the
+    /// search asked for, empty for `NIL`. `None` when the answer has none.
+    pub(crate) partial: Option<Vec<RangeInclusive<u32>>>,
 }
 
 /// One `FETCH` answer: the items it carried.
@@ -209,6 +217,8 @@ pub(crate) struct Fetch<'a> {
     pub(crate) flags: Option<Vec<String>>,
     pub(crate) internal_date: Option<i64>,
     pub(crate) size: Option<u32>,
+    /// `PREVIEW` (RFC 8970); `None` for `NIL`.
+    pub(crate) preview: Option<String>,
     pub(crate) mod_seq: Option<u64>,
     pub(crate) structure: Option<BodyPart>,
     /// `BODY[section]` items: the text between the brackets in uppercase
@@ -219,6 +229,11 @@ pub(crate) struct Fetch<'a> {
     pub(crate) binary: Vec<(String, Option<Cow<'a, [u8]>>)>,
     pub(crate) gmail_thread: Option<u64>,
     pub(crate) gmail_labels: Option<Vec<String>>,
+    /// `EMAILID (id)` (RFC 8474): the message's object id.
+    pub(crate) email_id: Option<String>,
+    /// `THREADID (id)` (RFC 8474): the object id of the message's thread;
+    /// `NIL` (a server that cannot thread it) leaves it `None`.
+    pub(crate) thread_id: Option<String>,
 }
 
 /// The kind of an untagged answer that starts with a number, and the
@@ -277,7 +292,10 @@ fn untagged<'a>(lexer: &mut Lexer<'a>) -> Option<Response<'a>> {
         b"ESEARCH" => esearch(lexer),
         b"NAMESPACE" => namespaces(lexer).map(Response::Namespace),
         b"QUOTA" => quota(lexer),
+        b"QUOTAROOT" => quota_root(lexer),
         b"VANISHED" => vanished(lexer),
+        b"SORT" => Some(Response::Sort(search_numbers(lexer))),
+        b"MYRIGHTS" => my_rights(lexer),
         _ => Some(Response::Other),
     }
 }
@@ -353,7 +371,10 @@ fn status_data<'a>(lexer: &mut Lexer<'_>) -> Option<Response<'a>> {
     let mut items = Vec::new();
     for pair in value.list()?.chunks(2) {
         if let [name, number] = pair {
-            items.push((name.string()?.to_ascii_uppercase(), number.number()?));
+            match number {
+                Value::Nil => {}
+                value => items.push((name.string()?.to_ascii_uppercase(), value.number()?)),
+            }
         }
     }
     Some(Response::Status(StatusData { mailbox, items }))
@@ -386,6 +407,14 @@ fn esearch<'a>(lexer: &mut Lexer<'_>) -> Option<Response<'a>> {
             b"MAX" => data.max = lexer.number().and_then(|n| u32::try_from(n).ok()),
             b"COUNT" => data.count = lexer.number().and_then(|n| u32::try_from(n).ok()),
             b"MODSEQ" => data.mod_seq = lexer.number(),
+            b"PARTIAL" => {
+                let value = lexer.value()?;
+                let results = value.list()?.get(1)?;
+                data.partial = Some(match results {
+                    Value::Nil => Vec::new(),
+                    other => uid_set(&other.string()?)?,
+                });
+            }
             b"ALL" => {
                 let set = lexer.word()?;
                 data.all = uid_set(&String::from_utf8_lossy(set))?;
@@ -443,6 +472,16 @@ fn quota<'a>(lexer: &mut Lexer<'_>) -> Option<Response<'a>> {
     Some(Response::Quota { root, resources })
 }
 
+/// `* QUOTAROOT INBOX "" "user"`: the roots after the mailbox's name.
+fn quota_root<'a>(lexer: &mut Lexer<'_>) -> Option<Response<'a>> {
+    lexer.value()?;
+    let mut roots = Vec::new();
+    while let Some(root) = lexer.value() {
+        roots.push(root.string()?);
+    }
+    Some(Response::QuotaRoot(roots))
+}
+
 /// `* VANISHED (EARLIER) 41,43:116`.
 fn vanished<'a>(lexer: &mut Lexer<'_>) -> Option<Response<'a>> {
     lexer.skip_spaces();
@@ -455,6 +494,13 @@ fn vanished<'a>(lexer: &mut Lexer<'_>) -> Option<Response<'a>> {
         earlier,
         uids: uid_set(&String::from_utf8_lossy(set))?,
     })
+}
+
+/// `* MYRIGHTS INBOX lrswipkxtea`.
+fn my_rights<'a>(lexer: &mut Lexer<'_>) -> Option<Response<'a>> {
+    // The mailbox name comes first; the command asked about one mailbox.
+    lexer.value()?;
+    Some(Response::MyRights(lexer.value()?.string()?))
 }
 
 fn fetch<'a>(lexer: &mut Lexer<'a>) -> Option<Fetch<'a>> {
@@ -493,6 +539,18 @@ fn fetch<'a>(lexer: &mut Lexer<'a>) -> Option<Fetch<'a>> {
                 fetch.structure = value.list().and_then(root_part);
             }
             b"X-GM-THRID" => fetch.gmail_thread = lexer.number(),
+            b"PREVIEW" => fetch.preview = lexer.value()?.string(),
+            b"EMAILID" => {
+                fetch.email_id = lexer.value()?.list()?.first().and_then(Value::string);
+            }
+            b"THREADID" => {
+                // `NIL` when the server cannot say.
+                fetch.thread_id = lexer
+                    .value()?
+                    .list()
+                    .and_then(|items| items.first())
+                    .and_then(Value::string);
+            }
             b"X-GM-LABELS" => {
                 let value = lexer.value()?;
                 fetch.gmail_labels = Some(value.list()?.iter().filter_map(Value::string).collect());
@@ -890,7 +948,7 @@ mod tests {
             completion.code,
             Some(Code::AppendUid {
                 uid_validity: 38505,
-                uid: 3955
+                uids: std::iter::once(3955..=3955).collect()
             })
         );
         assert_eq!(completion.text, "Append completed");
@@ -901,6 +959,59 @@ mod tests {
         };
         assert_eq!(completion.status, Status::No);
         assert_eq!(completion.code, Some(Code::Other("TRYCREATE".to_owned())));
+    }
+
+    #[test]
+    fn multiappend_reports_a_uid_set() {
+        let Response::Tagged { completion, .. } =
+            text("A9 OK [APPENDUID 38505 304,319:320] Append completed\r\n")
+        else {
+            panic!("not tagged");
+        };
+        assert_eq!(
+            completion.code,
+            Some(Code::AppendUid {
+                uid_validity: 38505,
+                uids: vec![304..=304, 319..=320]
+            })
+        );
+    }
+
+    #[test]
+    fn quota_roots_list_every_root_of_a_mailbox() {
+        let Response::QuotaRoot(roots) = text("* QUOTAROOT INBOX \"\" \"user\"\r\n") else {
+            panic!("not a quota root");
+        };
+        assert_eq!(roots, ["", "user"]);
+
+        let Response::QuotaRoot(roots) = text("* QUOTAROOT \"Sent\"\r\n") else {
+            panic!("not a quota root");
+        };
+        assert!(roots.is_empty());
+    }
+
+    #[test]
+    fn a_status_item_that_is_nil_is_left_out() {
+        let Response::Status(data) =
+            text("* STATUS \"Work\" (MESSAGES 3 APPENDLIMIT NIL SIZE 90)\r\n")
+        else {
+            panic!("not a status");
+        };
+        assert_eq!(data.get("MESSAGES"), Some(3));
+        assert_eq!(data.get("APPENDLIMIT"), None);
+        assert_eq!(data.get("SIZE"), Some(90));
+    }
+
+    #[test]
+    fn fetch_preview_is_text_or_nil() {
+        let Response::Fetch(fetch) = text("* 4 FETCH (UID 9 PREVIEW \"Hello there\")\r\n") else {
+            panic!("not a fetch");
+        };
+        assert_eq!(fetch.preview.as_deref(), Some("Hello there"));
+        let Response::Fetch(fetch) = text("* 4 FETCH (UID 9 PREVIEW NIL)\r\n") else {
+            panic!("not a fetch");
+        };
+        assert_eq!(fetch.preview, None);
     }
 
     #[test]

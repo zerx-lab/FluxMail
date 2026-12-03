@@ -195,8 +195,8 @@ impl Network for FakeNetwork {
 // ----------------------------------------------------------------- server
 
 use crate::remote::{
-    BodyPart, FlagState, FlagUpdate, Namespace, Namespaces, PartEncoding, QresyncSelect,
-    QresyncState,
+    AppendMessage, Appended, BodyPart, FlagState, FlagUpdate, Namespace, Namespaces, PartEncoding,
+    QresyncSelect, QresyncState,
 };
 
 /// A scripted IMAP server: tests change its mailboxes between sync rounds
@@ -243,6 +243,19 @@ pub(crate) enum Call {
     },
     SearchUids(RangeInclusive<Uid>),
     Search(fluxmail_proto::SearchCriteria),
+    /// A search whose answer came with the envelopes of the newest `count`
+    /// hits (`SEARCHRES`), in one call.
+    SearchFetch {
+        criteria: fluxmail_proto::SearchCriteria,
+        count: u32,
+    },
+    /// A read of the bytes `offset..offset + length` of one part.
+    FetchSectionRange {
+        uid: Uid,
+        section: String,
+        offset: u64,
+        length: u64,
+    },
     FetchRaw(Uid),
     FetchStructure(Uid),
     FetchSections {
@@ -280,6 +293,19 @@ pub(crate) enum Call {
         flags: MessageFlags,
         keywords: Vec<String>,
         internal_date: Option<i64>,
+        size: usize,
+    },
+    /// One `append_many` call that sent every message in one command
+    /// (MULTIAPPEND): the size of each.
+    AppendMany {
+        remote: String,
+        sizes: Vec<usize>,
+    },
+    /// A `replace` call (REPLACE): the message of the selected mailbox it
+    /// replaces, where the new one goes, and its size.
+    Replace {
+        uid: Uid,
+        remote: String,
         size: usize,
     },
     Create(String),
@@ -325,6 +351,8 @@ struct ServerData {
     epoch: u64,
     connects: usize,
     interrupts: usize,
+    /// The largest message `APPEND` takes, in bytes.
+    append_limit: Option<usize>,
     calls: Vec<Call>,
     hold_connect: Option<mpsc::Receiver<()>>,
     hold_list: Option<mpsc::Receiver<()>>,
@@ -350,6 +378,10 @@ struct FakeMailbox {
     /// Counts what an IDLE or NOTIFY session is told of: arrivals,
     /// expunges, flag changes.
     activity: u64,
+    /// Lies in another user's namespace or is shared (RFC 2342).
+    shared: bool,
+    /// What the account may do in it, when the server tells (RFC 4314).
+    rights: Option<fluxmail_proto::MailboxRights>,
 }
 
 #[derive(Clone)]
@@ -369,6 +401,11 @@ struct FakeMessage {
     sections: Vec<(String, Vec<u8>)>,
     gmail_thread: u64,
     gmail_labels: Vec<String>,
+    /// The server's own preview of the body (PREVIEW), when it made one.
+    preview: Option<String>,
+    /// The object id (RFC 8474) a server with OBJECTID gives it.
+    email_id: Option<String>,
+    thread_id: Option<String>,
 }
 
 /// The length of the header block of `raw`, its blank line included.
@@ -411,6 +448,9 @@ impl FakeMessage {
             sections: vec![("1".to_owned(), body)],
             gmail_thread: u64::from(uid),
             gmail_labels: Vec::new(),
+            preview: None,
+            email_id: None,
+            thread_id: None,
         }
     }
 }
@@ -428,10 +468,14 @@ impl FakeMailbox {
             mod_seq: 1,
             expunged: Vec::new(),
             activity: 0,
+            shared: false,
+            rights: None,
         }
     }
 
-    fn status(&self, condstore: bool) -> MailboxStatus {
+    /// The status the server reports; its SIZE is the bytes of the messages
+    /// it holds.
+    fn status(&self, features: SessionFeatures) -> MailboxStatus {
         MailboxStatus {
             uid_validity: self.uid_validity,
             uid_next: Some(self.next_uid),
@@ -443,7 +487,13 @@ impl FakeMailbox {
                     .count(),
             )
             .unwrap(),
-            highest_mod_seq: condstore.then_some(self.mod_seq),
+            highest_mod_seq: features.condstore.then_some(self.mod_seq),
+            size: features.status_size.then(|| {
+                self.messages
+                    .iter()
+                    .map(|message| u64::try_from(message.raw.len()).unwrap())
+                    .sum()
+            }),
         }
     }
 
@@ -547,6 +597,7 @@ impl FakeServer {
                 epoch: 0,
                 connects: 0,
                 interrupts: 0,
+                append_limit: None,
                 calls: Vec::new(),
                 hold_connect: None,
                 hold_list: None,
@@ -598,6 +649,11 @@ impl FakeServer {
     /// flags can be fetched `CHANGEDSINCE` it.
     pub(crate) fn set_condstore(&self, condstore: bool) {
         self.offer(|features| features.condstore = condstore);
+    }
+
+    /// `APPEND` refuses a message of more than `limit` bytes (`TOOBIG`).
+    pub(crate) fn set_append_limit(&self, limit: Option<usize>) {
+        self.update(|data| data.append_limit = limit);
     }
 
     /// The server answers LIST with each mailbox's status (LIST-STATUS).
@@ -712,6 +768,46 @@ impl FakeServer {
         });
     }
 
+    /// Sets the preview the server reports for a message.
+    pub(crate) fn set_preview(&self, remote: &str, uid: Uid, preview: &str) {
+        self.with_mailbox(remote, |mailbox, _| {
+            for message in mailbox.messages.iter_mut().filter(|m| m.uid == uid) {
+                message.preview = Some(preview.to_owned());
+            }
+        });
+    }
+
+    /// Sets the object ids (RFC 8474) of a message, which a server with
+    /// OBJECTID reports.
+    pub(crate) fn set_object_ids(
+        &self,
+        remote: &str,
+        uid: Uid,
+        email_id: &str,
+        thread_id: Option<&str>,
+    ) {
+        self.with_mailbox(remote, |mailbox, _| {
+            for message in mailbox.messages.iter_mut().filter(|m| m.uid == uid) {
+                message.email_id = Some(email_id.to_owned());
+                message.thread_id = thread_id.map(str::to_owned);
+            }
+        });
+    }
+
+    /// Makes the mailbox another user's or a shared one, with the rights
+    /// the account has in it (`None`: the server does not say).
+    pub(crate) fn set_access(
+        &self,
+        remote: &str,
+        shared: bool,
+        rights: Option<fluxmail_proto::MailboxRights>,
+    ) {
+        self.with_mailbox(remote, |mailbox, _| {
+            mailbox.shared = shared;
+            mailbox.rights = rights;
+        });
+    }
+
     /// Marks a message `\Deleted`, as a client does before an `EXPUNGE`.
     pub(crate) fn mark_deleted(&self, remote: &str, uid: Uid) {
         self.with_mailbox(remote, |mailbox, _| {
@@ -765,6 +861,18 @@ impl FakeServer {
                 .iter()
                 .find(|message| message.uid == uid)
                 .map(|message| message.keywords.clone())
+        })
+    }
+
+    /// The raw source of a message; `None` when the mailbox has no such
+    /// message.
+    pub(crate) fn raw_of(&self, remote: &str, uid: Uid) -> Option<Vec<u8>> {
+        self.with_mailbox(remote, |mailbox, _| {
+            mailbox
+                .messages
+                .iter()
+                .find(|message| message.uid == uid)
+                .map(|message| message.raw.clone())
         })
     }
 
@@ -1191,6 +1299,15 @@ fn envelope(message: &FakeMessage, features: SessionFeatures) -> RemoteMessage {
         } else {
             Vec::new()
         },
+        preview: message.preview.clone().filter(|_| features.preview),
+        email_id: features
+            .objectid
+            .then(|| message.email_id.clone())
+            .flatten(),
+        thread_id: features
+            .objectid
+            .then(|| message.thread_id.clone())
+            .flatten(),
     }
 }
 
@@ -1201,6 +1318,20 @@ fn flag_state(message: &FakeMessage, condstore: bool) -> FlagState {
         keywords: message.keywords.clone(),
         mod_seq: condstore.then_some(message.mod_seq),
     }
+}
+
+/// Refuses a message of `size` bytes, as a server does with `NO [TOOBIG]`:
+/// over the limit it states (APPENDLIMIT), or over the one it enforces
+/// without saying ([`FakeServer::set_append_limit`]).
+fn refuse_over_limit(data: &ServerData, size: usize) -> Result<(), RemoteError> {
+    let stated = data
+        .features
+        .max_upload
+        .is_some_and(|limit| u64::try_from(size).unwrap() > limit);
+    if stated || data.append_limit.is_some_and(|limit| size > limit) {
+        return Err(protocol(format!("NO [TOOBIG] {size} bytes is too large")));
+    }
+    Ok(())
 }
 
 /// Ascending, disjoint ranges holding exactly `uids`.
@@ -1320,8 +1451,10 @@ impl MailSession for FakeSession {
                     role: mailbox.role,
                     selectable: mailbox.selectable,
                     subscribed: mailbox.subscribed,
+                    shared: mailbox.shared,
+                    rights: mailbox.rights,
                     status: (features.list_status && mailbox.selectable)
-                        .then(|| mailbox.status(features.condstore)),
+                        .then(|| mailbox.status(features)),
                 })
                 .collect();
             data.unreachable = data.break_after_list;
@@ -1343,7 +1476,7 @@ impl MailSession for FakeSession {
 
     fn status(&mut self, remote: &str) -> Result<MailboxStatus, RemoteError> {
         self.run(Some(Call::Status(remote.to_owned())), |data| {
-            let condstore = data.features.condstore;
+            let features = data.features;
             let mailbox = data
                 .mailboxes
                 .iter()
@@ -1352,7 +1485,7 @@ impl MailSession for FakeSession {
             if !mailbox.selectable {
                 return Err(protocol(format!("NO cannot STATUS {remote}")));
             }
-            Ok(mailbox.status(condstore))
+            Ok(mailbox.status(features))
         })
     }
 
@@ -1527,6 +1660,72 @@ impl MailSession for FakeSession {
                 .filter(|message| matches(message, criteria))
                 .map(|message| message.uid)
                 .collect())
+        })
+    }
+
+    fn search_newest(
+        &mut self,
+        criteria: &fluxmail_proto::SearchCriteria,
+        count: u32,
+    ) -> Result<Vec<Uid>, RemoteError> {
+        let found = self.search(criteria)?;
+        let keep = usize::try_from(count).unwrap_or(usize::MAX);
+        Ok(found[found.len().saturating_sub(keep)..].to_vec())
+    }
+
+    fn search_fetch(
+        &mut self,
+        criteria: &fluxmail_proto::SearchCriteria,
+        count: u32,
+    ) -> Result<Option<Vec<RemoteMessage>>, RemoteError> {
+        if !self.features().searchres {
+            return Ok(None);
+        }
+        let call = Call::SearchFetch {
+            criteria: criteria.clone(),
+            count,
+        };
+        self.on_selected(call, |mailbox, features| {
+            let hits: Vec<&FakeMessage> = mailbox
+                .messages
+                .iter()
+                .filter(|message| matches(message, criteria))
+                .collect();
+            let skip = hits.len().saturating_sub(usize::try_from(count).unwrap());
+            Ok(Some(
+                hits.into_iter()
+                    .skip(skip)
+                    .map(|message| envelope(message, features))
+                    .collect(),
+            ))
+        })
+    }
+
+    fn fetch_section_range(
+        &mut self,
+        uid: Uid,
+        part: &BodyPart,
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<Vec<u8>>, RemoteError> {
+        let call = Call::FetchSectionRange {
+            uid,
+            section: part.section.clone(),
+            offset,
+            length,
+        };
+        self.on_selected(call, |mailbox, _| {
+            Ok(mailbox
+                .messages
+                .iter()
+                .find(|message| message.uid == uid)
+                .and_then(|message| {
+                    message
+                        .sections
+                        .iter()
+                        .find(|(section, _)| *section == part.section)
+                        .map(|(_, content)| crate::cut(content.clone(), offset, length))
+                }))
         })
     }
 
@@ -1707,6 +1906,7 @@ impl MailSession for FakeSession {
         };
         self.run(Some(call), |data| {
             let uidplus = data.features.uidplus;
+            refuse_over_limit(data, raw.len())?;
             let mailbox = data
                 .mailboxes
                 .iter_mut()
@@ -1714,6 +1914,133 @@ impl MailSession for FakeSession {
                 .ok_or_else(|| protocol(format!("NO [TRYCREATE] no such mailbox {remote}")))?;
             let uid = mailbox.add(raw.to_vec(), flags, keywords.to_vec(), internal_date);
             Ok(uidplus.then_some((mailbox.uid_validity, uid)))
+        })
+    }
+
+    fn append_limit(&mut self, _: &str) -> Result<Option<u64>, RemoteError> {
+        self.run(None, |data| Ok(data.features.max_upload))
+    }
+
+    fn append_many(
+        &mut self,
+        remote: &str,
+        messages: &[AppendMessage<'_>],
+    ) -> Result<Appended, RemoteError> {
+        if !(self.features().multiappend && messages.len() > 1) {
+            // One after the other: what came before a refusal stays stored.
+            let mut stored = Vec::new();
+            for message in messages {
+                match self.append(
+                    remote,
+                    message.raw,
+                    message.flags,
+                    message.keywords,
+                    message.internal_date,
+                ) {
+                    Ok(uid) => stored.push(uid),
+                    Err(failure) => {
+                        return Ok(Appended {
+                            stored,
+                            failure: Some(failure),
+                        });
+                    }
+                }
+            }
+            return Ok(Appended {
+                stored,
+                failure: None,
+            });
+        }
+        let call = Call::AppendMany {
+            remote: remote.to_owned(),
+            sizes: messages.iter().map(|message| message.raw.len()).collect(),
+        };
+        self.run(Some(call), |data| {
+            let uidplus = data.features.uidplus;
+            // All or none.
+            let refusal = messages
+                .iter()
+                .find_map(|message| refuse_over_limit(data, message.raw.len()).err())
+                .or_else(|| {
+                    data.mailboxes
+                        .iter()
+                        .all(|mailbox| mailbox.remote != remote || !mailbox.selectable)
+                        .then(|| protocol(format!("NO [TRYCREATE] no such mailbox {remote}")))
+                });
+            if let Some(failure) = refusal {
+                return Ok(Appended {
+                    stored: Vec::new(),
+                    failure: Some(failure),
+                });
+            }
+            let Some(mailbox) = data
+                .mailboxes
+                .iter_mut()
+                .find(|mailbox| mailbox.remote == remote)
+            else {
+                return Err(protocol(format!("NO no such mailbox {remote}")));
+            };
+            let stored = messages
+                .iter()
+                .map(|message| {
+                    let uid = mailbox.add(
+                        message.raw.to_vec(),
+                        message.flags,
+                        message.keywords.to_vec(),
+                        message.internal_date,
+                    );
+                    uidplus.then_some((mailbox.uid_validity, uid))
+                })
+                .collect();
+            Ok(Appended {
+                stored,
+                failure: None,
+            })
+        })
+    }
+
+    fn replace(
+        &mut self,
+        uid: Uid,
+        remote: &str,
+        message: &AppendMessage<'_>,
+    ) -> Result<Option<(u32, Uid)>, RemoteError> {
+        let source = self.selected_name()?.to_owned();
+        let call = Call::Replace {
+            uid,
+            remote: remote.to_owned(),
+            size: message.raw.len(),
+        };
+        self.run(Some(call), |data| {
+            let features = data.features;
+            if !features.replace {
+                return Err(RemoteError::new(
+                    RemoteErrorKind::Unsupported,
+                    "REPLACE is not supported",
+                ));
+            }
+            refuse_over_limit(data, message.raw.len())?;
+            let from = position(data, &source)
+                .ok_or_else(|| protocol("no mailbox selected".to_owned()))?;
+            if !data.mailboxes[from]
+                .messages
+                .iter()
+                .any(|stored| stored.uid == uid)
+            {
+                return Err(protocol(format!("NO [NONEXISTENT] no message {uid}")));
+            }
+            let to = position(data, remote)
+                .filter(|at| data.mailboxes.get(*at).is_some_and(|m| m.selectable))
+                .ok_or_else(|| protocol(format!("NO [TRYCREATE] no such mailbox {remote}")))?;
+            let new_uid = data.mailboxes[to].add(
+                message.raw.to_vec(),
+                message.flags,
+                message.keywords.to_vec(),
+                message.internal_date,
+            );
+            let validity = data.mailboxes[to].uid_validity;
+            data.mailboxes[from].remove(&[uid], features.qresync);
+            Ok(features.uidplus.then_some((validity, new_uid)))
         })
     }
 

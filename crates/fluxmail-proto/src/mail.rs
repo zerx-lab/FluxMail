@@ -51,12 +51,75 @@ pub struct Mailbox {
     /// Unread messages in the folder: the server's count at the last sync,
     /// moved by the reads marked here since.
     pub unread: u32,
+    /// The total size of its messages in bytes, as the server reports it
+    /// (IMAP `STATUS ... SIZE`, RFC 8438). `None` for servers and protocols
+    /// that cannot tell without reading every message.
+    #[serde(default)]
+    pub size: Option<u64>,
     /// Whether the person subscribes to it (IMAP `LSUB`, JMAP
     /// `isSubscribed`). Folders of protocols without subscriptions are.
     pub subscribed: bool,
     /// Whether it can hold messages; `false` for a folder that only holds
     /// other folders (IMAP `\Noselect`).
     pub selectable: bool,
+    #[serde(default)]
+    pub color: Option<MailboxColor>,
+    /// Whether the folder belongs to another user and is shared with the
+    /// account (IMAP's other-users and shared namespaces, RFC 2342).
+    #[serde(default)]
+    pub shared: bool,
+    /// What the account may do in the folder, when the server reports it
+    /// (IMAP `MYRIGHTS`, RFC 4314); `None` means no restriction is known.
+    #[serde(default)]
+    pub rights: Option<MailboxRights>,
+}
+
+/// Text and background colors of a server mailbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailboxColor {
+    pub text: String,
+    pub background: String,
+}
+
+/// What an account may do in a mailbox, as its server's access rights say
+/// (RFC 4314 letters, folded to what FluxMail acts on).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MailboxRights {
+    /// Open the folder and read its messages (`r`).
+    pub read: bool,
+    /// Change a message's flags and keywords (`s`, `w`).
+    pub write: bool,
+    /// Add messages to the folder: copy, move or append into it (`i`).
+    pub insert: bool,
+    /// Delete messages from the folder: move out, expunge (`t` and `e`).
+    pub delete: bool,
+    /// Change the folder itself: delete or rename it (`x`), administer its
+    /// access (`a`).
+    pub admin: bool,
+}
+
+impl MailboxRights {
+    /// Every right.
+    pub const ALL: Self = Self {
+        read: true,
+        write: true,
+        insert: true,
+        delete: true,
+        admin: true,
+    };
+
+    /// The rights an RFC 4314 rights string grants. The obsolete `d` stands
+    /// for `t` and `e`, the obsolete `c` for `x` and `k`.
+    pub fn from_letters(letters: &str) -> Self {
+        let has = |letter: char| letters.contains(letter);
+        Self {
+            read: has('r'),
+            write: has('s') || has('w'),
+            insert: has('i'),
+            delete: has('d') || (has('t') && has('e')),
+            admin: has('a') || has('x') || has('c'),
+        }
+    }
 }
 
 impl Mailbox {
@@ -113,6 +176,16 @@ pub struct MessageSummary {
     pub has_attachments: bool,
     /// The start of the body's text, once the body has been fetched.
     pub preview: Option<String>,
+    /// Until when the message is [snoozed](crate::Command::Snooze): lists of
+    /// its folder and of role scopes leave it out until then (seconds since
+    /// the Unix epoch).
+    pub snoozed_until: Option<i64>,
+    /// Whether Outlook's Focused Inbox files it under Focused (`true`) or
+    /// Other (`false`); `None` when the account has no such classification
+    /// or the server did not say. Only Microsoft Graph accounts have one.
+    /// Absent from summaries older versions wrote, which read as `None`.
+    #[serde(default)]
+    pub focused: Option<bool>,
 }
 
 /// One part of a message's MIME tree, named the way its protocol fetches it:
@@ -145,6 +218,11 @@ pub struct MessageBody {
     pub receipt_to: Option<Correspondent>,
     /// How to leave the mailing list the message came from.
     pub unsubscribe: Option<Unsubscribe>,
+    /// What the message reports, when it is a delivery status or a read
+    /// receipt. Boxed: most messages report nothing, and the body is sent
+    /// by value in every [`Response`](crate::Response).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<Box<Report>>,
 }
 
 /// A file attached to a message, or an inline part of it.
@@ -232,6 +310,132 @@ pub struct Unsubscribe {
     pub url: Option<String>,
     /// An address to mail; the command sends that mail itself.
     pub mailto: Option<String>,
+}
+
+/// How [`Command::Unsubscribe`](crate::Command::Unsubscribe) would leave a
+/// message's mailing list now, as
+/// [`Query::UnsubscribeMethod`](crate::Query::UnsubscribeMethod) answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum UnsubscribeMethod {
+    /// The list accepts a one-click request (RFC 8058) and the message's DKIM
+    /// signature covers it: the command completes it without a browser.
+    OneClick,
+    /// The command mails the list's address. `address` is the first
+    /// recipient of the `mailto:` link, decoded; `subject` and `body` are
+    /// its parameters (the command also honors `cc`).
+    Mailto {
+        address: String,
+        subject: Option<String>,
+        body: Option<String>,
+    },
+    /// The list offers a page only: the client opens `url` (`https`, else
+    /// `http`) in a browser; the command refuses.
+    Web { url: String },
+    /// The message carries no way to leave its list.
+    None,
+}
+
+/// A file format messages are exported to and imported from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageFormat {
+    /// Many messages, each after a `From ` line, with `From ` lines inside
+    /// them quoted by a `>` (mboxrd). Importing also reads mboxo files.
+    Mbox,
+    /// One message: its RFC 5322 source as is.
+    Eml,
+}
+
+/// What a report message says (`multipart/report`, RFC 6522): a delivery
+/// status notification, the bounce or delay notice of a mail server (RFC
+/// 3464), or a message disposition notification, a read receipt (RFC 8098).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    pub kind: ReportKind,
+    /// Who made the report: the `Reporting-MTA` host of a delivery status
+    /// (its `dns;` type removed), the `Reporting-UA` of a receipt as sent.
+    pub reporter: Option<String>,
+    /// The `Message-ID`, without angle brackets, of the message the report
+    /// is about: the `Original-Message-ID` of a receipt, the id in the
+    /// original message or headers a delivery status returns.
+    pub original_message_id: Option<String>,
+    /// What happened to each address, in the order the report lists them.
+    pub recipients: Vec<ReportRecipient>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportKind {
+    /// A bounce, delay or delivery notice from a mail server.
+    Delivery,
+    /// A read receipt (or the notice that the message was deleted unread).
+    Receipt,
+}
+
+/// What a [`Report`] says of one address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportRecipient {
+    /// The `Final-Recipient`, without its address type (`rfc822;`).
+    pub address: String,
+    /// The `Original-Recipient` the sender addressed, without its type.
+    pub original_recipient: Option<String>,
+    /// A delivery status's `Action`; `None` for a receipt, and for an action
+    /// this version does not know.
+    pub action: Option<DeliveryAction>,
+    /// A delivery status's `Status`: the enhanced status code (`5.1.1`, RFC
+    /// 3463) without the comment that may follow it.
+    pub status: Option<String>,
+    /// The `Diagnostic-Code` the server gave, on one line (`smtp; 550 5.1.1
+    /// <ada@example.org>: Recipient address rejected`).
+    pub diagnostic: Option<String>,
+    /// The `Remote-MTA` that gave the diagnostic, without its `dns;` type.
+    pub remote_server: Option<String>,
+    /// For a delayed message, when the reporter gives up (`Will-Retry-Until`),
+    /// in seconds since the Unix epoch, UTC.
+    pub retry_until: Option<i64>,
+    /// A receipt's `Disposition`: what became of the message.
+    pub disposition: Option<ReceiptDisposition>,
+}
+
+/// A delivery status's `Action` (RFC 3464 section 2.3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryAction {
+    /// The message could not be delivered and will not be retried.
+    Failed,
+    /// Delivery is delayed; the server keeps trying.
+    Delayed,
+    /// The message reached the mailbox.
+    Delivered,
+    /// The message was passed to a system that sends no status reports.
+    Relayed,
+    /// The message went on to the members of a list or alias.
+    Expanded,
+}
+
+/// A receipt's `Disposition` field (RFC 8098 section 3.2.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptDisposition {
+    pub kind: ReceiptKind,
+    /// The receipt went out without its recipient's decision
+    /// (`MDN-sent-automatically`): it says the message arrived, not that
+    /// anyone read it.
+    pub automatic: bool,
+    /// The disposition modifiers (`error`, `warning`), as sent.
+    pub modifiers: Vec<String>,
+}
+
+/// What became of the message a receipt is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptKind {
+    Displayed,
+    Dispatched,
+    Processed,
+    Deleted,
+    Denied,
+    Failed,
 }
 
 /// Which messages a [`Query::Messages`](crate::Query::Messages) or
@@ -399,5 +603,28 @@ mod tests {
             ..FlagChange::default()
         };
         assert!(remove.apply_keywords(&["$junk".to_owned()]).is_empty());
+    }
+
+    #[test]
+    fn rights_letters_fold_into_what_the_client_acts_on() {
+        assert_eq!(
+            MailboxRights::from_letters("lrswipkxtea"),
+            MailboxRights::ALL
+        );
+        assert_eq!(
+            MailboxRights::from_letters("lr"),
+            MailboxRights {
+                read: true,
+                ..MailboxRights::default()
+            }
+        );
+        // Deleting needs both `t` and `e`; the obsolete `d` stands for them,
+        // `c` for `x`, and `w` is a flag right like `s`.
+        assert!(!MailboxRights::from_letters("lrt").delete);
+        assert!(MailboxRights::from_letters("lrte").delete);
+        assert!(MailboxRights::from_letters("lrd").delete);
+        assert!(MailboxRights::from_letters("lrc").admin);
+        assert!(MailboxRights::from_letters("lrw").write);
+        assert_eq!(MailboxRights::from_letters(""), MailboxRights::default());
     }
 }

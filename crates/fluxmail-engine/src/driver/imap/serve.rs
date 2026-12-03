@@ -30,6 +30,15 @@ pub(super) fn answer(
         Request::Part { id, location, part } => {
             fetch_part(session, ctx, *id, location, part).map(Reply::Part)
         }
+        Request::PartRange {
+            id,
+            location,
+            part,
+            offset,
+            length,
+        } => {
+            fetch_part_range(session, ctx, *id, location, part, *offset, *length).map(Reply::Range)
+        }
         Request::Older { mailbox, count } => {
             older(session, ctx, *mailbox, *count).map(|()| Reply::Done)
         }
@@ -240,6 +249,26 @@ fn fetch_part(
     Ok(data)
 }
 
+/// The bytes of a range of one part, decoded. The server cuts the range
+/// itself where it can; nothing is cached, since only whole parts are.
+fn fetch_part_range(
+    session: &mut dyn MailSession,
+    ctx: &Ctx<'_>,
+    id: MessageId,
+    location: &MessageLocation,
+    part: &PartId,
+    offset: u64,
+    length: u64,
+) -> Result<Vec<u8>, Error> {
+    enter_message(session, ctx, id, location)?;
+    let root = structure_of(session, ctx, id, location)?;
+    let found = structure::find(&root, &part.0)
+        .ok_or_else(|| protocol(format!("message {id} has no part {}", part.0)))?;
+    session
+        .fetch_section_range(location.uid, found, offset, length)?
+        .ok_or(Error::MessageGone(id))
+}
+
 /// Stores up to `count` messages older than the oldest stored one of the
 /// mailbox, and records whether still older ones may wait.
 fn older(
@@ -309,11 +338,14 @@ fn search(
             // server's uids until the next sync starts the mailbox over.
             continue;
         }
-        let uids = session.search(criteria)?;
-        let hits = uids
-            .get(uids.len().saturating_sub(keep)..)
-            .unwrap_or_default();
-        let (Some(&lowest), Some(&highest)) = (hits.first(), hits.last()) else {
+        // The newest hits come without the server listing the others, and
+        // where it can, with their envelopes in the same round trip.
+        let chained = session.search_fetch(criteria, limit)?;
+        let uids = match &chained {
+            Some(messages) => messages.iter().map(|message| message.uid).collect(),
+            None => session.search_newest(criteria, limit)?,
+        };
+        let (Some(&lowest), Some(&highest)) = (uids.first(), uids.last()) else {
             continue;
         };
         let known: HashMap<Uid, MessageId> = ctx
@@ -322,23 +354,32 @@ fn search(
             .into_iter()
             .map(|message| (message.uid, message.id))
             .collect();
-        let missing: Vec<Uid> = hits
-            .iter()
-            .copied()
-            .filter(|uid| !known.contains_key(uid))
-            .collect();
-        let known_ids: Vec<MessageId> = hits
+        let known_ids: Vec<MessageId> = uids
             .iter()
             .filter_map(|uid| known.get(uid).copied())
             .collect();
-        let fetched: Vec<NewMessage> = if missing.is_empty() {
-            Vec::new()
-        } else {
-            session
-                .fetch_uids(&missing)?
+        let fetched: Vec<NewMessage> = match chained {
+            Some(messages) => messages
                 .iter()
+                .filter(|message| !known.contains_key(&message.uid))
                 .map(parse::envelope)
-                .collect()
+                .collect(),
+            None => {
+                let missing: Vec<Uid> = uids
+                    .iter()
+                    .copied()
+                    .filter(|uid| !known.contains_key(uid))
+                    .collect();
+                if missing.is_empty() {
+                    Vec::new()
+                } else {
+                    session
+                        .fetch_uids(&missing)?
+                        .iter()
+                        .map(parse::envelope)
+                        .collect()
+                }
+            }
         };
         let mut storage = ctx.lock()?;
         found.extend(storage.summaries(&known_ids)?);

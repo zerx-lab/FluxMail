@@ -2,21 +2,26 @@
 
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 
 use fluxmail_engine::{
     ClientCertificate, Credential, DsnNotify, DsnRequest, Envelope, Login, RemoteError,
     RemoteErrorKind, RemoteItem, StoreConnector, StoreFeatures, StoreSession,
 };
 use fluxmail_proto::{Correspondent, MailboxRole, MessageFlags, SearchCriteria};
+use mail_parser::MessageParser;
 
 use crate::GraphConnector;
-use crate::fake::{DRAFTS, FakeGraph, Gate, INBOX, JUNK, ROOT, SENT, TOKEN, TRASH};
+use crate::fake::{DRAFTS, FakeGraph, Gate, INBOX, JUNK, PutFault, ROOT, SENT, TOKEN, TRASH};
 
 const T0: i64 = 1_700_000_000;
 
 fn login(credential: Credential<'_>) -> Login<'_> {
     Login {
-        username: "me@example.com",
+        username: "",
         credential,
     }
 }
@@ -175,6 +180,7 @@ fn folders_come_with_roles_counts_and_parents() {
         state.folder("proj", "Projects", "work");
         state.folder("deep", "Deep", "proj");
         state.folder("secret", "Secret", ROOT).hidden = true;
+        state.folder("secret-kid", "Under the hidden one", "secret");
         state.folder("arch", "Archive", ROOT);
         state.name_folder("archive", "arch");
     }
@@ -192,8 +198,10 @@ fn folders_come_with_roles_counts_and_parents() {
     let by_id = |id: &str| folders.iter().find(|f| f.id == id).unwrap();
     assert_eq!(folders.len(), 9, "{folders:?}");
     assert!(
-        folders.iter().all(|f| f.id != "secret"),
-        "hidden folders are left out"
+        folders
+            .iter()
+            .all(|f| f.id != "secret" && f.id != "secret-kid"),
+        "hidden folders are left out, and what they hold with them"
     );
     assert!(folders.iter().all(|f| f.id != ROOT));
 
@@ -220,24 +228,9 @@ fn folders_come_with_roles_counts_and_parents() {
     assert_eq!((by_id("deep").total, by_id("deep").unread), (1, 1));
     assert!(folders.iter().all(|f| f.subscribed));
 
-    // One request for the top level, then one batch per level below it
-    // (Work; Projects), never one request per folder.
-    assert_eq!(
-        calls_since(&fake, mark),
-        [
-            "GET /v1.0/me/mailFolders",
-            "POST /v1.0/$batch",
-            "POST /v1.0/$batch"
-        ]
-    );
-    assert_eq!(
-        sub_calls_since(&fake, sub),
-        [
-            "GET /me/mailFolders/work/childFolders",
-            "GET /me/mailFolders/proj/childFolders"
-        ]
-    );
-    assert_eq!(fake.state().count("includeHiddenFolders"), 0);
+    // The whole tree, nested folders included, is one delta request.
+    assert_eq!(calls_since(&fake, mark), ["GET /v1.0/me/mailFolders/delta"]);
+    assert_eq!(sub_calls_since(&fake, sub), Vec::<String>::new());
     assert_clean(&fake);
 }
 
@@ -256,7 +249,7 @@ fn folders_follow_every_page() {
     let folders = session.folders().unwrap();
     // 5 well-known + 4 top-level + 1 nested.
     assert_eq!(folders.len(), 10, "{folders:?}");
-    assert!(fake.state().count("$skiptoken") >= 4);
+    assert!(fake.state().count("mailFolders/delta?$skiptoken") >= 4);
     assert_clean(&fake);
 }
 
@@ -994,7 +987,7 @@ fn a_delivery_status_request_is_refused_because_sendmail_cannot_carry_it() {
     let error = session
         .submit(b"Subject: x\r\n\r\n", &envelope, None)
         .unwrap_err();
-    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert_eq!(error.kind, RemoteErrorKind::Unsupported);
     assert!(fake.state().sent_mail.is_empty());
 }
 
@@ -1313,4 +1306,476 @@ fn a_closed_session_fails_at_once() {
         session.folders().unwrap_err().kind,
         RemoteErrorKind::Unreachable
     );
+}
+
+// ---- folder delta -----------------------------------------------------
+
+#[test]
+fn later_folder_reads_ask_only_what_changed() {
+    let fake = FakeGraph::start();
+    {
+        let mut state = fake.state();
+        state.folder("work", "Work", ROOT);
+        state.folder("old", "Old", ROOT);
+        state.folder("old-kid", "Old kid", "old");
+        state.folder("moving", "Moving", ROOT);
+    }
+    let mut session = open(&fake);
+    assert_eq!(session.folders().unwrap().len(), 9);
+
+    // Changes made through the session and elsewhere.
+    let created = session.create_folder(Some("work"), "New").unwrap();
+    session.rename_folder("work", None, "Projects").unwrap();
+    session
+        .rename_folder("moving", Some("work"), "Moving")
+        .unwrap();
+    session.delete_folder("old").unwrap();
+    add(&fake, INBOX, "news", T0);
+
+    let before = mark(&fake);
+    let folders = session.folders().unwrap();
+    assert_eq!(
+        calls_since(&fake, before),
+        ["GET /v1.0/users('u1')/mailFolders/delta"]
+    );
+    let by_id = |id: &str| folders.iter().find(|f| f.id == id);
+    assert_eq!(folders.len(), 8, "{folders:?}");
+    assert_eq!(by_id("work").unwrap().name, "Projects");
+    assert_eq!(by_id("moving").unwrap().parent.as_deref(), Some("work"));
+    assert_eq!(by_id(&created).unwrap().parent.as_deref(), Some("work"));
+    assert!(by_id("old").is_none() && by_id("old-kid").is_none());
+    let inbox = by_id(INBOX).unwrap();
+    assert_eq!((inbox.total, inbox.unread), (1, 1));
+
+    // Nothing changed: the same tree from the same one request.
+    let again = mark(&fake);
+    assert_eq!(session.folders().unwrap(), folders);
+    assert_eq!(
+        calls_since(&fake, again),
+        ["GET /v1.0/users('u1')/mailFolders/delta"]
+    );
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_folder_delta_link_graph_forgot_starts_the_tree_over() {
+    let fake = FakeGraph::start();
+    fake.state().folder("gone", "Gone", ROOT);
+    let mut session = open(&fake);
+    assert_eq!(session.folders().unwrap().len(), 6);
+    {
+        let mut state = fake.state();
+        state.expire_deltas();
+        // Deleted elsewhere without a change the old link could report.
+        state.folders.retain(|f| f.id != "gone");
+    }
+
+    let mark = mark(&fake);
+    let folders = session.folders().unwrap();
+    assert_eq!(
+        calls_since(&fake, mark),
+        [
+            "GET /v1.0/users('u1')/mailFolders/delta",
+            "GET /v1.0/me/mailFolders/delta"
+        ]
+    );
+    assert_eq!(folders.len(), 5);
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_throttled_folder_round_names_the_wait_and_the_next_one_recovers() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    session.folders().unwrap();
+    fake.state().throttle = Some((1, 7));
+    let error = session.folders().unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert_eq!(error.retry_after, Some(Duration::from_secs(7)));
+    assert_eq!(session.folders().unwrap().len(), 5);
+    assert_clean(&fake);
+}
+
+// ---- shared mailboxes -------------------------------------------------
+
+fn open_mailbox(fake: &FakeGraph, address: &str) -> Result<Box<dyn StoreSession>, RemoteError> {
+    GraphConnector::at(&fake.api()).connect(
+        "ignored",
+        &Login {
+            username: address,
+            credential: Credential::Bearer(TOKEN),
+        },
+    )
+}
+
+#[test]
+fn a_shared_mailbox_is_read_and_written_under_users() {
+    let fake = FakeGraph::start();
+    fake.state().shared.push("support@example.com".into());
+    let id = add(&fake, INBOX, "Ticket", T0);
+    let mut session = open_mailbox(&fake, "support@example.com").unwrap();
+
+    assert_eq!(session.folders().unwrap().len(), 5);
+    session.changes(INBOX, None, 50).unwrap();
+    session
+        .set_flags(&[(id.clone(), flags(true, false), vec![])])
+        .unwrap();
+    assert!(session.fetch_raw(&id).unwrap().is_some());
+    assert_eq!(
+        session
+            .search(None, &SearchCriteria::default(), 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    let envelope = Envelope::new("support@example.com", vec!["to@example.com".into()]);
+    session
+        .submit(
+            b"From: support@example.com\r\nTo: to@example.com\r\nSubject: Re\r\n\r\nhi\r\n",
+            &envelope,
+            Some(SENT),
+        )
+        .unwrap();
+
+    let state = fake.state();
+    assert!(
+        state.requests.iter().all(|r| !r.target.contains("/me/")),
+        "{:?}",
+        state.requests
+    );
+    assert_eq!(state.count("/v1.0/users/support%40example.com/sendMail"), 1);
+    assert_eq!(state.sent_mail.len(), 1);
+    assert!(!state.sub_requests.is_empty());
+    for sub in &state.sub_requests {
+        assert!(
+            sub.target.starts_with("/users/support%40example.com/"),
+            "{}",
+            sub.target
+        );
+    }
+    drop(state);
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_mailbox_the_person_cannot_open_fails_when_connecting() {
+    let fake = FakeGraph::start();
+    fake.state().shared.push("support@example.com".into());
+    let error = open_mailbox(&fake, "finance@example.com").err().unwrap();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(
+        error.message.contains("finance@example.com") && error.message.contains("cannot open"),
+        "{}",
+        error.message
+    );
+    assert_eq!(fake.state().requests.len(), 1, "no mail was read");
+}
+
+// ---- focused inbox ----------------------------------------------------
+
+#[test]
+fn the_focused_inbox_classification_is_read_and_follows_the_message() {
+    let fake = FakeGraph::start();
+    let a = add(&fake, INBOX, "a", T0);
+    let b = add(&fake, INBOX, "b", T0 + 1);
+    let c = add(&fake, INBOX, "c", T0 + 2);
+    {
+        let mut state = fake.state();
+        state.update(&a, |m| m.classification = Some("focused".into()));
+        state.update(&b, |m| m.classification = Some("other".into()));
+    }
+    let mut session = open(&fake);
+    let first = session.changes(INBOX, None, 50).unwrap();
+    let focused = |delta: &fluxmail_engine::Delta, id: &str| {
+        delta
+            .upserted
+            .iter()
+            .find(|item| item.id == id)
+            .unwrap()
+            .focused
+    };
+    assert_eq!(focused(&first, &a), Some(true));
+    assert_eq!(focused(&first, &b), Some(false));
+    // A mailbox without the feature says nothing.
+    assert_eq!(focused(&first, &c), None);
+
+    fake.state()
+        .update(&a, |m| m.classification = Some("other".into()));
+    let second = session.changes(INBOX, Some(&first.state), 50).unwrap();
+    assert_eq!(ids(&second.upserted), [a.as_str()]);
+    assert_eq!(focused(&second, &a), Some(false));
+    assert_clean(&fake);
+}
+
+// ---- large messages ---------------------------------------------------
+
+/// What one `PUT` of an upload carries at most.
+const CHUNK: usize = 3 * 1024 * 1024;
+
+/// `len` bytes that no two places of a file share.
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect()
+}
+
+/// A multipart/mixed message with a text body and `files` attached.
+fn with_attachments(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut mime = String::from(
+        "From: me@example.com\r\nTo: to@example.com\r\nSubject: Quarterly files\r\n\
+         MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n\
+         --outer\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThe files you asked for.\r\n",
+    );
+    for (name, bytes) in files {
+        let encoded = STANDARD.encode(bytes);
+        let lines: Vec<&str> = encoded
+            .as_bytes()
+            .chunks(76)
+            .map(|line| std::str::from_utf8(line).unwrap())
+            .collect();
+        mime.push_str(&format!(
+            "--outer\r\nContent-Type: application/octet-stream; name=\"{name}\"\r\n\
+             Content-Disposition: attachment; filename=\"{name}\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+            lines.join("\r\n")
+        ));
+    }
+    mime.push_str("--outer--\r\n");
+    mime.into_bytes()
+}
+
+fn two_recipients() -> Envelope {
+    Envelope::new(
+        "me@example.com",
+        vec!["to@example.com".into(), "hidden@example.com".into()],
+    )
+}
+
+/// The attachments uploaded to the one message in `SENT` or `DRAFTS`.
+fn uploaded(fake: &FakeGraph) -> Vec<(String, Vec<u8>)> {
+    fake.state().messages[0].attachments.clone()
+}
+
+#[test]
+fn a_message_over_the_sendmail_limit_goes_as_a_draft_with_its_attachments_uploaded() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let small = pattern(1_000);
+    let big = pattern(7_000_000);
+    let raw = with_attachments(&[("small.txt", &small), ("big.bin", &big)]);
+
+    let mark = mark(&fake);
+    session.submit(&raw, &two_recipients(), Some(SENT)).unwrap();
+
+    let id = fake.state().messages[0].id.clone();
+    assert_eq!(
+        calls_since(&fake, mark),
+        [
+            "POST /v1.0/me/messages".to_owned(),
+            format!("POST /v1.0/me/messages/{id}/attachments"),
+            format!("POST /v1.0/me/messages/{id}/attachments/createUploadSession"),
+            "PUT /upload/1".to_owned(),
+            "PUT /upload/1".to_owned(),
+            "PUT /upload/1".to_owned(),
+            format!("POST /v1.0/me/messages/{id}/send"),
+        ]
+    );
+    let state = fake.state();
+    assert_eq!(state.count("/sendMail"), 0);
+    assert_eq!(state.messages.len(), 1);
+    let sent = &state.messages[0];
+    assert!(!sent.draft && sent.folder == SENT);
+    assert_eq!(
+        sent.attachments,
+        [("small.txt".to_owned(), small), ("big.bin".to_owned(), big)]
+    );
+    // The draft was made from the message without its attachments, and kept
+    // the blind copy `sendMail` would have been given too.
+    assert!(sent.raw.len() < 2_000, "{} bytes", sent.raw.len());
+    assert!(sent.raw.starts_with(b"Bcc: hidden@example.com\r\n"));
+    assert!(String::from_utf8_lossy(&sent.raw).contains("The files you asked for."));
+    assert_eq!(
+        MessageParser::default()
+            .parse(&sent.raw)
+            .unwrap()
+            .attachments()
+            .len(),
+        0
+    );
+    assert_eq!(state.sent_mail.len(), 1);
+    assert_eq!(
+        state.uploads[0].puts,
+        [
+            (0, CHUNK),
+            (CHUNK, CHUNK),
+            (2 * CHUNK, 7_000_000 - 2 * CHUNK)
+        ]
+    );
+    drop(state);
+    assert_clean(&fake);
+}
+
+#[test]
+fn an_upload_resumes_at_the_byte_the_server_holds_after_a_failed_range() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let big = pattern(7_000_000);
+    let raw = with_attachments(&[("big.bin", &big)]);
+    // The first range arrives, the answer does not.
+    fake.state().put_faults.push(PutFault {
+        status: 503,
+        kept: true,
+        retry_after: None,
+    });
+
+    let mark = mark(&fake);
+    session.submit(&raw, &two_recipients(), Some(SENT)).unwrap();
+
+    let calls = calls_since(&fake, mark);
+    assert_eq!(calls.iter().filter(|c| *c == "GET /upload/1").count(), 1);
+    assert_eq!(
+        fake.state().uploads[0].puts,
+        [
+            (0, CHUNK),
+            (CHUNK, CHUNK),
+            (2 * CHUNK, 7_000_000 - 2 * CHUNK)
+        ],
+        "the range the server kept is not sent again"
+    );
+    assert_eq!(uploaded(&fake), [("big.bin".to_owned(), big)]);
+    assert_clean(&fake);
+}
+
+#[test]
+fn an_upload_sends_a_lost_range_again() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let big = pattern(7_000_000);
+    let raw = with_attachments(&[("big.bin", &big)]);
+    fake.state().put_faults.push(PutFault {
+        status: 503,
+        kept: false,
+        retry_after: None,
+    });
+
+    session.submit(&raw, &two_recipients(), Some(SENT)).unwrap();
+
+    assert_eq!(
+        fake.state().uploads[0].puts,
+        [
+            (0, CHUNK),
+            (0, CHUNK),
+            (CHUNK, CHUNK),
+            (2 * CHUNK, 7_000_000 - 2 * CHUNK)
+        ]
+    );
+    assert_eq!(uploaded(&fake), [("big.bin".to_owned(), big)]);
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_throttled_range_fails_the_send_with_the_wait_and_removes_the_draft() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let raw = with_attachments(&[("big.bin", &pattern(7_000_000))]);
+    fake.state().put_faults.push(PutFault {
+        status: 429,
+        kept: false,
+        retry_after: Some(9),
+    });
+
+    let mark = mark(&fake);
+    let error = session
+        .submit(&raw, &two_recipients(), Some(SENT))
+        .unwrap_err();
+
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert_eq!(error.retry_after, Some(Duration::from_secs(9)));
+    let calls = calls_since(&fake, mark);
+    assert!(
+        calls.iter().all(|call| call != "GET /upload/1"),
+        "a throttled session is not asked again at once: {calls:?}"
+    );
+    assert!(
+        calls.last().unwrap().ends_with("/permanentDelete"),
+        "{calls:?}"
+    );
+    let state = fake.state();
+    assert!(state.messages.is_empty(), "the draft is gone");
+    assert!(state.sent_mail.is_empty());
+}
+
+#[test]
+fn a_range_that_keeps_failing_ends_the_upload_and_removes_the_draft() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let raw = with_attachments(&[("big.bin", &pattern(7_000_000))]);
+    for _ in 0..4 {
+        fake.state().put_faults.push(PutFault {
+            status: 503,
+            kept: false,
+            retry_after: None,
+        });
+    }
+
+    let mark = mark(&fake);
+    let error = session
+        .submit(&raw, &two_recipients(), Some(SENT))
+        .unwrap_err();
+
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    let calls = calls_since(&fake, mark);
+    assert_eq!(calls.iter().filter(|c| c.starts_with("PUT")).count(), 4);
+    assert_eq!(calls.iter().filter(|c| c.starts_with("GET")).count(), 3);
+    assert!(fake.state().messages.is_empty());
+}
+
+#[test]
+fn a_large_draft_is_saved_with_its_attachments_uploaded() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let big = pattern(7_000_000);
+    let raw = with_attachments(&[("big.bin", &big)]);
+
+    let mark = mark(&fake);
+    let id = session.append(DRAFTS, &raw, flags(true, false)).unwrap();
+
+    assert_eq!(
+        calls_since(&fake, mark),
+        [
+            "POST /v1.0/me/mailFolders/drafts-id/messages",
+            "POST /v1.0/me/messages/m1/attachments/createUploadSession",
+            "PUT /upload/1",
+            "PUT /upload/1",
+            "PUT /upload/1",
+            "POST /v1.0/$batch",
+        ]
+    );
+    let state = fake.state();
+    let draft = state.message_ref(&id);
+    assert_eq!(draft.folder, DRAFTS);
+    assert!(draft.read && draft.draft);
+    assert_eq!(draft.attachments, [("big.bin".to_owned(), big)]);
+    drop(state);
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_message_that_is_too_large_without_attachments_is_refused_by_graph() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let mut raw = b"From: me@example.com\r\nTo: to@example.com\r\nSubject: huge\r\n\r\n".to_vec();
+    raw.extend(std::iter::repeat_n(b'a', 3_100_000));
+
+    let mark = mark(&fake);
+    let error = session
+        .submit(
+            &raw,
+            &Envelope::new("me@example.com", vec!["to@example.com".into()]),
+            None,
+        )
+        .unwrap_err();
+
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(error.message.contains("413"), "{}", error.message);
+    assert_eq!(calls_since(&fake, mark), ["POST /v1.0/me/messages"]);
+    assert!(fake.state().messages.is_empty());
 }

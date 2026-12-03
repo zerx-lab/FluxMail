@@ -5,17 +5,34 @@ mod deliver;
 use fluxmail_proto::{
     Account, AccountId, AttachmentContent, ComposeId, Correspondent, Draft, EmailAddress, Event,
     Identity, IdentityFields, IdentityId, MailboxRole, MessageId, OutboxId, OutboxItem, OutboxKind,
-    OutboxState,
+    OutboxState, ServerSettings, UnsubscribeMethod,
 };
+use mail_parser::html_to_text;
 
 use super::{Engine, keys};
 use crate::compose::{self, File, Outgoing, Receipt, Reply};
 use crate::shared::Locked;
-use crate::{Error, NewOutbox, OutboxPhase, SecretSlot, Storage, parse};
+use crate::{
+    Error, NewOutbox, OutboxPhase, RemoteError, RemoteErrorKind, SecretSlot, Storage, parse,
+};
 
 pub(crate) use deliver::drain;
 
 const MDN_SENT: &str = "$MDNSent";
+
+/// What a message's list header lets the engine do to leave the list.
+enum WayOut {
+    /// A one-click request (RFC 8058) to the URL, which the message's DKIM
+    /// signature covers.
+    OneClick(String),
+    /// Mail the list.
+    Mail(parse::Mailto),
+    /// The list's page, for a person to open. `unsigned`: the list offered
+    /// one-click, but the message's signature does not cover it.
+    Page { url: String, unsigned: bool },
+    /// The message names no way out.
+    Nothing,
+}
 
 impl Engine {
     pub(super) fn identities(&self) -> Result<Vec<Identity>, Error> {
@@ -121,6 +138,9 @@ impl Engine {
             let mut storage = self.shared.lock()?;
             let account = configured(&*storage, draft.account)?;
             check_replacement(&*storage, draft.account, replaces)?;
+            if sending {
+                check_delivery_options(&account, &draft)?;
+            }
             let reply = if let Some(id) = draft.reply_of {
                 let links = storage
                     .message_links(id)?
@@ -148,7 +168,9 @@ impl Engine {
         for file in draft.attachments {
             let bytes = match file.content {
                 AttachmentContent::Bytes(bytes) => bytes,
-                AttachmentContent::Part { message, part } => self.attachment(message, part)?,
+                AttachmentContent::Part { message, part } => {
+                    self.attachment(message, part, None)?
+                }
             };
             attachments.push((file.name, file.mime_type, file.content_id, bytes));
         }
@@ -166,16 +188,12 @@ impl Engine {
             cc: draft.cc,
             bcc: draft.bcc,
             subject: draft.subject,
-            text: if sending {
-                sign_text(draft.text, &identity.signature)
-            } else {
-                draft.text
-            },
-            html: if sending {
-                sign_html(draft.html, &identity.signature)
-            } else {
-                draft.html
-            },
+            text: sign_text(draft.text, &identity.signature),
+            html: sign_html(
+                draft.html,
+                &identity.signature,
+                identity.signature_html.as_deref(),
+            ),
             files: attachments
                 .iter_mut()
                 .map(|(name, mime_type, content_id, bytes)| File {
@@ -191,8 +209,10 @@ impl Engine {
             request_receipt: draft.request_receipt,
             autocrypt: None,
         };
-        let envelope = compose::envelope(&outgoing);
+        let mut envelope = compose::envelope(&outgoing);
         if sending {
+            envelope.dsn = draft.dsn;
+            envelope.require_tls = draft.require_tls;
             if envelope.recipients.is_empty() {
                 return Err(invalid("a message needs at least one recipient"));
             }
@@ -340,68 +360,120 @@ impl Engine {
 
     pub(super) fn unsubscribe(&self, message: MessageId) -> Result<(), Error> {
         let source = self.message_source(message)?;
-        let unsub = parse::list_unsubscribe(&source.raw)
-            .ok_or_else(|| invalid("the message does not offer an unsubscribe method"))?;
+        match self.way_out(&source.raw)? {
+            WayOut::OneClick(url) => Ok(self.shared.unsubscribe_http.post_one_click(&url)?),
+            WayOut::Mail(mail) => self.unsubscribe_by_mail(message, mail),
+            WayOut::Page { unsigned: true, .. } => Err(invalid(
+                "the one-click unsubscribe request has no verified signature",
+            )),
+            WayOut::Page { .. } => Err(invalid(
+                "the mailing list requires opening its unsubscribe page",
+            )),
+            WayOut::Nothing => Err(invalid("the message does not offer an unsubscribe method")),
+        }
+    }
+
+    /// How [`unsubscribe`](Self::unsubscribe) would leave the message's list.
+    pub(super) fn unsubscribe_method(
+        &self,
+        message: MessageId,
+    ) -> Result<UnsubscribeMethod, Error> {
+        let source = self.message_source(message)?;
+        Ok(match self.way_out(&source.raw)? {
+            WayOut::OneClick(_) => UnsubscribeMethod::OneClick,
+            WayOut::Mail(mail) => UnsubscribeMethod::Mailto {
+                address: mail.address,
+                subject: mail.subject,
+                body: mail.body,
+            },
+            WayOut::Page { url, .. } => UnsubscribeMethod::Web { url },
+            WayOut::Nothing => UnsubscribeMethod::None,
+        })
+    }
+
+    /// The way out of the list that the message's headers offer and the
+    /// engine can use: a one-click request only when the message's DKIM
+    /// signature covers it (which asks DNS), else the list's address, else
+    /// its page. A DNS failure that leaves no other way out is an error.
+    fn way_out(&self, raw: &[u8]) -> Result<WayOut, Error> {
+        let Some(unsub) = parse::list_unsubscribe(raw) else {
+            return Ok(WayOut::Nothing);
+        };
         let verification = if unsub.one_click
             && let Some(url) = unsub.url.as_deref()
         {
-            match self.shared.list_verifier.permits_one_click(&source.raw) {
-                Ok(true) => return Ok(self.shared.unsubscribe_http.post_one_click(url)?),
+            match self.shared.list_verifier.permits_one_click(raw) {
+                Ok(true) => return Ok(WayOut::OneClick(url.to_owned())),
                 result => result,
             }
         } else {
             Ok(false)
         };
         if let Some(mail) = unsub.mailto.as_deref().and_then(parse::mailto) {
-            validate_address(&mail.address)?;
-            let (account, from) = self.received_sender(message)?;
-            let date = self.shared.clock.now();
-            let outgoing = Outgoing {
-                message_id: compose::new_message_id(&from.address),
-                from,
-                reply_to: None,
-                to: vec![Correspondent {
-                    name: None,
-                    address: mail.address,
-                }],
-                cc: Vec::new(),
-                bcc: Vec::new(),
-                subject: mail.subject.unwrap_or_default(),
-                text: mail.body,
-                html: None,
-                files: Vec::new(),
-                reply: None,
-                date,
-                request_receipt: false,
-                autocrypt: None,
-            };
-            let envelope = compose::envelope(&outgoing);
-            let raw = compose::build(&outgoing);
-            return self.enqueue(NewOutbox {
-                compose: ComposeId(0),
-                account,
-                kind: OutboxKind::Send,
-                phase: OutboxPhase::Ready,
-                raw,
-                envelope,
-                subject: outgoing.subject,
-                to: outgoing.to,
-                replaces: None,
-                reply_of: None,
-                forward_of: None,
-                receipt_for: None,
-                queued_at: date,
-            });
+            return Ok(WayOut::Mail(mail));
         }
         verification?;
-        if unsub.one_click {
-            return Err(invalid(
-                "the one-click unsubscribe request has no verified signature",
-            ));
+        Ok(match unsub.url {
+            Some(url) => WayOut::Page {
+                url,
+                unsigned: unsub.one_click,
+            },
+            None => WayOut::Nothing,
+        })
+    }
+
+    /// Queues the mail that leaves a list, from the identity that received
+    /// the message.
+    fn unsubscribe_by_mail(&self, message: MessageId, mail: parse::Mailto) -> Result<(), Error> {
+        validate_address(&mail.address)?;
+        for address in &mail.cc {
+            validate_address(address)?;
         }
-        Err(invalid(
-            "the mailing list requires opening its unsubscribe page",
-        ))
+        let (account, from) = self.received_sender(message)?;
+        let date = self.shared.clock.now();
+        let outgoing = Outgoing {
+            message_id: compose::new_message_id(&from.address),
+            from,
+            reply_to: None,
+            to: vec![Correspondent {
+                name: None,
+                address: mail.address,
+            }],
+            cc: mail
+                .cc
+                .into_iter()
+                .map(|address| Correspondent {
+                    name: None,
+                    address,
+                })
+                .collect(),
+            bcc: Vec::new(),
+            subject: mail.subject.unwrap_or_default(),
+            text: mail.body,
+            html: None,
+            files: Vec::new(),
+            reply: None,
+            date,
+            request_receipt: false,
+            autocrypt: None,
+        };
+        let envelope = compose::envelope(&outgoing);
+        let raw = compose::build(&outgoing);
+        self.enqueue(NewOutbox {
+            compose: ComposeId(0),
+            account,
+            kind: OutboxKind::Send,
+            phase: OutboxPhase::Ready,
+            raw,
+            envelope,
+            subject: outgoing.subject,
+            to: outgoing.to,
+            replaces: None,
+            reply_of: None,
+            forward_of: None,
+            receipt_for: None,
+            queued_at: date,
+        })
     }
 
     fn received_sender(&self, message: MessageId) -> Result<(AccountId, Correspondent), Error> {
@@ -427,6 +499,7 @@ fn ensure_identity(storage: &mut Locked<'_>, account: &Account) -> Result<(), Er
                 address: account.address.clone(),
                 reply_to: None,
                 signature: String::new(),
+                signature_html: None,
                 is_default: true,
             },
         )?;
@@ -510,6 +583,14 @@ fn identity_fields(mut fields: IdentityFields) -> Result<IdentityFields, Error> 
     if let Some(reply_to) = &fields.reply_to {
         validate_address(reply_to.as_str())?;
     }
+    fields.signature_html = fields
+        .signature_html
+        .take()
+        .filter(|html| !html.trim().is_empty());
+    if let Some(html) = &fields.signature_html {
+        // The plain-text part of a message carries what the HTML shows.
+        fields.signature = html_to_text(html).trim().to_owned();
+    }
     Ok(fields)
 }
 
@@ -572,40 +653,91 @@ fn validate_address(address: &str) -> Result<(), Error> {
     }
 }
 
+/// `text` with the signature below a `-- ` line, unless it ends with the
+/// signature already: a draft is signed when saved, and signed again when it
+/// is sent. The lines of the signature lose their trailing blanks: the
+/// flowed text a draft is saved as cannot carry them, and a signature that
+/// reads back differently would be added a second time.
 fn sign_text(text: Option<String>, signature: &str) -> Option<String> {
     if signature.is_empty() {
         return text;
     }
     let mut text = text.unwrap_or_default();
+    let lines: Vec<&str> = signature.lines().map(str::trim_end).collect();
+    let block = format!("-- \n{}", lines.join("\n"));
+    if text.ends_with(&block) {
+        return Some(text);
+    }
     if !text.is_empty() {
         text.push_str("\n\n");
     }
-    text.push_str("-- \n");
-    text.push_str(signature);
+    text.push_str(&block);
     Some(text)
 }
 
-fn sign_html(html: Option<String>, signature: &str) -> Option<String> {
+fn sign_html(
+    html: Option<String>,
+    signature: &str,
+    signature_html: Option<&str>,
+) -> Option<String> {
     let mut html = html?;
-    if !signature.is_empty() {
-        html.push_str("<p>-- <br>");
+    let block = if let Some(markup) = signature_html {
+        format!("<div>-- <br>{markup}</div>")
+    } else if signature.is_empty() {
+        return Some(html);
+    } else {
+        let mut block = String::from("<p>-- <br>");
         for ch in signature.chars() {
             match ch {
-                '&' => html.push_str("&amp;"),
-                '<' => html.push_str("&lt;"),
-                '>' => html.push_str("&gt;"),
-                '\n' => html.push_str("<br>"),
+                '&' => block.push_str("&amp;"),
+                '<' => block.push_str("&lt;"),
+                '>' => block.push_str("&gt;"),
+                '\n' => block.push_str("<br>"),
                 '\r' => {}
-                _ => html.push(ch),
+                _ => block.push(ch),
             }
         }
-        html.push_str("</p>");
+        block.push_str("</p>");
+        block
+    };
+    if !html.ends_with(&block) {
+        html.push_str(&block);
     }
     Some(html)
 }
 
 fn invalid(message: &str) -> Error {
     Error::OutgoingInvalid(message.to_owned())
+}
+
+/// Refuses a draft, before anything is queued, that asks for what its
+/// account's way of sending cannot carry: Gmail's API and Microsoft Graph
+/// take no delivery status notifications, and only SMTP submission takes
+/// REQUIRETLS. A JMAP server may or may not offer DSN; the submission
+/// says.
+fn check_delivery_options(account: &Account, draft: &Draft) -> Result<(), Error> {
+    let Some(settings) = &account.settings else {
+        return Ok(());
+    };
+    if settings.smtp().is_some() {
+        return Ok(());
+    }
+    let (name, dsn_possible) = match settings {
+        ServerSettings::Gmail => ("Gmail", false),
+        ServerSettings::Graph(_) => ("Microsoft Graph", false),
+        _ => ("JMAP", true),
+    };
+    let unsupported = if draft.require_tls {
+        "REQUIRETLS"
+    } else if draft.dsn.is_some() && !dsn_possible {
+        "delivery status notifications"
+    } else {
+        return Ok(());
+    };
+    Err(Error::Remote(RemoteError::new(
+        RemoteErrorKind::Unsupported,
+        format!("sending through {name} cannot ask for {unsupported}"),
+    )))
 }
 
 #[cfg(test)]

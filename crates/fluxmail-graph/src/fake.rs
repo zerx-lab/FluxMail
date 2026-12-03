@@ -57,6 +57,29 @@ pub(crate) struct Msg {
     pub(crate) attachments: Vec<(String, Vec<u8>)>,
     pub(crate) raw: Vec<u8>,
     pub(crate) conversation: String,
+    /// `inferenceClassification`: `focused` or `other`; `None` for a mailbox
+    /// without Focused Inbox.
+    pub(crate) classification: Option<String>,
+}
+
+/// An upload session: the bytes of one attachment as they arrive.
+pub(crate) struct Upload {
+    pub(crate) message: String,
+    pub(crate) name: String,
+    pub(crate) size: usize,
+    pub(crate) received: Vec<u8>,
+    pub(crate) done: bool,
+    /// `(start, length)` of every range `PUT`, whatever came of it.
+    pub(crate) puts: Vec<(usize, usize)>,
+}
+
+/// How the next `PUT` of an upload fails.
+#[derive(Clone, Copy)]
+pub(crate) struct PutFault {
+    pub(crate) status: u16,
+    /// The server stores the range, then answers with the failure anyway.
+    pub(crate) kept: bool,
+    pub(crate) retry_after: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -159,6 +182,14 @@ pub(crate) struct State {
     pub(crate) page_cap: usize,
     /// The MIME messages `sendMail` received.
     pub(crate) sent_mail: Vec<Vec<u8>>,
+    /// Folders that changed (a message came or went, or the folder itself),
+    /// for `mailFolders/delta`.
+    folder_log: Vec<(String, Event)>,
+    /// The addresses of shared mailboxes served under `/users/{address}`.
+    pub(crate) shared: Vec<String>,
+    pub(crate) uploads: Vec<Upload>,
+    /// Failures for the next `PUT`s of uploads, first first.
+    pub(crate) put_faults: Vec<PutFault>,
 }
 
 impl State {
@@ -181,6 +212,10 @@ impl State {
             hold: None,
             sent_mail: Vec::new(),
             page_cap: usize::MAX,
+            folder_log: Vec::new(),
+            shared: Vec::new(),
+            uploads: Vec::new(),
+            put_faults: Vec::new(),
         };
         state.folder(ROOT, "Top of Information Store", "");
         for (name, id, title) in [
@@ -240,6 +275,7 @@ impl State {
             attachments: Vec::new(),
             raw: format!("Subject: {subject}\r\n\r\nbody of {id}\r\n").into_bytes(),
             conversation: format!("conv-{id}"),
+            classification: None,
         });
         self.record(folder, &id, Event::Upsert);
         id
@@ -270,6 +306,12 @@ impl State {
         self.epoch += 1;
     }
 
+    /// Reports the folder `id` as changed in the next folder delta, the way
+    /// Graph does when something other than its messages changed.
+    fn folder_changed(&mut self, id: &str) {
+        self.folder_log.push((id.to_owned(), Event::Upsert));
+    }
+
     /// How many HTTP requests (a batch is one) went to `needle`-matching
     /// targets.
     pub(crate) fn count(&self, needle: &str) -> usize {
@@ -280,6 +322,8 @@ impl State {
     }
 
     fn record(&mut self, folder: &str, id: &str, event: Event) {
+        // A folder whose messages change is a folder whose counts change.
+        self.folder_log.push((folder.to_owned(), Event::Upsert));
         self.log.push(Change {
             folder: folder.to_owned(),
             id: id.to_owned(),
@@ -435,8 +479,12 @@ fn reason(status: u16) -> &'static str {
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        403 => "Forbidden",
         410 => "Gone",
+        413 => "Payload Too Large",
+        416 => "Range Not Satisfiable",
         429 => "Too Many Requests",
+        503 => "Service Unavailable",
         _ => "Status",
     }
 }
@@ -487,6 +535,9 @@ fn handle_http(state: &Mutex<State>, request: &Request) -> Response {
             .headers
             .push(("Retry-After".into(), seconds.to_string()));
         return response;
+    }
+    if request.target.starts_with("/upload/") {
+        return upload(&mut state, request);
     }
     if request.headers.get("authorization").map(String::as_str) != Some(&format!("Bearer {TOKEN}"))
     {
@@ -631,17 +682,31 @@ fn route(
     body: &[u8],
 ) -> (u16, Response) {
     let segments = segments(path);
-    let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let mut segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+    // A shared mailbox is the same tree under `/users/{address}`; one the
+    // signed-in person was not given access to is refused.
+    if let ["users", address, rest @ ..] = segments.as_slice() {
+        if !state.shared.iter().any(|shared| shared == address) {
+            let response = Response::error(
+                403,
+                "ErrorAccessDenied",
+                "Access is denied. Check credentials and try again.",
+            );
+            return (response.status, response);
+        }
+        let mut own = vec!["me"];
+        own.extend_from_slice(rest);
+        segments = own;
+    }
     let json_body = || serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
     let response = match (method, segments.as_slice()) {
-        ("GET", ["me", "mailFolders"]) => folder_list(state, ROOT, query, path),
+        ("GET", ["me", "mailFolders", "delta"]) => folder_delta(state, query, prefer),
         ("POST", ["me", "mailFolders"]) => create_folder(state, ROOT, &json_body()),
         ("GET", ["me", "mailFolders", id]) => match state.resolve_folder(id) {
             Some(folder) => Response::json(200, &folder_json(state, folder, query)),
             None => Response::not_found(),
         },
         ("PATCH", ["me", "mailFolders", id]) => patch_folder(state, id, &json_body()),
-        ("GET", ["me", "mailFolders", id, "childFolders"]) => folder_list(state, id, query, path),
         ("POST", ["me", "mailFolders", id, "childFolders"]) => {
             create_folder(state, id, &json_body())
         }
@@ -673,6 +738,12 @@ fn route(
             attachment(state, id, part)
         }
         ("POST", ["me", "sendMail"]) => send_mail(state, content_type, body),
+        ("POST", ["me", "messages"]) => create_message(state, DRAFTS, content_type, body),
+        ("POST", ["me", "messages", id, "attachments"]) => add_attachment(state, id, &json_body()),
+        ("POST", ["me", "messages", id, "attachments", "createUploadSession"]) => {
+            create_upload_session(state, id, &json_body())
+        }
+        ("POST", ["me", "messages", id, "send"]) => send_draft(state, id),
         _ => Response::error(400, "BadRequest", &format!("no route for {method} {path}")),
     };
     (response.status, response)
@@ -746,29 +817,12 @@ fn encode(value: &str) -> String {
     percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
 
-fn folder_list(
-    state: &State,
-    parent: &str,
-    query: &HashMap<String, String>,
-    path: &str,
-) -> Response {
-    let hidden = query
-        .get("includeHiddenFolders")
-        .is_some_and(|v| v == "true");
-    let items: Vec<Value> = state
-        .folders
-        .iter()
-        .filter(|f| f.parent == parent && (hidden || !f.hidden))
-        .map(|f| folder_json(state, f, query))
-        .collect();
-    Response::json(200, &paged(items, query, path, state))
-}
-
 fn create_folder(state: &mut State, parent: &str, body: &Value) -> Response {
     state.counter += 1;
     let id = format!("f{}", state.counter);
     let name = body["displayName"].as_str().unwrap().to_owned();
     state.folder(&id, &name, parent);
+    state.folder_changed(&id);
     let folder = state.folders.last().unwrap();
     Response::json(201, &folder_json(state, folder, &HashMap::new()))
 }
@@ -779,6 +833,7 @@ fn patch_folder(state: &mut State, id: &str, body: &Value) -> Response {
             if let Some(name) = body["displayName"].as_str() {
                 folder.name = name.to_owned();
             }
+            state.folder_changed(id);
             Response::json(200, &json!({"id": id}))
         }
         None => Response::not_found(),
@@ -792,6 +847,7 @@ fn move_folder(state: &mut State, id: &str, body: &Value) -> Response {
     match state.folders.iter_mut().find(|f| f.id == id) {
         Some(folder) => {
             folder.parent = target;
+            state.folder_changed(id);
             Response::json(201, &json!({"id": id}))
         }
         None => Response::not_found(),
@@ -816,6 +872,9 @@ fn delete_folder(state: &mut State, id: &str) -> Response {
         next += 1;
     }
     state.folders.retain(|f| !doomed.contains(&f.id));
+    for folder in &doomed {
+        state.folder_changed(folder);
+    }
     let gone: Vec<String> = state
         .messages
         .iter()
@@ -847,6 +906,7 @@ fn message_json(m: &Msg, query: &HashMap<String, String>) -> Value {
         "flag": {"flagStatus": if m.flagged { "flagged" } else { "notFlagged" }},
         "categories": m.categories,
         "parentFolderId": m.folder,
+        "inferenceClassification": m.classification,
     });
     let mut out = select(all, query);
     if query
@@ -973,9 +1033,19 @@ fn message_list(
     Response::json(200, &paged(items, query, path, state))
 }
 
+/// The most base64 text Graph takes as a MIME message.
+const MIME_CAP: usize = 4_000_000;
+
 fn decode_mime(content_type: &str, body: &[u8]) -> Result<Vec<u8>, Response> {
     if !content_type.starts_with("text/plain") {
         return Err(Response::error(400, "BadRequest", "MIME needs text/plain"));
+    }
+    if body.len() > MIME_CAP {
+        return Err(Response::error(
+            413,
+            "ErrorMessageSizeExceeded",
+            "The request is larger than 4 MB.",
+        ));
     }
     STANDARD.decode(body).map_err(|_| {
         Response::error(
@@ -1115,6 +1185,306 @@ fn attachment(state: &State, id: &str, part: &str) -> Response {
         Some((_, bytes)) => Response::bytes(bytes.clone()),
         None => Response::not_found(),
     }
+}
+
+/// The smallest file an upload session takes, and the largest a plain
+/// attachment request does.
+const UPLOAD_MIN: usize = 3 * 1024 * 1024;
+
+fn add_attachment(state: &mut State, id: &str, body: &Value) -> Response {
+    let Some(message) = state.messages.iter_mut().find(|m| m.id == id) else {
+        return Response::not_found();
+    };
+    if body["@odata.type"] != "#microsoft.graph.fileAttachment" {
+        return Response::error(400, "BadRequest", "a file attachment needs its type");
+    }
+    let (Some(name), Some(bytes)) = (body["name"].as_str(), body["contentBytes"].as_str()) else {
+        return Response::error(
+            400,
+            "BadRequest",
+            "a file attachment needs a name and bytes",
+        );
+    };
+    let Ok(bytes) = STANDARD.decode(bytes) else {
+        return Response::error(400, "BadRequest", "contentBytes is not base64");
+    };
+    if bytes.len() >= UPLOAD_MIN {
+        return Response::error(
+            413,
+            "ErrorAttachmentSizeLimitExceeded",
+            "Use an upload session for a file of 3 MB or more.",
+        );
+    }
+    message.attachments.push((name.to_owned(), bytes));
+    Response::json(
+        201,
+        &json!({"id": format!("att{}", message.attachments.len()), "name": name}),
+    )
+}
+
+fn create_upload_session(state: &mut State, id: &str, body: &Value) -> Response {
+    if state.messages.iter().all(|m| m.id != id) {
+        return Response::not_found();
+    }
+    let item = &body["AttachmentItem"];
+    let size = item["size"]
+        .as_u64()
+        .and_then(|size| usize::try_from(size).ok());
+    let (Some(name), Some(size)) = (item["name"].as_str(), size) else {
+        return Response::error(
+            400,
+            "BadRequest",
+            "an upload session needs a name and a size",
+        );
+    };
+    if item["attachmentType"] != "file" {
+        return Response::error(400, "BadRequest", "an upload session is for a file");
+    }
+    if size < UPLOAD_MIN {
+        return Response::error(
+            400,
+            "ErrorAttachmentSizeShouldNotBeLessThanMinimumSize",
+            "The attachment is smaller than 3 MB.",
+        );
+    }
+    state.uploads.push(Upload {
+        message: id.to_owned(),
+        name: name.to_owned(),
+        size,
+        received: Vec::new(),
+        done: false,
+        puts: Vec::new(),
+    });
+    let number = state.uploads.len();
+    Response::json(
+        201,
+        &json!({
+            "uploadUrl": format!("{}/upload/{number}", state.origin),
+            "expirationDateTime": "2030-01-01T00:00:00Z",
+            "nextExpectedRanges": ["0-"],
+        }),
+    )
+}
+
+/// The upload URL carries its own authorization: a request with the access
+/// token is the client leaking it.
+fn upload(state: &mut State, request: &Request) -> Response {
+    if request.headers.contains_key("authorization") {
+        state.violations.push(format!(
+            "{} {} carries the access token to an upload URL",
+            request.method, request.target
+        ));
+    }
+    let number: usize = request
+        .target
+        .strip_prefix("/upload/")
+        .and_then(|number| number.parse().ok())
+        .unwrap_or(0);
+    let Some(at) = number.checked_sub(1).filter(|at| *at < state.uploads.len()) else {
+        return Response::not_found();
+    };
+    if state.uploads[at].done {
+        return Response::not_found();
+    }
+    let ranges = |upload: &Upload| {
+        json!({
+            "expirationDateTime": "2030-01-01T00:00:00Z",
+            "nextExpectedRanges": [format!("{}-", upload.received.len())],
+        })
+    };
+    if request.method == "GET" {
+        return Response::json(200, &ranges(&state.uploads[at]));
+    }
+    if request.method != "PUT" {
+        return Response::error(400, "BadRequest", "an upload session takes PUT and GET");
+    }
+    if request.headers.get("content-type").map(String::as_str) != Some("application/octet-stream") {
+        state
+            .violations
+            .push("an upload range is not application/octet-stream".to_owned());
+    }
+    if request.body.len() >= 4_000_000 {
+        state
+            .violations
+            .push(format!("an upload range of {} bytes", request.body.len()));
+    }
+    // `bytes {start}-{end}/{total}`
+    let parsed = request
+        .headers
+        .get("content-range")
+        .and_then(|value| value.strip_prefix("bytes "))
+        .and_then(|value| value.split_once('/'))
+        .and_then(|(range, total)| {
+            let (start, end) = range.split_once('-')?;
+            Some((
+                start.parse::<usize>().ok()?,
+                end.parse::<usize>().ok()?,
+                total.parse::<usize>().ok()?,
+            ))
+        });
+    let Some((start, end, total)) = parsed else {
+        return Response::error(400, "BadRequest", "Content-Range is missing or malformed");
+    };
+    let length = request.body.len();
+    state.uploads[at].puts.push((start, length));
+    if end + 1 != start + length || total != state.uploads[at].size {
+        return Response::error(
+            400,
+            "BadRequest",
+            "Content-Range does not match the request",
+        );
+    }
+    if let Some(fault) = (!state.put_faults.is_empty()).then(|| state.put_faults.remove(0)) {
+        if fault.kept && start == state.uploads[at].received.len() {
+            state.uploads[at].received.extend_from_slice(&request.body);
+        }
+        let mut response = Response::error(fault.status, "ServiceUnavailable", "try again");
+        if let Some(seconds) = fault.retry_after {
+            response
+                .headers
+                .push(("Retry-After".into(), seconds.to_string()));
+        }
+        return response;
+    }
+    if start != state.uploads[at].received.len() {
+        return Response::error(416, "InvalidContentRange", "the range is not the next one");
+    }
+    state.uploads[at].received.extend_from_slice(&request.body);
+    if state.uploads[at].received.len() < total {
+        return Response::json(200, &ranges(&state.uploads[at]));
+    }
+    let upload = &mut state.uploads[at];
+    upload.done = true;
+    let (message, name, bytes) = (
+        upload.message.clone(),
+        upload.name.clone(),
+        upload.received.clone(),
+    );
+    if let Some(message) = state.messages.iter_mut().find(|m| m.id == message) {
+        message.attachments.push((name.clone(), bytes));
+    }
+    Response::json(201, &json!({"id": "uploaded", "name": name}))
+}
+
+/// Sends a draft: the message moves to Sent Items and stops being a draft.
+fn send_draft(state: &mut State, id: &str) -> Response {
+    let Some(at) = state.messages.iter().position(|m| m.id == id) else {
+        return Response::not_found();
+    };
+    if !state.messages[at].draft {
+        return Response::error(400, "ErrorInvalidRequest", "only a draft can be sent");
+    }
+    let old_folder = state.messages[at].folder.clone();
+    state.record(&old_folder, id, Event::Removed);
+    let message = &mut state.messages[at];
+    message.folder = SENT.to_owned();
+    message.draft = false;
+    let raw = message.raw.clone();
+    state.sent_mail.push(raw);
+    state.record(SENT, id, Event::Upsert);
+    Response::empty(202)
+}
+
+/// Folder delta tokens: `{epoch}.{seq}.{offset}.{hex select}`; `seq` is how
+/// much of the folder log the round starts from, `-` while the first round
+/// pages.
+fn folder_delta(state: &mut State, query: &HashMap<String, String>, prefer: &str) -> Response {
+    let page: usize = prefer
+        .split(',')
+        .find_map(|part| part.trim().strip_prefix("odata.maxpagesize="))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(10)
+        .min(state.page_cap);
+    let decode = |text: &str| -> Option<(u32, Option<usize>, usize, String)> {
+        let mut parts = text.split('.');
+        let epoch = parts.next()?.parse().ok()?;
+        let seq = match parts.next()? {
+            "-" => None,
+            seq => Some(seq.parse().ok()?),
+        };
+        let offset = parts.next()?.parse().ok()?;
+        let bytes: Vec<u8> = parts
+            .next()?
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        Some((epoch, seq, offset, String::from_utf8(bytes).ok()?))
+    };
+    let (_, seq, offset, select) =
+        match query.get("$skiptoken").or_else(|| query.get("$deltatoken")) {
+            Some(text) => {
+                let Some(token) = decode(text) else {
+                    return Response::error(400, "BadRequest", "bad token");
+                };
+                if token.0 != state.epoch {
+                    return Response::error(410, "syncStateNotFound", "The sync state is gone");
+                }
+                token
+            }
+            None => (
+                state.epoch,
+                None,
+                0,
+                query.get("$select").cloned().unwrap_or_default(),
+            ),
+        };
+    let mut options = HashMap::new();
+    options.insert("$select".to_owned(), select.clone());
+
+    // (folder id, still there?) in the order they are reported.
+    let mut entries: Vec<(String, bool)> = Vec::new();
+    match seq {
+        None => entries.extend(
+            state
+                .folders
+                .iter()
+                .filter(|f| f.id != ROOT)
+                .map(|f| (f.id.clone(), true)),
+        ),
+        Some(seq) => {
+            let mut last: Vec<String> = Vec::new();
+            for (id, _) in state.folder_log.iter().skip(seq) {
+                last.retain(|seen| seen != id);
+                last.push(id.clone());
+            }
+            for id in last {
+                if id == ROOT {
+                    continue;
+                }
+                let there = state.folders.iter().any(|f| f.id == id);
+                entries.push((id, there));
+            }
+        }
+    }
+
+    let end = (offset + page).min(entries.len());
+    let start = offset.min(end);
+    let value: Vec<Value> = entries[start..end]
+        .iter()
+        .map(
+            |(id, there)| match state.folders.iter().find(|f| f.id == *id) {
+                Some(folder) if *there => folder_json(state, folder, &options),
+                _ => json!({"id": id, "@removed": {"reason": "deleted"}}),
+            },
+        )
+        .collect();
+    let mut out = json!({ "value": value });
+    let hex: String = select.bytes().map(|b| format!("{b:02x}")).collect();
+    let link = |seq: String, offset: usize, key: &str| {
+        format!(
+            "{}/v1.0/users('u1')/mailFolders/delta?{key}={}.{seq}.{offset}.{hex}",
+            state.origin, state.epoch
+        )
+    };
+    if end < entries.len() {
+        let seq = seq.map_or("-".to_owned(), |seq| seq.to_string());
+        out["@odata.nextLink"] = json!(link(seq, end, "$skiptoken"));
+    } else {
+        // The round is over: the next one starts from here.
+        out["@odata.deltaLink"] = json!(link(state.folder_log.len().to_string(), 0, "$deltatoken"));
+    }
+    Response::json(200, &out)
 }
 
 /// Delta tokens: `{mode}.{epoch}.{seq}.{offset}.{cutoff}.{expand}.{hex select}`.

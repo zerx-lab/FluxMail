@@ -1,7 +1,8 @@
 //! Reads a Mozilla `clientConfig` document (config-v1.1.xml).
 
 use fluxmail_proto::{
-    Auth, Endpoint, ImapSettings, OAuthProvider, Pop3Settings, Security, ServerSettings,
+    Auth, Endpoint, ImapSettings, OAuthProvider, Pop3Retention, Pop3Settings, Security,
+    ServerSettings,
 };
 use roxmltree::{Document, Node, ParsingOptions};
 
@@ -51,7 +52,7 @@ pub(crate) fn parse(xml: &str, identity: &Identity<'_>) -> Option<ServerSettings
         username: pair.username,
         auth: pair.auth,
         // Deleting mail from the server is the person's decision.
-        leave_on_server: true,
+        retention: Pop3Retention::Keep,
     }))
 }
 
@@ -398,7 +399,7 @@ mod tests {
         assert_eq!(pop3.outgoing.host, "smtp.example.com");
         assert_eq!(pop3.username, "ann@example.com");
         assert_eq!(pop3.auth, Auth::Password);
-        assert!(pop3.leave_on_server);
+        assert_eq!(pop3.retention, Pop3Retention::Keep);
     }
 
     #[test]

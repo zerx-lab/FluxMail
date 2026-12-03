@@ -13,6 +13,8 @@ pub(crate) struct Capabilities {
     pub(crate) smtp_utf8: bool,
     pub(crate) dsn: bool,
     pub(crate) chunking: bool,
+    /// `REQUIRETLS` (RFC 8689). A server offers it over TLS only.
+    pub(crate) require_tls: bool,
     /// `Some(0)`: `SIZE` is offered with no limit stated.
     pub(crate) size: Option<u64>,
     pub(crate) auth: AuthMechanisms,
@@ -69,6 +71,8 @@ impl Capabilities {
                 capabilities.dsn = true;
             } else if keyword.eq_ignore_ascii_case("CHUNKING") {
                 capabilities.chunking = true;
+            } else if keyword.eq_ignore_ascii_case("REQUIRETLS") {
+                capabilities.require_tls = true;
             } else if keyword.eq_ignore_ascii_case("SIZE") {
                 // A missing or unreadable limit counts as none stated.
                 capabilities.size = Some(words.next().and_then(|n| n.parse().ok()).unwrap_or(0));
@@ -99,6 +103,7 @@ impl Capabilities {
             smtp_utf8: self.smtp_utf8,
             dsn: self.dsn,
             chunking: self.chunking,
+            require_tls: self.require_tls,
             pipelining: self.pipelining,
         }
     }
@@ -124,6 +129,7 @@ mod tests {
             "SmtpUtf8",
             "DSN",
             "CHUNKING",
+            "requiretls",
             "STARTTLS",
             "SIZE 35882577",
             "ENHANCEDSTATUSCODES",
@@ -133,6 +139,7 @@ mod tests {
         assert!(capabilities.smtp_utf8);
         assert!(capabilities.dsn);
         assert!(capabilities.chunking);
+        assert!(capabilities.require_tls);
         assert!(capabilities.starttls);
         assert_eq!(capabilities.size, Some(35_882_577));
         assert!(!capabilities.auth.advertised);
@@ -144,6 +151,7 @@ mod tests {
                 smtp_utf8: true,
                 dsn: true,
                 chunking: true,
+                require_tls: true,
                 pipelining: true,
             }
         );

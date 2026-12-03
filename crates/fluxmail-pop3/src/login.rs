@@ -9,7 +9,7 @@ use fluxmail_proto::Endpoint;
 use md5::{Digest, Md5};
 
 use crate::capa::{Capabilities, MAX_CAPA, Method};
-use crate::error::{from_err, protocol, rejected};
+use crate::error::{protocol, rejected};
 use crate::wire::{Conn, MAX_LISTING, Reply};
 
 /// Asks for the server's capabilities. `None`: the server does not know
@@ -19,7 +19,11 @@ pub(crate) fn capabilities(conn: &mut Conn) -> Result<Option<Capabilities>, Remo
     match conn.reply()? {
         Reply::Ok(_) => {
             let body = conn.body(0, MAX_CAPA)?;
-            Ok(Some(Capabilities::parse(&body)))
+            let capabilities = Capabilities::parse(&body);
+            if capabilities.login_delay.is_some() {
+                conn.set_login_delay(capabilities.login_delay);
+            }
+            Ok(Some(capabilities))
         }
         Reply::Err(_) => Ok(None),
         Reply::Continue(_) => {
@@ -28,10 +32,12 @@ pub(crate) fn capabilities(conn: &mut Conn) -> Result<Option<Capabilities>, Remo
     }
 }
 
-/// Signs in by `method`. `timestamp` is the greeting's, for `APOP`; `nonce`
-/// is where a SCRAM client nonce comes from.
+/// Signs in by `method`. `capabilities` are the server's, for `UTF8`;
+/// `timestamp` is the greeting's, for `APOP`; `nonce` is where a SCRAM
+/// client nonce comes from.
 pub(crate) fn authenticate(
     conn: &mut Conn,
+    capabilities: &Capabilities,
     method: Method,
     login: &Login<'_>,
     server: &Endpoint,
@@ -63,6 +69,7 @@ pub(crate) fn authenticate(
         Method::UserPass => {
             line_safe(user)?;
             line_safe(secret)?;
+            enable_utf8(conn, capabilities, &[user, secret])?;
             conn.send(&format!("USER {user}"))?;
             conn.ok(true)?;
             conn.send(&format!("PASS {secret}"))?;
@@ -70,6 +77,7 @@ pub(crate) fn authenticate(
         }
         Method::Apop => {
             line_safe(user)?;
+            enable_utf8(conn, capabilities, &[user, secret])?;
             let mut digest = Md5::new();
             digest.update(timestamp.unwrap_or_default());
             digest.update(secret);
@@ -80,6 +88,28 @@ pub(crate) fn authenticate(
                 .collect::<String>();
             conn.send(&format!("APOP {user} {hex}"))?;
             conn.ok(true).map(drop)
+        }
+    }
+}
+
+/// Switches the server to UTF-8 (RFC 6856) when it offers to and `texts`
+/// need it: `USER`, `PASS` and `APOP` carry ASCII only until then. The SASL
+/// mechanisms are UTF-8 already. A server that refuses is signed in to
+/// anyway: some take UTF-8 without the command, and one that does not
+/// refuses the credentials with a better message than this could give.
+fn enable_utf8(
+    conn: &mut Conn,
+    capabilities: &Capabilities,
+    texts: &[&str],
+) -> Result<(), RemoteError> {
+    if !capabilities.utf8 || texts.iter().all(|text| text.is_ascii()) {
+        return Ok(());
+    }
+    conn.send("UTF8")?;
+    match conn.reply()? {
+        Reply::Ok(_) | Reply::Err(_) => Ok(()),
+        Reply::Continue(_) => {
+            Err(conn.violation("the server asked for more where it should have answered"))
         }
     }
 }
@@ -124,7 +154,7 @@ fn sasl_exchange(
             // the password (SCRAM) is not the account's server.
             Reply::Ok(_) => return exchange.finish().map_err(RemoteError::from),
             Reply::Err(text) => {
-                let mut error = from_err(&text, true);
+                let mut error = conn.refusal(&text, true);
                 if let Some(explanation) = explanation {
                     error.message = format!("{} ({explanation})", error.message);
                 }
@@ -159,6 +189,8 @@ pub(crate) fn features(conn: &mut Conn) -> Result<PopFeatures, RemoteError> {
                 pipelining: capabilities.pipelining,
                 top: capabilities.top,
                 uidl: true,
+                login_delay: capabilities.login_delay,
+                expire: capabilities.expire,
             })
         } else {
             Err(no_uidl())
@@ -170,13 +202,12 @@ pub(crate) fn features(conn: &mut Conn) -> Result<PopFeatures, RemoteError> {
         Reply::Ok(_) => {
             conn.body(0, MAX_LISTING)?;
             Ok(PopFeatures {
-                pipelining: false,
-                top: false,
                 uidl: true,
+                ..PopFeatures::default()
             })
         }
         Reply::Err(text) => {
-            let error = from_err(&text, false);
+            let error = conn.refusal(&text, false);
             Err(if error.kind == RemoteErrorKind::Protocol {
                 no_uidl()
             } else {

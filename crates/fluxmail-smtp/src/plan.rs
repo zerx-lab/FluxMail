@@ -1,11 +1,13 @@
 //! The commands that open one mail transaction, checked against what the
 //! server offers before anything goes on the wire.
 
+use std::borrow::Cow;
+
 use fluxmail_engine::{DsnNotify, DsnRequest, DsnReturn, Envelope, RemoteError};
 
 use crate::body::Body;
 use crate::capabilities::Capabilities;
-use crate::error::protocol;
+use crate::error::{invalid, protocol, unsupported};
 
 /// `MAIL FROM` and `RCPT TO` of one message.
 pub(crate) struct Plan<'a> {
@@ -17,12 +19,14 @@ pub(crate) struct Plan<'a> {
 
 impl<'a> Plan<'a> {
     /// Builds the commands for `envelope` and `body`, or says why the server
-    /// cannot take the message. Nothing here touches the network, so a
-    /// message refused here has not been partly sent.
+    /// cannot take the message. `encrypted` tells whether the connection is
+    /// encrypted. Nothing here touches the network, so a message refused
+    /// here has not been partly sent.
     pub(crate) fn new(
         envelope: &'a Envelope,
         body: &Body<'_>,
         server: &Capabilities,
+        encrypted: bool,
     ) -> Result<Self, RemoteError> {
         check_address(&envelope.from, true)?;
         let mut distinct: Vec<&str> = Vec::with_capacity(envelope.recipients.len());
@@ -36,22 +40,35 @@ impl<'a> Plan<'a> {
             return Err(protocol("the message has no recipients"));
         }
 
-        let international =
-            !envelope.from.is_ascii() || distinct.iter().any(|address| !address.is_ascii());
-        if international && !server.smtp_utf8 {
-            return Err(protocol(
-                "an address has non-ASCII characters and the server does not offer SMTPUTF8",
-            ));
+        let sender = wire_address(&envelope.from, server.smtp_utf8)?;
+        let mut targets = Vec::with_capacity(distinct.len());
+        for &address in &distinct {
+            targets.push(wire_address(address, server.smtp_utf8)?);
         }
+        let international = !sender.is_ascii() || targets.iter().any(|address| !address.is_ascii());
         if body.is_eight_bit() && !server.eight_bit_mime {
-            return Err(protocol(
+            return Err(unsupported(
                 "the message has 8-bit content and the server does not offer 8BITMIME",
             ));
         }
         if envelope.dsn.is_some() && !server.dsn {
-            return Err(protocol(
+            return Err(unsupported(
                 "delivery status notifications were asked for and the server does not offer DSN",
             ));
+        }
+        if envelope.require_tls {
+            // A server offers REQUIRETLS over TLS only (RFC 8689 section 4.1),
+            // so on a plain connection the message would go unprotected.
+            if !encrypted {
+                return Err(unsupported(
+                    "the message must travel over TLS all the way (REQUIRETLS) and the connection to the server is not encrypted",
+                ));
+            }
+            if !server.require_tls {
+                return Err(unsupported(
+                    "the message must travel over TLS all the way (REQUIRETLS) and the server does not offer it",
+                ));
+            }
         }
         let size = u64::try_from(body.as_bytes().len()).unwrap_or(u64::MAX);
         if let Some(limit) = server.size.filter(|&limit| limit > 0)
@@ -62,7 +79,7 @@ impl<'a> Plan<'a> {
             )));
         }
 
-        let mut mail = format!("MAIL FROM:<{}>", envelope.from);
+        let mut mail = format!("MAIL FROM:<{sender}>");
         if server.size.is_some() {
             mail.push_str(&format!(" SIZE={size}"));
         }
@@ -72,16 +89,24 @@ impl<'a> Plan<'a> {
         if international {
             mail.push_str(" SMTPUTF8");
         }
+        if envelope.require_tls {
+            mail.push_str(" REQUIRETLS");
+        }
         let dsn = envelope.dsn.as_ref();
         if let Some(dsn) = dsn {
             mail.push_str(&mail_dsn(dsn));
         }
         mail.push_str("\r\n");
 
-        let notify = dsn.map(|dsn| notify(dsn.notify)).unwrap_or_default();
         let recipients = distinct
             .into_iter()
-            .map(|address| (address, format!("RCPT TO:<{address}>{notify}\r\n")))
+            .zip(&targets)
+            .map(|(address, target)| {
+                let parameters = dsn
+                    .map(|dsn| rcpt_dsn(dsn, address, server.smtp_utf8))
+                    .unwrap_or_default();
+                (address, format!("RCPT TO:<{target}>{parameters}\r\n"))
+            })
             .collect();
         Ok(Self { mail, recipients })
     }
@@ -102,8 +127,20 @@ fn mail_dsn(dsn: &DsnRequest) -> String {
     parameters
 }
 
-/// The `RCPT` parameter of a DSN request (RFC 3461 section 4.1); empty
-/// when the request leaves the choice to the server.
+/// The `RCPT` parameters of a DSN request (RFC 3461 section 4): the
+/// outcomes to report, and the recipient as the sender wrote the address,
+/// which a report names so that it can be matched to the message. Without
+/// outcomes named, or with `NOTIFY=NEVER`, no report needs matching.
+fn rcpt_dsn(dsn: &DsnRequest, original: &str, utf8: bool) -> String {
+    let mut parameters = notify(dsn.notify);
+    if !parameters.is_empty() && dsn.notify != DsnNotify::Never {
+        parameters.push_str(&orcpt(original, utf8));
+    }
+    parameters
+}
+
+/// `NOTIFY` (RFC 3461 section 4.1); empty when the request leaves the
+/// choice to the server.
 fn notify(choice: DsnNotify) -> String {
     match choice {
         DsnNotify::Never => " NOTIFY=NEVER".to_owned(),
@@ -125,6 +162,60 @@ fn notify(choice: DsnNotify) -> String {
     }
 }
 
+/// `ORCPT` (RFC 3461 section 4.2): `rfc822;` and the address as `xtext`.
+/// An address with non-ASCII characters has no `rfc822` form; it goes as
+/// the `utf-8` address type of RFC 6533.
+fn orcpt(address: &str, utf8: bool) -> String {
+    if address.is_ascii() {
+        format!(" ORCPT=rfc822;{}", xtext(address))
+    } else {
+        format!(" ORCPT=utf-8;{}", unitext(address, utf8))
+    }
+}
+
+/// `address` as RFC 6533 `utf-8-addr-unitext`: controls, space, `\`, `+` and
+/// `=` become `\x{HEX}`, and so do non-ASCII characters unless the server
+/// takes them as they are (SMTPUTF8).
+fn unitext(address: &str, native: bool) -> String {
+    let mut encoded = String::with_capacity(address.len());
+    for c in address.chars() {
+        let escaped = if c.is_ascii() {
+            c.is_ascii_control() || matches!(c, ' ' | '\\' | '+' | '=')
+        } else {
+            !native
+        };
+        if escaped {
+            encoded.push_str(&format!("\\x{{{:X}}}", u32::from(c)));
+        } else {
+            encoded.push(c);
+        }
+    }
+    encoded
+}
+
+/// `address` as it goes on the wire. A server without SMTPUTF8 takes ASCII
+/// only: the domain becomes punycode (IDNA), and a non-ASCII local part
+/// cannot be sent at all.
+fn wire_address(address: &str, utf8: bool) -> Result<Cow<'_, str>, RemoteError> {
+    if utf8 || address.is_ascii() {
+        return Ok(Cow::Borrowed(address));
+    }
+    let Some((local, domain)) = address.rsplit_once('@') else {
+        return Err(invalid(format!("{address:?} is not a valid address")));
+    };
+    if !local.is_ascii() {
+        return Err(invalid(format!(
+            "{address:?} has non-ASCII characters before the @ and the server does not offer SMTPUTF8"
+        )));
+    }
+    let domain = idna::domain_to_ascii_strict(domain).map_err(|_| {
+        invalid(format!(
+            "the domain of {address:?} is not a valid internationalized domain name"
+        ))
+    })?;
+    Ok(Cow::Owned(format!("{local}@{domain}")))
+}
+
 /// `text` as RFC 3461 `xtext`: `+` and `=` and everything outside printable
 /// ASCII become `+` and two hex digits per byte.
 fn xtext(text: &str) -> String {
@@ -144,19 +235,21 @@ fn xtext(text: &str) -> String {
 /// the path early. `allow_empty` lets the null sender (`<>`) through.
 fn check_address(address: &str, allow_empty: bool) -> Result<(), RemoteError> {
     if address.is_empty() && !allow_empty {
-        return Err(protocol("a recipient address is empty"));
+        return Err(invalid("a recipient address is empty"));
     }
     if address
         .chars()
         .any(|c| c.is_control() || c == '<' || c == '>')
     {
-        return Err(protocol(format!("{address:?} is not a valid address")));
+        return Err(invalid(format!("{address:?} is not a valid address")));
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use fluxmail_engine::RemoteErrorKind;
+
     use super::*;
 
     fn server(extensions: &[&str]) -> Capabilities {
@@ -171,18 +264,27 @@ mod tests {
 
     fn plan_lines(envelope: &Envelope, message: &[u8], extensions: &[&str]) -> Vec<String> {
         let body = Body::new(message);
-        let plan = Plan::new(envelope, &body, &server(extensions)).unwrap();
+        let plan = Plan::new(envelope, &body, &server(extensions), true).unwrap();
         let mut lines = vec![plan.mail.clone()];
         lines.extend(plan.recipients.iter().map(|(_, line)| line.clone()));
         lines
     }
 
-    fn refusal(envelope: &Envelope, message: &[u8], extensions: &[&str]) -> String {
+    fn refused(
+        envelope: &Envelope,
+        message: &[u8],
+        extensions: &[&str],
+        encrypted: bool,
+    ) -> RemoteError {
         let body = Body::new(message);
-        match Plan::new(envelope, &body, &server(extensions)) {
+        match Plan::new(envelope, &body, &server(extensions), encrypted) {
             Ok(_) => panic!("the plan was accepted"),
-            Err(error) => error.message,
+            Err(error) => error,
         }
+    }
+
+    fn refusal(envelope: &Envelope, message: &[u8], extensions: &[&str]) -> String {
+        refused(envelope, message, extensions, true).message
     }
 
     #[test]
@@ -230,18 +332,85 @@ mod tests {
             plan_lines(&to, message, &["8BITMIME"]).first().unwrap(),
             "MAIL FROM:<a@x.org> BODY=8BITMIME\r\n"
         );
-        assert!(refusal(&to, message, &[]).contains("8BITMIME"));
+        let error = refused(&to, message, &[], true);
+        assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+        assert!(error.message.contains("8BITMIME"), "{error}");
     }
 
     #[test]
-    fn international_addresses_need_the_extension() {
+    fn international_addresses_go_as_they_are_when_the_server_offers_smtputf8() {
         let to = envelope("a@x.org", &["j\u{fc}rgen@b\u{fc}cher.example"]);
         let lines = plan_lines(&to, b"x\r\n", &["SMTPUTF8"]);
         assert_eq!(lines.first().unwrap(), "MAIL FROM:<a@x.org> SMTPUTF8\r\n");
         assert_eq!(&lines[1], "RCPT TO:<j\u{fc}rgen@b\u{fc}cher.example>\r\n");
-        assert!(refusal(&to, b"x\r\n", &["8BITMIME"]).contains("SMTPUTF8"));
+    }
+
+    #[test]
+    fn without_smtputf8_the_domain_becomes_punycode() {
+        let to = envelope(
+            "a@b\u{fc}cher.example",
+            &["bob@m\u{fc}nchen.example", "Carol@xn--bcher-kva.example"],
+        );
+        let lines = plan_lines(&to, b"x\r\n", &[]);
+        assert_eq!(
+            lines,
+            [
+                "MAIL FROM:<a@xn--bcher-kva.example>\r\n",
+                "RCPT TO:<bob@xn--mnchen-3ya.example>\r\n",
+                "RCPT TO:<Carol@xn--bcher-kva.example>\r\n",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_non_ascii_local_part_without_smtputf8_is_refused_naming_the_address() {
+        let to = envelope("a@x.org", &["j\u{fc}rgen@b\u{fc}cher.example"]);
+        let error = refused(&to, b"x\r\n", &["8BITMIME"], true);
+        assert_eq!(error.kind, RemoteErrorKind::InvalidInput);
+        assert!(
+            error.message.contains("j\u{fc}rgen@b\u{fc}cher.example"),
+            "{error}"
+        );
+        assert!(error.message.contains("SMTPUTF8"), "{error}");
         let from = envelope("\u{e9}l\u{e8}ve@x.org", &["b@y.org"]);
-        assert!(refusal(&from, b"x\r\n", &[]).contains("SMTPUTF8"));
+        let error = refused(&from, b"x\r\n", &[], true);
+        assert_eq!(error.kind, RemoteErrorKind::InvalidInput);
+        assert!(error.message.contains("\u{e9}l\u{e8}ve@x.org"), "{error}");
+    }
+
+    #[test]
+    fn a_domain_that_is_no_internationalized_name_is_refused_naming_the_address() {
+        for bad in ["bob@exa mple.\u{fc}", "bob@ex_ample.\u{fc}", "bob\u{fc}"] {
+            let to = envelope("a@x.org", &[bad]);
+            let error = refused(&to, b"x\r\n", &[], true);
+            assert_eq!(error.kind, RemoteErrorKind::InvalidInput, "{bad:?}");
+            assert!(error.message.contains(bad), "{bad:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn requiretls_is_a_mail_parameter_and_never_a_downgrade() {
+        let to = envelope("a@x.org", &["b@y.org"]).with_require_tls();
+        assert_eq!(
+            plan_lines(&to, b"x\r\n", &["REQUIRETLS"]),
+            [
+                "MAIL FROM:<a@x.org> REQUIRETLS\r\n",
+                "RCPT TO:<b@y.org>\r\n"
+            ]
+        );
+        let missing = refused(&to, b"x\r\n", &["8BITMIME"], true);
+        assert_eq!(missing.kind, RemoteErrorKind::Unsupported);
+        assert!(missing.message.contains("REQUIRETLS"), "{missing}");
+        // Offered on a connection that is not encrypted: not to be trusted.
+        let plain = refused(&to, b"x\r\n", &["REQUIRETLS"], false);
+        assert_eq!(plain.kind, RemoteErrorKind::Unsupported);
+        assert!(plain.message.contains("not encrypted"), "{plain}");
+        // Without the request nothing changes.
+        let ordinary = envelope("a@x.org", &["b@y.org"]);
+        assert_eq!(
+            plan_lines(&ordinary, b"x\r\n", &["REQUIRETLS"])[0],
+            "MAIL FROM:<a@x.org>\r\n"
+        );
     }
 
     #[test]
@@ -255,16 +424,51 @@ mod tests {
             ret: Some(DsnReturn::Headers),
             envelope_id: Some("id=1+2 x".to_owned()),
         };
-        let to = envelope("a@x.org", &["b@y.org"]).with_dsn(request);
+        let to = envelope("a@x.org", &["b@y.org", "c+tag@z.org"]).with_dsn(request);
         let lines = plan_lines(&to, b"x\r\n", &["DSN"]);
         assert_eq!(
             lines,
             [
                 "MAIL FROM:<a@x.org> RET=HDRS ENVID=id+3D1+2B2+20x\r\n",
-                "RCPT TO:<b@y.org> NOTIFY=SUCCESS,FAILURE\r\n"
+                "RCPT TO:<b@y.org> NOTIFY=SUCCESS,FAILURE ORCPT=rfc822;b@y.org\r\n",
+                "RCPT TO:<c+tag@z.org> NOTIFY=SUCCESS,FAILURE ORCPT=rfc822;c+2Btag@z.org\r\n"
             ]
         );
-        assert!(refusal(&to, b"x\r\n", &[]).contains("DSN"));
+        let error = refused(&to, b"x\r\n", &[], true);
+        assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+        assert!(error.message.contains("DSN"), "{error}");
+    }
+
+    fn failure_report() -> DsnRequest {
+        DsnRequest {
+            notify: DsnNotify::On {
+                success: false,
+                failure: true,
+                delay: false,
+            },
+            ret: None,
+            envelope_id: None,
+        }
+    }
+
+    #[test]
+    fn the_original_recipient_of_a_dsn_is_the_address_as_written() {
+        let to = envelope("a@x.org", &["j\u{fc}rgen+a=b@b\u{fc}cher.example"])
+            .with_dsn(failure_report());
+        // Where the server takes UTF-8 the address goes as it is, but for
+        // the characters `ORCPT` cannot carry.
+        assert_eq!(
+            plan_lines(&to, b"x\r\n", &["DSN", "SMTPUTF8"])[1],
+            "RCPT TO:<j\u{fc}rgen+a=b@b\u{fc}cher.example> NOTIFY=FAILURE ORCPT=utf-8;j\u{fc}rgen\\x{2B}a\\x{3D}b@b\u{fc}cher.example\r\n"
+        );
+        // Otherwise the original is named in its 7-bit form (RFC 6533)
+        // while the server is asked for the punycode address.
+        let ascii_local =
+            envelope("a@x.org", &["bob@b\u{fc}cher.example"]).with_dsn(failure_report());
+        assert_eq!(
+            plan_lines(&ascii_local, b"x\r\n", &["DSN"])[1],
+            "RCPT TO:<bob@xn--bcher-kva.example> NOTIFY=FAILURE ORCPT=utf-8;bob@b\\x{FC}cher.example\r\n"
+        );
     }
 
     #[test]
@@ -322,10 +526,13 @@ mod tests {
         ] {
             let to = envelope("a@x.org", &[bad]);
             let body = Body::new(b"x\r\n");
-            assert!(Plan::new(&to, &body, &server(&[])).is_err(), "{bad:?}");
+            assert!(
+                Plan::new(&to, &body, &server(&[]), true).is_err(),
+                "{bad:?}"
+            );
         }
         let from = envelope("a@x.org\r\nRSET", &["b@y.org"]);
-        assert!(Plan::new(&from, &Body::new(b"x\r\n"), &server(&[])).is_err());
+        assert!(Plan::new(&from, &Body::new(b"x\r\n"), &server(&[]), true).is_err());
     }
 
     #[test]

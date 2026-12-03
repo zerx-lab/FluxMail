@@ -32,23 +32,39 @@
 //!
 //! Beyond RFC 5321 a session uses what the server offers: PIPELINING (the
 //! sender, recipients and `DATA` in one round trip), CHUNKING (`BDAT`, the
-//! message as it is, with no dot-stuffing), SIZE (a message over the limit
-//! is refused before it is sent), 8BITMIME, SMTPUTF8 and DSN. Without
-//! CHUNKING the message is dot-stuffed as it is written, never copied.
-//! Line ends are made CRLF first; text that is already CRLF is not copied.
+//! message as it is, in chunks with no dot-stuffing), SIZE (a message over
+//! the limit is refused before it is sent), 8BITMIME, SMTPUTF8, DSN
+//! (RFC 3461: `RET`, `ENVID`, `NOTIFY` and `ORCPT`) and REQUIRETLS
+//! (RFC 8689, only on an encrypted connection). Without CHUNKING the
+//! message is dot-stuffed as it is written, never copied. Line ends are
+//! made CRLF first; text that is already CRLF is not copied.
+//!
+//! What the server does not offer is refused before any command goes out,
+//! as [`RemoteErrorKind::Unsupported`](fluxmail_engine::RemoteErrorKind::Unsupported):
+//! a message never goes without the DSN or REQUIRETLS it asked for. A server
+//! without SMTPUTF8 gets the domain of an address as punycode; an address with
+//! non-ASCII characters before the `@` is refused as
+//! [`InvalidInput`](fluxmail_engine::RemoteErrorKind::InvalidInput), naming it.
+//!
+//! A refusal is classified by the enhanced status code of RFC 3463 when the
+//! reply has one: an address the server finds wrong (`5.1.x`) is
+//! `InvalidInput`, a policy refusal of the login (`5.7.x`) is `Rejected`, and
+//! any 4xx reply is [`Deferred`](fluxmail_engine::RemoteErrorKind::Deferred),
+//! except 421, which is the server hanging up.
 //!
 //! A message is delivered to all of its recipients or to none: if the
 //! server refuses one, the transaction is reset and the error names every
 //! refused recipient. The session stays usable for the next message after
-//! such a refusal. The session names itself to the server by the local
-//! address literal, not by the host's name.
+//! a refusal that is `Protocol`, `Unsupported` or `InvalidInput`. The session
+//! names itself to the server by the local address literal, not by the
+//! host's name.
 //!
 //! Sessions block on the network;
 //! [`Submission::interrupter`](fluxmail_engine::Submission::interrupter) ends
 //! one from another thread. A call that fails with
-//! [`RemoteErrorKind::Unreachable`](fluxmail_engine::RemoteErrorKind::Unreachable)
-//! or [`Rejected`](fluxmail_engine::RemoteErrorKind::Rejected) leaves its
-//! session unusable; connect again.
+//! [`RemoteErrorKind::Unreachable`](fluxmail_engine::RemoteErrorKind::Unreachable),
+//! [`Rejected`](fluxmail_engine::RemoteErrorKind::Rejected) or `Deferred`
+//! leaves its session unusable; connect again.
 
 mod auth;
 mod body;

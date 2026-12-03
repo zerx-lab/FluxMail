@@ -135,7 +135,7 @@ impl Pop3Connector {
             timestamp,
             conn.protection(),
         )?;
-        login::authenticate(conn, method, login, server, timestamp, nonce)?;
+        login::authenticate(conn, &capabilities, method, login, server, timestamp, nonce)?;
         login::features(conn)
     }
 }
@@ -160,7 +160,7 @@ fn greeting(conn: &mut Conn) -> Result<Option<String>, RemoteError> {
                 word.len() > 2 && word.starts_with('<') && word.ends_with('>') && word.contains('@')
             })
             .map(str::to_owned)),
-        Reply::Err(text) => Err(crate::error::from_err(&text, false)),
+        Reply::Err(text) => Err(conn.refusal(&text, false)),
         Reply::Continue(_) => Err(conn.violation("the server's greeting is not a status line")),
     }
 }

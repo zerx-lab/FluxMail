@@ -19,6 +19,8 @@ pub enum OperationKind {
     CreateMailbox,
     RenameMailbox,
     DeleteMailbox,
+    /// Appends messages imported from a file to a folder.
+    ImportMessages,
     SetSubscribed,
 }
 

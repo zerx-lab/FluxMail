@@ -160,9 +160,17 @@ pub(crate) fn changes(
     }
     let mut upserted = Vec::new();
     let mut removed = Vec::new();
+    let ids: Vec<_> = affected
+        .iter()
+        .filter_map(|(id, deleted)| (!deleted).then_some(id.as_str()))
+        .collect();
+    let mut messages = VecDeque::new();
+    for chunk in ids.chunks(crate::batch::LIMIT) {
+        messages.extend(message::get_many(http, chunk)?);
+    }
     for (id, deleted) in affected {
         if !deleted
-            && let Some(item) = message::get(http, &id)?
+            && let Some(Some(item)) = messages.pop_front()
             && item.belongs_to(folder)
         {
             upserted.push(item.into_item()?);
@@ -396,7 +404,7 @@ impl<'a> Listing<'a> {
             }
         };
         while items.len() < wanted {
-            let Some(entry) = cursor.pending.pop_front() else {
+            if cursor.pending.is_empty() {
                 let Some(token) = cursor.next_page_token.take() else {
                     break;
                 };
@@ -405,18 +413,23 @@ impl<'a> Listing<'a> {
                 cursor.pending = page.messages.into();
                 cursor.next_page_token = page.next_page_token;
                 continue;
-            };
-            if seen.contains(&entry.id) {
-                continue;
             }
-            let message = message::get(http, &entry.id)?;
-            seen.insert(entry.id);
-            if let Some(message) = message
-                && self.folder.is_none_or(|folder| message.belongs_to(folder))
-            {
-                let item = message.into_item()?;
-                if keep(&item)? {
-                    items.push(item);
+            let count = (wanted - items.len())
+                .min(crate::batch::LIMIT)
+                .min(cursor.pending.len());
+            let mut ids = Vec::with_capacity(count);
+            for entry in cursor.pending.drain(..count) {
+                if seen.insert(entry.id.clone()) {
+                    ids.push(entry.id);
+                }
+            }
+            let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+            for message in message::get_many(http, &ids)?.into_iter().flatten() {
+                if self.folder.is_none_or(|folder| message.belongs_to(folder)) {
+                    let item = message.into_item()?;
+                    if keep(&item)? {
+                        items.push(item);
+                    }
                 }
             }
         }
@@ -430,7 +443,31 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::tests::serve;
+    use crate::tests::{batch_wire, json_wire, serve_wire};
+
+    fn serve(steps: Vec<(&str, &str, u16, Value)>) -> (Http, std::thread::JoinHandle<()>) {
+        let mut steps = steps.into_iter().peekable();
+        let mut wire = Vec::new();
+        while let Some((method, path, status, reply)) = steps.next() {
+            let full = |method: &str, path: &str| method == "GET" && path.ends_with("?format=full");
+            if full(method, path)
+                && steps
+                    .peek()
+                    .is_some_and(|(method, path, _, _)| full(method, path))
+            {
+                let mut parts = vec![(path, status, reply)];
+                while let Some((_, path, status, reply)) =
+                    steps.next_if(|(method, path, _, _)| full(method, path))
+                {
+                    parts.push((path, status, reply));
+                }
+                wire.push(batch_wire("GET", &parts));
+            } else {
+                wire.push(json_wire(method, path, status, reply));
+            }
+        }
+        serve_wire(wire)
+    }
 
     fn metadata(id: &str, labels: &[&str]) -> Value {
         json!({"id":id, "labelIds":labels, "internalDate":"1700000000000"})

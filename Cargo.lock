@@ -2171,6 +2171,7 @@ dependencies = [
  "fluxmail-engine",
  "fluxmail-net",
  "fluxmail-proto",
+ "idna",
  "rcgen",
  "rustls",
 ]

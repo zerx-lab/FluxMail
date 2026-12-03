@@ -21,7 +21,9 @@ fn convert(row: identity::Model) -> Result<Identity, StorageError> {
         address: address(&row.address)?,
         reply_to: row.reply_to.as_deref().map(address).transpose()?,
         signature: row.signature,
+        signature_html: row.signature_html,
         is_default: row.is_default,
+        remote_id: row.remote_id,
     })
 }
 
@@ -99,6 +101,7 @@ pub(crate) fn insert(
                 .as_ref()
                 .map(|reply| reply.as_str().to_owned())),
             signature: Set(fields.signature.clone()),
+            signature_html: Set(fields.signature_html.clone()),
             is_default: Set(is_default),
             ..Default::default()
         }
@@ -124,8 +127,10 @@ pub(crate) fn update(
             address: fields.address.clone(),
             reply_to: fields.reply_to.clone(),
             signature: fields.signature.clone(),
+            signature_html: fields.signature_html.clone(),
             // An account's default stays one until another takes over.
             is_default: fields.is_default || current.is_default,
+            remote_id: current.remote_id.clone(),
         };
         if next == current {
             return Ok(Some(next));
@@ -142,6 +147,7 @@ pub(crate) fn update(
                     .as_ref()
                     .map(|reply| reply.as_str().to_owned())),
                 signature: Set(next.signature.clone()),
+                signature_html: Set(next.signature_html.clone()),
                 is_default: Set(next.is_default),
                 ..Default::default()
             })

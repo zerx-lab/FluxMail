@@ -8,7 +8,9 @@
 //! The output is 7-bit clean, so it goes through SMTP servers without
 //! `8BITMIME`: text is `quoted-printable` (or `base64` when that is shorter)
 //! unless it is plain ASCII with short lines, files are `base64`, and
-//! non-ASCII headers and file names are encoded (RFC 2047, RFC 2231).
+//! non-ASCII headers and file names are encoded (RFC 2047, RFC 2231). The
+//! plain-text body is `format=flowed` (RFC 3676): wrapped at 78 characters
+//! with soft line breaks, so a reader can show it at its own width.
 //!
 //! # Splitting a message for end-to-end protection
 //!
@@ -18,7 +20,7 @@
 //! put the result back under the same headers:
 //!
 //! ```text
-//! build(o) ~ wrap(&headers(o), &inner_entity(o))
+//! build(o) ~ wrap(&headers(o), &inner_entity(o, TextFormat::Flowed))
 //! ```
 //!
 //! The two sides are the same message except for the random boundary
@@ -44,7 +46,7 @@ use mail_builder::headers::text::Text;
 use mail_builder::mime::{BodyPart, MimePart};
 
 use crate::Envelope;
-use crate::parse::is_token_char;
+use crate::parse::{flowed, is_token_char};
 
 /// How many ids a `References` header keeps: the first one, which names the
 /// thread, and the newest ones. Servers and clients limit the line, and a
@@ -186,13 +188,26 @@ pub fn headers(outgoing: &Outgoing<'_>) -> Vec<u8> {
 }
 
 /// The MIME entity of the message: its content with its own `Content-*`
-/// header fields and no other; see the [module docs](self).
-pub fn inner_entity(outgoing: &Outgoing<'_>) -> Vec<u8> {
+/// header fields and no other; see the [module docs](self). `text` is how
+/// the plain-text body is written.
+pub fn inner_entity(outgoing: &Outgoing<'_>, text: TextFormat) -> Vec<u8> {
     let mut out = Vec::new();
     MessageBuilder::new()
-        .body(content(outgoing))
+        .body(content(outgoing, text))
         .serialize_body(&mut out);
     out
+}
+
+/// How the plain-text body of a message is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextFormat {
+    /// As `format=flowed` (RFC 3676): lines wrapped at 78 characters after a
+    /// space, which a reader joins again, and the lines that would be
+    /// misread space-stuffed. What [`build`] writes.
+    Flowed,
+    /// As it is, line breaks and spaces untouched: what a text signature
+    /// (inline OpenPGP) needs, as wrapping would change the signed text.
+    Verbatim,
 }
 
 /// The message made of top-level `headers` (as [`headers`] writes them) and
@@ -433,7 +448,7 @@ pub(crate) fn render_protected(
     }
     let mut out = Vec::new();
     top(outgoing, with_bcc, autocrypt)
-        .body(content(outgoing))
+        .body(content(outgoing, TextFormat::Flowed))
         .serialize(&mut out);
     out
 }
@@ -508,11 +523,16 @@ fn with_list<'b>(
 /// The body of `outgoing` as one MIME entity: `multipart/mixed` around
 /// `multipart/related` around `multipart/alternative`, each only when the
 /// message needs it.
-fn content<'b>(outgoing: &'b Outgoing<'_>) -> MimePart<'b> {
-    let text = outgoing
-        .text
-        .as_deref()
-        .map(|text| MimePart::new("text/plain", Cow::Borrowed(text)));
+fn content<'b>(outgoing: &'b Outgoing<'_>, format: TextFormat) -> MimePart<'b> {
+    let text = outgoing.text.as_deref().map(|text| match format {
+        TextFormat::Verbatim => MimePart::new("text/plain", Cow::Borrowed(text)),
+        TextFormat::Flowed => MimePart::new(
+            ContentType::new("text/plain")
+                .attribute("charset", "utf-8")
+                .attribute("format", "flowed"),
+            Cow::<str>::Owned(flowed::encode(text)),
+        ),
+    });
     let html = outgoing
         .html
         .as_deref()
@@ -957,7 +977,8 @@ mod tests {
 
     #[test]
     fn output_is_seven_bit_clean() {
-        let long_line = "wörd ".repeat(2000);
+        // A trailing space ends no flowed line the way it was written.
+        let long_line = "wörd ".repeat(2000).trim_end().to_owned();
         let cjk = "你好,世界。".repeat(300);
         let bytes: Vec<u8> = (0..=255).cycle().take(5000).collect();
         let mut draft = draft();
@@ -1054,6 +1075,101 @@ mod tests {
                 || plain.contains("Content-Type: text/plain; charset=utf-8"),
             "{plain}"
         );
+    }
+
+    /// The `format` parameter of the text part of a one-part message, and its
+    /// body once the transfer encoding is undone: the lines a reader joins.
+    fn text_part(raw: &[u8]) -> (Option<String>, String) {
+        let message = MessageParser::default().parse(raw).unwrap();
+        let root = message.root_part();
+        let format = root
+            .content_type()
+            .and_then(|content_type| content_type.attribute("format"))
+            .map(str::to_owned);
+        (
+            format,
+            String::from_utf8(root.decoded().into_owned()).unwrap(),
+        )
+    }
+
+    /// The body of a one-part message as it goes over the wire.
+    fn wire_body(raw: &[u8]) -> String {
+        let at = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        String::from_utf8_lossy(&raw[at..]).into_owned()
+    }
+
+    #[test]
+    fn plain_text_goes_as_format_flowed_wrapped_and_stuffed() {
+        let paragraph = "The committee met on Tuesday to discuss the budget for the coming \
+                         year and agreed that the travel allowance should stay as it is until \
+                         the audit is done. Nobody objected, and the secretary was asked to \
+                         write the decision down.";
+        let text = format!(
+            "{paragraph}\n\nFrom the minutes:\n > an indented remark, not a quote\n\
+             > a real quote\n-- \nAda"
+        );
+        let mut draft = draft();
+        draft.text = Some(text.clone());
+        let raw = build(&draft);
+        let (format, wire) = text_part(&raw);
+        assert_eq!(format.as_deref(), Some("flowed"));
+        assert!(
+            wire.lines().all(|line| line.chars().count() <= 78),
+            "{wire}"
+        );
+        let soft = wire.lines().filter(|line| line.ends_with(' ')).count();
+        // The wrapped lines of the paragraph, and the signature separator.
+        assert!(soft >= 3, "{wire:?}");
+        assert!(wire.contains("\r\n From the minutes:\r\n"), "{wire:?}");
+        assert!(wire.contains("\r\n  > an indented remark"), "{wire:?}");
+        assert!(
+            wire.contains("\r\n> a real quote\r\n-- \r\nAda"),
+            "{wire:?}"
+        );
+        // A reader that joins flowed text gets what was written.
+        let body = parse::body(MessageId::new(1), &raw);
+        assert_eq!(body.text.unwrap().replace("\r\n", "\n"), text);
+    }
+
+    #[test]
+    fn flowed_non_ascii_text_keeps_its_soft_breaks_in_transit() {
+        let sentence = "Der schöne Müller wandert gern durch die grünen Wälder südlich der Stadt \
+                        und sammelt dabei Pilze für das Abendessen.";
+        let text = format!("{sentence} {sentence}\nÜber die Brücke.");
+        let mut draft = draft();
+        draft.text = Some(text.clone());
+        let raw = build(&draft);
+        assert_seven_bit(&raw);
+        let (format, _) = text_part(&raw);
+        let wire = wire_body(&raw);
+        assert_eq!(format.as_deref(), Some("flowed"));
+        // Quoted-printable writes the space that ends a soft-broken line as
+        // `=20`: a relay that trims trailing blanks cannot join the lines.
+        assert!(!wire.contains(" \r\n"), "{wire:?}");
+        assert!(wire.contains("=20\r\n"), "{wire:?}");
+        let body = parse::body(MessageId::new(1), &raw);
+        assert_eq!(body.text.unwrap().replace("\r\n", "\n"), text);
+    }
+
+    #[test]
+    fn only_the_text_alternative_is_flowed_beside_html() {
+        let mut draft = draft();
+        draft.text = Some("one two ".repeat(20));
+        draft.html = Some("<p>one two</p>".to_owned());
+        let raw = build(&draft);
+        assert_eq!(shape(&raw), "multipart/alternative(text/plain,text/html)");
+        let message = MessageParser::default().parse(&raw).unwrap();
+        let formats: Vec<Option<String>> = message
+            .root()
+            .root_part()
+            .children()
+            .map(|part| {
+                part.content_type()
+                    .and_then(|content_type| content_type.attribute("format"))
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(formats, [Some("flowed".to_owned()), None]);
     }
 
     #[test]
@@ -1201,7 +1317,7 @@ mod tests {
         draft.request_receipt = true;
 
         let top = headers(&draft);
-        let entity = inner_entity(&draft);
+        let entity = inner_entity(&draft, TextFormat::Flowed);
 
         // The boundaries are random: compare what each side says apart from them.
         let message = wrap(&top, &entity);

@@ -127,6 +127,16 @@ impl Capabilities {
             .any(|have| have.eq_ignore_ascii_case(name))
     }
 
+    /// The number a capability of the form `name=number` carries
+    /// (`APPENDLIMIT=35651584`), in any case.
+    fn number(&self, name: &str) -> Option<u64> {
+        self.names.iter().find_map(|have| {
+            let (head, value) = have.split_once('=')?;
+            head.eq_ignore_ascii_case(name)
+                .then(|| value.parse().ok())?
+        })
+    }
+
     /// Whether the server offers the SASL mechanism `mechanism`.
     fn auth(&self, mechanism: &str) -> bool {
         self.names.iter().any(|have| {
@@ -158,6 +168,18 @@ impl Capabilities {
             binary: self.has("BINARY"),
             gmail: self.has("X-GM-EXT-1"),
             literal_plus: self.has("LITERAL+"),
+            literal_minus: self.has("LITERAL-") || self.has("LITERAL+"),
+            unselect: self.has("UNSELECT"),
+            status_size: self.has("STATUS=SIZE"),
+            max_upload: self.number("APPENDLIMIT"),
+            multiappend: self.has("MULTIAPPEND"),
+            replace: self.has("REPLACE"),
+            preview: self.has("PREVIEW"),
+            objectid: self.has("OBJECTID"),
+            partial: self.has("PARTIAL"),
+            searchres: self.has("SEARCHRES"),
+            sort: self.has("SORT"),
+            acl: self.has("ACL"),
         }
     }
 }

@@ -10,8 +10,9 @@ use crate::session::GraphSession;
 /// Where Microsoft Graph's mail API lives.
 const GRAPH_API: &str = "https://graph.microsoft.com/v1.0";
 
-/// Opens sessions to the Microsoft Graph mail API of the signed-in user
-/// (`/me`). It signs in with an OAuth 2.0 access token (a
+/// Opens sessions to the Microsoft Graph mail API: of the signed-in user
+/// (`/me`), or of a shared mailbox that user may open
+/// (`/users/{address}`). It signs in with an OAuth 2.0 access token (a
 /// [`Credential::Bearer`]) and has no use for a password or a certificate.
 /// Connections go through the [`Network`] it is given: its proxy, trusted
 /// certificate authorities and pins.
@@ -45,7 +46,9 @@ impl GraphConnector {
 }
 
 impl StoreConnector for GraphConnector {
-    /// `endpoint` is not used: Graph has one address.
+    /// `endpoint` is not used: Graph has one address. `login.username` is
+    /// the shared mailbox to open; empty opens the signed-in person's own.
+    /// A mailbox the person cannot open fails here, before any mail is read.
     fn connect(
         &self,
         _endpoint: &str,
@@ -72,7 +75,13 @@ impl StoreConnector for GraphConnector {
                 ));
             }
         };
-        let http = Http::new(&self.network, &self.api, token, self.https_only);
+        let http = Http::new(
+            &self.network,
+            &self.api,
+            token,
+            self.https_only,
+            login.username,
+        );
         Ok(Box::new(GraphSession::open(http)?))
     }
 }

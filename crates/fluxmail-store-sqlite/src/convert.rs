@@ -126,9 +126,10 @@ pub(crate) fn account(row: account::Model) -> Result<Account, StorageError> {
     })
 }
 
-/// HIGHESTMODSEQ as the database stores it: an `i64`, since SeaORM's
-/// rusqlite driver reads no `u64`. RFC 7162 keeps the value below 2^63, so a
-/// larger one is a server fault worth failing the write for.
+/// HIGHESTMODSEQ and a mailbox's SIZE as the database stores them: an `i64`,
+/// since SeaORM's rusqlite driver reads no `u64`. RFC 7162 keeps the first
+/// below 2^63, and no mailbox holds that many bytes, so a larger value is a
+/// server fault worth failing the write for.
 pub(crate) fn mod_seq_to_db(value: Option<u64>) -> Result<Option<i64>, StorageError> {
     value
         .map(i64::try_from)
@@ -154,6 +155,11 @@ pub(crate) fn stored_mailbox(
                 .map(u64::try_from)
                 .transpose()
                 .map_err(StorageError::backend)?,
+            size: row
+                .status_size
+                .map(u64::try_from)
+                .transpose()
+                .map_err(StorageError::backend)?,
         }),
     };
     Ok(StoredMailbox {
@@ -164,8 +170,12 @@ pub(crate) fn stored_mailbox(
             role,
             total: row.total,
             unread: row.unread,
+            size: status.and_then(|status| status.size),
             subscribed: row.subscribed,
             selectable: row.selectable,
+            color: row.color.as_deref().map(decode).transpose()?,
+            shared: row.shared,
+            rights: row.rights.as_deref().map(decode).transpose()?,
         },
         remote: row.remote,
         local: row.local,
@@ -247,6 +257,8 @@ pub(crate) struct SummaryRow {
     size: u32,
     has_attachments: bool,
     preview: Option<String>,
+    snoozed_until: Option<i64>,
+    focused: Option<bool>,
 }
 
 impl SummaryRow {
@@ -272,6 +284,8 @@ impl SummaryRow {
             size: self.size,
             has_attachments: self.has_attachments,
             preview: self.preview,
+            snoozed_until: self.snoozed_until,
+            focused: self.focused,
         })
     }
 }

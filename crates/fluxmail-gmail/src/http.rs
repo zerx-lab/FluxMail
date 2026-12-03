@@ -47,7 +47,13 @@ fn transport(error: ureq::Error) -> RemoteError {
 /// reason Google's error body gives. A server worth retrying later (and
 /// rate limits, which Google answers with 403 as well as 429) carries the
 /// wait the answer asked for, when it did.
-fn failure(status: u16, reason: &str, retry_after: Option<Duration>) -> RemoteError {
+pub(crate) fn failure(status: u16, body: &[u8], retry_after: Option<Duration>) -> RemoteError {
+    let error = serde_json::from_slice::<Value>(body).ok();
+    let reason = error
+        .as_ref()
+        .and_then(|v| v.pointer("/error/errors/0/reason"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let kind = match status {
         401 => RemoteErrorKind::Rejected,
         408 | 429 | 500..=599 => RemoteErrorKind::Unreachable,
@@ -112,31 +118,62 @@ impl Http {
         self.agent.clone().shutdown();
     }
 
+    pub(crate) fn endpoint(&self, path: &str) -> Result<String, RemoteError> {
+        let uri: ureq::http::Uri = self
+            .api
+            .parse()
+            .map_err(|_| protocol("invalid Gmail API URI"))?;
+        let scheme = uri
+            .scheme_str()
+            .ok_or_else(|| protocol("missing Gmail API scheme"))?;
+        let host = uri
+            .authority()
+            .ok_or_else(|| protocol("missing Gmail API host"))?;
+        Ok(format!("{scheme}://{host}{path}"))
+    }
+
+    pub(crate) fn send_bytes(
+        &self,
+        method: Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+        bytes: &[u8],
+    ) -> Result<Response<Body>, RemoteError> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("Authorization", &self.authorization)
+            .header("Accept", "application/json");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let request = builder
+            .body(bytes)
+            .map_err(|error| protocol(error.to_string()))?;
+        self.agent.run(request).map_err(transport)
+    }
+
     fn request(
         &self,
         method: Method,
         path: &str,
         body: Option<&Value>,
     ) -> Result<Response<Body>, RemoteError> {
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(format!("{}{path}", self.api))
-            .header("Authorization", &self.authorization)
-            .header("Accept", "application/json");
-        let bytes = match body {
-            Some(value) => {
-                builder = builder.header("Content-Type", "application/json");
-                serde_json::to_vec(value).map_err(|error| protocol(error.to_string()))?
-            }
-            None => Vec::new(),
-        };
-        let request = builder
-            .body(bytes.as_slice())
-            .map_err(|error| protocol(error.to_string()))?;
-        self.agent.run(request).map_err(transport)
+        let uri = format!("{}{path}", self.api);
+        if let Some(body) = body {
+            let bytes = serde_json::to_vec(body).map_err(|error| protocol(error.to_string()))?;
+            self.send_bytes(
+                method,
+                &uri,
+                &[("Content-Type", "application/json")],
+                &bytes,
+            )
+        } else {
+            self.send_bytes(method, &uri, &[], &[])
+        }
     }
 
-    fn success(mut response: Response<Body>) -> Result<Response<Body>, RemoteError> {
+    pub(crate) fn success(mut response: Response<Body>) -> Result<Response<Body>, RemoteError> {
         if response.status().is_success() {
             return Ok(response);
         }
@@ -148,18 +185,14 @@ impl Http {
             .limit(32 * 1024)
             .read_to_vec()
             .ok();
-        let error = body
-            .as_deref()
-            .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
-        let reason = error
-            .as_ref()
-            .and_then(|v| v.pointer("/error/errors/0/reason"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        Err(failure(status, reason, retry_after))
+        Err(failure(
+            status,
+            body.as_deref().unwrap_or_default(),
+            retry_after,
+        ))
     }
 
-    fn decode<T: DeserializeOwned>(response: Response<Body>) -> Result<T, RemoteError> {
+    pub(crate) fn decode<T: DeserializeOwned>(response: Response<Body>) -> Result<T, RemoteError> {
         let bytes = Self::success(response)?
             .body_mut()
             .with_config()
@@ -207,5 +240,13 @@ impl Http {
 
     pub(crate) fn delete(&self, path: &str) -> Result<(), RemoteError> {
         Self::success(self.request(Method::DELETE, path, None)?).map(|_| ())
+    }
+
+    pub(crate) fn delete_optional(&self, path: &str) -> Result<(), RemoteError> {
+        let response = self.request(Method::DELETE, path, None)?;
+        if response.status().as_u16() == 404 {
+            return Ok(());
+        }
+        Self::success(response).map(|_| ())
     }
 }

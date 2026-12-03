@@ -2,7 +2,7 @@
 //! messages they name, the account's special mailboxes and announcing the
 //! counts that moved.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use fluxmail_proto::{
     AccountId, Event, MailboxId, MailboxRole, MessageId, MessageSummary, ServerSettings,
@@ -109,4 +109,61 @@ pub(super) fn upsert(into: &mut Vec<MessageSummary>, summary: MessageSummary) {
         Some(slot) => *slot = summary,
         None => into.push(summary),
     }
+}
+
+/// What a change asks of the account's rights in a mailbox (RFC 4314).
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Needs {
+    /// Reading its messages, which copying and moving out of it do.
+    Read,
+    /// Changing the flags and keywords of its messages.
+    Write,
+    /// Putting messages into it.
+    Insert,
+    /// Deleting its messages, which moving out of it does.
+    Delete,
+}
+
+impl Needs {
+    fn action(self) -> &'static str {
+        match self {
+            Self::Read => "read messages in",
+            Self::Write => "change flags of messages in",
+            Self::Insert => "add messages to",
+            Self::Delete => "delete messages from",
+        }
+    }
+}
+
+/// Refuses a change that the rights the server gave the account in any of
+/// `mailboxes` forbid, before anything is changed or queued. A mailbox whose
+/// rights are not known (an ordinary one, or a server without ACL) is left
+/// to the server to decide.
+pub(super) fn ensure_rights(
+    storage: &dyn Storage,
+    mailboxes: impl IntoIterator<Item = MailboxId>,
+    needs: Needs,
+) -> Result<(), Error> {
+    let distinct: BTreeSet<MailboxId> = mailboxes.into_iter().collect();
+    for mailbox in distinct {
+        let Some(rights) = storage
+            .mailbox(mailbox)?
+            .and_then(|stored| stored.mailbox.rights)
+        else {
+            continue;
+        };
+        let allowed = match needs {
+            Needs::Read => rights.read,
+            Needs::Write => rights.write,
+            Needs::Insert => rights.insert,
+            Needs::Delete => rights.delete,
+        };
+        if !allowed {
+            return Err(Error::NotPermitted {
+                mailbox,
+                action: needs.action(),
+            });
+        }
+    }
+    Ok(())
 }

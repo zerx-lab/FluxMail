@@ -1,15 +1,16 @@
 //! The POP3 maildrop feeds an inbox on this device. Each operation uses a
 //! fresh transaction so polling sees new mail and the maildrop lock is released.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
+use std::time::Duration;
 
-use fluxmail_proto::{AccountId, Pop3Settings};
+use fluxmail_proto::{AccountId, Pop3Retention, Pop3Settings};
 
 use super::credentials::{self, check_endpoint, check_transport, check_username};
 use super::{Between, Driver, Listen, Reply, Request, Scope, Serve, stored_reply};
 use crate::shared::{Ctx, Shared, Signals};
-use crate::{Error, Login, PopEntry, PopSession, RemoteError, RemoteErrorKind};
+use crate::{Error, Login, PopEntry, PopExpire, PopSession, RemoteError, RemoteErrorKind};
 
 mod download;
 mod search;
@@ -18,6 +19,9 @@ mod tests;
 
 struct PopDriver {
     settings: Pop3Settings,
+    /// What the server last announced with `LOGIN-DELAY`: the least time it
+    /// wants between two sign-ins.
+    login_delay: Option<Duration>,
 }
 
 /// Prepares the worker's driver. A POP3 connection locks a snapshot of the
@@ -25,6 +29,7 @@ struct PopDriver {
 pub(super) fn connect(_ctx: &Ctx<'_>, settings: &Pop3Settings) -> Result<Box<dyn Driver>, Error> {
     Ok(Box::new(PopDriver {
         settings: settings.clone(),
+        login_delay: None,
     }))
 }
 
@@ -83,6 +88,7 @@ impl Driver for PopDriver {
             return Ok(());
         }
         let mut tx = Transaction::open(ctx, &self.settings)?;
+        self.login_delay = tx.session.features().login_delay;
         if between(&mut tx).is_break() || ctx.signals.is_stopped() {
             return Ok(());
         }
@@ -101,6 +107,10 @@ impl Driver for PopDriver {
         None
     }
 
+    fn min_poll_interval(&self) -> Option<Duration> {
+        self.login_delay
+    }
+
     fn hang_up(&mut self) {
         // Operations own their transactions. Dropping one never commits DELE.
     }
@@ -115,6 +125,7 @@ impl Serve for PopDriver {
             return Ok(reply);
         }
         let mut tx = Transaction::open(ctx, &self.settings)?;
+        self.login_delay = tx.session.features().login_delay;
         let reply = tx.answer(ctx, request)?;
         tx.finish(ctx, &mut |_| ControlFlow::Continue(()))?;
         Ok(reply)
@@ -125,11 +136,30 @@ impl Serve for PopDriver {
 struct Transaction<'a> {
     session: Box<dyn PopSession>,
     signals: &'a Signals,
-    leave_on_server: bool,
+    /// What happens to downloaded messages on the server, after what the
+    /// server itself announced.
+    retention: Pop3Retention,
     prefix: String,
     entries: Option<Vec<PopEntry>>,
-    downloaded: HashSet<String>,
+    /// The ledger: each UIDL this maildrop gave us, with the time it was
+    /// first downloaded.
+    downloaded: HashMap<String, i64>,
 }
+
+/// The policy the engine carries out on a server that announced `expire`.
+/// `EXPIRE 0` (RFC 2449) is a server that does not keep a message once it
+/// was retrieved: whatever the person chose, the message is gone from the
+/// server after the download. Other `EXPIRE` values, and `NEVER`, change
+/// nothing: the server deleting a message sooner than the policy asks for
+/// is seen as the message leaving the maildrop.
+fn effective_retention(chosen: Pop3Retention, expire: Option<PopExpire>) -> Pop3Retention {
+    match expire {
+        Some(PopExpire::Days(0)) => Pop3Retention::DeleteAfterDownload,
+        _ => chosen,
+    }
+}
+
+const DAY: i64 = 24 * 60 * 60;
 
 impl<'a> Transaction<'a> {
     fn open(ctx: &Ctx<'a>, settings: &Pop3Settings) -> Result<Self, Error> {
@@ -138,14 +168,18 @@ impl<'a> Transaction<'a> {
             .lock()?
             .downloaded_uidls(ctx.account)?
             .into_iter()
-            .filter_map(|key| key.strip_prefix(prefix.as_str()).map(str::to_owned))
+            .filter_map(|(key, at)| {
+                key.strip_prefix(prefix.as_str())
+                    .map(|uid| (uid.to_owned(), at))
+            })
             .collect();
         let session = open(ctx.shared, ctx.account, settings, None)?;
         ctx.signals.set_session_interrupt(session.interrupter());
+        let retention = effective_retention(settings.retention, session.features().expire);
         Ok(Self {
             session,
             signals: ctx.signals,
-            leave_on_server: settings.leave_on_server,
+            retention,
             prefix,
             entries: None,
             downloaded,
@@ -164,31 +198,27 @@ impl<'a> Transaction<'a> {
             return Ok(());
         }
         let forget = if let Some(entries) = &self.entries {
-            if self.leave_on_server {
-                let present: HashSet<&str> =
-                    entries.iter().map(|entry| entry.uid.as_str()).collect();
-                self.downloaded
-                    .iter()
-                    .filter(|uid| !present.contains(uid.as_str()))
-                    .map(|uid| self.key(uid))
-                    .collect::<Vec<_>>()
-            } else {
-                let numbers: Vec<_> = entries
-                    .iter()
-                    .filter(|entry| self.downloaded.contains(&entry.uid))
-                    .map(|entry| entry.number)
-                    .collect();
-                // Take the ledger snapshot before servicing any requests
-                // between DELE and QUIT. New downloads were not marked.
-                let forget = self.downloaded.iter().map(|uid| self.key(uid)).collect();
-                if !numbers.is_empty() {
-                    self.session.delete(&numbers)?;
-                    if between(&mut self).is_break() || self.signals.is_stopped() {
-                        return Ok(());
-                    }
+            let present: HashSet<&str> = entries.iter().map(|entry| entry.uid.as_str()).collect();
+            // Messages the server no longer lists are done with, whatever
+            // the policy.
+            let mut forget: Vec<String> = self
+                .downloaded
+                .keys()
+                .filter(|uid| !present.contains(uid.as_str()))
+                .map(|uid| self.key(uid))
+                .collect();
+            let due = self.due(ctx, entries)?;
+            // Take the ledger snapshot before servicing any requests
+            // between DELE and QUIT. New downloads were not marked.
+            forget.extend(due.iter().map(|entry| self.key(&entry.uid)));
+            if !due.is_empty() {
+                let numbers: Vec<u32> = due.iter().map(|entry| entry.number).collect();
+                self.session.delete(&numbers)?;
+                if between(&mut self).is_break() || self.signals.is_stopped() {
+                    return Ok(());
                 }
-                forget
             }
+            forget
         } else {
             Vec::new()
         };
@@ -197,6 +227,54 @@ impl<'a> Transaction<'a> {
             ctx.lock()?.forget_downloaded(ctx.account, &forget)?;
         }
         Ok(())
+    }
+
+    /// The listed messages this maildrop gave us that the policy has the
+    /// server delete now.
+    fn due(&self, ctx: &Ctx<'_>, entries: &[PopEntry]) -> Result<Vec<PopEntry>, Error> {
+        let mut ours = entries
+            .iter()
+            .filter(|entry| self.downloaded.contains_key(&entry.uid))
+            .peekable();
+        if ours.peek().is_none() {
+            return Ok(Vec::new());
+        }
+        Ok(match self.retention {
+            Pop3Retention::Keep => Vec::new(),
+            Pop3Retention::DeleteAfterDownload => ours.cloned().collect(),
+            Pop3Retention::DeleteAfterDays(days) => {
+                let cutoff = ctx
+                    .shared
+                    .clock
+                    .now()
+                    .saturating_sub(i64::from(days).saturating_mul(DAY));
+                ours.filter(|entry| {
+                    self.downloaded
+                        .get(&entry.uid)
+                        .is_some_and(|at| *at <= cutoff)
+                })
+                .cloned()
+                .collect()
+            }
+            Pop3Retention::DeleteWhenDeletedLocally => {
+                let kept = self.kept_uids(ctx)?;
+                ours.filter(|entry| !kept.contains(entry.uid.as_str()))
+                    .cloned()
+                    .collect()
+            }
+        })
+    }
+
+    /// The UIDLs of this maildrop whose messages are still here: stored and
+    /// not in the trash.
+    fn kept_uids(&self, ctx: &Ctx<'_>) -> Result<HashSet<String>, Error> {
+        let remote_ids = ctx.lock()?.remote_ids_outside_trash(ctx.account)?;
+        Ok(remote_ids
+            .iter()
+            .filter_map(|id| id.strip_prefix(self.prefix.as_str()))
+            .filter_map(|id| id.split_once(' '))
+            .map(|(uid, _)| uid.to_owned())
+            .collect())
     }
 
     fn key(&self, uid: &str) -> String {
@@ -232,7 +310,10 @@ impl Transaction<'_> {
             Request::Source { id, location } => {
                 Ok(Reply::Source(self.content(ctx, *id, location)?))
             }
-            Request::Part { id, location, part } => {
+            Request::Part { id, location, part }
+            | Request::PartRange {
+                id, location, part, ..
+            } => {
                 let raw = self.content(ctx, *id, location)?;
                 crate::parse::part(&raw, part)
                     .map(Reply::Part)

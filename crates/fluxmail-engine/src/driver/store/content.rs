@@ -25,9 +25,10 @@ pub(super) fn answer(
             save(ctx, *id, raw.clone(), &body)?;
             Ok(Reply::Source(raw))
         }
-        Request::Part { id, location, part } => {
-            part_bytes(session, ctx, *id, location, part).map(Reply::Part)
-        }
+        Request::Part { id, location, part }
+        | Request::PartRange {
+            id, location, part, ..
+        } => part_bytes(session, ctx, *id, location, part).map(Reply::Part),
         Request::Older { mailbox, count } => {
             older(session, ctx, *mailbox, *count)?;
             Ok(Reply::Done)

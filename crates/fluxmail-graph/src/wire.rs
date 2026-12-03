@@ -20,10 +20,10 @@ const PROP_REFERENCES: &str = "String 0x1039";
 
 /// The folder properties FluxMail reads.
 pub(crate) const FOLDER_SELECT: &str =
-    "id,displayName,parentFolderId,childFolderCount,totalItemCount,unreadItemCount,isHidden";
+    "id,displayName,parentFolderId,totalItemCount,unreadItemCount,isHidden";
 
 /// The message properties FluxMail reads.
-const MESSAGE_SELECT: &str = "id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,isRead,isDraft,hasAttachments,flag,categories,parentFolderId";
+const MESSAGE_SELECT: &str = "id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,isRead,isDraft,hasAttachments,flag,categories,parentFolderId,inferenceClassification";
 
 /// The MAPI properties that carry what the message resource lacks: size,
 /// reply and forward state, and the threading headers.
@@ -51,17 +51,35 @@ pub(crate) struct Page<T> {
     pub(crate) delta: Option<String>,
 }
 
-/// A mail folder.
+/// A mail folder, or a folder delta's note that one is gone.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WireFolder {
     pub(crate) id: String,
+    #[serde(rename = "@removed")]
+    removed: Option<IgnoredAny>,
     pub(crate) display_name: Option<String>,
     pub(crate) parent_folder_id: Option<String>,
-    pub(crate) child_folder_count: Option<u32>,
     pub(crate) total_item_count: Option<u32>,
     pub(crate) unread_item_count: Option<u32>,
     pub(crate) is_hidden: Option<bool>,
+}
+
+impl WireFolder {
+    /// A delta entry for a folder that is gone.
+    pub(crate) fn is_removed(&self) -> bool {
+        self.removed.is_some()
+    }
+
+    /// Takes over what `update` says of the same folder; a property it
+    /// leaves out is unchanged.
+    pub(crate) fn merge(&mut self, update: Self) {
+        self.display_name = update.display_name.or(self.display_name.take());
+        self.parent_folder_id = update.parent_folder_id.or(self.parent_folder_id.take());
+        self.total_item_count = update.total_item_count.or(self.total_item_count);
+        self.unread_item_count = update.unread_item_count.or(self.unread_item_count);
+        self.is_hidden = update.is_hidden.or(self.is_hidden);
+    }
 }
 
 /// What Graph answers to a creation or a move: the new thing's id.
@@ -95,6 +113,7 @@ pub(crate) struct WireMessage {
     #[serde(default, deserialize_with = "or_default")]
     categories: Vec<String>,
     parent_folder_id: Option<String>,
+    inference_classification: Option<String>,
     #[serde(default, deserialize_with = "or_default")]
     single_value_extended_properties: Vec<ExtendedProperty>,
 }
@@ -204,6 +223,11 @@ impl WireMessage {
             flags,
             keywords: self.categories,
             has_attachments: self.has_attachments.unwrap_or(false),
+            focused: match self.inference_classification.as_deref() {
+                Some("focused") => Some(true),
+                Some("other") => Some(false),
+                _ => None,
+            },
             preview: self.body_preview.filter(|text| !text.is_empty()),
             id: self.id,
         }
@@ -344,5 +368,46 @@ mod tests {
         assert!(page.value[0].is_removed());
         assert!(page.next.is_none());
         assert!(page.delta.is_some());
+    }
+
+    #[test]
+    fn the_inference_classification_is_the_focused_flag() {
+        let focused = |value: serde_json::Value| {
+            let mut body = json!({"id": "m"});
+            if !value.is_null() {
+                body["inferenceClassification"] = value;
+            }
+            let message: WireMessage = serde_json::from_value(body).unwrap();
+            message.into_item("inbox-id").focused
+        };
+        assert_eq!(focused(json!("focused")), Some(true));
+        assert_eq!(focused(json!("other")), Some(false));
+        // A mailbox without the feature, or a value this client does not
+        // know, says nothing either way.
+        assert_eq!(focused(json!(null)), None);
+        assert_eq!(focused(json!("somethingNew")), None);
+        assert!(MESSAGE_SELECT.contains("inferenceClassification"));
+    }
+
+    #[test]
+    fn a_folder_update_changes_only_what_it_names() {
+        let folder =
+            |body: serde_json::Value| -> WireFolder { serde_json::from_value(body).unwrap() };
+        let mut kept = folder(json!({
+            "id": "f", "displayName": "Work", "parentFolderId": "root",
+            "totalItemCount": 5, "unreadItemCount": 2, "isHidden": false
+        }));
+        kept.merge(folder(
+            json!({"id": "f", "unreadItemCount": 0, "displayName": "Jobs"}),
+        ));
+        assert_eq!(kept.display_name.as_deref(), Some("Jobs"));
+        assert_eq!(kept.parent_folder_id.as_deref(), Some("root"));
+        assert_eq!(
+            (kept.total_item_count, kept.unread_item_count),
+            (Some(5), Some(0))
+        );
+        assert_eq!(kept.is_hidden, Some(false));
+        assert!(!kept.is_removed());
+        assert!(folder(json!({"id": "f", "@removed": {"reason": "deleted"}})).is_removed());
     }
 }

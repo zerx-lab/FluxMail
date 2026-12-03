@@ -150,6 +150,7 @@ impl EmailDoc {
             keywords,
             has_attachments: self.has_attachment,
             preview: self.preview.filter(|preview| !preview.is_empty()),
+            focused: None,
         }
     }
 }
@@ -183,6 +184,7 @@ impl MailboxDoc {
             total: u32::try_from(self.total_emails).unwrap_or(u32::MAX),
             unread: u32::try_from(self.unread_emails).unwrap_or(u32::MAX),
             subscribed: self.is_subscribed,
+            color: None,
         }
     }
 }

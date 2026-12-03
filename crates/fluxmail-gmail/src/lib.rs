@@ -1,11 +1,13 @@
 //! Gmail REST v1 sessions for the engine's object-store driver.
 
+mod batch;
 mod folders;
 mod http;
 mod message;
 mod sync;
 #[cfg(test)]
 mod tests;
+mod upload;
 mod write;
 
 use fluxmail_engine::{
@@ -56,6 +58,57 @@ impl StoreConnector for GmailConnector {
 
 fn auth_error(message: &str) -> RemoteError {
     RemoteError::new(RemoteErrorKind::Rejected, message)
+}
+
+fn server_identities(http: &Http) -> Result<Vec<fluxmail_engine::ServerIdentity>, RemoteError> {
+    use fluxmail_engine::ServerIdentity;
+    use fluxmail_proto::EmailAddress;
+    use mail_parser::decoders::html::html_to_text;
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SendAs {
+        send_as_email: String,
+        #[serde(default)]
+        display_name: String,
+        reply_to_address: Option<String>,
+        #[serde(default)]
+        signature: String,
+        #[serde(default)]
+        is_default: bool,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Identities {
+        #[serde(default)]
+        send_as: Vec<SendAs>,
+    }
+
+    let response: Identities = http.get("/settings/sendAs")?;
+    response
+        .send_as
+        .into_iter()
+        .map(|alias| {
+            let parse = |address: &str| {
+                EmailAddress::parse(address)
+                    .map_err(|_| http::protocol("Gmail returned an invalid sending address"))
+            };
+            Ok(ServerIdentity {
+                address: parse(&alias.send_as_email)?,
+                remote_id: alias.send_as_email,
+                name: alias.display_name,
+                reply_to: alias
+                    .reply_to_address
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .map(parse)
+                    .transpose()?,
+                signature: html_to_text(&alias.signature),
+                signature_html: Some(alias.signature).filter(|html| !html.trim().is_empty()),
+                is_default: alias.is_default,
+            })
+        })
+        .collect()
 }
 
 struct Session(Http);
@@ -174,13 +227,41 @@ impl StoreSession for Session {
     ) -> Result<String, RemoteError> {
         write::append(&self.0, folder, raw, flags)
     }
+    fn append_replacing(
+        &mut self,
+        folder: &str,
+        raw: &[u8],
+        flags: MessageFlags,
+        replaces: &str,
+    ) -> Result<(String, bool), RemoteError> {
+        write::append_replacing(&self.0, folder, raw, flags, replaces)
+    }
     fn submit(
         &mut self,
         raw: &[u8],
         envelope: &Envelope,
-        sent_folder: Option<&str>,
+        _sent_folder: Option<&str>,
     ) -> Result<(), RemoteError> {
-        write::submit(&self.0, raw, envelope, sent_folder)
+        write::submit(&self.0, raw, envelope, None).map(|_| ())
+    }
+    fn submit_replacing(
+        &mut self,
+        raw: &[u8],
+        envelope: &Envelope,
+        _sent_folder: Option<&str>,
+        replaces: &str,
+    ) -> Result<bool, RemoteError> {
+        write::submit(&self.0, raw, envelope, Some(replaces))
+    }
+    fn set_mailbox_color(
+        &mut self,
+        id: &str,
+        color: Option<&fluxmail_proto::MailboxColor>,
+    ) -> Result<Option<fluxmail_proto::MailboxColor>, fluxmail_engine::Error> {
+        folders::set_color(&self.0, id, color)
+    }
+    fn server_identities(&mut self) -> Result<Vec<fluxmail_engine::ServerIdentity>, RemoteError> {
+        server_identities(&self.0)
     }
     fn search(
         &mut self,

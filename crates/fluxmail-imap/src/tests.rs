@@ -540,6 +540,7 @@ fn status(
         exists,
         unseen,
         highest_mod_seq,
+        size: None,
     }
 }
 
@@ -581,12 +582,25 @@ mod extensions {
                 offered(|f| {
                     f.uid_move = true;
                     f.literal_plus = true;
+                    f.literal_minus = true;
                     f.binary = true;
                     f.namespace = true;
                     f.quota = true;
                     f.notify = true;
                     f.gmail = true;
                     f.list_extended = true;
+                }),
+            ),
+            (
+                "UNSELECT STATUS=SIZE LITERAL- MULTIAPPEND REPLACE PREVIEW APPENDLIMIT=35651584",
+                offered(|f| {
+                    f.unselect = true;
+                    f.status_size = true;
+                    f.literal_minus = true;
+                    f.multiappend = true;
+                    f.replace = true;
+                    f.preview = true;
+                    f.max_upload = Some(35_651_584);
                 }),
             ),
         ];
@@ -632,6 +646,8 @@ mod mailboxes {
             role,
             selectable,
             subscribed: false,
+            shared: false,
+            rights: None,
             status: None,
         }
     }

@@ -1,21 +1,22 @@
 //! A logged-in IMAP connection as the engine's [`MailSession`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
 
 use fluxmail_engine::{
-    BodyPart, FlagState, FlagUpdate, IdleOutcome, Interrupt, MailSession, MailboxStatus, Namespace,
-    Namespaces, PartEncoding, QresyncSelect, QresyncState, RemoteError, RemoteErrorKind,
-    RemoteMailbox, RemoteMessage, SelectedMailbox, SessionFeatures, Uid,
+    AppendMessage, Appended, BodyPart, FlagState, FlagUpdate, IdleOutcome, Interrupt, MailSession,
+    MailboxStatus, Namespace, Namespaces, PartEncoding, QresyncSelect, QresyncState, RemoteError,
+    RemoteErrorKind, RemoteMailbox, RemoteMessage, SelectedMailbox, SessionFeatures, Uid,
 };
-use fluxmail_proto::{MessageFlags, Quota, QuotaResource, SearchCriteria};
+use fluxmail_proto::{MailboxRights, MessageFlags, Quota, QuotaResource, SearchCriteria};
 
 use crate::client::{Answer, Client, IdleStart};
 use crate::command::{self, Command, expand, pairs, top_uids, uid_sets};
 use crate::error::{no_connection, protocol};
 use crate::response::{self, Code, Response, Status};
+use crate::search::Return;
 use crate::transport::Link;
 use crate::{datetime, decode, login, mailbox, message, search, store, utf7};
 
@@ -54,6 +55,14 @@ pub(crate) struct ImapSession {
     /// Mailboxes the server reported changes in that no
     /// [`wait_changes`](MailSession::wait_changes) has returned yet.
     changed: Vec<String>,
+    /// Whether the server states APPENDLIMIT mailbox by mailbox (RFC 7889,
+    /// the capability without a number): `STATUS (APPENDLIMIT)` tells it.
+    append_limit_per_mailbox: bool,
+    /// What `STATUS (APPENDLIMIT)` said of each mailbox asked about.
+    append_limits: HashMap<String, Option<u64>>,
+    /// The prefixes of the other-users and shared namespaces (RFC 2342):
+    /// asked once, when the first listing needs them.
+    foreign: Option<Vec<String>>,
 }
 
 /// What the session knows of its selected mailbox.
@@ -78,6 +87,9 @@ impl ImapSession {
             selected: None,
             notify: false,
             changed: Vec::new(),
+            append_limit_per_mailbox: false,
+            append_limits: HashMap::new(),
+            foreign: None,
         }
     }
 
@@ -89,7 +101,7 @@ impl ImapSession {
         let answer = self.exec(&Command::new("CAPABILITY"))?;
         let capabilities = login::capabilities_in(&answer);
         self.features = capabilities.features();
-        self.client.set_literal_plus(self.features.literal_plus);
+        self.append_limit_per_mailbox = capabilities.has("APPENDLIMIT");
 
         if capabilities.has("COMPRESS=DEFLATE") {
             let answer = self.exchange(&Command::new("COMPRESS DEFLATE"))?;
@@ -111,10 +123,9 @@ impl ImapSession {
         let mut enable = Vec::new();
         if capabilities.has("IMAP4rev2") {
             if capabilities.has("IMAP4rev1") {
-                // RFC 9051 Appendix A requires ENABLE on dual-revision servers.
-                if !self.features.uid_move || !self.features.uidplus {
-                    enable.push("IMAP4rev2");
-                }
+                // With both offered the client chooses (RFC 9051 section
+                // 7.2.1): ENABLE IMAP4rev2 takes the newer protocol.
+                enable.push("IMAP4rev2");
             } else {
                 self.rev2 = true;
             }
@@ -139,12 +150,25 @@ impl ImapSession {
             }
         }
         if self.rev2 {
-            // RFC 9051 folds MOVE, UIDPLUS and LIST-EXTENDED into the base
-            // protocol. In particular, LIST replaces the obsolete LSUB.
+            // RFC 9051 appendix E: what IMAP4rev2 folds into the base
+            // protocol is there without being offered. LIST replaces the
+            // obsolete LSUB, and a server that speaks IMAP4rev2 takes
+            // literals of 4096 bytes without a go-ahead (LITERAL-).
             self.features.uid_move = true;
             self.features.uidplus = true;
             self.features.list_extended = true;
+            self.features.list_status = true;
+            self.features.special_use = true;
+            self.features.namespace = true;
+            self.features.esearch = true;
+            self.features.idle = true;
+            self.features.binary = true;
+            self.features.unselect = true;
+            self.features.literal_minus = true;
+            self.features.status_size = true;
         }
+        self.client
+            .set_literals(self.features.literal_plus, self.features.literal_minus);
         Ok(())
     }
 
@@ -186,17 +210,26 @@ impl ImapSession {
         answer.ok().map_err(|error| self.failed(error))
     }
 
-    /// Sends all `commands` before reading an answer; every one must be
-    /// `OK`.
-    fn exec_all(&mut self, commands: &[Command<'_>]) -> Result<Vec<Answer>, RemoteError> {
+    /// Sends all `commands` before reading an answer, and returns every
+    /// answer whatever its status.
+    fn exec_each(&mut self, commands: &[Command<'_>]) -> Result<Vec<Answer>, RemoteError> {
         self.check_open()?;
         let answers = match self.client.pipeline(commands) {
             Ok(answers) => answers,
             Err(error) => return Err(self.failed(error)),
         };
-        let mut checked = Vec::with_capacity(answers.len());
-        for (answer, command) in answers.into_iter().zip(commands) {
+        for (answer, command) in answers.iter().zip(commands) {
             self.track(&answer.untagged, command);
+        }
+        Ok(answers)
+    }
+
+    /// Sends all `commands` before reading an answer; every one must be
+    /// `OK`.
+    fn exec_all(&mut self, commands: &[Command<'_>]) -> Result<Vec<Answer>, RemoteError> {
+        let answers = self.exec_each(commands)?;
+        let mut checked = Vec::with_capacity(answers.len());
+        for answer in answers {
             checked.push(answer.ok().map_err(|error| self.failed(error))?);
         }
         Ok(checked)
@@ -447,15 +480,7 @@ impl ImapSession {
     ) -> Result<Option<Vec<Option<Vec<u8>>>>, RemoteError> {
         let by_server: Vec<bool> = parts
             .iter()
-            .map(|part| {
-                binary
-                    && matches!(
-                        part.encoding,
-                        PartEncoding::Base64 | PartEncoding::QuotedPrintable
-                    )
-                    && !part.mime_type.starts_with("multipart/")
-                    && part.mime_type != "message/rfc822"
-            })
+            .map(|part| binary && server_decodes(part))
             .collect();
         let items: Vec<String> = parts
             .iter()
@@ -538,14 +563,19 @@ impl MailSession for ImapSession {
     fn list(&mut self) -> Result<Vec<RemoteMailbox>, RemoteError> {
         let list = mailbox::list_command(self.features);
         self.check_open()?;
-        if self.features.list_extended {
+        let mut mailboxes = if self.features.list_extended {
             let answer = self.exec(&list)?;
-            return Ok(mailbox::parse_list(&[&answer], self.utf8_mailboxes()));
+            mailbox::parse_list(&[&answer], self.utf8_mailboxes())
+        } else {
+            // Without LIST-EXTENDED the subscriptions are a second list.
+            let answers = self.exec_all(&[list, mailbox::lsub_command()])?;
+            let answers: Vec<&Answer> = answers.iter().collect();
+            mailbox::parse_list(&answers, self.utf8_mailboxes())
+        };
+        if self.features.namespace {
+            self.mark_shared(&mut mailboxes)?;
         }
-        // Without LIST-EXTENDED the subscriptions are a second list.
-        let answers = self.exec_all(&[list, mailbox::lsub_command()])?;
-        let answers: Vec<&Answer> = answers.iter().collect();
-        Ok(mailbox::parse_list(&answers, self.utf8_mailboxes()))
+        Ok(mailboxes)
     }
 
     fn namespace(&mut self) -> Result<Namespaces, RemoteError> {
@@ -579,7 +609,7 @@ impl MailSession for ImapSession {
     fn status(&mut self, remote: &str) -> Result<MailboxStatus, RemoteError> {
         let command = Command::new("STATUS")
             .mailbox(remote)?
-            .arg(mailbox::status_items(self.features));
+            .arg(&mailbox::status_items(self.features));
         let answer = self.exec(&command)?;
         mailbox::parse_status(&answer)
     }
@@ -716,7 +746,7 @@ impl MailSession for ImapSession {
     }
 
     fn search(&mut self, criteria: &SearchCriteria) -> Result<Vec<Uid>, RemoteError> {
-        let search = search::command(criteria, self.features)?;
+        let search = search::command(criteria, self.features, Return::All)?;
         let answer = self.exec(&search.command)?;
         let found = expand(&Self::ranges_of(&answer));
         let Some(wanted) = search.attachments else {
@@ -742,6 +772,67 @@ impl MailSession for ImapSession {
             .into_iter()
             .filter(|uid| with_attachments.contains(uid) == wanted)
             .collect())
+    }
+
+    fn search_newest(
+        &mut self,
+        criteria: &SearchCriteria,
+        count: u32,
+    ) -> Result<Vec<Uid>, RemoteError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let wanted = usize::try_from(count).unwrap_or(usize::MAX);
+        // A filter the server cannot apply runs on the whole answer:
+        // cutting the hits first would leave it too few.
+        let cuttable = self.features.gmail || criteria.has_attachments.is_none();
+        if cuttable && self.features.partial && self.features.esearch {
+            let search = search::command(criteria, self.features, Return::Newest(count))?;
+            let answer = self.exec(&search.command)?;
+            return Ok(Self::window_of(&answer));
+        }
+        if cuttable && self.features.sort {
+            let search = search::command(criteria, self.features, Return::ByDate)?;
+            let answer = self.exec(&search.command)?;
+            let mut newest = Self::sorted_uids(&answer);
+            newest.truncate(wanted);
+            newest.sort_unstable();
+            return Ok(newest);
+        }
+        let found = self.search(criteria)?;
+        Ok(found
+            .get(found.len().saturating_sub(wanted)..)
+            .unwrap_or_default()
+            .to_vec())
+    }
+
+    fn search_fetch(
+        &mut self,
+        criteria: &SearchCriteria,
+        count: u32,
+    ) -> Result<Option<Vec<RemoteMessage>>, RemoteError> {
+        let chainable = self.features.searchres
+            && self.features.partial
+            && self.features.esearch
+            && (self.features.gmail || criteria.has_attachments.is_none());
+        if !chainable {
+            return Ok(None);
+        }
+        if count == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let search = search::command(criteria, self.features, Return::SaveNewest(count))?;
+        let fetch = Command::new("UID FETCH")
+            .arg("$")
+            .arg(&message::envelope_items(self.features));
+        // The server runs them in order: `$` is the window the search kept.
+        let answers = self.exec_all(&[search.command, fetch])?;
+        let mut messages = answers
+            .last()
+            .map(|answer| message::envelopes(answer, Uid::MIN, self.features.utf8_accept))
+            .unwrap_or_default();
+        messages.sort_unstable_by_key(|message| message.uid);
+        Ok(Some(messages))
     }
 
     fn fetch_raw(&mut self, uid: Uid) -> Result<Option<Vec<u8>>, RemoteError> {
@@ -775,6 +866,56 @@ impl MailSession for ImapSession {
         }
         self.sections(uid, parts, false)?
             .ok_or_else(|| protocol("the server refused a part it was asked for as stored"))
+    }
+
+    fn fetch_section_range(
+        &mut self,
+        uid: Uid,
+        part: &BodyPart,
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<Vec<u8>>, RemoteError> {
+        if length == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let by_server = self.features.binary && server_decodes(part);
+        let identity = matches!(
+            part.encoding,
+            PartEncoding::SevenBit
+                | PartEncoding::EightBit
+                | PartEncoding::Binary
+                | PartEncoding::Other
+        );
+        if by_server || identity {
+            let item = if by_server {
+                "BINARY.PEEK"
+            } else {
+                "BODY.PEEK"
+            };
+            let command = Command::new("UID FETCH")
+                .arg(&uid.to_string())
+                .arg(&format!("({item}[{}]<{offset}.{length}>)", part.section));
+            let answer = self.exchange(&command)?;
+            // A part the server cannot decode (RFC 3516): read it whole below.
+            let unknown = by_server
+                && matches!(
+                    &answer.completion.code,
+                    Some(Code::Other(name)) if name == "UNKNOWN-CTE"
+                );
+            if !unknown {
+                let answer = answer.ok().map_err(|error| self.failed(error))?;
+                return Ok(Self::ranged(&answer, uid, &part.section, by_server));
+            }
+        }
+        // Content in a transfer encoding the server does not undo cannot be
+        // cut where the decoded content is: read the part, decode it, cut.
+        let whole = self
+            .sections(uid, &[part], false)?
+            .ok_or_else(|| protocol("the server refused a part it was asked for as stored"))?
+            .into_iter()
+            .next()
+            .flatten();
+        Ok(whole.map(|data| fluxmail_engine::cut(data, offset, length)))
     }
 
     fn store_flags(&mut self, updates: &[FlagUpdate]) -> Result<Vec<Uid>, RemoteError> {
@@ -862,38 +1003,104 @@ impl MailSession for ImapSession {
         keywords: &[String],
         internal_date: Option<i64>,
     ) -> Result<Option<(u32, Uid)>, RemoteError> {
-        let update = FlagUpdate {
-            seen: flags.seen.then_some(true),
-            flagged: flags.flagged.then_some(true),
-            answered: flags.answered.then_some(true),
-            draft: flags.draft.then_some(true),
-            forwarded: flags.forwarded.then_some(true),
-            add_keywords: keywords.to_vec(),
-            ..FlagUpdate::default()
+        let message = AppendMessage {
+            raw,
+            flags,
+            keywords,
+            internal_date,
         };
-        let planned = store::batches(&[update])?;
-        let names = planned
-            .first()
-            .map(|batch| batch.add.join(" "))
-            .unwrap_or_default();
-
-        let mut command = Command::new("APPEND").mailbox(remote)?;
-        if !names.is_empty() {
-            command = command.arg(&format!("({names})"));
-        }
-        if let Some(date) = internal_date {
-            command = command.arg(&format!("\"{}\"", datetime::format(date)));
-        }
-        command = if self.features.utf8_accept && header_is_utf8(raw) {
-            command.arg("UTF8 (").literal(raw, true).raw(")")
-        } else {
-            command.raw(" ").literal(raw, false)
-        };
+        self.check_append_limit(remote, &[message])?;
+        let command = self.append_command(Command::new("APPEND").mailbox(remote)?, &[message])?;
         let answer = self.exec(&command)?;
-        Ok(match answer.completion.code {
-            Some(Code::AppendUid { uid_validity, uid }) => Some((uid_validity, uid)),
-            _ => None,
+        Ok(Self::appended(&answer, 1).pop().flatten())
+    }
+
+    fn append_limit(&mut self, remote: &str) -> Result<Option<u64>, RemoteError> {
+        if self.features.max_upload.is_some() || !self.append_limit_per_mailbox {
+            return Ok(self.features.max_upload);
+        }
+        if let Some(limit) = self.append_limits.get(remote) {
+            return Ok(*limit);
+        }
+        // A refusal (the mailbox is not there yet) is not the limit's
+        // answer: the `APPEND` itself will say what is wrong.
+        let command = Command::new("STATUS").mailbox(remote)?.arg("(APPENDLIMIT)");
+        let answer = self.exchange(&command)?;
+        if answer.completion.status != Status::Ok {
+            return Ok(None);
+        }
+        let limit = answer
+            .untagged
+            .iter()
+            .find_map(|line| match response::parse(line) {
+                Some(Response::Status(data)) => data.get("APPENDLIMIT"),
+                _ => None,
+            });
+        self.append_limits.insert(remote.to_owned(), limit);
+        Ok(limit)
+    }
+
+    fn append_many(
+        &mut self,
+        remote: &str,
+        messages: &[AppendMessage<'_>],
+    ) -> Result<Appended, RemoteError> {
+        if self.features.multiappend && messages.len() > 1 {
+            // One command: the server stores all of them or none.
+            return Ok(match self.append_together(remote, messages) {
+                Ok(answer) => Appended {
+                    stored: Self::appended(&answer, messages.len()),
+                    failure: None,
+                },
+                Err(failure) => Appended {
+                    stored: Vec::new(),
+                    failure: Some(failure),
+                },
+            });
+        }
+        let mut stored = Vec::with_capacity(messages.len());
+        for message in messages {
+            match self.append(
+                remote,
+                message.raw,
+                message.flags,
+                message.keywords,
+                message.internal_date,
+            ) {
+                Ok(uid) => stored.push(uid),
+                Err(failure) => {
+                    return Ok(Appended {
+                        stored,
+                        failure: Some(failure),
+                    });
+                }
+            }
+        }
+        Ok(Appended {
+            stored,
+            failure: None,
         })
+    }
+
+    fn replace(
+        &mut self,
+        uid: Uid,
+        remote: &str,
+        message: &AppendMessage<'_>,
+    ) -> Result<Option<(u32, Uid)>, RemoteError> {
+        if !self.features.replace {
+            return Err(RemoteError::new(
+                RemoteErrorKind::Unsupported,
+                "the server does not offer REPLACE",
+            ));
+        }
+        self.check_append_limit(remote, &[*message])?;
+        let command = Command::new("UID REPLACE")
+            .arg(&uid.to_string())
+            .mailbox(remote)?;
+        let command = self.append_command(command, &[*message])?;
+        let answer = self.exec(&command)?;
+        Ok(Self::appended(&answer, 1).pop().flatten())
     }
 
     fn create(&mut self, name: &str) -> Result<String, RemoteError> {
@@ -904,26 +1111,14 @@ impl MailSession for ImapSession {
 
     fn rename(&mut self, remote: &str, name: &str) -> Result<String, RemoteError> {
         let renamed = self.server_name(name);
+        self.leave_selection(remote)?;
         self.exec(&Command::new("RENAME").mailbox(remote)?.mailbox(&renamed)?)?;
-        if self
-            .selected
-            .as_ref()
-            .is_some_and(|selected| selected.remote == remote)
-        {
-            self.selected = None;
-        }
         Ok(renamed)
     }
 
     fn delete(&mut self, remote: &str) -> Result<(), RemoteError> {
+        self.leave_selection(remote)?;
         self.exec(&Command::new("DELETE").mailbox(remote)?)?;
-        if self
-            .selected
-            .as_ref()
-            .is_some_and(|selected| selected.remote == remote)
-        {
-            self.selected = None;
-        }
         Ok(())
     }
 
@@ -942,27 +1137,22 @@ impl MailSession for ImapSession {
             return Err(protocol("the server does not offer QUOTA"));
         }
         let answer = self.exec(&Command::new("GETQUOTAROOT").mailbox(remote)?)?;
-        let mut quotas = Vec::new();
-        for line in &answer.untagged {
-            let Some(Response::Quota { root, resources }) = response::parse(line) else {
-                continue;
-            };
-            for (name, used, limit) in resources {
-                // STORAGE is counted in units of 1024 octets (RFC 9208).
-                let (resource, unit) = match name.as_str() {
-                    "STORAGE" => (QuotaResource::Storage, 1024),
-                    "MESSAGE" => (QuotaResource::Messages, 1),
-                    _ => continue,
-                };
-                quotas.push(Quota {
-                    root: root.clone(),
-                    resource,
-                    used: used.saturating_mul(unit),
-                    limit: limit.saturating_mul(unit),
-                });
+        let mut found = QuotaAnswers::default();
+        found.add(&answer);
+        // A server may name a root of the mailbox without reporting it.
+        for root in found.unreported() {
+            if let Some(answer) = self.quota_of_root(&root)? {
+                found.add(&answer);
             }
         }
-        Ok(quotas)
+        // The account's own quota is the root with the empty name, which
+        // the roots of a mailbox do not always include.
+        if !found.reported.iter().any(String::is_empty)
+            && let Some(answer) = self.quota_of_root("")?
+        {
+            found.add(&answer);
+        }
+        Ok(found.quotas)
     }
 
     fn notify(&mut self, selected: Option<&str>, others: &[String]) -> Result<(), RemoteError> {
@@ -1109,6 +1299,125 @@ impl MailSession for ImapSession {
 }
 
 impl ImapSession {
+    /// Leaves the selected mailbox when it is `remote`, without expunging
+    /// anything: with UNSELECT (RFC 3691) the server lets go of it, which a
+    /// mailbox about to be renamed or deleted needs. A server without the
+    /// extension keeps it selected until the next `SELECT`; the session
+    /// forgets it in both cases.
+    fn leave_selection(&mut self, remote: &str) -> Result<(), RemoteError> {
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|selected| selected.remote == remote)
+        {
+            if self.features.unselect {
+                self.exec(&Command::new("UNSELECT"))?;
+            }
+            self.selected = None;
+        }
+        Ok(())
+    }
+
+    /// Refuses, before sending anything, a message over the limit the
+    /// server states for mailbox `remote` (APPENDLIMIT, RFC 7889).
+    fn check_append_limit(
+        &mut self,
+        remote: &str,
+        messages: &[AppendMessage<'_>],
+    ) -> Result<(), RemoteError> {
+        let Some(limit) = self.append_limit(remote)? else {
+            return Ok(());
+        };
+        let too_big = messages
+            .iter()
+            .map(|message| u64::try_from(message.raw.len()).unwrap_or(u64::MAX))
+            .find(|size| *size > limit);
+        match too_big {
+            Some(size) => Err(protocol(format!(
+                "the message is {size} bytes, more than the {limit} bytes the server takes"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// `command` followed by each of `messages` as `APPEND` data: flags,
+    /// date and the literal (RFC 3501; several messages in one command are
+    /// MULTIAPPEND, RFC 3502).
+    fn append_command<'c>(
+        &self,
+        mut command: Command<'c>,
+        messages: &[AppendMessage<'c>],
+    ) -> Result<Command<'c>, RemoteError> {
+        for message in messages {
+            let flags = message.flags;
+            let update = FlagUpdate {
+                seen: flags.seen.then_some(true),
+                flagged: flags.flagged.then_some(true),
+                answered: flags.answered.then_some(true),
+                draft: flags.draft.then_some(true),
+                forwarded: flags.forwarded.then_some(true),
+                add_keywords: message.keywords.to_vec(),
+                ..FlagUpdate::default()
+            };
+            let planned = store::batches(&[update])?;
+            let names = planned
+                .first()
+                .map(|batch| batch.add.join(" "))
+                .unwrap_or_default();
+            if !names.is_empty() {
+                command = command.arg(&format!("({names})"));
+            }
+            if let Some(date) = message.internal_date {
+                command = command.arg(&format!("\"{}\"", datetime::format(date)));
+            }
+            command = if self.features.utf8_accept && header_is_utf8(message.raw) {
+                command.arg("UTF8 (").literal(message.raw, true).raw(")")
+            } else {
+                command.raw(" ").literal(message.raw, false)
+            };
+        }
+        Ok(command)
+    }
+
+    /// Sends `messages` in one `APPEND` (MULTIAPPEND).
+    fn append_together(
+        &mut self,
+        remote: &str,
+        messages: &[AppendMessage<'_>],
+    ) -> Result<Answer, RemoteError> {
+        self.check_append_limit(remote, messages)?;
+        let command = self.append_command(Command::new("APPEND").mailbox(remote)?, messages)?;
+        self.exec(&command)
+    }
+
+    /// For each of `count` messages an `APPEND` stored, its `(UIDVALIDITY,
+    /// uid)` when the answer's `APPENDUID` names one uid for each.
+    fn appended(answer: &Answer, count: usize) -> Vec<Option<(u32, Uid)>> {
+        let Some(Code::AppendUid { uid_validity, uids }) = &answer.completion.code else {
+            return vec![None; count];
+        };
+        // A set can name far more uids than there were messages.
+        let named: Vec<Uid> = uids
+            .iter()
+            .flat_map(|range| range.clone())
+            .take(count.saturating_add(1))
+            .collect();
+        if named.len() != count {
+            return vec![None; count];
+        }
+        named
+            .into_iter()
+            .map(|uid| Some((*uid_validity, uid)))
+            .collect()
+    }
+
+    /// The answer to `GETQUOTA root`; `None` when the server refuses it
+    /// (the root is not there, or not the account's to ask about).
+    fn quota_of_root(&mut self, root: &str) -> Result<Option<Answer>, RemoteError> {
+        let answer = self.exchange(&Command::new("GETQUOTA").mailbox(root)?)?;
+        Ok((answer.completion.status == Status::Ok).then_some(answer))
+    }
+
     /// Reads what the server pushes until something worth reporting came
     /// in, the wait ran out, or the connection ended. Reports everything
     /// that is already read, so a burst is one answer.
@@ -1162,5 +1471,196 @@ impl ImapSession {
             }
             _ => Ok(()),
         }
+    }
+
+    /// The uids of the window an `ESEARCH ... PARTIAL` answer holds,
+    /// ascending.
+    fn window_of(answer: &Answer) -> Vec<Uid> {
+        let mut uids = Vec::new();
+        for line in &answer.untagged {
+            if let Some(Response::Esearch(data)) = response::parse(line)
+                && let Some(window) = data.partial
+            {
+                uids.extend(expand(&window));
+            }
+        }
+        uids.sort_unstable();
+        uids.dedup();
+        uids
+    }
+
+    /// The numbers of a `SORT` answer, in the order the server sorted them.
+    fn sorted_uids(answer: &Answer) -> Vec<Uid> {
+        answer
+            .untagged
+            .iter()
+            .filter_map(|line| match response::parse(line) {
+                Some(Response::Sort(numbers)) => Some(numbers),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// The bytes a ranged `FETCH` of `section` returned for `uid`: empty
+    /// when the range lies past the end of the part, `None` when the server
+    /// has no such message.
+    fn ranged(answer: &Answer, uid: Uid, section: &str, binary: bool) -> Option<Vec<u8>> {
+        let section = section.to_ascii_uppercase();
+        answer.untagged.iter().find_map(|line| {
+            let Some(Response::Fetch(fetch)) = response::parse(line) else {
+                return None;
+            };
+            if fetch.uid != Some(uid) {
+                return None;
+            }
+            let found = if binary { &fetch.binary } else { &fetch.body };
+            Some(
+                found
+                    .iter()
+                    .find(|(have, _)| *have == section)
+                    .and_then(|(_, data)| data.as_deref())
+                    .map(<[u8]>::to_vec)
+                    .unwrap_or_default(),
+            )
+        })
+    }
+
+    /// Marks the mailboxes that lie in another user's or a shared
+    /// namespace (RFC 2342), and with ACL asks what the account may do in
+    /// each of them (`MYRIGHTS`, RFC 4314). A mailbox whose rights the
+    /// server will not tell keeps `None`: the server decides, as before.
+    fn mark_shared(&mut self, mailboxes: &mut [RemoteMailbox]) -> Result<(), RemoteError> {
+        if self.foreign.is_none() {
+            let namespaces = self.namespace()?;
+            self.foreign = Some(
+                namespaces
+                    .other_users
+                    .into_iter()
+                    .chain(namespaces.shared)
+                    .map(|namespace| namespace.prefix)
+                    .filter(|prefix| !prefix.is_empty())
+                    .collect(),
+            );
+        }
+        let prefixes = self.foreign.clone().unwrap_or_default();
+        for mailbox in mailboxes.iter_mut() {
+            mailbox.shared = prefixes
+                .iter()
+                .any(|prefix| within(&mailbox.remote, prefix));
+        }
+        if !self.features.acl {
+            return Ok(());
+        }
+        let mut asked = Vec::new();
+        for mailbox in mailboxes
+            .iter_mut()
+            .filter(|mailbox| mailbox.shared && mailbox.selectable)
+        {
+            // A name no quoted string can hold cannot be asked about.
+            if let Ok(command) = Command::new("MYRIGHTS").mailbox(&mailbox.remote) {
+                asked.push((mailbox, command));
+            }
+        }
+        let commands: Vec<Command<'_>> = asked.iter().map(|(_, command)| command.clone()).collect();
+        let answers = self.exec_each(&commands)?;
+        for ((mailbox, _), answer) in asked.into_iter().zip(answers) {
+            if answer.completion.status != Status::Ok {
+                continue;
+            }
+            mailbox.rights = answer
+                .untagged
+                .iter()
+                .find_map(|line| match response::parse(line) {
+                    Some(Response::MyRights(rights)) => Some(MailboxRights::from_letters(&rights)),
+                    _ => None,
+                });
+        }
+        Ok(())
+    }
+}
+
+/// Whether the server decodes this part's transfer encoding when asked for
+/// it as `BINARY` (RFC 3516): base64 and quoted-printable leaves. A
+/// multipart or an embedded message has no content of its own to decode.
+fn server_decodes(part: &BodyPart) -> bool {
+    matches!(
+        part.encoding,
+        PartEncoding::Base64 | PartEncoding::QuotedPrintable
+    ) && !part.mime_type.starts_with("multipart/")
+        && part.mime_type != "message/rfc822"
+}
+
+/// Whether the mailbox named `remote` lies in the namespace `prefix`
+/// (`Other Users/`): under it, or the folder that holds the namespace.
+fn within(remote: &str, prefix: &str) -> bool {
+    remote.starts_with(prefix)
+        || prefix
+            .strip_prefix(remote)
+            .is_some_and(|rest| rest.chars().count() == 1)
+}
+
+/// The quotas that the answers to `GETQUOTAROOT` and `GETQUOTA` carry.
+#[derive(Default)]
+struct QuotaAnswers {
+    quotas: Vec<Quota>,
+    /// The roots a `QUOTA` answer reported.
+    reported: Vec<String>,
+    /// The roots a `QUOTAROOT` answer named.
+    named: Vec<String>,
+}
+
+impl QuotaAnswers {
+    fn add(&mut self, answer: &Answer) {
+        for line in &answer.untagged {
+            match response::parse(line) {
+                Some(Response::QuotaRoot(roots)) => {
+                    for root in roots {
+                        if !self.named.contains(&root) {
+                            self.named.push(root);
+                        }
+                    }
+                }
+                Some(Response::Quota { root, resources }) => {
+                    for (name, used, limit) in resources {
+                        let Some((resource, unit)) = quota_resource(&name) else {
+                            continue;
+                        };
+                        self.quotas.push(Quota {
+                            root: root.clone(),
+                            resource,
+                            used: used.saturating_mul(unit),
+                            limit: limit.saturating_mul(unit),
+                        });
+                    }
+                    if !self.reported.contains(&root) {
+                        self.reported.push(root);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The roots named and not yet reported.
+    fn unreported(&self) -> Vec<String> {
+        self.named
+            .iter()
+            .filter(|root| !self.reported.contains(root))
+            .cloned()
+            .collect()
+    }
+}
+
+/// The resource a `QUOTA` answer names and the number of bytes or items its
+/// numbers count (RFC 9208 section 5: storage is counted in units of 1024
+/// octets).
+fn quota_resource(name: &str) -> Option<(QuotaResource, u64)> {
+    match name {
+        "STORAGE" => Some((QuotaResource::Storage, 1024)),
+        "MESSAGE" => Some((QuotaResource::Messages, 1)),
+        "MAILBOX" => Some((QuotaResource::Mailboxes, 1)),
+        "ANNOTATION-STORAGE" => Some((QuotaResource::AnnotationStorage, 1024)),
+        _ => None,
     }
 }

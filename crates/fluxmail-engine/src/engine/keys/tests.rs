@@ -263,7 +263,11 @@ fn encrypted_body_attachment_and_source_use_the_account_key() {
     assert_eq!(body.text.as_deref().map(str::trim), Some("clear text"));
     let part = body.attachments.first().unwrap().part.clone();
     let Response::Attachment(bytes) = engine
-        .query(Query::Attachment { message: id, part })
+        .query(Query::Attachment {
+            message: id,
+            part,
+            range: None,
+        })
         .unwrap()
     else {
         panic!("wrong response")

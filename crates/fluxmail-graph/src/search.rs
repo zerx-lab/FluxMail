@@ -233,6 +233,7 @@ mod tests {
             keywords: vec!["Red".into()],
             has_attachments: false,
             preview: None,
+            focused: None,
         };
         let want = SearchCriteria {
             unread: Some(true),

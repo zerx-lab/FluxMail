@@ -1,13 +1,13 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::ops::RangeInclusive;
 
 use fluxmail_proto::{
     Account, AccountId, CertificatePin, ComposeId, Correspondent, CryptoScheme, DkimAlgorithm,
     Identity, IdentityFields, IdentityId, KeyId, KeyInfo, KeyOrigin, Mailbox, MailboxId,
-    MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount, OutboxId,
-    OutboxItem, OutboxKind, OutboxState, PartId, Proxy, SearchCriteria, SearchScope, SendUndo,
-    ServerSettings, ThreadId, ThreadSummary,
+    MailboxRights, MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount,
+    OutboxId, OutboxItem, OutboxKind, OutboxState, PartId, Proxy, SearchCriteria, SearchScope,
+    SendUndo, ServerSettings, ThreadId, ThreadSummary,
 };
 use serde::{Deserialize, Serialize};
 
@@ -160,6 +160,13 @@ pub trait Storage: Send {
         unread: u32,
     ) -> Result<bool, StorageError>;
 
+    /// Updates the stored color, returning whether it changed.
+    fn set_mailbox_color(
+        &mut self,
+        id: MailboxId,
+        color: Option<fluxmail_proto::MailboxColor>,
+    ) -> Result<bool, StorageError>;
+
     /// Records what the server last reported of the mailbox, with its
     /// counts (`total` = `exists`, `unread` = `unseen`); `Ok(false)` when
     /// status and counts are the stored ones or the mailbox is gone.
@@ -200,6 +207,17 @@ pub trait Storage: Send {
         has_older: bool,
     ) -> Result<bool, StorageError>;
 
+    /// Records which of the account's server mailboxes are other users'
+    /// or shared ones, and what the account may do in them (see
+    /// [`MailboxAccess`]); a mailbox the list does not name is recorded as
+    /// the account's own, without rights known. `Ok(false)` when every
+    /// mailbox already has what the list says.
+    fn set_mailbox_access(
+        &mut self,
+        account: AccountId,
+        access: &[MailboxAccess],
+    ) -> Result<bool, StorageError>;
+
     // Messages
 
     /// Up to `limit` messages of `scope`, newest first: by `date`
@@ -233,6 +251,15 @@ pub trait Storage: Send {
         remote_ids: &[String],
     ) -> Result<Vec<MessageRef>, StorageError>;
 
+    /// The account's settled messages that have one of `email_ids` as their
+    /// object id (see [`NewMessage::email_id`]), in whatever mailbox they
+    /// lie, in no particular order. Pending messages are left out.
+    fn refs_by_email_id(
+        &self,
+        account: AccountId,
+        email_ids: &[String],
+    ) -> Result<Vec<ObjectRef>, StorageError>;
+
     /// The lowest uid the mailbox holds, pending messages aside: where an
     /// IMAP fetch of older messages goes on.
     fn lowest_uid(&self, mailbox: MailboxId) -> Result<Option<Uid>, StorageError>;
@@ -247,8 +274,9 @@ pub trait Storage: Send {
     ///
     /// A message with `raw` keeps it as its body. A message without
     /// `remote_id` in a server mailbox whose uid the mailbox holds already is
-    /// skipped, and so is one whose `remote_id` it holds. Each message joins
-    /// the thread of the account's messages it is linked to, see
+    /// skipped, and so is one whose `remote_id` it holds. A
+    /// [pending](NewMessage::pending) message is never skipped. Each message
+    /// joins the thread of the account's messages it is linked to, see
     /// [`ThreadLinks`], and a message that links two threads merges them.
     /// The mailbox's search entries are updated alike.
     fn insert_messages(
@@ -273,6 +301,33 @@ pub trait Storage: Send {
         &mut self,
         changes: &[(MessageId, Vec<String>)],
         dirty: bool,
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// Snoozes the messages until `until` (seconds since the Unix epoch), or
+    /// ends their snooze with `None`. A snoozed message stays in storage but
+    /// no [`messages`](Self::messages) or [`threads`](Self::threads) list
+    /// shows it; it is dropped with the message and never reaches a server.
+    /// Returns the messages that exist as stored, in the order given; ids
+    /// that do not exist are skipped.
+    fn set_snoozed(
+        &mut self,
+        ids: &[MessageId],
+        until: Option<i64>,
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// The messages whose snooze ends at `now` or before, by the time it
+    /// ends, then by id.
+    fn snoozed_until(&self, now: i64) -> Result<Vec<MessageId>, StorageError>;
+
+    /// When the first snooze ends; `None` when no message is snoozed.
+    fn next_snooze(&self) -> Result<Option<i64>, StorageError>;
+
+    /// Sets each message's Focused Inbox classification and returns the
+    /// messages that exist as stored, in the order given. The classification
+    /// is the server's: nothing is marked dirty.
+    fn set_focused(
+        &mut self,
+        changes: &[(MessageId, Option<bool>)],
     ) -> Result<Vec<MessageSummary>, StorageError>;
 
     /// Records that the server has what `sent` carried: clears the dirty
@@ -457,12 +512,18 @@ pub trait Storage: Send {
     // POP3
 
     /// The UIDLs the account has downloaded so far, whether the messages
-    /// are still stored or not.
-    fn downloaded_uidls(&self, account: AccountId) -> Result<HashSet<String>, StorageError>;
+    /// are still stored or not, each with the time it was first downloaded
+    /// (seconds since the Unix epoch).
+    fn downloaded_uidls(&self, account: AccountId) -> Result<HashMap<String, i64>, StorageError>;
 
-    /// Records that these UIDLs were downloaded.
-    fn mark_downloaded(&mut self, account: AccountId, uidls: &[String])
-    -> Result<(), StorageError>;
+    /// Records that these UIDLs were downloaded at `at` (seconds since the
+    /// Unix epoch). A UIDL recorded before keeps its first time.
+    fn mark_downloaded(
+        &mut self,
+        account: AccountId,
+        uidls: &[String],
+        at: i64,
+    ) -> Result<(), StorageError>;
 
     /// Forgets UIDLs the server no longer lists.
     fn forget_downloaded(
@@ -470,6 +531,10 @@ pub trait Storage: Send {
         account: AccountId,
         uidls: &[String],
     ) -> Result<(), StorageError>;
+
+    /// The remote ids of the account's messages that have one and are not in
+    /// a mailbox with the trash role: what POP3 still counts as kept here.
+    fn remote_ids_outside_trash(&self, account: AccountId) -> Result<Vec<String>, StorageError>;
 
     // Pending operations
 
@@ -507,6 +572,10 @@ pub trait Storage: Send {
     /// The identities of `account`, or of every account when `None`: by
     /// account id, then in the order added.
     fn identities(&self, account: Option<AccountId>) -> Result<Vec<Identity>, StorageError>;
+
+    /// Associates a local identity with its source on the mail server.
+    fn bind_server_identity(&mut self, id: IdentityId, remote_id: &str)
+    -> Result<(), StorageError>;
 
     /// The identity with `id`, if any.
     fn identity(&self, id: IdentityId) -> Result<Option<Identity>, StorageError>;
@@ -705,6 +774,16 @@ pub struct MailboxUpdate {
     pub parent_remote: Option<Option<String>>,
 }
 
+/// Whether a server mailbox belongs to another user, and what the account
+/// may do in it (IMAP's namespaces and ACL, RFC 2342 and RFC 4314).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailboxAccess {
+    /// The mailbox's server name, as in [`MailboxRecord::remote`].
+    pub remote: String,
+    pub shared: bool,
+    pub rights: Option<MailboxRights>,
+}
+
 /// What [`Storage::replace_mailboxes`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailboxesReplaced {
@@ -775,13 +854,22 @@ pub struct NewMessage {
     /// Keywords other than the system flags; stored sorted, without
     /// duplicates.
     pub keywords: Vec<String>,
+    /// The message's object id (IMAP `EMAILID`, RFC 8474): the same one
+    /// wherever the server keeps the message, a move included.
+    pub email_id: Option<String>,
     pub size: u32,
     pub has_attachments: bool,
     pub links: ThreadLinks,
     /// The start of the body's text, when it is at hand.
     pub preview: Option<String>,
+    /// Outlook's Focused Inbox classification, when the server has one.
+    pub focused: Option<bool>,
     /// The whole message, when it is at hand (a message made here).
     pub raw: Option<Vec<u8>>,
+    /// The message waits for its server to store it (an import): it takes a
+    /// placeholder uid and no `remote_id`, like a copy made with `pending`,
+    /// and waits for [`relocate_messages`](Storage::relocate_messages).
+    pub pending: bool,
 }
 
 /// What [`Storage::insert_messages`] did.
@@ -802,8 +890,21 @@ pub struct MessageRef {
     pub remote_id: Option<String>,
     pub flags: MessageFlags,
     pub keywords: Vec<String>,
+    /// Outlook's Focused Inbox classification as stored.
+    pub focused: Option<bool>,
+    /// The message's object id, see [`NewMessage::email_id`].
+    pub email_id: Option<String>,
     /// The flags or keywords changed here and have yet to reach the server.
     pub dirty: bool,
+}
+
+/// A stored message found by its object id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectRef {
+    pub id: MessageId,
+    pub mailbox: MailboxId,
+    /// The object id the message was asked for by.
+    pub email_id: String,
 }
 
 /// A message whose flags or keywords have to reach the server.
@@ -987,6 +1088,8 @@ pub enum OutboxPhase {
         /// Whether the user has requested cancellation.
         cancel: bool,
     },
+    /// The transport accepted the request and removed the replaced draft.
+    FiledReplacing(Option<OutboxCopy>),
 }
 
 impl OutboxPhase {

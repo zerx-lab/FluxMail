@@ -34,6 +34,10 @@ pub struct Model {
     /// HIGHESTMODSEQ. SeaORM's rusqlite driver cannot read a `u64`; the value
     /// is below 2^63 (RFC 7162), which `convert::mod_seq_to_db` checks.
     pub status_mod_seq: Option<i64>,
+    /// `SIZE` (RFC 8438): the bytes of the mailbox's messages when the
+    /// status was last reported; `NULL` when the server does not tell. Stored
+    /// like `status_mod_seq`, checked by `convert::mod_seq_to_db`.
+    pub status_size: Option<i64>,
     /// The person subscribes to it. Folders of protocols without
     /// subscriptions are all subscribed.
     #[sea_orm(column_type = "Integer", default_value = 1)]
@@ -47,12 +51,21 @@ pub struct Model {
     /// The parent's `remote`, for servers that organize folders by id.
     #[sea_orm(column_type = "Text")]
     pub parent_remote: Option<String>,
+    #[sea_orm(column_type = "Text")]
+    pub color: Option<String>,
     /// Where the mailbox's delta sync stands (JMAP, Graph).
     #[sea_orm(column_type = "Text")]
     pub sync_state: Option<String>,
     /// The server holds messages older than the oldest stored one.
     #[sea_orm(column_type = "Integer", default_value = 0)]
     pub has_older: bool,
+    /// It lies in another user's or a shared namespace (IMAP, RFC 2342).
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub shared: bool,
+    /// JSON of what the account may do in it (`MailboxRights`, from IMAP's
+    /// `MYRIGHTS`); `NULL` when the server did not say.
+    #[sea_orm(column_type = "Text")]
+    pub rights: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

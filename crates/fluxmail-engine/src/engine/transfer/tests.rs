@@ -1,0 +1,167 @@
+use fluxmail_proto::MessageFlags;
+
+use super::mbox;
+use crate::Error;
+
+const MONDAY: i64 = 1_764_547_200;
+
+/// What a message of no flags gets in front of its headers, once read back.
+const UNFLAGGED: &[u8] = b"Status: O\r\nX-Mozilla-Status: 0000\r\n";
+
+fn exported_with(sender: Option<&str>, flags: MessageFlags, raw: &[u8]) -> Vec<u8> {
+    let mut file = Vec::new();
+    mbox::write(&mut file, sender, MONDAY, flags, raw);
+    file
+}
+
+fn exported(sender: Option<&str>, raw: &[u8]) -> Vec<u8> {
+    exported_with(sender, MessageFlags::default(), raw)
+}
+
+#[test]
+fn a_message_starts_with_its_sender_and_date_and_says_its_flags() {
+    let file = exported(Some("ada@example.org"), b"Subject: Hi\r\n\r\nHello\r\n");
+    assert_eq!(
+        String::from_utf8(file).unwrap(),
+        "From ada@example.org Mon Dec  1 00:00:00 2025\nStatus: O\nX-Mozilla-Status: 0000\nSubject: Hi\n\nHello\n\n"
+    );
+    let file = exported(None, b"Subject: Hi\r\n\r\nHello");
+    assert!(
+        file.starts_with(b"From MAILER-DAEMON Mon Dec  1 00:00:00 2025\n"),
+        "{}",
+        String::from_utf8_lossy(&file)
+    );
+    assert!(file.ends_with(b"Hello\n\n"));
+    let everything = MessageFlags {
+        seen: true,
+        flagged: true,
+        answered: true,
+        draft: true,
+        forwarded: true,
+    };
+    let file = exported_with(None, everything, b"Subject: Hi\r\n\r\nHello");
+    let text = String::from_utf8(file).unwrap();
+    assert!(
+        text.contains("\nStatus: RO\nX-Status: AFT\nX-Mozilla-Status: 1007\nSubject: Hi\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn every_combination_of_flags_survives_writing_and_reading() {
+    for bits in 0_u8..32 {
+        let flags = MessageFlags {
+            seen: bits & 1 != 0,
+            flagged: bits & 2 != 0,
+            answered: bits & 4 != 0,
+            draft: bits & 8 != 0,
+            forwarded: bits & 16 != 0,
+        };
+        let file = exported_with(
+            Some("a@example.org"),
+            flags,
+            b"Subject: Hi\r\n\r\nHello\r\n",
+        );
+        let read = mbox::read(&file).unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].flags, flags, "{bits:05b}");
+    }
+}
+
+#[test]
+fn status_headers_the_message_carries_give_way_to_the_current_flags() {
+    let raw = b"Status: RO\r\nSubject: folded\r\n title\r\nX-Status: FD\r\n continued\r\nx-mozilla-status : 0001\r\nTo: b@example.org\r\n\r\nStatus: RO\r\nX-Status: F\r\n";
+    let answered = MessageFlags {
+        answered: true,
+        ..MessageFlags::default()
+    };
+    let text = String::from_utf8(exported_with(None, answered, raw)).unwrap();
+    assert!(
+        text.ends_with(
+            "\nStatus: O\nX-Status: A\nX-Mozilla-Status: 0002\nSubject: folded\n title\nTo: b@example.org\n\nStatus: RO\nX-Status: F\n\n"
+        ),
+        "{text}"
+    );
+    let read = mbox::read(text.as_bytes()).unwrap();
+    assert_eq!(read[0].flags, answered);
+}
+
+#[test]
+fn from_lines_are_quoted_one_level_deeper_and_read_back_exactly() {
+    let first = b"Subject: One\r\n\r\nFrom the start\r\n>From quoted\r\n>>From twice\r\nFromage\r\n\r\nAfter a blank line\r\nFrom: header-like\r\n";
+    let second = b"Subject: Two\r\n\r\nFrom Ada Mon Dec  1 00:00:00 2025\r\n\r\n";
+    let mut file = exported(Some("a@example.org"), first);
+    file.extend(exported(Some("b@example.org"), second));
+    let text = String::from_utf8(file.clone()).unwrap();
+    assert!(text.contains("\n>From the start\n"), "{text}");
+    assert!(text.contains("\n>>From quoted\n"), "{text}");
+    assert!(text.contains("\n>>>From twice\n"), "{text}");
+    assert!(text.contains("\nFromage\n"), "{text}");
+    assert!(text.contains("\nFrom: header-like\n"), "{text}");
+    assert!(
+        text.contains("\n>From Ada Mon Dec  1 00:00:00 2025\n"),
+        "{text}"
+    );
+    assert_eq!(text.matches("\nFrom ").count() + 1, 2, "{text}");
+
+    let read = mbox::read(&file).unwrap();
+    assert_eq!(read.len(), 2);
+    // What was written is what comes back, behind the status headers.
+    assert_eq!(read[0].raw, [UNFLAGGED, first].concat());
+    assert_eq!(read[1].raw, [UNFLAGGED, second].concat());
+}
+
+#[test]
+fn an_mboxo_file_reads_alike() {
+    // mboxo quotes only the lines that are `From `, and a writer that does
+    // not quote at all leaves a line that is no separator where it is.
+    let file = b"From a@example.org Mon Dec  1 00:00:00 2025\nSubject: One\n\n>From quoted\nFrom the beginning of time\n\nFrom b@example.org Mon Dec  1 00:00:01 2025\nSubject: Two\n\nbody\n";
+    let read = mbox::read(file).unwrap();
+    assert_eq!(read.len(), 2);
+    assert_eq!(
+        read[0].raw,
+        b"Subject: One\r\n\r\nFrom quoted\r\nFrom the beginning of time\r\n"
+    );
+    assert_eq!(read[1].raw, b"Subject: Two\r\n\r\nbody\r\n");
+}
+
+#[test]
+fn a_file_that_is_not_an_mbox_is_refused() {
+    let error = mbox::read(b"Subject: x\n\nbody\n").map(|_| ()).unwrap_err();
+    assert!(matches!(error, Error::InvalidTransfer(_)), "{error:?}");
+    assert!(mbox::read(b"").unwrap().is_empty());
+    assert!(mbox::read(b"\n\n").unwrap().is_empty());
+}
+
+#[test]
+fn status_headers_give_the_flags_and_deleted_is_dropped() {
+    let read = |headers: &str| {
+        let file = format!(
+            "From a@example.org Mon Dec  1 00:00:00 2025\n{headers}Subject: x\n\nStatus: R\n"
+        );
+        mbox::read(file.as_bytes()).unwrap().remove(0).flags
+    };
+    let flags = read("Status: RO\n");
+    assert!(flags.seen && !flags.answered && !flags.flagged);
+    let flags = read("X-Status: AFDT\n");
+    assert!(!flags.seen && flags.answered && flags.flagged && flags.draft);
+    let flags = read("X-Mozilla-Status: 1007\nX-Mozilla-Status2: 00000000\n");
+    assert!(flags.seen && flags.answered && flags.flagged && flags.forwarded);
+    // Expunged (0x0008) is not a flag to keep, and the body is not a header.
+    let flags = read("X-Mozilla-Status: 0008\n");
+    assert_eq!(flags, fluxmail_proto::MessageFlags::default());
+}
+
+#[test]
+fn an_eml_file_keeps_one_message_with_crlf_lines() {
+    let message = mbox::read_eml(b"Status: R\nSubject: Hi\n\nline\r\nbare\n").unwrap();
+    assert_eq!(
+        message.raw,
+        b"Status: R\r\nSubject: Hi\r\n\r\nline\r\nbare\r\n"
+    );
+    assert!(message.flags.seen);
+    assert!(matches!(
+        mbox::read_eml(b"").map(|_| ()),
+        Err(Error::InvalidTransfer(_))
+    ));
+}

@@ -13,18 +13,23 @@
 //! the expunged uids and the changed flags in the `SELECT` itself, with
 //! CONDSTORE only the flags that changed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::{ControlFlow, RangeInclusive};
 
 use fluxmail_proto::{Event, MailboxId, MailboxRole, MessageFlags, MessageId, MessageSummary};
 
-use crate::driver::{Scope, unread};
-use crate::shared::Ctx;
+use crate::driver::{Scope, text_of, unread};
+use crate::shared::{Ctx, Locked};
 use crate::{
-    DirtyMessage, Error, FlagState, FlagUpdate, MailSession, MailboxRecord, MailboxStatus,
-    MessageRef, NewMessage, QresyncState, RemoteError, RemoteErrorKind, RemoteMailbox,
-    RemoteMessage, SelectedMailbox, SessionFeatures, StoredMailbox, Uid, parse, roles,
+    BodyState, DirtyMessage, Error, FlagState, FlagUpdate, MailSession, MailboxAccess,
+    MailboxRecord, MailboxStatus, MessageRef, NewMessage, QresyncState, RemoteError,
+    RemoteErrorKind, RemoteMailbox, RemoteMessage, SelectedMailbox, SessionFeatures, StoredMailbox,
+    Uid, parse, roles,
 };
+
+/// The most the bodies of messages expunged from a mailbox are kept for, in
+/// case the mailbox they moved to syncs after it.
+const MOVED_STASH_BYTES: usize = 8 * 1024 * 1024;
 
 mod replay;
 
@@ -79,6 +84,8 @@ pub(crate) fn sync_account(
         tolerated: None,
         touched: false,
         ended: false,
+        departed: HashMap::new(),
+        departed_bytes: 0,
     };
     let outcome = round.run(scope);
     if matches!(outcome, Err(Error::SyncStopped)) {
@@ -112,6 +119,10 @@ struct Round<'r> {
     touched: bool,
     /// `between` ended the round.
     ended: bool,
+    /// The raw messages expunged from a mailbox of this round that had an
+    /// object id, by that id, for the mailbox they may have moved to.
+    departed: HashMap<String, Vec<u8>>,
+    departed_bytes: usize,
 }
 
 /// What a listing says of a mailbox besides its name.
@@ -368,6 +379,7 @@ impl Round<'_> {
         };
         let mut records = Vec::with_capacity(listing.len());
         let mut listed = Vec::with_capacity(listing.len());
+        let mut access = Vec::new();
         for (remote, first) in listing.into_iter().zip(firsts) {
             if !first {
                 continue;
@@ -376,6 +388,13 @@ impl Round<'_> {
                 selectable: remote.selectable,
                 status: remote.status,
             });
+            if remote.shared || remote.rights.is_some() {
+                access.push(MailboxAccess {
+                    remote: remote.remote.clone(),
+                    shared: remote.shared,
+                    rights: remote.rights,
+                });
+            }
             records.push(MailboxRecord {
                 role: remote.role.unwrap_or_else(|| roles::by_name(&remote.path)),
                 remote: remote.remote,
@@ -388,6 +407,9 @@ impl Round<'_> {
         let mut storage = self.ctx.lock()?;
         let replaced = storage.replace_mailboxes(account, &records)?;
         self.touched |= replaced.changed;
+        // Which folders are other users' or shared, and what the account may
+        // do in them, as the listing found out.
+        self.touched |= storage.set_mailbox_access(account, &access)?;
         if !replaced.removed.is_empty() {
             storage.publish(Event::MessagesRemoved {
                 ids: replaced.removed,
@@ -506,6 +528,7 @@ impl Round<'_> {
                 .saturating_add(u32::try_from(late).unwrap_or(u32::MAX)),
             unseen: status.unseen,
             highest_mod_seq: selected.highest_mod_seq.or(status.highest_mod_seq),
+            size: status.size,
         };
         self.apply(
             stored.mailbox.id,
@@ -686,6 +709,10 @@ impl Round<'_> {
         has_older: Option<bool>,
         new_from: Option<Uid>,
     ) -> Result<(), Error> {
+        let wanted: Vec<String> = arrived
+            .iter()
+            .filter_map(|message| message.email_id.clone())
+            .collect();
         let mut storage = self.ctx.lock()?;
         if !arrived.is_empty() {
             let inserted = storage.insert_messages(mailbox, arrived)?;
@@ -715,11 +742,31 @@ impl Round<'_> {
             }
             storage.publish_new_mail(self.ctx.account, news);
         }
-        if let Some(window) = window {
-            // The user may have changed flags while the server answered:
-            // decide on what is stored now.
-            let local = storage.refs_in(mailbox, window.range.clone())?;
-            let changes = window.compare(&local, !self.features.gmail);
+        // The server may have moved a message from another mailbox into this
+        // one (or this one's out of it): its object id says so, and the body
+        // already stored then goes to the message that arrived, rather than
+        // being downloaded again.
+        let compared = match window {
+            Some(window) => {
+                // The user may have changed flags while the server answered:
+                // decide on what is stored now.
+                let local = storage.refs_in(mailbox, window.range.clone())?;
+                let changes = window.compare(&local, !self.features.gmail);
+                let gone: HashSet<MessageId> = changes.expunged.iter().copied().collect();
+                let departing: Vec<(MessageId, String)> = local
+                    .iter()
+                    .filter(|stored| gone.contains(&stored.id))
+                    .filter_map(|stored| Some((stored.id, stored.email_id.clone()?)))
+                    .collect();
+                Some((changes, departing))
+            }
+            None => None,
+        };
+        let departing = compared
+            .as_ref()
+            .map_or(&[][..], |(_, departing)| departing.as_slice());
+        self.carry_bodies(&mut storage, &wanted, departing)?;
+        if let Some((changes, _)) = compared {
             if !changes.expunged.is_empty() {
                 storage.delete_messages(&changes.expunged)?;
                 storage.publish(Event::MessagesRemoved {
@@ -746,6 +793,85 @@ impl Round<'_> {
             storage.set_mailbox_has_older(mailbox, has_older)?;
         }
         self.touched |= storage.set_mailbox_status(mailbox, recorded)?;
+        Ok(())
+    }
+
+    /// Gives the messages that arrived with the object ids `wanted` the body
+    /// that a message with the same object id has stored: one in another
+    /// mailbox, or one of `departing` (expunged from this mailbox by this
+    /// sync), whose body is kept for the rest of the round when no message
+    /// waits for it yet (the mailbox it moved to may sync later).
+    fn carry_bodies(
+        &mut self,
+        storage: &mut Locked<'_>,
+        wanted: &[String],
+        departing: &[(MessageId, String)],
+    ) -> Result<(), Error> {
+        let mut email_ids: Vec<&String> = wanted
+            .iter()
+            .chain(departing.iter().map(|(_, email_id)| email_id))
+            .collect();
+        email_ids.sort_unstable();
+        email_ids.dedup();
+        if email_ids.is_empty() {
+            return Ok(());
+        }
+        let asked: Vec<String> = email_ids
+            .iter()
+            .map(|email_id| (*email_id).clone())
+            .collect();
+        let found = storage.refs_by_email_id(self.ctx.account, &asked)?;
+        let leaving: HashSet<MessageId> = departing.iter().map(|(id, _)| *id).collect();
+        let mut updated: Vec<MessageSummary> = Vec::new();
+        for email_id in asked {
+            let mut waiting = Vec::new();
+            let mut source: Option<(Vec<u8>, bool)> = None;
+            for same in found.iter().filter(|found| found.email_id == email_id) {
+                match storage.body_state(same.id)? {
+                    Some(BodyState::Complete) if source.is_none() => {
+                        if let Some(raw) = storage.message_body(same.id)? {
+                            source = Some((raw, leaving.contains(&same.id)));
+                        }
+                    }
+                    Some(BodyState::Missing | BodyState::Partial)
+                        if !leaving.contains(&same.id) =>
+                    {
+                        waiting.push(same.id);
+                    }
+                    _ => {}
+                }
+            }
+            if source.is_none()
+                && !waiting.is_empty()
+                && let Some(raw) = self.departed.remove(&email_id)
+            {
+                self.departed_bytes = self.departed_bytes.saturating_sub(raw.len());
+                source = Some((raw, false));
+            }
+            let Some((raw, leaves)) = source else {
+                continue;
+            };
+            if waiting.is_empty() {
+                if leaves && self.departed_bytes.saturating_add(raw.len()) <= MOVED_STASH_BYTES {
+                    self.departed_bytes += raw.len();
+                    self.departed.insert(email_id, raw);
+                }
+                continue;
+            }
+            for id in waiting {
+                let text = text_of(&parse::body(id, &raw));
+                if storage
+                    .set_message_body(id, raw.clone(), text.preview.clone())?
+                    .is_none()
+                {
+                    continue;
+                }
+                updated.extend(storage.set_message_text(id, &text)?);
+            }
+        }
+        if !updated.is_empty() {
+            storage.publish(Event::MessagesUpserted(updated));
+        }
         Ok(())
     }
 

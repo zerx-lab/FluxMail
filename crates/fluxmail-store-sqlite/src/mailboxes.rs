@@ -3,7 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use fluxmail_engine::{
-    MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced, StorageError, StoredMailbox,
+    MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced, StorageError,
+    StoredMailbox,
 };
 use fluxmail_proto::{AccountId, MailboxId, MailboxRole, MessageId};
 use sea_orm::sea_query::{Expr, ExprTrait, Query};
@@ -332,6 +333,7 @@ pub(crate) fn set_status(
     use mailbox::Column;
 
     let mod_seq = mod_seq_to_db(status.highest_mod_seq)?;
+    let size = mod_seq_to_db(status.size)?;
     let updated = mailbox::Entity::update_many()
         .set(mailbox::ActiveModel {
             total: Set(status.exists),
@@ -341,6 +343,7 @@ pub(crate) fn set_status(
             status_exists: Set(Some(status.exists)),
             status_unseen: Set(Some(status.unseen)),
             status_mod_seq: Set(mod_seq),
+            status_size: Set(size),
             ..Default::default()
         })
         .filter(Column::Id.eq(id.get()))
@@ -352,7 +355,8 @@ pub(crate) fn set_status(
                 .add(Expr::col(Column::StatusUidNext).is_not(status.uid_next))
                 .add(Expr::col(Column::StatusExists).is_not(status.exists))
                 .add(Expr::col(Column::StatusUnseen).is_not(status.unseen))
-                .add(Expr::col(Column::StatusModSeq).is_not(mod_seq)),
+                .add(Expr::col(Column::StatusModSeq).is_not(mod_seq))
+                .add(Expr::col(Column::StatusSize).is_not(size)),
         )
         .exec(db)
         .map_err(backend)?;
@@ -376,6 +380,7 @@ pub(crate) fn reset(
                 status_exists: Set(None),
                 status_unseen: Set(None),
                 status_mod_seq: Set(None),
+                status_size: Set(None),
                 sync_state: Set(None),
                 ..Default::default()
             })
@@ -445,4 +450,45 @@ pub(crate) fn set_has_older(
         .exec(db)
         .map_err(backend)?;
     Ok(updated.rows_affected > 0)
+}
+
+pub(crate) fn set_access(
+    db: &DatabaseConnection,
+    account: AccountId,
+    access: &[MailboxAccess],
+) -> Result<bool, StorageError> {
+    write(db, |txn| {
+        let named: HashMap<&str, &MailboxAccess> = access
+            .iter()
+            .map(|entry| (entry.remote.as_str(), entry))
+            .collect();
+        let rows = mailbox::Entity::find()
+            .filter(mailbox::Column::AccountId.eq(account.get()))
+            .filter(mailbox::Column::Local.eq(false))
+            .all(txn)
+            .map_err(backend)?;
+        let mut changed = false;
+        for row in rows {
+            let entry = named.get(row.remote.as_str());
+            let shared = entry.is_some_and(|entry| entry.shared);
+            let rights = entry
+                .and_then(|entry| entry.rights)
+                .map(|rights| encode(&rights))
+                .transpose()?;
+            if row.shared == shared && row.rights == rights {
+                continue;
+            }
+            mailbox::Entity::update_many()
+                .set(mailbox::ActiveModel {
+                    shared: Set(shared),
+                    rights: Set(rights),
+                    ..Default::default()
+                })
+                .filter(mailbox::Column::Id.eq(row.id))
+                .exec(txn)
+                .map_err(backend)?;
+            changed = true;
+        }
+        Ok(changed)
+    })
 }

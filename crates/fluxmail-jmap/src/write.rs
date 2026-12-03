@@ -396,7 +396,7 @@ impl JmapSession {
                 .as_ref()
                 .is_some_and(|extensions| !extensions.iter().any(|name| name == "DSN"))
         {
-            return Err(protocol(
+            return Err(unsupported(
                 "the server does not offer delivery status notifications (no DSN extension)",
             ));
         }

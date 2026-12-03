@@ -85,6 +85,17 @@ impl Driver for StoreDriver {
                 round.store_folders(folders)?;
             }
         }
+        if full {
+            if round.pause() {
+                return Ok(());
+            }
+            let identities = round.driver.session.server_identities();
+            if !matches!(&identities, Err(error) if error.kind == RemoteErrorKind::Unsupported)
+                && let Some(identities) = round.accept(identities)?
+            {
+                round.sync_server_identities(identities)?;
+            }
+        }
         let mailboxes = ctx.lock()?.mailboxes(Some(ctx.account))?;
         for stored in mailboxes {
             let id = stored.mailbox.id;
@@ -125,6 +136,64 @@ struct Round<'a, 'ctx, 'between> {
 }
 
 impl Round<'_, '_, '_> {
+    fn sync_server_identities(
+        &self,
+        mut identities: Vec<crate::ServerIdentity>,
+    ) -> Result<(), Error> {
+        if identities.is_empty() {
+            return Ok(());
+        }
+        let account = self.ctx.account;
+        let mut storage = self.ctx.lock()?;
+        let before = storage.identities(Some(account))?;
+        let mut available = before.clone();
+        // Apply the server default last so it takes precedence over the
+        // default a newly created local account already has.
+        identities.sort_by_key(|identity| identity.is_default);
+        for remote in identities {
+            let existing = available
+                .iter()
+                .position(|identity| {
+                    identity.remote_id.as_deref() == Some(remote.remote_id.as_str())
+                })
+                .or_else(|| {
+                    available.iter().position(|identity| {
+                        identity.remote_id.is_none()
+                            && identity
+                                .address
+                                .as_str()
+                                .eq_ignore_ascii_case(remote.address.as_str())
+                    })
+                });
+            let fields = fluxmail_proto::IdentityFields {
+                name: remote.name,
+                address: remote.address,
+                reply_to: remote.reply_to,
+                signature: remote.signature,
+                signature_html: remote.signature_html,
+                is_default: remote.is_default,
+            };
+            if let Some(index) = existing {
+                let identity = available.swap_remove(index);
+                storage.update_identity(identity.id, &fields)?;
+                if identity.remote_id.is_none() {
+                    storage.bind_server_identity(identity.id, &remote.remote_id)?;
+                }
+            } else {
+                let identity = storage.insert_identity(account, &fields)?;
+                storage.bind_server_identity(identity.id, &remote.remote_id)?;
+            }
+        }
+        let identities = storage.identities(Some(account))?;
+        if identities != before {
+            storage.publish(Event::IdentitiesChanged {
+                account,
+                identities,
+            });
+        }
+        Ok(())
+    }
+
     fn pause(&mut self) -> bool {
         if self.ctx.signals.is_stopped() || (self.between)(self.driver).is_break() {
             return true;

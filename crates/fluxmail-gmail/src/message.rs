@@ -193,6 +193,7 @@ impl Message {
             keywords,
             has_attachments: self.payload.is_some_and(|part| part.has_files(false)),
             preview: self.snippet.filter(|value| !value.is_empty()),
+            focused: None,
         })
     }
 }
@@ -203,8 +204,16 @@ fn epoch_millis(internal_date: &str) -> Result<i64, RemoteError> {
         .map_err(|error| protocol(format!("Gmail returned an invalid internal date: {error}")))
 }
 
-pub(crate) fn get(http: &Http, id: &str) -> Result<Option<Message>, RemoteError> {
-    http.get_optional(&format!("/messages/{}?format=full", segment(id)))
+pub(crate) fn get_many(http: &Http, ids: &[&str]) -> Result<Vec<Option<Message>>, RemoteError> {
+    let path = |id| format!("/messages/{}?format=full", segment(id));
+    if let [id] = ids {
+        return Ok(vec![http.get_optional(&path(id))?]);
+    }
+    let paths: Vec<_> = ids.iter().map(|id| path(id)).collect();
+    crate::batch::request(http, ureq::http::Method::GET, &paths)?
+        .into_iter()
+        .map(crate::batch::Part::optional)
+        .collect()
 }
 
 pub(crate) fn fetch_raw(http: &Http, id: &str) -> Result<Option<Vec<u8>>, RemoteError> {

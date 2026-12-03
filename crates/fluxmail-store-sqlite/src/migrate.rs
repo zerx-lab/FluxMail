@@ -75,7 +75,7 @@ const PROBLEMS_SHOWN: usize = 5;
 ///   message, whichever way the message goes.
 /// - `message_structures` and `message_parts` cache a message's body
 ///   structure and the parts fetched; `pop_downloads` holds the UIDLs a POP3
-///   account downloaded; `queued_ops` is the queue of operations waiting to
+///   account downloaded and when; `queued_ops` is the queue of operations waiting to
 ///   reach a server.
 /// - `identities` (one default per account, kept by the code that writes
 ///   them), `outbox`, `keys` and `autocrypt_peers`. Accounts that were
@@ -97,6 +97,22 @@ const PROBLEMS_SHOWN: usize = 5;
 /// Step 9 adds `keys.protected` (the secret part is stored under a
 /// passphrase) and `keys.pending` (an S/MIME key pair that awaits its
 /// certificate).
+///
+/// Step 10 adds `pop_downloads.downloaded_at`, the time a POP3 message was
+/// first downloaded, which a retention in days counts from. Step 11 adds
+/// `mailboxes.color` and `identities.remote_id`, the server's id of an
+/// identity imported from it. Step 12 adds `messages.snoozed_until`, when a
+/// snoozed message comes back, with a partial index over the snoozed ones.
+/// Step 13 adds `mailboxes.status_size`, the bytes of a mailbox's messages
+/// as the server last reported them (IMAP `STATUS SIZE`); `NULL` where the
+/// server does not tell. Unlike the other `status_*` columns it is not tied
+/// to them by the `CHECK`. Step 14 adds `messages.focused`, Outlook's
+/// Focused Inbox classification (`NULL` where the server gives none). Step
+/// 15 adds `identities.signature_html`, the HTML form of a signature.
+/// Step 16 adds `messages.email_id` (the object id of a message on an IMAP
+/// server with OBJECTID, indexed so that a moved message is found by it),
+/// and `mailboxes.shared` and `mailboxes.rights` (whether a folder lies in
+/// another user's namespace, and what the account may do in it).
 pub(crate) const MIGRATIONS: &[&str] = &[
     "CREATE TABLE accounts (
         id INTEGER PRIMARY KEY,
@@ -356,6 +372,23 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ) STRICT;",
     "ALTER TABLE keys ADD COLUMN protected INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE keys ADD COLUMN pending INTEGER NOT NULL DEFAULT 0;",
+    // Rows from before this step get the moment of the migration: their real
+    // time is unknown, and a retention in days must not delete mail that
+    // was downloaded long ago the moment it is chosen.
+    "ALTER TABLE pop_downloads ADD COLUMN downloaded_at INTEGER NOT NULL DEFAULT 0;
+    UPDATE pop_downloads SET downloaded_at = CAST(strftime('%s', 'now') AS INTEGER);",
+    "ALTER TABLE mailboxes ADD COLUMN color TEXT;
+    ALTER TABLE identities ADD COLUMN remote_id TEXT;
+    CREATE UNIQUE INDEX identities_by_remote ON identities(account_id, remote_id);",
+    "ALTER TABLE messages ADD COLUMN snoozed_until INTEGER;
+    CREATE INDEX messages_snoozed ON messages (snoozed_until) WHERE snoozed_until IS NOT NULL;",
+    "ALTER TABLE mailboxes ADD COLUMN status_size INTEGER;",
+    "ALTER TABLE messages ADD COLUMN focused INTEGER;",
+    "ALTER TABLE identities ADD COLUMN signature_html TEXT;",
+    "ALTER TABLE messages ADD COLUMN email_id TEXT;
+    ALTER TABLE mailboxes ADD COLUMN shared INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE mailboxes ADD COLUMN rights TEXT;
+    CREATE INDEX messages_by_email_id ON messages (email_id) WHERE email_id IS NOT NULL;",
 ];
 
 /// How [`SqliteStorage`](crate::SqliteStorage) brings a database's schema up

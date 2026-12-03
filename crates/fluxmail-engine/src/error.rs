@@ -63,6 +63,8 @@ pub enum Error {
     OperationNotFailed(OperationId),
     #[error("{0}")]
     OutgoingInvalid(String),
+    #[error("{0}")]
+    InvalidTransfer(String),
     #[error("the message is {size} bytes, more than the {limit} bytes the server accepts")]
     TooLarge { size: u64, limit: u64 },
     #[error(transparent)]
@@ -79,6 +81,13 @@ pub enum Error {
     MailboxUnusable(MailboxId),
     #[error("messages and mailboxes of different accounts cannot be mixed")]
     CrossAccount,
+    /// The access rights the server gave the account in a shared mailbox
+    /// (RFC 4314) forbid the change.
+    #[error("the server's access rights do not let this account {action} mailbox {mailbox}")]
+    NotPermitted {
+        mailbox: MailboxId,
+        action: &'static str,
+    },
     #[error("account {account} has no mailbox for {role:?}")]
     NoRoleMailbox {
         account: AccountId,
@@ -98,6 +107,8 @@ pub enum Error {
         "a mailbox name is empty, too long, or contains control characters or a path separator"
     )]
     InvalidMailboxName,
+    #[error("the mailbox color is outside the server's supported palette")]
+    InvalidMailboxColor,
     #[error("{0:?} is not a valid keyword")]
     InvalidKeyword(String),
     #[error("account {0} has no server settings yet")]
@@ -131,6 +142,10 @@ fn describe(error: &RemoteError) -> String {
         RemoteErrorKind::Protocol => format!("the mail server failed a request: {error}"),
         RemoteErrorKind::Unsupported => format!("the mail server cannot do this: {error}"),
         RemoteErrorKind::UntrustedCertificate => error.message.clone(),
+        RemoteErrorKind::InvalidInput => format!("the mail server refused the request: {error}"),
+        RemoteErrorKind::Deferred => {
+            format!("the mail server asked to try again later: {error}")
+        }
     }
 }
 
@@ -163,6 +178,7 @@ impl From<Error> for Failure {
             | Error::InvalidCertificate(_)
             | Error::InvalidFingerprint
             | Error::EmptyPassword
+            | Error::InvalidTransfer(_)
             | Error::EmptyToken
             | Error::OutgoingInvalid(_)
             | Error::TooLarge { .. }
@@ -170,9 +186,11 @@ impl From<Error> for Failure {
             | Error::MailboxUnusable(_)
             | Error::CrossAccount
             | Error::InvalidMailboxName
+            | Error::InvalidMailboxColor
             | Error::InvalidKeyword(_)
             | Error::AccountNotConfigured(_) => FailureKind::InvalidInput,
             Error::PasswordMissing(_) => FailureKind::Unauthenticated,
+            Error::NotPermitted { .. } => FailureKind::Unsupported,
             Error::Auth(error) => match error.kind {
                 AuthErrorKind::Denied | AuthErrorKind::TimedOut => FailureKind::Unauthenticated,
                 AuthErrorKind::Invalid => FailureKind::InvalidInput,
@@ -194,9 +212,10 @@ impl From<Error> for Failure {
                 RemoteErrorKind::Rejected => FailureKind::Unauthenticated,
                 RemoteErrorKind::Unsupported => FailureKind::Unsupported,
                 RemoteErrorKind::UntrustedCertificate => FailureKind::UntrustedCertificate,
-                RemoteErrorKind::Unreachable | RemoteErrorKind::Protocol => {
-                    FailureKind::Unavailable
-                }
+                RemoteErrorKind::InvalidInput => FailureKind::InvalidInput,
+                RemoteErrorKind::Unreachable
+                | RemoteErrorKind::Protocol
+                | RemoteErrorKind::Deferred => FailureKind::Unavailable,
             },
             Error::MailAuth(error) => match error {
                 MailAuthError::Invalid(_) => FailureKind::InvalidInput,

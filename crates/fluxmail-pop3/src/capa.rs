@@ -1,7 +1,9 @@
 //! `CAPA` (RFC 2449): what the server offers, and which way of signing in
 //! follows from it.
 
-use fluxmail_engine::{Credential, RemoteError, sasl};
+use std::time::Duration;
+
+use fluxmail_engine::{Credential, PopExpire, RemoteError, sasl};
 
 use crate::error::protocol;
 
@@ -21,6 +23,13 @@ pub(crate) struct Capabilities {
     pub(crate) user: bool,
     /// `SASL` (RFC 5034): the mechanisms, in upper case.
     pub(crate) sasl: Vec<String>,
+    /// `UTF8` (RFC 6856): the `UTF8` command, which lets `USER`, `PASS` and
+    /// `APOP` carry more than ASCII.
+    pub(crate) utf8: bool,
+    /// `LOGIN-DELAY seconds [USER]` (RFC 2449)
+    pub(crate) login_delay: Option<Duration>,
+    /// `EXPIRE NEVER|days [USER]` (RFC 2449)
+    pub(crate) expire: Option<PopExpire>,
 }
 
 impl Capabilities {
@@ -51,6 +60,25 @@ impl Capabilities {
                 "PIPELINING" => capabilities.pipelining = true,
                 "USER" => capabilities.user = true,
                 "SASL" => capabilities.sasl.extend(words.map(str::to_ascii_uppercase)),
+                "UTF8" => capabilities.utf8 = true,
+                // A value that is not a number says nothing: the capability
+                // is skipped rather than guessed at.
+                "LOGIN-DELAY" => {
+                    let seconds = words.next().and_then(|seconds| seconds.parse().ok());
+                    capabilities.login_delay = seconds
+                        .map(Duration::from_secs)
+                        .or(capabilities.login_delay);
+                }
+                "EXPIRE" => {
+                    let expire = words.next().and_then(|days| {
+                        if days.eq_ignore_ascii_case("NEVER") {
+                            Some(PopExpire::Never)
+                        } else {
+                            days.parse().ok().map(PopExpire::Days)
+                        }
+                    });
+                    capabilities.expire = expire.or(capabilities.expire);
+                }
                 _ => {}
             }
         }
@@ -178,10 +206,27 @@ mod tests {
                 pipelining: true,
                 user: true,
                 sasl: vec!["PLAIN".to_owned(), "XOAUTH2".to_owned()],
+                expire: Some(PopExpire::Days(31)),
+                ..Capabilities::default()
             }
         );
         assert_eq!(caps(""), Capabilities::default());
         assert!(!caps("RESP-CODES\r\n").top);
+    }
+
+    #[test]
+    fn parse_reads_login_delay_expire_and_utf8() {
+        let parsed = caps("LOGIN-DELAY 900 USER\r\nexpire never\r\nUTF8 USER\r\n");
+        assert_eq!(parsed.login_delay, Some(Duration::from_secs(900)));
+        assert_eq!(parsed.expire, Some(PopExpire::Never));
+        assert!(parsed.utf8);
+        assert_eq!(caps("EXPIRE 0\r\n").expire, Some(PopExpire::Days(0)));
+        assert_eq!(caps("EXPIRE 30 USER\r\n").expire, Some(PopExpire::Days(30)));
+        // What cannot be read is no capability.
+        let unreadable = caps("LOGIN-DELAY soon\r\nLOGIN-DELAY\r\nEXPIRE\r\nEXPIRE -1\r\n");
+        assert_eq!(unreadable.login_delay, None);
+        assert_eq!(unreadable.expire, None);
+        assert!(!unreadable.utf8);
     }
 
     use sasl::Mechanism::{CramMd5, Login, Plain, ScramSha1, ScramSha256, ScramSha256Plus};

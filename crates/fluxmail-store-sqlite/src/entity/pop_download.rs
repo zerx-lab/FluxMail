@@ -11,6 +11,10 @@ pub struct Model {
     pub account_id: i64,
     #[sea_orm(primary_key, auto_increment = false, column_type = "Text")]
     pub uidl: String,
+    /// Seconds since the Unix epoch, UTC, when the message was first
+    /// downloaded: where a retention in days counts from.
+    #[sea_orm(default_value = 0)]
+    pub downloaded_at: i64,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -111,6 +111,16 @@ impl Reply {
         error_code(&body)
     }
 
+    /// Whether Graph says it no longer knows the state a delta link
+    /// carries (HTTP 410, or a `syncStateNotFound`-like error code).
+    pub(crate) fn is_expired_delta(&self) -> bool {
+        self.status == 410
+            || (matches!(self.status, 400 | 404)
+                && self
+                    .error_code()
+                    .is_some_and(|code| code.contains("syncstate") || code.contains("resync")))
+    }
+
     /// The body as `T`.
     pub(crate) fn json<T: DeserializeOwned>(&self) -> Result<T, RemoteError> {
         serde_json::from_slice(&self.body)
@@ -204,14 +214,26 @@ pub(crate) struct Http {
     /// `https://graph.microsoft.com`: where the links Graph hands out must
     /// point, since the token goes wherever a request goes.
     origin: String,
+    /// The mailbox the session works on, under the API root: `/me`, or
+    /// `/users/{address}` for a shared one.
+    mailbox: String,
+    /// The shared mailbox's address, as given.
+    shared: Option<String>,
     authorization: String,
 }
 
 impl Http {
     /// A client whose connections run through `network`. `api`: the
-    /// versioned root (`https://graph.microsoft.com/v1.0`). `https_only` is
-    /// off for loopback tests alone.
-    pub(crate) fn new(network: &Network, api: &str, token: &str, https_only: bool) -> Self {
+    /// versioned root (`https://graph.microsoft.com/v1.0`). `mailbox`: the
+    /// address of a shared mailbox to work on, empty for the signed-in
+    /// person's own. `https_only` is off for loopback tests alone.
+    pub(crate) fn new(
+        network: &Network,
+        api: &str,
+        token: &str,
+        https_only: bool,
+        mailbox: &str,
+    ) -> Self {
         let config = Agent::config_builder()
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .timeout_per_read(Some(IO_TIMEOUT))
@@ -234,6 +256,12 @@ impl Http {
             agent: fluxmail_net::http::agent(network, None, config),
             api,
             origin,
+            mailbox: if mailbox.is_empty() {
+                "/me".to_owned()
+            } else {
+                format!("/users/{}", segment(mailbox))
+            },
+            shared: (!mailbox.is_empty()).then(|| mailbox.to_owned()),
             authorization: format!("Bearer {token}"),
         }
     }
@@ -252,6 +280,18 @@ impl Http {
     /// (`/me/mailFolders?$top=10`).
     pub(crate) fn url(&self, target: &str) -> String {
         format!("{}{target}", self.api)
+    }
+
+    /// `tail` (`/mailFolders`, `/messages/{id}`) under the mailbox the
+    /// session works on, as a target for [`Self::get`] and the like.
+    pub(crate) fn under(&self, tail: &str) -> String {
+        format!("{}{tail}", self.mailbox)
+    }
+
+    /// The shared mailbox the session works on, `None` for the signed-in
+    /// person's own.
+    pub(crate) fn shared_mailbox(&self) -> Option<&str> {
+        self.shared.as_deref()
     }
 
     /// `link` (a `nextLink` or `deltaLink` from Graph) without the origin:
@@ -306,6 +346,35 @@ impl Http {
     /// Sends a request without a body to `target` under the API root.
     pub(crate) fn send_empty(&self, method: Method, target: &str) -> Result<Reply, RemoteError> {
         self.send(method, &self.url(target), &Body::Empty, None)
+    }
+
+    /// PUTs `bytes`, the range `start..start + bytes.len()` of an upload of
+    /// `total` bytes, to the URL of an upload session. Graph gives that URL
+    /// on another host with its authorization built in, so no `Authorization`
+    /// header goes along: the access token reaches Graph only.
+    pub(crate) fn upload(
+        &self,
+        url: &str,
+        bytes: &[u8],
+        start: usize,
+        total: usize,
+    ) -> Result<Reply, RemoteError> {
+        let last = start
+            .checked_add(bytes.len())
+            .and_then(|end| end.checked_sub(1))
+            .ok_or_else(|| protocol("an upload range cannot be empty"))?;
+        let builder = Request::builder()
+            .method(Method::PUT)
+            .uri(url)
+            .header("Content-Type", "application/octet-stream")
+            .header("Content-Range", format!("bytes {start}-{last}/{total}"));
+        self.run(builder, bytes)
+    }
+
+    /// Asks an upload session (by its URL, again without the token) which
+    /// byte it expects next.
+    pub(crate) fn upload_status(&self, url: &str) -> Result<Reply, RemoteError> {
+        self.run(Request::builder().method(Method::GET).uri(url), ())
     }
 
     /// Sends one request and reads the whole answer, whatever its status.
@@ -396,12 +465,51 @@ mod tests {
     use super::*;
 
     fn http() -> Http {
+        http_for("")
+    }
+
+    fn http_for(mailbox: &str) -> Http {
         Http::new(
             &Network::new(),
             "https://graph.microsoft.com/v1.0/",
             "token",
             true,
+            mailbox,
         )
+    }
+
+    #[test]
+    fn targets_hang_off_the_signed_in_person_or_a_shared_mailbox() {
+        let own = http();
+        assert_eq!(own.under("/mailFolders"), "/me/mailFolders");
+        assert_eq!(own.shared_mailbox(), None);
+
+        let shared = http_for("support+eu@example.com");
+        assert_eq!(
+            shared.under("/messages/m1"),
+            "/users/support%2Beu%40example.com/messages/m1"
+        );
+        assert_eq!(shared.shared_mailbox(), Some("support+eu@example.com"));
+        assert_eq!(
+            shared.url(&shared.under("/sendMail")),
+            "https://graph.microsoft.com/v1.0/users/support%2Beu%40example.com/sendMail"
+        );
+    }
+
+    #[test]
+    fn only_a_state_graph_no_longer_knows_is_an_expired_delta() {
+        let reply = |status: u16, code: &str| Reply {
+            status,
+            body: serde_json::to_vec(&serde_json::json!({"error": {"code": code}})).unwrap(),
+            retry_after: None,
+            date: None,
+        };
+        assert!(reply(410, "Gone").is_expired_delta());
+        assert!(reply(400, "syncStateNotFound").is_expired_delta());
+        assert!(reply(404, "ResyncRequired").is_expired_delta());
+        assert!(!reply(404, "ErrorItemNotFound").is_expired_delta());
+        assert!(!reply(500, "syncStateNotFound").is_expired_delta());
+        assert!(!reply(200, "").is_expired_delta());
     }
 
     #[test]

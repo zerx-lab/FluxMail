@@ -52,7 +52,7 @@ impl Transaction<'_> {
                     .iter()
                     .skip(start)
                     .take(HEADER_BATCH)
-                    .filter(|entry| !self.downloaded.contains(&entry.uid))
+                    .filter(|entry| !self.downloaded.contains_key(&entry.uid))
                     .cloned()
                     .collect();
                 if batch.is_empty() {
@@ -107,7 +107,7 @@ impl Transaction<'_> {
         query: &Match<'_>,
         entry: PopEntry,
     ) -> Result<(), Error> {
-        if self.downloaded.contains(&entry.uid) {
+        if self.downloaded.contains_key(&entry.uid) {
             return Ok(());
         }
         let raw = self.session.retrieve(entry.number)?;

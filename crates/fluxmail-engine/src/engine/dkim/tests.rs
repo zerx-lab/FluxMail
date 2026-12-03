@@ -85,6 +85,7 @@ fn alias(engine: &Engine, account: AccountId, address: &str) -> IdentityId {
                 address: EmailAddress::parse(address).unwrap(),
                 reply_to: None,
                 signature: String::new(),
+                signature_html: None,
                 is_default: false,
             },
         })

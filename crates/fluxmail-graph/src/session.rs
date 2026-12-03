@@ -9,7 +9,7 @@ use fluxmail_engine::{
 };
 use fluxmail_proto::{MessageFlags, Quota, SearchCriteria};
 
-use crate::folders::WellKnown;
+use crate::folders::{FolderTree, WellKnown};
 use crate::http::{Http, unsupported};
 
 /// One session: a bearer token and what the mailbox's well-known folders
@@ -17,6 +17,9 @@ use crate::http::{Http, unsupported};
 pub(crate) struct GraphSession {
     pub(crate) http: Http,
     pub(crate) well_known: WellKnown,
+    /// The folders as the last `mailFolders/delta` round left them; `None`
+    /// before the first round.
+    pub(crate) folder_tree: Option<FolderTree>,
 }
 
 impl GraphSession {
@@ -24,7 +27,11 @@ impl GraphSession {
     /// request, so a refused token fails here.
     pub(crate) fn open(http: Http) -> Result<Self, RemoteError> {
         let well_known = WellKnown::resolve(&http)?;
-        Ok(Self { http, well_known })
+        Ok(Self {
+            http,
+            well_known,
+            folder_tree: None,
+        })
     }
 }
 

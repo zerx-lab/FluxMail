@@ -8,6 +8,7 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i64,
+    #[sea_orm(unique_key = "account_remote")]
     pub account_id: i64,
     #[sea_orm(column_type = "Text")]
     pub name: String,
@@ -17,8 +18,12 @@ pub struct Model {
     pub reply_to: Option<String>,
     #[sea_orm(column_type = "Text")]
     pub signature: String,
+    #[sea_orm(column_type = "Text")]
+    pub signature_html: Option<String>,
     #[sea_orm(column_type = "Integer")]
     pub is_default: bool,
+    #[sea_orm(column_type = "Text", unique_key = "account_remote")]
+    pub remote_id: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

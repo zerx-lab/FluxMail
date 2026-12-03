@@ -8,7 +8,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use fluxmail_engine::{
-    Credential, Login, PopConnector, PopEntry, PopFeatures, PopSession, RemoteError,
+    Credential, Login, PopConnector, PopEntry, PopExpire, PopFeatures, PopSession, RemoteError,
     RemoteErrorKind, sasl,
 };
 use fluxmail_net::{Network, NetworkConfig, Pin, Transport as ClientTransport};
@@ -133,7 +133,8 @@ fn implicit_tls_signs_in_with_user_and_pass_and_reports_features() {
         PopFeatures {
             pipelining: true,
             top: true,
-            uidl: true
+            uidl: true,
+            ..PopFeatures::default()
         }
     );
     session.quit().unwrap();
@@ -155,9 +156,8 @@ fn features_follow_what_the_server_announces_after_sign_in() {
     assert_eq!(
         session.features(),
         PopFeatures {
-            pipelining: false,
-            top: false,
-            uidl: true
+            uidl: true,
+            ..PopFeatures::default()
         }
     );
     drop(session);
@@ -545,9 +545,8 @@ fn a_server_without_capa_gets_user_and_pass_and_a_uidl_probe() {
     assert_eq!(
         session.features(),
         PopFeatures {
-            pipelining: false,
-            top: false,
-            uidl: true
+            uidl: true,
+            ..PopFeatures::default()
         }
     );
     drop(session);
@@ -555,24 +554,160 @@ fn a_server_without_capa_gets_user_and_pass_and_a_uidl_probe() {
 }
 
 #[test]
+fn login_delay_and_expire_are_features_of_the_signed_in_session() {
+    let (server, session) =
+        session_with(ready("UIDL\r\nLOGIN-DELAY 900 USER\r\nEXPIRE 0 USER\r\n"));
+    assert_eq!(
+        session.features(),
+        PopFeatures {
+            uidl: true,
+            login_delay: Some(Duration::from_secs(900)),
+            expire: Some(PopExpire::Days(0)),
+            ..PopFeatures::default()
+        }
+    );
+    drop(session);
+    server.finish();
+
+    let (server, session) = session_with(ready("UIDL\r\nEXPIRE NEVER\r\n"));
+    assert_eq!(session.features().expire, Some(PopExpire::Never));
+    assert_eq!(session.features().login_delay, None);
+    drop(session);
+    server.finish();
+
+    let (server, session) = session_with(ready("UIDL\r\nEXPIRE 30\r\n"));
+    assert_eq!(session.features().expire, Some(PopExpire::Days(30)));
+    drop(session);
+    server.finish();
+}
+
+const NAME: &str = "Zoë";
+const SECRET: &str = "pässwörd";
+
+fn utf8_login() -> Login<'static> {
+    Login {
+        username: NAME,
+        credential: Credential::Password(SECRET),
+    }
+}
+
+#[test]
+fn utf8_is_switched_on_before_a_non_ascii_user_and_pass() {
+    let steps = join(vec![
+        vec![send(READY)],
+        capa("USER\r\nUTF8\r\n"),
+        talk("UTF8", "+OK\r\n"),
+        talk(&format!("USER {NAME}"), "+OK\r\n"),
+        talk(&format!("PASS {SECRET}"), "+OK\r\n"),
+        capa(FULL),
+    ]);
+    let (server, result) = connect_with(|_| steps, &utf8_login());
+    drop(result.unwrap());
+    assert_eq!(
+        server.finish(),
+        ["CAPA", "UTF8", "USER Zoë", "PASS pässwörd", "CAPA"]
+    );
+}
+
+#[test]
+fn utf8_is_left_alone_for_ascii_credentials() {
+    let steps = join(vec![
+        vec![send(READY)],
+        capa("USER\r\nUTF8\r\n"),
+        user_pass(),
+        capa(FULL),
+    ]);
+    let (server, result) = connect_with(|_| steps, &password_login());
+    drop(result.unwrap());
+    assert!(!server.finish().iter().any(|line| line == "UTF8"));
+}
+
+#[test]
+fn non_ascii_credentials_are_sent_as_they_are_to_a_server_without_utf8() {
+    let steps = join(vec![
+        vec![send(READY)],
+        capa("USER\r\n"),
+        talk(&format!("USER {NAME}"), "+OK\r\n"),
+        talk(&format!("PASS {SECRET}"), "+OK\r\n"),
+        capa(FULL),
+    ]);
+    let (server, result) = connect_with(|_| steps, &utf8_login());
+    drop(result.unwrap());
+    assert!(!server.finish().iter().any(|line| line == "UTF8"));
+}
+
+#[test]
+fn a_refused_utf8_command_does_not_stop_the_sign_in() {
+    let steps = join(vec![
+        vec![send(READY)],
+        capa("USER\r\nUTF8\r\n"),
+        talk("UTF8", "-ERR not now\r\n"),
+        talk(&format!("USER {NAME}"), "+OK\r\n"),
+        talk(&format!("PASS {SECRET}"), "+OK\r\n"),
+        capa(FULL),
+    ]);
+    let (server, result) = connect_with(|_| steps, &utf8_login());
+    drop(result.unwrap());
+    server.finish();
+}
+
+#[test]
+fn apop_with_a_non_ascii_secret_follows_the_utf8_command() {
+    use md5::{Digest, Md5};
+    let stamp = "<1896.697170952@dbc.mtview.ca.us>";
+    let mut digest = Md5::new();
+    digest.update(stamp);
+    digest.update(SECRET);
+    let hex: String = digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let steps = join(vec![
+        vec![send(format!("+OK POP3 server ready {stamp}\r\n"))],
+        capa("TOP\r\nUTF8\r\n"),
+        talk("UTF8", "+OK\r\n"),
+        talk(&format!("APOP {NAME} {hex}"), "+OK\r\n"),
+        capa(FULL),
+    ]);
+    let (server, result) = connect_with(|_| steps, &utf8_login());
+    drop(result.unwrap());
+    server.finish();
+}
+
+#[test]
 fn refusals_map_to_the_kind_that_says_what_helps() {
+    let minute = Some(Duration::from_secs(60));
+    let five_minutes = Some(Duration::from_secs(300));
     let cases = [
         (
             "-ERR [AUTH] invalid password\r\n",
             RemoteErrorKind::Rejected,
+            None,
         ),
-        ("-ERR sorry\r\n", RemoteErrorKind::Rejected),
+        ("-ERR sorry\r\n", RemoteErrorKind::Rejected, None),
         (
             "-ERR [IN-USE] mailbox locked\r\n",
             RemoteErrorKind::Unreachable,
+            minute,
         ),
         (
             "-ERR [SYS/TEMP] try later\r\n",
             RemoteErrorKind::Unreachable,
+            five_minutes,
         ),
-        ("-ERR [SYS/PERM] broken\r\n", RemoteErrorKind::Protocol),
+        (
+            "-ERR [LOGIN-DELAY] too soon\r\n",
+            RemoteErrorKind::Unreachable,
+            five_minutes,
+        ),
+        (
+            "-ERR [SYS/PERM] broken\r\n",
+            RemoteErrorKind::Protocol,
+            None,
+        ),
     ];
-    for (reply, kind) in cases {
+    for (reply, kind, retry_after) in cases {
         let steps = join(vec![
             vec![send(READY)],
             capa("USER\r\n"),
@@ -581,9 +716,48 @@ fn refusals_map_to_the_kind_that_says_what_helps() {
             vec![expect("QUIT")],
         ]);
         let (server, result) = connect_with(|_| steps, &password_login());
-        assert_eq!(failure(result).kind, kind, "{reply}");
+        let error = failure(result);
+        assert_eq!(error.kind, kind, "{reply}");
+        assert_eq!(error.retry_after, retry_after, "{reply}");
         server.finish();
     }
+}
+
+#[test]
+fn login_delay_refusal_waits_as_long_as_the_server_announced() {
+    let steps = join(vec![
+        vec![send(READY)],
+        capa("USER\r\nLOGIN-DELAY 900 USER\r\n"),
+        talk(&format!("USER {USER}"), "+OK\r\n"),
+        talk(
+            &format!("PASS {PASSWORD}"),
+            "-ERR [LOGIN-DELAY] wait 15 minutes\r\n",
+        ),
+        vec![expect("QUIT")],
+    ]);
+    let (server, result) = connect_with(|_| steps, &password_login());
+    let error = failure(result);
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert_eq!(error.retry_after, Some(Duration::from_secs(900)));
+    server.finish();
+}
+
+#[test]
+fn response_codes_are_read_in_any_case_and_after_any_command() {
+    // A busy server can refuse a command in the transaction state too.
+    let mut steps = ready(FULL);
+    steps.extend(talk("RETR 1", "-ERR [sys/temp] disk busy\r\n"));
+    let (server, mut session) = session_with(steps);
+    let error = session.retrieve(1).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert_eq!(error.retry_after, Some(Duration::from_secs(300)));
+    // Unreachable ends the session.
+    assert_eq!(
+        session.list().unwrap_err().kind,
+        RemoteErrorKind::Unreachable
+    );
+    drop(session);
+    server.finish();
 }
 
 #[test]
@@ -991,16 +1165,75 @@ fn dropping_a_session_without_quit_commits_nothing() {
 }
 
 #[test]
-fn a_refused_delete_sends_no_further_command() {
+fn a_refused_delete_sends_no_further_command_and_resets_the_marks() {
     let mut steps = ready("UIDL\r\n");
     steps.extend(talk("DELE 1", "+OK\r\n"));
     steps.extend(talk("DELE 2", "-ERR message 2 already deleted\r\n"));
-    steps.push(Step::Drain);
+    steps.extend(talk("RSET", "+OK maildrop has 3 messages\r\n"));
+    steps.extend(talk("QUIT", "+OK bye\r\n"));
     let (server, mut session) = session_with(steps);
     let error = session.delete(&[1, 2, 3]).unwrap_err();
     assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    // The session lives on, with nothing marked: QUIT removes nothing.
+    session.quit().unwrap();
     drop(session);
-    assert!(!server.finish().iter().any(|line| line == "DELE 3"));
+    let received = server.finish();
+    assert!(!received.iter().any(|line| line == "DELE 3"));
+    assert_eq!(
+        received.iter().rev().take(3).rev().collect::<Vec<_>>(),
+        ["DELE 2", "RSET", "QUIT"]
+    );
+}
+
+#[test]
+fn a_pipelined_delete_that_fails_midway_is_reset_after_every_answer_is_read() {
+    let mut steps = ready(FULL);
+    steps.extend([
+        expect("DELE 1"),
+        expect("DELE 2"),
+        expect("DELE 3"),
+        send("+OK\r\n-ERR no such message\r\n+OK\r\n"),
+    ]);
+    steps.extend(talk("RSET", "+OK\r\n"));
+    steps.extend(talk("QUIT", "+OK bye\r\n"));
+    let (server, mut session) = session_with(steps);
+    let error = session.delete(&[1, 2, 3]).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    session.quit().unwrap();
+    drop(session);
+    server.finish();
+}
+
+#[test]
+fn a_delete_that_succeeds_sends_no_reset() {
+    let mut steps = ready(FULL);
+    steps.extend([expect("DELE 1"), send("+OK\r\n")]);
+    steps.extend(talk("QUIT", "+OK bye\r\n"));
+    let (server, mut session) = session_with(steps);
+    session.delete(&[1]).unwrap();
+    session.quit().unwrap();
+    drop(session);
+    assert!(!server.finish().iter().any(|line| line == "RSET"));
+}
+
+#[test]
+fn a_server_that_refuses_the_reset_ends_the_session_without_quit() {
+    let mut steps = ready("UIDL\r\n");
+    steps.extend(talk("DELE 1", "-ERR nope\r\n"));
+    steps.extend(talk("RSET", "-ERR cannot\r\n"));
+    steps.push(Step::Drain);
+    let (server, mut session) = session_with(steps);
+    assert_eq!(
+        session.delete(&[1]).unwrap_err().kind,
+        RemoteErrorKind::Protocol
+    );
+    // Its marks may still stand: nothing may commit them.
+    assert_eq!(
+        session.quit().unwrap_err().kind,
+        RemoteErrorKind::Unreachable
+    );
+    drop(session);
+    assert!(!server.finish().iter().any(|line| line == "QUIT"));
 }
 
 #[test]

@@ -112,7 +112,9 @@ fn ensure_default_identity(
         address: account.address.clone(),
         reply_to: None,
         signature: String::new(),
+        signature_html: None,
         is_default: true,
+        remote_id: None,
     }))
 }
 

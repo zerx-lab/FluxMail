@@ -2,6 +2,7 @@
 //! [`RemoteError`] the engine acts on.
 
 use std::io;
+use std::time::Duration;
 
 use fluxmail_engine::{RemoteError, RemoteErrorKind};
 use fluxmail_net::ConnectError;
@@ -53,15 +54,25 @@ pub(crate) fn from_connect(error: ConnectError) -> RemoteError {
     }
 }
 
+/// How long to wait before signing in again after `[IN-USE]`: another
+/// session holds the maildrop, and most are over within a minute.
+const IN_USE_WAIT: Duration = Duration::from_secs(60);
+
+/// How long to wait after `[SYS/TEMP]`, and after `[LOGIN-DELAY]` from a
+/// server that did not announce its delay.
+const TEMPORARY_WAIT: Duration = Duration::from_secs(5 * 60);
+
 /// The text of an `-ERR` answer as an error. `login` says the command was
 /// one of the sign-in: a refusal then means the credentials, unless a
-/// response code (RFC 3206) says otherwise.
+/// response code (RFC 3206) says otherwise. `login_delay` is what the
+/// server announced with `LOGIN-DELAY` (RFC 2449).
 ///
-/// - `[SYS/TEMP]`, `[IN-USE]` and `[LOGIN-DELAY]`: the server cannot serve
-///   anyone now, so retrying later may help (`Unreachable`).
+/// - `[IN-USE]`, `[LOGIN-DELAY]` and `[SYS/TEMP]`: the server cannot serve
+///   anyone now, so retrying later may help (`Unreachable`, with the wait
+///   the code suggests: a minute, the announced delay, five minutes).
 /// - `[AUTH]` and any refusal of a sign-in command: `Rejected`.
 /// - Anything else, `[SYS/PERM]` included: `Protocol`.
-pub(crate) fn from_err(text: &str, login: bool) -> RemoteError {
+pub(crate) fn from_err(text: &str, login: bool, login_delay: Option<Duration>) -> RemoteError {
     let message = if text.is_empty() {
         "the server answered -ERR".to_owned()
     } else {
@@ -71,8 +82,12 @@ pub(crate) fn from_err(text: &str, login: bool) -> RemoteError {
     let is = |name: &str| code.is_some_and(|code| code.eq_ignore_ascii_case(name));
     if is("SYS/PERM") {
         protocol(message)
-    } else if is("SYS/TEMP") || is("IN-USE") || is("LOGIN-DELAY") {
-        no_connection(message)
+    } else if is("IN-USE") {
+        no_connection(message).with_retry_after(IN_USE_WAIT)
+    } else if is("LOGIN-DELAY") {
+        no_connection(message).with_retry_after(login_delay.unwrap_or(TEMPORARY_WAIT))
+    } else if is("SYS/TEMP") {
+        no_connection(message).with_retry_after(TEMPORARY_WAIT)
     } else if is("AUTH") || login {
         rejected(message)
     } else {
@@ -91,7 +106,7 @@ mod tests {
     use super::*;
 
     fn kind(text: &str, login: bool) -> RemoteErrorKind {
-        from_err(text, login).kind
+        from_err(text, login, None).kind
     }
 
     #[test]
@@ -114,6 +129,20 @@ mod tests {
             assert_eq!(kind(text, true), RemoteErrorKind::Unreachable, "{text}");
             assert_eq!(kind(text, false), RemoteErrorKind::Unreachable, "{text}");
         }
+    }
+
+    #[test]
+    fn temporary_codes_say_how_long_to_wait() {
+        let wait = |text, delay| from_err(text, true, delay).retry_after;
+        assert_eq!(wait("[IN-USE] locked", None), Some(IN_USE_WAIT));
+        assert_eq!(wait("[SYS/TEMP] later", None), Some(TEMPORARY_WAIT));
+        assert_eq!(wait("[LOGIN-DELAY] soon", None), Some(TEMPORARY_WAIT));
+        // The server's own figure wins for LOGIN-DELAY, and only there.
+        let announced = Some(Duration::from_secs(900));
+        assert_eq!(wait("[login-delay] soon", announced), announced);
+        assert_eq!(wait("[IN-USE] locked", announced), Some(IN_USE_WAIT));
+        assert_eq!(wait("[AUTH] no", announced), None);
+        assert_eq!(wait("[SYS/PERM] broken", announced), None);
     }
 
     #[test]

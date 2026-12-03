@@ -4,6 +4,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::Arc;
+use std::time::Duration;
 
 use fluxmail_engine::{RemoteError, sasl};
 use fluxmail_net::{TlsConfig, Transport};
@@ -50,6 +51,9 @@ pub(crate) struct Conn {
     /// Set when the server broke the framing: replies can no longer be
     /// matched with commands, so the session is over.
     desynced: bool,
+    /// What the server announced with `LOGIN-DELAY`: the wait a refusal
+    /// with `[LOGIN-DELAY]` asks for.
+    login_delay: Option<Duration>,
 }
 
 impl Conn {
@@ -59,7 +63,18 @@ impl Conn {
             link,
             line: Vec::new(),
             desynced: false,
+            login_delay: None,
         }
+    }
+
+    /// Remembers the server's `LOGIN-DELAY`, for the errors that follow.
+    pub(crate) fn set_login_delay(&mut self, delay: Option<Duration>) {
+        self.login_delay = delay;
+    }
+
+    /// The `-ERR` text as the error `login` and its response code say.
+    pub(crate) fn refusal(&self, text: &str, login: bool) -> RemoteError {
+        from_err(text, login, self.login_delay)
     }
 
     /// Whether the server broke the framing of its answers.
@@ -150,7 +165,7 @@ impl Conn {
     pub(crate) fn ok(&mut self, login: bool) -> Result<String, RemoteError> {
         match self.reply()? {
             Reply::Ok(text) => Ok(text),
-            Reply::Err(text) => Err(from_err(&text, login)),
+            Reply::Err(text) => Err(self.refusal(&text, login)),
             Reply::Continue(_) => {
                 Err(self.violation("the server asked for more where it should have answered"))
             }

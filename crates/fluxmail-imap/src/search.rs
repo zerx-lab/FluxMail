@@ -8,6 +8,24 @@ use crate::datetime;
 use crate::error::protocol;
 use crate::store::is_keyword;
 
+/// What a search asks the server to hand back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Return {
+    /// Every hit: `RETURN (ALL)` where the server has ESEARCH.
+    All,
+    /// The count and the newest `n` hits, in the order of the mailbox
+    /// (`RETURN (COUNT PARTIAL -1:-n)`, RFC 9394).
+    Newest(u32),
+    /// Keeps the newest `n` hits for the next command to name as `$`
+    /// (`RETURN (SAVE PARTIAL -1:-n)`, RFC 5182 and RFC 9394). `COUNT` is
+    /// left out: with it the saved result would be every hit, not the
+    /// window.
+    SaveNewest(u32),
+    /// Every hit, the newest date first (`UID SORT (REVERSE DATE)`,
+    /// RFC 5256). The charset RFC 5256 requires is always `UTF-8`.
+    ByDate,
+}
+
 /// A search the session sends, and what to do with its answer that the
 /// server cannot do itself.
 pub(crate) struct Search<'a> {
@@ -17,13 +35,15 @@ pub(crate) struct Search<'a> {
     pub(crate) attachments: Option<bool>,
 }
 
-/// `UID SEARCH` for `criteria`, with every given criterion required. Text
-/// outside ASCII goes as a literal under `CHARSET UTF-8`, or plain UTF-8
-/// when the session enabled UTF8=ACCEPT. On Gmail the `text` criterion is
-/// Gmail's own search (`X-GM-RAW`), which also takes the attachment filter.
+/// `UID SEARCH` (or `UID SORT`) for `criteria`, with every given criterion
+/// required, and `returning` as what comes back. Text outside ASCII goes as
+/// a literal under `CHARSET UTF-8`, or plain UTF-8 when the session enabled
+/// UTF8=ACCEPT. On Gmail the `text` criterion is Gmail's own search
+/// (`X-GM-RAW`), which also takes the attachment filter.
 pub(crate) fn command<'a>(
     criteria: &'a SearchCriteria,
     features: SessionFeatures,
+    returning: Return,
 ) -> Result<Search<'a>, RemoteError> {
     let utf8 = features.utf8_accept;
     let texts = [
@@ -38,11 +58,24 @@ pub(crate) fn command<'a>(
         .filter_map(|text| text.as_deref())
         .any(|text| !text.is_ascii());
 
-    let mut command = Command::new("UID SEARCH");
-    if features.esearch {
-        command = command.arg("RETURN (ALL)");
-    }
-    if wide && !utf8 {
+    let mut command = match returning {
+        Return::ByDate => Command::new("UID SORT").arg("(REVERSE DATE) UTF-8"),
+        Return::All => {
+            let search = Command::new("UID SEARCH");
+            if features.esearch {
+                search.arg("RETURN (ALL)")
+            } else {
+                search
+            }
+        }
+        Return::Newest(count) => {
+            Command::new("UID SEARCH").arg(&format!("RETURN (COUNT PARTIAL -1:-{count})"))
+        }
+        Return::SaveNewest(count) => {
+            Command::new("UID SEARCH").arg(&format!("RETURN (SAVE PARTIAL -1:-{count})"))
+        }
+    };
+    if wide && !utf8 && returning != Return::ByDate {
         command = command.arg("CHARSET UTF-8");
     }
 
@@ -135,10 +168,24 @@ mod tests {
     use fluxmail_engine::SessionFeatures;
     use fluxmail_proto::SearchCriteria;
 
-    use super::command;
+    use super::{Return, command};
 
     fn line(criteria: &SearchCriteria, features: SessionFeatures) -> String {
-        command(criteria, features).unwrap().command.line()
+        command(criteria, features, Return::All)
+            .unwrap()
+            .command
+            .line()
+    }
+
+    fn line_returning(
+        criteria: &SearchCriteria,
+        features: SessionFeatures,
+        returning: Return,
+    ) -> String {
+        command(criteria, features, returning)
+            .unwrap()
+            .command
+            .line()
     }
 
     #[test]
@@ -215,7 +262,7 @@ UNSEEN UNFLAGGED KEYWORD $label1"
             unread: Some(true),
             ..SearchCriteria::default()
         };
-        let search = command(&criteria, gmail).unwrap();
+        let search = command(&criteria, gmail, Return::All).unwrap();
         assert_eq!(
             search.command.line(),
             "UID SEARCH X-GM-RAW \"from:ann larger:5M has:attachment\" UNSEEN"
@@ -238,7 +285,7 @@ UNSEEN UNFLAGGED KEYWORD $label1"
             has_attachments: Some(true),
             ..SearchCriteria::default()
         };
-        let search = command(&criteria, SessionFeatures::default()).unwrap();
+        let search = command(&criteria, SessionFeatures::default(), Return::All).unwrap();
         assert_eq!(search.command.line(), "UID SEARCH ALL");
         assert_eq!(search.attachments, Some(true));
     }
@@ -249,6 +296,44 @@ UNSEEN UNFLAGGED KEYWORD $label1"
             keyword: Some("two words".to_owned()),
             ..SearchCriteria::default()
         };
-        assert!(command(&criteria, SessionFeatures::default()).is_err());
+        assert!(command(&criteria, SessionFeatures::default(), Return::All).is_err());
+    }
+
+    #[test]
+    fn the_newest_hits_are_asked_for_as_a_window_from_the_end() {
+        let criteria = SearchCriteria {
+            unread: Some(true),
+            ..SearchCriteria::default()
+        };
+        let features = SessionFeatures::default();
+        assert_eq!(
+            line_returning(&criteria, features, Return::Newest(50)),
+            "UID SEARCH RETURN (COUNT PARTIAL -1:-50) UNSEEN"
+        );
+        assert_eq!(
+            line_returning(&criteria, features, Return::SaveNewest(50)),
+            "UID SEARCH RETURN (SAVE PARTIAL -1:-50) UNSEEN"
+        );
+    }
+
+    #[test]
+    fn a_sort_names_its_charset_even_for_ascii_and_never_prefixes_a_second() {
+        let ascii = SearchCriteria {
+            from: Some("ann@example.org".to_owned()),
+            ..SearchCriteria::default()
+        };
+        let features = SessionFeatures::default();
+        assert_eq!(
+            line_returning(&ascii, features, Return::ByDate),
+            "UID SORT (REVERSE DATE) UTF-8 FROM \"ann@example.org\""
+        );
+        let wide = SearchCriteria {
+            subject: Some("Grüße".to_owned()),
+            ..SearchCriteria::default()
+        };
+        assert_eq!(
+            line_returning(&wide, features, Return::ByDate),
+            "UID SORT (REVERSE DATE) UTF-8 SUBJECT {7}"
+        );
     }
 }

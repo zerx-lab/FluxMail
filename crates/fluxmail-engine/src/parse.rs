@@ -12,17 +12,23 @@
 //!   it the same way (`3.1`, or `3.1`, `3.2` when the nested message is
 //!   multipart).
 
-use std::sync::LazyLock;
+use std::{borrow::Cow, sync::LazyLock};
 
 use fluxmail_proto::{Attachment, Correspondent, MessageBody, MessageId, PartId, Unsubscribe};
 use http::{Uri, uri::Scheme};
 use mail_parser::{
     AddressList, DateTime, HeaderForm, HeaderName, Headers, Message, MessageParser, MessagePart,
-    MessageRef, PartKind, PartRole,
+    MessageRef, PartKind, PartRole, html_to_text,
 };
 use percent_encoding::percent_decode_str;
 
 use crate::{NewMessage, RemoteMessage, ThreadLinks};
+
+pub(crate) mod flowed;
+#[cfg(test)]
+mod formats;
+mod report;
+mod tnef;
 
 /// How many characters of a body's text a preview keeps.
 pub(crate) const PREVIEW_CHARS: usize = 200;
@@ -231,13 +237,23 @@ pub(crate) fn envelope(remote: &RemoteMessage) -> NewMessage {
         date: listing.date.or(remote.internal_date).unwrap_or(0),
         flags: remote.flags,
         keywords,
+        email_id: remote.email_id.clone(),
         size: remote.size,
         has_attachments: remote.has_attachments,
+        // The server's own preview spares downloading the body for it.
+        preview: remote
+            .preview
+            .as_deref()
+            .map(preview)
+            .filter(|preview| !preview.is_empty()),
         links: ThreadLinks {
             message_id: listing.message_id,
             in_reply_to: listing.in_reply_to,
             references: listing.references,
-            server_thread: remote.gmail_thread.map(|thread| thread.to_string()),
+            server_thread: remote
+                .gmail_thread
+                .map(|thread| thread.to_string())
+                .or_else(|| remote.thread_id.clone()),
         },
         ..NewMessage::default()
     }
@@ -265,10 +281,24 @@ pub fn body(id: MessageId, raw: &[u8]) -> MessageBody {
 pub fn part(raw: &[u8], part: &PartId) -> Option<Vec<u8>> {
     let message = PARSER.parse(raw)?;
     let mut level = entities(message.root());
-    let mut found = None;
-    for step in part.0.split('.') {
+    let mut found: Option<MessagePart<'_>> = None;
+    let mut steps = part.0.split('.');
+    while let Some(step) = steps.next() {
         let number: usize = step.parse().ok()?;
-        let selected = *level.get(number.checked_sub(1)?)?;
+        let index = number.checked_sub(1)?;
+        let Some(&selected) = level.get(index) else {
+            // Below a TNEF container: its files, numbered from 1, have no
+            // parts of their own.
+            let container = found.filter(tnef_part)?;
+            if steps.next().is_some() {
+                return None;
+            }
+            let stream = container.decoded();
+            return tnef::decode(&stream)?
+                .files
+                .get(index)
+                .map(|file| file.data.to_vec());
+        };
         level = nested(selected, true);
         found = Some(selected);
     }
@@ -381,7 +411,10 @@ pub fn body_sections(structure: &Structure) -> Vec<String> {
     number(entities(message.root()), "", false, &mut numbered);
     numbered
         .into_iter()
-        .filter(|(_, part)| part.is_text() && (part.in_text_body() || part.in_html_body()))
+        .filter(|(_, part)| {
+            (part.is_text() && (part.in_text_body() || part.in_html_body()))
+                || report::is_status_part(&mime_type(part))
+        })
         .map(|(section, _)| section)
         .collect()
 }
@@ -423,6 +456,8 @@ pub fn body_from_structure<'a>(
 pub struct Mailto {
     /// The first recipient, decoded.
     pub address: String,
+    /// The addresses of the `cc` parameters, decoded.
+    pub cc: Vec<String>,
     pub subject: Option<String>,
     pub body: Option<String>,
 }
@@ -438,6 +473,7 @@ pub fn mailto(target: &str) -> Option<Mailto> {
     }
     let mut mailto = Mailto {
         address,
+        cc: Vec::new(),
         subject: None,
         body: None,
     };
@@ -445,10 +481,21 @@ pub fn mailto(target: &str) -> Option<Mailto> {
         let Some((key, value)) = pair.split_once('=') else {
             continue;
         };
-        if key.eq_ignore_ascii_case("subject") {
-            mailto.subject = Some(decode(value));
-        } else if key.eq_ignore_ascii_case("body") {
-            mailto.body = Some(decode(value));
+        match key.to_ascii_lowercase().as_str() {
+            "subject" => mailto.subject = Some(decode(value)),
+            "body" => mailto.body = Some(decode(value)),
+            "cc" => mailto.cc.extend(
+                decode(value)
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|address| !address.is_empty())
+                    .map(str::to_owned),
+            ),
+            // The other header fields RFC 6068 allows (`to`, `bcc`,
+            // `in-reply-to`, ...) and unknown names are ignored: a list
+            // chooses what the unsubscribe mail says and who gets a copy of
+            // it only as far as `subject`, `body` and `cc`.
+            _ => {}
         }
     }
     Some(mailto)
@@ -480,19 +527,44 @@ pub(crate) fn preview(text: &str) -> String {
 /// What [`body`] makes of `content`; the recipients and list headers come
 /// from `head`, which is `content` itself for a whole message.
 fn assemble(id: MessageId, head: Option<&Message<'_>>, content: &Message<'_>) -> MessageBody {
-    let text = join(content.text_bodies());
-    let html = join(
+    let mut text = join(content.text_body().filter_map(shown_text));
+    let mut html = join(
         content
             .html_body()
             .filter(|part| matches!(part.kind(), PartKind::Html))
             .filter_map(|part| part.text()),
     );
-    let attachments = attachments(content, html.as_deref());
+    let numbered = files(content);
+    let streams: Vec<Option<Cow<'_, [u8]>>> = numbered
+        .iter()
+        .map(|(_, part)| tnef_part(part).then(|| part.decoded()))
+        .collect();
+    let containers: Vec<Option<tnef::Tnef<'_>>> = streams
+        .iter()
+        .map(|stream| stream.as_deref().and_then(tnef::decode))
+        .collect();
+    // A message that is only a TNEF container shows the container's body.
+    if text.is_none()
+        && html.is_none()
+        && let Some(found) = containers
+            .iter()
+            .flatten()
+            .find(|container| container.text.is_some() || container.html.is_some())
+    {
+        html.clone_from(&found.html);
+        text = found
+            .text
+            .clone()
+            .or_else(|| html.as_deref().map(html_to_text));
+    }
+    let attachments = attachments(numbered, &containers, html.as_deref());
+    let report = report::read(content).map(Box::new);
     let Some(head) = head else {
         return MessageBody {
             text,
             html,
             attachments,
+            report,
             ..empty_body(id)
         };
     };
@@ -512,6 +584,7 @@ fn assemble(id: MessageId, head: Option<&Message<'_>>, content: &Message<'_>) ->
         security: None,
         receipt_to: receipt_to(&headers),
         unsubscribe: unsubscribe(&headers),
+        report,
     }
 }
 
@@ -527,45 +600,114 @@ fn empty_body(id: MessageId) -> MessageBody {
         security: None,
         receipt_to: None,
         unsubscribe: None,
+        report: None,
     }
 }
 
-/// The files of `message` (not those of messages attached to it), in
-/// document order. `html` is its HTML body, searched for `cid:` references.
-fn attachments(message: &Message<'_>, html: Option<&str>) -> Vec<Attachment> {
+/// A part of the text body as text: HTML converted, and `format=flowed` text
+/// (RFC 3676) joined again into the lines its writer meant.
+fn shown_text<'m>(part: MessagePart<'m>) -> Option<Cow<'m, str>> {
+    match part.kind() {
+        PartKind::Text => {
+            let text = part.text()?;
+            Some(match flowed_delsp(&part) {
+                Some(delete_space) => Cow::Owned(flowed::decode(&text, delete_space)),
+                None => text,
+            })
+        }
+        PartKind::Html => part.text().map(|html| Cow::Owned(html_to_text(&html))),
+        _ => None,
+    }
+}
+
+/// For a `format=flowed` part, whether it is also `delsp=yes`; `None` for
+/// any other part.
+fn flowed_delsp(part: &MessagePart<'_>) -> Option<bool> {
+    let content_type = part.content_type()?;
+    content_type
+        .attribute("format")?
+        .eq_ignore_ascii_case("flowed")
+        .then(|| {
+            content_type
+                .attribute("delsp")
+                .is_some_and(|delsp| delsp.eq_ignore_ascii_case("yes"))
+        })
+}
+
+/// The files of `message` (not those of messages attached to it) with their
+/// section numbers, in document order.
+fn files<'a>(message: &'a Message<'_>) -> Vec<(String, MessagePart<'a>)> {
     let mut numbered = Vec::new();
     number(entities(message.root()), "", false, &mut numbered);
     numbered.retain(|(_, part)| matches!(part.role(), PartRole::Attachment | PartRole::MediaBody));
-    let referenced = if numbered.iter().any(|(_, part)| part.content_id().is_some()) {
+    numbered
+}
+
+/// Whether `part` may be a TNEF container (`winmail.dat`).
+fn tnef_part(part: &MessagePart<'_>) -> bool {
+    tnef::is_tnef_part(&mime_type(part), part.attachment_name())
+}
+
+/// The attachments the `numbered` files make, in document order. The files
+/// a TNEF container holds follow it, numbered under it (`2.1`, `2.2`):
+/// `containers` has the decoded container of each file, if it is one. `html`
+/// is the HTML body, searched for `cid:` references.
+fn attachments(
+    numbered: Vec<(String, MessagePart<'_>)>,
+    containers: &[Option<tnef::Tnef<'_>>],
+    html: Option<&str>,
+) -> Vec<Attachment> {
+    let has_ids = numbered.iter().any(|(_, part)| part.content_id().is_some())
+        || containers
+            .iter()
+            .flatten()
+            .any(|container| container.files.iter().any(|file| file.content_id.is_some()));
+    let referenced = if has_ids {
         html.map(cid_references).unwrap_or_default()
     } else {
         Vec::new()
     };
-    numbered
-        .into_iter()
-        .map(|(section, part)| {
-            let content_id = part.content_id().filter(|id| !id.is_empty());
-            let inline = content_id.is_some_and(|id| {
-                part.content_disposition()
-                    .is_some_and(|disposition| disposition.is_inline())
-                    || referenced
-                        .iter()
-                        .any(|reference| reference.eq_ignore_ascii_case(id))
-            });
-            Attachment {
-                part: PartId(section),
-                name: part
-                    .attachment_name()
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned),
-                mime_type: mime_type(&part),
-                size: u64::try_from(part.decoded_len()).unwrap_or(u64::MAX),
-                content_id: content_id.map(str::to_owned),
-                inline,
-            }
-        })
-        .collect()
+    let is_referenced = |id: &str| {
+        referenced
+            .iter()
+            .any(|reference| reference.eq_ignore_ascii_case(id))
+    };
+    let mut attachments = Vec::with_capacity(numbered.len());
+    for ((section, part), container) in numbered.into_iter().zip(containers) {
+        let contained = container
+            .iter()
+            .flat_map(|container| container.files.iter())
+            .enumerate()
+            .map(|(index, file)| Attachment {
+                part: PartId(format!("{section}.{}", index + 1)),
+                name: file.name.clone(),
+                mime_type: file.mime_type.clone(),
+                size: u64::try_from(file.data.len()).unwrap_or(u64::MAX),
+                content_id: file.content_id.clone(),
+                inline: file.content_id.as_deref().is_some_and(is_referenced),
+            })
+            .collect::<Vec<_>>();
+        let content_id = part.content_id().filter(|id| !id.is_empty());
+        let inline = content_id.is_some_and(|id| {
+            part.content_disposition()
+                .is_some_and(|disposition| disposition.is_inline())
+                || is_referenced(id)
+        });
+        attachments.push(Attachment {
+            part: PartId(section),
+            name: part
+                .attachment_name()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned),
+            mime_type: mime_type(&part),
+            size: u64::try_from(part.decoded_len()).unwrap_or(u64::MAX),
+            content_id: content_id.map(str::to_owned),
+            inline,
+        });
+        attachments.extend(contained);
+    }
+    attachments
 }
 
 /// `type/subtype` in lowercase; `application/octet-stream` for a part with
@@ -1483,6 +1625,7 @@ mod tests {
             mailto("mailto:leave%2Bme@example.com?subject=Stop%20now&body=please%0Aquickly&x=1"),
             Some(Mailto {
                 address: "leave+me@example.com".to_owned(),
+                cc: Vec::new(),
                 subject: Some("Stop now".to_owned()),
                 body: Some("please\nquickly".to_owned()),
             })
@@ -1491,6 +1634,7 @@ mod tests {
             mailto("list-request@example.com,other@example.com"),
             Some(Mailto {
                 address: "list-request@example.com".to_owned(),
+                cc: Vec::new(),
                 subject: None,
                 body: None,
             })
@@ -1501,6 +1645,33 @@ mod tests {
         );
         assert_eq!(mailto("mailto:?subject=x"), None);
         assert_eq!(mailto(""), None);
+    }
+
+    #[test]
+    fn mailto_honors_cc_and_ignores_every_other_header() {
+        // RFC 6068: `cc` may repeat and holds comma-separated addresses, which
+        // are decoded like the rest.
+        let read = mailto(
+            "mailto:stop@example.com?cc=a%40example.com,%20b@example.com&CC=c@example.com&subject=Bye",
+        )
+        .unwrap();
+        assert_eq!(read.cc, ["a@example.com", "b@example.com", "c@example.com"]);
+        assert_eq!(read.subject.as_deref(), Some("Bye"));
+        // A list must not choose who else receives the mail, or what else it
+        // says: `to`, `bcc`, `in-reply-to` and unknown names change nothing.
+        let read = mailto(
+            "mailto:stop@example.com?to=other@example.com&bcc=spy@example.com&in-reply-to=%3Cx%40y%3E&x-unknown=1&cc=",
+        )
+        .unwrap();
+        assert_eq!(
+            read,
+            Mailto {
+                address: "stop@example.com".to_owned(),
+                cc: Vec::new(),
+                subject: None,
+                body: None,
+            }
+        );
     }
 
     #[test]

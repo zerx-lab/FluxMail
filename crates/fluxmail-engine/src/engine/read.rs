@@ -12,7 +12,7 @@ use super::{Engine, keys, outgoing};
 use crate::driver::{self, Capability, Reply, Request};
 use crate::ops;
 use crate::parse;
-use crate::{Error, MessageLocation};
+use crate::{Error, MessageLocation, cut};
 
 impl Engine {
     /// Up to `limit` messages of `scope`, newest first, after `before`.
@@ -130,8 +130,14 @@ impl Engine {
         })
     }
 
-    /// One part of the message, decoded.
-    pub(super) fn attachment(&self, message: MessageId, part: PartId) -> Result<Bytes, Error> {
+    /// One part of the message, decoded; with `range` (offset, length)
+    /// only those bytes of it, which an IMAP server cuts itself.
+    pub(super) fn attachment(
+        &self,
+        message: MessageId,
+        part: PartId,
+        range: Option<(u64, u64)>,
+    ) -> Result<Bytes, Error> {
         if let Some(section) = part.0.strip_prefix(keys::PROTECTED_PART) {
             let account = self
                 .shared
@@ -140,12 +146,26 @@ impl Engine {
                 .ok_or(Error::MessageNotFound(message))?
                 .account;
             let raw = self.message_source(message)?;
-            return keys::received_part(&self.shared, account, message, &raw.raw.0, section)
-                .map(Bytes);
+            let whole = keys::received_part(&self.shared, account, message, &raw.raw.0, section)?;
+            return Ok(Bytes(match range {
+                Some((offset, length)) => cut(whole, offset, length),
+                None => whole,
+            }));
         }
-        let data = self
-            .ask_message(message, |id, location| Request::Part { id, location, part })?
-            .part()?;
+        let data = match range {
+            None => self
+                .ask_message(message, |id, location| Request::Part { id, location, part })?
+                .part()?,
+            Some((offset, length)) => self
+                .ask_message(message, |id, location| Request::PartRange {
+                    id,
+                    location,
+                    part,
+                    offset,
+                    length,
+                })?
+                .range(offset, length)?,
+        };
         Ok(Bytes(data))
     }
 
