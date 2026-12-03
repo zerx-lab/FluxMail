@@ -459,6 +459,34 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         account_id INTEGER PRIMARY KEY REFERENCES accounts (id) ON DELETE CASCADE,
         route TEXT NOT NULL
     ) STRICT;",
+    // The S/MIME trust a person set (authorities and per-address trust in a
+    // certificate) and the LDAP directories they search; a directory's bind
+    // password is in the secret store.
+    "CREATE TABLE smime_authorities (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sha256 TEXT NOT NULL UNIQUE,
+        der BLOB NOT NULL,
+        subject TEXT NOT NULL,
+        issuer TEXT NOT NULL,
+        not_before INTEGER NOT NULL,
+        not_after INTEGER NOT NULL,
+        names TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE smime_trusts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        fingerprint TEXT NOT NULL,
+        address TEXT NOT NULL,
+        UNIQUE (fingerprint, address)
+    ) STRICT;
+    CREATE TABLE directories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        host TEXT NOT NULL,
+        port INTEGER NOT NULL,
+        security TEXT NOT NULL,
+        base_dn TEXT NOT NULL,
+        bind_dn TEXT
+    ) STRICT;",
 ];
 
 /// How [`SqliteStorage`](crate::SqliteStorage) brings a database's schema up

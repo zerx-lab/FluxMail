@@ -42,6 +42,8 @@ pub(crate) struct Shared {
     pub(crate) unsubscribe_http: Box<dyn UnsubscribeHttp>,
     pub(crate) list_verifier: Box<dyn crate::ListVerifier>,
     pub(crate) mail_auth: Box<dyn crate::MailAuth>,
+    pub(crate) certificates: Box<dyn crate::CertificateFetcher>,
+    pub(crate) directory: Box<dyn crate::DirectoryConnector>,
     pub(crate) authentications: crate::engine::authentication::Cache,
     /// The secret parts of passphrase-protected keys, while unlocked.
     pub(crate) unlocked: Mutex<HashMap<KeyId, String>>,
@@ -270,6 +272,8 @@ impl Shared {
             discovery: services.discovery,
             network: services.network,
             clock: services.clock,
+            certificates: services.certificates,
+            directory: services.directory,
             options,
             states: Mutex::new(HashMap::new()),
             workers: Mutex::new(HashMap::new()),

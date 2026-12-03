@@ -8,6 +8,7 @@ use fluxmail_proto::{
 };
 
 use super::Engine;
+use super::trust::fingerprint;
 use crate::driver::credentials::{check_server, check_username};
 use crate::shared::Shared;
 use crate::{Error, NetworkConfig, NetworkOptions, SecretSlot, StoredNetwork};
@@ -336,21 +337,6 @@ fn stored_proxy(proxy: &NewProxy) -> Result<Proxy, Error> {
         port: proxy.port,
         username: proxy.login.as_ref().map(|login| login.username.clone()),
     })
-}
-
-/// A SHA-256 as 64 hexadecimal digits, which may be separated by colons or
-/// spaces, in any case; uppercase without separators.
-fn fingerprint(text: &str) -> Result<String, Error> {
-    let digits: String = text
-        .chars()
-        .filter(|ch| !matches!(ch, ':' | ' '))
-        .map(|ch| ch.to_ascii_uppercase())
-        .collect();
-    if digits.len() == 64 && digits.chars().all(|ch| ch.is_ascii_hexdigit()) {
-        Ok(digits)
-    } else {
-        Err(Error::InvalidFingerprint)
-    }
 }
 
 /// Hosts are case-insensitive, may end in a dot and may be an IPv6 address

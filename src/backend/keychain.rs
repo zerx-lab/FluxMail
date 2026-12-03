@@ -67,6 +67,7 @@ fn user(slot: SecretSlot) -> String {
         SecretSlot::DkimKey(identity) => format!("dkim-{identity}"),
         SecretSlot::ProxyPassword => "proxy".to_owned(),
         SecretSlot::AccountProxyPassword(account) => format!("proxy-{account}"),
+        SecretSlot::DirectoryPassword(directory) => format!("directory-{directory}"),
     }
 }
 

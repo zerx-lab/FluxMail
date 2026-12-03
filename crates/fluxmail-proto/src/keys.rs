@@ -56,6 +56,8 @@ pub enum KeyOrigin {
     Autocrypt,
     /// Taken from a received S/MIME signature.
     Signature,
+    /// Found in an LDAP directory.
+    Directory,
 }
 
 /// A key or certificate to import: armored or binary OpenPGP, PEM or DER

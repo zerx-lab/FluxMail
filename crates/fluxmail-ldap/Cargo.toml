@@ -1,0 +1,23 @@
+[package]
+name = "fluxmail-ldap"
+description = "LDAPv3 (RFC 4511) directory client for FluxMail's mail engine, over pure-Rust TLS"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# No `nsh-*` dependency, no async runtime and no C TLS stack: rustls runs on
+# the `ring` provider, which cross-builds to iOS and Android without cmake
+# or NASM. The BER codec is the few kinds of message a directory search
+# needs, written here.
+[dependencies]
+fluxmail-proto.workspace = true
+fluxmail-engine.workspace = true
+fluxmail-net.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+rcgen = { workspace = true, features = ["pem"] }
+rustls.workspace = true
+
+[lints]
+workspace = true

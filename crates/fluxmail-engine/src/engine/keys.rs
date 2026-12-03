@@ -12,8 +12,9 @@ use crate::compose::{self, Outgoing};
 use crate::parse;
 use crate::shared::{Locked, Shared};
 use crate::{
-    AutocryptPeer, CryptoError, Error, Generate, HeldKey, KeyLookup, KeyMaterial, KeyQuery, NewKey,
-    Protect, SecretSlot, Storage, StoredKey, Unprotected,
+    AutocryptPeer, CertificateTrust, CryptoError, Error, Fetch, Generate, HeldKey, KeyLookup,
+    KeyMaterial, KeyQuery, NewKey, Protect, Revocation, SecretSlot, Storage, StoredKey,
+    Unprotected,
 };
 
 const AUTOCRYPT_FRESHNESS: i64 = 35 * 24 * 60 * 60;
@@ -272,7 +273,7 @@ pub(super) fn announce_keys(storage: &Locked<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-fn keep_key(
+pub(super) fn keep_key(
     shared: &Shared,
     material: KeyMaterial,
     account: Option<AccountId>,
@@ -462,7 +463,7 @@ fn protect(
         storage.keys_for_address(from, Some(scheme))?
     };
     let sender = own_key(&sender_keys, account, now).ok_or_else(|| missing_key(from))?;
-    let mut recipients = Vec::new();
+    let mut recipients: Vec<(String, Vec<u8>)> = Vec::new();
     if option.encrypt {
         let mut unique = HashSet::new();
         unique.insert(sender.info.id);
@@ -473,11 +474,14 @@ fn protect(
             let key = recipient_key(&*storage, account, &address, scheme, now)?
                 .ok_or_else(|| missing_key(&address))?;
             if unique.insert(key.info.id) {
-                recipients.push(key.public);
+                recipients.push((address, key.public));
             }
         }
     }
     drop(storage);
+    if scheme == CryptoScheme::Smime {
+        refuse_revoked(shared, account, &recipients)?;
+    }
     let sign = if option.sign {
         let secret = require_secret(shared, &sender.info)?;
         Some(StoredKey {
@@ -487,7 +491,10 @@ fn protect(
     } else {
         None
     };
-    let mut encrypt_to: Vec<&[u8]> = recipients.iter().map(Vec::as_slice).collect();
+    let mut encrypt_to: Vec<&[u8]> = recipients
+        .iter()
+        .map(|(_, public)| public.as_slice())
+        .collect();
     if option.encrypt && (!option.sign || encrypt_to.is_empty()) {
         encrypt_to.push(&sender.public);
     }
@@ -505,6 +512,35 @@ fn protect(
         encrypt_to: &encrypt_to,
         inline: option.inline,
     })?)
+}
+
+/// Mail is not encrypted to a certificate its issuer revoked. A certificate
+/// whose revocation cannot be asked is used: the person is not locked out of
+/// writing by a responder that is down.
+fn refuse_revoked(
+    shared: &Shared,
+    account: AccountId,
+    recipients: &[(String, Vec<u8>)],
+) -> Result<(), Error> {
+    let lookup = Lookup {
+        shared,
+        account: Some(account),
+    };
+    for (address, public) in recipients {
+        match shared.crypto.certificate_revocation(public, &lookup)? {
+            Revocation::Good => {}
+            Revocation::Revoked(why) => {
+                return Err(CryptoError::Unusable(format!(
+                    "the certificate for {address} {why}"
+                ))
+                .into());
+            }
+            Revocation::Unknown(why) => {
+                log::info!("cannot tell whether the certificate for {address} is revoked: {why}");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn missing_key(address: &str) -> CryptoError {
@@ -677,7 +713,10 @@ fn open(
     sender: Option<&str>,
 ) -> Result<Option<Unprotected>, Error> {
     let _serial = shared.key_changes.lock().map_err(|_| Error::Poisoned)?;
-    let lookup = Lookup { shared, account };
+    let lookup = Lookup {
+        shared,
+        account: Some(account),
+    };
     Ok(shared.crypto.unprotect(raw, sender, &lookup)?)
 }
 
@@ -740,9 +779,23 @@ fn learn_peer(
     Ok(())
 }
 
-struct Lookup<'a> {
+/// What the crypto library may ask the engine while it works: keys, the
+/// person's S/MIME trust and, for what a certificate points to, the host's
+/// fetcher.
+pub(super) struct Lookup<'a> {
     shared: &'a Shared,
-    account: AccountId,
+    /// Whose keys `own` answers; without one, those that belong to no account.
+    account: Option<AccountId>,
+}
+
+impl<'a> Lookup<'a> {
+    /// A lookup for work that belongs to no account.
+    pub(super) fn unscoped(shared: &'a Shared) -> Self {
+        Self {
+            shared,
+            account: None,
+        }
+    }
 }
 
 impl KeyLookup for Lookup<'_> {
@@ -756,7 +809,7 @@ impl KeyLookup for Lookup<'_> {
                 key.scheme == scheme
                     && key.secret
                     && !key.pending
-                    && key.account.is_none_or(|owner| owner == self.account)
+                    && key.account.is_none_or(|owner| Some(owner) == self.account)
             })
             .map(|key| storage.key(key.id).map_err(lookup_error))
             .collect::<Result<Vec<_>, _>>()?;
@@ -800,6 +853,32 @@ impl KeyLookup for Lookup<'_> {
                 secret: None,
             })
             .collect())
+    }
+
+    fn trust(&self) -> Result<CertificateTrust, CryptoError> {
+        let stored = self
+            .shared
+            .lock()
+            .map_err(lookup_error)?
+            .smime_trust()
+            .map_err(lookup_error)?;
+        Ok(CertificateTrust {
+            authorities: stored
+                .authorities
+                .into_iter()
+                .map(|authority| authority.der)
+                .collect(),
+            certificates: stored.certificates,
+        })
+    }
+
+    fn fetch(&self, request: Fetch<'_>) -> Result<Vec<u8>, CryptoError> {
+        let fetcher = &self.shared.certificates;
+        match request {
+            Fetch::Issuer { url } | Fetch::Crl { url } => fetcher.get(url),
+            Fetch::Ocsp { url, request } => fetcher.post(url, "application/ocsp-request", request),
+        }
+        .map_err(lookup_error)
     }
 }
 

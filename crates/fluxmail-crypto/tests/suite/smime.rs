@@ -253,7 +253,7 @@ fn a_pkcs12_file_is_opened_with_its_passphrase() {
 fn a_key_taken_from_pkcs12_signs() {
     let key = import_one(&fixture("smime/alice.p12"), Some(PASSPHRASE));
     let signed = protect(Some(&key), &[], &inner()).unwrap();
-    let ring = Ring::new().held(&public_only(&key));
+    let ring = Ring::new().trusted(&public_only(&key));
     assert_eq!(
         status_of(&opened(&signed, Some("alice@example.com"), &ring)),
         SignatureStatus::Valid
@@ -324,7 +324,7 @@ fn every_signing_algorithm_round_trips() {
         let signer = person(name);
         let address = format!("{name}@example.com");
         let signed = protect(Some(&signer), &[], &inner()).unwrap();
-        let ring = Ring::new().held(&public_only(&signer));
+        let ring = Ring::new().trusted(&public_only(&signer));
         let found = opened(&signed, Some(&address), &ring);
         assert_eq!(status_of(&found), SignatureStatus::Valid, "{shown}");
         let signature = found.security.signature.unwrap();
@@ -347,7 +347,7 @@ fn a_changed_entity_is_an_invalid_signature() {
     let text = String::from_utf8(signed)
         .unwrap()
         .replace("plain text", "plain TEXT");
-    let ring = Ring::new().held(&public_only(&alice));
+    let ring = Ring::new().trusted(&public_only(&alice));
     let found = opened(text.as_bytes(), Some("alice@example.com"), &ring);
     assert_eq!(status_of(&found), SignatureStatus::Invalid);
 }
@@ -367,7 +367,7 @@ fn a_changed_signature_value_is_an_invalid_signature() {
         } else {
             b'A'
         };
-        let ring = Ring::new().held(&public_only(&signer));
+        let ring = Ring::new().trusted(&public_only(&signer));
         let found = opened(&broken, Some(&format!("{name}@example.com")), &ring);
         assert_eq!(status_of(&found), SignatureStatus::Invalid, "{name}");
     }
@@ -385,11 +385,17 @@ fn a_signature_from_a_certificate_the_engine_does_not_hold_is_untrusted_and_lear
     assert_eq!(learned.addresses, ["alice@example.com"]);
     assert_eq!(learned.secret, None);
     assert!(learned.public.starts_with(&cert_only("alice").public));
-    // Once stored for the sender, the same message is valid and teaches nothing.
+    // Holding the certificate is not trusting it: the next message from the
+    // same self-issued certificate is as untrusted as the first, and teaches
+    // nothing.
     let ring = Ring::new().held(&learned);
     let found = opened(&signed, Some("alice@example.com"), &ring);
-    assert_eq!(status_of(&found), SignatureStatus::Valid);
+    assert_eq!(status_of(&found), SignatureStatus::Untrusted);
     assert!(found.learned.is_none());
+    // Only the person's own decision makes it valid.
+    let ring = Ring::new().trusted(&learned);
+    let found = opened(&signed, Some("alice@example.com"), &ring);
+    assert_eq!(status_of(&found), SignatureStatus::Valid);
 }
 
 #[test]
@@ -406,7 +412,7 @@ fn a_certificate_found_by_fingerprint_only_is_not_learned_again() {
 fn a_certificate_held_for_another_address_does_not_make_a_signature_valid() {
     let alice = person("alice");
     let signed = protect(Some(&alice), &[], &inner()).unwrap();
-    let ring = Ring::new().held(&public_only(&alice));
+    let ring = Ring::new().trusted(&public_only(&alice));
     let found = opened(&signed, Some("mallory@example.com"), &ring);
     assert_eq!(status_of(&found), SignatureStatus::Untrusted);
     let found = opened(&signed, None, &ring);
@@ -603,7 +609,7 @@ fn a_signed_and_encrypted_entity_is_one_envelope() {
 fn the_recipient_sees_the_signature_inside() {
     let (alice, bob) = (person("alice"), person("bob"));
     let message = protect(Some(&alice), &[&bob], &inner()).unwrap();
-    let ring = Ring::new().own(&bob).held(&public_only(&alice));
+    let ring = Ring::new().own(&bob).trusted(&public_only(&alice));
     let found = opened(&message, Some("alice@example.com"), &ring);
     assert!(found.security.encrypted && found.security.decrypted);
     let signature = found.security.signature.clone().expect("a signature");
@@ -635,7 +641,7 @@ fn the_sender_reads_her_own_signed_and_encrypted_message() {
 fn signing_with_ecdsa_and_encrypting_to_rsa_works() {
     let (carol, bob) = (person("carol"), person("bob"));
     let message = protect(Some(&carol), &[&bob], &inner()).unwrap();
-    let ring = Ring::new().own(&bob).held(&public_only(&carol));
+    let ring = Ring::new().own(&bob).trusted(&public_only(&carol));
     let found = opened(&message, Some("carol@example.com"), &ring);
     assert!(found.security.decrypted);
     assert_eq!(status_of(&found), SignatureStatus::Valid);
@@ -643,7 +649,7 @@ fn signing_with_ecdsa_and_encrypting_to_rsa_works() {
     let found = opened(
         &message,
         Some("carol@example.com"),
-        &Ring::new().own(&carol).held(&public_only(&carol)),
+        &Ring::new().own(&carol).trusted(&public_only(&carol)),
     );
     assert!(found.security.decrypted);
     assert_eq!(status_of(&found), SignatureStatus::Valid);
@@ -654,12 +660,12 @@ fn signing_with_ecdsa_and_encrypting_to_rsa_works() {
 fn signing_with_ecdsa_and_encrypting_to_ec_works() {
     let (carol, dave) = (person("carol"), person("dave"));
     let message = protect(Some(&carol), &[&dave], &inner()).unwrap();
-    let ring = Ring::new().own(&dave).held(&public_only(&carol));
+    let ring = Ring::new().own(&dave).trusted(&public_only(&carol));
     let found = opened(&message, Some("carol@example.com"), &ring);
     assert!(found.security.decrypted);
     assert_eq!(status_of(&found), SignatureStatus::Valid);
     assert_eq!(found.entity.as_deref(), Some(inner().as_slice()));
-    let ring = Ring::new().own(&carol).held(&public_only(&carol));
+    let ring = Ring::new().own(&carol).trusted(&public_only(&carol));
     let found = opened(&message, Some("carol@example.com"), &ring);
     assert!(found.security.decrypted);
     assert_eq!(status_of(&found), SignatureStatus::Valid);
@@ -852,14 +858,14 @@ fn openssl_ring() -> Ring {
     Ring::new()
         .own(&alice)
         .own(&bob)
-        .held(&public_only(&alice))
-        .held(&public_only(&carol))
-        .held(&public_only(&dave))
+        .trusted(&public_only(&alice))
+        .trusted(&public_only(&carol))
+        .trusted(&public_only(&dave))
 }
 
 fn alice_only() -> Ring {
     let alice = person("alice");
-    Ring::new().own(&alice).held(&public_only(&alice))
+    Ring::new().own(&alice).trusted(&public_only(&alice))
 }
 
 fn inner_txt() -> Vec<u8> {
@@ -1088,7 +1094,7 @@ fn an_openssl_message_with_bare_line_feeds_is_still_checked() {
 fn algorithm_ring() -> Ring {
     let mut ring = openssl_ring();
     for name in ["henry", "ivy", "jules"] {
-        ring = ring.held(&cert_only(name));
+        ring = ring.trusted(&cert_only(name));
     }
     ring
 }
@@ -1170,7 +1176,7 @@ fn openssl_p521_key_agreement_envelopes_are_opened() {
 fn a_p521_key_signs_and_receives() {
     let ivy = person("ivy");
     let signed = protect(Some(&ivy), &[], &inner()).unwrap();
-    let ring = Ring::new().held(&public_only(&ivy));
+    let ring = Ring::new().trusted(&public_only(&ivy));
     let found = opened(&signed, Some("ivy@example.com"), &ring);
     assert_eq!(status_of(&found), SignatureStatus::Valid);
     let message = protect(None, &[&ivy], &inner()).unwrap();

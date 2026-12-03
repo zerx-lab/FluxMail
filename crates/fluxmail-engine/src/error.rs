@@ -1,6 +1,6 @@
 use fluxmail_proto::{
-    AccountId, EmailAddress, Failure, FailureKind, IdentityId, KeyId, MailboxId, MailboxRole,
-    MessageId, OperationId, OutboxId, ThreadId,
+    AccountId, DirectoryId, EmailAddress, Failure, FailureKind, IdentityId, KeyId, MailboxId,
+    MailboxRole, MessageId, OperationId, OutboxId, ThreadId,
 };
 
 use crate::{
@@ -147,6 +147,18 @@ pub enum Error {
     Storage(#[from] StorageError),
     #[error("the engine's storage lock was poisoned by an earlier panic")]
     Poisoned,
+    #[error("no directory has id {0}")]
+    DirectoryNotFound(DirectoryId),
+    /// A directory or a directory lookup that cannot be done as given.
+    #[error("{0}")]
+    InvalidDirectory(String),
+    #[error("no directory holds a certificate for {0} that can be used")]
+    DirectoryCertificateNotFound(String),
+    #[error("the certificate {fingerprint} is not trusted for {address}")]
+    TrustNotFound {
+        fingerprint: String,
+        address: String,
+    },
 }
 
 fn describe(error: &RemoteError) -> String {
@@ -177,6 +189,9 @@ impl From<Error> for Failure {
             Error::AccountNotFound(_)
             | Error::KeyNotFound(_)
             | Error::AuthorityNotFound(_)
+            | Error::DirectoryNotFound(_)
+            | Error::DirectoryCertificateNotFound(_)
+            | Error::TrustNotFound { .. }
             | Error::PinNotFound { .. }
             | Error::IdentityNotFound(_)
             | Error::OutboxNotFound(_)
@@ -209,6 +224,7 @@ impl From<Error> for Failure {
             | Error::InvalidKeyword(_)
             | Error::InvalidRule(_)
             | Error::InvalidAcl(_)
+            | Error::InvalidDirectory(_)
             | Error::AccountNotConfigured(_) => FailureKind::InvalidInput,
             Error::PasswordMissing(_) => FailureKind::Unauthenticated,
             Error::NotPermitted { .. } => FailureKind::PermissionDenied,

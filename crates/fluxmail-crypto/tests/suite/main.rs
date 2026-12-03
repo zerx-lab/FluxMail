@@ -5,3 +5,4 @@
 mod openpgp;
 mod ring;
 mod smime;
+mod trust;

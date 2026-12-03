@@ -23,6 +23,7 @@ fluxmail-imap = { path = "crates/fluxmail-imap" }
 fluxmail-smtp = { path = "crates/fluxmail-smtp" }
 fluxmail-pop3 = { path = "crates/fluxmail-pop3" }
 fluxmail-sieve = { path = "crates/fluxmail-sieve" }
+fluxmail-ldap = { path = "crates/fluxmail-ldap" }
 fluxmail-oauth = { path = "crates/fluxmail-oauth" }
 fluxmail-crypto = { path = "crates/fluxmail-crypto" }
 fluxmail-graph = { path = "crates/fluxmail-graph" }
@@ -151,6 +152,7 @@ fluxmail-autoconfig.workspace = true
 fluxmail-smtp.workspace = true
 fluxmail-pop3.workspace = true
 fluxmail-sieve.workspace = true
+fluxmail-ldap.workspace = true
 fluxmail-oauth.workspace = true
 fluxmail-crypto.workspace = true
 fluxmail-graph.workspace = true

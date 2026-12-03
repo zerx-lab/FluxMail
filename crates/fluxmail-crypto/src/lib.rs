@@ -3,8 +3,10 @@
 //! Rust. [`Cryptography`] implements the engine's [`Crypto`] trait.
 //!
 //! Nothing here touches the network, a keyring or the system clock: keys come
-//! and go as bytes through the trait, and time comes from the [`Clock`] the
-//! host passes in.
+//! and go as bytes through the trait, time comes from the [`Clock`] the host
+//! passes in, and what a certificate points to (an issuer, an OCSP answer, a
+//! revocation list) is fetched by the host through [`KeyLookup::fetch`]. The
+//! only thing read from the machine is the list of trusted root authorities.
 
 mod mime;
 mod pgp;
@@ -13,8 +15,8 @@ mod smime;
 use std::sync::Arc;
 
 use fluxmail_engine::{
-    AutocryptHeader, Clock, Crypto, CryptoError, Generate, KeyLookup, KeyMaterial, Protect,
-    SecretExport, SystemClock, Unprotected,
+    Authority, AutocryptHeader, Clock, Crypto, CryptoError, Generate, KeyLookup, KeyMaterial,
+    Protect, Revocation, SecretExport, SystemClock, Unprotected,
 };
 use fluxmail_proto::{CryptoScheme, MessageSecurity};
 
@@ -50,13 +52,18 @@ pub(crate) fn check_identity<'a>(
 #[derive(Clone)]
 pub struct Cryptography {
     clock: Arc<dyn Clock>,
+    /// What was learned about revocation, shared by every clone.
+    revocations: Arc<smime::Cache>,
 }
 
 impl Cryptography {
     /// Uses `clock` for key creation and expiry, signature times and
     /// certificate validity.
     pub fn new(clock: Arc<dyn Clock>) -> Self {
-        Self { clock }
+        Self {
+            clock,
+            revocations: Arc::default(),
+        }
     }
 }
 
@@ -179,7 +186,7 @@ impl Crypto for Cryptography {
         sender: Option<&str>,
         keys: &dyn KeyLookup,
     ) -> Result<Option<Unprotected>, CryptoError> {
-        open(entity, sender, keys, self.clock.now(), 0)
+        open(entity, sender, keys, self.clock.now(), &self.revocations, 0)
     }
 
     fn autocrypt_header(
@@ -201,6 +208,18 @@ impl Crypto for Cryptography {
             CryptoScheme::Smime => smime::export(public),
         }
     }
+
+    fn authorities(&self, data: &[u8]) -> Result<Vec<Authority>, CryptoError> {
+        smime::authorities(data)
+    }
+
+    fn certificate_revocation(
+        &self,
+        public: &[u8],
+        keys: &dyn KeyLookup,
+    ) -> Result<Revocation, CryptoError> {
+        smime::certificate_revocation(public, keys, self.clock.now(), &self.revocations)
+    }
 }
 
 /// Opens one layer, then what it holds: a decrypted entity may itself be
@@ -210,6 +229,7 @@ fn open(
     sender: Option<&str>,
     keys: &dyn KeyLookup,
     now: i64,
+    cache: &smime::Cache,
     depth: u8,
 ) -> Result<Option<Unprotected>, CryptoError> {
     if depth >= LAYERS {
@@ -218,7 +238,7 @@ fn open(
     let entity = Entity::split(raw);
     let outer = match pgp::unprotect::unprotect(&entity, sender, keys, now)? {
         Some(found) => found,
-        None => match smime::unprotect(&entity, sender, keys, now)? {
+        None => match smime::unprotect(&entity, sender, keys, now, cache)? {
             Some(found) => found,
             None => return Ok(None),
         },
@@ -226,7 +246,7 @@ fn open(
     let Some(content) = outer.entity.as_deref() else {
         return Ok(Some(outer));
     };
-    match open(content, sender, keys, now, depth.saturating_add(1))? {
+    match open(content, sender, keys, now, cache, depth.saturating_add(1))? {
         Some(inner) => Ok(Some(merge(outer, inner))),
         None => Ok(Some(outer)),
     }

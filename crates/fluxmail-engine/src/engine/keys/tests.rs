@@ -2,13 +2,14 @@ use super::{CryptoError, KeyLookup, KeyMaterial, Lookup, Protect, Unprotected, r
 use crate::compose::Outgoing;
 use crate::testing::{Fixture, manual_sync, person};
 use crate::{
-    AutocryptHeader, Crypto, Engine, Error, Generate, NewMessage, SecretExport, SecretSlot,
-    Secrets, Storage,
+    AutocryptHeader, Authority, Crypto, DirectoryRecord, Engine, Error, Fetch, Generate,
+    NewMessage, Revocation, SecretExport, SecretSlot, Secrets, Storage,
 };
 use fluxmail_proto::{
-    AccountId, Bytes, Command, CryptoScheme, Event, KeyGeneration, KeyId, KeyImport, KeyInfo,
-    KeyOrigin, MailboxRole, MessageId, MessageSecurity, Protection, Query, Response,
-    SecretKeyFormat,
+    AccountId, Bytes, Command, CryptoScheme, Directory, DirectoryEntry, DirectoryId,
+    DirectoryLogin, Event, KeyGeneration, KeyId, KeyImport, KeyInfo, KeyOrigin, MailboxRole,
+    MessageId, MessageSecurity, NewDirectory, Protection, Query, Response, SecretKeyFormat,
+    Security, SmimeTrust, TrustedCertificate,
 };
 
 const PRIVATE: &str = "test private key";
@@ -56,11 +57,12 @@ impl Crypto for CryptoBox {
             return Ok(vec![certificate]);
         }
         let address = std::str::from_utf8(raw).unwrap();
-        Ok(vec![key(
-            address,
-            CryptoScheme::Smime,
-            passphrase.is_some(),
-        )])
+        let mut material = key(address, CryptoScheme::Smime, passphrase.is_some());
+        // A certificate for `expired-` somebody ended long ago.
+        if address.starts_with("expired-") {
+            material.expires = Some(2);
+        }
+        Ok(vec![material])
     }
 
     fn generate(&self, request: &Generate<'_>) -> Result<KeyMaterial, CryptoError> {
@@ -128,12 +130,15 @@ impl Crypto for CryptoBox {
         reason = "Scripted crypto adapter must reject a mismatch as a test failure, even when the caller expects a crypto error"
     )]
     fn protect(&self, request: &Protect<'_>) -> Result<Vec<u8>, CryptoError> {
-        assert_eq!(request.scheme, CryptoScheme::OpenPgp);
+        assert!(matches!(
+            request.scheme,
+            CryptoScheme::OpenPgp | CryptoScheme::Smime
+        ));
         if let Some(signer) = request.sign {
             // The engine hands over the unprotected secret part.
             assert_eq!(signer.secret.as_deref(), Some(PRIVATE));
         }
-        if !request.encrypt_to.is_empty() {
+        if !request.encrypt_to.is_empty() && request.scheme == CryptoScheme::OpenPgp {
             let mut recipients = request.encrypt_to.to_vec();
             recipients.sort_unstable();
             assert_eq!(
@@ -187,6 +192,38 @@ impl Crypto for CryptoBox {
 
     fn export(&self, _: CryptoScheme, public: &[u8]) -> Result<String, CryptoError> {
         Ok(String::from_utf8(public.to_vec()).unwrap())
+    }
+
+    /// One authority per line written `ca:NAME`.
+    fn authorities(&self, data: &[u8]) -> Result<Vec<Authority>, CryptoError> {
+        std::str::from_utf8(data)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| match line.strip_prefix("ca:") {
+                Some(name) => Ok(crate::testing::authority(name)),
+                None => Err(CryptoError::Unusable(format!(
+                    "{line} is not a certificate authority's certificate"
+                ))),
+            })
+            .collect()
+    }
+
+    /// A certificate whose bytes say `revoked` is revoked; one that says
+    /// `unreachable` cannot be asked about.
+    fn certificate_revocation(
+        &self,
+        public: &[u8],
+        _: &dyn KeyLookup,
+    ) -> Result<Revocation, CryptoError> {
+        let text = String::from_utf8_lossy(public);
+        Ok(if text.contains("revoked") {
+            Revocation::Revoked("was revoked by its issuer".to_owned())
+        } else if text.contains("unreachable") {
+            Revocation::Unknown("the responder cannot be reached".to_owned())
+        } else {
+            Revocation::Good
+        })
     }
 }
 
@@ -426,7 +463,7 @@ fn a_key_generated_with_a_passphrase_is_sealed_and_works_only_while_unlocked() {
     let sign = || render_outgoing(&engine.shared, account, &outgoing, Some(SIGN_ONLY), false);
     let lookup = Lookup {
         shared: &engine.shared,
-        account,
+        account: Some(account),
     };
     assert!(matches!(
         sign(),
@@ -701,7 +738,7 @@ fn an_smime_key_pair_awaits_its_certificate_and_keeps_its_id_when_it_arrives() {
     assert!(
         Lookup {
             shared: &engine.shared,
-            account
+            account: Some(account),
         }
         .find(
             CryptoScheme::Smime,
@@ -799,4 +836,491 @@ fn inline_protection_reaches_the_crypto_library() {
     assert!(text.contains("inline") && !text.contains("opaque"));
     let text = String::from_utf8(render(SIGN_ONLY).unwrap()).unwrap();
     assert!(text.contains("opaque"));
+}
+
+// ---------------------------------------------------------------------------
+// S/MIME trust, directories and what a certificate points to
+// ---------------------------------------------------------------------------
+
+fn trust_of(engine: &Engine) -> SmimeTrust {
+    let Response::SmimeTrust(trust) = engine.query(Query::SmimeTrust).unwrap() else {
+        panic!("wrong response")
+    };
+    trust
+}
+
+fn directories_of(engine: &Engine) -> Vec<Directory> {
+    let Response::Directories(directories) = engine.query(Query::Directories).unwrap() else {
+        panic!("wrong response")
+    };
+    directories
+}
+
+fn search(engine: &Engine, query: &str) -> Result<Response, Error> {
+    engine.query(Query::DirectorySearch {
+        query: query.to_owned(),
+    })
+}
+
+fn found_in(engine: &Engine, query: &str) -> Vec<DirectoryEntry> {
+    let Response::DirectorySearch(entries) = search(engine, query).unwrap() else {
+        panic!("wrong response")
+    };
+    entries
+}
+
+fn new_directory(host: &str, login: Option<DirectoryLogin>) -> NewDirectory {
+    NewDirectory {
+        name: format!("Directory at {host}"),
+        host: host.to_owned(),
+        port: 636,
+        security: Security::Tls,
+        base_dn: "dc=example,dc=com".to_owned(),
+        login,
+    }
+}
+
+fn record(name: &str, addresses: &[&str], certificates: &[&str]) -> DirectoryRecord {
+    DirectoryRecord {
+        name: name.to_owned(),
+        addresses: addresses.iter().map(|text| (*text).to_owned()).collect(),
+        certificates: certificates
+            .iter()
+            .map(|text| text.as_bytes().to_vec())
+            .collect(),
+    }
+}
+
+#[test]
+fn authorities_and_per_address_trust_are_kept_announced_and_read_by_the_crypto_library() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    let events = engine.subscribe();
+    assert_eq!(trust_of(&engine), SmimeTrust::default());
+
+    engine
+        .execute(Command::AddSmimeAuthority {
+            pem: "ca:Root\nca:Other".into(),
+        })
+        .unwrap();
+    // Adding what is held again changes nothing.
+    engine
+        .execute(Command::AddSmimeAuthority {
+            pem: "ca:Root".into(),
+        })
+        .unwrap();
+    let trust = trust_of(&engine);
+    let names: Vec<_> = trust
+        .authorities
+        .iter()
+        .map(|authority| authority.subject.as_str())
+        .collect();
+    assert_eq!(names, ["CN=Root", "CN=Other"]);
+    let Event::SmimeTrustChanged(announced) = events.try_recv().unwrap() else {
+        panic!("no trust change")
+    };
+    assert_eq!(announced.authorities.len(), 2);
+
+    // Text without a certificate is no authority, and neither is one the
+    // crypto library cannot read.
+    assert!(matches!(
+        engine.execute(Command::AddSmimeAuthority { pem: "\n".into() }),
+        Err(Error::InvalidCertificate(_))
+    ));
+    assert!(matches!(
+        engine.execute(Command::AddSmimeAuthority {
+            pem: "not a certificate".into()
+        }),
+        Err(Error::Crypto(CryptoError::Unusable(_)))
+    ));
+
+    // A certificate is trusted for one address, named by its fingerprint in
+    // any notation.
+    assert!(matches!(
+        engine.execute(Command::TrustSmimeCertificate {
+            fingerprint: "ab:cd".into(),
+            address: "bob@example.com".into(),
+        }),
+        Err(Error::InvalidFingerprint)
+    ));
+    let digits = "AB".repeat(32);
+    let (head, tail) = digits.split_at(32);
+    let spaced = format!("{} {tail}", head.to_lowercase());
+    for address in ["Bob@Example.com ", "bob@example.com", "carol@example.com"] {
+        engine
+            .execute(Command::TrustSmimeCertificate {
+                fingerprint: spaced.clone(),
+                address: address.into(),
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        trust_of(&engine).certificates,
+        [
+            TrustedCertificate {
+                fingerprint: digits.clone(),
+                address: "bob@example.com".into(),
+            },
+            TrustedCertificate {
+                fingerprint: digits.clone(),
+                address: "carol@example.com".into(),
+            },
+        ]
+    );
+    assert!(matches!(
+        engine.execute(Command::TrustSmimeCertificate {
+            fingerprint: digits.clone(),
+            address: "not an address".into(),
+        }),
+        Err(Error::InvalidDirectory(_))
+    ));
+
+    // What the crypto library asks for while it checks a signature.
+    let lookup = Lookup::unscoped(&engine.shared);
+    let seen = lookup.trust().unwrap();
+    assert_eq!(seen.authorities, [b"Root".to_vec(), b"Other".to_vec()]);
+    assert_eq!(seen.certificates.len(), 2);
+
+    engine
+        .execute(Command::UntrustSmimeCertificate {
+            fingerprint: digits.clone(),
+            address: "BOB@example.com".into(),
+        })
+        .unwrap();
+    assert_eq!(trust_of(&engine).certificates.len(), 1);
+    assert!(matches!(
+        engine.execute(Command::UntrustSmimeCertificate {
+            fingerprint: digits,
+            address: "bob@example.com".into(),
+        }),
+        Err(Error::TrustNotFound { .. })
+    ));
+
+    let root = crate::testing::authority("Root").info.sha256;
+    engine
+        .execute(Command::RemoveSmimeAuthority {
+            sha256: root.to_lowercase(),
+        })
+        .unwrap();
+    assert_eq!(trust_of(&engine).authorities.len(), 1);
+    assert!(matches!(
+        engine.execute(Command::RemoveSmimeAuthority { sha256: root }),
+        Err(Error::AuthorityNotFound(_))
+    ));
+}
+
+#[test]
+fn what_a_certificate_points_to_is_fetched_through_the_host() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    fx.certificates.serve("http://ca.example/ca.cer", b"issuer");
+    fx.certificates.serve("http://ca.example/ca.crl", b"list");
+    fx.certificates.serve("http://ca.example/ocsp", b"answer");
+    let lookup = Lookup::unscoped(&engine.shared);
+    assert_eq!(
+        lookup
+            .fetch(Fetch::Issuer {
+                url: "http://ca.example/ca.cer"
+            })
+            .unwrap(),
+        b"issuer"
+    );
+    assert_eq!(
+        lookup
+            .fetch(Fetch::Crl {
+                url: "http://ca.example/ca.crl"
+            })
+            .unwrap(),
+        b"list"
+    );
+    assert_eq!(
+        lookup
+            .fetch(Fetch::Ocsp {
+                url: "http://ca.example/ocsp",
+                request: b"question"
+            })
+            .unwrap(),
+        b"answer"
+    );
+    assert!(matches!(
+        lookup.fetch(Fetch::Crl {
+            url: "http://ca.example/missing"
+        }),
+        Err(CryptoError::Lookup(_))
+    ));
+    assert_eq!(
+        fx.certificates.requests(),
+        [
+            "GET http://ca.example/ca.cer",
+            "GET http://ca.example/ca.crl",
+            "POST http://ca.example/ocsp application/ocsp-request",
+            "GET http://ca.example/missing",
+        ]
+    );
+}
+
+#[test]
+fn a_directory_is_kept_with_its_bind_password_in_the_secret_store_only() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    let events = engine.subscribe();
+    let login = DirectoryLogin {
+        dn: "cn=reader,dc=example,dc=com".into(),
+        password: "hunter2".into(),
+    };
+    engine
+        .execute(Command::AddDirectory(new_directory(
+            "ldap.example.com",
+            Some(login.clone()),
+        )))
+        .unwrap();
+    engine
+        .execute(Command::AddDirectory(new_directory("open.example.com", None)))
+        .unwrap();
+    let directories = directories_of(&engine);
+    assert_eq!(directories.len(), 2);
+    let bound = directories.first().unwrap();
+    assert_eq!(bound.bind_dn.as_deref(), Some(login.dn.as_str()));
+    assert_eq!(directories[1].bind_dn, None);
+    assert_eq!(
+        fx.secrets
+            .get(SecretSlot::DirectoryPassword(bound.id))
+            .unwrap()
+            .as_deref(),
+        Some("hunter2")
+    );
+    assert!(!format!("{directories:?}").contains("hunter2"));
+    let Event::DirectoriesChanged(announced) = events.try_recv().unwrap() else {
+        panic!("no directory change")
+    };
+    assert_eq!(announced.len(), 1);
+
+    // What cannot be searched or bound safely is refused up front.
+    let refused = |new: NewDirectory| {
+        matches!(
+            engine.execute(Command::AddDirectory(new)),
+            Err(Error::InvalidDirectory(_) | Error::InvalidHost | Error::InvalidPort)
+        )
+    };
+    assert!(refused(NewDirectory {
+        security: Security::Plain,
+        ..new_directory("plain.example.com", Some(login.clone()))
+    }));
+    assert!(refused(NewDirectory {
+        name: " ".into(),
+        ..new_directory("a.example.com", None)
+    }));
+    assert!(refused(NewDirectory {
+        base_dn: String::new(),
+        ..new_directory("b.example.com", None)
+    }));
+    assert!(matches!(
+        engine.execute(Command::AddDirectory(new_directory(
+            "c.example.com",
+            Some(DirectoryLogin {
+                password: String::new(),
+                ..login
+            })
+        ))),
+        Err(Error::EmptyPassword)
+    ));
+    assert_eq!(directories_of(&engine).len(), 2);
+
+    let id = bound.id;
+    engine.execute(Command::RemoveDirectory { id }).unwrap();
+    assert_eq!(directories_of(&engine).len(), 1);
+    assert_eq!(
+        fx.secrets.get(SecretSlot::DirectoryPassword(id)).unwrap(),
+        None
+    );
+    assert!(matches!(
+        engine.execute(Command::RemoveDirectory { id }),
+        Err(Error::DirectoryNotFound(_))
+    ));
+}
+
+#[test]
+fn a_directory_search_lists_people_from_every_directory_that_answers() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    assert!(found_in(&engine, "ada").is_empty());
+    let login = DirectoryLogin {
+        dn: "cn=reader,dc=example,dc=com".into(),
+        password: "hunter2".into(),
+    };
+    for (host, login) in [
+        ("one.example.com", Some(login)),
+        ("two.example.com", None),
+        ("down.example.com", None),
+    ] {
+        engine
+            .execute(Command::AddDirectory(new_directory(host, login)))
+            .unwrap();
+    }
+    fx.directory.put(
+        "one.example.com",
+        record("Ada Lovelace", &["Ada@Example.com", "ada@work.example"], &[]),
+    );
+    fx.directory
+        .put("one.example.com", record("Bob Byron", &["bob@example.com"], &[]));
+    fx.directory.put(
+        "two.example.com",
+        record("Ada L.", &["ada@example.com"], &[]),
+    );
+    fx.directory.take_down("down.example.com");
+
+    let ids: Vec<DirectoryId> = directories_of(&engine).iter().map(|d| d.id).collect();
+    let entries = found_in(&engine, " ada ");
+    let listed: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.directory, entry.name.as_str(), entry.address.as_str()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (ids[0], "Ada Lovelace", "ada@example.com"),
+            (ids[0], "Ada Lovelace", "ada@work.example"),
+            (ids[1], "Ada L.", "ada@example.com"),
+        ]
+    );
+    // The bind password goes to the directory that has a login, no other.
+    let searches = fx.directory.searches();
+    let one = searches.iter().find(|s| s.host == "one.example.com").unwrap();
+    assert_eq!(one.password.as_deref(), Some("hunter2"));
+    assert_eq!(one.query, "text:ada");
+    let two = searches.iter().find(|s| s.host == "two.example.com").unwrap();
+    assert_eq!(two.password, None);
+
+    // Nothing is asked for an empty query.
+    let before = fx.directory.searches().len();
+    assert!(found_in(&engine, "  ").is_empty());
+    assert_eq!(fx.directory.searches().len(), before);
+
+    // When none answers the person hears why.
+    fx.directory.take_down("one.example.com");
+    fx.directory.take_down("two.example.com");
+    assert!(matches!(
+        search(&engine, "ada"),
+        Err(Error::Remote { .. })
+    ));
+}
+
+#[test]
+fn a_certificate_found_in_a_directory_is_kept_for_encrypting_when_it_is_usable() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    let find = |address: &str| {
+        engine.execute(Command::DiscoverCertificate {
+            address: address.into(),
+        })
+    };
+    // Nowhere to look.
+    assert!(matches!(
+        find("bob@example.com"),
+        Err(Error::InvalidDirectory(_))
+    ));
+    engine
+        .execute(Command::AddDirectory(new_directory("ldap.example.com", None)))
+        .unwrap();
+    assert!(matches!(
+        find("not an address"),
+        Err(Error::InvalidDirectory(_))
+    ));
+    assert!(matches!(
+        find("bob@example.com"),
+        Err(Error::DirectoryCertificateNotFound(_))
+    ));
+
+    for address in [
+        "bob@example.com",
+        "revoked-carol@example.com",
+        "expired-dave@example.com",
+        "unreachable-erin@example.com",
+    ] {
+        fx.directory
+            .put("ldap.example.com", record("Someone", &[address], &[address]));
+    }
+    // An entry that holds a certificate for somebody else.
+    fx.directory.put(
+        "ldap.example.com",
+        record("Mallory", &["frank@example.com"], &["mallory@example.com"]),
+    );
+
+    let events = engine.subscribe();
+    find("BOB@example.com").unwrap();
+    let keys = keys_of(&engine);
+    let bob = keys.first().unwrap();
+    assert_eq!(bob.addresses, ["bob@example.com"]);
+    assert_eq!(bob.origin, KeyOrigin::Directory);
+    assert!(!bob.secret && !bob.pending);
+    assert!(matches!(events.try_recv(), Ok(Event::KeysChanged(_))));
+    // A certificate already held is not kept twice, nor announced again.
+    find("bob@example.com").unwrap();
+    assert_eq!(keys_of(&engine).len(), 1);
+    assert!(events.try_recv().is_err());
+
+    // Revoked, expired and misaddressed certificates are skipped; one whose
+    // revocation cannot be asked is kept.
+    for address in [
+        "revoked-carol@example.com",
+        "expired-dave@example.com",
+        "frank@example.com",
+    ] {
+        assert!(matches!(
+            find(address),
+            Err(Error::DirectoryCertificateNotFound(_))
+        ));
+    }
+    find("unreachable-erin@example.com").unwrap();
+    assert_eq!(keys_of(&engine).len(), 2);
+
+    // When the directory is down the failure is the answer.
+    fx.directory.take_down("ldap.example.com");
+    assert!(matches!(
+        find("someone@example.com"),
+        Err(Error::Remote { .. })
+    ));
+}
+
+#[test]
+fn mail_is_not_encrypted_to_a_revoked_certificate() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let engine = engine(&fx);
+    for (account, address, passphrase) in [
+        (Some(account), "ada@example.com", Some("pw")),
+        (None, "revoked-bob@example.com", None),
+        (None, "unreachable-carol@example.com", None),
+        (None, "dave@example.com", None),
+    ] {
+        engine
+            .execute(Command::ImportKey(KeyImport {
+                account,
+                data: Bytes(address.as_bytes().to_vec()),
+                passphrase: passphrase.map(Into::into),
+            }))
+            .unwrap();
+    }
+    let smime = Protection {
+        scheme: CryptoScheme::Smime,
+        sign: false,
+        encrypt: true,
+        inline: false,
+    };
+    let render = |address: &str| {
+        let outgoing = Outgoing {
+            to: vec![person(None, address)],
+            ..plain_outgoing()
+        };
+        render_outgoing(&engine.shared, account, &outgoing, Some(smime), false)
+    };
+    let error = render("revoked-bob@example.com").unwrap_err();
+    assert!(
+        matches!(&error, Error::Crypto(CryptoError::Unusable(why))
+            if why.contains("revoked-bob@example.com") && why.contains("revoked")),
+        "{error:?}"
+    );
+    // An answer that cannot be had does not stop the mail.
+    render("unreachable-carol@example.com").unwrap();
+    render("dave@example.com").unwrap();
 }

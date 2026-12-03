@@ -17,6 +17,7 @@ mod calendar;
 mod clock;
 pub mod compose;
 mod crypto;
+mod directory;
 mod discovery;
 mod driver;
 mod engine;
@@ -48,9 +49,10 @@ mod worker;
 
 pub use clock::{Clock, SystemClock};
 pub use crypto::{
-    AutocryptHeader, Crypto, CryptoError, Generate, KeyLookup, KeyMaterial, KeyQuery, Protect,
-    SecretExport, StoredKey, Unprotected,
+    AutocryptHeader, CertificateTrust, Crypto, CryptoError, Fetch, Generate, KeyLookup,
+    KeyMaterial, KeyQuery, Protect, Revocation, SecretExport, StoredKey, Unprotected,
 };
+pub use directory::{DirectoryConnector, DirectoryQuery, DirectoryRecord};
 pub use discovery::{Discovery, DiscoveryError};
 pub use engine::Engine;
 pub use error::Error;
@@ -71,14 +73,15 @@ pub use remote::{
 };
 pub use retry_after::parse_retry_after;
 pub use secrets::{SecretSlot, Secrets, SecretsError};
-pub use services::{EngineOptions, ListVerifier, Services, UnsubscribeHttp};
+pub use services::{CertificateFetcher, EngineOptions, ListVerifier, Services, UnsubscribeHttp};
 pub use sieve::{SieveCapabilities, SieveConnector, SieveSession};
 pub use storage::{
-    AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, JunkModel, JunkTraining,
-    LocalRules, MailboxAccess, MailboxRecord, MailboxUpdate, MailboxesReplaced, MessageLocation,
-    MessageRef, MessageText, NetworkOptions, NewKey, NewMessage, NewOutbox, ObjectRef, OpId,
-    OpKind, OutboxCopy, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Schedule,
-    Storage, StorageError, StoredMailbox, StoredNetwork, ThreadLinks, TokenCounts,
+    AutocryptPeer, BodyState, DirectoryFields, DirtyMessage, DkimSetup, HeldKey, Inserted,
+    JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxUpdate,
+    MailboxesReplaced, MessageLocation, MessageRef, MessageText, NetworkOptions, NewKey,
+    NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxCopy, OutboxEntry, OutboxPhase, QueuedOp,
+    Relocated, Relocation, Schedule, Storage, StorageError, StoredMailbox, StoredNetwork,
+    StoredSmimeTrust, ThreadLinks, TokenCounts,
 };
 pub use store_remote::{
     BackfillPage, Delta, PubSub, RemoteFolder, RemoteItem, RemoteReceipt, SearchHits,

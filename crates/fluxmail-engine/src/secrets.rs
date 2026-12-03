@@ -1,6 +1,6 @@
 use std::error::Error as StdError;
 
-use fluxmail_proto::{AccountId, IdentityId, KeyId};
+use fluxmail_proto::{AccountId, DirectoryId, IdentityId, KeyId};
 
 /// One secret the engine keeps in a [`Secrets`] store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -18,6 +18,8 @@ pub enum SecretSlot {
     /// The password of the proxy one account's connections go through, in
     /// place of the global one.
     AccountProxyPassword(AccountId),
+    /// The bind password of an LDAP directory.
+    DirectoryPassword(DirectoryId),
 }
 
 /// Where the engine keeps secrets, apart from [`Storage`](crate::Storage):

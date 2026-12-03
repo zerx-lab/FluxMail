@@ -99,7 +99,7 @@ fn unsafe_endpoint() -> RemoteError {
     )
 }
 
-fn is_local_name(host: &str) -> bool {
+pub(super) fn is_local_name(host: &str) -> bool {
     if host.starts_with('[') {
         return false; // An IPv6 literal is checked as an address.
     }
@@ -116,7 +116,7 @@ fn is_local_name(host: &str) -> bool {
                 .is_some_and(|label| label.eq_ignore_ascii_case("home")))
 }
 
-fn is_public_ip(ip: IpAddr) -> bool {
+pub(super) fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         // Block non-public IPv4 ranges, including carrier NAT, benchmarking,
         // documentation, multicast, reserved and transition addresses.

@@ -2,14 +2,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Account, AccountId, AccountSync, AclEntry, AclRights, Bytes, CertificateInfo, DkimKeyConfig,
-    DkimKeySource, Draft, EmailAddress, Endpoint, Failure, FlagChange, Identity, IdentityFields,
-    IdentityId, JunkFilter, KeyGeneration, KeyId, KeyImport, KeyInfo, Mailbox, MailboxId,
-    MessageAuthentication, MessageBody, MessageFormat, MessageId, MessageScope, MessageSource,
-    MessageSummary, NetworkSettings, NewAccount, NewProxy, NewProxyRoute, OAuthProvider,
-    OperationId, OutboxId, OutboxItem, PartId, PendingOperation, ProxyMode, Quota, ReceiptPolicy,
-    Report, RevocationPolicy, Rule, RuleSet, Search, SearchResult, SecretKeyExport, SenderLogo,
-    ServerProtocol, ServerSettings, SieveScript, SubmissionCapabilities, SyncState, ThreadId,
-    ThreadSummary, UnsubscribeMethod, Vacation,
+    DkimKeySource, Directory, DirectoryEntry, DirectoryId, Draft, EmailAddress, Endpoint, Failure,
+    FlagChange, Identity, IdentityFields, IdentityId, JunkFilter, KeyGeneration, KeyId, KeyImport,
+    KeyInfo, Mailbox, MailboxId, MessageAuthentication, MessageBody, MessageFormat, MessageId,
+    MessageScope, MessageSource, MessageSummary, NetworkSettings, NewAccount, NewDirectory,
+    NewProxy, NewProxyRoute, OAuthProvider, OperationId, OutboxId, OutboxItem, PartId,
+    PendingOperation, ProxyMode, Quota, ReceiptPolicy, Report, RevocationPolicy, Rule, RuleSet,
+    Search, SearchResult, SecretKeyExport, SenderLogo, ServerProtocol, ServerSettings, SieveScript,
+    SmimeTrust, SubmissionCapabilities, SyncState, ThreadId, ThreadSummary, UnsubscribeMethod,
+    Vacation,
 };
 
 /// A read. The engine answers each with exactly one [`Response`] variant:
@@ -162,6 +163,15 @@ pub enum Query {
         mailbox: MailboxId,
         identifier: String,
     },
+    /// The certificate authorities the person added for S/MIME and the
+    /// certificates they trust for one address each.
+    SmimeTrust,
+    /// Every LDAP directory searched for correspondents and their S/MIME
+    /// certificates, in the order they were added.
+    Directories,
+    /// People whose name or address contains `query`, from every directory
+    /// that answers. Empty when none is configured or none finds anyone.
+    DirectorySearch { query: String },
 }
 
 /// The answer to a [`Query`].
@@ -203,6 +213,9 @@ pub enum Response {
     ReceiptPolicy(ReceiptPolicy),
     MailboxAcl(Vec<AclEntry>),
     MailboxAclRights(AclRights),
+    SmimeTrust(SmimeTrust),
+    Directories(Vec<Directory>),
+    DirectorySearch(Vec<DirectoryEntry>),
 }
 
 /// A change request. Accepting it returns nothing; its effect arrives as
@@ -650,6 +663,38 @@ pub enum Command {
         mailbox: MailboxId,
         identifier: String,
     },
+    /// Trusts a certificate authority for S/MIME, from its PEM or DER
+    /// certificate(s): signatures whose signer's certificate chains to it
+    /// are valid. Each must be a CA certificate.
+    AddSmimeAuthority {
+        pem: String,
+    },
+    /// Stops trusting the S/MIME authority with this SHA-256 (uppercase hex).
+    RemoveSmimeAuthority {
+        sha256: String,
+    },
+    /// Trusts the certificate with this SHA-256 fingerprint for signatures
+    /// from `address`, whatever issued it: how a person accepts a
+    /// correspondent whose certificate no authority vouches for.
+    TrustSmimeCertificate {
+        fingerprint: String,
+        address: String,
+    },
+    /// Takes back [`Command::TrustSmimeCertificate`].
+    UntrustSmimeCertificate {
+        fingerprint: String,
+        address: String,
+    },
+    /// Keeps an LDAP directory, with its bind password in the secret store.
+    AddDirectory(NewDirectory),
+    RemoveDirectory {
+        id: DirectoryId,
+    },
+    /// Looks `address` up in the directories for S/MIME certificates and
+    /// keeps the ones it finds as keys, so mail to it can be encrypted.
+    DiscoverCertificate {
+        address: String,
+    },
 }
 
 /// A change to the engine's state, in the order the engine applied it.
@@ -787,6 +832,12 @@ pub enum Event {
         account: AccountId,
         policy: ReceiptPolicy,
     },
+    /// The S/MIME authorities and trusted certificates after a change made
+    /// here, replacing what was known.
+    SmimeTrustChanged(SmimeTrust),
+    /// The whole directory list after a change made here, replacing what
+    /// was known.
+    DirectoriesChanged(Vec<Directory>),
 }
 
 impl Event {
@@ -1854,6 +1905,22 @@ mod tests {
                 account,
                 policy: ReceiptPolicy::Always,
             },
+            Event::SmimeTrustChanged(SmimeTrust {
+                authorities: vec![],
+                certificates: vec![crate::TrustedCertificate {
+                    fingerprint: "AB".repeat(32),
+                    address: "ada@example.com".to_owned(),
+                }],
+            }),
+            Event::DirectoriesChanged(vec![Directory {
+                id: DirectoryId::new(1),
+                name: "Corp".to_owned(),
+                host: "ldap.example.com".to_owned(),
+                port: 636,
+                security: Security::Tls,
+                base_dn: "dc=example,dc=com".to_owned(),
+                bind_dn: Some("cn=reader,dc=example,dc=com".to_owned()),
+            }]),
         ];
         for event in &events {
             round_trip(event);
@@ -2155,5 +2222,88 @@ mod tests {
                 .signature_html,
             None
         );
+    }
+
+    #[test]
+    fn trust_and_directory_requests_round_trip() {
+        let directory = Directory {
+            id: DirectoryId::new(3),
+            name: "Corp".to_owned(),
+            host: "ldap.example.com".to_owned(),
+            port: 389,
+            security: Security::StartTls,
+            base_dn: "dc=example,dc=com".to_owned(),
+            bind_dn: None,
+        };
+        let trust = SmimeTrust {
+            authorities: vec![],
+            certificates: vec![crate::TrustedCertificate {
+                fingerprint: "AB".repeat(32),
+                address: "ada@example.com".to_owned(),
+            }],
+        };
+        round_trip(&Query::SmimeTrust);
+        round_trip(&Query::Directories);
+        round_trip(&Query::DirectorySearch {
+            query: "ada".to_owned(),
+        });
+        round_trip(&Response::SmimeTrust(trust));
+        round_trip(&Response::Directories(vec![directory]));
+        round_trip(&Response::DirectorySearch(vec![DirectoryEntry {
+            directory: DirectoryId::new(3),
+            name: "Ada Lovelace".to_owned(),
+            address: "ada@example.com".to_owned(),
+        }]));
+        let commands = [
+            Command::AddSmimeAuthority {
+                pem: "-----BEGIN CERTIFICATE-----".to_owned(),
+            },
+            Command::RemoveSmimeAuthority {
+                sha256: "AB".repeat(32),
+            },
+            Command::TrustSmimeCertificate {
+                fingerprint: "AB".repeat(32),
+                address: "ada@example.com".to_owned(),
+            },
+            Command::UntrustSmimeCertificate {
+                fingerprint: "AB".repeat(32),
+                address: "ada@example.com".to_owned(),
+            },
+            Command::AddDirectory(NewDirectory {
+                name: "Corp".to_owned(),
+                host: "ldap.example.com".to_owned(),
+                port: 636,
+                security: Security::Tls,
+                base_dn: "dc=example,dc=com".to_owned(),
+                login: Some(crate::DirectoryLogin {
+                    dn: "cn=reader,dc=example,dc=com".to_owned(),
+                    password: "hunter2".to_owned(),
+                }),
+            }),
+            Command::RemoveDirectory {
+                id: DirectoryId::new(3),
+            },
+            Command::DiscoverCertificate {
+                address: "ada@example.com".to_owned(),
+            },
+        ];
+        for command in &commands {
+            round_trip(command);
+        }
+    }
+
+    #[test]
+    fn a_directory_login_does_not_print_its_password() {
+        let login = crate::DirectoryLogin {
+            dn: "cn=reader".to_owned(),
+            password: "hunter2".to_owned(),
+        };
+        assert!(!format!("{login:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn the_revoked_status_and_directory_origin_round_trip() {
+        round_trip(&SignatureStatus::Revoked);
+        round_trip(&KeyOrigin::Directory);
     }
 }

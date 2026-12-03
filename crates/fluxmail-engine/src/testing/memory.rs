@@ -7,21 +7,21 @@ use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
 
 use fluxmail_proto::{
-    Account, AccountId, AccountProxy, CertificatePin, Correspondent, CryptoScheme, Identity,
-    IdentityFields, IdentityId, KeyId, KeyInfo, Mailbox, MailboxId, MailboxRole, MessageFlags,
-    MessageId, MessageScope, MessageSummary, NewAccount, OutboxId, OutboxItem, OutboxState, PartId,
-    Proxy, ProxyRoute, ReceiptPolicy, SearchCriteria, SearchScope, ServerSettings, ThreadId,
-    ThreadSummary,
+    Account, AccountId, AccountProxy, CertificatePin, Correspondent, CryptoScheme, Directory,
+    DirectoryId, Identity, IdentityFields, IdentityId, KeyId, KeyInfo, Mailbox, MailboxId,
+    MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount, OutboxId,
+    OutboxItem, OutboxState, PartId, Proxy, ProxyRoute, ReceiptPolicy, SearchCriteria,
+    SearchScope, ServerSettings, ThreadId, ThreadSummary, TrustedCertificate,
 };
 
 use super::locked;
 use crate::{
-    Authority, AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, JunkModel,
-    JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate,
-    MailboxesReplaced, MessageLocation, MessageRef, MessageText, NetworkOptions, NewKey,
-    NewMessage, NewOutbox,
-    ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Storage,
-    StorageError, StoredMailbox, StoredNetwork, ThreadLinks, TokenCounts, Uid,
+    Authority, AutocryptPeer, BodyState, DirectoryFields, DirtyMessage, DkimSetup, HeldKey,
+    Inserted, JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxStatus,
+    MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText, NetworkOptions,
+    NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp,
+    Relocated, Relocation, Storage, StorageError, StoredMailbox, StoredNetwork, StoredSmimeTrust,
+    ThreadLinks, TokenCounts, Uid,
 };
 
 #[derive(Clone, Default)]
@@ -41,6 +41,9 @@ struct StorageData {
     options: NetworkOptions,
     account_proxies: Vec<AccountProxy>,
     authorities: Vec<Authority>,
+    smime_authorities: Vec<Authority>,
+    smime_trusts: Vec<TrustedCertificate>,
+    directories: Vec<Directory>,
     pins: Vec<CertificatePin>,
     uidls: HashMap<AccountId, HashMap<String, i64>>,
     ops: Vec<QueuedOp>,
@@ -54,6 +57,7 @@ struct StorageData {
     last_identity: i64,
     last_outbox: i64,
     last_key: i64,
+    last_directory: i64,
     last_op: i64,
     last_part: u64,
     /// Calls that changed what is stored.
@@ -2839,6 +2843,111 @@ impl Storage for MemoryStorage {
             data.writes += 1;
         }
         Ok(())
+    }
+
+    fn smime_trust(&self) -> Result<StoredSmimeTrust, StorageError> {
+        let data = locked(&self.0);
+        Ok(StoredSmimeTrust {
+            authorities: data.smime_authorities.clone(),
+            certificates: data.smime_trusts.clone(),
+        })
+    }
+
+    fn put_smime_authority(&mut self, authority: &Authority) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        let mut authority = authority.clone();
+        authority.info.sha256 = authority.info.sha256.to_uppercase();
+        match data
+            .smime_authorities
+            .iter_mut()
+            .find(|held| held.info.sha256 == authority.info.sha256)
+        {
+            Some(held) if *held == authority => return Ok(()),
+            Some(held) => *held = authority,
+            None => data.smime_authorities.push(authority),
+        }
+        data.writes += 1;
+        Ok(())
+    }
+
+    fn delete_smime_authority(&mut self, sha256: &str) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let before = data.smime_authorities.len();
+        data.smime_authorities
+            .retain(|held| !held.info.sha256.eq_ignore_ascii_case(sha256));
+        let removed = data.smime_authorities.len() != before;
+        if removed {
+            data.writes += 1;
+        }
+        Ok(removed)
+    }
+
+    fn put_smime_trust(&mut self, trust: &TrustedCertificate) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        let trust = TrustedCertificate {
+            fingerprint: trust.fingerprint.to_uppercase(),
+            address: trust.address.to_lowercase(),
+        };
+        if data.smime_trusts.contains(&trust) {
+            return Ok(());
+        }
+        data.smime_trusts.push(trust);
+        data.writes += 1;
+        Ok(())
+    }
+
+    fn delete_smime_trust(&mut self, fingerprint: &str, address: &str) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let before = data.smime_trusts.len();
+        data.smime_trusts.retain(|held| {
+            !(held.fingerprint.eq_ignore_ascii_case(fingerprint)
+                && held.address.eq_ignore_ascii_case(address))
+        });
+        let removed = data.smime_trusts.len() != before;
+        if removed {
+            data.writes += 1;
+        }
+        Ok(removed)
+    }
+
+    fn directories(&self) -> Result<Vec<Directory>, StorageError> {
+        Ok(locked(&self.0).directories.clone())
+    }
+
+    fn directory(&self, id: DirectoryId) -> Result<Option<Directory>, StorageError> {
+        Ok(locked(&self.0)
+            .directories
+            .iter()
+            .find(|directory| directory.id == id)
+            .cloned())
+    }
+
+    fn insert_directory(&mut self, fields: &DirectoryFields) -> Result<Directory, StorageError> {
+        let mut data = locked(&self.0);
+        data.last_directory += 1;
+        let directory = Directory {
+            id: DirectoryId::new(data.last_directory),
+            name: fields.name.clone(),
+            host: fields.host.clone(),
+            port: fields.port,
+            security: fields.security,
+            base_dn: fields.base_dn.clone(),
+            bind_dn: fields.bind_dn.clone(),
+        };
+        data.directories.push(directory.clone());
+        data.writes += 1;
+        Ok(directory)
+    }
+
+    fn delete_directory(&mut self, id: DirectoryId) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let before = data.directories.len();
+        data.directories.retain(|directory| directory.id != id);
+        let removed = data.directories.len() != before;
+        if removed {
+            data.writes += 1;
+        }
+        Ok(removed)
     }
 }
 

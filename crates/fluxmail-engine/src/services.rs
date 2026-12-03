@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use crate::{
-    Authorizer, Clock, Connector, Crypto, Discovery, MailAuth, Network, PopConnector, RemoteError,
-    Secrets, SieveConnector, Storage, StoreConnector, Submitter,
+    Authorizer, Clock, Connector, Crypto, Discovery, DirectoryConnector, MailAuth, Network,
+    PopConnector, RemoteError, Secrets, SieveConnector, Storage, StoreConnector, Submitter,
 };
 
 /// Posts an RFC 8058 one-click unsubscribe request to an HTTPS endpoint.
@@ -13,6 +13,19 @@ pub trait UnsubscribeHttp: Send + Sync {
 /// Checks whether a DKIM signature authenticates the one-click list headers.
 pub trait ListVerifier: Send + Sync {
     fn permits_one_click(&self, raw: &[u8]) -> Result<bool, RemoteError>;
+}
+
+/// Fetches what a certificate points to: an issuer certificate, an OCSP
+/// response, a revocation list. The URLs come from certificates a stranger
+/// may have made, so an implementation must not let them reach into the
+/// person's own network, and must bound the size and the time of an
+/// answer.
+pub trait CertificateFetcher: Send + Sync {
+    /// The body at `url`, for an `http` or `https` URL.
+    fn get(&self, url: &str) -> Result<Vec<u8>, RemoteError>;
+
+    /// The answer to `body`, posted to `url` as `content_type`.
+    fn post(&self, url: &str, content_type: &str, body: &[u8]) -> Result<Vec<u8>, RemoteError>;
 }
 
 /// What an [`Engine`](crate::Engine) is built from: the host chooses each.
@@ -34,6 +47,8 @@ pub struct Services {
     pub discovery: Box<dyn Discovery>,
     pub network: Box<dyn Network>,
     pub clock: Box<dyn Clock>,
+    pub certificates: Box<dyn CertificateFetcher>,
+    pub directory: Box<dyn DirectoryConnector>,
 }
 
 /// How an [`Engine`](crate::Engine) syncs.

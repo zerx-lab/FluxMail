@@ -4,16 +4,18 @@
 use std::any::Any;
 
 use fluxmail_proto::{
-    AccountId, CertificateInfo, CryptoScheme, DkimKeySource, EmailAddress, Endpoint,
+    AccountId, CertificateInfo, CryptoScheme, DkimKeySource, Directory, EmailAddress, Endpoint,
     MessageAuthentication, OAuthProvider, SenderLogo, ServerProtocol, ServerSettings,
 };
 
 use super::engine::{
-    AuthError, Authority, Authorizer, AutocryptHeader, Connector, Crypto, CryptoError, Discovery,
-    DiscoveryError, DkimSigner, Generate, KeyLookup, KeyMaterial, Login, MailAuth, MailAuthError,
-    MailSession, Network, NetworkConfig, NewDkimKey, PendingGrant, PopConnector, PopSession,
-    Protect, Refreshed, RemoteError, SecretExport, SieveConnector, SieveSession, StoreConnector,
-    StoreSession, Submission, Submitter, TokenPurpose, Unprotected, UnsubscribeHttp,
+    AuthError, Authority, Authorizer, AutocryptHeader, CertificateFetcher, Connector, Crypto,
+    CryptoError, DirectoryConnector, DirectoryQuery, DirectoryRecord, Discovery, DiscoveryError,
+    DkimSigner, Generate, KeyLookup, KeyMaterial, Login, MailAuth, MailAuthError, MailSession,
+    Network, NetworkConfig, NewDkimKey, PendingGrant, PopConnector, PopSession, Protect,
+    Refreshed, RemoteError, Revocation, SecretExport, SieveConnector, SieveSession,
+    StoreConnector, StoreSession, Submission, Submitter, TokenPurpose, Unprotected,
+    UnsubscribeHttp,
 };
 
 pub(crate) struct UnusedService;
@@ -185,6 +187,39 @@ impl Crypto for UnusedService {
 
     fn export(&self, _scheme: CryptoScheme, _public: &[u8]) -> Result<String, CryptoError> {
         unexpected("Crypto::export")
+    }
+
+    fn authorities(&self, _data: &[u8]) -> Result<Vec<Authority>, CryptoError> {
+        unexpected("Crypto::authorities")
+    }
+
+    fn certificate_revocation(
+        &self,
+        _public: &[u8],
+        _keys: &dyn KeyLookup,
+    ) -> Result<Revocation, CryptoError> {
+        unexpected("Crypto::certificate_revocation")
+    }
+}
+
+impl CertificateFetcher for UnusedService {
+    fn get(&self, _url: &str) -> Result<Vec<u8>, RemoteError> {
+        unexpected("CertificateFetcher::get")
+    }
+
+    fn post(&self, _url: &str, _content_type: &str, _body: &[u8]) -> Result<Vec<u8>, RemoteError> {
+        unexpected("CertificateFetcher::post")
+    }
+}
+
+impl DirectoryConnector for UnusedService {
+    fn search(
+        &self,
+        _directory: &Directory,
+        _password: Option<&str>,
+        _query: &DirectoryQuery<'_>,
+    ) -> Result<Vec<DirectoryRecord>, RemoteError> {
+        unexpected("DirectoryConnector::search")
     }
 }
 

@@ -13,6 +13,7 @@ pub(crate) mod authentication;
 pub(crate) mod authorize;
 pub(crate) mod capabilities;
 mod dkim;
+mod directories;
 mod flags;
 mod folders;
 pub(crate) mod junk;
@@ -27,6 +28,7 @@ mod rules;
 mod sieve;
 pub(crate) mod snooze;
 mod transfer;
+mod trust;
 
 /// One engine instance: its storage and services, the subscribers to its
 /// events and a sync worker thread for each configured account.
@@ -135,6 +137,11 @@ impl Engine {
             }
             Query::PendingOperations => self.pending_operations().map(Response::PendingOperations),
             Query::Identities => self.identities().map(Response::Identities),
+            Query::SmimeTrust => self.smime_trust().map(Response::SmimeTrust),
+            Query::Directories => self.directories().map(Response::Directories),
+            Query::DirectorySearch { query } => {
+                self.directory_search(&query).map(Response::DirectorySearch)
+            }
             Query::Outbox => self.outbox().map(Response::Outbox),
             Query::Keys => self.keys().map(Response::Keys),
             Query::ExportKey { id } => self.export_key(id).map(Response::ExportKey),
@@ -197,6 +204,19 @@ impl Engine {
                 self.authorize_with_device_code(account, provider)
             }
             Command::Sync { account } => self.sync(account),
+            Command::AddSmimeAuthority { pem } => self.add_smime_authority(&pem),
+            Command::RemoveSmimeAuthority { sha256 } => self.remove_smime_authority(&sha256),
+            Command::TrustSmimeCertificate {
+                fingerprint,
+                address,
+            } => self.trust_smime_certificate(&fingerprint, &address),
+            Command::UntrustSmimeCertificate {
+                fingerprint,
+                address,
+            } => self.untrust_smime_certificate(&fingerprint, &address),
+            Command::AddDirectory(directory) => self.add_directory(directory),
+            Command::RemoveDirectory { id } => self.remove_directory(id),
+            Command::DiscoverCertificate { address } => self.discover_certificate(&address),
             Command::SetProxy { proxy } => self.set_proxy(proxy),
             Command::AddTrustedCertificate { pem } => self.add_trusted_certificate(&pem),
             Command::RemoveTrustedCertificate { sha256 } => {

@@ -26,6 +26,7 @@ mod pop;
 mod queue;
 mod relocate;
 mod search;
+mod smime;
 mod threads;
 mod uids;
 mod worker;
@@ -36,19 +37,19 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use fluxmail_engine::{
-    Authority, AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, JunkModel,
-    JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate,
-    MailboxesReplaced, MessageLocation, MessageRef, MessageText, NetworkOptions, NewKey,
-    NewMessage, NewOutbox,
-    ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Storage,
-    StorageError, StoredMailbox, StoredNetwork, ThreadLinks, Uid,
+    Authority, AutocryptPeer, BodyState, DirectoryFields, DirtyMessage, DkimSetup, HeldKey,
+    Inserted, JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxStatus,
+    MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText, NetworkOptions,
+    NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp,
+    Relocated, Relocation, Storage, StorageError, StoredMailbox, StoredNetwork, StoredSmimeTrust,
+    ThreadLinks, Uid,
 };
 use fluxmail_proto::{
-    Account, AccountId, CertificatePin, CryptoScheme, Failure, FailureKind, Identity,
-    IdentityFields, IdentityId, KeyId, KeyInfo, MailboxId, MailboxRole, MessageFlags, MessageId,
-    MessageScope, MessageSummary, NewAccount, OutboxId, OutboxState, PartId, Proxy, ProxyRoute,
-    ReceiptPolicy,
-    SearchCriteria, SearchScope, ServerSettings, ThreadId, ThreadSummary,
+    Account, AccountId, CertificatePin, CryptoScheme, Directory, DirectoryId, Failure, FailureKind,
+    Identity, IdentityFields, IdentityId, KeyId, KeyInfo, MailboxId, MailboxRole, MessageFlags,
+    MessageId, MessageScope, MessageSummary, NewAccount, OutboxId, OutboxState, PartId, Proxy,
+    ProxyRoute, ReceiptPolicy, SearchCriteria, SearchScope, ServerSettings, ThreadId,
+    ThreadSummary, TrustedCertificate,
 };
 use rusqlite::Connection;
 
@@ -997,5 +998,54 @@ impl Storage for SqliteStorage {
         let route = route.cloned();
         self.worker
             .run(move |db| network::set_account_proxy(db, account, route.as_ref()))
+    }
+
+    fn smime_trust(&self) -> Result<StoredSmimeTrust, StorageError> {
+        self.worker.run(smime::read)
+    }
+
+    fn put_smime_authority(&mut self, authority: &Authority) -> Result<(), StorageError> {
+        let authority = authority.clone();
+        self.worker
+            .run(move |db| smime::put_authority(db, &authority))
+    }
+
+    fn delete_smime_authority(&mut self, sha256: &str) -> Result<bool, StorageError> {
+        let sha256 = sha256.to_owned();
+        self.worker
+            .run(move |db| smime::delete_authority(db, &sha256))
+    }
+
+    fn put_smime_trust(&mut self, trust: &TrustedCertificate) -> Result<(), StorageError> {
+        let trust = trust.clone();
+        self.worker.run(move |db| smime::put_trust(db, &trust))
+    }
+
+    fn delete_smime_trust(
+        &mut self,
+        fingerprint: &str,
+        address: &str,
+    ) -> Result<bool, StorageError> {
+        let (fingerprint, address) = (fingerprint.to_owned(), address.to_owned());
+        self.worker
+            .run(move |db| smime::delete_trust(db, &fingerprint, &address))
+    }
+
+    fn directories(&self) -> Result<Vec<Directory>, StorageError> {
+        self.worker.run(smime::directories)
+    }
+
+    fn directory(&self, id: DirectoryId) -> Result<Option<Directory>, StorageError> {
+        self.worker.run(move |db| smime::get_directory(db, id))
+    }
+
+    fn insert_directory(&mut self, fields: &DirectoryFields) -> Result<Directory, StorageError> {
+        let fields = fields.clone();
+        self.worker
+            .run(move |db| smime::insert_directory(db, &fields))
+    }
+
+    fn delete_directory(&mut self, id: DirectoryId) -> Result<bool, StorageError> {
+        self.worker.run(move |db| smime::delete_directory(db, id))
     }
 }

@@ -20,6 +20,7 @@ use fluxmail_proto::{
     ImapSettings, KeyId, KeyOrigin, MailboxId, MailboxRights, MailboxRole, MessageFlags, MessageId,
     MessageScope, NewAccount, OutboxId, OutboxKind, OutboxState, PartId, Proxy, ProxyKind, Query,
     Response, Scheduled, SearchCriteria, SearchScope, Security, SendUndo, ServerSettings, ThreadId,
+    TrustedCertificate,
 };
 use fluxmail_store_sqlite::{OpenError, SchemaMode, SqliteStorage};
 use rusqlite::Connection;
@@ -1588,6 +1589,8 @@ fn engine_over_sqlite_applies_commands_and_publishes_events() {
             list_verifier: Box::new(UnusedService),
             mail_auth: Box::new(UnusedService),
             network: Box::new(UnusedService),
+            certificates: Box::new(UnusedService),
+            directory: Box::new(UnusedService),
         },
         EngineOptions::default(),
     );
@@ -5526,6 +5529,122 @@ fn network_options_and_account_proxies_are_kept_and_follow_the_account() {
     assert!(storage.delete_account(ada.id).unwrap());
     assert!(storage.network().unwrap().account_proxies.is_empty());
     assert_eq!(storage.network().unwrap().options, options);
+}
+
+#[test]
+fn smime_trust_keeps_authorities_in_order_and_one_trust_per_certificate_and_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let first = "AA".repeat(32);
+    let second = "BB".repeat(32);
+    let trust = |fingerprint: &str, address: &str| TrustedCertificate {
+        fingerprint: fingerprint.to_owned(),
+        address: address.to_owned(),
+    };
+    {
+        let mut storage = SqliteStorage::open(&path).unwrap();
+        assert_eq!(
+            storage.smime_trust().unwrap(),
+            engine::StoredSmimeTrust::default()
+        );
+        storage
+            .put_smime_authority(&authority("first", &first))
+            .unwrap();
+        storage
+            .put_smime_authority(&authority("second", &second))
+            .unwrap();
+        // The same authority again keeps its place and takes the new details.
+        let mut again = authority("first again", &first.to_lowercase());
+        again.info.not_after = 3_000;
+        storage.put_smime_authority(&again).unwrap();
+
+        storage
+            .put_smime_trust(&trust(&first, "bob@example.com"))
+            .unwrap();
+        storage
+            .put_smime_trust(&trust(&first, "carol@example.com"))
+            .unwrap();
+        // The same pair twice is one trust.
+        storage
+            .put_smime_trust(&trust(&first, "bob@example.com"))
+            .unwrap();
+    }
+
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let held = storage.smime_trust().unwrap();
+    assert_eq!(held.authorities.len(), 2);
+    assert_eq!(held.authorities[0].der, b"first again");
+    assert_eq!(held.authorities[0].info.sha256, first);
+    assert_eq!(held.authorities[0].info.not_after, 3_000);
+    assert_eq!(held.authorities[1], authority("second", &second));
+    assert_eq!(
+        held.certificates,
+        [
+            trust(&first, "bob@example.com"),
+            trust(&first, "carol@example.com")
+        ]
+    );
+    // The TLS authorities of the network settings are another set.
+    assert!(storage.network().unwrap().authorities.is_empty());
+
+    assert!(
+        !storage
+            .delete_smime_trust(&second, "bob@example.com")
+            .unwrap()
+    );
+    assert!(
+        storage
+            .delete_smime_trust(&first, "bob@example.com")
+            .unwrap()
+    );
+    assert!(storage.delete_smime_authority(&first.to_lowercase()).unwrap());
+    assert!(!storage.delete_smime_authority(&first).unwrap());
+    let held = storage.smime_trust().unwrap();
+    assert_eq!(held.authorities, [authority("second", &second)]);
+    assert_eq!(held.certificates, [trust(&first, "carol@example.com")]);
+}
+
+#[test]
+fn directories_get_ids_in_order_and_survive_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let fields = |host: &str, bind_dn: Option<&str>| engine::DirectoryFields {
+        name: format!("Directory at {host}"),
+        host: host.to_owned(),
+        port: 636,
+        security: Security::Tls,
+        base_dn: "dc=example,dc=com".to_owned(),
+        bind_dn: bind_dn.map(str::to_owned),
+    };
+    let (one, two) = {
+        let mut storage = SqliteStorage::open(&path).unwrap();
+        assert!(storage.directories().unwrap().is_empty());
+        let one = storage
+            .insert_directory(&fields("one.example.com", Some("cn=reader,dc=example,dc=com")))
+            .unwrap();
+        let two = storage
+            .insert_directory(&fields("two.example.com", None))
+            .unwrap();
+        assert_ne!(one.id, two.id);
+        (one, two)
+    };
+
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    assert_eq!(storage.directories().unwrap(), [one.clone(), two.clone()]);
+    assert_eq!(storage.directory(two.id).unwrap(), Some(two.clone()));
+    assert_eq!(one.security, Security::Tls);
+    assert_eq!(one.bind_dn.as_deref(), Some("cn=reader,dc=example,dc=com"));
+    assert_eq!(two.bind_dn, None);
+
+    assert!(storage.delete_directory(one.id).unwrap());
+    assert!(!storage.delete_directory(one.id).unwrap());
+    assert_eq!(storage.directory(one.id).unwrap(), None);
+    assert_eq!(storage.directories().unwrap(), [two]);
+    // An id is not handed out again.
+    let three = storage
+        .insert_directory(&fields("three.example.com", None))
+        .unwrap();
+    assert!(three.id > one.id);
 }
 
 #[test]

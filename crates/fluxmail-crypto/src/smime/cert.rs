@@ -77,15 +77,58 @@ impl Cert {
         &tbs.issuer == issuer && &tbs.serial_number == serial
     }
 
-    fn is_ca(&self) -> bool {
+    pub fn is_ca(&self) -> bool {
         matches!(
             self.parsed.tbs_certificate.get::<BasicConstraints>(),
             Ok(Some((_, constraints))) if constraints.ca
         )
     }
 
-    fn is_self_issued(&self) -> bool {
+    pub fn is_self_issued(&self) -> bool {
         self.parsed.tbs_certificate.subject == self.parsed.tbs_certificate.issuer
+    }
+
+    /// The DER of the issuer name.
+    pub fn issuer_der(&self) -> Vec<u8> {
+        self.parsed.tbs_certificate.issuer.to_der().unwrap_or_default()
+    }
+
+    /// The DER of the subject name.
+    pub fn subject_der(&self) -> Vec<u8> {
+        self.parsed.tbs_certificate.subject.to_der().unwrap_or_default()
+    }
+
+    /// The bytes the issuer signed: the certificate's first element, as it
+    /// was encoded.
+    pub fn signed_bytes(&self) -> Option<&[u8]> {
+        signed_part(&self.der)
+    }
+
+    /// The addresses the certificate vouches for: its `rfc822Name`
+    /// alternative names or, when it has none, the `emailAddress` of its
+    /// subject (RFC 8550 section 4.1). Lowercase.
+    pub fn certified_addresses(&self) -> Vec<String> {
+        let tbs = &self.parsed.tbs_certificate;
+        let mut addresses: Vec<String> = Vec::new();
+        if let Ok(Some((_, SubjectAltName(names)))) = tbs.get::<SubjectAltName>() {
+            for name in &names {
+                if let GeneralName::Rfc822Name(address) = name {
+                    addresses.push(address.as_str().trim().to_lowercase());
+                }
+            }
+        }
+        if addresses.is_empty() {
+            for rdn in &tbs.subject.0 {
+                for attribute in rdn.0.iter() {
+                    if attribute.oid == ID_EMAIL_ADDRESS
+                        && let Some(address) = text(&attribute.value)
+                    {
+                        addresses.push(address.trim().to_lowercase());
+                    }
+                }
+            }
+        }
+        addresses
     }
 
     /// What the key list shows.
@@ -134,6 +177,17 @@ pub(crate) struct Summary {
     pub name: String,
     pub created: i64,
     pub expires: i64,
+}
+
+/// The first element of the outer `SEQUENCE` of a certificate, CRL or
+/// response: the part that is signed, as it was encoded.
+pub(crate) fn signed_part(der: &[u8]) -> Option<&[u8]> {
+    let mut reader = SliceReader::new(der).ok()?;
+    Header::decode(&mut reader).ok()?;
+    let start = usize::try_from(reader.position()).ok()?;
+    let header = Header::decode(&mut reader).ok()?;
+    let end = usize::try_from((reader.position() + header.length).ok()?).ok()?;
+    der.get(start..end)
 }
 
 fn seconds(value: u64) -> i64 {
@@ -413,7 +467,7 @@ pub(crate) fn import(
 ) -> Result<Vec<KeyMaterial>, CryptoError> {
     let bundle = if data.trim_ascii_start().starts_with(b"-----") {
         read_pem(data, passphrase)?
-    } else if let Ok(certs) = parse_chain(data) {
+    } else if let Some(certs) = parse_chain(data).ok().or_else(|| pkcs7_certificates(data)) {
         Bundle {
             certs,
             keys: Vec::new(),
@@ -422,6 +476,31 @@ pub(crate) fn import(
         read_pkcs12(data, passphrase)?
     };
     entries(bundle)
+}
+
+/// The certificates of a PKCS #7 (CMS `SignedData`) that carries no content,
+/// the way a directory stores them (RFC 8551 section 3.7).
+fn pkcs7_certificates(data: &[u8]) -> Option<Vec<Cert>> {
+    let signed = super::signed::parse(data).ok()?;
+    let certs = super::signed::embedded_certs(&signed);
+    (!certs.is_empty()).then_some(certs)
+}
+
+/// Every certificate in a PEM or DER file, whatever it is (a private key
+/// in the file is ignored).
+pub(crate) fn certificates_in(data: &[u8]) -> Result<Vec<Cert>, CryptoError> {
+    let certs = if data.trim_ascii_start().starts_with(b"-----") {
+        read_pem(data, None)?.certs
+    } else {
+        match parse_chain(data) {
+            Ok(certs) => certs,
+            Err(error) => pkcs7_certificates(data).ok_or(error)?,
+        }
+    };
+    if certs.is_empty() {
+        return Err(CryptoError::Malformed("no certificate".into()));
+    }
+    Ok(certs)
 }
 
 fn read_pem(data: &[u8], passphrase: Option<&str>) -> Result<Bundle, CryptoError> {

@@ -42,6 +42,7 @@ mod address;
 mod auth;
 mod bytes;
 mod compose;
+mod directory;
 mod failure;
 mod junk;
 mod keys;
@@ -54,6 +55,7 @@ mod search;
 mod server;
 mod settings;
 mod submission;
+mod trust;
 
 pub use account::{Account, AccountId, NewAccount};
 pub use acl::{AclEntry, AclRights};
@@ -100,3 +102,5 @@ pub use settings::{
     OAuthProvider, Pop3Retention, Pop3Settings, ReceiptPolicy, Security, ServerSettings,
 };
 pub use submission::{HoldLimit, SubmissionCapabilities};
+pub use directory::{Directory, DirectoryEntry, DirectoryId, DirectoryLogin, NewDirectory};
+pub use trust::{SmimeTrust, TrustedCertificate};

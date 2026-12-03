@@ -7,26 +7,37 @@
 //! Receiving also reads opaque signed data and AES-GCM authenticated
 //! enveloped data.
 //!
-//! Certificate chains are not validated against a trust store: the engine
-//! pins certificates per address, and a signature checked by a certificate it
-//! holds for the sender is the only one reported as valid.
+//! A signature is valid when the signer's certificate chains to an authority
+//! the person or the system trusts (`chain`), or when the person trusted
+//! that very certificate for the sender's address, and no issuer on the way
+//! revoked it (`revocation`). A certificate learned from a signature is kept
+//! for encrypting but trusts nothing by being held.
 
 mod agree;
 pub(crate) mod cert;
+mod chain;
 mod enveloped;
 mod keys;
 mod pair;
 mod recipient;
+mod revocation;
+mod roots;
 mod signed;
 
 use cms::content_info::ContentInfo;
 use der::Decode;
 use fluxmail_engine::{
-    CryptoError, KeyLookup, KeyMaterial, KeyQuery, Protect, StoredKey, Unprotected,
+    Authority, CryptoError, Fetch, KeyLookup, KeyMaterial, KeyQuery, Protect, Revocation,
+    StoredKey, Unprotected,
 };
-use fluxmail_proto::{CryptoScheme, MessageSecurity, Signature, SignatureStatus};
+use fluxmail_proto::{
+    CertificateInfo, CryptoScheme, MessageSecurity, Signature, SignatureStatus,
+};
 
-use self::cert::{Cert, Usage, chain_of, check_usable, material, parse_chain, parse_private};
+use self::cert::{
+    Cert, Usage, certificates_in, chain_of, check_usable, material, parse_chain, parse_private,
+};
+use self::chain::{Anchor, Validation};
 use self::enveloped::Recipient;
 use self::keys::{ID_AUTH_ENVELOPED_DATA, ID_ENVELOPED_DATA, ID_SIGNED_DATA};
 use self::signed::{Check, Signed, Signer};
@@ -158,6 +169,7 @@ pub(crate) fn unprotect(
     sender: Option<&str>,
     keys: &dyn KeyLookup,
     now: i64,
+    cache: &Cache,
 ) -> Result<Option<Unprotected>, CryptoError> {
     let content_type = entity.content_type();
     match content_type.essence.as_str() {
@@ -191,7 +203,7 @@ pub(crate) fn unprotect(
                 }
             }
             let candidates: Vec<&[u8]> = candidates.iter().map(Vec::as_slice).collect();
-            let (signature, learned) = judge(&data, &candidates, sender, keys, now)?;
+            let (signature, learned) = judge(&data, &candidates, sender, keys, now, cache)?;
             Ok(Some(Unprotected {
                 security: MessageSecurity {
                     scheme: CryptoScheme::Smime,
@@ -220,7 +232,7 @@ pub(crate) fn unprotect(
                     // Certificates only (RFC 8551 section 3.7): no message.
                     return Ok(None);
                 };
-                let (signature, learned) = judge(&data, &[&content], sender, keys, now)?;
+                let (signature, learned) = judge(&data, &[&content], sender, keys, now, cache)?;
                 return Ok(Some(Unprotected {
                     security: MessageSecurity {
                         scheme: CryptoScheme::Smime,
@@ -298,6 +310,7 @@ fn judge(
     sender: Option<&str>,
     keys: &dyn KeyLookup,
     now: i64,
+    cache: &Cache,
 ) -> Result<(Signature, Option<KeyMaterial>), CryptoError> {
     let held = held_for(keys, sender)?;
     let mut results = signed::verify(data, candidates, &held);
@@ -314,16 +327,14 @@ fn judge(
             )
         })
         .unwrap_or(0);
+    let unknown = || Signature {
+        status: SignatureStatus::UnknownKey,
+        signer: None,
+        fingerprint: None,
+        note: None,
+    };
     if chosen >= results.len() {
-        return Ok((
-            Signature {
-                status: SignatureStatus::UnknownKey,
-                signer: None,
-                fingerprint: None,
-                note: None,
-            },
-            None,
-        ));
+        return Ok((unknown(), None));
     }
     let result = results.swap_remove(chosen);
     let Signed::Checked {
@@ -332,15 +343,7 @@ fn judge(
         signed_at,
     } = result
     else {
-        return Ok((
-            Signature {
-                status: SignatureStatus::UnknownKey,
-                signer: None,
-                fingerprint: None,
-                note: None,
-            },
-            None,
-        ));
+        return Ok((unknown(), None));
     };
     let cert = *cert;
     let summary = cert.summary();
@@ -353,14 +356,21 @@ fn judge(
             SignatureStatus::Unsupported
         }
         Check::Verified => {
-            let held_for_sender = held.iter().any(|known| known.der == cert.der);
-            let when = signed_at.unwrap_or(now);
-            let in_validity = summary.created <= when && when <= summary.expires;
-            if held_for_sender && in_validity {
-                SignatureStatus::Valid
-            } else {
-                SignatureStatus::Untrusted
-            }
+            let mut pool = signed::embedded_certs(data);
+            pool.extend(held.iter().cloned());
+            let signing = Signing {
+                cert: &cert,
+                pool: &pool,
+                sender,
+                // A signer's own claim of when it signed is believed only
+                // for the past: a later one would let a certificate that
+                // is not valid yet pass.
+                at: signed_at.map_or(now, |claimed| claimed.min(now)),
+                now,
+            };
+            let (status, why) = trust_in(&signing, keys, cache)?;
+            note = why;
+            status
         }
     };
     let learned = if verified
@@ -391,7 +401,188 @@ fn judge(
     ))
 }
 
+/// A signature that verified, and what decides whether to trust it.
+struct Signing<'a> {
+    cert: &'a Cert,
+    /// What may stand between the signer's certificate and an authority:
+    /// the message's certificates and the engine's.
+    pool: &'a [Cert],
+    sender: Option<&'a str>,
+    /// When the signer says it signed, or now.
+    at: i64,
+    now: i64,
+}
+
+/// What a signature that verifies is worth, and why when it is not valid
+/// (or what could not be checked when it is). Holding the certificate does
+/// not trust it: it is valid when the person trusted that certificate for
+/// the sender's address, or when it chains to an authority and no issuer
+/// revoked it.
+fn trust_in(
+    signing: &Signing<'_>,
+    keys: &dyn KeyLookup,
+    cache: &Cache,
+) -> Result<(SignatureStatus, Option<String>), CryptoError> {
+    let Some(address) = signing.sender.map(str::to_lowercase) else {
+        return Ok((
+            SignatureStatus::Untrusted,
+            Some("the message names no sender to check the certificate against".into()),
+        ));
+    };
+    let trust = keys.trust()?;
+    let fingerprint = signing.cert.fingerprint();
+    if trust.certificates.iter().any(|trusted| {
+        trusted.fingerprint.eq_ignore_ascii_case(&fingerprint)
+            && trusted.address.eq_ignore_ascii_case(&address)
+    }) {
+        return Ok((
+            SignatureStatus::Valid,
+            Some(format!("you trust this certificate for {address}")),
+        ));
+    }
+    let added = added_authorities(&trust.authorities);
+    let validation = Validation {
+        pool: signing.pool,
+        anchors: [&added, roots::system()],
+        at: signing.at,
+        address: &address,
+    };
+    let now = signing.now;
+    let links = validation.chain(signing.cert, &mut |cert| {
+        issuers_of(cert, keys, cache, now)
+    });
+    let links = match links {
+        Ok(links) => links,
+        Err(reason) => return Ok((SignatureStatus::Untrusted, Some(reason))),
+    };
+    Ok(match revocation::check(&links, keys, cache, now) {
+        Revocation::Good => (SignatureStatus::Valid, None),
+        Revocation::Revoked(why) => (SignatureStatus::Revoked, Some(why)),
+        Revocation::Unknown(why) => (SignatureStatus::Valid, Some(why)),
+    })
+}
+
+/// The authorities a person added, from their DER; one that is unreadable
+/// is skipped.
+fn added_authorities(added: &[Vec<u8>]) -> Vec<Anchor> {
+    added
+        .iter()
+        .filter_map(|der| match Cert::from_der(der) {
+            Ok(cert) => Some(Anchor::from_cert(cert)),
+            Err(error) => {
+                log::warn!("a stored S/MIME authority is unreadable: {error}");
+                None
+            }
+        })
+        .collect()
+}
+
+/// How many places a certificate may name its issuer at that are tried.
+const ISSUER_URLS: usize = 3;
+
+/// How many certificates an answer is read for.
+const ISSUERS_PER_ANSWER: usize = 8;
+
+/// The certificates a certificate says its issuer's is at (authority
+/// information access), asked of the host's fetcher and kept for a day.
+fn issuers_of(cert: &Cert, keys: &dyn KeyLookup, cache: &Cache, now: i64) -> Vec<Cert> {
+    let mut found = Vec::new();
+    for url in chain::issuer_urls(cert).into_iter().take(ISSUER_URLS) {
+        let bytes = match cache.document(&url, now) {
+            Some(bytes) => bytes,
+            None => match keys.fetch(Fetch::Issuer { url: &url }) {
+                Ok(bytes) => {
+                    cache.remember_issuer(&url, bytes.clone(), now);
+                    bytes
+                }
+                Err(error) => {
+                    log::debug!("cannot fetch the issuer certificate at {url}: {error}");
+                    cache.remember_failure(&url, now);
+                    continue;
+                }
+            },
+        };
+        found.extend(issuer_certificates(&bytes));
+        if !found.is_empty() {
+            break;
+        }
+    }
+    found
+}
+
+/// The certificates an issuer fetch returned: a certificate (DER or PEM),
+/// several, or a PKCS #7 holding them (RFC 5280 section 4.2.2.1).
+fn issuer_certificates(bytes: &[u8]) -> Vec<Cert> {
+    let certs = certificates_in(bytes)
+        .ok()
+        .or_else(|| {
+            signed::parse(bytes)
+                .ok()
+                .map(|data| signed::embedded_certs(&data))
+        })
+        .unwrap_or_default();
+    certs.into_iter().take(ISSUERS_PER_ANSWER).collect()
+}
+
+/// The certificate authorities in `data`, as a person adds them: each a CA
+/// certificate, or a self-issued one that is trusted as itself.
+pub(crate) fn authorities(data: &[u8]) -> Result<Vec<Authority>, CryptoError> {
+    let mut found = Vec::new();
+    for cert in certificates_in(data)? {
+        let summary = cert.summary();
+        if !cert.is_ca() && !cert.is_self_issued() {
+            return Err(CryptoError::Unusable(format!(
+                "{} ({}) is not a certificate authority's certificate",
+                summary.name, summary.fingerprint
+            )));
+        }
+        let tbs = &cert.parsed.tbs_certificate;
+        found.push(Authority {
+            info: CertificateInfo {
+                sha256: summary.fingerprint,
+                subject: tbs.subject.to_string(),
+                issuer: tbs.issuer.to_string(),
+                not_before: summary.created,
+                not_after: summary.expires,
+                names: summary.addresses,
+            },
+            der: cert.der,
+        });
+    }
+    Ok(found)
+}
+
+/// What the issuers say of the certificate at the head of `public` and of
+/// the certificates that vouch for it.
+pub(crate) fn certificate_revocation(
+    public: &[u8],
+    keys: &dyn KeyLookup,
+    now: i64,
+    cache: &Cache,
+) -> Result<Revocation, CryptoError> {
+    let chain = parse_chain(public)?;
+    let added = added_authorities(&keys.trust()?.authorities);
+    let (links, orphans) = chain::issuers(&chain, [&added, roots::system()]);
+    let mut verdict = revocation::check(&links, keys, cache, now);
+    let missing: Vec<String> = orphans
+        .iter()
+        .filter(|cert| revocation::has_source(cert))
+        .map(|cert| format!("the issuer of {} is not known", cert.summary().name))
+        .collect();
+    if !missing.is_empty() {
+        verdict = match verdict {
+            Revocation::Good => Revocation::Unknown(missing.join("; ")),
+            Revocation::Unknown(why) => {
+                Revocation::Unknown(format!("{why}; {}", missing.join("; ")))
+            }
+            revoked @ Revocation::Revoked(_) => revoked,
+        };
+    }
+    Ok(verdict)
+}
+
 pub(crate) use self::cert::{export, import};
+pub(crate) use self::revocation::Cache;
 pub(crate) use self::pair::{
     binding, export as export_secret, generate, request as certificate_request, seal, unseal,
 };

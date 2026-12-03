@@ -14,6 +14,7 @@
 pub mod account;
 pub mod account_proxy;
 pub mod autocrypt_peer;
+pub mod directory;
 pub mod certificate_pin;
 pub mod dkim_key;
 pub mod identity;
@@ -36,3 +37,5 @@ pub mod queued_op;
 pub mod receipt_policy;
 pub mod trusted_authority;
 pub mod vacation_reply;
+pub mod smime_authority;
+pub mod smime_trust;

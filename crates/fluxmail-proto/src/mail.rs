@@ -265,8 +265,9 @@ pub struct Signature {
     /// The signing key's fingerprint (OpenPGP) or certificate's SHA-256
     /// fingerprint (S/MIME), uppercase hex.
     pub fingerprint: Option<String>,
-    /// What decided a status other than `Valid`, for the person to read: the
-    /// algorithm that is unsupported.
+    /// What decided the status, for the person to read: why a certificate is
+    /// not trusted, what was revoked, the algorithm that is unsupported; for
+    /// a `Valid` signature, what a revocation check could not reach.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -275,10 +276,13 @@ pub struct Signature {
 #[serde(rename_all = "snake_case")]
 pub enum SignatureStatus {
     /// It verifies, with a key or certificate this engine trusts for the
-    /// sender's address.
+    /// sender's address: an OpenPGP key held for it, or for S/MIME a
+    /// certificate that chains to a trusted authority or that the person
+    /// trusted for the address.
     Valid,
     /// It verifies, but the key or certificate does not belong to the
-    /// sender's address, may not sign mail, or is untrusted.
+    /// sender's address, may not sign mail, or is untrusted (for S/MIME: no
+    /// trusted authority issued it and the person did not trust it).
     Untrusted,
     /// It does not verify: the message was changed.
     Invalid,
@@ -287,6 +291,9 @@ pub enum SignatureStatus {
     /// It uses an algorithm this build cannot check; the signature's note
     /// names it.
     Unsupported,
+    /// It verifies, but the signer's certificate (or one that vouches for
+    /// it) was revoked by its issuer; the signature's note says which.
+    Revoked,
 }
 
 /// An end-to-end encryption standard.

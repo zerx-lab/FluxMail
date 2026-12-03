@@ -29,9 +29,11 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // ---------------------------------------------------------------- storage
 
+mod directory;
 mod memory;
 mod unused;
 
+pub(crate) use directory::{FakeCertificates, FakeDirectory};
 pub(crate) use memory::MemoryStorage;
 use unused::UnusedService;
 
@@ -2627,6 +2629,8 @@ pub(crate) struct Fixture {
     pub(crate) network: FakeNetwork,
     pub(crate) clock: FakeClock,
     pub(crate) mail_auth: FakeMailAuth,
+    pub(crate) directory: FakeDirectory,
+    pub(crate) certificates: FakeCertificates,
 }
 
 impl Fixture {
@@ -2639,6 +2643,8 @@ impl Fixture {
             network: FakeNetwork::default(),
             clock: FakeClock::at(1_764_547_200),
             mail_auth: FakeMailAuth::default(),
+            directory: FakeDirectory::default(),
+            certificates: FakeCertificates::default(),
         }
     }
 
@@ -2661,6 +2667,8 @@ impl Fixture {
             unsubscribe_http: Box::new(UnusedService),
             list_verifier: Box::new(UnusedService),
             mail_auth: Box::new(self.mail_auth.clone()),
+            certificates: Box::new(self.certificates.clone()),
+            directory: Box::new(self.directory.clone()),
         }
     }
 

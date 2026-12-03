@@ -1,12 +1,17 @@
 //! The engine's side of the conversation, faked: a key store answering
 //! [`KeyLookup`], a fixed clock and the fixture files.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use fluxmail_crypto::Cryptography;
-use fluxmail_engine::{Clock, Crypto, CryptoError, KeyLookup, KeyMaterial, KeyQuery, StoredKey};
-use fluxmail_proto::CryptoScheme;
+use fluxmail_engine::{
+    CertificateTrust, Clock, Crypto, CryptoError, Fetch, KeyLookup, KeyMaterial, KeyQuery,
+    StoredKey,
+};
+use fluxmail_proto::{CryptoScheme, TrustedCertificate};
 
 /// 2027-01-15: after every fixture was made, long before any of them expire.
 pub const NOW: i64 = 1_800_000_000;
@@ -57,6 +62,13 @@ pub struct Ring {
     own: Vec<Entry>,
     held: Vec<Entry>,
     known: Vec<Entry>,
+    /// What the person decided: certificates trusted for an address, and the
+    /// authorities (DER) they added.
+    trusted: Vec<TrustedCertificate>,
+    authorities: Vec<Vec<u8>>,
+    /// What the host's fetcher answers by URL, and the URLs it was asked.
+    served: HashMap<String, Vec<u8>>,
+    requested: RefCell<Vec<String>>,
 }
 
 impl Ring {
@@ -83,6 +95,35 @@ impl Ring {
     pub fn held(mut self, material: &KeyMaterial) -> Self {
         self.held.push(Self::entry(material));
         self
+    }
+
+    /// A correspondent's certificate the person trusts for each of its
+    /// addresses (and so the engine holds it for them).
+    pub fn trusted(mut self, material: &KeyMaterial) -> Self {
+        for address in &material.addresses {
+            self.trusted.push(TrustedCertificate {
+                fingerprint: material.fingerprint.clone(),
+                address: address.clone(),
+            });
+        }
+        self.held(material)
+    }
+
+    /// A certificate authority the person added (DER).
+    pub fn authority(mut self, der: &[u8]) -> Self {
+        self.authorities.push(der.to_vec());
+        self
+    }
+
+    /// Makes the fetcher answer `body` at `url`.
+    pub fn serving(mut self, url: &str, body: &[u8]) -> Self {
+        self.served.insert(url.to_owned(), body.to_vec());
+        self
+    }
+
+    /// The URLs the library asked the fetcher for, in order.
+    pub fn requested(&self) -> Vec<String> {
+        self.requested.borrow().clone()
     }
 
     /// A key found by fingerprint only (it rode along with a message).
@@ -126,6 +167,22 @@ impl KeyLookup for Ring {
             .filter(|entry| entry.scheme == scheme)
             .map(|entry| entry.key.clone())
             .collect())
+    }
+
+    fn trust(&self) -> Result<CertificateTrust, CryptoError> {
+        Ok(CertificateTrust {
+            authorities: self.authorities.clone(),
+            certificates: self.trusted.clone(),
+        })
+    }
+
+    fn fetch(&self, request: Fetch<'_>) -> Result<Vec<u8>, CryptoError> {
+        let (Fetch::Issuer { url } | Fetch::Ocsp { url, .. } | Fetch::Crl { url }) = request;
+        self.requested.borrow_mut().push(url.to_owned());
+        self.served
+            .get(url)
+            .cloned()
+            .ok_or_else(|| CryptoError::Lookup(format!("nothing at {url}")))
     }
 }
 

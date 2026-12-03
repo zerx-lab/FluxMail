@@ -8,7 +8,11 @@
 
 use std::fmt;
 
-use fluxmail_proto::{CryptoScheme, KeyAlgorithm, MessageSecurity, SecretKeyFormat};
+use fluxmail_proto::{
+    CryptoScheme, KeyAlgorithm, MessageSecurity, SecretKeyFormat, TrustedCertificate,
+};
+
+use crate::Authority;
 
 /// Imports and generates keys, protects outgoing MIME entities and opens
 /// received ones. Calls are CPU-bound and may take a while (RSA, key
@@ -133,6 +137,23 @@ pub trait Crypto: Send + Sync {
     /// A public key as it is shared: the armored OpenPGP key, or the PEM of
     /// an S/MIME certificate and its chain.
     fn export(&self, scheme: CryptoScheme, public: &[u8]) -> Result<String, CryptoError>;
+
+    /// Reads the certificate authorities in `data` (PEM or DER, one or
+    /// several) as the person adds them for S/MIME. Each must be a CA
+    /// certificate (or a self-issued one); anything else is
+    /// [`CryptoError::Unusable`], naming it.
+    fn authorities(&self, data: &[u8]) -> Result<Vec<Authority>, CryptoError>;
+
+    /// Whether the issuers of the S/MIME certificate (and the chain of
+    /// `public`) have revoked it, asked of the responders and distribution
+    /// points the certificates name, through [`KeyLookup::fetch`]. A
+    /// certificate without revocation information is good; one whose
+    /// responders cannot be reached is [`Revocation::Unknown`].
+    fn certificate_revocation(
+        &self,
+        public: &[u8],
+        keys: &dyn KeyLookup,
+    ) -> Result<Revocation, CryptoError>;
 }
 
 /// A key to generate.
@@ -271,7 +292,9 @@ pub struct Unprotected {
     pub entity: Option<Vec<u8>>,
     /// The signer's certificate, for an S/MIME signature that verified and
     /// whose certificate the lookup did not hold: the engine keeps it with
-    /// `KeyOrigin::Signature` so the next message of that sender is trusted.
+    /// `KeyOrigin::Signature` so mail can be encrypted to it. Keeping it
+    /// does not trust it: the signature is valid only when the certificate
+    /// chains to a trusted authority or the person trusted it.
     pub learned: Option<KeyMaterial>,
 }
 
@@ -292,6 +315,23 @@ pub trait KeyLookup {
         scheme: CryptoScheme,
         query: KeyQuery<'_>,
     ) -> Result<Vec<StoredKey>, CryptoError>;
+
+    /// What the person decided about S/MIME certificates: the authorities
+    /// they added and the certificates they trust for an address. Nothing
+    /// by default.
+    fn trust(&self) -> Result<CertificateTrust, CryptoError> {
+        Ok(CertificateTrust::default())
+    }
+
+    /// Fetches what a certificate points to: an issuer certificate, an OCSP
+    /// response or a CRL. The library never opens a connection itself; by
+    /// default nothing can be fetched, so revocation and missing issuers are
+    /// simply not found.
+    fn fetch(&self, _request: Fetch<'_>) -> Result<Vec<u8>, CryptoError> {
+        Err(CryptoError::Unsupported(
+            "fetching certificates and revocation information".into(),
+        ))
+    }
 }
 
 /// What [`KeyLookup::find`] looks for.
@@ -301,6 +341,42 @@ pub enum KeyQuery<'a> {
     Fingerprint(&'a str),
     /// An address, lowercase.
     Address(&'a str),
+}
+
+/// What [`KeyLookup::trust`] answers.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CertificateTrust {
+    /// The DER of each certificate authority the person added.
+    pub authorities: Vec<Vec<u8>>,
+    /// The certificates the person trusts for an address.
+    pub certificates: Vec<TrustedCertificate>,
+}
+
+/// A document [`KeyLookup::fetch`] retrieves. The URLs come from
+/// certificates a stranger may have made: the host that fetches them must
+/// not reach into the person's own network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fetch<'a> {
+    /// The certificate (DER, or a PKCS #7 holding certificates) at an
+    /// authority information access `caIssuers` URL: GET.
+    Issuer { url: &'a str },
+    /// The answer of an OCSP responder (RFC 6960) to the DER `request`: POST
+    /// as `application/ocsp-request`.
+    Ocsp { url: &'a str, request: &'a [u8] },
+    /// A certificate revocation list at a distribution point: GET.
+    Crl { url: &'a str },
+}
+
+/// What the issuers say of a certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Revocation {
+    /// Not revoked, or no revocation information to ask.
+    Good,
+    /// Revoked; what the issuer said.
+    Revoked(String),
+    /// Nobody could say: why (a responder that did not answer, an unknown
+    /// issuer).
+    Unknown(String),
 }
 
 /// A parsed `Autocrypt:` header.

@@ -251,6 +251,8 @@ impl Store {
             | Event::OutgoingCanceled { .. }
             | Event::DraftSaved { .. }
             | Event::KeysChanged(_)
+            | Event::SmimeTrustChanged(_)
+            | Event::DirectoriesChanged(_)
             | Event::NetworkSettingsChanged(_)
             | Event::AuthorizationRequested { .. }
             | Event::AuthorizationCompleted { .. }

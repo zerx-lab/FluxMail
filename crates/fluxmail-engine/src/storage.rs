@@ -4,11 +4,12 @@ use std::ops::RangeInclusive;
 
 use fluxmail_proto::{
     Account, AccountId, AccountProxy, CertificatePin, ComposeId, Correspondent, CryptoScheme,
-    DkimAlgorithm, Identity, IdentityFields, IdentityId, KeyId, KeyInfo, KeyOrigin, Mailbox,
-    MailboxId, MailboxRights, MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary,
-    NewAccount, OutboxId, OutboxItem, OutboxKind, OutboxState, PartId, Proxy, ProxyMode,
-    ProxyRoute, ReceiptPolicy, RevocationPolicy, Rule, Scheduled, SearchCriteria, SearchScope,
-    SendUndo, ServerSettings, ThreadId, ThreadSummary, Vacation,
+    DkimAlgorithm, Directory, DirectoryId, Identity, IdentityFields, IdentityId, KeyId, KeyInfo,
+    KeyOrigin, Mailbox, MailboxId, MailboxRights, MailboxRole, MessageFlags, MessageId,
+    MessageScope, MessageSummary, NewAccount, OutboxId, OutboxItem, OutboxKind, OutboxState,
+    PartId, Proxy, ProxyMode, ProxyRoute, ReceiptPolicy, RevocationPolicy, Rule, Scheduled,
+    SearchCriteria, SearchScope, Security, SendUndo, ServerSettings, ThreadId, ThreadSummary,
+    TrustedCertificate, Vacation,
 };
 use serde::{Deserialize, Serialize};
 
@@ -852,6 +853,45 @@ pub trait Storage: Send {
         account: AccountId,
         route: Option<&ProxyRoute>,
     ) -> Result<(), StorageError>;
+
+    // S/MIME trust
+
+    /// The certificate authorities and the certificates the person trusts
+    /// for S/MIME, each in the order added.
+    fn smime_trust(&self) -> Result<StoredSmimeTrust, StorageError>;
+
+    /// Keeps an S/MIME certificate authority; one with the same SHA-256 is
+    /// updated in place, keeping its place in the order. The fingerprint is
+    /// kept uppercase.
+    fn put_smime_authority(&mut self, authority: &Authority) -> Result<(), StorageError>;
+
+    /// Forgets the S/MIME authority with this SHA-256 (uppercase hex);
+    /// `Ok(false)` when there is none.
+    fn delete_smime_authority(&mut self, sha256: &str) -> Result<bool, StorageError>;
+
+    /// Keeps the trust in a certificate for an address; the same pair twice
+    /// is kept once. The fingerprint is kept uppercase, the address
+    /// lowercase.
+    fn put_smime_trust(&mut self, trust: &TrustedCertificate) -> Result<(), StorageError>;
+
+    /// Forgets the trust in `fingerprint` for `address`; `Ok(false)` when
+    /// there is none.
+    fn delete_smime_trust(&mut self, fingerprint: &str, address: &str)
+    -> Result<bool, StorageError>;
+
+    // Directories
+
+    /// Every LDAP directory, in the order added.
+    fn directories(&self) -> Result<Vec<Directory>, StorageError>;
+
+    /// The directory with `id`.
+    fn directory(&self, id: DirectoryId) -> Result<Option<Directory>, StorageError>;
+
+    /// Keeps a directory and returns it with its new id.
+    fn insert_directory(&mut self, fields: &DirectoryFields) -> Result<Directory, StorageError>;
+
+    /// Forgets the directory; `Ok(false)` when there is none.
+    fn delete_directory(&mut self, id: DirectoryId) -> Result<bool, StorageError>;
 }
 
 /// The network settings that are not a proxy, an authority or a pin.
@@ -880,6 +920,24 @@ pub struct StoredNetwork {
 pub struct LocalRules {
     pub rules: Vec<Rule>,
     pub vacation: Vacation,
+}
+
+/// What [`Storage::smime_trust`] reads.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoredSmimeTrust {
+    pub authorities: Vec<Authority>,
+    pub certificates: Vec<TrustedCertificate>,
+}
+
+/// A directory to keep: what [`Directory`] holds before it has an id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryFields {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub security: Security,
+    pub base_dn: String,
+    pub bind_dn: Option<String>,
 }
 
 /// What an account's junk filter has learned, as far as judging a message

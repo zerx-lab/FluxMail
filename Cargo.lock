@@ -1975,11 +1975,15 @@ dependencies = [
  "pgp",
  "pkcs8 0.10.2",
  "rand 0.8.8",
+ "rcgen",
  "rsa",
+ "rustls-native-certs",
  "sha1 0.10.7",
  "sha2 0.10.9",
  "spki 0.7.3",
+ "webpki-roots 1.0.12",
  "x509-cert 0.2.5",
+ "x509-ocsp",
 ]
 
 [[package]]
@@ -2062,6 +2066,18 @@ dependencies = [
  "serde_json",
  "tungstenite",
  "ureq",
+]
+
+[[package]]
+name = "fluxmail-ldap"
+version = "0.1.0"
+dependencies = [
+ "fluxmail-engine",
+ "fluxmail-net",
+ "fluxmail-proto",
+ "log",
+ "rcgen",
+ "rustls",
 ]
 
 [[package]]
@@ -3832,6 +3848,7 @@ dependencies = [
  "fluxmail-graph",
  "fluxmail-imap",
  "fluxmail-jmap",
+ "fluxmail-ldap",
  "fluxmail-mailauth",
  "fluxmail-net",
  "fluxmail-oauth",
