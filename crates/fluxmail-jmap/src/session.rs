@@ -7,7 +7,9 @@ use fluxmail_engine::RemoteError;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::api::{CORE, MAIL, MDN, QUOTA, SUBMISSION, WEBSOCKET, protocol, unsupported};
+use crate::api::{
+    CORE, MAIL, MDN, QUOTA, SIEVE, SUBMISSION, VACATION, WEBSOCKET, protocol, unsupported,
+};
 use crate::http::Http;
 
 /// The RFC 8620 §2 minimums, for a server that leaves a limit out.
@@ -25,6 +27,20 @@ pub(crate) struct Limits {
     pub(crate) max_set: usize,
     /// `maxSizeUpload`, when the server says.
     pub(crate) max_upload: Option<u64>,
+}
+
+/// What the account's Sieve capability says (RFC 9661 §1.2.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SieveCapability {
+    /// `maxSizeScript`: the largest script the server stores, in octets;
+    /// `None` for no limit.
+    pub(crate) max_script_size: Option<u64>,
+    /// `maxNumberRedirects`: the most `redirect` actions one run may take.
+    pub(crate) max_redirects: Option<u32>,
+    /// `sieveExtensions`: the Sieve extensions the engine runs.
+    pub(crate) extensions: Vec<String>,
+    /// The session's `implementation`: the Sieve engine's name and version.
+    pub(crate) implementation: Option<String>,
 }
 
 /// The session resource, reduced to what a mail session uses.
@@ -60,6 +76,12 @@ pub(crate) struct Session {
     /// changes over it (`urn:ietf:params:jmap:websocket` with
     /// `supportsPush`, RFC 8887).
     pub(crate) web_socket_push: Option<String>,
+    /// The account has a vacation response
+    /// (`urn:ietf:params:jmap:vacationresponse`, RFC 8621 §8).
+    pub(crate) vacation: bool,
+    /// The account's Sieve scripts (`urn:ietf:params:jmap:sieve`,
+    /// RFC 9661); `None` when it has none.
+    pub(crate) sieve: Option<SieveCapability>,
 }
 
 #[derive(Deserialize)]
@@ -156,6 +178,31 @@ impl Session {
                 }),
             quota: account.account_capabilities.contains_key(QUOTA)
                 || doc.capabilities.contains_key(QUOTA),
+            vacation: account.account_capabilities.contains_key(VACATION)
+                || doc.capabilities.contains_key(VACATION),
+            sieve: account
+                .account_capabilities
+                .get(SIEVE)
+                .map(|capability| SieveCapability {
+                    max_script_size: capability.get("maxSizeScript").and_then(Value::as_u64),
+                    max_redirects: capability
+                        .get("maxNumberRedirects")
+                        .and_then(Value::as_u64)
+                        .map(|most| u32::try_from(most).unwrap_or(u32::MAX)),
+                    extensions: capability
+                        .get("sieveExtensions")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|name| name.as_str().map(str::to_owned))
+                        .collect(),
+                    implementation: doc
+                        .capabilities
+                        .get(SIEVE)
+                        .and_then(|capability| capability.get("implementation"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                }),
             mdn: account.account_capabilities.contains_key(MDN)
                 || doc.capabilities.contains_key(MDN),
             web_socket_push: doc

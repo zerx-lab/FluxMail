@@ -1521,8 +1521,10 @@ fn the_device_endpoint_follows_the_microsoft_tenant_and_google_has_none() {
 
 // --- providers with their own quirks ---
 
-const FASTMAIL_SCOPES: &str =
-    "urn:ietf:params:jmap:core urn:ietf:params:jmap:mail urn:ietf:params:jmap:submission";
+const FASTMAIL_SCOPES: &str = "urn:ietf:params:jmap:core urn:ietf:params:jmap:mail \
+     urn:ietf:params:jmap:submission urn:ietf:params:jmap:vacationresponse \
+     urn:ietf:params:jmap:sieve urn:ietf:params:jmap:quota urn:ietf:params:jmap:mdn \
+     urn:ietf:params:jmap:websocket";
 const GOOGLE_SETTINGS_SCOPE: &str = "https://www.googleapis.com/auth/gmail.settings.basic";
 
 /// Yandex's token answer: no identity token, and no scope list when all that

@@ -10,9 +10,11 @@ mod listing;
 mod mutate;
 mod push;
 mod receipts;
+mod rules;
 mod server;
 mod snippets;
 mod submit;
+mod vacation;
 mod web_socket;
 
 use fluxmail_engine::{Credential, Login, RemoteError, StoreConnector, StoreSession};

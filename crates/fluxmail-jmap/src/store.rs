@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use fluxmail_engine::{
     BackfillPage, Delta, Envelope, IdleOutcome, Interrupt, RemoteError, RemoteFolder, RemoteItem,
-    RemoteReceipt, SearchHits, ServerIdentity, StoreFeatures, StoreSession, SubmissionStatus,
+    RemoteReceipt, SearchHits, ServerIdentity, ServerRule, StoreFeatures, StoreSession,
+    SubmissionStatus,
 };
-use fluxmail_proto::{MessageFlags, Quota, SearchCriteria};
+use fluxmail_proto::{MessageFlags, Quota, SearchCriteria, Vacation};
 
 use crate::client::JmapSession;
 
@@ -20,6 +21,8 @@ impl StoreSession for JmapSession {
             quota: self.session.quota,
             max_upload: self.session.limits.max_upload,
             receipts: self.session.mdn,
+            rules: self.session.sieve.is_some(),
+            vacation: self.session.vacation,
             ..StoreFeatures::default()
         }
     }
@@ -188,6 +191,22 @@ impl StoreSession for JmapSession {
 
     fn quota(&mut self) -> Result<Vec<Quota>, RemoteError> {
         self.quotas()
+    }
+
+    fn rules(&mut self) -> Result<Vec<ServerRule>, RemoteError> {
+        JmapSession::rules(self)
+    }
+
+    fn set_rules(&mut self, rules: &[ServerRule]) -> Result<Vec<ServerRule>, RemoteError> {
+        JmapSession::set_rules(self, rules)
+    }
+
+    fn vacation(&mut self) -> Result<Vacation, RemoteError> {
+        JmapSession::vacation(self)
+    }
+
+    fn set_vacation(&mut self, vacation: &Vacation) -> Result<(), RemoteError> {
+        JmapSession::set_vacation(self, vacation)
     }
 
     fn wait(&mut self, timeout: Duration) -> Result<IdleOutcome, RemoteError> {

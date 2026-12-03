@@ -55,6 +55,10 @@ pub use crypto::{
 pub use directory::{DirectoryConnector, DirectoryQuery, DirectoryRecord};
 pub use discovery::{Discovery, DiscoveryError};
 pub use engine::Engine;
+/// The Sieve script FluxMail keeps an account's rules in, for a server that
+/// runs scripts of its own (ManageSieve, JMAP Sieve): what [`generate`](rule_script::generate)
+/// writes and [`parse`](rule_script::parse) reads back.
+pub use engine::rules::script as rule_script;
 pub use error::Error;
 pub use fluxmail_proto::{DsnNotify, DsnRequest, DsnReturn};
 pub use login::{ClientCertificate, Credential, Login};

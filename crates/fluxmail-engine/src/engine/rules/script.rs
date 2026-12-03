@@ -55,6 +55,10 @@
 //! * The automatic reply comes first, so that no `stop` of a rule keeps it
 //!   from answering. `currentdate` tests compare against UTC.
 //! * Line breaks in text read back as `\n`.
+//! * Where the server names folders by id (JMAP), a `fileinto` is `fileinto
+//!   :mailboxid "<id>" "<id>"` (RFC 9042, [`Naming::MailboxId`]) and the script
+//!   requires `mailboxid`; the id, not a name, is what a rule reads back as
+//!   its folder. A script names its folders one way only.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::iter::Peekable;
@@ -66,7 +70,7 @@ use crate::calendar::{iso8601_utc, parse_iso8601_utc};
 use crate::{ServerRule, SieveCapabilities};
 
 /// The name of the script FluxMail keeps its rules in.
-pub(super) const SCRIPT_NAME: &str = "fluxmail";
+pub const SCRIPT_NAME: &str = "fluxmail";
 
 const HEADER: &str = "# FluxMail rules v1";
 const NOTE: &str = "# Written by FluxMail. Change the rules in FluxMail: edits made to this script elsewhere are not kept.";
@@ -79,31 +83,58 @@ const FLAGGED: &str = "\\Flagged";
 /// What a script holds: the rules, folders named as the server's Sieve names
 /// them (UTF-8), and the automatic reply.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct Script {
-    pub(super) rules: Vec<ServerRule>,
-    pub(super) vacation: Vacation,
+pub struct Script {
+    pub rules: Vec<ServerRule>,
+    pub vacation: Vacation,
 }
 
 /// Why a script cannot be written.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Refusal {
+pub enum Refusal {
     /// The server's Sieve lacks something the script needs.
     Unsupported(String),
     /// A rule or the reply holds something that cannot be written in Sieve.
     Invalid(String),
 }
 
+/// How a script names the folders it files mail in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Naming {
+    /// By the folder's name, as ManageSieve servers take it:
+    /// `fileinto "Invoices"`.
+    Name,
+    /// By the folder's server id, which survives a rename (RFC 9042, the
+    /// `mailboxid` extension), as JMAP servers name folders:
+    /// `fileinto :mailboxid "id" "id"`. The positional name RFC 9042 still
+    /// demands is the id again: a server that finds no folder with that id
+    /// falls back to a folder of that name, which does not exist, so the
+    /// message stays where it is rather than land in a wrong folder.
+    MailboxId,
+}
+
 /// Writes `script` as the server's Sieve takes it, with CRLF line breaks.
 /// `trash` is the name of the account's trash folder, which `Delete` files
 /// into.
-pub(super) fn generate(
+pub fn generate(
     script: &Script,
     capabilities: &SieveCapabilities,
     trash: Option<&str>,
 ) -> Result<String, Refusal> {
+    generate_with(script, capabilities, trash, Naming::Name)
+}
+
+/// [`generate`] with folders named as `naming` says; `trash` names the
+/// trash folder the same way.
+pub fn generate_with(
+    script: &Script,
+    capabilities: &SieveCapabilities,
+    trash: Option<&str>,
+    naming: Naming,
+) -> Result<String, Refusal> {
     let mut writer = Writer {
         capabilities,
         trash,
+        naming,
         extensions: BTreeSet::new(),
     };
     let mut body = String::new();
@@ -132,6 +163,7 @@ pub(super) fn generate(
 struct Writer<'a> {
     capabilities: &'a SieveCapabilities,
     trash: Option<&'a str>,
+    naming: Naming,
     /// What the script has to `require`.
     extensions: BTreeSet<&'static str>,
 }
@@ -206,12 +238,12 @@ impl Writer<'_> {
                 }
                 RuleAction::MoveTo(folder) => {
                     self.need("fileinto", &who)?;
-                    others.push(format!("fileinto {};", quote(folder)?));
+                    others.push(self.fileinto(false, folder, &who)?);
                 }
                 RuleAction::CopyTo(folder) => {
                     self.need("fileinto", &who)?;
                     self.need("copy", &who)?;
-                    others.push(format!("fileinto :copy {};", quote(folder)?));
+                    others.push(self.fileinto(true, folder, &who)?);
                 }
                 RuleAction::Delete => {
                     self.need("fileinto", &who)?;
@@ -220,7 +252,7 @@ impl Writer<'_> {
                             "the account has no trash folder for {who} to move mail to"
                         ))
                     })?;
-                    others.push(format!("fileinto {};", quote(trash)?));
+                    others.push(self.fileinto(false, trash, &who)?);
                 }
                 RuleAction::Forward(address) => {
                     self.need("copy", &who)?;
@@ -244,6 +276,19 @@ impl Writer<'_> {
         }
         out.push_str("}\n");
         Ok(())
+    }
+
+    /// A `fileinto` of `folder`, which `naming` says how to name.
+    fn fileinto(&mut self, copy: bool, folder: &str, who: &str) -> Result<String, Refusal> {
+        let copy = if copy { " :copy" } else { "" };
+        Ok(match self.naming {
+            Naming::Name => format!("fileinto{copy} {};", quote(folder)?),
+            Naming::MailboxId => {
+                self.need("mailboxid", who)?;
+                let id = quote(folder)?;
+                format!("fileinto{copy} :mailboxid {id} {id};")
+            }
+        })
     }
 
     fn flag(&mut self, flag: &str, who: &str) -> Result<String, Refusal> {
@@ -481,7 +526,14 @@ fn split_alternative(reason: &str) -> Option<(String, String)> {
 /// What FluxMail's own script says; `None` for any script it did not
 /// write in the layout [`generate`] gives. `trash` is the name of the
 /// account's trash folder: a `fileinto` of it reads as `Delete`.
-pub(super) fn parse(content: &str, trash: Option<&str>) -> Option<Script> {
+pub fn parse(content: &str, trash: Option<&str>) -> Option<Script> {
+    parse_with(content, trash, Naming::Name)
+}
+
+/// [`parse`] for a script that names folders as `naming` says (what
+/// [`generate_with`] wrote); `trash` names the trash folder the same way. A
+/// `fileinto` that names its folder the other way is not FluxMail's.
+pub fn parse_with(content: &str, trash: Option<&str>, naming: Naming) -> Option<Script> {
     let text = content.replace("\r\n", "\n");
     let rest = text.strip_prefix(HEADER)?;
     if !(rest.is_empty() || rest.starts_with('\n')) {
@@ -496,7 +548,7 @@ pub(super) fn parse(content: &str, trash: Option<&str>) -> Option<Script> {
     for command in commands {
         match (command.name.as_str(), &command.marker) {
             ("require", None) => {}
-            ("if", Some(Marker::Rule(_))) => script.rules.push(rule(command, trash)?),
+            ("if", Some(Marker::Rule(_))) => script.rules.push(rule(command, trash, naming)?),
             ("if", Some(Marker::Vacation)) => {
                 if vacation_seen {
                     return None;
@@ -778,7 +830,7 @@ struct Parts {
     anychild: bool,
     text: bool,
     /// Tags that take a value: `:comparator`, `:zone`, `:value`, `:days`,
-    /// `:subject`.
+    /// `:subject`, `:mailboxid`.
     named: BTreeMap<String, Arg>,
     positional: Vec<Arg>,
 }
@@ -801,7 +853,7 @@ impl Parts {
                 "mime" => parts.mime = true,
                 "anychild" => parts.anychild = true,
                 "text" => parts.text = true,
-                "comparator" | "zone" | "value" | "days" | "subject" => {
+                "comparator" | "zone" | "value" | "days" | "subject" | "mailboxid" => {
                     if parts.named.insert(tag, args.next()?).is_some() {
                         return None;
                     }
@@ -853,7 +905,7 @@ impl Parts {
     }
 }
 
-fn rule(command: Command, trash: Option<&str>) -> Option<ServerRule> {
+fn rule(command: Command, trash: Option<&str>, naming: Naming) -> Option<ServerRule> {
     let Some(Marker::Rule(json)) = &command.marker else {
         return None;
     };
@@ -895,12 +947,19 @@ fn rule(command: Command, trash: Option<&str>) -> Option<ServerRule> {
                 let [folder] = folder else {
                     return None;
                 };
+                // By id, the folder is what `:mailboxid` names; the name
+                // that follows is only what a server without that id uses.
+                let folder = match (naming, parts.named.contains_key("mailboxid")) {
+                    (Naming::Name, false) => folder.as_str(),
+                    (Naming::MailboxId, true) => parts.string("mailboxid")?,
+                    _ => return None,
+                };
                 actions.push(if parts.copy {
-                    RuleAction::CopyTo(folder.clone())
-                } else if trash == Some(folder.as_str()) {
+                    RuleAction::CopyTo(folder.to_owned())
+                } else if trash == Some(folder) {
                     RuleAction::Delete
                 } else {
-                    RuleAction::MoveTo(folder.clone())
+                    RuleAction::MoveTo(folder.to_owned())
                 });
             }
             "addflag" => {

@@ -750,3 +750,74 @@ fn a_script_edited_after_flux_mail_wrote_it_is_foreign() {
         assert_eq!(parse(&edited, Some(TRASH)), None, "{edited}");
     }
 }
+
+/// A server with every extension the generator can use, and `mailboxid`.
+fn with_mailbox_ids() -> SieveCapabilities {
+    let mut capabilities = everything();
+    capabilities.extensions.push("mailboxid".to_owned());
+    capabilities
+}
+
+const TRASH_ID: &str = "mb-trash";
+
+fn written_by_id(script: &Script, capabilities: &SieveCapabilities) -> Result<String, Refusal> {
+    generate_with(script, capabilities, Some(TRASH_ID), Naming::MailboxId)
+}
+
+#[test]
+fn folders_named_by_id_are_filed_by_mailbox_id_and_read_back() {
+    let script = script_of(vec![Rule {
+        actions: vec![
+            RuleAction::MarkRead,
+            RuleAction::MoveTo("mb7".to_owned()),
+            RuleAction::CopyTo("mb\"8\\".to_owned()),
+            RuleAction::Delete,
+        ],
+        stop: true,
+        ..base()
+    }]);
+    let source = written_by_id(&script, &with_mailbox_ids()).unwrap();
+    assert!(source.contains("require [\"copy\", \"fileinto\", \"imap4flags\", \"mailboxid\"];"));
+    assert!(source.contains("    fileinto :mailboxid \"mb7\" \"mb7\";\r\n"));
+    assert!(source.contains("    fileinto :copy :mailboxid \"mb\\\"8\\\\\" \"mb\\\"8\\\\\";\r\n"));
+    assert!(source.contains("    fileinto :mailboxid \"mb-trash\" \"mb-trash\";\r\n"));
+    assert_eq!(
+        parse_with(&source, Some(TRASH_ID), Naming::MailboxId),
+        Some(script)
+    );
+}
+
+#[test]
+fn a_server_without_mailboxid_refuses_only_the_rules_that_file_mail() {
+    let files = script_of(vec![Rule {
+        actions: vec![RuleAction::MoveTo("mb7".to_owned())],
+        ..base()
+    }]);
+    match written_by_id(&files, &everything()).unwrap_err() {
+        Refusal::Unsupported(message) => assert!(message.contains("mailboxid"), "{message}"),
+        other => panic!("not refused as unsupported: {other:?}"),
+    }
+    // Names need no such extension.
+    assert!(generate(&files, &everything(), Some(TRASH)).is_ok());
+    // A rule that files nothing needs none either.
+    let flags = script_of(vec![base()]);
+    let source = written_by_id(&flags, &everything()).unwrap();
+    assert!(!source.contains("mailboxid"));
+}
+
+#[test]
+fn a_script_naming_folders_one_way_is_foreign_to_the_other() {
+    let script = script_of(vec![Rule {
+        actions: vec![RuleAction::MoveTo("mb7".to_owned())],
+        ..base()
+    }]);
+    let by_id = written_by_id(&script, &with_mailbox_ids()).unwrap();
+    let by_name = written(&script, &with_mailbox_ids());
+    assert_eq!(parse(&by_id, Some(TRASH)), None);
+    assert_eq!(parse_with(&by_name, Some(TRASH), Naming::MailboxId), None);
+    assert_eq!(parse(&by_name, Some(TRASH)), Some(script.clone()));
+    assert_eq!(
+        parse_with(&by_id, Some(TRASH_ID), Naming::MailboxId),
+        Some(script)
+    );
+}

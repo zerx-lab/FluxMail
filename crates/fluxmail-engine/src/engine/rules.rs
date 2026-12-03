@@ -32,7 +32,7 @@ use crate::{Error, RemoteError, RemoteErrorKind, ServerRule, SieveSession, Stora
 use script::{Refusal, SCRIPT_NAME, Script};
 
 mod local;
-mod script;
+pub mod script;
 #[cfg(test)]
 mod tests;
 

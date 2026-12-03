@@ -21,6 +21,10 @@ pub(crate) const QUOTA: &str = "urn:ietf:params:jmap:quota";
 pub(crate) const MDN: &str = "urn:ietf:params:jmap:mdn";
 /// JMAP over WebSocket (RFC 8887).
 pub(crate) const WEBSOCKET: &str = "urn:ietf:params:jmap:websocket";
+/// The automatic reply, or vacation response (RFC 8621 §8).
+pub(crate) const VACATION: &str = "urn:ietf:params:jmap:vacationresponse";
+/// Sieve scripts (RFC 9661).
+pub(crate) const SIEVE: &str = "urn:ietf:params:jmap:sieve";
 
 /// A server answer the engine cannot make sense of, or a refused command.
 pub(crate) fn protocol(message: impl Into<String>) -> RemoteError {
@@ -80,6 +84,8 @@ pub(crate) struct Batch {
     submission: bool,
     quota: bool,
     mdn: bool,
+    vacation: bool,
+    sieve: bool,
 }
 
 impl Batch {
@@ -106,6 +112,8 @@ impl Batch {
             || method == "MDN/send";
         self.quota |= method.starts_with("Quota/");
         self.mdn |= method.starts_with("MDN/");
+        self.vacation |= method.starts_with("VacationResponse/");
+        self.sieve |= method.starts_with("SieveScript/");
         self.calls.push(Value::Array(vec![
             Value::String(method.to_owned()),
             Value::Object(args),
@@ -125,6 +133,12 @@ impl Batch {
         }
         if self.mdn {
             using.push(MDN);
+        }
+        if self.vacation {
+            using.push(VACATION);
+        }
+        if self.sieve {
+            using.push(SIEVE);
         }
         serde_json::to_vec(&json!({ "using": using, "methodCalls": self.calls }))
             .map_err(|error| protocol(format!("cannot encode the JMAP request: {error}")))

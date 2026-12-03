@@ -24,7 +24,7 @@ pub(crate) mod outgoing;
 mod place;
 mod queue;
 mod read;
-mod rules;
+pub(crate) mod rules;
 mod sieve;
 pub(crate) mod snooze;
 mod transfer;

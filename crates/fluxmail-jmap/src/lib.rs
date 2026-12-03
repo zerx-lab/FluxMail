@@ -37,6 +37,15 @@
 //!   become the engine's server identities.
 //! - **Read receipts**: `MDN/send` (RFC 9007) where the account has
 //!   `urn:ietf:params:jmap:mdn`.
+//! - **Automatic reply**: `VacationResponse/get` and `/set` (RFC 8621 §8)
+//!   where the account has `urn:ietf:params:jmap:vacationresponse`. JMAP has
+//!   no reply interval or reply identity, so a reply that asks for either is
+//!   refused.
+//! - **Filter rules**: a Sieve script (RFC 9661, where the account has
+//!   `urn:ietf:params:jmap:sieve`) written with the engine's rule codec;
+//!   folders are named by mailbox id (`fileinto :mailboxid`, RFC 9042). The
+//!   script is uploaded as a blob and activated by the same
+//!   `SieveScript/set`.
 
 mod api;
 mod client;
@@ -50,11 +59,13 @@ mod mdn;
 mod push;
 mod read;
 mod session;
+mod sieve;
 mod snippets;
 mod state;
 mod store;
 #[cfg(test)]
 mod tests;
+mod vacation;
 mod web_socket;
 mod write;
 

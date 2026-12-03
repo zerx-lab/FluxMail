@@ -280,6 +280,14 @@ impl Identity {
     }
 }
 
+/// A Sieve script as the server keeps it.
+#[derive(Clone, Debug)]
+pub(super) struct Script {
+    pub(super) name: String,
+    pub(super) blob: String,
+    pub(super) active: bool,
+}
+
 /// A WebSocket the server accepted.
 #[derive(Clone, Debug)]
 pub(super) struct Socket {
@@ -422,6 +430,14 @@ pub(super) struct Config {
     pub(super) web_socket_push: bool,
     /// The WebSocket endpoint accepts connections.
     pub(super) web_socket_accepts: bool,
+    /// The account has a vacation response (RFC 8621 §8).
+    pub(super) vacation: bool,
+    /// The account has Sieve scripts (RFC 9661).
+    pub(super) sieve: bool,
+    /// The Sieve extensions the server runs.
+    pub(super) sieve_extensions: Vec<&'static str>,
+    /// The largest script the server stores.
+    pub(super) max_script_size: Option<u64>,
 }
 
 /// One request the server saw.
@@ -465,6 +481,9 @@ pub(super) struct Model {
     pub(super) emails: BTreeMap<String, Email>,
     pub(super) blobs: HashMap<String, Vec<u8>>,
     pub(super) identities: BTreeMap<String, Identity>,
+    /// The properties of the account's one `VacationResponse`.
+    pub(super) vacation: Map<String, Value>,
+    pub(super) scripts: BTreeMap<String, Script>,
     pub(super) quotas: Vec<Value>,
     pub(super) sent: Vec<Sent>,
     pub(super) receipts: Vec<SentReceipt>,
@@ -512,11 +531,34 @@ impl Model {
                 web_socket: false,
                 web_socket_push: true,
                 web_socket_accepts: true,
+                vacation: true,
+                sieve: true,
+                sieve_extensions: vec![
+                    "fileinto",
+                    "copy",
+                    "imap4flags",
+                    "body",
+                    "mime",
+                    "vacation",
+                    "date",
+                    "relational",
+                    "mailboxid",
+                ],
+                max_script_size: None,
             },
             mailboxes: BTreeMap::new(),
             emails: BTreeMap::new(),
             blobs: HashMap::new(),
             identities: BTreeMap::new(),
+            vacation: Map::from_iter([
+                ("isEnabled".to_owned(), json!(false)),
+                ("fromDate".to_owned(), Value::Null),
+                ("toDate".to_owned(), Value::Null),
+                ("subject".to_owned(), Value::Null),
+                ("textBody".to_owned(), Value::Null),
+                ("htmlBody".to_owned(), Value::Null),
+            ]),
+            scripts: BTreeMap::new(),
             quotas: vec![json!({
                 "id": "q1", "resourceType": "octets", "used": 2048, "hardLimit": 10_000,
                 "scope": "account", "name": "storage", "types": ["Mail"]
@@ -799,6 +841,8 @@ impl Model {
             Some("Identity" | "EmailSubmission") => "urn:ietf:params:jmap:submission",
             Some("Quota") => "urn:ietf:params:jmap:quota",
             Some("MDN") => "urn:ietf:params:jmap:mdn",
+            Some("VacationResponse") => "urn:ietf:params:jmap:vacationresponse",
+            Some("SieveScript") => "urn:ietf:params:jmap:sieve",
             _ => return Err(fault("unknownMethod", name)),
         };
         if !using.iter().any(|capability| capability == needs) {
@@ -828,6 +872,10 @@ impl Model {
             }
             "Identity/get" => one(self.identity_get(args)),
             "Identity/changes" => one(self.identities_log.changes(args, 'i')?),
+            "VacationResponse/get" => one(self.vacation_get(args)),
+            "VacationResponse/set" => one(self.vacation_set(args)),
+            "SieveScript/get" => one(self.script_get(args)),
+            "SieveScript/set" => one(self.script_set(args, created)),
             "SearchSnippet/get" => one(self.snippet_get(args)?),
             "MDN/send" => self.mdn_send(args),
             "EmailSubmission/get" => one(self.submission_get(args)),
@@ -1586,6 +1634,20 @@ impl Model {
             if self.config.mdn {
                 map.insert("urn:ietf:params:jmap:mdn".into(), json!({}));
             }
+            if self.config.vacation {
+                map.insert("urn:ietf:params:jmap:vacationresponse".into(), json!({}));
+            }
+            if self.config.sieve {
+                map.insert(
+                    "urn:ietf:params:jmap:sieve".into(),
+                    json!({
+                        "maxSizeScriptName": 512, "maxSizeScript": self.config.max_script_size,
+                        "maxNumberScripts": 5, "maxNumberRedirects": null,
+                        "sieveExtensions": self.config.sieve_extensions,
+                        "notificationMethods": null, "externalLists": null,
+                    }),
+                );
+            }
         }
         let mut session = json!({
             "capabilities": {
@@ -1621,7 +1683,283 @@ impl Model {
                 "supportsPush": self.config.web_socket_push,
             });
         }
+        if self.config.sieve {
+            session["capabilities"]["urn:ietf:params:jmap:sieve"] =
+                json!({ "implementation": "Fake Sieve 1.0" });
+        }
         session
+    }
+}
+
+/// The one `VacationResponse` an account has, and its Sieve scripts.
+impl Model {
+    const VACATION_PROPERTIES: [&'static str; 6] = [
+        "isEnabled",
+        "fromDate",
+        "toDate",
+        "subject",
+        "textBody",
+        "htmlBody",
+    ];
+
+    fn vacation_get(&self, args: &Value) -> Value {
+        let mut object = self.vacation.clone();
+        object.insert("id".to_owned(), json!("singleton"));
+        let (list, not_found): (Vec<Value>, Vec<String>) = match args.get("ids") {
+            Some(Value::Array(ids)) => {
+                let (found, missing): (Vec<_>, Vec<_>) =
+                    strings(ids).into_iter().partition(|id| id == "singleton");
+                (
+                    found
+                        .iter()
+                        .map(|_| Value::Object(object.clone()))
+                        .collect(),
+                    missing,
+                )
+            }
+            _ => (vec![Value::Object(object)], Vec::new()),
+        };
+        json!({ "accountId": ACCOUNT, "state": "v1", "list": list, "notFound": not_found })
+    }
+
+    fn vacation_set(&mut self, args: &Value) -> Value {
+        let mut updated = Map::new();
+        let mut not_updated = Map::new();
+        for (id, patch) in args["update"].as_object().into_iter().flatten() {
+            let patch = patch.as_object().cloned().unwrap_or_default();
+            if id != "singleton" {
+                not_updated.insert(id.clone(), json!({ "type": "notFound" }));
+                continue;
+            }
+            if let Some(bad) = patch
+                .keys()
+                .find(|key| !Self::VACATION_PROPERTIES.contains(&key.as_str()))
+            {
+                not_updated.insert(
+                    id.clone(),
+                    json!({ "type": "invalidProperties", "properties": [bad] }),
+                );
+                continue;
+            }
+            let mut next = self.vacation.clone();
+            next.extend(patch);
+            if let (Some(from), Some(to)) = (next["fromDate"].as_str(), next["toDate"].as_str())
+                && to < from
+            {
+                not_updated.insert(
+                    id.clone(),
+                    json!({
+                        "type": "invalidProperties", "properties": ["toDate"],
+                        "description": "toDate is before fromDate",
+                    }),
+                );
+                continue;
+            }
+            self.vacation = next;
+            updated.insert(id.clone(), Value::Null);
+        }
+        json!({
+            "accountId": ACCOUNT, "oldState": "v1", "newState": "v1",
+            "updated": updated, "notUpdated": not_updated,
+        })
+    }
+
+    fn script_get(&self, args: &Value) -> Value {
+        let json_of = |id: &str, script: &Script| {
+            json!({
+                "id": id, "name": script.name, "blobId": script.blob,
+                "isActive": script.active,
+            })
+        };
+        let (mut list, mut not_found) = (Vec::new(), Vec::new());
+        match args.get("ids") {
+            Some(Value::Array(ids)) => {
+                for id in strings(ids) {
+                    match self.scripts.get(&id) {
+                        Some(script) => list.push(json_of(&id, script)),
+                        None => not_found.push(id),
+                    }
+                }
+            }
+            _ => list.extend(self.scripts.iter().map(|(id, s)| json_of(id, s))),
+        }
+        json!({
+            "accountId": ACCOUNT, "state": "sv1", "list": list, "notFound": not_found,
+        })
+    }
+
+    /// Why `name` with the content of `blob` cannot be script `own` (RFC
+    /// 9661 §2.4); the script's name and blob when it can.
+    fn script_check(
+        &self,
+        name: Option<&str>,
+        blob: Option<&str>,
+        own: Option<&str>,
+    ) -> Result<(String, String), Value> {
+        let (Some(name), Some(blob)) = (name, blob) else {
+            return Err(json!({ "type": "invalidProperties", "properties": ["name", "blobId"] }));
+        };
+        if let Some((existing, _)) = self
+            .scripts
+            .iter()
+            .find(|(id, script)| script.name == name && Some(id.as_str()) != own)
+        {
+            return Err(json!({ "type": "alreadyExists", "existingId": existing }));
+        }
+        let Some(bytes) = self.blobs.get(blob) else {
+            return Err(json!({ "type": "blobNotFound" }));
+        };
+        if self
+            .config
+            .max_script_size
+            .is_some_and(|most| u64::try_from(bytes.len()).unwrap_or(u64::MAX) > most)
+        {
+            return Err(json!({ "type": "tooLarge" }));
+        }
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return Err(json!({ "type": "invalidSieve", "description": "not UTF-8" }));
+        };
+        for line in text.lines().filter(|line| line.starts_with("require ")) {
+            for extension in line.split('"').skip(1).step_by(2) {
+                if !self.config.sieve_extensions.contains(&extension) {
+                    return Err(json!({
+                        "type": "invalidSieve",
+                        "description": format!("line 1: unsupported extension {extension}"),
+                    }));
+                }
+            }
+        }
+        Ok((name.to_owned(), blob.to_owned()))
+    }
+
+    fn script_set(&mut self, args: &Value, created: &mut HashMap<String, String>) -> Value {
+        let mut created_out = Map::new();
+        let mut updated_out = Map::new();
+        let mut not_created = Map::new();
+        let mut not_updated = Map::new();
+        let mut not_destroyed = Map::new();
+        let mut destroyed = Vec::new();
+        for (creation, props) in args["create"].as_object().into_iter().flatten() {
+            match self.script_check(props["name"].as_str(), props["blobId"].as_str(), None) {
+                Ok((name, blob)) => {
+                    let id = self.next_id("sc");
+                    self.scripts.insert(
+                        id.clone(),
+                        Script {
+                            name,
+                            blob,
+                            active: false,
+                        },
+                    );
+                    created.insert(creation.clone(), id.clone());
+                    created_out.insert(creation.clone(), json!({ "id": id }));
+                }
+                Err(error) => {
+                    not_created.insert(creation.clone(), error);
+                }
+            }
+        }
+        for (id, patch) in args["update"].as_object().into_iter().flatten() {
+            let Some(script) = self.scripts.get(id) else {
+                not_updated.insert(id.clone(), json!({ "type": "notFound" }));
+                continue;
+            };
+            let name = patch["name"].as_str().unwrap_or(&script.name);
+            let blob = patch["blobId"].as_str().unwrap_or(&script.blob);
+            match self.script_check(Some(name), Some(blob), Some(id)) {
+                Ok((name, blob)) => {
+                    if let Some(script) = self.scripts.get_mut(id) {
+                        script.name = name;
+                        script.blob = blob;
+                    }
+                    updated_out.insert(id.clone(), Value::Null);
+                }
+                Err(error) => {
+                    not_updated.insert(id.clone(), error);
+                }
+            }
+        }
+        for id in strings(args["destroy"].as_array().map_or(&[], Vec::as_slice)) {
+            match self.scripts.get(&id) {
+                None => {
+                    not_destroyed.insert(id, json!({ "type": "notFound" }));
+                }
+                Some(script) if script.active => {
+                    not_destroyed.insert(id, json!({ "type": "sieveIsActive" }));
+                }
+                Some(_) => {
+                    self.scripts.remove(&id);
+                    destroyed.push(id);
+                }
+            }
+        }
+        let all_done = not_created.is_empty() && not_updated.is_empty() && not_destroyed.is_empty();
+        let target = args["onSuccessActivateScript"]
+            .as_str()
+            .and_then(|reference| match reference.strip_prefix('#') {
+                Some(creation) => created.get(creation).cloned(),
+                None => Some(reference.to_owned()),
+            });
+        if all_done && let Some(target) = target.filter(|id| self.scripts.contains_key(id)) {
+            for (id, script) in &mut self.scripts {
+                if script.active && *id != target {
+                    script.active = false;
+                    updated_out.insert(id.clone(), json!({ "isActive": false }));
+                }
+            }
+            if let Some(script) = self.scripts.get_mut(&target) {
+                script.active = true;
+            }
+            match created_out
+                .values_mut()
+                .find(|created| created["id"] == target.as_str())
+            {
+                Some(created) => created["isActive"] = json!(true),
+                None => {
+                    updated_out.insert(target, json!({ "isActive": true }));
+                }
+            }
+        }
+        json!({
+            "accountId": ACCOUNT, "oldState": "sv1", "newState": "sv1",
+            "created": created_out, "updated": updated_out, "destroyed": destroyed,
+            "notCreated": not_created, "notUpdated": not_updated, "notDestroyed": not_destroyed,
+        })
+    }
+
+    /// Adds a Sieve script, as a second client would; its id.
+    pub(super) fn add_script(&mut self, name: &str, content: &str, active: bool) -> String {
+        let blob = self.next_id("b");
+        self.blobs.insert(blob.clone(), content.as_bytes().to_vec());
+        let id = self.next_id("sc");
+        if active {
+            for script in self.scripts.values_mut() {
+                script.active = false;
+            }
+        }
+        self.scripts.insert(
+            id.clone(),
+            Script {
+                name: name.to_owned(),
+                blob,
+                active,
+            },
+        );
+        id
+    }
+
+    /// The content of the script called `name`.
+    pub(super) fn script_text(&self, name: &str) -> Option<String> {
+        let script = self.scripts.values().find(|script| script.name == name)?;
+        String::from_utf8(self.blobs.get(&script.blob)?.clone()).ok()
+    }
+
+    /// The name of the active script.
+    pub(super) fn active_script(&self) -> Option<String> {
+        self.scripts
+            .values()
+            .find(|script| script.active)
+            .map(|script| script.name.clone())
     }
 }
 

@@ -71,9 +71,14 @@ const YAHOO_SCOPE: &str = "mail-w openid email";
 const YANDEX_SCOPE: &str = "mail:imap_full mail:smtp login:email";
 
 /// Fastmail over JMAP: the protocol itself (`core`, which JMAP asks for
-/// along with any other), mail, and sending.
-const FASTMAIL_SCOPE: &str =
-    "urn:ietf:params:jmap:core urn:ietf:params:jmap:mail urn:ietf:params:jmap:submission";
+/// along with any other), mail, and sending; then what a signed-in account
+/// uses beyond that: the automatic reply, Sieve filter rules, quotas, read
+/// receipts and push over a WebSocket. A grant need not carry these: the
+/// account then simply lacks the feature.
+const FASTMAIL_SCOPE: &str = "urn:ietf:params:jmap:core urn:ietf:params:jmap:mail \
+     urn:ietf:params:jmap:submission urn:ietf:params:jmap:vacationresponse \
+     urn:ietf:params:jmap:sieve urn:ietf:params:jmap:quota urn:ietf:params:jmap:mdn \
+     urn:ietf:params:jmap:websocket";
 
 /// What a Fastmail grant must carry, as its token answers list it.
 const FASTMAIL_REQUIRED: &[&str] = &[
