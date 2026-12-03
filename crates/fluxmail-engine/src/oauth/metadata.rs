@@ -94,6 +94,7 @@ struct Metadata {
     revocation_endpoint: Option<String>,
     device_authorization_endpoint: Option<String>,
     userinfo_endpoint: Option<String>,
+    registration_endpoint: Option<String>,
     scopes_supported: Option<Vec<String>>,
     response_types_supported: Option<Vec<String>>,
     grant_types_supported: Option<Vec<String>>,
@@ -109,6 +110,7 @@ struct Metadata {
 /// not say is taken as the RFC's default.
 ///
 /// The client registration is not in the document: `client_id` is empty.
+/// The `registration_endpoint` (RFC 7591) is, when the server has one.
 pub fn parse_metadata(issuer: &str, body: &[u8]) -> Result<CustomOAuth, AuthError> {
     let invalid = |message: String| AuthError::new(AuthErrorKind::Invalid, message);
     let unsupported = |message: &str| AuthError::new(AuthErrorKind::Unsupported, message);
@@ -149,6 +151,7 @@ pub fn parse_metadata(issuer: &str, body: &[u8]) -> Result<CustomOAuth, AuthErro
         "device_authorization_endpoint",
     )?;
     let userinfo_endpoint = endpoint(metadata.userinfo_endpoint, "userinfo_endpoint")?;
+    let registration_endpoint = endpoint(metadata.registration_endpoint, "registration_endpoint")?;
 
     let lacks = |list: &Option<Vec<String>>, wanted: &str| {
         list.as_ref()
@@ -195,6 +198,13 @@ pub fn parse_metadata(issuer: &str, body: &[u8]) -> Result<CustomOAuth, AuthErro
         scopes,
         sasl: OAuthSasl::Auto,
         client_auth,
+        registration_endpoint,
+        auth_methods_supported: metadata
+            .token_endpoint_auth_methods_supported
+            .unwrap_or_default(),
+        initial_access_token: None,
+        private_key: None,
+        private_key_id: None,
     })
 }
 

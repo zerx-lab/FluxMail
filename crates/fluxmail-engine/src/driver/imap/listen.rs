@@ -174,9 +174,12 @@ fn idled_extra(
 
 /// The mailboxes besides the inbox that get a connection of their own, at
 /// most [`idle_connections`](crate::EngineOptions::idle_connections) minus
-/// one: Sent, then Drafts (mail others' clients put there), then the other
-/// mailboxes that hold unread mail, the most unread first. Junk, Trash and
-/// All Mail are left to the worker's rounds.
+/// one: Sent, then Drafts (mail others' clients put there), Junk (where a
+/// server filter files mail), All Mail and Trash (where other clients move
+/// it), then the other mailboxes that hold unread mail, the most unread
+/// first. What does not fit under the limit is left to the worker's rounds.
+/// Where the server has NOTIFY none of this is needed: one connection
+/// watches them all.
 fn extra_folders(ctx: &Ctx<'_>, inbox: &Inbox) -> Result<Vec<Inbox>, Error> {
     let cap = usize::try_from(ctx.shared.options.idle_connections.saturating_sub(1))
         .unwrap_or(usize::MAX);
@@ -197,7 +200,10 @@ fn extra_folders(ctx: &Ctx<'_>, inbox: &Inbox) -> Result<Vec<Inbox>, Error> {
             let rank = match stored.mailbox.role {
                 MailboxRole::Sent => 0,
                 MailboxRole::Drafts => 1,
-                MailboxRole::Archive | MailboxRole::Other if stored.mailbox.unread > 0 => 2,
+                MailboxRole::Junk => 2,
+                MailboxRole::All => 3,
+                MailboxRole::Trash => 4,
+                MailboxRole::Archive | MailboxRole::Other if stored.mailbox.unread > 0 => 5,
                 _ => return None,
             };
             Some((rank, std::cmp::Reverse(stored.mailbox.unread), stored))

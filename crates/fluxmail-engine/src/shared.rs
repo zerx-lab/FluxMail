@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -37,6 +37,8 @@ pub(crate) struct Shared {
     pub(crate) gmail: Box<dyn StoreConnector>,
     pub(crate) submitter: Box<dyn Submitter>,
     pub(crate) sieve: Box<dyn SieveConnector>,
+    /// The ManageSieve session each account's last operation left open.
+    pub(crate) sieve_sessions: crate::engine::sieve::Pool,
     pub(crate) authorizer: Box<dyn Authorizer>,
     pub(crate) crypto: Box<dyn Crypto>,
     pub(crate) unsubscribe_http: Box<dyn UnsubscribeHttp>,
@@ -45,6 +47,7 @@ pub(crate) struct Shared {
     pub(crate) certificates: Box<dyn crate::CertificateFetcher>,
     pub(crate) directory: Box<dyn crate::DirectoryConnector>,
     pub(crate) addressbook: Box<dyn crate::AddressBookConnector>,
+    pub(crate) files: Box<dyn crate::Files>,
     /// Held while an account's address books sync, so that the account's
     /// worker and an explicit request never sync them at the same time.
     pub(crate) contact_sync: Mutex<()>,
@@ -74,6 +77,9 @@ pub(crate) struct Shared {
     /// The channel to the thread that ends snoozes when they come due; a
     /// leaf lock, held only to send.
     snooze_timer: Mutex<Option<mpsc::Sender<Tick>>>,
+    /// When the retention policies last ran, seconds since the Unix epoch;
+    /// `i64::MIN` before the first run.
+    pub(crate) retention_ran: AtomicI64,
 }
 
 /// What the engine asks of an account's sync worker thread.
@@ -281,6 +287,7 @@ impl Shared {
             gmail: services.gmail,
             submitter: services.submitter,
             sieve: services.sieve,
+            sieve_sessions: Default::default(),
             authorizer: services.authorizer,
             crypto: services.crypto,
             unsubscribe_http: services.unsubscribe_http,
@@ -297,6 +304,7 @@ impl Shared {
             certificates: services.certificates,
             directory: services.directory,
             addressbook: services.addressbook,
+            files: services.files,
             contact_sync: Mutex::new(()),
             options,
             states: Mutex::new(HashMap::new()),
@@ -304,6 +312,7 @@ impl Shared {
             submissions: Default::default(),
             configure: Mutex::new(()),
             snooze_timer: Mutex::new(None),
+            retention_ran: AtomicI64::new(i64::MIN),
         }
     }
 
@@ -519,6 +528,7 @@ impl Shared {
         }
         self.states().remove(&account);
         self.submissions.forget(account);
+        self.sieve_sessions.forget(account);
     }
 
     /// Ends every worker and the snooze timer without waiting for them.
@@ -618,17 +628,60 @@ pub(crate) struct Locked<'a> {
 }
 
 impl Locked<'_> {
+    /// The host's mail authentication, for the checks that read what a
+    /// message's own header fields say.
+    pub(crate) fn mail_auth(&self) -> &dyn crate::MailAuth {
+        &*self.shared.mail_auth
+    }
+
     pub(crate) fn publish(&self, event: Event) {
         self.shared.publish(event);
     }
 
-    /// Announces messages that newly arrived in an inbox of `account`
-    /// ([`Event::NewMail`]). Call it right after announcing the messages
-    /// themselves with [`Event::MessagesUpserted`].
+    /// Announces messages that newly arrived in a folder of `account` that
+    /// announces its new mail ([`Event::NewMail`]), marking those from a VIP
+    /// sender. Call it right after announcing the messages themselves with
+    /// [`Event::MessagesUpserted`].
     pub(crate) fn publish_new_mail(&self, account: AccountId, messages: Vec<MessageId>) {
-        if !messages.is_empty() {
-            self.publish(Event::NewMail { account, messages });
+        if messages.is_empty() {
+            return;
         }
+        let vip = self.vip_among(&messages).unwrap_or_else(|error| {
+            log::warn!("account {account}: cannot tell which new mail is from a VIP: {error}");
+            Vec::new()
+        });
+        self.publish(Event::NewMail {
+            account,
+            messages,
+            vip,
+        });
+    }
+
+    /// The messages among `messages` whose sender is on the VIP list, in
+    /// the order given.
+    fn vip_among(&self, messages: &[MessageId]) -> Result<Vec<MessageId>, Error> {
+        let senders = self.storage.vip_senders()?;
+        if senders.is_empty() {
+            return Ok(Vec::new());
+        }
+        let vip: std::collections::HashSet<MessageId> = self
+            .storage
+            .summaries(messages)?
+            .into_iter()
+            .filter(|summary| {
+                summary.from.as_ref().is_some_and(|from| {
+                    senders
+                        .iter()
+                        .any(|sender| sender.eq_ignore_ascii_case(&from.address))
+                })
+            })
+            .map(|summary| summary.id)
+            .collect();
+        Ok(messages
+            .iter()
+            .copied()
+            .filter(|id| vip.contains(id))
+            .collect())
     }
 }
 

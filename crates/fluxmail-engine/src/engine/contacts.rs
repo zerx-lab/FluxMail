@@ -7,13 +7,18 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use fluxmail_proto::{
-    AccountId, Bytes, CardDavSettings, Contact, ContactEmail, ContactFields, ContactId,
-    ContactPhone, ContactSource, EmailAddress, Event,
+    AccountId, Bytes, CardDavSettings, Contact, ContactAddress, ContactDate, ContactEmail,
+    ContactFields, ContactGroup, ContactId, ContactPhone, ContactPhoto, ContactSource, ContactUrl,
+    EmailAddress, Event, ServerSettings,
 };
 
 use super::Engine;
+use crate::driver;
 use crate::vcard::{self, VCard};
-use crate::{ContactState, CryptoError, Error, OutboxEntry, SecretSlot, Storage, StoredContact};
+use crate::{
+    ContactState, CryptoError, Error, OutboxEntry, RemoteError, RemoteErrorKind, SecretSlot,
+    Storage, StoredContact,
+};
 
 mod sync;
 
@@ -23,8 +28,11 @@ pub(crate) use sync::sync_account;
 const MAX_TEXT: usize = 512;
 /// How long a contact's notes may be, in characters.
 const MAX_NOTES: usize = 64 * 1024;
-/// How many addresses and how many phone numbers a contact may have.
+/// How many addresses, phone numbers, postal addresses, web addresses and
+/// categories a contact may have.
 const MAX_ENTRIES: usize = 64;
+/// The largest photo a contact keeps, in bytes.
+const MAX_PHOTO: usize = 5 * 1024 * 1024;
 /// How long a CardDAV address may be.
 const MAX_URL: usize = 2048;
 /// The largest vCard text an import reads.
@@ -49,19 +57,17 @@ impl Engine {
         let contacts = if ids.is_empty() {
             let mut all = storage.contacts(&[])?;
             all.retain(|stored| !stored.contact.collected);
+            all.extend(storage.contact_groups()?);
             all.sort_by_key(|stored| stored.contact.id);
             all
         } else {
             ids.iter()
-                .map(|&id| visible(&*storage, id))
+                .map(|&id| stored_visible(&*storage, id))
                 .collect::<Result<Vec<_>, _>>()?
         };
         drop(storage);
         let now = self.shared.clock.now();
-        let cards: Vec<VCard> = contacts
-            .iter()
-            .map(|stored| card_of(stored, now))
-            .collect();
+        let cards: Vec<VCard> = contacts.iter().map(|stored| card_of(stored, now)).collect();
         Ok(Bytes(vcard::serialize_all(&cards).into_bytes()))
     }
 
@@ -87,31 +93,17 @@ impl Engine {
         let uid = new_uid()?;
         let now = self.shared.clock.now();
         let mut storage = self.shared.lock()?;
-        let (source, vcard) = match account {
-            Some(account) => {
-                if storage.account(account)?.is_none() {
-                    return Err(Error::AccountNotFound(account));
-                }
-                if storage.card_dav(account)?.is_none() {
-                    return Err(no_card_dav());
-                }
-                let addressbook = storage
-                    .address_books(account)?
-                    .into_iter()
-                    .next()
-                    .map(|book| book.name)
-                    .unwrap_or_default();
-                let card = VCard::new(&uid, &fields, now).serialize();
-                (Some(ContactSource { account, addressbook }), Some(card))
-            }
-            None => (None, None),
+        let source = new_source(&*storage, account, false)?;
+        let state = if source.is_some() {
+            ContactState::Created
+        } else {
+            ContactState::Clean
         };
+        let vcard = source
+            .as_ref()
+            .map(|_| VCard::new(&uid, &fields, now).serialize());
         let mut stored = StoredContact {
-            state: if source.is_some() {
-                ContactState::Created
-            } else {
-                ContactState::Clean
-            },
+            state,
             contact: Contact {
                 id: ContactId::new(0),
                 fields,
@@ -123,6 +115,7 @@ impl Engine {
             },
             link: None,
             vcard,
+            members: None,
         };
         absorb_collected(&mut *storage, &mut stored)?;
         storage.insert_contact(&stored)?;
@@ -130,16 +123,30 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) fn update_contact(&self, id: ContactId, fields: ContactFields) -> Result<(), Error> {
+    pub(super) fn update_contact(
+        &self,
+        id: ContactId,
+        mut fields: ContactFields,
+    ) -> Result<(), Error> {
+        let now = self.shared.clock.now();
+        let mut storage = self.shared.lock()?;
+        let mut stored = visible(&*storage, id)?;
+        let held = &stored.contact.fields;
+        // A name edited alone gives the person the given and family name
+        // that go with it.
+        if fields.name.trim() != held.name
+            && fields.given_name == held.given_name
+            && fields.family_name == held.family_name
+        {
+            fields.given_name.clear();
+            fields.family_name.clear();
+        }
         let fields = normalize(fields, true)?;
         if fields.name.is_empty() && fields.emails.is_empty() {
             return Err(Error::InvalidContact(
                 "a contact needs a name or an address".to_owned(),
             ));
         }
-        let now = self.shared.clock.now();
-        let mut storage = self.shared.lock()?;
-        let mut stored = visible(&*storage, id)?;
         let kept_by_server = stored.link.is_some() || stored.contact.source.is_some();
         stored.vcard = match stored.vcard.take() {
             Some(text) => Some(edited(&text, &stored.contact.uid, &fields, now)),
@@ -150,9 +157,7 @@ impl Engine {
         };
         stored.contact.fields = fields;
         stored.contact.collected = false;
-        if stored.state == ContactState::Clean && stored.link.is_some() {
-            stored.state = ContactState::Modified;
-        }
+        touched(&mut stored);
         absorb_collected(&mut *storage, &mut stored)?;
         storage.update_contact(&stored)?;
         storage.publish(Event::ContactsChanged);
@@ -160,14 +165,11 @@ impl Engine {
     }
 
     pub(super) fn remove_contact(&self, id: ContactId) -> Result<(), Error> {
+        let now = self.shared.clock.now();
         let mut storage = self.shared.lock()?;
-        let mut stored = visible(&*storage, id)?;
-        if stored.link.is_some() {
-            stored.state = ContactState::Deleted;
-            storage.update_contact(&stored)?;
-        } else {
-            storage.delete_contact(id)?;
-        }
+        let stored = visible(&*storage, id)?;
+        leave_groups(&mut *storage, &vcard::member_key(&stored.contact.uid), now)?;
+        remove_stored(&mut *storage, stored)?;
         storage.publish(Event::ContactsChanged);
         Ok(())
     }
@@ -178,19 +180,19 @@ impl Engine {
                 "the vCard file is too large to import".to_owned(),
             ));
         }
-        let text = std::str::from_utf8(&data.0)
-            .map_err(|_| Error::InvalidContact("a vCard file is UTF-8 text".to_owned()))?;
-        let cards = VCard::parse_all(text).map_err(|error| Error::InvalidContact(error.to_string()))?;
+        let cards = VCard::parse_bytes(&data.0)
+            .map_err(|error| Error::InvalidContact(error.to_string()))?;
         let mut incoming = Vec::new();
         for mut card in cards {
             let fields = normalize(card.fields(), false)?;
-            if fields.name.is_empty() && fields.emails.is_empty() {
+            let members = card.is_group().then(|| card.members());
+            if fields.name.is_empty() && (members.is_some() || fields.emails.is_empty()) {
                 continue;
             }
             if card.uid().is_none() {
                 card.ensure_uid(&new_uid()?);
             }
-            incoming.push((card, fields));
+            incoming.push((card, fields, members));
         }
         if incoming.is_empty() {
             return Err(Error::InvalidContact(
@@ -201,9 +203,10 @@ impl Engine {
         let mut by_uid: HashMap<String, StoredContact> = storage
             .contacts(&[])?
             .into_iter()
+            .chain(storage.contact_groups()?)
             .map(|stored| (stored.contact.uid.clone(), stored))
             .collect();
-        for (card, fields) in incoming {
+        for (card, fields, members) in incoming {
             let uid = card.uid().unwrap_or_default();
             let text = card.serialize();
             let mut stored = match by_uid.remove(&uid) {
@@ -211,9 +214,8 @@ impl Engine {
                     held.contact.fields = fields;
                     held.contact.collected = false;
                     held.vcard = Some(text);
-                    if held.state == ContactState::Clean && held.link.is_some() {
-                        held.state = ContactState::Modified;
-                    }
+                    held.members = members;
+                    touched(&mut held);
                     held
                 }
                 None => StoredContact {
@@ -228,6 +230,7 @@ impl Engine {
                     },
                     link: None,
                     vcard: Some(text),
+                    members,
                     state: ContactState::Clean,
                 },
             };
@@ -330,25 +333,314 @@ impl Engine {
             if storage.account(account)?.is_none() {
                 return Err(Error::AccountNotFound(account));
             }
-            if storage.card_dav(account)?.is_none() {
-                return Err(no_card_dav());
+            if !has_book_server(&*storage, account)? {
+                return Err(no_book_server());
             }
         }
         sync_account(&self.shared, account).map(|_| ())
     }
 }
 
-fn no_card_dav() -> Error {
-    Error::InvalidContact("the account has no CardDAV server".to_owned())
+impl Engine {
+    pub(super) fn contact_groups(&self) -> Result<Vec<ContactGroup>, Error> {
+        let storage = self.shared.lock()?;
+        let groups = storage.contact_groups()?;
+        let people = storage.contacts(&[])?;
+        drop(storage);
+        let ids: HashMap<String, ContactId> = people
+            .iter()
+            .map(|stored| (vcard::member_key(&stored.contact.uid), stored.contact.id))
+            .collect();
+        let mut found: Vec<ContactGroup> = groups
+            .into_iter()
+            .map(|stored| {
+                let mut members: Vec<ContactId> = stored
+                    .members
+                    .iter()
+                    .flatten()
+                    .filter_map(|key| ids.get(key).copied())
+                    .collect();
+                members.sort();
+                ContactGroup {
+                    id: stored.contact.id,
+                    uid: stored.contact.uid,
+                    name: stored.contact.fields.name,
+                    members,
+                    source: stored.contact.source,
+                }
+            })
+            .collect();
+        found.sort_by_cached_key(|group| (group.name.to_lowercase(), group.id));
+        Ok(found)
+    }
+
+    pub(super) fn add_contact_group(
+        &self,
+        name: &str,
+        members: &[ContactId],
+        account: Option<AccountId>,
+    ) -> Result<(), Error> {
+        let name = group_name(name)?;
+        let uid = new_uid()?;
+        let now = self.shared.clock.now();
+        let mut storage = self.shared.lock()?;
+        let keys = member_keys(&*storage, members)?;
+        let source = new_source(&*storage, account, true)?;
+        let state = if source.is_some() {
+            ContactState::Created
+        } else {
+            ContactState::Clean
+        };
+        let card = VCard::new_group(&uid, &name, &keys, now).serialize();
+        storage.insert_contact(&StoredContact {
+            contact: Contact {
+                id: ContactId::new(0),
+                fields: ContactFields {
+                    name,
+                    ..ContactFields::default()
+                },
+                uid,
+                collected: false,
+                uses: 0,
+                last_used: None,
+                source,
+            },
+            link: None,
+            vcard: Some(card),
+            members: Some(keys),
+            state,
+        })?;
+        storage.publish(Event::ContactsChanged);
+        Ok(())
+    }
+
+    pub(super) fn rename_contact_group(&self, id: ContactId, name: &str) -> Result<(), Error> {
+        let name = group_name(name)?;
+        let now = self.shared.clock.now();
+        let mut storage = self.shared.lock()?;
+        let mut group = visible_group(&*storage, id)?;
+        let mut card = card_of(&group, now);
+        let mut fields = card.fields();
+        fields.name.clone_from(&name);
+        card.apply(&fields, now);
+        group.vcard = Some(card.serialize());
+        group.contact.fields.name = name;
+        touched(&mut group);
+        storage.update_contact(&group)?;
+        storage.publish(Event::ContactsChanged);
+        Ok(())
+    }
+
+    pub(super) fn add_contact_group_members(
+        &self,
+        id: ContactId,
+        members: &[ContactId],
+    ) -> Result<(), Error> {
+        let now = self.shared.clock.now();
+        let mut storage = self.shared.lock()?;
+        let group = visible_group(&*storage, id)?;
+        let mut keys = group.members.clone().unwrap_or_default();
+        for key in member_keys(&*storage, members)? {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        write_members(&mut *storage, group, keys, now)?;
+        storage.publish(Event::ContactsChanged);
+        Ok(())
+    }
+
+    pub(super) fn remove_contact_group_members(
+        &self,
+        id: ContactId,
+        members: &[ContactId],
+    ) -> Result<(), Error> {
+        let now = self.shared.clock.now();
+        let mut storage = self.shared.lock()?;
+        let group = visible_group(&*storage, id)?;
+        let gone = member_keys(&*storage, members)?;
+        let keys: Vec<String> = group
+            .members
+            .iter()
+            .flatten()
+            .filter(|key| !gone.contains(key))
+            .cloned()
+            .collect();
+        write_members(&mut *storage, group, keys, now)?;
+        storage.publish(Event::ContactsChanged);
+        Ok(())
+    }
+
+    pub(super) fn remove_contact_group(&self, id: ContactId) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        let group = visible_group(&*storage, id)?;
+        remove_stored(&mut *storage, group)?;
+        storage.publish(Event::ContactsChanged);
+        Ok(())
+    }
 }
 
-/// The contact with `id`, unless there is none or it waits to be removed
-/// from its server.
-fn visible(storage: &dyn Storage, id: ContactId) -> Result<StoredContact, Error> {
+/// A group's name as it is kept.
+fn group_name(name: &str) -> Result<String, Error> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Error::InvalidContact("a group needs a name".to_owned()));
+    }
+    if name.chars().count() > MAX_TEXT {
+        return Err(Error::InvalidContact(
+            "the group name is too long".to_owned(),
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+/// What a group's card calls each of `ids`, once.
+fn member_keys(storage: &dyn Storage, ids: &[ContactId]) -> Result<Vec<String>, Error> {
+    let mut keys: Vec<String> = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let key = vcard::member_key(&visible(storage, id)?.contact.uid);
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    Ok(keys)
+}
+
+/// Makes `group` list `keys`, on its card too, and saves it.
+fn write_members(
+    storage: &mut dyn Storage,
+    mut group: StoredContact,
+    keys: Vec<String>,
+    now: i64,
+) -> Result<(), Error> {
+    let mut card = card_of(&group, now);
+    card.set_members(&keys, now);
+    group.vcard = Some(card.serialize());
+    group.members = Some(keys);
+    touched(&mut group);
+    storage.update_contact(&group)?;
+    Ok(())
+}
+
+/// Takes the contact called `key` out of every group that lists it.
+fn leave_groups(storage: &mut dyn Storage, key: &str, now: i64) -> Result<(), Error> {
+    for group in storage.contact_groups()? {
+        let kept: Option<Vec<String>> = group
+            .members
+            .as_ref()
+            .filter(|keys| keys.iter().any(|held| held == key))
+            .map(|keys| keys.iter().filter(|held| *held != key).cloned().collect());
+        if let Some(kept) = kept {
+            write_members(storage, group, kept, now)?;
+        }
+    }
+    Ok(())
+}
+
+/// Marks an edited contact that a server holds as one to upload again.
+fn touched(stored: &mut StoredContact) {
+    if stored.state == ContactState::Clean && stored.link.is_some() {
+        stored.state = ContactState::Modified;
+    }
+}
+
+/// Removes a contact or group: at once when no server holds it, else at the
+/// next sync.
+fn remove_stored(storage: &mut dyn Storage, mut stored: StoredContact) -> Result<(), Error> {
+    if stored.link.is_some() {
+        stored.state = ContactState::Deleted;
+        storage.update_contact(&stored)?;
+    } else {
+        storage.delete_contact(stored.contact.id)?;
+    }
+    Ok(())
+}
+
+/// Whether `account` has a server that keeps contacts: a CardDAV server,
+/// or a mail protocol with an address book of its own.
+fn has_book_server(storage: &dyn Storage, account: AccountId) -> Result<bool, Error> {
+    if storage.card_dav(account)?.is_some() {
+        return Ok(true);
+    }
+    Ok(storage
+        .account(account)?
+        .and_then(|account| account.settings)
+        .is_some_and(|settings| driver::keeps_contacts(&settings)))
+}
+
+/// The address book a contact (or, with `group`, a group) made for
+/// `account` goes to: the first its server has. A CardDAV server names none
+/// until the first sync; a mail server's address books are known by then,
+/// and an account whose server has none cannot keep contacts. Microsoft
+/// Graph has no contact groups.
+fn new_source(
+    storage: &dyn Storage,
+    account: Option<AccountId>,
+    group: bool,
+) -> Result<Option<ContactSource>, Error> {
+    let Some(account) = account else {
+        return Ok(None);
+    };
+    if storage.account(account)?.is_none() {
+        return Err(Error::AccountNotFound(account));
+    }
+    if group
+        && storage.card_dav(account)?.is_none()
+        && matches!(
+            storage.account(account)?.and_then(|row| row.settings),
+            Some(ServerSettings::Graph(_))
+        )
+    {
+        return Err(Error::Remote(RemoteError::new(
+            RemoteErrorKind::Unsupported,
+            "Microsoft Graph has no contact groups",
+        )));
+    }
+    let book = storage.address_books(account)?.into_iter().next();
+    if storage.card_dav(account)?.is_none()
+        && (book.is_none() || !has_book_server(storage, account)?)
+    {
+        return Err(no_book_server());
+    }
+    Ok(Some(ContactSource {
+        account,
+        addressbook: book.map(|book| book.name).unwrap_or_default(),
+    }))
+}
+
+fn no_book_server() -> Error {
+    Error::InvalidContact("the account has no address book server".to_owned())
+}
+
+/// The contact or group with `id`, unless there is none or it waits to be
+/// removed from its server.
+fn stored_visible(storage: &dyn Storage, id: ContactId) -> Result<StoredContact, Error> {
     storage
         .contact(id)?
         .filter(|stored| stored.state != ContactState::Deleted)
         .ok_or(Error::ContactNotFound(id))
+}
+
+/// The contact with `id`, unless there is none, it is a group, or it waits
+/// to be removed from its server.
+fn visible(storage: &dyn Storage, id: ContactId) -> Result<StoredContact, Error> {
+    let stored = stored_visible(storage, id)?;
+    if stored.members.is_none() {
+        Ok(stored)
+    } else {
+        Err(Error::ContactNotFound(id))
+    }
+}
+
+/// The group with `id`, unless there is none, it is a contact, or it waits
+/// to be removed from its server.
+fn visible_group(storage: &dyn Storage, id: ContactId) -> Result<StoredContact, Error> {
+    let stored = stored_visible(storage, id)?;
+    if stored.members.is_some() {
+        Ok(stored)
+    } else {
+        Err(Error::ContactNotFound(id))
+    }
 }
 
 /// A CardDAV server's settings as they are kept: a URL a login may be sent
@@ -389,8 +681,10 @@ fn checked_settings(settings: CardDavSettings) -> Result<CardDavSettings, Error>
 }
 
 /// `fields` as they are kept: text trimmed, labels lowercase, empty and
-/// repeated entries gone. `strict` refuses what is not an address or is too
-/// long; the lenient form (a card from a file or a server) leaves it out.
+/// repeated entries gone. `strict` refuses what is not an address, a date
+/// or a picture, or is too long, and fills in the given and family name
+/// from a name that has none; the lenient form (a card from a file or a
+/// server) leaves what is wrong out and takes the card as it is.
 fn normalize(fields: ContactFields, strict: bool) -> Result<ContactFields, Error> {
     let invalid = |message: String| Error::InvalidContact(message);
     let text = |value: &str, limit: usize, what: &str| -> Result<String, Error> {
@@ -407,6 +701,18 @@ fn normalize(fields: ContactFields, strict: bool) -> Result<ContactFields, Error
         label
             .map(|label| label.trim().to_lowercase())
             .filter(|label| !label.is_empty())
+    };
+    let date = |date: Option<ContactDate>, what: &str| -> Result<Option<ContactDate>, Error> {
+        match date {
+            Some(date) if !date.is_valid() => {
+                if strict {
+                    Err(invalid(format!("the {what} is not a date")))
+                } else {
+                    Ok(None)
+                }
+            }
+            other => Ok(other),
+        }
     };
     let mut emails: Vec<ContactEmail> = Vec::new();
     for email in fields.emails {
@@ -442,11 +748,79 @@ fn normalize(fields: ContactFields, strict: bool) -> Result<ContactFields, Error
             label: label(phone.label),
         });
     }
-    if strict && (emails.len() > MAX_ENTRIES || phones.len() > MAX_ENTRIES) {
-        return Err(invalid("a contact has too many addresses or numbers".to_owned()));
+    let mut addresses: Vec<ContactAddress> = Vec::new();
+    for address in fields.addresses {
+        let address = ContactAddress {
+            label: label(address.label),
+            po_box: text(&address.po_box, MAX_TEXT, "postal address")?,
+            extended: text(&address.extended, MAX_TEXT, "postal address")?,
+            street: text(&address.street, MAX_TEXT, "postal address")?,
+            locality: text(&address.locality, MAX_TEXT, "postal address")?,
+            region: text(&address.region, MAX_TEXT, "postal address")?,
+            postal_code: text(&address.postal_code, MAX_TEXT, "postal address")?,
+            country: text(&address.country, MAX_TEXT, "postal address")?,
+        };
+        if !address.is_empty() && !addresses.contains(&address) {
+            addresses.push(address);
+        }
+    }
+    let mut urls: Vec<ContactUrl> = Vec::new();
+    for url in fields.urls {
+        let address = url.url.trim();
+        if address.is_empty() {
+            continue;
+        }
+        if address.chars().count() > MAX_URL
+            || address
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            if strict {
+                return Err(invalid(
+                    "a web address is too long or holds a space".to_owned(),
+                ));
+            }
+            continue;
+        }
+        if urls.iter().any(|kept| kept.url == address) {
+            continue;
+        }
+        urls.push(ContactUrl {
+            url: address.to_owned(),
+            label: label(url.label),
+        });
+    }
+    let mut categories: Vec<String> = Vec::new();
+    for category in &fields.categories {
+        let category = text(category, MAX_TEXT, "category")?;
+        if !category.is_empty()
+            && !categories
+                .iter()
+                .any(|kept| kept.eq_ignore_ascii_case(&category))
+        {
+            categories.push(category);
+        }
+    }
+    if strict
+        && [
+            emails.len(),
+            phones.len(),
+            addresses.len(),
+            urls.len(),
+            categories.len(),
+        ]
+        .into_iter()
+        .any(|count| count > MAX_ENTRIES)
+    {
+        return Err(invalid(
+            "a contact has too many addresses, numbers or categories".to_owned(),
+        ));
     }
     emails.truncate(MAX_ENTRIES);
     phones.truncate(MAX_ENTRIES);
+    addresses.truncate(MAX_ENTRIES);
+    urls.truncate(MAX_ENTRIES);
+    categories.truncate(MAX_ENTRIES);
     let notes = if fields.notes.chars().count() <= MAX_NOTES {
         fields.notes
     } else if strict {
@@ -454,12 +828,54 @@ fn normalize(fields: ContactFields, strict: bool) -> Result<ContactFields, Error
     } else {
         fields.notes.chars().take(MAX_NOTES).collect()
     };
+    let photo = match fields.photo {
+        Some(photo) if photo.data.is_empty() => None,
+        Some(photo) => {
+            let media_type = photo.media_type.trim().to_lowercase();
+            if photo.data.len() > MAX_PHOTO {
+                if strict {
+                    return Err(invalid("the photo is too large".to_owned()));
+                }
+                None
+            } else if strict && !media_type.starts_with("image/") {
+                return Err(invalid("the photo is not an image".to_owned()));
+            } else {
+                Some(ContactPhoto {
+                    media_type,
+                    data: photo.data,
+                })
+            }
+        }
+        None => None,
+    };
+    let mut given_name = text(&fields.given_name, MAX_TEXT, "given name")?;
+    let mut family_name = text(&fields.family_name, MAX_TEXT, "family name")?;
+    let mut name = text(&fields.name, MAX_TEXT, "name")?;
+    if name.is_empty() {
+        name = [given_name.as_str(), family_name.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+    } else if strict && given_name.is_empty() && family_name.is_empty() {
+        (given_name, family_name) = vcard::split_name(&name);
+    }
     Ok(ContactFields {
-        name: text(&fields.name, MAX_TEXT, "name")?,
+        name,
         emails,
         phones,
         organization: text(&fields.organization, MAX_TEXT, "organization")?,
         notes,
+        given_name,
+        family_name,
+        nickname: text(&fields.nickname, MAX_TEXT, "nickname")?,
+        title: text(&fields.title, MAX_TEXT, "title")?,
+        addresses,
+        birthday: date(fields.birthday, "birthday")?,
+        anniversary: date(fields.anniversary, "anniversary")?,
+        urls,
+        photo,
+        categories,
     })
 }
 
@@ -491,7 +907,15 @@ fn card_of(stored: &StoredContact, now: i64) -> VCard {
             card.ensure_uid(&stored.contact.uid);
             card
         })
-        .unwrap_or_else(|| VCard::new(&stored.contact.uid, &stored.contact.fields, now))
+        .unwrap_or_else(|| match &stored.members {
+            Some(members) => VCard::new_group(
+                &stored.contact.uid,
+                &stored.contact.fields.name,
+                members,
+                now,
+            ),
+            None => VCard::new(&stored.contact.uid, &stored.contact.fields, now),
+        })
 }
 
 /// A card's UID for a contact made here: a random UUID (RFC 4122, version
@@ -543,8 +967,11 @@ fn frecency(contact: &Contact, now: i64) -> u64 {
 /// The lowercase text a search looks in.
 struct Haystack {
     name: String,
+    nickname: String,
     addresses: Vec<String>,
     organization: String,
+    title: String,
+    categories: Vec<String>,
     phones: Vec<String>,
 }
 
@@ -552,12 +979,19 @@ impl Haystack {
     fn of(fields: &ContactFields) -> Self {
         Self {
             name: fields.name.to_lowercase(),
+            nickname: fields.nickname.to_lowercase(),
             addresses: fields
                 .emails
                 .iter()
                 .map(|email| email.address.to_lowercase())
                 .collect(),
             organization: fields.organization.to_lowercase(),
+            title: fields.title.to_lowercase(),
+            categories: fields
+                .categories
+                .iter()
+                .map(|category| category.to_lowercase())
+                .collect(),
             phones: fields
                 .phones
                 .iter()
@@ -567,19 +1001,24 @@ impl Haystack {
     }
 
     /// How well `term` matches: 3 when the name or an address starts with
-    /// it, 2 when a word of the name or a part of an address does (an
-    /// address splits at `.`, `-`, `_`, `+` and `@`), 1 when a word of the
-    /// organization or a phone number does, `None` when nothing does.
+    /// it, 2 when a word of the name or nickname or a part of an address
+    /// does (an address splits at `.`, `-`, `_`, `+` and `@`), 1 when a word
+    /// of the organization, title or a category or a phone number does,
+    /// `None` when nothing does.
     fn tier(&self, term: &str) -> Option<u32> {
         let words = |text: &str| -> bool {
             text.split(|c: char| !c.is_alphanumeric())
                 .any(|word| word.starts_with(term))
         };
         if self.name.starts_with(term)
-            || self.addresses.iter().any(|address| address.starts_with(term))
+            || self
+                .addresses
+                .iter()
+                .any(|address| address.starts_with(term))
         {
             Some(3)
         } else if words(&self.name)
+            || words(&self.nickname)
             || self.addresses.iter().any(|address| {
                 address
                     .split(['.', '-', '_', '+', '@'])
@@ -588,6 +1027,8 @@ impl Haystack {
         {
             Some(2)
         } else if words(&self.organization)
+            || words(&self.title)
+            || self.categories.iter().any(|category| words(category))
             || self.phones.iter().any(|phone| phone.starts_with(term))
         {
             Some(1)
@@ -777,6 +1218,7 @@ pub(crate) fn record_sent(
                     },
                     link: None,
                     vcard: None,
+                    members: None,
                     state: ContactState::Clean,
                 })?;
             }

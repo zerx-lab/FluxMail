@@ -55,16 +55,19 @@ const MAX_HOST: usize = 80;
 /// pairs instead. Numbers alone are left out. The subject and the sender
 /// give tokens of their own (`subject:`, `from:`), and so does the host of
 /// every link in the text or the HTML (`url:`). `text` is the body's text;
-/// `html` only gives links.
+/// `html` only gives links. `signals` are what servers said about the
+/// message (see [`crate::parse::spam_signals`]): they count first, so the
+/// cap on tokens never drops them.
 pub(crate) fn tokens(
     subject: &str,
     from: Option<&Correspondent>,
     text: Option<&str>,
     html: Option<&str>,
+    signals: &[String],
 ) -> Vec<String> {
     let mut found = Found::default();
     // `Break` only says the cap on tokens was reached: what was found stands.
-    match collect(&mut found, subject, from, text, html) {
+    match collect(&mut found, subject, from, text, html, signals) {
         ControlFlow::Continue(()) | ControlFlow::Break(()) => {}
     }
     found.tokens.into_iter().collect()
@@ -93,7 +96,11 @@ fn collect(
     from: Option<&Correspondent>,
     text: Option<&str>,
     html: Option<&str>,
+    signals: &[String],
 ) -> ControlFlow<()> {
+    for signal in signals {
+        found.add("", signal)?;
+    }
     words(subject, |word| found.add("subject:", word))?;
     if let Some(from) = from {
         if let Some(name) = &from.name {
@@ -264,7 +271,7 @@ mod tests {
     }
 
     fn tokens_of(subject: &str, from: &str, body: &str) -> Vec<String> {
-        tokens(subject, Some(&sender(None, from)), Some(body), None)
+        tokens(subject, Some(&sender(None, from)), Some(body), None, &[])
     }
 
     /// The counts a filter holds after learning `junk` and `ham` messages.
@@ -326,6 +333,7 @@ mod tests {
             Some(&sender(Some("Ada Lovelace"), "Ada.L@Example.COM")),
             Some("Visit HTTPS://Shop.Example.com/a?b=1 now, 12345 or 7"),
             Some("<a href=\"http://tracker.example.net/x\">go</a>"),
+            &[],
         );
         for expected in [
             "subject:free",
@@ -356,23 +364,31 @@ mod tests {
             None,
             Some(&format!("{blob} {}", "b".repeat(MAX_WORD))),
             None,
+            &[],
         );
         assert_eq!(found, vec!["b".repeat(MAX_WORD)]);
     }
 
     #[test]
     fn unspaced_scripts_give_character_pairs() {
-        let found = tokens("", None, Some("恭喜中奖 now"), None);
+        let found = tokens("", None, Some("恭喜中奖 now"), None, &[]);
         assert_eq!(found, vec!["now", "中奖", "喜中", "恭喜"]);
     }
 
     #[test]
     fn a_long_message_gives_a_bounded_number_of_tokens_headers_first() {
         let body: String = (0..2_000).map(|n| format!("word{n} ")).collect();
-        let found = tokens("Important subject", None, Some(&body), None);
+        let found = tokens(
+            "Important subject",
+            None,
+            Some(&body),
+            None,
+            &["server:spam-flag=yes".to_owned()],
+        );
         assert_eq!(found.len(), MAX_TOKENS);
         assert!(found.iter().any(|token| token == "subject:important"));
         assert!(found.iter().any(|token| token == "subject:subject"));
+        assert!(found.iter().any(|token| token == "server:spam-flag=yes"));
     }
 
     #[test]

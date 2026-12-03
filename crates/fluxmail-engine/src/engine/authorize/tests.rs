@@ -3,8 +3,8 @@ use crate::driver::credentials;
 use crate::shared::Shared;
 use crate::testing::{Fixture, imap_settings, manual_sync};
 use crate::{
-    Authorizer, Clock, Credential, DeviceCode, DevicePoll, Engine, Interrupt, PendingDevice,
-    PendingGrant, Refreshed, SecretSlot, Secrets, Storage,
+    Authorizer, ClientRegistration, Clock, Credential, DeviceCode, DevicePoll, Engine, Interrupt,
+    PendingDevice, PendingGrant, Refreshed, SecretSlot, Secrets, Storage,
 };
 use fluxmail_proto::{
     AccountId, Auth, Command, CustomOAuth, Event, Failure, FailureKind, OAuthClientAuth,
@@ -105,7 +105,7 @@ impl Authorizer for Provider {
                 Some("rotated-refresh".into()),
             ),
             TokenPurpose::Graph => ("rotated-refresh", "graph-access", None),
-            TokenPurpose::GmailPubSub => {
+            TokenPurpose::GmailPubSub | TokenPurpose::GraphContacts => {
                 return Err(AuthError::new(
                     AuthErrorKind::Invalid,
                     "expected a Microsoft refresh",
@@ -749,6 +749,11 @@ fn custom(client_id: &str, secret: Option<&str>, sasl: OAuthSasl) -> CustomOAuth
         scopes: vec!["mail".to_owned(), "openid".to_owned(), "email".to_owned()],
         sasl,
         client_auth: OAuthClientAuth::Post,
+        registration_endpoint: None,
+        auth_methods_supported: Vec::new(),
+        initial_access_token: None,
+        private_key: None,
+        private_key_id: None,
     }
 }
 
@@ -760,6 +765,10 @@ struct CustomServer {
     seen: Arc<Mutex<Vec<(OAuthProvider, String)>>>,
     /// Keeps each browser's loopback open.
     loopbacks: Mutex<Vec<mpsc::Sender<Grant>>>,
+    /// What the server answers the next registrations with.
+    registrations: Mutex<VecDeque<Result<ClientRegistration, AuthError>>>,
+    /// The provider of each registration asked for.
+    registered: Arc<Mutex<Vec<CustomOAuth>>>,
 }
 
 impl Authorizer for CustomServer {
@@ -804,6 +813,20 @@ impl Authorizer for CustomServer {
 
     fn revoke(&self, _: &OAuthProvider, _: &str) -> Result<(), AuthError> {
         Ok(())
+    }
+
+    fn register_client(&self, provider: &CustomOAuth) -> Result<ClientRegistration, AuthError> {
+        self.registered.lock().unwrap().push(provider.clone());
+        self.registrations
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| {
+                Err(AuthError::new(
+                    AuthErrorKind::Invalid,
+                    "no scripted registration",
+                ))
+            })
     }
 
     fn discover(&self, issuer: &str) -> Result<CustomOAuth, AuthError> {
@@ -1022,4 +1045,373 @@ fn an_issuer_is_looked_up_through_the_authorizer() {
         })
         .unwrap_err();
     assert_eq!(Failure::from(error).kind, FailureKind::Unsupported);
+}
+
+// --- dynamic client registration ---
+
+/// A custom provider with no client that its server registers clients for.
+fn registrable() -> CustomOAuth {
+    CustomOAuth {
+        registration_endpoint: Some("https://id.example.org/register".to_owned()),
+        initial_access_token: Some("iat-secret".to_owned()),
+        ..custom("", None, OAuthSasl::Auto)
+    }
+}
+
+fn registration(id: &str, secret: Option<&str>, expires_at: Option<i64>) -> ClientRegistration {
+    ClientRegistration {
+        client_id: id.to_owned(),
+        client_secret: secret.map(str::to_owned),
+        client_auth: OAuthClientAuth::Basic,
+        secret_expires_at: expires_at,
+    }
+}
+
+/// An account whose settings name `provider` (without its secrets, as stored).
+fn custom_account(fx: &Fixture, provider: &CustomOAuth) -> AccountId {
+    let provider = OAuthProvider::Custom(Box::new(provider.clone()));
+    oauth_account_without_grant(fx, provider.without_secret().into_owned())
+}
+
+fn oauth_account_without_grant(fx: &Fixture, provider: OAuthProvider) -> AccountId {
+    let id = fx.account("ada@example.com").id;
+    let mut settings = imap_settings();
+    settings.auth = Auth::OAuth2(provider);
+    fx.storage
+        .clone()
+        .set_account_settings(id, &ServerSettings::Imap(settings))
+        .unwrap();
+    id
+}
+
+/// The custom provider in the settings of account `id`.
+fn settings_provider(fx: &Fixture, id: AccountId) -> CustomOAuth {
+    let Some(ServerSettings::Imap(imap)) =
+        fx.storage.clone().account(id).unwrap().unwrap().settings
+    else {
+        panic!("not an IMAP account");
+    };
+    let Auth::OAuth2(OAuthProvider::Custom(custom)) = imap.auth else {
+        panic!("not a custom provider");
+    };
+    *custom
+}
+
+/// The providers sign-ins began with.
+fn begun_with(seen: &Mutex<Vec<(OAuthProvider, String)>>) -> Vec<CustomOAuth> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, what)| what == "begin")
+        .map(|(provider, _)| match provider {
+            OAuthProvider::Custom(custom) => (**custom).clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_provider_without_a_client_is_registered_once_and_the_client_is_reused() {
+    let fx = Fixture::new();
+    let configured = registrable();
+    let id = custom_account(&fx, &configured);
+    let server = CustomServer::default();
+    server
+        .registrations
+        .lock()
+        .unwrap()
+        .push_back(Ok(registration("dyn-1", Some("dyn-secret"), None)));
+    let (seen, registered) = (Arc::clone(&server.seen), Arc::clone(&server.registered));
+    let mut services = fx.services();
+    services.authorizer = Box::new(server);
+    let engine = Engine::new(services, manual_sync(10));
+    let events = engine.subscribe();
+    let provider = OAuthProvider::Custom(Box::new(configured.clone()));
+
+    engine
+        .execute(Command::Authorize {
+            account: id,
+            provider: provider.clone(),
+        })
+        .unwrap();
+    // The server was asked once, with the registration token; the sign-in
+    // got the client and not the token.
+    let asked = registered.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].initial_access_token.as_deref(), Some("iat-secret"));
+    let first = begun_with(&seen).remove(0);
+    assert_eq!(first.client_id, "dyn-1");
+    assert_eq!(first.client_secret.as_deref(), Some("dyn-secret"));
+    assert_eq!(first.client_auth, OAuthClientAuth::Basic);
+    assert_eq!(first.initial_access_token, None);
+
+    // The client is kept in the secret store, its id in the settings, and
+    // the announcement names it without the secret.
+    let kept = fx
+        .secrets
+        .get(SecretSlot::OAuthClient(id))
+        .unwrap()
+        .unwrap();
+    assert!(
+        kept.contains("dyn-1") && kept.contains("dyn-secret"),
+        "{kept}"
+    );
+    let remembered = settings_provider(&fx, id);
+    assert_eq!(remembered.client_id, "dyn-1");
+    assert_eq!(remembered.client_auth, OAuthClientAuth::Basic);
+    assert!(!remembered.holds_secret());
+    let announced = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            Event::AuthorizationRequested { provider, .. } => Some(provider),
+            _ => None,
+        })
+        .unwrap();
+    let OAuthProvider::Custom(announced) = announced else {
+        panic!("not a custom provider");
+    };
+    assert_eq!(announced.client_id, "dyn-1");
+    assert!(!announced.holds_secret());
+
+    engine
+        .execute(Command::CompleteAuthorization {
+            account: id,
+            redirect_url: "app://callback?code=answer".into(),
+        })
+        .unwrap();
+    let saved = fx
+        .secrets
+        .get(SecretSlot::OAuthRefresh(id))
+        .unwrap()
+        .unwrap();
+    assert!(
+        saved.contains("dyn-1") && saved.contains("dyn-secret"),
+        "{saved}"
+    );
+    assert!(!saved.contains("iat-secret"), "{saved}");
+
+    // Signing in again, with the settings' provider (the id, no secret) or
+    // with none that names a client, registers nothing: the stored client
+    // gives its secret back.
+    for provider in [
+        OAuthProvider::Custom(Box::new(settings_provider(&fx, id))),
+        provider,
+    ] {
+        engine
+            .execute(Command::Authorize {
+                account: id,
+                provider,
+            })
+            .unwrap();
+    }
+    assert_eq!(registered.lock().unwrap().len(), 1);
+    let again = begun_with(&seen);
+    assert_eq!(again.len(), 3);
+    for sent in &again[1..] {
+        assert_eq!(sent.client_id, "dyn-1");
+        assert_eq!(sent.client_secret.as_deref(), Some("dyn-secret"));
+    }
+}
+
+#[test]
+fn a_failed_registration_fails_the_sign_in_and_keeps_nothing() {
+    let fx = Fixture::new();
+    let configured = registrable();
+    let id = custom_account(&fx, &configured);
+    let server = CustomServer::default();
+    server
+        .registrations
+        .lock()
+        .unwrap()
+        .push_back(Err(AuthError::new(
+            AuthErrorKind::Invalid,
+            "invalid_redirect_uri: loopback redirects are not allowed",
+        )));
+    let seen = Arc::clone(&server.seen);
+    let mut services = fx.services();
+    services.authorizer = Box::new(server);
+    let engine = Engine::new(services, manual_sync(10));
+    let events = engine.subscribe();
+
+    let error = engine
+        .execute(Command::Authorize {
+            account: id,
+            provider: OAuthProvider::Custom(Box::new(configured)),
+        })
+        .unwrap_err();
+    let failure = Failure::from(error);
+    assert_eq!(failure.kind, FailureKind::InvalidInput);
+    assert!(
+        failure.message.contains("invalid_redirect_uri"),
+        "{failure:?}"
+    );
+    let announced = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            Event::AuthorizationFailed { failure, .. } => Some(failure),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(announced.kind, FailureKind::InvalidInput);
+    assert!(begun_with(&seen).is_empty());
+    assert_eq!(fx.secrets.get(SecretSlot::OAuthClient(id)).unwrap(), None);
+    assert_eq!(settings_provider(&fx, id).client_id, "");
+}
+
+#[test]
+fn a_client_whose_secret_expired_is_registered_again() {
+    let fx = Fixture::new();
+    let configured = registrable();
+    let id = custom_account(&fx, &configured);
+    let server = CustomServer::default();
+    {
+        let mut script = server.registrations.lock().unwrap();
+        let now = fx.clock.now();
+        script.push_back(Ok(registration("dyn-1", Some("old"), Some(now + 100))));
+        script.push_back(Ok(registration("dyn-2", Some("new"), None)));
+    }
+    let (seen, registered) = (Arc::clone(&server.seen), Arc::clone(&server.registered));
+    let mut services = fx.services();
+    services.authorizer = Box::new(server);
+    let engine = Engine::new(services, manual_sync(10));
+    let authorize = |provider: CustomOAuth| {
+        engine
+            .execute(Command::Authorize {
+                account: id,
+                provider: OAuthProvider::Custom(Box::new(provider)),
+            })
+            .unwrap();
+    };
+    authorize(configured.clone());
+    assert_eq!(settings_provider(&fx, id).client_id, "dyn-1");
+
+    // Before it runs out the client is as good as ever.
+    authorize(settings_provider(&fx, id));
+    assert_eq!(registered.lock().unwrap().len(), 1);
+
+    fx.clock.set(fx.clock.now() + 200);
+    authorize(settings_provider(&fx, id));
+    assert_eq!(registered.lock().unwrap().len(), 2);
+    let last = begun_with(&seen).pop().unwrap();
+    assert_eq!(last.client_id, "dyn-2");
+    assert_eq!(last.client_secret.as_deref(), Some("new"));
+    assert_eq!(settings_provider(&fx, id).client_id, "dyn-2");
+}
+
+#[test]
+fn a_client_the_person_registered_is_never_replaced_by_a_dynamic_one() {
+    let fx = Fixture::new();
+    let own = CustomOAuth {
+        client_id: "own-client".to_owned(),
+        ..registrable()
+    };
+    let signing = CustomOAuth {
+        client_auth: OAuthClientAuth::PrivateKeyJwt,
+        private_key: Some("key".to_owned()),
+        ..registrable()
+    };
+    let id = custom_account(&fx, &own);
+    let server = CustomServer::default();
+    let (seen, registered) = (Arc::clone(&server.seen), Arc::clone(&server.registered));
+    let mut services = fx.services();
+    services.authorizer = Box::new(server);
+    let engine = Engine::new(services, manual_sync(10));
+    for provider in [own, signing] {
+        engine
+            .execute(Command::Authorize {
+                account: id,
+                provider: OAuthProvider::Custom(Box::new(provider)),
+            })
+            .unwrap();
+    }
+    assert!(registered.lock().unwrap().is_empty());
+    let sent = begun_with(&seen);
+    assert_eq!(sent[0].client_id, "own-client");
+    // A client that signs with a key is the person's too, and the engine
+    // does not keep the registration token.
+    assert_eq!(sent[1].client_id, "");
+    assert_eq!(sent[1].private_key.as_deref(), Some("key"));
+    assert!(sent.iter().all(|sent| sent.initial_access_token.is_none()));
+}
+
+#[test]
+fn removing_an_account_forgets_its_registered_client() {
+    let fx = Fixture::new();
+    let configured = registrable();
+    let id = custom_account(&fx, &configured);
+    let server = CustomServer::default();
+    server
+        .registrations
+        .lock()
+        .unwrap()
+        .push_back(Ok(registration("dyn-1", None, None)));
+    let mut services = fx.services();
+    services.authorizer = Box::new(server);
+    let engine = Engine::new(services, manual_sync(10));
+    engine
+        .execute(Command::Authorize {
+            account: id,
+            provider: OAuthProvider::Custom(Box::new(configured)),
+        })
+        .unwrap();
+    assert!(
+        fx.secrets
+            .get(SecretSlot::OAuthClient(id))
+            .unwrap()
+            .is_some()
+    );
+    engine.execute(Command::RemoveAccount { id }).unwrap();
+    assert_eq!(fx.secrets.get(SecretSlot::OAuthClient(id)).unwrap(), None);
+}
+
+#[test]
+fn a_private_key_stays_in_the_secret_store_with_the_grant_and_signs_the_refresh() {
+    let fx = Fixture::new();
+    let signing = CustomOAuth {
+        client_id: "key-client".to_owned(),
+        client_auth: OAuthClientAuth::PrivateKeyJwt,
+        private_key: Some("-----BEGIN PRIVATE KEY-----".to_owned()),
+        private_key_id: Some("kid-1".to_owned()),
+        ..custom("", None, OAuthSasl::Auto)
+    };
+    let id = custom_account(&fx, &signing);
+    let server = CustomServer::default();
+    let seen = Arc::clone(&server.seen);
+    let mut services = fx.services();
+    services.authorizer = Box::new(server);
+    let engine = Engine::new(services, manual_sync(10));
+    let provider = OAuthProvider::Custom(Box::new(signing));
+    engine
+        .execute(Command::Authorize {
+            account: id,
+            provider: provider.clone(),
+        })
+        .unwrap();
+    engine
+        .execute(Command::CompleteAuthorization {
+            account: id,
+            redirect_url: "app://callback?code=answer".into(),
+        })
+        .unwrap();
+    let saved = fx
+        .secrets
+        .get(SecretSlot::OAuthRefresh(id))
+        .unwrap()
+        .unwrap();
+    assert!(saved.contains("BEGIN PRIVATE KEY"), "{saved}");
+    let settings = settings_provider(&fx, id);
+    assert!(!settings.holds_secret());
+    assert_eq!(settings.private_key_id.as_deref(), Some("kid-1"));
+    assert_eq!(settings.client_auth, OAuthClientAuth::PrivateKeyJwt);
+
+    // A refresh gets the key back from the grant, not from the settings.
+    fx.clock.set(fx.clock.now() + 86_400 * 365 * 10);
+    let auth = Auth::OAuth2(OAuthProvider::Custom(Box::new(settings)));
+    credentials::resolve(&engine.shared, id, &auth, None).unwrap();
+    let (refreshed_with, _) = seen.lock().unwrap().last().unwrap().clone();
+    let OAuthProvider::Custom(refreshed_with) = refreshed_with else {
+        panic!("not a custom provider");
+    };
+    assert_eq!(
+        refreshed_with.private_key.as_deref(),
+        Some("-----BEGIN PRIVATE KEY-----")
+    );
 }

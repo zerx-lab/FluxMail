@@ -1,6 +1,8 @@
 //! What the engine keeps of the address book and needs from an address
 //! book server: the host passes an [`AddressBookConnector`] (CardDAV, RFC
-//! 6352); tests pass a fake one.
+//! 6352) or a mail server's own contacts
+//! ([`StoreConnector::address_book`](crate::StoreConnector::address_book),
+//! JMAP); tests pass a fake one.
 //!
 //! The engine owns the logic of syncing (what to upload, what to fetch, what
 //! to delete, how a conflict ends); a connector only speaks the protocol. A
@@ -11,9 +13,9 @@ use fluxmail_proto::{Contact, ContactFields};
 
 use crate::{Login, RemoteError};
 
-/// The text storage searches a contact by: its name, addresses, phone
-/// numbers and organization, lowercase, one per line. A search term finds
-/// the contact when it is somewhere in this text.
+/// The text storage searches a contact by: its name, nickname, addresses,
+/// phone numbers, organization, title and categories, lowercase, one per
+/// line. A search term finds the contact when it is somewhere in this text.
 pub fn contact_search_text(fields: &ContactFields) -> String {
     let mut text = fields.name.to_lowercase();
     for email in &fields.emails {
@@ -24,9 +26,25 @@ pub fn contact_search_text(fields: &ContactFields) -> String {
         text.push('\n');
         text.push_str(&phone.number.to_lowercase());
     }
-    text.push('\n');
-    text.push_str(&fields.organization.to_lowercase());
+    for line in [&fields.organization, &fields.nickname, &fields.title]
+        .into_iter()
+        .chain(&fields.categories)
+    {
+        text.push('\n');
+        text.push_str(&line.to_lowercase());
+    }
     text
+}
+
+/// Recovers contact details and group membership from a saved vCard for
+/// storage backfills.
+pub fn saved_vcard_details(text: &str) -> Option<(ContactFields, Option<Vec<String>>)> {
+    let card = crate::vcard::VCard::parse_all(text)
+        .ok()?
+        .into_iter()
+        .next()?;
+    let members = card.is_group().then(|| card.members());
+    Some((card.fields(), members))
 }
 
 /// Where a contact stands against its server.
@@ -64,6 +82,10 @@ pub struct StoredContact {
     /// The card as last written or read, to edit without losing the
     /// properties the address book does not model.
     pub vcard: Option<String>,
+    /// `Some` for a contact group: the `UID`s of its members, lowercase and
+    /// without a `urn:uuid:` prefix, as its card lists them; `None` for a
+    /// contact. A group has a card, and no fields but its name.
+    pub members: Option<Vec<String>>,
     pub state: ContactState,
 }
 
@@ -146,9 +168,14 @@ pub enum Condition {
 /// How an upload ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stored {
-    /// The server keeps the card; `etag` is its new version, when the
-    /// server said.
-    Saved { etag: Option<String> },
+    /// The server keeps the card. `href` is where, when the server chose
+    /// the place itself (an upload that created a card gets its id from
+    /// the server): the engine keeps it instead of the one it asked for.
+    /// `etag` is the card's new version, when the server said.
+    Saved {
+        href: Option<String>,
+        etag: Option<String>,
+    },
     /// The condition did not hold: somebody else changed (or made) the card.
     Conflict,
 }
@@ -177,8 +204,12 @@ pub trait AddressBookSession: Send {
     fn fetch(&mut self, book: &str, hrefs: &[String]) -> Result<Vec<RemoteCard>, RemoteError>;
 
     /// Writes `vcard` at `href` if `condition` holds.
-    fn put(&mut self, href: &str, vcard: &str, condition: &Condition)
-    -> Result<Stored, RemoteError>;
+    fn put(
+        &mut self,
+        href: &str,
+        vcard: &str,
+        condition: &Condition,
+    ) -> Result<Stored, RemoteError>;
 
     /// Removes the card at `href` if it is still the version with `etag`.
     fn delete(&mut self, href: &str, etag: &str) -> Result<Removed, RemoteError>;

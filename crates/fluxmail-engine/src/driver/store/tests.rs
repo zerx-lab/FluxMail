@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fluxmail_proto::{
-    AccountId, AccountSync, Command, Event, GraphSettings, MailboxRole, MessageFlags,
-    OAuthProvider, PartId, Query, Quota, Response, SearchCriteria, SearchSnippet, ServerSettings,
-    SyncState,
+    AccountId, AccountSync, Command, Event, FollowUp, GraphSettings, KeywordColor, KeywordHue,
+    MailboxRole, MessageFlags, OAuthProvider, PartId, Priority, Query, Quota, Response,
+    SearchCriteria, SearchSnippet, ServerSettings, SyncState,
 };
 
 use super::*;
@@ -62,6 +62,12 @@ pub(crate) enum Action {
     },
     Closed(SyncSender<()>),
     Quotas(Vec<Quota>),
+    /// The messages (by server id) moved to the Focused tab or the Other tab.
+    Focused(Vec<&'static str>, bool),
+    /// The colors the server gives its keywords.
+    KeywordColors(Vec<KeywordColor>),
+    /// A keyword given a color.
+    ColorKeyword(&'static str, KeywordHue),
     /// The identities the server lists, for the sync that mirrors them.
     Identities(Vec<ServerIdentity>),
     /// A read receipt the server is asked to send.
@@ -366,7 +372,12 @@ impl StoreSession for Script {
         clippy::panic_in_result_fn,
         reason = "Unexpected folder creation fails the test"
     )]
-    fn create_folder(&mut self, _parent: Option<&str>, _name: &str) -> Result<String, RemoteError> {
+    fn create_folder(
+        &mut self,
+        _parent: Option<&str>,
+        _name: &str,
+        _role: Option<fluxmail_proto::MailboxRole>,
+    ) -> Result<String, RemoteError> {
         panic!("unexpected folder creation")
     }
 
@@ -602,6 +613,42 @@ impl StoreSession for Script {
 
     #[expect(
         clippy::panic_in_result_fn,
+        reason = "Assert the scripted Focused Inbox change"
+    )]
+    fn set_focused(&mut self, ids: &[String], focused: bool) -> Result<(), RemoteError> {
+        let Some(Action::Focused(expected, expected_focused)) = self.next() else {
+            panic!("expected a Focused Inbox change")
+        };
+        assert_eq!(ids, expected.as_slice());
+        assert_eq!(focused, expected_focused);
+        Ok(())
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Unexpected keyword color reads fail the test"
+    )]
+    fn keyword_colors(&mut self) -> Result<Vec<KeywordColor>, RemoteError> {
+        let Some(Action::KeywordColors(colors)) = self.next() else {
+            panic!("expected a keyword color read")
+        };
+        Ok(colors)
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the scripted keyword color change"
+    )]
+    fn set_keyword_color(&mut self, keyword: &str, color: KeywordHue) -> Result<(), RemoteError> {
+        let Some(Action::ColorKeyword(expected, expected_color)) = self.next() else {
+            panic!("expected a keyword color change")
+        };
+        assert_eq!((keyword, color), (expected, expected_color));
+        Ok(())
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
         reason = "Unexpected push waits fail the test"
     )]
     fn wait(&mut self, _timeout: Duration) -> Result<IdleOutcome, RemoteError> {
@@ -743,6 +790,8 @@ fn item(id: &str, date: i64) -> RemoteItem {
         has_attachments: false,
         preview: None,
         focused: None,
+        priority: None,
+        follow_up: None,
     }
 }
 
@@ -782,9 +831,13 @@ impl Authorizer for NativeGrant {
         purpose: TokenPurpose,
         refresh_token: &str,
     ) -> Result<Refreshed, AuthError> {
-        assert_eq!(
-            (provider, purpose, refresh_token),
-            (&self.0, self.1, "refresh")
+        // A Graph account asks for a token of its own for the contacts, next
+        // to the one for mail.
+        let contacts = self.1 == TokenPurpose::Graph && purpose == TokenPurpose::GraphContacts;
+        assert_eq!((provider, refresh_token), (&self.0, "refresh"));
+        assert!(
+            purpose == self.1 || contacts,
+            "unexpected token purpose {purpose:?}"
         );
         Ok(Refreshed {
             token: Token {
@@ -1194,7 +1247,7 @@ fn search_older_and_mime_parts_are_available_through_store_requests() {
         .unwrap();
     assert_eq!(reply.part().unwrap(), [1, 2, 3]);
     assert!(
-        matches!(driver.serve(&ctx, &Request::Quota), Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Protocol)
+        matches!(driver.serve(&ctx, &Request::Quota), Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Unsupported)
     );
     script.assert_done();
 }
@@ -1888,7 +1941,9 @@ fn news(events: &[Event]) -> Vec<(AccountId, Vec<MessageId>)> {
     events
         .iter()
         .filter_map(|event| match event {
-            Event::NewMail { account, messages } => Some((*account, messages.clone())),
+            Event::NewMail {
+                account, messages, ..
+            } => Some((*account, messages.clone())),
             _ => None,
         })
         .collect()
@@ -2244,6 +2299,7 @@ fn a_full_sync_mirrors_the_identities_the_server_lists() {
                 signature: String::new(),
                 signature_html: None,
                 is_default: true,
+                signature_position: fluxmail_proto::SignaturePosition::default(),
             },
         )
         .unwrap();
@@ -2374,6 +2430,7 @@ fn a_search_shows_the_servers_excerpt_and_falls_back_to_the_local_text() {
                     text: text.to_owned(),
                     preview: String::new(),
                     has_attachments: false,
+                    ..crate::MessageText::default()
                 },
             )
             .unwrap();
@@ -2385,6 +2442,7 @@ fn a_search_shows_the_servers_excerpt_and_falls_back_to_the_local_text() {
             criteria,
             remote: true,
             limit: 10,
+            cursor: None,
         }))
         .unwrap()
     else {
@@ -2410,5 +2468,187 @@ fn a_search_shows_the_servers_excerpt_and_falls_back_to_the_local_text() {
         Some("Another <mark>invoice</mark> &amp; its copy")
     );
     assert_eq!(result.snippets.len(), 3);
+    script.assert_done();
+}
+
+#[test]
+fn a_store_that_reports_no_quota_says_so_as_unsupported() {
+    let rig = Rig::new(Placement::Direct);
+    let script = Script::new([]);
+    let error = rig
+        .driver(&script)
+        .serve(&rig.ctx(), &Request::Quota)
+        .unwrap_err();
+    let Error::Remote(error) = error else {
+        panic!("expected a server error, got {error:?}");
+    };
+    assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+}
+
+#[test]
+fn a_sync_keeps_importance_and_the_follow_up_flag_and_follows_their_changes() {
+    let rig = Rig::new(Placement::Pending);
+    let events = rig.shared.subscribe();
+    let due = FollowUp {
+        due: Some(1_700_000_000),
+        completed: None,
+    };
+    let mut flagged = item("flagged", 20);
+    flagged.priority = Some(Priority::High);
+    flagged.follow_up = Some(due);
+    let mut finished = flagged.clone();
+    finished.follow_up = Some(FollowUp {
+        due: Some(1_700_000_000),
+        completed: Some(1_700_086_400),
+    });
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 2)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(vec![flagged, item("plain", 10)], "i1", false, false),
+        ),
+        Action::Delta(
+            "in",
+            Some("i1"),
+            delta(vec![finished.clone()], "i2", false, false),
+        ),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let (flagged_id, plain_id) = (rig.message(inbox, "flagged"), rig.message(inbox, "plain"));
+    let stored = |id| {
+        rig.shared
+            .lock()
+            .unwrap()
+            .summaries(&[id])
+            .unwrap()
+            .remove(0)
+    };
+    assert_eq!(
+        (stored(flagged_id).priority, stored(flagged_id).follow_up),
+        (Some(Priority::High), Some(due))
+    );
+    assert_eq!(
+        (stored(plain_id).priority, stored(plain_id).follow_up),
+        (None, None)
+    );
+    while events.try_recv().is_ok() {}
+
+    rig.run(&script, &Scope::Only(vec![inbox])).unwrap();
+
+    assert_eq!(stored(flagged_id).follow_up, finished.follow_up);
+    let announced = std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        matches!(event, Event::MessagesUpserted(rows)
+            if rows.iter().any(|row| row.id == flagged_id && row.follow_up == finished.follow_up))
+    });
+    assert!(announced, "the change reaches subscribers");
+    script.assert_done();
+}
+
+#[test]
+fn a_graph_account_moves_messages_between_focused_and_other_and_stores_the_result() {
+    let mut mail = item("mail", 20);
+    mail.focused = Some(true);
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 1)]),
+        Action::Delta("in", None, delta(vec![mail], "i1", false, false)),
+        Action::Focused(vec!["mail"], false),
+    ]);
+    let (fx, engine, events, account) =
+        started(ServerSettings::Graph(GraphSettings::default()), &script);
+    let inbox = remote_mailbox(&fx, account, "in");
+    let message = remote_message(&fx, inbox, "mail").unwrap();
+    let focused = || fx.storage.summaries(&[message]).unwrap()[0].focused;
+    assert_eq!(focused(), Some(true));
+    while events.try_recv().is_ok() {}
+
+    engine
+        .execute(Command::SetFocused {
+            messages: vec![message],
+            focused: false,
+        })
+        .unwrap();
+
+    assert_eq!(focused(), Some(false));
+    let announced = std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        matches!(event, Event::MessagesUpserted(rows)
+            if rows.iter().any(|row| row.id == message && row.focused == Some(false)))
+    });
+    assert!(announced);
+    script.assert_done();
+}
+
+#[test]
+fn a_graph_account_lists_and_sets_keyword_colors() {
+    let colors = vec![KeywordColor {
+        keyword: "Plans".to_owned(),
+        color: KeywordHue::Teal,
+    }];
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 0)]),
+        Action::Delta("in", None, delta(vec![], "i1", false, false)),
+        Action::KeywordColors(colors.clone()),
+        Action::ColorKeyword("Travel", KeywordHue::DarkBlue),
+    ]);
+    let (_fx, engine, _events, account) =
+        started(ServerSettings::Graph(GraphSettings::default()), &script);
+
+    let Response::KeywordColors(listed) = engine.query(Query::KeywordColors { account }).unwrap()
+    else {
+        panic!("expected keyword colors");
+    };
+    assert_eq!(listed, colors);
+    engine
+        .execute(Command::SetKeywordColor {
+            account,
+            keyword: "  Travel ".to_owned(),
+            color: KeywordHue::DarkBlue,
+        })
+        .unwrap();
+    script.assert_done();
+}
+
+#[test]
+fn a_gmail_account_refuses_focused_and_keyword_colors_without_asking_its_server() {
+    let script = Script::new([
+        Action::Folders(vec![folder("INBOX", "Inbox", None, 1)]),
+        Action::Delta(
+            "INBOX",
+            None,
+            delta(vec![item("mail", 20)], "i1", false, false),
+        ),
+    ]);
+    let (fx, engine, _events, account) = started(
+        ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
+        &script,
+    );
+    let message = remote_message(&fx, remote_mailbox(&fx, account, "INBOX"), "mail").unwrap();
+    let connects = script.connects();
+    let kind = |error: Error| Failure::from(error).kind;
+
+    let refused = [
+        engine
+            .execute(Command::SetFocused {
+                messages: vec![message],
+                focused: true,
+            })
+            .unwrap_err(),
+        engine.query(Query::KeywordColors { account }).unwrap_err(),
+        engine
+            .execute(Command::SetKeywordColor {
+                account,
+                keyword: "Plans".to_owned(),
+                color: KeywordHue::Red,
+            })
+            .unwrap_err(),
+    ];
+
+    assert!(
+        refused
+            .into_iter()
+            .all(|error| kind(error) == FailureKind::Unsupported)
+    );
+    assert_eq!(script.connects(), connects, "nothing asked the server");
     script.assert_done();
 }

@@ -19,7 +19,7 @@ use crate::{Error, Login, MailSession};
 
 pub(crate) mod listen;
 mod serve;
-mod structure;
+pub(crate) mod structure;
 pub(crate) mod sync;
 
 /// An account's IMAP connection.

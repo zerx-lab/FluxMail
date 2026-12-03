@@ -181,6 +181,7 @@ fn search_combines_scopes_recipients_body_date_and_flags_before_limiting() {
         text: "Costs in the annex".into(),
         preview: "Costs".into(),
         has_attachments: true,
+        ..MessageText::default()
     };
     let headers_only = store
         .insert_messages(incoming, vec![message(5, 18, false)])
@@ -205,7 +206,7 @@ fn search_combines_scopes_recipients_body_date_and_flags_before_limiting() {
     };
     let matching = |scope, limit| {
         store
-            .search(scope, &criteria, limit)
+            .search(scope, &criteria, None, limit)
             .unwrap()
             .into_iter()
             .map(|msg| msg.id)
@@ -347,6 +348,7 @@ fn a_snippet_marks_the_match_and_escapes_the_rest_as_html() {
                 text: "Please pay the INVOICE <today> & oblige".into(),
                 preview: String::new(),
                 has_attachments: false,
+                ..MessageText::default()
             },
         )
         .unwrap();

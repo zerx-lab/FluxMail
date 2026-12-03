@@ -23,6 +23,7 @@ fn key(scheme: CryptoScheme, secret: bool) -> NewKey {
         public: CERTIFICATES.to_vec(),
         protected: false,
         pending: false,
+        revoked: false,
     }
 }
 

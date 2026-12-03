@@ -23,6 +23,10 @@ pub enum SecretSlot {
     /// The password of an account's CardDAV server, when it is not the one
     /// of the account's mail login.
     CardDavPassword(AccountId),
+    /// The client a custom OAuth provider registered for an account (RFC
+    /// 7591): its id and secret, kept to sign in again without registering
+    /// anew.
+    OAuthClient(AccountId),
 }
 
 /// Where the engine keeps secrets, apart from [`Storage`](crate::Storage):

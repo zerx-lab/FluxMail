@@ -24,6 +24,12 @@ struct State {
     full: bool,
     spaces: Vec<(String, usize)>,
     calls: Vec<String>,
+    /// How many sessions were opened, and how many `NOOP` probes were asked.
+    connects: usize,
+    probes: usize,
+    /// Counts the times the server dropped every open session; a session
+    /// opened before the last one no longer answers.
+    drops: usize,
 }
 
 /// Connect to it on port 4190 as the test fixture's account.
@@ -92,11 +98,41 @@ impl Server {
     pub(crate) fn calls(&self) -> Vec<String> {
         self.0.lock().unwrap().calls.clone()
     }
+
+    /// How many sessions were opened.
+    pub(crate) fn connects(&self) -> usize {
+        self.0.lock().unwrap().connects
+    }
+
+    /// How many times a session was probed with `NOOP`.
+    pub(crate) fn probes(&self) -> usize {
+        self.0.lock().unwrap().probes
+    }
+
+    /// A session as a store server hands it out over the account's own
+    /// connection (JMAP, RFC 9661): there is no sign-in to ask for.
+    pub(crate) fn session(&self) -> Box<dyn SieveSession> {
+        let mut state = self.0.lock().unwrap();
+        state.connects += 1;
+        Box::new(Session {
+            server: self.clone(),
+            capabilities: state.capabilities.clone(),
+            opened_at: state.drops,
+        })
+    }
+
+    /// The server drops every open session, as it does when they sit idle:
+    /// they no longer answer. New sessions connect as before.
+    pub(crate) fn drop_sessions(&self) {
+        self.0.lock().unwrap().drops += 1;
+    }
 }
 
 struct Session {
     server: Server,
     capabilities: SieveCapabilities,
+    /// What [`State::drops`] was when the session opened.
+    opened_at: usize,
 }
 
 impl Session {
@@ -125,10 +161,15 @@ impl SieveConnector for Server {
                 "unexpected Sieve credentials",
             ));
         }
-        let capabilities = self.0.lock().unwrap().capabilities.clone();
+        let mut state = self.0.lock().unwrap();
+        state.connects += 1;
+        let capabilities = state.capabilities.clone();
+        let opened_at = state.drops;
+        drop(state);
         Ok(Box::new(Session {
             server: self.clone(),
             capabilities,
+            opened_at,
         }))
     }
 }
@@ -233,6 +274,24 @@ impl SieveSession for Session {
 
     fn unauthenticate(&mut self) -> Result<(), RemoteError> {
         self.note("unauthenticate".to_owned());
+        Ok(())
+    }
+
+    fn noop(&mut self) -> Result<(), RemoteError> {
+        let mut state = self.server.0.lock().unwrap();
+        state.probes += 1;
+        if self.capabilities.version.is_none() {
+            return Err(RemoteError::new(
+                RemoteErrorKind::Unsupported,
+                "the server does not support NOOP",
+            ));
+        }
+        if state.drops != self.opened_at {
+            return Err(RemoteError::new(
+                RemoteErrorKind::Unreachable,
+                "the server closed the connection",
+            ));
+        }
         Ok(())
     }
 

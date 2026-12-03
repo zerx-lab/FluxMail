@@ -809,6 +809,7 @@ fn new_mail_follows_the_upsert_of_mail_that_arrives_after_the_first_download_onl
             == Event::NewMail {
                 account: rig.account,
                 messages: vec![arrived],
+                vip: Vec::new(),
             }
     });
     assert!(upserted.is_some() && upserted < announced, "{round:?}");

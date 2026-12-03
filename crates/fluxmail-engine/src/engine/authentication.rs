@@ -128,7 +128,7 @@ impl Engine {
 /// reads mail from, the domains of the provider it signs in to, and the
 /// domain of its address. The outgoing server is left out: it relays the
 /// account's mail, it does not receive it.
-fn receiving_hosts(account: &Account) -> Vec<String> {
+pub(super) fn receiving_hosts(account: &Account) -> Vec<String> {
     let mut hosts = Vec::new();
     if let Some((_, domain)) = account.address.as_str().rsplit_once('@') {
         hosts.push(domain.to_owned());

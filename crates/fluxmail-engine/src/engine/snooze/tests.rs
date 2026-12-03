@@ -85,7 +85,7 @@ fn a_snoozed_message_leaves_the_lists_but_not_its_conversation_or_search() {
         panic!("not a conversation");
     };
     assert_eq!(conversation.len(), 1);
-    assert_eq!(conversation[0].snoozed_until, Some(until));
+    assert_eq!(conversation[0].message.snoozed_until, Some(until));
     let found = rig
         .engine
         .query(Query::Search(Search {
@@ -96,6 +96,7 @@ fn a_snoozed_message_leaves_the_lists_but_not_its_conversation_or_search() {
             },
             remote: false,
             limit: 10,
+            cursor: None,
         }))
         .unwrap();
     let Response::Search(found) = found else {

@@ -15,18 +15,22 @@
 use std::{borrow::Cow, sync::LazyLock};
 
 use fluxmail_proto::{
-    Attachment, Correspondent, Invitation, MessageBody, MessageId, PartId, Report, Unsubscribe,
+    Attachment, Correspondent, Invitation, MessageBody, MessageId, PartId, Priority, Report,
+    ReportedAuthentication, Sensitivity, Unsubscribe,
 };
 use http::{Uri, uri::Scheme};
 use mail_parser::{
-    AddressList, DateTime, HeaderForm, HeaderName, Headers, Message, MessageParser, MessagePart,
-    MessageRef, PartKind, PartRole, html_to_text,
+    AddressList, Charset, DateTime, HeaderForm, HeaderName, Headers, Message, MessageParser,
+    MessagePart, MessageRef, PartKind, PartRole, html_to_text,
 };
 use percent_encoding::percent_decode_str;
 
 use crate::{NewMessage, RemoteMessage, ThreadLinks};
 
 pub(crate) mod arrival;
+mod charsets;
+mod encoded;
+mod fields;
 pub(crate) mod flowed;
 #[cfg(test)]
 mod formats;
@@ -35,7 +39,10 @@ pub(crate) mod ical;
 mod protected;
 pub(crate) mod receipt;
 mod report;
+mod rtf;
+mod spam;
 mod tnef;
+pub(crate) mod wks;
 
 pub(crate) use protected::protected_headers;
 
@@ -83,6 +90,13 @@ pub struct Listing {
     /// The `Autocrypt` header's value, unfolded: its line breaks removed,
     /// the whitespace that continued the lines kept.
     pub autocrypt: Option<String>,
+    /// How urgent the sender calls the message (`Importance`, `X-Priority`,
+    /// `Priority`); `None` is normal.
+    pub priority: Option<Priority>,
+    /// The message's `Sensitivity`; `None` is normal.
+    pub sensitivity: Option<Sensitivity>,
+    /// The `List-Id`, without angle brackets.
+    pub list_id: Option<String>,
 }
 
 /// Reads a header block (or a whole message: what follows the blank line
@@ -93,7 +107,7 @@ pub fn listing(block: &[u8]) -> Listing {
     };
     let headers = message.headers();
     Listing {
-        subject: message.subject().unwrap_or_default().trim().to_owned(),
+        subject: subject_of(&message, &headers),
         from: message.from().and_then(|list| correspondents(list).next()),
         to: message.all_to().flat_map(correspondents).collect(),
         cc: message.all_cc().flat_map(correspondents).collect(),
@@ -117,7 +131,22 @@ pub fn listing(block: &[u8]) -> Listing {
             .get(HeaderName::Autocrypt)
             .map(|header| unfolded(header.raw_value()))
             .filter(|value| !value.is_empty()),
+        priority: fields::priority(&headers),
+        sensitivity: fields::sensitivity(&headers),
+        list_id: fields::list_id(&headers),
     }
+}
+
+/// The decoded `Subject`, trimmed. A subject written in ISO-2022-KR or
+/// HZ-GB-2312, which `mail-parser` cannot read, is decoded here.
+fn subject_of(message: &Message<'_>, headers: &Headers<'_>) -> String {
+    let raw = headers
+        .get(HeaderName::Subject)
+        .map(|header| unfolded(header.raw_value()));
+    if let Some(text) = raw.as_deref().and_then(charsets::header_text) {
+        return text.trim().to_owned();
+    }
+    message.subject().unwrap_or_default().trim().to_owned()
 }
 
 /// Outer message metadata used for cryptographic verification and Autocrypt.
@@ -184,23 +213,41 @@ pub(crate) fn protected_type(media: &str, subtype: &str, protocol: Option<&str>)
             || subtype.eq_ignore_ascii_case("x-pkcs7-mime"))
 }
 
-/// Whether decoded plain text contains a complete inline OpenPGP block.
-pub(crate) fn inline_openpgp(text: Option<&str>) -> bool {
-    let Some(text) = text else {
-        return false;
+/// Whether a message may hold inline OpenPGP: a complete armored block in
+/// its text or its HTML, or a file encrypted one by one (`<name>.pgp`,
+/// `.gpg`, `.asc`) among its attachments; a public key or a detached
+/// signature, which carry those extensions too, are not looked into.
+pub(crate) fn inline_openpgp(body: &MessageBody) -> bool {
+    let armored = |text: Option<&str>| {
+        text.is_some_and(|text| {
+            [
+                ("-----BEGIN PGP MESSAGE-----", "-----END PGP MESSAGE-----"),
+                (
+                    "-----BEGIN PGP SIGNED MESSAGE-----",
+                    "-----END PGP SIGNATURE-----",
+                ),
+            ]
+            .into_iter()
+            .any(|(begin, end)| {
+                text.split_once(begin)
+                    .is_some_and(|(_, tail)| tail.contains(end))
+            })
+        })
     };
-    [
-        ("-----BEGIN PGP MESSAGE-----", "-----END PGP MESSAGE-----"),
-        (
-            "-----BEGIN PGP SIGNED MESSAGE-----",
-            "-----END PGP SIGNATURE-----",
-        ),
-    ]
-    .into_iter()
-    .any(|(begin, end)| {
-        text.split_once(begin)
-            .is_some_and(|(_, tail)| tail.contains(end))
-    })
+    armored(body.text.as_deref())
+        || armored(body.html.as_deref())
+        || body.attachments.iter().any(|attachment| {
+            !matches!(
+                attachment.mime_type.as_str(),
+                "application/pgp-keys" | "application/pgp-signature"
+            ) && attachment.name.as_deref().is_some_and(|name| {
+                name.rsplit_once('.').is_some_and(|(_, extension)| {
+                    ["pgp", "gpg", "asc"]
+                        .iter()
+                        .any(|known| extension.eq_ignore_ascii_case(known))
+                })
+            })
+        })
 }
 
 /// IMAP keywords are ASCII case-insensitive. Keep the first spelling of
@@ -244,6 +291,7 @@ pub(crate) fn envelope(remote: &RemoteMessage) -> NewMessage {
         to: listing.to,
         cc: listing.cc,
         date: listing.date.or(remote.internal_date).unwrap_or(0),
+        saved: remote.saved.or(remote.internal_date),
         flags: remote.flags,
         keywords,
         email_id: remote.email_id.clone(),
@@ -264,6 +312,9 @@ pub(crate) fn envelope(remote: &RemoteMessage) -> NewMessage {
                 .map(|thread| thread.to_string())
                 .or_else(|| remote.thread_id.clone()),
         },
+        priority: listing.priority,
+        sensitivity: listing.sensitivity,
+        list_id: listing.list_id,
         ..NewMessage::default()
     }
 }
@@ -277,9 +328,16 @@ pub(crate) fn envelope(remote: &RemoteMessage) -> NewMessage {
 /// that refers to it with `cid:`.
 pub fn body(id: MessageId, raw: &[u8]) -> MessageBody {
     match PARSER.parse(raw) {
-        Some(message) => assemble(id, Some(&message), &message),
+        Some(message) => assemble(id, Some(&message), &message, true),
         None => empty_body(id),
     }
+}
+
+/// The address a message says abuse is reported to (`X-Report-Abuse`,
+/// `X-Report-Abuse-To`, `Abuse-Reports-To`, `List-Abuse`); `None` when it
+/// names none.
+pub fn abuse_contact(raw: &[u8]) -> Option<String> {
+    fields::abuse_contact(&PARSER.parse_headers(raw)?.headers())
 }
 
 /// What the report (delivery status or read receipt) a message is says;
@@ -287,6 +345,16 @@ pub fn body(id: MessageId, raw: &[u8]) -> MessageBody {
 /// nothing of its text.
 pub fn report(raw: &[u8]) -> Option<Report> {
     report::read(&PARSER.parse(raw)?)
+}
+
+/// The tokens the servers that handled the message give the junk filter:
+/// the verdict fields of their spam filters and `reported`, the results of
+/// the account's own receiving server (see [`crate::MailAuth::reported_authentication`]).
+pub fn spam_signals(raw: &[u8], reported: &[ReportedAuthentication]) -> Vec<String> {
+    PARSER
+        .parse_headers(raw)
+        .map(|message| spam::signals(&message.headers(), reported))
+        .unwrap_or_default()
 }
 
 /// The calendar event a message invites to, answers, changes or withdraws
@@ -333,15 +401,27 @@ pub fn part(raw: &[u8], part: &PartId) -> Option<Vec<u8>> {
         let Some(&selected) = level.get(index) else {
             // Below a TNEF container: its files, numbered from 1, have no
             // parts of their own.
-            let container = found.filter(tnef_part)?;
+            let container = found?;
             if steps.next().is_some() {
                 return None;
             }
-            let stream = container.decoded();
-            return tnef::decode(&stream)?
-                .files
-                .get(index)
-                .map(|file| file.data.to_vec());
+            if tnef_part(&container) {
+                let stream = container.decoded();
+                return tnef::decode(&stream)?
+                    .files
+                    .get(index)
+                    .map(|file| file.data.to_vec());
+            }
+            // Below a text part: the files pasted into it as encoded
+            // blocks, numbered from 1.
+            if matches!(container.kind(), PartKind::Text) {
+                return encoded::extract(&container.decoded())?
+                    .files
+                    .into_iter()
+                    .nth(index)
+                    .map(|file| file.data);
+            }
+            return None;
         };
         level = nested(selected, true);
         found = Some(selected);
@@ -482,7 +562,7 @@ pub fn body_from_structure<'a>(
     let head = PARSER.parse_headers(header);
     let skeleton = skeleton(structure, &fetched);
     let mut body = match PARSER.parse(&skeleton) {
-        Some(content) => assemble(id, head.as_ref(), &content),
+        Some(content) => assemble(id, head.as_ref(), &content, false),
         None => empty_body(id),
     };
     for attachment in &mut body.attachments {
@@ -570,14 +650,22 @@ pub(crate) fn preview(text: &str) -> String {
 }
 
 /// What [`body`] makes of `content`; the recipients and list headers come
-/// from `head`, which is `content` itself for a whole message.
-fn assemble(id: MessageId, head: Option<&Message<'_>>, content: &Message<'_>) -> MessageBody {
-    let mut text = join(content.text_body().filter_map(shown_text));
+/// from `head`, which is `content` itself for a whole message. `whole` says
+/// that `content` holds every part as sent, so a file pasted into a text
+/// part (uuencode, yEnc, BinHex) can be found and named by the part.
+fn assemble(
+    id: MessageId,
+    head: Option<&Message<'_>>,
+    content: &Message<'_>,
+    whole: bool,
+) -> MessageBody {
+    let (shown, pasted) = shown_texts(content, whole);
+    let mut text = join(shown.into_iter());
     let mut html = join(
         content
             .html_body()
             .filter(|part| matches!(part.kind(), PartKind::Html))
-            .filter_map(|part| part.text()),
+            .filter_map(|part| text_of(&part)),
     );
     let numbered = files(content);
     let streams: Vec<Option<Cow<'_, [u8]>>> = numbered
@@ -602,7 +690,17 @@ fn assemble(id: MessageId, head: Option<&Message<'_>>, content: &Message<'_>) ->
             .clone()
             .or_else(|| html.as_deref().map(html_to_text));
     }
-    let attachments = attachments(numbered, &containers, html.as_deref());
+    let mut attachments = attachments(numbered, &containers, html.as_deref());
+    for (section, files) in pasted {
+        attachments.extend(files.iter().enumerate().map(|(index, file)| Attachment {
+            part: PartId(format!("{section}.{}", index + 1)),
+            name: Some(file.name.clone()),
+            mime_type: file.mime_type().to_owned(),
+            size: u64::try_from(file.data.len()).unwrap_or(u64::MAX),
+            content_id: None,
+            inline: false,
+        }));
+    }
     let report = report::read(content).map(Box::new);
     let invitation = invitation_of(content).map(Box::new);
     let Some(head) = head else {
@@ -634,6 +732,12 @@ fn assemble(id: MessageId, head: Option<&Message<'_>>, content: &Message<'_>) ->
         report,
         protected_headers: None,
         invitation,
+        safe_html: None,
+        blocked_remote: 0,
+        remote_allowed: false,
+        priority: fields::priority(&headers),
+        sensitivity: fields::sensitivity(&headers),
+        list: fields::list(&headers).map(Box::new),
     }
 }
 
@@ -652,23 +756,90 @@ fn empty_body(id: MessageId) -> MessageBody {
         report: None,
         protected_headers: None,
         invitation: None,
+        safe_html: None,
+        blocked_remote: 0,
+        remote_allowed: false,
+        priority: None,
+        sensitivity: None,
+        list: None,
     }
+}
+
+/// The files pasted into a message's text as encoded blocks, by the section
+/// of the part that held them.
+type Pasted = Vec<(String, Vec<encoded::Found>)>;
+
+/// The parts of the text body as text, and, for a whole message, the files
+/// pasted into them as encoded blocks, by the section of the part that held
+/// them. The blocks are not part of the text.
+fn shown_texts<'m>(content: &'m Message<'_>, whole: bool) -> (Vec<Cow<'m, str>>, Pasted) {
+    let mut sections = Vec::new();
+    if whole {
+        number(entities(content.root()), "", false, &mut sections);
+    }
+    let mut texts = Vec::new();
+    let mut pasted = Vec::new();
+    for part in content.text_body() {
+        if whole
+            && matches!(part.kind(), PartKind::Text)
+            && let Some(extracted) = encoded::extract(&part.decoded())
+            && let Some((section, _)) = sections.iter().find(|(_, held)| held.id() == part.id())
+        {
+            let text = text_in_charset(&part, &extracted.rest);
+            texts.push(flowed_text(&part, Cow::Owned(text)));
+            pasted.push((section.clone(), extracted.files));
+            continue;
+        }
+        texts.extend(shown_text(part));
+    }
+    (texts, pasted)
 }
 
 /// A part of the text body as text: HTML converted, and `format=flowed` text
 /// (RFC 3676) joined again into the lines its writer meant.
 fn shown_text<'m>(part: MessagePart<'m>) -> Option<Cow<'m, str>> {
     match part.kind() {
-        PartKind::Text => {
-            let text = part.text()?;
-            Some(match flowed_delsp(&part) {
-                Some(delete_space) => Cow::Owned(flowed::decode(&text, delete_space)),
-                None => text,
-            })
-        }
-        PartKind::Html => part.text().map(|html| Cow::Owned(html_to_text(&html))),
+        PartKind::Text => Some(flowed_text(&part, text_of(&part)?)),
+        PartKind::Html => text_of(&part).map(|html| Cow::Owned(html_to_text(&html))),
         _ => None,
     }
+}
+
+/// `text` of a `format=flowed` part with its soft line breaks joined.
+fn flowed_text<'m>(part: &MessagePart<'m>, text: Cow<'m, str>) -> Cow<'m, str> {
+    match flowed_delsp(part) {
+        Some(delete_space) => Cow::Owned(flowed::decode(&text, delete_space)),
+        None => text,
+    }
+}
+
+/// `bytes` as text in the charset `part` declares.
+fn text_in_charset(part: &MessagePart<'_>, bytes: &[u8]) -> String {
+    let label = part
+        .content_type()
+        .and_then(|content_type| content_type.attribute("charset"));
+    if let Some(label) = label {
+        if let Some(text) = charsets::decode(label, bytes) {
+            return text;
+        }
+        if let Some(charset) = Charset::from_label(label.as_bytes()) {
+            return charset.decode_checked(bytes).0.into_owned();
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The text of a text or HTML part. `mail-parser` reads every charset but
+/// ISO-2022-KR and HZ-GB-2312, which [`charsets`] reads.
+fn text_of<'m>(part: &MessagePart<'m>) -> Option<Cow<'m, str>> {
+    if let Some(label) = part
+        .content_type()
+        .and_then(|content_type| content_type.attribute("charset"))
+        && let Some(text) = charsets::decode(label, &part.decoded())
+    {
+        return Some(Cow::Owned(text));
+    }
+    part.text()
 }
 
 /// For a `format=flowed` part, whether it is also `delsp=yes`; `None` for

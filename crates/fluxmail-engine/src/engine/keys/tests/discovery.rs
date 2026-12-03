@@ -253,6 +253,7 @@ fn a_key_the_person_chose_is_not_downgraded_by_a_lookup() {
             origin: KeyOrigin::Imported,
             protected: false,
             pending: false,
+            revoked: false,
             public: b"mine".to_vec(),
         })
         .unwrap();
@@ -279,4 +280,99 @@ fn a_key_the_person_chose_is_not_downgraded_by_a_lookup() {
     let key = keys.first().unwrap();
     assert_eq!(key.origin, KeyOrigin::Imported);
     assert!(key.verification.is_verified());
+}
+
+const HKP_URL: &str =
+    "https://keys.example.org/pks/lookup?op=get&options=mr&search=joe.doe%40example.org";
+
+fn hkp_server() -> fluxmail_proto::Keyserver {
+    fluxmail_proto::Keyserver {
+        url: "https://keys.example.org".to_owned(),
+        protocol: fluxmail_proto::KeyserverProtocol::Hkp,
+    }
+}
+
+fn set_keyservers(engine: &Engine, servers: Vec<fluxmail_proto::Keyserver>) {
+    engine.execute(Command::SetKeyservers { servers }).unwrap();
+}
+
+#[test]
+fn an_hkp_server_is_asked_for_the_machine_readable_key_of_the_address() {
+    let fx = Fixture::new();
+    fx.certificates
+        .serve(HKP_URL, b"key:DDDD4444:joe.doe@example.org");
+    let engine = engine(&fx);
+    set_keyservers(&engine, vec![hkp_server()]);
+
+    let found = discover(&engine).unwrap();
+
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found.first().map(|key| key.fingerprint.as_str()),
+        Some("DDDD4444")
+    );
+    assert_eq!(
+        found.first().map(|key| key.origin),
+        Some(KeyOrigin::Keyserver)
+    );
+    assert_eq!(
+        fx.certificates.requests(),
+        [
+            format!("GET {ADVANCED}"),
+            format!("GET {DIRECT}"),
+            format!("GET {HKP_URL}")
+        ]
+    );
+}
+
+#[test]
+fn an_hkp_answer_with_no_user_id_for_the_address_is_not_offered() {
+    let fx = Fixture::new();
+    fx.certificates
+        .serve(HKP_URL, b"key:EEEE5555:mallory@example.org");
+    let engine = engine(&fx);
+    set_keyservers(&engine, vec![hkp_server()]);
+
+    assert!(discover(&engine).unwrap().is_empty());
+}
+
+#[test]
+fn keyservers_are_asked_in_the_order_of_the_list_until_one_has_a_key() {
+    let fx = Fixture::new();
+    fx.certificates
+        .serve(HKP_URL, b"key:DDDD4444:joe.doe@example.org");
+    fx.certificates
+        .serve(KEYSERVER, b"key:CCCC3333:joe.doe@example.org");
+    let engine = engine(&fx);
+    let vks = fluxmail_proto::Keyserver {
+        url: "https://keys.openpgp.org".to_owned(),
+        protocol: fluxmail_proto::KeyserverProtocol::Vks,
+    };
+
+    set_keyservers(&engine, vec![vks.clone(), hkp_server()]);
+    let found = discover(&engine).unwrap();
+    assert_eq!(
+        found.first().map(|key| key.fingerprint.as_str()),
+        Some("CCCC3333")
+    );
+    assert_eq!(
+        fx.certificates.requests(),
+        [
+            format!("GET {ADVANCED}"),
+            format!("GET {DIRECT}"),
+            format!("GET {KEYSERVER}")
+        ]
+    );
+
+    set_keyservers(&engine, vec![hkp_server(), vks]);
+    let found = discover(&engine).unwrap();
+    assert_eq!(
+        found.first().map(|key| key.fingerprint.as_str()),
+        Some("DDDD4444")
+    );
+    assert_eq!(
+        fx.certificates.requests().get(5).map(String::as_str),
+        Some(format!("GET {HKP_URL}").as_str())
+    );
+    assert_eq!(fx.certificates.requests().len(), 6);
 }

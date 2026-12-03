@@ -5,7 +5,8 @@
 //! lines) and hands each server challenge to [`Client::respond`]; this module
 //! owns what is inside: `PLAIN` (RFC 4616), `LOGIN`, `CRAM-MD5` (RFC 2195),
 //! `SCRAM-SHA-512`, `SCRAM-SHA-256` and `SCRAM-SHA-1` (RFC 5802, 7677), each
-//! also bound to the TLS channel as `-PLUS` (RFC 5056, 9266, 5929),
+//! also bound to the TLS channel as `-PLUS` (RFC 5056, 9266, 5929), `NTLM`
+//! (NTLMv2 only, see [`ntlm`]),
 //! `EXTERNAL` (RFC 4422), `XOAUTH2` and `OAUTHBEARER` (RFC 7628). `GSSAPI`
 //! (Kerberos) is not offered: it needs the system's Kerberos libraries,
 //! which the mobile and web builds do not have.
@@ -18,6 +19,9 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::{RemoteError, RemoteErrorKind};
+
+pub mod ntlm;
+use ntlm::Ntlm;
 
 /// What the connection is bound to, for a `-PLUS` mechanism: `tls-exporter`
 /// (RFC 9266) or `tls-server-end-point` (RFC 5929) and its data.
@@ -36,6 +40,7 @@ pub enum Mechanism {
     ScramSha256,
     ScramSha1Plus,
     ScramSha1,
+    Ntlm,
     CramMd5,
     Plain,
     Login,
@@ -51,6 +56,7 @@ impl Mechanism {
             Self::ScramSha256 => "SCRAM-SHA-256",
             Self::ScramSha1Plus => "SCRAM-SHA-1-PLUS",
             Self::ScramSha1 => "SCRAM-SHA-1",
+            Self::Ntlm => "NTLM",
             Self::CramMd5 => "CRAM-MD5",
             Self::Plain => "PLAIN",
             Self::Login => "LOGIN",
@@ -72,16 +78,19 @@ pub struct Protection {
 /// server has.
 ///
 /// Encrypted: SCRAM (SHA-512 before SHA-256 before SHA-1, each bound to the
-/// channel when it can be) over `PLAIN`, over `LOGIN`, over `CRAM-MD5`, whose MD5 and lack of
-/// server proof are the weakest. Plain text: everything that keeps the
-/// password off the wire first (SCRAM, `CRAM-MD5`), then `PLAIN` and `LOGIN`,
-/// which expose it; the person chose an unencrypted connection by hand.
+/// channel when it can be) over `NTLM` over `PLAIN`, over `LOGIN`, over
+/// `CRAM-MD5`, whose MD5 and lack of server proof are the weakest. Plain
+/// text: everything that keeps the password off the wire first (SCRAM,
+/// `CRAM-MD5`), then `PLAIN` and `LOGIN`, which expose it; the person chose
+/// an unencrypted connection by hand. `NTLM` is never used there: its
+/// responses are MD5-based and rest on a password hash that is as good as
+/// the password to anyone who sees it.
 pub fn password_mechanisms(
     offered: impl Fn(&str) -> bool,
     protection: Protection,
 ) -> Vec<Mechanism> {
     use Mechanism::{
-        CramMd5, Login, Plain, ScramSha1, ScramSha1Plus, ScramSha256, ScramSha256Plus,
+        CramMd5, Login, Ntlm, Plain, ScramSha1, ScramSha1Plus, ScramSha256, ScramSha256Plus,
         ScramSha512, ScramSha512Plus,
     };
     let order: &[Mechanism] = match (protection.encrypted, protection.channel_binding) {
@@ -92,6 +101,7 @@ pub fn password_mechanisms(
             ScramSha256,
             ScramSha1Plus,
             ScramSha1,
+            Ntlm,
             Plain,
             Login,
             CramMd5,
@@ -100,18 +110,12 @@ pub fn password_mechanisms(
             ScramSha512,
             ScramSha256,
             ScramSha1,
+            Ntlm,
             Plain,
             Login,
             CramMd5,
         ],
-        (false, _) => &[
-            ScramSha512,
-            ScramSha256,
-            ScramSha1,
-            CramMd5,
-            Plain,
-            Login,
-        ],
+        (false, _) => &[ScramSha512, ScramSha256, ScramSha1, CramMd5, Plain, Login],
     };
     order
         .iter()
@@ -162,6 +166,23 @@ pub enum Nonce<'a> {
 }
 
 impl Nonce<'_> {
+    /// Eight bytes: the client challenge of NTLM. A fixed nonce gives its
+    /// first eight bytes.
+    fn eight_bytes(self) -> Result<[u8; 8], SaslError> {
+        match self {
+            Self::Fixed(nonce) => nonce
+                .as_bytes()
+                .get(..8)
+                .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+                .ok_or(SaslError::Unusable("a fixed NTLM challenge needs 8 bytes")),
+            Self::Random => {
+                let mut bytes = [0u8; 8];
+                getrandom::fill(&mut bytes).map_err(|_| SaslError::Random)?;
+                Ok(bytes)
+            }
+        }
+    }
+
     fn take(self) -> Result<String, SaslError> {
         match self {
             Self::Fixed(nonce) => Ok(nonce.to_owned()),
@@ -210,6 +231,7 @@ enum Kind {
         password: String,
     },
     Scram(Box<Scram>),
+    Ntlm(Box<Ntlm>),
 }
 
 impl Client {
@@ -242,6 +264,7 @@ impl Client {
                 username: username.to_owned(),
                 password: password.to_owned(),
             },
+            Mechanism::Ntlm => Kind::Ntlm(Box::new(Ntlm::new(username, password, nonce)?)),
             Mechanism::ScramSha256 | Mechanism::ScramSha256Plus => {
                 let binding = binding_for(mechanism, binding)?;
                 Kind::Scram(Box::new(Scram::new(
@@ -335,6 +358,8 @@ impl Client {
 
     /// Whether the client speaks first: its first message needs no server
     /// challenge, so a protocol that allows it can send it with the command.
+    /// `NTLM` does not: servers take its NEGOTIATE message as the answer to
+    /// their empty first challenge.
     pub fn starts_with_client(&self) -> bool {
         matches!(self.kind, Kind::Once { .. } | Kind::Scram(_))
     }
@@ -372,6 +397,7 @@ impl Client {
                 Ok(format!("{username} {digest}").into_bytes())
             }
             Kind::Scram(scram) => scram.respond(challenge),
+            Kind::Ntlm(ntlm) => ntlm.respond(challenge),
         }
     }
 
@@ -855,7 +881,10 @@ mod tests {
             .unwrap();
         // The SHA-256 server signature of the same exchange.
         let sha256 = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
-        assert_eq!(client.respond(sha256.as_bytes()), Err(SaslError::Unverified));
+        assert_eq!(
+            client.respond(sha256.as_bytes()),
+            Err(SaslError::Unverified)
+        );
     }
 
     #[test]
@@ -1091,7 +1120,15 @@ mod tests {
         };
         assert_eq!(
             password_mechanisms(all, tls),
-            [ScramSha512, ScramSha256, ScramSha1, Plain, Login, CramMd5]
+            [
+                ScramSha512,
+                ScramSha256,
+                ScramSha1,
+                Ntlm,
+                Plain,
+                Login,
+                CramMd5
+            ]
         );
         assert_eq!(
             password_mechanisms(all, bound),
@@ -1102,6 +1139,7 @@ mod tests {
                 ScramSha256,
                 ScramSha1Plus,
                 ScramSha1,
+                Ntlm,
                 Plain,
                 Login,
                 CramMd5
@@ -1120,6 +1158,7 @@ mod tests {
                 ScramSha256,
                 ScramSha1Plus,
                 ScramSha1,
+                Ntlm,
                 Plain,
                 Login,
                 CramMd5
@@ -1130,5 +1169,33 @@ mod tests {
         assert_eq!(password_mechanisms(some, tls), [ScramSha1, Login, CramMd5]);
         assert_eq!(password_mechanisms(|_| false, tls), []);
         assert_eq!(ScramSha256Plus.name(), "SCRAM-SHA-256-PLUS");
+        assert_eq!(Ntlm.name(), "NTLM");
+        // Never on a connection that is not encrypted.
+        assert_eq!(password_mechanisms(|name| name == "NTLM", plain), []);
+        assert_eq!(password_mechanisms(|name| name == "NTLM", tls), [Ntlm]);
+    }
+
+    #[test]
+    fn ntlm_answers_the_servers_empty_challenge_then_its_challenge_message() {
+        let mut client = Client::password(
+            Mechanism::Ntlm,
+            "CORP\\alice",
+            "secret",
+            None,
+            Nonce::Fixed("abcdefgh"),
+        )
+        .unwrap();
+        assert!(!client.starts_with_client());
+        let negotiate = client.respond(b"").unwrap();
+        assert_eq!(negotiate.get(..8), Some(&b"NTLMSSP\0"[..]));
+        assert_eq!(negotiate.get(8), Some(&1));
+        let mut challenge = b"NTLMSSP\0\x02\0\0\0\0\0\0\0\x30\0\0\0".to_vec();
+        challenge.extend_from_slice(&0x0000_0001u32.to_le_bytes());
+        challenge.extend_from_slice(&[9; 8]);
+        challenge.extend_from_slice(&[0; 8]);
+        let authenticate = client.respond(&challenge).unwrap();
+        assert_eq!(authenticate.get(8), Some(&3));
+        client.finish().unwrap();
+        assert!(client.respond(b"").is_err());
     }
 }

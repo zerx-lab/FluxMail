@@ -19,7 +19,7 @@ use std::ops::{ControlFlow, RangeInclusive};
 use fluxmail_proto::{Event, MailboxId, MailboxRole, MessageFlags, MessageId, MessageSummary};
 
 use crate::driver::{Scope, text_of, unread};
-use crate::engine::junk;
+use crate::engine::{junk, notify};
 use crate::shared::{Ctx, Locked};
 use crate::{
     BodyState, DirtyMessage, Error, FlagState, FlagUpdate, MailSession, MailboxAccess,
@@ -31,6 +31,14 @@ use crate::{
 /// The most the bodies of messages expunged from a mailbox are kept for, in
 /// case the mailbox they moved to syncs after it.
 const MOVED_STASH_BYTES: usize = 8 * 1024 * 1024;
+
+/// What a sync of a mailbox treats as news.
+struct Arrivals {
+    /// Unread arrivals from this uid on are noted for the rules.
+    new_from: Option<Uid>,
+    /// The mailbox announces its new mail ([`Event::NewMail`]).
+    announces: bool,
+}
 
 mod replay;
 
@@ -338,12 +346,10 @@ impl Round<'_> {
             unchanged_since: server.mod_seq,
             ..FlagUpdate::default()
         };
-        // Gmail's keywords here include its labels, which `STORE` cannot
-        // change: they stay as they are.
-        if !self.features.gmail {
-            update.add_keywords = missing_from(&message.keywords, &server.keywords);
-            update.remove_keywords = missing_from(&server.keywords, &message.keywords);
-        }
+        // Gmail's keywords here include its labels, which the session
+        // writes with `X-GM-LABELS` (and reads back with the flags).
+        update.add_keywords = missing_from(&message.keywords, &server.keywords);
+        update.remove_keywords = missing_from(&server.keywords, &message.keywords);
         let changes = update.seen.is_some()
             || update.flagged.is_some()
             || update.answered.is_some()
@@ -497,13 +503,15 @@ impl Round<'_> {
         let (known, before) = self.known(stored, &selected)?;
         // Mail is news when it came after what the last sync of the mailbox
         // saw, and only a mailbox synced before has such a last sync.
-        let new_from = (stored.mailbox.role == MailboxRole::Inbox && before.is_some())
-            .then(|| {
-                before
-                    .and_then(|before| before.uid_next)
-                    .or_else(|| known.last().and_then(|newest| newest.uid.checked_add(1)))
-            })
-            .flatten();
+        let announces = notify::announces(&*self.ctx.lock()?, &stored.mailbox)?;
+        let new_from = ((stored.mailbox.role == MailboxRole::Inbox || announces)
+            && before.is_some())
+        .then(|| {
+            before
+                .and_then(|before| before.uid_next)
+                .or_else(|| known.last().and_then(|newest| newest.uid.checked_add(1)))
+        })
+        .flatten();
         let arrived = self.fetch_arrived(&known, &selected)?;
         // The selection's count has the messages that were there when it
         // answered; those that came after it, `late`, it lacks.
@@ -556,7 +564,10 @@ impl Round<'_> {
             window,
             &recorded,
             has_older,
-            new_from,
+            Arrivals {
+                new_from,
+                announces,
+            },
         )
     }
 
@@ -718,8 +729,8 @@ impl Round<'_> {
     /// one hold of the storage: the arrived messages, then the expunged
     /// ones deleted and the changed flags and keywords taken over from
     /// those without a change of their own pending. Messages stored now are
-    /// current already. Unread arrivals from `new_from` on are announced as
-    /// new mail.
+    /// current already. Unread arrivals from `new_from` on are noted for the
+    /// rules and, when the mailbox `announces` its new mail, announced.
     fn apply(
         &mut self,
         mailbox: MailboxId,
@@ -727,8 +738,12 @@ impl Round<'_> {
         window: Option<Window>,
         recorded: &MailboxStatus,
         has_older: Option<bool>,
-        new_from: Option<Uid>,
+        news: Arrivals,
     ) -> Result<(), Error> {
+        let Arrivals {
+            new_from,
+            announces,
+        } = news;
         let wanted: Vec<String> = arrived
             .iter()
             .filter_map(|message| message.email_id.clone())
@@ -762,7 +777,9 @@ impl Round<'_> {
             }
             let news = junk::screen(self.ctx.shared, &mut storage, self.ctx.account, news);
             self.ctx.signals.note_arrivals(&news);
-            storage.publish_new_mail(self.ctx.account, news);
+            if announces {
+                storage.publish_new_mail(self.ctx.account, news);
+            }
         }
         // The server may have moved a message from another mailbox into this
         // one (or this one's out of it): its object id says so, and the body

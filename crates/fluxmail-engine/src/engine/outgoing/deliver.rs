@@ -8,15 +8,17 @@ use fluxmail_proto::{
 use super::relay::{Failed, Relay, Route};
 use super::{MDN_SENT, announce_outbox, configured, finish_cancel};
 use crate::compose::{self, receipt_note};
+use crate::driver::imap::structure;
 use crate::driver::{self, credentials};
 use crate::engine::contacts;
 use crate::engine::place::announce_mailboxes;
 use crate::ops::{self, Op, Origin};
 use crate::shared::{Ctx, Locked};
 use crate::{
-    AuthErrorKind, Envelope, Error, Login, MailSession, MailboxRecord, NewMessage, OutboxCopy,
-    OutboxEntry, OutboxPhase, RemoteError, RemoteErrorKind, RemoteReceipt, StoreSession,
-    StoredMailbox, SubmissionStatus, ThreadLinks, TokenPurpose, Uid, parse,
+    AuthErrorKind, CatenatePart, Envelope, Error, Login, MailSession, MailboxRecord, MessageUrl,
+    NewMessage, OutboxCopy, OutboxEntry, OutboxPhase, PartEncoding, RemoteError, RemoteErrorKind,
+    RemoteReceipt, StoreSession, StoredMailbox, SubmissionStatus, ThreadLinks, TokenPurpose, Uid,
+    UrlAccess, parse,
 };
 
 struct Delivery {
@@ -122,25 +124,37 @@ fn deliver(
         OutboxPhase::Ready
         | OutboxPhase::LocalHold { .. }
         | OutboxPhase::Submitted
-        | OutboxPhase::ServerHeld { .. } => {
+        | OutboxPhase::ServerHeld { .. }
+        | OutboxPhase::Staged {
+            submitting: false, ..
+        } => {
             let raw = read_raw()?;
-            let file_separately = !sending
+            let staged = match &entry.phase {
+                OutboxPhase::Staged { copy, .. } => Some(copy),
+                _ => None,
+            };
+            let sent = if !sending
                 || matches!(
                     entry.phase,
                     OutboxPhase::Submitted | OutboxPhase::ServerHeld { .. }
-                )
-                || submit(ctx, account, entry, &raw, settings, relay)?;
-            let copy = if file_separately {
-                let role = if sending {
-                    MailboxRole::Sent
-                } else {
-                    MailboxRole::Drafts
-                };
-                let mailbox = destination(ctx, account, settings, role)?;
-                let copy = append(ctx, account, entry, &raw, settings, &mailbox, flags)?;
-                Some(copy)
+                ) {
+                Submit::File
             } else {
-                None
+                submit(ctx, account, entry, &raw, settings, relay, staged)?
+            };
+            let copy = match sent {
+                Submit::File => {
+                    let role = if sending {
+                        MailboxRole::Sent
+                    } else {
+                        MailboxRole::Drafts
+                    };
+                    let mailbox = destination(ctx, account, settings, role)?;
+                    let copy = append(ctx, account, entry, &raw, settings, &mailbox, flags)?;
+                    Some(copy)
+                }
+                Submit::Done => None,
+                Submit::Filed(copy) => Some(copy),
             };
             (raw, copy)
         }
@@ -160,7 +174,10 @@ fn deliver(
         OutboxPhase::Appending(_) => {
             return Err(protocol("the previous append may have succeeded"));
         }
-        OutboxPhase::Submitting => {
+        OutboxPhase::Submitting
+        | OutboxPhase::Staged {
+            submitting: true, ..
+        } => {
             return Err(protocol("the previous submission may have succeeded"));
         }
     };
@@ -228,6 +245,13 @@ fn complete(
     finish(&mut storage, account, entry, saved, ctx.shared.clock.now())
 }
 
+/// Whether the account's server holds a message and gives it back: JMAP, in
+/// a submission with a delay, and Graph, in the Outbox until the time it is
+/// to be sent at.
+fn takes_back(settings: &ServerSettings) -> bool {
+    matches!(settings, ServerSettings::Jmap(_) | ServerSettings::Graph(_))
+}
+
 fn start_hold(
     ctx: &Ctx<'_>,
     account: &Account,
@@ -240,7 +264,7 @@ fn start_hold(
     if remaining <= 0 {
         return hold_locally(ctx, account, entry, until, relay);
     }
-    if !matches!(settings, ServerSettings::Jmap(_)) {
+    if !takes_back(settings) {
         return if entry.schedule.is_some_and(|schedule| schedule.server_hold) {
             hold_on_server(ctx, account, entry, settings, until, relay)
         } else {
@@ -298,8 +322,15 @@ fn start_hold(
         session.close();
         return result;
     }
-    let (submission, status) =
-        session.submit_delayed(&raw, &entry.envelope, Some(&sent), seconds)?;
+    // Graph counts a hold in clock time: the moment goes with the message.
+    let graph_envelope;
+    let envelope = if matches!(settings, ServerSettings::Graph(_)) {
+        graph_envelope = entry.envelope.clone().with_hold_until(until);
+        &graph_envelope
+    } else {
+        &entry.envelope
+    };
+    let (submission, status) = session.submit_delayed(&raw, envelope, Some(&sent), seconds)?;
     let result = if status == SubmissionStatus::Pending {
         let mut storage = ctx.lock()?;
         storage.set_outbox_progress(
@@ -519,8 +550,8 @@ fn reconcile_submission(
     until: i64,
     cancel: bool,
 ) -> Result<bool, Error> {
-    if !matches!(settings, ServerSettings::Jmap(_)) {
-        return Err(protocol("the account no longer uses JMAP"));
+    if !takes_back(settings) {
+        return Err(protocol("the account's server no longer holds sends"));
     }
     let mut session = store_session(ctx, account, settings)?;
     let mut status = session.submission_status(submission)?;
@@ -586,7 +617,18 @@ fn settle_submission(
     }
 }
 
-/// Returns whether FluxMail must file a separate Sent copy.
+/// How [`submit`] left the message.
+enum Submit {
+    /// The server has it, and FluxMail files the Sent copy.
+    File,
+    /// The server has it, and there is no Sent copy to file here: the
+    /// server keeps its own, or the entry is a receipt.
+    Done,
+    /// The server has it, and the Sent copy was filed before the submission.
+    Filed(OutboxCopy),
+}
+
+/// Hands the message to the server that sends it.
 fn submit(
     ctx: &Ctx<'_>,
     account: &Account,
@@ -594,7 +636,8 @@ fn submit(
     raw: &[u8],
     settings: &ServerSettings,
     relay: &mut Relay,
-) -> Result<bool, Error> {
+    staged: Option<&OutboxCopy>,
+) -> Result<Submit, Error> {
     let id = entry.item.id;
     if let Some(endpoint) = settings.smtp() {
         let route = Route {
@@ -603,24 +646,40 @@ fn submit(
             settings,
             endpoint,
         };
-        within_limit(raw, relay.features(&route)?.max_size)?;
-        set_phase(ctx, id, &OutboxPhase::Submitting)?;
+        let features = relay.features(&route)?;
+        within_limit(raw, features.max_size)?;
+        let mut staged = staged.cloned();
+        if features.burl_imap && matches!(settings, ServerSettings::Imap(_)) {
+            match submit_by_url(&route, entry, raw, relay, staged.as_ref())? {
+                Burl::Sent(copy) => return Ok(Submit::Filed(copy)),
+                Burl::Plain(copy) => staged = copy,
+            }
+        }
+        set_phase(ctx, id, &submitting(staged.as_ref()))?;
         if let Err(failed) = relay.send(&route, id, &entry.envelope, raw) {
             // Only a lost connection leaves it open whether the message
             // arrived: any other failure is the server's answer that it did
             // not take the message, so the entry stays safe to send again.
             if failed.safe_to_retry {
-                set_phase(ctx, id, &OutboxPhase::Ready)?;
+                give_back(&route, entry, staged.as_ref())?;
             }
             return Err(failed.error);
         }
-        mark_submitted(ctx, entry, &OutboxPhase::Submitted, None)?;
-        return Ok(true);
+        return match staged {
+            Some(copy) => {
+                mark_submitted(ctx, entry, &OutboxPhase::Filed(Some(copy.clone())), None)?;
+                Ok(Submit::Filed(copy))
+            }
+            None => {
+                mark_submitted(ctx, entry, &OutboxPhase::Submitted, None)?;
+                Ok(Submit::File)
+            }
+        };
     }
     let mut session = store_session(ctx, account, settings)?;
     if send_receipt(ctx, entry, session.as_mut())? {
         session.close();
-        return Ok(false);
+        return Ok(Submit::Done);
     }
     if let Err(error) = within_limit(raw, session.features().max_upload) {
         session.close();
@@ -655,7 +714,409 @@ fn submit(
     let phase = filed(None, removed);
     mark_submitted(ctx, entry, &phase, None)?;
     session.close();
-    Ok(false)
+    Ok(Submit::Done)
+}
+
+/// The phase of an entry whose submission is under way.
+fn submitting(staged: Option<&OutboxCopy>) -> OutboxPhase {
+    match staged {
+        Some(copy) => OutboxPhase::Staged {
+            copy: copy.clone(),
+            submitting: true,
+        },
+        None => OutboxPhase::Submitting,
+    }
+}
+
+/// How [`submit_by_url`] went.
+enum Burl {
+    /// The server fetched the stored copy and sent it.
+    Sent(OutboxCopy),
+    /// The message goes the ordinary way; the copy is the one already
+    /// stored, if any.
+    Plain(Option<OutboxCopy>),
+}
+
+/// What [`stage`] left ready.
+enum Prepared {
+    /// The copy is stored and the IMAP server authorized `url` for it.
+    Ready { copy: OutboxCopy, url: String },
+    /// BURL cannot be used; the copy is the one stored so far, if any.
+    Plain(Option<OutboxCopy>),
+}
+
+/// Has the SMTP server fetch the message from the IMAP server (`BURL`,
+/// RFC 4468): the Sent copy is stored first, built from the server's own
+/// bytes of any file taken from a message it holds (`CATENATE`, RFC 4469),
+/// and then no byte of the message goes over the submission connection.
+/// Whatever the servers cannot do leaves the message to the ordinary
+/// submission, with the copy already stored kept, never stored twice.
+fn submit_by_url(
+    route: &Route<'_, '_>,
+    entry: &OutboxEntry,
+    raw: &[u8],
+    relay: &mut Relay,
+    staged: Option<&OutboxCopy>,
+) -> Result<Burl, Error> {
+    let ctx = route.ctx;
+    let id = entry.item.id;
+    let mut session = match imap_session(ctx, route.account, route.settings) {
+        Ok(session) => session,
+        // The mail server being away does not stop the message.
+        Err(Error::Remote(_) | Error::Auth(_)) => return Ok(Burl::Plain(staged.cloned())),
+        Err(error) => return Err(error),
+    };
+    let prepared = stage(route, entry, raw, session.as_mut(), staged);
+    session.logout();
+    let (copy, url) = match prepared? {
+        Prepared::Plain(copy) => return Ok(Burl::Plain(copy)),
+        Prepared::Ready { copy, url } => (copy, url),
+    };
+    set_phase(
+        ctx,
+        id,
+        &OutboxPhase::Staged {
+            copy: copy.clone(),
+            submitting: true,
+        },
+    )?;
+    let failed = match relay.send_url(route, id, &entry.envelope, raw, &url) {
+        Ok(()) => {
+            mark_submitted(ctx, entry, &OutboxPhase::Filed(Some(copy.clone())), None)?;
+            return Ok(Burl::Sent(copy));
+        }
+        Err(failed) => failed,
+    };
+    // A lost connection leaves it open whether the message arrived.
+    if !failed.safe_to_retry {
+        return Err(failed.error);
+    }
+    let refused = matches!(&failed.error,
+        Error::Remote(error) if error.kind == RemoteErrorKind::Unsupported);
+    // The server would not fetch the URL and took nothing: the text goes
+    // the ordinary way, unless a transaction before it has delivered, which
+    // the next attempt sorts out.
+    if refused && !narrowed(ctx, entry)? {
+        return Ok(Burl::Plain(Some(copy)));
+    }
+    give_back(route, entry, Some(&copy))?;
+    Err(failed.error)
+}
+
+/// Stores the Sent copy ahead of the submission, or finds the one a previous
+/// attempt stored, and has the IMAP server authorize a URL for it that a
+/// submission server may fetch.
+fn stage(
+    route: &Route<'_, '_>,
+    entry: &OutboxEntry,
+    raw: &[u8],
+    session: &mut dyn MailSession,
+    staged: Option<&OutboxCopy>,
+) -> Result<Prepared, Error> {
+    let (ctx, account, settings) = (route.ctx, route.account, route.settings);
+    let features = session.features();
+    if !features.urlauth || !features.uidplus {
+        return Ok(Prepared::Plain(staged.cloned()));
+    }
+    let id = entry.item.id;
+    let sent = destination(ctx, account, settings, MailboxRole::Sent)?;
+    let remote = sent.remote.as_str();
+    let located = match staged {
+        Some(OutboxCopy::Imap {
+            mailbox,
+            validity,
+            first,
+            uid,
+        }) if *mailbox == sent.mailbox.id => match uid {
+            Some(uid) => (session.enter(remote)? == *validity).then_some((*validity, *first, *uid)),
+            None => match parse::listing(raw).message_id {
+                Some(message_id) => {
+                    let (current, first, found) =
+                        locate_imap(session, remote, &message_id, *validity, *first)?;
+                    found.map(|uid| (current, first, uid))
+                }
+                None => None,
+            },
+        },
+        _ => None,
+    };
+    let (validity, first, uid) = match located {
+        Some(found) => found,
+        None => {
+            let status = session.status(remote)?;
+            // A copy the mailbox would refuse is for the ordinary path to
+            // report.
+            if within_limit(raw, session.append_limit(remote)?).is_err() {
+                return Ok(Prepared::Plain(None));
+            }
+            let first = status.uid_next.unwrap_or(1);
+            let pending = OutboxCopy::Imap {
+                mailbox: sent.mailbox.id,
+                validity: status.uid_validity,
+                first,
+                uid: None,
+            };
+            set_phase(
+                ctx,
+                id,
+                &OutboxPhase::Staged {
+                    copy: pending.clone(),
+                    submitting: false,
+                },
+            )?;
+            let flags = MessageFlags {
+                seen: true,
+                ..MessageFlags::default()
+            };
+            let Some((validity, uid)) = append_staged(
+                ctx,
+                account,
+                entry,
+                raw,
+                session,
+                remote,
+                flags,
+                features.catenate,
+            )?
+            else {
+                // No uid to name in a URL: the copy is found by its
+                // Message-ID once the message is sent.
+                return Ok(Prepared::Plain(Some(pending)));
+            };
+            (validity, first, uid)
+        }
+    };
+    let copy = OutboxCopy::Imap {
+        mailbox: sent.mailbox.id,
+        validity,
+        first,
+        uid: Some(uid),
+    };
+    set_phase(
+        ctx,
+        id,
+        &OutboxPhase::Staged {
+            copy: copy.clone(),
+            submitting: false,
+        },
+    )?;
+    let name = MessageUrl {
+        mailbox: remote,
+        uid_validity: validity,
+        uid,
+        section: None,
+        partial: None,
+    };
+    let url = match session.authorize_urls(&[(name, UrlAccess::Submit)]) {
+        Ok(urls) => urls.into_iter().next(),
+        // The server will not authorize it: nothing to fetch by.
+        Err(error) if error.is_refusal() => None,
+        Err(error) => return Err(error.into()),
+    };
+    Ok(match url {
+        Some(url) => Prepared::Ready { copy, url },
+        None => Prepared::Plain(Some(copy)),
+    })
+}
+
+/// Stores the message in `remote`, and returns its `(UIDVALIDITY, uid)`. Files
+/// of messages the server holds are not sent again when it can build the
+/// message from their parts.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the call states what to store and where; a struct would only rename them"
+)]
+fn append_staged(
+    ctx: &Ctx<'_>,
+    account: &Account,
+    entry: &OutboxEntry,
+    raw: &[u8],
+    session: &mut dyn MailSession,
+    remote: &str,
+    flags: MessageFlags,
+    catenate: bool,
+) -> Result<Option<(u32, Uid)>, Error> {
+    let queued_at = Some(entry.item.queued_at);
+    if catenate {
+        let sources = catenate_sources(ctx, account, entry, session)?;
+        if let Some(parts) = catenate_parts(raw, &sources) {
+            match session.append_catenated(remote, &parts, flags, &[], queued_at) {
+                Ok(appended) => return Ok(appended),
+                // The server will not build it from those parts: it takes
+                // the text instead.
+                Err(refused) if refused.is_refusal() => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(session.append(remote, raw, flags, &[], queued_at)?)
+}
+
+/// Where one stretch of the message is, on the server, as the bytes of a
+/// part of a message it holds.
+struct Source {
+    /// The stretch of the message: its start and its end (exclusive).
+    start: usize,
+    end: usize,
+    /// The mailbox the original message is in, as the server names it.
+    mailbox: String,
+    validity: u32,
+    uid: Uid,
+    section: String,
+}
+
+/// The files of the message that the server has as bytes it can reuse:
+/// they belong to a message of this account that it holds, and it stores
+/// them as base64, the encoding the composer gave them.
+fn catenate_sources(
+    ctx: &Ctx<'_>,
+    account: &Account,
+    entry: &OutboxEntry,
+    session: &mut dyn MailSession,
+) -> Result<Vec<Source>, Error> {
+    let mut sources = Vec::with_capacity(entry.envelope.stored_parts.len());
+    for stored in &entry.envelope.stored_parts {
+        let (location, validity, cached) = {
+            let storage = ctx.lock()?;
+            let Some(location) = storage.message_location(stored.message)? else {
+                continue;
+            };
+            if location.account != account.id
+                || location.local
+                || ops::is_placeholder(&location.remote)
+            {
+                continue;
+            }
+            let Some(validity) = storage
+                .mailbox(location.mailbox)?
+                .and_then(|stored| stored.uid_validity)
+            else {
+                continue;
+            };
+            let cached = storage.message_structure(stored.message)?;
+            (location, validity, cached)
+        };
+        let root = match cached.as_deref().and_then(structure::decode) {
+            Some(root) => root,
+            None => {
+                if session.enter(&location.remote)? != validity {
+                    continue;
+                }
+                match session.fetch_structure(location.uid)? {
+                    Some(root) => root,
+                    None => continue,
+                }
+            }
+        };
+        let base64 = structure::find(&root, &stored.part.0)
+            .is_some_and(|part| part.encoding == PartEncoding::Base64);
+        if base64 {
+            sources.push(Source {
+                start: stored.start,
+                end: stored.end,
+                mailbox: location.remote,
+                validity,
+                uid: location.uid,
+                section: stored.part.0.clone(),
+            });
+        }
+    }
+    Ok(sources)
+}
+
+/// The message as texts to send and sections to take from the server;
+/// `None` when no section is to be taken, or the stretches do not fit the
+/// message.
+fn catenate_parts<'a>(raw: &'a [u8], sources: &'a [Source]) -> Option<Vec<CatenatePart<'a>>> {
+    if sources.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(sources.len().saturating_mul(2).saturating_add(1));
+    let mut at = 0;
+    for source in sources {
+        parts.push(CatenatePart::Text(raw.get(at..source.start)?));
+        parts.push(CatenatePart::Url(MessageUrl {
+            mailbox: &source.mailbox,
+            uid_validity: source.validity,
+            uid: source.uid,
+            section: Some(&source.section),
+            partial: None,
+        }));
+        at = source.end;
+    }
+    parts.push(CatenatePart::Text(raw.get(at..)?));
+    Some(parts)
+}
+
+/// Whether a transaction has gone through since `entry` was read: the stored
+/// entry then names only the recipients still to go.
+fn narrowed(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool, Error> {
+    Ok(ctx
+        .lock()?
+        .outbox_entry(entry.item.id)?
+        .is_some_and(|current| current.envelope.recipients != entry.envelope.recipients))
+}
+
+/// After a refusal: the entry is safe to send again. The Sent copy stored
+/// ahead of it is removed when nothing was delivered, and kept when it
+/// could not be, or when some recipients have the message.
+fn give_back(
+    route: &Route<'_, '_>,
+    entry: &OutboxEntry,
+    staged: Option<&OutboxCopy>,
+) -> Result<(), Error> {
+    let (ctx, id) = (route.ctx, entry.item.id);
+    let Some(copy) = staged else {
+        return set_phase(ctx, id, &OutboxPhase::Ready);
+    };
+    if !narrowed(ctx, entry)? && unstage(route, copy).is_ok() {
+        return set_phase(ctx, id, &OutboxPhase::Ready);
+    }
+    set_phase(
+        ctx,
+        id,
+        &OutboxPhase::Staged {
+            copy: copy.clone(),
+            submitting: false,
+        },
+    )
+}
+
+/// Removes the Sent copy stored ahead of a submission.
+fn unstage(route: &Route<'_, '_>, copy: &OutboxCopy) -> Result<(), Error> {
+    let OutboxCopy::Imap {
+        mailbox,
+        validity,
+        uid: Some(uid),
+        ..
+    } = copy
+    else {
+        return Err(protocol("the stored copy is not known by its uid"));
+    };
+    let remote = route
+        .ctx
+        .lock()?
+        .mailbox(*mailbox)?
+        .ok_or(Error::MailboxNotFound(*mailbox))?
+        .remote;
+    let mut session = imap_session(route.ctx, route.account, route.settings)?;
+    let removed = remove_uid(session.as_mut(), &remote, *validity, *uid);
+    session.logout();
+    Ok(removed?)
+}
+
+/// Expunges message `uid` of `remote` unless the mailbox was renumbered,
+/// which took the message out of reach already.
+fn remove_uid(
+    session: &mut dyn MailSession,
+    remote: &str,
+    validity: u32,
+    uid: Uid,
+) -> Result<(), RemoteError> {
+    if session.enter(remote)? == validity {
+        session.expunge(&[uid])?;
+    }
+    Ok(())
 }
 
 fn replacement_id(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<Option<String>, Error> {
@@ -910,6 +1371,26 @@ fn replaceable_draft(
         .map(|validity| (location.uid, location.remote, validity)))
 }
 
+/// Finds the message with `message_id` among those of mailbox `remote` that
+/// came in from uid `first` on: the UIDVALIDITY and first uid it looked
+/// from, and the uid, when found.
+fn locate_imap(
+    session: &mut dyn MailSession,
+    remote: &str,
+    message_id: &str,
+    validity: u32,
+    first: u32,
+) -> Result<(u32, u32, Option<Uid>), Error> {
+    let current = session.enter(remote)?;
+    let first = if current == validity { first } else { 1 };
+    let found = session
+        .fetch_from(first)?
+        .into_iter()
+        .find(|message| parse::listing(&message.header).message_id.as_deref() == Some(message_id))
+        .map(|message| message.uid);
+    Ok((current, first, found))
+}
+
 /// Find the result of an APPEND that returned no UID or lost its tagged reply.
 fn resolve_imap(
     ctx: &Ctx<'_>,
@@ -935,13 +1416,16 @@ fn resolve_imap(
         .message_id
         .ok_or_else(|| protocol("the queued message has no Message-ID"))?;
     let mut session = imap_session(ctx, account, settings)?;
-    let current = session.enter(&target.remote)?;
-    let first = if current == validity { first } else { 1 };
-    let found = session.fetch_from(first)?.into_iter().find(|message| {
-        parse::listing(&message.header).message_id.as_deref() == Some(message_id.as_str())
-    });
+    let located = locate_imap(
+        session.as_mut(),
+        &target.remote,
+        &message_id,
+        validity,
+        first,
+    );
     session.logout();
-    let Some(found) = found else {
+    let (current, first, found) = located?;
+    let Some(uid) = found else {
         return Err(protocol(
             "the appended message could not be identified by its Message-ID",
         ));
@@ -950,7 +1434,7 @@ fn resolve_imap(
         mailbox,
         validity: current,
         first,
-        uid: Some(found.uid),
+        uid: Some(uid),
     })
 }
 
@@ -1123,8 +1607,15 @@ fn mark_failed(ctx: &Ctx<'_>, entry: &OutboxEntry, error: Error) -> Result<(), E
     let Some(current) = storage.outbox_entry(id)? else {
         return Ok(()); // Concurrent cancellation or account removal.
     };
+    let status = match &error {
+        Error::Remote(remote) => remote.status.clone(),
+        _ => None,
+    };
     let failure = match current.phase {
-        OutboxPhase::Submitting => Failure::new(
+        OutboxPhase::Submitting
+        | OutboxPhase::Staged {
+            submitting: true, ..
+        } => Failure::new(
             FailureKind::Conflict,
             format!("Delivery could not be confirmed. Retrying may send a duplicate. {error}"),
         ),
@@ -1151,6 +1642,12 @@ fn mark_failed(ctx: &Ctx<'_>, entry: &OutboxEntry, error: Error) -> Result<(), E
                 failure
             }
         }
+    };
+    // Whatever the branch made of it, the failure keeps the code the
+    // server answered with.
+    let failure = match status {
+        Some(status) if failure.status.is_none() => failure.with_status(status),
+        _ => failure,
     };
     storage.set_outbox_state(id, &OutboxState::Failed(failure))?;
     announce_outbox(&storage)

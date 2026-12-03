@@ -10,9 +10,9 @@ use super::{
     Protected, Round, Step, announce_mailboxes, announce_removals, announce_upserts, protocol,
 };
 use crate::driver::unread;
-use crate::engine::junk;
+use crate::engine::{junk, notify};
 use crate::ops::{self, Op};
-use crate::shared::{Locked, Shared};
+use crate::shared::{Locked, Shared, Signals};
 use crate::{
     Delta, Error, MailboxAccess, MailboxRecord, NewMessage, RemoteError, RemoteErrorKind,
     RemoteFolder, RemoteItem, StorageError, StoredMailbox, ThreadLinks, Uid, roles,
@@ -117,9 +117,9 @@ impl Round<'_, '_, '_> {
             };
             let id = stored.mailbox.id;
             if stored.mailbox.color != folder.color
-                && !queued.iter().any(
-                    |(_, op)| matches!(op, Op::SetColor { mailbox, .. } if *mailbox == id),
-                )
+                && !queued
+                    .iter()
+                    .any(|(_, op)| matches!(op, Op::SetColor { mailbox, .. } if *mailbox == id))
             {
                 changed |= storage.set_mailbox_color(id, folder.color.clone())?;
             }
@@ -230,7 +230,7 @@ impl Round<'_, '_, '_> {
                 delta,
                 reset,
                 has_older,
-                (!baseline).then_some(self.ctx.shared),
+                (!baseline).then_some((self.ctx.shared, self.ctx.signals)),
             )?;
             if !more {
                 return Ok(ControlFlow::Continue(()));
@@ -261,8 +261,10 @@ fn folder_path(
 }
 
 /// Applies a delta of `stored`'s folder; `news`: the shared state when the
-/// unread mail in it that is new here is news (the folder is an inbox that
-/// was synced before), which is screened for junk and then announced.
+/// unread mail in it that is new here is news (the folder was synced
+/// before), which, for an inbox, is screened for junk and noted for the
+/// rules the engine runs itself, and, for a folder that announces its new
+/// mail, announced.
 fn apply_delta(
     storage: &mut Locked<'_>,
     stored: &StoredMailbox,
@@ -270,7 +272,7 @@ fn apply_delta(
     delta: Delta,
     mut reset: Option<Reset>,
     has_older: Option<bool>,
-    news: Option<&Shared>,
+    news: Option<(&Shared, &Signals)>,
 ) -> Result<(), Error> {
     let mailbox = stored.mailbox.id;
     let Stored {
@@ -311,9 +313,14 @@ fn apply_delta(
         announce_removals(storage, removed);
     }
     announce_upserts(storage, updated);
-    if let Some(shared) = news.filter(|_| stored.mailbox.role == MailboxRole::Inbox) {
+    let announces = notify::announces(&**storage, &stored.mailbox)?;
+    let inbox = stored.mailbox.role == MailboxRole::Inbox;
+    if let Some((shared, signals)) = news.filter(|_| inbox || announces) {
         let fresh = junk::screen(shared, storage, stored.mailbox.account, fresh);
-        storage.publish_new_mail(stored.mailbox.account, fresh);
+        signals.note_arrivals(&fresh);
+        if announces {
+            storage.publish_new_mail(stored.mailbox.account, fresh);
+        }
     }
     if let Some(has_older) = has_older {
         storage.set_mailbox_has_older(mailbox, has_older)?;
@@ -362,6 +369,7 @@ pub(super) fn store_items(
     let mut statuses = Vec::new();
     let mut keywords = Vec::new();
     let mut focus = Vec::new();
+    let mut follow = Vec::new();
     let mut missing = Vec::new();
     for mut item in items {
         let Some(entry) = known.get(&item.id) else {
@@ -383,6 +391,9 @@ pub(super) fn store_items(
         if item.focused.is_some() && entry.focused != item.focused {
             focus.push((entry.id, item.focused));
         }
+        if entry.follow_up != item.follow_up {
+            follow.push((entry.id, item.follow_up));
+        }
     }
     let mut changed = BTreeSet::new();
     if !statuses.is_empty() {
@@ -403,6 +414,20 @@ pub(super) fn store_items(
     }
     if !focus.is_empty() {
         changed.extend(storage.set_focused(&focus)?.into_iter().map(|item| item.id));
+    }
+    if !follow.is_empty() {
+        // A reply reminder keeps the follow-up date of its message.
+        let ids: Vec<MessageId> = follow.iter().map(|(id, _)| *id).collect();
+        let reminded = storage.reminded_messages(&ids)?;
+        follow.retain(|(id, _)| !reminded.contains(id));
+    }
+    if !follow.is_empty() {
+        changed.extend(
+            storage
+                .set_follow_ups(&follow)?
+                .into_iter()
+                .map(|item| item.id),
+        );
     }
     let mut fresh = Vec::new();
     if !missing.is_empty() {
@@ -442,6 +467,8 @@ fn new_message(item: RemoteItem) -> NewMessage {
         has_attachments: item.has_attachments,
         preview: item.preview,
         focused: item.focused,
+        priority: item.priority,
+        follow_up: item.follow_up,
         size: item.size,
         links: ThreadLinks {
             message_id: item.message_id,

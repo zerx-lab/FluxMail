@@ -34,12 +34,14 @@ fn folder_name(raw: &str) -> Result<&str, Error> {
 }
 
 impl Engine {
-    /// Makes a folder called `name` under `parent` (top level when `None`).
+    /// Makes a folder called `name` under `parent` (top level when `None`),
+    /// with `role` when it is to be a special folder.
     pub(super) fn create_mailbox(
         &self,
         account: AccountId,
         parent: Option<MailboxId>,
         name: &str,
+        role: Option<MailboxRole>,
     ) -> Result<(), Error> {
         let name = folder_name(name)?;
         let mut storage = self.shared.lock()?;
@@ -71,13 +73,28 @@ impl Engine {
             return Err(Error::MailboxExists(path.join("/")));
         }
         let placement = driver::placement(&settings);
+        let role = role.filter(|role| *role != MailboxRole::Other);
+        if let Some(role) = role {
+            if placement != Placement::Local
+                && let Some(refusal) = driver::lacks(&settings, Capability::FolderRoles)
+            {
+                return Err(refusal);
+            }
+            if let Some(held) = storage
+                .mailboxes(Some(account))?
+                .into_iter()
+                .find(|stored| stored.mailbox.role == role)
+            {
+                return Err(Error::MailboxExists(held.mailbox.path.join("/")));
+            }
+        }
         let stored = if placement == Placement::Local {
-            storage.create_local_mailbox(account, path, MailboxRole::Other)?
+            storage.create_local_mailbox(account, path, role.unwrap_or(MailboxRole::Other))?
         } else {
             let record = MailboxRecord {
                 remote: ops::placeholder_remote(&path),
                 path: path.clone(),
-                role: MailboxRole::Other,
+                role: role.unwrap_or(MailboxRole::Other),
                 subscribed: true,
                 selectable: true,
                 parent_remote: if driver::parent_by_id(&settings) {
@@ -97,6 +114,7 @@ impl Engine {
                 mailbox: stored.mailbox.id,
                 parent,
                 name: name.to_owned(),
+                role,
             };
             if let Err(error) = op.enqueue(&mut storage, account, self.shared.clock.now()) {
                 // The server never hears of it: forget the folder.
@@ -354,7 +372,8 @@ impl Engine {
     ) -> Result<(), Error> {
         // The color goes in an annotation that joins its two parts with a
         // comma, and in a protocol line: neither may hold one of those.
-        let fit = |part: &str| !part.is_empty() && !part.contains(|c: char| c == ',' || c.is_control());
+        let fit =
+            |part: &str| !part.is_empty() && !part.contains(|c: char| c == ',' || c.is_control());
         if color.is_some_and(|color| !fit(&color.text) || !fit(&color.background)) {
             return Err(Error::InvalidMailboxColor);
         }

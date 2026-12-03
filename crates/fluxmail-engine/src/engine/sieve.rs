@@ -1,10 +1,11 @@
-//! Server-side filters: ManageSieve scripts.
+//! Server-side filters: ManageSieve scripts, and a JMAP account's scripts
+//! (RFC 9661) through the same commands.
 
-use fluxmail_proto::{AccountId, Event, SieveScript};
+use fluxmail_proto::{AccountId, Event, ServerSettings, SieveScript};
 
 use super::Engine;
 use super::rules::sieve_events;
-use crate::driver::credentials;
+use crate::driver::{self, credentials};
 use crate::{Error, Login, RemoteError, RemoteErrorKind, SieveSession};
 
 /// What a change to the account's scripts did on the server.
@@ -144,7 +145,8 @@ impl Engine {
     }
 
     /// Runs `operation` on a session signed in to the account's ManageSieve
-    /// server, off the storage lock.
+    /// server, off the storage lock. The session the account's last
+    /// operation left (see [`Pool`]) is reused when it still answers.
     pub(super) fn with_sieve<T>(
         &self,
         account: AccountId,
@@ -157,18 +159,45 @@ impl Engine {
             .ok_or(Error::AccountNotFound(account))?
             .settings
             .ok_or(Error::AccountNotConfigured(account))?;
+        // A JMAP server keeps its scripts behind the account's own
+        // connection (RFC 9661); it has no ManageSieve endpoint to keep a
+        // session to.
+        if let ServerSettings::Jmap(jmap) = &settings {
+            let mut session = driver::jmap::open(&self.shared, account, jmap, None)?.sieve()?;
+            let result = operation(&mut *session);
+            session.logout();
+            return Ok(result?);
+        }
         let server = settings.sieve().ok_or_else(no_sieve)?;
         let username = settings.username().ok_or_else(no_sieve)?;
-        let secret = credentials::resolve(&self.shared, account, &settings.auth(), None)?;
-        let mut session = self.shared.sieve.connect(
-            server,
-            &Login {
-                username,
-                credential: secret.credential(),
-            },
-        )?;
+        let pool = &self.shared.sieve_sessions;
+        let mut session = match pool.probed(account, server, username, self.shared.clock.now()) {
+            Some(session) => session,
+            None => {
+                let secret = credentials::resolve(&self.shared, account, &settings.auth(), None)?;
+                self.shared.sieve.connect(
+                    server,
+                    &Login {
+                        username,
+                        credential: secret.credential(),
+                    },
+                )?
+            }
+        };
         let result = operation(&mut *session);
-        session.logout();
+        // A session that failed may be out of step with the server; one of a
+        // server without `NOOP` cannot be probed.
+        if result.is_ok() && session.capabilities().version.is_some() {
+            pool.keep(
+                account,
+                server.clone(),
+                username.to_owned(),
+                session,
+                self.shared.clock.now(),
+            );
+        } else {
+            session.logout();
+        }
         Ok(result?)
     }
 }
@@ -224,6 +253,9 @@ fn no_sieve() -> Error {
     )
     .into()
 }
+
+mod pool;
+pub(crate) use pool::Pool;
 
 #[cfg(test)]
 pub(super) mod fake;

@@ -1,21 +1,23 @@
 //! OpenPGP key discovery for an address: the address's Web Key Directory
-//! (draft-koch-openpgp-webkey-service), then the keys.openpgp.org keyserver.
+//! (draft-koch-openpgp-webkey-service), then the keyservers the person
+//! configured, in order (keys.openpgp.org's Verifying Keyserver until they
+//! set a list).
 //!
 //! The answers come from strangers. [`Crypto::discovered_keys`] keeps only
 //! the keys that name the address and can encrypt; nothing is stored until
 //! the person imports a key, and an imported key is not verified.
 
-use fluxmail_proto::{CryptoScheme, EmailAddress, KeyOrigin};
+use fluxmail_proto::{CryptoScheme, EmailAddress, KeyOrigin, Keyserver, KeyserverProtocol};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use sha1::{Digest, Sha1};
 
-use super::Engine;
 use crate::shared::Shared;
 use crate::{CryptoError, Error, KeyMaterial, RemoteErrorKind};
 
-/// The keyserver's lookup by address (Verifying Keyserver, `vks/v1`): it
-/// serves only keys whose owner confirmed the address.
-const KEYSERVER: &str = "https://keys.openpgp.org/vks/v1/by-email/";
+/// The keyserver the engine asks until the person sets a list: a Verifying
+/// Keyserver (`vks/v1`), which serves only keys whose owner confirmed the
+/// address.
+const DEFAULT_KEYSERVER: &str = "https://keys.openpgp.org";
 /// A key with many certifications is tens of kilobytes; a larger answer is
 /// not a key.
 const MAX_ANSWER: usize = 1024 * 1024;
@@ -36,15 +38,26 @@ pub(super) struct Found {
     pub(super) key: KeyMaterial,
 }
 
+/// The keyservers to ask and publish to: the person's list, else the default.
+pub(super) fn keyservers(shared: &Shared) -> Result<Vec<Keyserver>, Error> {
+    Ok(shared.lock()?.keyservers()?.unwrap_or_else(|| {
+        vec![Keyserver {
+            url: DEFAULT_KEYSERVER.to_owned(),
+            protocol: KeyserverProtocol::Vks,
+        }]
+    }))
+}
+
 /// The keys of the first source that has any for `address`: the domain's
 /// directory (the advanced method, at `openpgpkey.<domain>`, then the direct
-/// one at the domain itself), then the keyserver. A source that has no
-/// qualifying key is skipped; `Err` only when no source could be reached at
-/// all.
+/// one at the domain itself), then each keyserver in order. A source that has
+/// no qualifying key is skipped; `Err` only when no source could be reached
+/// at all.
 pub(super) fn lookup(shared: &Shared, address: &EmailAddress) -> Result<Vec<Found>, Error> {
+    let servers = keyservers(shared)?;
     let mut answered = false;
     let mut unreachable = None;
-    for (origin, url) in sources(address.as_str()) {
+    for (origin, url) in sources(address.as_str(), &servers) {
         let body = match shared.certificates.get(&url) {
             Ok(body) => body,
             Err(error) => {
@@ -81,7 +94,7 @@ pub(super) fn lookup(shared: &Shared, address: &EmailAddress) -> Result<Vec<Foun
 /// (imported or generated) stays as it is; a key learned by itself is
 /// refreshed and keeps its origin.
 pub(super) fn import(
-    engine: &Engine,
+    shared: &Shared,
     address: &EmailAddress,
     fingerprint: &str,
 ) -> Result<(), Error> {
@@ -89,7 +102,7 @@ pub(super) fn import(
         .split_whitespace()
         .collect::<String>()
         .to_ascii_uppercase();
-    let found = lookup(&engine.shared, address)?
+    let found = lookup(shared, address)?
         .into_iter()
         .find(|found| found.key.fingerprint == wanted)
         .ok_or_else(|| {
@@ -98,20 +111,25 @@ pub(super) fn import(
                 address = address.as_str()
             ))
         })?;
-    let held = engine
-        .shared
+    store(shared, found)
+}
+
+/// Stores a key a lookup found, unverified, with the origin of its source;
+/// see [`import`] for what stays as it is.
+pub(super) fn store(shared: &Shared, found: Found) -> Result<(), Error> {
+    let held = shared
         .lock()?
-        .key_by_fingerprint(CryptoScheme::OpenPgp, &wanted)?;
+        .key_by_fingerprint(CryptoScheme::OpenPgp, &found.key.fingerprint)?;
     let origin = match held {
         Some(held) if !held.info.origin.is_discovered() => return Ok(()),
         Some(held) => held.info.origin,
         None => found.origin,
     };
-    engine.keep_keys(vec![found.key], None, origin)
+    super::keep_all(shared, vec![found.key], None, origin)
 }
 
 /// Where to look for `address`, in order.
-fn sources(address: &str) -> Vec<(KeyOrigin, String)> {
+fn sources(address: &str, servers: &[Keyserver]) -> Vec<(KeyOrigin, String)> {
     let mut sources = Vec::new();
     if let Some((local, domain)) = address.rsplit_once('@')
         && is_plain_domain(domain)
@@ -130,16 +148,23 @@ fn sources(address: &str) -> Vec<(KeyOrigin, String)> {
             format!("https://{domain}/.well-known/openpgpkey/hu/{hash}?l={written}"),
         ));
     }
-    sources.push((
-        KeyOrigin::Keyserver,
-        format!("{KEYSERVER}{}", utf8_percent_encode(address, COMPONENT)),
-    ));
+    let encoded = utf8_percent_encode(address, COMPONENT);
+    for server in servers {
+        let base = &server.url;
+        let url = match server.protocol {
+            KeyserverProtocol::Vks => format!("{base}/vks/v1/by-email/{encoded}"),
+            KeyserverProtocol::Hkp => {
+                format!("{base}/pks/lookup?op=get&options=mr&search={encoded}")
+            }
+        };
+        sources.push((KeyOrigin::Keyserver, url));
+    }
     sources
 }
 
 /// An ASCII host name, safe to put in a URL: letters, digits, hyphens and
 /// dots. A domain in Unicode would need IDNA; its directory is not asked.
-fn is_plain_domain(domain: &str) -> bool {
+pub(super) fn is_plain_domain(domain: &str) -> bool {
     !domain.is_empty()
         && domain
             .bytes()
@@ -176,6 +201,20 @@ fn zbase32(data: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    fn keyserver(url: &str, protocol: KeyserverProtocol) -> Keyserver {
+        Keyserver {
+            url: url.to_owned(),
+            protocol,
+        }
+    }
+
+    fn default_sources(address: &str) -> Vec<(KeyOrigin, String)> {
+        sources(
+            address,
+            &[keyserver(DEFAULT_KEYSERVER, KeyserverProtocol::Vks)],
+        )
+    }
+
     #[test]
     fn zbase32_matches_the_published_vectors() {
         assert_eq!(zbase32(&[]), "");
@@ -190,7 +229,7 @@ mod tests {
     #[test]
     fn the_hash_of_a_local_part_is_the_one_the_draft_gives() {
         // draft-koch-openpgp-webkey-service, section 3.1.
-        let urls = sources("Joe.Doe@example.org");
+        let urls = default_sources("Joe.Doe@example.org");
         assert_eq!(
             urls,
             [
@@ -212,7 +251,7 @@ mod tests {
 
     #[test]
     fn a_local_part_is_escaped_in_the_query() {
-        let urls = sources("a+b&c@example.org");
+        let urls = default_sources("a+b&c@example.org");
         assert!(
             urls.first()
                 .is_some_and(|(_, url)| url.ends_with("?l=a%2Bb%26c"))
@@ -221,11 +260,41 @@ mod tests {
 
     #[test]
     fn a_domain_outside_ascii_is_left_to_the_keyserver() {
-        let urls = sources("anna@bücher.example");
+        let urls = default_sources("anna@bücher.example");
         assert_eq!(urls.len(), 1);
         assert_eq!(
             urls.first().map(|(origin, _)| *origin),
             Some(KeyOrigin::Keyserver)
         );
+    }
+
+    #[test]
+    fn keyservers_are_asked_in_the_order_of_the_list_with_their_own_protocol() {
+        let urls = sources(
+            "joe.doe@example.org",
+            &[
+                keyserver("https://pgp.example.net", KeyserverProtocol::Hkp),
+                keyserver("https://keys.example.org", KeyserverProtocol::Vks),
+            ],
+        );
+        let keyservers: Vec<&str> = urls
+            .iter()
+            .filter(|(origin, _)| *origin == KeyOrigin::Keyserver)
+            .map(|(_, url)| url.as_str())
+            .collect();
+        assert_eq!(
+            keyservers,
+            [
+                "https://pgp.example.net/pks/lookup?op=get&options=mr&search=joe.doe%40example.org",
+                "https://keys.example.org/vks/v1/by-email/joe.doe%40example.org",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_list_leaves_only_the_web_key_directory() {
+        let urls = sources("joe.doe@example.org", &[]);
+        assert!(urls.iter().all(|(origin, _)| *origin == KeyOrigin::Wkd));
+        assert_eq!(urls.len(), 2);
     }
 }

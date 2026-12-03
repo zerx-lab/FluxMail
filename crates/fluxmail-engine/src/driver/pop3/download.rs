@@ -7,8 +7,8 @@ use sha2::{Digest, Sha256};
 
 use super::super::{Between, Reply, Request, Scope};
 use super::{Transaction, is_refusal, protocol, unsupported};
-use crate::driver::unread;
-use crate::engine::junk;
+use crate::driver::{text_of, unread};
+use crate::engine::{junk, notify};
 use crate::ops;
 use crate::parse::{self, Listing};
 use crate::shared::{Ctx, Locked};
@@ -224,7 +224,9 @@ impl Transaction<'_> {
             let mut storage = ctx.lock()?;
             let news = junk::screen(ctx.shared, &mut storage, ctx.account, news);
             ctx.signals.note_arrivals(&news);
-            storage.publish_new_mail(ctx.account, news);
+            if notify::announces_id(&*storage, inbox)? {
+                storage.publish_new_mail(ctx.account, news);
+            }
         }
         Ok(())
     }
@@ -324,13 +326,7 @@ impl Transaction<'_> {
 
 pub(super) fn message_text(raw: &[u8]) -> MessageText {
     // The parser's id is carried by its response, not used to read MIME.
-    let body = parse::body(MessageId::new(0), raw);
-    let text = body.text.unwrap_or_default();
-    MessageText {
-        preview: parse::preview(&text),
-        text,
-        has_attachments: parse::has_files(&body.attachments),
-    }
+    text_of(&parse::body(MessageId::new(0), raw))
 }
 
 fn announce_mailboxes(storage: &Locked<'_>, ctx: &Ctx<'_>) -> Result<(), Error> {

@@ -1,15 +1,16 @@
-//! Access control lists of an IMAP account's mailboxes (RFC 4314): who else
-//! may read, write or administer a shared mailbox.
+//! Sharing mailboxes: access control lists (RFC 4314) on an IMAP account's
+//! mailboxes, and the same through a JMAP server's principals (RFC 9670),
+//! who else may read, write or administer a shared mailbox.
 //!
 //! These go to the server at once and are never queued: a list is somebody
 //! else's access to the mail, so the person must see the server's answer.
 
-use fluxmail_proto::{AccountId, AclEntry, AclRights, MailboxId};
+use fluxmail_proto::{AccountId, AclEntry, AclRights, JmapAccount, MailboxId, SharingPrincipal};
 
 use super::Engine;
+use crate::Error;
 use crate::driver::{self, Capability, Request};
 use crate::ops;
-use crate::Error;
 
 /// The longest identifier accepted, counted in Unicode scalar values.
 const MAX_IDENTIFIER_CHARS: usize = 255;
@@ -70,6 +71,39 @@ impl Engine {
             return Err(Error::MailboxBusy(mailbox));
         }
         Ok(stored.remote)
+    }
+
+    /// Refuses, without asking the server, what `account`'s protocol can
+    /// never do (see [`driver::lacks`]).
+    fn require(&self, account: AccountId, capability: Capability) -> Result<(), Error> {
+        let settings = self
+            .shared
+            .lock()?
+            .account(account)?
+            .ok_or(Error::AccountNotFound(account))?
+            .settings
+            .ok_or(Error::AccountNotConfigured(account))?;
+        match driver::lacks(&settings, capability) {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
+        }
+    }
+
+    /// The mail accounts of the JMAP server `account` is signed in to.
+    pub(super) fn jmap_accounts(&self, account: AccountId) -> Result<Vec<JmapAccount>, Error> {
+        self.require(account, Capability::SessionAccounts)?;
+        self.shared
+            .ask(account, Request::SessionAccounts)?
+            .session_accounts()
+    }
+
+    /// The principals a mailbox of `account` can be shared with.
+    pub(super) fn sharing_principals(
+        &self,
+        account: AccountId,
+    ) -> Result<Vec<SharingPrincipal>, Error> {
+        self.require(account, Capability::Acl)?;
+        self.shared.ask(account, Request::Principals)?.principals()
     }
 
     /// The access list of `mailbox`, as its server has it.

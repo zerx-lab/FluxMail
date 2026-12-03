@@ -1,18 +1,21 @@
 mod discovery;
+mod publish;
 
-use super::{CryptoError, KeyLookup, KeyMaterial, KeyQuery, Lookup, Protect, Unprotected, render_outgoing};
+use super::{
+    CryptoError, KeyLookup, KeyMaterial, KeyQuery, Lookup, Protect, ProtectFile, Unprotected,
+    render_outgoing,
+};
 use crate::compose::Outgoing;
 use crate::testing::{Fixture, manual_sync, person};
 use crate::{
-    AutocryptHeader, AutocryptSetupKey, Authority, Crypto, DirectoryRecord, Engine, Error, Fetch,
-    Generate,
-    NewMessage, Revocation, SecretExport, SecretSlot, Secrets, Storage,
+    Authority, AutocryptHeader, AutocryptSetupKey, Crypto, DirectoryRecord, Engine, Error, Fetch,
+    Generate, NewKey, NewMessage, Revocation, Revoke, SecretExport, SecretSlot, Secrets, Storage,
 };
 use fluxmail_proto::{
     AccountId, AutocryptPreference, Bytes, Command, CryptoScheme, Directory, DirectoryEntry,
     DirectoryId, DirectoryLogin, Event, KeyGeneration, KeyId, KeyImport, KeyInfo, KeyOrigin,
-    KeyVerification, MailboxRole, MessageId, MessageSecurity, NewDirectory, Protection, Query,
-    Response, SecretKeyFormat, Security, SmimeTrust, TrustedCertificate,
+    KeyRevocationReason, KeyVerification, MailboxRole, MessageId, MessageSecurity, NewDirectory,
+    Protection, Query, Response, SecretKeyFormat, Security, SmimeTrust, TrustedCertificate,
 };
 
 const PRIVATE: &str = "test private key";
@@ -34,9 +37,17 @@ fn key(address: &str, scheme: CryptoScheme, secret: bool) -> KeyMaterial {
         names: Vec::new(),
         created: 1,
         expires: None,
+        revoked: false,
         public: address.as_bytes().to_vec(),
         secret: secret.then(|| PRIVATE.to_owned()),
     }
+}
+
+/// The address a fake public key was made for, without what the fake
+/// lifecycle operations append.
+fn base_address(public: &[u8]) -> String {
+    let text = String::from_utf8_lossy(public);
+    text.split('+').next().unwrap_or_default().to_owned()
 }
 
 /// The fingerprint of the key pair made for `address`, which the certificate
@@ -142,6 +153,9 @@ impl Crypto for CryptoBox {
         {
             return Ok(sealed);
         }
+        if let Some(sealed) = publish::seal(request) {
+            return Ok(sealed);
+        }
         assert!(matches!(
             request.scheme,
             CryptoScheme::OpenPgp | CryptoScheme::Smime
@@ -162,6 +176,12 @@ impl Crypto for CryptoBox {
         Ok(format!("Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=crypto\r\n\r\n{body}\r\n").into_bytes())
     }
 
+    fn protect_file(&self, request: &ProtectFile<'_>) -> Result<Vec<u8>, CryptoError> {
+        let mut sealed = b"sealed:".to_vec();
+        sealed.extend_from_slice(request.data);
+        Ok(sealed)
+    }
+
     #[expect(
         clippy::panic_in_result_fn,
         reason = "Scripted crypto adapter asserts which message and sender the engine passes for decryption"
@@ -175,6 +195,9 @@ impl Crypto for CryptoBox {
         if self.loopback
             && let Some(opened) = header_protection::open(raw)
         {
+            return Ok(Some(opened));
+        }
+        if let Some(opened) = publish::open(raw) {
             return Ok(Some(opened));
         }
         assert!(raw.ends_with(SEALED));
@@ -257,6 +280,46 @@ impl Crypto for CryptoBox {
                 ))),
             })
             .collect()
+    }
+
+    /// The key, revoked: its public part and its secret part get a
+    /// `+revoked` suffix.
+    fn revoke(
+        &self,
+        public: &[u8],
+        secret: &str,
+        _: &Revoke<'_>,
+    ) -> Result<KeyMaterial, CryptoError> {
+        let mut made = key(&base_address(public), CryptoScheme::OpenPgp, true);
+        made.public = [public, b"+revoked"].concat();
+        made.secret = Some(format!("{secret}+revoked"));
+        made.revoked = true;
+        Ok(made)
+    }
+
+    /// The key with an expiry of `days` days after the epoch (the crypto
+    /// has no clock here), its parts suffixed `+expiry`.
+    fn set_expiry(
+        &self,
+        public: &[u8],
+        secret: &str,
+        days: Option<u32>,
+    ) -> Result<KeyMaterial, CryptoError> {
+        let mut made = key(&base_address(public), CryptoScheme::OpenPgp, true);
+        made.public = [public, b"+expiry"].concat();
+        made.secret = Some(format!("{secret}+expiry"));
+        made.expires = days.map(|days| i64::from(days) * 86_400);
+        Ok(made)
+    }
+
+    /// The stored secret part with what the public key's signatures say
+    /// appended, so that the test sees it carried over under the protection.
+    fn update_secret(&self, secret: &str, public: &[u8]) -> Result<String, CryptoError> {
+        Ok(format!("{secret}|{}", String::from_utf8_lossy(public)))
+    }
+
+    fn revocation_certificate(&self, public: &[u8]) -> Result<String, CryptoError> {
+        Ok(format!("revocation of {}", String::from_utf8_lossy(public)))
     }
 
     /// A certificate whose bytes say `revoked` is revoked; one that says
@@ -572,6 +635,359 @@ fn a_key_generated_with_a_passphrase_is_sealed_and_works_only_while_unlocked() {
     assert!(engine.shared.unlocked.lock().unwrap().is_empty());
 }
 
+fn keys_changed(events: &async_channel::Receiver<Event>) -> Vec<KeyInfo> {
+    let mut last = None;
+    while let Ok(event) = events.try_recv() {
+        if let Event::KeysChanged(keys) = event {
+            last = Some(keys);
+        }
+    }
+    last.expect("the engine announced the keys")
+}
+
+fn secret_of(fx: &Fixture, id: KeyId) -> Option<String> {
+    fx.secrets.get(SecretSlot::PrivateKey(id)).unwrap()
+}
+
+fn revoke_command(id: KeyId) -> Command {
+    Command::RevokeKey {
+        id,
+        reason: KeyRevocationReason::Superseded,
+        description: "a newer key".to_owned(),
+    }
+}
+
+#[test]
+fn a_revoked_key_is_kept_revoked_and_neither_signs_nor_receives() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let engine = engine(&fx);
+    let key = generate_with(&engine, account, KeyGeneration::default());
+    assert!(!key.revoked);
+    let sign = || {
+        render_outgoing(
+            &engine.shared,
+            account,
+            &plain_outgoing(),
+            Some(SIGN_ONLY),
+            false,
+        )
+    };
+    assert!(sign().is_ok());
+    // A key that is not revoked has no revocation certificate.
+    let error = engine
+        .query(Query::RevocationCertificate { id: key.id })
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Crypto(CryptoError::Unusable(_))),
+        "{error:?}"
+    );
+
+    let events = engine.subscribe();
+    engine.execute(revoke_command(key.id)).unwrap();
+    let announced = keys_changed(&events);
+    assert!(
+        announced
+            .iter()
+            .any(|info| info.id == key.id && info.revoked)
+    );
+    let revoked = keys_of(&engine).pop().unwrap();
+    assert!(revoked.revoked);
+    assert_eq!(revoked.account, Some(account));
+    assert_eq!(revoked.origin, KeyOrigin::Generated);
+    // The secret part follows the public one.
+    assert_eq!(
+        secret_of(&fx, key.id).as_deref(),
+        Some("test private key+revoked")
+    );
+    // The key no longer signs.
+    let error = sign().unwrap_err();
+    assert!(
+        matches!(error, Error::Crypto(CryptoError::Unusable(_))),
+        "{error:?}"
+    );
+    // Nor can it be revoked again, nor dated.
+    let error = engine.execute(revoke_command(key.id)).unwrap_err();
+    assert!(
+        matches!(error, Error::Crypto(CryptoError::Unusable(_))),
+        "{error:?}"
+    );
+    let error = engine
+        .execute(Command::SetKeyExpiry {
+            id: key.id,
+            expires_in_days: Some(30),
+        })
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::Crypto(CryptoError::Unusable(_))),
+        "{error:?}"
+    );
+    // Its certificate is the crypto library's, for the stored public key.
+    let Response::RevocationCertificate(certificate) = engine
+        .query(Query::RevocationCertificate { id: key.id })
+        .unwrap()
+    else {
+        panic!("wrong response")
+    };
+    assert_eq!(certificate, "revocation of ada@example.com+revoked");
+}
+
+#[test]
+fn mail_is_not_encrypted_to_a_revoked_openpgp_key() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let engine = engine(&fx);
+    generate_with(&engine, account, KeyGeneration::default());
+    let mut storage = fx.storage.clone();
+    for (address, revoked) in [
+        ("revoked-bob@example.com", true),
+        ("bob@example.com", false),
+    ] {
+        storage
+            .put_key(NewKey {
+                scheme: CryptoScheme::OpenPgp,
+                fingerprint: address.to_ascii_uppercase(),
+                addresses: vec![address.to_owned()],
+                names: Vec::new(),
+                secret: false,
+                account: None,
+                created: 1,
+                expires: None,
+                origin: KeyOrigin::Imported,
+                protected: false,
+                pending: false,
+                revoked,
+                public: address.as_bytes().to_vec(),
+            })
+            .unwrap();
+    }
+    let encrypt = Protection {
+        scheme: CryptoScheme::OpenPgp,
+        sign: false,
+        encrypt: true,
+        inline: false,
+    };
+    let render = |address: &str| {
+        let outgoing = Outgoing {
+            to: vec![person(None, address)],
+            ..plain_outgoing()
+        };
+        render_outgoing(&engine.shared, account, &outgoing, Some(encrypt), false)
+    };
+    let error = render("revoked-bob@example.com").unwrap_err();
+    assert!(
+        matches!(&error, Error::Crypto(CryptoError::Unusable(why))
+            if why.contains("revoked-bob@example.com") && why.contains("revoked")),
+        "{error:?}"
+    );
+    render("bob@example.com").unwrap();
+}
+
+#[test]
+fn revoking_a_protected_key_needs_it_unlocked_and_keeps_it_protected() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let engine = engine(&fx);
+    let key = generate_with(&engine, account, passphrase("pw"));
+    let error = engine.execute(revoke_command(key.id)).unwrap_err();
+    assert!(
+        matches!(error, Error::Crypto(CryptoError::PassphraseRequired)),
+        "{error:?}"
+    );
+    assert!(!keys_of(&engine)[0].revoked);
+
+    engine
+        .execute(Command::UnlockKey {
+            id: key.id,
+            passphrase: "pw".into(),
+        })
+        .unwrap();
+    engine.execute(revoke_command(key.id)).unwrap();
+    let revoked = keys_of(&engine).pop().unwrap();
+    assert!(revoked.revoked && revoked.protected);
+    // The store keeps the sealed secret part, brought up to date by the
+    // crypto library without the passphrase.
+    assert_eq!(
+        secret_of(&fx, key.id).as_deref(),
+        Some("sealed:pw:test private key|ada@example.com+revoked")
+    );
+    // The key stays unlocked, with the revoked secret part.
+    assert_eq!(
+        engine
+            .shared
+            .unlocked
+            .lock()
+            .unwrap()
+            .get(&key.id)
+            .map(String::as_str),
+        Some("test private key+revoked")
+    );
+}
+
+#[test]
+fn a_key_is_dated_again_and_only_a_key_of_ones_own() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let engine = engine(&fx);
+    let key = generate_with(&engine, account, KeyGeneration::default());
+    assert_eq!(key.expires, None);
+    let events = engine.subscribe();
+    engine
+        .execute(Command::SetKeyExpiry {
+            id: key.id,
+            expires_in_days: Some(30),
+        })
+        .unwrap();
+    assert_eq!(keys_changed(&events)[0].expires, Some(30 * 86_400));
+    assert_eq!(keys_of(&engine)[0].expires, Some(30 * 86_400));
+    assert_eq!(
+        secret_of(&fx, key.id).as_deref(),
+        Some("test private key+expiry")
+    );
+    // Never expiring again.
+    engine
+        .execute(Command::SetKeyExpiry {
+            id: key.id,
+            expires_in_days: None,
+        })
+        .unwrap();
+    assert_eq!(keys_of(&engine)[0].expires, None);
+
+    // A correspondent's key has no secret part to date it with.
+    engine
+        .execute(Command::ImportKey(KeyImport {
+            account: None,
+            data: Bytes(b"bob@example.com".to_vec()),
+            passphrase: None,
+        }))
+        .unwrap();
+    let bob = keys_of(&engine).pop().unwrap();
+    for error in [
+        engine
+            .execute(Command::SetKeyExpiry {
+                id: bob.id,
+                expires_in_days: Some(1),
+            })
+            .unwrap_err(),
+        engine.execute(revoke_command(bob.id)).unwrap_err(),
+    ] {
+        assert!(
+            matches!(error, Error::Crypto(CryptoError::Unusable(_))),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn changing_a_passphrase_seals_the_key_anew_and_the_old_one_stops_working() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let engine = engine(&fx);
+    let key = generate_with(&engine, account, KeyGeneration::default());
+    let change = |current: Option<&str>, new: Option<&str>| {
+        engine.execute(Command::ChangeKeyPassphrase {
+            id: key.id,
+            current: current.map(Into::into),
+            new: new.map(Into::into),
+        })
+    };
+    let unlock = |passphrase: &str| {
+        engine.execute(Command::UnlockKey {
+            id: key.id,
+            passphrase: passphrase.into(),
+        })
+    };
+    let sign = || {
+        render_outgoing(
+            &engine.shared,
+            account,
+            &plain_outgoing(),
+            Some(SIGN_ONLY),
+            false,
+        )
+    };
+    let wrong = |error: Error| matches!(error, Error::Crypto(CryptoError::WrongPassphrase));
+    assert!(sign().is_ok());
+
+    // An unprotected key is protected without a current passphrase.
+    let events = engine.subscribe();
+    change(None, Some("one")).unwrap();
+    assert!(
+        keys_changed(&events)
+            .iter()
+            .any(|info| info.id == key.id && info.protected)
+    );
+    assert_eq!(
+        secret_of(&fx, key.id).as_deref(),
+        Some("sealed:one:test private key")
+    );
+    assert!(sign().is_err());
+    unlock("one").unwrap();
+    assert!(sign().is_ok());
+
+    // The change needs the current passphrase, and an empty one is refused.
+    assert!(matches!(
+        change(None, Some("two")).unwrap_err(),
+        Error::Crypto(CryptoError::PassphraseRequired)
+    ));
+    assert!(wrong(change(Some("other"), Some("two")).unwrap_err()));
+    assert!(matches!(
+        change(Some("one"), Some("")).unwrap_err(),
+        Error::Crypto(CryptoError::Malformed(_))
+    ));
+    assert_eq!(
+        secret_of(&fx, key.id).as_deref(),
+        Some("sealed:one:test private key")
+    );
+
+    change(Some("one"), Some("two")).unwrap();
+    assert_eq!(
+        secret_of(&fx, key.id).as_deref(),
+        Some("sealed:two:test private key")
+    );
+    // The change locks the key; the old passphrase no longer opens it.
+    assert!(sign().is_err());
+    assert!(wrong(unlock("one").unwrap_err()));
+    unlock("two").unwrap();
+    assert!(sign().is_ok());
+
+    // Taking the protection off leaves the key as it was.
+    change(Some("two"), None).unwrap();
+    let plain = keys_of(&engine).pop().unwrap();
+    assert!(!plain.protected);
+    assert_eq!(secret_of(&fx, key.id).as_deref(), Some(PRIVATE));
+    assert!(sign().is_ok());
+    // An unprotected key stays unprotected without a new passphrase.
+    change(None, None).unwrap();
+    assert_eq!(secret_of(&fx, key.id).as_deref(), Some(PRIVATE));
+}
+
+#[test]
+fn removing_an_account_forgets_the_unlocked_keys_it_owned() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let engine = engine(&fx);
+    let key = generate_with(&engine, account, passphrase("pw"));
+    engine
+        .execute(Command::UnlockKey {
+            id: key.id,
+            passphrase: "pw".into(),
+        })
+        .unwrap();
+    assert_eq!(engine.shared.unlocked.lock().unwrap().len(), 1);
+
+    engine
+        .execute(Command::RemoveAccount { id: account })
+        .unwrap();
+    assert!(engine.shared.unlocked.lock().unwrap().is_empty());
+    assert!(
+        fx.secrets
+            .get(SecretSlot::PrivateKey(key.id))
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[test]
 fn a_locked_client_certificate_signs_in_only_once_unlocked() {
     use fluxmail_proto::{Auth, Failure, FailureKind, ImapSettings, ServerSettings};
@@ -597,6 +1013,7 @@ fn a_locked_client_certificate_signs_in_only_once_unlocked() {
             public: certificate,
             protected: true,
             pending: false,
+            revoked: false,
         })
         .unwrap()
         .info
@@ -931,6 +1348,8 @@ fn new_directory(host: &str, login: Option<DirectoryLogin>) -> NewDirectory {
         security: Security::Tls,
         base_dn: "dc=example,dc=com".to_owned(),
         login,
+        client_certificate: None,
+        search: fluxmail_proto::DirectorySearch::default(),
     }
 }
 
@@ -1129,7 +1548,10 @@ fn a_directory_is_kept_with_its_bind_password_in_the_secret_store_only() {
         )))
         .unwrap();
     engine
-        .execute(Command::AddDirectory(new_directory("open.example.com", None)))
+        .execute(Command::AddDirectory(new_directory(
+            "open.example.com",
+            None,
+        )))
         .unwrap();
     let directories = directories_of(&engine);
     assert_eq!(directories.len(), 2);
@@ -1213,10 +1635,16 @@ fn a_directory_search_lists_people_from_every_directory_that_answers() {
     }
     fx.directory.put(
         "one.example.com",
-        record("Ada Lovelace", &["Ada@Example.com", "ada@work.example"], &[]),
+        record(
+            "Ada Lovelace",
+            &["Ada@Example.com", "ada@work.example"],
+            &[],
+        ),
     );
-    fx.directory
-        .put("one.example.com", record("Bob Byron", &["bob@example.com"], &[]));
+    fx.directory.put(
+        "one.example.com",
+        record("Bob Byron", &["bob@example.com"], &[]),
+    );
     fx.directory.put(
         "two.example.com",
         record("Ada L.", &["ada@example.com"], &[]),
@@ -1239,10 +1667,16 @@ fn a_directory_search_lists_people_from_every_directory_that_answers() {
     );
     // The bind password goes to the directory that has a login, no other.
     let searches = fx.directory.searches();
-    let one = searches.iter().find(|s| s.host == "one.example.com").unwrap();
+    let one = searches
+        .iter()
+        .find(|s| s.host == "one.example.com")
+        .unwrap();
     assert_eq!(one.password.as_deref(), Some("hunter2"));
     assert_eq!(one.query, "text:ada");
-    let two = searches.iter().find(|s| s.host == "two.example.com").unwrap();
+    let two = searches
+        .iter()
+        .find(|s| s.host == "two.example.com")
+        .unwrap();
     assert_eq!(two.password, None);
 
     // Nothing is asked for an empty query.
@@ -1253,10 +1687,222 @@ fn a_directory_search_lists_people_from_every_directory_that_answers() {
     // When none answers the person hears why.
     fx.directory.take_down("one.example.com");
     fx.directory.take_down("two.example.com");
+    assert!(matches!(search(&engine, "ada"), Err(Error::Remote { .. })));
+}
+
+#[test]
+fn a_directory_keeps_its_search_settings_and_hands_them_to_the_connector() {
+    use fluxmail_proto::DirectorySearch;
+
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    // Settings from before there were any read back as the defaults.
+    engine
+        .execute(Command::AddDirectory(new_directory(
+            "plain.example.com",
+            None,
+        )))
+        .unwrap();
+    assert_eq!(
+        directories_of(&engine)[0].search,
+        DirectorySearch::default()
+    );
+
+    engine
+        .execute(Command::AddDirectory(NewDirectory {
+            search: DirectorySearch {
+                result_limit: Some(200),
+                filter: Some("  (|(cn=*%s*)(proxyAddresses=smtp:%s))  ".to_owned()),
+                attributes: vec![
+                    " proxyAddresses ".to_owned(),
+                    "PROXYADDRESSES".to_owned(),
+                    "userCertificate;binary".to_owned(),
+                ],
+            },
+            ..new_directory("custom.example.com", None)
+        }))
+        .unwrap();
+    let custom = directories_of(&engine).remove(1);
+    assert_eq!(
+        custom.search,
+        DirectorySearch {
+            result_limit: Some(200),
+            filter: Some("(|(cn=*%s*)(proxyAddresses=smtp:%s))".to_owned()),
+            attributes: vec![
+                "proxyAddresses".to_owned(),
+                "userCertificate;binary".to_owned()
+            ],
+        }
+    );
+
+    found_in(&engine, "ada");
+    let searches = fx.directory.searches();
+    let asked = searches
+        .iter()
+        .find(|search| search.host == "custom.example.com")
+        .unwrap();
+    assert_eq!(asked.directory, custom);
+}
+
+#[test]
+fn search_settings_no_connector_could_act_on_are_refused() {
+    use fluxmail_proto::DirectorySearch;
+
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    let refused = |search: DirectorySearch| {
+        matches!(
+            engine.execute(Command::AddDirectory(NewDirectory {
+                search,
+                ..new_directory("a.example.com", None)
+            })),
+            Err(Error::InvalidDirectory(_))
+        )
+    };
+    let filter = |text: &str| DirectorySearch {
+        filter: Some(text.to_owned()),
+        ..DirectorySearch::default()
+    };
+    let attribute = |text: &str| DirectorySearch {
+        attributes: vec![text.to_owned()],
+        ..DirectorySearch::default()
+    };
+    for limit in [0, 10_001] {
+        assert!(refused(DirectorySearch {
+            result_limit: Some(limit),
+            ..DirectorySearch::default()
+        }));
+    }
+    assert!(refused(filter("(mail=ada)")));
+    assert!(refused(filter("mail=%s")));
+    assert!(refused(filter("(mail=%s")));
+    assert!(refused(filter("(mail=%s))")));
+    assert!(refused(filter("(mail=%s)(cn=%s)")));
+    assert!(refused(filter(&format!("(cn=%s{})", "a".repeat(600)))));
+    assert!(refused(filter("(cn=%s\n)")));
+    assert!(refused(attribute("*")));
+    assert!(refused(attribute("two words")));
+    assert!(refused(attribute("")));
+    assert!(refused(DirectorySearch {
+        attributes: (0..17).map(|n| format!("attr{n}")).collect(),
+        ..DirectorySearch::default()
+    }));
+    // A filter whose escapes hold parentheses is one group still.
+    engine
+        .execute(Command::AddDirectory(NewDirectory {
+            search: filter("(&(objectClass=person)(!(cn=\\28x\\29))(mail=%s))"),
+            ..new_directory("b.example.com", None)
+        }))
+        .unwrap();
+    assert!(directories_of(&engine)[0].search.filter.is_some());
+}
+
+/// A certificate with its private key in the key store, for a directory to
+/// authenticate with. `secret: false` is one whose private key is not held.
+fn client_certificate(fx: &Fixture, account: AccountId, secret: bool) -> KeyId {
+    let id = fx
+        .storage
+        .clone()
+        .put_key(NewKey {
+            scheme: CryptoScheme::Smime,
+            fingerprint: if secret { "HELD" } else { "OTHERS" }.into(),
+            addresses: vec!["ada@example.com".into()],
+            names: Vec::new(),
+            secret,
+            account: Some(account),
+            created: 1,
+            expires: None,
+            origin: KeyOrigin::Imported,
+            public: b"leaf certificate".to_vec(),
+            protected: false,
+            pending: false,
+            revoked: false,
+        })
+        .unwrap()
+        .info
+        .id;
+    if secret {
+        fx.secrets
+            .set(SecretSlot::PrivateKey(id), "client key")
+            .unwrap();
+    }
+    id
+}
+
+#[test]
+fn a_directory_authenticates_with_a_client_certificate_of_the_key_store() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let key = client_certificate(&fx, account, true);
+    let public_only = client_certificate(&fx, account, false);
+    let engine = engine(&fx);
+    let add = |new: NewDirectory| engine.execute(Command::AddDirectory(new));
+    let with_certificate = |host: &str| NewDirectory {
+        client_certificate: Some(key),
+        ..new_directory(host, None)
+    };
+    add(with_certificate("cert.example.com")).unwrap();
+    assert_eq!(directories_of(&engine)[0].client_certificate, Some(key));
+
+    found_in(&engine, "ada");
+    let searches = fx.directory.searches();
+    assert_eq!(
+        searches[0].certificates.as_deref(),
+        Some(b"leaf certificate".as_slice())
+    );
+    assert_eq!(searches[0].password, None);
+
+    // Not unencrypted, not together with a password, and only a key the
+    // store can sign with.
     assert!(matches!(
-        search(&engine, "ada"),
-        Err(Error::Remote { .. })
+        add(NewDirectory {
+            security: Security::Plain,
+            ..with_certificate("plain.example.com")
+        }),
+        Err(Error::InvalidDirectory(_))
     ));
+    assert!(matches!(
+        add(NewDirectory {
+            login: Some(DirectoryLogin {
+                dn: "cn=reader".into(),
+                password: "hunter2".into(),
+            }),
+            ..with_certificate("both.example.com")
+        }),
+        Err(Error::InvalidDirectory(_))
+    ));
+    assert!(matches!(
+        add(NewDirectory {
+            client_certificate: Some(KeyId::new(999)),
+            ..new_directory("missing.example.com", None)
+        }),
+        Err(Error::KeyNotFound(_))
+    ));
+    assert!(matches!(
+        add(NewDirectory {
+            client_certificate: Some(public_only),
+            ..new_directory("public.example.com", None)
+        }),
+        Err(Error::Auth(_))
+    ));
+    assert_eq!(directories_of(&engine).len(), 1);
+}
+
+#[test]
+fn a_client_certificate_directory_whose_key_is_gone_does_not_search_anonymously() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let key = client_certificate(&fx, account, true);
+    let engine = engine(&fx);
+    engine
+        .execute(Command::AddDirectory(NewDirectory {
+            client_certificate: Some(key),
+            ..new_directory("cert.example.com", None)
+        }))
+        .unwrap();
+    fx.secrets.delete(SecretSlot::PrivateKey(key)).unwrap();
+    assert!(matches!(search(&engine, "ada"), Err(Error::Remote { .. })));
+    assert!(fx.directory.searches().is_empty());
 }
 
 #[test]
@@ -1274,7 +1920,10 @@ fn a_certificate_found_in_a_directory_is_kept_for_encrypting_when_it_is_usable()
         Err(Error::InvalidDirectory(_))
     ));
     engine
-        .execute(Command::AddDirectory(new_directory("ldap.example.com", None)))
+        .execute(Command::AddDirectory(new_directory(
+            "ldap.example.com",
+            None,
+        )))
         .unwrap();
     assert!(matches!(
         find("not an address"),
@@ -1291,8 +1940,10 @@ fn a_certificate_found_in_a_directory_is_kept_for_encrypting_when_it_is_usable()
         "expired-dave@example.com",
         "unreachable-erin@example.com",
     ] {
-        fx.directory
-            .put("ldap.example.com", record("Someone", &[address], &[address]));
+        fx.directory.put(
+            "ldap.example.com",
+            record("Someone", &[address], &[address]),
+        );
     }
     // An entry that holds a certificate for somebody else.
     fx.directory.put(

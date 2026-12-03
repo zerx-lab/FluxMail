@@ -1051,6 +1051,7 @@ fn answered_and_forwarded_are_kept_here_and_keywords_reach_the_server() {
             },
             remote: false,
             limit: 10,
+            cursor: None,
         }))
         .unwrap();
     assert!(matches!(
@@ -1555,7 +1556,9 @@ fn new_mail(events: &[Event]) -> Vec<(AccountId, Vec<MessageId>)> {
     events
         .iter()
         .filter_map(|event| match event {
-            Event::NewMail { account, messages } => Some((*account, messages.clone())),
+            Event::NewMail {
+                account, messages, ..
+            } => Some((*account, messages.clone())),
             _ => None,
         })
         .collect()

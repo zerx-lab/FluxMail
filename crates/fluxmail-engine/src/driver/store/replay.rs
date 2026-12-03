@@ -196,6 +196,7 @@ impl Round<'_, '_, '_> {
                 mailbox,
                 parent,
                 name,
+                role,
             } => {
                 let Some(stored) = self.ctx.lock()?.mailbox(*mailbox)? else {
                     return Ok(ControlFlow::Continue(()));
@@ -204,7 +205,10 @@ impl Round<'_, '_, '_> {
                     return Ok(ControlFlow::Continue(()));
                 }
                 let parent = self.parent(*parent)?;
-                let remote = self.driver.session.create_folder(parent.as_deref(), name)?;
+                let remote = self
+                    .driver
+                    .session
+                    .create_folder(parent.as_deref(), name, *role)?;
                 let mut storage = self.ctx.lock()?;
                 storage.update_mailbox(
                     *mailbox,

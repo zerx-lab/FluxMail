@@ -8,23 +8,26 @@ use std::sync::{Arc, Mutex};
 
 use fluxmail_proto::{
     Account, AccountId, AccountProxy, CardDavSettings, CertificatePin, ContactId, ContactSource,
-    Correspondent, CryptoScheme, Directory,
-    DirectoryId, Identity, IdentityFields, IdentityId, KeyId, KeyInfo, KeyVerification, Mailbox,
-    MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount,
-    OutboxId, OutboxItem, OutboxState, PartId, Proxy, ProxyRoute, ReceiptPolicy, SearchCriteria,
-    SearchScope, ServerSettings, ThreadId, ThreadSummary, TrustedCertificate,
+    Correspondent, CryptoScheme, Directory, DirectoryId, Identity, IdentityFields, IdentityId,
+    KeyId, KeyInfo, KeyPublication, KeyVerification, Keyserver, Mailbox, MailboxId, MailboxRole,
+    MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount, OutboxId, OutboxItem,
+    OutboxState, PartId, Proxy, ProxyRoute, ReceiptPolicy, RemoteContentRule, SavedSearch,
+    SavedSearchId, Search, SearchCriteria, SearchScope, ServerSettings, ThreadId, ThreadSummary,
+    TrustedCertificate,
 };
 
 use super::locked;
+use crate::threading::{SUBJECT_WINDOW, SubjectKey, subject_key};
 use crate::{
     Authority, AutocryptPeer, BodyState, ContactState, DirectoryFields, DirtyMessage, DkimSetup,
     HeldKey, Inserted, InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess,
-    MailboxRecord, MailboxStatus, StoredAddressBook, StoredContact, contact_search_text,
-    MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText, NetworkOptions,
-    NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp,
-    Relocated, Relocation, Storage, StorageError, StoredMailbox, StoredNetwork, StoredSmimeTrust,
-    ThreadLinks, TokenCounts, Uid,
+    MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef,
+    MessageText, NetworkOptions, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind,
+    OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Storage, StorageError,
+    StoredAddressBook, StoredContact, StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks,
+    TokenCounts, Uid, contact_search_text,
 };
+use fluxmail_proto::{ReplyReminder, RetentionPolicy, Template, TemplateDraft, TemplateId};
 
 #[derive(Clone, Default)]
 pub(crate) struct MemoryStorage(Arc<Mutex<StorageData>>);
@@ -54,6 +57,7 @@ struct StorageData {
     junk: HashMap<AccountId, JunkRow>,
     local_rules: HashMap<AccountId, LocalRules>,
     vacation_replies: HashMap<(AccountId, String), i64>,
+    duplicate_ids: HashMap<(AccountId, String), i64>,
     receipt_policies: HashMap<AccountId, ReceiptPolicy>,
     invitations: HashMap<(AccountId, String, String), InvitationRecord>,
     last_account: i64,
@@ -67,6 +71,18 @@ struct StorageData {
     contacts: Vec<StoredContact>,
     address_books: Vec<StoredAddressBook>,
     card_dav: HashMap<AccountId, CardDavSettings>,
+    keyservers: Option<Vec<Keyserver>>,
+    publications: Vec<KeyPublication>,
+    remote_content: Vec<RemoteContentRule>,
+    templates: Vec<Template>,
+    last_template: i64,
+    reminders: Vec<ReplyReminder>,
+    retention: Vec<RetentionPolicy>,
+    saved_searches: Vec<SavedSearch>,
+    /// What the person decided about announcing each mailbox's new mail.
+    notifications: HashMap<MailboxId, bool>,
+    vip_senders: Vec<String>,
+    last_saved_search: i64,
     last_op: i64,
     last_part: u64,
     /// Calls that changed what is stored.
@@ -84,8 +100,12 @@ struct StoredMessage {
     bcc: Vec<Correspondent>,
     dirty: bool,
     pending: bool,
+    /// When the message reached its mailbox (`NewMessage::saved`).
+    saved: Option<i64>,
     raw: Option<Vec<u8>>,
     text: Option<String>,
+    /// The names and the media types of its files, once its body was read.
+    files: Option<(Vec<String>, Vec<String>)>,
     structure: Option<Vec<u8>>,
     parts: Vec<CachedPart>,
     /// How the junk filter learned this message, if it did.
@@ -326,6 +346,8 @@ impl StorageData {
             .retain(|message| !gone.contains(&message.summary.mailbox));
         self.mailboxes
             .retain(|mailbox| !gone.contains(&mailbox.mailbox.id));
+        self.notifications
+            .retain(|mailbox, _| !gone.contains(mailbox));
         removed
     }
 
@@ -342,6 +364,7 @@ impl StorageData {
                 flags: message.summary.flags,
                 keywords: message.summary.keywords.clone(),
                 focused: message.summary.focused,
+                follow_up: message.summary.follow_up,
                 dirty: message.dirty,
             })
             .collect();
@@ -391,11 +414,14 @@ impl StorageData {
     }
 
     /// The threads of the account's stored messages that are linked to a
-    /// message with `links`, other than `except`.
+    /// message with `links`, other than `except`; with `subject` (the key
+    /// and date of a message that names no other), also those the subject
+    /// rule files it with.
     fn linked_threads(
         &self,
         account: AccountId,
         links: &ThreadLinks,
+        subject: Option<(&SubjectKey, i64)>,
         except: Option<MessageId>,
     ) -> BTreeSet<ThreadId> {
         let wanted: HashSet<&str> = links
@@ -405,7 +431,8 @@ impl StorageData {
             .chain(&links.message_id)
             .map(String::as_str)
             .collect();
-        self.messages
+        let mut threads: BTreeSet<ThreadId> = self
+            .messages
             .iter()
             .filter(|message| message.summary.account == account)
             .filter(|message| Some(message.summary.id) != except)
@@ -426,7 +453,44 @@ impl StorageData {
                 named || referencing || same_thread
             })
             .map(|message| message.summary.thread)
-            .collect()
+            .collect();
+        if let Some((key, date)) = subject {
+            let same_subject: Vec<(bool, &StoredMessage)> = self
+                .messages
+                .iter()
+                .filter(|message| message.summary.account == account)
+                .filter(|message| Some(message.summary.id) != except)
+                .filter_map(|message| {
+                    subject_key(&message.summary.subject, &message.links)
+                        .filter(|other| other.base == key.base)
+                        .map(|other| (other.reply, message))
+                })
+                .collect();
+            // A reply joins the nearest message of its subject before it...
+            if key.reply
+                && let Some((_, nearest)) = same_subject
+                    .iter()
+                    .filter(|(_, message)| {
+                        message.summary.date <= date
+                            && message.summary.date >= date.saturating_sub(SUBJECT_WINDOW)
+                    })
+                    .max_by_key(|(_, message)| (message.summary.date, message.summary.id))
+            {
+                threads.insert(nearest.summary.thread);
+            }
+            // ...and the replies stored before it join it.
+            threads.extend(
+                same_subject
+                    .iter()
+                    .filter(|(reply, message)| {
+                        *reply
+                            && message.summary.date >= date
+                            && message.summary.date <= date.saturating_add(SUBJECT_WINDOW)
+                    })
+                    .map(|(_, message)| message.summary.thread),
+            );
+        }
+        threads
     }
 
     fn in_scope(&self, scope: MessageScope, summary: &MessageSummary) -> bool {
@@ -481,6 +545,7 @@ impl StorageData {
             signature_html: None,
             is_default: true,
             remote_id: None,
+            signature_position: fluxmail_proto::SignaturePosition::default(),
         };
         self.identities.push(identity.clone());
         identity
@@ -648,6 +713,7 @@ impl Storage for MemoryStorage {
         data.junk.remove(&id);
         data.local_rules.remove(&id);
         data.vacation_replies.retain(|(owner, _), _| *owner != id);
+        data.duplicate_ids.retain(|(owner, _), _| *owner != id);
         data.receipt_policies.remove(&id);
         data.invitations.retain(|(owner, _, _), _| *owner != id);
         data.account_proxies.retain(|entry| entry.account != id);
@@ -1170,8 +1236,18 @@ impl Storage for MemoryStorage {
                 focused: new.focused,
                 preview: new.preview,
                 snoozed_until: None,
+                priority: new.priority,
+                sensitivity: new.sensitivity,
+                list_id: new.list_id,
+                follow_up: new.follow_up,
             };
-            let linked = data.linked_threads(account, &new.links, None);
+            let subject = subject_key(&summary.subject, &new.links);
+            let linked = data.linked_threads(
+                account,
+                &new.links,
+                subject.as_ref().map(|key| (key, summary.date)),
+                None,
+            );
             data.messages.push(StoredMessage {
                 summary,
                 uid,
@@ -1181,8 +1257,10 @@ impl Storage for MemoryStorage {
                 bcc: new.bcc,
                 dirty: false,
                 pending: new.pending,
+                saved: new.saved,
                 raw: new.raw,
                 text: None,
+                files: None,
                 structure: None,
                 parts: Vec::new(),
                 trained: None,
@@ -1351,6 +1429,29 @@ impl Storage for MemoryStorage {
             };
             if message.summary.focused != *focused {
                 message.summary.focused = *focused;
+                written = true;
+            }
+            found.push(message.summary.clone());
+        }
+        if written {
+            data.writes += 1;
+        }
+        Ok(found)
+    }
+
+    fn set_follow_ups(
+        &mut self,
+        changes: &[(MessageId, Option<fluxmail_proto::FollowUp>)],
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let mut data = locked(&self.0);
+        let mut found = Vec::with_capacity(changes.len());
+        let mut written = false;
+        for (id, follow_up) in changes {
+            let Some(message) = data.message_mut(*id) else {
+                continue;
+            };
+            if message.summary.follow_up != *follow_up {
+                message.summary.follow_up = *follow_up;
                 written = true;
             }
             found.push(message.summary.clone());
@@ -1532,8 +1633,10 @@ impl Storage for MemoryStorage {
                 bcc: source.bcc.clone(),
                 dirty: false,
                 pending,
+                saved: source.saved,
                 raw: source.raw.clone(),
                 text: source.text.clone(),
+                files: source.files.clone(),
                 structure: None,
                 parts: Vec::new(),
                 trained: None,
@@ -1649,11 +1752,14 @@ impl Storage for MemoryStorage {
         let Some(message) = data.message_mut(id) else {
             return Ok(None);
         };
+        let files = (text.attachment_names.clone(), text.attachment_types.clone());
         let unchanged = message.text.as_deref() == Some(text.text.as_str())
+            && message.files.as_ref() == Some(&files)
             && message.summary.preview.as_deref() == Some(text.preview.as_str())
             && message.summary.has_attachments == text.has_attachments;
         if !unchanged {
             message.text = Some(text.text.clone());
+            message.files = Some(files);
             message.summary.preview = Some(text.preview.clone());
             message.summary.has_attachments = text.has_attachments;
         }
@@ -1698,7 +1804,9 @@ impl Storage for MemoryStorage {
         let mut found: Vec<MessageId> = locked(&self.0)
             .messages
             .iter()
-            .filter(|message| message.raw.is_some() && message.text.is_none())
+            .filter(|message| {
+                message.raw.is_some() && (message.text.is_none() || message.files.is_none())
+            })
             .map(|message| message.summary.id)
             .collect();
         found.sort_unstable();
@@ -1805,7 +1913,7 @@ impl Storage for MemoryStorage {
         links: &ThreadLinks,
     ) -> Result<Option<ThreadId>, StorageError> {
         Ok(locked(&self.0)
-            .linked_threads(account, links, None)
+            .linked_threads(account, links, None, None)
             .into_iter()
             .next())
     }
@@ -1879,6 +1987,7 @@ impl Storage for MemoryStorage {
         &self,
         scope: SearchScope,
         criteria: &SearchCriteria,
+        after: Option<(i64, MessageId)>,
         limit: u32,
     ) -> Result<Vec<MessageSummary>, StorageError> {
         let data = locked(&self.0);
@@ -1888,6 +1997,10 @@ impl Storage for MemoryStorage {
             needle(criteria.to.as_ref()),
             needle(criteria.subject.as_ref()),
             needle(criteria.body.as_ref()),
+        );
+        let (file_name, file_type) = (
+            needle(criteria.attachment_name.as_ref()),
+            needle(criteria.attachment_type.as_ref()),
         );
         let keyword = criteria.keyword.as_deref();
         let mut found: Vec<&StoredMessage> = data
@@ -1899,6 +2012,9 @@ impl Storage for MemoryStorage {
                     SearchScope::All => true,
                     SearchScope::Account(account) => summary.account == account,
                     SearchScope::Mailbox(mailbox) => summary.mailbox == mailbox,
+                    SearchScope::Role(role) => data
+                        .mailbox(summary.mailbox)
+                        .is_some_and(|held| held.mailbox.role == role),
                 };
                 let sender = sender_text(summary.from.as_ref());
                 let recipients = people_text(
@@ -1911,7 +2027,18 @@ impl Storage for MemoryStorage {
                         .collect::<Vec<_>>(),
                 );
                 let body_text = message.text.as_deref().unwrap_or_default();
+                let (names, types) = message
+                    .files
+                    .as_ref()
+                    .map_or((&[][..], &[][..]), |(names, types)| (names, types));
                 in_scope
+                    && after.is_none_or(|(date, id)| (summary.date, summary.id) < (date, id))
+                    && file_name
+                        .as_ref()
+                        .is_none_or(|needle| names.iter().any(|name| holds(name, needle)))
+                    && file_type
+                        .as_ref()
+                        .is_none_or(|needle| types.iter().any(|kind| holds(kind, needle)))
                     && text.as_ref().is_none_or(|needle| {
                         holds(&summary.subject, needle)
                             || holds(&sender, needle)
@@ -1926,6 +2053,12 @@ impl Storage for MemoryStorage {
                     && body.as_ref().is_none_or(|needle| holds(body_text, needle))
                     && criteria.since.is_none_or(|since| summary.date >= since)
                     && criteria.before.is_none_or(|before| summary.date < before)
+                    && criteria
+                        .saved_since
+                        .is_none_or(|since| message.saved.unwrap_or(summary.date) >= since)
+                    && criteria
+                        .saved_before
+                        .is_none_or(|before| message.saved.unwrap_or(summary.date) < before)
                     && criteria
                         .unread
                         .is_none_or(|unread| summary.flags.seen != unread)
@@ -1975,6 +2108,71 @@ impl Storage for MemoryStorage {
                     .map(|excerpt| (*id, excerpt))
             })
             .collect())
+    }
+
+    fn saved_searches(&self) -> Result<Vec<SavedSearch>, StorageError> {
+        let mut found = locked(&self.0).saved_searches.clone();
+        found.sort_by_key(|saved| (saved.name.to_ascii_lowercase(), saved.id));
+        Ok(found)
+    }
+
+    fn insert_saved_search(
+        &mut self,
+        name: &str,
+        search: &Search,
+    ) -> Result<SavedSearch, StorageError> {
+        let mut data = locked(&self.0);
+        if data
+            .saved_searches
+            .iter()
+            .any(|saved| saved.name.eq_ignore_ascii_case(name))
+        {
+            return Err(StorageError::Duplicate);
+        }
+        data.last_saved_search += 1;
+        let saved = SavedSearch {
+            id: SavedSearchId::new(data.last_saved_search),
+            name: name.to_owned(),
+            search: search.clone(),
+        };
+        data.saved_searches.push(saved.clone());
+        data.writes += 1;
+        Ok(saved)
+    }
+
+    fn update_saved_search(
+        &mut self,
+        id: SavedSearchId,
+        name: &str,
+        search: &Search,
+    ) -> Result<Option<SavedSearch>, StorageError> {
+        let mut data = locked(&self.0);
+        if data
+            .saved_searches
+            .iter()
+            .any(|saved| saved.id != id && saved.name.eq_ignore_ascii_case(name))
+        {
+            return Err(StorageError::Duplicate);
+        }
+        let Some(saved) = data.saved_searches.iter_mut().find(|saved| saved.id == id) else {
+            return Ok(None);
+        };
+        name.clone_into(&mut saved.name);
+        saved.search = search.clone();
+        let saved = saved.clone();
+        data.writes += 1;
+        Ok(Some(saved))
+    }
+
+    fn delete_saved_search(&mut self, id: SavedSearchId) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let before = data.saved_searches.len();
+        data.saved_searches.retain(|saved| saved.id != id);
+        let removed = data.saved_searches.len() != before;
+        if removed {
+            data.writes += 1;
+        }
+        Ok(removed)
     }
 
     fn junk_filter(
@@ -2267,6 +2465,7 @@ impl Storage for MemoryStorage {
             signature_html: fields.signature_html.clone(),
             is_default,
             remote_id: None,
+            signature_position: fields.signature_position,
         };
         data.identities.push(identity.clone());
         data.writes += 1;
@@ -2298,6 +2497,7 @@ impl Storage for MemoryStorage {
             signature_html: fields.signature_html.clone(),
             is_default,
             remote_id: current.remote_id.clone(),
+            signature_position: fields.signature_position,
         };
         if next == current {
             return Ok(Some(next));
@@ -2600,6 +2800,7 @@ impl Storage for MemoryStorage {
                 protected: key.protected,
                 pending: key.pending,
                 verification,
+                revoked: key.revoked,
             },
             public: key.public,
         };
@@ -2646,6 +2847,7 @@ impl Storage for MemoryStorage {
                 protected: key.protected,
                 pending: key.pending,
                 verification,
+                revoked: key.revoked,
             },
             public: key.public,
         };
@@ -2880,6 +3082,27 @@ impl Storage for MemoryStorage {
         Ok(())
     }
 
+    fn duplicate_seen(&self, account: AccountId, key: &str) -> Result<Option<i64>, StorageError> {
+        Ok(locked(&self.0)
+            .duplicate_ids
+            .get(&(account, key.to_owned()))
+            .copied())
+    }
+
+    fn record_duplicate(
+        &mut self,
+        account: AccountId,
+        key: &str,
+        at: i64,
+    ) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        data.duplicate_ids
+            .retain(|(owner, _), seen| *owner != account || *seen >= at.saturating_sub(2_592_000));
+        data.duplicate_ids.insert((account, key.to_owned()), at);
+        data.writes += 1;
+        Ok(())
+    }
+
     fn receipt_policy(&self, account: AccountId) -> Result<ReceiptPolicy, StorageError> {
         Ok(locked(&self.0)
             .receipt_policies
@@ -3009,7 +3232,11 @@ impl Storage for MemoryStorage {
         Ok(())
     }
 
-    fn delete_smime_trust(&mut self, fingerprint: &str, address: &str) -> Result<bool, StorageError> {
+    fn delete_smime_trust(
+        &mut self,
+        fingerprint: &str,
+        address: &str,
+    ) -> Result<bool, StorageError> {
         let mut data = locked(&self.0);
         let before = data.smime_trusts.len();
         data.smime_trusts.retain(|held| {
@@ -3017,6 +3244,44 @@ impl Storage for MemoryStorage {
                 && held.address.eq_ignore_ascii_case(address))
         });
         let removed = data.smime_trusts.len() != before;
+        if removed {
+            data.writes += 1;
+        }
+        Ok(removed)
+    }
+
+    fn remote_content_rules(&self) -> Result<Vec<RemoteContentRule>, StorageError> {
+        let mut rules = locked(&self.0).remote_content.clone();
+        rules.sort();
+        Ok(rules)
+    }
+
+    fn put_remote_content_rule(&mut self, rule: &RemoteContentRule) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let rule = match rule {
+            RemoteContentRule::Sender(address) => RemoteContentRule::Sender(address.to_lowercase()),
+            RemoteContentRule::Domain(domain) => RemoteContentRule::Domain(domain.to_lowercase()),
+        };
+        if data.remote_content.contains(&rule) {
+            return Ok(false);
+        }
+        data.remote_content.push(rule);
+        data.writes += 1;
+        Ok(true)
+    }
+
+    fn delete_remote_content_rule(
+        &mut self,
+        rule: &RemoteContentRule,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let rule = match rule {
+            RemoteContentRule::Sender(address) => RemoteContentRule::Sender(address.to_lowercase()),
+            RemoteContentRule::Domain(domain) => RemoteContentRule::Domain(domain.to_lowercase()),
+        };
+        let before = data.remote_content.len();
+        data.remote_content.retain(|held| *held != rule);
+        let removed = data.remote_content.len() != before;
         if removed {
             data.writes += 1;
         }
@@ -3046,6 +3311,8 @@ impl Storage for MemoryStorage {
             security: fields.security,
             base_dn: fields.base_dn.clone(),
             bind_dn: fields.bind_dn.clone(),
+            client_certificate: fields.client_certificate,
+            search: fields.search.clone(),
         };
         data.directories.push(directory.clone());
         data.writes += 1;
@@ -3093,13 +3360,25 @@ impl Storage for MemoryStorage {
         Ok(data
             .contacts
             .iter()
-            .filter(|stored| stored.state != ContactState::Deleted)
+            .filter(|stored| stored.state != ContactState::Deleted && stored.members.is_none())
             .filter(|stored| {
                 let text = contact_search_text(&stored.contact.fields);
                 terms.iter().all(|term| text.contains(term.as_str()))
             })
             .map(|stored| data.resolved(stored))
             .collect())
+    }
+
+    fn contact_groups(&self) -> Result<Vec<StoredContact>, StorageError> {
+        let data = locked(&self.0);
+        let mut found: Vec<StoredContact> = data
+            .contacts
+            .iter()
+            .filter(|stored| stored.state != ContactState::Deleted && stored.members.is_some())
+            .map(|stored| data.resolved(stored))
+            .collect();
+        found.sort_by_key(|stored| stored.contact.id);
+        Ok(found)
     }
 
     fn contact(&self, id: ContactId) -> Result<Option<StoredContact>, StorageError> {
@@ -3181,7 +3460,11 @@ impl Storage for MemoryStorage {
 
     fn put_address_book(&mut self, book: &StoredAddressBook) -> Result<(), StorageError> {
         let mut data = locked(&self.0);
-        if !data.accounts.iter().any(|account| account.id == book.account) {
+        if !data
+            .accounts
+            .iter()
+            .any(|account| account.id == book.account)
+        {
             return Err(StorageError::backend(io::Error::other("no such account")));
         }
         match data
@@ -3244,8 +3527,249 @@ impl Storage for MemoryStorage {
         data.writes += 1;
         Ok(())
     }
-}
 
+    fn keyservers(&self) -> Result<Option<Vec<Keyserver>>, StorageError> {
+        Ok(locked(&self.0).keyservers.clone())
+    }
+
+    fn set_keyservers(&mut self, servers: &[Keyserver]) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        data.keyservers = Some(servers.to_vec());
+        data.writes += 1;
+        Ok(())
+    }
+
+    fn templates(&self) -> Result<Vec<Template>, StorageError> {
+        let mut found = locked(&self.0).templates.clone();
+        found.sort_by_key(|template| (template.name.to_ascii_lowercase(), template.id));
+        Ok(found)
+    }
+
+    fn template(&self, id: TemplateId) -> Result<Option<Template>, StorageError> {
+        Ok(locked(&self.0)
+            .templates
+            .iter()
+            .find(|template| template.id == id)
+            .cloned())
+    }
+
+    fn insert_template(
+        &mut self,
+        name: &str,
+        draft: &TemplateDraft,
+    ) -> Result<Template, StorageError> {
+        let mut data = locked(&self.0);
+        if data
+            .templates
+            .iter()
+            .any(|template| template.name.eq_ignore_ascii_case(name))
+        {
+            return Err(StorageError::Duplicate);
+        }
+        data.last_template += 1;
+        let template = Template {
+            id: TemplateId::new(data.last_template),
+            name: name.to_owned(),
+            draft: draft.clone(),
+        };
+        data.templates.push(template.clone());
+        data.writes += 1;
+        Ok(template)
+    }
+
+    fn update_template(
+        &mut self,
+        id: TemplateId,
+        name: &str,
+        draft: &TemplateDraft,
+    ) -> Result<Option<Template>, StorageError> {
+        let mut data = locked(&self.0);
+        if data
+            .templates
+            .iter()
+            .any(|template| template.id != id && template.name.eq_ignore_ascii_case(name))
+        {
+            return Err(StorageError::Duplicate);
+        }
+        let Some(template) = data.templates.iter_mut().find(|template| template.id == id) else {
+            return Ok(None);
+        };
+        name.clone_into(&mut template.name);
+        template.draft = draft.clone();
+        let template = template.clone();
+        data.writes += 1;
+        Ok(Some(template))
+    }
+
+    fn delete_template(&mut self, id: TemplateId) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let before = data.templates.len();
+        data.templates.retain(|template| template.id != id);
+        let removed = data.templates.len() != before;
+        if removed {
+            data.writes += 1;
+        }
+        Ok(removed)
+    }
+
+    fn reply_reminders(&self) -> Result<Vec<ReplyReminder>, StorageError> {
+        let data = locked(&self.0);
+        // A reminder goes with its message, as a foreign key does in SQLite.
+        let mut found: Vec<ReplyReminder> = data
+            .reminders
+            .iter()
+            .filter(|reminder| data.location(reminder.message).is_some())
+            .copied()
+            .collect();
+        found.sort_by_key(|reminder| (reminder.due, reminder.message));
+        Ok(found)
+    }
+
+    fn put_reply_reminder(&mut self, reminder: &ReplyReminder) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        if data.location(reminder.message).is_none() {
+            return Err(StorageError::backend(io::Error::other("no such message")));
+        }
+        match data
+            .reminders
+            .iter_mut()
+            .find(|held| held.message == reminder.message)
+        {
+            Some(held) => *held = *reminder,
+            None => data.reminders.push(*reminder),
+        }
+        data.writes += 1;
+        Ok(())
+    }
+
+    fn key_publications(&self) -> Result<Vec<KeyPublication>, StorageError> {
+        Ok(locked(&self.0).publications.clone())
+    }
+
+    fn put_key_publication(&mut self, publication: &KeyPublication) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        if !data.keys.iter().any(|held| held.info.id == publication.key) {
+            return Err(failure("no such key"));
+        }
+        match data
+            .publications
+            .iter_mut()
+            .find(|held| held.key == publication.key && held.target == publication.target)
+        {
+            Some(held) => *held = publication.clone(),
+            None => data.publications.push(publication.clone()),
+        }
+        data.writes += 1;
+        Ok(())
+    }
+
+    fn delete_reply_reminder(&mut self, message: MessageId) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let before = data.reminders.len();
+        data.reminders.retain(|held| held.message != message);
+        let removed = data.reminders.len() != before;
+        if removed {
+            data.writes += 1;
+        }
+        Ok(removed)
+    }
+
+    fn reminded_messages(&self, messages: &[MessageId]) -> Result<Vec<MessageId>, StorageError> {
+        let data = locked(&self.0);
+        Ok(messages
+            .iter()
+            .copied()
+            .filter(|message| data.reminders.iter().any(|held| held.message == *message))
+            .collect())
+    }
+
+    fn retention_policies(&self) -> Result<Vec<RetentionPolicy>, StorageError> {
+        let data = locked(&self.0);
+        // A policy goes with its mailbox, as a foreign key does in SQLite.
+        let mut found: Vec<RetentionPolicy> = data
+            .retention
+            .iter()
+            .filter(|policy| data.mailbox(policy.mailbox).is_some())
+            .copied()
+            .collect();
+        found.sort_by_key(|policy| policy.mailbox);
+        Ok(found)
+    }
+
+    fn put_retention_policy(&mut self, policy: &RetentionPolicy) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        if data.mailbox(policy.mailbox).is_none() {
+            return Err(StorageError::backend(io::Error::other("no such mailbox")));
+        }
+        match data
+            .retention
+            .iter_mut()
+            .find(|held| held.mailbox == policy.mailbox)
+        {
+            Some(held) => *held = *policy,
+            None => data.retention.push(*policy),
+        }
+        data.writes += 1;
+        Ok(())
+    }
+
+    fn delete_retention_policy(&mut self, mailbox: MailboxId) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let before = data.retention.len();
+        data.retention.retain(|held| held.mailbox != mailbox);
+        let removed = data.retention.len() != before;
+        if removed {
+            data.writes += 1;
+        }
+        Ok(removed)
+    }
+
+    fn mailbox_notifications(&self) -> Result<Vec<(MailboxId, bool)>, StorageError> {
+        let mut rows: Vec<(MailboxId, bool)> = locked(&self.0)
+            .notifications
+            .iter()
+            .map(|(mailbox, notify)| (*mailbox, *notify))
+            .collect();
+        rows.sort();
+        Ok(rows)
+    }
+
+    fn set_mailbox_notification(
+        &mut self,
+        mailbox: MailboxId,
+        notify: Option<bool>,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        if !data
+            .mailboxes
+            .iter()
+            .any(|stored| stored.mailbox.id == mailbox)
+        {
+            return Ok(false);
+        }
+        let changed = match notify {
+            Some(notify) => data.notifications.insert(mailbox, notify) != Some(notify),
+            None => data.notifications.remove(&mailbox).is_some(),
+        };
+        if changed {
+            data.writes += 1;
+        }
+        Ok(true)
+    }
+
+    fn vip_senders(&self) -> Result<Vec<String>, StorageError> {
+        Ok(locked(&self.0).vip_senders.clone())
+    }
+
+    fn set_vip_senders(&mut self, addresses: &[String]) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        if data.vip_senders != addresses {
+            data.vip_senders = addresses.to_vec();
+            data.writes += 1;
+        }
+        Ok(())
+    }
+}
 
 impl StorageData {
     /// `stored` with the name of its address book as the book is known now.
@@ -3268,6 +3792,8 @@ impl StorageData {
 /// Removes the key and the peers' reference to it.
 fn forget_key(data: &mut StorageData, id: KeyId) {
     data.keys.retain(|key| key.info.id != id);
+    data.publications
+        .retain(|publication| publication.key != id);
     for peer in &mut data.peers {
         if peer.key == Some(id) {
             peer.key = None;

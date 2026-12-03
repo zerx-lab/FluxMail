@@ -8,7 +8,10 @@ use super::store::StoreDriver;
 use super::{Driver, Listen, Placement};
 use crate::idle::IdleStop;
 use crate::shared::{Control, Ctx, Shared};
-use crate::{Error, IdleOutcome, Login, PubSub, RemoteErrorKind, StoreSession, TokenPurpose};
+use crate::{
+    AddressBookSession, Error, IdleOutcome, Login, PubSub, RemoteErrorKind, StoreSession,
+    TokenPurpose,
+};
 
 /// Opens the account's worker session. The worker syncs over the mail
 /// grant; only the listener, which pulls the subscription, needs the
@@ -47,6 +50,32 @@ pub(super) fn verify(
 ) -> Result<(), Error> {
     open(shared, account, address, settings)?.close();
     Ok(())
+}
+
+/// Opens the account's Google contacts (the People API) with the Google
+/// mail grant. A grant made before FluxMail asked for contacts lacks their
+/// permission: Google refuses it there, and only the contacts fail.
+pub(super) fn address_book(
+    shared: &Shared,
+    account: AccountId,
+) -> Result<Box<dyn AddressBookSession>, Error> {
+    let address = shared
+        .lock()?
+        .account(account)?
+        .ok_or(Error::AccountNotFound(account))?
+        .address;
+    let secret = credentials::resolve_for(
+        shared,
+        account,
+        &GmailSettings::AUTH,
+        None,
+        TokenPurpose::Mail,
+    )?;
+    let login = Login {
+        username: address.as_str(),
+        credential: secret.credential(),
+    };
+    Ok(shared.gmail.address_book("", &login)?)
 }
 
 /// Opens a Gmail session with the Google mail grant and the expected account

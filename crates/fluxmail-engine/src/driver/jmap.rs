@@ -7,7 +7,7 @@ use super::store::StoreDriver;
 use super::{Driver, Placement};
 use crate::idle::IdleStop;
 use crate::shared::{Control, Ctx, Shared};
-use crate::{Error, IdleOutcome, Login, StoreSession};
+use crate::{AddressBookSession, Error, IdleOutcome, Login, StoreSession};
 
 /// Opens the account's worker session.
 pub(super) fn connect(ctx: &Ctx<'_>, settings: &JmapSettings) -> Result<Box<dyn Driver>, Error> {
@@ -52,7 +52,8 @@ pub(super) fn verify(
     Ok(())
 }
 
-fn open(
+/// Opens a session to the account's JMAP server.
+pub(crate) fn open(
     shared: &Shared,
     account: AccountId,
     settings: &JmapSettings,
@@ -68,6 +69,21 @@ fn open(
         &login,
         settings.account_id.as_deref(),
     )?)
+}
+
+/// Opens the account's address book on its JMAP server (RFC 9610) with the
+/// credentials of its mail.
+pub(super) fn address_book(
+    shared: &Shared,
+    account: AccountId,
+    settings: &JmapSettings,
+) -> Result<Box<dyn AddressBookSession>, Error> {
+    let secret = credentials::resolve(shared, account, &settings.auth, None)?;
+    let login = Login {
+        username: &settings.username,
+        credential: secret.credential(),
+    };
+    Ok(shared.jmap.address_book(&settings.session_url, &login)?)
 }
 
 fn listen(ctx: &Ctx<'_>, stop: &IdleStop) -> Result<(), Error> {

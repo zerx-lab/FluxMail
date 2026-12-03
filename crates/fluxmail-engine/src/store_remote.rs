@@ -6,10 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fluxmail_proto::{
-    Correspondent, MailboxRole, MessageFlags, Quota, Rule, SearchCriteria, Vacation,
+    AclEntry, AclRights, Correspondent, IdentityFields, JmapAccount, MailboxRole, MessageFlags,
+    Quota, Rule, SearchCriteria, SharingPrincipal, Vacation,
 };
 
-use crate::{Envelope, FutureRelease, IdleOutcome, Interrupt, Login, RemoteError};
+use crate::{
+    AddressBookSession, Envelope, FutureRelease, IdleOutcome, Interrupt, Login, RemoteError,
+    SieveSession,
+};
 
 /// A filter rule as the server keeps it: folders by the server's id.
 pub type ServerRule = Rule<String>;
@@ -56,6 +60,19 @@ pub trait StoreConnector: Send + Sync {
             Some(_) => Err(unsupported("the server has no accounts to choose from")),
         }
     }
+
+    /// Opens the account's server-side address book, for a server that
+    /// keeps contacts next to the mail (JMAP Contacts, Google People,
+    /// Graph). `endpoint` and `login` are as for [`connect`](Self::connect).
+    /// A server that has no contacts refuses it as unsupported, or, when it
+    /// can only tell after signing in, opens a session with no address book.
+    fn address_book(
+        &self,
+        _endpoint: &str,
+        _login: &Login<'_>,
+    ) -> Result<Box<dyn AddressBookSession>, RemoteError> {
+        Err(unsupported("the server has no address book"))
+    }
 }
 
 /// The Cloud Pub/Sub topic a server publishes its news to and the pull
@@ -96,6 +113,10 @@ pub struct StoreFeatures {
     /// [`StoreSession::fetch_part_range`] cuts a range of a part on the
     /// server, so that the rest of the part is not downloaded.
     pub part_ranges: bool,
+    /// The server shares mailboxes with other people (JMAP principals,
+    /// RFC 9670): [`StoreSession::principals`] and the mailbox list calls
+    /// work.
+    pub sharing: bool,
 }
 
 /// A folder as the server lists it.
@@ -172,6 +193,12 @@ pub struct RemoteItem {
     /// Other; `None` when the server has no such classification or did not
     /// say (a stored classification then stays).
     pub focused: Option<bool>,
+    /// How urgent the server calls the message (Graph's `importance`);
+    /// `None` is normal, or the server did not say.
+    pub priority: Option<fluxmail_proto::Priority>,
+    /// The follow-up flag's due and completion dates, when the server keeps
+    /// them (Graph's `flag`). `None` when it has none.
+    pub follow_up: Option<fluxmail_proto::FollowUp>,
 }
 
 /// What changed in a folder since a state.
@@ -344,7 +371,15 @@ pub trait StoreSession: Send {
     fn mark_read(&mut self, ids: &[String]) -> Result<(), RemoteError>;
 
     /// Creates a folder under `parent` (`None`: at the top); returns its id.
-    fn create_folder(&mut self, parent: Option<&str>, name: &str) -> Result<String, RemoteError>;
+    /// With a `role` the server is asked to make it that special folder
+    /// (Sent, Archive, …); a server that cannot refuses with
+    /// [`RemoteErrorKind::Unsupported`](crate::RemoteErrorKind).
+    fn create_folder(
+        &mut self,
+        parent: Option<&str>,
+        name: &str,
+        role: Option<MailboxRole>,
+    ) -> Result<String, RemoteError>;
 
     /// Renames a folder or moves it under another parent.
     fn rename_folder(
@@ -431,6 +466,26 @@ pub trait StoreSession: Send {
         ))
     }
 
+    /// Makes the sending identity `identity` describes on the server (its
+    /// address, name, reply-to address and signatures); returns the id the
+    /// server gave it. A server that refuses the address (JMAP's
+    /// `forbiddenFrom`) or cannot make identities fails the call.
+    fn create_identity(&mut self, _identity: &IdentityFields) -> Result<String, RemoteError> {
+        Err(RemoteError::new(
+            crate::RemoteErrorKind::Unsupported,
+            "the server does not create sending identities",
+        ))
+    }
+
+    /// Deletes the sending identity the server knows as `remote_id`. A
+    /// server that keeps the identity (JMAP's `forbidden`) fails the call.
+    fn destroy_identity(&mut self, _remote_id: &str) -> Result<(), RemoteError> {
+        Err(RemoteError::new(
+            crate::RemoteErrorKind::Unsupported,
+            "the server does not delete sending identities",
+        ))
+    }
+
     /// The account's filter rules as the server runs them, in order;
     /// refused unless [`StoreFeatures::rules`].
     fn rules(&mut self) -> Result<Vec<ServerRule>, RemoteError> {
@@ -460,6 +515,39 @@ pub trait StoreSession: Send {
         Err(no_vacation())
     }
 
+    /// The account's Sieve scripts as a ManageSieve-shaped session that
+    /// takes this connection over (JMAP, RFC 9661); refused with
+    /// [`RemoteErrorKind::Unsupported`](crate::RemoteErrorKind) where the
+    /// server keeps no scripts for the account.
+    fn sieve(self: Box<Self>) -> Result<Box<dyn SieveSession>, RemoteError> {
+        Err(unsupported(
+            "the server keeps no Sieve scripts for the account",
+        ))
+    }
+
+    /// Moves messages to the Focused tab (`true`) or the Other tab of
+    /// Outlook's Focused Inbox; a server without it refuses with
+    /// [`RemoteErrorKind::Unsupported`](crate::RemoteErrorKind).
+    fn set_focused(&mut self, _ids: &[String], _focused: bool) -> Result<(), RemoteError> {
+        Err(unsupported("the server has no Focused Inbox"))
+    }
+
+    /// The colors the server gives its keywords; a server without them
+    /// refuses with [`RemoteErrorKind::Unsupported`](crate::RemoteErrorKind).
+    fn keyword_colors(&mut self) -> Result<Vec<fluxmail_proto::KeywordColor>, RemoteError> {
+        Err(unsupported("the server has no keyword colors"))
+    }
+
+    /// Gives `keyword` a color, making the keyword when the server does not
+    /// list it.
+    fn set_keyword_color(
+        &mut self,
+        _keyword: &str,
+        _color: fluxmail_proto::KeywordHue,
+    ) -> Result<(), RemoteError> {
+        Err(unsupported("the server has no keyword colors"))
+    }
+
     /// Sets a mailbox color and returns the value accepted by the server.
     fn set_mailbox_color(
         &mut self,
@@ -471,6 +559,53 @@ pub trait StoreSession: Send {
             "the server does not support mailbox colors",
         )
         .into())
+    }
+
+    /// The mail accounts the server's session lists for the signed-in
+    /// person, the account of this session included. A server with one
+    /// account and no sharing refuses with
+    /// [`RemoteErrorKind::Unsupported`](crate::RemoteErrorKind).
+    fn session_accounts(&mut self) -> Result<Vec<JmapAccount>, RemoteError> {
+        Err(unsupported("the server has no accounts to choose from"))
+    }
+
+    /// The principals mailboxes can be shared with; refused unless
+    /// [`StoreFeatures::sharing`].
+    fn principals(&mut self) -> Result<Vec<SharingPrincipal>, RemoteError> {
+        Err(no_sharing())
+    }
+
+    /// Who the folder `folder` is shared with and how: an entry per
+    /// principal id, its rights as RFC 4314 letters; refused unless
+    /// [`StoreFeatures::sharing`].
+    fn folder_acl(&mut self, _folder: &str) -> Result<Vec<AclEntry>, RemoteError> {
+        Err(no_sharing())
+    }
+
+    /// What the server lets `identifier` (a principal id) have in `folder`:
+    /// the groups of rights that can be given or taken away together.
+    fn folder_acl_rights(
+        &mut self,
+        _folder: &str,
+        _identifier: &str,
+    ) -> Result<AclRights, RemoteError> {
+        Err(no_sharing())
+    }
+
+    /// Changes the rights of `identifier` in `folder`: `rights` replaces
+    /// them, or with a leading `+` or `-` adds or takes away just those.
+    fn set_folder_acl(
+        &mut self,
+        _folder: &str,
+        _identifier: &str,
+        _rights: &str,
+    ) -> Result<(), RemoteError> {
+        Err(no_sharing())
+    }
+
+    /// Stops sharing `folder` with `identifier`.
+    fn delete_folder_acl(&mut self, _folder: &str, _identifier: &str) -> Result<(), RemoteError> {
+        Err(no_sharing())
     }
 
     /// Maximum delay in seconds for a server-held, cancelable submission.
@@ -565,4 +700,8 @@ fn no_vacation() -> RemoteError {
         crate::RemoteErrorKind::Unsupported,
         "the server does not send automatic replies",
     )
+}
+
+fn no_sharing() -> RemoteError {
+    unsupported("the server does not share mailboxes")
 }

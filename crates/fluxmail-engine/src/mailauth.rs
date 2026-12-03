@@ -6,7 +6,9 @@
 //! Every check that needs the network (DNS, HTTPS) lives behind this trait,
 //! so the engine itself stays free of sockets.
 
-use fluxmail_proto::{DkimAlgorithm, DkimKeySource, MessageAuthentication, SenderLogo};
+use fluxmail_proto::{
+    DkimAlgorithm, DkimKeySource, MessageAuthentication, ReportedAuthentication, SenderLogo,
+};
 
 use crate::RemoteError;
 
@@ -47,6 +49,16 @@ pub trait MailAuth: Send + Sync {
     /// A lookup that fails shows up as a `TempError` result of the check
     /// that needed it, never as a failure of the call.
     fn authenticate(&self, raw: &[u8], receiving: &[String]) -> MessageAuthentication;
+
+    /// The trusted `Authentication-Results` of the message and nothing
+    /// else: no DNS lookup, no signature check. `receiving` is as for
+    /// [`authenticate`](Self::authenticate). The junk filter reads it for
+    /// every message that arrives.
+    fn reported_authentication(
+        &self,
+        raw: &[u8],
+        receiving: &[String],
+    ) -> Vec<ReportedAuthentication>;
 
     /// The brand logo (BIMI) the message's author domain earned, judged
     /// from the message and its `authentication`. `Ok(None)`: the domain

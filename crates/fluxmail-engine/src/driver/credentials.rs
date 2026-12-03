@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 
 use fluxmail_proto::{
-    AccountId, Auth, CryptoScheme, Endpoint, KeyId, OAuthProvider, OAuthSasl, Security,
+    AccountId, Auth, CryptoScheme, Endpoint, KeyId, KeyInfo, OAuthProvider, OAuthSasl, Security,
 };
 
 use crate::engine::authorize::resolve_token;
@@ -106,24 +106,35 @@ pub(crate) fn resolve_for<'a>(
         }
         Auth::ClientCertificate(key) => {
             reject_certificate_secret(supplied)?;
-            client_certificate(shared, *key)
+            let (certificates, private_key) = client_certificate(shared, *key)?;
+            Ok(Secret::ClientCertificate {
+                certificates,
+                private_key,
+            })
         }
     }
 }
 
-/// The certificate and private key of the key store's entry `id`, to present
-/// in a TLS handshake. Only an issued S/MIME certificate whose private part
-/// is held can: the others have no X.509 identity or no way to prove it. A
-/// key protected by a passphrase signs in only while it is unlocked.
-fn client_certificate<'a>(shared: &Shared, id: KeyId) -> Result<Secret<'a>, Error> {
-    let held = shared.lock()?.key(id)?.ok_or(Error::KeyNotFound(id))?;
-    if held.info.scheme != CryptoScheme::Smime || !held.info.secret || held.info.pending {
+/// Whether the key store's entry can be a TLS client certificate: only an
+/// issued S/MIME certificate whose private part is held can; the others have
+/// no X.509 identity or no way to prove it.
+pub(crate) fn check_client_certificate(info: &KeyInfo) -> Result<(), AuthError> {
+    if info.scheme != CryptoScheme::Smime || !info.secret || info.pending {
         return Err(AuthError::new(
             AuthErrorKind::Invalid,
             "a TLS client certificate must be an issued S/MIME certificate whose private key is held",
-        )
-        .into());
+        ));
     }
+    Ok(())
+}
+
+/// The certificates (the end-entity one first, each DER, concatenated) and
+/// the private key (PEM) of the key store's entry `id`, to present in a TLS
+/// handshake. A key protected by a passphrase signs in only while it is
+/// unlocked.
+pub(crate) fn client_certificate(shared: &Shared, id: KeyId) -> Result<(Vec<u8>, String), Error> {
+    let held = shared.lock()?.key(id)?.ok_or(Error::KeyNotFound(id))?;
+    check_client_certificate(&held.info)?;
     let private_key = secret_of(shared, &held.info)?.ok_or_else(|| {
         let message = if held.info.protected {
             format!("the key of certificate {id} is locked: unlock it to sign in")
@@ -132,10 +143,7 @@ fn client_certificate<'a>(shared: &Shared, id: KeyId) -> Result<Secret<'a>, Erro
         };
         AuthError::new(AuthErrorKind::Denied, message)
     })?;
-    Ok(Secret::ClientCertificate {
-        certificates: held.public,
-        private_key,
-    })
+    Ok((held.public, private_key))
 }
 
 /// The secret to keep in the secret store for `auth`, of the `secret` that

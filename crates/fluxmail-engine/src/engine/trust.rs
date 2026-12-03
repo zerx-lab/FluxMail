@@ -125,7 +125,8 @@ pub(super) fn plain_address(address: &str) -> Result<String, Error> {
     let plain = address
         .split_once('@')
         .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty())
-        && !address.contains(|ch: char| ch.is_whitespace() || ch.is_control() || "<>,;".contains(ch));
+        && !address
+            .contains(|ch: char| ch.is_whitespace() || ch.is_control() || "<>,;".contains(ch));
     if plain {
         Ok(address)
     } else {

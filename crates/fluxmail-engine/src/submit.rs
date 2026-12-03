@@ -3,9 +3,10 @@
 
 use std::sync::Arc;
 
-use fluxmail_proto::{DsnRequest, Endpoint, Priority};
+use fluxmail_proto::{DeliverBy, DsnRequest, Endpoint, MessageId, PartId, Priority};
+use serde::{Deserialize, Serialize};
 
-use crate::{Interrupt, Login, RemoteError};
+use crate::{Interrupt, Login, RemoteError, RemoteErrorKind};
 
 /// Who a message is delivered to, apart from what its headers say: the SMTP
 /// envelope (RFC 5321 `MAIL FROM` and `RCPT TO`) or a JMAP submission
@@ -42,6 +43,21 @@ pub struct Envelope {
     /// ignores it: the message's own header fields carry the priority.
     /// `None` is normal.
     pub priority: Option<Priority>,
+    /// Have the server deliver the message within a time, or say it could
+    /// not (`DELIVERBY`, RFC 2852). Only SMTP submission carries it, and a
+    /// session refuses the message, never sending it without, when the
+    /// server does not offer the extension or, for
+    /// [`DeliverByMode::Return`](fluxmail_proto::DeliverByMode::Return), a
+    /// shorter time than the server's minimum is asked. The time counts
+    /// from the moment the message is handed to the server.
+    pub deliver_by: Option<DeliverBy>,
+    /// Stretches of the message that are the content of a part of a message
+    /// the account's IMAP server already holds, so that the server can build
+    /// the sent copy from its own bytes instead of receiving them again
+    /// (`APPEND ... CATENATE`, RFC 4469). Sorted, and none overlaps another.
+    /// Empty when nothing of the message can be taken from the server: it
+    /// has no such file, or it is signed or encrypted.
+    pub stored_parts: Vec<StoredPart>,
 }
 
 impl Envelope {
@@ -56,6 +72,8 @@ impl Envelope {
             identity: None,
             hold_until: None,
             priority: None,
+            deliver_by: None,
+            stored_parts: Vec::new(),
         }
     }
 
@@ -97,6 +115,29 @@ impl Envelope {
         self.priority = Some(priority);
         self
     }
+
+    /// The same envelope, asking the server to deliver within `deliver_by`.
+    /// Check [`SubmissionFeatures::deliver_by`] first.
+    #[must_use]
+    pub fn with_deliver_by(mut self, deliver_by: DeliverBy) -> Self {
+        self.deliver_by = Some(deliver_by);
+        self
+    }
+}
+
+/// The bytes of a message that stand for one part of a message the account
+/// keeps on its IMAP server: the transfer-encoded content of a file
+/// attached from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredPart {
+    /// The message the part belongs to.
+    pub message: MessageId,
+    /// The part, which for an IMAP account is its section number.
+    pub part: PartId,
+    /// The range of the message's bytes the content takes: its start and
+    /// its end (exclusive).
+    pub start: usize,
+    pub end: usize,
 }
 
 /// Opens logged-in sessions to SMTP submission servers.
@@ -155,6 +196,32 @@ pub trait Submission: Send {
     /// server's size limit is refused before any of it is sent.
     fn send(&mut self, envelope: &Envelope, message: &[u8]) -> Result<(), RemoteError>;
 
+    /// Sends the message that the IMAP URL `url` names to `envelope`'s
+    /// recipients, without sending any of it: the server fetches it itself
+    /// (`BURL`, RFC 4468). `url` is an authorized URL as
+    /// [`MailSession::authorize_urls`](crate::MailSession::authorize_urls)
+    /// makes it with [`UrlAccess::Submit`](crate::UrlAccess::Submit).
+    /// `message` is the message the URL names, as the caller has it: the
+    /// session reads its size and its character set from it, and sends none
+    /// of it. Check [`SubmissionFeatures::burl_imap`] first.
+    ///
+    /// Fails like [`send`](Self::send), and with
+    /// [`RemoteErrorKind::Unsupported`] when the server does not take the
+    /// URL (it cannot fetch it, does not trust the IMAP server, or does not
+    /// offer BURL): nothing was delivered, and [`send`](Self::send) with the
+    /// message itself may still work.
+    fn send_url(
+        &mut self,
+        _envelope: &Envelope,
+        _url: &str,
+        _message: &[u8],
+    ) -> Result<(), RemoteError> {
+        Err(RemoteError::new(
+            RemoteErrorKind::Unsupported,
+            "the session cannot have the server fetch a message from a URL",
+        ))
+    }
+
     /// Ends the session from another thread: a call blocked on the network,
     /// and every later one, fails with
     /// [`RemoteErrorKind::Unreachable`](crate::RemoteErrorKind::Unreachable) at once.
@@ -210,6 +277,9 @@ pub struct SubmissionFeatures {
     /// LIMITS `RCPTDOMAINMAX` (RFC 9422): the most distinct recipient
     /// domains in one transaction; `None` when the server states no limit.
     pub max_recipient_domains: Option<u32>,
+    /// BURL with `imap` (RFC 4468): [`Submission::send_url`] has the server
+    /// fetch a message from an IMAP URL.
+    pub burl_imap: bool,
 }
 
 impl SubmissionFeatures {

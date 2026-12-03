@@ -1,11 +1,16 @@
 //! An identity the mail server keeps is edited on the server first, so that
-//! the sync that mirrors the server's identities keeps the edit.
+//! the sync that mirrors the server's identities keeps the edit; one made or
+//! removed here goes through the server first as well (JMAP).
 
+use std::collections::BTreeMap;
 use std::sync::MutexGuard;
 use std::sync::mpsc::{self, Receiver as GateReceiver};
 use std::time::Duration;
 
-use fluxmail_proto::{GmailSettings, Identity, MessageFlags, SearchCriteria};
+use fluxmail_proto::{
+    AclEntry, AclRights, GmailSettings, Identity, JmapAccount, MessageFlags, SearchCriteria,
+    SharingPrincipal,
+};
 
 use super::*;
 use crate::{
@@ -13,32 +18,49 @@ use crate::{
     StoreConnector, StoreSession,
 };
 
+/// What the fake server keeps and was asked.
 #[derive(Default)]
-struct ServerState {
-    identities: Vec<ServerIdentity>,
+pub(super) struct ServerState {
+    pub(super) identities: Vec<ServerIdentity>,
     /// The identities the server was asked to change, in order.
-    updates: Vec<Identity>,
+    pub(super) updates: Vec<Identity>,
+    /// The identities the server was asked to make, in order.
+    pub(super) created: Vec<IdentityFields>,
+    /// The ids of the identities the server was asked to delete, in order.
+    pub(super) destroyed: Vec<String>,
     /// How many times the server was asked for its identities.
-    listings: usize,
+    pub(super) listings: usize,
     /// Refuses every change with this error while set.
-    refusal: Option<RemoteError>,
-    gate: Option<GateReceiver<()>>,
+    pub(super) refusal: Option<RemoteError>,
+    pub(super) gate: Option<GateReceiver<()>>,
+    /// The folders made on the server: parent, name and role asked for.
+    pub(super) made: Vec<(Option<String>, String, Option<MailboxRole>)>,
+    /// What the session lists as the person's accounts; empty: the server
+    /// has no accounts to choose from.
+    pub(super) accounts: Vec<JmapAccount>,
+    /// The server shares mailboxes (JMAP principals).
+    pub(super) sharing: bool,
+    pub(super) principals: Vec<SharingPrincipal>,
+    /// The sharing of each folder, by the folder's server id.
+    pub(super) acls: BTreeMap<String, Vec<AclEntry>>,
+    /// The rights the server was asked to set: folder, identifier, rights.
+    pub(super) acl_changes: Vec<(String, String, String)>,
 }
 
 /// A mail server that keeps sending identities, as JMAP and Gmail do: it
 /// applies the change it is asked for and lists the result.
 #[derive(Clone, Default)]
-struct Server(Arc<Mutex<ServerState>>);
+pub(super) struct Server(Arc<Mutex<ServerState>>);
 
 impl Server {
-    fn new(identities: Vec<ServerIdentity>) -> Self {
+    pub(super) fn new(identities: Vec<ServerIdentity>) -> Self {
         Self(Arc::new(Mutex::new(ServerState {
             identities,
             ..ServerState::default()
         })))
     }
 
-    fn state(&self) -> MutexGuard<'_, ServerState> {
+    pub(super) fn state(&self) -> MutexGuard<'_, ServerState> {
         self.0.lock().unwrap()
     }
 }
@@ -74,11 +96,14 @@ impl StoreConnector for Server {
 
 impl StoreSession for Server {
     fn features(&self) -> StoreFeatures {
-        StoreFeatures::default()
+        StoreFeatures {
+            sharing: self.state().sharing,
+            ..StoreFeatures::default()
+        }
     }
 
     fn folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError> {
-        Ok(vec![RemoteFolder {
+        let mut folders = vec![RemoteFolder {
             id: "inbox".to_owned(),
             parent: None,
             name: "Inbox".to_owned(),
@@ -89,7 +114,22 @@ impl StoreSession for Server {
             color: None,
             shared: false,
             rights: None,
-        }])
+        }];
+        for (index, (parent, name, role)) in self.state().made.iter().enumerate() {
+            folders.push(RemoteFolder {
+                id: format!("made{index}"),
+                parent: parent.clone(),
+                name: name.clone(),
+                role: *role,
+                total: 0,
+                unread: 0,
+                subscribed: true,
+                color: None,
+                shared: false,
+                rights: None,
+            });
+        }
+        Ok(folders)
     }
 
     fn changes(&mut self, _: &str, _: Option<&str>, _: u32) -> Result<Delta, RemoteError> {
@@ -143,8 +183,20 @@ impl StoreSession for Server {
         unexpected()
     }
 
-    fn create_folder(&mut self, _: Option<&str>, _: &str) -> Result<String, RemoteError> {
-        unexpected()
+    fn create_folder(
+        &mut self,
+        parent: Option<&str>,
+        name: &str,
+        role: Option<MailboxRole>,
+    ) -> Result<String, RemoteError> {
+        let mut state = self.state();
+        if let Some(refusal) = state.refusal.clone() {
+            return Err(refusal);
+        }
+        state
+            .made
+            .push((parent.map(str::to_owned), name.to_owned(), role));
+        Ok(format!("made{}", state.made.len() - 1))
     }
 
     fn rename_folder(&mut self, _: &str, _: Option<&str>, _: &str) -> Result<(), RemoteError> {
@@ -215,6 +267,92 @@ impl StoreSession for Server {
         Ok(())
     }
 
+    fn create_identity(&mut self, identity: &IdentityFields) -> Result<String, RemoteError> {
+        let mut state = self.state();
+        state.created.push(identity.clone());
+        if let Some(refusal) = state.refusal.clone() {
+            return Err(refusal);
+        }
+        let remote_id = format!("made-identity-{}", state.created.len());
+        state.identities.push(ServerIdentity {
+            remote_id: remote_id.clone(),
+            name: identity.name.clone(),
+            address: identity.address.clone(),
+            reply_to: identity.reply_to.clone(),
+            signature: identity.signature.clone(),
+            signature_html: identity.signature_html.clone(),
+            is_default: false,
+        });
+        Ok(remote_id)
+    }
+
+    fn destroy_identity(&mut self, remote_id: &str) -> Result<(), RemoteError> {
+        let mut state = self.state();
+        state.destroyed.push(remote_id.to_owned());
+        if let Some(refusal) = state.refusal.clone() {
+            return Err(refusal);
+        }
+        state
+            .identities
+            .retain(|identity| identity.remote_id != remote_id);
+        Ok(())
+    }
+
+    fn session_accounts(&mut self) -> Result<Vec<JmapAccount>, RemoteError> {
+        let accounts = self.state().accounts.clone();
+        if accounts.is_empty() {
+            return Err(RemoteError::new(
+                RemoteErrorKind::Unsupported,
+                "no accounts to choose from",
+            ));
+        }
+        Ok(accounts)
+    }
+
+    fn principals(&mut self) -> Result<Vec<SharingPrincipal>, RemoteError> {
+        Ok(self.state().principals.clone())
+    }
+
+    fn folder_acl(&mut self, folder: &str) -> Result<Vec<AclEntry>, RemoteError> {
+        Ok(self.state().acls.get(folder).cloned().unwrap_or_default())
+    }
+
+    fn folder_acl_rights(&mut self, _: &str, _: &str) -> Result<AclRights, RemoteError> {
+        Ok(AclRights {
+            required: String::new(),
+            optional: vec!["lr".to_owned(), "s".to_owned()],
+        })
+    }
+
+    fn set_folder_acl(
+        &mut self,
+        folder: &str,
+        identifier: &str,
+        rights: &str,
+    ) -> Result<(), RemoteError> {
+        let mut state = self.state();
+        state
+            .acl_changes
+            .push((folder.to_owned(), identifier.to_owned(), rights.to_owned()));
+        let list = state.acls.entry(folder.to_owned()).or_default();
+        list.retain(|entry| entry.identifier != identifier);
+        list.push(AclEntry {
+            identifier: identifier.to_owned(),
+            rights: rights.to_owned(),
+        });
+        Ok(())
+    }
+
+    fn delete_folder_acl(&mut self, folder: &str, identifier: &str) -> Result<(), RemoteError> {
+        let mut state = self.state();
+        state
+            .acls
+            .entry(folder.to_owned())
+            .or_default()
+            .retain(|entry| entry.identifier != identifier);
+        Ok(())
+    }
+
     fn wait(&mut self, _: Duration) -> Result<IdleOutcome, RemoteError> {
         unexpected()
     }
@@ -226,17 +364,17 @@ impl StoreSession for Server {
     fn close(&mut self) {}
 }
 
-struct Harness {
+pub(super) struct Harness {
     _fixture: Fixture,
-    engine: Engine,
+    pub(super) engine: Engine,
     events: Receiver<Event>,
-    account: AccountId,
+    pub(super) account: AccountId,
 }
 
 impl Harness {
     /// An engine whose account (a JMAP or Gmail one, as `settings` says) is
     /// synced with `server` once.
-    fn start(settings: &ServerSettings, server: &Server) -> Self {
+    pub(super) fn start(settings: &ServerSettings, server: &Server) -> Self {
         let fixture = Fixture::new();
         let account = fixture.configured_account("ada@example.com").id;
         fixture
@@ -276,7 +414,7 @@ impl Harness {
         }
     }
 
-    fn identities(&self) -> Vec<Identity> {
+    pub(super) fn identities(&self) -> Vec<Identity> {
         self.engine.identities().unwrap()
     }
 
@@ -298,11 +436,12 @@ impl Harness {
                 signature: "Ada".to_owned(),
                 signature_html: Some("<b>Ada</b>".to_owned()),
                 is_default: identity.is_default,
+                signature_position: fluxmail_proto::SignaturePosition::default(),
             },
         })
     }
 
-    fn sync(&self) {
+    pub(super) fn sync(&self) {
         sync(&self.engine, &self.events, self.account);
     }
 }
@@ -415,6 +554,7 @@ fn the_address_a_server_knows_an_identity_by_cannot_be_changed() {
                     signature: String::new(),
                     signature_html: None,
                     is_default: false,
+                    signature_position: fluxmail_proto::SignaturePosition::default(),
                 },
             })
             .unwrap_err();
@@ -428,41 +568,172 @@ fn the_address_a_server_knows_an_identity_by_cannot_be_changed() {
     }
 }
 
-#[test]
-fn an_identity_made_here_is_edited_without_asking_the_server() {
-    for settings in stores() {
-        let server = two_identities();
-        let harness = Harness::start(&settings, &server);
-        harness
-            .engine
-            .execute(Command::AddIdentity {
-                account: harness.account,
-                fields: IdentityFields {
-                    name: "Local".to_owned(),
-                    address: EmailAddress::parse("local@example.com").unwrap(),
-                    reply_to: None,
-                    signature: String::new(),
-                    signature_html: None,
-                    is_default: false,
-                },
-            })
-            .unwrap();
-        let local = harness
-            .identities()
-            .into_iter()
-            .find(|identity| identity.address.as_str() == "local@example.com")
-            .unwrap();
-        assert_eq!(local.remote_id, None);
-
-        harness.edit(&local, "Renamed").unwrap();
-
-        assert!(server.state().updates.is_empty(), "{settings:?}");
-        let edited = harness
-            .identities()
-            .into_iter()
-            .find(|identity| identity.id == local.id)
-            .unwrap();
-        assert_eq!(edited.name, "Renamed");
-        assert_eq!(edited.signature, "Ada");
+fn fields(name: &str, address: &str) -> IdentityFields {
+    IdentityFields {
+        name: name.to_owned(),
+        address: EmailAddress::parse(address).unwrap(),
+        reply_to: None,
+        signature: String::new(),
+        signature_html: None,
+        is_default: false,
+        signature_position: fluxmail_proto::SignaturePosition::default(),
     }
+}
+
+#[test]
+fn a_gmail_identity_made_here_is_edited_without_asking_the_server() {
+    let settings = ServerSettings::Gmail(GmailSettings::default());
+    let server = two_identities();
+    let harness = Harness::start(&settings, &server);
+    harness
+        .engine
+        .execute(Command::AddIdentity {
+            account: harness.account,
+            fields: fields("Local", "local@example.com"),
+        })
+        .unwrap();
+    let local = harness
+        .identities()
+        .into_iter()
+        .find(|identity| identity.address.as_str() == "local@example.com")
+        .unwrap();
+    assert_eq!(local.remote_id, None);
+    assert!(server.state().created.is_empty());
+
+    harness.edit(&local, "Renamed").unwrap();
+
+    assert!(server.state().updates.is_empty());
+    let edited = harness
+        .identities()
+        .into_iter()
+        .find(|identity| identity.id == local.id)
+        .unwrap();
+    assert_eq!(edited.name, "Renamed");
+    assert_eq!(edited.signature, "Ada");
+
+    // Removing one never reaches the server either.
+    harness
+        .engine
+        .execute(Command::RemoveIdentity { id: local.id })
+        .unwrap();
+    assert!(server.state().destroyed.is_empty());
+}
+
+fn jmap() -> ServerSettings {
+    let [jmap, _] = stores();
+    jmap
+}
+
+#[test]
+fn a_jmap_identity_is_made_on_the_server_and_bound_to_it() {
+    let server = two_identities();
+    let harness = Harness::start(&jmap(), &server);
+
+    harness
+        .engine
+        .execute(Command::AddIdentity {
+            account: harness.account,
+            fields: fields("Support", "support@example.com"),
+        })
+        .unwrap();
+
+    let asked = server.state().created.clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].address.as_str(), "support@example.com");
+    assert_eq!(asked[0].name, "Support");
+    let support = harness.bound("made-identity-1");
+    assert_eq!(support.address.as_str(), "support@example.com");
+    // The sync that lists the server's identities finds this one there and
+    // keeps it: no second copy.
+    harness.sync();
+    assert_eq!(harness.identities().len(), 3);
+    assert_eq!(harness.bound("made-identity-1").id, support.id);
+}
+
+#[test]
+fn a_jmap_server_that_refuses_the_address_makes_no_identity_here() {
+    let server = two_identities();
+    let harness = Harness::start(&jmap(), &server);
+    let before = harness.identities();
+    server.state().refusal = Some(RemoteError::new(
+        RemoteErrorKind::Protocol,
+        "Identity/set: forbiddenFrom",
+    ));
+
+    let error = harness
+        .engine
+        .execute(Command::AddIdentity {
+            account: harness.account,
+            fields: fields("Boss", "boss@other.example"),
+        })
+        .unwrap_err();
+
+    assert!(
+        matches!(&error, Error::Remote(remote)
+            if remote.kind == RemoteErrorKind::Protocol && remote.message.contains("forbiddenFrom")),
+        "{error:?}"
+    );
+    assert_eq!(server.state().created.len(), 1);
+    assert_eq!(harness.identities(), before);
+    harness.sync();
+    assert_eq!(harness.identities(), before);
+}
+
+#[test]
+fn a_jmap_identity_is_deleted_on_the_server_before_it_goes_here() {
+    let server = two_identities();
+    let harness = Harness::start(&jmap(), &server);
+    let alias = harness.bound("s2");
+
+    harness
+        .engine
+        .execute(Command::RemoveIdentity { id: alias.id })
+        .unwrap();
+
+    assert_eq!(server.state().destroyed, ["s2"]);
+    assert_eq!(harness.identities().len(), 1);
+    // What the server keeps no more does not come back.
+    harness.sync();
+    assert_eq!(harness.identities().len(), 1);
+}
+
+#[test]
+fn a_jmap_identity_the_server_keeps_stays_here_too() {
+    let server = two_identities();
+    let harness = Harness::start(&jmap(), &server);
+    let before = harness.identities();
+    server.state().refusal = Some(RemoteError::new(
+        RemoteErrorKind::Protocol,
+        "Identity/set: forbidden",
+    ));
+
+    let error = harness
+        .engine
+        .execute(Command::RemoveIdentity {
+            id: harness.bound("s2").id,
+        })
+        .unwrap_err();
+
+    assert!(
+        matches!(&error, Error::Remote(remote) if remote.kind == RemoteErrorKind::Protocol),
+        "{error:?}"
+    );
+    assert_eq!(server.state().destroyed, ["s2"]);
+    assert_eq!(harness.identities(), before);
+
+    // The last identity is refused without asking the server at all.
+    server.state().refusal = None;
+    harness
+        .engine
+        .execute(Command::RemoveIdentity {
+            id: harness.bound("s2").id,
+        })
+        .unwrap();
+    let last = harness.bound("s1");
+    let error = harness
+        .engine
+        .execute(Command::RemoveIdentity { id: last.id })
+        .unwrap_err();
+    assert!(matches!(error, Error::OutgoingInvalid(_)), "{error:?}");
+    assert_eq!(server.state().destroyed, ["s2", "s2"]);
 }

@@ -15,22 +15,23 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use fluxmail_proto::{
-    AccountId, AclEntry, AclRights, Event, Identity, MailboxId, MessageBody, MessageId,
-    MessageSummary, PartId, Quota, SearchCriteria, SearchSnippet, ServerSettings, Vacation,
+    AccountId, AclEntry, AclRights, Event, Identity, IdentityFields, JmapAccount, KeywordColor,
+    KeywordHue, MailboxId, MessageBody, MessageId, MessageSummary, PartId, Quota, QuotaLimit,
+    SearchCriteria, SearchSnippet, ServerSettings, SharingPrincipal, Vacation,
 };
 
 use crate::idle::IdleStop;
 use crate::shared::{Ctx, Shared};
 use crate::{
-    Error, MessageLocation, MessageText, RemoteError, RemoteErrorKind, ServerRule, Storage,
-    ThreadLinks, cut, parse,
+    AddressBookSession, Error, MessageLocation, MessageText, RemoteError, RemoteErrorKind,
+    ServerRule, Storage, ThreadLinks, cut, parse,
 };
 
 pub(crate) mod credentials;
 pub(crate) mod gmail;
 mod graph;
 pub(crate) mod imap;
-mod jmap;
+pub(crate) mod jmap;
 mod pop3;
 pub(crate) mod store;
 
@@ -135,6 +136,30 @@ pub(crate) enum Request {
     /// Removes the entry of `identifier` from a mailbox's list
     /// (`DELETEACL`).
     DeleteAcl { remote: String, identifier: String },
+    /// Sets the limits of a quota root (`SETQUOTA`); answered with
+    /// [`Reply::Done`].
+    SetQuota {
+        root: String,
+        limits: Vec<QuotaLimit>,
+    },
+    /// Makes a sending identity on the server; answered with
+    /// [`Reply::Created`] holding the server's id for it.
+    CreateIdentity(IdentityFields),
+    /// Deletes the sending identity the server knows as `remote_id`;
+    /// answered with [`Reply::Done`].
+    DestroyIdentity { remote_id: String },
+    /// The mail accounts of the server's session that the person may open.
+    SessionAccounts,
+    /// The principals mailboxes can be shared with.
+    Principals,
+    /// Moves the messages (by their server ids) to the Focused tab or the
+    /// Other tab; answered with [`Reply::Done`].
+    SetFocused { remote: Vec<String>, focused: bool },
+    /// The colors the server gives its keywords.
+    KeywordColors,
+    /// Gives a keyword a color on the server; answered with
+    /// [`Reply::Done`].
+    SetKeywordColor { keyword: String, color: KeywordHue },
 }
 
 /// The answer to a [`Request`].
@@ -158,6 +183,11 @@ pub(crate) enum Reply {
     Vacation(Vacation),
     Acl(Vec<AclEntry>),
     AclRights(AclRights),
+    /// The id the server gave what a [`Request::CreateIdentity`] made.
+    Created(String),
+    SessionAccounts(Vec<JmapAccount>),
+    Principals(Vec<SharingPrincipal>),
+    KeywordColors(Vec<KeywordColor>),
 }
 
 impl Reply {
@@ -255,6 +285,38 @@ impl Reply {
         }
     }
 
+    /// The server's id this answers a [`Request::CreateIdentity`] with.
+    pub(crate) fn created(self) -> Result<String, Error> {
+        match self {
+            Self::Created(id) => Ok(id),
+            other => Err(other.mismatch()),
+        }
+    }
+
+    /// The accounts this answers a [`Request::SessionAccounts`] with.
+    pub(crate) fn session_accounts(self) -> Result<Vec<JmapAccount>, Error> {
+        match self {
+            Self::SessionAccounts(accounts) => Ok(accounts),
+            other => Err(other.mismatch()),
+        }
+    }
+
+    /// The principals this answers a [`Request::Principals`] with.
+    pub(crate) fn principals(self) -> Result<Vec<SharingPrincipal>, Error> {
+        match self {
+            Self::Principals(principals) => Ok(principals),
+            other => Err(other.mismatch()),
+        }
+    }
+
+    /// The colors this answers a [`Request::KeywordColors`] with.
+    pub(crate) fn keyword_colors(self) -> Result<Vec<KeywordColor>, Error> {
+        match self {
+            Self::KeywordColors(colors) => Ok(colors),
+            other => Err(other.mismatch()),
+        }
+    }
+
     /// A driver answered a request with another kind of answer.
     fn mismatch(&self) -> Error {
         Error::Remote(RemoteError::new(
@@ -333,6 +395,30 @@ pub(crate) fn connect(ctx: &Ctx<'_>) -> Result<Box<dyn Driver>, Error> {
     }
 }
 
+/// Whether the protocol of `settings` can keep contacts next to the mail
+/// (see [`address_book`]).
+pub(crate) fn keeps_contacts(settings: &ServerSettings) -> bool {
+    matches!(
+        settings,
+        ServerSettings::Jmap(_) | ServerSettings::Gmail(_) | ServerSettings::Graph(_)
+    )
+}
+
+/// Signs in to the address book `settings`' server keeps next to the mail.
+/// `None` for a protocol that keeps none.
+pub(crate) fn address_book(
+    shared: &Shared,
+    account: AccountId,
+    settings: &ServerSettings,
+) -> Result<Option<Box<dyn AddressBookSession>>, Error> {
+    match settings {
+        ServerSettings::Jmap(jmap) => jmap::address_book(shared, account, jmap).map(Some),
+        ServerSettings::Gmail(_) => gmail::address_book(shared, account).map(Some),
+        ServerSettings::Graph(graph) => graph::address_book(shared, account, graph).map(Some),
+        ServerSettings::Imap(_) | ServerSettings::Pop3(_) => Ok(None),
+    }
+}
+
 /// Whether `settings` and `secret` could work at all: hosts that are one
 /// token, real ports, a login name that fits a protocol line, a secret to
 /// send. Returns the secret to keep for the account; `None` when its
@@ -408,6 +494,13 @@ pub(crate) fn parent_by_id(settings: &ServerSettings) -> bool {
     )
 }
 
+/// Whether the account's server keeps its sending identities and is the one
+/// to create and delete them (JMAP): an identity made here is made there
+/// first, since the server may refuse an address the person cannot send as.
+pub(crate) fn identities_on_server(settings: &ServerSettings) -> bool {
+    matches!(settings, ServerSettings::Jmap(_))
+}
+
 /// Whether the account's folders are labels on its messages (Gmail): a
 /// message sits in every label it has, and deleting a label leaves the
 /// messages where they are.
@@ -427,6 +520,14 @@ pub(crate) enum Capability {
     Acl,
     /// Coloring a folder (IMAP METADATA, Gmail's label colors).
     MailboxColors,
+    /// Choosing among the accounts of a server's session (JMAP).
+    SessionAccounts,
+    /// Making a folder with a role (Sent, Archive, …) on the server.
+    FolderRoles,
+    /// Sorting messages into Outlook's Focused and Other tabs.
+    FocusedInbox,
+    /// Giving keywords colors (Outlook categories).
+    KeywordColors,
 }
 
 /// The refusal for a request that `settings`' protocol can never serve, so
@@ -445,16 +546,38 @@ pub(crate) fn lacks(settings: &ServerSettings, capability: Capability) -> Option
             "Gmail labels do not support folder subscriptions"
         }
         (
-            ServerSettings::Pop3(_)
-            | ServerSettings::Jmap(_)
-            | ServerSettings::Graph(_)
-            | ServerSettings::Gmail(_),
+            ServerSettings::Pop3(_) | ServerSettings::Graph(_) | ServerSettings::Gmail(_),
             Capability::Acl,
         ) => "this account's server has no access control lists on its mailboxes",
         (
             ServerSettings::Pop3(_) | ServerSettings::Jmap(_) | ServerSettings::Graph(_),
             Capability::MailboxColors,
         ) => "this account's server has no folder colors",
+        (
+            ServerSettings::Imap(_)
+            | ServerSettings::Pop3(_)
+            | ServerSettings::Graph(_)
+            | ServerSettings::Gmail(_),
+            Capability::SessionAccounts,
+        ) => "this account's server has no session with accounts to choose from",
+        (
+            ServerSettings::Imap(_) | ServerSettings::Graph(_) | ServerSettings::Gmail(_),
+            Capability::FolderRoles,
+        ) => "this account's server cannot give a new folder a role",
+        (
+            ServerSettings::Imap(_)
+            | ServerSettings::Pop3(_)
+            | ServerSettings::Jmap(_)
+            | ServerSettings::Gmail(_),
+            Capability::FocusedInbox,
+        ) => "this account's server has no Focused Inbox",
+        (
+            ServerSettings::Imap(_)
+            | ServerSettings::Pop3(_)
+            | ServerSettings::Jmap(_)
+            | ServerSettings::Gmail(_),
+            Capability::KeywordColors,
+        ) => "this account's server has no keyword colors",
         _ => return None,
     };
     Some(Error::Remote(RemoteError::new(
@@ -510,7 +633,15 @@ pub(crate) fn stored_reply(
         | Request::AclRights { .. }
         | Request::SetAcl { .. }
         | Request::DeleteAcl { .. }
-        | Request::UpdateIdentity(_) => Ok(None),
+        | Request::SetQuota { .. }
+        | Request::UpdateIdentity(_)
+        | Request::CreateIdentity(_)
+        | Request::DestroyIdentity { .. }
+        | Request::SessionAccounts
+        | Request::Principals
+        | Request::SetFocused { .. }
+        | Request::KeywordColors
+        | Request::SetKeywordColor { .. } => Ok(None),
     }
 }
 
@@ -537,13 +668,29 @@ pub(crate) fn index_stored(ctx: &Ctx<'_>, limit: u32) -> Result<bool, Error> {
 }
 
 /// What storage keeps of `body` for search and lists: its text (the plain
-/// text, else what the HTML reads as), a preview and whether it has files.
+/// text, else what the HTML reads as), a preview, whether it has files and
+/// what they are called.
 pub(crate) fn text_of(body: &MessageBody) -> MessageText {
     let text = body.text.clone().unwrap_or_default();
+    let mut attachment_names: Vec<String> = Vec::new();
+    let mut attachment_types: Vec<String> = Vec::new();
+    for file in body.attachments.iter().filter(|file| !file.inline) {
+        if let Some(name) = file.name.as_deref().filter(|name| !name.is_empty())
+            && !attachment_names.iter().any(|known| known == name)
+        {
+            attachment_names.push(name.to_owned());
+        }
+        let media_type = file.mime_type.to_ascii_lowercase();
+        if !media_type.is_empty() && !attachment_types.contains(&media_type) {
+            attachment_types.push(media_type);
+        }
+    }
     MessageText {
         preview: parse::preview(&text),
         text,
         has_attachments: parse::has_files(&body.attachments),
+        attachment_names,
+        attachment_types,
     }
 }
 

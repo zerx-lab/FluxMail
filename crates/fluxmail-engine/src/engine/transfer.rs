@@ -10,8 +10,10 @@
 
 #[cfg(test)]
 mod acceptance;
+mod archive;
 #[cfg(test)]
 mod cross;
+mod maildir;
 mod mbox;
 #[cfg(test)]
 mod tests;
@@ -106,10 +108,21 @@ impl Engine {
                 });
             }
         }
+        self.import_stream(account, mailbox, placement, files.into_iter().map(Ok))
+    }
+
+    /// Stores the messages `files` gives in `mailbox`, and announces what
+    /// was stored even when a chunk failed midway.
+    fn import_stream(
+        &self,
+        account: AccountId,
+        mailbox: MailboxId,
+        placement: Placement,
+        files: impl Iterator<Item = Result<mbox::Imported, Error>>,
+    ) -> Result<(), Error> {
         let pending = placement != Placement::Local;
         let stored = self.store_files(account, mailbox, pending, files);
         let mut storage = self.shared.lock()?;
-        // Announce what was stored even when a chunk failed midway.
         let announced = announce_mailboxes(&mut storage, account);
         if pending {
             self.shared.push_flags(account);
@@ -125,10 +138,10 @@ impl Engine {
         account: AccountId,
         mailbox: MailboxId,
         pending: bool,
-        files: Vec<mbox::Imported>,
+        files: impl Iterator<Item = Result<mbox::Imported, Error>>,
     ) -> Result<(), Error> {
         let now = self.shared.clock.now();
-        let mut rest = files.into_iter();
+        let mut rest = files;
         loop {
             let mut chunk = Vec::new();
             let mut bytes = 0_usize;
@@ -136,6 +149,7 @@ impl Engine {
                 let Some(file) = rest.next() else {
                     break;
                 };
+                let file = file?;
                 bytes = bytes.saturating_add(file.raw.len());
                 chunk.push(prepare(file.raw, file.flags, now, pending));
             }

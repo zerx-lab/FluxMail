@@ -1,12 +1,14 @@
 use fluxmail_proto::{
-    Bytes, CardDavSettings, Command, Contact, ContactEmail, ContactFields, ContactId,
-    ContactPhone, ContactSource, Event, Query, Response,
+    Bytes, CardDavSettings, Command, Contact, ContactEmail, ContactFields, ContactId, ContactPhone,
+    ContactSource, EmailAddress, Event, GraphSettings, OAuthProvider, Query, Response,
+    ServerSettings,
 };
 
 use super::*;
+use crate::driver::store::tests::NativeGrant;
 use crate::engine::rig::{Rig, server};
-use crate::testing::PASSWORD;
-use crate::{RemoteErrorKind, Secrets};
+use crate::testing::{MailBook, PASSWORD, unseen};
+use crate::{RemoteErrorKind, SecretSlot, Secrets, TokenPurpose};
 
 const BOOK: &str = "/dav/ada/contacts/";
 const NOW: i64 = 1_800_000_000;
@@ -40,6 +42,7 @@ fn stored(
         },
         link: None,
         vcard: None,
+        members: None,
         state: ContactState::Clean,
     }
 }
@@ -99,7 +102,14 @@ fn a_word_matches_by_its_start_in_a_name_or_an_address() {
 #[test]
 fn a_name_that_starts_with_the_word_ranks_before_one_that_has_it_inside() {
     let found = vec![
-        stored(1, "Brad Adams", "brad@example.org", false, 10, Some(NOW - DAY)),
+        stored(
+            1,
+            "Brad Adams",
+            "brad@example.org",
+            false,
+            10,
+            Some(NOW - DAY),
+        ),
         stored(2, "Ada", "a@example.org", false, 0, None),
     ];
     assert_eq!(order(found, "ada", 0), [2, 1]);
@@ -129,7 +139,16 @@ fn a_contact_waiting_for_its_removal_is_never_listed() {
 fn the_limit_is_the_asked_one_and_never_more_than_a_page() {
     let many = || -> Vec<StoredContact> {
         (1..=600)
-            .map(|id| stored(id, &format!("Person {id}"), &format!("p{id}@example.org"), false, 0, None))
+            .map(|id| {
+                stored(
+                    id,
+                    &format!("Person {id}"),
+                    &format!("p{id}@example.org"),
+                    false,
+                    0,
+                    None,
+                )
+            })
             .collect()
     };
     assert_eq!(order(many(), "", 3).len(), 3);
@@ -269,7 +288,13 @@ fn a_contact_needs_a_name_or_an_address_and_a_real_one() {
             label: Some("work".to_owned()),
         }]
     );
-    assert!(add(ContactFields { name: "Only a name".to_owned(), ..ContactFields::default() }).is_ok());
+    assert!(
+        add(ContactFields {
+            name: "Only a name".to_owned(),
+            ..ContactFields::default()
+        })
+        .is_ok()
+    );
 }
 
 const IMPORTED: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:u1\r\nFN:Ada\r\nEMAIL:ada@example.com\r\n\
@@ -293,6 +318,57 @@ fn export(rig: &Rig, ids: Vec<ContactId>) -> Result<String, Error> {
     rig.engine.query(Query::ExportVcard { ids }).map(exported)
 }
 
+fn groups(rig: &Rig) -> Vec<ContactGroup> {
+    let Ok(Response::ContactGroups(groups)) = rig.engine.query(Query::ContactGroups) else {
+        panic!("not contact groups");
+    };
+    groups
+}
+
+#[test]
+fn local_groups_can_be_edited_exported_and_imported_with_their_members() {
+    let rig = rig();
+    let ada = add(&rig, "Ada", "ada@example.org");
+    let grace = add(&rig, "Grace", "grace@example.org");
+    rig.engine
+        .execute(Command::AddContactGroup {
+            name: "Friends".to_owned(),
+            members: vec![ada.id, ada.id],
+            account: None,
+        })
+        .unwrap();
+    let group = groups(&rig).remove(0);
+    assert_eq!(group.members, [ada.id]);
+    for command in [
+        Command::RenameContactGroup {
+            id: group.id,
+            name: "Colleagues".to_owned(),
+        },
+        Command::AddContactGroupMembers {
+            id: group.id,
+            members: vec![grace.id],
+        },
+        Command::RemoveContactGroupMembers {
+            id: group.id,
+            members: vec![ada.id],
+        },
+    ] {
+        rig.engine.execute(command).unwrap();
+    }
+    assert_eq!(groups(&rig).remove(0).members, [grace.id]);
+    let text = export(&rig, Vec::new()).unwrap();
+    let copy = Rig::new(server());
+    import(&copy, &text).unwrap();
+    let copied = groups(&copy).remove(0);
+    assert_eq!(copied.name, "Colleagues");
+    assert_eq!(copied.members, [named(&copy, "Grace").id]);
+    rig.engine
+        .execute(Command::RemoveContactGroup { id: group.id })
+        .unwrap();
+    assert!(groups(&rig).is_empty());
+    assert_eq!(names(&contacts(&rig)), ["Ada", "Grace"]);
+}
+
 #[test]
 fn imported_cards_come_back_out_with_what_the_address_book_does_not_model() {
     let rig = rig();
@@ -313,11 +389,37 @@ fn imported_cards_come_back_out_with_what_the_address_book_does_not_model() {
     assert_eq!(names(&contacts(&rig)), ["Ada L", "Bob"]);
     let bob = named(&rig, "Bob").id;
     let only_bob = export(&rig, vec![bob]).unwrap();
-    assert!(only_bob.contains("FN:Bob") && !only_bob.contains("Ada"), "{only_bob}");
+    assert!(
+        only_bob.contains("FN:Bob") && !only_bob.contains("Ada"),
+        "{only_bob}"
+    );
     assert!(matches!(
         export(&rig, vec![ContactId::new(99)]),
         Err(Error::ContactNotFound(_))
     ));
+}
+
+#[test]
+fn a_21_import_decodes_unencoded_legacy_text_and_exports_utf8() {
+    let rig = rig();
+    rig.engine
+        .execute(Command::ImportVcard {
+            data: Bytes(
+                b"BEGIN:VCARD\r\nVERSION:2.1\r\nUID:zoe\r\n\
+            FN;CHARSET=ISO-8859-1:Zo\xeb\r\nTITLE:Engineer\r\nCATEGORIES:Friends\r\nEND:VCARD\r\n"
+                    .to_vec(),
+            ),
+        })
+        .unwrap();
+    let zoe = named(&rig, "Zoë");
+    assert_eq!(zoe.fields.title, "Engineer");
+    assert_eq!(zoe.fields.categories, ["Friends"]);
+    let text = export(&rig, vec![zoe.id]).unwrap();
+    assert!(text.contains("VERSION:3.0\r\n"));
+    assert!(text.contains("FN:Zoë\r\n"));
+    let copy = Rig::new(server());
+    import(&copy, &text).unwrap();
+    assert_eq!(named(&copy, "Zoë").fields, zoe.fields);
 }
 
 #[test]
@@ -357,6 +459,7 @@ fn editing_a_collected_contact_saves_it() {
         },
         link: None,
         vcard: None,
+        members: None,
         state: ContactState::Clean,
     };
     let id = storage.insert_contact(&collected).unwrap();
@@ -378,7 +481,13 @@ fn editing_a_collected_contact_saves_it() {
     add(&rig, "Carol", "CAROL@example.org");
     let carol = contacts(&rig)
         .into_iter()
-        .filter(|contact| contact.fields.emails.iter().any(|e| e.address.eq_ignore_ascii_case("carol@example.org")))
+        .filter(|contact| {
+            contact
+                .fields
+                .emails
+                .iter()
+                .any(|e| e.address.eq_ignore_ascii_case("carol@example.org"))
+        })
         .collect::<Vec<_>>();
     assert_eq!(names(&carol), ["Carol"]);
     assert_eq!(carol[0].uses, 2);
@@ -393,7 +502,11 @@ fn dav_settings() -> CardDavSettings {
     }
 }
 
-fn set_dav(rig: &Rig, settings: Option<CardDavSettings>, password: Option<&str>) -> Result<(), Error> {
+fn set_dav(
+    rig: &Rig,
+    settings: Option<CardDavSettings>,
+    password: Option<&str>,
+) -> Result<(), Error> {
     rig.engine.execute(Command::SetCardDav {
         account: rig.account,
         settings,
@@ -404,7 +517,9 @@ fn set_dav(rig: &Rig, settings: Option<CardDavSettings>, password: Option<&str>)
 /// A CardDAV server with one book, which wants a password of its own.
 fn dav(rig: &Rig) {
     rig.fx.addressbook.add_book(BOOK, "Contacts");
-    rig.fx.addressbook.require_login("ada@example.com", "dav password");
+    rig.fx
+        .addressbook
+        .require_login("ada@example.com", "dav password");
     set_dav(rig, Some(dav_settings()), Some("dav password")).unwrap();
 }
 
@@ -434,28 +549,58 @@ fn state_of(rig: &Rig, id: ContactId) -> Option<StoredContact> {
 #[test]
 fn a_card_dav_server_needs_a_safe_address_and_the_settings_are_kept_and_forgotten() {
     let rig = rig();
-    for url in ["http://dav.example.com/", "ftp://dav.example.com/", "dav.example.com", ""] {
-        let settings = CardDavSettings { url: url.to_owned(), username: None };
-        assert!(matches!(
-            set_dav(&rig, Some(settings), None),
-            Err(Error::InvalidContact(_))
-        ), "{url}");
+    for url in [
+        "http://dav.example.com/",
+        "ftp://dav.example.com/",
+        "dav.example.com",
+        "",
+    ] {
+        let settings = CardDavSettings {
+            url: url.to_owned(),
+            username: None,
+        };
+        assert!(
+            matches!(
+                set_dav(&rig, Some(settings), None),
+                Err(Error::InvalidContact(_))
+            ),
+            "{url}"
+        );
     }
-    assert!(matches!(set_dav(&rig, Some(dav_settings()), Some("")), Err(Error::EmptyPassword)));
-    assert!(matches!(set_dav(&rig, None, Some("x")), Err(Error::InvalidContact(_))));
+    assert!(matches!(
+        set_dav(&rig, Some(dav_settings()), Some("")),
+        Err(Error::EmptyPassword)
+    ));
+    assert!(matches!(
+        set_dav(&rig, None, Some("x")),
+        Err(Error::InvalidContact(_))
+    ));
 
     rig.drain();
     set_dav(&rig, Some(dav_settings()), Some("dav password")).unwrap();
-    let Ok(Response::CardDav(kept)) = rig.engine.query(Query::CardDav { account: rig.account }) else {
+    let Ok(Response::CardDav(kept)) = rig.engine.query(Query::CardDav {
+        account: rig.account,
+    }) else {
         panic!("not settings");
     };
     assert_eq!(kept, Some(dav_settings()));
-    assert!(rig.drain().iter().any(|event| matches!(event, Event::CardDavChanged { settings: Some(_), .. })));
+    assert!(rig.drain().iter().any(|event| matches!(
+        event,
+        Event::CardDavChanged {
+            settings: Some(_),
+            ..
+        }
+    )));
     let slot = SecretSlot::CardDavPassword(rig.account);
-    assert_eq!(rig.fx.secrets.get(slot).unwrap().as_deref(), Some("dav password"));
+    assert_eq!(
+        rig.fx.secrets.get(slot).unwrap().as_deref(),
+        Some("dav password")
+    );
 
     set_dav(&rig, None, None).unwrap();
-    let Ok(Response::CardDav(kept)) = rig.engine.query(Query::CardDav { account: rig.account }) else {
+    let Ok(Response::CardDav(kept)) = rig.engine.query(Query::CardDav {
+        account: rig.account,
+    }) else {
         panic!("not settings");
     };
     assert_eq!(kept, None);
@@ -466,7 +611,9 @@ fn a_card_dav_server_needs_a_safe_address_and_the_settings_are_kept_and_forgotte
 fn an_account_without_a_server_has_nothing_to_sync() {
     let rig = rig();
     assert!(matches!(
-        rig.engine.execute(Command::SyncContacts { account: rig.account }),
+        rig.engine.execute(Command::SyncContacts {
+            account: rig.account
+        }),
         Err(Error::InvalidContact(_))
     ));
     assert!(matches!(
@@ -481,11 +628,67 @@ fn an_account_without_a_server_has_nothing_to_sync() {
 // --------------------------------------------------------------------- sync
 
 #[test]
+fn carddav_sync_reads_updates_creates_and_removes_independent_group_cards() {
+    let rig = rig();
+    dav(&rig);
+    rig.fx
+        .addressbook
+        .put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    rig.fx.addressbook.put(
+        BOOK,
+        &href("g"),
+        "BEGIN:VCARD\nVERSION:3.0\nUID:ug\n\
+        FN:Friends\nX-ADDRESSBOOKSERVER-KIND:group\nX-ADDRESSBOOKSERVER-MEMBER:urn:uuid:ua\n\
+        X-KEEP:yes\nEND:VCARD\n",
+    );
+    sync(&rig);
+    let ada = named(&rig, "Ada");
+    let imported = groups(&rig).remove(0);
+    assert_eq!(imported.members, [ada.id]);
+    rig.engine
+        .execute(Command::RenameContactGroup {
+            id: imported.id,
+            name: "Old Friends".to_owned(),
+        })
+        .unwrap();
+    rig.engine
+        .execute(Command::AddContactGroup {
+            name: "Team".to_owned(),
+            members: vec![ada.id],
+            account: Some(rig.account),
+        })
+        .unwrap();
+    sync(&rig);
+    let (_, updated) = rig.fx.addressbook.card(BOOK, &href("g")).unwrap();
+    assert!(updated.contains("FN:Old Friends\r\n"));
+    assert!(updated.contains("X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:ua\r\n"));
+    assert!(updated.contains("X-KEEP:yes\r\n"));
+    let created = groups(&rig)
+        .into_iter()
+        .find(|group| group.name == "Team")
+        .unwrap();
+    let link = state_of(&rig, created.id).unwrap().link.unwrap();
+    let (_, uploaded) = rig.fx.addressbook.card(BOOK, &link.href).unwrap();
+    assert!(uploaded.contains("KIND:group\r\n"));
+    assert!(uploaded.contains("MEMBER:urn:uuid:ua\r\n"));
+    rig.engine
+        .execute(Command::RemoveContactGroup { id: imported.id })
+        .unwrap();
+    sync(&rig);
+    assert!(rig.fx.addressbook.card(BOOK, &href("g")).is_none());
+    assert_eq!(names(&contacts(&rig)), ["Ada"]);
+}
+
+#[test]
 fn the_first_sync_reads_every_card_and_the_next_reads_nothing() {
     let rig = rig();
     dav(&rig);
-    rig.fx.addressbook.put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
-    rig.fx.addressbook.put(BOOK, &href("g"), &card("ug", "Grace", "grace@example.org"));
+    rig.fx
+        .addressbook
+        .put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    rig.fx
+        .addressbook
+        .put(BOOK, &href("g"), &card("ug", "Grace", "grace@example.org"));
     rig.drain();
     sync(&rig);
     let found = contacts(&rig);
@@ -502,7 +705,10 @@ fn the_first_sync_reads_every_card_and_the_next_reads_nothing() {
     // The account's login name signs in, with the server's own password.
     assert_eq!(
         rig.fx.addressbook.sessions(),
-        [("http://127.0.0.1/dav/".to_owned(), "ada@example.com".to_owned())]
+        [(
+            "http://127.0.0.1/dav/".to_owned(),
+            "ada@example.com".to_owned()
+        )]
     );
 
     rig.fx.addressbook.clear_log();
@@ -519,18 +725,28 @@ fn a_later_sync_applies_only_what_was_added_changed_and_removed() {
         ("b", "ub", "Bea", "bea@example.org"),
         ("c", "uc", "Cy", "cy@example.org"),
     ] {
-        rig.fx.addressbook.put(BOOK, &href(name), &card(uid, person, address));
+        rig.fx
+            .addressbook
+            .put(BOOK, &href(name), &card(uid, person, address));
     }
     sync(&rig);
     rig.fx.addressbook.clear_log();
-    rig.fx.addressbook.put(BOOK, &href("a"), &card("ua", "Ada King", "ada@example.org"));
+    rig.fx
+        .addressbook
+        .put(BOOK, &href("a"), &card("ua", "Ada King", "ada@example.org"));
     rig.fx.addressbook.remove(BOOK, &href("b"));
-    rig.fx.addressbook.put(BOOK, &href("d"), &card("ud", "Dee", "dee@example.org"));
+    rig.fx
+        .addressbook
+        .put(BOOK, &href("d"), &card("ud", "Dee", "dee@example.org"));
     sync(&rig);
     assert_eq!(names(&contacts(&rig)), ["Ada King", "Cy", "Dee"]);
     assert_eq!(
         rig.fx.addressbook.log(),
-        [format!("changes {BOOK}"), format!("fetch {}", href("a")), format!("fetch {}", href("d"))]
+        [
+            format!("changes {BOOK}"),
+            format!("fetch {}", href("a")),
+            format!("fetch {}", href("d"))
+        ]
     );
 }
 
@@ -538,24 +754,46 @@ fn a_later_sync_applies_only_what_was_added_changed_and_removed() {
 fn an_edit_is_uploaded_against_the_version_it_was_made_on_and_keeps_the_other_properties() {
     let rig = rig();
     dav(&rig);
-    rig.fx.addressbook.put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    rig.fx.addressbook.put(
+        BOOK,
+        &href("a"),
+        &card("ua", "Ada", "ada@example.org")
+            .replace("END:VCARD", "TITLE:Programmer\r\nBDAY:--12-10\r\nEND:VCARD"),
+    );
     sync(&rig);
     let ada = named(&rig, "Ada");
-    rig.engine
-        .execute(Command::UpdateContact {
-            id: ada.id,
-            fields: fields("Ada Lovelace", "ada@example.org"),
+    assert_eq!(ada.fields.title, "Programmer");
+    assert_eq!(
+        ada.fields.birthday,
+        Some(ContactDate {
+            year: None,
+            month: 12,
+            day: 10
         })
+    );
+    let mut fields = ada.fields;
+    fields.name = "Ada Lovelace".to_owned();
+    fields.title = "Mathematician".to_owned();
+    rig.engine
+        .execute(Command::UpdateContact { id: ada.id, fields })
         .unwrap();
-    assert_eq!(state_of(&rig, ada.id).unwrap().state, ContactState::Modified);
+    assert_eq!(
+        state_of(&rig, ada.id).unwrap().state,
+        ContactState::Modified
+    );
     rig.fx.addressbook.clear_log();
     sync(&rig);
     let (etag, text) = rig.fx.addressbook.card(BOOK, &href("a")).unwrap();
     assert!(text.contains("FN:Ada Lovelace"), "{text}");
     assert!(text.contains("X-KEEP:yes"), "{text}");
+    assert!(text.contains("TITLE:Mathematician\r\n"), "{text}");
+    assert!(text.contains("BDAY:--12-10\r\n"), "{text}");
     assert_eq!(
         rig.fx.addressbook.log(),
-        [format!("put {} match \"1\"", href("a")), format!("changes {BOOK}")]
+        [
+            format!("put {} match \"1\"", href("a")),
+            format!("changes {BOOK}")
+        ]
     );
     let after = state_of(&rig, ada.id).unwrap();
     assert_eq!(after.state, ContactState::Clean);
@@ -578,12 +816,18 @@ fn a_contact_made_for_the_account_is_created_in_its_first_address_book() {
         })
         .unwrap();
     let grace = named(&rig, "Grace");
-    assert_eq!(state_of(&rig, grace.id).unwrap().state, ContactState::Created);
+    assert_eq!(
+        state_of(&rig, grace.id).unwrap().state,
+        ContactState::Created
+    );
     rig.fx.addressbook.clear_log();
     sync(&rig);
     assert_eq!(rig.fx.addressbook.count(BOOK), 1);
     let log = rig.fx.addressbook.log();
-    assert!(log[0].starts_with(&format!("put {BOOK}")) && log[0].ends_with(".vcf create"), "{log:?}");
+    assert!(
+        log[0].starts_with(&format!("put {BOOK}")) && log[0].ends_with(".vcf create"),
+        "{log:?}"
+    );
     let kept = state_of(&rig, grace.id).unwrap();
     assert_eq!(kept.state, ContactState::Clean);
     assert!(kept.link.is_some());
@@ -594,7 +838,9 @@ fn a_contact_made_for_the_account_is_created_in_its_first_address_book() {
 fn a_card_changed_on_the_server_meanwhile_wins_over_the_edit() {
     let rig = rig();
     dav(&rig);
-    rig.fx.addressbook.put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    rig.fx
+        .addressbook
+        .put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
     sync(&rig);
     let ada = named(&rig, "Ada");
     rig.engine
@@ -603,13 +849,21 @@ fn a_card_changed_on_the_server_meanwhile_wins_over_the_edit() {
             fields: fields("Ada Local", "ada@example.org"),
         })
         .unwrap();
-    rig.fx.addressbook.put(BOOK, &href("a"), &card("ua", "Ada Server", "ada@example.org"));
+    rig.fx.addressbook.put(
+        BOOK,
+        &href("a"),
+        &card("ua", "Ada Server", "ada@example.org"),
+    );
     rig.fx.addressbook.clear_log();
     sync(&rig);
     // The upload was refused (412), the card read again.
     assert_eq!(
         rig.fx.addressbook.log(),
-        [format!("put {} match \"1\"", href("a")), format!("fetch {}", href("a")), format!("changes {BOOK}")]
+        [
+            format!("put {} match \"1\"", href("a")),
+            format!("fetch {}", href("a")),
+            format!("changes {BOOK}")
+        ]
     );
     assert_eq!(names(&contacts(&rig)), ["Ada Server"]);
     let kept = state_of(&rig, ada.id).unwrap();
@@ -623,16 +877,25 @@ fn a_card_changed_on_the_server_meanwhile_wins_over_the_edit() {
 fn a_removal_is_hidden_at_once_and_reaches_the_server_at_the_next_sync() {
     let rig = rig();
     dav(&rig);
-    rig.fx.addressbook.put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
-    rig.fx.addressbook.put(BOOK, &href("b"), &card("ub", "Bea", "bea@example.org"));
+    rig.fx
+        .addressbook
+        .put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    rig.fx
+        .addressbook
+        .put(BOOK, &href("b"), &card("ub", "Bea", "bea@example.org"));
     sync(&rig);
     let ada = named(&rig, "Ada");
-    rig.engine.execute(Command::RemoveContact { id: ada.id }).unwrap();
+    rig.engine
+        .execute(Command::RemoveContact { id: ada.id })
+        .unwrap();
     assert_eq!(names(&contacts(&rig)), ["Bea"]);
     assert_eq!(state_of(&rig, ada.id).unwrap().state, ContactState::Deleted);
     rig.fx.addressbook.clear_log();
     sync(&rig);
-    assert_eq!(rig.fx.addressbook.log()[0], format!("delete {} \"1\"", href("a")));
+    assert_eq!(
+        rig.fx.addressbook.log()[0],
+        format!("delete {} \"1\"", href("a"))
+    );
     assert_eq!(rig.fx.addressbook.count(BOOK), 1);
     assert!(state_of(&rig, ada.id).is_none());
     assert_eq!(names(&contacts(&rig)), ["Bea"]);
@@ -642,11 +905,19 @@ fn a_removal_is_hidden_at_once_and_reaches_the_server_at_the_next_sync() {
 fn a_removal_of_a_card_the_server_changed_is_undone() {
     let rig = rig();
     dav(&rig);
-    rig.fx.addressbook.put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    rig.fx
+        .addressbook
+        .put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
     sync(&rig);
     let ada = named(&rig, "Ada");
-    rig.engine.execute(Command::RemoveContact { id: ada.id }).unwrap();
-    rig.fx.addressbook.put(BOOK, &href("a"), &card("ua", "Ada Server", "ada@example.org"));
+    rig.engine
+        .execute(Command::RemoveContact { id: ada.id })
+        .unwrap();
+    rig.fx.addressbook.put(
+        BOOK,
+        &href("a"),
+        &card("ua", "Ada Server", "ada@example.org"),
+    );
     sync(&rig);
     assert_eq!(names(&contacts(&rig)), ["Ada Server"]);
     assert_eq!(rig.fx.addressbook.count(BOOK), 1);
@@ -656,7 +927,9 @@ fn a_removal_of_a_card_the_server_changed_is_undone() {
 fn an_edit_of_a_card_removed_on_the_server_writes_it_again() {
     let rig = rig();
     dav(&rig);
-    rig.fx.addressbook.put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    rig.fx
+        .addressbook
+        .put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
     sync(&rig);
     let ada = named(&rig, "Ada");
     rig.engine
@@ -680,8 +953,12 @@ fn a_server_that_cannot_tell_what_changed_is_read_whole_each_time() {
     let rig = rig();
     dav(&rig);
     rig.fx.addressbook.legacy();
-    rig.fx.addressbook.put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
-    rig.fx.addressbook.put(BOOK, &href("b"), &card("ub", "Bea", "bea@example.org"));
+    rig.fx
+        .addressbook
+        .put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    rig.fx
+        .addressbook
+        .put(BOOK, &href("b"), &card("ub", "Bea", "bea@example.org"));
     sync(&rig);
     assert_eq!(names(&contacts(&rig)), ["Ada", "Bea"]);
     // Nothing changed: its change tag says so.
@@ -690,7 +967,9 @@ fn a_server_that_cannot_tell_what_changed_is_read_whole_each_time() {
     assert_eq!(rig.fx.addressbook.log(), [format!("changes {BOOK}")]);
     // One card went away, one came: the cards that stayed are not read again.
     rig.fx.addressbook.remove(BOOK, &href("b"));
-    rig.fx.addressbook.put(BOOK, &href("c"), &card("uc", "Cy", "cy@example.org"));
+    rig.fx
+        .addressbook
+        .put(BOOK, &href("c"), &card("uc", "Cy", "cy@example.org"));
     rig.fx.addressbook.clear_log();
     sync(&rig);
     assert_eq!(names(&contacts(&rig)), ["Ada", "Cy"]);
@@ -705,7 +984,9 @@ fn an_upload_the_server_does_not_answer_with_a_version_is_read_back_once() {
     let rig = rig();
     dav(&rig);
     rig.fx.addressbook.silent_puts();
-    rig.fx.addressbook.put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    rig.fx
+        .addressbook
+        .put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
     sync(&rig);
     let ada = named(&rig, "Ada");
     rig.engine
@@ -726,7 +1007,9 @@ fn an_upload_the_server_does_not_answer_with_a_version_is_read_back_once() {
 fn a_book_the_server_no_longer_lists_takes_its_contacts_with_it() {
     let rig = rig();
     dav(&rig);
-    rig.fx.addressbook.put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    rig.fx
+        .addressbook
+        .put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
     sync(&rig);
     add(&rig, "Local", "local@example.org");
     // Another server: what the old one held is not its.
@@ -746,7 +1029,9 @@ fn a_book_the_server_no_longer_lists_takes_its_contacts_with_it() {
 fn the_account_rounds_sync_the_address_books_and_a_failing_server_does_not_fail_the_mail() {
     let rig = rig();
     dav(&rig);
-    rig.fx.addressbook.put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    rig.fx
+        .addressbook
+        .put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
     rig.sync();
     rig.until(|event| matches!(event, Event::ContactsChanged));
     assert_eq!(names(&contacts(&rig)), ["Ada"]);
@@ -761,8 +1046,12 @@ fn the_account_rounds_sync_the_address_books_and_a_failing_server_does_not_fail_
 fn without_a_password_of_its_own_the_mail_login_signs_in() {
     let rig = rig();
     rig.fx.addressbook.add_book(BOOK, "Contacts");
-    rig.fx.addressbook.require_login("ada@example.com", PASSWORD);
-    rig.fx.addressbook.put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    rig.fx
+        .addressbook
+        .require_login("ada@example.com", PASSWORD);
+    rig.fx
+        .addressbook
+        .put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
     set_dav(&rig, Some(dav_settings()), None).unwrap();
     sync(&rig);
     assert_eq!(names(&contacts(&rig)), ["Ada"]);
@@ -772,14 +1061,339 @@ fn without_a_password_of_its_own_the_mail_login_signs_in() {
 fn a_refused_login_is_an_error_and_changes_nothing() {
     let rig = rig();
     rig.fx.addressbook.add_book(BOOK, "Contacts");
-    rig.fx.addressbook.require_login("ada@example.com", "another password");
+    rig.fx
+        .addressbook
+        .require_login("ada@example.com", "another password");
     set_dav(&rig, Some(dav_settings()), Some("dav password")).unwrap();
     let error = rig
         .engine
-        .execute(Command::SyncContacts { account: rig.account })
+        .execute(Command::SyncContacts {
+            account: rig.account,
+        })
         .unwrap_err();
     assert!(
         matches!(&error, Error::Remote(remote) if remote.kind == RemoteErrorKind::Rejected),
         "{error:?}"
+    );
+}
+
+// ------------------------------------------------- a mail server's own books
+
+const MAIL_BOOK: &str = "b1/";
+const SESSION_URL: &str = "https://mail.example.com/jmap";
+
+/// Makes the rig's account a JMAP account whose server names the cards it
+/// is sent itself.
+fn jmap_account(rig: &Rig) {
+    use crate::Storage as _;
+    let settings = fluxmail_proto::ServerSettings::Jmap(fluxmail_proto::JmapSettings {
+        session_url: SESSION_URL.to_owned(),
+        username: "ada@example.com".to_owned(),
+        auth: fluxmail_proto::Auth::Password,
+        account_id: None,
+    });
+    rig.fx
+        .storage
+        .clone()
+        .set_account_settings(rig.account, &settings)
+        .unwrap()
+        .unwrap();
+    rig.fx.mail_book.require_login("ada@example.com", PASSWORD);
+    rig.fx.mail_book.assign_hrefs();
+}
+
+/// [`jmap_account`] whose server keeps one address book, `Contacts`.
+fn jmap_contacts(rig: &Rig) {
+    jmap_account(rig);
+    rig.fx.mail_book.add_book(MAIL_BOOK, "Contacts");
+}
+
+#[test]
+fn a_mail_servers_address_book_fills_the_contacts_and_a_local_contact_goes_up_under_the_servers_name()
+ {
+    let rig = rig();
+    jmap_contacts(&rig);
+    rig.fx
+        .mail_book
+        .put(MAIL_BOOK, "b1/a", &card("ua", "Ada", "ada@example.org"));
+    rig.drain();
+    sync(&rig);
+
+    let ada = named(&rig, "Ada");
+    assert_eq!(
+        ada.source,
+        Some(ContactSource {
+            account: rig.account,
+            addressbook: "Contacts".to_owned(),
+        })
+    );
+    assert!(rig.drain().contains(&Event::ContactsChanged));
+    // The account's mail login signs in, at the session URL.
+    assert_eq!(
+        rig.fx.mail_book.sessions(),
+        [(SESSION_URL.to_owned(), "ada@example.com".to_owned())]
+    );
+
+    rig.engine
+        .execute(Command::AddContact {
+            fields: fields("Grace", "grace@example.org"),
+            account: Some(rig.account),
+        })
+        .unwrap();
+    rig.fx.mail_book.clear_log();
+    sync(&rig);
+    let kept = state_of(&rig, named(&rig, "Grace").id).unwrap();
+    assert_eq!(kept.state, ContactState::Clean);
+    // The server chose the card's id: the engine keeps that, not its own.
+    let link = kept.link.unwrap();
+    assert!(link.href.starts_with("b1/srv"), "{}", link.href);
+    assert!(!link.href.ends_with(".vcf"), "{}", link.href);
+    let (_, uploaded) = rig.fx.mail_book.card(MAIL_BOOK, &link.href).unwrap();
+    assert!(uploaded.contains("FN:Grace"), "{uploaded}");
+
+    // An edit goes to the card by the name the server gave.
+    rig.engine
+        .execute(Command::UpdateContact {
+            id: named(&rig, "Grace").id,
+            fields: fields("Grace Hopper", "grace@example.org"),
+        })
+        .unwrap();
+    rig.fx.mail_book.clear_log();
+    sync(&rig);
+    let log = rig.fx.mail_book.log();
+    assert!(
+        log[0].starts_with(&format!("put {} match", link.href)),
+        "{log:?}"
+    );
+    let (_, edited) = rig.fx.mail_book.card(MAIL_BOOK, &link.href).unwrap();
+    assert!(edited.contains("Grace Hopper"), "{edited}");
+
+    // Nothing is written again.
+    rig.fx.mail_book.clear_log();
+    sync(&rig);
+    assert_eq!(rig.fx.mail_book.log(), [format!("changes {MAIL_BOOK}")]);
+}
+
+#[test]
+fn a_contact_removed_here_is_removed_from_the_mail_servers_address_book() {
+    let rig = rig();
+    jmap_contacts(&rig);
+    rig.fx
+        .mail_book
+        .put(MAIL_BOOK, "b1/a", &card("ua", "Ada", "ada@example.org"));
+    rig.fx
+        .mail_book
+        .put(MAIL_BOOK, "b1/b", &card("ub", "Bea", "bea@example.org"));
+    sync(&rig);
+    let ada = named(&rig, "Ada");
+    rig.engine
+        .execute(Command::RemoveContact { id: ada.id })
+        .unwrap();
+    rig.fx.mail_book.clear_log();
+    sync(&rig);
+    assert!(rig.fx.mail_book.log()[0].starts_with("delete b1/a"));
+    assert_eq!(rig.fx.mail_book.count(MAIL_BOOK), 1);
+    assert_eq!(names(&contacts(&rig)), ["Bea"]);
+}
+
+#[test]
+fn a_mail_server_without_address_books_syncs_nothing_and_takes_no_contact() {
+    let rig = rig();
+    // A JMAP server without the contacts capability lists no book: the sync
+    // ends without an error.
+    jmap_account(&rig);
+    sync(&rig);
+    assert!(contacts(&rig).is_empty());
+    let refused = rig.engine.execute(Command::AddContact {
+        fields: fields("Grace", "grace@example.org"),
+        account: Some(rig.account),
+    });
+    assert!(
+        matches!(refused, Err(Error::InvalidContact(_))),
+        "{refused:?}"
+    );
+}
+
+// ----------------------------------------------------- a Graph account's books
+
+/// The rig's account made a Graph account (`mailbox`: the shared mailbox it
+/// opens) whose contacts the mail book serves, one book `Contacts`, with
+/// the contacts token of a Microsoft grant. Graph names the cards it
+/// creates itself.
+fn graph_contacts(mailbox: Option<&str>) -> Rig {
+    use crate::Storage as _;
+    let fx = server();
+    let book = fx.mail_book.clone();
+    let rig = Rig::equipped(fx, |services| {
+        services.graph = Box::new(MailBook(book));
+        services.authorizer = Box::new(NativeGrant(
+            OAuthProvider::Microsoft,
+            TokenPurpose::GraphContacts,
+        ));
+    });
+    rig.fx
+        .secrets
+        .set(SecretSlot::OAuthRefresh(rig.account), "microsoft\nrefresh")
+        .unwrap();
+    let settings = ServerSettings::Graph(GraphSettings {
+        mailbox: mailbox.map(|address| EmailAddress::parse(address).unwrap()),
+    });
+    rig.fx
+        .storage
+        .clone()
+        .set_account_settings(rig.account, &settings)
+        .unwrap()
+        .unwrap();
+    rig.fx.mail_book.assign_hrefs();
+    rig.fx.mail_book.add_book(MAIL_BOOK, "Contacts");
+    rig
+}
+
+#[test]
+fn a_graph_accounts_contacts_fill_the_address_book_and_local_changes_go_back() {
+    let rig = graph_contacts(None);
+    rig.fx
+        .mail_book
+        .put(MAIL_BOOK, "b1/a", &card("ua", "Ada", "ada@example.org"));
+    rig.drain();
+    sync(&rig);
+
+    let ada = named(&rig, "Ada");
+    assert_eq!(
+        ada.source,
+        Some(ContactSource {
+            account: rig.account,
+            addressbook: "Contacts".to_owned(),
+        })
+    );
+    assert!(rig.drain().contains(&Event::ContactsChanged));
+    // The signed-in person's own contacts: no mailbox is named.
+    let sessions = rig.fx.mail_book.sessions();
+    assert!(!sessions.is_empty());
+    assert!(
+        sessions
+            .iter()
+            .all(|(url, username)| url.is_empty() && username.is_empty()),
+        "{sessions:?}"
+    );
+
+    // A contact made here goes up, and Graph's id is the name the engine
+    // keeps for the card.
+    rig.engine
+        .execute(Command::AddContact {
+            fields: fields("Grace", "grace@example.org"),
+            account: Some(rig.account),
+        })
+        .unwrap();
+    rig.fx.mail_book.clear_log();
+    sync(&rig);
+    let kept = state_of(&rig, named(&rig, "Grace").id).unwrap();
+    assert_eq!(kept.state, ContactState::Clean);
+    let link = kept.link.unwrap();
+    assert!(link.href.starts_with("b1/srv"), "{}", link.href);
+    let (_, uploaded) = rig.fx.mail_book.card(MAIL_BOOK, &link.href).unwrap();
+    assert!(uploaded.contains("FN:Grace"), "{uploaded}");
+
+    // An edit goes to the card by that id, with its version.
+    rig.engine
+        .execute(Command::UpdateContact {
+            id: named(&rig, "Grace").id,
+            fields: fields("Grace Hopper", "grace@example.org"),
+        })
+        .unwrap();
+    rig.fx.mail_book.clear_log();
+    sync(&rig);
+    let log = rig.fx.mail_book.log();
+    assert!(
+        log[0].starts_with(&format!("put {} match", link.href)),
+        "{log:?}"
+    );
+    let (_, edited) = rig.fx.mail_book.card(MAIL_BOOK, &link.href).unwrap();
+    assert!(edited.contains("Grace Hopper"), "{edited}");
+
+    // A removal goes to the card too.
+    rig.engine
+        .execute(Command::RemoveContact {
+            id: named(&rig, "Grace Hopper").id,
+        })
+        .unwrap();
+    rig.fx.mail_book.clear_log();
+    sync(&rig);
+    assert!(
+        rig.fx.mail_book.log()[0].starts_with(&format!("delete {}", link.href)),
+        "{:?}",
+        rig.fx.mail_book.log()
+    );
+    assert_eq!(rig.fx.mail_book.count(MAIL_BOOK), 1);
+    assert_eq!(names(&contacts(&rig)), ["Ada"]);
+}
+
+#[test]
+fn a_graph_accounts_shared_mailbox_names_the_mailbox_whose_contacts_are_opened() {
+    let rig = graph_contacts(Some("support@example.com"));
+    rig.fx.mail_book.put(
+        MAIL_BOOK,
+        "b1/a",
+        &card("ua", "Help Desk", "help@example.org"),
+    );
+    sync(&rig);
+
+    assert_eq!(names(&contacts(&rig)), ["Help Desk"]);
+    let sessions = rig.fx.mail_book.sessions();
+    assert!(!sessions.is_empty());
+    assert!(
+        sessions
+            .iter()
+            .all(|(_, username)| username == "support@example.com"),
+        "{sessions:?}"
+    );
+}
+
+#[test]
+fn a_graph_accounts_contacts_failing_leaves_its_mail_syncing() {
+    let rig = graph_contacts(None);
+    rig.fx.mail_book.set_down(true);
+    let inbox = rig.mailbox("INBOX").id;
+
+    rig.fx.server.deliver("INBOX", "First", unseen());
+    rig.sync();
+    let refused = rig.engine.execute(Command::SyncContacts {
+        account: rig.account,
+    });
+    assert!(
+        matches!(&refused, Err(Error::Remote(remote)) if remote.kind == RemoteErrorKind::Unreachable),
+        "{refused:?}"
+    );
+
+    // The round after a failed contact sync still reads the mail, and the
+    // contacts come once the server answers again.
+    rig.fx.server.deliver("INBOX", "Second", unseen());
+    rig.sync();
+    let subjects: Vec<String> = rig
+        .messages(inbox)
+        .into_iter()
+        .map(|message| message.subject)
+        .collect();
+    assert!(subjects.contains(&"First".to_owned()), "{subjects:?}");
+    assert!(subjects.contains(&"Second".to_owned()), "{subjects:?}");
+    rig.fx.mail_book.set_down(false);
+    rig.fx
+        .mail_book
+        .put(MAIL_BOOK, "b1/a", &card("ua", "Ada", "ada@example.org"));
+    sync(&rig);
+    assert_eq!(names(&contacts(&rig)), ["Ada"]);
+}
+
+#[test]
+fn a_graph_account_cannot_make_a_contact_group() {
+    let rig = graph_contacts(None);
+    let refused = rig.engine.execute(Command::AddContactGroup {
+        name: "Team".to_owned(),
+        members: Vec::new(),
+        account: Some(rig.account),
+    });
+    assert!(
+        matches!(&refused, Err(Error::Remote(remote)) if remote.kind == RemoteErrorKind::Unsupported),
+        "{refused:?}"
     );
 }

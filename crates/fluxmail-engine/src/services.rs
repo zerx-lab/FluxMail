@@ -1,9 +1,9 @@
 use std::time::Duration;
 
 use crate::{
-    AddressBookConnector, Authorizer, Clock, Connector, Crypto, Discovery, DirectoryConnector,
-    MailAuth, Network, PopConnector, RemoteError, Secrets, SieveConnector, Storage, StoreConnector,
-    Submitter,
+    AddressBookConnector, Authorizer, Clock, Connector, Crypto, DirectoryConnector, Discovery,
+    Files, MailAuth, Network, PopConnector, RemoteError, Secrets, SieveConnector, Storage,
+    StoreConnector, Submitter,
 };
 
 /// Posts an RFC 8058 one-click unsubscribe request to an HTTPS endpoint.
@@ -18,7 +18,8 @@ pub trait ListVerifier: Send + Sync {
 
 /// Fetches what a certificate points to (an issuer certificate, an OCSP
 /// response, a revocation list) and the OpenPGP keys a Web Key Directory or
-/// a keyserver serves for an address. The URLs come from certificates a
+/// a keyserver serves for an address, and posts the person's own public
+/// keys to a keyserver they chose. The URLs come from certificates a
 /// stranger may have made, or from addresses in received mail, so an
 /// implementation must not let them reach into the person's own network, and
 /// must bound the size and the time of an answer.
@@ -52,6 +53,7 @@ pub struct Services {
     pub certificates: Box<dyn CertificateFetcher>,
     pub directory: Box<dyn DirectoryConnector>,
     pub addressbook: Box<dyn AddressBookConnector>,
+    pub files: Box<dyn Files>,
 }
 
 /// How an [`Engine`](crate::Engine) syncs.

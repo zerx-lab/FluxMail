@@ -97,7 +97,7 @@ impl Transaction<'_> {
         }
         Ok(ctx
             .lock()?
-            .search(SearchScope::Mailbox(inbox), criteria, limit)?)
+            .search(SearchScope::Mailbox(inbox), criteria, None, limit)?)
     }
 
     fn search_entry(
@@ -149,12 +149,20 @@ impl<'a> Match<'a> {
             || self.subject.is_some()
             || self.criteria.since.is_some()
             || self.criteria.before.is_some()
+            || self.criteria.saved_since.is_some()
+            || self.criteria.saved_before.is_some()
     }
 
     fn headers_match(&self, listing: &Listing) -> bool {
         let date = listing.date.unwrap_or(0);
+        // A POP3 server tells no save date: the message counts by its date.
         self.criteria.since.is_none_or(|since| date >= since)
             && self.criteria.before.is_none_or(|before| date < before)
+            && self.criteria.saved_since.is_none_or(|since| date >= since)
+            && self
+                .criteria
+                .saved_before
+                .is_none_or(|before| date < before)
             && self
                 .subject
                 .as_deref()

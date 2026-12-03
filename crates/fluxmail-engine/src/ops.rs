@@ -19,7 +19,8 @@
 use std::collections::HashSet;
 
 use fluxmail_proto::{
-    AccountId, Event, MailboxId, MessageId, OperationId, OperationKind, PendingOperation,
+    AccountId, Event, MailboxId, MailboxRole, MessageId, OperationId, OperationKind,
+    PendingOperation,
 };
 use serde::{Deserialize, Serialize};
 
@@ -143,12 +144,14 @@ pub(crate) enum Op {
         snapshot: Option<Vec<String>>,
     },
     /// Create the mailbox that storage already shows under a placeholder
-    /// server name, named `name` under `parent`. Kind
-    /// [`OpKind::CreateMailbox`].
+    /// server name, named `name` under `parent`, as the special folder
+    /// `role` when set (a JMAP server only). Kind [`OpKind::CreateMailbox`].
     CreateMailbox {
         mailbox: MailboxId,
         parent: Option<MailboxId>,
         name: String,
+        #[serde(default)]
+        role: Option<MailboxRole>,
     },
     /// Rename the mailbox, whose stored `path` is already the new one, to
     /// `name` under `parent`; `was` is what to restore when the server
@@ -572,6 +575,7 @@ mod tests {
                 mailbox: MailboxId::new(5),
                 parent: Some(MailboxId::new(4)),
                 name: "Receipts".to_owned(),
+                role: Some(MailboxRole::Archive),
             },
             Op::RenameMailbox {
                 mailbox: MailboxId::new(5),

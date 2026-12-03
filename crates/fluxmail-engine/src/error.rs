@@ -1,7 +1,6 @@
 use fluxmail_proto::{
     AccountId, ContactId, DirectoryId, EmailAddress, Failure, FailureKind, IdentityId, KeyId,
-    MailboxId,
-    MailboxRole, MessageId, OperationId, OutboxId, ThreadId,
+    MailboxId, MailboxRole, MessageId, OperationId, OutboxId, SavedSearchId, TemplateId, ThreadId,
 };
 
 use crate::{
@@ -70,6 +69,14 @@ pub enum Error {
     OutgoingInvalid(String),
     #[error("{0}")]
     InvalidTransfer(String),
+    #[error("the file system refused: {0}")]
+    File(#[from] crate::FileError),
+    #[error("{0}")]
+    InvalidBackup(String),
+    #[error(
+        "the backup is of format version {found}, newer than the version {supported} this engine reads"
+    )]
+    BackupTooNew { found: u32, supported: u32 },
     #[error("the message is {size} bytes, more than the {limit} bytes the server accepts")]
     TooLarge { size: u64, limit: u64 },
     #[error(transparent)]
@@ -120,6 +127,9 @@ pub enum Error {
     /// control-character identifier, or rights that are not RFC 4314 letters.
     #[error("{0}")]
     InvalidAcl(String),
+    /// A quota root that cannot be sent as given.
+    #[error("{0}")]
+    InvalidQuota(String),
     #[error("{0:?} is not a valid keyword")]
     InvalidKeyword(String),
     /// A filter rule or automatic reply that cannot be kept as given: a
@@ -165,6 +175,34 @@ pub enum Error {
     /// A contact, vCard or CardDAV setting that cannot be kept as given.
     #[error("{0}")]
     InvalidContact(String),
+    #[error("no saved search has id {0}")]
+    SavedSearchNotFound(SavedSearchId),
+    #[error("a saved search named {0:?} exists already")]
+    SavedSearchExists(String),
+    /// A search or saved search that cannot be run or kept as given: a
+    /// cursor no search gave, or a name that is empty or too long.
+    #[error("{0}")]
+    InvalidSearch(String),
+    /// A keyserver or key publication that cannot be done as given.
+    #[error("{0}")]
+    InvalidKeyserver(String),
+    #[error("no template has id {0}")]
+    TemplateNotFound(TemplateId),
+    #[error("a template named {0:?} exists already")]
+    TemplateExists(String),
+    /// A template or a mail merge that cannot be kept or run as given.
+    #[error("{0}")]
+    InvalidTemplate(String),
+    #[error("message {0} has no reply reminder")]
+    ReminderNotFound(MessageId),
+    /// A reply reminder that cannot be set as given.
+    #[error("{0}")]
+    InvalidReminder(String),
+    #[error("mailbox {0} has no retention policy")]
+    RetentionNotFound(MailboxId),
+    /// A retention policy that cannot be kept as given.
+    #[error("{0}")]
+    InvalidRetention(String),
 }
 
 fn describe(error: &RemoteError) -> String {
@@ -191,12 +229,18 @@ impl From<Error> for Failure {
             | Error::GmailProtocolChange
             | Error::PendingSubmission
             | Error::OperationNotFailed(_)
+            | Error::SavedSearchExists(_)
+            | Error::TemplateExists(_)
             | Error::MailboxExists(_) => FailureKind::Conflict,
             Error::AccountNotFound(_)
             | Error::KeyNotFound(_)
             | Error::AuthorityNotFound(_)
             | Error::DirectoryNotFound(_)
             | Error::ContactNotFound(_)
+            | Error::SavedSearchNotFound(_)
+            | Error::TemplateNotFound(_)
+            | Error::ReminderNotFound(_)
+            | Error::RetentionNotFound(_)
             | Error::DirectoryCertificateNotFound(_)
             | Error::TrustNotFound { .. }
             | Error::PinNotFound { .. }
@@ -220,6 +264,7 @@ impl From<Error> for Failure {
             | Error::InvalidFingerprint
             | Error::EmptyPassword
             | Error::InvalidTransfer(_)
+            | Error::InvalidBackup(_)
             | Error::EmptyToken
             | Error::OutgoingInvalid(_)
             | Error::TooLarge { .. }
@@ -231,8 +276,14 @@ impl From<Error> for Failure {
             | Error::InvalidKeyword(_)
             | Error::InvalidRule(_)
             | Error::InvalidAcl(_)
+            | Error::InvalidQuota(_)
             | Error::InvalidDirectory(_)
             | Error::InvalidContact(_)
+            | Error::InvalidSearch(_)
+            | Error::InvalidKeyserver(_)
+            | Error::InvalidTemplate(_)
+            | Error::InvalidReminder(_)
+            | Error::InvalidRetention(_)
             | Error::AccountNotConfigured(_) => FailureKind::InvalidInput,
             Error::PasswordMissing(_) => FailureKind::Unauthenticated,
             Error::NotPermitted { .. } => FailureKind::PermissionDenied,
@@ -276,7 +327,22 @@ impl From<Error> for Failure {
             | Error::SyncStopped
             | Error::Storage(_) => FailureKind::Unavailable,
             Error::Poisoned => FailureKind::Internal,
+            Error::File(file) => match file.kind {
+                crate::FileErrorKind::Unsupported => FailureKind::Unsupported,
+                crate::FileErrorKind::NotFound => FailureKind::NotFound,
+                crate::FileErrorKind::Exists => FailureKind::Conflict,
+                crate::FileErrorKind::Denied => FailureKind::PermissionDenied,
+                crate::FileErrorKind::Io => FailureKind::Unavailable,
+            },
+            Error::BackupTooNew { .. } => FailureKind::Unsupported,
         };
-        Failure::new(kind, error.to_string())
+        let failure = Failure::new(kind, error.to_string());
+        match &error {
+            Error::Remote(remote) => match &remote.status {
+                Some(status) => failure.with_status(status.clone()),
+                None => failure,
+            },
+            _ => failure,
+        }
     }
 }

@@ -347,10 +347,12 @@ fn without_notify_the_listener_also_waits_on_sent_over_a_connection_of_its_own()
         let mut expected = [rig.inbox, sent];
         expected.sort();
         assert_eq!(asked, expected);
-        rig.fx.server.wait_for_calls("both mailboxes to idle", |calls| {
-            calls.contains(&Call::IdleIn("INBOX".to_owned()))
-                && calls.contains(&Call::IdleIn("Sent".to_owned()))
-        });
+        rig.fx
+            .server
+            .wait_for_calls("both mailboxes to idle", |calls| {
+                calls.contains(&Call::IdleIn("INBOX".to_owned()))
+                    && calls.contains(&Call::IdleIn("Sent".to_owned()))
+            });
         rig.signals.mailbox_started(rig.inbox);
         rig.signals.mailbox_started(sent);
 
@@ -386,11 +388,9 @@ fn a_server_that_limits_connections_keeps_the_inbox_listener_and_drops_the_extra
 
         assert_eq!(rig.next_request(), rig.inbox);
         rig.fx.server.wait_for_connects(2);
-        rig.fx
-            .server
-            .wait_for_calls("the inbox to idle", |calls| {
-                calls.contains(&Call::IdleIn("INBOX".to_owned()))
-            });
+        rig.fx.server.wait_for_calls("the inbox to idle", |calls| {
+            calls.contains(&Call::IdleIn("INBOX".to_owned()))
+        });
         rig.signals.mailbox_started(rig.inbox);
         rig.fx
             .server
@@ -407,4 +407,87 @@ fn a_server_that_limits_connections_keeps_the_inbox_listener_and_drops_the_extra
             .calls()
             .contains(&Call::IdleIn("Sent".to_owned()))
     );
+}
+
+#[test]
+fn without_notify_junk_all_mail_and_trash_follow_sent_within_the_connection_limit() {
+    let rig = Rig::with(EngineOptions {
+        idle_connections: 4,
+        ..manual_sync(10)
+    });
+    for (name, role) in [
+        ("Trash", MailboxRole::Trash),
+        ("All Mail", MailboxRole::All),
+        ("Junk", MailboxRole::Junk),
+        ("Sent", MailboxRole::Sent),
+    ] {
+        rig.fx.server.add_mailbox(name, Some(role));
+        rig.fx.storage.seed_mailbox(rig.account, name, role, 2);
+    }
+    let stop = IdleStop::new();
+
+    thread::scope(|scope| {
+        let listener = scope.spawn(|| run(&rig.shared, rig.account, &rig.signals, &stop, listen));
+
+        // The inbox and three extra connections; Trash, the last of the
+        // roles by rank, does not fit under the limit of four.
+        rig.fx
+            .server
+            .wait_for_calls("the four mailboxes to idle", |calls| {
+                ["INBOX", "Sent", "Junk", "All Mail"]
+                    .iter()
+                    .all(|name| calls.contains(&Call::IdleIn((*name).to_owned())))
+            });
+        stop.stop();
+        listener.join().unwrap();
+    });
+
+    assert_eq!(rig.fx.server.connects(), 4);
+    assert!(
+        !rig.fx
+            .server
+            .calls()
+            .contains(&Call::IdleIn("Trash".to_owned()))
+    );
+}
+
+#[test]
+fn notify_watches_other_users_and_shared_folders_too() {
+    use crate::{MailboxAccess, Storage};
+
+    let rig = Rig::new();
+    rig.fx.server.offer(|features| features.notify = true);
+    rig.fx.server.add_mailbox("Other Users/bob", None);
+    rig.fx
+        .storage
+        .seed_mailbox(rig.account, "Other Users/bob", MailboxRole::Other, 3);
+    rig.fx
+        .storage
+        .clone()
+        .set_mailbox_access(
+            rig.account,
+            &[MailboxAccess {
+                remote: "Other Users/bob".to_owned(),
+                shared: true,
+                rights: None,
+            }],
+        )
+        .unwrap();
+    let stop = IdleStop::new();
+
+    thread::scope(|scope| {
+        let listener = scope.spawn(|| run(&rig.shared, rig.account, &rig.signals, &stop, listen));
+
+        assert_eq!(rig.next_request(), rig.inbox);
+        rig.fx
+            .server
+            .wait_for_calls("the listener to ask for news", |calls| {
+                calls.contains(&Call::Notify {
+                    selected: Some("INBOX".to_owned()),
+                    others: vec!["Other Users/bob".to_owned()],
+                })
+            });
+        stop.stop();
+        listener.join().unwrap();
+    });
 }

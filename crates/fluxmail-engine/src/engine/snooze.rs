@@ -1,5 +1,7 @@
 //! Snoozing messages: hiding them from the lists of their folders until a
-//! time, and the timer that brings them back.
+//! time, and the timer that brings them back. The same timer fires reply
+//! reminders (see [`super::reminders`]) and runs retention policies (see
+//! [`super::retention`]).
 //!
 //! The snooze lives in storage next to the message, so it survives a restart,
 //! follows the message to another folder and goes with it when it is deleted.
@@ -22,6 +24,7 @@ use fluxmail_proto::{AccountId, Event, FlagChange, MessageId};
 use super::Engine;
 use super::flags::change_flags;
 use super::place::place;
+use super::{reminders, retention};
 use crate::Error;
 use crate::shared::{Locked, Shared};
 
@@ -92,13 +95,20 @@ fn end_due(shared: &Arc<Shared>, storage: &mut Locked<'_>) -> Result<(), Error> 
     Ok(())
 }
 
-/// Ends the snoozes due now; how long until the next one ends, `None` when
-/// no message is snoozed.
+/// Ends the snoozes due now, fires the reply reminders that came due and
+/// runs the retention policies that are due; how long until the next of any
+/// of them, `None` when nothing waits.
 fn round(shared: &Arc<Shared>) -> Result<Option<Duration>, Error> {
     let mut storage = shared.lock()?;
     end_due(shared, &mut storage)?;
+    let reminder = reminders::check(shared, &mut storage)?;
+    let retention = retention::check(shared, &mut storage)?;
     let now = shared.clock.now();
-    Ok(storage.next_snooze()?.map(|at| {
+    let next = [storage.next_snooze()?, reminder, retention]
+        .into_iter()
+        .flatten()
+        .min();
+    Ok(next.map(|at| {
         Duration::from_secs(u64::try_from(at.saturating_sub(now)).unwrap_or(0)).min(MAX_WAIT)
     }))
 }

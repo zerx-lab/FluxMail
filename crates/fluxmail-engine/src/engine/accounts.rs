@@ -143,18 +143,19 @@ impl Engine {
 
     /// Keeps the account's new settings, announces them and has its worker
     /// log in again. `false` when the account no longer exists.
-    fn store_settings(&self, id: AccountId, settings: &ServerSettings) -> Result<bool, Error> {
+    pub(super) fn store_settings(
+        &self,
+        id: AccountId,
+        settings: &ServerSettings,
+    ) -> Result<bool, Error> {
         // A custom OAuth client's secret belongs to its grant in the secret
         // store, never to the settings the app and the database hold.
         let settings = without_oauth_secret(settings);
         let settings = settings.as_ref();
         let mut storage = self.shared.lock()?;
         // Submission ids belong to the server and account that accepted the message.
-        if let Some(ServerSettings::Jmap(previous)) =
-            storage.account(id)?.and_then(|account| account.settings)
-            && !matches!(settings, ServerSettings::Jmap(next)
-                if next.session_url == previous.session_url && next.username == previous.username
-                    && next.account_id == previous.account_id)
+        if let Some(previous) = storage.account(id)?.and_then(|account| account.settings)
+            && !same_submission_server(&previous, settings)
             && storage.outbox(Some(id))?.iter().any(|entry| {
                 matches!(
                     entry.phase,
@@ -175,6 +176,7 @@ impl Engine {
         }
         storage.publish(Event::AccountUpdated(account));
         self.shared.submissions.forget(id);
+        self.shared.sieve_sessions.forget(id);
         self.shared.reconnect(id);
         Ok(true)
     }
@@ -189,7 +191,7 @@ impl Engine {
                 .keys()?
                 .into_iter()
                 .filter(|key| key.account == Some(id) && key.secret)
-                .map(|key| SecretSlot::PrivateKey(key.id))
+                .map(|key| key.id)
                 .collect();
             let signing: Vec<_> = storage
                 .dkim_setups(id)?
@@ -219,7 +221,17 @@ impl Engine {
             })();
             drop(storage);
 
-            for slot in private.into_iter().chain(signing) {
+            // An unlocked key's plain secret lives in memory: it goes with the key.
+            shared
+                .unlocked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|key, _| !private.contains(key));
+            for slot in private
+                .into_iter()
+                .map(SecretSlot::PrivateKey)
+                .chain(signing)
+            {
                 keys::forget_secret(shared, slot);
             }
             // Its own proxy's password goes with it; the proxy row went with the account.
@@ -243,13 +255,18 @@ impl Engine {
             if account.settings.is_some() {
                 keys::forget_secret(shared, SecretSlot::Password(id));
                 keys::forget_secret(shared, SecretSlot::OAuthRefresh(id));
+                keys::forget_secret(shared, SecretSlot::OAuthClient(id));
             } else {
-                let slot = SecretSlot::OAuthRefresh(id);
-                match shared.secrets.get(slot) {
-                    Ok(Some(_)) => keys::forget_secret(shared, slot),
-                    Ok(None) => {}
-                    Err(error) => {
-                        log::warn!("cannot look up OAuth grant of removed account {id}: {error}")
+                // An account still being signed in may hold a grant and the
+                // client registered for it; one that holds none leaves the
+                // store alone.
+                for slot in [SecretSlot::OAuthRefresh(id), SecretSlot::OAuthClient(id)] {
+                    match shared.secrets.get(slot) {
+                        Ok(Some(_)) => keys::forget_secret(shared, slot),
+                        Ok(None) => {}
+                        Err(error) => {
+                            log::warn!("cannot look up {slot:?} of removed account {id}: {error}")
+                        }
                     }
                 }
             }
@@ -284,7 +301,7 @@ impl Engine {
 /// `settings` without the client secret of a custom OAuth provider.
 fn without_oauth_secret(settings: &ServerSettings) -> Cow<'_, ServerSettings> {
     fn holds_secret(auth: &Auth) -> bool {
-        matches!(auth, Auth::OAuth2(OAuthProvider::Custom(custom)) if custom.client_secret.is_some())
+        matches!(auth, Auth::OAuth2(OAuthProvider::Custom(custom)) if custom.holds_secret())
     }
     fn strip(auth: &mut Auth) {
         if let Auth::OAuth2(provider) = auth {
@@ -308,6 +325,24 @@ fn without_oauth_secret(settings: &ServerSettings) -> Cow<'_, ServerSettings> {
             Cow::Owned(ServerSettings::Jmap(jmap))
         }
         _ => Cow::Borrowed(settings),
+    }
+}
+
+/// Whether `next` leaves the submissions that `previous` accepted where they
+/// can be found: the same JMAP account, or the same Graph mailbox. A protocol
+/// that holds no submission on its server has none to lose.
+fn same_submission_server(previous: &ServerSettings, next: &ServerSettings) -> bool {
+    match (previous, next) {
+        (ServerSettings::Jmap(previous), ServerSettings::Jmap(next)) => {
+            next.session_url == previous.session_url
+                && next.username == previous.username
+                && next.account_id == previous.account_id
+        }
+        (ServerSettings::Graph(previous), ServerSettings::Graph(next)) => {
+            next.mailbox == previous.mailbox
+        }
+        (ServerSettings::Jmap(_) | ServerSettings::Graph(_), _) => false,
+        _ => true,
     }
 }
 

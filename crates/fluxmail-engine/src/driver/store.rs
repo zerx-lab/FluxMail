@@ -179,6 +179,12 @@ impl Round<'_, '_, '_> {
                                 .eq_ignore_ascii_case(remote.address.as_str())
                     })
                 });
+            // Where a signature goes is the person's choice; no server has
+            // a say in it.
+            let signature_position = existing
+                .and_then(|index| available.get(index))
+                .map(|identity| identity.signature_position)
+                .unwrap_or_default();
             let fields = fluxmail_proto::IdentityFields {
                 name: remote.name,
                 address: remote.address,
@@ -186,6 +192,7 @@ impl Round<'_, '_, '_> {
                 signature: remote.signature,
                 signature_html: remote.signature_html,
                 is_default: remote.is_default,
+                signature_position,
             };
             if let Some(index) = existing {
                 let identity = available.swap_remove(index);

@@ -5,13 +5,16 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use fluxmail_proto::{AccountId, Auth, CustomOAuth, Event, OAuthProvider, ServerSettings};
+use fluxmail_proto::{
+    AccountId, Auth, CustomOAuth, Event, OAuthClientAuth, OAuthProvider, ServerSettings,
+};
+use serde::{Deserialize, Serialize};
 
 use super::Engine;
 use crate::shared::Shared;
 use crate::{
-    AuthError, AuthErrorKind, DevicePoll, Error, Grant, Interrupt, PendingDevice, PendingGrant,
-    SecretSlot, Token, TokenPurpose,
+    AuthError, AuthErrorKind, ClientRegistration, DevicePoll, Error, Grant, Interrupt,
+    PendingDevice, PendingGrant, SecretSlot, Token, TokenPurpose,
 };
 
 const BROWSER_TIMEOUT: Duration = Duration::from_secs(300);
@@ -20,6 +23,42 @@ const EXPIRY_MARGIN: i64 = 30;
 /// What a grant of a [`OAuthProvider::Custom`] provider is named in the secret
 /// store, where the built-in providers have their snake_case name.
 const CUSTOM_GRANT: &str = "custom";
+
+/// The client a custom provider registered at its server (RFC 7591) for an
+/// account, as the secret store keeps it: enough to sign in again without
+/// registering anew, and to tell whether it is still the server's client.
+#[derive(Serialize, Deserialize)]
+struct StoredClient {
+    issuer: Option<String>,
+    token_endpoint: String,
+    client_id: String,
+    client_secret: Option<String>,
+    client_auth: OAuthClientAuth,
+    /// When the secret expires, if it does.
+    expires_at: Option<i64>,
+}
+
+impl StoredClient {
+    fn new(custom: &CustomOAuth, registration: ClientRegistration) -> Self {
+        Self {
+            issuer: custom.issuer.clone(),
+            token_endpoint: custom.token_endpoint.clone(),
+            client_id: registration.client_id,
+            client_secret: registration.client_secret,
+            client_auth: registration.client_auth,
+            expires_at: registration.secret_expires_at,
+        }
+    }
+
+    /// Whether the client was registered at the server `custom` names.
+    fn is_at(&self, custom: &CustomOAuth) -> bool {
+        self.issuer == custom.issuer && self.token_endpoint == custom.token_endpoint
+    }
+
+    fn expired(&self, now: i64) -> bool {
+        self.expires_at.is_some_and(|expires_at| expires_at <= now)
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct OAuthState {
@@ -125,11 +164,18 @@ impl Engine {
         provider: OAuthProvider,
     ) -> Result<(), Error> {
         let (address, purpose) = self.sign_in_target(account, &provider)?;
-        let begin = self
-            .shared
-            .authorizer
-            .begin(&provider, purpose, Some(address.as_str()))
-            .map(Flow::Browser);
+        let (provider, begin) = match self.with_client(account, provider.clone()) {
+            Ok(registered) => {
+                let begin = self
+                    .shared
+                    .authorizer
+                    .begin(&registered, purpose, Some(address.as_str()))
+                    .map(Flow::Browser)
+                    .map_err(Error::from);
+                (registered, begin)
+            }
+            Err(error) => (provider, Err(error)),
+        };
         self.sign_in(account, provider, purpose, begin)
     }
 
@@ -140,17 +186,143 @@ impl Engine {
         provider: OAuthProvider,
     ) -> Result<(), Error> {
         let (_, purpose) = self.sign_in_target(account, &provider)?;
-        let begin = self
-            .shared
-            .authorizer
-            .begin_device(&provider, purpose)
-            .map(Flow::Device);
+        let (provider, begin) = match self.with_client(account, provider.clone()) {
+            Ok(registered) => {
+                let begin = self
+                    .shared
+                    .authorizer
+                    .begin_device(&registered, purpose)
+                    .map(Flow::Device)
+                    .map_err(Error::from);
+                (registered, begin)
+            }
+            Err(error) => (provider, Err(error)),
+        };
         self.sign_in(account, provider, purpose, begin)
     }
 
     /// [`Query::DiscoverOAuth`](fluxmail_proto::Query::DiscoverOAuth).
     pub(super) fn discover_oauth(&self, issuer: &str) -> Result<CustomOAuth, Error> {
         Ok(self.shared.authorizer.discover(issuer)?)
+    }
+
+    /// The provider to sign `account` in with. A custom provider that has no
+    /// client id gets the client registered for the account before, or, when
+    /// the server has a registration endpoint (RFC 7591), a new one: kept in
+    /// the secret store, remembered in the account's settings and reused from
+    /// then on. A client the secret store knows by its id gets its secret
+    /// back, as the settings do not keep one. Whatever the sign-in does not
+    /// need again (the registration's access token) is dropped.
+    fn with_client(
+        &self,
+        account: AccountId,
+        provider: OAuthProvider,
+    ) -> Result<OAuthProvider, Error> {
+        let OAuthProvider::Custom(mut custom) = provider else {
+            return Ok(provider);
+        };
+        // A client that proves itself with a key of its own is registered by
+        // the person: dynamic registration cannot tell the server the key.
+        if custom.client_auth != OAuthClientAuth::PrivateKeyJwt {
+            // Serialized with refreshes and other sign-ins of the account, so
+            // that two sign-ins do not register two clients.
+            let tokens = self.shared.oauth_state.tokens(account)?;
+            let _serial = tokens.lock().map_err(|_| Error::Poisoned)?;
+            self.use_registered_client(account, &mut custom)?;
+        }
+        custom.initial_access_token = None;
+        Ok(OAuthProvider::Custom(custom))
+    }
+
+    fn use_registered_client(
+        &self,
+        account: AccountId,
+        custom: &mut CustomOAuth,
+    ) -> Result<(), Error> {
+        let slot = SecretSlot::OAuthClient(account);
+        let now = self.shared.clock.now();
+        let stored = self
+            .shared
+            .secrets
+            .get(slot)?
+            .and_then(|stored| serde_json::from_str::<StoredClient>(&stored).ok())
+            .filter(|stored| stored.is_at(custom));
+        let named = |stored: &StoredClient| stored.client_id == custom.client_id;
+        match stored {
+            // A registration of an earlier sign-in, still good.
+            Some(stored)
+                if !stored.expired(now) && (custom.client_id.is_empty() || named(&stored)) =>
+            {
+                if custom.client_id.is_empty() || custom.client_secret.is_none() {
+                    custom.client_secret = stored.client_secret;
+                    custom.client_auth = stored.client_auth;
+                }
+                custom.client_id = stored.client_id;
+                return Ok(());
+            }
+            // A client the person registered by hand, not the engine.
+            Some(stored) if !custom.client_id.is_empty() && !named(&stored) => return Ok(()),
+            None if !custom.client_id.is_empty() => return Ok(()),
+            // No client yet, or the registered one's secret has expired:
+            // register anew.
+            _ => {}
+        }
+        if custom.registration_endpoint.is_none() {
+            return Ok(());
+        }
+        let stale = custom.client_id.clone();
+        let registration = self.shared.authorizer.register_client(custom)?;
+        let stored = StoredClient::new(custom, registration);
+        let kept = serde_json::to_string(&stored).map_err(|error| {
+            AuthError::new(
+                AuthErrorKind::Invalid,
+                format!("cannot keep the registered client: {error}"),
+            )
+        })?;
+        self.shared.secrets.set(slot, &kept)?;
+        custom.client_id = stored.client_id;
+        custom.client_secret = stored.client_secret;
+        custom.client_auth = stored.client_auth;
+        self.remember_client(account, custom, &stale)
+    }
+
+    /// Writes the registered client's id and authentication method into the
+    /// settings of `account` when they name the same custom provider without
+    /// a client (or with the `stale` one), so a later sign-in names it. The
+    /// secret stays in the secret store.
+    fn remember_client(
+        &self,
+        account: AccountId,
+        registered: &CustomOAuth,
+        stale: &str,
+    ) -> Result<(), Error> {
+        let Some(mut settings) = self
+            .shared
+            .lock()?
+            .account(account)?
+            .and_then(|row| row.settings)
+        else {
+            return Ok(());
+        };
+        let auth = match &mut settings {
+            ServerSettings::Imap(imap) => &mut imap.auth,
+            ServerSettings::Pop3(pop3) => &mut pop3.auth,
+            ServerSettings::Jmap(jmap) => &mut jmap.auth,
+            ServerSettings::Graph(_) | ServerSettings::Gmail(_) => return Ok(()),
+        };
+        let Auth::OAuth2(OAuthProvider::Custom(configured)) = auth else {
+            return Ok(());
+        };
+        if configured.client_id != stale
+            || configured.issuer != registered.issuer
+            || configured.token_endpoint != registered.token_endpoint
+        {
+            return Ok(());
+        }
+        configured.client_id.clone_from(&registered.client_id);
+        configured.client_auth = registered.client_auth;
+        self.store_settings(account, &settings)?;
+        Ok(())
     }
 
     /// The account's address and what its new access tokens are for.
@@ -188,7 +360,7 @@ impl Engine {
         account: AccountId,
         provider: OAuthProvider,
         purpose: TokenPurpose,
-        begin: Result<Flow, AuthError>,
+        begin: Result<Flow, Error>,
     ) -> Result<(), Error> {
         let tokens = self.shared.oauth_state.tokens(account)?;
         let _serial = tokens.lock().map_err(|_| Error::Poisoned)?;
@@ -205,7 +377,7 @@ impl Engine {
         let flow = match begin {
             Ok(flow) => flow,
             Err(error) => {
-                return authorization_result(&storage, account, &provider, Err(error.into()));
+                return authorization_result(&storage, account, &provider, Err(error));
             }
         };
         let (announcement, attempt, waiting) = start(flow, account, &provider);

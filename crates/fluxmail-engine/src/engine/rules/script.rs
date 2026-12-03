@@ -2,10 +2,11 @@
 //! its filter rules and its automatic reply, and the way back from the
 //! script to them.
 //!
-//! The script is written to be read back by this module and by nothing
-//! else: [`parse`] understands the layout [`generate`] writes, not Sieve in
-//! general, and refuses (`None`) anything else, so a script somebody else
-//! wrote or edited is never mistaken for FluxMail's.
+//! The script is written to be read back by [`parse`] into the rules it was
+//! made from. [`parse`] reads other Sieve too, as far as it says something
+//! rules can say (see the `read` module): the layout below is what
+//! [`generate`] writes. A script with anything else in it has no reading and
+//! is never replaced.
 //!
 //! ```text
 //! # FluxMail rules v1
@@ -68,16 +69,35 @@
 //!   :mailboxid "<id>" "<id>"` (RFC 9042, [`Naming::MailboxId`]) and the script
 //!   requires `mailboxid`; the id, not a name, is what a rule reads back as
 //!   its folder. A script names its folders one way only.
+//! * `MatchKind::Matches` is `:matches` (`*` any run of characters, `?` any
+//!   one) and `MatchKind::Regex` is `:regex` (the `regex` extension, with the
+//!   default comparator, which folds ASCII letters only). A `From` or `To` that
+//!   matches by one of them tests the address alone, as `address :is` does.
+//! * `EnvelopeFrom` and `EnvelopeTo` are `envelope "from"` and `envelope "to"`
+//!   (the `envelope` extension). `SpamScore` and `Virus` are `spamtest` and
+//!   `virustest` with `:value "ge"` and the numeric comparator (RFC 5235; a
+//!   virus is a score of 2 and up). `Duplicate` is `duplicate` with
+//!   `:header` and `:seconds` (RFC 7352).
+//! * `Discard` is `discard`, `Redirect` is `redirect` without `:copy`,
+//!   `Reject` and `Ereject` are `reject` and `ereject` (RFC 5429), which a
+//!   rule cannot combine with an action that files, forwards or drops the
+//!   message. `AddHeader` and `DeleteHeader` are `addheader` and
+//!   `deleteheader` (the `editheader` extension). `Notify` is `notify
+//!   :message "..." "mailto:<address>"`, where the server's `enotify` lists
+//!   `mailto`.
+//! * The reply waits [`Vacation::seconds`] with `:seconds` (the
+//!   `vacation-seconds` extension) in place of `:days`, and files a copy of
+//!   what it sends in [`Vacation::fcc`] with `:fcc` (the `fcc` extension,
+//!   folders named by name only).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::iter::Peekable;
-use std::vec::IntoIter;
+use std::collections::BTreeSet;
 
 use fluxmail_proto::{
-    EmailAddress, IdentityId, MatchKind, RuleAction, RuleCondition, TextMatch, Vacation,
+    IdentityId, MailboxId, MatchKind, RuleAction, RuleCondition, TextMatch, Vacation,
 };
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
-use crate::calendar::{iso8601_utc, parse_iso8601_utc};
+use crate::calendar::iso8601_utc;
 use crate::{ServerRule, SieveCapabilities};
 
 /// The name of the script FluxMail keeps its rules in.
@@ -96,6 +116,23 @@ pub(super) const DEFAULT_DAYS: u32 = 1;
 /// What the script's `vacation` command is called, so that the server keeps
 /// the senders it answered by it, whatever the reply's text becomes.
 const HANDLE: &str = "fluxmail";
+/// The comparator `spamtest` and `virustest` compare their scores with, and
+/// the extension that names it.
+const NUMERIC_COMPARATOR: &str = "i;ascii-numeric";
+const NUMERIC_EXTENSION: &str = "comparator-i;ascii-numeric";
+/// The `virustest` score from which a virus was found, cured or suspected
+/// (RFC 5235 section 3).
+const VIRUS_FOUND: u32 = 2;
+/// How many days a `vacation` without `:days` waits before it answers the
+/// same sender again (RFC 5230 section 4.1).
+const RFC_DEFAULT_DAYS: u32 = 7;
+/// What a `mailto:` address keeps as it is; the rest is percent-encoded.
+const MAILTO: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'@')
+    .remove(b'.')
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'+');
 
 /// What a script holds: the rules, folders named as the server's Sieve names
 /// them (UTF-8), and the automatic reply.
@@ -139,6 +176,10 @@ pub struct Account<'a> {
     /// owner answers to (`:addresses`), and the ones the automatic reply
     /// can go out as (`:from`). Empty where the server keeps no identities.
     pub identities: &'a [(IdentityId, String)],
+    /// The account's folders, by [`MailboxId`] and as the script names them:
+    /// the ones the automatic reply can file a copy in (`:fcc`). Empty where
+    /// there are none to name.
+    pub folders: &'a [(MailboxId, String)],
 }
 
 /// Writes `script` as the server's Sieve takes it, with CRLF line breaks.
@@ -221,9 +262,10 @@ impl Writer<'_> {
     }
 
     /// The comparator argument of a text test: Unicode-aware case folding
-    /// where the server has it.
-    fn comparator(&mut self) -> String {
-        if self.capabilities.supports(UNICODE_CASEMAP_EXTENSION) {
+    /// where the server has it. A regular expression is matched with the
+    /// default comparator, the one `:regex` is defined for.
+    fn comparator(&mut self, how: MatchKind) -> String {
+        if how != MatchKind::Regex && self.capabilities.supports(UNICODE_CASEMAP_EXTENSION) {
             self.extensions.insert(UNICODE_CASEMAP_EXTENSION);
             format!(" :comparator \"{UNICODE_CASEMAP}\"")
         } else {
@@ -248,16 +290,42 @@ impl Writer<'_> {
             format!("allof (false, {test})")
         };
 
-        let forwards = rule
+        let redirects = rule
             .actions
             .iter()
-            .filter(|action| matches!(action, RuleAction::Forward(_)))
+            .filter(|action| matches!(action, RuleAction::Forward(_) | RuleAction::Redirect(_)))
             .count();
         if let Some(most) = self.capabilities.max_redirects
-            && forwards > usize::try_from(most).unwrap_or(usize::MAX)
+            && redirects > usize::try_from(most).unwrap_or(usize::MAX)
         {
             return Err(Refusal::Unsupported(format!(
-                "the server's Sieve lets a script forward a message {most} times at most, and {who} forwards it {forwards} times"
+                "the server's Sieve lets a script forward a message {most} times at most, and {who} forwards it {redirects} times"
+            )));
+        }
+        let refuses = rule
+            .actions
+            .iter()
+            .any(|action| matches!(action, RuleAction::Reject(_) | RuleAction::Ereject(_)));
+        let deciding = rule
+            .actions
+            .iter()
+            .filter(|action| {
+                matches!(
+                    action,
+                    RuleAction::MoveTo(_)
+                        | RuleAction::CopyTo(_)
+                        | RuleAction::Delete
+                        | RuleAction::Forward(_)
+                        | RuleAction::Redirect(_)
+                        | RuleAction::Discard
+                        | RuleAction::Reject(_)
+                        | RuleAction::Ereject(_)
+                )
+            })
+            .count();
+        if refuses && deciding > 1 {
+            return Err(Refusal::Invalid(format!(
+                "{who} refuses a message and also files, forwards or drops it, which Sieve does not allow"
             )));
         }
         let mut flags = Vec::new();
@@ -295,6 +363,69 @@ impl Writer<'_> {
                 RuleAction::Forward(address) => {
                     self.need("copy", &who)?;
                     others.push(format!("redirect :copy {};", quote(address.as_str())?));
+                }
+                RuleAction::ForwardAsAttachment(_) => {
+                    return Err(Refusal::Unsupported(format!(
+                        "Sieve cannot forward a message as an attachment, which {who} asks for"
+                    )));
+                }
+                RuleAction::Redirect(address) => {
+                    others.push(format!("redirect {};", quote(address.as_str())?));
+                }
+                RuleAction::Reject(reason) => {
+                    self.need("reject", &who)?;
+                    others.push(format!("reject {};", quote(reason)?));
+                }
+                RuleAction::Ereject(reason) => {
+                    self.need("ereject", &who)?;
+                    others.push(format!("ereject {};", quote(reason)?));
+                }
+                RuleAction::Discard => others.push("discard;".to_owned()),
+                RuleAction::AddHeader { name, value, last } => {
+                    self.need("editheader", &who)?;
+                    header_name(name, &who)?;
+                    let last = if *last { " :last" } else { "" };
+                    others.push(format!(
+                        "addheader{last} {} {};",
+                        quote(name)?,
+                        quote(value)?
+                    ));
+                }
+                RuleAction::DeleteHeader { name, value } => {
+                    self.need("editheader", &who)?;
+                    header_name(name, &who)?;
+                    others.push(match value {
+                        None => format!("deleteheader {};", quote(name)?),
+                        Some(text) => {
+                            if text.negated {
+                                return Err(Refusal::Invalid(format!(
+                                    "a header field is deleted by a value it matches, never by one it does not (in {who})"
+                                )));
+                            }
+                            self.match_type(text.how, &who)?;
+                            let comparator = self.comparator(text.how);
+                            format!(
+                                "deleteheader{comparator} {} {} {};",
+                                how(text.how),
+                                quote(name)?,
+                                quote(&text.value)?
+                            )
+                        }
+                    });
+                }
+                RuleAction::Notify { to, message } => {
+                    if !self.capabilities.notifies("mailto") {
+                        return Err(Refusal::Unsupported(format!(
+                            "the server's Sieve cannot notify by mailto, which {who} needs"
+                        )));
+                    }
+                    self.extensions.insert("enotify");
+                    let message = match message {
+                        Some(message) => format!(" :message {}", quote(message)?),
+                        None => String::new(),
+                    };
+                    let method = format!("mailto:{}", utf8_percent_encode(to.as_str(), MAILTO));
+                    others.push(format!("notify{message} {};", quote(&method)?));
                 }
             }
         }
@@ -348,36 +479,25 @@ impl Writer<'_> {
 
     fn condition(&mut self, condition: &RuleCondition, who: &str) -> Result<String, Refusal> {
         match condition {
-            RuleCondition::From(text) => {
-                let test = match text.how {
-                    MatchKind::Contains => "header",
-                    MatchKind::Is => "address",
-                };
-                self.text_test(test, "\"from\"", text)
-            }
-            RuleCondition::To(text) => {
-                let test = match text.how {
-                    MatchKind::Contains => "header",
-                    MatchKind::Is => "address",
-                };
-                self.text_test(test, "[\"to\", \"cc\"]", text)
-            }
-            RuleCondition::Subject(text) => self.text_test("header", "\"subject\"", text),
+            RuleCondition::From(text) => self.address_test("\"from\"", text, who),
+            RuleCondition::To(text) => self.address_test("[\"to\", \"cc\"]", text, who),
+            RuleCondition::Subject(text) => self.text_test("header", "\"subject\"", text, who),
             RuleCondition::Header { name, value } => {
-                if name.is_empty()
-                    || !name
-                        .chars()
-                        .all(|ch| ch.is_ascii_graphic() && ch != ':' && ch != '"' && ch != '\\')
-                {
-                    return Err(Refusal::Invalid(format!(
-                        "{name:?} is not a header name (in {who})"
-                    )));
-                }
-                self.text_test("header", &quote(name)?, value)
+                header_name(name, who)?;
+                self.text_test("header", &quote(name)?, value, who)
+            }
+            RuleCondition::EnvelopeFrom(text) => {
+                self.need("envelope", who)?;
+                self.text_test("envelope", "\"from\"", text, who)
+            }
+            RuleCondition::EnvelopeTo(text) => {
+                self.need("envelope", who)?;
+                self.text_test("envelope", "\"to\"", text, who)
             }
             RuleCondition::Body(text) => {
                 self.need("body", who)?;
-                let comparator = self.comparator();
+                self.match_type(text.how, who)?;
+                let comparator = self.comparator(text.how);
                 let how = how(text.how);
                 let test = format!("body{comparator} {how} :text {}", quote(&text.value)?);
                 Ok(negate(text.negated, test))
@@ -395,16 +515,93 @@ impl Writer<'_> {
                     Ok("header :contains \"content-type\" \"multipart/mixed\"".to_owned())
                 }
             }
+            RuleCondition::SpamScore { at_least, negated } => {
+                if !(1..=10).contains(at_least) {
+                    return Err(Refusal::Invalid(format!(
+                        "a spam score of {at_least} is not one from 1 to 10 (in {who})"
+                    )));
+                }
+                self.scored("spamtest", u32::from(*at_least), *negated, who)
+            }
+            RuleCondition::Virus { negated } => {
+                self.scored("virustest", VIRUS_FOUND, *negated, who)
+            }
+            RuleCondition::Duplicate {
+                header,
+                seconds,
+                negated,
+            } => {
+                self.need("duplicate", who)?;
+                let mut test = "duplicate".to_owned();
+                if let Some(name) = header {
+                    header_name(name, who)?;
+                    test.push_str(&format!(" :header {}", quote(name)?));
+                }
+                if let Some(seconds) = seconds {
+                    test.push_str(&format!(" :seconds {seconds}"));
+                }
+                Ok(negate(*negated, test))
+            }
         }
     }
 
-    /// `test` (`header` or `address`) of the header(s) `names` (already a
-    /// Sieve string or string list) against `text`.
-    fn text_test(&mut self, test: &str, names: &str, text: &TextMatch) -> Result<String, Refusal> {
-        let comparator = self.comparator();
+    /// `From` and `To`: what must be contained is looked for in the whole
+    /// header (name and address), what must be matched in the address alone.
+    fn address_test(
+        &mut self,
+        names: &str,
+        text: &TextMatch,
+        who: &str,
+    ) -> Result<String, Refusal> {
+        let test = match text.how {
+            MatchKind::Contains => "header",
+            _ => "address",
+        };
+        self.text_test(test, names, text, who)
+    }
+
+    /// `test` (`header`, `address` or `envelope`) of the header(s) or part
+    /// `names` (already a Sieve string or string list) against `text`.
+    fn text_test(
+        &mut self,
+        test: &str,
+        names: &str,
+        text: &TextMatch,
+        who: &str,
+    ) -> Result<String, Refusal> {
+        self.match_type(text.how, who)?;
+        let comparator = self.comparator(text.how);
         let how = how(text.how);
         let test = format!("{test}{comparator} {how} {names} {}", quote(&text.value)?);
         Ok(negate(text.negated, test))
+    }
+
+    /// Notes what a match type needs of the server: only `:regex` needs an
+    /// extension.
+    fn match_type(&mut self, how: MatchKind, who: &str) -> Result<(), Refusal> {
+        if how == MatchKind::Regex {
+            self.need("regex", who)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// A `spamtest` or `virustest` that holds from `score` up, or, `negated`,
+    /// below it. Scores are compared as numbers.
+    fn scored(
+        &mut self,
+        test: &'static str,
+        score: u32,
+        negated: bool,
+        who: &str,
+    ) -> Result<String, Refusal> {
+        self.need(test, who)?;
+        self.need("relational", who)?;
+        self.need(NUMERIC_EXTENSION, who)?;
+        Ok(negate(
+            negated,
+            format!("{test} :comparator \"{NUMERIC_COMPARATOR}\" :value \"ge\" \"{score}\""),
+        ))
     }
 
     fn vacation(&mut self, vacation: &Vacation, out: &mut String) -> Result<(), Refusal> {
@@ -432,8 +629,19 @@ impl Writer<'_> {
         } else {
             format!("allof (false, {test})")
         };
-        let days = vacation.days.unwrap_or(DEFAULT_DAYS);
-        let mut command = format!("vacation :days {days}");
+        let mut command = match vacation.seconds {
+            Some(seconds) => {
+                if vacation.days.is_some() || seconds == 0 {
+                    return Err(Refusal::Invalid(
+                        "the automatic reply waits a number of seconds or of days, not both, and not none"
+                            .to_owned(),
+                    ));
+                }
+                self.need("vacation-seconds", who)?;
+                format!("vacation :seconds {seconds}")
+            }
+            None => format!("vacation :days {}", vacation.days.unwrap_or(DEFAULT_DAYS)),
+        };
         let addresses: Vec<String> = self
             .account
             .identities
@@ -460,6 +668,27 @@ impl Writer<'_> {
         command.push_str(&format!(" :handle {}", quote(HANDLE)?));
         if let Some(subject) = &vacation.subject {
             command.push_str(&format!(" :subject {}", quote(subject)?));
+        }
+        if let Some(id) = vacation.fcc {
+            if self.naming != Naming::Name {
+                return Err(Refusal::Unsupported(
+                    "the server names folders by id, and the automatic reply files its copy (:fcc) by a folder's name"
+                        .to_owned(),
+                ));
+            }
+            self.need("fcc", who)?;
+            let (_, name) = self
+                .account
+                .folders
+                .iter()
+                .find(|(candidate, _)| *candidate == id)
+                .ok_or_else(|| {
+                    Refusal::Invalid(
+                        "the automatic reply files its copy in a folder the account does not have"
+                            .to_owned(),
+                    )
+                })?;
+            command.push_str(&format!(" :fcc {}", quote(name)?));
         }
         let reason = match &vacation.html {
             Some(html) => {
@@ -496,6 +725,26 @@ fn how(how: MatchKind) -> &'static str {
     match how {
         MatchKind::Contains => ":contains",
         MatchKind::Is => ":is",
+        MatchKind::Matches => ":matches",
+        MatchKind::Regex => ":regex",
+    }
+}
+
+/// Whether `name` can name a header field in a script.
+fn is_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_graphic() && ch != ':' && ch != '"' && ch != '\\')
+}
+
+fn header_name(name: &str, who: &str) -> Result<(), Refusal> {
+    if is_header_name(name) {
+        Ok(())
+    } else {
+        Err(Refusal::Invalid(format!(
+            "{name:?} is not a header name (in {who})"
+        )))
     }
 }
 
@@ -598,722 +847,22 @@ fn split_alternative(reason: &str) -> Option<(String, String)> {
 
 // ------------------------------------------------------------------ parse
 
-/// What FluxMail's own script says; `None` for any script it did not
-/// write in the layout [`generate`] gives. The account's trash folder is
-/// the one a `fileinto` of which reads as `Delete`.
+mod read;
+mod syntax;
+
+/// What a script says: the rules and the automatic reply in it, whoever
+/// wrote it. `None` for a script some part of which FluxMail's rules cannot
+/// express (see [`read`]), which is left as it is. The account's trash
+/// folder is the one a `fileinto` of which reads as `Delete`.
 pub fn parse(content: &str, account: &Account<'_>) -> Option<Script> {
     parse_with(content, account, Naming::Name)
 }
 
 /// [`parse`] for a script that names folders as `naming` says (what
 /// [`generate_with`] wrote). A `fileinto` that names its folder the other
-/// way is not FluxMail's.
+/// way has no reading.
 pub fn parse_with(content: &str, account: &Account<'_>, naming: Naming) -> Option<Script> {
-    let text = content.replace("\r\n", "\n");
-    let rest = text.strip_prefix(HEADER)?;
-    if !(rest.is_empty() || rest.starts_with('\n')) {
-        return None;
-    }
-    let commands = Parser {
-        tokens: tokens(&text)?.into_iter().peekable(),
-    }
-    .commands(false)?;
-    let mut script = Script::default();
-    let mut vacation_seen = false;
-    for command in commands {
-        match (command.name.as_str(), &command.marker) {
-            ("require", None) => {}
-            ("if", Some(Marker::Rule(_))) => {
-                script.rules.push(rule(command, account.trash, naming)?)
-            }
-            ("if", Some(Marker::Vacation)) => {
-                if vacation_seen {
-                    return None;
-                }
-                vacation_seen = true;
-                script.vacation = vacation(command, account)?;
-            }
-            _ => return None,
-        }
-    }
-    Some(script)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Token {
-    Word(String),
-    Tag(String),
-    Number(u64),
-    Text(String),
-    Punctuation(char),
-    /// `# rule "<name>"`, with the JSON string.
-    Rule(String),
-    /// `# vacation`.
-    Vacation,
-}
-
-/// The tokens of `source`, which is only ever as much Sieve as this module
-/// writes: no `text:` strings, no bracket comments other than skipped ones.
-fn tokens(source: &str) -> Option<Vec<Token>> {
-    let mut chars = source.chars().peekable();
-    let mut tokens = Vec::new();
-    while let Some(&ch) = chars.peek() {
-        match ch {
-            ch if ch.is_whitespace() => {
-                chars.next();
-            }
-            '#' => {
-                chars.next();
-                let mut line = String::new();
-                while let Some(next) = chars.next_if(|next| *next != '\n') {
-                    line.push(next);
-                }
-                let line = line.trim();
-                if let Some(name) = line.strip_prefix("rule ") {
-                    tokens.push(Token::Rule(name.trim().to_owned()));
-                } else if line == "vacation" {
-                    tokens.push(Token::Vacation);
-                }
-            }
-            '/' => {
-                chars.next();
-                if chars.next()? != '*' {
-                    return None;
-                }
-                loop {
-                    if chars.next()? == '*' && chars.next_if_eq(&'/').is_some() {
-                        break;
-                    }
-                }
-            }
-            '"' => {
-                chars.next();
-                let mut text = String::new();
-                loop {
-                    match chars.next()? {
-                        '"' => break,
-                        '\\' => text.push(chars.next()?),
-                        next => text.push(next),
-                    }
-                }
-                tokens.push(Token::Text(text));
-            }
-            ':' => {
-                chars.next();
-                let word = word(&mut chars);
-                if word.is_empty() {
-                    return None;
-                }
-                tokens.push(Token::Tag(word.to_ascii_lowercase()));
-            }
-            '0'..='9' => {
-                let mut digits = String::new();
-                while let Some(digit) = chars.next_if(char::is_ascii_digit) {
-                    digits.push(digit);
-                }
-                let unit: u64 = match chars.peek() {
-                    Some('K' | 'k') => 1 << 10,
-                    Some('M' | 'm') => 1 << 20,
-                    Some('G' | 'g') => 1 << 30,
-                    _ => 1,
-                };
-                if unit != 1 {
-                    chars.next();
-                }
-                tokens.push(Token::Number(
-                    digits.parse::<u64>().ok()?.checked_mul(unit)?,
-                ));
-            }
-            '{' | '}' | '(' | ')' | ',' | ';' | '[' | ']' => {
-                chars.next();
-                tokens.push(Token::Punctuation(ch));
-            }
-            ch if ch.is_ascii_alphabetic() || ch == '_' => {
-                tokens.push(Token::Word(word(&mut chars).to_ascii_lowercase()));
-            }
-            _ => return None,
-        }
-    }
-    Some(tokens)
-}
-
-fn word(chars: &mut Peekable<std::str::Chars<'_>>) -> String {
-    let mut word = String::new();
-    while let Some(next) = chars.next_if(|next| next.is_ascii_alphanumeric() || *next == '_') {
-        word.push(next);
-    }
-    word
-}
-
-#[derive(Debug)]
-enum Arg {
-    Tag(String),
-    Number(u64),
-    Strings(Vec<String>),
-}
-
-#[derive(Debug)]
-struct Test {
-    name: String,
-    args: Vec<Arg>,
-    tests: Vec<Test>,
-}
-
-impl Test {
-    /// A bare `true` or `false`.
-    fn is_literal(&self, name: &str) -> bool {
-        self.name == name && self.args.is_empty() && self.tests.is_empty()
-    }
-}
-
-#[derive(Debug)]
-enum Marker {
-    Rule(String),
-    Vacation,
-}
-
-#[derive(Debug)]
-struct Command {
-    marker: Option<Marker>,
-    name: String,
-    args: Vec<Arg>,
-    test: Option<Test>,
-    block: Option<Vec<Command>>,
-}
-
-struct Parser {
-    tokens: Peekable<IntoIter<Token>>,
-}
-
-impl Parser {
-    /// Commands up to the end of the script (`nested` false) or of a block
-    /// (`nested` true, whose closing brace is consumed).
-    fn commands(&mut self, nested: bool) -> Option<Vec<Command>> {
-        let mut commands = Vec::new();
-        let mut marker = None;
-        loop {
-            match self.tokens.next() {
-                None => return (!nested && marker.is_none()).then_some(commands),
-                Some(Token::Punctuation('}')) if nested && marker.is_none() => {
-                    return Some(commands);
-                }
-                Some(Token::Rule(name)) if !nested && marker.is_none() => {
-                    marker = Some(Marker::Rule(name));
-                }
-                Some(Token::Vacation) if !nested && marker.is_none() => {
-                    marker = Some(Marker::Vacation);
-                }
-                Some(Token::Word(name)) => {
-                    let args = self.args()?;
-                    let test = match self.tokens.peek() {
-                        Some(Token::Word(_)) => Some(self.test()?),
-                        _ => None,
-                    };
-                    let block = match self.tokens.next()? {
-                        Token::Punctuation(';') => None,
-                        Token::Punctuation('{') => Some(self.commands(true)?),
-                        _ => return None,
-                    };
-                    commands.push(Command {
-                        marker: marker.take(),
-                        name,
-                        args,
-                        test,
-                        block,
-                    });
-                }
-                Some(_) => return None,
-            }
-        }
-    }
-
-    fn test(&mut self) -> Option<Test> {
-        let Some(Token::Word(name)) = self.tokens.next() else {
-            return None;
-        };
-        let args = self.args()?;
-        let tests = match self.tokens.peek() {
-            Some(Token::Word(_)) => vec![self.test()?],
-            Some(Token::Punctuation('(')) => {
-                self.tokens.next();
-                let mut tests = vec![self.test()?];
-                loop {
-                    match self.tokens.next()? {
-                        Token::Punctuation(',') => tests.push(self.test()?),
-                        Token::Punctuation(')') => break,
-                        _ => return None,
-                    }
-                }
-                tests
-            }
-            _ => Vec::new(),
-        };
-        Some(Test { name, args, tests })
-    }
-
-    fn args(&mut self) -> Option<Vec<Arg>> {
-        let mut args = Vec::new();
-        loop {
-            match self.tokens.peek() {
-                Some(Token::Tag(_)) => {
-                    let Some(Token::Tag(tag)) = self.tokens.next() else {
-                        return None;
-                    };
-                    args.push(Arg::Tag(tag));
-                }
-                Some(Token::Number(_)) => {
-                    let Some(Token::Number(number)) = self.tokens.next() else {
-                        return None;
-                    };
-                    args.push(Arg::Number(number));
-                }
-                Some(Token::Text(_)) => {
-                    let Some(Token::Text(text)) = self.tokens.next() else {
-                        return None;
-                    };
-                    args.push(Arg::Strings(vec![text]));
-                }
-                Some(Token::Punctuation('[')) => {
-                    self.tokens.next();
-                    let mut strings = Vec::new();
-                    loop {
-                        let Some(Token::Text(text)) = self.tokens.next() else {
-                            return None;
-                        };
-                        strings.push(text);
-                        match self.tokens.next()? {
-                            Token::Punctuation(',') => {}
-                            Token::Punctuation(']') => break,
-                            _ => return None,
-                        }
-                    }
-                    args.push(Arg::Strings(strings));
-                }
-                _ => return Some(args),
-            }
-        }
-    }
-}
-
-/// The arguments of a command or test, sorted out.
-#[derive(Default)]
-struct Parts {
-    contains: bool,
-    is: bool,
-    over: bool,
-    under: bool,
-    copy: bool,
-    create: bool,
-    mime: bool,
-    anychild: bool,
-    text: bool,
-    /// Tags that take a value: `:comparator`, `:zone`, `:value`, `:days`,
-    /// `:subject`, `:addresses`, `:from`, `:handle`, `:mailboxid`.
-    named: BTreeMap<String, Arg>,
-    positional: Vec<Arg>,
-}
-
-impl Parts {
-    fn of(args: Vec<Arg>) -> Option<Self> {
-        let mut parts = Self::default();
-        let mut args = args.into_iter();
-        while let Some(arg) = args.next() {
-            let Arg::Tag(tag) = arg else {
-                parts.positional.push(arg);
-                continue;
-            };
-            match tag.as_str() {
-                "contains" => parts.contains = true,
-                "is" => parts.is = true,
-                "over" => parts.over = true,
-                "under" => parts.under = true,
-                "copy" => parts.copy = true,
-                "mime" => parts.mime = true,
-                "anychild" => parts.anychild = true,
-                "text" => parts.text = true,
-                "create" => parts.create = true,
-                "comparator" | "zone" | "value" | "days" | "subject" | "addresses" | "from"
-                | "handle" | "mailboxid" => {
-                    if parts.named.insert(tag, args.next()?).is_some() {
-                        return None;
-                    }
-                }
-                _ => return None,
-            }
-        }
-        Some(parts)
-    }
-
-    fn how(&self) -> Option<MatchKind> {
-        match (self.contains, self.is) {
-            (true, false) => Some(MatchKind::Contains),
-            (false, true) => Some(MatchKind::Is),
-            _ => None,
-        }
-    }
-
-    /// The one string a named tag has, if any.
-    fn string(&self, name: &str) -> Option<&str> {
-        match self.named.get(name)? {
-            Arg::Strings(strings) => match strings.as_slice() {
-                [string] => Some(string),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    /// Whether the comparator is one of those FluxMail writes.
-    fn comparator_is_ours(&self) -> bool {
-        match self.named.get("comparator") {
-            None => true,
-            Some(_) => self
-                .string("comparator")
-                .is_some_and(|name| name == UNICODE_CASEMAP || name == "i;ascii-casemap"),
-        }
-    }
-
-    /// The positional strings, as lists.
-    fn lists(&self) -> Option<Vec<&[String]>> {
-        self.positional
-            .iter()
-            .map(|arg| match arg {
-                Arg::Strings(strings) => Some(strings.as_slice()),
-                _ => None,
-            })
-            .collect()
-    }
-}
-
-fn rule(command: Command, trash: Option<&str>, naming: Naming) -> Option<ServerRule> {
-    let Some(Marker::Rule(json)) = &command.marker else {
-        return None;
-    };
-    let name: String = serde_json::from_str(json).ok()?;
-    if !command.args.is_empty() {
-        return None;
-    }
-    let (enabled, test) = unwrap_disabled(command.test?)?;
-    let (all, conditions) = if test.is_literal("true") {
-        (true, Vec::new())
-    } else if test.name == "allof" || test.name == "anyof" {
-        if !test.args.is_empty() {
-            return None;
-        }
-        let all = test.name == "allof";
-        let conditions = test
-            .tests
-            .into_iter()
-            .map(condition)
-            .collect::<Option<Vec<_>>>()?;
-        (all, conditions)
-    } else {
-        return None;
-    };
-
-    let mut actions = Vec::new();
-    let mut stop = false;
-    for action in command.block? {
-        if stop || action.marker.is_some() || action.test.is_some() || action.block.is_some() {
-            return None;
-        }
-        match action.name.as_str() {
-            "stop" if action.args.is_empty() => stop = true,
-            "fileinto" => {
-                let parts = Parts::of(action.args)?;
-                let [folder] = *parts.lists()?.as_slice() else {
-                    return None;
-                };
-                let [folder] = folder else {
-                    return None;
-                };
-                // By id, the folder is what `:mailboxid` names; the name
-                // that follows is only what a server without that id uses.
-                let folder = match (naming, parts.named.contains_key("mailboxid")) {
-                    (Naming::Name, false) => folder.as_str(),
-                    (Naming::MailboxId, true) => parts.string("mailboxid")?,
-                    _ => return None,
-                };
-                actions.push(if parts.copy {
-                    RuleAction::CopyTo(folder.to_owned())
-                } else if trash == Some(folder) {
-                    RuleAction::Delete
-                } else {
-                    RuleAction::MoveTo(folder.to_owned())
-                });
-            }
-            "addflag" => {
-                let parts = Parts::of(action.args)?;
-                let [flag] = *parts.lists()?.as_slice() else {
-                    return None;
-                };
-                let [flag] = flag else {
-                    return None;
-                };
-                actions.push(if flag.eq_ignore_ascii_case(SEEN) {
-                    RuleAction::MarkRead
-                } else if flag.eq_ignore_ascii_case(FLAGGED) {
-                    RuleAction::Flag
-                } else {
-                    RuleAction::AddKeyword(flag.clone())
-                });
-            }
-            "redirect" => {
-                let parts = Parts::of(action.args)?;
-                if !parts.copy || parts.create {
-                    return None;
-                }
-                let [address] = *parts.lists()?.as_slice() else {
-                    return None;
-                };
-                let [address] = address else {
-                    return None;
-                };
-                actions.push(RuleAction::Forward(EmailAddress::parse(address).ok()?));
-            }
-            _ => return None,
-        }
-    }
-    Some(ServerRule {
-        id: None,
-        name,
-        enabled,
-        all,
-        conditions,
-        actions,
-        stop,
-    })
-}
-
-/// A disabled rule's or reply's test is `allof (false, <the test>)`: whether
-/// it is enabled, and the test.
-fn unwrap_disabled(mut test: Test) -> Option<(bool, Test)> {
-    let disabled = test.name == "allof"
-        && test.args.is_empty()
-        && matches!(test.tests.as_slice(), [first, _] if first.is_literal("false"));
-    if !disabled {
-        return Some((true, test));
-    }
-    let inner = test.tests.pop()?;
-    Some((false, inner))
-}
-
-fn condition(test: Test) -> Option<RuleCondition> {
-    let (negated, test) = if test.name == "not" {
-        if !test.args.is_empty() {
-            return None;
-        }
-        let mut tests = test.tests;
-        let inner = tests.pop()?;
-        if !tests.is_empty() {
-            return None;
-        }
-        (true, inner)
-    } else {
-        (false, test)
-    };
-    if !test.tests.is_empty() {
-        return None;
-    }
-    let parts = Parts::of(test.args)?;
-    if !parts.comparator_is_ours() {
-        return None;
-    }
-    let text = |how: MatchKind, value: &str| TextMatch {
-        how,
-        value: value.to_owned(),
-        negated,
-    };
-    match test.name.as_str() {
-        "header" if parts.mime => {
-            let lists = parts.lists()?;
-            let ok = !negated
-                && parts.anychild
-                && parts.how() == Some(MatchKind::Contains)
-                && lists.as_slice()
-                    == [
-                        ["content-disposition".to_owned()].as_slice(),
-                        ["attachment".to_owned()].as_slice(),
-                    ];
-            ok.then_some(RuleCondition::HasAttachment)
-        }
-        "header" => {
-            let how = parts.how()?;
-            let [names, keys] = *parts.lists()?.as_slice() else {
-                return None;
-            };
-            let [key] = keys else {
-                return None;
-            };
-            match names {
-                [name] => {
-                    if !negated
-                        && how == MatchKind::Contains
-                        && name.eq_ignore_ascii_case("content-type")
-                        && key == "multipart/mixed"
-                    {
-                        Some(RuleCondition::HasAttachment)
-                    } else if name.eq_ignore_ascii_case("subject") {
-                        Some(RuleCondition::Subject(text(how, key)))
-                    } else if name.eq_ignore_ascii_case("from") && how == MatchKind::Contains {
-                        Some(RuleCondition::From(text(how, key)))
-                    } else {
-                        Some(RuleCondition::Header {
-                            name: name.clone(),
-                            value: text(how, key),
-                        })
-                    }
-                }
-                [first, second]
-                    if how == MatchKind::Contains
-                        && first.eq_ignore_ascii_case("to")
-                        && second.eq_ignore_ascii_case("cc") =>
-                {
-                    Some(RuleCondition::To(text(how, key)))
-                }
-                _ => None,
-            }
-        }
-        "address" => {
-            let how = parts.how()?;
-            let [names, keys] = *parts.lists()?.as_slice() else {
-                return None;
-            };
-            let [key] = keys else {
-                return None;
-            };
-            match names {
-                [name] if name.eq_ignore_ascii_case("from") => {
-                    Some(RuleCondition::From(text(how, key)))
-                }
-                [first, second]
-                    if first.eq_ignore_ascii_case("to") && second.eq_ignore_ascii_case("cc") =>
-                {
-                    Some(RuleCondition::To(text(how, key)))
-                }
-                _ => None,
-            }
-        }
-        "body" if parts.text => {
-            let how = parts.how()?;
-            let [[key]] = *parts.lists()?.as_slice() else {
-                return None;
-            };
-            Some(RuleCondition::Body(text(how, key)))
-        }
-        "size" if !negated => {
-            let [Arg::Number(size)] = parts.positional.as_slice() else {
-                return None;
-            };
-            match (parts.over, parts.under) {
-                (true, false) => Some(RuleCondition::LargerThan(*size)),
-                (false, true) => Some(RuleCondition::SmallerThan(*size)),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-fn vacation(command: Command, account: &Account<'_>) -> Option<Vacation> {
-    if !command.args.is_empty() {
-        return None;
-    }
-    let (enabled, test) = unwrap_disabled(command.test?)?;
-    let tests = if test.is_literal("true") {
-        Vec::new()
-    } else if test.name == "allof" && test.args.is_empty() {
-        test.tests
-    } else {
-        return None;
-    };
-    let (mut from, mut until) = (None, None);
-    for test in tests {
-        if test.name != "currentdate" || !test.tests.is_empty() {
-            return None;
-        }
-        let parts = Parts::of(test.args)?;
-        if parts.string("zone") != Some("+0000") {
-            return None;
-        }
-        let [[kind], [stamp]] = *parts.lists()?.as_slice() else {
-            return None;
-        };
-        if kind != "iso8601" {
-            return None;
-        }
-        let seconds = parse_iso8601_utc(stamp)?;
-        let bound = match parts.string("value")? {
-            "ge" => &mut from,
-            "lt" => &mut until,
-            _ => return None,
-        };
-        if bound.replace(seconds).is_some() {
-            return None;
-        }
-    }
-
-    let [reply] = <[Command; 1]>::try_from(command.block?).ok()?;
-    if reply.name != "vacation"
-        || reply.marker.is_some()
-        || reply.test.is_some()
-        || reply.block.is_some()
-    {
-        return None;
-    }
-    let parts = Parts::of(reply.args)?;
-    let days = match parts.named.get("days") {
-        Some(Arg::Number(days)) => u32::try_from(*days).ok().filter(|days| *days >= 1)?,
-        _ => return None,
-    };
-    let days = (days != DEFAULT_DAYS).then_some(days);
-    // The addresses are written again from the account's identities at
-    // every save: whatever list is there reads back the same.
-    if parts
-        .named
-        .get("addresses")
-        .is_some_and(|addresses| !matches!(addresses, Arg::Strings(_)))
-    {
-        return None;
-    }
-    if parts.named.contains_key("handle") && parts.string("handle") != Some(HANDLE) {
-        return None;
-    }
-    // A sender address that is no identity's (any more) reads as none.
-    let identity = match parts.named.get("from") {
-        None => None,
-        Some(_) => {
-            let from = parts.string("from")?;
-            account
-                .identities
-                .iter()
-                .find(|(_, address)| address.eq_ignore_ascii_case(from))
-                .map(|(id, _)| *id)
-        }
-    };
-    let subject = match parts.named.get("subject") {
-        None => None,
-        Some(_) => Some(parts.string("subject")?.to_owned()),
-    };
-    let [[reason]] = *parts.lists()?.as_slice() else {
-        return None;
-    };
-    let (text, html) = if parts.mime {
-        let (text, html) = split_alternative(reason)?;
-        (text, Some(html))
-    } else {
-        (reason.clone(), None)
-    };
-    Some(Vacation {
-        enabled,
-        subject,
-        text,
-        html,
-        from,
-        until,
-        days,
-        identity,
-    })
+    read::script(content, account, naming)
 }
 
 #[cfg(test)]

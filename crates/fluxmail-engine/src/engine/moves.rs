@@ -12,8 +12,12 @@ mod copy;
 
 pub(super) use copy::copy_with;
 use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
 
-use fluxmail_proto::{AccountId, Event, FlagChange, MailboxId, MailboxRole, MessageId};
+use fluxmail_proto::{
+    AccountId, Event, FlagChange, KEYWORD_JUNK, KEYWORD_NOT_JUNK, KEYWORD_PHISHING, MailboxId,
+    MailboxRole, MessageId,
+};
 
 use super::Engine;
 use super::flags::{KeywordRules, change_flags};
@@ -27,10 +31,6 @@ use crate::driver::Placement;
 use crate::ops::{self, Op, Origin};
 use crate::shared::{Ctx, Locked, Shared};
 use crate::{Error, Storage};
-
-/// The keywords that mark a message as junk and as not junk.
-pub(super) const JUNK: &str = "$Junk";
-pub(super) const NOT_JUNK: &str = "$NotJunk";
 
 impl Engine {
     /// Moves the messages to the mailbox `to`, which can be of another
@@ -136,7 +136,21 @@ impl Engine {
     /// mailbox, or as not junk, and moves them to its inbox. The junk filter
     /// learns them first, as the kind they are marked.
     pub(super) fn mark_junk(&self, messages: Vec<MessageId>, junk: bool) -> Result<(), Error> {
-        let change = junk_change(junk);
+        self.file_as_junk(messages, junk, junk_change(junk))
+    }
+
+    /// Reports the messages as phishing: [`mark_junk`](Self::mark_junk) as
+    /// junk, with `$Phishing` besides `$Junk`.
+    pub(super) fn report_phishing(&self, messages: Vec<MessageId>) -> Result<(), Error> {
+        self.file_as_junk(messages, true, phishing_change())
+    }
+
+    fn file_as_junk(
+        &self,
+        messages: Vec<MessageId>,
+        junk: bool,
+        change: FlagChange,
+    ) -> Result<(), Error> {
         let role = if junk {
             MailboxRole::Junk
         } else {
@@ -176,36 +190,73 @@ impl Engine {
         account: AccountId,
         placed: Vec<Placed>,
     ) -> Result<(), Error> {
-        if placed.is_empty() {
-            return Ok(());
-        }
-        ensure_rights(
-            &**storage,
-            placed.iter().map(|message| message.location.mailbox),
-            Needs::Delete,
-        )?;
-        ensure_settled(&**storage, placed.iter())?;
-        let placement = delete_placed(&self.shared, storage, account, placed)?;
-        if placement != Placement::Local {
-            self.shared.push_flags(account);
-        }
-        Ok(())
+        erase_placed(&self.shared, storage, account, placed, true)
     }
+}
+
+/// Deletes `placed` for good, as a person's command does, for messages that
+/// were copied just now (and checked with [`ensure_settled`] before): their
+/// queued copies do not hold the delete back, as the server carries out its
+/// operations in the order they were queued (see [`move_after_copies`]).
+pub(super) fn erase_after_copies(
+    shared: &Arc<Shared>,
+    storage: &mut Locked<'_>,
+    account: AccountId,
+    placed: Vec<Placed>,
+) -> Result<(), Error> {
+    erase_placed(shared, storage, account, placed, false)
+}
+
+/// `settled`: refuse messages a queued operation has yet to place.
+pub(super) fn erase_placed(
+    shared: &Arc<Shared>,
+    storage: &mut Locked<'_>,
+    account: AccountId,
+    placed: Vec<Placed>,
+    settled: bool,
+) -> Result<(), Error> {
+    if placed.is_empty() {
+        return Ok(());
+    }
+    ensure_rights(
+        &**storage,
+        placed.iter().map(|message| message.location.mailbox),
+        Needs::Delete,
+    )?;
+    if settled {
+        ensure_settled(&**storage, placed.iter())?;
+    }
+    let placement = delete_placed(shared, storage, account, placed)?;
+    if placement != Placement::Local {
+        shared.push_flags(account);
+    }
+    Ok(())
 }
 
 /// What marking messages as junk (or as not junk) changes about them: the
 /// keyword the server keeps it by, and the one it takes back.
 pub(super) fn junk_change(junk: bool) -> FlagChange {
-    let (mark, unmark) = if junk {
-        (JUNK, NOT_JUNK)
+    if junk {
+        FlagChange {
+            add_keywords: vec![KEYWORD_JUNK.to_owned()],
+            remove_keywords: vec![KEYWORD_NOT_JUNK.to_owned()],
+            ..FlagChange::default()
+        }
     } else {
-        (NOT_JUNK, JUNK)
-    };
-    FlagChange {
-        add_keywords: vec![mark.to_owned()],
-        remove_keywords: vec![unmark.to_owned()],
-        ..FlagChange::default()
+        // Not junk takes back a phishing report with the junk mark.
+        FlagChange {
+            add_keywords: vec![KEYWORD_NOT_JUNK.to_owned()],
+            remove_keywords: vec![KEYWORD_JUNK.to_owned(), KEYWORD_PHISHING.to_owned()],
+            ..FlagChange::default()
+        }
     }
+}
+
+/// [`junk_change`] for junk that is a phishing attempt.
+fn phishing_change() -> FlagChange {
+    let mut change = junk_change(true);
+    change.add_keywords.push(KEYWORD_PHISHING.to_owned());
+    change
 }
 
 /// Moves `placed` to the mailbox `to`, adding and removing the keywords

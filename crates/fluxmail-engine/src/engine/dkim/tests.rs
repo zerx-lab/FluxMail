@@ -87,6 +87,7 @@ fn alias(engine: &Engine, account: AccountId, address: &str) -> IdentityId {
                 signature: String::new(),
                 signature_html: None,
                 is_default: false,
+                signature_position: fluxmail_proto::SignaturePosition::default(),
             },
         })
         .unwrap();

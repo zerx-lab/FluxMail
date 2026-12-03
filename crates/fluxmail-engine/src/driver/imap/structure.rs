@@ -27,7 +27,7 @@ pub(super) fn encode(root: &BodyPart) -> Option<Vec<u8>> {
 }
 
 /// The structure the bytes hold; `None` for bytes this engine cannot read.
-pub(super) fn decode(bytes: &[u8]) -> Option<BodyPart> {
+pub(crate) fn decode(bytes: &[u8]) -> Option<BodyPart> {
     serde_json::from_slice(bytes).ok().map(restored)
 }
 
@@ -85,7 +85,7 @@ fn encoding_of(name: &str) -> PartEncoding {
 }
 
 /// The part of `root` with this IMAP section number.
-pub(super) fn find<'a>(root: &'a BodyPart, section: &str) -> Option<&'a BodyPart> {
+pub(crate) fn find<'a>(root: &'a BodyPart, section: &str) -> Option<&'a BodyPart> {
     if !root.section.is_empty() && root.section == section {
         return Some(root);
     }

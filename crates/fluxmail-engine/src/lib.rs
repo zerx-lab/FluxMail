@@ -14,15 +14,16 @@
 //! authentication and tenant isolation in its own layer.
 
 mod calendar;
-mod contacts;
 mod clock;
 pub mod compose;
+mod contacts;
 mod crypto;
 mod directory;
 mod discovery;
 mod driver;
 mod engine;
 mod error;
+mod files;
 mod idle;
 mod invites;
 mod junk;
@@ -37,6 +38,7 @@ mod remote;
 mod retry;
 mod retry_after;
 mod roles;
+mod sanitize;
 pub mod sasl;
 mod secrets;
 mod services;
@@ -47,21 +49,22 @@ mod store_remote;
 mod submit;
 #[cfg(test)]
 mod testing;
-mod vcard;
+pub mod threading;
+pub mod vcard;
 mod worker;
 
 pub use clock::{Clock, SystemClock};
-pub use crypto::{
-    AutocryptHeader, AutocryptSetupKey, CertificateTrust, Crypto, CryptoError, Fetch, Generate,
-    KeyLookup,
-    KeyMaterial, KeyQuery, Protect, Revocation, SecretExport, StoredKey, Unprotected,
-};
 pub use contacts::{
     AddressBookConnector, AddressBookSession, BookChanges, BookState, Condition, ContactLink,
     ContactState, RemoteAddressBook, RemoteCard, RemoteEntry, Removed, Stored, StoredAddressBook,
-    StoredContact, contact_search_text,
+    StoredContact, contact_search_text, saved_vcard_details,
 };
-pub use directory::{DirectoryConnector, DirectoryQuery, DirectoryRecord};
+pub use crypto::{
+    AutocryptHeader, AutocryptSetupKey, CertificateTrust, Crypto, CryptoError, Fetch, Generate,
+    KeyLookup, KeyMaterial, KeyQuery, Protect, ProtectFile, Revocation, Revoke, SecretExport,
+    StoredKey, Unprotected,
+};
+pub use directory::{DirectoryAuth, DirectoryConnector, DirectoryQuery, DirectoryRecord};
 pub use discovery::{Discovery, DiscoveryError};
 pub use engine::Engine;
 /// The Sieve script FluxMail keeps an account's rules in, for a server that
@@ -69,21 +72,22 @@ pub use engine::Engine;
 /// writes and [`parse`](rule_script::parse) reads back.
 pub use engine::rules::script as rule_script;
 pub use error::Error;
+pub use files::{FileEntry, FileError, FileErrorKind, FileWriter, Files};
 pub use fluxmail_proto::{DsnNotify, DsnRequest, DsnReturn};
 pub use login::{BearerMechanism, ClientCertificate, Credential, Login};
 pub use mailauth::{DkimSigner, MailAuth, MailAuthError, NewDkimKey};
 pub use network::{Authority, Network, NetworkConfig};
 pub use oauth::{
-    AuthError, AuthErrorKind, Authorizer, DeviceCode, DevicePoll, Grant, MetadataUrls,
-    PendingDevice, PendingGrant, Refreshed, Token, TokenPurpose, is_https_endpoint, metadata_urls,
-    normalize_issuer, parse_metadata,
+    AuthError, AuthErrorKind, Authorizer, ClientRegistration, DeviceCode, DevicePoll, Grant,
+    MetadataUrls, PendingDevice, PendingGrant, Refreshed, Token, TokenPurpose, is_https_endpoint,
+    metadata_urls, normalize_issuer, parse_metadata,
 };
 pub use pop::{PopConnector, PopEntry, PopExpire, PopFeatures, PopSession};
 pub use remote::{
-    AppendMessage, Appended, BodyPart, Connector, Disposition, FlagState, FlagUpdate, IdleOutcome,
-    Interrupt, MailSession, MailboxStatus, Namespace, Namespaces, Notified, PartEncoding,
-    QresyncSelect, QresyncState, RemoteError, RemoteErrorKind, RemoteMailbox, RemoteMessage,
-    SelectedMailbox, SessionFeatures, Uid, cut,
+    AppendMessage, Appended, BodyPart, CatenatePart, Connector, Disposition, FlagState, FlagUpdate,
+    IdleOutcome, Interrupt, MailSession, MailboxHits, MailboxStatus, MessageUrl, Namespace,
+    Namespaces, Notified, PartEncoding, QresyncSelect, QresyncState, RemoteError, RemoteErrorKind,
+    RemoteMailbox, RemoteMessage, SelectedMailbox, SessionFeatures, Uid, UrlAccess, cut,
 };
 pub use retry_after::parse_retry_after;
 pub use secrets::{SecretSlot, Secrets, SecretsError};
@@ -91,14 +95,14 @@ pub use services::{CertificateFetcher, EngineOptions, ListVerifier, Services, Un
 pub use sieve::{SieveCapabilities, SieveConnector, SieveSession};
 pub use storage::{
     AutocryptPeer, BodyState, DirectoryFields, DirtyMessage, DkimSetup, HeldKey, Inserted,
-    InvitationAttendee, InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxUpdate,
-    MailboxesReplaced, MessageLocation, MessageRef, MessageText, NetworkOptions, NewKey,
-    NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxCopy, OutboxEntry, OutboxPhase, QueuedOp,
-    Relocated, Relocation, Schedule, Storage, StorageError, StoredMailbox, StoredNetwork,
-    StoredSmimeTrust, ThreadLinks, TokenCounts,
+    InvitationAttendee, InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess,
+    MailboxRecord, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText,
+    NetworkOptions, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxCopy,
+    OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Schedule, Storage, StorageError,
+    StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks, TokenCounts,
 };
 pub use store_remote::{
     BackfillPage, Delta, PubSub, RemoteFolder, RemoteItem, RemoteReceipt, SearchHits,
     ServerIdentity, ServerRule, StoreConnector, StoreFeatures, StoreSession, SubmissionStatus,
 };
-pub use submit::{Envelope, FutureRelease, Submission, SubmissionFeatures, Submitter};
+pub use submit::{Envelope, FutureRelease, StoredPart, Submission, SubmissionFeatures, Submitter};

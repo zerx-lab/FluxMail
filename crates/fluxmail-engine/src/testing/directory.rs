@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use fluxmail_proto::Directory;
 
 use super::engine::{
-    CertificateFetcher, DirectoryConnector, DirectoryQuery, DirectoryRecord, RemoteError,
-    RemoteErrorKind,
+    CertificateFetcher, DirectoryAuth, DirectoryConnector, DirectoryQuery, DirectoryRecord,
+    RemoteError, RemoteErrorKind,
 };
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -21,6 +21,10 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct Search {
     pub(crate) host: String,
     pub(crate) password: Option<String>,
+    /// The certificates (DER, concatenated) offered for `EXTERNAL`.
+    pub(crate) certificates: Option<Vec<u8>>,
+    /// The directory as the engine passed it, search settings included.
+    pub(crate) directory: Directory,
     /// `address:` or `text:` and what was looked for.
     pub(crate) query: String,
 }
@@ -60,13 +64,21 @@ impl DirectoryConnector for FakeDirectory {
     fn search(
         &self,
         directory: &Directory,
-        password: Option<&str>,
+        auth: DirectoryAuth<'_>,
         query: &DirectoryQuery<'_>,
     ) -> Result<Vec<DirectoryRecord>, RemoteError> {
         let mut data = locked(&self.0);
         data.searches.push(Search {
             host: directory.host.clone(),
-            password: password.map(str::to_owned),
+            password: match auth {
+                DirectoryAuth::Password(password) => Some(password.to_owned()),
+                DirectoryAuth::Anonymous | DirectoryAuth::Certificate(_) => None,
+            },
+            certificates: match auth {
+                DirectoryAuth::Certificate(certificate) => Some(certificate.certificates.to_vec()),
+                DirectoryAuth::Anonymous | DirectoryAuth::Password(_) => None,
+            },
+            directory: directory.clone(),
             query: match query {
                 DirectoryQuery::Address(address) => format!("address:{address}"),
                 DirectoryQuery::Text(text) => format!("text:{text}"),
@@ -78,7 +90,11 @@ impl DirectoryConnector for FakeDirectory {
                 "the directory is down",
             ));
         }
-        let records = data.records.get(&directory.host).cloned().unwrap_or_default();
+        let records = data
+            .records
+            .get(&directory.host)
+            .cloned()
+            .unwrap_or_default();
         Ok(records
             .into_iter()
             .filter(|record| match query {
@@ -107,17 +123,25 @@ pub(crate) struct FakeCertificates(Arc<Mutex<CertificateData>>);
 struct CertificateData {
     answers: HashMap<String, Vec<u8>>,
     requests: Vec<String>,
+    posted: Vec<(String, Vec<u8>)>,
 }
 
 impl FakeCertificates {
     /// Makes `url` answer `body`.
     pub(crate) fn serve(&self, url: &str, body: &[u8]) {
-        locked(&self.0).answers.insert(url.to_owned(), body.to_vec());
+        locked(&self.0)
+            .answers
+            .insert(url.to_owned(), body.to_vec());
     }
 
-    /// The requests the engine made, as `GET url` and `POST url`.
+    /// The requests the engine made, as `GET url` and `POST url type`.
     pub(crate) fn requests(&self) -> Vec<String> {
         locked(&self.0).requests.clone()
+    }
+
+    /// The URL and body of each POST the engine made, oldest first.
+    pub(crate) fn posted(&self) -> Vec<(String, Vec<u8>)> {
+        locked(&self.0).posted.clone()
     }
 }
 
@@ -130,9 +154,10 @@ impl CertificateFetcher for FakeCertificates {
         })
     }
 
-    fn post(&self, url: &str, content_type: &str, _body: &[u8]) -> Result<Vec<u8>, RemoteError> {
+    fn post(&self, url: &str, content_type: &str, body: &[u8]) -> Result<Vec<u8>, RemoteError> {
         let mut data = locked(&self.0);
         data.requests.push(format!("POST {url} {content_type}"));
+        data.posted.push((url.to_owned(), body.to_vec()));
         data.answers.get(url).cloned().ok_or_else(|| {
             RemoteError::new(RemoteErrorKind::Unreachable, format!("nothing at {url}"))
         })

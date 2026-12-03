@@ -5,7 +5,7 @@ use std::sync::{
 
 use fluxmail_proto::{
     Failure, MailboxColor, MailboxId, MailboxRights, MessageFlags, OperationId, OperationKind,
-    PartId, Search, SearchCriteria, SearchScope,
+    PartId, Search, SearchCriteria, SearchScope, ThreadNode,
 };
 
 use super::{
@@ -183,6 +183,7 @@ fn refused_parent_creation_takes_back_its_child_and_move() {
             account,
             parent: None,
             name: "Work".into(),
+            role: None,
         })
         .unwrap();
     wait_for(&events, is_failure(FailureKind::Unavailable));
@@ -192,6 +193,7 @@ fn refused_parent_creation_takes_back_its_child_and_move() {
             account,
             parent: Some(parent),
             name: "Child".into(),
+            role: None,
         })
         .unwrap();
     let child = mailbox(&engine, &["Work", "Child"]).id;
@@ -335,6 +337,7 @@ fn create_rename_subscribe_and_delete_preserve_child_identity_until_deletion() {
             account,
             parent: Some(work),
             name: "2025".into(),
+            role: None,
         })
         .unwrap();
     flush(&engine, &events, account);
@@ -456,6 +459,7 @@ fn remote_search_fetches_only_missing_hits_and_threads_older_headers() {
                 },
                 remote,
                 limit,
+                cursor: None,
             }))
             .unwrap();
         let Response::Search(hits) = response else {
@@ -531,7 +535,24 @@ fn remote_search_fetches_only_missing_hits_and_threads_older_headers() {
     assert_eq!((thread.count, thread.unread, thread.flagged), (2, 1, true));
     assert_eq!(
         engine.query(Query::Thread { id: thread.id }).unwrap(),
-        Response::Thread(hits.into_iter().rev().collect())
+        Response::Thread({
+            // The newer report names the older one in its `References`.
+            let mut hits = hits.into_iter().rev();
+            let (old, new) = (hits.next().unwrap(), hits.next().unwrap());
+            let parent = Some(old.id);
+            vec![
+                ThreadNode {
+                    message: old,
+                    parent: None,
+                    depth: 0,
+                },
+                ThreadNode {
+                    message: new,
+                    parent,
+                    depth: 1,
+                },
+            ]
+        })
     );
 }
 
@@ -663,6 +684,7 @@ fn large_body_keeps_text_then_fetches_and_caches_attachment_and_source() {
         },
         remote: false,
         limit: 10,
+        cursor: None,
     });
     assert_eq!(
         engine.query(query).unwrap(),
@@ -673,6 +695,7 @@ fn large_body_keeps_text_then_fetches_and_caches_attachment_and_source() {
             }],
             messages: inbox_messages(&engine, 10),
             remote: fluxmail_proto::RemoteSearch::NotRequested,
+            next: None,
         })
     );
     let attachment = Query::Attachment {
@@ -1312,6 +1335,7 @@ fn a_remote_search_chains_into_one_call_only_on_a_server_that_can() {
                 },
                 remote: true,
                 limit: 10,
+                cursor: None,
             }))
             .unwrap();
         let Response::Search(found) = response else {
@@ -1646,7 +1670,7 @@ fn a_conversation_is_completed_with_the_replies_the_server_holds_in_any_folder()
     };
     let mut subjects: Vec<&str> = members
         .iter()
-        .map(|member| member.subject.as_str())
+        .map(|member| member.message.subject.as_str())
         .collect();
     subjects.sort_unstable();
     assert_eq!(subjects, ["Answer", "Re: Root", "Root"]);
@@ -1789,4 +1813,212 @@ fn a_color_the_server_cannot_keep_is_taken_back() {
 
     assert_eq!(mailbox(&engine, &["Work"]).color, None);
     assert!(fx.storage.queued_ops(account).unwrap().is_empty());
+}
+
+fn search_remote(engine: &Engine, criteria: SearchCriteria) -> Vec<String> {
+    let response = engine
+        .query(Query::Search(Search {
+            scope: SearchScope::All,
+            criteria,
+            remote: true,
+            limit: 10,
+            cursor: None,
+        }))
+        .unwrap();
+    let Response::Search(found) = response else {
+        panic!("{response:?}");
+    };
+    found
+        .messages
+        .into_iter()
+        .map(|message| message.subject)
+        .collect()
+}
+
+fn invoices() -> SearchCriteria {
+    SearchCriteria {
+        subject: Some("invoice".into()),
+        ..SearchCriteria::default()
+    }
+}
+
+#[test]
+fn multisearch_asks_every_mailbox_with_one_command_and_selects_only_to_fetch() {
+    let fx = Fixture::new();
+    fx.server.offer(|features| features.multisearch = true);
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.add_mailbox("Archive", Some(MailboxRole::Archive));
+    fx.server.add_mailbox("Quiet", None);
+    fx.server.deliver("INBOX", "Invoice old", seen());
+    fx.server.deliver("INBOX", "Lunch", seen());
+    fx.server.deliver("Archive", "Invoice archived", seen());
+    fx.server.deliver("Archive", "Filler", seen());
+    fx.server.deliver("Quiet", "Nothing", seen());
+    let (engine, _events, _account) = synced(&fx, manual_sync(1));
+    fx.server.clear_calls();
+    let mut found = search_remote(&engine, invoices());
+    found.sort_unstable();
+    assert_eq!(found, ["Invoice archived", "Invoice old"]);
+    let calls = fx.server.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| matches!(call, Call::SearchMailboxes(_)))
+            .count(),
+        1
+    );
+    // The mailbox without a hit is never selected, and no mailbox is
+    // searched on its own.
+    assert!(!calls.contains(&Call::Select("Quiet".to_owned())));
+    assert!(!calls.iter().any(|call| matches!(
+        call,
+        Call::Search(_) | Call::SearchFetch { .. } | Call::SearchUids(_)
+    )));
+}
+
+#[test]
+fn ages_go_to_the_server_only_where_it_takes_them_and_are_dates_elsewhere() {
+    for within in [true, false] {
+        let fx = Fixture::new();
+        fx.server.offer(|features| features.within = within);
+        fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+        fx.server.deliver("INBOX", "Invoice", seen());
+        let (engine, _events, _account) = synced(&fx, manual_sync(1));
+        fx.server.clear_calls();
+        let criteria = SearchCriteria {
+            older_than: Some(3600),
+            ..invoices()
+        };
+        search_remote(&engine, criteria);
+        let sent: Vec<SearchCriteria> = fx
+            .server
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::Search(criteria) | Call::SearchFetch { criteria, .. } => Some(criteria),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent.len(), 1, "within = {within}");
+        assert_eq!(sent[0].older_than.is_some(), within);
+        assert_eq!(sent[0].before.is_some(), !within);
+    }
+}
+
+#[test]
+fn quota_reports_every_root_once_and_limits_are_set_on_the_server() {
+    use fluxmail_proto::{Quota, QuotaLimit, QuotaResource};
+
+    let fx = Fixture::new();
+    fx.server.offer(|features| features.quota = true);
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.add_mailbox("Archive", Some(MailboxRole::Archive));
+    let account_wide = Quota {
+        root: String::new(),
+        resource: QuotaResource::Storage,
+        used: 10 * 1024,
+        limit: Some(512 * 1024),
+    };
+    let archive = Quota {
+        root: "archive".to_owned(),
+        resource: QuotaResource::Messages,
+        used: 3,
+        limit: Some(100),
+    };
+    fx.server.set_quotas(vec![account_wide.clone()]);
+    fx.server
+        .set_mailbox_quotas("Archive", vec![archive.clone()]);
+    let (engine, _events, account) = synced(&fx, manual_sync(1));
+    let quotas = |engine: &Engine| {
+        let Response::Quota(quotas) = engine.query(Query::Quota { account }).unwrap() else {
+            panic!("not quotas");
+        };
+        quotas
+    };
+    assert_eq!(quotas(&engine), [account_wide, archive.clone()]);
+
+    fx.server.clear_calls();
+    engine
+        .execute(Command::SetQuota {
+            account,
+            root: "archive".to_owned(),
+            limits: vec![QuotaLimit {
+                resource: QuotaResource::Messages,
+                limit: 250,
+            }],
+        })
+        .unwrap();
+    assert_eq!(
+        fx.server.calls(),
+        [Call::SetQuota {
+            root: "archive".to_owned(),
+            limits: vec![QuotaLimit {
+                resource: QuotaResource::Messages,
+                limit: 250,
+            }],
+        }]
+    );
+    assert_eq!(quotas(&engine)[1].limit, Some(250));
+}
+
+#[test]
+fn reporting_phishing_files_the_message_as_junk_with_both_keywords() {
+    let fx = Fixture::new();
+    fx.server.offer(|features| features.uidplus = true);
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.add_mailbox("Junk", Some(MailboxRole::Junk));
+    fx.server.deliver("INBOX", "Verify your account", unseen());
+    let (engine, events, account) = synced(&fx, manual_sync(10));
+    let message = inbox_messages(&engine, 10).remove(0);
+    engine
+        .execute(Command::ReportPhishing {
+            messages: vec![message.id],
+        })
+        .unwrap();
+    flush(&engine, &events, account);
+    assert!(fx.server.uids_of("INBOX").is_empty());
+    let uid = fx.server.uids_of("Junk")[0];
+    let local = messages(&engine, mailbox(&engine, &["Junk"]).id).remove(0);
+    assert_eq!(local.id, message.id);
+    assert_eq!(local.keywords, ["$Junk", "$Phishing"]);
+    assert_eq!(local.junk_state(), fluxmail_proto::JunkState::Junk);
+    assert!(local.phishing());
+    assert_eq!(
+        fx.server.keywords_of("Junk", uid).unwrap(),
+        ["$Junk", "$Phishing"]
+    );
+    // Not junk takes the report back with the junk mark.
+    engine
+        .execute(Command::MarkJunk {
+            messages: vec![message.id],
+            junk: false,
+        })
+        .unwrap();
+    flush(&engine, &events, account);
+    let back = messages(&engine, mailbox(&engine, &["INBOX"]).id).remove(0);
+    assert_eq!(back.keywords, ["$NotJunk"]);
+    assert_eq!(back.junk_state(), fluxmail_proto::JunkState::NotJunk);
+    assert!(!back.phishing());
+}
+
+#[test]
+fn a_gmail_label_changed_here_is_written_back_to_the_server() {
+    let fx = Fixture::new();
+    fx.server.offer(|features| features.gmail = true);
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.deliver("INBOX", "Labelled", unseen());
+    let (engine, events, account) = synced(&fx, manual_sync(10));
+    let message = inbox_messages(&engine, 10).remove(0);
+    engine
+        .execute(Command::SetFlags {
+            messages: vec![message.id],
+            change: FlagChange {
+                add_keywords: vec!["Work".to_owned()],
+                ..FlagChange::default()
+            },
+        })
+        .unwrap();
+    flush(&engine, &events, account);
+    let uid = fx.server.uids_of("INBOX")[0];
+    assert_eq!(fx.server.keywords_of("INBOX", uid).unwrap(), ["Work"]);
 }

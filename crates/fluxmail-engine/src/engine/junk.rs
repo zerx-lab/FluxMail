@@ -13,15 +13,16 @@
 use std::collections::HashSet;
 
 use fluxmail_proto::MessageSummary;
-use fluxmail_proto::{AccountId, Event, JunkFilter, MailboxId, MailboxRole, MessageId};
+use fluxmail_proto::{AccountId, Event, JunkFilter, JunkState, MailboxId, MailboxRole, MessageId};
 
 use super::Engine;
-use super::moves::{JUNK, NOT_JUNK, junk_change, move_with};
+use super::authentication::receiving_hosts;
+use super::moves::{junk_change, move_with};
 use super::place::{place, role_mailbox};
 use crate::junk::{self, REQUIRED, THRESHOLD};
 use crate::parse;
 use crate::shared::{Locked, Shared};
-use crate::{Error, Storage};
+use crate::{Error, MailAuth, Storage};
 
 impl Engine {
     /// The account's junk filter: its switch and how much it has learned.
@@ -62,10 +63,22 @@ fn state(storage: &dyn Storage, account: AccountId) -> Result<JunkFilter, Error>
 
 /// The tokens of a stored message: its subject and sender, and its body when
 /// that was downloaded (the whole message, else the start of its text).
-fn tokens_of(storage: &dyn Storage, summary: &MessageSummary) -> Result<Vec<String>, Error> {
-    let body = storage
-        .message_body(summary.id)?
-        .map(|raw| parse::body(summary.id, &raw));
+/// With the body come what the servers said about the message: their spam
+/// verdicts and the results of the account's own receiving server.
+fn tokens_of(
+    mail_auth: &dyn MailAuth,
+    storage: &dyn Storage,
+    summary: &MessageSummary,
+) -> Result<Vec<String>, Error> {
+    let raw = storage.message_body(summary.id)?;
+    let body = raw.as_deref().map(|raw| parse::body(summary.id, raw));
+    let signals = match (&raw, storage.account(summary.account)?) {
+        (Some(raw), Some(account)) => {
+            let reported = mail_auth.reported_authentication(raw, &receiving_hosts(&account));
+            parse::spam_signals(raw, &reported)
+        }
+        _ => Vec::new(),
+    };
     let text = body
         .as_ref()
         .and_then(|body| body.text.as_deref())
@@ -76,6 +89,7 @@ fn tokens_of(storage: &dyn Storage, summary: &MessageSummary) -> Result<Vec<Stri
         summary.from.as_ref(),
         text,
         html,
+        &signals,
     ))
 }
 
@@ -88,7 +102,7 @@ pub(super) fn learn(
     junk: bool,
 ) -> Result<(), Error> {
     for summary in storage.summaries(messages)? {
-        let tokens = tokens_of(&**storage, &summary)?;
+        let tokens = tokens_of(storage.mail_auth(), &**storage, &summary)?;
         storage.train_junk(account, summary.id, junk, &tokens)?;
     }
     let state = state(&**storage, account)?;
@@ -152,13 +166,11 @@ fn judge(
     let mut found = Vec::new();
     for summary in storage.summaries(arrivals)? {
         // A message the server already judged, either way, is not ours to.
-        let judged = summary.keywords.iter().any(|keyword| {
-            keyword.eq_ignore_ascii_case(JUNK) || keyword.eq_ignore_ascii_case(NOT_JUNK)
-        });
+        let judged = summary.junk_state() != JunkState::Unjudged;
         if judged || !inboxes.contains(&summary.mailbox) {
             continue;
         }
-        let tokens = tokens_of(&**storage, &summary)?;
+        let tokens = tokens_of(&*shared.mail_auth, &**storage, &summary)?;
         let model = storage.junk_filter(account, &tokens)?;
         if junk::score(&model).is_some_and(|score| score >= THRESHOLD) {
             found.push(summary.id);

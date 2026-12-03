@@ -92,7 +92,8 @@ impl Engine {
             let row = storage
                 .account(account)?
                 .ok_or(Error::AccountNotFound(account))?;
-            let keys = storage.keys_for_address(row.address.as_str(), Some(CryptoScheme::OpenPgp))?;
+            let keys =
+                storage.keys_for_address(row.address.as_str(), Some(CryptoScheme::OpenPgp))?;
             let prefer_encrypt = storage.autocrypt_prefer_encrypt(account)?;
             drop(storage);
             let key = own_key(&keys, account, now).ok_or_else(|| {
@@ -107,10 +108,10 @@ impl Engine {
                 prefer_encrypt,
             )
         };
-        let message = self
-            .shared
-            .crypto
-            .autocrypt_setup_seal(&secret, prefer_encrypt, setup_code)?;
+        let message =
+            self.shared
+                .crypto
+                .autocrypt_setup_seal(&secret, prefer_encrypt, setup_code)?;
         self.send_with_engine_header(
             setup_draft(account, &address, &message),
             DraftHeader {
@@ -153,7 +154,9 @@ impl Engine {
             .autocrypt_setup_open(armored, setup_code)?;
         let keys = self.shared.crypto.import(setup.secret.as_bytes(), None)?;
         if keys.is_empty() || keys.iter().any(|key| key.secret.is_none()) {
-            return Err(CryptoError::Malformed("the Setup Message holds no secret key".into()).into());
+            return Err(
+                CryptoError::Malformed("the Setup Message holds no secret key".into()).into(),
+            );
         }
         self.keep_keys(keys, Some(account), KeyOrigin::Imported)?;
         self.shared
@@ -178,10 +181,9 @@ fn recommend(
     own_mutual: bool,
     now: i64,
 ) -> Result<EncryptionRecommendation, Error> {
-    let chosen = storage
-        .keys_for_address(address, None)?
-        .iter()
-        .any(|key| key.info.origin != KeyOrigin::Autocrypt && !key.info.pending && active(&key.info, now));
+    let chosen = storage.keys_for_address(address, None)?.iter().any(|key| {
+        key.info.origin != KeyOrigin::Autocrypt && !key.info.pending && active(&key.info, now)
+    });
     let usable = |id: Option<KeyId>| -> Result<bool, Error> {
         Ok(match id {
             Some(id) => storage
@@ -194,7 +196,8 @@ fn recommend(
     if let Some(peer) = &peer
         && usable(peer.key)?
     {
-        let current = peer.last_seen.saturating_sub(peer.autocrypt_timestamp) <= AUTOCRYPT_FRESHNESS;
+        let current =
+            peer.last_seen.saturating_sub(peer.autocrypt_timestamp) <= AUTOCRYPT_FRESHNESS;
         return Ok(if current {
             if own_mutual && peer.prefer_encrypt {
                 EncryptionRecommendation::Encrypt
@@ -219,11 +222,8 @@ fn recommend(
 }
 
 /// The recommendation for a message to every one of `states` (section 3.3).
-fn combine(
-    states: &[EncryptionRecommendation],
-    encrypted_reply: bool,
-) -> EncryptionRecommendation {
-    use EncryptionRecommendation::{Available, Discourage, Disable, Encrypt};
+fn combine(states: &[EncryptionRecommendation], encrypted_reply: bool) -> EncryptionRecommendation {
+    use EncryptionRecommendation::{Available, Disable, Discourage, Encrypt};
     if states.is_empty() || states.contains(&Disable) {
         Disable
     } else if states.contains(&Discourage) {
@@ -379,6 +379,7 @@ fn setup_draft(account: AccountId, address: &str, message: &str) -> Draft {
         reply_of: None,
         forward_of: None,
         invitation: None,
+        deliver_by: None,
         request_receipt: false,
         protection: None,
         dsn: None,

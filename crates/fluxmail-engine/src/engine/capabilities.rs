@@ -54,6 +54,16 @@ impl Cache {
         }
     }
 
+    /// What the account's store server offered the last time the engine saw
+    /// it, however long ago: a server keeps what it offers until its
+    /// settings change, and a sighting is forgotten then.
+    pub(crate) fn store_features(&self, account: AccountId) -> Option<StoreFeatures> {
+        match self.get(account) {
+            Some((Seen::Store(features), _)) => Some(features),
+            _ => None,
+        }
+    }
+
     /// Forgets what was seen: the account's servers changed or it is gone.
     pub(crate) fn forget(&self, account: AccountId) {
         self.entries().remove(&account);
@@ -118,6 +128,8 @@ fn from_smtp(features: &SubmissionFeatures, at: impl Into<Option<i64>>) -> Submi
         priority: features.priority,
         utf8: features.eight_bit_mime && features.smtp_utf8,
         max_recipients: features.max_recipients,
+        deliver_by: features.deliver_by,
+        enhanced_status_codes: features.enhanced_status_codes,
         observed_at: at.into(),
     }
 }
@@ -154,6 +166,8 @@ fn from_store(
         priority: false,
         utf8: true,
         max_recipients: None,
+        deliver_by: None,
+        enhanced_status_codes: false,
         observed_at,
     }
 }
@@ -202,6 +216,8 @@ mod tests {
                 max_interval: 86_400,
                 max_until: 1_800_000_000,
             }),
+            deliver_by: Some(60),
+            enhanced_status_codes: true,
             ..SubmissionFeatures::default()
         };
         let answer = capabilities(&pop3(), Some((Seen::Smtp(features), 1_700_000_000)));
@@ -215,6 +231,8 @@ mod tests {
                     max_interval: 86_400,
                     max_until: 1_800_000_000,
                 }),
+                deliver_by: Some(60),
+                enhanced_status_codes: true,
                 priority: true,
                 utf8: true,
                 max_recipients: Some(100),

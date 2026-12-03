@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use fluxmail_proto::{AccountId, Event, Failure, FailureKind, MailboxId, SyncState};
 
 use crate::driver::{self, Driver, Job, Reply, Request, Scope, Serve};
-use crate::engine::{authorize, contacts, outgoing, rules};
+use crate::engine::{authorize, contacts, outgoing, reminders, rules};
 use crate::idle;
 use crate::shared::{Control, Ctx, Shared, Signals};
 use crate::{AuthError, AuthErrorKind, Error, OutboxPhase, RemoteErrorKind, retry};
@@ -248,6 +248,7 @@ impl Worker<'_> {
             return;
         }
         self.run_local_rules();
+        self.end_answered_reminders();
         if full {
             let drain_started = self.shared.clock.now();
             let pending = &mut self.pending;
@@ -349,7 +350,19 @@ impl Worker<'_> {
         }
     }
 
-    /// Syncs the account's address books when it has a CardDAV server. The
+    /// Ends the reply reminders of the account that its mail now answers.
+    fn end_answered_reminders(&self) {
+        match reminders::cancel_answered(&self.ctx) {
+            Ok(()) | Err(Error::SyncStopped) => {}
+            Err(error) => log::warn!(
+                "account {}: cannot end its answered reminders: {error}",
+                self.ctx.account
+            ),
+        }
+    }
+
+    /// Syncs the account's address books when it has a server for them: a
+    /// CardDAV server, or a mail server that keeps contacts. The
     /// mail does not depend on them: a failure is logged and nothing else.
     fn sync_contacts(&mut self) {
         if self.signals.is_stopped() {

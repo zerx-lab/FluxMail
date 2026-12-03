@@ -1,11 +1,12 @@
 //! Key storage and MIME protection for OpenPGP, Autocrypt and S/MIME.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use fluxmail_proto::{
-    AccountId, AutocryptPreference, Bytes, CryptoScheme, DiscoveredKey, EmailAddress,
-    Event, KeyGeneration, KeyId, KeyImport, KeyInfo, KeyOrigin,
-    MessageBody, MessageId, PartId, ProtectedHeaders, Protection, SecretKeyExport, SecretKeyFormat,
+    AccountId, AutocryptPreference, Bytes, CryptoScheme, DiscoveredKey, EmailAddress, Event,
+    KeyGeneration, KeyId, KeyImport, KeyInfo, KeyOrigin, KeyRevocationReason, MessageBody,
+    MessageId, PartId, ProtectedHeaders, Protection, SecretKeyExport, SecretKeyFormat,
     SignatureStatus,
 };
 
@@ -15,11 +16,13 @@ use crate::parse;
 use crate::shared::{Locked, Shared};
 use crate::{
     AutocryptPeer, CertificateTrust, CryptoError, Error, Fetch, Generate, HeldKey, KeyLookup,
-    KeyMaterial, KeyQuery, NewKey, Protect, Revocation, SecretSlot, Storage, StoredKey,
-    Unprotected,
+    KeyMaterial, KeyQuery, NewKey, Protect, ProtectFile, Revocation, Revoke, SecretSlot, Storage,
+    StoredKey, Unprotected,
 };
 
 mod autocrypt;
+mod publish;
+mod wks;
 
 pub(super) const PROTECTED_PART: &str = "secure:";
 
@@ -139,7 +142,7 @@ impl Engine {
         address: &EmailAddress,
         fingerprint: &str,
     ) -> Result<(), Error> {
-        discovery::import(self, address, fingerprint)
+        discovery::import(&self.shared, address, fingerprint)
     }
 
     pub(super) fn export_key(&self, id: KeyId) -> Result<String, Error> {
@@ -199,6 +202,7 @@ impl Engine {
             address: address.as_str(),
             algorithm: options.algorithm,
             expires_in_days: options.expires_in_days,
+            version: options.version,
         })?;
         let (mut new, secret) = new_key(material, Some(account), KeyOrigin::Generated);
         new.pending = options.scheme == CryptoScheme::Smime;
@@ -322,6 +326,153 @@ impl Engine {
         Ok(())
     }
 
+    /// Revokes an OpenPGP key of the person's own: the revocation is made
+    /// with its unlocked secret part and kept in the public and the stored
+    /// secret key.
+    pub(super) fn revoke_key(
+        &self,
+        id: KeyId,
+        reason: KeyRevocationReason,
+        description: &str,
+    ) -> Result<(), Error> {
+        let _serial = self
+            .shared
+            .key_changes
+            .lock()
+            .map_err(|_| Error::Poisoned)?;
+        let key = self.own_openpgp_key(id)?;
+        if key.info.revoked {
+            return Err(CryptoError::Unusable("the key is already revoked".into()).into());
+        }
+        let secret = require_secret(&self.shared, &key.info)?;
+        let revised = self.shared.crypto.revoke(
+            &key.public,
+            &secret,
+            &Revoke {
+                reason,
+                description,
+            },
+        )?;
+        keep_revised(&self.shared, &key, revised)
+    }
+
+    /// Dates an OpenPGP key of the person's own to expire `expires_in_days`
+    /// from now, or never: its self-signatures are made again with its
+    /// unlocked secret part.
+    pub(super) fn set_key_expiry(
+        &self,
+        id: KeyId,
+        expires_in_days: Option<u32>,
+    ) -> Result<(), Error> {
+        let _serial = self
+            .shared
+            .key_changes
+            .lock()
+            .map_err(|_| Error::Poisoned)?;
+        let key = self.own_openpgp_key(id)?;
+        if key.info.revoked {
+            return Err(CryptoError::Unusable(
+                "the key is revoked: its expiry cannot be changed".into(),
+            )
+            .into());
+        }
+        let secret = require_secret(&self.shared, &key.info)?;
+        let revised = self
+            .shared
+            .crypto
+            .set_expiry(&key.public, &secret, expires_in_days)?;
+        keep_revised(&self.shared, &key, revised)
+    }
+
+    /// Protects the secret part of a key of the person's own with `new`, or
+    /// with `None` takes the protection off; `current` opens a key that is
+    /// protected now. The key is locked afterwards.
+    pub(super) fn change_key_passphrase(
+        &self,
+        id: KeyId,
+        current: Option<&str>,
+        new: Option<&str>,
+    ) -> Result<(), Error> {
+        if new.is_some_and(str::is_empty) {
+            return Err(CryptoError::Malformed("the passphrase is empty".into()).into());
+        }
+        let key = self.shared.lock()?.key(id)?.ok_or(Error::KeyNotFound(id))?;
+        if !key.info.secret {
+            return Err(CryptoError::Unusable("the key has no secret part".into()).into());
+        }
+        if !key.info.protected && new.is_none() {
+            return Ok(());
+        }
+        let slot = SecretSlot::PrivateKey(id);
+        let stored = self
+            .shared
+            .secrets
+            .get(slot)?
+            .ok_or_else(|| CryptoError::Unusable("the key has no secret part".into()))?;
+        // Deriving keys from passphrases takes a while: nothing is held
+        // meanwhile.
+        let scheme = key.info.scheme;
+        let plain = if key.info.protected {
+            let current = current.ok_or(CryptoError::PassphraseRequired)?;
+            self.shared.crypto.unseal(scheme, &stored, current)?
+        } else {
+            stored.clone()
+        };
+        let next = match new {
+            Some(passphrase) => self.shared.crypto.seal(scheme, &plain, passphrase)?,
+            None => plain,
+        };
+        let _serial = self
+            .shared
+            .key_changes
+            .lock()
+            .map_err(|_| Error::Poisoned)?;
+        let held = self.shared.lock()?.key(id)?.ok_or(Error::KeyNotFound(id))?;
+        if self.shared.secrets.get(slot)?.as_deref() != Some(stored.as_str()) {
+            return Err(CryptoError::Unusable(
+                "the key changed while its passphrase was being changed: try again".into(),
+            )
+            .into());
+        }
+        let mut changed = held_as_new(&held);
+        changed.protected = new.is_some();
+        replace_with_secret(&self.shared, id, changed, &next, Some(stored))?;
+        self.shared
+            .unlocked
+            .lock()
+            .map_err(|_| Error::Poisoned)?
+            .remove(&id);
+        announce_keys(&self.shared.lock()?)
+    }
+
+    /// The armored revocation certificate of a revoked OpenPGP key.
+    pub(super) fn revocation_certificate(&self, id: KeyId) -> Result<String, Error> {
+        let key = self.shared.lock()?.key(id)?.ok_or(Error::KeyNotFound(id))?;
+        if key.info.scheme != CryptoScheme::OpenPgp {
+            return Err(CryptoError::Unsupported(
+                "a revocation certificate for an S/MIME key".into(),
+            )
+            .into());
+        }
+        if !key.info.revoked {
+            return Err(CryptoError::Unusable("the key is not revoked".into()).into());
+        }
+        Ok(self.shared.crypto.revocation_certificate(&key.public)?)
+    }
+
+    /// The key with `id`, which must be an OpenPGP key whose secret part the
+    /// person holds.
+    fn own_openpgp_key(&self, id: KeyId) -> Result<HeldKey, Error> {
+        let key = self.shared.lock()?.key(id)?.ok_or(Error::KeyNotFound(id))?;
+        if key.info.scheme != CryptoScheme::OpenPgp || !key.info.secret {
+            return Err(CryptoError::Unusable(
+                "only an OpenPGP key of your own can be changed this way".into(),
+            )
+            .into());
+        }
+        Ok(key)
+    }
+
     pub(super) fn remove_key(&self, id: KeyId) -> Result<(), Error> {
         let _serial = self
             .shared
@@ -359,24 +510,128 @@ impl Engine {
         account: Option<AccountId>,
         origin: KeyOrigin,
     ) -> Result<(), Error> {
-        let shared = &self.shared;
-        let _serial = shared.key_changes.lock().map_err(|_| Error::Poisoned)?;
-        if let Some(account) = account
-            && keys.iter().any(|key| key.secret.is_some())
-            && shared.lock()?.account(account)?.is_none()
-        {
-            return Err(Error::AccountNotFound(account));
+        keep_all(&self.shared, keys, account, origin)
+    }
+}
+
+/// Keeps each of `keys`, with `origin`, and tells subscribers. Keys kept
+/// before one fails stay kept.
+fn keep_all(
+    shared: &Shared,
+    keys: Vec<KeyMaterial>,
+    account: Option<AccountId>,
+    origin: KeyOrigin,
+) -> Result<(), Error> {
+    let _serial = shared.key_changes.lock().map_err(|_| Error::Poisoned)?;
+    if let Some(account) = account
+        && keys.iter().any(|key| key.secret.is_some())
+        && shared.lock()?.account(account)?.is_none()
+    {
+        return Err(Error::AccountNotFound(account));
+    }
+    let mut changed = false;
+    let result = keys.into_iter().try_for_each(|key| {
+        keep_key(shared, key, account, origin)?;
+        changed = true;
+        Ok(())
+    });
+    if changed {
+        announce_keys(&shared.lock()?)?;
+    }
+    result
+}
+
+/// The key `held` as it is now that its self-signatures changed (`revised`):
+/// stored under the same id with the same account, origin, verdict and
+/// protection, and the signatures carried over into the secret store, where
+/// a protected key stays protected. A key that is unlocked stays so, with the
+/// revised secret part.
+fn keep_revised(shared: &Shared, held: &HeldKey, revised: KeyMaterial) -> Result<(), Error> {
+    let Some(unprotected) = revised.secret.clone() else {
+        return Err(CryptoError::Failed("the revised key has no secret part".into()).into());
+    };
+    let slot = SecretSlot::PrivateKey(held.info.id);
+    let before = shared.secrets.get(slot)?;
+    let stored = if held.info.protected {
+        let sealed = before
+            .as_deref()
+            .ok_or_else(|| CryptoError::Unusable("the key has no secret part".into()))?;
+        shared.crypto.update_secret(sealed, &revised.public)?
+    } else {
+        unprotected.clone()
+    };
+    let (mut new, _) = new_key(revised, held.info.account, held.info.origin);
+    new.protected = held.info.protected;
+    replace_with_secret(shared, held.info.id, new, &stored, before)?;
+    if held.info.protected {
+        shared
+            .unlocked
+            .lock()
+            .map_err(|_| Error::Poisoned)?
+            .insert(held.info.id, unprotected);
+    }
+    announce_keys(&shared.lock()?)
+}
+
+/// What to store to keep `held` as it is.
+fn held_as_new(held: &HeldKey) -> NewKey {
+    let KeyInfo {
+        scheme,
+        fingerprint,
+        addresses,
+        names,
+        secret,
+        account,
+        created,
+        expires,
+        origin,
+        protected,
+        pending,
+        revoked,
+        ..
+    } = held.info.clone();
+    NewKey {
+        scheme,
+        fingerprint,
+        addresses,
+        names,
+        secret,
+        account,
+        created,
+        expires,
+        origin,
+        protected,
+        pending,
+        revoked,
+        public: held.public.clone(),
+    }
+}
+
+/// Stores `new` in place of the key `id` and `stored` as its secret part;
+/// when the key cannot be stored the secret part is put back as it was
+/// (`before`).
+fn replace_with_secret(
+    shared: &Shared,
+    id: KeyId,
+    new: NewKey,
+    stored: &str,
+    before: Option<String>,
+) -> Result<(), Error> {
+    let slot = SecretSlot::PrivateKey(id);
+    shared.secrets.set(slot, stored)?;
+    let replaced = match shared.lock() {
+        Ok(mut storage) => storage.replace_key(id, new).map_err(Error::from),
+        Err(error) => Err(error),
+    };
+    match replaced {
+        Ok(Some(_)) => Ok(()),
+        failed => {
+            match before {
+                Some(before) => restore_secret(shared, slot, &before),
+                None => forget_secret(shared, slot),
+            }
+            Err(failed.err().unwrap_or(Error::KeyNotFound(id)))
         }
-        let mut changed = false;
-        let result = keys.into_iter().try_for_each(|key| {
-            keep_key(shared, key, account, origin)?;
-            changed = true;
-            Ok(())
-        });
-        if changed {
-            announce_keys(&shared.lock()?)?;
-        }
-        result
     }
 }
 
@@ -523,6 +778,7 @@ fn new_key(
         names,
         created,
         expires,
+        revoked,
         public,
         secret,
     } = material;
@@ -539,6 +795,7 @@ fn new_key(
             origin,
             protected: false,
             pending: false,
+            revoked,
             public,
         },
         secret,
@@ -661,6 +918,14 @@ fn protect(
     if option.encrypt && (!option.sign || encrypt_to.is_empty()) {
         encrypt_to.push(&sender.public);
     }
+    // The text is all that inline OpenPGP protects; an invitation has no
+    // place in it.
+    if option.inline && outgoing.calendar.is_some() {
+        return Err(CryptoError::Unsupported(
+            "an invitation cannot be protected as inline OpenPGP: use PGP/MIME".into(),
+        )
+        .into());
+    }
     // A text signature covers the text as written: wrapping would change it.
     let text = if option.inline {
         compose::TextFormat::Verbatim
@@ -687,10 +952,78 @@ fn protect(
         encrypt_to: &encrypt_to,
         inline: option.inline,
     })?;
+    let entity = if option.inline && !outgoing.files.is_empty() {
+        inline_files(
+            shared,
+            outgoing,
+            option,
+            sign.as_ref(),
+            &encrypt_to,
+            &entity,
+        )?
+    } else {
+        entity
+    };
     Ok(compose::Protected {
         entity,
         hides_subject: option.encrypt && !option.inline,
     })
+}
+
+/// The files of an inline OpenPGP message, each protected on its own, as
+/// the parts that follow the protected text: an encrypted message carries
+/// each as `<name>.pgp`, an only signed one as it is, with the detached
+/// signature `<name>.sig` after it.
+fn inline_files(
+    shared: &Shared,
+    outgoing: &Outgoing<'_>,
+    option: Protection,
+    sign: Option<&StoredKey>,
+    encrypt_to: &[&[u8]],
+    body: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let protected = outgoing
+        .files
+        .iter()
+        .map(|file| {
+            shared.crypto.protect_file(&ProtectFile {
+                scheme: option.scheme,
+                data: file.data,
+                sign,
+                encrypt_to,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut parts = Vec::with_capacity(protected.len().saturating_mul(2));
+    for (file, bytes) in outgoing.files.iter().zip(&protected) {
+        let name = if file.name.trim().is_empty() {
+            "attachment"
+        } else {
+            file.name.as_str()
+        };
+        if option.encrypt {
+            parts.push(compose::File {
+                name: format!("{name}.pgp"),
+                mime_type: "application/octet-stream".to_owned(),
+                content_id: None,
+                data: bytes,
+            });
+        } else {
+            parts.push(compose::File {
+                name: file.name.clone(),
+                mime_type: file.mime_type.clone(),
+                content_id: None,
+                data: file.data,
+            });
+            parts.push(compose::File {
+                name: format!("{name}.sig"),
+                mime_type: "application/pgp-signature".to_owned(),
+                content_id: None,
+                data: bytes,
+            });
+        }
+    }
+    Ok(compose::inline_message(body, &parts))
 }
 
 /// Mail is not encrypted to a certificate its issuer revoked. A certificate
@@ -709,10 +1042,9 @@ fn refuse_revoked(
         match shared.crypto.certificate_revocation(public, &lookup)? {
             Revocation::Good => {}
             Revocation::Revoked(why) => {
-                return Err(CryptoError::Unusable(format!(
-                    "the certificate for {address} {why}"
-                ))
-                .into());
+                return Err(
+                    CryptoError::Unusable(format!("the certificate for {address} {why}")).into(),
+                );
             }
             Revocation::Unknown(why) => {
                 log::info!("cannot tell whether the certificate for {address} is revoked: {why}");
@@ -762,7 +1094,13 @@ fn expired_key(address: &str) -> CryptoError {
 }
 
 fn active(key: &KeyInfo, now: i64) -> bool {
-    key.created <= now && key.expires.is_none_or(|expires| expires > now)
+    !key.revoked && key.created <= now && key.expires.is_none_or(|expires| expires > now)
+}
+
+fn revoked_key(address: &str) -> CryptoError {
+    CryptoError::Unusable(format!(
+        "the key held for {address} was revoked, so mail cannot be encrypted to it"
+    ))
 }
 
 fn own_key(keys: &[HeldKey], account: AccountId, now: i64) -> Option<&HeldKey> {
@@ -789,6 +1127,7 @@ fn recipient_key(
         .filter(|key| key.info.origin != KeyOrigin::Autocrypt && !key.info.pending)
         .collect();
     let expired = held.iter().any(|key| has_expired(&key.info, now));
+    let revoked = held.iter().any(|key| key.info.revoked);
     let imported = held
         .into_iter()
         .filter(|key| active(&key.info, now))
@@ -801,6 +1140,7 @@ fn recipient_key(
         });
     if imported.is_some() || scheme != CryptoScheme::OpenPgp {
         return match imported {
+            None if revoked => Err(revoked_key(address).into()),
             None if expired => Err(expired_key(address).into()),
             imported => Ok(imported),
         };
@@ -812,14 +1152,18 @@ fn recipient_key(
     // discourages a stale one, and the person may still choose it. A key
     // only a third party's gossip gave comes second.
     let mut expired = false;
+    let mut revoked = false;
     for id in [peer.key, peer.gossip_key].into_iter().flatten() {
         match storage.key(id)? {
             Some(key) if active(&key.info, now) => return Ok(Some(key)),
+            Some(key) if key.info.revoked => revoked = true,
             Some(key) if has_expired(&key.info, now) => expired = true,
             _ => {}
         }
     }
-    if expired {
+    if revoked {
+        Err(revoked_key(address).into())
+    } else if expired {
         Err(expired_key(address).into())
     } else {
         Ok(None)
@@ -846,7 +1190,7 @@ pub(crate) fn received_headers(
 }
 
 pub(super) fn received_body(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     account: AccountId,
     raw: &[u8],
     mut body: MessageBody,
@@ -862,12 +1206,33 @@ pub(super) fn received_body(
             headers.autocrypt.as_deref(),
         )?;
     }
-    if !headers.protected && !parse::inline_openpgp(body.text.as_deref()) {
+    if !headers.protected && !parse::inline_openpgp(&body) {
         return Ok(body);
+    }
+    // A provider's confirmation request is signed with a key the engine
+    // may not hold yet: look for it before the signature is judged.
+    let waiting = match sender {
+        Some(sender) => wks::awaiting(shared, account, sender),
+        None => Ok(Vec::new()),
+    }
+    .unwrap_or_else(|error| {
+        log::warn!("cannot look for key publications that await a confirmation: {error}");
+        Vec::new()
+    });
+    if let Some(first) = waiting.first()
+        && let Err(error) = wks::provider_key(shared, account, &first.submission)
+    {
+        log::info!("no key of the provider of a key publication: {error}");
     }
     let Some(opened) = open(shared, account, raw, sender)? else {
         return Ok(body);
     };
+    if let (Some(entity), Some(sender)) = (&opened.entity, sender)
+        && !waiting.is_empty()
+        && let Err(error) = wks::answer(shared, account, sender, &waiting, entity, &opened.security)
+    {
+        log::warn!("cannot answer a key publication's confirmation request: {error}");
+    }
     if let Some(key) = opened.learned {
         let _serial = shared.key_changes.lock().map_err(|_| Error::Poisoned)?;
         let mut storage = shared.lock()?;

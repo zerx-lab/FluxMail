@@ -8,9 +8,10 @@ use std::collections::BTreeSet;
 use fluxmail_proto::{AccountId, Event, MailboxId, Rule, RuleAction, RuleHost, RuleSet, Vacation};
 
 use super::Engine;
-use crate::{Error, LocalRules, Storage, ops};
+use crate::{Error, LocalRules, RemoteError, RemoteErrorKind, Storage, ops};
 
 pub(crate) mod arrival;
+mod matching;
 
 impl Engine {
     pub(super) fn local_rule_set(&self, account: AccountId) -> Result<RuleSet, Error> {
@@ -23,7 +24,9 @@ impl Engine {
     }
 
     /// Keeps `rules` for the account, refusing the lot when one files mail in
-    /// a mailbox the account does not have.
+    /// a mailbox the account does not have, asks for what only a server can
+    /// do (see [`check_rule`]) or holds a regular expression that does not
+    /// compile.
     pub(super) fn set_local_rules(
         &self,
         account: AccountId,
@@ -32,7 +35,7 @@ impl Engine {
         let mut storage = self.shared.lock()?;
         let folders = filing_folders(&*storage, account)?;
         for rule in &rules {
-            check_folders(rule, &folders)?;
+            check_rule(rule, &folders)?;
         }
         let mut kept = storage.local_rules(account)?;
         kept.rules = rules;
@@ -51,9 +54,20 @@ impl Engine {
         account: AccountId,
         vacation: Vacation,
     ) -> Result<(), Error> {
-        if vacation.days == Some(0) {
+        if vacation.days == Some(0) || vacation.seconds == Some(0) {
             return Err(Error::InvalidRule(
-                "an automatic reply waits at least one day before it answers a sender again"
+                "an automatic reply waits at least one day or second before it answers a sender again"
+                    .to_owned(),
+            ));
+        }
+        if vacation.days.is_some() && vacation.seconds.is_some() {
+            return Err(Error::InvalidRule(
+                "an automatic reply waits a number of days or of seconds, not both".to_owned(),
+            ));
+        }
+        if vacation.fcc.is_some() {
+            return Err(unsupported(
+                "the engine files the automatic reply it sends with the account's sent mail, not in a folder of its own choice: a Sieve server can"
                     .to_owned(),
             ));
         }
@@ -113,20 +127,45 @@ fn filing_folders(storage: &dyn Storage, account: AccountId) -> Result<BTreeSet<
         .collect())
 }
 
-fn check_folders(rule: &Rule, folders: &BTreeSet<MailboxId>) -> Result<(), Error> {
+/// Refuses a rule the engine cannot run: one that files mail where the
+/// account has no mailbox, asks for what only a server can do (refusing a
+/// message the server accepted already, changing the header of one the server
+/// keeps) or holds a regular expression that does not compile.
+fn check_rule(rule: &Rule, folders: &BTreeSet<MailboxId>) -> Result<(), Error> {
+    let who = || {
+        if rule.name.is_empty() {
+            "a rule".to_owned()
+        } else {
+            format!("rule {:?}", rule.name)
+        }
+    };
     for action in &rule.actions {
-        if let RuleAction::MoveTo(id) | RuleAction::CopyTo(id) = action
-            && !folders.contains(id)
-        {
-            let who = if rule.name.is_empty() {
-                "a rule".to_owned()
-            } else {
-                format!("rule {:?}", rule.name)
-            };
-            return Err(Error::InvalidRule(format!(
-                "{who} files mail in mailbox {id}, which the account does not have or cannot file mail in"
-            )));
+        match action {
+            RuleAction::MoveTo(id) | RuleAction::CopyTo(id) if !folders.contains(id) => {
+                return Err(Error::InvalidRule(format!(
+                    "{} files mail in mailbox {id}, which the account does not have or cannot file mail in",
+                    who()
+                )));
+            }
+            RuleAction::Reject(_) | RuleAction::Ereject(_) => {
+                return Err(unsupported(format!(
+                    "{} refuses mail, which the engine cannot do: the server accepted the message before the engine saw it. A Sieve server can",
+                    who()
+                )));
+            }
+            RuleAction::AddHeader { .. } | RuleAction::DeleteHeader { .. } => {
+                return Err(unsupported(format!(
+                    "{} changes a header field, which the engine cannot do: the server keeps the message as it is. A Sieve server can",
+                    who()
+                )));
+            }
+            _ => {}
         }
     }
-    Ok(())
+    matching::check(rule)
+        .map_err(|message| Error::InvalidRule(format!("{} holds {message}", who())))
+}
+
+fn unsupported(message: String) -> Error {
+    RemoteError::new(RemoteErrorKind::Unsupported, message).into()
 }

@@ -47,6 +47,23 @@ pub(crate) fn iso8601_utc(seconds: i64) -> Option<String> {
     ))
 }
 
+/// `seconds` as the clock of a place `offset_minutes` east of UTC shows it,
+/// `YYYY-MM-DD hh:mm +hh:mm`; a form that depends on no locale. `None` for
+/// a year outside 0000..=9999.
+pub(crate) fn local_minutes(seconds: i64, offset_minutes: i32) -> Option<String> {
+    let shifted = seconds.checked_add(i64::from(offset_minutes) * 60)?;
+    let utc = iso8601_utc(shifted)?;
+    let date = utc.get(..10)?;
+    let time = utc.get(11..16)?;
+    let sign = if offset_minutes < 0 { '-' } else { '+' };
+    let magnitude = offset_minutes.unsigned_abs();
+    Some(format!(
+        "{date} {time} {sign}{:02}:{:02}",
+        magnitude / 60,
+        magnitude % 60
+    ))
+}
+
 /// The seconds of a time written as [`iso8601_utc`] writes it; `None` for
 /// anything else, and for a date the calendar does not have.
 pub(crate) fn parse_iso8601_utc(text: &str) -> Option<i64> {

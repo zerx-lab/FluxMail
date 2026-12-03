@@ -43,6 +43,87 @@ impl Arrival {
             .filter(move |(field, _)| field.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
     }
+
+    /// The recipients the receiving server recorded having delivered the
+    /// message to (`Delivered-To`, `X-Original-To`): what Sieve calls the
+    /// envelope `to`. None when it recorded none.
+    pub(crate) fn envelope_recipients(&self) -> impl Iterator<Item = &str> {
+        self.values("Delivered-To")
+            .chain(self.values("X-Original-To"))
+            .map(str::trim)
+    }
+
+    /// The message's spam score, 1 (certainly not spam) to 10 (certainly
+    /// spam), as far as a filter in front of the account said: one plus the
+    /// points of a SpamAssassin or Rspamd style header (`X-Spam-Score`,
+    /// `X-Rspamd-Score`, `X-Spam-Status: ... score=`, `X-Spamd-Result:
+    /// ... [points / ...]`), at most ten, and ten or one when the filter
+    /// only flagged it (`X-Spam-Flag`, `X-Spam-Status: Yes|No`). `None`: no
+    /// filter said anything.
+    pub(crate) fn spam_score(&self) -> Option<u8> {
+        let points = self
+            .values("X-Spam-Score")
+            .chain(self.values("X-Rspamd-Score"))
+            .find_map(|value| value.trim().parse::<f64>().ok())
+            .or_else(|| {
+                self.values("X-Spam-Status")
+                    .find_map(|value| number_after(value, "score="))
+            })
+            .or_else(|| {
+                self.values("X-Spamd-Result").find_map(|value| {
+                    let (_, inside) = value.split_once('[')?;
+                    number_after(inside, "")
+                })
+            });
+        if let Some(points) = points {
+            if !points.is_finite() {
+                return None;
+            }
+            let whole = points.clamp(0.0, 9.0).floor();
+            return (1..=10u8).find(|score| f64::from(*score) > whole);
+        }
+        let flagged = self
+            .values("X-Spam-Flag")
+            .chain(self.values("X-Spam-Status"))
+            .find_map(|value| {
+                let word = value
+                    .trim_start()
+                    .split(|ch: char| !ch.is_ascii_alphabetic())
+                    .next()?;
+                if word.eq_ignore_ascii_case("yes") {
+                    Some(true)
+                } else if word.eq_ignore_ascii_case("no") {
+                    Some(false)
+                } else {
+                    None
+                }
+            })?;
+        Some(if flagged { 10 } else { 1 })
+    }
+
+    /// Whether whoever scans the account's mail for viruses found one:
+    /// `X-Virus-Status` says `Infected` or not. A scanner that only says it
+    /// ran (`X-Virus-Scanned`) found none. `None`: nobody scanned.
+    pub(crate) fn virus(&self) -> Option<bool> {
+        if let Some(status) = self.values("X-Virus-Status").next() {
+            let word = status
+                .trim_start()
+                .split(|ch: char| !ch.is_ascii_alphabetic())
+                .next()?;
+            return Some(word.eq_ignore_ascii_case("infected") || word.eq_ignore_ascii_case("yes"));
+        }
+        self.values("X-Virus-Scanned").next().map(|_| false)
+    }
+}
+
+/// The number that follows `key` in `value`, after any spaces.
+fn number_after(value: &str, key: &str) -> Option<f64> {
+    let (_, after) = value.split_once(key)?;
+    let after = after.trim_start();
+    let end = after
+        .find(|ch: char| !(ch.is_ascii_digit() || matches!(ch, '-' | '+' | '.')))
+        .unwrap_or(after.len());
+    after.get(..end)?.parse().ok()
 }
 
 /// Reads the header of `raw`, a whole message or its header block; `None`
@@ -106,6 +187,56 @@ pub(crate) fn read(raw: &[u8]) -> Option<Arrival> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spam_score_is_one_plus_the_points_and_ten_at_most() {
+        let with =
+            |field: &str| read(format!("From: a@b.c\r\n{field}\r\n\r\n").as_bytes()).unwrap();
+        assert_eq!(with("X-Spam-Score: 0.4").spam_score(), Some(1));
+        assert_eq!(with("X-Spam-Score: -2.1").spam_score(), Some(1));
+        assert_eq!(with("X-Spam-Score: 5.2").spam_score(), Some(6));
+        assert_eq!(with("X-Spam-Score: 31").spam_score(), Some(10));
+        assert_eq!(
+            with("X-Spam-Status: Yes, score=7.3 required=5.0 tests=A,B").spam_score(),
+            Some(8)
+        );
+        assert_eq!(
+            with("X-Spamd-Result: default: False [2.10 / 15.00];").spam_score(),
+            Some(3)
+        );
+        assert_eq!(with("X-Rspamd-Score: 4.9").spam_score(), Some(5));
+        assert_eq!(with("X-Spam-Flag: YES").spam_score(), Some(10));
+        assert_eq!(with("X-Spam-Flag: NO").spam_score(), Some(1));
+        assert_eq!(with("X-Spam-Status: No").spam_score(), Some(1));
+        assert_eq!(with("X-Other: 1").spam_score(), None);
+        assert_eq!(with("X-Spam-Score: lots").spam_score(), None);
+    }
+
+    #[test]
+    fn a_virus_is_what_the_scanner_found_and_nothing_where_none_scanned() {
+        let with =
+            |field: &str| read(format!("From: a@b.c\r\n{field}\r\n\r\n").as_bytes()).unwrap();
+        assert_eq!(with("X-Virus-Status: Infected").virus(), Some(true));
+        assert_eq!(with("X-Virus-Status: Clean").virus(), Some(false));
+        assert_eq!(
+            with("X-Virus-Scanned: amavisd-new at mx").virus(),
+            Some(false)
+        );
+        assert_eq!(with("X-Other: 1").virus(), None);
+        // A scanner that says what it found wins over one that says it ran.
+        let both = "From: a@b.c\r\nX-Virus-Scanned: amavisd\r\nX-Virus-Status: Infected\r\n\r\n";
+        assert_eq!(read(both.as_bytes()).unwrap().virus(), Some(true));
+    }
+
+    #[test]
+    fn the_envelope_recipients_are_the_delivery_headers() {
+        let raw = "From: a@b.c\r\nDelivered-To: ada@example.com\r\nX-Original-To: alias@example.com\r\n\r\n";
+        let arrival = read(raw.as_bytes()).unwrap();
+        assert_eq!(
+            arrival.envelope_recipients().collect::<Vec<_>>(),
+            ["ada@example.com", "alias@example.com"]
+        );
+    }
 
     #[test]
     fn the_header_fields_the_rules_read_come_out_whole() {

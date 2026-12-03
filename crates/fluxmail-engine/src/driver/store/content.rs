@@ -50,7 +50,16 @@ pub(super) fn answer(
         } => search(session, ctx, mailboxes, criteria, *limit)
             .map(|(found, snippets)| Reply::Hits { found, snippets }),
         Request::Quota if session.features().quota => Ok(Reply::Quotas(session.quota()?)),
-        Request::Quota => Err(protocol("the server does not report mail quotas")),
+        Request::Quota => Err(unsupported("the server does not report mail quotas")),
+        Request::SetFocused { remote, focused } => {
+            session.set_focused(remote, *focused)?;
+            Ok(Reply::Done)
+        }
+        Request::KeywordColors => Ok(Reply::KeywordColors(session.keyword_colors()?)),
+        Request::SetKeywordColor { keyword, color } => {
+            session.set_keyword_color(keyword, *color)?;
+            Ok(Reply::Done)
+        }
         Request::Rules if session.features().rules => Ok(Reply::Rules(session.rules()?)),
         Request::SetRules(rules) if session.features().rules => {
             Ok(Reply::Rules(session.set_rules(rules)?))
@@ -76,12 +85,44 @@ pub(super) fn answer(
             thread(session, ctx, links)?;
             Ok(Reply::Done)
         }
-        Request::Acl { .. }
+        Request::CreateIdentity(identity) => session
+            .create_identity(identity)
+            .map(Reply::Created)
+            .map_err(Error::from),
+        Request::DestroyIdentity { remote_id } => {
+            session.destroy_identity(remote_id)?;
+            Ok(Reply::Done)
+        }
+        Request::SessionAccounts => Ok(Reply::SessionAccounts(session.session_accounts()?)),
+        Request::Principals if session.features().sharing => {
+            Ok(Reply::Principals(session.principals()?))
+        }
+        Request::Acl { remote } if session.features().sharing => {
+            Ok(Reply::Acl(session.folder_acl(remote)?))
+        }
+        Request::AclRights { remote, identifier } if session.features().sharing => Ok(
+            Reply::AclRights(session.folder_acl_rights(remote, identifier)?),
+        ),
+        Request::SetAcl {
+            remote,
+            identifier,
+            rights,
+        } if session.features().sharing => {
+            session.set_folder_acl(remote, identifier, rights)?;
+            Ok(Reply::Done)
+        }
+        Request::DeleteAcl { remote, identifier } if session.features().sharing => {
+            session.delete_folder_acl(remote, identifier)?;
+            Ok(Reply::Done)
+        }
+        Request::Principals
+        | Request::Acl { .. }
         | Request::AclRights { .. }
         | Request::SetAcl { .. }
         | Request::DeleteAcl { .. } => Err(unsupported(
             "the server has no access control lists on its mailboxes",
         )),
+        Request::SetQuota { .. } => Err(unsupported("the server has no quota to set")),
     }
 }
 

@@ -271,7 +271,12 @@ impl StoreSession for Jmap {
         unexpected()
     }
 
-    fn create_folder(&mut self, _: Option<&str>, _: &str) -> Result<String, RemoteError> {
+    fn create_folder(
+        &mut self,
+        _: Option<&str>,
+        _: &str,
+        _: Option<fluxmail_proto::MailboxRole>,
+    ) -> Result<String, RemoteError> {
         unexpected()
     }
 

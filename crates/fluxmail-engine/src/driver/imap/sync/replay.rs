@@ -134,6 +134,7 @@ impl Round<'_> {
                 mailbox,
                 parent,
                 name,
+                ..
             } => self.replay_create(*mailbox, *parent, name),
             Op::RenameMailbox {
                 mailbox,

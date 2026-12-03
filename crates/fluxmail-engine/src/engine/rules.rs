@@ -28,8 +28,10 @@ use fluxmail_proto::{
 use super::Engine;
 use super::sieve::{list, store};
 use crate::driver::{Reply, Request};
-use crate::{Error, RemoteError, RemoteErrorKind, ServerRule, SieveSession, Storage, ops};
-use script::{Refusal, SCRIPT_NAME, Script};
+use crate::{
+    Error, RemoteError, RemoteErrorKind, ServerRule, SieveSession, Storage, StoreFeatures, ops,
+};
+use script::{Naming, Refusal, SCRIPT_NAME, Script};
 
 pub(crate) mod local;
 pub mod script;
@@ -48,13 +50,19 @@ enum Host {
     Local,
 }
 
-/// Picks the host for an account. Every rule and reply operation goes
+/// Picks the host for an account's filter rules. Every rule operation goes
 /// through here, so that a new host is one more arm and one more
-/// implementation.
-fn host(settings: &ServerSettings) -> Host {
+/// implementation. `features` is what the account's store server offered
+/// when the engine last saw it, if it has: a store that runs no rules
+/// leaves them to the engine, which runs them on this device.
+fn host(settings: &ServerSettings, features: Option<StoreFeatures>) -> Host {
     match settings {
         ServerSettings::Jmap(_) | ServerSettings::Graph(_) | ServerSettings::Gmail(_) => {
-            Host::Server
+            if features.is_some_and(|features| !features.rules) {
+                Host::Local
+            } else {
+                Host::Server
+            }
         }
         ServerSettings::Imap(_) | ServerSettings::Pop3(_) if settings.sieve().is_some() => {
             Host::Sieve
@@ -63,11 +71,27 @@ fn host(settings: &ServerSettings) -> Host {
     }
 }
 
+/// Picks the host for an account's automatic reply: as [`host`], except that
+/// a store that sends no automatic replies leaves them to the engine
+/// whatever it does with rules.
+fn vacation_host(settings: &ServerSettings, features: Option<StoreFeatures>) -> Host {
+    match settings {
+        ServerSettings::Jmap(_) | ServerSettings::Graph(_) | ServerSettings::Gmail(_) => {
+            if features.is_some_and(|features| !features.vacation) {
+                Host::Local
+            } else {
+                Host::Server
+            }
+        }
+        ServerSettings::Imap(_) | ServerSettings::Pop3(_) => host(settings, features),
+    }
+}
+
 impl Engine {
     /// The account's rules and who runs them. A server without rules reads
     /// as no rules that cannot be changed.
     pub(super) fn rules(&self, account: AccountId) -> Result<RuleSet, Error> {
-        match self.rule_host(account)? {
+        match self.rule_host(account, host)? {
             Host::Server => self.server_rules(account),
             Host::Sieve => self.sieve_rules(account),
             Host::Local => self.local_rule_set(account),
@@ -77,7 +101,7 @@ impl Engine {
     /// Replaces the account's rules; nothing changes when the host refuses
     /// any of them.
     pub(super) fn set_rules(&self, account: AccountId, rules: Vec<Rule>) -> Result<(), Error> {
-        match self.rule_host(account)? {
+        match self.rule_host(account, host)? {
             Host::Server => self.set_server_rules(account, rules),
             Host::Sieve => self.set_sieve_rules(account, rules),
             Host::Local => self.set_local_rules(account, rules),
@@ -85,7 +109,7 @@ impl Engine {
     }
 
     pub(super) fn vacation(&self, account: AccountId) -> Result<Vacation, Error> {
-        match self.rule_host(account)? {
+        match self.rule_host(account, vacation_host)? {
             Host::Server => self.shared.ask(account, Request::Vacation)?.vacation(),
             Host::Sieve => self.sieve_vacation(account),
             Host::Local => self.local_vacation(account),
@@ -93,7 +117,7 @@ impl Engine {
     }
 
     pub(super) fn set_vacation(&self, account: AccountId, vacation: Vacation) -> Result<(), Error> {
-        match self.rule_host(account)? {
+        match self.rule_host(account, vacation_host)? {
             Host::Server => {
                 let vacation = self
                     .shared
@@ -109,7 +133,11 @@ impl Engine {
         }
     }
 
-    fn rule_host(&self, account: AccountId) -> Result<Host, Error> {
+    fn rule_host(
+        &self,
+        account: AccountId,
+        pick: fn(&ServerSettings, Option<StoreFeatures>) -> Host,
+    ) -> Result<Host, Error> {
         let settings = self
             .shared
             .lock()?
@@ -117,7 +145,10 @@ impl Engine {
             .ok_or(Error::AccountNotFound(account))?
             .settings
             .ok_or(Error::AccountNotConfigured(account))?;
-        Ok(host(&settings))
+        Ok(pick(
+            &settings,
+            self.shared.submissions.store_features(account),
+        ))
     }
 
     /// The account's folders as the host names them.
@@ -262,13 +293,36 @@ impl Engine {
 
 /// The events about rules and the reply that the account's Sieve scripts
 /// (all of them, as listed) make: what they hold now, replacing what was
-/// known. Nothing for the reply when the active script is not FluxMail's.
+/// known. Nothing for the reply when the active script is not FluxMail's,
+/// and none for a JMAP account, whose reply is not in a script.
 pub(super) fn sieve_events(
     storage: &dyn Storage,
     account: AccountId,
     scripts: &[SieveScript],
 ) -> Result<Vec<Event>, Error> {
-    let folders = Folders::of(storage, account, sieve_name)?;
+    let jmap = matches!(
+        storage.account(account)?.and_then(|stored| stored.settings),
+        Some(ServerSettings::Jmap(_))
+    );
+    // A JMAP server names folders by id and keeps its identities and the
+    // reply apart from the script.
+    let (folders, naming) = if jmap {
+        (
+            Folders::of(storage, account, server_name)?,
+            Naming::MailboxId,
+        )
+    } else {
+        (Folders::of(storage, account, sieve_name)?, Naming::Name)
+    };
+    let info = if jmap {
+        script::Account {
+            identities: &[],
+            folders: &[],
+            ..folders.script_account()
+        }
+    } else {
+        folders.script_account()
+    };
     let (name, exists) = candidate(
         scripts
             .iter()
@@ -279,7 +333,7 @@ pub(super) fn sieve_events(
         .find(|script| exists && script.name == name)
         .map(|script| script.content.as_str());
     let state = match content {
-        Some(content) => classify(content, &folders.script_account()),
+        Some(content) => classify(content, &info, naming),
         None => State::Empty,
     };
     let (rules, editable, vacation) = match state {
@@ -294,12 +348,16 @@ pub(super) fn sieve_events(
     let mut events = vec![Event::RulesChanged {
         account,
         rules: RuleSet {
-            host: RuleHost::Sieve,
+            host: if jmap {
+                RuleHost::Server
+            } else {
+                RuleHost::Sieve
+            },
             rules,
             editable,
         },
     }];
-    if let Some(vacation) = vacation {
+    if let Some(vacation) = vacation.filter(|_| !jmap) {
         events.push(Event::VacationChanged { account, vacation });
     }
     Ok(events)
@@ -347,7 +405,7 @@ fn find_managed(
             .map(|(name, active)| (name.as_str(), *active)),
     );
     let state = if exists {
-        classify(&session.get(&name)?, account)
+        classify(&session.get(&name)?, account, Naming::Name)
     } else {
         State::Empty
     };
@@ -364,11 +422,11 @@ fn candidate<'a>(scripts: impl Iterator<Item = (&'a str, bool)> + Clone) -> (Str
     (SCRIPT_NAME.to_owned(), exists)
 }
 
-fn classify(content: &str, account: &script::Account<'_>) -> State {
+fn classify(content: &str, account: &script::Account<'_>, naming: Naming) -> State {
     if content.trim().is_empty() {
         return State::Empty;
     }
-    match script::parse(content, account) {
+    match script::parse_with(content, account, naming) {
         Some(script) => State::Ours(script),
         None => State::Foreign,
     }
@@ -452,6 +510,8 @@ struct Folders {
     trash: Option<String>,
     /// The account's identities with their addresses.
     identities: Vec<(IdentityId, String)>,
+    /// The same folders as a list, for a script to look them up in.
+    listing: Vec<(MailboxId, String)>,
 }
 
 impl Folders {
@@ -467,6 +527,7 @@ impl Folders {
             by_name: BTreeMap::new(),
             trash: None,
             identities: Vec::new(),
+            listing: Vec::new(),
         };
         for stored in storage.mailboxes(Some(account))? {
             if stored.local || ops::is_placeholder(&stored.remote) || !stored.mailbox.selectable {
@@ -476,6 +537,7 @@ impl Folders {
             if stored.mailbox.role == MailboxRole::Trash && folders.trash.is_none() {
                 folders.trash = Some(name.clone());
             }
+            folders.listing.push((stored.mailbox.id, name.clone()));
             folders.by_id.insert(stored.mailbox.id, name.clone());
             folders.by_name.insert(name, stored.mailbox.id);
         }
@@ -492,6 +554,7 @@ impl Folders {
         script::Account {
             trash: self.trash.as_deref(),
             identities: &self.identities,
+            folders: &self.listing,
         }
     }
 
@@ -567,6 +630,20 @@ fn map_folders<F, G>(
                 RuleAction::AddKeyword(keyword) => RuleAction::AddKeyword(keyword),
                 RuleAction::Delete => RuleAction::Delete,
                 RuleAction::Forward(address) => RuleAction::Forward(address),
+                RuleAction::Reject(reason) => RuleAction::Reject(reason),
+                RuleAction::Ereject(reason) => RuleAction::Ereject(reason),
+                RuleAction::Discard => RuleAction::Discard,
+                RuleAction::AddHeader { name, value, last } => {
+                    RuleAction::AddHeader { name, value, last }
+                }
+                RuleAction::DeleteHeader { name, value } => {
+                    RuleAction::DeleteHeader { name, value }
+                }
+                RuleAction::Notify { to, message } => RuleAction::Notify { to, message },
+                RuleAction::Redirect(address) => RuleAction::Redirect(address),
+                RuleAction::ForwardAsAttachment(address) => {
+                    RuleAction::ForwardAsAttachment(address)
+                }
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;

@@ -1,0 +1,435 @@
+use std::collections::BTreeMap;
+
+use fluxmail_proto::{
+    AttachmentContent, Command, ComposeId, Correspondent, Event, FailureKind, IdentityFields,
+    MergeRequest, MergeRow, NewAttachment, OutboxItem, Query, Response, Template, TemplateDraft,
+    TemplateId, TemplateRequest,
+};
+
+use super::{Context, fill};
+use crate::engine::rig::{self, Rig};
+use crate::{Error, Storage};
+
+fn values(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect()
+}
+
+fn person(address: &str) -> Correspondent {
+    Correspondent {
+        name: None,
+        address: address.to_owned(),
+    }
+}
+
+fn greeting() -> TemplateDraft {
+    TemplateDraft {
+        identity: None,
+        to: vec![person("team@example.org")],
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject: "Hello {{name}}".to_owned(),
+        text: Some("Dear {{ name }}, your code is {{code}}. {{unknown}}".to_owned()),
+        html: Some("<p>Dear {{name}}</p>".to_owned()),
+        attachments: Vec::new(),
+    }
+}
+
+fn templates(rig: &Rig) -> Vec<Template> {
+    let Response::Templates(found) = rig.engine.query(Query::Templates).unwrap() else {
+        panic!("not templates");
+    };
+    found
+}
+
+fn add(rig: &Rig, name: &str, draft: &TemplateDraft) -> Result<(), Error> {
+    rig.engine.execute(Command::AddTemplate {
+        name: name.to_owned(),
+        draft: draft.clone(),
+    })
+}
+
+#[test]
+fn placeholders_take_their_values_and_unknown_ones_stay_as_written() {
+    let given = values(&[("name", "Ada"), ("a.b-c_1", "x")]);
+    let text = |source: &str| fill(source, &given, Context::Text);
+    assert_eq!(text("Hi {{name}}!"), "Hi Ada!");
+    assert_eq!(text("Hi {{  name\t}}!"), "Hi Ada!");
+    assert_eq!(text("{{a.b-c_1}}{{name}}"), "xAda");
+    // Unknown, empty and malformed placeholders stay.
+    assert_eq!(
+        text("{{ other }} {{}} {{na me}}"),
+        "{{ other }} {{}} {{na me}}"
+    );
+    assert_eq!(text("{{name"), "{{name");
+    assert_eq!(text("}} {{"), "}} {{");
+    // The braces of a malformed one may open a real one.
+    assert_eq!(text("{{{{name}}"), "{{Ada");
+    // A value is not filled again.
+    let nested = values(&[("a", "{{b}}"), ("b", "no")]);
+    assert_eq!(fill("{{a}}", &nested, Context::Text), "{{b}}");
+}
+
+#[test]
+fn a_value_is_written_for_where_it_goes() {
+    let given = values(&[("name", "<b>Ada</b> & \"Bob\"\r\nBcc: x@example.org")]);
+    assert_eq!(
+        fill("<p>{{name}}</p>", &given, Context::Html),
+        "<p>&lt;b&gt;Ada&lt;/b&gt; &amp; &quot;Bob&quot;\r\nBcc: x@example.org</p>"
+    );
+    assert_eq!(
+        fill("Re: {{name}}", &given, Context::Header),
+        "Re: <b>Ada</b> & \"Bob\"  Bcc: x@example.org"
+    );
+}
+
+#[test]
+fn templates_are_added_listed_by_name_updated_and_removed() {
+    let rig = Rig::new(rig::server());
+    rig.drain();
+
+    add(&rig, "welcome", &greeting()).unwrap();
+    add(&rig, "Archive notice", &greeting()).unwrap();
+
+    let events = rig.drain();
+    let Some(Event::TemplatesChanged(announced)) = events.last() else {
+        panic!("no change announced: {events:?}");
+    };
+    let names: Vec<&str> = announced.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["Archive notice", "welcome"]);
+    assert_eq!(templates(&rig), *announced);
+
+    // A name is unique regardless of case, and a failed add changes nothing.
+    let refused = add(&rig, "  WELCOME ", &greeting()).unwrap_err();
+    assert!(matches!(refused, Error::TemplateExists(_)), "{refused:?}");
+    assert_eq!(
+        fluxmail_proto::Failure::from(refused).kind,
+        FailureKind::Conflict
+    );
+    assert!(
+        !rig.drain()
+            .iter()
+            .any(|event| matches!(event, Event::TemplatesChanged(_)))
+    );
+
+    let id = templates(&rig)[1].id;
+    let edited = TemplateDraft {
+        subject: "Welcome aboard".to_owned(),
+        ..greeting()
+    };
+    rig.engine
+        .execute(Command::UpdateTemplate {
+            id,
+            name: "Aboard".to_owned(),
+            draft: edited.clone(),
+        })
+        .unwrap();
+    let kept = templates(&rig);
+    assert_eq!(kept[0].name, "Aboard");
+    assert_eq!(kept[0].draft, edited);
+    // Renaming to the name of another is the same conflict.
+    let clash = rig
+        .engine
+        .execute(Command::UpdateTemplate {
+            id,
+            name: "archive NOTICE".to_owned(),
+            draft: edited,
+        })
+        .unwrap_err();
+    assert!(matches!(clash, Error::TemplateExists(_)), "{clash:?}");
+
+    rig.engine.execute(Command::RemoveTemplate { id }).unwrap();
+    assert_eq!(templates(&rig).len(), 1);
+    let gone = rig
+        .engine
+        .execute(Command::RemoveTemplate { id })
+        .unwrap_err();
+    assert!(matches!(gone, Error::TemplateNotFound(missing) if missing == id));
+}
+
+#[test]
+fn a_template_needs_a_name_and_keeps_only_attachments_that_hold_their_bytes() {
+    let rig = Rig::new(rig::server());
+    for name in ["", "  ", "bad\nname"] {
+        let refused = add(&rig, name, &greeting()).unwrap_err();
+        assert!(matches!(refused, Error::InvalidTemplate(_)), "{name:?}");
+    }
+    let borrowed = TemplateDraft {
+        attachments: vec![NewAttachment {
+            name: "a.txt".to_owned(),
+            mime_type: String::new(),
+            content_id: None,
+            content: AttachmentContent::Message(fluxmail_proto::MessageId::new(1)),
+        }],
+        ..greeting()
+    };
+    let refused = add(&rig, "borrowed", &borrowed).unwrap_err();
+    assert!(matches!(refused, Error::InvalidTemplate(_)), "{refused:?}");
+    assert!(templates(&rig).is_empty());
+
+    let own = TemplateDraft {
+        attachments: vec![NewAttachment {
+            name: "a.txt".to_owned(),
+            mime_type: "text/plain".to_owned(),
+            content_id: None,
+            content: AttachmentContent::Bytes(b"hi".to_vec().into()),
+        }],
+        ..greeting()
+    };
+    add(&rig, "own", &own).unwrap();
+    assert_eq!(templates(&rig)[0].draft, own);
+}
+
+#[test]
+fn a_draft_from_a_template_fills_the_subject_and_both_bodies() {
+    let rig = Rig::new(rig::server());
+    add(&rig, "welcome", &greeting()).unwrap();
+    let template = templates(&rig)[0].id;
+
+    let Response::TemplateDraft(draft) = rig
+        .engine
+        .query(Query::TemplateDraft {
+            request: TemplateRequest {
+                template,
+                account: rig.account,
+                compose: ComposeId(7),
+                identity: None,
+                values: values(&[("name", "Ada & Bob"), ("code", "42")]),
+            },
+        })
+        .unwrap()
+    else {
+        panic!("not a draft");
+    };
+
+    assert_eq!(draft.compose, ComposeId(7));
+    assert_eq!(draft.account, rig.account);
+    assert_eq!(draft.to, [person("team@example.org")]);
+    assert_eq!(draft.subject, "Hello Ada & Bob");
+    assert_eq!(
+        draft.text.as_deref(),
+        Some("Dear Ada & Bob, your code is 42. {{unknown}}")
+    );
+    assert_eq!(draft.html.as_deref(), Some("<p>Dear Ada &amp; Bob</p>"));
+    assert_eq!(draft.identity, None);
+    assert!(draft.reply_of.is_none() && draft.forward_of.is_none());
+    // Nothing was saved or queued.
+    assert!(rig.fx.storage.outbox(None).unwrap().is_empty());
+
+    let missing = rig
+        .engine
+        .query(Query::TemplateDraft {
+            request: TemplateRequest {
+                template: TemplateId::new(99),
+                account: rig.account,
+                compose: ComposeId(1),
+                identity: None,
+                values: BTreeMap::new(),
+            },
+        })
+        .unwrap_err();
+    assert!(matches!(missing, Error::TemplateNotFound(_)));
+}
+
+#[test]
+fn the_identity_of_a_template_serves_only_its_own_account() {
+    let rig = Rig::new(rig::server());
+    let other = rig.fx.configured_account("bob@example.com").id;
+    rig.engine
+        .execute(Command::AddIdentity {
+            account: rig.account,
+            fields: IdentityFields {
+                name: "Ada Work".to_owned(),
+                address: fluxmail_proto::EmailAddress::parse("work@example.com").unwrap(),
+                reply_to: None,
+                signature: String::new(),
+                signature_html: None,
+                is_default: false,
+                signature_position: Default::default(),
+            },
+        })
+        .unwrap();
+    let alias = rig
+        .fx
+        .storage
+        .identities(Some(rig.account))
+        .unwrap()
+        .into_iter()
+        .find(|identity| identity.address.as_str() == "work@example.com")
+        .unwrap();
+    let with_identity = TemplateDraft {
+        identity: Some(alias.id),
+        ..greeting()
+    };
+    add(&rig, "work", &with_identity).unwrap();
+    let template = templates(&rig)[0].id;
+    let request = |account, identity| TemplateRequest {
+        template,
+        account,
+        compose: ComposeId(1),
+        identity,
+        values: BTreeMap::new(),
+    };
+    let identity_of = |request| {
+        let Response::TemplateDraft(draft) =
+            rig.engine.query(Query::TemplateDraft { request }).unwrap()
+        else {
+            panic!("not a draft");
+        };
+        draft.identity
+    };
+
+    assert_eq!(identity_of(request(rig.account, None)), Some(alias.id));
+    assert_eq!(identity_of(request(other, None)), None);
+    // A request's own choice wins, and must belong to the account.
+    let default = rig
+        .fx
+        .storage
+        .identities(Some(rig.account))
+        .unwrap()
+        .into_iter()
+        .find(|identity| identity.is_default)
+        .unwrap();
+    assert_eq!(
+        identity_of(request(rig.account, Some(default.id))),
+        Some(default.id)
+    );
+    let refused = rig
+        .engine
+        .query(Query::TemplateDraft {
+            request: request(other, Some(alias.id)),
+        })
+        .unwrap_err();
+    assert!(matches!(refused, Error::CrossAccount), "{refused:?}");
+}
+
+fn outbox(rig: &Rig) -> Vec<OutboxItem> {
+    let Response::Outbox(items) = rig.engine.query(Query::Outbox).unwrap() else {
+        panic!("not the outbox");
+    };
+    items
+}
+
+fn row(address: &str, pairs: &[(&str, &str)]) -> MergeRow {
+    MergeRow {
+        to: person(address),
+        values: values(pairs),
+    }
+}
+
+#[test]
+fn a_mail_merge_queues_one_message_per_row_and_the_outbox_sends_them() {
+    let (rig, sent) = Rig::sending(rig::server());
+    add(&rig, "welcome", &greeting()).unwrap();
+    let template = templates(&rig)[0].id;
+
+    rig.engine
+        .execute(Command::SendMerge {
+            request: MergeRequest {
+                template,
+                account: rig.account,
+                identity: None,
+                compose: ComposeId(100),
+                rows: vec![
+                    row("ann@example.org", &[("name", "Ann"), ("code", "1")]),
+                    row("ben@example.org", &[("name", "Ben"), ("code", "2")]),
+                    row("cy@example.org", &[("name", "Cy")]),
+                ],
+            },
+        })
+        .unwrap();
+
+    // The worker may send while the rest is queued: what the outbox held is
+    // what its announcements said when each message was queued.
+    let mut queued: BTreeMap<u64, OutboxItem> = BTreeMap::new();
+    for event in rig.drain() {
+        if let Event::OutboxChanged(items) = event {
+            for item in items {
+                queued.entry(item.compose.0).or_insert(item);
+            }
+        }
+    }
+    assert_eq!(queued.keys().copied().collect::<Vec<_>>(), [100, 101, 102]);
+    let subjects: Vec<&str> = queued.values().map(|item| item.subject.as_str()).collect();
+    assert_eq!(subjects, ["Hello Ann", "Hello Ben", "Hello Cy"]);
+    // Each message goes to its row alone; the template's recipient is not used.
+    for (item, address) in
+        queued
+            .values()
+            .zip(["ann@example.org", "ben@example.org", "cy@example.org"])
+    {
+        assert_eq!(item.to, [person(address)]);
+    }
+
+    rig.sync();
+    let all = sent.all();
+    let recipients: Vec<Vec<String>> = all
+        .iter()
+        .map(|(envelope, _)| envelope.recipients.clone())
+        .collect();
+    assert_eq!(
+        recipients,
+        [
+            vec!["ann@example.org".to_owned()],
+            vec!["ben@example.org".to_owned()],
+            vec!["cy@example.org".to_owned()],
+        ]
+    );
+    assert!(all[0].1.contains("Subject: Hello Ann"), "{}", all[0].1);
+    assert!(all[1].1.contains("your code is 2."), "{}", all[1].1);
+    // A row without a value keeps its placeholder.
+    assert!(all[2].1.contains("your code is {{code}}."), "{}", all[2].1);
+    assert!(!all.iter().any(|(_, raw)| raw.contains("team@example.org")));
+}
+
+#[test]
+fn a_mail_merge_that_cannot_run_as_a_whole_queues_nothing() {
+    let (rig, _) = Rig::sending(rig::server());
+    add(&rig, "welcome", &greeting()).unwrap();
+    let template = templates(&rig)[0].id;
+    let merge = |template, compose: u64, rows| {
+        rig.engine.execute(Command::SendMerge {
+            request: MergeRequest {
+                template,
+                account: rig.account,
+                identity: None,
+                compose: ComposeId(compose),
+                rows,
+            },
+        })
+    };
+
+    let none = merge(template, 1, Vec::new()).unwrap_err();
+    assert!(matches!(none, Error::InvalidTemplate(_)), "{none:?}");
+    let missing = merge(TemplateId::new(99), 1, vec![row("a@example.org", &[])]).unwrap_err();
+    assert!(matches!(missing, Error::TemplateNotFound(_)), "{missing:?}");
+    // The second address is no address: the first is not queued either.
+    let bad = merge(
+        template,
+        1,
+        vec![row("a@example.org", &[]), row("not an address", &[])],
+    )
+    .unwrap_err();
+    assert!(matches!(bad, Error::OutgoingInvalid(_)), "{bad:?}");
+    let overflow = merge(
+        template,
+        u64::MAX,
+        vec![row("a@example.org", &[]), row("b@example.org", &[])],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(overflow, Error::InvalidTemplate(_)),
+        "{overflow:?}"
+    );
+    let many = (0..=super::MAX_MERGE_ROWS)
+        .map(|n| row(&format!("p{n}@example.org"), &[]))
+        .collect();
+    let too_many = merge(template, 1, many).unwrap_err();
+    assert!(
+        matches!(too_many, Error::InvalidTemplate(_)),
+        "{too_many:?}"
+    );
+    assert!(outbox(&rig).is_empty());
+}

@@ -17,7 +17,9 @@
 //! Inline OpenPGP has no entity to put the headers in: it keeps them
 //! outside, as they are.
 
-use super::{Outgoing, TextFormat, inner_entity, top_headers};
+use mail_builder::MessageBuilder;
+
+use super::{File, Outgoing, TextFormat, file_part, inner_entity, top_headers};
 
 /// What the outer `Subject` of an encrypted message says (RFC 9788 section
 /// 3.2.1): the real one is inside.
@@ -44,6 +46,47 @@ pub(crate) struct Protected {
     pub entity: Vec<u8>,
     /// The `Subject` outside is [`HIDDEN_SUBJECT`], not the draft's.
     pub hides_subject: bool,
+}
+
+/// An inline OpenPGP message that carries files: `multipart/mixed` of the
+/// protected `body` entity and one part for each of `files`, which the
+/// caller has protected one by one (see [`Crypto::protect_file`]).
+///
+/// [`Crypto::protect_file`]: crate::Crypto::protect_file
+pub(crate) fn inline_message(body: &[u8], files: &[File<'_>]) -> Vec<u8> {
+    let mut entities: Vec<Vec<u8>> = Vec::with_capacity(files.len().saturating_add(1));
+    entities.push(body.to_vec());
+    for file in files {
+        let mut entity = Vec::new();
+        MessageBuilder::new()
+            .body(file_part(file, false))
+            .serialize_body(&mut entity);
+        entities.push(entity);
+    }
+    // A boundary no entity holds, so that nothing in them ends a part.
+    let mut counter = 0_u64;
+    let boundary = loop {
+        let candidate = format!("=_fluxmail_{counter:x}");
+        if !entities.iter().any(|entity| {
+            entity
+                .windows(candidate.len())
+                .any(|w| w == candidate.as_bytes())
+        }) {
+            break candidate;
+        }
+        counter = counter.saturating_add(1);
+    };
+    let mut out =
+        format!("Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n").into_bytes();
+    for entity in &entities {
+        out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        out.extend_from_slice(entity);
+        // The line break before a delimiter belongs to the delimiter: the
+        // entity keeps the one it ends with.
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    out
 }
 
 /// The content of `outgoing` as an entity to sign or encrypt, with its

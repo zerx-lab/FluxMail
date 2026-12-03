@@ -108,6 +108,16 @@ pub trait SieveSession: Send {
     /// [`RemoteErrorKind::Unsupported`]: crate::RemoteErrorKind::Unsupported
     fn unauthenticate(&mut self) -> Result<(), RemoteError>;
 
+    /// Asks the server whether it is still there (`NOOP`, RFC 5804): a
+    /// session that sat idle may have been dropped by the server, and the
+    /// answer says so before a script command is lost to it. A server that
+    /// predates RFC 5804 (no `VERSION` capability) fails with
+    /// [`RemoteErrorKind::Unsupported`]: there is nothing to ask, and the
+    /// next script command finds out.
+    ///
+    /// [`RemoteErrorKind::Unsupported`]: crate::RemoteErrorKind::Unsupported
+    fn noop(&mut self) -> Result<(), RemoteError>;
+
     /// Says goodbye to the server and closes the connection. Never fails; the
     /// session is unusable afterwards.
     fn logout(&mut self);
@@ -143,5 +153,17 @@ impl SieveCapabilities {
         self.extensions
             .iter()
             .any(|extension| extension.eq_ignore_ascii_case(name))
+    }
+
+    /// Whether a script can notify through `method` (a URI scheme such as
+    /// `mailto`): the server runs the `enotify` extension and, when it
+    /// announces the methods it takes, lists this one.
+    pub fn notifies(&self, method: &str) -> bool {
+        self.supports("enotify")
+            && (self.notify.is_empty()
+                || self
+                    .notify
+                    .iter()
+                    .any(|scheme| scheme.eq_ignore_ascii_case(method)))
     }
 }

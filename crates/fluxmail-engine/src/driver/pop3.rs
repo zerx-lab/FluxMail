@@ -336,10 +336,18 @@ impl Transaction<'_> {
             | Request::Vacation
             | Request::SetVacation(_)
             | Request::UpdateIdentity(_)
+            | Request::CreateIdentity(_)
+            | Request::DestroyIdentity { .. }
+            | Request::SessionAccounts
+            | Request::Principals
             | Request::Acl { .. }
             | Request::AclRights { .. }
             | Request::SetAcl { .. }
-            | Request::DeleteAcl { .. } => Err(unsupported("POP3 does not serve this request")),
+            | Request::DeleteAcl { .. }
+            | Request::SetFocused { .. }
+            | Request::KeywordColors
+            | Request::SetKeywordColor { .. }
+            | Request::SetQuota { .. } => Err(unsupported("POP3 does not serve this request")),
             // A POP3 account keeps every message of its maildrop: a
             // conversation is as complete here as it can be.
             Request::Thread { .. } => Ok(Reply::Done),

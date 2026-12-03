@@ -1,0 +1,215 @@
+use fluxmail_proto::{
+    AttachmentContent, Command, ComposeId, Draft, EmailAddress, IdentityFields, MailboxRole,
+    MessageId, Query, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle, Response,
+    SignaturePosition,
+};
+
+use crate::engine::rig::{self, Rig};
+use crate::testing::unseen;
+
+const PLAIN: &str = "Return-Path: <bob@example.org>\r\nFrom: Bob <bob@example.org>\r\n\
+To: Ada <ada@example.com>, carol@example.net\r\nCc: eve@example.net, ada@example.com\r\n\
+Subject: Plans\r\nMessage-ID: <plans-1@example.org>\r\nDate: Thu, 03 Dec 2026 07:30:00 +0000\r\n\
+\r\nHello\r\n> earlier\r\n";
+
+const WITH_FILE: &str = "From: Bob <bob@example.org>\r\nTo: ada@example.com\r\nSubject: Report\r\n\
+Message-ID: <report-1@example.org>\r\nDate: Thu, 03 Dec 2026 07:30:00 +0000\r\n\
+MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>See <b>notes</b></p>\
+<script>alert(1)</script><img src=\"https://tracker.example.net/p.gif\">\r\n\
+--b\r\nContent-Type: text/plain; name=\"notes.txt\"\r\n\
+Content-Disposition: attachment; filename=\"notes.txt\"\r\n\r\nthe notes\r\n--b--\r\n";
+
+fn style() -> QuoteStyle {
+    QuoteStyle {
+        attribution: "On {date}, {name} wrote:".to_owned(),
+        forward_banner: "---------- Forwarded ----------".to_owned(),
+        labels: QuoteLabels {
+            from: "From".to_owned(),
+            date: "Date".to_owned(),
+            subject: "Subject".to_owned(),
+            to: "To".to_owned(),
+            cc: "Cc".to_owned(),
+        },
+        utc_offset_minutes: 0,
+    }
+}
+
+fn start(raw: &str) -> (Rig, MessageId) {
+    let fx = rig::server();
+    fx.server.add_mailbox("Sent", Some(MailboxRole::Sent));
+    fx.server.deliver_raw("INBOX", raw.as_bytes(), unseen());
+    let rig = Rig::new(fx);
+    let id = rig.messages(rig.mailbox("INBOX").id)[0].id;
+    (rig, id)
+}
+
+fn quote(rig: &Rig, message: MessageId, kind: QuoteKind) -> Draft {
+    match rig
+        .engine
+        .query(Query::QuotedDraft {
+            request: QuoteRequest {
+                message,
+                kind,
+                compose: ComposeId(7),
+                identity: None,
+                style: style(),
+            },
+        })
+        .unwrap()
+    {
+        Response::QuotedDraft(draft) => draft,
+        response => panic!("{response:?}"),
+    }
+}
+
+fn addresses(list: &[fluxmail_proto::Correspondent]) -> Vec<&str> {
+    list.iter().map(|person| person.address.as_str()).collect()
+}
+
+#[test]
+fn a_reply_goes_to_the_sender_and_quotes_the_text() {
+    let (rig, id) = start(PLAIN);
+
+    let draft = quote(&rig, id, QuoteKind::Reply);
+
+    assert_eq!(addresses(&draft.to), ["bob@example.org"]);
+    assert!(draft.cc.is_empty());
+    assert_eq!(draft.subject, "Re: Plans");
+    assert_eq!(draft.reply_of, Some(id));
+    assert_eq!(draft.forward_of, None);
+    assert_eq!(draft.compose, ComposeId(7));
+    assert_eq!(
+        draft.text.as_deref(),
+        Some("\n\nOn 2026-12-03 07:30 +00:00, Bob wrote:\n> Hello\n>> earlier")
+    );
+    assert!(draft.attachments.is_empty());
+}
+
+#[test]
+fn a_reply_to_everyone_keeps_the_other_recipients_but_not_the_account() {
+    let (rig, id) = start(PLAIN);
+
+    let draft = quote(&rig, id, QuoteKind::ReplyAll);
+
+    assert_eq!(addresses(&draft.to), ["bob@example.org"]);
+    assert_eq!(
+        addresses(&draft.cc),
+        ["carol@example.net", "eve@example.net"]
+    );
+}
+
+#[test]
+fn a_reply_to_the_account_s_own_message_goes_to_its_recipients() {
+    let (rig, id) = start(
+        "From: ada@example.com\r\nTo: bob@example.org\r\nCc: eve@example.net\r\nSubject: Re: Plans\r\n\r\nBody\r\n",
+    );
+
+    let draft = quote(&rig, id, QuoteKind::ReplyAll);
+
+    assert_eq!(addresses(&draft.to), ["bob@example.org"]);
+    assert_eq!(addresses(&draft.cc), ["eve@example.net"]);
+    assert_eq!(draft.subject, "Re: Plans");
+}
+
+#[test]
+fn an_inline_forward_quotes_the_message_with_its_files_and_a_clean_html_body() {
+    let (rig, id) = start(WITH_FILE);
+
+    let draft = quote(&rig, id, QuoteKind::ForwardInline);
+
+    assert!(draft.to.is_empty());
+    assert_eq!(draft.subject, "Fwd: Report");
+    assert_eq!(draft.forward_of, Some(id));
+    assert_eq!(draft.reply_of, None);
+    let text = draft.text.as_deref().unwrap();
+    assert!(
+        text.trim_start()
+            .starts_with("---------- Forwarded ----------\nFrom: Bob <bob@example.org>\n"),
+        "{text}"
+    );
+    assert!(text.contains("Subject: Report"), "{text}");
+    let html = draft.html.as_deref().unwrap();
+    assert!(html.contains("<b>notes</b>"), "{html}");
+    assert!(!html.contains("<script"), "{html}");
+    assert!(!html.contains("tracker.example.net"), "{html}");
+    let [file] = draft.attachments.as_slice() else {
+        panic!("{:?}", draft.attachments);
+    };
+    assert_eq!(file.name, "notes.txt");
+    assert!(matches!(
+        &file.content,
+        AttachmentContent::Part { message, .. } if *message == id
+    ));
+}
+
+#[test]
+fn a_forward_as_attachment_carries_the_whole_message() {
+    let (rig, id) = start(PLAIN);
+
+    let draft = quote(&rig, id, QuoteKind::ForwardAttachment);
+
+    assert_eq!(draft.subject, "Fwd: Plans");
+    assert_eq!(draft.forward_of, Some(id));
+    assert_eq!(draft.html, None);
+    let [file] = draft.attachments.as_slice() else {
+        panic!("{:?}", draft.attachments);
+    };
+    assert_eq!(file.name, "Plans.eml");
+    assert_eq!(file.mime_type, "message/rfc822");
+    assert_eq!(file.content, AttachmentContent::Message(id));
+}
+
+#[test]
+fn the_signature_sits_above_or_below_the_quote_as_the_identity_says() {
+    let (rig, id) = start(PLAIN);
+    let Response::Identities(identities) = rig.engine.query(Query::Identities).unwrap() else {
+        panic!("not identities");
+    };
+    let identity = identities.into_iter().next().unwrap();
+    for (position, above) in [
+        (SignaturePosition::Above, true),
+        (SignaturePosition::Below, false),
+    ] {
+        rig.engine
+            .execute(Command::UpdateIdentity {
+                id: identity.id,
+                fields: IdentityFields {
+                    name: "Ada".to_owned(),
+                    address: EmailAddress::parse("ada@example.com").unwrap(),
+                    reply_to: None,
+                    signature: "Ada Lovelace".to_owned(),
+                    signature_html: None,
+                    is_default: true,
+                    signature_position: position,
+                },
+            })
+            .unwrap();
+
+        let text = quote(&rig, id, QuoteKind::Reply).text.unwrap();
+
+        let signature = text.find("Ada Lovelace").unwrap();
+        let quoted = text.find("> Hello").unwrap();
+        assert_eq!(signature < quoted, above, "{text:?}");
+    }
+}
+
+#[test]
+fn an_unknown_message_cannot_be_quoted() {
+    let (rig, _) = start(PLAIN);
+
+    let error = rig
+        .engine
+        .query(Query::QuotedDraft {
+            request: QuoteRequest {
+                message: MessageId::new(9_999),
+                kind: QuoteKind::Reply,
+                compose: ComposeId(1),
+                identity: None,
+                style: style(),
+            },
+        })
+        .unwrap_err();
+
+    assert!(matches!(error, crate::Error::MessageNotFound(_)), "{error}");
+}

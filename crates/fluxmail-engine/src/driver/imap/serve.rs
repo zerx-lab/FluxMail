@@ -2,6 +2,7 @@
 //! older mail, server-side search and quotas. What a request downloads is
 //! kept and announced, so no server is asked twice for it.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use fluxmail_proto::SearchCriteria;
@@ -13,7 +14,7 @@ use crate::engine::keys;
 use crate::shared::Ctx;
 use crate::{
     BodyPart, Error, MailSession, MessageLocation, NewMessage, RemoteError, RemoteErrorKind,
-    ThreadLinks, Uid, parse,
+    RemoteMessage, StoredMailbox, ThreadLinks, Uid, parse,
 };
 
 /// Answers `request` over `session`.
@@ -47,14 +48,23 @@ pub(super) fn answer(
             criteria,
             limit,
         } => search(session, ctx, mailboxes, criteria, *limit).map(Reply::Found),
-        Request::Quota => quota(session).map(Reply::Quotas),
+        Request::Quota => quota(session, ctx).map(Reply::Quotas),
         // The engine refuses these before they reach IMAP: rules are hosted
         // by Sieve scripts off this connection, or by the engine itself.
         Request::Rules | Request::SetRules(_) | Request::Vacation | Request::SetVacation(_) => {
             Err(unsupported("IMAP does not serve this request"))
         }
-        // An IMAP account has no server identities to write to.
-        Request::UpdateIdentity(_) => Err(unsupported("IMAP does not serve this request")),
+        // An IMAP account has no server identities to write to, and no
+        // session of accounts or principals to read.
+        Request::UpdateIdentity(_)
+        | Request::CreateIdentity(_)
+        | Request::DestroyIdentity { .. }
+        | Request::SessionAccounts
+        | Request::Principals => Err(unsupported("IMAP does not serve this request")),
+        // The engine refuses these before they reach IMAP (`driver::lacks`).
+        Request::SetFocused { .. } | Request::KeywordColors | Request::SetKeywordColor { .. } => {
+            Err(unsupported("IMAP does not serve this request"))
+        }
         Request::Thread { links } => thread(session, ctx, links).map(|()| Reply::Done),
         Request::Acl { remote } => Ok(Reply::Acl(session.acl(remote)?)),
         Request::AclRights { remote, identifier } => {
@@ -70,6 +80,10 @@ pub(super) fn answer(
             .map_err(Error::from),
         Request::DeleteAcl { remote, identifier } => session
             .delete_acl(remote, identifier)
+            .map(|()| Reply::Done)
+            .map_err(Error::from),
+        Request::SetQuota { root, limits } => session
+            .set_quota(root, limits)
             .map(|()| Reply::Done)
             .map_err(Error::from),
     }
@@ -340,6 +354,10 @@ fn older(
 /// Searches the mailboxes on the server and stores the hits not stored
 /// yet. Answers the newest `limit` hits of each mailbox, as stored, newest
 /// first.
+///
+/// A server with MULTISEARCH answers for every mailbox in one command, and
+/// only a mailbox with hits that are not stored yet is selected after it;
+/// any other server is asked mailbox by mailbox.
 fn search(
     session: &mut dyn MailSession,
     ctx: &Ctx<'_>,
@@ -348,90 +366,205 @@ fn search(
     limit: u32,
 ) -> Result<Vec<MessageSummary>, Error> {
     let keep = usize::try_from(limit).unwrap_or(usize::MAX);
-    let mut found: Vec<MessageSummary> = Vec::new();
+    // Ages are dates unless the server takes them as they are (WITHIN).
+    let criteria = if session.features().within {
+        Cow::Borrowed(criteria)
+    } else {
+        Cow::Owned(criteria.resolve_relative(ctx.shared.clock.now()))
+    };
+    let mut targets: Vec<(MailboxId, StoredMailbox)> = Vec::new();
     for &mailbox in mailboxes {
-        let Some(stored) = ctx.lock()?.mailbox(mailbox)? else {
-            continue;
-        };
-        if !stored.mailbox.selectable {
-            continue;
+        if let Some(stored) = ctx.lock()?.mailbox(mailbox)?
+            && stored.mailbox.selectable
+        {
+            targets.push((mailbox, stored));
         }
-        let uid_validity = session.enter(&stored.remote)?;
-        if stored.uid_validity != Some(uid_validity) {
-            // Renumbered: what is stored cannot be matched with the
-            // server's uids until the next sync starts the mailbox over.
-            continue;
-        }
-        // The newest hits come without the server listing the others, and
-        // where it can, with their envelopes in the same round trip.
-        let chained = session.search_fetch(criteria, limit)?;
-        let uids = match &chained {
-            Some(messages) => messages.iter().map(|message| message.uid).collect(),
-            None => session.search_newest(criteria, limit)?,
-        };
-        let (Some(&lowest), Some(&highest)) = (uids.first(), uids.last()) else {
-            continue;
-        };
-        let known: HashMap<Uid, MessageId> = ctx
-            .lock()?
-            .refs_in(mailbox, lowest..=highest)?
-            .into_iter()
-            .map(|message| (message.uid, message.id))
-            .collect();
-        let known_ids: Vec<MessageId> = uids
-            .iter()
-            .filter_map(|uid| known.get(uid).copied())
-            .collect();
-        let fetched: Vec<NewMessage> = match chained {
-            Some(messages) => messages
-                .iter()
-                .filter(|message| !known.contains_key(&message.uid))
-                .map(parse::envelope)
-                .collect(),
+    }
+    let mut found: Vec<MessageSummary> = Vec::new();
+    let remotes: Vec<String> = targets
+        .iter()
+        .map(|(_, stored)| stored.remote.clone())
+        .collect();
+    let together = if remotes.len() > 1 {
+        session.search_mailboxes(&remotes, &criteria, limit)?
+    } else {
+        None
+    };
+    for (mailbox, stored) in &targets {
+        let hits = match &together {
+            Some(answers) => {
+                let Some(hit) = answers.iter().find(|hit| hit.remote == stored.remote) else {
+                    continue;
+                };
+                Hits {
+                    uid_validity: hit.uid_validity,
+                    uids: hit.uids.clone(),
+                    chained: None,
+                    selected: false,
+                }
+            }
             None => {
-                let missing: Vec<Uid> = uids
-                    .iter()
-                    .copied()
-                    .filter(|uid| !known.contains_key(uid))
-                    .collect();
-                if missing.is_empty() {
-                    Vec::new()
-                } else {
-                    session
-                        .fetch_uids(&missing)?
-                        .iter()
-                        .map(parse::envelope)
-                        .collect()
+                let uid_validity = session.enter(&stored.remote)?;
+                if stored.uid_validity != Some(uid_validity) {
+                    // Renumbered: what is stored cannot be matched with the
+                    // server's uids until the next sync starts the mailbox
+                    // over.
+                    continue;
+                }
+                // The newest hits come without the server listing the
+                // others, and where it can, with their envelopes in the same
+                // round trip.
+                let chained = session.search_fetch(&criteria, limit)?;
+                let uids = match &chained {
+                    Some(messages) => messages.iter().map(|message| message.uid).collect(),
+                    None => session.search_newest(&criteria, limit)?,
+                };
+                Hits {
+                    uid_validity,
+                    uids,
+                    chained,
+                    selected: true,
                 }
             }
         };
-        let mut storage = ctx.lock()?;
-        found.extend(storage.summaries(&known_ids)?);
-        if !fetched.is_empty() {
-            let inserted = storage.insert_messages(mailbox, fetched)?;
-            let announced: Vec<MessageSummary> = inserted
-                .added
-                .iter()
-                .cloned()
-                .chain(inserted.rethreaded)
-                .collect();
-            if !announced.is_empty() {
-                storage.publish(Event::MessagesUpserted(announced));
-            }
-            found.extend(inserted.added);
+        if stored.uid_validity != Some(hits.uid_validity) {
+            continue;
         }
+        store_hits(session, ctx, *mailbox, stored, hits, &mut found)?;
     }
     found.sort_unstable_by(|a, b| b.date.cmp(&a.date).then(b.id.cmp(&a.id)));
     found.truncate(keep);
     Ok(found)
 }
 
-/// The account's quotas, as its inbox reports them.
-fn quota(session: &mut dyn MailSession) -> Result<Vec<Quota>, Error> {
+/// What a search found in one mailbox.
+struct Hits {
+    uid_validity: u32,
+    /// The newest hits, uid ascending.
+    uids: Vec<Uid>,
+    /// Their envelopes, when the answer came with them.
+    chained: Option<Vec<RemoteMessage>>,
+    /// Whether the session has the mailbox selected.
+    selected: bool,
+}
+
+/// Stores the hits of `mailbox` that are not stored yet and adds all of
+/// them, as stored, to `found`.
+fn store_hits(
+    session: &mut dyn MailSession,
+    ctx: &Ctx<'_>,
+    mailbox: MailboxId,
+    stored: &StoredMailbox,
+    hits: Hits,
+    found: &mut Vec<MessageSummary>,
+) -> Result<(), Error> {
+    let Hits {
+        uids,
+        chained,
+        selected,
+        ..
+    } = hits;
+    let (Some(&lowest), Some(&highest)) = (uids.first(), uids.last()) else {
+        return Ok(());
+    };
+    let known: HashMap<Uid, MessageId> = ctx
+        .lock()?
+        .refs_in(mailbox, lowest..=highest)?
+        .into_iter()
+        .map(|message| (message.uid, message.id))
+        .collect();
+    let known_ids: Vec<MessageId> = uids
+        .iter()
+        .filter_map(|uid| known.get(uid).copied())
+        .collect();
+    let fetched: Vec<NewMessage> = match chained {
+        Some(messages) => messages
+            .iter()
+            .filter(|message| !known.contains_key(&message.uid))
+            .map(parse::envelope)
+            .collect(),
+        None => {
+            let missing: Vec<Uid> = uids
+                .iter()
+                .copied()
+                .filter(|uid| !known.contains_key(uid))
+                .collect();
+            if missing.is_empty() {
+                Vec::new()
+            } else {
+                if !selected {
+                    session.enter(&stored.remote)?;
+                }
+                session
+                    .fetch_uids(&missing)?
+                    .iter()
+                    .map(parse::envelope)
+                    .collect()
+            }
+        }
+    };
+    let mut storage = ctx.lock()?;
+    found.extend(storage.summaries(&known_ids)?);
+    if !fetched.is_empty() {
+        let inserted = storage.insert_messages(mailbox, fetched)?;
+        let announced: Vec<MessageSummary> = inserted
+            .added
+            .iter()
+            .cloned()
+            .chain(inserted.rethreaded)
+            .collect();
+        if !announced.is_empty() {
+            storage.publish(Event::MessagesUpserted(announced));
+        }
+        found.extend(inserted.added);
+    }
+    Ok(())
+}
+
+/// The account's quotas under every quota root a mailbox names: the
+/// inbox's first (its refusal is the answer), then each other stored
+/// mailbox's. A root several mailboxes share is reported once.
+fn quota(session: &mut dyn MailSession, ctx: &Ctx<'_>) -> Result<Vec<Quota>, Error> {
     if !session.features().quota {
         return Err(unsupported("the server does not offer QUOTA"));
     }
-    Ok(session.quota("INBOX")?)
+    let mut quotas = session.quota("INBOX")?;
+    let others: Vec<String> = ctx
+        .lock()?
+        .mailboxes(Some(ctx.account))?
+        .into_iter()
+        .filter(|stored| {
+            stored.mailbox.selectable
+                && !stored.local
+                && !crate::ops::is_placeholder(&stored.remote)
+                && !stored.remote.eq_ignore_ascii_case("INBOX")
+        })
+        .map(|stored| stored.remote)
+        .collect();
+    for remote in others {
+        match session.quota(&remote) {
+            Ok(found) => {
+                for quota in found {
+                    if !quotas
+                        .iter()
+                        .any(|known| known.root == quota.root && known.resource == quota.resource)
+                    {
+                        quotas.push(quota);
+                    }
+                }
+            }
+            // A mailbox whose roots the server will not tell leaves the
+            // others' answers standing; a lost connection ends the lot.
+            Err(error) if error.kind != RemoteErrorKind::Unreachable => {
+                log::debug!(
+                    "account {}: no quota roots for {remote}: {error}",
+                    ctx.account
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(quotas)
 }
 
 /// Finds the members of the conversation of the stored messages with these

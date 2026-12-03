@@ -1,13 +1,13 @@
 use std::collections::HashSet;
 
 use fluxmail_proto::{
-    AccountId, AccountSync, Command, Event, JunkFilter, MailboxRole, MessageId, Query, Response,
-    SyncState,
+    AccountId, AccountSync, AuthVerdict, Command, Event, JunkFilter, MailboxRole, MessageId, Query,
+    ReportedAuthentication, Response, SyncState,
 };
 
 use super::tokens_of;
 use crate::engine::rig::{Rig, is_idle, new_mail, server};
-use crate::testing::unseen;
+use crate::testing::{FakeMailAuth, unseen};
 use crate::{Error, JunkModel, Storage, TokenCounts};
 
 const SPAM_SUBJECT: &str = "Claim your free prize";
@@ -411,7 +411,7 @@ fn a_junk_filter_that_cannot_file_the_mail_leaves_it_in_the_inbox_and_the_sync_s
     let inbox = rig.mailbox("INBOX").id;
     let mut storage = rig.fx.storage.clone();
     for summary in rig.messages(inbox) {
-        let tokens = tokens_of(&storage, &summary).unwrap();
+        let tokens = tokens_of(&rig.fx.mail_auth, &storage, &summary).unwrap();
         let junk = summary.subject == SPAM_SUBJECT;
         storage
             .train_junk(rig.account, summary.id, junk, &tokens)
@@ -426,4 +426,44 @@ fn a_junk_filter_that_cannot_file_the_mail_leaves_it_in_the_inbox_and_the_sync_s
     let arrived = new_mail(&round);
     assert_eq!(arrived.len(), 1);
     assert_eq!(rig.stored(arrived[0]).mailbox, inbox);
+}
+
+#[test]
+fn what_the_servers_said_about_a_message_is_learned_with_it() {
+    let fx = server();
+    fx.server.add_mailbox("Junk", Some(MailboxRole::Junk));
+    fx.server.deliver_raw(
+        "INBOX",
+        b"From: Lottery <offers@lottery-deals.example>\r\nTo: ada@example.com\r\n\
+Subject: Claim your free prize\r\nX-Spam-Flag: YES\r\nX-Rspamd-Score: 12.0\r\n\r\n\
+You are a winner\r\n",
+        unseen(),
+    );
+    let mut authentication = FakeMailAuth::authentication(AuthVerdict::None);
+    authentication.reported = vec![ReportedAuthentication {
+        authserv_id: "mx.example.com".to_owned(),
+        spf: None,
+        dkim: Vec::new(),
+        dmarc: Some(AuthVerdict::Fail),
+    }];
+    fx.mail_auth.set_authentication(authentication);
+    let rig = Rig::new(fx);
+    let id = ids_of(&rig, "INBOX", SPAM_SUBJECT)[0];
+    // The body is stored once it was read; the signals come with it.
+    rig.engine.query(Query::MessageBody { id }).unwrap();
+
+    mark(&rig, &[id], true);
+
+    for token in [
+        "server:spam-flag=yes",
+        "server:rspamd-score=extreme",
+        "server:auth-dmarc=fail",
+    ] {
+        assert_eq!(
+            counts(&rig, token),
+            TokenCounts { junk: 1, ham: 0 },
+            "{token}"
+        );
+    }
+    assert_eq!(counts(&rig, "server:auth-spf=pass"), TokenCounts::default());
 }

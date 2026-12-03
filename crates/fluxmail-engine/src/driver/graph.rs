@@ -6,7 +6,7 @@ use super::credentials;
 use super::store::StoreDriver;
 use super::{Driver, Placement};
 use crate::shared::{Ctx, Shared};
-use crate::{Error, Login, StoreSession, TokenPurpose};
+use crate::{AddressBookSession, Error, Login, StoreSession, TokenPurpose};
 
 /// Opens the account's worker session.
 pub(super) fn connect(ctx: &Ctx<'_>, settings: &GraphSettings) -> Result<Box<dyn Driver>, Error> {
@@ -35,6 +35,28 @@ pub(super) fn verify(
 ) -> Result<(), Error> {
     open(shared, account, settings, supplied)?.close();
     Ok(())
+}
+
+/// Opens the account's Graph contacts, in the shared mailbox when the
+/// settings name one, with a token of their own: a grant made before
+/// FluxMail asked for contacts cannot get one, and only the contacts fail.
+pub(super) fn address_book(
+    shared: &Shared,
+    account: AccountId,
+    settings: &GraphSettings,
+) -> Result<Box<dyn AddressBookSession>, Error> {
+    let secret = credentials::resolve_for(
+        shared,
+        account,
+        &GraphSettings::AUTH,
+        None,
+        TokenPurpose::GraphContacts,
+    )?;
+    let login = Login {
+        username: settings.mailbox.as_ref().map_or("", EmailAddress::as_str),
+        credential: secret.credential(),
+    };
+    Ok(shared.graph.address_book("", &login)?)
 }
 
 fn open(

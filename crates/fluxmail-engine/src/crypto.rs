@@ -9,7 +9,8 @@
 use std::fmt;
 
 use fluxmail_proto::{
-    CryptoScheme, KeyAlgorithm, MessageSecurity, SecretKeyFormat, TrustedCertificate,
+    CryptoScheme, KeyAlgorithm, KeyRevocationReason, MessageSecurity, OpenPgpVersion,
+    SecretKeyFormat, TrustedCertificate,
 };
 
 use crate::Authority;
@@ -102,6 +103,11 @@ pub trait Crypto: Send + Sync {
     /// [`Protect`] for what is produced.
     fn protect(&self, request: &Protect<'_>) -> Result<Vec<u8>, CryptoError>;
 
+    /// Protects one file attached to an inline OpenPGP message, which has
+    /// no entity to carry it. See [`ProtectFile`] for what is produced.
+    /// S/MIME has no inline form: [`CryptoError::Unsupported`].
+    fn protect_file(&self, request: &ProtectFile<'_>) -> Result<Vec<u8>, CryptoError>;
+
     /// Opens a received message: decrypts what is encrypted, checks what is
     /// signed. `entity` is the message as received; `sender` is the address
     /// of its `From` header, against which a signing key is judged. Keys come
@@ -188,6 +194,54 @@ pub trait Crypto: Send + Sync {
         public: &[u8],
         keys: &dyn KeyLookup,
     ) -> Result<Revocation, CryptoError>;
+
+    /// Revokes the OpenPGP key `public` with a revocation signature the
+    /// unprotected `secret` makes, dated now. The answer is the key as it is
+    /// from now on: the public part with the revocation, and the unprotected
+    /// secret part with it, so that [`KeyMaterial::revoked`] is set. A key
+    /// that is revoked already is [`CryptoError::Unusable`]; a `secret` that
+    /// is not the key's is [`CryptoError::Malformed`].
+    fn revoke(
+        &self,
+        public: &[u8],
+        secret: &str,
+        revocation: &Revoke<'_>,
+    ) -> Result<KeyMaterial, CryptoError>;
+
+    /// Dates the OpenPGP key `public` to expire `expires_in_days` from now,
+    /// or never with `None`, by making its self-signatures again with the
+    /// unprotected `secret`. This extends a key that expired as well as
+    /// shortens one. The answer is the key as it is from now on, both
+    /// parts, as [`Crypto::revoke`] has it. A revoked key is
+    /// [`CryptoError::Unusable`].
+    fn set_expiry(
+        &self,
+        public: &[u8],
+        secret: &str,
+        expires_in_days: Option<u32>,
+    ) -> Result<KeyMaterial, CryptoError>;
+
+    /// The OpenPGP `secret` part with the self-signatures of `public`, the
+    /// same key as it is now: what [`Crypto::revoke`] and
+    /// [`Crypto::set_expiry`] changed in the public part, carried over to a
+    /// stored secret part, which may be protected by a passphrase (the
+    /// protection is kept; nothing is unlocked). A `public` of another key is
+    /// [`CryptoError::Malformed`].
+    fn update_secret(&self, secret: &str, public: &[u8]) -> Result<String, CryptoError>;
+
+    /// The armored revocation certificate of the OpenPGP key `public`: its
+    /// primary key and the revocation signature, nothing else, so that it
+    /// can be handed to whoever must learn of the revocation. A key that is
+    /// not revoked is [`CryptoError::Unusable`].
+    fn revocation_certificate(&self, public: &[u8]) -> Result<String, CryptoError>;
+}
+
+/// The reason given when the OpenPGP key is revoked ([`Crypto::revoke`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Revoke<'a> {
+    pub reason: KeyRevocationReason,
+    /// What readers of the revocation are told; may be empty.
+    pub description: &'a str,
 }
 
 /// A key to generate.
@@ -201,6 +255,8 @@ pub struct Generate<'a> {
     pub algorithm: Option<KeyAlgorithm>,
     /// OpenPGP: the key expires this many days from now.
     pub expires_in_days: Option<u32>,
+    /// OpenPGP: the key format. S/MIME has no version 6.
+    pub version: OpenPgpVersion,
 }
 
 /// A secret key as a file.
@@ -225,6 +281,8 @@ pub struct KeyMaterial {
     /// Seconds since the Unix epoch.
     pub created: i64,
     pub expires: Option<i64>,
+    /// OpenPGP: the key carries a valid revocation signature.
+    pub revoked: bool,
     /// The public part, which the engine keeps in its storage. OpenPGP: the
     /// binary transferable public key. S/MIME: the DER certificates
     /// concatenated, the end-entity certificate first, then its chain.
@@ -243,6 +301,7 @@ impl fmt::Debug for KeyMaterial {
             .field("names", &self.names)
             .field("created", &self.created)
             .field("expires", &self.expires)
+            .field("revoked", &self.revoked)
             .field("public", &format_args!("{} bytes", self.public.len()))
             .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
             .finish()
@@ -309,8 +368,34 @@ pub struct Protect<'a> {
     /// instead of wrapping the entity. The entity must be a single
     /// `text/plain` part; anything else is [`CryptoError::Unsupported`].
     /// The outer entity is then `text/plain` with the cleartext signature
-    /// or the armored message as its body.
+    /// or the armored message as its body. The files of such a message
+    /// are protected one by one, by [`Crypto::protect_file`].
     pub inline: bool,
+}
+
+/// A file attached to an inline OpenPGP message, to protect on its own.
+///
+/// [`Crypto::protect_file`] returns the bytes of a file to attach next to
+/// the message body, as the Enigmail and Thunderbird convention has it:
+///
+/// | `encrypt_to` | `sign` | Result |
+/// |---|---|---|
+/// | some | no | the file as a binary OpenPGP message (`<name>.pgp`) |
+/// | some | yes | the same, signed inside |
+/// | empty | yes | a binary detached signature of the file (`<name>.sig`) |
+///
+/// With neither there is nothing to do: [`CryptoError::Malformed`]. As for
+/// [`Protect`], the signer's own key is among the recipients when both are
+/// set; with `sign` unset the caller adds it to `encrypt_to`.
+#[derive(Debug, Clone, Copy)]
+pub struct ProtectFile<'a> {
+    pub scheme: CryptoScheme,
+    /// The file's bytes as they are.
+    pub data: &'a [u8],
+    /// Sign with this key: it needs both parts.
+    pub sign: Option<&'a StoredKey>,
+    /// The public parts of the keys to encrypt to. Empty: do not encrypt.
+    pub encrypt_to: &'a [&'a [u8]],
 }
 
 /// A message [`Crypto::unprotect`] found protected.

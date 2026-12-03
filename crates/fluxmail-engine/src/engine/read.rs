@@ -4,14 +4,16 @@ use std::collections::BTreeMap;
 
 use fluxmail_proto::{
     AccountId, Bytes, MailboxId, MessageBody, MessageId, MessageScope, MessageSource,
-    MessageSummary, PartId, Quota, RemoteSearch, Report, ReportKind, Search, SearchCriteria,
-    SearchResult, SearchScope, SearchSnippet, ThreadId, ThreadSummary,
+    MessageSummary, PartId, Quota, QuotaLimit, RemoteSearch, Report, ReportKind, Search,
+    SearchCriteria, SearchCursor, SearchResult, SearchScope, SearchSnippet, ServerSettings,
+    ThreadId, ThreadNode, ThreadSummary,
 };
 
 use super::{Engine, keys, outgoing};
 use crate::driver::{self, Capability, Reply, Request};
 use crate::ops;
 use crate::parse;
+use crate::threading;
 use crate::{Error, MessageLocation, cut};
 
 impl Engine {
@@ -44,9 +46,15 @@ impl Engine {
         Ok(self.shared.lock()?.threads(scope, before, limit)?)
     }
 
-    /// Every stored message of a conversation, oldest first.
-    pub(super) fn thread(&self, id: ThreadId) -> Result<Vec<MessageSummary>, Error> {
-        Ok(self.shared.lock()?.thread(id)?)
+    /// Every stored message of a conversation as a tree of replies.
+    pub(super) fn thread(&self, id: ThreadId) -> Result<Vec<ThreadNode>, Error> {
+        let storage = self.shared.lock()?;
+        let mut members = Vec::new();
+        for summary in storage.thread(id)? {
+            let links = storage.message_links(summary.id)?.unwrap_or_default();
+            members.push((summary, links));
+        }
+        Ok(threading::tree(members))
     }
 
     /// Downloads the members of a conversation that are not stored, over
@@ -89,7 +97,7 @@ impl Engine {
             if let Some(raw) = raw {
                 self.received_body(account, &raw, body)?
             } else {
-                let inline = parse::inline_openpgp(body.text.as_deref());
+                let inline = parse::inline_openpgp(&body);
                 if inline
                     || body
                         .unsubscribe
@@ -119,6 +127,7 @@ impl Engine {
             body.receipt_to = None;
         }
         self.track_invitation(account, &mut body)?;
+        self.protect_html(id, &mut body)?;
         Ok(body)
     }
 
@@ -217,17 +226,34 @@ impl Engine {
         self.shared.ask(account, request)
     }
 
-    /// What matches `search`, newest first, at most its limit.
+    /// What matches `search`, newest first, at most its limit, after its
+    /// cursor.
     ///
     /// Storage answers first, from what it holds: the headers of every
-    /// stored message and the text of those whose bodies were downloaded.
-    /// With `remote` the servers of the accounts in scope are asked too, for
-    /// the messages never downloaded; those are stored (and announced) and
-    /// join the answer. A server that cannot answer (offline, slow,
-    /// refusing) leaves the other hits as the answer, and the answer says
-    /// so: [`RemoteSearch::Failed`] carries the first failure.
+    /// stored message and the text (with the file names) of those whose
+    /// bodies were downloaded. With `remote` the servers of the accounts in
+    /// scope are asked too, for the messages never downloaded; those are
+    /// stored (and announced) and join the answer. A server that cannot
+    /// answer (offline, slow, refusing) leaves the other hits as the
+    /// answer, and the answer says so: [`RemoteSearch::Failed`] carries the
+    /// first failure. A search on the files of messages asks no server: only
+    /// a stored message has file names to judge.
+    ///
+    /// The answer's `next` continues after its last message; pages cut at
+    /// the same date still follow each other exactly, since the order is
+    /// date, then id.
     pub(super) fn search(&self, search: Search) -> Result<SearchResult, Error> {
-        let remote = if search.remote {
+        let after = search
+            .cursor
+            .as_ref()
+            .map(|cursor| {
+                cursor.position().ok_or_else(|| {
+                    Error::InvalidSearch("the cursor is not one a search gave".to_owned())
+                })
+            })
+            .transpose()?;
+        let asks_servers = search.remote && !judged_here_only(&search.criteria);
+        let remote = if asks_servers {
             RemoteSearch::Complete
         } else {
             RemoteSearch::NotRequested
@@ -237,35 +263,65 @@ impl Engine {
             return Ok(SearchResult {
                 messages: Vec::new(),
                 remote,
+                next: None,
                 snippets: Vec::new(),
             });
         }
+        let page = usize::try_from(limit).unwrap_or(usize::MAX);
+        // Ages count from now: the index reads them as dates. A server of
+        // IMAP with WITHIN takes them as they are (the session resolves the
+        // rest); every other driver gets the dates.
+        let criteria = search.criteria.resolve_relative(self.shared.clock.now());
         let (mut hits, servers) = {
             let storage = self.shared.lock()?;
-            let hits = storage.search(search.scope, &search.criteria, limit)?;
-            let servers = if search.remote {
+            // One more than the page tells whether another page follows.
+            let hits = storage.search(search.scope, &criteria, after, limit.saturating_add(1))?;
+            let servers = if asks_servers {
                 searchable(&*storage, search.scope)?
             } else {
                 BTreeMap::new()
             };
             (hits, servers)
         };
+        let mut more = hits.len() > page;
         if servers.is_empty() {
-            return self.with_snippets(hits, remote, &search.criteria, Vec::new());
+            hits.truncate(page);
+            return self.with_snippets(hits, more, remote, &criteria, Vec::new());
         }
         let mut remote = RemoteSearch::Complete;
         let mut snippets = Vec::new();
         for (account, mailboxes) in servers {
+            let asks_imap = self
+                .shared
+                .lock()?
+                .account(account)?
+                .and_then(|row| row.settings)
+                .is_some_and(|settings| matches!(settings, ServerSettings::Imap(_)));
             let request = Request::Search {
                 mailboxes,
-                criteria: search.criteria.clone(),
+                criteria: before_cursor(
+                    if asks_imap {
+                        &search.criteria
+                    } else {
+                        &criteria
+                    },
+                    after,
+                ),
                 limit,
             };
             match self.shared.ask(account, request).and_then(Reply::hits) {
                 Ok((found, marked)) => {
                     snippets.extend(marked);
+                    // A server that filled its page may hold more.
+                    more |= found.len() >= page;
                     for summary in found {
-                        if !hits.iter().any(|known| known.id == summary.id) {
+                        if hits.iter().any(|known| known.id == summary.id) {
+                            continue;
+                        }
+                        // A server's page reaches back to the cursor's date,
+                        // so it repeats messages already shown: drop what
+                        // the cursor has passed.
+                        if after.is_none_or(|(date, id)| (summary.date, summary.id) < (date, id)) {
                             hits.push(summary);
                         }
                     }
@@ -282,16 +338,19 @@ impl Engine {
             }
         }
         hits.sort_unstable_by(|a, b| b.date.cmp(&a.date).then(b.id.cmp(&a.id)));
-        hits.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-        self.with_snippets(hits, remote, &search.criteria, snippets)
+        more |= hits.len() > page;
+        hits.truncate(page);
+        self.with_snippets(hits, more, remote, &criteria, snippets)
     }
 
-    /// The answer to a search: `hits` with an excerpt for each that has one.
-    /// The server's (`snippets`) are preferred; the rest come from the text
-    /// kept here.
+    /// The answer to a search: `hits` with an excerpt for each that has one,
+    /// and the cursor of the next page when `more` follow. The server's
+    /// excerpts (`snippets`) are preferred; the rest come from the text kept
+    /// here.
     fn with_snippets(
         &self,
         hits: Vec<MessageSummary>,
+        more: bool,
         remote: RemoteSearch,
         criteria: &SearchCriteria,
         mut snippets: Vec<SearchSnippet>,
@@ -310,9 +369,11 @@ impl Engine {
                     .map(|(message, text)| SearchSnippet { message, text }),
             );
         }
+        let next = hits.last().filter(|_| more).map(SearchCursor::after);
         Ok(SearchResult {
             messages: hits,
             remote,
+            next,
             snippets,
         })
     }
@@ -329,17 +390,41 @@ impl Engine {
     /// The account's storage quotas, as its server reports them. A protocol
     /// that has none refuses without connecting.
     pub(super) fn quota(&self, account: AccountId) -> Result<Vec<Quota>, Error> {
-        {
-            let storage = self.shared.lock()?;
-            let row = storage
-                .account(account)?
-                .ok_or(Error::AccountNotFound(account))?;
-            let settings = row.settings.ok_or(Error::AccountNotConfigured(account))?;
-            if let Some(refusal) = driver::lacks(&settings, Capability::Quota) {
-                return Err(refusal);
-            }
-        }
+        self.ensure_quota(account)?;
         self.shared.ask(account, Request::Quota)?.quotas()
+    }
+
+    /// Sets the limits of the quota root `root` of an IMAP account, at once
+    /// (nothing is queued). A protocol without quotas refuses without
+    /// connecting; the server refuses what the account may not set.
+    pub(super) fn set_quota(
+        &self,
+        account: AccountId,
+        root: String,
+        limits: Vec<QuotaLimit>,
+    ) -> Result<(), Error> {
+        self.ensure_quota(account)?;
+        if root.chars().any(char::is_control) {
+            return Err(Error::InvalidQuota(format!(
+                "{root:?} is not a quota root a server can name"
+            )));
+        }
+        self.shared
+            .ask(account, Request::SetQuota { root, limits })
+            .map(drop)
+    }
+
+    /// Refuses an account whose protocol has no quotas.
+    fn ensure_quota(&self, account: AccountId) -> Result<(), Error> {
+        let storage = self.shared.lock()?;
+        let row = storage
+            .account(account)?
+            .ok_or(Error::AccountNotFound(account))?;
+        let settings = row.settings.ok_or(Error::AccountNotConfigured(account))?;
+        match driver::lacks(&settings, Capability::Quota) {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
+        }
     }
 }
 
@@ -352,6 +437,11 @@ fn searchable(
         SearchScope::All => storage.mailboxes(None)?,
         SearchScope::Account(account) => storage.mailboxes(Some(account))?,
         SearchScope::Mailbox(id) => storage.mailbox(id)?.into_iter().collect(),
+        SearchScope::Role(role) => {
+            let mut mailboxes = storage.mailboxes(None)?;
+            mailboxes.retain(|stored| stored.mailbox.role == role);
+            mailboxes
+        }
     };
     let mut servers: BTreeMap<AccountId, Vec<MailboxId>> = BTreeMap::new();
     for stored in mailboxes {
@@ -364,3 +454,31 @@ fn searchable(
     }
     Ok(servers)
 }
+
+/// Whether only the messages stored here can be judged against `criteria`:
+/// the names and types of files are indexed with the text of the bodies
+/// read here, and no server is asked to match them.
+fn judged_here_only(criteria: &SearchCriteria) -> bool {
+    [&criteria.attachment_name, &criteria.attachment_type]
+        .into_iter()
+        .any(|criterion| {
+            criterion
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+        })
+}
+
+/// `criteria` narrowed to the dates a cursor leaves: its own second or
+/// earlier. A server cannot order the messages of one second as the engine
+/// does, so the caller drops the ones the cursor has passed.
+fn before_cursor(criteria: &SearchCriteria, after: Option<(i64, MessageId)>) -> SearchCriteria {
+    let mut narrowed = criteria.clone();
+    if let Some((date, _)) = after {
+        let limit = date.saturating_add(1);
+        narrowed.before = Some(narrowed.before.map_or(limit, |before| before.min(limit)));
+    }
+    narrowed
+}
+
+#[cfg(test)]
+mod tests;

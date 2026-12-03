@@ -48,13 +48,16 @@ use mail_builder::headers::text::Text;
 use mail_builder::mime::{BodyPart, MimePart};
 use mail_parser::html_to_text;
 
-use crate::Envelope;
 use crate::invites;
 use crate::parse::{flowed, is_token_char};
+use crate::{Envelope, StoredPart};
 
+mod abuse;
 mod protected;
+pub(crate) mod quote;
 
-pub(crate) use protected::{HIDDEN_SUBJECT, Protected, protected_entity};
+pub(crate) use abuse::{AbuseReport, abuse_report};
+pub(crate) use protected::{HIDDEN_SUBJECT, Protected, inline_message, protected_entity};
 
 /// How many ids a `References` header keeps: the first one, which names the
 /// thread, and the newest ones. Servers and clients limit the line, and a
@@ -243,6 +246,9 @@ pub enum TextFormat {
     Flowed,
     /// As it is, line breaks and spaces untouched: what a text signature
     /// (inline OpenPGP) needs, as wrapping would change the signed text.
+    /// Only the text body is written: an HTML body gives way to the text
+    /// made of it, and the files and the calendar are not part of the
+    /// entity; whoever protects the text in place carries them itself.
     Verbatim,
 }
 
@@ -273,6 +279,52 @@ pub fn envelope(outgoing: &Outgoing<'_>) -> Envelope {
     let mut envelope = Envelope::new(bare(&outgoing.from.address).into_owned(), recipients);
     envelope.priority = outgoing.priority;
     envelope
+}
+
+/// Where in `raw`, the finished message, the base64 content of each of
+/// `files` lies, so that a server that holds the message each was taken from
+/// can build the sent copy from its own bytes of it. A file is a message and
+/// part of it, and the bytes the part decodes to. It is found by its
+/// content, as a base64 part of `raw` that decodes to exactly these bytes; a
+/// file that is not found, because it is empty or a layer after composing
+/// changed it, is left out and goes as text. The range is the base64 text
+/// without the line breaks that end it, which the text after it keeps, so
+/// that a server's own bytes of the file, with or without them, fit in
+/// its place. Sorted by position.
+pub fn stored_parts(
+    raw: &[u8],
+    files: &[(fluxmail_proto::MessageId, &fluxmail_proto::PartId, &[u8])],
+) -> Vec<StoredPart> {
+    let Some(parsed) = mail_parser::MessageParser::default().parse(raw) else {
+        return Vec::new();
+    };
+    let mut found: Vec<StoredPart> = Vec::with_capacity(files.len());
+    for &(message, part, data) in files {
+        if data.is_empty() {
+            continue;
+        }
+        let hit = parsed.parts().find_map(|candidate| {
+            let start = usize::try_from(candidate.offset_body()).ok()?;
+            let end = usize::try_from(candidate.offset_end()).ok()?;
+            let end = start.saturating_add(raw.get(start..end)?.trim_ascii_end().len());
+            let base64 = candidate
+                .content_transfer_encoding()
+                .is_some_and(|name| name.trim().eq_ignore_ascii_case("base64"));
+            let taken = found.iter().any(|stored| stored.start == start);
+            (base64 && !taken && !candidate.is_multipart() && *candidate.decoded() == *data)
+                .then_some((start, end))
+        });
+        if let Some((start, end)) = hit {
+            found.push(StoredPart {
+                message,
+                part: part.clone(),
+                start,
+                end,
+            });
+        }
+    }
+    found.sort_by_key(|stored| stored.start);
+    found
 }
 
 /// The `type/subtype` for a file name, by its extension; `application/octet-stream`
@@ -793,6 +845,9 @@ fn content<'b>(outgoing: &'b Outgoing<'_>, format: TextFormat) -> MimePart<'b> {
             Cow::<str>::Owned(flowed::encode(&text)),
         ),
     });
+    if format == TextFormat::Verbatim {
+        return text.unwrap_or_else(|| MimePart::new("text/plain", ""));
+    }
     let html = outgoing
         .html
         .as_deref()
@@ -958,6 +1013,45 @@ mod tests {
 
     use super::*;
     use crate::parse;
+
+    #[test]
+    fn the_base64_content_of_a_file_is_located_by_its_bytes() {
+        let first: Vec<u8> = (0..=255).cycle().take(1000).collect();
+        let second = b"second file".to_vec();
+        let unrelated = b"not in the message".to_vec();
+        let mut outgoing = draft();
+        outgoing.files = vec![
+            file("a.bin", "application/octet-stream", None, &first),
+            file("b.bin", "application/octet-stream", None, &second),
+        ];
+        let raw = build(&outgoing);
+        let (a, b) = (PartId("2".to_owned()), PartId("3".to_owned()));
+        let found = stored_parts(
+            &raw,
+            &[
+                (MessageId::new(9), &b, &second),
+                (MessageId::new(9), &a, &first),
+                (MessageId::new(9), &a, &unrelated),
+                (MessageId::new(9), &a, &[]),
+            ],
+        );
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!((found[0].part.clone(), found[1].part.clone()), (a, b));
+        for (stored, data) in found.iter().zip([&first, &second]) {
+            let text = std::str::from_utf8(&raw[stored.start..stored.end]).unwrap();
+            // The part's bytes as a server holds them: no line break at the
+            // end, which belongs to the boundary that follows.
+            assert!(!text.ends_with('\n'), "{text:?}");
+            let encoded: String = text.split("\r\n").collect();
+            use base64::Engine as _;
+            assert_eq!(
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .unwrap(),
+                *data
+            );
+        }
+    }
 
     fn mailbox(name: Option<&str>, address: &str) -> Correspondent {
         Correspondent {

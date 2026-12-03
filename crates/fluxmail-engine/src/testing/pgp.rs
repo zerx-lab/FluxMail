@@ -8,7 +8,7 @@ use fluxmail_proto::{CryptoScheme, MessageSecurity};
 
 use super::engine::{
     Authority, AutocryptHeader, AutocryptSetupKey, Crypto, CryptoError, Generate, KeyLookup,
-    KeyMaterial, Protect, Revocation, SecretExport, Unprotected,
+    KeyMaterial, Protect, ProtectFile, Revocation, Revoke, SecretExport, Unprotected,
 };
 use super::unused::UnusedService;
 
@@ -20,6 +20,7 @@ pub(crate) struct ScriptedPgp(Arc<Mutex<Script>>);
 #[derive(Default)]
 struct Script {
     protected: Vec<Vec<u8>>,
+    files: Vec<Vec<u8>>,
     opened: Option<Vec<u8>>,
 }
 
@@ -31,6 +32,11 @@ impl ScriptedPgp {
     /// The inner entities `protect` was given, oldest first.
     pub(crate) fn protected(&self) -> Vec<Vec<u8>> {
         script(self).protected.clone()
+    }
+
+    /// The files `protect_file` was given, oldest first.
+    pub(crate) fn protected_files(&self) -> Vec<Vec<u8>> {
+        script(self).files.clone()
     }
 
     /// From now on `unprotect` finds every message encrypted and opens it to
@@ -50,6 +56,7 @@ fn key(address: &str, secret: bool) -> KeyMaterial {
         names: Vec::new(),
         created: 1,
         expires: None,
+        revoked: false,
         public: address.as_bytes().to_vec(),
         secret: secret.then(|| format!("{SECRET}{address}")),
     }
@@ -130,7 +137,18 @@ impl Crypto for ScriptedPgp {
 
     fn protect(&self, request: &Protect<'_>) -> Result<Vec<u8>, CryptoError> {
         script(self).protected.push(request.entity.to_vec());
+        if request.inline {
+            return Ok(b"Content-Type: text/plain\r\n\r\nsealed text\r\n".to_vec());
+        }
         Ok(b"Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=crypto\r\n\r\nopaque\r\n".to_vec())
+    }
+
+    /// Keeps the file as it is, and answers with `sealed:` and its bytes.
+    fn protect_file(&self, request: &ProtectFile<'_>) -> Result<Vec<u8>, CryptoError> {
+        script(self).files.push(request.data.to_vec());
+        let mut sealed = b"sealed:".to_vec();
+        sealed.extend_from_slice(request.data);
+        Ok(sealed)
     }
 
     fn unprotect(
@@ -217,8 +235,7 @@ impl Crypto for ScriptedPgp {
             .and_then(|(_, body)| body.lines().next())
             .ok_or_else(|| CryptoError::Malformed("not a Setup Message".into()))?;
         let mut parts = payload.splitn(3, ':');
-        let (Some(prefer), Some(sealed), Some(secret)) =
-            (parts.next(), parts.next(), parts.next())
+        let (Some(prefer), Some(sealed), Some(secret)) = (parts.next(), parts.next(), parts.next())
         else {
             return Err(CryptoError::Malformed("not a Setup Message".into()));
         };
@@ -249,5 +266,31 @@ impl Crypto for ScriptedPgp {
         keys: &dyn KeyLookup,
     ) -> Result<Revocation, CryptoError> {
         UnusedService.certificate_revocation(public, keys)
+    }
+
+    fn revoke(
+        &self,
+        public: &[u8],
+        secret: &str,
+        revocation: &Revoke<'_>,
+    ) -> Result<KeyMaterial, CryptoError> {
+        UnusedService.revoke(public, secret, revocation)
+    }
+
+    fn set_expiry(
+        &self,
+        public: &[u8],
+        secret: &str,
+        expires_in_days: Option<u32>,
+    ) -> Result<KeyMaterial, CryptoError> {
+        UnusedService.set_expiry(public, secret, expires_in_days)
+    }
+
+    fn update_secret(&self, secret: &str, public: &[u8]) -> Result<String, CryptoError> {
+        UnusedService.update_secret(secret, public)
+    }
+
+    fn revocation_certificate(&self, public: &[u8]) -> Result<String, CryptoError> {
+        UnusedService.revocation_certificate(public)
     }
 }

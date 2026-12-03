@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use super::engine::{
-    AddressBookConnector, AddressBookSession, BookChanges, BookState, Condition, Credential,
-    Login, RemoteAddressBook, RemoteCard, RemoteEntry, RemoteError, RemoteErrorKind, Removed,
-    Stored,
+    AddressBookConnector, AddressBookSession, BookChanges, BookState, Condition, Credential, Login,
+    RemoteAddressBook, RemoteCard, RemoteEntry, RemoteError, RemoteErrorKind, Removed,
+    StoreConnector, StoreSession, Stored,
 };
 use super::locked;
 
@@ -35,6 +35,7 @@ struct Data {
     login: Option<(String, String)>,
     legacy: bool,
     silent_puts: bool,
+    assign_hrefs: bool,
     down: bool,
     /// What each call was, in order.
     log: Vec<String>,
@@ -72,6 +73,12 @@ impl FakeAddressBook {
     /// Does not say the new entity tag after an upload.
     pub(crate) fn silent_puts(&self) {
         locked(&self.0).silent_puts = true;
+    }
+
+    /// Names the cards it creates itself, as a server with its own ids
+    /// does (JMAP, an API), and says where an upload put one.
+    pub(crate) fn assign_hrefs(&self) {
+        locked(&self.0).assign_hrefs = true;
     }
 
     /// Refuses every connection as an unreachable server does.
@@ -281,7 +288,7 @@ impl AddressBookSession for Session {
         condition: &Condition,
     ) -> Result<Stored, RemoteError> {
         let mut data = locked(&self.0);
-        let silent = data.silent_puts;
+        let (silent, assign) = (data.silent_puts, data.assign_hrefs);
         data.log.push(match condition {
             Condition::Create => format!("put {href} create"),
             Condition::Match(etag) => format!("put {href} match {etag}"),
@@ -305,8 +312,11 @@ impl AddressBookSession for Session {
         if !holds {
             return Ok(Stored::Conflict);
         }
-        let etag = book.write(href, vcard);
+        let placed = (assign && matches!(condition, Condition::Create))
+            .then(|| format!("{}srv{}", book.href, book.revision + 1));
+        let etag = book.write(placed.as_deref().unwrap_or(href), vcard);
         Ok(Stored::Saved {
+            href: placed,
             etag: (!silent).then_some(etag),
         })
     }
@@ -332,5 +342,30 @@ impl AddressBookSession for Session {
                 Ok(Removed::Removed)
             }
         }
+    }
+}
+
+/// A mail server that keeps its address book next to the mail, with
+/// [`FakeAddressBook`] for the address book. It opens no mail session.
+pub(crate) struct MailBook(pub(crate) FakeAddressBook);
+
+impl StoreConnector for MailBook {
+    fn connect(
+        &self,
+        _endpoint: &str,
+        _login: &Login<'_>,
+    ) -> Result<Box<dyn StoreSession>, RemoteError> {
+        Err(RemoteError::new(
+            RemoteErrorKind::Unsupported,
+            "the fake mail server opens no mail session",
+        ))
+    }
+
+    fn address_book(
+        &self,
+        endpoint: &str,
+        login: &Login<'_>,
+    ) -> Result<Box<dyn AddressBookSession>, RemoteError> {
+        self.0.connect(endpoint, login)
     }
 }

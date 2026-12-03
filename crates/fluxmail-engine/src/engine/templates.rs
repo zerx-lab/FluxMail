@@ -1,0 +1,327 @@
+//! Message templates: drafts kept under a name, with `{{placeholders}}` a
+//! request fills in, and the mail merge that sends one template to many
+//! people through the outbox.
+
+use std::collections::BTreeMap;
+
+use fluxmail_proto::{
+    Account, AttachmentContent, ComposeId, Correspondent, Draft, Event, IdentityId, MergeRequest,
+    Template, TemplateDraft, TemplateId, TemplateRequest,
+};
+
+use super::Engine;
+use super::outgoing::{choose_identity, configured, validate_address};
+use crate::compose::quote::escape;
+use crate::shared::{Locked, Shared};
+use crate::{Error, StorageError};
+
+/// How many characters a name may have.
+const MAX_NAME_CHARS: usize = 256;
+
+/// How many messages one mail merge may queue.
+const MAX_MERGE_ROWS: usize = 1000;
+
+impl Engine {
+    pub(super) fn templates(&self) -> Result<Vec<Template>, Error> {
+        Ok(self.shared.lock()?.templates()?)
+    }
+
+    pub(super) fn add_template(&self, name: &str, draft: &TemplateDraft) -> Result<(), Error> {
+        let name = checked_name(name)?;
+        checked_draft(draft)?;
+        self.shared
+            .lock()?
+            .insert_template(name, draft)
+            .map_err(|error| named(error, name))?;
+        announce(&self.shared)
+    }
+
+    pub(super) fn update_template(
+        &self,
+        id: TemplateId,
+        name: &str,
+        draft: &TemplateDraft,
+    ) -> Result<(), Error> {
+        let name = checked_name(name)?;
+        checked_draft(draft)?;
+        self.shared
+            .lock()?
+            .update_template(id, name, draft)
+            .map_err(|error| named(error, name))?
+            .ok_or(Error::TemplateNotFound(id))?;
+        announce(&self.shared)
+    }
+
+    pub(super) fn remove_template(&self, id: TemplateId) -> Result<(), Error> {
+        if !self.shared.lock()?.delete_template(id)? {
+            return Err(Error::TemplateNotFound(id));
+        }
+        announce(&self.shared)
+    }
+
+    /// A draft made of the template, its subject and bodies filled with the
+    /// request's values. Nothing is saved.
+    pub(super) fn template_draft(&self, request: &TemplateRequest) -> Result<Draft, Error> {
+        let (template, identity) =
+            self.load(request.template, request.account, request.identity)?;
+        Ok(fill_draft(
+            &template,
+            request.account,
+            request.compose,
+            identity,
+            Recipients::Template,
+            &request.values,
+        ))
+    }
+
+    /// Queues one message per row, as [`Engine::send_message`] queues one.
+    pub(super) fn send_merge(&self, request: MergeRequest) -> Result<(), Error> {
+        let MergeRequest {
+            template,
+            account,
+            identity,
+            compose,
+            rows,
+        } = request;
+        if rows.is_empty() {
+            return Err(invalid("a mail merge needs at least one row"));
+        }
+        if rows.len() > MAX_MERGE_ROWS {
+            return Err(invalid(&format!(
+                "a mail merge may have {MAX_MERGE_ROWS} rows at most"
+            )));
+        }
+        for row in &rows {
+            validate_address(&row.to.address)?;
+        }
+        let (template, identity) = self.load(template, account, identity)?;
+        // Every row's compose id is known before the first is queued.
+        let overflow = u64::try_from(rows.len())
+            .ok()
+            .and_then(|count| compose.0.checked_add(count))
+            .is_none();
+        if overflow {
+            return Err(invalid("the compose ids of the rows overflow"));
+        }
+        for (offset, row) in (0u64..).zip(rows) {
+            let compose = ComposeId(compose.0.saturating_add(offset));
+            let draft = fill_draft(
+                &template,
+                account,
+                compose,
+                identity,
+                Recipients::Only(row.to),
+                &row.values,
+            );
+            self.send_message(draft, None)?;
+        }
+        Ok(())
+    }
+
+    /// The template, and the identity a draft of it for `account` is sent
+    /// as: the one asked for, else the template's when it is the account's,
+    /// else `None` (the default).
+    fn load(
+        &self,
+        id: TemplateId,
+        account: fluxmail_proto::AccountId,
+        wanted: Option<IdentityId>,
+    ) -> Result<(TemplateDraft, Option<IdentityId>), Error> {
+        let mut storage = self.shared.lock()?;
+        let template = storage.template(id)?.ok_or(Error::TemplateNotFound(id))?;
+        let account = configured(&*storage, account)?;
+        let identity = identity_for(&mut storage, &account, wanted, &template.draft)?;
+        Ok((template.draft, identity))
+    }
+}
+
+fn identity_for(
+    storage: &mut Locked<'_>,
+    account: &Account,
+    wanted: Option<IdentityId>,
+    template: &TemplateDraft,
+) -> Result<Option<IdentityId>, Error> {
+    if wanted.is_some() {
+        return Ok(Some(choose_identity(storage, account, wanted)?.id));
+    }
+    Ok(match template.identity {
+        Some(id) => storage
+            .identity(id)?
+            .filter(|identity| identity.account == account.id)
+            .map(|identity| identity.id),
+        None => None,
+    })
+}
+
+/// Who a draft made of a template goes to.
+enum Recipients {
+    /// The template's own.
+    Template,
+    /// This person alone.
+    Only(Correspondent),
+}
+
+fn fill_draft(
+    template: &TemplateDraft,
+    account: fluxmail_proto::AccountId,
+    compose: ComposeId,
+    identity: Option<IdentityId>,
+    recipients: Recipients,
+    values: &BTreeMap<String, String>,
+) -> Draft {
+    let (to, cc, bcc) = match recipients {
+        Recipients::Template => (
+            template.to.clone(),
+            template.cc.clone(),
+            template.bcc.clone(),
+        ),
+        Recipients::Only(person) => (vec![person], Vec::new(), Vec::new()),
+    };
+    Draft {
+        compose,
+        account,
+        identity,
+        to,
+        cc,
+        bcc,
+        subject: fill(&template.subject, values, Context::Header),
+        text: template
+            .text
+            .as_deref()
+            .map(|text| fill(text, values, Context::Text)),
+        html: template
+            .html
+            .as_deref()
+            .map(|html| fill(html, values, Context::Html)),
+        attachments: template.attachments.clone(),
+        reply_of: None,
+        forward_of: None,
+        request_receipt: false,
+        protection: None,
+        dsn: None,
+        require_tls: false,
+        priority: None,
+        sensitivity: None,
+        reply_to: None,
+        headers: Vec::new(),
+        invitation: None,
+        deliver_by: None,
+    }
+}
+
+/// Where a filled text ends up, which decides how a value is written into it.
+#[derive(Clone, Copy)]
+enum Context {
+    Text,
+    /// A value is escaped: it is text, not markup.
+    Html,
+    /// A header field: line breaks in a value become blanks.
+    Header,
+}
+
+/// `text` with each `{{name}}` replaced by the value of `name`. Blanks
+/// around the name are ignored; a name is letters, digits, `_`, `-` and `.`.
+/// What is not a placeholder, and a placeholder without a value, stays as
+/// written.
+fn fill(text: &str, values: &BTreeMap<String, String>, context: Context) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after_open)) = rest.split_once("{{") {
+        out.push_str(before);
+        let Some((inner, after)) = after_open.split_once("}}") else {
+            out.push_str("{{");
+            rest = after_open;
+            break;
+        };
+        let name = inner.trim();
+        let is_name = !name.is_empty()
+            && name
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.'));
+        let value = is_name.then(|| values.get(name)).flatten();
+        match value {
+            Some(value) => match context {
+                Context::Text => out.push_str(value),
+                Context::Html => out.push_str(&escape(value)),
+                Context::Header => {
+                    out.extend(
+                        value
+                            .chars()
+                            .map(|ch| if ch.is_control() { ' ' } else { ch }),
+                    );
+                }
+            },
+            None if is_name => {
+                out.push_str("{{");
+                out.push_str(inner);
+                out.push_str("}}");
+            }
+            // Not a placeholder: the braces may open another one.
+            None => {
+                out.push_str("{{");
+                rest = after_open;
+                continue;
+            }
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `name` trimmed, when it can name a template.
+fn checked_name(name: &str) -> Result<&str, Error> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(invalid("a template needs a name"));
+    }
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Err(invalid(&format!(
+            "the name of a template is longer than {MAX_NAME_CHARS} characters"
+        )));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(invalid(
+            "the name of a template contains control characters",
+        ));
+    }
+    Ok(name)
+}
+
+/// Refuses a template that holds what is not its own: a template belongs to
+/// no account, so its attachments cannot name a stored message.
+fn checked_draft(draft: &TemplateDraft) -> Result<(), Error> {
+    if draft
+        .attachments
+        .iter()
+        .any(|file| !matches!(file.content, AttachmentContent::Bytes(_)))
+    {
+        return Err(invalid(
+            "a template keeps attachments that hold their bytes only",
+        ));
+    }
+    Ok(())
+}
+
+fn invalid(message: &str) -> Error {
+    Error::InvalidTemplate(message.to_owned())
+}
+
+/// A name another template holds is a conflict; any other failure is the
+/// storage's.
+fn named(error: StorageError, name: &str) -> Error {
+    match error {
+        StorageError::Duplicate => Error::TemplateExists(name.to_owned()),
+        other => other.into(),
+    }
+}
+
+/// Tells the subscribers the templates as they are now.
+fn announce(shared: &Shared) -> Result<(), Error> {
+    let storage = shared.lock()?;
+    storage.publish(Event::TemplatesChanged(storage.templates()?));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

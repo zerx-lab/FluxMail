@@ -4,14 +4,16 @@ use std::ops::RangeInclusive;
 
 use fluxmail_proto::{
     Account, AccountId, AccountProxy, CardDavSettings, CertificatePin, ComposeId, ContactId,
-    Correspondent, CryptoScheme, DkimAlgorithm, Directory, DirectoryId, Identity, IdentityFields,
-    IdentityId, InvitationResponse, KeyId, KeyInfo, KeyOrigin, Mailbox, MailboxId, MailboxRights,
-    MailboxRole, MessageFlags, MessageId,
+    Correspondent, CryptoScheme, Directory, DirectoryId, DirectorySearch, DkimAlgorithm, Identity,
+    IdentityFields, IdentityId, InvitationResponse, KeyId, KeyInfo, KeyOrigin, KeyPublication,
+    Keyserver, Mailbox, MailboxId, MailboxRights, MailboxRole, MessageFlags, MessageId,
     MessageScope, MessageSummary, NewAccount, OutboxId, OutboxItem, OutboxKind, OutboxState,
-    PartId, Participant, Proxy, ProxyMode, ProxyRoute, ReceiptPolicy, RevocationPolicy, Rule, Scheduled,
-    SearchCriteria, SearchScope, Security, SendUndo, ServerSettings, ThreadId, ThreadSummary,
+    PartId, Participant, Priority, Proxy, ProxyMode, ProxyRoute, ReceiptPolicy, RemoteContentRule,
+    RevocationPolicy, Rule, SavedSearch, SavedSearchId, Scheduled, Search, SearchCriteria,
+    SearchScope, Security, SendUndo, Sensitivity, ServerSettings, ThreadId, ThreadSummary,
     TrustedCertificate, Vacation,
 };
+use fluxmail_proto::{ReplyReminder, RetentionPolicy, Template, TemplateDraft, TemplateId};
 use serde::{Deserialize, Serialize};
 
 use crate::{Authority, Envelope, MailboxStatus, StoredAddressBook, StoredContact, Uid};
@@ -342,6 +344,14 @@ pub trait Storage: Send {
         changes: &[(MessageId, Option<bool>)],
     ) -> Result<Vec<MessageSummary>, StorageError>;
 
+    /// Sets each message's follow-up dates and returns the messages that
+    /// exist as stored, in the order given. The dates are the server's:
+    /// nothing is marked dirty.
+    fn set_follow_ups(
+        &mut self,
+        changes: &[(MessageId, Option<fluxmail_proto::FollowUp>)],
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
     /// Records that the server has what `sent` carried: clears the dirty
     /// mark of each message whose stored flags and keywords are still those
     /// sent. A message changed again meanwhile stays dirty.
@@ -449,9 +459,9 @@ pub trait Storage: Send {
     /// no such message.
     fn body_state(&self, id: MessageId) -> Result<Option<BodyState>, StorageError>;
 
-    /// Up to `limit` messages whose raw bytes are stored but whose text is
-    /// not, lowest id first: bodies stored before text was kept, or whose
-    /// text the engine could not read. The engine reads their text and keeps
+    /// Up to `limit` messages whose raw bytes are stored but whose text or
+    /// attachment names are not, lowest id first: bodies stored before they
+    /// were kept, or whose text the engine could not read. The engine reads their text and keeps
     /// it with [`set_message_text`](Storage::set_message_text). May scan.
     fn unindexed_bodies(&self, limit: u32) -> Result<Vec<MessageId>, StorageError>;
 
@@ -513,7 +523,10 @@ pub trait Storage: Send {
     // Search
 
     /// Up to `limit` messages of `scope` that satisfy every criterion, newest
-    /// first (as [`messages`](Storage::messages)).
+    /// first (as [`messages`](Storage::messages)). With `after` (the date and
+    /// id of the last message of the page before), only those that come
+    /// later in that order: pages follow each other without repeating or
+    /// skipping a message, among messages of one date too.
     ///
     /// Text criteria (`text`, `from`, `to`, `subject`, `body`) are trimmed
     /// and then match as case-insensitive substrings (a criterion shorter
@@ -523,11 +536,15 @@ pub trait Storage: Send {
     /// and address; `to` in
     /// the names and addresses of the To, Cc and Bcc recipients; `body` in
     /// the text kept with [`set_message_text`](Storage::set_message_text),
-    /// so messages whose body was never fetched do not match it.
+    /// so messages whose body was never fetched do not match it. The same
+    /// goes for `attachment_name` and `attachment_type`, which match
+    /// (trimmed, as the text criteria) in the names and the media types of
+    /// the files kept with it.
     fn search(
         &self,
         scope: SearchScope,
         criteria: &SearchCriteria,
+        after: Option<(i64, MessageId)>,
         limit: u32,
     ) -> Result<Vec<MessageSummary>, StorageError>;
 
@@ -541,6 +558,34 @@ pub trait Storage: Send {
         criteria: &SearchCriteria,
         ids: &[MessageId],
     ) -> Result<Vec<(MessageId, String)>, StorageError>;
+
+    // Saved searches
+
+    /// Every saved search, by name regardless of case (ASCII letters), then
+    /// by id.
+    fn saved_searches(&self) -> Result<Vec<SavedSearch>, StorageError>;
+
+    /// Keeps a search under `name` and returns it with its new id.
+    /// [`StorageError::Duplicate`] when another saved search has the name,
+    /// regardless of case.
+    fn insert_saved_search(
+        &mut self,
+        name: &str,
+        search: &Search,
+    ) -> Result<SavedSearch, StorageError>;
+
+    /// Replaces the name and the search of a saved search and returns it;
+    /// `Ok(None)` when there is none with `id`.
+    /// [`StorageError::Duplicate`] when another saved search has the name.
+    fn update_saved_search(
+        &mut self,
+        id: SavedSearchId,
+        name: &str,
+        search: &Search,
+    ) -> Result<Option<SavedSearch>, StorageError>;
+
+    /// Forgets a saved search; `Ok(false)` when there is none.
+    fn delete_saved_search(&mut self, id: SavedSearchId) -> Result<bool, StorageError>;
 
     // Junk filter
 
@@ -865,6 +910,19 @@ pub trait Storage: Send {
     /// again.
     fn clear_vacation_replies(&mut self, account: AccountId) -> Result<(), StorageError>;
 
+    /// When the message id `key` (what a `duplicate` condition identifies a
+    /// message by) was last recorded for the account, in Unix seconds.
+    fn duplicate_seen(&self, account: AccountId, key: &str) -> Result<Option<i64>, StorageError>;
+
+    /// Records that `key` was delivered at `at`, replacing the earlier time.
+    /// Ids older than thirty days are forgotten.
+    fn record_duplicate(
+        &mut self,
+        account: AccountId,
+        key: &str,
+        at: i64,
+    ) -> Result<(), StorageError>;
+
     /// What the account does with read receipts it is asked for; asking for
     /// them (`Ask`) when none was set.
     fn receipt_policy(&self, account: AccountId) -> Result<ReceiptPolicy, StorageError>;
@@ -920,8 +978,28 @@ pub trait Storage: Send {
 
     /// Forgets the trust in `fingerprint` for `address`; `Ok(false)` when
     /// there is none.
-    fn delete_smime_trust(&mut self, fingerprint: &str, address: &str)
-    -> Result<bool, StorageError>;
+    fn delete_smime_trust(
+        &mut self,
+        fingerprint: &str,
+        address: &str,
+    ) -> Result<bool, StorageError>;
+
+    // Remote content
+
+    /// The senders and domains whose messages may load remote content,
+    /// sorted (senders first, then domains, each by value).
+    fn remote_content_rules(&self) -> Result<Vec<RemoteContentRule>, StorageError>;
+
+    /// Allows remote content for a sender or a domain; the same rule twice
+    /// is kept once. The value is kept lowercase. Returns whether the rule
+    /// is new.
+    fn put_remote_content_rule(&mut self, rule: &RemoteContentRule) -> Result<bool, StorageError>;
+
+    /// Takes a rule back; `Ok(false)` when there is none.
+    fn delete_remote_content_rule(
+        &mut self,
+        rule: &RemoteContentRule,
+    ) -> Result<bool, StorageError>;
 
     // Directories
 
@@ -955,11 +1033,16 @@ pub trait Storage: Send {
 
     // Contacts
 
-    /// The contacts that are not waiting to be removed from their server,
-    /// whose name, addresses, phone numbers or organization hold every one
-    /// of `terms` (lowercase) somewhere, in any order and case. No terms
-    /// lists them all. In no particular order.
+    /// The contacts (not the groups) that are not waiting to be removed
+    /// from their server, whose name, nickname, addresses, phone numbers,
+    /// organization, title or categories hold every one of `terms`
+    /// (lowercase) somewhere, in any order and case. No terms lists them
+    /// all. In no particular order.
     fn contacts(&self, terms: &[String]) -> Result<Vec<StoredContact>, StorageError>;
+
+    /// The contact groups that are not waiting to be removed from their
+    /// server, in the order of their ids.
+    fn contact_groups(&self) -> Result<Vec<StoredContact>, StorageError>;
 
     /// The contact with `id`, in whatever state.
     fn contact(&self, id: ContactId) -> Result<Option<StoredContact>, StorageError>;
@@ -1004,6 +1087,101 @@ pub trait Storage: Send {
         account: AccountId,
         settings: Option<&CardDavSettings>,
     ) -> Result<(), StorageError>;
+
+    // Key publication
+
+    /// The keyservers the person set, in the order they are asked; `None`
+    /// until they set a list, which is then the engine's default.
+    fn keyservers(&self) -> Result<Option<Vec<Keyserver>>, StorageError>;
+
+    /// Keeps the person's keyserver list, an empty one included.
+    fn set_keyservers(&mut self, servers: &[Keyserver]) -> Result<(), StorageError>;
+
+    /// Every key publication, in the order they were started.
+    fn key_publications(&self) -> Result<Vec<KeyPublication>, StorageError>;
+
+    /// Keeps a publication; the one of the same key and target is replaced
+    /// and keeps its place. The key must exist. Deleting a key deletes its
+    /// publications.
+    fn put_key_publication(&mut self, publication: &KeyPublication) -> Result<(), StorageError>;
+    // Message templates
+
+    /// Every template, by name regardless of case (ASCII letters), then id.
+    fn templates(&self) -> Result<Vec<Template>, StorageError>;
+
+    /// The template with this id.
+    fn template(&self, id: TemplateId) -> Result<Option<Template>, StorageError>;
+
+    /// Stores a template under `name`; [`StorageError::Duplicate`] when
+    /// another has that name regardless of case.
+    fn insert_template(
+        &mut self,
+        name: &str,
+        draft: &TemplateDraft,
+    ) -> Result<Template, StorageError>;
+
+    /// Replaces a template's name and content, returning it as stored;
+    /// `None` when there is no such template. [`StorageError::Duplicate`]
+    /// when another has the name.
+    fn update_template(
+        &mut self,
+        id: TemplateId,
+        name: &str,
+        draft: &TemplateDraft,
+    ) -> Result<Option<Template>, StorageError>;
+
+    /// Deletes a template; `false` when there was none.
+    fn delete_template(&mut self, id: TemplateId) -> Result<bool, StorageError>;
+
+    // Reply reminders
+
+    /// Every reminder, soonest due first (ties: lowest message id). A
+    /// reminder goes with its message.
+    fn reply_reminders(&self) -> Result<Vec<ReplyReminder>, StorageError>;
+
+    /// Keeps the reminder, replacing the message's earlier one. The message
+    /// must exist.
+    fn put_reply_reminder(&mut self, reminder: &ReplyReminder) -> Result<(), StorageError>;
+
+    /// Deletes the message's reminder; `false` when it had none.
+    fn delete_reply_reminder(&mut self, message: MessageId) -> Result<bool, StorageError>;
+
+    /// Which of `messages` have a reminder: sync leaves their follow-up
+    /// dates alone, as the reminder keeps them.
+    fn reminded_messages(&self, messages: &[MessageId]) -> Result<Vec<MessageId>, StorageError>;
+
+    // Retention policies
+
+    /// Every policy, by mailbox id. A policy goes with its mailbox.
+    fn retention_policies(&self) -> Result<Vec<RetentionPolicy>, StorageError>;
+
+    /// Keeps the policy, replacing the mailbox's earlier one. The mailbox
+    /// must exist.
+    fn put_retention_policy(&mut self, policy: &RetentionPolicy) -> Result<(), StorageError>;
+
+    /// Deletes the mailbox's policy; `false` when it had none.
+    fn delete_retention_policy(&mut self, mailbox: MailboxId) -> Result<bool, StorageError>;
+    // New mail announcements
+
+    /// The folders the person decided about, either way, as `(mailbox,
+    /// notify)`. A folder without a row is decided by its role.
+    fn mailbox_notifications(&self) -> Result<Vec<(MailboxId, bool)>, StorageError>;
+
+    /// Keeps whether the mailbox's new mail is announced, or with `None`
+    /// leaves it to the folder's role again. `Ok(false)` when there is no
+    /// such mailbox. Deleting a mailbox forgets its decision.
+    fn set_mailbox_notification(
+        &mut self,
+        mailbox: MailboxId,
+        notify: Option<bool>,
+    ) -> Result<bool, StorageError>;
+
+    /// The senders whose new mail is marked, lowercase, in order.
+    fn vip_senders(&self) -> Result<Vec<String>, StorageError>;
+
+    /// Replaces the list of senders whose new mail is marked; `addresses`
+    /// are lowercase.
+    fn set_vip_senders(&mut self, addresses: &[String]) -> Result<(), StorageError>;
 }
 
 /// What an account remembers of one calendar event, or one instance of a
@@ -1081,6 +1259,8 @@ pub struct DirectoryFields {
     pub security: Security,
     pub base_dn: String,
     pub bind_dn: Option<String>,
+    pub client_certificate: Option<KeyId>,
+    pub search: DirectorySearch,
 }
 
 /// What an account's junk filter has learned, as far as judging a message
@@ -1223,6 +1403,12 @@ pub struct NewMessage {
     pub bcc: Vec<Correspondent>,
     /// Seconds since the Unix epoch, UTC.
     pub date: i64,
+    /// When the message reached its mailbox, seconds since the Unix epoch:
+    /// the server's save date (IMAP `SAVEDATE`, RFC 8514), else the time it
+    /// received the message. `None` when the server tells neither; a search
+    /// by [`saved_since`](fluxmail_proto::SearchCriteria::saved_since) then
+    /// goes by `date`.
+    pub saved: Option<i64>,
     pub flags: MessageFlags,
     /// Keywords other than the system flags; stored sorted, without
     /// duplicates.
@@ -1237,6 +1423,14 @@ pub struct NewMessage {
     pub preview: Option<String>,
     /// Outlook's Focused Inbox classification, when the server has one.
     pub focused: Option<bool>,
+    /// How urgent the sender calls the message; `None` is normal.
+    pub priority: Option<Priority>,
+    pub sensitivity: Option<Sensitivity>,
+    /// The `List-Id` of the mailing list the message came through, without
+    /// angle brackets.
+    pub list_id: Option<String>,
+    /// The due and completion dates of the message's follow-up flag.
+    pub follow_up: Option<fluxmail_proto::FollowUp>,
     /// The whole message, when it is at hand (a message made here).
     pub raw: Option<Vec<u8>>,
     /// The message waits for its server to store it (an import): it takes a
@@ -1265,6 +1459,8 @@ pub struct MessageRef {
     pub keywords: Vec<String>,
     /// Outlook's Focused Inbox classification as stored.
     pub focused: Option<bool>,
+    /// The follow-up flag's dates as stored.
+    pub follow_up: Option<fluxmail_proto::FollowUp>,
     /// The message's object id, see [`NewMessage::email_id`].
     pub email_id: Option<String>,
     /// The flags or keywords changed here and have yet to reach the server.
@@ -1333,12 +1529,17 @@ pub struct Relocated {
 }
 
 /// The text of a message's body, as the engine read it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MessageText {
     /// The plain text, which search matches.
     pub text: String,
     pub preview: String,
     pub has_attachments: bool,
+    /// The names of the files the message carries (inline parts left out),
+    /// which search matches: each once, in the order they come.
+    pub attachment_names: Vec<String>,
+    /// The media types of those files, lowercase, each once.
+    pub attachment_types: Vec<String>,
 }
 
 /// How much of a message's body storage holds.
@@ -1485,6 +1686,14 @@ pub enum OutboxPhase {
     ServerHeld { until: i64 },
     /// The transport accepted the request and removed the replaced draft.
     FiledReplacing(Option<OutboxCopy>),
+    /// The message was stored among the sent messages ahead of its
+    /// submission, for the submission server to fetch from there (`BURL`,
+    /// RFC 4468) or, when it cannot, for the text to go the ordinary way:
+    /// the copy is filed already and is not made again. A copy whose uid is
+    /// not known yet is found by its Message-ID. `submitting` is set from the
+    /// moment a submission starts until its outcome is recorded, as
+    /// [`OutboxPhase::Submitting`] is.
+    Staged { copy: OutboxCopy, submitting: bool },
 }
 
 impl OutboxPhase {
@@ -1554,6 +1763,8 @@ pub struct NewKey {
     pub protected: bool,
     /// An S/MIME key pair that awaits its certificate.
     pub pending: bool,
+    /// The public key carries a revocation signature.
+    pub revoked: bool,
     /// The public key (OpenPGP transferable public key) or certificate
     /// (X.509 DER), as the crypto library wrote it. For a pending key pair
     /// the DER `SubjectPublicKeyInfo`.

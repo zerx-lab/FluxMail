@@ -62,9 +62,17 @@ impl Kept {
                 .is_none_or(|most| self.transactions < most)
     }
 
-    fn send(&mut self, envelope: &Envelope, raw: &[u8]) -> Result<(), RemoteError> {
+    fn send(
+        &mut self,
+        envelope: &Envelope,
+        raw: &[u8],
+        url: Option<&str>,
+    ) -> Result<(), RemoteError> {
         self.transactions = self.transactions.saturating_add(1);
-        self.session.send(envelope, raw)
+        match url {
+            Some(url) => self.session.send_url(envelope, url, raw),
+            None => self.session.send(envelope, raw),
+        }
     }
 }
 
@@ -85,6 +93,31 @@ impl Relay {
         envelope: &Envelope,
         raw: &[u8],
     ) -> Result<(), Failed> {
+        self.transmit(route, id, envelope, raw, None)
+    }
+
+    /// Like [`send`](Self::send), but the server fetches the message from
+    /// `url` (`BURL`, RFC 4468) in each transaction, and none of `raw`, the
+    /// message the URL names, goes over the wire.
+    pub(super) fn send_url(
+        &mut self,
+        route: &Route<'_, '_>,
+        id: OutboxId,
+        envelope: &Envelope,
+        raw: &[u8],
+        url: &str,
+    ) -> Result<(), Failed> {
+        self.transmit(route, id, envelope, raw, Some(url))
+    }
+
+    fn transmit(
+        &mut self,
+        route: &Route<'_, '_>,
+        id: OutboxId,
+        envelope: &Envelope,
+        raw: &[u8],
+        url: Option<&str>,
+    ) -> Result<(), Failed> {
         let mut rest = envelope.recipients.as_slice();
         loop {
             let kept = self.open(route).map_err(|error| Failed {
@@ -94,11 +127,11 @@ impl Relay {
             let take = kept.features.group_len(rest);
             let (group, later) = rest.split_at_checked(take).unwrap_or((rest, &[]));
             let outcome = if group.len() == envelope.recipients.len() {
-                kept.send(envelope, raw)
+                kept.send(envelope, raw, url)
             } else {
                 let mut part = envelope.clone();
                 part.recipients = group.to_vec();
-                kept.send(&part, raw)
+                kept.send(&part, raw, url)
             };
             let now = route.ctx.shared.clock.now();
             match outcome {

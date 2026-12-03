@@ -11,6 +11,7 @@ mod accounts;
 mod acl;
 pub(crate) mod authentication;
 pub(crate) mod authorize;
+mod backup;
 pub(crate) mod capabilities;
 pub(crate) mod contacts;
 mod directories;
@@ -21,13 +22,21 @@ pub(crate) mod junk;
 pub(crate) mod keys;
 pub(crate) mod moves;
 mod network;
+pub(crate) mod notify;
 pub(crate) mod outgoing;
+mod outlook;
 mod place;
 mod queue;
+mod quote;
 mod read;
+pub(crate) mod reminders;
+mod remote_content;
+pub(crate) mod retention;
 pub(crate) mod rules;
-mod sieve;
+mod saved_searches;
+pub(crate) mod sieve;
 pub(crate) mod snooze;
+mod templates;
 mod transfer;
 mod trust;
 
@@ -145,6 +154,7 @@ impl Engine {
             }
             Query::Contact { id } => self.contact(id).map(Response::Contact),
             Query::ExportVcard { ids } => self.export_vcard(&ids).map(Response::ExportVcard),
+            Query::ContactGroups => self.contact_groups().map(Response::ContactGroups),
             Query::CardDav { account } => self.card_dav(account).map(Response::CardDav),
             Query::DirectorySearch { query } => {
                 self.directory_search(&query).map(Response::DirectorySearch)
@@ -152,6 +162,9 @@ impl Engine {
             Query::Outbox => self.outbox().map(Response::Outbox),
             Query::Keys => self.keys().map(Response::Keys),
             Query::ExportKey { id } => self.export_key(id).map(Response::ExportKey),
+            Query::RevocationCertificate { id } => self
+                .revocation_certificate(id)
+                .map(Response::RevocationCertificate),
             Query::ExportSecretKey { id, passphrase } => self
                 .export_secret_key(id, &passphrase)
                 .map(Response::ExportSecretKey),
@@ -162,7 +175,9 @@ impl Engine {
                 self.sieve_scripts(account).map(Response::SieveScripts)
             }
             Query::Quota { account } => self.quota(account).map(Response::Quota),
-            Query::DiscoverOAuth { issuer } => self.discover_oauth(&issuer).map(Response::DiscoverOAuth),
+            Query::DiscoverOAuth { issuer } => {
+                self.discover_oauth(&issuer).map(Response::DiscoverOAuth)
+            }
             Query::ReceiptReport { message } => {
                 self.receipt_report(message).map(Response::ReceiptReport)
             }
@@ -200,6 +215,50 @@ impl Engine {
             Query::AutocryptSetupCode => self
                 .autocrypt_setup_code()
                 .map(Response::AutocryptSetupCode),
+            Query::QuotedDraft { request } => {
+                self.quoted_draft(&request).map(Response::QuotedDraft)
+            }
+            Query::Keyservers => self.keyservers().map(Response::Keyservers),
+            Query::KeyPublications => self.key_publications().map(Response::KeyPublications),
+            Query::RemoteContentRules => self
+                .remote_content_rules()
+                .map(Response::RemoteContentRules),
+            Query::JmapAccounts { account } => {
+                self.jmap_accounts(account).map(Response::JmapAccounts)
+            }
+            Query::SharingPrincipals { account } => self
+                .sharing_principals(account)
+                .map(Response::SharingPrincipals),
+            Query::KeywordColors { account } => {
+                self.keyword_colors(account).map(Response::KeywordColors)
+            }
+            Query::SavedSearches => self.saved_searches().map(Response::SavedSearches),
+            Query::Templates => self.templates().map(Response::Templates),
+            Query::TemplateDraft { request } => {
+                self.template_draft(&request).map(Response::TemplateDraft)
+            }
+            Query::ReplyReminders => self.reply_reminders().map(Response::ReplyReminders),
+            Query::RetentionPolicies => self.retention_policies().map(Response::RetentionPolicies),
+            Query::ExportMailbox {
+                mailbox,
+                format,
+                path,
+            } => self
+                .export_mailbox(mailbox, format, &path)
+                .map(Response::ExportMailbox),
+            Query::ExportAccount {
+                account,
+                format,
+                path,
+            } => self
+                .export_account(account, format, &path)
+                .map(Response::ExportAccount),
+            Query::ExportBackup {
+                secret_key_passphrase,
+            } => self
+                .export_backup(secret_key_passphrase.as_deref())
+                .map(Response::ExportBackup),
+            Query::NewMailSettings => self.new_mail_settings().map(Response::NewMailSettings),
         }
     }
 
@@ -243,6 +302,19 @@ impl Engine {
             Command::UpdateContact { id, fields } => self.update_contact(id, fields),
             Command::RemoveContact { id } => self.remove_contact(id),
             Command::ImportVcard { data } => self.import_vcard(data),
+            Command::AddContactGroup {
+                name,
+                members,
+                account,
+            } => self.add_contact_group(&name, &members, account),
+            Command::RenameContactGroup { id, name } => self.rename_contact_group(id, &name),
+            Command::AddContactGroupMembers { id, members } => {
+                self.add_contact_group_members(id, &members)
+            }
+            Command::RemoveContactGroupMembers { id, members } => {
+                self.remove_contact_group_members(id, &members)
+            }
+            Command::RemoveContactGroup { id } => self.remove_contact_group(id),
             Command::SetCardDav {
                 account,
                 settings,
@@ -278,6 +350,12 @@ impl Engine {
                 permanently,
             } => self.delete_messages(messages, permanently),
             Command::MarkJunk { messages, junk } => self.mark_junk(messages, junk),
+            Command::ReportPhishing { messages } => self.report_phishing(messages),
+            Command::SetQuota {
+                account,
+                root,
+                limits,
+            } => self.set_quota(account, root, limits),
             Command::SetJunkFilter { account, enabled } => self.set_junk_filter(account, enabled),
             Command::Snooze { messages, until } => self.snooze(messages, until),
             Command::ImportMessages {
@@ -289,7 +367,8 @@ impl Engine {
                 account,
                 parent,
                 name,
-            } => self.create_mailbox(account, parent, &name),
+                role,
+            } => self.create_mailbox(account, parent, &name, role),
             Command::RenameMailbox { id, parent, name } => self.rename_mailbox(id, parent, &name),
             Command::DeleteMailbox { id } => self.delete_mailbox(id),
             Command::EmptyMailbox { id } => self.empty_mailbox(id),
@@ -332,7 +411,32 @@ impl Engine {
             Command::GenerateKey { account, options } => self.generate_key(account, options),
             Command::RemoveKey { id } => self.remove_key(id),
             Command::UnlockKey { id, passphrase } => self.unlock_key(id, &passphrase),
+            Command::RevokeKey {
+                id,
+                reason,
+                description,
+            } => self.revoke_key(id, reason, &description),
+            Command::SetKeyExpiry {
+                id,
+                expires_in_days,
+            } => self.set_key_expiry(id, expires_in_days),
+            Command::ChangeKeyPassphrase { id, current, new } => {
+                self.change_key_passphrase(id, current.as_deref(), new.as_deref())
+            }
             Command::LockKey { id } => self.lock_key(id),
+            Command::AddSavedSearch { name, search } => self.add_saved_search(&name, search),
+            Command::UpdateSavedSearch { id, name, search } => {
+                self.update_saved_search(id, &name, search)
+            }
+            Command::RemoveSavedSearch { id } => self.remove_saved_search(id),
+            Command::AddTemplate { name, draft } => self.add_template(&name, &draft),
+            Command::UpdateTemplate { id, name, draft } => self.update_template(id, &name, &draft),
+            Command::RemoveTemplate { id } => self.remove_template(id),
+            Command::SendMerge { request } => self.send_merge(request),
+            Command::SetReplyReminder { message, due } => self.set_reply_reminder(message, due),
+            Command::CancelReplyReminder { message } => self.cancel_reply_reminder(message),
+            Command::SetRetention { policy } => self.set_retention(policy),
+            Command::RemoveRetention { mailbox } => self.remove_retention(mailbox),
             Command::PutSieveScript { account, script } => self.put_sieve_script(account, script),
             Command::DeleteSieveScript { account, name } => self.delete_sieve_script(account, name),
             Command::ActivateSieveScript { account, name } => {
@@ -381,6 +485,34 @@ impl Engine {
                 message,
                 setup_code,
             } => self.import_autocrypt_setup_message(message, &setup_code),
+            Command::AllowRemoteContent { rule } => self.allow_remote_content(rule),
+            Command::RevokeRemoteContent { rule } => self.revoke_remote_content(rule),
+            Command::ReportAbuse {
+                message,
+                kind,
+                to,
+                comment,
+            } => self.report_abuse(message, kind, to.as_ref(), comment.as_deref()),
+            Command::SetFocused { messages, focused } => self.set_focused(messages, focused),
+            Command::SetKeywordColor {
+                account,
+                keyword,
+                color,
+            } => self.set_keyword_color(account, keyword, color),
+            Command::SetKeyservers { servers } => self.set_keyservers(servers),
+            Command::PublishKey { key, target } => self.publish_key(key, target),
+            Command::ImportMaildir { mailbox, path } => self.import_maildir(mailbox, &path),
+            Command::ImportMaildirTree { account, path } => {
+                self.import_maildir_tree(account, &path)
+            }
+            Command::RestoreBackup {
+                data,
+                secret_key_passphrase,
+            } => self.restore_backup(&data.0, secret_key_passphrase.as_deref()),
+            Command::SetMailboxNotify { mailbox, notify } => {
+                self.set_mailbox_notify(mailbox, notify)
+            }
+            Command::SetVipSenders { addresses } => self.set_vip_senders(addresses),
         }
     }
 

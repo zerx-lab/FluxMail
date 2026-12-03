@@ -1,15 +1,16 @@
 //! Identities, offline composition and outbound commands.
 
+mod abuse;
 mod deliver;
 mod invitation;
 mod receipt;
 mod relay;
 
 use fluxmail_proto::{
-    Account, AccountId, AttachmentContent, ComposeId, Correspondent, Draft, DraftHeader,
-    EmailAddress, Event, Identity, IdentityFields, IdentityId, MailboxRole, MessageId, OutboxId,
-    OutboxItem, OutboxKind, OutboxState, Participant, ParticipantRole, ParticipationStatus,
-    ServerSettings, UnsubscribeMethod,
+    Account, AccountId, AttachmentContent, ComposeId, Correspondent, DeliverBy, DeliverByMode,
+    Draft, DraftHeader, EmailAddress, Event, Identity, IdentityFields, IdentityId, MailboxRole,
+    MessageId, OutboxId, OutboxItem, OutboxKind, OutboxState, Participant, ParticipantRole,
+    ParticipationStatus, ServerSettings, SignaturePosition, UnsubscribeMethod,
 };
 use mail_parser::html_to_text;
 
@@ -18,7 +19,7 @@ use std::sync::Arc;
 use super::dkim::dkim_sign;
 use super::{Engine, keys};
 use crate::compose::{self, Calendar, File, Outgoing, Reply};
-use crate::driver::Request;
+use crate::driver::{self, Request};
 use crate::invites;
 use crate::shared::{Locked, Shared};
 use crate::{
@@ -66,18 +67,61 @@ impl Engine {
         outbox_items(&*self.shared.lock()?)
     }
 
+    /// Adds an identity. A server that keeps its identities (JMAP) is asked
+    /// to make it first, so that an address the person may not send as is
+    /// refused here rather than at the first send; the identity is then
+    /// bound to the server's. When the server cannot be reached or refuses,
+    /// nothing changes here and the error is returned.
     pub(super) fn add_identity(
         &self,
         account: AccountId,
         fields: IdentityFields,
     ) -> Result<(), Error> {
         let fields = identity_fields(fields)?;
+        let on_server = self
+            .shared
+            .lock()?
+            .account(account)?
+            .ok_or(Error::AccountNotFound(account))?
+            .settings
+            .as_ref()
+            .is_some_and(driver::identities_on_server);
+        let remote = if on_server {
+            Some(
+                self.shared
+                    .ask(account, Request::CreateIdentity(fields.clone()))?
+                    .created()?,
+            )
+        } else {
+            None
+        };
         let mut storage = self.shared.lock()?;
         let account = storage
             .account(account)?
             .ok_or(Error::AccountNotFound(account))?;
         ensure_identity(&mut storage, &account)?;
-        storage.insert_identity(account.id, &fields)?;
+        match remote {
+            Some(remote) => {
+                // A sync between the server's answer and here may have
+                // listed the identity, and stored it, already.
+                let listed = storage
+                    .identities(Some(account.id))?
+                    .into_iter()
+                    .find(|identity| identity.remote_id.as_deref() == Some(remote.as_str()));
+                match listed {
+                    Some(identity) => {
+                        storage.update_identity(identity.id, &fields)?;
+                    }
+                    None => {
+                        let identity = storage.insert_identity(account.id, &fields)?;
+                        storage.bind_server_identity(identity.id, &remote)?;
+                    }
+                }
+            }
+            None => {
+                storage.insert_identity(account.id, &fields)?;
+            }
+        }
         announce_identities(&storage, account.id)
     }
 
@@ -118,6 +162,7 @@ impl Engine {
                 signature_html: fields.signature_html.clone(),
                 is_default: fields.is_default || current.is_default,
                 remote_id: current.remote_id,
+                signature_position: fields.signature_position,
             };
             self.shared
                 .ask(current.account, Request::UpdateIdentity(edited))?
@@ -130,7 +175,32 @@ impl Engine {
         announce_identities(&storage, identity.account)
     }
 
+    /// Removes an identity. One the mail server keeps is deleted there
+    /// first (a server may keep it: JMAP identities have `mayDelete`); when
+    /// the server cannot be reached or refuses, nothing changes here and
+    /// the error is returned.
     pub(super) fn remove_identity(&self, id: IdentityId) -> Result<(), Error> {
+        let server_side = {
+            let storage = self.shared.lock()?;
+            let identity = storage.identity(id)?.ok_or(Error::IdentityNotFound(id))?;
+            if storage.identities(Some(identity.account))?.len() == 1 {
+                return Err(invalid("an account's last identity cannot be removed"));
+            }
+            let on_server = storage
+                .account(identity.account)?
+                .and_then(|account| account.settings)
+                .as_ref()
+                .is_some_and(driver::identities_on_server);
+            identity
+                .remote_id
+                .filter(|_| on_server)
+                .map(|remote_id| (identity.account, remote_id))
+        };
+        if let Some((account, remote_id)) = server_side {
+            self.shared
+                .ask(account, Request::DestroyIdentity { remote_id })?
+                .done()?;
+        }
         let _serial = self
             .shared
             .key_changes
@@ -260,12 +330,19 @@ impl Engine {
         };
 
         let mut attachments = Vec::with_capacity(draft.attachments.len());
+        // The files taken from a message of a server, by their place among
+        // the attachments.
+        let mut taken = Vec::new();
         for file in draft.attachments {
+            if let AttachmentContent::Part { message, part } = &file.content {
+                taken.push((attachments.len(), *message, part.clone()));
+            }
             let bytes = match file.content {
                 AttachmentContent::Bytes(bytes) => bytes,
                 AttachmentContent::Part { message, part } => {
                     self.attachment(message, part, None)?
                 }
+                AttachmentContent::Message(message) => self.message_source(message)?.raw,
             };
             attachments.push((file.name, file.mime_type, file.content_id, bytes));
         }
@@ -304,8 +381,14 @@ impl Engine {
         // An invitation without words of its own says what the event is.
         let text = match &prepared {
             Some(prepared)
-                if draft.text.as_deref().is_none_or(|text| text.trim().is_empty())
-                    && draft.html.as_deref().is_none_or(|html| html.trim().is_empty()) =>
+                if draft
+                    .text
+                    .as_deref()
+                    .is_none_or(|text| text.trim().is_empty())
+                    && draft
+                        .html
+                        .as_deref()
+                        .is_none_or(|html| html.trim().is_empty()) =>
             {
                 Some(prepared.text.clone())
             }
@@ -361,6 +444,7 @@ impl Engine {
         if sending {
             envelope.dsn = draft.dsn;
             envelope.require_tls = draft.require_tls;
+            envelope.deliver_by = draft.deliver_by;
             if envelope.recipients.is_empty() {
                 return Err(invalid("a message needs at least one recipient"));
             }
@@ -368,6 +452,7 @@ impl Engine {
                 validate_address(&recipient.address)?;
             }
         }
+        let protected = draft.protection.is_some();
         let raw = keys::render_outgoing(
             &self.shared,
             draft.account,
@@ -375,6 +460,21 @@ impl Engine {
             draft.protection,
             !sending,
         )?;
+        // A message that goes out in the clear carries the files of the one
+        // it answers or forwards as they are on that message's server, which
+        // can then store the sent copy from its own bytes of them.
+        if sending && !protected {
+            let files: Vec<_> = taken
+                .iter()
+                .filter_map(|(at, message, part)| {
+                    outgoing
+                        .files
+                        .get(*at)
+                        .map(|file| (*message, part, file.data))
+                })
+                .collect();
+            envelope.stored_parts = compose::stored_parts(&raw, &files);
+        }
         enqueue(
             &self.shared,
             NewOutbox {
@@ -463,6 +563,14 @@ impl Engine {
             OutboxPhase::Submitting => Some(match entry.schedule {
                 Some(schedule) => OutboxPhase::UndoWindow { until: schedule.at },
                 None => OutboxPhase::Ready,
+            }),
+            // The copy stored for the submission stays the one copy.
+            OutboxPhase::Staged {
+                copy,
+                submitting: true,
+            } => Some(OutboxPhase::Staged {
+                copy,
+                submitting: false,
             }),
             OutboxPhase::Appending(_) if entry.item.kind == OutboxKind::Send => {
                 Some(OutboxPhase::Submitted)
@@ -628,6 +736,7 @@ pub(super) fn ensure_identity(storage: &mut Locked<'_>, account: &Account) -> Re
                 signature: String::new(),
                 signature_html: None,
                 is_default: true,
+                signature_position: SignaturePosition::default(),
             },
         )?;
         announce_identities(storage, account.id)?;
@@ -657,7 +766,13 @@ pub(super) fn enqueue(shared: &Arc<Shared>, mut new: NewOutbox) -> Result<(), Er
     let account = new.account;
     // The message is final here, protection included: sign last.
     if new.kind == OutboxKind::Send {
+        let unsigned = new.raw.len();
         new.raw = dkim_sign(shared, account, &new.envelope.from, new.raw)?;
+        // The signature covers the bytes that are sent: a sent copy built
+        // from a server's own bytes of a file might not be them.
+        if new.raw.len() != unsigned {
+            new.envelope.stored_parts.clear();
+        }
         // A message the server has said it will not take is refused now,
         // not after a round in the outbox.
         let known = shared
@@ -713,7 +828,7 @@ fn announce_identities(storage: &Locked<'_>, account: AccountId) -> Result<(), E
     Ok(())
 }
 
-fn choose_identity(
+pub(super) fn choose_identity(
     storage: &mut Locked<'_>,
     account: &Account,
     id: Option<IdentityId>,
@@ -781,7 +896,7 @@ fn check_replacement(
     Ok(())
 }
 
-fn configured(storage: &dyn Storage, id: AccountId) -> Result<Account, Error> {
+pub(super) fn configured(storage: &dyn Storage, id: AccountId) -> Result<Account, Error> {
     let account = storage.account(id)?.ok_or(Error::AccountNotFound(id))?;
     if account.settings.is_none() {
         return Err(Error::AccountNotConfigured(id));
@@ -789,14 +904,14 @@ fn configured(storage: &dyn Storage, id: AccountId) -> Result<Account, Error> {
     Ok(account)
 }
 
-fn sender(identity: &Identity) -> Correspondent {
+pub(super) fn sender(identity: &Identity) -> Correspondent {
     Correspondent {
         name: (!identity.name.is_empty()).then(|| identity.name.clone()),
         address: identity.address.as_str().to_owned(),
     }
 }
 
-fn validate_address(address: &str) -> Result<(), Error> {
+pub(super) fn validate_address(address: &str) -> Result<(), Error> {
     let valid = EmailAddress::parse(address).is_ok()
         && address.trim().split_once('@').is_some_and(|(local, _)| {
             local.split('.').all(|atom| {
@@ -815,19 +930,53 @@ fn validate_address(address: &str) -> Result<(), Error> {
     }
 }
 
-/// `text` with the signature below a `-- ` line, unless it ends with the
-/// signature already: a draft is signed when saved, and signed again when it
-/// is sent. The lines of the signature lose their trailing blanks: the
-/// flowed text a draft is saved as cannot carry them, and a signature that
-/// reads back differently would be added a second time.
-fn sign_text(text: Option<String>, signature: &str) -> Option<String> {
+/// The signature of a plain-text message: below a `-- ` line. The lines of
+/// the signature lose their trailing blanks: the flowed text a draft is
+/// saved as cannot carry them, and a signature that reads back differently
+/// would be added a second time. `None` for an identity without one.
+pub(super) fn text_signature(signature: &str) -> Option<String> {
     if signature.is_empty() {
-        return text;
+        return None;
     }
-    let mut text = text.unwrap_or_default();
     let lines: Vec<&str> = signature.lines().map(str::trim_end).collect();
-    let block = format!("-- \n{}", lines.join("\n"));
-    if text.ends_with(&block) {
+    Some(format!("-- \n{}", lines.join("\n")))
+}
+
+/// The signature of an HTML message; `None` for an identity without one.
+pub(super) fn html_signature(signature: &str, signature_html: Option<&str>) -> Option<String> {
+    if let Some(markup) = signature_html {
+        return Some(format!("<div>-- <br>{markup}</div>"));
+    }
+    if signature.is_empty() {
+        return None;
+    }
+    let mut block = String::from("<p>-- <br>");
+    for ch in signature.chars() {
+        match ch {
+            '&' => block.push_str("&amp;"),
+            '<' => block.push_str("&lt;"),
+            '>' => block.push_str("&gt;"),
+            '\n' => block.push_str("<br>"),
+            '\r' => {}
+            _ => block.push(ch),
+        }
+    }
+    block.push_str("</p>");
+    Some(block)
+}
+
+/// `text` with the signature at its end, below a `-- ` line, unless the
+/// text carries the signature already: a draft is signed when saved, and
+/// signed again when it is sent. A draft that quotes a message
+/// ([`Query::QuotedDraft`](fluxmail_proto::Query::QuotedDraft)) carries it
+/// where the identity's [`SignaturePosition`] puts it, above the quote
+/// perhaps, so the signature is looked for anywhere.
+fn sign_text(text: Option<String>, signature: &str) -> Option<String> {
+    let Some(block) = text_signature(signature) else {
+        return text;
+    };
+    let mut text = text.unwrap_or_default();
+    if text.contains(&block) {
         return Some(text);
     }
     if !text.is_empty() {
@@ -837,32 +986,17 @@ fn sign_text(text: Option<String>, signature: &str) -> Option<String> {
     Some(text)
 }
 
+/// [`sign_text`] for the HTML body.
 fn sign_html(
     html: Option<String>,
     signature: &str,
     signature_html: Option<&str>,
 ) -> Option<String> {
     let mut html = html?;
-    let block = if let Some(markup) = signature_html {
-        format!("<div>-- <br>{markup}</div>")
-    } else if signature.is_empty() {
+    let Some(block) = html_signature(signature, signature_html) else {
         return Some(html);
-    } else {
-        let mut block = String::from("<p>-- <br>");
-        for ch in signature.chars() {
-            match ch {
-                '&' => block.push_str("&amp;"),
-                '<' => block.push_str("&lt;"),
-                '>' => block.push_str("&gt;"),
-                '\n' => block.push_str("<br>"),
-                '\r' => {}
-                _ => block.push(ch),
-            }
-        }
-        block.push_str("</p>");
-        block
     };
-    if !html.ends_with(&block) {
+    if !html.contains(&block) {
         html.push_str(&block);
     }
     Some(html)
@@ -886,10 +1020,34 @@ fn check_delivery_options(
     let Some(settings) = &account.settings else {
         return Ok(());
     };
+    if let Some(by) = draft.deliver_by
+        && !(1..=DeliverBy::MAX_SECONDS).contains(&by.seconds)
+    {
+        return Err(invalid(
+            "the delivery deadline must be between 1 and 999999999 seconds",
+        ));
+    }
     if settings.smtp().is_some() {
         let Some(features) = known else {
             return Ok(());
         };
+        if let Some(by) = draft.deliver_by {
+            let refusal = match features.deliver_by {
+                None => Some("the mail server does not offer DELIVERBY".to_owned()),
+                Some(minimum) if by.mode == DeliverByMode::Return && by.seconds < minimum => {
+                    Some(format!(
+                        "the mail server returns an undelivered message only after {minimum} seconds or more"
+                    ))
+                }
+                Some(_) => None,
+            };
+            if let Some(message) = refusal {
+                return Err(Error::Remote(RemoteError::new(
+                    RemoteErrorKind::Unsupported,
+                    message,
+                )));
+            }
+        }
         let lacking = if draft.require_tls && !features.require_tls {
             "REQUIRETLS"
         } else if draft.dsn.is_some() && !features.dsn {
@@ -909,6 +1067,8 @@ fn check_delivery_options(
     };
     let unsupported = if draft.require_tls {
         "REQUIRETLS"
+    } else if draft.deliver_by.is_some() {
+        "DELIVERBY"
     } else if draft.dsn.is_some() && !dsn_possible {
         "delivery status notifications"
     } else {

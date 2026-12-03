@@ -31,12 +31,14 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 mod addressbook;
 mod directory;
+mod files;
 mod memory;
 mod pgp;
 mod unused;
 
-pub(crate) use addressbook::FakeAddressBook;
+pub(crate) use addressbook::{FakeAddressBook, MailBook};
 pub(crate) use directory::{FakeCertificates, FakeDirectory};
+pub(crate) use files::FakeFiles;
 pub(crate) use memory::MemoryStorage;
 pub(crate) use pgp::ScriptedPgp;
 use unused::UnusedService;
@@ -220,8 +222,8 @@ impl Network for FakeNetwork {
 // ----------------------------------------------------------------- server
 
 use crate::remote::{
-    AppendMessage, Appended, BodyPart, FlagState, FlagUpdate, Namespace, Namespaces, Notified,
-    PartEncoding, QresyncSelect, QresyncState,
+    AppendMessage, Appended, BodyPart, CatenatePart, FlagState, FlagUpdate, MessageUrl, Namespace,
+    Namespaces, Notified, PartEncoding, QresyncSelect, QresyncState, UrlAccess,
 };
 
 /// A scripted IMAP server: tests change its mailboxes between sync rounds
@@ -348,6 +350,13 @@ pub(crate) enum Call {
     Subscribe(String),
     Unsubscribe(String),
     Quota(String),
+    /// A `set_quota` call on a root.
+    SetQuota {
+        root: String,
+        limits: Vec<fluxmail_proto::QuotaLimit>,
+    },
+    /// A search of several mailboxes in one call (MULTISEARCH).
+    SearchMailboxes(Vec<String>),
     /// A `set_mailbox_color` call on the mailbox.
     SetColor(String),
     Notify {
@@ -358,6 +367,16 @@ pub(crate) enum Call {
     Idle,
     /// The mailbox an `idle` call waited on.
     IdleIn(String),
+    /// An `append_catenated` call: the sizes of the texts the client sent
+    /// and the `(mailbox, uid, section)` of the sections it asked the server
+    /// to take from messages it holds.
+    AppendCatenated {
+        remote: String,
+        texts: Vec<usize>,
+        urls: Vec<(String, Uid, String)>,
+    },
+    /// An `authorize_urls` call: the `(mailbox, uid)` of each URL asked for.
+    AuthorizeUrls(Vec<(String, Uid)>),
     Logout,
 }
 
@@ -391,6 +410,8 @@ struct ServerData {
     interrupts: usize,
     /// The largest message `APPEND` takes, in bytes.
     append_limit: Option<usize>,
+    /// `GENURLAUTH` is refused, as for a user who may not authorize URLs.
+    urlauth_refused: bool,
     calls: Vec<Call>,
     hold_connect: Option<mpsc::Receiver<()>>,
     hold_list: Option<mpsc::Receiver<()>>,
@@ -422,6 +443,9 @@ struct FakeMailbox {
     rights: Option<fluxmail_proto::MailboxRights>,
     /// The annotation (METADATA) that colors it.
     color: Option<fluxmail_proto::MailboxColor>,
+    /// The quotas of the roots this mailbox lies under, besides the ones
+    /// every mailbox reports ([`ServerData::quotas`]).
+    quotas: Vec<fluxmail_proto::Quota>,
 }
 
 #[derive(Clone)]
@@ -511,6 +535,7 @@ impl FakeMailbox {
             shared: false,
             rights: None,
             color: None,
+            quotas: Vec::new(),
         }
     }
 
@@ -640,6 +665,7 @@ impl FakeServer {
                 connect_limit: None,
                 interrupts: 0,
                 append_limit: None,
+                urlauth_refused: false,
                 calls: Vec::new(),
                 hold_connect: None,
                 hold_list: None,
@@ -698,6 +724,11 @@ impl FakeServer {
         self.update(|data| data.append_limit = limit);
     }
 
+    /// The server refuses to authorize URLs (`GENURLAUTH`).
+    pub(crate) fn set_urlauth_refused(&self, refused: bool) {
+        self.update(|data| data.urlauth_refused = refused);
+    }
+
     /// The server answers LIST with each mailbox's status (LIST-STATUS).
     pub(crate) fn set_list_status(&self, list_status: bool) {
         self.offer(|features| features.list_status = list_status);
@@ -722,6 +753,20 @@ impl FakeServer {
     /// The quotas the server reports for every mailbox.
     pub(crate) fn set_quotas(&self, quotas: Vec<fluxmail_proto::Quota>) {
         self.update(|data| data.quotas = quotas);
+    }
+
+    /// The quotas of roots only `remote` lies under, besides the ones every
+    /// mailbox reports.
+    pub(crate) fn set_mailbox_quotas(&self, remote: &str, quotas: Vec<fluxmail_proto::Quota>) {
+        self.update(|data| {
+            if let Some(mailbox) = data
+                .mailboxes
+                .iter_mut()
+                .find(|mailbox| mailbox.remote == remote)
+            {
+                mailbox.quotas = quotas;
+            }
+        });
     }
 
     pub(crate) fn add_mailbox(&self, remote: &str, role: Option<MailboxRole>) {
@@ -1129,7 +1174,10 @@ impl Connector for FakeConnector {
         }
         let epoch = self.0.update(|data| {
             data.connects += 1;
-            if data.connect_limit.is_some_and(|limit| data.connects > limit) {
+            if data
+                .connect_limit
+                .is_some_and(|limit| data.connects > limit)
+            {
                 return Err(RemoteError::new(
                     RemoteErrorKind::Unreachable,
                     "NO [LIMIT] too many simultaneous connections",
@@ -1439,6 +1487,18 @@ fn refuse_over_limit(data: &ServerData, size: usize) -> Result<(), RemoteError> 
     Ok(())
 }
 
+/// `bytes` as a server stores base64: lines of 76 characters.
+fn wrapped_base64(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    encoded
+        .as_bytes()
+        .chunks(76)
+        .map(|line| std::str::from_utf8(line).unwrap())
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+
 /// Ascending, disjoint ranges holding exactly `uids`.
 fn ranges(mut uids: Vec<Uid>) -> Vec<RangeInclusive<Uid>> {
     uids.sort_unstable();
@@ -1518,6 +1578,12 @@ fn matches(message: &FakeMessage, criteria: &fluxmail_proto::SearchCriteria) -> 
             .before
             .is_none_or(|before| message.internal_date < before)
         && criteria
+            .saved_since
+            .is_none_or(|since| message.internal_date >= since)
+        && criteria
+            .saved_before
+            .is_none_or(|before| message.internal_date < before)
+        && criteria
             .unread
             .is_none_or(|unread| unread != message.flags.seen)
         && criteria
@@ -1558,10 +1624,7 @@ impl MailSession for FakeSession {
                     subscribed: mailbox.subscribed,
                     shared: mailbox.shared,
                     rights: mailbox.rights,
-                    color: features
-                        .metadata
-                        .then(|| mailbox.color.clone())
-                        .flatten(),
+                    color: features.metadata.then(|| mailbox.color.clone()).flatten(),
                     status: (features.list_status && mailbox.selectable)
                         .then(|| mailbox.status(features)),
                 })
@@ -2071,6 +2134,116 @@ impl MailSession for FakeSession {
         self.run(None, |data| Ok(data.features.max_upload))
     }
 
+    fn append_catenated(
+        &mut self,
+        remote: &str,
+        parts: &[CatenatePart<'_>],
+        flags: MessageFlags,
+        keywords: &[String],
+        internal_date: Option<i64>,
+    ) -> Result<Option<(u32, Uid)>, RemoteError> {
+        let call = Call::AppendCatenated {
+            remote: remote.to_owned(),
+            texts: parts
+                .iter()
+                .filter_map(|part| match part {
+                    CatenatePart::Text(text) => Some(text.len()),
+                    CatenatePart::Url(_) => None,
+                })
+                .collect(),
+            urls: parts
+                .iter()
+                .filter_map(|part| match part {
+                    CatenatePart::Url(url) => Some((
+                        url.mailbox.to_owned(),
+                        url.uid,
+                        url.section.unwrap_or_default().to_owned(),
+                    )),
+                    CatenatePart::Text(_) => None,
+                })
+                .collect(),
+        };
+        self.run(Some(call), |data| {
+            if !data.features.catenate {
+                return Err(RemoteError::new(
+                    RemoteErrorKind::Unsupported,
+                    "the server does not offer CATENATE",
+                ));
+            }
+            let uidplus = data.features.uidplus;
+            let mut raw = Vec::new();
+            for part in parts {
+                match part {
+                    CatenatePart::Text(text) => raw.extend_from_slice(text),
+                    // The server holds the section transfer-encoded, as base64.
+                    CatenatePart::Url(url) => {
+                        let content = data
+                            .mailboxes
+                            .iter()
+                            .find(|mailbox| {
+                                mailbox.remote == url.mailbox
+                                    && mailbox.uid_validity == url.uid_validity
+                            })
+                            .and_then(|mailbox| mailbox.messages.iter().find(|m| m.uid == url.uid))
+                            .and_then(|message| {
+                                message
+                                    .sections
+                                    .iter()
+                                    .find(|(section, _)| Some(section.as_str()) == url.section)
+                            })
+                            .ok_or_else(|| {
+                                protocol("NO [BADURL] the URL names nothing".to_owned())
+                            })?;
+                        raw.extend_from_slice(wrapped_base64(&content.1).as_bytes());
+                    }
+                }
+            }
+            refuse_over_limit(data, raw.len())?;
+            let mailbox = data
+                .mailboxes
+                .iter_mut()
+                .find(|mailbox| mailbox.remote == remote && mailbox.selectable)
+                .ok_or_else(|| protocol(format!("NO [TRYCREATE] no such mailbox {remote}")))?;
+            let uid = mailbox.add(raw, flags, keywords.to_vec(), internal_date);
+            Ok(uidplus.then_some((mailbox.uid_validity, uid)))
+        })
+    }
+
+    fn authorize_urls(
+        &mut self,
+        urls: &[(MessageUrl<'_>, UrlAccess)],
+    ) -> Result<Vec<String>, RemoteError> {
+        let call = Call::AuthorizeUrls(
+            urls.iter()
+                .map(|(url, _)| (url.mailbox.to_owned(), url.uid))
+                .collect(),
+        );
+        self.run(Some(call), |data| {
+            if !data.features.urlauth {
+                return Err(RemoteError::new(
+                    RemoteErrorKind::Unsupported,
+                    "the server does not offer URLAUTH",
+                ));
+            }
+            if data.urlauth_refused {
+                return Err(protocol("NO [URLAUTH] the user may not authorize".to_owned()));
+            }
+            Ok(urls
+                .iter()
+                .map(|(url, access)| {
+                    let who = match access {
+                        UrlAccess::Submit => "submit",
+                        UrlAccess::User => "user",
+                    };
+                    format!(
+                        "imap://ada@example.com/{};UIDVALIDITY={};UID={};URLAUTH={who}+ada:internal:0123",
+                        url.mailbox, url.uid_validity, url.uid
+                    )
+                })
+                .collect())
+        })
+    }
+
     fn append_many(
         &mut self,
         remote: &str,
@@ -2283,10 +2456,82 @@ impl MailSession for FakeSession {
             if !data.features.quota {
                 return Err(protocol("NO QUOTA is not supported".to_owned()));
             }
-            if position(data, remote).is_none() {
+            let Some(at) = position(data, remote) else {
                 return Err(protocol(format!("NO no such mailbox {remote}")));
+            };
+            let mut found = data.quotas.clone();
+            if let Some(mailbox) = data.mailboxes.get(at) {
+                for quota in &mailbox.quotas {
+                    if !found.contains(quota) {
+                        found.push(quota.clone());
+                    }
+                }
             }
-            Ok(data.quotas.clone())
+            Ok(found)
+        })
+    }
+
+    fn set_quota(
+        &mut self,
+        root: &str,
+        limits: &[fluxmail_proto::QuotaLimit],
+    ) -> Result<(), RemoteError> {
+        let call = Call::SetQuota {
+            root: root.to_owned(),
+            limits: limits.to_vec(),
+        };
+        self.run(Some(call), |data| {
+            if !data.features.quota {
+                return Err(protocol("NO QUOTA is not supported".to_owned()));
+            }
+            let quotas = data.quotas.iter_mut().chain(
+                data.mailboxes
+                    .iter_mut()
+                    .flat_map(|mailbox| &mut mailbox.quotas),
+            );
+            for quota in quotas.filter(|quota| quota.root == root) {
+                if let Some(limit) = limits.iter().find(|limit| limit.resource == quota.resource) {
+                    quota.limit = Some(limit.limit);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn search_mailboxes(
+        &mut self,
+        remotes: &[String],
+        criteria: &fluxmail_proto::SearchCriteria,
+        count: u32,
+    ) -> Result<Option<Vec<crate::MailboxHits>>, RemoteError> {
+        if !self.features().multisearch {
+            return Ok(None);
+        }
+        let keep = usize::try_from(count).unwrap_or(usize::MAX);
+        self.run(Some(Call::SearchMailboxes(remotes.to_vec())), |data| {
+            let mut hits = Vec::new();
+            for remote in remotes {
+                let mailbox = data
+                    .mailboxes
+                    .iter()
+                    .find(|mailbox| &mailbox.remote == remote)
+                    .ok_or_else(|| protocol(format!("NO no such mailbox {remote}")))?;
+                let found: Vec<Uid> = mailbox
+                    .messages
+                    .iter()
+                    .filter(|message| matches(message, criteria))
+                    .map(|message| message.uid)
+                    .collect();
+                let uids = found[found.len().saturating_sub(keep)..].to_vec();
+                if !uids.is_empty() {
+                    hits.push(crate::MailboxHits {
+                        remote: remote.clone(),
+                        uid_validity: mailbox.uid_validity,
+                        uids,
+                    });
+                }
+            }
+            Ok(Some(hits))
         })
     }
 
@@ -2524,6 +2769,14 @@ impl FakeMailAuth {
 }
 
 impl crate::MailAuth for FakeMailAuth {
+    fn reported_authentication(
+        &self,
+        _: &[u8],
+        _: &[String],
+    ) -> Vec<fluxmail_proto::ReportedAuthentication> {
+        locked(&self.0).authentication.reported.clone()
+    }
+
     fn authenticate(
         &self,
         _: &[u8],
@@ -2643,7 +2896,10 @@ pub(crate) struct Fixture {
     pub(crate) mail_auth: FakeMailAuth,
     pub(crate) directory: FakeDirectory,
     pub(crate) certificates: FakeCertificates,
+    /// The address book of the accounts whose mail server (JMAP) keeps it.
+    pub(crate) mail_book: FakeAddressBook,
     pub(crate) addressbook: FakeAddressBook,
+    pub(crate) files: FakeFiles,
 }
 
 impl Fixture {
@@ -2656,9 +2912,11 @@ impl Fixture {
             network: FakeNetwork::default(),
             clock: FakeClock::at(1_764_547_200),
             mail_auth: FakeMailAuth::default(),
+            mail_book: FakeAddressBook::default(),
             directory: FakeDirectory::default(),
             certificates: FakeCertificates::default(),
             addressbook: FakeAddressBook::default(),
+            files: FakeFiles::default(),
         }
     }
 
@@ -2671,7 +2929,7 @@ impl Fixture {
             network: Box::new(self.network.clone()),
             clock: Box::new(self.clock.clone()),
             pop3: Box::new(UnusedService),
-            jmap: Box::new(UnusedService),
+            jmap: Box::new(MailBook(self.mail_book.clone())),
             graph: Box::new(UnusedService),
             gmail: Box::new(UnusedService),
             submitter: Box::new(UnusedService),
@@ -2684,6 +2942,7 @@ impl Fixture {
             certificates: Box::new(self.certificates.clone()),
             directory: Box::new(self.directory.clone()),
             addressbook: Box::new(self.addressbook.clone()),
+            files: Box::new(self.files.clone()),
         }
     }
 

@@ -11,34 +11,65 @@ use std::collections::{HashMap, HashSet};
 use std::slice;
 use std::sync::PoisonError;
 
-use fluxmail_proto::{
-    AccountId, CardDavSettings, Contact, ContactSource, Event, ServerSettings,
-};
+use fluxmail_proto::{AccountId, CardDavSettings, Contact, ContactSource, Event, ServerSettings};
 
 use super::{absorb_collected, normalize};
-use crate::driver::credentials;
+use crate::driver::{self, credentials};
 use crate::shared::Shared;
 use crate::{
     AddressBookSession, BookChanges, BookState, Condition, ContactLink, ContactState, Credential,
-    Error, Login, RemoteAddressBook, RemoteCard, RemoteEntry, Removed, SecretSlot, Stored,
-    StoredAddressBook, StoredContact, vcard::VCard,
+    Error, Login, RemoteAddressBook, RemoteCard, RemoteEntry, RemoteErrorKind, Removed, SecretSlot,
+    Stored, StoredAddressBook, StoredContact, vcard::VCard,
 };
 
 /// How many cards one request asks for.
 const MULTIGET: usize = 100;
 
-/// Syncs the address books of `account`'s CardDAV server; does nothing for an
-/// account that has none. Returns whether any contact changed here.
+/// How an account reaches its address books.
+enum Server {
+    CardDav(CardDavSettings),
+    /// The server the mail is on keeps them next to it (JMAP Contacts).
+    Mail(ServerSettings),
+}
+
+/// The server of `account`'s address books: its CardDAV server, else the
+/// one its mail protocol keeps them on.
+fn server(shared: &Shared, account: AccountId) -> Result<Option<Server>, Error> {
+    let storage = shared.lock()?;
+    if let Some(settings) = storage.card_dav(account)? {
+        return Ok(Some(Server::CardDav(settings)));
+    }
+    Ok(storage
+        .account(account)?
+        .and_then(|account| account.settings)
+        .filter(driver::keeps_contacts)
+        .map(Server::Mail))
+}
+
+/// Syncs the address books of `account`'s CardDAV server, or of the server
+/// its mail is on when that keeps them; does nothing for an account that
+/// has neither. Returns whether any contact changed here.
 pub(crate) fn sync_account(shared: &Shared, account: AccountId) -> Result<bool, Error> {
     let _serial = shared
         .contact_sync
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let Some(settings) = shared.lock()?.card_dav(account)? else {
+    let Some(server) = server(shared, account)? else {
         return Ok(false);
     };
     let _scope = shared.network.enter(account);
-    let mut session = open(shared, account, &settings)?;
+    let mut session = match &server {
+        Server::CardDav(settings) => open(shared, account, settings)?,
+        Server::Mail(settings) => match driver::address_book(shared, account, settings) {
+            Ok(Some(session)) => session,
+            Ok(None) => return Ok(false),
+            // A server without contacts is no failure.
+            Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Unsupported => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        },
+    };
     let mut changed = false;
     let result = sync_books(shared, &mut *session, account, &mut changed);
     if changed {
@@ -185,15 +216,21 @@ impl Pass<'_> {
                 matches!(stored.state, ContactState::Modified | ContactState::Deleted)
             });
             if first {
-                pending.extend(storage.contacts(&[])?.into_iter().filter(|stored| {
-                    stored.state == ContactState::Created
-                        && stored.link.is_none()
-                        && stored
-                            .contact
-                            .source
-                            .as_ref()
-                            .is_some_and(|source| source.account == self.account)
-                }));
+                pending.extend(
+                    storage
+                        .contacts(&[])?
+                        .into_iter()
+                        .chain(storage.contact_groups()?)
+                        .filter(|stored| {
+                            stored.state == ContactState::Created
+                                && stored.link.is_none()
+                                && stored
+                                    .contact
+                                    .source
+                                    .as_ref()
+                                    .is_some_and(|source| source.account == self.account)
+                        }),
+                );
             }
             pending
         };
@@ -211,7 +248,10 @@ impl Pass<'_> {
                 let text = card_text(&stored, now);
                 let href = card_href(&self.book.href, &stored.contact.uid);
                 match self.session.put(&href, &text, &Condition::Create)? {
-                    Stored::Saved { etag } => self.saved(&stored, &text, &href, etag),
+                    Stored::Saved { href: placed, etag } => {
+                        let href = placed.unwrap_or(href);
+                        self.saved(&stored, &text, &href, etag)
+                    }
                     Stored::Conflict => {
                         // A card of that name is there: ours, when an
                         // earlier upload went through and its answer was
@@ -247,7 +287,7 @@ impl Pass<'_> {
                     .session
                     .put(&link.href, &text, &Condition::Match(etag))?
                 {
-                    Stored::Saved { etag } => self.saved(&stored, &text, &link.href, etag),
+                    Stored::Saved { etag, .. } => self.saved(&stored, &text, &link.href, etag),
                     Stored::Conflict => self.server_wins(&stored, &link.href),
                 }
             }
@@ -492,6 +532,7 @@ impl Pass<'_> {
             },
             link,
             vcard: Some(card.vcard.clone()),
+            members: parsed.is_group().then(|| parsed.members()),
             state: ContactState::Clean,
         };
         absorb_collected(storage, &mut stored)?;
@@ -510,7 +551,16 @@ impl Pass<'_> {
 fn card_text(stored: &StoredContact, now: i64) -> String {
     match &stored.vcard {
         Some(text) => text.clone(),
-        None => VCard::new(&stored.contact.uid, &stored.contact.fields, now).serialize(),
+        None => match &stored.members {
+            Some(members) => VCard::new_group(
+                &stored.contact.uid,
+                &stored.contact.fields.name,
+                members,
+                now,
+            ),
+            None => VCard::new(&stored.contact.uid, &stored.contact.fields, now),
+        }
+        .serialize(),
     }
 }
 

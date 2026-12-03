@@ -55,6 +55,21 @@ fn a_30_card_reads_into_fields() {
             // Only the organization itself, escaped semicolon included.
             organization: "Analytical Engines; Ltd".to_owned(),
             notes: "First line\nSecond, with comma; and \\ backslash".to_owned(),
+            given_name: "Ada".to_owned(),
+            family_name: "King".to_owned(),
+            addresses: vec![ContactAddress {
+                label: Some("home".to_owned()),
+                street: "12 St James's Square".to_owned(),
+                locality: "London".to_owned(),
+                postal_code: "SW1Y 4JH".to_owned(),
+                country: "UK".to_owned(),
+                ..ContactAddress::default()
+            }],
+            photo: Some(ContactPhoto {
+                media_type: "image/jpeg".to_owned(),
+                data: Bytes(b"\xff\xd8\xff\xe0\0\x10JFIF".to_vec()),
+            }),
+            ..ContactFields::default()
         }
     );
 }
@@ -111,8 +126,38 @@ fn fields_survive_a_round_trip_through_text() {
         ],
         phones: vec![phone("+49 30 1234567", Some("cell")), phone("112", None)],
         organization: "Acme; Inc, Ltd".to_owned(),
-        notes: "Line one\nLine two; with, punctuation \\ and a trailing backslash \\\n\n日本語のメモ"
-            .to_owned(),
+        notes:
+            "Line one\nLine two; with, punctuation \\ and a trailing backslash \\\n\n日本語のメモ"
+                .to_owned(),
+        given_name: "Zoë".to_owned(),
+        family_name: "Müller-Łukasiewicz".to_owned(),
+        nickname: "Zo, Zo".to_owned(),
+        title: "Engineer".to_owned(),
+        addresses: vec![ContactAddress {
+            label: Some("work".to_owned()),
+            street: "1 Markt; Haus B".to_owned(),
+            locality: "Berlin".to_owned(),
+            ..ContactAddress::default()
+        }],
+        birthday: Some(ContactDate {
+            year: None,
+            month: 2,
+            day: 29,
+        }),
+        anniversary: Some(ContactDate {
+            year: Some(2004),
+            month: 1,
+            day: 5,
+        }),
+        urls: vec![ContactUrl {
+            url: "https://example.org/zoe?a=1,b".to_owned(),
+            label: Some("work".to_owned()),
+        }],
+        photo: Some(ContactPhoto {
+            media_type: "image/png".to_owned(),
+            data: Bytes(b"\x89PNG\r\n\x1a\n".to_vec()),
+        }),
+        categories: vec!["Friends, old".to_owned(), "Work".to_owned()],
     };
     let text = VCard::new("uid-7", &fields, 1_764_547_200).serialize();
     assert!(text.starts_with("BEGIN:VCARD\r\nVERSION:4.0\r\n"));
@@ -121,8 +166,13 @@ fn fields_survive_a_round_trip_through_text() {
     let card = VCard::parse_all(&text).unwrap().remove(0);
     assert_eq!(card.uid().as_deref(), Some("uid-7"));
     assert_eq!(card.fields(), fields);
-    // `N` is written too: the last word is the family name.
-    assert!(text.contains("\r\nN:Jr.;Zo"));
+    let mut legacy = ada();
+    legacy.apply(&fields, 1_764_547_200);
+    let text = legacy.serialize();
+    assert!(text.starts_with("BEGIN:VCARD\r\nVERSION:3.0\r\n"));
+    assert!(text.contains("PHOTO;ENCODING=b;TYPE=PNG:"));
+    assert!(text.contains("item1.X-ABLABEL:Old\r\n"));
+    assert_eq!(VCard::parse_all(&text).unwrap().remove(0).fields(), fields);
 }
 
 #[test]
@@ -146,7 +196,9 @@ fn editing_a_card_keeps_what_the_address_book_does_not_model() {
     let mut card = ada();
     let mut fields = card.fields();
     fields.phones = vec![phone("+44 20 7946 0958", Some("cell"))];
-    fields.emails.push(email("ada@analytical.example", Some("other")));
+    fields
+        .emails
+        .push(email("ada@analytical.example", Some("other")));
     fields.notes = "Rewritten".to_owned();
     card.apply(&fields, 1_764_547_200);
     let text = card.serialize();
@@ -178,7 +230,11 @@ fn renaming_a_contact_rewrites_fn_and_n_and_removing_a_value_removes_the_propert
     assert!(text.contains("N:Byron;Ada;;;\r\n"));
     assert!(!text.contains("ORG"));
     assert!(!text.contains("NOTE"));
-    assert_eq!(VCard::parse_all(&text).unwrap()[0].fields(), fields);
+    let reread = VCard::parse_all(&text).unwrap().remove(0).fields();
+    assert_eq!(reread.name, "Ada Byron");
+    assert_eq!(reread.family_name, "Byron");
+    assert!(reread.organization.is_empty());
+    assert!(reread.notes.is_empty());
 }
 
 #[test]
@@ -245,4 +301,74 @@ fn revision_formats_utc_times() {
     assert_eq!(revision(951_782_399), "20000228T235959Z");
     // The leap day.
     assert_eq!(revision(951_782_400 + 86_399), "20000229T235959Z");
+}
+
+#[test]
+fn reads_21_quoted_printable_charset_and_unfolded_base64() {
+    let text = "BEGIN:VCARD\r\nVERSION:2.1\r\n\
+FN;CHARSET=ISO-8859-1;ENCODING=QUOTED-PRINTABLE:Zo=EB=20=\r\n\
+ M=FCller\r\nADR;HOME:;;1 Square;London;;;UK\r\n\
+PHOTO;JPEG;ENCODING=BASE64:\r\n/9j/4AAQ\r\nSkZJRg==\r\n\r\n\
+X-KEEP:original\r\nEND:VCARD\r\n";
+    let card = VCard::parse_all(text).unwrap().remove(0);
+    let fields = card.fields();
+    assert_eq!(fields.name, "Zoë Müller");
+    assert_eq!(fields.addresses[0].label.as_deref(), Some("home"));
+    assert_eq!(
+        fields.photo,
+        Some(ContactPhoto {
+            media_type: "image/jpeg".to_owned(),
+            data: Bytes(b"\xff\xd8\xff\xe0\0\x10JFIF".to_vec()),
+        })
+    );
+    let written = card.serialize();
+    assert!(written.starts_with("BEGIN:VCARD\r\nVERSION:3.0\r\n"));
+    assert!(written.contains("X-KEEP:original\r\n"));
+    assert_eq!(
+        VCard::parse_all(&written).unwrap().remove(0).fields(),
+        fields
+    );
+}
+
+#[test]
+fn group_edits_keep_each_cards_member_dialect_and_other_properties() {
+    for (kind, member, version) in [
+        ("KIND", "MEMBER", "4.0"),
+        (
+            "X-ADDRESSBOOKSERVER-KIND",
+            "X-ADDRESSBOOKSERVER-MEMBER",
+            "3.0",
+        ),
+    ] {
+        let original = format!(
+            "BEGIN:VCARD\nVERSION:{version}\nFN:Friends\n{kind}:group\n\
+             {member}:URN:UUID:ABC\n{member}:urn:uuid:abc\nX-KEEP:yes\nEND:VCARD\n"
+        );
+        let mut group = VCard::parse_all(&original).unwrap().remove(0);
+        assert!(group.is_group());
+        assert_eq!(group.members(), ["abc"]);
+        group.set_members(&["abc".to_owned(), "def".to_owned()], 0);
+        let text = group.serialize();
+        assert!(text.contains(&format!("{member}:URN:UUID:ABC\r\n")));
+        assert!(text.contains(&format!("{member}:urn:uuid:def\r\n")));
+        assert!(text.contains("X-KEEP:yes\r\n"));
+        assert_eq!(
+            VCard::parse_all(&text).unwrap().remove(0).members(),
+            ["abc", "def"]
+        );
+    }
+}
+
+#[test]
+fn a_linked_photo_survives_an_edit_and_stays_out_of_fields() {
+    let text = "BEGIN:VCARD\nVERSION:4.0\nFN:Ada\nPHOTO:https://example.org/ada.png\nEND:VCARD\n";
+    let mut card = VCard::parse_all(text).unwrap().remove(0);
+    let mut fields = card.fields();
+    assert!(fields.photo.is_none());
+    fields.title = "Engineer".to_owned();
+    card.apply(&fields, 0);
+    assert!(
+        card.serialize()
+            .contains("PHOTO:https://example.org/ada.png\r\n")
+    );
 }

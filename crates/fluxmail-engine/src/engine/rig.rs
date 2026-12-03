@@ -51,6 +51,12 @@ impl Rig {
         (rig, sent)
     }
 
+    /// [`Rig::new`] with `equip` adjusting the engine's services first.
+    pub(super) fn equipped(fx: Fixture, equip: impl FnOnce(&mut Services)) -> Self {
+        let account = fx.configured_account("ada@example.com").id;
+        Self::launch_with(fx, account, equip)
+    }
+
     /// Stops the engine and starts another over the same storage and server,
     /// as the host does when it is closed and opened again.
     pub(super) fn restart(self) -> Self {

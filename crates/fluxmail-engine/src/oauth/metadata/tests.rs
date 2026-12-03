@@ -113,6 +113,32 @@ fn a_server_that_only_takes_the_secret_in_the_body_is_asked_that_way() {
 }
 
 #[test]
+fn the_registration_endpoint_and_the_auth_methods_are_kept_for_registering_a_client() {
+    let body = document(
+        r#", "registration_endpoint": "https://id.example.org/realms/mail/register",
+            "token_endpoint_auth_methods_supported": ["none", "client_secret_post"]"#,
+    );
+    let provider = parse_metadata(ISSUER, &body).unwrap();
+    assert_eq!(
+        provider.registration_endpoint.as_deref(),
+        Some("https://id.example.org/realms/mail/register")
+    );
+    assert_eq!(
+        provider.auth_methods_supported,
+        ["none", "client_secret_post"]
+    );
+
+    let plain = document(r#", "registration_endpoint": "http://id.example.org/register""#);
+    assert_eq!(
+        parse_metadata(ISSUER, &plain).unwrap_err().kind,
+        AuthErrorKind::Invalid
+    );
+    let bare = parse_metadata(ISSUER, &document("")).unwrap();
+    assert_eq!(bare.registration_endpoint, None);
+    assert!(bare.auth_methods_supported.is_empty());
+}
+
+#[test]
 fn a_document_naming_another_issuer_is_refused() {
     let body = format!(
         r#"{{"issuer":"https://evil.example.net","authorization_endpoint":"{ISSUER}/auth","token_endpoint":"{ISSUER}/token"}}"#

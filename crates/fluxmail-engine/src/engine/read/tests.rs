@@ -1,0 +1,297 @@
+use fluxmail_proto::{
+    Failure, FailureKind, MailboxRole, MessageId, Query, RemoteSearch, Response, Search,
+    SearchCriteria, SearchResult, SearchScope,
+};
+
+use crate::Error;
+use crate::engine::rig::{Rig, server};
+use crate::testing::{Call, seen, unseen};
+
+fn message(subject: &str, date: &str) -> Vec<u8> {
+    format!(
+        "Date: {date}\r\nFrom: Bob <bob@example.org>\r\nTo: Ada <ada@example.com>\r\n\
+         Subject: {subject}\r\n\r\nBody of {subject}\r\n"
+    )
+    .into_bytes()
+}
+
+fn with_file(subject: &str, name: &str, media_type: &str) -> Vec<u8> {
+    format!(
+        "Date: Mon, 01 Dec 2025 10:00:00 +0000\r\nFrom: Bob <bob@example.org>\r\n\
+         To: Ada <ada@example.com>\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\
+         Content-Type: text/plain\r\n\r\nSee the attachment\r\n--x\r\n\
+         Content-Type: {media_type}\r\n\
+         Content-Disposition: attachment; filename=\"{name}\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\nABEiMw==\r\n--x--\r\n"
+    )
+    .into_bytes()
+}
+
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "a refusal is the result, any other answer is a test failure"
+)]
+fn run(rig: &Rig, search: Search) -> Result<SearchResult, Error> {
+    rig.engine
+        .query(Query::Search(search))
+        .map(|response| match response {
+            Response::Search(result) => result,
+            other => panic!("{other:?}"),
+        })
+}
+
+fn search(scope: SearchScope, criteria: SearchCriteria, limit: u32) -> Search {
+    Search {
+        scope,
+        criteria,
+        remote: false,
+        limit,
+        cursor: None,
+    }
+}
+
+fn subjects(result: &SearchResult) -> Vec<&str> {
+    result
+        .messages
+        .iter()
+        .map(|message| message.subject.as_str())
+        .collect()
+}
+
+/// Every page of `first`, followed by the cursors, as the subjects it holds.
+fn pages(rig: &Rig, first: Search) -> Vec<Vec<String>> {
+    let mut all = Vec::new();
+    let mut next = first;
+    loop {
+        let result = run(rig, next.clone()).unwrap();
+        all.push(result.messages.iter().map(|m| m.subject.clone()).collect());
+        match result.next {
+            Some(cursor) => next.cursor = Some(cursor),
+            None => return all,
+        }
+        assert!(all.len() < 50, "the pages never end: {all:?}");
+    }
+}
+
+#[test]
+fn pages_follow_each_other_exactly_even_among_messages_of_one_date() {
+    let fx = server();
+    let same = "Tue, 02 Dec 2025 09:00:00 +0000";
+    for index in 0..7 {
+        fx.server
+            .deliver_raw("INBOX", &message(&format!("same {index}"), same), unseen());
+    }
+    fx.server.deliver_raw(
+        "INBOX",
+        &message("older", "Mon, 01 Dec 2025 09:00:00 +0000"),
+        unseen(),
+    );
+    fx.server.deliver_raw(
+        "INBOX",
+        &message("newest", "Wed, 03 Dec 2025 09:00:00 +0000"),
+        unseen(),
+    );
+    let rig = Rig::new(fx);
+    let everything = SearchCriteria::default();
+
+    let whole = run(&rig, search(SearchScope::All, everything.clone(), 50)).unwrap();
+    assert_eq!(whole.messages.len(), 9);
+    assert_eq!(whole.next, None);
+    let order: Vec<String> = whole.messages.iter().map(|m| m.subject.clone()).collect();
+
+    for size in [1, 2, 3, 4, 8] {
+        let paged = pages(&rig, search(SearchScope::All, everything.clone(), size));
+        let flat: Vec<String> = paged.iter().flatten().cloned().collect();
+        assert_eq!(flat, order, "pages of {size}: {paged:?}");
+        for page in &paged[..paged.len() - 1] {
+            assert_eq!(page.len(), usize::try_from(size).unwrap(), "{paged:?}");
+        }
+    }
+    // A page that ends exactly at the last match has no successor.
+    let exact = pages(&rig, search(SearchScope::All, everything, 9));
+    assert_eq!(exact.len(), 1);
+}
+
+#[test]
+fn a_cursor_that_no_search_gave_is_refused_and_a_stale_one_is_harmless() {
+    let fx = server();
+    fx.server.deliver("INBOX", "Lunch", seen());
+    let rig = Rig::new(fx);
+    let mut asked = search(SearchScope::All, SearchCriteria::default(), 10);
+    asked.cursor = Some(serde_json::from_str("\"not a cursor\"").unwrap());
+
+    let error = run(&rig, asked.clone()).unwrap_err();
+    assert!(matches!(error, Error::InvalidSearch(_)), "{error:?}");
+    assert_eq!(Failure::from(error).kind, FailureKind::InvalidInput);
+
+    // A cursor after everything leaves nothing.
+    asked.cursor = Some(serde_json::from_str("\"0.0\"").unwrap());
+    let result = run(&rig, asked).unwrap();
+    assert!(result.messages.is_empty());
+    assert_eq!(result.next, None);
+}
+
+#[test]
+fn a_role_scope_searches_the_folders_of_that_role_only() {
+    let fx = server();
+    fx.server.deliver("INBOX", "Invoice inbox", seen());
+    fx.server.deliver("Archive", "Invoice archive", seen());
+    let rig = Rig::new(fx);
+    let invoices = SearchCriteria {
+        subject: Some("invoice".to_owned()),
+        ..SearchCriteria::default()
+    };
+    for (role, expected) in [
+        (MailboxRole::Inbox, "Invoice inbox"),
+        (MailboxRole::Archive, "Invoice archive"),
+    ] {
+        let found = run(&rig, search(SearchScope::Role(role), invoices.clone(), 10)).unwrap();
+        assert_eq!(subjects(&found), [expected], "{role:?}");
+    }
+    let none = run(
+        &rig,
+        search(SearchScope::Role(MailboxRole::Trash), invoices, 10),
+    )
+    .unwrap();
+    assert!(none.messages.is_empty());
+}
+
+#[test]
+fn a_remote_search_of_a_role_asks_the_servers_folders_of_that_role_only() {
+    let fx = server();
+    fx.server.offer(|features| features.multisearch = true);
+    fx.server.deliver("INBOX", "Invoice inbox", seen());
+    fx.server.deliver("Archive", "Invoice archive", seen());
+    let rig = Rig::new(fx);
+    rig.fx.server.clear_calls();
+
+    let mut asked = search(
+        SearchScope::Role(MailboxRole::Inbox),
+        SearchCriteria {
+            subject: Some("invoice".to_owned()),
+            ..SearchCriteria::default()
+        },
+        10,
+    );
+    asked.remote = true;
+    let found = run(&rig, asked).unwrap();
+
+    assert_eq!(subjects(&found), ["Invoice inbox"]);
+    assert_eq!(found.remote, RemoteSearch::Complete);
+    let calls = rig.fx.server.calls();
+    assert!(
+        calls.iter().any(|call| matches!(
+            call,
+            Call::Search(_) | Call::SearchFetch { .. } | Call::SearchMailboxes(_)
+        )),
+        "{calls:?}"
+    );
+    assert!(
+        calls.contains(&Call::Select("INBOX".to_owned())),
+        "{calls:?}"
+    );
+    assert!(
+        !calls.contains(&Call::Select("Archive".to_owned())),
+        "{calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|call| matches!(call, Call::SearchMailboxes(folders) if folders.iter().any(|f| f == "Archive"))),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn unread_and_flagged_filters_combine_with_a_role_and_a_cursor() {
+    let fx = server();
+    fx.server.deliver("INBOX", "Read one", seen());
+    fx.server.deliver("INBOX", "Unread one", unseen());
+    fx.server.deliver("INBOX", "Unread two", unseen());
+    fx.server.deliver("Archive", "Unread archived", unseen());
+    let rig = Rig::new(fx);
+    let unread = SearchCriteria {
+        unread: Some(true),
+        ..SearchCriteria::default()
+    };
+
+    let paged = pages(
+        &rig,
+        search(SearchScope::Role(MailboxRole::Inbox), unread, 1),
+    );
+    assert_eq!(paged.len(), 2, "{paged:?}");
+    let mut flat: Vec<&str> = paged.iter().flatten().map(String::as_str).collect();
+    flat.sort_unstable();
+    assert_eq!(flat, ["Unread one", "Unread two"]);
+}
+
+#[test]
+fn attachment_names_and_types_are_searched_among_the_stored_bodies_and_ask_no_server() {
+    let fx = server();
+    fx.server.deliver_raw(
+        "INBOX",
+        &with_file("Quarterly", "Report-Q3.pdf", "application/pdf"),
+        unseen(),
+    );
+    fx.server.deliver_raw(
+        "INBOX",
+        &with_file("Holiday", "beach.jpg", "image/jpeg"),
+        unseen(),
+    );
+    fx.server.deliver_raw(
+        "INBOX",
+        &message("Plain", "Mon, 01 Dec 2025 11:00:00 +0000"),
+        unseen(),
+    );
+    let rig = Rig::new(fx);
+    let inbox = rig.mailbox("INBOX").id;
+    // Reading a body is what indexes its files.
+    for subject in ["Quarterly", "Holiday", "Plain"] {
+        let id: MessageId = rig.id_of(inbox, subject);
+        rig.engine.query(Query::MessageBody { id }).unwrap();
+    }
+    rig.fx.server.clear_calls();
+
+    let by = |name: Option<&str>, kind: Option<&str>, remote: bool| {
+        let mut asked = search(
+            SearchScope::All,
+            SearchCriteria {
+                attachment_name: name.map(str::to_owned),
+                attachment_type: kind.map(str::to_owned),
+                ..SearchCriteria::default()
+            },
+            10,
+        );
+        asked.remote = remote;
+        run(&rig, asked).unwrap()
+    };
+    assert_eq!(subjects(&by(Some("report-q3"), None, false)), ["Quarterly"]);
+    assert_eq!(subjects(&by(Some(".JPG"), None, false)), ["Holiday"]);
+    // Two characters: the short criterion scans instead of using the index.
+    assert_eq!(subjects(&by(Some("q3"), None, false)), ["Quarterly"]);
+    assert_eq!(subjects(&by(None, Some("image/"), false)), ["Holiday"]);
+    assert_eq!(
+        subjects(&by(Some("report"), Some("application/pdf"), false)),
+        ["Quarterly"]
+    );
+    assert!(
+        by(Some("report"), Some("image/"), false)
+            .messages
+            .is_empty()
+    );
+
+    // The servers cannot judge a file name here: none is asked, and the
+    // answer says so rather than failing.
+    let remote = by(Some("report"), None, true);
+    assert_eq!(subjects(&remote), ["Quarterly"]);
+    assert_eq!(remote.remote, RemoteSearch::NotRequested);
+    assert!(
+        rig.fx.server.calls().iter().all(|call| !matches!(
+            call,
+            Call::Search(_) | Call::SearchMailboxes(_) | Call::SearchFetch { .. }
+        )),
+        "{:?}",
+        rig.fx.server.calls()
+    );
+}

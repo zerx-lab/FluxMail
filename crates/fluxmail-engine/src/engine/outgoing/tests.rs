@@ -14,10 +14,12 @@ use crate::driver::store::tests::{Action, NativeGrant, Script};
 use crate::shared::{Ctx, Shared, Signals};
 use crate::testing::{Call, Fixture, manual_sync, person, unseen};
 use crate::{
-    Clock, Envelope, Error, ListVerifier, Login, MailboxRecord, NewOutbox, OutboxPhase, RemoteError,
-    RemoteErrorKind, SecretSlot, Secrets, Storage, StoreFeatures, Submission, SubmissionFeatures,
-    Submitter, TokenPurpose, UnsubscribeHttp, parse,
+    Clock, Envelope, Error, ListVerifier, Login, MailboxRecord, NewOutbox, OutboxPhase,
+    RemoteError, RemoteErrorKind, SecretSlot, Secrets, Storage, StoreFeatures, Submission,
+    SubmissionFeatures, Submitter, TokenPurpose, UnsubscribeHttp, parse,
 };
+
+mod burl;
 
 #[derive(Clone, Default)]
 struct Smtp(Arc<Mutex<SmtpState>>);
@@ -34,10 +36,20 @@ struct SmtpState {
     max_transactions: Option<u32>,
     dsn: bool,
     require_tls: bool,
+    deliver_by: Option<u32>,
+    /// The enhanced status code the failed sends carry.
+    send_status: Option<&'static str>,
     /// Fails, once, the send that finds this many sends recorded.
     refuse_at: Option<(usize, RemoteErrorKind)>,
     connects: u32,
     quits: u32,
+    /// Whether the server takes `BURL` with an IMAP URL.
+    burl_imap: bool,
+    /// What `BURL` was asked for: the envelope, the URL and the message the
+    /// URL names.
+    url_sends: Vec<(Envelope, String, Vec<u8>)>,
+    /// Fails the next `BURL` sends with these kinds.
+    url_errors: VecDeque<RemoteErrorKind>,
 }
 
 impl Submitter for Smtp {
@@ -67,6 +79,8 @@ impl Submission for Smtp {
             max_transactions: state.max_transactions,
             dsn: state.dsn,
             require_tls: state.require_tls,
+            deliver_by: state.deliver_by,
+            burl_imap: state.burl_imap,
             ..SubmissionFeatures::default()
         }
     }
@@ -82,7 +96,29 @@ impl Submission for Smtp {
         }
         state.sends.push((envelope.clone(), raw.to_vec()));
         match refused.or_else(|| state.send_errors.pop_front()) {
-            Some(kind) => Err(RemoteError::new(kind, "test: reply lost after DATA")),
+            Some(kind) => {
+                let error = RemoteError::new(kind, "test: reply lost after DATA");
+                Err(match state.send_status {
+                    Some(status) => error.with_status(status),
+                    None => error,
+                })
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn send_url(
+        &mut self,
+        envelope: &Envelope,
+        url: &str,
+        message: &[u8],
+    ) -> Result<(), RemoteError> {
+        let mut state = self.0.lock().unwrap();
+        state
+            .url_sends
+            .push((envelope.clone(), url.to_owned(), message.to_vec()));
+        match state.url_errors.pop_front() {
+            Some(kind) => Err(RemoteError::new(kind, "test: BURL answered with a failure")),
             None => Ok(()),
         }
     }
@@ -218,6 +254,7 @@ fn draft(account: AccountId) -> Draft {
         reply_to: None,
         headers: Vec::new(),
         invitation: None,
+        deliver_by: None,
     }
 }
 
@@ -615,6 +652,7 @@ fn removing_default_alias_promotes_account_identity_and_last_one_stays() {
                 signature: String::new(),
                 signature_html: None,
                 is_default: true,
+                signature_position: fluxmail_proto::SignaturePosition::default(),
             },
         })
         .unwrap();
@@ -1211,6 +1249,7 @@ fn an_alias_signs_with_its_own_key_and_other_senders_are_left_alone() {
                 signature: String::new(),
                 signature_html: None,
                 is_default: false,
+                signature_position: fluxmail_proto::SignaturePosition::default(),
             },
         })
         .unwrap();
@@ -1286,6 +1325,7 @@ fn sign_with(engine: &Engine, signature: &str, html: Option<&str>) -> fluxmail_p
                 signature: signature.into(),
                 signature_html: html.map(str::to_owned),
                 is_default: true,
+                signature_position: fluxmail_proto::SignaturePosition::default(),
             },
         })
         .unwrap();
@@ -1419,6 +1459,7 @@ fn a_signature_with_trailing_blanks_is_not_added_again_after_a_draft_round_trip(
 }
 
 mod identity;
+mod sharing;
 mod undo;
 
 #[test]
@@ -1559,6 +1600,132 @@ fn a_draft_asking_for_what_its_way_of_sending_cannot_carry_is_refused_before_que
             }
             Err(error) => panic!("unexpected error: {error:?}"),
         }
+    }
+}
+
+#[test]
+fn a_delivery_deadline_is_checked_against_what_the_way_of_sending_offers() {
+    use fluxmail_proto::{DeliverBy, DeliverByMode};
+    let fixture = Fixture::new();
+    let smtp_account = fixture.configured_account("ada@example.com");
+    let asking = |seconds: u32, mode: DeliverByMode| {
+        let mut asking = draft(smtp_account.id);
+        asking.deliver_by = Some(DeliverBy {
+            seconds,
+            mode,
+            trace: false,
+        });
+        asking
+    };
+    let check = |account: &Account, draft: &Draft, offer: Option<u32>| {
+        let features = SubmissionFeatures {
+            deliver_by: offer,
+            ..SubmissionFeatures::default()
+        };
+        super::check_delivery_options(account, draft, Some(features))
+    };
+    let unsupported = |result: Result<(), Error>| match result {
+        Err(Error::Remote(error)) => {
+            assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+            error.message
+        }
+        other => panic!("expected a refusal, found {other:?}"),
+    };
+    // A server without the extension refuses it.
+    let message = unsupported(check(
+        &smtp_account,
+        &asking(600, DeliverByMode::Return),
+        None,
+    ));
+    assert!(message.contains("DELIVERBY"), "{message}");
+    // One that states a minimum refuses less only when the message is to be returned.
+    check(
+        &smtp_account,
+        &asking(600, DeliverByMode::Return),
+        Some(300),
+    )
+    .unwrap();
+    check(&smtp_account, &asking(60, DeliverByMode::Notify), Some(300)).unwrap();
+    let message = unsupported(check(
+        &smtp_account,
+        &asking(60, DeliverByMode::Return),
+        Some(300),
+    ));
+    assert!(message.contains("300 seconds"), "{message}");
+    // No time at all is no deadline.
+    assert!(matches!(
+        check(&smtp_account, &asking(0, DeliverByMode::Return), Some(0)),
+        Err(Error::OutgoingInvalid(_))
+    ));
+    // Gmail, Microsoft Graph and JMAP have no way to carry it.
+    for settings in [
+        ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
+        ServerSettings::Graph(GraphSettings::default()),
+        ServerSettings::Jmap(JmapSettings {
+            session_url: "https://mail.example.com/jmap".into(),
+            username: "ada@example.com".into(),
+            auth: fluxmail_proto::Auth::Password,
+            account_id: None,
+        }),
+    ] {
+        let account = Account {
+            settings: Some(settings),
+            ..smtp_account.clone()
+        };
+        let message = unsupported(super::check_delivery_options(
+            &account,
+            &asking(600, DeliverByMode::Notify),
+            None,
+        ));
+        assert!(message.contains("DELIVERBY"), "{message}");
+    }
+}
+
+#[test]
+fn a_delivery_deadline_travels_in_the_envelope_to_the_submission() {
+    use fluxmail_proto::{DeliverBy, DeliverByMode};
+    let (fixture, account, smtp) = setup();
+    smtp.0.lock().unwrap().deliver_by = Some(0);
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let by = DeliverBy {
+        seconds: 3600,
+        mode: DeliverByMode::Return,
+        trace: true,
+    };
+    let mut asking = draft(account);
+    asking.deliver_by = Some(by);
+    queue(&engine, asking);
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    let state = smtp.0.lock().unwrap();
+    let (envelope, _) = state.sends.first().unwrap();
+    assert_eq!(envelope.deliver_by, Some(by));
+}
+
+#[test]
+fn the_enhanced_status_code_of_a_refusal_reaches_the_failed_entry() {
+    for (kind, status, expected) in [
+        (
+            RemoteErrorKind::InvalidInput,
+            "5.1.1",
+            FailureKind::InvalidInput,
+        ),
+        (
+            RemoteErrorKind::Denied,
+            "5.7.1",
+            FailureKind::PermissionDenied,
+        ),
+        (RemoteErrorKind::Deferred, "4.2.0", FailureKind::Unavailable),
+    ] {
+        let (fixture, account, smtp) = setup();
+        {
+            let mut state = smtp.0.lock().unwrap();
+            state.send_errors.push_back(kind);
+            state.send_status = Some(status);
+        }
+        let (engine, events) = start(&fixture, &smtp, Http::default());
+        queue(&engine, draft(account));
+        let id = failed(&events, expected);
+        assert_eq!(failure_of(&engine, id).status.as_deref(), Some(status));
     }
 }
 
@@ -2026,9 +2193,17 @@ fn sending_collects_the_recipients_and_the_sender_answered_as_contacts() {
     addresses.sort_unstable();
     assert_eq!(
         addresses,
-        ["blind@example.org", "bob@example.org", "recipient@example.com"]
+        [
+            "blind@example.org",
+            "bob@example.org",
+            "recipient@example.com"
+        ]
     );
-    assert!(found.iter().all(|contact| contact.collected && contact.uses == 1));
+    assert!(
+        found
+            .iter()
+            .all(|contact| contact.collected && contact.uses == 1)
+    );
     let recipient = found
         .iter()
         .find(|contact| contact.fields.emails[0].address == "recipient@example.com")

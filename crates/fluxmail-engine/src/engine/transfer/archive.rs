@@ -1,0 +1,378 @@
+//! Exporting a folder or an account to files, and importing a Maildir.
+//!
+//! The engine writes through the host's [`Files`](crate::Files), one message
+//! at a time: a message is read (fetched from its server first when its text
+//! is not stored, as [`Query::MessageSource`](fluxmail_proto::Query) does),
+//! framed, and written, so that a folder larger than memory exports. An mbox
+//! file is written in pieces of about [`EXPORT_CHUNK`] bytes, a Maildir
+//! message in one piece into `tmp` and then moved to `cur` or `new`, as
+//! mail programs do, so a reader never sees half a message.
+//!
+//! The same host reads a Maildir back, a message at a time, into chunks
+//! stored as [`import_messages`](Engine::import_messages) stores them.
+
+#[cfg(test)]
+mod tests;
+
+use fluxmail_proto::{
+    AccountId, ArchiveFormat, ExportReport, MailboxId, MailboxRole, MessageScope, MessageSummary,
+};
+
+use super::maildir::{self, CUR, FOLDER_MARKER, NEW, TMP};
+use super::{MAX_IMPORT_MESSAGE, import_target, mbox};
+use crate::engine::Engine;
+use crate::engine::place::role_mailbox;
+use crate::{Error, FileError, FileErrorKind, Storage, StoredMailbox};
+
+/// How many messages one page of a folder holds while it is exported.
+const EXPORT_PAGE: u32 = 100;
+
+/// How many bytes of an mbox file are gathered before they are written.
+pub(super) const EXPORT_CHUNK: usize = 1024 * 1024;
+
+impl Engine {
+    /// Writes the messages of one folder to `path`: an mbox file, or a
+    /// Maildir directory.
+    pub(in crate::engine) fn export_mailbox(
+        &self,
+        mailbox: MailboxId,
+        format: ArchiveFormat,
+        path: &str,
+    ) -> Result<ExportReport, Error> {
+        let stored = self
+            .shared
+            .lock()?
+            .mailbox(mailbox)?
+            .ok_or(Error::MailboxNotFound(mailbox))?;
+        if !stored.mailbox.selectable {
+            return Err(Error::MailboxUnusable(mailbox));
+        }
+        let mut report = ExportReport::default();
+        match format {
+            ArchiveFormat::Mbox => self.export_mbox(&stored, path, &mut report)?,
+            ArchiveFormat::Maildir => self.export_maildir(&stored, path, true, &mut report)?,
+        }
+        Ok(report)
+    }
+
+    /// Writes every selectable folder of the account below `path`: with
+    /// `Mbox` one file per folder, with `Maildir` a Maildir++ tree.
+    pub(in crate::engine) fn export_account(
+        &self,
+        account: AccountId,
+        format: ArchiveFormat,
+        path: &str,
+    ) -> Result<ExportReport, Error> {
+        let folders: Vec<StoredMailbox> = {
+            let storage = self.shared.lock()?;
+            storage
+                .account(account)?
+                .ok_or(Error::AccountNotFound(account))?;
+            storage
+                .mailboxes(Some(account))?
+                .into_iter()
+                .filter(|stored| stored.mailbox.selectable)
+                .collect()
+        };
+        let files = &*self.shared.files;
+        files.create_dir_all(path)?;
+        let mut report = ExportReport::default();
+        match format {
+            ArchiveFormat::Mbox => {
+                for stored in &folders {
+                    let file = files.join(path, &maildir::mbox_file(&stored.mailbox.path));
+                    self.export_mbox(stored, &file, &mut report)?;
+                }
+            }
+            ArchiveFormat::Maildir => {
+                let inbox = folders
+                    .iter()
+                    .find(|stored| stored.mailbox.role == MailboxRole::Inbox);
+                // The root is a Maildir even when the account has no inbox.
+                for part in [CUR, NEW, TMP] {
+                    files.create_dir_all(&files.join(path, part))?;
+                }
+                for stored in &folders {
+                    if inbox.is_some_and(|inbox| inbox.mailbox.id == stored.mailbox.id) {
+                        self.export_maildir(stored, path, false, &mut report)?;
+                        continue;
+                    }
+                    let relative = inbox
+                        .map(|inbox| inbox.mailbox.path.as_slice())
+                        .and_then(|prefix| stored.mailbox.path.strip_prefix(prefix))
+                        .filter(|rest| !rest.is_empty())
+                        .unwrap_or(&stored.mailbox.path);
+                    let dir = files.join(path, &maildir::folder_dir(relative));
+                    self.export_maildir(stored, &dir, true, &mut report)?;
+                    files.create(&files.join(&dir, FOLDER_MARKER))?.finish()?;
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Hands `visit` every message of the folder with its text, newest
+    /// first, a page of summaries at a time. A message deleted meanwhile is
+    /// counted as skipped.
+    fn each_message(
+        &self,
+        mailbox: MailboxId,
+        report: &mut ExportReport,
+        mut visit: impl FnMut(&MessageSummary, &[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut before = None;
+        loop {
+            let page = self.shared.lock()?.messages(
+                MessageScope::Mailbox(mailbox),
+                before,
+                EXPORT_PAGE,
+            )?;
+            let Some(last) = page.last() else {
+                return Ok(());
+            };
+            before = Some(last.id);
+            let full = page.len() >= usize::try_from(EXPORT_PAGE).unwrap_or(usize::MAX);
+            for summary in &page {
+                match self.message_source(summary.id) {
+                    Ok(source) => {
+                        visit(summary, &source.raw.0)?;
+                        report.messages = report.messages.saturating_add(1);
+                        report.bytes = report
+                            .bytes
+                            .saturating_add(u64::try_from(source.raw.0.len()).unwrap_or(u64::MAX));
+                    }
+                    Err(Error::MessageNotFound(_) | Error::MessageGone(_)) => {
+                        report.skipped = report.skipped.saturating_add(1);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if !full {
+                return Ok(());
+            }
+        }
+    }
+
+    /// One mbox file at `path`. Dropped half written, the file goes.
+    fn export_mbox(
+        &self,
+        stored: &StoredMailbox,
+        path: &str,
+        report: &mut ExportReport,
+    ) -> Result<(), Error> {
+        let mut writer = self.shared.files.create(path)?;
+        let mut buffer = Vec::new();
+        self.each_message(stored.mailbox.id, report, |summary, raw| {
+            let sender = summary.from.as_ref().map(|from| from.address.as_str());
+            mbox::write(&mut buffer, sender, summary.date, summary.flags, raw);
+            if buffer.len() >= EXPORT_CHUNK {
+                writer.write_all(&buffer)?;
+                buffer.clear();
+            }
+            Ok(())
+        })?;
+        if !buffer.is_empty() {
+            writer.write_all(&buffer)?;
+        }
+        writer.finish()?;
+        report.folders = report.folders.saturating_add(1);
+        Ok(())
+    }
+
+    /// The folder as the Maildir `path`; `make_dirs` when its `cur`, `new`
+    /// and `tmp` are not made yet.
+    fn export_maildir(
+        &self,
+        stored: &StoredMailbox,
+        path: &str,
+        make_dirs: bool,
+        report: &mut ExportReport,
+    ) -> Result<(), Error> {
+        let files = &*self.shared.files;
+        if make_dirs {
+            files.create_dir_all(path)?;
+            for part in [CUR, NEW, TMP] {
+                files.create_dir_all(&files.join(path, part))?;
+            }
+        }
+        let tmp = files.join(path, TMP);
+        self.each_message(stored.mailbox.id, report, |summary, raw| {
+            let (directory, name) = maildir::file_name(summary.date, summary.id, summary.flags);
+            let staged = files.join(&tmp, &name);
+            let mut writer = files.create(&staged)?;
+            writer.write_all(raw)?;
+            writer.finish()?;
+            files.rename(&staged, &files.join(&files.join(path, directory), &name))?;
+            Ok(())
+        })?;
+        report.folders = report.folders.saturating_add(1);
+        Ok(())
+    }
+
+    /// Stores the messages of the Maildir at `path` in `mailbox`.
+    pub(in crate::engine) fn import_maildir(
+        &self,
+        mailbox: MailboxId,
+        path: &str,
+    ) -> Result<(), Error> {
+        let (account, placement) = import_target(&*self.shared.lock()?, mailbox)?;
+        let found = self.maildir_files(path)?.ok_or_else(|| {
+            Error::InvalidTransfer(
+                "the directory is not a Maildir: it has no cur or new".to_owned(),
+            )
+        })?;
+        if found.is_empty() {
+            return Err(Error::InvalidTransfer(
+                "the Maildir holds no message".to_owned(),
+            ));
+        }
+        let files = &*self.shared.files;
+        let messages = found.into_iter().map(|found| {
+            let raw = files.read(&found.path)?;
+            Ok(mbox::Imported {
+                raw,
+                flags: maildir::flags_of(&found.name, found.directory),
+            })
+        });
+        self.import_stream(account, mailbox, placement, messages)
+    }
+
+    /// Stores a Maildir++ tree: the root in the account's inbox, each
+    /// `.Parent.Child` folder in the folder of that path, which is made when
+    /// the account lacks it.
+    pub(in crate::engine) fn import_maildir_tree(
+        &self,
+        account: AccountId,
+        path: &str,
+    ) -> Result<(), Error> {
+        let files = &*self.shared.files;
+        let mut folders: Vec<(Vec<String>, String)> = files
+            .list(path)?
+            .into_iter()
+            .filter(|entry| entry.is_dir)
+            .filter_map(|entry| {
+                maildir::folder_of_dir(&entry.name).map(|folder| (folder, entry.name))
+            })
+            .collect();
+        folders.sort();
+        let root_has_mail = self
+            .maildir_files(path)?
+            .is_some_and(|found| !found.is_empty());
+        if root_has_mail {
+            let inbox = role_mailbox(&*self.shared.lock()?, account, MailboxRole::Inbox)?;
+            self.import_maildir(inbox, path)?;
+        }
+        for (folder, name) in folders {
+            let dir = files.join(path, &name);
+            if self
+                .maildir_files(&dir)?
+                .is_none_or(|found| found.is_empty())
+            {
+                continue;
+            }
+            let mailbox = self.ensure_folder(account, &folder)?;
+            self.import_maildir(mailbox, &dir)?;
+        }
+        Ok(())
+    }
+
+    /// The messages of a Maildir, `cur` then `new`, by name; every one
+    /// checked against the size limit before any is read. `None` when the
+    /// directory has neither `cur` nor `new`.
+    fn maildir_files(&self, path: &str) -> Result<Option<Vec<MaildirFile>>, Error> {
+        let files = &*self.shared.files;
+        let mut found = Vec::new();
+        let mut is_maildir = false;
+        for directory in [CUR, NEW] {
+            let dir = files.join(path, directory);
+            let mut entries = match files.list(&dir) {
+                Ok(entries) => entries,
+                Err(FileError {
+                    kind: FileErrorKind::NotFound,
+                    ..
+                }) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            is_maildir = true;
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            for entry in entries {
+                // Maildir readers skip names that start with a dot.
+                if entry.is_dir || entry.name.starts_with('.') {
+                    continue;
+                }
+                if entry.size > MAX_IMPORT_MESSAGE {
+                    return Err(Error::TooLarge {
+                        size: entry.size,
+                        limit: MAX_IMPORT_MESSAGE,
+                    });
+                }
+                found.push(MaildirFile {
+                    path: files.join(&dir, &entry.name),
+                    name: entry.name,
+                    directory,
+                });
+            }
+        }
+        Ok(is_maildir.then_some(found))
+    }
+
+    /// The account's folder at `path` below its folders (or below its
+    /// inbox, as a Maildir++ tree of an IMAP server's hierarchy writes it),
+    /// made, with the folders above it, when it is not there.
+    fn ensure_folder(&self, account: AccountId, folder: &[String]) -> Result<MailboxId, Error> {
+        let mut parent: Option<MailboxId> = None;
+        for depth in 1..=folder.len() {
+            let Some(wanted) = folder.get(..depth) else {
+                break;
+            };
+            let existing = {
+                let storage = self.shared.lock()?;
+                find_folder(&*storage, account, wanted)?
+            };
+            parent = Some(match existing {
+                Some(id) => id,
+                None => {
+                    let Some(name) = wanted.last() else {
+                        break;
+                    };
+                    self.create_mailbox(account, parent, name, None)?;
+                    let storage = self.shared.lock()?;
+                    find_folder(&*storage, account, wanted)?
+                        .ok_or_else(|| Error::InvalidTransfer(format!("cannot make {name}")))?
+                }
+            });
+        }
+        parent.ok_or_else(|| Error::InvalidTransfer("a folder has no name".to_owned()))
+    }
+}
+
+/// The account's folder whose path is `path`, or lies below its inbox as
+/// `path` does.
+fn find_folder(
+    storage: &dyn Storage,
+    account: AccountId,
+    path: &[String],
+) -> Result<Option<MailboxId>, Error> {
+    let all = storage.mailboxes(Some(account))?;
+    let inbox = all
+        .iter()
+        .find(|stored| stored.mailbox.role == MailboxRole::Inbox)
+        .map(|stored| stored.mailbox.path.clone())
+        .unwrap_or_default();
+    let below_inbox: Vec<String> = inbox.iter().chain(path).cloned().collect();
+    Ok(all
+        .iter()
+        .find(|stored| stored.mailbox.path == path)
+        .or_else(|| {
+            all.iter()
+                .find(|stored| !inbox.is_empty() && stored.mailbox.path == below_inbox)
+        })
+        .map(|stored| stored.mailbox.id))
+}
+
+/// A message file of a Maildir.
+struct MaildirFile {
+    path: String,
+    name: String,
+    directory: &'static str,
+}

@@ -1,15 +1,14 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fluxmail_proto::{
-    AccountId, AutocryptPreference, Command, CryptoScheme, EmailAddress, Endpoint,
-    EncryptionRecommendation,
-    Failure, FailureKind, KeyGeneration, KeyId, KeyInfo, KeyOrigin, MailboxRole, MessageId,
-    Protection, Query, Response,
+    AccountId, AutocryptPreference, Command, CryptoScheme, EmailAddress, EncryptionRecommendation,
+    Endpoint, Failure, FailureKind, InvitationMethod, KeyGeneration, KeyId, KeyInfo, KeyOrigin,
+    MailboxRole, MessageId, Protection, Query, Response,
 };
 
 use super::super::render_outgoing;
 use super::AUTOCRYPT_FRESHNESS;
-use crate::compose::Outgoing;
+use crate::compose::{Calendar, File, Outgoing};
 use crate::testing::{Fixture, ScriptedPgp, manual_sync, person};
 use crate::{
     AutocryptPeer, Crypto, CryptoError, Engine, Error, Login, NewKey, NewMessage, RemoteError,
@@ -76,6 +75,7 @@ fn key_of(fx: &Fixture, address: &str, origin: KeyOrigin, expires: Option<i64>) 
             origin,
             protected: false,
             pending: false,
+            revoked: false,
             public: address.as_bytes().to_vec(),
         })
         .unwrap()
@@ -320,7 +320,11 @@ fn a_single_recipients_recommendation_follows_what_the_account_knows_of_the_key(
         let who = format!("peer{index}@example.org");
         hold(&fx, account, &who);
         set_mutual(mutual);
-        assert_eq!(recommend(&engine, account, &[&who], None), expected, "{what}");
+        assert_eq!(
+            recommend(&engine, account, &[&who], None),
+            expected,
+            "{what}"
+        );
     }
 }
 
@@ -343,13 +347,23 @@ fn a_message_to_several_recipients_is_as_good_as_its_weakest() {
     gossip_peer(&fx, account, "gossip@example.org");
 
     let all = |to: &[&str]| recommend(&engine, account, to, None);
-    assert_eq!(all(&["mutual@example.org", "also-mutual@example.org"]), Encrypt);
+    assert_eq!(
+        all(&["mutual@example.org", "also-mutual@example.org"]),
+        Encrypt
+    );
     assert_eq!(all(&["mutual@example.org", "plain@example.org"]), Available);
     assert_eq!(all(&["plain@example.org", "stale@example.org"]), Discourage);
-    assert_eq!(all(&["mutual@example.org", "gossip@example.org"]), Discourage);
+    assert_eq!(
+        all(&["mutual@example.org", "gossip@example.org"]),
+        Discourage
+    );
     assert_eq!(all(&["plain@example.org", "stranger@example.org"]), Disable);
     assert_eq!(
-        all(&["stale@example.org", "stranger@example.org", "plain@example.org"]),
+        all(&[
+            "stale@example.org",
+            "stranger@example.org",
+            "plain@example.org"
+        ]),
         Disable
     );
     assert_eq!(all(&[]), Disable);
@@ -361,9 +375,15 @@ fn an_account_without_a_key_of_its_own_cannot_encrypt() {
     let account = fx.account("ada@example.com").id;
     let (engine, _) = start(&fx);
     autocrypt_peer(&fx, account, "bob@example.org", 0, true, None);
-    assert_eq!(recommend(&engine, account, &["bob@example.org"], None), Disable);
+    assert_eq!(
+        recommend(&engine, account, &["bob@example.org"], None),
+        Disable
+    );
     generate(&engine, account);
-    assert_ne!(recommend(&engine, account, &["bob@example.org"], None), Disable);
+    assert_ne!(
+        recommend(&engine, account, &["bob@example.org"], None),
+        Disable
+    );
     assert!(matches!(
         engine.query(Query::EncryptionRecommendation {
             account: AccountId::new(999),
@@ -390,7 +410,11 @@ fn an_answer_to_an_encrypted_message_is_encrypted_unless_a_key_is_doubtful() {
     let sealed = seed(
         &fx,
         account,
-        &[b"From: bob@example.org\r\nTo: ada@example.com\r\n".as_slice(), ENCRYPTED].concat(),
+        &[
+            b"From: bob@example.org\r\nTo: ada@example.com\r\n".as_slice(),
+            ENCRYPTED,
+        ]
+        .concat(),
     );
     pgp.opens_as(b"Content-Type: text/plain\r\n\r\nsecret\r\n");
     let bob = ["bob@example.org"];
@@ -467,12 +491,22 @@ fn an_encrypted_message_to_several_people_gossips_the_visible_recipients_keys() 
     };
 
     let entity = send(
-        &outgoing(&["bob@example.org"], &["carol@example.org"], &["dave@example.org"]),
+        &outgoing(
+            &["bob@example.org"],
+            &["carol@example.org"],
+            &["dave@example.org"],
+        ),
         ENCRYPT,
     );
     let head = headers_of(&entity);
-    assert!(head.contains("Autocrypt-Gossip: addr=bob@example.org; keydata=bob@example.org"), "{head}");
-    assert!(head.contains("Autocrypt-Gossip: addr=carol@example.org; keydata=carol@example.org"), "{head}");
+    assert!(
+        head.contains("Autocrypt-Gossip: addr=bob@example.org; keydata=bob@example.org"),
+        "{head}"
+    );
+    assert!(
+        head.contains("Autocrypt-Gossip: addr=carol@example.org; keydata=carol@example.org"),
+        "{head}"
+    );
     // A blind copy stays blind, and the sender is not gossiped about. The
     // protected headers (RFC 9788) name the sender, so look at gossip only.
     assert!(!head.contains("dave@example.org"), "{head}");
@@ -544,11 +578,21 @@ fn gossip_in_an_encrypted_message_teaches_the_keys_of_its_other_recipients() {
     let Response::Keys(keys) = engine.query(Query::Keys).unwrap() else {
         panic!("wrong response")
     };
-    assert!(keys.iter().any(|key| key.id == old_key && key.origin == KeyOrigin::Autocrypt));
-    assert!(!keys.iter().any(|key| key.addresses.iter().any(|a| a == "mallory@example.org")));
+    assert!(
+        keys.iter()
+            .any(|key| key.id == old_key && key.origin == KeyOrigin::Autocrypt)
+    );
+    assert!(
+        !keys
+            .iter()
+            .any(|key| key.addresses.iter().any(|a| a == "mallory@example.org"))
+    );
 
     // The gossip key serves, with misgivings.
-    assert_eq!(recommend(&engine, account, &["carol@example.org"], None), Discourage);
+    assert_eq!(
+        recommend(&engine, account, &["carol@example.org"], None),
+        Discourage
+    );
     render_outgoing(
         &engine.shared,
         account,
@@ -562,7 +606,12 @@ fn gossip_in_an_encrypted_message_teaches_the_keys_of_its_other_recipients() {
     pgp.opens_as(inner("carol-older").as_bytes());
     let older = seed(&fx, account, &raw("Fri, 28 Nov 2025 00:00:00 +0000"));
     read(&engine, older);
-    assert_eq!(peer_of(&fx, account, "carol@example.org").unwrap().gossip_key, Some(old_key));
+    assert_eq!(
+        peer_of(&fx, account, "carol@example.org")
+            .unwrap()
+            .gossip_key,
+        Some(old_key)
+    );
 
     // A newer one does.
     pgp.opens_as(inner("carol-new").as_bytes());
@@ -634,9 +683,15 @@ fn a_setup_message_is_read_with_its_code_and_gives_the_account_its_key_back() {
     // A wrong code, and one that is no code, change nothing.
     let wrong = "1742-0185-6197-1303-7016-8412-3581-4441-0000";
     let error = import(id, wrong).unwrap_err();
-    assert!(matches!(&error, Error::Crypto(CryptoError::WrongPassphrase)), "{error}");
+    assert!(
+        matches!(&error, Error::Crypto(CryptoError::WrongPassphrase)),
+        "{error}"
+    );
     assert_eq!(Failure::from(error).kind, FailureKind::InvalidInput);
-    assert!(matches!(import(id, "1234"), Err(Error::Crypto(CryptoError::Malformed(_)))));
+    assert!(matches!(
+        import(id, "1234"),
+        Err(Error::Crypto(CryptoError::Malformed(_)))
+    ));
     assert!(keys().is_empty());
     assert_eq!(preference(), AutocryptPreference::NoPreference);
 
@@ -664,10 +719,20 @@ fn a_setup_message_is_read_with_its_code_and_gives_the_account_its_key_back() {
     assert_eq!(keys().len(), 1);
 
     // Mail that is no Setup Message is refused as such.
-    let other = seed(&fx, account, b"From: bob@example.org\r\nContent-Type: text/plain\r\n\r\nhi\r\n");
+    let other = seed(
+        &fx,
+        account,
+        b"From: bob@example.org\r\nContent-Type: text/plain\r\n\r\nhi\r\n",
+    );
     let error = import(other, CODE).unwrap_err();
-    assert!(matches!(error, Error::Crypto(CryptoError::Malformed(_))), "{error}");
-    assert!(matches!(import(MessageId::new(404), CODE), Err(Error::MessageNotFound(_))));
+    assert!(
+        matches!(error, Error::Crypto(CryptoError::Malformed(_))),
+        "{error}"
+    );
+    assert!(matches!(
+        import(MessageId::new(404), CODE),
+        Err(Error::MessageNotFound(_))
+    ));
 }
 
 #[test]
@@ -751,4 +816,229 @@ fn a_setup_message_is_queued_unencrypted_to_the_accounts_own_address_and_opens_w
     };
     assert!(key.secret);
     assert_eq!(key.account, Some(account));
+}
+
+const INLINE_ENCRYPT: Protection = Protection {
+    scheme: CryptoScheme::OpenPgp,
+    sign: false,
+    encrypt: true,
+    inline: true,
+};
+
+/// A draft with an HTML body and one file, written to Bob.
+fn html_with_a_file() -> Outgoing<'static> {
+    Outgoing {
+        text: None,
+        html: Some("<p>Hello <b>Bob</b></p>".into()),
+        files: vec![File {
+            name: "report.pdf".into(),
+            mime_type: "application/pdf".into(),
+            content_id: None,
+            data: b"PDF",
+        }],
+        ..outgoing(&["bob@example.org"], &[], &[])
+    }
+}
+
+/// The attachments of a rendered message with the bytes of each.
+fn attachments_of(raw: &[u8]) -> Vec<(String, String, Vec<u8>)> {
+    crate::parse::body(MessageId::new(1), raw)
+        .attachments
+        .into_iter()
+        .map(|attachment| {
+            let data = crate::parse::part(raw, &attachment.part).unwrap();
+            (attachment.name.unwrap(), attachment.mime_type, data)
+        })
+        .collect()
+}
+
+#[test]
+fn inline_pgp_encrypts_the_text_of_an_html_draft_and_each_file_on_its_own() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, pgp) = start(&fx);
+    generate(&engine, account);
+    autocrypt_peer(&fx, account, "bob@example.org", 0, false, None);
+
+    let raw = render_outgoing(
+        &engine.shared,
+        account,
+        &html_with_a_file(),
+        Some(INLINE_ENCRYPT),
+        false,
+    )
+    .unwrap();
+
+    // The crypto layer was given the page's text, not the page.
+    let entity = String::from_utf8(pgp.protected().pop().unwrap()).unwrap();
+    assert!(entity.starts_with("Content-Type: text/plain"), "{entity}");
+    assert!(
+        entity.contains("Hello Bob") && !entity.contains("<p>"),
+        "{entity}"
+    );
+    assert_eq!(pgp.protected_files(), [b"PDF".to_vec()]);
+    // The file travels as what the crypto layer made of it, under its
+    // name with `.pgp`, and nowhere in the clear.
+    assert_eq!(
+        attachments_of(&raw),
+        [(
+            "report.pdf.pgp".to_owned(),
+            "application/octet-stream".to_owned(),
+            b"sealed:PDF".to_vec()
+        )]
+    );
+    assert!(!String::from_utf8_lossy(&raw).contains("<p>"));
+}
+
+#[test]
+fn inline_pgp_signs_each_file_as_it_is_with_a_detached_signature_beside_it() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, pgp) = start(&fx);
+    generate(&engine, account);
+
+    let raw = render_outgoing(
+        &engine.shared,
+        account,
+        &html_with_a_file(),
+        Some(Protection {
+            sign: true,
+            encrypt: false,
+            ..INLINE_ENCRYPT
+        }),
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(pgp.protected_files(), [b"PDF".to_vec()]);
+    assert_eq!(
+        attachments_of(&raw),
+        [
+            (
+                "report.pdf".to_owned(),
+                "application/pdf".to_owned(),
+                b"PDF".to_vec()
+            ),
+            (
+                "report.pdf.sig".to_owned(),
+                "application/pgp-signature".to_owned(),
+                b"sealed:PDF".to_vec()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn inline_pgp_refuses_an_invitation_and_a_message_without_files_stays_a_single_part() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, pgp) = start(&fx);
+    generate(&engine, account);
+    autocrypt_peer(&fx, account, "bob@example.org", 0, false, None);
+
+    let invitation = Outgoing {
+        calendar: Some(Calendar {
+            method: InvitationMethod::Request,
+            ics: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into(),
+        }),
+        ..html_with_a_file()
+    };
+    let refused = render_outgoing(
+        &engine.shared,
+        account,
+        &invitation,
+        Some(INLINE_ENCRYPT),
+        false,
+    );
+    assert!(matches!(
+        refused,
+        Err(Error::Crypto(CryptoError::Unsupported(_)))
+    ));
+    assert!(pgp.protected_files().is_empty());
+
+    let raw = render_outgoing(
+        &engine.shared,
+        account,
+        &Outgoing {
+            files: Vec::new(),
+            ..html_with_a_file()
+        },
+        Some(INLINE_ENCRYPT),
+        false,
+    )
+    .unwrap();
+    assert!(attachments_of(&raw).is_empty());
+    assert!(pgp.protected_files().is_empty());
+}
+
+/// A message from Bob with a text and the attachment `name`.
+fn with_an_attachment(name: &str, mime_type: &str) -> Vec<u8> {
+    format!(
+        "From: bob@example.org\r\nTo: ada@example.com\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=m\r\n\r\n\
+         --m\r\nContent-Type: text/plain\r\n\r\nsee attached\r\n\
+         --m\r\nContent-Type: {mime_type}; name=\"{name}\"\r\n\
+         Content-Disposition: attachment; filename=\"{name}\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\nQUJD\r\n--m--\r\n"
+    )
+    .into_bytes()
+}
+
+#[test]
+fn an_encrypted_attachment_reads_as_the_file_and_says_it_was_decrypted() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, pgp) = start(&fx);
+    pgp.opens_as(
+        b"Content-Type: multipart/mixed; boundary=o\r\n\r\n\
+          --o\r\nContent-Type: text/plain\r\n\r\nsee attached\r\n\
+          --o\r\nContent-Type: application/pdf; name=\"plans.pdf\"\r\n\
+          Content-Disposition: attachment; filename=\"plans.pdf\"\r\n\
+          Content-Transfer-Encoding: base64\r\n\r\nUERG\r\n--o--\r\n",
+    );
+    let id = seed(
+        &fx,
+        account,
+        &with_an_attachment("plans.pdf.pgp", "application/octet-stream"),
+    );
+
+    let Response::MessageBody(body) = engine.query(Query::MessageBody { id }).unwrap() else {
+        panic!("wrong response")
+    };
+    assert!(body.security.unwrap().decrypted);
+    let [file] = body.attachments.as_slice() else {
+        panic!("expected the one file")
+    };
+    assert_eq!(file.name.as_deref(), Some("plans.pdf"));
+    assert_eq!(file.mime_type, "application/pdf");
+    let Response::Attachment(bytes) = engine
+        .query(Query::Attachment {
+            message: id,
+            part: file.part.clone(),
+            range: None,
+        })
+        .unwrap()
+    else {
+        panic!("wrong response")
+    };
+    assert_eq!(bytes.0, b"PDF");
+}
+
+#[test]
+fn a_public_key_attached_to_a_message_is_not_taken_for_an_encrypted_file() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, pgp) = start(&fx);
+    pgp.opens_as(b"Content-Type: text/plain\r\n\r\nnever shown\r\n");
+    let id = seed(
+        &fx,
+        account,
+        &with_an_attachment("OpenPGP_0xABCD.asc", "application/pgp-keys"),
+    );
+
+    let Response::MessageBody(body) = engine.query(Query::MessageBody { id }).unwrap() else {
+        panic!("wrong response")
+    };
+    assert_eq!(body.security, None);
+    assert_eq!(body.text.as_deref().map(str::trim), Some("see attached"));
 }

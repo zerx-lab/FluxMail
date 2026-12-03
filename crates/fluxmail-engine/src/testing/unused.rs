@@ -10,12 +10,13 @@ use fluxmail_proto::{
 
 use super::engine::{
     AddressBookConnector, AddressBookSession, AuthError, Authority, Authorizer, AutocryptHeader,
-    AutocryptSetupKey, CertificateFetcher, Connector, Crypto, CryptoError, DirectoryConnector,
-    DirectoryQuery, DirectoryRecord, Discovery, DiscoveryError, DkimSigner, Generate, KeyLookup,
-    KeyMaterial, Login, MailAuth, MailAuthError, MailSession, Network, NetworkConfig, NewDkimKey,
-    PendingGrant, PopConnector, PopSession, Protect, Refreshed, RemoteError, Revocation,
-    SecretExport, SieveConnector, SieveSession, StoreConnector, StoreSession, Submission,
-    Submitter, TokenPurpose, Unprotected, UnsubscribeHttp,
+    AutocryptSetupKey, CertificateFetcher, Connector, Crypto, CryptoError, DirectoryAuth,
+    DirectoryConnector, DirectoryQuery, DirectoryRecord, Discovery, DiscoveryError, DkimSigner,
+    Generate, KeyLookup, KeyMaterial, Login, MailAuth, MailAuthError, MailSession, Network,
+    NetworkConfig, NewDkimKey, PendingGrant, PopConnector, PopSession, Protect, ProtectFile,
+    Refreshed, RemoteError, Revocation, Revoke, SecretExport, SieveConnector, SieveSession,
+    StoreConnector, StoreSession, Submission, Submitter, TokenPurpose, Unprotected,
+    UnsubscribeHttp,
 };
 
 pub(crate) struct UnusedService;
@@ -25,6 +26,8 @@ pub(super) fn unexpected(method: &str) -> ! {
     panic!("unexpected call to {method}; install an explicit test adapter")
 }
 
+use super::engine::{FileEntry, FileError, FileWriter, Files};
+
 impl Connector for UnusedService {
     fn connect(
         &self,
@@ -32,6 +35,32 @@ impl Connector for UnusedService {
         _login: &Login<'_>,
     ) -> Result<Box<dyn MailSession>, RemoteError> {
         unexpected("Connector::connect")
+    }
+}
+
+impl Files for UnusedService {
+    fn join(&self, _dir: &str, _name: &str) -> String {
+        unexpected("Files::join")
+    }
+
+    fn create_dir_all(&self, _path: &str) -> Result<(), FileError> {
+        unexpected("Files::create_dir_all")
+    }
+
+    fn create(&self, _path: &str) -> Result<Box<dyn FileWriter>, FileError> {
+        unexpected("Files::create")
+    }
+
+    fn rename(&self, _from: &str, _to: &str) -> Result<(), FileError> {
+        unexpected("Files::rename")
+    }
+
+    fn list(&self, _dir: &str) -> Result<Vec<FileEntry>, FileError> {
+        unexpected("Files::list")
+    }
+
+    fn read(&self, _path: &str) -> Result<Vec<u8>, FileError> {
+        unexpected("Files::read")
     }
 }
 
@@ -163,6 +192,10 @@ impl Crypto for UnusedService {
         unexpected("Crypto::protect")
     }
 
+    fn protect_file(&self, _request: &ProtectFile<'_>) -> Result<Vec<u8>, CryptoError> {
+        unexpected("Crypto::protect_file")
+    }
+
     fn unprotect(
         &self,
         _entity: &[u8],
@@ -225,6 +258,32 @@ impl Crypto for UnusedService {
     ) -> Result<Revocation, CryptoError> {
         unexpected("Crypto::certificate_revocation")
     }
+
+    fn revoke(
+        &self,
+        _public: &[u8],
+        _secret: &str,
+        _revocation: &Revoke<'_>,
+    ) -> Result<KeyMaterial, CryptoError> {
+        unexpected("Crypto::revoke")
+    }
+
+    fn set_expiry(
+        &self,
+        _public: &[u8],
+        _secret: &str,
+        _expires_in_days: Option<u32>,
+    ) -> Result<KeyMaterial, CryptoError> {
+        unexpected("Crypto::set_expiry")
+    }
+
+    fn update_secret(&self, _secret: &str, _public: &[u8]) -> Result<String, CryptoError> {
+        unexpected("Crypto::update_secret")
+    }
+
+    fn revocation_certificate(&self, _public: &[u8]) -> Result<String, CryptoError> {
+        unexpected("Crypto::revocation_certificate")
+    }
 }
 
 impl CertificateFetcher for UnusedService {
@@ -241,7 +300,7 @@ impl DirectoryConnector for UnusedService {
     fn search(
         &self,
         _directory: &Directory,
-        _password: Option<&str>,
+        _auth: DirectoryAuth<'_>,
         _query: &DirectoryQuery<'_>,
     ) -> Result<Vec<DirectoryRecord>, RemoteError> {
         unexpected("DirectoryConnector::search")
@@ -271,6 +330,14 @@ impl super::engine::ListVerifier for UnusedService {
 }
 
 impl MailAuth for UnusedService {
+    fn reported_authentication(
+        &self,
+        _raw: &[u8],
+        _receiving: &[String],
+    ) -> Vec<fluxmail_proto::ReportedAuthentication> {
+        unexpected("MailAuth::reported_authentication")
+    }
+
     fn authenticate(&self, _raw: &[u8], _receiving: &[String]) -> MessageAuthentication {
         unexpected("MailAuth::authenticate")
     }

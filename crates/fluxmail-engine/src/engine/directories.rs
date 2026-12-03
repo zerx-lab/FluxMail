@@ -5,18 +5,28 @@
 use std::collections::HashSet;
 
 use fluxmail_proto::{
-    CryptoScheme, Directory, DirectoryEntry, Event, KeyOrigin, NewDirectory, Security,
+    CryptoScheme, Directory, DirectoryEntry, DirectorySearch, Event, KeyOrigin, NewDirectory,
+    Security,
 };
 
 use super::Engine;
 use super::keys::{Lookup, announce_keys, keep_key};
 use super::trust::plain_address;
-use crate::driver::credentials::check_server;
+use crate::driver::credentials::{check_client_certificate, check_server, client_certificate};
 use crate::shared::Shared;
-use crate::{DirectoryFields, DirectoryQuery, DirectoryRecord, Error, RemoteError, SecretSlot};
+use crate::{
+    ClientCertificate, DirectoryAuth, DirectoryFields, DirectoryQuery, DirectoryRecord, Error,
+    RemoteError, SecretSlot,
+};
 
 /// How long a directory's name or base may be.
 const MAX_TEXT: usize = 512;
+/// The most entries a directory may be asked for in one search.
+const MAX_RESULT_LIMIT: u32 = 10_000;
+/// The most extra attributes a directory may ask for.
+const MAX_ATTRIBUTES: usize = 16;
+/// How long an attribute description may be.
+const MAX_ATTRIBUTE: usize = 64;
 
 impl Engine {
     pub(super) fn directories(&self) -> Result<Vec<Directory>, Error> {
@@ -25,7 +35,7 @@ impl Engine {
 
     pub(super) fn add_directory(&self, new: NewDirectory) -> Result<(), Error> {
         let shared = &self.shared;
-        let fields = checked(&new)?;
+        let fields = checked(shared, &new)?;
         let directory = shared.lock()?.insert_directory(&fields)?;
         if let Some(login) = &new.login {
             let slot = SecretSlot::DirectoryPassword(directory.id);
@@ -64,15 +74,16 @@ impl Engine {
         let mut seen = HashSet::new();
         let mut answered = false;
         let mut failure: Option<RemoteError> = None;
-        for directory in self.shared.lock()?.directories()? {
+        // Not held while asking: a certificate login reads the key store.
+        let directories = self.shared.lock()?.directories()?;
+        for directory in directories {
             match ask(&self.shared, &directory, &DirectoryQuery::Text(query)) {
                 Ok(records) => {
                     answered = true;
                     for record in records {
                         for address in &record.addresses {
                             let address = address.trim().to_lowercase();
-                            if address.is_empty() || !seen.insert((directory.id, address.clone()))
-                            {
+                            if address.is_empty() || !seen.insert((directory.id, address.clone())) {
                                 continue;
                             }
                             entries.push(DirectoryEntry {
@@ -176,7 +187,8 @@ fn usable_certificates(
                 }
             };
             for material in materials {
-                let current = material.created <= now && material.expires.is_none_or(|end| end > now);
+                let current =
+                    material.created <= now && material.expires.is_none_or(|end| end > now);
                 let for_address = material
                     .addresses
                     .iter()
@@ -188,7 +200,10 @@ fn usable_certificates(
                 {
                     continue;
                 }
-                match shared.crypto.certificate_revocation(&material.public, &lookup) {
+                match shared
+                    .crypto
+                    .certificate_revocation(&material.public, &lookup)
+                {
                     Ok(crate::Revocation::Revoked(why)) => {
                         log::warn!("a directory certificate for {address} {why}: skipped");
                     }
@@ -209,17 +224,37 @@ fn ask(
     directory: &Directory,
     query: &DirectoryQuery<'_>,
 ) -> Result<Vec<DirectoryRecord>, RemoteError> {
+    let refused =
+        |error: Error| RemoteError::new(crate::RemoteErrorKind::Rejected, error.to_string());
+    if let Some(key) = directory.client_certificate {
+        let (certificates, private_key) = client_certificate(shared, key).map_err(refused)?;
+        let auth = DirectoryAuth::Certificate(ClientCertificate {
+            certificates: &certificates,
+            private_key: &private_key,
+        });
+        return shared.directory.search(directory, auth, query);
+    }
     let password = if directory.bind_dn.is_some() {
         shared
             .secrets
             .get(SecretSlot::DirectoryPassword(directory.id))
-            .map_err(|error| RemoteError::new(crate::RemoteErrorKind::Rejected, error.to_string()))?
+            .map_err(|error| refused(error.into()))?
     } else {
         None
     };
-    shared
-        .directory
-        .search(directory, password.as_deref(), query)
+    // A bind DN whose password is gone is not an anonymous directory: the
+    // connector refuses it.
+    let auth = match (&directory.bind_dn, &password) {
+        (None, _) => DirectoryAuth::Anonymous,
+        (Some(_), Some(password)) => DirectoryAuth::Password(password),
+        (Some(_), None) => {
+            return Err(RemoteError::new(
+                crate::RemoteErrorKind::Rejected,
+                "the directory's bind password is not stored",
+            ));
+        }
+    };
+    shared.directory.search(directory, auth, query)
 }
 
 fn announce(shared: &Shared) -> Result<(), Error> {
@@ -229,13 +264,13 @@ fn announce(shared: &Shared) -> Result<(), Error> {
 }
 
 /// What a directory needs before it is kept: a host and port a connection
-/// can use, a name, a base to search from, and a login only over an
-/// encrypted connection.
-fn checked(new: &NewDirectory) -> Result<DirectoryFields, Error> {
+/// can use, a name, a base to search from, a login or client certificate
+/// only over an encrypted connection, and search settings the connector can
+/// act on.
+fn checked(shared: &Shared, new: &NewDirectory) -> Result<DirectoryFields, Error> {
     check_server(&new.host, new.port)?;
     let name = new.name.trim();
     let base = new.base_dn.trim();
-    let plain = |text: &str| text.chars().all(|ch| !ch.is_control());
     if name.is_empty() || name.chars().count() > MAX_TEXT || !plain(name) {
         return Err(Error::InvalidDirectory(
             "the directory's name is empty, too long or contains control characters".to_owned(),
@@ -245,6 +280,21 @@ fn checked(new: &NewDirectory) -> Result<DirectoryFields, Error> {
         return Err(Error::InvalidDirectory(
             "the base DN is empty, too long or contains control characters".to_owned(),
         ));
+    }
+    if new.login.is_some() && new.client_certificate.is_some() {
+        return Err(Error::InvalidDirectory(
+            "a directory binds with a login or with a client certificate, not both".to_owned(),
+        ));
+    }
+    if new.client_certificate.is_some() && new.security == Security::Plain {
+        return Err(Error::InvalidDirectory(
+            "a client certificate needs TLS or STARTTLS: it is never offered unencrypted"
+                .to_owned(),
+        ));
+    }
+    if let Some(key) = new.client_certificate {
+        let held = shared.lock()?.key(key)?.ok_or(Error::KeyNotFound(key))?;
+        check_client_certificate(&held.info)?;
     }
     let bind_dn = match &new.login {
         Some(login) => {
@@ -274,5 +324,89 @@ fn checked(new: &NewDirectory) -> Result<DirectoryFields, Error> {
         security: new.security,
         base_dn: base.to_owned(),
         bind_dn,
+        client_certificate: new.client_certificate,
+        search: checked_search(&new.search)?,
     })
+}
+
+fn plain(text: &str) -> bool {
+    text.chars().all(|ch| !ch.is_control())
+}
+
+/// The search settings, trimmed and with what no directory could act on
+/// refused: a limit of zero or beyond [`MAX_RESULT_LIMIT`], a filter that
+/// has no `%s` or whose parentheses do not balance, and attribute
+/// descriptions that are not names, object identifiers or either with
+/// options.
+fn checked_search(search: &DirectorySearch) -> Result<DirectorySearch, Error> {
+    let invalid = |message: &str| Err(Error::InvalidDirectory(message.to_owned()));
+    if let Some(limit) = search.result_limit
+        && !(1..=MAX_RESULT_LIMIT).contains(&limit)
+    {
+        return invalid("the result limit must be between 1 and 10000");
+    }
+    let filter = match search.filter.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(filter) => {
+            if filter.chars().count() > MAX_TEXT || !plain(filter) {
+                return invalid("the search filter is too long or contains control characters");
+            }
+            if !filter.contains("%s") {
+                return invalid("the search filter must contain %s where the search text goes");
+            }
+            if !is_parenthesized(filter) {
+                return invalid(
+                    "the search filter must be one parenthesized RFC 4515 filter, such as (mail=%s)",
+                );
+            }
+            Some(filter.to_owned())
+        }
+    };
+    if search.attributes.len() > MAX_ATTRIBUTES {
+        return invalid("too many extra attributes");
+    }
+    let mut attributes: Vec<String> = Vec::new();
+    for attribute in &search.attributes {
+        let attribute = attribute.trim();
+        let valid = !attribute.is_empty()
+            && attribute.len() <= MAX_ATTRIBUTE
+            && attribute.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+            && attribute
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | ';' | '_'));
+        if !valid {
+            return invalid("an extra attribute is not an LDAP attribute description");
+        }
+        if !attributes
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(attribute))
+        {
+            attributes.push(attribute.to_owned());
+        }
+    }
+    Ok(DirectorySearch {
+        result_limit: search.result_limit,
+        filter,
+        attributes,
+    })
+}
+
+/// Whether `filter` is one parenthesized group: it starts with `(`, and the
+/// `)` that closes it is the last character (`\28` and `\29` are escapes,
+/// not parentheses).
+fn is_parenthesized(filter: &str) -> bool {
+    let mut depth = 0_u32;
+    for (index, ch) in filter.char_indices() {
+        match ch {
+            '(' => depth = depth.saturating_add(1),
+            ')' => match depth.checked_sub(1) {
+                Some(0) => return index.saturating_add(1) == filter.len(),
+                Some(rest) => depth = rest,
+                None => return false,
+            },
+            _ if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    false
 }

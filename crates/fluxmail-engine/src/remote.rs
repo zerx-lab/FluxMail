@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use fluxmail_proto::{
     AclEntry, AclRights, Endpoint, MailboxColor, MailboxRights, MailboxRole, MessageFlags, Quota,
-    SearchCriteria,
+    QuotaLimit, SearchCriteria,
 };
 
 use crate::Login;
@@ -273,6 +273,36 @@ pub trait MailSession: Send {
     /// without QUOTA refuse it with [`RemoteErrorKind::Protocol`].
     fn quota(&mut self, remote: &str) -> Result<Vec<Quota>, RemoteError>;
 
+    /// Sets the limits of quota root `root` to `limits`: each resource named
+    /// there gets its limit, and one left out loses the one it had
+    /// (`SETQUOTA`, RFC 9208). A server without QUOTA refuses with
+    /// [`RemoteErrorKind::Unsupported`], one that does not let the account
+    /// set limits with [`RemoteErrorKind::Denied`].
+    fn set_quota(&mut self, _root: &str, _limits: &[QuotaLimit]) -> Result<(), RemoteError> {
+        Err(RemoteError::new(
+            RemoteErrorKind::Unsupported,
+            "the server does not offer QUOTA",
+        ))
+    }
+
+    /// Searches mailboxes `remotes` (server names) for `criteria` with one
+    /// command, none of them selected (MULTISEARCH, RFC 7377): for each
+    /// mailbox with hits, its UIDVALIDITY and its newest `count` hits, uid
+    /// ascending. Mailboxes without hits are left out. `None` when the
+    /// session cannot answer it that way (the server lacks
+    /// [`SessionFeatures::multisearch`] or ESEARCH, or a criterion needs a
+    /// filter that runs on each mailbox's hits): nothing was sent, and
+    /// [`enter`](Self::enter) with [`search_newest`](Self::search_newest)
+    /// gets the same answer.
+    fn search_mailboxes(
+        &mut self,
+        _remotes: &[String],
+        _criteria: &SearchCriteria,
+        _count: u32,
+    ) -> Result<Option<Vec<MailboxHits>>, RemoteError> {
+        Ok(None)
+    }
+
     /// Asks the server to report changes (NOTIFY, RFC 5465): in `selected`
     /// (which becomes the selected mailbox) as it happens, in each of
     /// `others` as a status, and, where the server has the events, in the
@@ -350,6 +380,56 @@ pub trait MailSession: Send {
     /// `remote` (`DELETEACL`). Refused like [`acl`](Self::acl).
     fn delete_acl(&mut self, _remote: &str, _identifier: &str) -> Result<(), RemoteError> {
         Err(no_acl())
+    }
+
+    /// Stores a message in mailbox `remote` that the server builds from
+    /// `parts`: texts the client sends, and sections of messages the server
+    /// already holds, which are not sent again (`APPEND ... CATENATE`, RFC
+    /// 4469). Returns the `(UIDVALIDITY, uid)` of the stored message when
+    /// the server reports it (UIDPLUS). Refused with
+    /// [`RemoteErrorKind::Unsupported`] before anything is sent when the
+    /// server lacks the capability ([`SessionFeatures::catenate`]).
+    fn append_catenated(
+        &mut self,
+        _remote: &str,
+        _parts: &[CatenatePart<'_>],
+        _flags: MessageFlags,
+        _keywords: &[String],
+        _internal_date: Option<i64>,
+    ) -> Result<Option<(u32, Uid)>, RemoteError> {
+        Err(no_urlauth("CATENATE"))
+    }
+
+    /// Has the server authorize URLs of messages in this account (`GENURLAUTH`,
+    /// RFC 4467): for each of `urls`, the URL with the access it names and
+    /// the server's token, which gives whoever holds it that access to the
+    /// content (what a submission server fetches for `BURL`, RFC 4468).
+    /// The answers come in the order asked. Refused with
+    /// [`RemoteErrorKind::Unsupported`] when the server lacks URLAUTH
+    /// ([`SessionFeatures::urlauth`]) or the session does not know the
+    /// account's user name.
+    fn authorize_urls(
+        &mut self,
+        _urls: &[(MessageUrl<'_>, UrlAccess)],
+    ) -> Result<Vec<String>, RemoteError> {
+        Err(no_urlauth("URLAUTH"))
+    }
+
+    /// The content a URL authorized by [`authorize_urls`](Self::authorize_urls)
+    /// names, as the server resolves it (`URLFETCH`, RFC 4467); `None` when
+    /// the server cannot resolve it (expired, key reset, wrong access,
+    /// stale UIDVALIDITY). Only an access that includes the signed-in user
+    /// resolves.
+    fn fetch_url(&mut self, _url: &str) -> Result<Option<Vec<u8>>, RemoteError> {
+        Err(no_urlauth("URLAUTH"))
+    }
+
+    /// Makes every URL authorized for mailbox `remote` (a server name), or
+    /// for all the account's mailboxes with `None`, stop resolving
+    /// (`RESETKEY`, RFC 4467): the server forgets the key the tokens were
+    /// made with.
+    fn reset_url_key(&mut self, _remote: Option<&str>) -> Result<(), RemoteError> {
+        Err(no_urlauth("URLAUTH"))
     }
 
     /// Takes the texts the server said must be shown to the person (an
@@ -460,6 +540,27 @@ pub struct SessionFeatures {
     pub create_special_use: bool,
     /// METADATA (RFC 5464): mailbox annotations, which carry the colors.
     pub metadata: bool,
+    /// WITHIN (RFC 5032): a search takes ages (`OLDER`, `YOUNGER`) as they
+    /// are.
+    pub within: bool,
+    /// SEARCH=FUZZY (RFC 6203): a search matches text approximately when
+    /// asked to.
+    pub fuzzy_search: bool,
+    /// MULTISEARCH (RFC 7377): [`MailSession::search_mailboxes`] searches
+    /// several mailboxes with one command.
+    pub multisearch: bool,
+    /// UIDONLY (RFC 9586), enabled by the session: the server numbers
+    /// messages by uid alone, and the session never sends a message number.
+    pub uidonly: bool,
+    /// LIST-METADATA (RFC 9590): the mailbox list carries the colors.
+    pub list_metadata: bool,
+    /// LIST-MYRIGHTS (RFC 8440): the mailbox list carries the account's
+    /// rights in each mailbox.
+    pub list_myrights: bool,
+    /// URLAUTH (RFC 4467): [`MailSession::authorize_urls`],
+    /// [`fetch_url`](MailSession::fetch_url) and
+    /// [`reset_url_key`](MailSession::reset_url_key) work.
+    pub urlauth: bool,
 }
 
 /// How an [`MailSession::idle`] wait ended.
@@ -687,6 +788,51 @@ fn no_acl() -> RemoteError {
     )
 }
 
+fn no_urlauth(capability: &str) -> RemoteError {
+    RemoteError::new(
+        RemoteErrorKind::Unsupported,
+        format!("the server does not offer {capability}"),
+    )
+}
+
+/// Where a message, or one section of it, lies on an IMAP server: what an
+/// IMAP URL (RFC 5092) names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageUrl<'a> {
+    /// The mailbox's name as the server lists it.
+    pub mailbox: &'a str,
+    /// The UIDVALIDITY the uid belongs to: the server finds the URL stale
+    /// when it differs.
+    pub uid_validity: u32,
+    pub uid: Uid,
+    /// The section as `BODY[section]` names it (`1.2`); `None` is the whole
+    /// message.
+    pub section: Option<&'a str>,
+    /// `(offset, length)`: only these bytes of it.
+    pub partial: Option<(u32, u32)>,
+}
+
+/// Who may resolve a URL a server authorizes (RFC 4467 section 3): the
+/// signed-in user's own name goes with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlAccess {
+    /// Any submission server the user has granted the submit role
+    /// (`submit+<user>`): what `BURL` needs.
+    Submit,
+    /// Only a session signed in as the user (`user+<user>`).
+    User,
+}
+
+/// One piece of a message that [`MailSession::append_catenated`] builds.
+#[derive(Debug, Clone, Copy)]
+pub enum CatenatePart<'a> {
+    /// Bytes the client sends.
+    Text(&'a [u8]),
+    /// A section of a message the server holds, as it stores it
+    /// (transfer-encoded).
+    Url(MessageUrl<'a>),
+}
+
 /// A message to store on the server with [`MailSession::append_many`] or
 /// [`MailSession::replace`].
 #[derive(Debug, Clone, Copy)]
@@ -711,6 +857,17 @@ pub struct Appended {
     /// MULTIAPPEND stores all or none, one without it stores the messages
     /// before the one it refused.
     pub failure: Option<RemoteError>,
+}
+
+/// The hits of one mailbox of a [`MailSession::search_mailboxes`] search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailboxHits {
+    /// The mailbox, by the server name the search was given.
+    pub remote: String,
+    /// Its UIDVALIDITY, which the uids belong to.
+    pub uid_validity: u32,
+    /// The newest hits, uid ascending.
+    pub uids: Vec<Uid>,
 }
 
 /// The bytes of `data` from `offset` on, at most `length` of them; fewer
@@ -865,6 +1022,10 @@ pub struct RemoteError {
     /// How long the server asked the client to wait before trying again
     /// (HTTP `Retry-After`, a throttling reply); `None` when it did not say.
     pub retry_after: Option<Duration>,
+    /// The enhanced status code (RFC 3463, such as `5.1.1`) the server's
+    /// refusal carried, when it gave one; `None` for a protocol that has
+    /// none and for a refusal without one.
+    pub status: Option<String>,
 }
 
 impl RemoteError {
@@ -873,7 +1034,15 @@ impl RemoteError {
             kind,
             message: message.into(),
             retry_after: None,
+            status: None,
         }
+    }
+
+    /// The same error, carrying the server's enhanced status code.
+    #[must_use]
+    pub fn with_status(mut self, status: impl Into<String>) -> Self {
+        self.status = Some(status.into());
+        self
     }
 
     /// The same error, carrying the server's requested wait.

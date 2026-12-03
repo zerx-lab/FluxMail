@@ -6,48 +6,67 @@
 //! worker calls [`run`] when its round is over. The rules therefore run
 //! only while the app runs, and mail that arrived while it was closed is
 //! never filtered afterwards. The mail is announced as new before the rules
-//! see it: one a rule files elsewhere or deletes shows up in the inbox
-//! first.
+//! see it when its inbox announces new mail: one a rule files elsewhere or
+//! deletes shows up in the inbox first. Mail of an inbox that does not
+//! announce is announced after the rules, when a rule files it in a folder
+//! that does (see [`crate::engine::notify`]).
 //!
 //! The rules run in order for each message, and what the matching ones ask
 //! happens together: flags and keywords first, then the copies, then the
 //! move (`Delete` is a move to the trash). A second `MoveTo` files a copy,
-//! as a second Sieve `fileinto` does. A rule with `stop` ends the rules for
-//! the message. A condition about what the account has not stored of the
-//! message (a header field or the body, when the whole message cannot be
-//! read) does not hold, whether or not it is negated.
+//! as a second Sieve `fileinto` does. `Discard` and `Redirect` end the
+//! message's life here and on the server unless a rule files it somewhere.
+//! A rule with `stop` ends the rules for the message. A condition about what
+//! the account has not stored of the message (a header field or the body,
+//! when the whole message cannot be read) does not hold, whether or not it
+//! is negated.
+//!
+//! What a condition reads: the envelope sender is the `Return-Path` the
+//! receiving server wrote, the envelope recipient its `Delivered-To` and
+//! `X-Original-To`; spam scores and virus verdicts are those of the filters
+//! in front of the account (see [`Arrival::spam_score`] and
+//! [`Arrival::virus`]), and a message nobody scanned has none. `Duplicate`
+//! asks storage whether a message with the same `Message-ID` (or the named
+//! header) came in within its seconds, and notes this one, whether or not
+//! the rules ever got to the condition.
 //!
 //! The automatic reply answers first, whatever the rules do with the
 //! message, to the envelope sender, once per sender and [`Vacation::days`]
-//! (one by default), and never where RFC 3834 and RFC 5230 say not to: mail
-//! that is no personal message (`Auto-Submitted` but `no`, `List-*`, a bulk,
-//! list or junk `Precedence`), mail from a bounce, a system or a list
-//! address, mail without a `Return-Path` or with a null one, mail from an
-//! own address, and mail that was not addressed to one of the account's
-//! identities.
+//! (one by default) or [`Vacation::seconds`], and never where RFC 3834 and
+//! RFC 5230 say not to: mail that is no personal message (`Auto-Submitted`
+//! but `no`, `List-*`, a bulk, list or junk `Precedence`), mail from a
+//! bounce, a system or a list address, mail without a `Return-Path` or with
+//! a null one, mail from an own address, and mail that was not addressed to
+//! one of the account's identities.
 
 use std::cell::OnceCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use fluxmail_proto::{
     AccountId, ComposeId, Correspondent, DraftHeader, EmailAddress, FlagChange, Identity,
-    MailboxId, MailboxRole, MatchKind, MessageId, MessageSummary, OutboxKind, Rule, RuleAction,
-    RuleCondition, TextMatch, Vacation,
+    MailboxId, MailboxRole, MessageId, MessageSummary, OutboxKind, Rule, RuleAction, RuleCondition,
+    Vacation,
 };
 
+use super::matching::Matchers;
 use crate::compose::{self, Outgoing, Reply};
 use crate::engine::flags::change_flags;
-use crate::engine::moves::{copy_with, ensure_settled, move_after_copies};
+use crate::engine::moves::{copy_with, ensure_settled, erase_after_copies, move_after_copies};
+use crate::engine::notify;
 use crate::engine::outgoing::{enqueue, ensure_identity};
 use crate::engine::place::place;
 use crate::engine::rules::script::DEFAULT_DAYS;
-use crate::engine::rules::{Host, host};
+use crate::engine::rules::{Host, host, vacation_host};
 use crate::parse;
 use crate::parse::arrival::{self, Arrival, ReturnPath};
 use crate::shared::{Ctx, Locked, Shared, Signals};
 use crate::storage::MessageLocation;
-use crate::{Envelope, Error, NewOutbox, OutboxPhase};
+use crate::{Envelope, Error, NewOutbox, OutboxPhase, StoreFeatures};
+
+/// How long, in seconds, a `Duplicate` condition remembers a message when it
+/// names no time: seven days (RFC 7352 section 3).
+const DUPLICATE_SECONDS: u32 = 604_800;
 
 /// Reads the whole message `id`, which is at `location`, from where it is
 /// kept: this device, else the server.
@@ -57,6 +76,11 @@ pub(crate) type Source<'a> = dyn FnMut(MessageId, MessageLocation) -> Result<Vec
 struct Plan {
     /// The rules that are on.
     rules: Vec<Rule>,
+    /// The regular expressions of the rules, compiled.
+    matchers: Matchers,
+    /// The headers the `Duplicate` conditions identify messages by, in
+    /// lower case; `None` is the `Message-ID`.
+    duplicate_headers: BTreeSet<Option<String>>,
     /// The automatic reply, when it is on and today is within its dates.
     vacation: Option<Vacation>,
     identities: Vec<Identity>,
@@ -66,18 +90,29 @@ struct Plan {
 
 impl Plan {
     /// `None` when there is nothing to run: the engine does not run the
-    /// account's rules, or they are all off.
-    fn of(storage: &mut Locked<'_>, account: AccountId, now: i64) -> Result<Option<Self>, Error> {
+    /// account's rules or reply (`features`: what its store server offers,
+    /// if it is one), or they are all off.
+    fn of(
+        storage: &mut Locked<'_>,
+        account: AccountId,
+        now: i64,
+        features: Option<StoreFeatures>,
+    ) -> Result<Option<Self>, Error> {
         let Some(stored) = storage.account(account)? else {
             return Ok(None);
         };
-        if stored.settings.as_ref().map(host) != Some(Host::Local) {
+        let Some(settings) = stored.settings.as_ref() else {
             return Ok(None);
-        }
+        };
         let kept = storage.local_rules(account)?;
-        let rules: Vec<Rule> = kept.rules.into_iter().filter(|rule| rule.enabled).collect();
+        let rules: Vec<Rule> = if host(settings, features) == Host::Local {
+            kept.rules.into_iter().filter(|rule| rule.enabled).collect()
+        } else {
+            Vec::new()
+        };
         let vacation = Some(kept.vacation).filter(|vacation| {
-            vacation.enabled
+            vacation_host(settings, features) == Host::Local
+                && vacation.enabled
                 && vacation.from.is_none_or(|from| now >= from)
                 && vacation.until.is_none_or(|until| now < until)
         });
@@ -95,7 +130,19 @@ impl Plan {
             .iter()
             .find(|row| row.mailbox.role == MailboxRole::Trash && row.mailbox.selectable)
             .map(|row| row.mailbox.id);
+        let duplicate_headers = rules
+            .iter()
+            .flat_map(|rule| &rule.conditions)
+            .filter_map(|condition| match condition {
+                RuleCondition::Duplicate { header, .. } => {
+                    Some(header.as_ref().map(|name| name.to_ascii_lowercase()))
+                }
+                _ => None,
+            })
+            .collect();
         Ok(Some(Self {
+            matchers: Matchers::of(&rules),
+            duplicate_headers,
             rules,
             vacation,
             identities: storage.identities(Some(account))?,
@@ -112,12 +159,22 @@ impl Plan {
                 rule.conditions.iter().any(|condition| {
                     matches!(
                         condition,
-                        RuleCondition::Body(_) | RuleCondition::Header { .. }
+                        RuleCondition::Body(_)
+                            | RuleCondition::Header { .. }
+                            | RuleCondition::EnvelopeFrom(_)
+                            | RuleCondition::EnvelopeTo(_)
+                            | RuleCondition::SpamScore { .. }
+                            | RuleCondition::Virus { .. }
+                            | RuleCondition::Duplicate { .. }
                     )
-                }) || rule
-                    .actions
-                    .iter()
-                    .any(|action| matches!(action, RuleAction::Forward(_)))
+                }) || rule.actions.iter().any(|action| {
+                    matches!(
+                        action,
+                        RuleAction::Forward(_)
+                            | RuleAction::Redirect(_)
+                            | RuleAction::ForwardAsAttachment(_)
+                    )
+                })
             })
     }
 
@@ -135,6 +192,10 @@ struct Facts<'a> {
     raw: Option<&'a [u8]>,
     header: Option<&'a Arrival>,
     text: OnceCell<Option<String>>,
+    now: i64,
+    /// When each id a `Duplicate` condition looks for was last seen.
+    seen: &'a BTreeMap<String, i64>,
+    matchers: &'a Matchers,
 }
 
 impl Facts<'_> {
@@ -158,7 +219,11 @@ struct Outcome {
     /// Where the message goes: the first `MoveTo`.
     home: Option<MailboxId>,
     delete: bool,
+    /// The message is dropped for good unless it goes somewhere.
+    discard: bool,
     forwards: Vec<EmailAddress>,
+    attachments: Vec<EmailAddress>,
+    notifications: Vec<(EmailAddress, Option<String>)>,
 }
 
 impl Outcome {
@@ -179,12 +244,39 @@ impl Outcome {
                     }
                 }
                 RuleAction::Delete => self.delete = true,
-                RuleAction::Forward(address) => {
-                    if !self.forwards.contains(address) {
-                        self.forwards.push(address.clone());
+                RuleAction::Discard => self.discard = true,
+                RuleAction::Forward(address) => self.forward(address),
+                RuleAction::Redirect(address) => {
+                    self.forward(address);
+                    self.discard = true;
+                }
+                RuleAction::ForwardAsAttachment(address) => {
+                    if !self.attachments.contains(address) {
+                        self.attachments.push(address.clone());
                     }
                 }
+                RuleAction::Notify { to, message } => {
+                    if !self.notifications.iter().any(|(sent, _)| sent == to) {
+                        self.notifications.push((to.clone(), message.clone()));
+                    }
+                }
+                // Rules with these are refused when they are set (see
+                // `super::check_rule`): the engine cannot refuse a
+                // message that is in the inbox already or edit one the
+                // server keeps.
+                RuleAction::Reject(_)
+                | RuleAction::Ereject(_)
+                | RuleAction::AddHeader { .. }
+                | RuleAction::DeleteHeader { .. } => {
+                    log::warn!("a local rule asks for something the engine cannot do: {action:?}");
+                }
             }
+        }
+    }
+
+    fn forward(&mut self, address: &EmailAddress) {
+        if !self.forwards.contains(address) {
+            self.forwards.push(address.clone());
         }
     }
 }
@@ -208,7 +300,8 @@ pub(crate) fn run(
     let now = shared.clock.now();
     let (plan, messages) = {
         let mut storage = ctx.lock()?;
-        let Some(plan) = Plan::of(&mut storage, account, now)? else {
+        let features = shared.submissions.store_features(account);
+        let Some(plan) = Plan::of(&mut storage, account, now, features)? else {
             return Ok(());
         };
         let messages: Vec<MessageSummary> = storage
@@ -230,19 +323,23 @@ pub(crate) fn run(
         } else {
             None
         };
-        let header = raw.as_deref().and_then(arrival::read);
-        let facts = Facts {
-            summary,
-            raw: raw.as_deref(),
-            header: header.as_ref(),
-            text: OnceCell::new(),
-        };
-        if let Err(error) = run.message(&facts) {
+        if let Err(error) = run.message(summary, raw.as_deref()) {
             log::warn!(
                 "account {account}: cannot run the rules on message {}: {error}",
                 summary.id
             );
         }
+    }
+    let landed: Vec<_> = messages
+        .iter()
+        .map(|summary| (summary.id, summary.mailbox))
+        .collect();
+    if let Err(error) = run
+        .ctx
+        .lock()
+        .and_then(|mut storage| notify::announce_filed(&mut storage, account, &landed))
+    {
+        log::warn!("account {account}: cannot announce the mail its rules filed: {error}");
     }
     Ok(())
 }
@@ -283,9 +380,41 @@ impl Run<'_> {
         }
     }
 
-    fn message(&self, facts: &Facts<'_>) -> Result<(), Error> {
+    /// The ids the `Duplicate` conditions identify `header`'s message by.
+    fn duplicate_keys(&self, header: Option<&Arrival>) -> Vec<String> {
+        let Some(header) = header else {
+            return Vec::new();
+        };
+        self.plan
+            .duplicate_headers
+            .iter()
+            .filter_map(|name| duplicate_key(name.as_deref(), header))
+            .collect()
+    }
+
+    fn message(&self, summary: &MessageSummary, raw: Option<&[u8]>) -> Result<(), Error> {
+        let header = raw.and_then(arrival::read);
+        let keys = self.duplicate_keys(header.as_ref());
+        let mut seen = BTreeMap::new();
+        if !keys.is_empty() {
+            let storage = self.ctx.lock()?;
+            for key in &keys {
+                if let Some(at) = storage.duplicate_seen(self.ctx.account, key)? {
+                    seen.insert(key.clone(), at);
+                }
+            }
+        }
+        let facts = Facts {
+            summary,
+            raw,
+            header: header.as_ref(),
+            text: OnceCell::new(),
+            now: self.now,
+            seen: &seen,
+            matchers: &self.plan.matchers,
+        };
         if let (Some(vacation), Some(header)) = (&self.plan.vacation, facts.header)
-            && let Some((sender, reply)) = self.answer(vacation, facts.summary, header)?
+            && let Some((sender, reply)) = self.answer(vacation, summary, header)?
         {
             enqueue(self.shared, reply)?;
             self.ctx
@@ -294,23 +423,42 @@ impl Run<'_> {
         }
         let mut outcome = Outcome::default();
         for rule in &self.plan.rules {
-            if holds(rule, facts) {
+            if holds(rule, &facts) {
                 outcome.add(rule);
                 if rule.stop {
                     break;
                 }
             }
         }
-        self.file(facts.summary.id, &outcome)?;
+        if !keys.is_empty() {
+            let mut storage = self.ctx.lock()?;
+            for key in &keys {
+                storage.record_duplicate(self.ctx.account, key, self.now)?;
+            }
+        }
+        self.file(summary.id, &outcome)?;
         for address in &outcome.forwards {
-            match facts.raw {
-                Some(raw) => self.forward(facts.summary, raw, address)?,
+            match raw {
+                Some(raw) => self.forward(summary, raw, address)?,
                 None => log::warn!(
                     "account {}: cannot forward message {}: it could not be read",
                     self.ctx.account,
-                    facts.summary.id
+                    summary.id
                 ),
             }
+        }
+        for address in &outcome.attachments {
+            match raw {
+                Some(raw) => self.forward_attached(summary, raw, address)?,
+                None => log::warn!(
+                    "account {}: cannot forward message {}: it could not be read",
+                    self.ctx.account,
+                    summary.id
+                ),
+            }
+        }
+        for (address, text) in &outcome.notifications {
+            self.notify(summary, address, text.as_deref())?;
         }
         Ok(())
     }
@@ -354,6 +502,12 @@ impl Run<'_> {
                 to,
                 &FlagChange::default(),
             )?;
+        } else if outcome.discard {
+            let placed = place(&*storage, vec![id])?;
+            if outcome.copies.is_empty() {
+                ensure_settled(&*storage, placed.iter())?;
+            }
+            erase_after_copies(self.shared, &mut storage, self.ctx.account, placed)?;
         }
         Ok(())
     }
@@ -370,15 +524,7 @@ impl Run<'_> {
         if self.plan.identity(address.as_str()).is_some() {
             return Ok(());
         }
-        let sender = self
-            .plan
-            .identities
-            .iter()
-            .find(|identity| identity.is_default)
-            .or(self.plan.identities.first())
-            .ok_or_else(|| {
-                Error::OutgoingInvalid("the account has no identity to forward as".to_owned())
-            })?;
+        let sender = self.default_identity()?;
         enqueue(
             self.shared,
             NewOutbox {
@@ -401,6 +547,142 @@ impl Run<'_> {
                 schedule: None,
             },
         )
+    }
+
+    /// Queues a message to `address` that carries `raw` as an attachment,
+    /// sent as the account's default identity; not to an address of the
+    /// account's own.
+    fn forward_attached(
+        &self,
+        summary: &MessageSummary,
+        raw: &[u8],
+        address: &EmailAddress,
+    ) -> Result<(), Error> {
+        if self.plan.identity(address.as_str()).is_some() {
+            return Ok(());
+        }
+        let from = self.default_identity()?;
+        let mut outgoing = self.outgoing(
+            from,
+            address.as_str(),
+            format!("Fwd: {}", summary.subject),
+            "The forwarded message is attached.".to_owned(),
+            None,
+            "auto-generated",
+        );
+        outgoing.files.push(compose::File {
+            name: "forwarded.eml".to_owned(),
+            mime_type: "message/rfc822".to_owned(),
+            content_id: None,
+            data: raw,
+        });
+        enqueue(self.shared, self.outbox(&outgoing))
+    }
+
+    /// Queues a short message of its own that tells `address` the message
+    /// arrived (Sieve `notify`, RFC 5435), sent as the account's default
+    /// identity; not to an address of the account's own.
+    fn notify(
+        &self,
+        summary: &MessageSummary,
+        address: &EmailAddress,
+        text: Option<&str>,
+    ) -> Result<(), Error> {
+        if self.plan.identity(address.as_str()).is_some() {
+            return Ok(());
+        }
+        let from = self.default_identity()?;
+        let sender = summary
+            .from
+            .as_ref()
+            .map_or("somebody", |who| who.address.as_str());
+        let text = match text {
+            Some(text) => text.to_owned(),
+            None => format!("New mail from {sender}: {}", summary.subject),
+        };
+        let outgoing = self.outgoing(
+            from,
+            address.as_str(),
+            format!("Notification: {}", summary.subject),
+            text,
+            None,
+            "auto-notified",
+        );
+        enqueue(self.shared, self.outbox(&outgoing))
+    }
+
+    fn default_identity(&self) -> Result<&Identity, Error> {
+        self.plan
+            .identities
+            .iter()
+            .find(|identity| identity.is_default)
+            .or(self.plan.identities.first())
+            .ok_or_else(|| {
+                Error::OutgoingInvalid("the account has no identity to send as".to_owned())
+            })
+    }
+
+    /// A message from `from` to `to` that nobody wrote: an automatic reply
+    /// or a notification, which `auto_submitted` says (RFC 3834).
+    fn outgoing(
+        &self,
+        from: &Identity,
+        to: &str,
+        subject: String,
+        text: String,
+        html: Option<String>,
+        auto_submitted: &str,
+    ) -> Outgoing<'_> {
+        let address = from.address.as_str().to_owned();
+        Outgoing {
+            from: Correspondent {
+                name: (!from.name.is_empty()).then(|| from.name.clone()),
+                address: address.clone(),
+            },
+            reply_to: None,
+            to: vec![Correspondent {
+                name: None,
+                address: to.to_owned(),
+            }],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject,
+            text: Some(text),
+            html,
+            files: Vec::new(),
+            reply: None,
+            date: self.now,
+            message_id: compose::new_message_id(&address),
+            request_receipt: false,
+            autocrypt: None,
+            priority: None,
+            sensitivity: None,
+            headers: vec![DraftHeader {
+                name: "Auto-Submitted".to_owned(),
+                value: auto_submitted.to_owned(),
+            }],
+            calendar: None,
+        }
+    }
+
+    /// `outgoing`, ready to send.
+    fn outbox(&self, outgoing: &Outgoing) -> NewOutbox {
+        NewOutbox {
+            compose: ComposeId(0),
+            account: self.ctx.account,
+            kind: OutboxKind::Send,
+            phase: OutboxPhase::Ready,
+            raw: compose::build(outgoing),
+            envelope: compose::envelope(outgoing),
+            subject: outgoing.subject.clone(),
+            to: outgoing.to.clone(),
+            replaces: None,
+            reply_of: None,
+            forward_of: None,
+            receipt_for: None,
+            queued_at: self.now,
+            schedule: None,
+        }
     }
 
     /// The automatic reply to the message, with the address it answers;
@@ -433,7 +715,10 @@ impl Run<'_> {
                     .find(|identity| identity.id == id)
             })
             .unwrap_or(addressed);
-        let wait = i64::from(vacation.days.unwrap_or(DEFAULT_DAYS)).saturating_mul(86_400);
+        let wait = match vacation.seconds {
+            Some(seconds) => i64::from(seconds),
+            None => i64::from(vacation.days.unwrap_or(DEFAULT_DAYS)).saturating_mul(86_400),
+        };
         let sent = self
             .ctx
             .lock()?
@@ -441,60 +726,40 @@ impl Run<'_> {
         if sent.is_some_and(|at| self.now < at.saturating_add(wait)) {
             return Ok(None);
         }
-        let address = from.address.as_str().to_owned();
-        let outgoing = Outgoing {
-            from: Correspondent {
-                name: (!from.name.is_empty()).then(|| from.name.clone()),
-                address: address.clone(),
-            },
-            reply_to: None,
-            to: vec![Correspondent {
-                name: None,
-                address: sender.clone(),
-            }],
-            cc: Vec::new(),
-            bcc: Vec::new(),
-            subject: vacation
+        let mut outgoing = self.outgoing(
+            from,
+            sender,
+            vacation
                 .subject
                 .clone()
                 .unwrap_or_else(|| format!("Auto: {}", summary.subject)),
-            text: Some(vacation.text.clone()),
-            html: vacation.html.clone(),
-            files: Vec::new(),
-            reply: header.message_id.clone().map(|message_id| Reply {
-                message_id,
-                in_reply_to: header.in_reply_to.clone(),
-                references: header.references.clone(),
-            }),
-            date: self.now,
-            message_id: compose::new_message_id(&address),
-            request_receipt: false,
-            autocrypt: None,
-            priority: None,
-            sensitivity: None,
-            headers: vec![DraftHeader {
-                name: "Auto-Submitted".to_owned(),
-                value: "auto-replied".to_owned(),
-            }],
-            calendar: None,
-        };
-        let reply = NewOutbox {
-            compose: ComposeId(0),
-            account: self.ctx.account,
-            kind: OutboxKind::Send,
-            phase: OutboxPhase::Ready,
-            raw: compose::build(&outgoing),
-            envelope: compose::envelope(&outgoing),
-            subject: outgoing.subject.clone(),
-            to: outgoing.to.clone(),
-            replaces: None,
-            reply_of: None,
-            forward_of: None,
-            receipt_for: None,
-            queued_at: self.now,
-            schedule: None,
-        };
-        Ok(Some((sender.clone(), reply)))
+            vacation.text.clone(),
+            vacation.html.clone(),
+            "auto-replied",
+        );
+        outgoing.reply = header.message_id.clone().map(|message_id| Reply {
+            message_id,
+            in_reply_to: header.in_reply_to.clone(),
+            references: header.references.clone(),
+        });
+        Ok(Some((sender.clone(), self.outbox(&outgoing))))
+    }
+}
+
+/// What a `Duplicate` condition identifies the message by: the first value
+/// of the header `name`, else the `Message-ID`; with the name, so that two
+/// conditions on different headers do not meet. `None` when the message has
+/// no such id.
+fn duplicate_key(name: Option<&str>, header: &Arrival) -> Option<String> {
+    match name {
+        None => header
+            .message_id
+            .as_ref()
+            .map(|id| format!("message-id:{id}")),
+        Some(name) => header
+            .values(name)
+            .next()
+            .map(|value| format!("{name}:{}", value.trim())),
     }
 }
 
@@ -539,8 +804,9 @@ fn holds(rule: &Rule, facts: &Facts<'_>) -> bool {
 
 fn condition_holds(condition: &RuleCondition, facts: &Facts<'_>) -> bool {
     let summary = facts.summary;
+    let matchers = facts.matchers;
     match condition {
-        RuleCondition::From(wanted) => text_holds(
+        RuleCondition::From(wanted) => matchers.holds(
             wanted,
             summary
                 .from
@@ -548,7 +814,7 @@ fn condition_holds(condition: &RuleCondition, facts: &Facts<'_>) -> bool {
                 .flat_map(|who| [Some(who.address.as_str()), who.name.as_deref()])
                 .flatten(),
         ),
-        RuleCondition::To(wanted) => text_holds(
+        RuleCondition::To(wanted) => matchers.holds(
             wanted,
             summary
                 .to
@@ -557,29 +823,54 @@ fn condition_holds(condition: &RuleCondition, facts: &Facts<'_>) -> bool {
                 .flat_map(|who| [Some(who.address.as_str()), who.name.as_deref()])
                 .flatten(),
         ),
-        RuleCondition::Subject(wanted) => text_holds(wanted, [summary.subject.as_str()]),
-        RuleCondition::Body(wanted) => facts.text().is_some_and(|text| text_holds(wanted, [text])),
+        RuleCondition::Subject(wanted) => matchers.holds(wanted, [summary.subject.as_str()]),
+        RuleCondition::Body(wanted) => facts
+            .text()
+            .is_some_and(|text| matchers.holds(wanted, [text])),
         RuleCondition::Header { name, value } => facts
             .header
-            .is_some_and(|header| text_holds(value, header.values(name))),
+            .is_some_and(|header| matchers.holds(value, header.values(name))),
         RuleCondition::LargerThan(size) => u64::from(summary.size) > *size,
         RuleCondition::SmallerThan(size) => u64::from(summary.size) < *size,
         RuleCondition::HasAttachment => summary.has_attachments,
-    }
-}
-
-/// Whether any of `candidates` matches, ignoring letter case; `negated`
-/// turns that around.
-fn text_holds<'a>(wanted: &TextMatch, candidates: impl IntoIterator<Item = &'a str>) -> bool {
-    let needle = wanted.value.to_lowercase();
-    let matched = candidates.into_iter().any(|text| {
-        let text = text.to_lowercase();
-        match wanted.how {
-            MatchKind::Contains => text.contains(&needle),
-            MatchKind::Is => text == needle,
+        RuleCondition::EnvelopeFrom(wanted) => facts
+            .header
+            .and_then(|header| match &header.return_path {
+                ReturnPath::Address(address) => Some(address.as_str()),
+                ReturnPath::Null => Some(""),
+                ReturnPath::Missing => None,
+            })
+            .is_some_and(|sender| matchers.holds(wanted, [sender])),
+        RuleCondition::EnvelopeTo(wanted) => facts.header.is_some_and(|header| {
+            let mut recipients = header.envelope_recipients().peekable();
+            recipients.peek().is_some() && matchers.holds(wanted, recipients)
+        }),
+        RuleCondition::SpamScore { at_least, negated } => facts
+            .header
+            .and_then(Arrival::spam_score)
+            .is_some_and(|score| (score >= *at_least) != *negated),
+        RuleCondition::Virus { negated } => facts
+            .header
+            .and_then(Arrival::virus)
+            .is_some_and(|found| found != *negated),
+        RuleCondition::Duplicate {
+            header,
+            seconds,
+            negated,
+        } => {
+            let within = i64::from(seconds.unwrap_or(DUPLICATE_SECONDS));
+            let seen = facts
+                .header
+                .and_then(|arrival| {
+                    duplicate_key(
+                        header.as_deref().map(str::to_ascii_lowercase).as_deref(),
+                        arrival,
+                    )
+                })
+                .and_then(|key| facts.seen.get(&key).copied());
+            seen.is_some_and(|at| facts.now < at.saturating_add(within)) != *negated
         }
-    });
-    matched != wanted.negated
+    }
 }
 
 #[cfg(test)]

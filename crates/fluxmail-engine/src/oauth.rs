@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fluxmail_proto::{CustomOAuth, OAuthProvider};
+use fluxmail_proto::{CustomOAuth, OAuthClientAuth, OAuthProvider};
 
 use crate::Interrupt;
 
@@ -31,6 +31,12 @@ pub enum TokenPurpose {
     /// Google has it, and only a Gmail account that names a subscription
     /// asks for the extra permission.
     GmailPubSub,
+    /// Reading and writing contacts over Microsoft Graph
+    /// (`Contacts.ReadWrite` and the shared-mailbox variant). A token of its
+    /// own, so that a grant made before FluxMail asked for contacts, which
+    /// Entra refuses a refresh for them, still serves mail. Only Microsoft
+    /// has it.
+    GraphContacts,
 }
 
 /// An access token and when it stops working.
@@ -97,6 +103,35 @@ impl fmt::Debug for Refreshed {
     }
 }
 
+/// What registering a client at a server yields (RFC 7591 section 3.2.1).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClientRegistration {
+    pub client_id: String,
+    /// The secret the server issued; `None` for a public client.
+    pub client_secret: Option<String>,
+    /// How the client proves itself at the token endpoint: what the server
+    /// registered it for.
+    pub client_auth: OAuthClientAuth,
+    /// Seconds since the Unix epoch, UTC: when the secret stops working;
+    /// `None` when it does not expire.
+    pub secret_expires_at: Option<i64>,
+}
+
+// The secret is a credential: keep it out of logs and panic messages.
+impl fmt::Debug for ClientRegistration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientRegistration")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("client_auth", &self.client_auth)
+            .field("secret_expires_at", &self.secret_expires_at)
+            .finish()
+    }
+}
+
 /// Signs accounts in with OAuth 2.0 and refreshes their tokens. Calls block
 /// on the network (and, for [`PendingGrant::wait`], on a person).
 pub trait Authorizer: Send + Sync {
@@ -157,6 +192,23 @@ pub trait Authorizer: Send + Sync {
         Err(AuthError::new(
             AuthErrorKind::Unsupported,
             "this app cannot look up an OAuth server",
+        ))
+    }
+
+    /// Registers FluxMail as a client of the server `provider` describes
+    /// (RFC 7591, its [`registration_endpoint`](CustomOAuth::registration_endpoint)),
+    /// presenting its [`initial_access_token`](CustomOAuth::initial_access_token)
+    /// when it has one. The engine calls it for a provider with no client
+    /// id, keeps the result and does not register again. Fails with
+    /// [`AuthErrorKind::NotConfigured`] when the provider has no
+    /// registration endpoint, with [`AuthErrorKind::Invalid`] when the
+    /// server refuses the registration or answers nonsense, and with
+    /// [`AuthErrorKind::Unsupported`] in an authorizer that leaves this
+    /// method out.
+    fn register_client(&self, _provider: &CustomOAuth) -> Result<ClientRegistration, AuthError> {
+        Err(AuthError::new(
+            AuthErrorKind::Unsupported,
+            "this app cannot register an OAuth client",
         ))
     }
 }
