@@ -123,7 +123,7 @@ fn changes_the_client_made_itself_are_not_missed() {
     let fake = Fake::start();
     let mut session = connect(&fake);
     session.folders().unwrap();
-    let id = session.create_folder(None, "Mine").unwrap();
+    let id = session.create_folder(None, "Mine", None).unwrap();
     session.rename_folder(&id, None, "Mine too").unwrap();
 
     fake.clear_log();

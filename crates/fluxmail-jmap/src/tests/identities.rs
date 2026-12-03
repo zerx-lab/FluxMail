@@ -210,6 +210,7 @@ fn edited(remote_id: Option<&str>) -> fluxmail_proto::Identity {
         signature_html: Some("<b>Ada</b>".to_owned()),
         is_default: true,
         remote_id: remote_id.map(str::to_owned),
+        signature_position: fluxmail_proto::SignaturePosition::Below,
     }
 }
 
@@ -294,4 +295,99 @@ fn a_refused_or_vanished_identity_reports_what_the_server_said() {
     assert_eq!(refused.kind, RemoteErrorKind::Protocol);
     assert!(refused.message.contains("forbidden"), "{}", refused.message);
     fake.with(|model| assert_eq!(model.identities["i1"].name, "Ada"));
+}
+
+fn new_identity(address: &str) -> fluxmail_proto::IdentityFields {
+    fluxmail_proto::IdentityFields {
+        name: "Support".to_owned(),
+        address: fluxmail_proto::EmailAddress::parse(address).unwrap(),
+        reply_to: Some(fluxmail_proto::EmailAddress::parse("replies@example.org").unwrap()),
+        signature: "-- Support".to_owned(),
+        signature_html: Some("<b>Support</b>".to_owned()),
+        is_default: false,
+        signature_position: fluxmail_proto::SignaturePosition::default(),
+    }
+}
+
+#[test]
+fn an_identity_is_made_on_the_server_and_listed_with_the_others() {
+    let fake = Fake::start();
+    let mut session = connect(&fake);
+    assert_eq!(session.server_identities().unwrap().len(), 1);
+    fake.clear_log();
+
+    let id = session
+        .create_identity(&new_identity("support@example.com"))
+        .unwrap();
+
+    assert_eq!(calls(&fake), [["Identity/set"]]);
+    let made = fake.with(|model| model.identities[&id].clone());
+    assert_eq!(made.email, "support@example.com");
+    assert_eq!(made.name, "Support");
+    assert_eq!(made.reply_to.as_deref(), Some("replies@example.org"));
+    assert_eq!(made.text_signature, "-- Support");
+    assert_eq!(made.html_signature, "<b>Support</b>");
+    // The next look fetches just the new one.
+    let identities = session.server_identities().unwrap();
+    assert_eq!(
+        addresses(&identities),
+        [("i1", USER), (id.as_str(), "support@example.com")]
+    );
+}
+
+#[test]
+fn a_refused_identity_reports_what_the_server_said() {
+    let fake = Fake::start();
+    fake.with(|model| model.config.refuse_identity_create = Some("forbiddenFrom"));
+    let mut session = connect(&fake);
+
+    let error = session
+        .create_identity(&new_identity("boss@other.example"))
+        .unwrap_err();
+
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(error.message.contains("forbiddenFrom"), "{}", error.message);
+    assert!(
+        error.message.contains("boss@other.example"),
+        "{}",
+        error.message
+    );
+    assert_eq!(fake.with(|model| model.identities.len()), 1);
+}
+
+#[test]
+fn an_identity_made_here_is_deleted_and_one_the_server_keeps_is_not() {
+    let fake = Fake::start();
+    let mut session = connect(&fake);
+    let id = session
+        .create_identity(&new_identity("support@example.com"))
+        .unwrap();
+
+    session.destroy_identity(&id).unwrap();
+    assert_eq!(fake.with(|model| model.identities.len()), 1);
+    assert_eq!(session.server_identities().unwrap().len(), 1);
+    // Gone already: nothing left to delete.
+    session.destroy_identity(&id).unwrap();
+
+    let kept = session.destroy_identity("i1").unwrap_err();
+    assert_eq!(kept.kind, RemoteErrorKind::Protocol);
+    assert!(kept.message.contains("forbidden"), "{}", kept.message);
+    assert_eq!(fake.with(|model| model.identities.len()), 1);
+}
+
+#[test]
+fn an_account_that_cannot_send_makes_and_deletes_no_identity() {
+    let fake = Fake::start();
+    fake.with(|model| model.config.submission = false);
+    let mut session = connect(&fake);
+    fake.clear_log();
+
+    let made = session
+        .create_identity(&new_identity("support@example.com"))
+        .unwrap_err();
+    let deleted = session.destroy_identity("i1").unwrap_err();
+
+    assert_eq!(made.kind, RemoteErrorKind::Unsupported);
+    assert_eq!(deleted.kind, RemoteErrorKind::Unsupported);
+    assert!(fake.requests().is_empty());
 }

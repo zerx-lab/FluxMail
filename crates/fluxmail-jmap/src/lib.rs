@@ -46,20 +46,37 @@
 //!   folders are named by mailbox id (`fileinto :mailboxid`, RFC 9042). The
 //!   script is uploaded as a blob and activated by the same
 //!   `SieveScript/set`.
+//! - **Sending identities**: `Identity/set` makes, edits and deletes them;
+//!   the server's refusal (`forbiddenFrom`, `forbidden`) fails the change.
+//! - **Accounts**: the session resource's mail accounts, with their names
+//!   and whether each is the person's own or read-only.
+//! - **Sharing**: with `urn:ietf:params:jmap:principals` (RFC 9670),
+//!   `Principal/get` lists who a mailbox can be shared with and a mailbox's
+//!   `shareWith` is its access list, in RFC 4314 letters.
+//! - **Contacts**: with `urn:ietf:params:jmap:contacts` (RFC 9610) the
+//!   account's address books and `ContactCard`s sync as the engine's address
+//!   book session: JSContact (RFC 9553) cards are read as vCards, and an
+//!   upload becomes a PatchObject of the properties the address book models,
+//!   so the rest of the server's card stays. A server without the
+//!   capability has no books and nothing syncs.
 
 mod api;
 mod client;
 mod connector;
+mod contacts;
 mod email;
 mod filter;
 mod folders;
 mod gate;
 mod http;
 mod identities;
+mod jscontact;
 mod mdn;
 mod push;
 mod read;
+mod scripts;
 mod session;
+mod sharing;
 mod sieve;
 mod snippets;
 mod state;

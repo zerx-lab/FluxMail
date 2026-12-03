@@ -13,6 +13,9 @@ use crate::api::{Batch, ChangesResult, GetResult, SetResult, protocol, single, u
 use crate::client::JmapSession;
 use crate::email::IdentityDoc;
 
+/// The creation id of the one identity a request makes.
+const CREATED: &str = "i";
+
 /// The identities as of a state of the server.
 #[derive(Debug)]
 pub(crate) struct Identities {
@@ -91,6 +94,72 @@ impl JmapSession {
             Err(protocol(format!(
                 "the server did not confirm the change of identity {remote}"
             )))
+        }
+    }
+
+    /// Makes an identity on the server (`Identity/set` create, RFC 8621
+    /// §6.3) and returns its id. A server that does not let the account
+    /// send as the address (`forbiddenFrom`) refuses, and so does this.
+    pub(crate) fn create_identity(
+        &mut self,
+        identity: &fluxmail_proto::IdentityFields,
+    ) -> Result<String, RemoteError> {
+        if !self.session.submission {
+            return Err(unsupported(
+                "the account has no identities to make (no submission capability)",
+            ));
+        }
+        let reply_to = identity
+            .reply_to
+            .as_ref()
+            .map(|address| json!([{ "name": null, "email": address.as_str() }]));
+        let account = self.account();
+        let mut batch = Batch::new();
+        let call = batch.call(
+            "Identity/set",
+            &account,
+            json!({ "create": { CREATED: {
+                "name": identity.name,
+                "email": identity.address.as_str(),
+                "replyTo": reply_to,
+                "textSignature": identity.signature,
+                "htmlSignature": identity.signature_html.as_deref().unwrap_or_default(),
+            } } }),
+        );
+        let reply = self.run(&batch)?;
+        let set: SetResult = reply.require(&call)?;
+        // What sending cached may name identities that are now more.
+        self.submit = None;
+        match (set.created_id(CREATED), set.not_created.get(CREATED)) {
+            (Some(id), _) => Ok(id.to_owned()),
+            (None, Some(error)) => Err(error.describe(&format!(
+                "cannot make an identity for {}",
+                identity.address.as_str()
+            ))),
+            (None, None) => Err(protocol("the server did not create the identity")),
+        }
+    }
+
+    /// Deletes the identity `remote` (`Identity/set` destroy). One that is
+    /// gone already counts as deleted; one the server keeps (`forbidden`)
+    /// fails the call.
+    pub(crate) fn destroy_identity(&mut self, remote: &str) -> Result<(), RemoteError> {
+        if !self.session.submission {
+            return Err(unsupported(
+                "the account has no identities to delete (no submission capability)",
+            ));
+        }
+        let account = self.account();
+        let mut batch = Batch::new();
+        let call = batch.call("Identity/set", &account, json!({ "destroy": [remote] }));
+        let reply = self.run(&batch)?;
+        let set: SetResult = reply.require(&call)?;
+        self.submit = None;
+        match set.not_destroyed.get(remote) {
+            Some(error) if error.kind != "notFound" => {
+                Err(error.describe(&format!("cannot delete identity {remote}")))
+            }
+            _ => Ok(()),
         }
     }
 

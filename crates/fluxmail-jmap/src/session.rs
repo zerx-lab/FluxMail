@@ -4,14 +4,16 @@
 use std::collections::HashMap;
 
 use fluxmail_engine::{FutureRelease, RemoteError};
+use fluxmail_proto::JmapAccount;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::api::{
-    CORE, MAIL, MDN, QUOTA, SIEVE, SUBMISSION, VACATION, WEBSOCKET, protocol, unsupported,
+    CONTACTS, CORE, MAIL, MDN, PRINCIPALS, QUOTA, SIEVE, SUBMISSION, VACATION, WEBSOCKET, protocol,
+    unsupported,
 };
-use crate::email::parse_date;
 use crate::client::GET_CHUNK;
+use crate::email::parse_date;
 use crate::http::Http;
 
 /// The RFC 8620 §2 minimums, for a server that leaves a limit out.
@@ -89,6 +91,9 @@ pub(crate) struct SieveCapability {
     pub(crate) max_redirects: Option<u32>,
     /// `sieveExtensions`: the Sieve extensions the engine runs.
     pub(crate) extensions: Vec<String>,
+    /// `notificationMethods`: the URI schemes the `enotify` extension takes;
+    /// empty when the server lists none.
+    pub(crate) notification_methods: Vec<String>,
     /// The session's `implementation`: the Sieve engine's name and version.
     pub(crate) implementation: Option<String>,
 }
@@ -142,6 +147,17 @@ pub(crate) struct Session {
     /// The account's Sieve scripts (`urn:ietf:params:jmap:sieve`,
     /// RFC 9661); `None` when it has none.
     pub(crate) sieve: Option<SieveCapability>,
+    /// Every mail account the session gives access to (RFC 8620 §2), by
+    /// id, the one in use among them.
+    pub(crate) mail_accounts: Vec<JmapAccount>,
+    /// The account `Principal/get` is asked of: the primary one for
+    /// `urn:ietf:params:jmap:principals` (RFC 9670 §2); `None` when the
+    /// server does not share mailboxes.
+    pub(crate) principals_account: Option<String>,
+    /// The account `AddressBook/get` and `ContactCard/get` are asked of
+    /// (`urn:ietf:params:jmap:contacts`, RFC 9610); `None` when the server
+    /// keeps no contacts.
+    pub(crate) contacts_account: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -166,10 +182,14 @@ struct Doc {
 #[serde(rename_all = "camelCase")]
 struct AccountDoc {
     #[serde(default)]
+    name: String,
+    #[serde(default)]
     account_capabilities: HashMap<String, Value>,
     /// The account is the signed-in person's own (RFC 8620 §2).
     #[serde(default)]
     is_personal: Option<bool>,
+    #[serde(default)]
+    is_read_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -219,7 +239,35 @@ impl Session {
             return Err(unsupported("the JMAP account has no mail capability"));
         }
         let submission = account.account_capabilities.get(SUBMISSION);
+        let principals_account = doc.capabilities.contains_key(PRINCIPALS).then(|| {
+            doc.primary_accounts
+                .get(PRINCIPALS)
+                .cloned()
+                .unwrap_or_else(|| account_id.clone())
+        });
+        // Contacts (RFC 9610): the primary account for them, else the mail
+        // account when it has the capability itself.
+        let contacts_account = doc.primary_accounts.get(CONTACTS).cloned().or_else(|| {
+            account
+                .account_capabilities
+                .contains_key(CONTACTS)
+                .then(|| account_id.clone())
+        });
         Ok(Self {
+            mail_accounts: mail_accounts(&doc)
+                .into_iter()
+                .filter_map(|id| {
+                    let account = doc.accounts.get(id)?;
+                    Some(JmapAccount {
+                        id: id.to_owned(),
+                        name: account.name.clone(),
+                        is_personal: account.is_personal != Some(false),
+                        is_read_only: account.is_read_only,
+                    })
+                })
+                .collect(),
+            principals_account,
+            contacts_account,
             personal: account.is_personal != Some(false),
             submission: submission.is_some(),
             max_delayed_send: submission
@@ -259,6 +307,13 @@ impl Session {
                         .map(|most| u32::try_from(most).unwrap_or(u32::MAX)),
                     extensions: capability
                         .get("sieveExtensions")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|name| name.as_str().map(str::to_owned))
+                        .collect(),
+                    notification_methods: capability
+                        .get("notificationMethods")
                         .and_then(Value::as_array)
                         .into_iter()
                         .flatten()
@@ -675,9 +730,12 @@ mod tests {
                     "submissionExtensions": { "FUTURERELEASE": extension },
                 },
             });
-            let session = Session::parse(&doc(json!({
-                "accounts": {"A1": {"accountCapabilities": capability}},
-            })), None)
+            let session = Session::parse(
+                &doc(json!({
+                    "accounts": {"A1": {"accountCapabilities": capability}},
+                })),
+                None,
+            )
             .unwrap();
             assert!(
                 session

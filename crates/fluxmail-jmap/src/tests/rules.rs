@@ -284,6 +284,7 @@ fn a_reply_an_earlier_script_held_survives_a_save_of_the_rules() {
         &Account {
             trash: None,
             identities: &[],
+            folders: &[],
         },
         Naming::MailboxId,
     )
@@ -388,4 +389,205 @@ fn an_account_without_sieve_has_no_rules() {
         RemoteErrorKind::Unsupported
     );
     assert!(fake.requests().is_empty());
+}
+
+fn addr(text: &str) -> fluxmail_proto::EmailAddress {
+    fluxmail_proto::EmailAddress::parse(text).unwrap()
+}
+
+#[test]
+fn a_condition_or_action_needing_an_extension_is_refused_until_the_server_runs_it() {
+    let (fake, _) = with_folders();
+    let mut session = connect(&fake);
+    let regex = RuleCondition::Subject(TextMatch {
+        how: MatchKind::Regex,
+        value: "^inv".to_owned(),
+        negated: false,
+    });
+    let envelope = RuleCondition::EnvelopeFrom(TextMatch {
+        how: MatchKind::Matches,
+        value: "*@example.org".to_owned(),
+        negated: false,
+    });
+    /// The extensions a rule needs, and the rule's conditions and actions.
+    type Case<'a> = (&'a [&'a str], Vec<RuleCondition>, Vec<RuleAction<String>>);
+    let cases: Vec<Case<'_>> = vec![
+        (
+            &["reject"],
+            vec![],
+            vec![RuleAction::Reject("No.".to_owned())],
+        ),
+        (
+            &["ereject"],
+            vec![],
+            vec![RuleAction::Ereject("No.".to_owned())],
+        ),
+        (
+            &["editheader"],
+            vec![],
+            vec![
+                RuleAction::AddHeader {
+                    name: "X-Flux".to_owned(),
+                    value: "1".to_owned(),
+                    last: true,
+                },
+                RuleAction::DeleteHeader {
+                    name: "X-Old".to_owned(),
+                    value: None,
+                },
+            ],
+        ),
+        (&["envelope"], vec![envelope], vec![RuleAction::MarkRead]),
+        (&["regex"], vec![regex], vec![RuleAction::MarkRead]),
+        (
+            &["duplicate"],
+            vec![RuleCondition::Duplicate {
+                header: Some("X-Id".to_owned()),
+                seconds: Some(60),
+                negated: true,
+            }],
+            vec![RuleAction::MarkRead],
+        ),
+        (
+            &["spamtest", "comparator-i;ascii-numeric"],
+            vec![RuleCondition::SpamScore {
+                at_least: 6,
+                negated: false,
+            }],
+            vec![RuleAction::MarkRead],
+        ),
+        (
+            &["virustest", "comparator-i;ascii-numeric"],
+            vec![RuleCondition::Virus { negated: true }],
+            vec![RuleAction::MarkRead],
+        ),
+    ];
+    for (needs, conditions, actions) in cases {
+        let wanted = vec![rule("Needs", conditions, actions)];
+        fake.clear_log();
+        let error = session.set_rules(&wanted).unwrap_err();
+        assert_eq!(
+            error.kind,
+            RemoteErrorKind::Unsupported,
+            "{needs:?}: {error:?}"
+        );
+        assert!(
+            error.message.contains(needs[0]),
+            "{needs:?}: {}",
+            error.message
+        );
+        assert!(uploads(&fake).is_empty(), "{needs:?}: nothing is uploaded");
+
+        // The server runs the extension after sign-in; the rule is written
+        // and reads back as it was.
+        fake.with(|model| model.config.sieve_extensions.extend(needs.iter().copied()));
+        let mut fresh = connect(&fake);
+        assert_eq!(fresh.set_rules(&wanted).unwrap(), wanted, "{needs:?}");
+        assert_eq!(fresh.rules().unwrap(), wanted, "{needs:?}");
+        for extension in needs {
+            let text = fake.with(|model| model.script_text(SCRIPT)).unwrap();
+            assert!(text.contains(extension), "{extension}: {text}");
+        }
+        fake.with(|model| {
+            model
+                .config
+                .sieve_extensions
+                .retain(|name| !needs.contains(name))
+        });
+        session = connect(&fake);
+    }
+}
+
+#[test]
+fn discard_and_redirect_need_no_extension_but_obey_the_servers_redirect_limit() {
+    let (fake, _) = with_folders();
+    fake.with(|model| model.config.max_redirects = Some(1));
+    let mut session = connect(&fake);
+    let dropping = vec![rule(
+        "Drop",
+        vec![subject("spam")],
+        vec![RuleAction::Discard],
+    )];
+    assert_eq!(session.set_rules(&dropping).unwrap(), dropping);
+
+    let once = vec![rule(
+        "Once",
+        vec![],
+        vec![RuleAction::Redirect(addr("a@example.org"))],
+    )];
+    assert_eq!(session.set_rules(&once).unwrap(), once);
+
+    let twice = vec![rule(
+        "Twice",
+        vec![],
+        vec![
+            RuleAction::Redirect(addr("a@example.org")),
+            RuleAction::Forward(addr("b@example.org")),
+        ],
+    )];
+    let error = session.set_rules(&twice).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unsupported, "{error:?}");
+    assert!(
+        error.message.contains("1 times at most"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        session.rules().unwrap(),
+        once,
+        "the refused rules change nothing"
+    );
+}
+
+#[test]
+fn a_notification_needs_the_enotify_extension_and_the_mailto_method() {
+    let (fake, _) = with_folders();
+    let wanted = vec![rule(
+        "Ping",
+        vec![subject("urgent")],
+        vec![RuleAction::Notify {
+            to: addr("me@example.net"),
+            message: Some("Look".to_owned()),
+        }],
+    )];
+    let mut session = connect(&fake);
+    let error = session.set_rules(&wanted).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unsupported, "{error:?}");
+    assert!(error.message.contains("mailto"), "{}", error.message);
+
+    fake.with(|model| {
+        model.config.sieve_extensions.push("enotify");
+        model.config.notification_methods = vec!["xmpp"];
+    });
+    let mut other_method = connect(&fake);
+    assert_eq!(
+        other_method.set_rules(&wanted).unwrap_err().kind,
+        RemoteErrorKind::Unsupported
+    );
+
+    fake.with(|model| model.config.notification_methods = vec!["mailto"]);
+    let mut session = connect(&fake);
+    assert_eq!(session.set_rules(&wanted).unwrap(), wanted);
+    let text = fake.with(|model| model.script_text(SCRIPT)).unwrap();
+    assert!(
+        text.contains("notify :message \"Look\" \"mailto:me@example.net\";"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_forward_as_attachment_is_refused_because_sieve_cannot_say_it() {
+    let (fake, _) = with_folders();
+    let mut session = connect(&fake);
+    fake.clear_log();
+    let error = session
+        .set_rules(&[rule(
+            "Attach",
+            vec![],
+            vec![RuleAction::ForwardAsAttachment(addr("a@example.org"))],
+        )])
+        .unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unsupported, "{error:?}");
+    assert!(error.message.contains("attachment"), "{}", error.message);
+    assert!(uploads(&fake).is_empty());
 }

@@ -18,6 +18,8 @@ use tungstenite::{Bytes, Error, Message, WebSocket};
 use super::server::{Handler, Request, Response, serve};
 use crate::email::{format_utc, parse_date};
 
+mod contacts;
+
 pub(super) const ACCOUNT: &str = "A1";
 pub(super) const USER: &str = "ada@example.com";
 
@@ -240,6 +242,8 @@ pub(super) struct Mailbox {
     pub(super) sort_order: u32,
     /// `myRights`; `None` leaves it null.
     pub(super) rights: Option<Value>,
+    /// `shareWith` (RFC 9670): the rights of each principal id.
+    pub(super) share_with: BTreeMap<String, Value>,
 }
 
 /// What a message the server sent looked like.
@@ -271,6 +275,8 @@ pub(super) struct Identity {
     pub(super) text_signature: String,
     pub(super) html_signature: String,
     pub(super) bcc: Option<String>,
+    /// `mayDelete`: an identity the server keeps is `false`.
+    pub(super) may_delete: bool,
 }
 
 impl Identity {
@@ -280,7 +286,7 @@ impl Identity {
             "replyTo": self.reply_to.as_ref().map(|address| json!([{ "name": null, "email": address }])),
             "bcc": self.bcc.as_ref().map(|address| json!([{ "name": null, "email": address }])),
             "textSignature": self.text_signature, "htmlSignature": self.html_signature,
-            "mayDelete": false,
+            "mayDelete": self.may_delete,
         })
     }
 }
@@ -452,11 +458,24 @@ pub(super) struct Config {
     pub(super) sieve_extensions: Vec<&'static str>,
     /// The largest script the server stores.
     pub(super) max_script_size: Option<u64>,
+    /// The URI schemes the `enotify` extension takes (`notificationMethods`).
+    pub(super) notification_methods: Vec<&'static str>,
+    /// The most `redirect` actions one script run may take.
+    pub(super) max_redirects: Option<u32>,
+    /// The server has `SieveScript/validate` (RFC 9661 §2.6).
+    pub(super) sieve_validate: bool,
     /// The submission capability lists FUTURERELEASE: the longest interval
     /// in seconds and the latest release time, in Unix seconds.
     pub(super) future_release: Option<(u32, i64)>,
     /// `Identity/set` refuses with this error type.
     pub(super) refuse_identity_set: Option<&'static str>,
+    /// `Identity/set` refuses to create with this error type
+    /// (`forbiddenFrom`).
+    pub(super) refuse_identity_create: Option<&'static str>,
+    /// The session has `urn:ietf:params:jmap:principals` (RFC 9670).
+    pub(super) principals: bool,
+    /// The session has `urn:ietf:params:jmap:contacts` (RFC 9610).
+    pub(super) contacts: bool,
     /// `maxConcurrentRequests` and `maxConcurrentUpload`.
     pub(super) max_concurrent_requests: u64,
     pub(super) max_concurrent_uploads: u64,
@@ -510,6 +529,10 @@ pub(super) struct Model {
     pub(super) emails: BTreeMap<String, Email>,
     pub(super) blobs: HashMap<String, Vec<u8>>,
     pub(super) identities: BTreeMap<String, Identity>,
+    /// The principals `Principal/get` lists, as JMAP objects.
+    pub(super) principals: Vec<Value>,
+    /// The account's contacts (RFC 9610).
+    pub(super) contacts: contacts::Contacts,
     /// The properties of the account's one `VacationResponse`.
     pub(super) vacation: Map<String, Value>,
     pub(super) scripts: BTreeMap<String, Script>,
@@ -552,6 +575,9 @@ impl Model {
                 max_delayed_send: 0,
                 future_release: None,
                 refuse_identity_set: None,
+                refuse_identity_create: None,
+                principals: false,
+                contacts: false,
                 omit_created_undo_status: false,
                 primary_account: ACCOUNT,
                 served_account: ACCOUNT,
@@ -583,6 +609,9 @@ impl Model {
                     "mailboxid",
                 ],
                 max_script_size: None,
+                notification_methods: Vec::new(),
+                max_redirects: None,
+                sieve_validate: true,
                 max_concurrent_requests: 4,
                 max_concurrent_uploads: 4,
                 latency: Duration::ZERO,
@@ -591,6 +620,8 @@ impl Model {
             emails: BTreeMap::new(),
             blobs: HashMap::new(),
             identities: BTreeMap::new(),
+            principals: Vec::new(),
+            contacts: contacts::Contacts::default(),
             vacation: Map::from_iter([
                 ("isEnabled".to_owned(), json!(false)),
                 ("fromDate".to_owned(), Value::Null),
@@ -652,6 +683,7 @@ impl Model {
                 subscribed: true,
                 sort_order: 0,
                 rights: None,
+                share_with: BTreeMap::new(),
             },
         );
         self.mailboxes_log.record(&id, Kind::Created);
@@ -893,12 +925,27 @@ impl Model {
             Some("MDN") => "urn:ietf:params:jmap:mdn",
             Some("VacationResponse") => "urn:ietf:params:jmap:vacationresponse",
             Some("SieveScript") => "urn:ietf:params:jmap:sieve",
+            Some("Principal") if self.config.principals => "urn:ietf:params:jmap:principals",
+            Some("AddressBook" | "ContactCard") if self.config.contacts => {
+                "urn:ietf:params:jmap:contacts"
+            }
             _ => return Err(fault("unknownMethod", name)),
         };
         if !using.iter().any(|capability| capability == needs) {
             return Err(fault(
                 "unknownMethod",
                 &format!("{name} needs {needs} in using"),
+            ));
+        }
+        if name.starts_with("Mailbox/")
+            && args.to_string().contains("shareWith")
+            && !using
+                .iter()
+                .any(|capability| capability == "urn:ietf:params:jmap:principals")
+        {
+            return Err(fault(
+                "unknownProperty",
+                "shareWith needs urn:ietf:params:jmap:principals in using",
             ));
         }
         if args["accountId"] != self.config.served_account {
@@ -926,6 +973,7 @@ impl Model {
             "VacationResponse/set" => one(self.vacation_set(args)),
             "SieveScript/get" => one(self.script_get(args)),
             "SieveScript/set" => one(self.script_set(args, created)),
+            "SieveScript/validate" if self.config.sieve_validate => one(self.script_validate(args)),
             "Identity/set" => one(self.identity_set(args)?),
             "SearchSnippet/get" => one(self.snippet_get(args)?),
             "MDN/send" => self.mdn_send(args),
@@ -934,6 +982,12 @@ impl Model {
             "Quota/get" => one(json!({
                 "accountId": ACCOUNT, "state": "q", "list": self.quotas, "notFound": [],
             })),
+            "Principal/get" => one(self.principal_get(args)),
+            "AddressBook/get" => one(self.address_book_get()),
+            "ContactCard/get" => one(self.card_get(args)),
+            "ContactCard/changes" => one(self.card_changes(args)?),
+            "ContactCard/query" => one(self.card_query(args)?),
+            "ContactCard/set" => one(self.card_set(args)?),
             _ => Err(fault("unknownMethod", name)),
         }
     }
@@ -955,12 +1009,24 @@ impl Model {
                     unread + u32::from(!email.keywords.contains("$seen")),
                 )
             });
-            list.push(json!({
+            let mut object = json!({
                 "id": id, "name": mailbox.name, "parentId": mailbox.parent,
                 "role": mailbox.role, "totalEmails": total, "unreadEmails": unread,
                 "isSubscribed": mailbox.subscribed, "sortOrder": mailbox.sort_order,
                 "myRights": mailbox.rights,
-            }));
+            });
+            if args["properties"].as_array().is_some_and(|properties| {
+                properties
+                    .iter()
+                    .any(|name| name.as_str() == Some("shareWith"))
+            }) {
+                object["shareWith"] = if mailbox.share_with.is_empty() {
+                    Value::Null
+                } else {
+                    json!(mailbox.share_with)
+                };
+            }
+            list.push(object);
         }
         let not_found: Vec<&String> = wanted
             .iter()
@@ -971,6 +1037,26 @@ impl Model {
             "accountId": ACCOUNT, "state": self.mailbox_state(), "list": list,
             "notFound": not_found,
         }))
+    }
+
+    /// `Principal/get` (RFC 9670 §2.2): every principal, or those asked for.
+    fn principal_get(&self, args: &Value) -> Value {
+        let wanted: Option<Vec<String>> = match args.get("ids") {
+            Some(Value::Array(ids)) => Some(strings(ids)),
+            _ => None,
+        };
+        let list: Vec<&Value> = self
+            .principals
+            .iter()
+            .filter(|principal| {
+                wanted.as_ref().is_none_or(|ids| {
+                    principal["id"]
+                        .as_str()
+                        .is_some_and(|id| ids.iter().any(|w| w == id))
+                })
+            })
+            .collect();
+        json!({ "accountId": ACCOUNT, "state": "p", "list": list, "notFound": [] })
     }
 
     fn mailbox_set(&mut self, args: &Value) -> Result<Value, Fault> {
@@ -992,8 +1078,20 @@ impl Model {
                         key.clone(),
                         json!({"type": "invalidProperties", "properties": ["parentId"]}),
                     );
+                } else if spec["role"].as_str().is_some_and(|role| {
+                    self.mailboxes
+                        .values()
+                        .any(|mailbox| mailbox.role.as_deref() == Some(role))
+                }) {
+                    not_created.insert(
+                        key.clone(),
+                        json!({
+                            "type": "invalidProperties", "properties": ["role"],
+                            "description": "the role is already in use",
+                        }),
+                    );
                 } else {
-                    let id = self.add_mailbox(name, parent, None);
+                    let id = self.add_mailbox(name, parent, spec["role"].as_str());
                     created.insert(
                         key.clone(),
                         json!({ "id": id, "totalEmails": 0, "unreadEmails": 0 }),
@@ -1007,6 +1105,18 @@ impl Model {
                     not_updated.insert(id.clone(), json!({"type": "notFound"}));
                     continue;
                 };
+                for (key, value) in patch.as_object().into_iter().flatten() {
+                    let Some(principal) = key.strip_prefix("shareWith/") else {
+                        continue;
+                    };
+                    if value.is_null() {
+                        mailbox.share_with.remove(principal);
+                    } else {
+                        mailbox
+                            .share_with
+                            .insert(principal.to_owned(), value.clone());
+                    }
+                }
                 if let Some(name) = patch.get("name").and_then(Value::as_str) {
                     name.clone_into(&mut mailbox.name);
                 }
@@ -1180,11 +1290,13 @@ impl Model {
         self.mail.changes(args, 'e')
     }
 
-    /// `Identity/set` (RFC 8621 §6.3): the name, reply-to address, bcc and
-    /// signatures change; identities are neither created nor destroyed.
+    /// `Identity/set` (RFC 8621 §6.3): identities are made and destroyed,
+    /// and the name, reply-to address, bcc and signatures change.
     fn identity_set(&mut self, args: &Value) -> Result<Value, Fault> {
         let old = self.identity_state();
-        let (mut updated, mut not_updated) = (Map::new(), Map::new());
+        let (mut created, mut updated, mut destroyed) = (Map::new(), Map::new(), Vec::new());
+        let (mut not_created, mut not_updated, mut not_destroyed) =
+            (Map::new(), Map::new(), Map::new());
         let address = |value: &Value| {
             value
                 .as_array()
@@ -1192,6 +1304,35 @@ impl Model {
                 .and_then(|address| address["email"].as_str())
                 .map(str::to_owned)
         };
+        for (key, spec) in args["create"].as_object().cloned().unwrap_or_default() {
+            if let Some(kind) = self.config.refuse_identity_create {
+                not_created.insert(key, json!({"type": kind}));
+                continue;
+            }
+            let Some(email) = spec["email"].as_str().filter(|email| !email.is_empty()) else {
+                not_created.insert(
+                    key,
+                    json!({"type": "invalidProperties", "properties": ["email"]}),
+                );
+                continue;
+            };
+            let text = |property: &str| spec[property].as_str().unwrap_or_default().to_owned();
+            let id = self.next_id("ni");
+            self.identities.insert(
+                id.clone(),
+                Identity {
+                    name: text("name"),
+                    email: email.to_owned(),
+                    reply_to: address(&spec["replyTo"]),
+                    text_signature: text("textSignature"),
+                    html_signature: text("htmlSignature"),
+                    bcc: None,
+                    may_delete: true,
+                },
+            );
+            self.identities_log.record(&id, Kind::Created);
+            created.insert(key, json!({ "id": id, "mayDelete": true }));
+        }
         for (id, patch) in args["update"].as_object().cloned().unwrap_or_default() {
             let Some(current) = self.identities.get(&id).cloned() else {
                 not_updated.insert(id, json!({"type": "notFound"}));
@@ -1225,10 +1366,26 @@ impl Model {
             self.identities_log.record(&id, Kind::Updated);
             updated.insert(id, Value::Null);
         }
+        for id in strings(args["destroy"].as_array().map_or(&[], Vec::as_slice)) {
+            match self.identities.get(&id).map(|identity| identity.may_delete) {
+                None => {
+                    not_destroyed.insert(id, json!({"type": "notFound"}));
+                }
+                Some(false) => {
+                    not_destroyed.insert(id, json!({"type": "forbidden"}));
+                }
+                Some(true) => {
+                    self.identities.remove(&id);
+                    self.identities_log.record(&id, Kind::Destroyed);
+                    destroyed.push(id);
+                }
+            }
+        }
         Ok(json!({
             "accountId": ACCOUNT, "oldState": old, "newState": self.identity_state(),
-            "created": null, "updated": updated, "destroyed": null,
-            "notCreated": null, "notUpdated": not_updated, "notDestroyed": null,
+            "created": created, "updated": updated, "destroyed": destroyed,
+            "notCreated": not_created, "notUpdated": not_updated,
+            "notDestroyed": not_destroyed,
         }))
     }
 
@@ -1765,9 +1922,15 @@ impl Model {
                     "urn:ietf:params:jmap:sieve".into(),
                     json!({
                         "maxSizeScriptName": 512, "maxSizeScript": self.config.max_script_size,
-                        "maxNumberScripts": 5, "maxNumberRedirects": null,
+                        "maxNumberScripts": 5,
+                        "maxNumberRedirects": self.config.max_redirects,
                         "sieveExtensions": self.config.sieve_extensions,
-                        "notificationMethods": null, "externalLists": null,
+                        "notificationMethods": if self.config.notification_methods.is_empty() {
+                            Value::Null
+                        } else {
+                            json!(self.config.notification_methods)
+                        },
+                        "externalLists": null,
                     }),
                 );
             }
@@ -1800,6 +1963,19 @@ impl Model {
                 "name": "Shared", "isPersonal": false, "isReadOnly": false,
                 "accountCapabilities": { "urn:ietf:params:jmap:mail": {} },
             });
+        }
+        if self.config.principals {
+            session["capabilities"]["urn:ietf:params:jmap:principals"] =
+                json!({ "currentUserPrincipalId": "p1" });
+            session["primaryAccounts"]["urn:ietf:params:jmap:principals"] =
+                json!(self.config.primary_account);
+        }
+        if self.config.contacts {
+            let contacts = "urn:ietf:params:jmap:contacts";
+            session["capabilities"][contacts] = json!({});
+            session["primaryAccounts"][contacts] = json!(self.config.primary_account);
+            session["accounts"][self.config.primary_account]["accountCapabilities"][contacts] =
+                json!({});
         }
         if self.config.push {
             session["eventSourceUrl"] = json!(format!(
@@ -1936,6 +2112,12 @@ impl Model {
         {
             return Err(json!({ "type": "alreadyExists", "existingId": existing }));
         }
+        self.script_content_check(blob)?;
+        Ok((name.to_owned(), blob.to_owned()))
+    }
+
+    /// Why the content of `blob` cannot be a script (RFC 9661 §2.2).
+    fn script_content_check(&self, blob: &str) -> Result<(), Value> {
         let Some(bytes) = self.blobs.get(blob) else {
             return Err(json!({ "type": "blobNotFound" }));
         };
@@ -1959,7 +2141,17 @@ impl Model {
                 }
             }
         }
-        Ok((name.to_owned(), blob.to_owned()))
+        Ok(())
+    }
+
+    /// `SieveScript/validate`: whether the content of a blob is a script
+    /// the server would store, without storing it.
+    fn script_validate(&self, args: &Value) -> Value {
+        let error = match args["blobId"].as_str() {
+            Some(blob) => self.script_content_check(blob).err(),
+            None => Some(json!({ "type": "invalidProperties", "properties": ["blobId"] })),
+        };
+        json!({ "accountId": ACCOUNT, "error": error })
     }
 
     fn script_set(&mut self, args: &Value, created: &mut HashMap<String, String>) -> Value {
@@ -2024,6 +2216,14 @@ impl Model {
             }
         }
         let all_done = not_created.is_empty() && not_updated.is_empty() && not_destroyed.is_empty();
+        if all_done && args["onSuccessDeactivateScript"] == true {
+            for (id, script) in &mut self.scripts {
+                if script.active {
+                    script.active = false;
+                    updated_out.insert(id.clone(), json!({ "isActive": false }));
+                }
+            }
+        }
         let target = args["onSuccessActivateScript"]
             .as_str()
             .and_then(|reference| match reference.strip_prefix('#') {
@@ -2689,6 +2889,7 @@ impl Model {
                 text_signature: String::new(),
                 html_signature: String::new(),
                 bcc: None,
+                may_delete: false,
             },
         );
         self.identities_log.record(id, Kind::Created);

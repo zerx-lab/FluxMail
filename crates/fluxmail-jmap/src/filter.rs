@@ -114,6 +114,7 @@ mod tests {
             flagged: Some(false),
             has_attachments: Some(true),
             keyword: Some("Work".into()),
+            ..SearchCriteria::default()
         };
         assert_eq!(
             email_filter(Some("m1"), &criteria),

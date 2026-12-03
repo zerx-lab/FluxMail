@@ -1,7 +1,7 @@
 //! The automatic reply: `VacationResponse/get` and `VacationResponse/set`.
 
 use fluxmail_engine::RemoteErrorKind;
-use fluxmail_proto::{IdentityId, Vacation};
+use fluxmail_proto::{IdentityId, MailboxId, Vacation};
 use serde_json::{Value, json};
 
 use super::connect;
@@ -20,6 +20,8 @@ fn away() -> Vacation {
         until: Some(UNTIL),
         days: None,
         identity: None,
+        seconds: None,
+        fcc: None,
     }
 }
 
@@ -107,6 +109,14 @@ fn a_reply_the_server_cannot_express_is_refused_before_anything_is_sent() {
         },
         Vacation {
             identity: Some(IdentityId::new(3)),
+            ..away()
+        },
+        Vacation {
+            seconds: Some(3_600),
+            ..away()
+        },
+        Vacation {
+            fcc: Some(MailboxId::new(1)),
             ..away()
         },
     ] {

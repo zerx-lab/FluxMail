@@ -25,6 +25,10 @@ pub(crate) const WEBSOCKET: &str = "urn:ietf:params:jmap:websocket";
 pub(crate) const VACATION: &str = "urn:ietf:params:jmap:vacationresponse";
 /// Sieve scripts (RFC 9661).
 pub(crate) const SIEVE: &str = "urn:ietf:params:jmap:sieve";
+/// Sharing (RFC 9670): principals, and who a mailbox is shared with.
+pub(crate) const PRINCIPALS: &str = "urn:ietf:params:jmap:principals";
+/// Contacts (RFC 9610): address books and contact cards.
+pub(crate) const CONTACTS: &str = "urn:ietf:params:jmap:contacts";
 
 /// A server answer the engine cannot make sense of, or a refused command.
 pub(crate) fn protocol(message: impl Into<String>) -> RemoteError {
@@ -86,6 +90,8 @@ pub(crate) struct Batch {
     mdn: bool,
     vacation: bool,
     sieve: bool,
+    principals: bool,
+    contacts: bool,
 }
 
 impl Batch {
@@ -114,12 +120,20 @@ impl Batch {
         self.mdn |= method.starts_with("MDN/");
         self.vacation |= method.starts_with("VacationResponse/");
         self.sieve |= method.starts_with("SieveScript/");
+        self.principals |= method.starts_with("Principal/");
+        self.contacts |= method.starts_with("AddressBook/") || method.starts_with("ContactCard/");
         self.calls.push(Value::Array(vec![
             Value::String(method.to_owned()),
             Value::Object(args),
             Value::String(id.clone()),
         ]));
         CallId { id, method }
+    }
+
+    /// Marks the request as using the sharing capability: a method of
+    /// another type that reads or writes `shareWith` (RFC 9670 §2.1).
+    pub(crate) fn uses_sharing(&mut self) {
+        self.principals = true;
     }
 
     /// The request body, with the capabilities its methods need.
@@ -139,6 +153,12 @@ impl Batch {
         }
         if self.sieve {
             using.push(SIEVE);
+        }
+        if self.principals {
+            using.push(PRINCIPALS);
+        }
+        if self.contacts {
+            using.push(CONTACTS);
         }
         serde_json::to_vec(&json!({ "using": using, "methodCalls": self.calls }))
             .map_err(|error| protocol(format!("cannot encode the JMAP request: {error}")))

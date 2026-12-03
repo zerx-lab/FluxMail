@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
-use fluxmail_engine::{Login, RemoteError, StoreConnector, StoreSession};
+use fluxmail_engine::{AddressBookSession, Login, RemoteError, StoreConnector, StoreSession};
 use fluxmail_net::Network;
 
 use crate::api::protocol;
 use crate::client::JmapSession;
+use crate::contacts::ContactSession;
 use crate::gate::Registry;
 use crate::http::Http;
 use crate::session::{Session, session_url};
@@ -68,6 +69,28 @@ impl StoreConnector for JmapConnector {
         login: &Login<'_>,
         account: Option<&str>,
     ) -> Result<Box<dyn StoreSession>, RemoteError> {
+        Ok(Box::new(self.open(endpoint, login, account)?))
+    }
+
+    /// The account's contacts (RFC 9610), on the same server and sign-in.
+    fn address_book(
+        &self,
+        endpoint: &str,
+        login: &Login<'_>,
+    ) -> Result<Box<dyn AddressBookSession>, RemoteError> {
+        Ok(Box::new(ContactSession::new(
+            self.open(endpoint, login, None)?,
+        )))
+    }
+}
+
+impl JmapConnector {
+    fn open(
+        &self,
+        endpoint: &str,
+        login: &Login<'_>,
+        account: Option<&str>,
+    ) -> Result<JmapSession, RemoteError> {
         let url = session_url(endpoint);
         if self.https_only
             && !url
@@ -84,12 +107,12 @@ impl StoreConnector for JmapConnector {
         // one account share the limits.
         let key = format!("{}\n{}", session.api_url, login.username);
         let gates = self.registry.gates(key, &session.limits);
-        Ok(Box::new(JmapSession::new(
+        Ok(JmapSession::new(
             http,
             url,
             session,
             account.map(str::to_owned),
             gates,
-        )))
+        ))
     }
 }

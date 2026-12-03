@@ -2,6 +2,7 @@
 
 mod blobs;
 mod connect;
+mod contacts;
 mod delta;
 mod fake;
 mod folders;
@@ -11,9 +12,11 @@ mod listing;
 mod mutate;
 mod push;
 mod receipts;
-mod rules;
 mod replace;
+mod rules;
+mod scripts;
 mod server;
+mod sharing;
 mod snippets;
 mod submit;
 mod vacation;

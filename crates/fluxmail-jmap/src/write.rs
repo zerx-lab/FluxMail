@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use fluxmail_engine::{DsnNotify, DsnReturn, Envelope, RemoteError, SubmissionStatus};
-use fluxmail_proto::MessageFlags;
+use fluxmail_proto::{MailboxRole, MessageFlags};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -12,7 +12,7 @@ use crate::api::{
     unsupported,
 };
 use crate::client::{JmapSession, SubmitContext};
-use crate::email::{DRAFT, IdentityDoc, MailboxDoc, format_utc, keyword_object};
+use crate::email::{DRAFT, IdentityDoc, MailboxDoc, format_utc, keyword_object, role_name};
 use crate::session::expand;
 
 /// The creation id of the one message or submission a request creates.
@@ -151,18 +151,28 @@ impl JmapSession {
         failure.map_or(Ok(()), Err)
     }
 
-    /// Creates a mailbox; returns its id.
+    /// Creates a mailbox, with the JMAP role `role` when it is to be a
+    /// special folder (a server that already has that role in another
+    /// mailbox refuses); returns its id.
     pub(crate) fn create_folder(
         &mut self,
         parent: Option<&str>,
         name: &str,
+        role: Option<MailboxRole>,
     ) -> Result<String, RemoteError> {
+        let role = match role {
+            Some(role) => Some(
+                role_name(role)
+                    .ok_or_else(|| unsupported(format!("JMAP has no mailbox role for {role:?}")))?,
+            ),
+            None => None,
+        };
         let account = self.account();
         let mut batch = Batch::new();
         let call = batch.call(
             "Mailbox/set",
             &account,
-            json!({ "create": { MESSAGE: { "name": name, "parentId": parent } } }),
+            json!({ "create": { MESSAGE: { "name": name, "parentId": parent, "role": role } } }),
         );
         let reply = self.run(&batch)?;
         let set: SetResult = reply.require(&call)?;

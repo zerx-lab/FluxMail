@@ -153,6 +153,8 @@ impl EmailDoc {
             has_attachments: self.has_attachment,
             preview: self.preview.filter(|preview| !preview.is_empty()),
             focused: None,
+            priority: None,
+            follow_up: None,
         }
     }
 }
@@ -201,6 +203,9 @@ struct RightsDoc {
     may_rename: bool,
     #[serde(default)]
     may_delete: bool,
+    /// RFC 9670: the account may change who the mailbox is shared with.
+    #[serde(default)]
+    may_admin: bool,
 }
 
 impl RightsDoc {
@@ -212,7 +217,7 @@ impl RightsDoc {
             write: self.may_set_seen || self.may_set_keywords,
             insert: self.may_add_items,
             delete: self.may_remove_items,
-            admin: self.may_rename && self.may_delete,
+            admin: self.may_admin || (self.may_rename && self.may_delete),
         }
     }
 }
@@ -255,6 +260,26 @@ pub(crate) fn role(role: &str) -> Option<MailboxRole> {
         "scheduled" => Some(MailboxRole::Scheduled),
         "memos" => Some(MailboxRole::Memos),
         _ => None,
+    }
+}
+
+/// The JMAP role name of an engine role: the inverse of [`role`]; `None`
+/// for `Other`, which no role stands for.
+pub(crate) fn role_name(role: MailboxRole) -> Option<&'static str> {
+    match role {
+        MailboxRole::Inbox => Some("inbox"),
+        MailboxRole::Drafts => Some("drafts"),
+        MailboxRole::Sent => Some("sent"),
+        MailboxRole::Archive => Some("archive"),
+        MailboxRole::Junk => Some("junk"),
+        MailboxRole::Trash => Some("trash"),
+        MailboxRole::All => Some("all"),
+        MailboxRole::Important => Some("important"),
+        MailboxRole::Flagged => Some("flagged"),
+        MailboxRole::Snoozed => Some("snoozed"),
+        MailboxRole::Scheduled => Some("scheduled"),
+        MailboxRole::Memos => Some("memos"),
+        MailboxRole::Other => None,
     }
 }
 

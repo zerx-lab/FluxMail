@@ -6,10 +6,13 @@ use std::time::Duration;
 
 use fluxmail_engine::{
     BackfillPage, Delta, Envelope, IdleOutcome, Interrupt, RemoteError, RemoteFolder, RemoteItem,
-    RemoteReceipt, SearchHits, ServerIdentity, ServerRule, StoreFeatures, StoreSession,
-    SubmissionStatus,
+    RemoteReceipt, SearchHits, ServerIdentity, ServerRule, SieveSession, StoreFeatures,
+    StoreSession, SubmissionStatus,
 };
-use fluxmail_proto::{Identity, MessageFlags, Quota, SearchCriteria, Vacation};
+use fluxmail_proto::{
+    AclEntry, AclRights, Identity, IdentityFields, JmapAccount, MailboxRole, MessageFlags, Quota,
+    SearchCriteria, SharingPrincipal, Vacation,
+};
 
 use crate::client::JmapSession;
 
@@ -26,6 +29,7 @@ impl StoreSession for JmapSession {
             deferred_send: self.session.future_release.is_some(),
             hold_limit: self.session.future_release,
             part_ranges: true,
+            sharing: self.session.principals_account.is_some(),
         }
     }
 
@@ -115,8 +119,13 @@ impl StoreSession for JmapSession {
         self.destroy(ids)
     }
 
-    fn create_folder(&mut self, parent: Option<&str>, name: &str) -> Result<String, RemoteError> {
-        self.create_folder(parent, name)
+    fn create_folder(
+        &mut self,
+        parent: Option<&str>,
+        name: &str,
+        role: Option<MailboxRole>,
+    ) -> Result<String, RemoteError> {
+        self.create_folder(parent, name, role)
     }
 
     fn rename_folder(
@@ -228,6 +237,47 @@ impl StoreSession for JmapSession {
         JmapSession::update_identity(self, identity)
     }
 
+    fn create_identity(&mut self, identity: &IdentityFields) -> Result<String, RemoteError> {
+        JmapSession::create_identity(self, identity)
+    }
+
+    fn destroy_identity(&mut self, remote_id: &str) -> Result<(), RemoteError> {
+        JmapSession::destroy_identity(self, remote_id)
+    }
+
+    fn session_accounts(&mut self) -> Result<Vec<JmapAccount>, RemoteError> {
+        Ok(self.session.mail_accounts.clone())
+    }
+
+    fn principals(&mut self) -> Result<Vec<SharingPrincipal>, RemoteError> {
+        JmapSession::principals(self)
+    }
+
+    fn folder_acl(&mut self, folder: &str) -> Result<Vec<AclEntry>, RemoteError> {
+        JmapSession::folder_acl(self, folder)
+    }
+
+    fn folder_acl_rights(
+        &mut self,
+        folder: &str,
+        identifier: &str,
+    ) -> Result<AclRights, RemoteError> {
+        JmapSession::folder_acl_rights(self, folder, identifier)
+    }
+
+    fn set_folder_acl(
+        &mut self,
+        folder: &str,
+        identifier: &str,
+        rights: &str,
+    ) -> Result<(), RemoteError> {
+        JmapSession::set_folder_acl(self, folder, identifier, rights)
+    }
+
+    fn delete_folder_acl(&mut self, folder: &str, identifier: &str) -> Result<(), RemoteError> {
+        JmapSession::delete_folder_acl(self, folder, identifier)
+    }
+
     fn quota(&mut self) -> Result<Vec<Quota>, RemoteError> {
         self.quotas()
     }
@@ -246,6 +296,11 @@ impl StoreSession for JmapSession {
 
     fn set_vacation(&mut self, vacation: &Vacation) -> Result<(), RemoteError> {
         JmapSession::set_vacation(self, vacation)
+    }
+
+    fn sieve(self: Box<Self>) -> Result<Box<dyn SieveSession>, RemoteError> {
+        let scripts = (*self).scripts()?;
+        Ok(Box::new(scripts))
     }
 
     fn wait(&mut self, timeout: Duration) -> Result<IdleOutcome, RemoteError> {

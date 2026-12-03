@@ -24,7 +24,7 @@ use crate::client::JmapSession;
 use crate::session::{SieveCapability, expand};
 
 /// The media type of Sieve script content (RFC 5228 §1.2).
-const SIEVE_TYPE: &str = "application/sieve";
+pub(crate) const SIEVE_TYPE: &str = "application/sieve";
 
 /// The creation id of the script a first save makes.
 const CREATION: &str = "rules";
@@ -32,14 +32,14 @@ const CREATION: &str = "rules";
 /// A `SieveScript` as `SieveScript/get` returns it (RFC 9661 §2.1).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ScriptDoc {
-    id: String,
+pub(crate) struct ScriptDoc {
+    pub(crate) id: String,
     #[serde(default, deserialize_with = "nullable")]
-    name: String,
+    pub(crate) name: String,
     #[serde(default)]
-    blob_id: Option<String>,
+    pub(crate) blob_id: Option<String>,
     #[serde(default)]
-    is_active: bool,
+    pub(crate) is_active: bool,
 }
 
 /// What the account's script is to FluxMail.
@@ -62,11 +62,25 @@ struct Managed {
 
 impl JmapSession {
     /// What the account's Sieve engine offers, or why it has none.
-    fn sieve_capability(&self) -> Result<&SieveCapability, RemoteError> {
+    pub(crate) fn sieve_capability(&self) -> Result<&SieveCapability, RemoteError> {
         self.session
             .sieve
             .as_ref()
             .ok_or_else(|| unsupported("the account has no Sieve scripts (no sieve capability)"))
+    }
+
+    /// Every script of the account, with the id and blob of each.
+    pub(crate) fn script_docs(&mut self) -> Result<Vec<ScriptDoc>, RemoteError> {
+        let account = self.account();
+        let mut batch = Batch::new();
+        let get = batch.call(
+            "SieveScript/get",
+            &account,
+            json!({ "ids": null, "properties": ["name", "blobId", "isActive"] }),
+        );
+        let reply = self.run(&batch)?;
+        let got: GetResult<ScriptDoc> = reply.require(&get)?;
+        Ok(got.list)
     }
 
     /// The id of the account's trash mailbox, which `Delete` files into.
@@ -81,16 +95,7 @@ impl JmapSession {
     /// The script FluxMail's rules live in: the active one, else the one
     /// called [`SCRIPT_NAME`].
     fn managed_script(&mut self, trash: Option<&str>) -> Result<Managed, RemoteError> {
-        let account = self.account();
-        let mut batch = Batch::new();
-        let get = batch.call(
-            "SieveScript/get",
-            &account,
-            json!({ "ids": null, "properties": ["name", "blobId", "isActive"] }),
-        );
-        let reply = self.run(&batch)?;
-        let got: GetResult<ScriptDoc> = reply.require(&get)?;
-        let mut scripts = got.list;
+        let mut scripts = self.script_docs()?;
         let found = scripts
             .iter()
             .position(|script| script.is_active)
@@ -119,6 +124,7 @@ impl JmapSession {
         let account = Account {
             trash,
             identities: &[],
+            folders: &[],
         };
         let state = match String::from_utf8(bytes) {
             Ok(content) if content.trim().is_empty() => State::Empty,
@@ -166,16 +172,12 @@ impl JmapSession {
             rules: rules.to_vec(),
             vacation: current.vacation,
         };
-        let capabilities = SieveCapabilities {
-            implementation: capability.implementation.clone(),
-            extensions: capability.extensions.clone(),
-            max_redirects: capability.max_redirects,
-            ..SieveCapabilities::default()
-        };
+        let capabilities = capabilities_of(&capability);
         // JMAP keeps its identities (and the reply) apart from the script.
         let account = Account {
             trash: trash.as_deref(),
             identities: &[],
+            folders: &[],
         };
         let content =
             rule_script::generate_with(&script, &capabilities, &account, Naming::MailboxId)
@@ -246,7 +248,7 @@ impl JmapSession {
     }
 
     /// Uploads Sieve script content as a blob; returns its id.
-    fn upload_script(&mut self, content: &[u8]) -> Result<String, RemoteError> {
+    pub(crate) fn upload_script(&mut self, content: &[u8]) -> Result<String, RemoteError> {
         if let Some(max) = self.session.limits.max_upload
             && u64::try_from(content.len()).is_ok_and(|length| length > max)
         {
@@ -268,6 +270,17 @@ impl JmapSession {
         serde_json::from_slice::<Uploaded>(&bytes)
             .map(|uploaded| uploaded.blob_id)
             .map_err(|error| protocol(format!("malformed upload response: {error}")))
+    }
+}
+
+/// What the account's Sieve capability says, as the script codec reads it.
+pub(crate) fn capabilities_of(capability: &SieveCapability) -> SieveCapabilities {
+    SieveCapabilities {
+        implementation: capability.implementation.clone(),
+        extensions: capability.extensions.clone(),
+        max_redirects: capability.max_redirects,
+        notify: capability.notification_methods.clone(),
+        ..SieveCapabilities::default()
     }
 }
 

@@ -206,8 +206,10 @@ fn destroying_forgives_what_is_gone_and_chunks() {
 fn folders_are_created_renamed_moved_and_subscribed() {
     let fake = Fake::start();
     let mut session = connect(&fake);
-    let projects = session.create_folder(None, "Projects").unwrap();
-    let child = session.create_folder(Some(&projects), "2026").unwrap();
+    let projects = session.create_folder(None, "Projects", None).unwrap();
+    let child = session
+        .create_folder(Some(&projects), "2026", None)
+        .unwrap();
     let find = |session: &mut Box<dyn StoreSession>, id: &str| {
         session
             .folders()
@@ -235,10 +237,10 @@ fn folders_are_created_renamed_moved_and_subscribed() {
     session.set_subscribed(&child, true).unwrap();
     assert!(find(&mut session, &child).subscribed);
 
-    let error = session.create_folder(None, "").unwrap_err();
+    let error = session.create_folder(None, "", None).unwrap_err();
     assert_eq!(error.kind, RemoteErrorKind::Protocol);
     let error = session
-        .create_folder(Some("no-parent"), "Orphan")
+        .create_folder(Some("no-parent"), "Orphan", None)
         .unwrap_err();
     assert_eq!(error.kind, RemoteErrorKind::Protocol);
     assert!(error.message.contains("Orphan"), "{}", error.message);
@@ -248,7 +250,7 @@ fn folders_are_created_renamed_moved_and_subscribed() {
 fn deleting_a_folder_takes_the_messages_only_it_holds() {
     let fake = Fake::start();
     let mut session = connect(&fake);
-    let work = session.create_folder(None, "Work").unwrap();
+    let work = session.create_folder(None, "Work", None).unwrap();
     let (only_work, shared) = fake.with(|model| {
         let work_id = model.mailbox("Work");
         let only = model.add_email(&["Archive"], Mail::new("only in work"));
@@ -274,8 +276,8 @@ fn deleting_a_folder_takes_the_messages_only_it_holds() {
 fn a_folder_with_subfolders_cannot_be_deleted() {
     let fake = Fake::start();
     let mut session = connect(&fake);
-    let parent = session.create_folder(None, "Parent").unwrap();
-    session.create_folder(Some(&parent), "Child").unwrap();
+    let parent = session.create_folder(None, "Parent", None).unwrap();
+    session.create_folder(Some(&parent), "Child", None).unwrap();
     let error = session.delete_folder(&parent).unwrap_err();
     assert_eq!(error.kind, RemoteErrorKind::Protocol);
     assert!(

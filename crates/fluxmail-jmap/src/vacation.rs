@@ -58,6 +58,8 @@ impl VacationDoc {
             until: date(self.to_date, "toDate")?,
             days: None,
             identity: None,
+            seconds: None,
+            fcc: None,
         })
     }
 }
@@ -103,6 +105,11 @@ impl JmapSession {
         if vacation.identity.is_some() {
             return Err(unsupported(
                 "JMAP leaves it to the server which address the automatic reply goes out as",
+            ));
+        }
+        if vacation.seconds.is_some() || vacation.fcc.is_some() {
+            return Err(unsupported(
+                "JMAP has no waiting period in seconds and no folder for copies of the automatic reply",
             ));
         }
         let patch = json!({
