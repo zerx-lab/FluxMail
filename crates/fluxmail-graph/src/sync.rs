@@ -21,7 +21,8 @@ use fluxmail_proto::SearchCriteria;
 use crate::http::{Reply, protocol, segment, value};
 use crate::search::{self, Plan};
 use crate::session::GraphSession;
-use crate::wire::{Page, WireMessage, message_options};
+use crate::stamp;
+use crate::wire::{Id, Page, WireMessage, message_options};
 
 /// Messages per page of a listing: full items are large, and Graph answers
 /// pages of hundreds of them with a gateway timeout.
@@ -200,6 +201,32 @@ impl GraphSession {
                     value("receivedDateTime desc"),
                 );
                 self.collect(&target, owner, limit, &|_| true)
+            }
+        }
+    }
+
+    /// The ids of the unread messages of `folder` received before `before`
+    /// (Unix seconds), listed with nothing but their ids.
+    pub(crate) fn unread_ids(&self, folder: &str, before: i64) -> Result<Vec<String>, RemoteError> {
+        let filter = format!(
+            "isRead eq false and receivedDateTime lt {}",
+            stamp::format(before)
+        );
+        let target = self.http.under(&format!(
+            "/mailFolders/{}/messages?$filter={}&$select=id&$top={PROBE_PAGE}",
+            segment(folder),
+            value(&filter),
+        ));
+        let mut reply = self.http.get(&target, None)?.ok()?;
+        let mut ids = Vec::new();
+        loop {
+            let Page {
+                value: page, next, ..
+            } = reply.json::<Page<Id>>()?;
+            ids.extend(page.into_iter().map(|message| message.id));
+            match next {
+                Some(link) => reply = self.http.follow(&link, None)?.ok()?,
+                None => return Ok(ids),
             }
         }
     }

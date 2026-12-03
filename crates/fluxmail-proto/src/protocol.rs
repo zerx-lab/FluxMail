@@ -375,6 +375,14 @@ pub enum Command {
     EmptyMailbox {
         id: MailboxId,
     },
+    /// Marks every message of a folder read: here at once (one storage
+    /// update), and on the server as one queued operation, so it also
+    /// reaches messages never downloaded here and survives being offline.
+    /// Mail that reached the server after this command was issued stays
+    /// unread.
+    MarkMailboxRead {
+        mailbox: MailboxId,
+    },
     SetSubscribed {
         id: MailboxId,
         subscribed: bool,
@@ -403,6 +411,26 @@ pub enum Command {
         draft: Draft,
         replaces: Option<MessageId>,
         seconds: u32,
+    },
+    /// Queues a send for the Unix time `at`. Until then the message waits
+    /// in the outbox, where [`Command::CancelOutgoing`] takes it back, also
+    /// after a restart; a time that has passed sends it at once. A JMAP
+    /// server that can hold a submission that long holds it, so the mail
+    /// leaves even when this app is closed, and the hold can still be
+    /// canceled. Any other account holds it on this device until `at`.
+    ///
+    /// `server_hold` lets a server that cannot give the message back hold
+    /// it as well (SMTP `FUTURERELEASE`, a Microsoft Graph deferred send)
+    /// when `at` is within the server's limit: the mail then leaves even
+    /// when this app is closed, but
+    /// [`Scheduled::cancelable`](crate::Scheduled::cancelable) is `false`
+    /// from the moment the server has it and the send cannot be stopped.
+    SendLater {
+        draft: Draft,
+        replaces: Option<MessageId>,
+        at: i64,
+        #[serde(default)]
+        server_hold: bool,
     },
     /// Queues a message for storing among the drafts, replacing `replaces`.
     SaveDraft {
@@ -895,6 +923,12 @@ mod tests {
             undo: Some(crate::SendUndo {
                 until: 1_764_547_320,
                 cancellation_requested: true,
+            }),
+            scheduled: Some(crate::Scheduled {
+                at: 1_764_547_400,
+                on_server: true,
+                cancelable: false,
+                cancellation_requested: false,
             }),
         }
     }
@@ -1393,6 +1427,9 @@ mod tests {
             },
             Command::DeleteMailbox { id: mailbox_id },
             Command::EmptyMailbox { id: mailbox_id },
+            Command::MarkMailboxRead {
+                mailbox: mailbox_id,
+            },
             Command::SetSubscribed {
                 id: mailbox_id,
                 subscribed: false,
@@ -1416,6 +1453,12 @@ mod tests {
                 draft: draft(),
                 replaces: Some(id),
                 seconds: 10,
+            },
+            Command::SendLater {
+                draft: draft(),
+                replaces: None,
+                at: 1_764_550_000,
+                server_hold: true,
             },
             Command::SaveDraft {
                 draft: draft(),

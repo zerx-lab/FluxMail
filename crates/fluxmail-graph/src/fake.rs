@@ -49,6 +49,8 @@ pub(crate) struct Msg {
     pub(crate) draft: bool,
     pub(crate) categories: Vec<String>,
     pub(crate) verb: Option<i64>,
+    /// `PidTagDeferredSendTime` as the client wrote it.
+    pub(crate) deferred: Option<String>,
     pub(crate) size: i64,
     pub(crate) message_id: String,
     pub(crate) in_reply_to: Option<String>,
@@ -281,6 +283,7 @@ impl State {
             draft: false,
             categories: Vec::new(),
             verb: None,
+            deferred: None,
             size: 2048,
             message_id: format!("<{id}@example.com>"),
             in_reply_to: None,
@@ -1142,8 +1145,12 @@ fn patch_message(state: &mut State, id: &str, body: &Value) -> Response {
     }
     if let Some(properties) = body["singleValueExtendedProperties"].as_array() {
         for property in properties {
-            assert_eq!(property["id"], "Integer 0x1081");
-            message.verb = property["value"].as_str().unwrap().parse().ok();
+            let value = property["value"].as_str().unwrap();
+            match property["id"].as_str().unwrap() {
+                "Integer 0x1081" => message.verb = value.parse().ok(),
+                "SystemTime 0x3FEF" => message.deferred = Some(value.to_owned()),
+                other => panic!("the fake does not know the property {other:?}"),
+            }
         }
     }
     let folder = message.folder.clone();

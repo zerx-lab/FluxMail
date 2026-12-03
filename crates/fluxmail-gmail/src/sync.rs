@@ -10,7 +10,7 @@ use crate::{
     folders::ALL,
     http::{Http, protocol, segment},
     message,
-    write::KEYWORD_LABELS,
+    write::{KEYWORD_LABELS, UNREAD},
 };
 
 const PAGE_MAX: u32 = 500;
@@ -292,6 +292,19 @@ pub(crate) fn search(
     Ok(items)
 }
 
+/// The ids of the unread messages of label `folder` that arrived before
+/// `before` (Unix seconds), listed without fetching any of them.
+pub(crate) fn unread_ids(
+    http: &Http,
+    folder: &str,
+    before: i64,
+) -> Result<Vec<String>, RemoteError> {
+    Listing::new(Some(folder))
+        .label(UNREAD)
+        .query(&format!("before:{before}"))
+        .ids(http)
+}
+
 fn needle(value: Option<&str>) -> Option<String> {
     let value = value?.trim();
     (!value.is_empty()).then(|| value.to_lowercase())
@@ -374,6 +387,25 @@ impl<'a> Listing<'a> {
             self.path.push_str(&segment(query));
         }
         self
+    }
+
+    /// Every id the listing names, page after page; no message is fetched.
+    fn ids(mut self, http: &Http) -> Result<Vec<String>, RemoteError> {
+        self.path.push_str(&format!("&maxResults={PAGE_MAX}"));
+        let mut ids = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let path = match &token {
+                Some(token) => format!("{}&pageToken={}", self.path, segment(token)),
+                None => self.path.clone(),
+            };
+            let page: MessagePage = http.get(&path)?;
+            ids.extend(page.messages.into_iter().map(|entry| entry.id));
+            match page.next_page_token {
+                Some(next) => token = Some(next),
+                None => return Ok(ids),
+            }
+        }
     }
 
     fn collect(
@@ -853,5 +885,32 @@ mod tests {
         .unwrap();
         assert_eq!(items.first().unwrap().id, "unread");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn unread_ids_pages_through_the_label_without_fetching_messages() {
+        let path = "/messages?includeSpamTrash=false&labelIds=INBOX&labelIds=UNREAD&q=before%3A1700000000&maxResults=500";
+        let next = format!("{path}&pageToken=2");
+        let (http, server) = serve(vec![
+            (
+                "GET",
+                path,
+                200,
+                json!({"messages":[{"id":"a"},{"id":"b"}],"nextPageToken":"2"}),
+            ),
+            ("GET", &next, 200, json!({"messages":[{"id":"c"}]})),
+        ]);
+        let ids = unread_ids(&http, "INBOX", 1_700_000_000).unwrap();
+        server.join().unwrap();
+        assert_eq!(ids, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn unread_ids_of_all_mail_names_no_folder_label() {
+        let path = "/messages?includeSpamTrash=false&labelIds=UNREAD&q=before%3A5&maxResults=500";
+        let (http, server) = serve(vec![("GET", path, 200, json!({}))]);
+        let ids = unread_ids(&http, ALL, 5).unwrap();
+        server.join().unwrap();
+        assert!(ids.is_empty());
     }
 }

@@ -10,8 +10,8 @@ use fluxmail_engine as engine;
 use fluxmail_engine::{
     AutocryptPeer, BodyState, DirtyMessage, DsnNotify, DsnRequest, DsnReturn, Engine,
     EngineOptions, Envelope, MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate,
-    MessageText, NewKey, NewMessage, NewOutbox, OpId, OpKind, OutboxPhase, Relocation, SecretSlot,
-    Secrets, SecretsError, Services, Storage, StorageError, StoredMailbox, SystemClock,
+    MessageText, NewKey, NewMessage, NewOutbox, OpId, OpKind, OutboxPhase, Relocation, Schedule,
+    SecretSlot, Secrets, SecretsError, Services, Storage, StorageError, StoredMailbox, SystemClock,
     ThreadLinks,
 };
 use fluxmail_proto::{
@@ -19,7 +19,7 @@ use fluxmail_proto::{
     CryptoScheme, EmailAddress, Endpoint, Event, Failure, FailureKind, IdentityFields, IdentityId,
     ImapSettings, KeyId, KeyOrigin, MailboxId, MailboxRights, MailboxRole, MessageFlags, MessageId,
     MessageScope, NewAccount, OutboxId, OutboxKind, OutboxState, PartId, Proxy, ProxyKind, Query,
-    Response, SearchCriteria, SearchScope, Security, SendUndo, ServerSettings, ThreadId,
+    Response, Scheduled, SearchCriteria, SearchScope, Security, SendUndo, ServerSettings, ThreadId,
 };
 use fluxmail_store_sqlite::{OpenError, SchemaMode, SqliteStorage};
 use rusqlite::Connection;
@@ -4426,6 +4426,7 @@ fn queued(account: AccountId, compose: u64, subject: &str, queued_at: i64) -> Ne
         receipt_for: None,
         queued_at,
         phase: OutboxPhase::Ready,
+        schedule: None,
     }
 }
 
@@ -4703,6 +4704,158 @@ fn outbox_undo_deadlines_and_cancellation_survive_reopening() {
         .map(|entry| (entry.phase, entry.item.undo))
         .collect();
     assert_eq!(actual, expected.map(|(phase, undo)| (phase, Some(undo))));
+}
+
+#[test]
+fn a_scheduled_send_keeps_its_time_through_its_phases_and_a_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let schedule = Schedule {
+        at: 500,
+        server_hold: true,
+    };
+    let shown = |on_server, cancelable| Scheduled {
+        at: 500,
+        on_server,
+        cancelable,
+        cancellation_requested: false,
+    };
+    let (held, pending, plain) = {
+        let mut storage = SqliteStorage::open(&path).unwrap();
+        let account = storage
+            .insert_account(&new_account("Ada", "ada@example.com"))
+            .unwrap();
+        let first = storage
+            .enqueue_outbox(NewOutbox {
+                phase: OutboxPhase::UndoWindow { until: 500 },
+                schedule: Some(schedule),
+                ..queued(account.id, 1, "Later", 10)
+            })
+            .unwrap();
+        // Held at first as an undo window is: on this device, and cancelable.
+        assert_eq!(first.schedule, Some(schedule));
+        assert_eq!(first.item.scheduled, Some(shown(false, true)));
+        assert_eq!(first.item.undo, None);
+
+        let held = first.item.id;
+        storage
+            .set_outbox_progress(held, None, Some(&OutboxPhase::ServerHeld { until: 500 }))
+            .unwrap();
+        let pending = storage
+            .enqueue_outbox(NewOutbox {
+                phase: OutboxPhase::UndoWindow { until: 500 },
+                schedule: Some(schedule),
+                ..queued(account.id, 2, "Later", 11)
+            })
+            .unwrap()
+            .item
+            .id;
+        storage
+            .set_outbox_progress(
+                pending,
+                None,
+                Some(&OutboxPhase::ServerPending {
+                    submission: "remote-1".to_owned(),
+                    until: 500,
+                    cancel: true,
+                }),
+            )
+            .unwrap();
+        let plain = storage
+            .enqueue_outbox(NewOutbox {
+                phase: OutboxPhase::UndoWindow { until: 30 },
+                ..queued(account.id, 3, "Undo", 12)
+            })
+            .unwrap();
+        assert_eq!(plain.schedule, None);
+        assert_eq!(plain.item.scheduled, None);
+        (held, pending, plain.item.id)
+    };
+
+    let storage = SqliteStorage::open(&path).unwrap();
+    let held = storage.outbox_entry(held).unwrap().unwrap();
+    assert_eq!(held.schedule, Some(schedule));
+    assert_eq!(held.phase, OutboxPhase::ServerHeld { until: 500 });
+    assert_eq!(held.item.scheduled, Some(shown(true, false)));
+    assert_eq!(held.item.undo, None);
+    let pending = storage.outbox_entry(pending).unwrap().unwrap();
+    assert_eq!(
+        pending.item.scheduled,
+        Some(Scheduled {
+            cancellation_requested: true,
+            ..shown(true, true)
+        })
+    );
+    let plain = storage.outbox_entry(plain).unwrap().unwrap();
+    assert_eq!(
+        plain.item.undo,
+        Some(SendUndo {
+            until: 30,
+            cancellation_requested: false,
+        })
+    );
+    assert_eq!(plain.item.scheduled, None);
+}
+
+#[test]
+fn marking_a_mailbox_read_changes_only_its_unread_messages_and_marks_none_dirty() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut storage, observer, account, inbox) = with_inbox_on_disk(&dir);
+    let archive = upsert(
+        &mut storage,
+        account.id,
+        &record("Archive", MailboxRole::Archive),
+    )
+    .mailbox
+    .id;
+    let stored = storage
+        .insert_messages(inbox, (1..=3).map(|uid| message(uid, 10)).collect())
+        .unwrap()
+        .added;
+    let elsewhere = storage
+        .insert_messages(archive, vec![message(1, 10)])
+        .unwrap()
+        .added;
+    // One is already read here, and that is still to reach the server.
+    let flagged = MessageFlags {
+        seen: true,
+        flagged: true,
+        ..MessageFlags::default()
+    };
+    storage.set_flags(&[(stored[0].id, flagged)], true).unwrap();
+
+    let changed = storage.mark_mailbox_read(inbox).unwrap();
+
+    let mut expected = [stored[1].id, stored[2].id];
+    expected.sort();
+    let mut got = ids(&changed);
+    got.sort();
+    assert_eq!(got, expected);
+    assert!(changed.iter().all(|summary| summary.flags.seen));
+    // The mark is the server's to learn from a queued operation, not a dirty flag.
+    let dirty = storage.dirty_messages(account.id).unwrap();
+    assert_eq!(
+        dirty.iter().map(|d| d.id).collect::<Vec<_>>(),
+        [stored[0].id]
+    );
+    let refs = storage.newest_refs(inbox, 10).unwrap();
+    assert!(refs.iter().all(|r| r.flags.seen));
+    assert_eq!(
+        refs.iter().find(|r| r.id == stored[0].id).unwrap().flags,
+        flagged
+    );
+    let other = storage.newest_refs(archive, 10).unwrap();
+    assert_eq!(ids_of_refs(&other), [elsewhere[0].id]);
+    assert!(!other[0].flags.seen);
+
+    // Nothing left unread: nothing is answered or written.
+    let before = observer.version();
+    assert!(storage.mark_mailbox_read(inbox).unwrap().is_empty());
+    assert_eq!(observer.version(), before);
+}
+
+fn ids_of_refs(refs: &[engine::MessageRef]) -> Vec<MessageId> {
+    refs.iter().map(|r| r.id).collect()
 }
 
 #[test]

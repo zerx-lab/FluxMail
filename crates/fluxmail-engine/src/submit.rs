@@ -28,6 +28,13 @@ pub struct Envelope {
     /// that keeps identities (JMAP); `None` leaves the server to pick one
     /// by `from`.
     pub identity: Option<String>,
+    /// Have the server hold the message until this time, in Unix seconds,
+    /// and release it then, with no way to take it back. SMTP carries it as
+    /// `HOLDUNTIL` (RFC 4865) and a session refuses the message, never
+    /// sending it at once, when the server does not offer FUTURERELEASE;
+    /// Microsoft Graph carries it as a deferred send. A JMAP submission
+    /// holds with its own cancelable delay and ignores this.
+    pub hold_until: Option<i64>,
 }
 
 impl Envelope {
@@ -40,6 +47,7 @@ impl Envelope {
             dsn: None,
             require_tls: false,
             identity: None,
+            hold_until: None,
         }
     }
 
@@ -63,6 +71,14 @@ impl Envelope {
     #[must_use]
     pub fn with_require_tls(mut self) -> Self {
         self.require_tls = true;
+        self
+    }
+
+    /// The same envelope, held by the server until `at` (Unix seconds). Check
+    /// [`SubmissionFeatures::future_release`] first.
+    #[must_use]
+    pub fn with_hold_until(mut self, at: i64) -> Self {
+        self.hold_until = Some(at);
         self
     }
 }
@@ -144,4 +160,25 @@ pub struct SubmissionFeatures {
     pub chunking: bool,
     /// PIPELINING (RFC 2920): the envelope goes out in one round trip.
     pub pipelining: bool,
+    /// FUTURERELEASE (RFC 4865): how far ahead the server holds a message
+    /// for later release; `None` when it does not offer the extension.
+    pub future_release: Option<FutureRelease>,
+}
+
+/// What a server advertises of FUTURERELEASE (RFC 4865 section 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FutureRelease {
+    /// The longest wait it holds a message for, in seconds.
+    pub max_interval: u32,
+    /// The latest release time it accepts, in Unix seconds.
+    pub max_until: i64,
+}
+
+impl FutureRelease {
+    /// Whether the server holds a message released at `at` (Unix seconds)
+    /// when it is submitted at `now`.
+    #[must_use]
+    pub fn allows(&self, now: i64, at: i64) -> bool {
+        at > now && at.saturating_sub(now) <= i64::from(self.max_interval) && at <= self.max_until
+    }
 }

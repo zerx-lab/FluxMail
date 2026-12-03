@@ -65,6 +65,14 @@ impl StoreSession for JmapSession {
         self.set_flags(changes)
     }
 
+    fn unread_ids(&mut self, folder: &str, before: i64) -> Result<Vec<String>, RemoteError> {
+        self.unread_ids(folder, before)
+    }
+
+    fn mark_read(&mut self, ids: &[String]) -> Result<(), RemoteError> {
+        self.mark_read(ids)
+    }
+
     fn move_items(
         &mut self,
         ids: &[String],

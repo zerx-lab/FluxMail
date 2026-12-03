@@ -77,11 +77,11 @@ pub use storage::{
     AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, JunkModel, JunkTraining,
     MailboxAccess, MailboxRecord, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef,
     MessageText, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxCopy, OutboxEntry,
-    OutboxPhase, QueuedOp, Relocated, Relocation, Storage, StorageError, StoredMailbox,
+    OutboxPhase, QueuedOp, Relocated, Relocation, Schedule, Storage, StorageError, StoredMailbox,
     StoredNetwork, ThreadLinks, TokenCounts,
 };
 pub use store_remote::{
     BackfillPage, Delta, RemoteFolder, RemoteItem, RemoteReceipt, SearchHits, ServerIdentity,
     ServerRule, StoreConnector, StoreFeatures, StoreSession, SubmissionStatus,
 };
-pub use submit::{Envelope, Submission, SubmissionFeatures, Submitter};
+pub use submit::{Envelope, FutureRelease, Submission, SubmissionFeatures, Submitter};

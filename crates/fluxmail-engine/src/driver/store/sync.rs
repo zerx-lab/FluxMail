@@ -113,7 +113,10 @@ impl Round<'_, '_, '_> {
                 }
                 Op::Copy { to, .. } => *to == id,
                 Op::Delete { items } => items.iter().any(|item| item.mailbox == id),
-                Op::Expunge { mailbox, .. } | Op::StoreExpunge { mailbox, .. } => *mailbox == id,
+                Op::Expunge { mailbox, .. }
+                | Op::StoreExpunge { mailbox, .. }
+                | Op::MarkRead { mailbox, .. }
+                | Op::StoreMarkRead { mailbox, .. } => *mailbox == id,
                 _ => false,
             });
             if !optimistic {

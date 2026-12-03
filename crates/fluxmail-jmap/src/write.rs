@@ -35,6 +35,18 @@ impl JmapSession {
         self.update_emails(updates).map(drop)
     }
 
+    /// Marks every email of `ids` read, as few requests as the server's
+    /// limits allow; ones that are gone are skipped.
+    pub(crate) fn mark_read(&mut self, ids: &[String]) -> Result<(), RemoteError> {
+        let mut patch = Map::new();
+        patch.insert("keywords/$seen".to_owned(), Value::Bool(true));
+        let updates = ids
+            .iter()
+            .map(|id| (id.clone(), Value::Object(patch.clone())))
+            .collect();
+        self.update_emails(updates).map(drop)
+    }
+
     /// Takes the messages out of `from` and puts them into `to`. Their ids
     /// stay: a JMAP email is one object in any number of mailboxes.
     pub(crate) fn move_items(

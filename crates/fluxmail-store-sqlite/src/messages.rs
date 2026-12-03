@@ -724,6 +724,40 @@ pub(crate) fn set_flags(
     })
 }
 
+/// Marks every unread message of the mailbox read in one update, leaving the
+/// dirty mark alone, and returns the messages it changed, as stored.
+pub(crate) fn mark_mailbox_read(
+    db: &DatabaseConnection,
+    mailbox: MailboxId,
+) -> Result<Vec<MessageSummary>, StorageError> {
+    use message::Column;
+
+    write(db, |txn| {
+        let ids = message::Entity::find()
+            .select_only()
+            .column(Column::Id)
+            .filter(Column::MailboxId.eq(mailbox.get()))
+            .filter(Column::Seen.eq(false))
+            .order_by_asc(Column::Id)
+            .into_tuple::<i64>()
+            .all(txn)
+            .map_err(backend)?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        message::Entity::update_many()
+            .set(message::ActiveModel {
+                seen: Set(true),
+                ..Default::default()
+            })
+            .filter(Column::MailboxId.eq(mailbox.get()))
+            .filter(Column::Seen.eq(false))
+            .exec(txn)
+            .map_err(backend)?;
+        summaries_in_order(txn, &ids)
+    })
+}
+
 /// Sets each message's keywords and dirty mark, as [`set_flags`] does for
 /// flags.
 pub(crate) fn set_keywords(

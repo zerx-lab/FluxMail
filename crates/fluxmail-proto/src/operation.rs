@@ -22,6 +22,8 @@ pub enum OperationKind {
     /// Appends messages imported from a file to a folder.
     ImportMessages,
     SetSubscribed,
+    /// Marks every message of a folder read.
+    MarkMailboxRead,
 }
 
 /// A change made here that its account's server has not accepted yet. The

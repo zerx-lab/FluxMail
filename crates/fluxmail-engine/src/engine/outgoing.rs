@@ -13,7 +13,8 @@ use super::{Engine, keys};
 use crate::compose::{self, File, Outgoing, Receipt, Reply};
 use crate::shared::Locked;
 use crate::{
-    Error, NewOutbox, OutboxPhase, RemoteError, RemoteErrorKind, SecretSlot, Storage, parse,
+    Error, NewOutbox, OutboxPhase, RemoteError, RemoteErrorKind, Schedule, SecretSlot, Storage,
+    parse,
 };
 
 pub(crate) use deliver::drain;
@@ -32,6 +33,15 @@ enum WayOut {
     Page { url: String, unsigned: bool },
     /// The message names no way out.
     Nothing,
+}
+
+/// How a send waits before it goes out.
+#[derive(Clone, Copy)]
+enum Hold {
+    /// An undo window of this many seconds.
+    Undo(u32),
+    /// A time the person chose.
+    Until(Schedule),
 }
 
 impl Engine {
@@ -115,7 +125,20 @@ impl Engine {
                 "the undo window must be between 1 and 86400 seconds",
             ));
         }
-        self.queue_draft(draft, replaces, OutboxKind::Send, Some(seconds))
+        self.queue_draft(draft, replaces, OutboxKind::Send, Some(Hold::Undo(seconds)))
+    }
+
+    pub(super) fn send_later(
+        &self,
+        draft: Draft,
+        replaces: Option<MessageId>,
+        at: i64,
+        server_hold: bool,
+    ) -> Result<(), Error> {
+        // A time that has passed is a send now.
+        let hold =
+            (at > self.shared.clock.now()).then_some(Hold::Until(Schedule { at, server_hold }));
+        self.queue_draft(draft, replaces, OutboxKind::Send, hold)
     }
 
     pub(super) fn save_draft(
@@ -131,7 +154,7 @@ impl Engine {
         draft: Draft,
         replaces: Option<MessageId>,
         kind: OutboxKind,
-        undo_seconds: Option<u32>,
+        hold: Option<Hold>,
     ) -> Result<(), Error> {
         let sending = kind == OutboxKind::Send;
         let (identity, reply) = {
@@ -234,9 +257,17 @@ impl Engine {
             compose: draft.compose,
             account: draft.account,
             kind,
-            phase: undo_seconds.map_or(OutboxPhase::Ready, |seconds| OutboxPhase::UndoWindow {
-                until: self.shared.clock.now().saturating_add(i64::from(seconds)),
-            }),
+            phase: match hold {
+                None => OutboxPhase::Ready,
+                Some(Hold::Undo(seconds)) => OutboxPhase::UndoWindow {
+                    until: date.saturating_add(i64::from(seconds)),
+                },
+                Some(Hold::Until(schedule)) => OutboxPhase::UndoWindow { until: schedule.at },
+            },
+            schedule: match hold {
+                Some(Hold::Until(schedule)) => Some(schedule),
+                _ => None,
+            },
             raw,
             envelope,
             subject: outgoing.subject,
@@ -272,6 +303,11 @@ impl Engine {
     pub(super) fn cancel_outgoing(&self, id: OutboxId) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let entry = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
+        if matches!(entry.phase, OutboxPhase::ServerHeld { .. }) {
+            return Err(invalid(
+                "the server holds this message and cannot give it back",
+            ));
+        }
         if let OutboxPhase::ServerPending {
             submission, until, ..
         } = entry.phase
@@ -311,7 +347,12 @@ impl Engine {
             return Err(invalid("only a failed outbox entry can be retried"));
         }
         let previous = match entry.phase {
-            OutboxPhase::Submitting => Some(OutboxPhase::Ready),
+            // A scheduled send that may have reached its server goes back to
+            // its hold, not out at once.
+            OutboxPhase::Submitting => Some(match entry.schedule {
+                Some(schedule) => OutboxPhase::UndoWindow { until: schedule.at },
+                None => OutboxPhase::Ready,
+            }),
             OutboxPhase::Appending(_) if entry.item.kind == OutboxKind::Send => {
                 Some(OutboxPhase::Submitted)
             }
@@ -358,6 +399,7 @@ impl Engine {
             forward_of: None,
             receipt_for: Some(message),
             queued_at: date,
+            schedule: None,
         })
     }
 
@@ -476,6 +518,7 @@ impl Engine {
             forward_of: None,
             receipt_for: None,
             queued_at: date,
+            schedule: None,
         })
     }
 

@@ -479,6 +479,7 @@ fn a_server_held_submission_keeps_its_account_until_resolved() {
                 until: 10,
                 cancel: false,
             },
+            schedule: None,
         })
         .unwrap();
 

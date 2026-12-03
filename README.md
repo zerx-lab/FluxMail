@@ -79,6 +79,18 @@ hold it in the local outbox and need FluxMail running to release it. The outbox 
 across restarts. For a server-held message, `CancelOutgoing` queues a request. Wait for
 `OutgoingCanceled` before reporting success. `MessageSent` means the submission became final.
 
+`SendLater` holds a send until a Unix time `at`, in the outbox, and `CancelOutgoing` takes it back
+before then, also after a restart. A JMAP server that allows a delay that long holds it, as for an
+undo window. With `server_hold`, an SMTP server that offers `FUTURERELEASE` (RFC 4865) within its
+advertised interval and latest date, or a Microsoft Graph account (deferred send time), holds it
+instead, so the mail leaves with FluxMail closed. Neither can give the message back: the outbox
+item's `scheduled.cancelable` is `false` once the server has it. Gmail, and any time past or beyond
+a server's limit, is held on this device.
+
+`MarkMailboxRead` marks a whole folder read at once and tells the server as one queued operation,
+so it also covers mail never downloaded here and works offline. Mail that reached the server
+afterwards stays unread.
+
 ## Title bar, theme, languages and window glass
 
 On the desktops the window hides the system's title bar and the app draws its own: each column of the mail window

@@ -9,9 +9,13 @@ use fluxmail_proto::{
 };
 
 use super::Engine;
-use super::place::{Needs, Placed, announce_mailboxes, ensure_rights, place, upsert};
+use super::place::{
+    Needs, Placed, account_settings, announce_mailboxes, ensure_rights, place, upsert,
+};
+use crate::driver::{self, Placement};
+use crate::ops::{self, Op};
 use crate::shared::{Locked, Shared};
-use crate::{Error, Storage};
+use crate::{Error, Storage, Uid};
 
 /// The longest keyword a server takes (IMAP's longest atom in practice).
 const MAX_KEYWORD_CHARS: usize = 255;
@@ -80,6 +84,64 @@ impl Engine {
         // whole command.
         let placed = place(&*storage, messages)?;
         change_flags(&self.shared, &mut storage, placed, change)
+    }
+
+    /// Marks every message of the folder read: all at once here, and on the
+    /// server by one queued operation that also reaches the messages this
+    /// device never downloaded.
+    pub(super) fn mark_mailbox_read(&self, id: MailboxId) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        let stored = storage.mailbox(id)?.ok_or(Error::MailboxNotFound(id))?;
+        let account = stored.mailbox.account;
+        if !stored.mailbox.selectable {
+            return Err(Error::MailboxUnusable(id));
+        }
+        ensure_rights(&*storage, [id], Needs::Write)?;
+        let settings = account_settings(&*storage, account)?;
+        let queued = driver::placement(&settings) != Placement::Local
+            && !ops::is_placeholder(&stored.remote);
+        if queued {
+            let op = if driver::parent_by_id(&settings) {
+                // The messages unread here, which the server may date after
+                // this moment (its clock runs ahead) and still must be read.
+                let known = storage
+                    .refs_in(id, 1..=Uid::MAX)?
+                    .into_iter()
+                    .filter(|message| !message.flags.seen)
+                    .filter_map(|message| message.remote_id)
+                    .collect();
+                Some(Op::StoreMarkRead { mailbox: id, known })
+            } else {
+                // What the server holds now: the newest message stored, or
+                // what the last status said it would number next. Mail that
+                // arrives later stays unread.
+                let newest = storage
+                    .newest_refs(id, 1)?
+                    .first()
+                    .map(|message| message.uid);
+                let announced = stored
+                    .status
+                    .and_then(|status| status.uid_next)
+                    .map(|next| next.saturating_sub(1));
+                newest
+                    .max(announced)
+                    .filter(|&up_to| up_to > 0)
+                    .map(|up_to| Op::MarkRead { mailbox: id, up_to })
+            };
+            if let Some(op) = op {
+                op.enqueue(&mut storage, account, self.shared.clock.now())?;
+            }
+        }
+        let changed = storage.mark_mailbox_read(id)?;
+        if !changed.is_empty() {
+            storage.publish(Event::MessagesUpserted(changed));
+        }
+        storage.set_mailbox_counts(id, stored.mailbox.total, 0)?;
+        announce_mailboxes(&mut storage, account)?;
+        if queued {
+            self.shared.push_flags(account);
+        }
+        Ok(())
     }
 }
 

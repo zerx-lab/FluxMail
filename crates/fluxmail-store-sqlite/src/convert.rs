@@ -85,6 +85,7 @@ pub(crate) fn op_kind_text(kind: OpKind) -> &'static str {
         OpKind::RenameMailbox => "rename_mailbox",
         OpKind::DeleteMailbox => "delete_mailbox",
         OpKind::Subscribe => "subscribe",
+        OpKind::MarkRead => "mark_read",
     }
 }
 
@@ -99,6 +100,7 @@ pub(crate) fn op_kind_from_text(text: &str) -> Result<OpKind, StorageError> {
         "rename_mailbox" => OpKind::RenameMailbox,
         "delete_mailbox" => OpKind::DeleteMailbox,
         "subscribe" => OpKind::Subscribe,
+        "mark_read" => OpKind::MarkRead,
         value => {
             return Err(StorageError::backend(Unrecognized {
                 what: "operation kind",

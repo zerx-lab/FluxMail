@@ -46,6 +46,9 @@ pub struct StoreFeatures {
     pub rules: bool,
     /// [`StoreSession::vacation`] and [`StoreSession::set_vacation`] work.
     pub vacation: bool,
+    /// [`Envelope::hold_until`] works with [`StoreSession::submit`]: the
+    /// server holds the message until then, with no way to take it back.
+    pub deferred_send: bool,
 }
 
 /// A folder as the server lists it.
@@ -248,6 +251,16 @@ pub trait StoreSession: Send {
     /// Deletes messages for good.
     fn destroy(&mut self, ids: &[String]) -> Result<(), RemoteError>;
 
+    /// The ids of the unread messages of `folder` that the server received
+    /// before `before` (Unix seconds), without their content: the cheapest
+    /// listing the server has, paged as its limits ask.
+    fn unread_ids(&mut self, folder: &str, before: i64) -> Result<Vec<String>, RemoteError>;
+
+    /// Marks these messages read, as few requests as the server's limits
+    /// allow. A message that is gone is skipped; any other refusal fails the
+    /// call after the rest has been sent.
+    fn mark_read(&mut self, ids: &[String]) -> Result<(), RemoteError>;
+
     /// Creates a folder under `parent` (`None`: at the top); returns its id.
     fn create_folder(&mut self, parent: Option<&str>, name: &str) -> Result<String, RemoteError>;
 
@@ -289,6 +302,8 @@ pub trait StoreSession: Send {
     /// Sends `raw` to `envelope`; the server keeps the sent copy (JMAP: in
     /// `sent_folder`). When submission uses recipient headers rather than a
     /// separate envelope (Gmail), restore the blind recipients from `envelope`.
+    /// An envelope with [`Envelope::hold_until`] is only passed when
+    /// [`StoreFeatures::deferred_send`] is set.
     fn submit(
         &mut self,
         raw: &[u8],

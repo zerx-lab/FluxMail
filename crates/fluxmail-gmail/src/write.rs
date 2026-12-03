@@ -24,7 +24,7 @@ pub(crate) const KEYWORD_LABELS: &[&str] = &[
     "CATEGORY_FORUMS",
 ];
 
-const UNREAD: &str = "UNREAD";
+pub(crate) const UNREAD: &str = "UNREAD";
 const STARRED: &str = "STARRED";
 const DRAFT: &str = "DRAFT";
 const SENT: &str = "SENT";
@@ -117,6 +117,16 @@ pub(crate) fn set_flags(
             change(&mut groups, id, add, remove);
         }
     }
+    modify(http, groups)
+}
+
+/// Marks the messages read in as few `batchModify` calls as Gmail takes.
+pub(crate) fn mark_read(http: &Http, ids: &[String]) -> Result<(), RemoteError> {
+    let mut groups = Modifications::new();
+    groups.insert(
+        (Vec::new(), vec![UNREAD]),
+        ids.iter().map(String::as_str).collect(),
+    );
     modify(http, groups)
 }
 
@@ -640,6 +650,33 @@ mod tests {
         let pairs = move_items(&http, &["m1".into()], "INBOX", ALL).unwrap();
         server.join().unwrap();
         assert_eq!(pairs, [("m1".to_owned(), "m1".to_owned())]);
+    }
+
+    #[test]
+    fn marking_read_removes_only_unread_in_batches_of_a_thousand() {
+        let ids: Vec<String> = (0..1001).map(|n| format!("m{n}")).collect();
+        let (http, server) = serve_checked(vec![
+            (
+                "POST",
+                "/messages/batchModify",
+                Some(
+                    json!({"ids": ids.get(..1000), "addLabelIds": [], "removeLabelIds": ["UNREAD"]}),
+                ),
+                204,
+                json!({}),
+            ),
+            (
+                "POST",
+                "/messages/batchModify",
+                Some(
+                    json!({"ids": ids.get(1000..), "addLabelIds": [], "removeLabelIds": ["UNREAD"]}),
+                ),
+                204,
+                json!({}),
+            ),
+        ]);
+        mark_read(&http, &ids).unwrap();
+        server.join().unwrap();
     }
 
     #[test]

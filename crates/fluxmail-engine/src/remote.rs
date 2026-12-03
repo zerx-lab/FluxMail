@@ -177,6 +177,12 @@ pub trait MailSession: Send {
     /// ignore it).
     fn store_flags(&mut self, updates: &[FlagUpdate]) -> Result<Vec<Uid>, RemoteError>;
 
+    /// Marks every message of the selected mailbox whose uid lies in `uids`
+    /// read, in one command. It only adds the flag, so no `UNCHANGEDSINCE`
+    /// condition (CONDSTORE) guards it: a message another client changed
+    /// meanwhile cannot be overwritten.
+    fn mark_seen(&mut self, uids: RangeInclusive<Uid>) -> Result<(), RemoteError>;
+
     /// Moves messages of the selected mailbox to mailbox `to` (a server
     /// name). Uses MOVE when offered, or COPY followed by UID EXPUNGE.
     /// When neither can target these messages exactly, refuses before

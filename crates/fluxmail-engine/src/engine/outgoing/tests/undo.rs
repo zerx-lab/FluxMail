@@ -1,7 +1,7 @@
 use std::sync::mpsc::{self, Receiver as GateReceiver, Sender};
 use std::time::Duration;
 
-use fluxmail_proto::{MessageFlags, Quota, SearchCriteria};
+use fluxmail_proto::{MessageFlags, Quota, Scheduled, SearchCriteria};
 
 use super::*;
 use crate::{
@@ -13,6 +13,7 @@ const SUBMISSION: &str = "submission-1";
 const START: i64 = 100;
 const WINDOW: u32 = 20;
 const UNTIL: i64 = 120;
+const AT: i64 = START + 3600;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Call {
@@ -222,6 +223,14 @@ impl StoreSession for Jmap {
     }
 
     fn destroy(&mut self, _: &[String]) -> Result<(), RemoteError> {
+        unexpected()
+    }
+
+    fn unread_ids(&mut self, _: &str, _: i64) -> Result<Vec<String>, RemoteError> {
+        unexpected()
+    }
+
+    fn mark_read(&mut self, _: &[String]) -> Result<(), RemoteError> {
         unexpected()
     }
 
@@ -577,4 +586,238 @@ fn a_locally_held_undo_send_can_be_canceled_after_a_restart() {
     sync(&engine, &events, account);
     assert!(smtp.0.lock().unwrap().sends.is_empty());
     assert!(fixture.server.uids_of("Sent").is_empty());
+}
+
+fn queue_later(engine: &Engine, account: AccountId, at: i64, server_hold: bool) -> OutboxId {
+    engine
+        .execute(Command::SendLater {
+            draft: draft(account),
+            replaces: None,
+            at,
+            server_hold,
+        })
+        .unwrap();
+    outbox(engine).first().unwrap().id
+}
+
+fn scheduled(engine: &Engine) -> Option<Scheduled> {
+    let items = outbox(engine);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].undo, None);
+    items[0].scheduled
+}
+
+fn smtp_hold(smtp: &Smtp, max_interval: u32) {
+    smtp.0.lock().unwrap().future_release = Some(crate::FutureRelease {
+        max_interval,
+        max_until: i64::MAX,
+    });
+}
+
+#[test]
+fn a_scheduled_send_waits_on_this_device_and_goes_out_at_its_time() {
+    let (fixture, account, smtp) = setup();
+    fixture.clock.set(START);
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let id = queue_later(&engine, account, AT, false);
+    assert_eq!(
+        scheduled(&engine),
+        Some(Scheduled {
+            at: AT,
+            on_server: false,
+            cancelable: true,
+            cancellation_requested: false,
+        })
+    );
+    sync(&engine, &events, account);
+    assert_eq!(phase(&fixture, id), OutboxPhase::LocalHold { until: AT });
+    fixture.clock.set(AT - 1);
+    sync(&engine, &events, account);
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+    assert_eq!(scheduled(&engine).map(|s| s.at), Some(AT));
+
+    fixture.clock.set(AT);
+    sync(&engine, &events, account);
+    sync(&engine, &events, account);
+    let state = smtp.0.lock().unwrap();
+    assert_eq!(state.sends.len(), 1);
+    assert_eq!(state.sends[0].0.hold_until, None);
+    drop(state);
+    assert!(outbox(&engine).is_empty());
+    assert_eq!(fixture.server.uids_of("Sent"), [1]);
+}
+
+#[test]
+fn a_scheduled_send_survives_a_restart_and_is_canceled_before_its_time() {
+    let (fixture, account, smtp) = setup();
+    fixture.clock.set(START);
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let id = queue_later(&engine, account, AT, false);
+    sync(&engine, &events, account);
+    assert_eq!(phase(&fixture, id), OutboxPhase::LocalHold { until: AT });
+    drop(engine);
+
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    fixture.clock.set(AT - 1);
+    sync(&engine, &events, account);
+    assert_eq!(phase(&fixture, id), OutboxPhase::LocalHold { until: AT });
+    assert_eq!(scheduled(&engine).map(|s| s.at), Some(AT));
+    request_cancel(&engine, id);
+    confirmed_cancel(&events, id, account);
+    assert!(outbox(&engine).is_empty());
+
+    fixture.clock.set(AT);
+    sync(&engine, &events, account);
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+    assert!(fixture.server.uids_of("Sent").is_empty());
+}
+
+#[test]
+fn a_scheduled_send_that_survives_a_restart_is_sent_at_its_time() {
+    let (fixture, account, smtp) = setup();
+    fixture.clock.set(START);
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let id = queue_later(&engine, account, AT, false);
+    sync(&engine, &events, account);
+    drop(engine);
+
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    fixture.clock.set(AT);
+    sync(&engine, &events, account);
+    sync(&engine, &events, account);
+    assert_eq!(smtp.0.lock().unwrap().sends.len(), 1);
+    assert!(outbox(&engine).is_empty());
+    assert_eq!(fixture.server.uids_of("Sent"), [1]);
+    assert!(fixture.storage.outbox_entry(id).unwrap().is_none());
+}
+
+#[test]
+fn a_scheduled_time_that_has_passed_sends_at_once() {
+    let (fixture, account, smtp) = setup();
+    fixture.clock.set(START);
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let id = queue_later(&engine, account, START, true);
+    until(
+        &events,
+        |event| matches!(event, Event::MessageSent { id: sent, .. } if *sent == id),
+    );
+    let state = smtp.0.lock().unwrap();
+    assert_eq!(state.sends.len(), 1);
+    assert_eq!(state.sends[0].0.hold_until, None);
+}
+
+#[test]
+fn an_smtp_server_with_future_release_holds_the_message_and_it_cannot_be_canceled() {
+    let (fixture, account, smtp) = setup();
+    smtp_hold(&smtp, 86_400);
+    fixture.clock.set(START);
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let id = queue_later(&engine, account, AT, true);
+    sync(&engine, &events, account);
+
+    assert_eq!(phase(&fixture, id), OutboxPhase::ServerHeld { until: AT });
+    {
+        let state = smtp.0.lock().unwrap();
+        assert_eq!(state.sends.len(), 1);
+        assert_eq!(state.sends[0].0.hold_until, Some(AT));
+    }
+    assert_eq!(
+        scheduled(&engine),
+        Some(Scheduled {
+            at: AT,
+            on_server: true,
+            cancelable: false,
+            cancellation_requested: false,
+        })
+    );
+    let error = engine.execute(Command::CancelOutgoing { id }).unwrap_err();
+    assert!(matches!(error, crate::Error::OutgoingInvalid(_)));
+    // The server holds it with no way to take it back: nothing is sent again.
+    fixture.clock.set(AT - 1);
+    sync(&engine, &events, account);
+    assert_eq!(smtp.0.lock().unwrap().sends.len(), 1);
+
+    fixture.clock.set(AT);
+    sync(&engine, &events, account);
+    sync(&engine, &events, account);
+    assert_eq!(smtp.0.lock().unwrap().sends.len(), 1);
+    assert!(outbox(&engine).is_empty());
+    assert_eq!(fixture.server.uids_of("Sent"), [1]);
+}
+
+#[test]
+fn a_time_beyond_what_the_smtp_server_holds_is_held_on_this_device() {
+    for limit in [None, Some(3600)] {
+        let (fixture, account, smtp) = setup();
+        if let Some(limit) = limit {
+            smtp_hold(&smtp, limit);
+        }
+        fixture.clock.set(START);
+        let (engine, events) = start(&fixture, &smtp, Http::default());
+        let id = queue_later(&engine, account, START + 7200, true);
+        sync(&engine, &events, account);
+        assert_eq!(
+            phase(&fixture, id),
+            OutboxPhase::LocalHold {
+                until: START + 7200
+            },
+            "limit {limit:?}"
+        );
+        assert!(smtp.0.lock().unwrap().sends.is_empty());
+        assert_eq!(scheduled(&engine).map(|s| s.on_server), Some(false));
+
+        fixture.clock.set(START + 7200);
+        sync(&engine, &events, account);
+        sync(&engine, &events, account);
+        let state = smtp.0.lock().unwrap();
+        assert_eq!(state.sends.len(), 1, "limit {limit:?}");
+        assert_eq!(state.sends[0].0.hold_until, None);
+    }
+}
+
+#[test]
+fn a_scheduled_send_within_the_jmap_delay_limit_is_held_by_the_server_and_can_be_canceled() {
+    let (fixture, account) = jmap_fixture();
+    let jmap = Jmap::new(WINDOW);
+    let (engine, events) = start_jmap(&fixture, &jmap);
+    idle(&events);
+    let id = queue_later(&engine, account, UNTIL, false);
+    idle(&events);
+    assert_eq!(phase(&fixture, id), pending(false));
+    assert_eq!(
+        scheduled(&engine),
+        Some(Scheduled {
+            at: UNTIL,
+            on_server: true,
+            cancelable: true,
+            cancellation_requested: false,
+        })
+    );
+
+    request_cancel(&engine, id);
+    confirmed_cancel(&events, id, account);
+    assert!(outbox(&engine).is_empty());
+    jmap.assert_calls(&[
+        Call::Capability,
+        Call::Delayed(WINDOW),
+        Call::Status,
+        Call::Cancel,
+    ]);
+}
+
+#[test]
+fn a_scheduled_send_beyond_the_jmap_delay_limit_is_held_on_this_device() {
+    let (fixture, account) = jmap_fixture();
+    let jmap = Jmap::new(WINDOW - 1);
+    let (engine, events) = start_jmap(&fixture, &jmap);
+    idle(&events);
+    let id = queue_later(&engine, account, UNTIL, false);
+    idle(&events);
+    assert_eq!(phase(&fixture, id), OutboxPhase::LocalHold { until: UNTIL });
+    assert_eq!(scheduled(&engine).map(|s| s.on_server), Some(false));
+
+    fixture.clock.set(UNTIL);
+    sync(&engine, &events, account);
+    jmap.assert_calls(&[Call::Capability, Call::Immediate]);
+    assert!(outbox(&engine).is_empty());
 }

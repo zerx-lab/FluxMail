@@ -34,8 +34,10 @@
 //! sender, recipients and `DATA` in one round trip), CHUNKING (`BDAT`, the
 //! message as it is, in chunks with no dot-stuffing), SIZE (a message over
 //! the limit is refused before it is sent), 8BITMIME, SMTPUTF8, DSN
-//! (RFC 3461: `RET`, `ENVID`, `NOTIFY` and `ORCPT`) and REQUIRETLS
-//! (RFC 8689, only on an encrypted connection). Without CHUNKING the
+//! (RFC 3461: `RET`, `ENVID`, `NOTIFY` and `ORCPT`), REQUIRETLS
+//! (RFC 8689, only on an encrypted connection) and FUTURERELEASE (RFC 4865:
+//! `HOLDUNTIL`, only within the interval and date the server advertises, with
+//! no way to take the message back). Without CHUNKING the
 //! message is dot-stuffed as it is written, never copied. Line ends are
 //! made CRLF first; text that is already CRLF is not copied.
 //!
@@ -73,6 +75,7 @@ mod error;
 mod plan;
 mod reply;
 mod session;
+mod stamp;
 mod submitter;
 mod transport;
 mod wire;

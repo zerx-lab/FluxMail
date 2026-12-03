@@ -236,9 +236,27 @@ impl Round<'_, '_, '_> {
                     self.driver.session.set_subscribed(&remote, *subscribed)?;
                 }
             }
-            Op::Expunge { .. } => {
+            Op::StoreMarkRead { mailbox, known } => {
+                let Some(remote) = self.target(*mailbox)? else {
+                    return Ok(ControlFlow::Continue(()));
+                };
+                // A retry lists again: what an earlier try marked is no
+                // longer unread, and marking a message twice changes nothing.
+                let mut ids: BTreeSet<String> = self
+                    .driver
+                    .session
+                    .unread_ids(&remote, entry.queued_at)?
+                    .into_iter()
+                    .collect();
+                ids.extend(known.iter().cloned());
+                if !ids.is_empty() {
+                    let ids: Vec<String> = ids.into_iter().collect();
+                    self.driver.session.mark_read(&ids)?;
+                }
+            }
+            Op::Expunge { .. } | Op::MarkRead { .. } => {
                 return Err(protocol(
-                    "a UID-based expunge cannot run on an object store",
+                    "a UID-based operation cannot run on an object store",
                 ));
             }
             Op::Move { .. } | Op::Copy { .. } | Op::Delete { .. } | Op::Append { .. } => {}
@@ -586,7 +604,10 @@ impl Round<'_, '_, '_> {
                     self.restore_deleted(item)?;
                 }
             }
-            Op::StoreExpunge { mailbox, .. } | Op::Expunge { mailbox, .. } => {
+            Op::StoreExpunge { mailbox, .. }
+            | Op::Expunge { mailbox, .. }
+            | Op::StoreMarkRead { mailbox, .. }
+            | Op::MarkRead { mailbox, .. } => {
                 self.ctx.lock()?.set_mailbox_sync_state(*mailbox, None)?;
                 self.repair.insert(*mailbox);
                 self.relist = true;

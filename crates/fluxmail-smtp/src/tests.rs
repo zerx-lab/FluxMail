@@ -362,6 +362,7 @@ fn features_report_what_the_server_offered() {
             chunking: true,
             require_tls: true,
             pipelining: true,
+            future_release: None,
         }
     );
     session.quit();
@@ -1442,6 +1443,71 @@ mod require_tls {
             .unwrap_err();
         assert_eq!(error.kind, RemoteErrorKind::Unsupported);
         assert!(error.message.contains("not encrypted"), "{error}");
+        session.quit();
+        assert_eq!(server.finish().commands.len(), 3);
+    }
+}
+
+mod future_release {
+    use fluxmail_engine::FutureRelease;
+
+    use super::*;
+
+    const OFFER: &str = "FUTURERELEASE 604800 2030-01-02T03:04:05Z";
+    /// 2030-01-01T00:30:00Z.
+    const AT: i64 = 1_893_457_800;
+
+    #[test]
+    fn holduntil_goes_on_mail_and_the_advertised_limits_are_reported() {
+        let mut steps = sign_in(&[OFFER]);
+        steps.push(expect(
+            &format!("{} HOLDUNTIL=2030-01-01T00:30:00Z", mail()),
+            OK,
+        ));
+        steps.push(expect(&rcpt(BOB), OK));
+        steps.push(expect("DATA", GO_AHEAD));
+        steps.push(data(QUEUED));
+        let (server, mut session) = session(steps);
+        assert_eq!(
+            session.features().future_release,
+            Some(FutureRelease {
+                max_interval: 604_800,
+                max_until: 1_893_553_445,
+            })
+        );
+        session
+            .send(&envelope(&[BOB]).with_hold_until(AT), MESSAGE)
+            .unwrap();
+        drop(session);
+        server.finish();
+    }
+
+    #[test]
+    fn a_server_that_does_not_offer_it_never_gets_the_message() {
+        let mut steps = sign_in(&[]);
+        steps.push(quit());
+        let (server, mut session) = session(steps);
+        assert_eq!(session.features().future_release, None);
+        let error = session
+            .send(&envelope(&[BOB]).with_hold_until(AT), MESSAGE)
+            .unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+        assert!(error.message.contains("FUTURERELEASE"), "{error}");
+        session.quit();
+        // Only the sign-in and the goodbye: nothing about the message.
+        assert_eq!(server.finish().commands.len(), 3);
+    }
+
+    #[test]
+    fn a_time_past_the_latest_the_server_holds_is_refused_before_any_command() {
+        let mut steps = sign_in(&[OFFER]);
+        steps.push(quit());
+        let (server, mut session) = session(steps);
+        let error = session
+            .send(&envelope(&[BOB]).with_hold_until(1_893_553_446), MESSAGE)
+            .unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+        assert!(error.message.contains("2030-01-02T03:04:05Z"), "{error}");
         session.quit();
         assert_eq!(server.finish().commands.len(), 3);
     }

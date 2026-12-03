@@ -39,8 +39,10 @@ impl GraphSession {
 impl StoreSession for GraphSession {
     fn features(&self) -> StoreFeatures {
         // No push (change notifications need a public endpoint), no
-        // subscriptions, no quota resource, and no stated size limit.
+        // subscriptions, no quota resource, and no stated size limit. A draft
+        // carries a deferred send time, which Graph honors.
         StoreFeatures {
+            deferred_send: true,
             rules: true,
             vacation: true,
             ..StoreFeatures::default()
@@ -85,6 +87,14 @@ impl StoreSession for GraphSession {
         changes: &[(String, MessageFlags, Vec<String>)],
     ) -> Result<(), RemoteError> {
         GraphSession::set_flags(self, changes)
+    }
+
+    fn unread_ids(&mut self, folder: &str, before: i64) -> Result<Vec<String>, RemoteError> {
+        GraphSession::unread_ids(self, folder, before)
+    }
+
+    fn mark_read(&mut self, ids: &[String]) -> Result<(), RemoteError> {
+        GraphSession::mark_read(self, ids)
     }
 
     /// Graph moves a message out of whichever folder holds it, so `from`

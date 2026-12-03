@@ -274,6 +274,11 @@ pub(crate) enum Call {
         add: Vec<String>,
         remove: Vec<String>,
     },
+    /// One `mark_seen` call: the uids it names.
+    MarkSeen {
+        remote: String,
+        uids: RangeInclusive<Uid>,
+    },
     Move {
         from: String,
         to: String,
@@ -1862,6 +1867,36 @@ impl MailSession for FakeSession {
             .collect();
         self.server.update(|data| data.calls.extend(keywords));
         Ok(refused)
+    }
+
+    fn mark_seen(&mut self, uids: RangeInclusive<Uid>) -> Result<(), RemoteError> {
+        let call = Call::MarkSeen {
+            remote: self.selected_name()?.to_owned(),
+            uids: uids.clone(),
+        };
+        self.on_selected(call, |mailbox, _| {
+            let mut moved = false;
+            for message in mailbox
+                .messages
+                .iter_mut()
+                .filter(|message| uids.contains(&message.uid))
+            {
+                let update = FlagUpdate {
+                    uid: message.uid,
+                    seen: Some(true),
+                    ..FlagUpdate::default()
+                };
+                if apply(message, &update) {
+                    mailbox.mod_seq += 1;
+                    message.mod_seq = mailbox.mod_seq;
+                    moved = true;
+                }
+            }
+            if moved {
+                mailbox.activity += 1;
+            }
+            Ok(())
+        })
     }
 
     fn move_messages(&mut self, uids: &[Uid], to: &str) -> Result<Vec<(Uid, Uid)>, RemoteError> {

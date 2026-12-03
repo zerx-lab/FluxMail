@@ -367,6 +367,53 @@ impl JmapSession {
         Ok(listing.items)
     }
 
+    /// The ids of the unread emails of mailbox `folder` that arrived before
+    /// `before` (Unix seconds), without fetching them: a query alone, paged
+    /// as far as the server's query limit asks.
+    pub(crate) fn unread_ids(
+        &mut self,
+        folder: &str,
+        before: i64,
+    ) -> Result<Vec<String>, RemoteError> {
+        let account = self.account();
+        let filter = json!({
+            "operator": "AND",
+            "conditions": [
+                { "inMailbox": folder },
+                { "notKeyword": "$seen" },
+                { "before": format_utc(before) },
+            ],
+        });
+        let asked = u64::try_from(UNREAD_PAGE).unwrap_or(u64::MAX);
+        let mut ids: Vec<String> = Vec::new();
+        loop {
+            let mut batch = Batch::new();
+            let call = batch.call(
+                "Email/query",
+                &account,
+                json!({
+                    "filter": filter,
+                    "sort": sort(),
+                    "position": ids.len(),
+                    "limit": UNREAD_PAGE,
+                    "calculateTotal": false,
+                }),
+            );
+            let reply = self.run(&batch)?;
+            let page: QueryResult = reply.require(&call)?;
+            let returned = page.ids.len();
+            ids.extend(page.ids);
+            // A page as long as asked, or as long as the server's cap, may
+            // be followed by more.
+            let capped = page
+                .limit
+                .is_some_and(|cap| cap < asked && usize::try_from(cap) == Ok(returned));
+            if returned == 0 || !(capped || returned >= UNREAD_PAGE) {
+                return Ok(ids);
+            }
+        }
+    }
+
     /// The raw message `id`; `None` when it is gone.
     pub(crate) fn fetch_raw(&mut self, id: &str) -> Result<Option<Vec<u8>>, RemoteError> {
         let cached = self.cached_blob(id);
@@ -486,6 +533,9 @@ fn query_args(filter: &Value, anchor: Option<&str>, limit: usize) -> Value {
     }
     args
 }
+
+/// How many ids one unread listing asks for.
+const UNREAD_PAGE: usize = 500;
 
 /// `docs` in the order of `ids`, without ids that have no email.
 fn in_order(docs: Vec<EmailDoc>, ids: &[String]) -> Vec<EmailDoc> {

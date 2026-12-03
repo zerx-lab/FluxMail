@@ -771,6 +771,14 @@ impl StoreSession for Store {
         unexpected()
     }
 
+    fn unread_ids(&mut self, _: &str, _: i64) -> Result<Vec<String>, RemoteError> {
+        unexpected()
+    }
+
+    fn mark_read(&mut self, _: &[String]) -> Result<(), RemoteError> {
+        unexpected()
+    }
+
     fn create_folder(&mut self, _: Option<&str>, _: &str) -> Result<String, RemoteError> {
         unexpected()
     }

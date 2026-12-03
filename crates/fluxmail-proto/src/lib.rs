@@ -64,7 +64,7 @@ pub use bytes::Bytes;
 pub use compose::{
     AttachmentContent, ComposeId, Draft, DsnNotify, DsnRequest, DsnReturn, Identity,
     IdentityFields, IdentityId, NewAttachment, OutboxId, OutboxItem, OutboxKind, OutboxState,
-    Protection, SendUndo,
+    Protection, Scheduled, SendUndo,
 };
 pub use failure::{Failure, FailureKind};
 pub use junk::JunkFilter;

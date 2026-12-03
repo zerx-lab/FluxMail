@@ -121,7 +121,10 @@ impl Round<'_> {
             Op::Append { mailbox, items } => self.replay_append(entry, *mailbox, items),
             Op::Delete { items } => self.replay_delete(items),
             Op::Expunge { mailbox, up_to } => self.replay_expunge(*mailbox, *up_to),
-            Op::StoreExpunge { .. } => Err(refused("an object store operation cannot run on IMAP")),
+            Op::MarkRead { mailbox, up_to } => self.replay_mark_read(*mailbox, *up_to),
+            Op::StoreExpunge { .. } | Op::StoreMarkRead { .. } => {
+                Err(refused("an object store operation cannot run on IMAP"))
+            }
             Op::CreateMailbox {
                 mailbox,
                 parent,
@@ -245,6 +248,20 @@ impl Round<'_> {
             return Ok(());
         }
         Ok(self.session.expunge(&uids)?)
+    }
+
+    fn replay_mark_read(&mut self, mailbox: MailboxId, up_to: Uid) -> Result<(), Error> {
+        let Some(stored) = self.ctx.lock()?.mailbox(mailbox)? else {
+            return Ok(());
+        };
+        if ops::is_placeholder(&stored.remote) {
+            return Ok(());
+        }
+        let uid_validity = self.session.enter(&stored.remote)?;
+        if stored.uid_validity != Some(uid_validity) {
+            return Ok(());
+        }
+        Ok(self.session.mark_seen(1..=up_to)?)
     }
 
     fn replay_create(
@@ -450,8 +467,10 @@ impl Round<'_> {
             Op::Copy { items, to } => self.undo_copies(items, *to),
             Op::Append { mailbox, items } => self.forget_imports(items, *mailbox),
             Op::Delete { items } => self.refetch(items),
-            Op::Expunge { mailbox, .. } => self.forget_mailbox(*mailbox),
-            Op::StoreExpunge { .. } => Ok(()),
+            Op::Expunge { mailbox, .. } | Op::MarkRead { mailbox, .. } => {
+                self.forget_mailbox(*mailbox)
+            }
+            Op::StoreExpunge { .. } | Op::StoreMarkRead { .. } => Ok(()),
             Op::CreateMailbox { mailbox, .. } => {
                 for (index, (entry, dependent)) in later.iter().enumerate() {
                     if !dependent.needs(*mailbox) || !taken_back.insert(entry.id) {

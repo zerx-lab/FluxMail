@@ -8,6 +8,7 @@ use fluxmail_engine::{DsnNotify, DsnRequest, DsnReturn, Envelope, RemoteError};
 use crate::body::Body;
 use crate::capabilities::Capabilities;
 use crate::error::{invalid, protocol, unsupported};
+use crate::stamp;
 
 /// `MAIL FROM` and `RCPT TO` of one message.
 pub(crate) struct Plan<'a> {
@@ -56,6 +57,23 @@ impl<'a> Plan<'a> {
                 "delivery status notifications were asked for and the server does not offer DSN",
             ));
         }
+        if let Some(at) = envelope.hold_until {
+            match server.future_release {
+                None => {
+                    return Err(unsupported(
+                        "the message is to be held until a later time (HOLDUNTIL) and the server does not offer FUTURERELEASE",
+                    ));
+                }
+                Some(limit) if at > limit.max_until => {
+                    return Err(unsupported(format!(
+                        "the message is to be held until {} and the server holds messages until {} at the latest",
+                        stamp::format(at),
+                        stamp::format(limit.max_until)
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
         if envelope.require_tls {
             // A server offers REQUIRETLS over TLS only (RFC 8689 section 4.1),
             // so on a plain connection the message would go unprotected.
@@ -91,6 +109,9 @@ impl<'a> Plan<'a> {
         }
         if envelope.require_tls {
             mail.push_str(" REQUIRETLS");
+        }
+        if let Some(at) = envelope.hold_until {
+            mail.push_str(&format!(" HOLDUNTIL={}", stamp::format(at)));
         }
         let dsn = envelope.dsn.as_ref();
         if let Some(dsn) = dsn {
@@ -409,6 +430,39 @@ mod tests {
         let ordinary = envelope("a@x.org", &["b@y.org"]);
         assert_eq!(
             plan_lines(&ordinary, b"x\r\n", &["REQUIRETLS"])[0],
+            "MAIL FROM:<a@x.org>\r\n"
+        );
+    }
+
+    #[test]
+    fn holduntil_is_a_mail_parameter_within_what_the_server_advertises() {
+        let offer = "FUTURERELEASE 604800 2030-01-02T03:04:05Z";
+        let hold = envelope("a@x.org", &["b@y.org"]).with_hold_until(1_893_457_800);
+        assert_eq!(
+            plan_lines(&hold, b"x\r\n", &[offer]),
+            [
+                "MAIL FROM:<a@x.org> HOLDUNTIL=2030-01-01T00:30:00Z\r\n",
+                "RCPT TO:<b@y.org>\r\n"
+            ]
+        );
+        // The last moment the server holds a message is still held.
+        let last = envelope("a@x.org", &["b@y.org"]).with_hold_until(1_893_553_445);
+        assert!(
+            plan_lines(&last, b"x\r\n", &[offer])[0]
+                .ends_with("HOLDUNTIL=2030-01-02T03:04:05Z\r\n")
+        );
+        let late = envelope("a@x.org", &["b@y.org"]).with_hold_until(1_893_553_446);
+        let beyond = refused(&late, b"x\r\n", &[offer], true);
+        assert_eq!(beyond.kind, RemoteErrorKind::Unsupported);
+        assert!(beyond.message.contains("2030-01-02T03:04:05Z"), "{beyond}");
+        // A server without the extension never gets the message at once.
+        let missing = refused(&hold, b"x\r\n", &["8BITMIME"], true);
+        assert_eq!(missing.kind, RemoteErrorKind::Unsupported);
+        assert!(missing.message.contains("FUTURERELEASE"), "{missing}");
+        // Without a hold nothing changes.
+        let ordinary = envelope("a@x.org", &["b@y.org"]);
+        assert_eq!(
+            plan_lines(&ordinary, b"x\r\n", &[offer])[0],
             "MAIL FROM:<a@x.org>\r\n"
         );
     }

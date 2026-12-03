@@ -28,6 +28,7 @@ struct SmtpState {
     send_errors: VecDeque<RemoteErrorKind>,
     sends: Vec<(Envelope, Vec<u8>)>,
     max_size: Option<u64>,
+    future_release: Option<crate::FutureRelease>,
 }
 
 impl Submitter for Smtp {
@@ -45,8 +46,10 @@ impl Submitter for Smtp {
 
 impl Submission for Smtp {
     fn features(&self) -> SubmissionFeatures {
+        let state = self.0.lock().unwrap();
         SubmissionFeatures {
-            max_size: self.0.lock().unwrap().max_size,
+            max_size: state.max_size,
+            future_release: state.future_release,
             ..SubmissionFeatures::default()
         }
     }
@@ -328,6 +331,7 @@ fn restart_resumes_an_accepted_copy_and_quarantines_an_interrupted_submission() 
         forward_of: None,
         receipt_for: None,
         queued_at: 0,
+        schedule: None,
     };
     let accepted = storage.enqueue_outbox(queued("accepted")).unwrap().item.id;
     let uncertain = storage.enqueue_outbox(queued("uncertain")).unwrap().item.id;
@@ -663,6 +667,7 @@ fn object_stores_submit_once_and_keep_their_own_sent_copy() {
                 forward_of: None,
                 receipt_for: None,
                 queued_at: 0,
+                schedule: None,
             })
             .unwrap();
         let login = gmail.then_some(Action::Connect {
@@ -744,6 +749,7 @@ fn gmail_draft_is_cached_under_its_message_id_with_blind_recipients() {
             receipt_for: None,
             queued_at: 0,
             phase: crate::OutboxPhase::Ready,
+            schedule: None,
         })
         .unwrap();
     let flags = fluxmail_proto::MessageFlags {
@@ -845,6 +851,7 @@ fn replacing_store_draft(native: bool) {
             receipt_for: None,
             queued_at: 0,
             phase: crate::OutboxPhase::Ready,
+            schedule: None,
         })
         .unwrap();
     let script = Script::new([
@@ -944,6 +951,7 @@ fn pop_saves_drafts_and_sent_messages_without_an_incoming_session() {
                 receipt_for: None,
                 queued_at: 0,
                 phase: crate::OutboxPhase::Ready,
+                schedule: None,
             })
             .unwrap();
     }
@@ -1049,6 +1057,7 @@ fn a_message_over_the_upload_limit_is_refused_before_a_store_submission_or_appen
                 forward_of: None,
                 receipt_for: None,
                 queued_at: 0,
+                schedule: None,
             })
             .unwrap();
     }
@@ -1559,6 +1568,7 @@ fn deliver_receipt(script: &Script, remote: Option<&str>) -> usize {
             forward_of: None,
             receipt_for: Some(message),
             queued_at: 0,
+            schedule: None,
         })
         .unwrap();
     let mut services = fixture.services();

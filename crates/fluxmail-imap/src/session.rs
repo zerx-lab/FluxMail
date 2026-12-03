@@ -954,6 +954,19 @@ impl MailSession for ImapSession {
         Ok(refused)
     }
 
+    fn mark_seen(&mut self, uids: RangeInclusive<Uid>) -> Result<(), RemoteError> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        let set = format!("{}:{}", uids.start(), uids.end());
+        self.exec(
+            &Command::new("UID STORE")
+                .arg(&set)
+                .arg("+FLAGS.SILENT (\\Seen)"),
+        )
+        .map(drop)
+    }
+
     fn move_messages(&mut self, uids: &[Uid], to: &str) -> Result<Vec<(Uid, Uid)>, RemoteError> {
         if uids.is_empty() {
             return Ok(Vec::new());

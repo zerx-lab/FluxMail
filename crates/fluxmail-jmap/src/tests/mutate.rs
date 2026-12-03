@@ -284,3 +284,69 @@ fn a_folder_with_subfolders_cannot_be_deleted() {
         error.message
     );
 }
+
+#[test]
+fn unread_ids_come_from_a_query_alone_and_are_paged_to_the_servers_cap() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 6);
+    fake.with(|model| {
+        model.config.max_query_limit = Some(2);
+        model.edit(&ids[0], |email| email.keywords = set(&["$seen"]));
+        // Arrived after the cut: the command did not cover it.
+        model.edit(&ids[5], |email| email.received = 4_100_000_000);
+    });
+    let mut session = connect(&fake);
+    fake.clear_log();
+    let listed = session.unread_ids(&inbox(&fake), 4_000_000_000).unwrap();
+
+    let expected: BTreeSet<String> = ids[1..5].iter().cloned().collect();
+    assert_eq!(listed.iter().cloned().collect::<BTreeSet<_>>(), expected);
+    assert_eq!(listed.len(), 4);
+    let requests = fake.api_requests();
+    assert!(requests.iter().all(|r| r.methods() == ["Email/query"]));
+    assert_eq!(requests.len(), 3);
+    let last = &requests[2].calls()[0].1;
+    assert_eq!(last["position"], 4);
+    assert_eq!(
+        last["filter"]["conditions"][1],
+        json!({"notKeyword": "$seen"})
+    );
+}
+
+#[test]
+fn marking_read_adds_only_the_seen_keyword_in_the_servers_chunks() {
+    let fake = Fake::start();
+    fake.with(|model| model.config.max_set = 2);
+    let ids = seed(&fake, 5);
+    fake.with(|model| {
+        model.edit(&ids[0], |email| email.keywords = set(&["label-a"]));
+    });
+    let mut session = connect(&fake);
+    fake.clear_log();
+    session.mark_read(&ids).unwrap();
+
+    assert_eq!(keywords(&fake, &ids[0]), set(&["$seen", "label-a"]));
+    assert!(
+        ids[1..]
+            .iter()
+            .all(|id| keywords(&fake, id) == set(&["$seen"]))
+    );
+    let requests = fake.api_requests();
+    let calls: Vec<_> = requests.iter().flat_map(|r| r.calls()).collect();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        calls[0].1["update"][&ids[1]],
+        json!({"keywords/$seen": true})
+    );
+}
+
+#[test]
+fn marking_read_skips_a_message_that_is_gone() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 1);
+    let mut session = connect(&fake);
+    session
+        .mark_read(&["gone".to_owned(), ids[0].clone()])
+        .unwrap();
+    assert_eq!(keywords(&fake, &ids[0]), set(&["$seen"]));
+}

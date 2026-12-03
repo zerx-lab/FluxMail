@@ -1476,3 +1476,113 @@ fn shared_mailboxes_refuse_early_what_their_rights_forbid() {
         Some(true)
     );
 }
+
+/// Four unread messages on the server, the newest two downloaded.
+fn four_unread(fx: &Fixture) {
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    for subject in ["a", "b", "c", "d"] {
+        fx.server.deliver("INBOX", subject, unseen());
+    }
+}
+
+#[test]
+fn marking_a_mailbox_read_is_one_command_and_covers_mail_never_downloaded() {
+    let fx = Fixture::new();
+    four_unread(&fx);
+    let (engine, events, account) = synced(&fx, manual_sync(2));
+    let inbox = mailbox(&engine, &["INBOX"]);
+    assert_eq!((messages(&engine, inbox.id).len(), inbox.unread), (2, 4));
+    pending(&events);
+    fx.server.clear_calls();
+
+    engine
+        .execute(Command::MarkMailboxRead { mailbox: inbox.id })
+        .unwrap();
+
+    // At once, before the server is told.
+    assert!(messages(&engine, inbox.id).iter().all(|m| m.flags.seen));
+    assert_eq!(mailbox(&engine, &["INBOX"]).unread, 0);
+    let announced = pending(&events);
+    assert!(
+        announced
+            .iter()
+            .any(|event| matches!(event, Event::MessagesUpserted(changed) if changed.len() == 2)),
+        "{announced:?}"
+    );
+    flush(&engine, &events, account);
+    for uid in 1..=4 {
+        assert_eq!(fx.server.flags_of("INBOX", uid), Some(seen()), "uid {uid}");
+    }
+    let calls = fx.server.calls();
+    let marks: Vec<_> = calls
+        .iter()
+        .filter(|call| matches!(call, Call::MarkSeen { .. }))
+        .collect();
+    assert_eq!(marks.len(), 1, "{calls:?}");
+    assert!(
+        matches!(marks[0], Call::MarkSeen { remote, uids } if remote == "INBOX" && *uids == (1..=4)),
+        "{marks:?}"
+    );
+    assert!(!calls.iter().any(|call| matches!(call, Call::Store { .. })));
+    assert_eq!(mailbox(&engine, &["INBOX"]).unread, 0);
+    assert!(fx.storage.queued_ops(account).unwrap().is_empty());
+}
+
+#[test]
+fn marking_a_mailbox_read_offline_is_queued_and_reaches_the_server_after_a_restart() {
+    let fx = Fixture::new();
+    four_unread(&fx);
+    let (engine, events, account) = synced(&fx, manual_sync(2));
+    let inbox = mailbox(&engine, &["INBOX"]).id;
+    pending(&events);
+    fx.server.set_unreachable(true);
+
+    engine
+        .execute(Command::MarkMailboxRead { mailbox: inbox })
+        .unwrap();
+    wait_for(&events, is_failure(FailureKind::Unavailable));
+
+    assert!(messages(&engine, inbox).iter().all(|m| m.flags.seen));
+    assert_eq!(mailbox(&engine, &["INBOX"]).unread, 0);
+    let queued = fx.storage.queued_ops(account).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].kind, crate::OpKind::MarkRead);
+    for uid in 1..=4 {
+        assert_eq!(
+            fx.server.flags_of("INBOX", uid),
+            Some(unseen()),
+            "uid {uid}"
+        );
+    }
+    drop(engine);
+    fx.server.set_unreachable(false);
+
+    let (engine, events) = start(&fx, manual_sync(2));
+    wait_for(&events, is_idle);
+    for uid in 1..=4 {
+        assert_eq!(fx.server.flags_of("INBOX", uid), Some(seen()), "uid {uid}");
+    }
+    assert!(fx.storage.queued_ops(account).unwrap().is_empty());
+    assert_eq!(mailbox(&engine, &["INBOX"]).unread, 0);
+}
+
+#[test]
+fn mail_that_arrived_after_the_command_stays_unread_on_the_server() {
+    let fx = Fixture::new();
+    four_unread(&fx);
+    let (engine, events, account) = synced(&fx, manual_sync(2));
+    let inbox = mailbox(&engine, &["INBOX"]).id;
+    fx.server.set_unreachable(true);
+    engine
+        .execute(Command::MarkMailboxRead { mailbox: inbox })
+        .unwrap();
+    wait_for(&events, is_failure(FailureKind::Unavailable));
+    let later = fx.server.deliver("INBOX", "e", unseen());
+    fx.server.set_unreachable(false);
+    flush(&engine, &events, account);
+
+    for uid in 1..=4 {
+        assert_eq!(fx.server.flags_of("INBOX", uid), Some(seen()), "uid {uid}");
+    }
+    assert_eq!(fx.server.flags_of("INBOX", later), Some(unseen()));
+}

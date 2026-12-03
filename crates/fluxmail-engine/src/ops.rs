@@ -159,6 +159,18 @@ pub(crate) enum Op {
         mailbox: MailboxId,
         subscribed: bool,
     },
+    /// Mark read every message of a mailbox that the server held when the
+    /// change was queued: those with a uid up to `up_to`. Kind
+    /// [`OpKind::MarkRead`].
+    MarkRead { mailbox: MailboxId, up_to: Uid },
+    /// Mark read the unread messages of an object-store mailbox that the
+    /// server received before the change was queued, and those of `known`:
+    /// the ones that were unread here then, whatever date the server gave
+    /// them. Kind [`OpKind::MarkRead`].
+    StoreMarkRead {
+        mailbox: MailboxId,
+        known: Vec<String>,
+    },
 }
 
 impl Op {
@@ -173,6 +185,7 @@ impl Op {
             Self::RenameMailbox { .. } => OpKind::RenameMailbox,
             Self::DeleteMailbox { .. } => OpKind::DeleteMailbox,
             Self::Subscribe { .. } => OpKind::Subscribe,
+            Self::MarkRead { .. } | Self::StoreMarkRead { .. } => OpKind::MarkRead,
         }
     }
 
@@ -226,6 +239,9 @@ impl Op {
             Self::DeleteMailbox { .. } => (OperationKind::DeleteMailbox, Vec::new(), None),
             Self::Subscribe { mailbox, .. } => {
                 (OperationKind::SetSubscribed, Vec::new(), Some(*mailbox))
+            }
+            Self::MarkRead { mailbox, .. } | Self::StoreMarkRead { mailbox, .. } => {
+                (OperationKind::MarkMailboxRead, Vec::new(), Some(*mailbox))
             }
         };
         let mailbox = match mailbox {
@@ -305,7 +321,9 @@ impl Op {
             Self::Delete { .. }
             | Self::Expunge { .. }
             | Self::StoreExpunge { .. }
-            | Self::DeleteMailbox { .. } => false,
+            | Self::DeleteMailbox { .. }
+            | Self::MarkRead { .. }
+            | Self::StoreMarkRead { .. } => false,
         }
     }
 }

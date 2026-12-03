@@ -52,6 +52,8 @@ pub(crate) enum Action {
         Result<&'static str, RemoteError>,
     ),
     Destroy(Vec<&'static str>, Result<(), RemoteError>),
+    Unread(&'static str, i64, Result<Vec<&'static str>, RemoteError>),
+    MarkRead(Vec<&'static str>, Result<(), RemoteError>),
     Changed,
     Wait {
         entered: SyncSender<()>,
@@ -305,6 +307,30 @@ impl StoreSession for Script {
     fn destroy(&mut self, ids: &[String]) -> Result<(), RemoteError> {
         let Some(Action::Destroy(expected, result)) = self.next() else {
             panic!("expected delete")
+        };
+        assert_eq!(ids, expected);
+        result
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the scripted unread listing"
+    )]
+    fn unread_ids(&mut self, folder: &str, before: i64) -> Result<Vec<String>, RemoteError> {
+        let Some(Action::Unread(expected_folder, expected_before, result)) = self.next() else {
+            panic!("expected unread listing")
+        };
+        assert_eq!((folder, before), (expected_folder, expected_before));
+        result.map(|ids| ids.into_iter().map(str::to_owned).collect())
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the scripted mark-read request"
+    )]
+    fn mark_read(&mut self, ids: &[String]) -> Result<(), RemoteError> {
+        let Some(Action::MarkRead(expected, result)) = self.next() else {
+            panic!("expected mark read")
         };
         assert_eq!(ids, expected);
         result
@@ -1343,6 +1369,80 @@ fn object_expunge_reuses_its_durable_snapshot_after_reconnect() {
             .unwrap()
             .is_some()
     );
+    script.assert_done();
+}
+
+#[test]
+fn object_mark_read_marks_what_the_server_lists_and_what_was_unread_here() {
+    let rig = Rig::new(Placement::Direct);
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 1)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(vec![item("known", 20)], "f", false, false),
+        ),
+        // The server dates `known` after the command (its clock runs ahead),
+        // so only the id the op kept brings it in.
+        Action::Unread("in", 1000, Ok(vec!["never-downloaded"])),
+        Action::MarkRead(vec!["known", "never-downloaded"], Ok(())),
+        Action::Folders(vec![folder("in", "Inbox", None, 1)]),
+        Action::Delta("in", Some("f"), delta(vec![], "g", false, false)),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    rig.queue(Op::StoreMarkRead {
+        mailbox: inbox,
+        known: vec!["known".to_owned()],
+    });
+    rig.run(&script, &FULL).unwrap();
+    assert!(
+        rig.shared
+            .lock()
+            .unwrap()
+            .queued_ops(rig.account)
+            .unwrap()
+            .is_empty()
+    );
+    script.assert_done();
+}
+
+#[test]
+fn a_failed_object_mark_read_stays_queued_and_lists_again_on_retry() {
+    let rig = Rig::new(Placement::Direct);
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 0)]),
+        Action::Delta("in", None, delta(vec![], "f", false, false)),
+        Action::Unread("in", 1000, Ok(vec!["a", "b"])),
+        Action::MarkRead(
+            vec!["a", "b"],
+            Err(RemoteError::new(RemoteErrorKind::Unreachable, "offline")),
+        ),
+        // What the first try did mark is no longer unread.
+        Action::Unread("in", 1000, Ok(vec!["b"])),
+        Action::MarkRead(vec!["b"], Ok(())),
+        Action::Folders(vec![folder("in", "Inbox", None, 0)]),
+        Action::Delta("in", Some("f"), delta(vec![], "g", false, false)),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    rig.queue(Op::StoreMarkRead {
+        mailbox: inbox,
+        known: Vec::new(),
+    });
+    assert!(
+        matches!(rig.run(&script, &Scope::Only(vec![])), Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Unreachable)
+    );
+    assert_eq!(
+        rig.shared
+            .lock()
+            .unwrap()
+            .queued_ops(rig.account)
+            .unwrap()
+            .len(),
+        1
+    );
+    rig.run(&script, &FULL).unwrap();
     script.assert_done();
 }
 

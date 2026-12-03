@@ -6,8 +6,8 @@ use fluxmail_proto::{
     Account, AccountId, CertificatePin, ComposeId, Correspondent, CryptoScheme, DkimAlgorithm,
     Identity, IdentityFields, IdentityId, KeyId, KeyInfo, KeyOrigin, Mailbox, MailboxId,
     MailboxRights, MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount,
-    OutboxId, OutboxItem, OutboxKind, OutboxState, PartId, Proxy, SearchCriteria, SearchScope,
-    SendUndo, ServerSettings, ThreadId, ThreadSummary,
+    OutboxId, OutboxItem, OutboxKind, OutboxState, PartId, Proxy, Scheduled, SearchCriteria,
+    SearchScope, SendUndo, ServerSettings, ThreadId, ThreadSummary,
 };
 use serde::{Deserialize, Serialize};
 
@@ -292,6 +292,15 @@ pub trait Storage: Send {
         &mut self,
         changes: &[(MessageId, MessageFlags)],
         dirty: bool,
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// Marks every unread message of the mailbox read, pending ones too,
+    /// in one update. The server has not been told (nothing is marked
+    /// dirty): a queued operation tells it. Returns the messages that
+    /// changed, as stored.
+    fn mark_mailbox_read(
+        &mut self,
+        mailbox: MailboxId,
     ) -> Result<Vec<MessageSummary>, StorageError>;
 
     /// Sets each message's keywords (stored sorted, without duplicates), and
@@ -1064,6 +1073,7 @@ pub enum OpKind {
     RenameMailbox,
     DeleteMailbox,
     Subscribe,
+    MarkRead,
 }
 
 /// A queued operation's identity.
@@ -1114,6 +1124,19 @@ pub struct NewOutbox {
     pub queued_at: i64,
     /// The checkpoint to persist in the same write as the message.
     pub phase: OutboxPhase,
+    /// The time the person scheduled the send for, if they did.
+    pub schedule: Option<Schedule>,
+}
+
+/// A send the person scheduled ([`Command::SendLater`](fluxmail_proto::Command::SendLater)).
+/// The phase says how it is held; this says why, and is kept until the
+/// entry is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Schedule {
+    /// When the message is to leave, in Unix seconds.
+    pub at: i64,
+    /// A server that cannot give the message back may hold it.
+    pub server_hold: bool,
 }
 
 /// An outbox entry, without its raw bytes.
@@ -1128,6 +1151,8 @@ pub struct OutboxEntry {
     pub receipt_for: Option<MessageId>,
     /// Durable progress across network and storage operations.
     pub phase: OutboxPhase,
+    /// The time the person scheduled the send for, if they did.
+    pub schedule: Option<Schedule>,
     /// How many times it entered [`OutboxState::Working`].
     pub attempts: u32,
 }
@@ -1147,7 +1172,8 @@ pub enum OutboxPhase {
     Appending(Option<OutboxCopy>),
     /// The transport accepted the request and the local cache may need work.
     Filed(Option<OutboxCopy>),
-    /// Undo was requested. Determine how to hold the send until `until`.
+    /// A timed hold was requested, an undo window or a scheduled send.
+    /// Determine how to hold the send until `until`.
     UndoWindow { until: i64 },
     /// The message stays on the device until `until`.
     LocalHold { until: i64 },
@@ -1159,22 +1185,43 @@ pub enum OutboxPhase {
         /// Whether the user has requested cancellation.
         cancel: bool,
     },
+    /// The server accepted the message and releases it at `until`, with no
+    /// way to take it back (SMTP `FUTURERELEASE`, a Graph deferred send).
+    /// Once `until` has passed only the sent copy remains.
+    ServerHeld { until: i64 },
     /// The transport accepted the request and removed the replaced draft.
     FiledReplacing(Option<OutboxCopy>),
 }
 
 impl OutboxPhase {
-    /// Projects the undo deadline (Unix seconds) and cancellation state for clients.
-    pub fn undo(&self) -> Option<SendUndo> {
-        let (until, cancellation_requested) = match self {
-            Self::UndoWindow { until } | Self::LocalHold { until } => (*until, false),
-            Self::ServerPending { until, cancel, .. } => (*until, *cancel),
-            _ => return None,
+    /// What clients see of a hold: the undo deadline (Unix seconds) and
+    /// cancellation state for an undo window, or the schedule of a scheduled
+    /// send. The schedule marks which of the two a hold is.
+    pub fn show(&self, schedule: Option<Schedule>) -> (Option<SendUndo>, Option<Scheduled>) {
+        let (until, on_server, cancelable, cancellation_requested) = match self {
+            Self::UndoWindow { until } | Self::LocalHold { until } => (*until, false, true, false),
+            Self::ServerPending { until, cancel, .. } => (*until, true, true, *cancel),
+            Self::ServerHeld { until } => (*until, true, false, false),
+            _ => return (None, None),
         };
-        Some(SendUndo {
-            until,
-            cancellation_requested,
-        })
+        match schedule {
+            Some(schedule) => (
+                None,
+                Some(Scheduled {
+                    at: schedule.at,
+                    on_server,
+                    cancelable,
+                    cancellation_requested,
+                }),
+            ),
+            None => (
+                Some(SendUndo {
+                    until,
+                    cancellation_requested,
+                }),
+                None,
+            ),
+        }
     }
 }
 

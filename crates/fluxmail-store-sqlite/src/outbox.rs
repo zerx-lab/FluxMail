@@ -2,7 +2,8 @@
 //! MIME they go out as.
 
 use fluxmail_engine::{
-    DsnNotify, DsnRequest, DsnReturn, Envelope, NewOutbox, OutboxEntry, OutboxPhase, StorageError,
+    DsnNotify, DsnRequest, DsnReturn, Envelope, NewOutbox, OutboxEntry, OutboxPhase, Schedule,
+    StorageError,
 };
 use fluxmail_proto::{AccountId, ComposeId, MessageId, OutboxId, OutboxItem, OutboxState};
 use sea_orm::{
@@ -29,6 +30,8 @@ struct EnvelopeRow {
     receipt_for: Option<MessageId>,
     #[serde(default)]
     phase: OutboxPhase,
+    #[serde(default)]
+    schedule: Option<Schedule>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -60,6 +63,7 @@ fn envelope_text(
     envelope: Envelope,
     receipt_for: Option<MessageId>,
     phase: OutboxPhase,
+    schedule: Option<Schedule>,
 ) -> Result<String, StorageError> {
     encode(&EnvelopeRow {
         from: envelope.from,
@@ -68,6 +72,7 @@ fn envelope_text(
         identity: envelope.identity,
         receipt_for,
         phase,
+        schedule,
         dsn: envelope.dsn.map(|dsn| DsnRow {
             notify: match dsn.notify {
                 DsnNotify::Never => NotifyRow::Never,
@@ -97,6 +102,7 @@ impl EnvelopeRow {
             recipients: self.recipients,
             require_tls: self.require_tls,
             identity: self.identity,
+            hold_until: None,
             dsn: self.dsn.map(|dsn| DsnRequest {
                 notify: match dsn.notify {
                     NotifyRow::Never => DsnNotify::Never,
@@ -152,18 +158,23 @@ impl Row {
     fn into_entry(self) -> Result<OutboxEntry, StorageError> {
         let mut envelope: EnvelopeRow = decode(&self.envelope)?;
         Ok(OutboxEntry {
-            item: OutboxItem {
-                id: OutboxId::new(self.id),
-                compose: compose_from_db(self.compose),
-                account: AccountId::new(self.account_id),
-                kind: decode(&self.kind)?,
-                subject: self.subject,
-                to: decode(&self.recipients)?,
-                queued_at: self.queued_at,
-                state: decode(&self.state)?,
-                undo: envelope.phase.undo(),
+            item: {
+                let (undo, scheduled) = envelope.phase.show(envelope.schedule);
+                OutboxItem {
+                    id: OutboxId::new(self.id),
+                    compose: compose_from_db(self.compose),
+                    account: AccountId::new(self.account_id),
+                    kind: decode(&self.kind)?,
+                    subject: self.subject,
+                    to: decode(&self.recipients)?,
+                    queued_at: self.queued_at,
+                    state: decode(&self.state)?,
+                    undo,
+                    scheduled,
+                }
             },
             receipt_for: envelope.receipt_for,
+            schedule: envelope.schedule,
             phase: std::mem::take(&mut envelope.phase),
             envelope: envelope.into_envelope(),
             replaces: self.replaces.map(MessageId::new),
@@ -205,7 +216,7 @@ pub(crate) fn enqueue(
         if known.is_none() {
             return Err(StorageError::backend(Refused("no such account")));
         }
-        let envelope = envelope_text(new.envelope, new.receipt_for, new.phase)?;
+        let envelope = envelope_text(new.envelope, new.receipt_for, new.phase, new.schedule)?;
         let row = outbox::ActiveModel {
             compose: Set(compose_to_db(new.compose)),
             account_id: Set(new.account.get()),

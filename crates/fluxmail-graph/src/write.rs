@@ -11,10 +11,14 @@ use serde_json::{Value, json};
 use ureq::http::Method;
 
 use crate::batch::Call;
-use crate::http::{Body, protocol, segment, unsupported};
+use crate::http::{Body, Reply, protocol, segment, unsupported};
 use crate::large::MIME_LIMIT;
 use crate::session::GraphSession;
+use crate::stamp;
 use crate::wire::{Id, PROP_VERB};
+
+/// `PidTagDeferredSendTime`: the time Exchange sends a message at.
+const PROP_DEFERRED_SEND: &str = "SystemTime 0x3FEF";
 
 /// `isRead` and `flag`: what a message's flags are to Graph, and its
 /// categories when `categories` is given. Graph has no draft flag to set: a
@@ -103,6 +107,19 @@ impl GraphSession {
             }
         }
         // A message that is gone has no flags to set.
+        self.first_failure(calls, &[404])
+    }
+
+    /// Marks the messages read: one `PATCH` each, in `$batch` requests.
+    pub(crate) fn mark_read(&self, ids: &[String]) -> Result<(), RemoteError> {
+        let calls = ids
+            .iter()
+            .map(|id| {
+                let target = self.http.under(&format!("/messages/{}", segment(id)));
+                Call::patch(target, json!({ "isRead": true }))
+            })
+            .collect();
+        // A message that is gone has nothing to mark.
         self.first_failure(calls, &[404])
     }
 
@@ -209,6 +226,9 @@ impl GraphSession {
             ));
         }
         let raw = with_bcc(raw, envelope)?;
+        if let Some(at) = envelope.hold_until {
+            return self.send_deferred(&raw, at);
+        }
         if raw.len() > MIME_LIMIT {
             let id = self.create_message(&self.http.under("/messages"), &raw)?;
             return self.send_draft(&id);
@@ -219,6 +239,28 @@ impl GraphSession {
             .send(Method::POST, &url, &Body::Mime(&encoded), None)?
             .ok()?;
         Ok(())
+    }
+
+    /// Makes `raw` a draft, sets its deferred send time and sends it: Graph
+    /// holds the message until then, and nothing takes it back. A draft left
+    /// by a step that failed is deleted, so a retry does not pile them up.
+    fn send_deferred(&self, raw: &[u8], at: i64) -> Result<(), RemoteError> {
+        let id = self.create_message(&self.http.under("/messages"), raw)?;
+        let target = self.http.under(&format!("/messages/{}", segment(&id)));
+        let property = json!({
+            "singleValueExtendedProperties": [
+                { "id": PROP_DEFERRED_SEND, "value": stamp::format(at) }
+            ]
+        });
+        let set = self
+            .http
+            .send_json(Method::PATCH, &target, &property)
+            .and_then(Reply::ok);
+        if let Err(error) = set {
+            drop(self.destroy(std::slice::from_ref(&id)));
+            return Err(error);
+        }
+        self.send_draft(&id)
     }
 }
 

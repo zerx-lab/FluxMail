@@ -1,8 +1,9 @@
 //! What a server's `EHLO` reply says it can do (RFC 5321 section 4.1.1.1).
 
-use fluxmail_engine::SubmissionFeatures;
+use fluxmail_engine::{FutureRelease, SubmissionFeatures};
 
 use crate::reply::Reply;
+use crate::stamp;
 
 /// The extensions of one server, as far as the session uses them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -15,6 +16,10 @@ pub(crate) struct Capabilities {
     pub(crate) chunking: bool,
     /// `REQUIRETLS` (RFC 8689). A server offers it over TLS only.
     pub(crate) require_tls: bool,
+    /// `FUTURERELEASE` (RFC 4865). A server that lists it without the
+    /// interval and date it holds messages for counts as not offering it:
+    /// no limit could be kept.
+    pub(crate) future_release: Option<FutureRelease>,
     /// `Some(0)`: `SIZE` is offered with no limit stated.
     pub(crate) size: Option<u64>,
     pub(crate) auth: AuthMechanisms,
@@ -73,6 +78,15 @@ impl Capabilities {
                 capabilities.chunking = true;
             } else if keyword.eq_ignore_ascii_case("REQUIRETLS") {
                 capabilities.require_tls = true;
+            } else if keyword.eq_ignore_ascii_case("FUTURERELEASE") {
+                capabilities.future_release = words
+                    .next()
+                    .and_then(|interval| interval.parse().ok())
+                    .zip(words.next().and_then(stamp::parse))
+                    .map(|(max_interval, max_until)| FutureRelease {
+                        max_interval,
+                        max_until,
+                    });
             } else if keyword.eq_ignore_ascii_case("SIZE") {
                 // A missing or unreadable limit counts as none stated.
                 capabilities.size = Some(words.next().and_then(|n| n.parse().ok()).unwrap_or(0));
@@ -105,6 +119,7 @@ impl Capabilities {
             chunking: self.chunking,
             require_tls: self.require_tls,
             pipelining: self.pipelining,
+            future_release: self.future_release,
         }
     }
 }
@@ -153,8 +168,30 @@ mod tests {
                 chunking: true,
                 require_tls: true,
                 pipelining: true,
+                future_release: None,
             }
         );
+    }
+
+    #[test]
+    fn future_release_names_how_far_ahead_the_server_holds_a_message() {
+        let capabilities = ehlo(&["mx", "FUTURERELEASE 86400 2030-01-02T03:04:05Z"]);
+        assert_eq!(
+            capabilities.features().future_release,
+            Some(FutureRelease {
+                max_interval: 86_400,
+                max_until: 1_893_553_445,
+            })
+        );
+        for line in [
+            "FUTURERELEASE",
+            "FUTURERELEASE 86400",
+            "FUTURERELEASE soon 2030-01-02T03:04:05Z",
+            "FUTURERELEASE 86400 2030-01-02",
+        ] {
+            assert_eq!(ehlo(&["mx", line]).future_release, None, "{line}");
+        }
+        assert_eq!(ehlo(&["mx"]).future_release, None);
     }
 
     #[test]

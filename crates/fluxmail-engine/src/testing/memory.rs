@@ -1212,6 +1212,26 @@ impl Storage for MemoryStorage {
         Ok(found)
     }
 
+    fn mark_mailbox_read(
+        &mut self,
+        mailbox: MailboxId,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let mut data = locked(&self.0);
+        let changed: Vec<MessageSummary> = data
+            .messages
+            .iter_mut()
+            .filter(|message| message.summary.mailbox == mailbox && !message.summary.flags.seen)
+            .map(|message| {
+                message.summary.flags.seen = true;
+                message.summary.clone()
+            })
+            .collect();
+        if !changed.is_empty() {
+            data.writes += 1;
+        }
+        Ok(changed)
+    }
+
     fn set_keywords(
         &mut self,
         changes: &[(MessageId, Vec<String>)],
@@ -2330,6 +2350,7 @@ impl Storage for MemoryStorage {
             return Err(failure("no such account"));
         }
         data.last_outbox += 1;
+        let (undo, scheduled) = new.phase.show(new.schedule);
         let entry = OutboxEntry {
             item: OutboxItem {
                 id: OutboxId::new(data.last_outbox),
@@ -2340,7 +2361,8 @@ impl Storage for MemoryStorage {
                 to: new.to,
                 queued_at: new.queued_at,
                 state: OutboxState::Queued,
-                undo: new.phase.undo(),
+                undo,
+                scheduled,
             },
             envelope: new.envelope,
             replaces: new.replaces,
@@ -2348,6 +2370,7 @@ impl Storage for MemoryStorage {
             forward_of: new.forward_of,
             receipt_for: new.receipt_for,
             phase: new.phase,
+            schedule: new.schedule,
             attempts: 0,
         };
         data.outbox.push(OutboxRow {
@@ -2406,7 +2429,7 @@ impl Storage for MemoryStorage {
         }
         if let Some(phase) = phase.filter(|phase| **phase != row.entry.phase) {
             row.entry.phase = phase.clone();
-            row.entry.item.undo = phase.undo();
+            (row.entry.item.undo, row.entry.item.scheduled) = phase.show(row.entry.schedule);
             changed = true;
         }
         let entry = row.entry.clone();

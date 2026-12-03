@@ -216,6 +216,22 @@ pub struct SendUndo {
     pub cancellation_requested: bool,
 }
 
+/// A send held until a time the person chose
+/// ([`Command::SendLater`](crate::Command::SendLater)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scheduled {
+    /// When the message leaves, in Unix seconds.
+    pub at: i64,
+    /// A server holds the message, so it leaves even while this app is closed.
+    pub on_server: bool,
+    /// [`Command::CancelOutgoing`](crate::Command::CancelOutgoing) can still
+    /// take the message back. A server that holds it with no way to take it
+    /// back clears this.
+    pub cancelable: bool,
+    /// A request to cancel the server-held message awaits confirmation.
+    pub cancellation_requested: bool,
+}
+
 /// A message waiting to be sent or stored as a draft. Messages are queued
 /// first, so writing works offline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,4 +247,8 @@ pub struct OutboxItem {
     pub state: OutboxState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo: Option<SendUndo>,
+    /// Set while a send is held for a scheduled time. It replaces `undo`,
+    /// which only an undo window sets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled: Option<Scheduled>,
 }

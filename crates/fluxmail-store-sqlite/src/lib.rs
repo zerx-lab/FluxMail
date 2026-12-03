@@ -407,6 +407,14 @@ impl Storage for SqliteStorage {
             .run(move |db| messages::set_flags(db, &changes, dirty))
     }
 
+    fn mark_mailbox_read(
+        &mut self,
+        mailbox: MailboxId,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        self.worker
+            .run(move |db| messages::mark_mailbox_read(db, mailbox))
+    }
+
     fn set_keywords(
         &mut self,
         changes: &[(MessageId, Vec<String>)],

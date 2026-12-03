@@ -603,6 +603,7 @@ fn outbox_wake_delay(
             let until = match phase {
                 OutboxPhase::UndoWindow { until }
                 | OutboxPhase::LocalHold { until }
+                | OutboxPhase::ServerHeld { until }
                 | OutboxPhase::ServerPending {
                     until,
                     cancel: false,

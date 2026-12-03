@@ -191,6 +191,12 @@ impl StoreSession for Session {
     ) -> Result<(), RemoteError> {
         write::set_flags(&self.0, changes)
     }
+    fn unread_ids(&mut self, folder: &str, before: i64) -> Result<Vec<String>, RemoteError> {
+        sync::unread_ids(&self.0, folder, before)
+    }
+    fn mark_read(&mut self, ids: &[String]) -> Result<(), RemoteError> {
+        write::mark_read(&self.0, ids)
+    }
     fn move_items(
         &mut self,
         ids: &[String],

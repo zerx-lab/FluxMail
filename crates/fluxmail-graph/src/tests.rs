@@ -163,7 +163,7 @@ fn connecting_resolves_the_well_known_folders_in_one_batch() {
 }
 
 #[test]
-fn graph_offers_rules_and_automatic_replies_but_no_push_quota_or_upload_limit() {
+fn graph_offers_rules_automatic_replies_and_deferred_sends_but_no_push_quota_or_upload_limit() {
     let fake = FakeGraph::start();
     let session = open(&fake);
     assert_eq!(
@@ -171,6 +171,7 @@ fn graph_offers_rules_and_automatic_replies_but_no_push_quota_or_upload_limit() 
         StoreFeatures {
             rules: true,
             vacation: true,
+            deferred_send: true,
             ..StoreFeatures::default()
         }
     );
@@ -962,6 +963,78 @@ fn a_submitted_message_goes_through_sendmail_with_its_blind_copies() {
         String::from_utf8_lossy(sent)
     );
     assert!(sent.ends_with(raw));
+    drop(state);
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_held_message_is_a_draft_with_a_deferred_send_time_and_is_then_sent() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    assert!(session.features().deferred_send);
+    let raw = b"From: me@example.com\r\nTo: to@example.com\r\nSubject: Later\r\n\r\nhello\r\n";
+    // 2030-01-01T00:30:00Z
+    let envelope = Envelope::new("me@example.com", vec!["to@example.com".into()])
+        .with_hold_until(1_893_457_800);
+
+    let mark = mark(&fake);
+    session.submit(raw, &envelope, None).unwrap();
+
+    let calls = calls_since(&fake, mark);
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(calls[0], "POST /v1.0/me/messages");
+    assert!(
+        calls[1].starts_with("PATCH /v1.0/me/messages/"),
+        "{calls:?}"
+    );
+    assert!(calls[2].ends_with("/send"), "{calls:?}");
+    let state = fake.state();
+    assert_eq!(state.count("/sendMail"), 0);
+    let held = state
+        .messages
+        .iter()
+        .find(|message| message.deferred.is_some())
+        .unwrap();
+    assert_eq!(held.deferred.as_deref(), Some("2030-01-01T00:30:00Z"));
+    assert_eq!(state.sent_mail.len(), 1);
+    drop(state);
+    assert_clean(&fake);
+}
+
+#[test]
+fn unread_messages_are_listed_by_id_and_marked_read_in_batches_of_twenty() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let mut unread: Vec<String> = (0..25_i64)
+        .map(|n| add(&fake, INBOX, &format!("unread {n}"), T0 + n))
+        .collect();
+    let read = add(&fake, INBOX, "read", T0);
+    let late = add(&fake, INBOX, "late", T0 + 1000);
+    let other = add(&fake, TRASH, "elsewhere", T0);
+    {
+        let mut state = fake.state();
+        for message in &mut state.messages {
+            message.read = message.id == read;
+        }
+    }
+
+    let mut listed = session.unread_ids(INBOX, T0 + 500).unwrap();
+    listed.sort();
+    unread.sort();
+
+    let sub_mark = sub_mark(&fake);
+    assert_eq!(listed, unread);
+    let mark = mark(&fake);
+    session.mark_read(&listed).unwrap();
+    assert_eq!(
+        calls_since(&fake, mark),
+        ["POST /v1.0/$batch", "POST /v1.0/$batch"]
+    );
+    assert_eq!(sub_calls_since(&fake, sub_mark).len(), 25);
+    let state = fake.state();
+    assert!(unread.iter().all(|id| state.message_ref(id).read));
+    assert!(!state.message_ref(&late).read);
+    assert!(!state.message_ref(&other).read);
     drop(state);
     assert_clean(&fake);
 }
