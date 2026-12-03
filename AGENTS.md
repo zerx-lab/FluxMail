@@ -32,6 +32,8 @@ Engine::subscribe() ─▶ async_channel<Event> ─▶ store 在 nsh `spawn` 中
 |`crates/fluxmail-smtp`、`fluxmail-sieve`|SMTP 投递与服务器规则管理|通过引擎的 `Submitter`、`SieveConnector` 注入|
 |`crates/fluxmail-oauth`、`fluxmail-crypto`|PKCE 和本地回调、刷新令牌，以及 OpenPGP、S/MIME、Autocrypt|凭据和私钥经 `Secrets` 存储|
 |`crates/fluxmail-autoconfig`|服务商预设、Mozilla autoconfig 与 ISPDB、JMAP 探测、DNS SRV/MX 和 Microsoft Autodiscover|验证端点与传输安全，区分密码与 OAuth 登录|
+|`crates/fluxmail-mailauth`|DKIM 验证与签名、SPF(RFC 7208)、DMARC、ARC、BIMI 与 Authentication-Results 信任判定|DNS 经注入的解析器;只信任接收方自己的 Authentication-Results|
+|`crates/fluxmail-ldap`|最小 LDAPv3 客户端(BER、bind、search),供 S/MIME 证书目录与地址查询|实现引擎的 `DirectoryConnector`;明文连接拒绝发送 bind 凭据|
 |`src/backend/`|`Backend` trait(非 Send 的 boxed future + 事件 receiver);`local.rs` 仅原生,组装 `Services`;`keychain.rs` 是 `Secrets` 的系统钥匙串实现(各平台 keyring-core 存储)|唯一认识引擎实现的 app 层|
 |`src/store/`|跨页共享状态唯一所有者;事件是修改列表的唯一路径(命令不做乐观更新)|只经 `Backend`|
 |`src/ui/`|主题/动效 token、styled 控件|只用 `nsh_base` 行为 + `theme()`|

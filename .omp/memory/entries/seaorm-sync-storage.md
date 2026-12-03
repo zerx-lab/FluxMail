@@ -1,7 +1,7 @@
 ---
 id: seaorm-sync-storage
 kind: decision
-summary: 存储选 sea-orm-sync 而非 async sea-orm(Storage 同步、跑在引擎线程);坑:连接 !Send、读不了 u64、STRICT 表 u16 需显式 column_type、schema sync 不发现类型漂移
+summary: 存储选 sea-orm-sync 而非 async sea-orm(Storage 同步、跑在引擎线程);坑:连接 !Send、读不了 u64、STRICT 表 u16/bool 需显式 column_type、schema sync 不发现类型漂移
 anchors: [crates/fluxmail-store-sqlite/Cargo.toml, crates/fluxmail-store-sqlite/src/migrate.rs, crates/fluxmail-store-sqlite/src/worker.rs, crates/fluxmail-store-sqlite/src/entity]
 verified: 2026-12-03
 ttl_days: 180
@@ -14,7 +14,7 @@ ttl_days: 180
 - `DatabaseConnection` 是 `!Send`(metric 回调是 `Arc<dyn Fn>`),而 `Storage: Send` 且禁 unsafe:连接放在专属线程,调用以 job 传过去(`worker.rs`)。
 - `sea-query-rusqlite` 钉死 rusqlite 0.38;升级 sea-orm-sync 时工作区 rusqlite 跟着改。
 - rusqlite 驱动读不了 `u64`:HIGHESTMODSEQ 存 `i64`,`try_from` 转换。
-- schema sync 只增、只比较存在性,不发现类型漂移;STRICT 表上 `u16` 列会生成 `smallint` 报错,实体字段需显式 `column_type = "Integer"`。
+- schema sync 只增、只比较存在性,不发现类型漂移;STRICT 表上 `u16` 列会生成 `smallint` 报错,`bool` 会生成 BOOLEAN 与迁移的 INTEGER 不符,两者实体字段都需显式 `column_type = "Integer"`。
 - 实体改了但漏写迁移:`migrations_produce_the_entity_schema` 与结构对比测试会失败,这是 release 安全的保障,别删。
 - 带 `WHERE` 的唯一部分索引在实体里表达不了，结构对比测试会把它报成"被删除"。改用实体声明的可空复合唯一键，SQLite 允许多个 NULL(`identities_by_remote`)。
 
