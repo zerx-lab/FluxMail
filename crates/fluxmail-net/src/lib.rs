@@ -18,6 +18,7 @@ mod proxy;
 mod relay;
 mod revocation;
 mod scope;
+mod status;
 mod system;
 mod tls;
 
@@ -40,6 +41,7 @@ pub use inspect::Upgrade;
 pub use network::{Network, NetworkConfig, Pin, ProxyChoice, RevocationPolicy};
 pub use proxy::{Proxy, ProxyCredentials, ProxyKind};
 pub use scope::Scope;
+pub use status::{Status, crl_status, crl_urls, ocsp_request, ocsp_status, ocsp_urls};
 pub use tls::{ClientIdentity, TlsConfig, UntrustedCertificate, untrusted, untrusted_in};
 
 /// Failure to open, configure or encrypt a connection.

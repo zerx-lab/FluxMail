@@ -7,7 +7,6 @@
 //! unusable and the connection decides by the other evidence.
 
 use ring::digest;
-use rustls::RootCertStore;
 use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, TrustAnchor};
 use x509_cert::Certificate;
@@ -45,9 +44,9 @@ pub(crate) enum Stapled {
 
 /// Who issued the certificate a response speaks of: its name and key.
 pub(crate) struct Issuer {
-    subject: Name,
+    pub(crate) subject: Name,
     /// The bits of its `subjectPublicKey`.
-    key: Vec<u8>,
+    pub(crate) key: Vec<u8>,
 }
 
 impl Issuer {
@@ -72,12 +71,13 @@ impl Issuer {
         })
     }
 
-    /// The issuer of `leaf`: a certificate among `intermediates` or a trust
-    /// anchor of `roots`. The chain has verified, so the name suffices.
+    /// The issuer of `leaf`: a certificate among `intermediates` or one of
+    /// the trust anchors `roots`. The chain has verified, so the name
+    /// suffices.
     pub(crate) fn of(
         leaf: &[u8],
         intermediates: &[CertificateDer<'_>],
-        roots: &RootCertStore,
+        roots: &[TrustAnchor<'_>],
     ) -> Option<Self> {
         let leaf = Certificate::from_der(leaf).ok()?;
         let wanted = &leaf.tbs_certificate.issuer;
@@ -87,7 +87,6 @@ impl Issuer {
             .find(|issuer| &issuer.subject == wanted)
             .or_else(|| {
                 roots
-                    .roots
                     .iter()
                     .filter_map(Self::from_anchor)
                     .find(|issuer| &issuer.subject == wanted)
@@ -282,7 +281,7 @@ fn verify_delegation(
 
 /// Whether `signature` over `message` is made by `key` with the algorithm
 /// whose DER `AlgorithmIdentifier` is `algorithm`.
-fn verified(
+pub(crate) fn verified(
     key: &[u8],
     algorithm: &[u8],
     message: &[u8],
@@ -336,6 +335,7 @@ pub(crate) mod tests {
     };
     use ring::rand::SystemRandom;
     use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
+    use rustls::RootCertStore;
     use x509_cert::der::asn1::{BitString, GeneralizedTime, Null, ObjectIdentifier, OctetString};
     use x509_cert::spki::AlgorithmIdentifierOwned;
     use x509_ocsp::{OcspGeneralizedTime, ResponseData, RevokedInfo, Version};
@@ -499,12 +499,12 @@ pub(crate) mod tests {
         let pki = pki();
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(pki.ca.der.clone())).unwrap();
-        let anchored = Issuer::of(&pki.leaf.der, &[], &roots).unwrap();
+        let anchored = Issuer::of(&pki.leaf.der, &[], &roots.roots).unwrap();
         let sent = [CertificateDer::from(pki.ca.der.clone())];
-        let sent = Issuer::of(&pki.leaf.der, &sent, &RootCertStore::empty()).unwrap();
+        let sent = Issuer::of(&pki.leaf.der, &sent, &[]).unwrap();
         assert_eq!(anchored.key, sent.key);
         assert_eq!(anchored.subject, sent.subject);
-        assert!(Issuer::of(&pki.leaf.der, &[], &RootCertStore::empty()).is_none());
+        assert!(Issuer::of(&pki.leaf.der, &[], &[]).is_none());
 
         let good = staple(&pki.leaf, &pki.ca, &Reply::good(&pki.ca));
         assert_eq!(

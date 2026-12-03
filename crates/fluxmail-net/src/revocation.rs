@@ -252,7 +252,7 @@ fn fetch_one(url: &str, fetcher: &dyn Fetch, now: i64) -> Result<(Arc<[u8]>, i64
 }
 
 /// The `http://` URLs of the revocation lists a certificate names.
-fn list_urls(der: &[u8]) -> Vec<String> {
+pub(crate) fn list_urls(der: &[u8]) -> Vec<String> {
     let Ok(certificate) = Certificate::from_der(der) else {
         return Vec::new();
     };
@@ -326,7 +326,7 @@ impl Revocation {
     ) -> Result<(), Refusal> {
         let seconds = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
         if !ocsp.is_empty() {
-            let stapled = ocsp::Issuer::of(end_entity.as_ref(), intermediates, &self.roots)
+            let stapled = ocsp::Issuer::of(end_entity.as_ref(), intermediates, &self.roots.roots)
                 .map_or_else(
                     || {
                         Stapled::Unusable(
