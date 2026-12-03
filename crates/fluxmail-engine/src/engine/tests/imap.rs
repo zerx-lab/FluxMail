@@ -144,6 +144,9 @@ fn refused_copy_and_move_roll_back_rows_counts_and_queue() {
             to: archive,
         })
         .unwrap();
+    // The move's own push fails offline too; take that failure now, or it
+    // could pass for the rollback's below.
+    wait_for(&events, is_failure(FailureKind::Unavailable));
     assert_eq!(mailbox(&engine, &["Archive"]).total, 2);
     assert_eq!(mailbox(&engine, &["INBOX"]).unread, 0);
     fx.server.remove_mailbox("Archive");
