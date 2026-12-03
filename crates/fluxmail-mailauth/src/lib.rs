@@ -5,10 +5,11 @@
 //! - ARC (RFC 8617): validating the chain of a received message.
 //! - `Authentication-Results` (RFC 8601): what the account's own receiving
 //!   server reports, believed only under the rule in [`results`].
-//! - DMARC (RFC 7489), evaluated here from the DKIM results and the
-//!   trusted SPF report. This client does not evaluate SPF itself: it
-//!   would need the address that delivered the message to the receiving
-//!   server, which only that server knows for certain.
+//! - DMARC (RFC 9989, with the DNS Tree Walk, `np`, `psd` and `t`),
+//!   evaluated here from the DKIM results and SPF.
+//! - SPF (RFC 7208), evaluated here only when the receiving server reports
+//!   no SPF result of its own: the connecting address comes from the
+//!   `Received` field the account's border server wrote (see [`received`]).
 //! - BIMI: the sender's logo and its mark certificate.
 //! - The RFC 8058 one-click unsubscribe gate.
 //!
@@ -29,7 +30,9 @@ mod dkim;
 mod dmarc;
 mod list;
 mod net;
+mod received;
 mod results;
+mod spf;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -38,7 +41,7 @@ use fluxmail_engine::{
     Clock, DkimSigner, ListVerifier, MailAuth, MailAuthError, NewDkimKey, RemoteError,
 };
 use fluxmail_proto::{
-    ArcResult, AuthVerdict, DkimKeySource, DmarcAlignment, DmarcResult, MarkCertificate,
+    ArcResult, AuthVerdict, DkimKeySource, DmarcAlignment, DmarcPsd, DmarcResult, MarkCertificate,
     MessageAuthentication, SenderLogo,
 };
 
@@ -147,12 +150,20 @@ impl MailAuth for Authenticator {
             .collect();
         let arc = arc::validate(&message, now, &mut keys);
         let reported = results::trusted(&message, receiving);
-        let dmarc = dmarc::evaluate(&message, &dkim, &reported, &*self.dns);
+        // The server's own SPF report outranks a check made from the
+        // message, which only approximates the connection it saw.
+        let spf = if reported.iter().any(|server| server.spf.is_some()) {
+            None
+        } else {
+            spf::message(&message, receiving, &*self.dns, now)
+        };
+        let dmarc = dmarc::evaluate(&message, &dkim, &reported, spf.as_ref(), &*self.dns);
         MessageAuthentication {
             dkim,
             arc,
             reported,
             dmarc,
+            spf,
         }
     }
 
@@ -242,12 +253,18 @@ fn unreadable() -> MessageAuthentication {
             record_domain: None,
             policy: None,
             subdomain_policy: None,
+            non_existent_subdomain_policy: None,
+            psd: DmarcPsd::Unspecified,
+            testing: false,
+            organizational_domain: None,
+            effective_policy: None,
             percent: None,
             dkim_alignment: DmarcAlignment::Relaxed,
             spf_alignment: DmarcAlignment::Relaxed,
             dkim_aligned: false,
             spf_aligned: false,
         },
+        spf: None,
     }
 }
 

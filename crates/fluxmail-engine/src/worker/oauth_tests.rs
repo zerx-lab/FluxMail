@@ -34,7 +34,7 @@ struct Provider;
 impl Authorizer for Provider {
     fn begin(
         &self,
-        _: OAuthProvider,
+        _: &OAuthProvider,
         _: TokenPurpose,
         _: Option<&str>,
     ) -> Result<Box<dyn PendingGrant>, AuthError> {
@@ -46,11 +46,11 @@ impl Authorizer for Provider {
 
     fn refresh(
         &self,
-        provider: OAuthProvider,
+        provider: &OAuthProvider,
         purpose: TokenPurpose,
         refresh: &str,
     ) -> Result<Refreshed, AuthError> {
-        if (provider, purpose) != (OAuthProvider::Google, TokenPurpose::Mail) {
+        if (provider, purpose) != (&OAuthProvider::Google, TokenPurpose::Mail) {
             return Err(AuthError::new(
                 AuthErrorKind::Invalid,
                 "expected a Google mail refresh",
@@ -77,7 +77,7 @@ impl Authorizer for Provider {
         })
     }
 
-    fn revoke(&self, _: OAuthProvider, _: &str) -> Result<(), AuthError> {
+    fn revoke(&self, _: &OAuthProvider, _: &str) -> Result<(), AuthError> {
         Err(AuthError::new(
             AuthErrorKind::Invalid,
             "no account is removed here",
@@ -114,7 +114,7 @@ fn a_rejected_live_oauth_read_evicts_the_cached_token_and_reconnects_once() {
     crate::engine::authorize::resolve_token(
         &shared,
         account,
-        OAuthProvider::Google,
+        &OAuthProvider::Google,
         TokenPurpose::Mail,
     )
     .unwrap();

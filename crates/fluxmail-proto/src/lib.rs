@@ -64,8 +64,9 @@ pub use acl::{AclEntry, AclRights};
 pub use address::{AddressError, EmailAddress};
 pub use auth::{
     ArcResult, AuthVerdict, DkimAlgorithm, DkimKeyConfig, DkimKeySource, DkimSignatureResult,
-    DmarcAlignment, DmarcPolicy, DmarcResult, MarkCertificate, MessageAuthentication,
-    ReportedAuthentication, ReportedDkim, SenderLogo, SpfReport, SpfVerdict,
+    DmarcAlignment, DmarcPolicy, DmarcPsd, DmarcResult, MarkCertificate, MessageAuthentication,
+    ReportedAuthentication, ReportedDkim, SenderLogo, SpfCheck, SpfIdentity, SpfReport,
+    SpfVerdict,
 };
 pub use autocrypt::{AutocryptPreference, DiscoveredKey, EncryptionRecommendation};
 pub use bytes::Bytes;
@@ -105,8 +106,9 @@ pub use search::{
 };
 pub use server::{Quota, QuotaResource, SieveScript};
 pub use settings::{
-    Auth, Endpoint, GmailPubSub, GmailSettings, GraphSettings, ImapSettings, JmapSettings,
-    OAuthProvider, Pop3Retention, Pop3Settings, ReceiptPolicy, Security, ServerSettings,
+    Auth, CustomOAuth, Endpoint, GmailPubSub, GmailSettings, GraphSettings, ImapSettings,
+    JmapSettings, OAuthClientAuth, OAuthProvider, OAuthSasl, Pop3Retention, Pop3Settings,
+    ReceiptPolicy, Security, ServerSettings,
 };
 pub use submission::{HoldLimit, SubmissionCapabilities};
 pub use directory::{Directory, DirectoryEntry, DirectoryId, DirectoryLogin, NewDirectory};

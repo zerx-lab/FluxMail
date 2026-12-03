@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use fluxmail_proto::{AccountId, Auth, Event, OAuthProvider, ServerSettings};
+use fluxmail_proto::{AccountId, Auth, CustomOAuth, Event, OAuthProvider, ServerSettings};
 
 use super::Engine;
 use crate::shared::Shared;
@@ -17,6 +17,9 @@ use crate::{
 const BROWSER_TIMEOUT: Duration = Duration::from_secs(300);
 const CALLBACK_INTERVAL: Duration = Duration::from_millis(100);
 const EXPIRY_MARGIN: i64 = 30;
+/// What a grant of a [`OAuthProvider::Custom`] provider is named in the secret
+/// store, where the built-in providers have their snake_case name.
+const CUSTOM_GRANT: &str = "custom";
 
 #[derive(Default)]
 pub(crate) struct OAuthState {
@@ -26,7 +29,10 @@ pub(crate) struct OAuthState {
 
 #[derive(Default)]
 struct AccessTokens {
-    tokens: HashMap<(OAuthProvider, TokenPurpose), Token>,
+    /// The token of each resource, with the provider (without a client
+    /// secret) it was issued by, so a token never outlives a change of
+    /// provider.
+    tokens: HashMap<TokenPurpose, (OAuthProvider, Token)>,
 }
 
 struct Attempt {
@@ -118,11 +124,11 @@ impl Engine {
         account: AccountId,
         provider: OAuthProvider,
     ) -> Result<(), Error> {
-        let (address, purpose) = self.sign_in_target(account, provider)?;
+        let (address, purpose) = self.sign_in_target(account, &provider)?;
         let begin = self
             .shared
             .authorizer
-            .begin(provider, purpose, Some(address.as_str()))
+            .begin(&provider, purpose, Some(address.as_str()))
             .map(Flow::Browser);
         self.sign_in(account, provider, purpose, begin)
     }
@@ -133,20 +139,25 @@ impl Engine {
         account: AccountId,
         provider: OAuthProvider,
     ) -> Result<(), Error> {
-        let (_, purpose) = self.sign_in_target(account, provider)?;
+        let (_, purpose) = self.sign_in_target(account, &provider)?;
         let begin = self
             .shared
             .authorizer
-            .begin_device(provider, purpose)
+            .begin_device(&provider, purpose)
             .map(Flow::Device);
         self.sign_in(account, provider, purpose, begin)
+    }
+
+    /// [`Query::DiscoverOAuth`](fluxmail_proto::Query::DiscoverOAuth).
+    pub(super) fn discover_oauth(&self, issuer: &str) -> Result<CustomOAuth, Error> {
+        Ok(self.shared.authorizer.discover(issuer)?)
     }
 
     /// The account's address and what its new access tokens are for.
     fn sign_in_target(
         &self,
         account: AccountId,
-        provider: OAuthProvider,
+        provider: &OAuthProvider,
     ) -> Result<(String, TokenPurpose), Error> {
         let row = self
             .shared
@@ -194,18 +205,26 @@ impl Engine {
         let flow = match begin {
             Ok(flow) => flow,
             Err(error) => {
-                return authorization_result(&storage, account, provider, Err(error.into()));
+                return authorization_result(&storage, account, &provider, Err(error.into()));
             }
         };
-        let (announcement, attempt, waiting) = start(flow, account, provider);
+        let (announcement, attempt, waiting) = start(flow, account, &provider);
         let shared = Arc::downgrade(&self.shared);
         let worker_attempt = Arc::clone(&attempt);
+        let worker_provider = provider.clone();
         let spawned = thread::Builder::new()
             .name(format!("fluxmail-authorize-{account}"))
             .spawn(move || {
                 let _scope = shared.upgrade().map(|shared| shared.network.enter(account));
                 let (result, reply) = waiting.run();
-                let result = finish(&shared, account, provider, purpose, &worker_attempt, result);
+                let result = finish(
+                    &shared,
+                    account,
+                    &worker_provider,
+                    purpose,
+                    &worker_attempt,
+                    result,
+                );
                 if let Some(reply) = reply {
                     reply.send(result).ok();
                 }
@@ -215,7 +234,7 @@ impl Engine {
                 AuthErrorKind::Unreachable,
                 format!("cannot start sign-in: {error}"),
             );
-            return authorization_result(&storage, account, provider, Err(error.into()));
+            return authorization_result(&storage, account, &provider, Err(error.into()));
         }
         if let Some(previous) = pending.insert(account, attempt) {
             previous.stop.interrupt();
@@ -261,13 +280,13 @@ impl Engine {
 fn start(
     flow: Flow,
     account: AccountId,
-    provider: OAuthProvider,
+    provider: &OAuthProvider,
 ) -> (Event, Arc<Attempt>, Waiting) {
     match flow {
         Flow::Browser(grant) => {
             let announcement = Event::AuthorizationRequested {
                 account,
-                provider,
+                provider: provider.without_secret().into_owned(),
                 url: grant.url().to_owned(),
             };
             let (manual, incoming) = mpsc::channel();
@@ -281,7 +300,7 @@ fn start(
             let code = device.code();
             let announcement = Event::DeviceCodeIssued {
                 account,
-                provider,
+                provider: provider.without_secret().into_owned(),
                 user_code: code.user_code.clone(),
                 verification_uri: code.verification_uri.clone(),
                 expires_at: code.expires_at,
@@ -337,7 +356,7 @@ fn await_device(mut device: Box<dyn PendingDevice>, stop: &DeviceStop) -> Result
 fn finish(
     shared: &Weak<Shared>,
     account: AccountId,
-    provider: OAuthProvider,
+    provider: &OAuthProvider,
     purpose: TokenPurpose,
     attempt: &Arc<Attempt>,
     result: Result<Grant, AuthError>,
@@ -382,14 +401,17 @@ fn finish(
         }
         keep_refresh(&shared, account, provider, &grant.refresh_token)?;
         tokens.tokens.clear();
-        tokens.tokens.insert((provider, purpose), grant.token);
+        tokens.tokens.insert(
+            purpose,
+            (provider.without_secret().into_owned(), grant.token),
+        );
         Ok(())
     });
     let storage = shared.lock()?;
     let reconnect = result.is_ok()
-        && row
-            .settings
-            .is_some_and(|settings| settings.auth() == Auth::OAuth2(provider));
+        && row.settings.is_some_and(|settings| {
+            matches!(settings.auth(), Auth::OAuth2(current) if same_grant(&current, provider))
+        });
     authorization_result(&storage, account, provider, result)?;
     if reconnect {
         shared.reconnect(account);
@@ -400,11 +422,14 @@ fn finish(
 fn authorization_result(
     storage: &crate::shared::Locked<'_>,
     account: AccountId,
-    provider: OAuthProvider,
+    provider: &OAuthProvider,
     result: Result<(), Error>,
 ) -> Result<(), Error> {
     let event = match &result {
-        Ok(()) => Event::AuthorizationCompleted { account, provider },
+        Ok(()) => Event::AuthorizationCompleted {
+            account,
+            provider: provider.without_secret().into_owned(),
+        },
         Err(error) => Event::AuthorizationFailed {
             account,
             // Error may come from the secret store and has no clonable source.
@@ -425,7 +450,7 @@ fn authorization_result(
 pub(crate) fn resolve_token(
     shared: &Shared,
     account: AccountId,
-    provider: OAuthProvider,
+    provider: &OAuthProvider,
     purpose: TokenPurpose,
 ) -> Result<String, Error> {
     let tokens = shared.oauth_state.tokens(account)?;
@@ -433,40 +458,45 @@ pub(crate) fn resolve_token(
     if shared.lock()?.account(account)?.is_none() {
         return Err(Error::AccountNotFound(account));
     }
-    let key = (provider, purpose);
     let valid_until = shared.clock.now().saturating_add(EXPIRY_MARGIN);
-    if let Some(token) = tokens
-        .tokens
-        .get(&key)
-        .filter(|token| token.expires_at > valid_until)
-    {
+    if let Some((_, token)) = tokens.tokens.get(&purpose).filter(|(issued_by, token)| {
+        same_grant(issued_by, provider) && token.expires_at > valid_until
+    }) {
         return Ok(token.access_token.clone());
     }
     let slot = SecretSlot::OAuthRefresh(account);
     let saved = shared.secrets.get(slot)?;
-    let refresh = saved
+    // The grant names the provider it was made with, with the secret of a
+    // custom provider's client that the settings never hold. It is used only
+    // for the provider the account is set up with now.
+    let saved = saved
         .as_deref()
-        .and_then(|saved| saved.split_once('\n'))
-        .filter(|(stored_provider, refresh)| {
-            *stored_provider == provider_name(provider) && !refresh.is_empty()
-        })
-        .map(|(_, refresh)| refresh)
+        .and_then(parse_saved)
+        .filter(|saved| !saved.refresh.is_empty() && same_grant(&saved.provider, provider))
         .ok_or_else(|| {
             AuthError::new(AuthErrorKind::Denied, "sign in to this email account first")
         })?;
-    let refreshed = shared.authorizer.refresh(provider, purpose, refresh)?;
+    let refreshed = shared
+        .authorizer
+        .refresh(&saved.provider, purpose, saved.refresh)?;
     if let Some(rotated) = refreshed.refresh_token.as_deref() {
-        keep_refresh(shared, account, provider, rotated)?;
+        keep_refresh(shared, account, &saved.provider, rotated)?;
     }
     let access_token = refreshed.token.access_token.clone();
-    tokens.tokens.insert(key, refreshed.token);
+    tokens.tokens.insert(
+        purpose,
+        (
+            saved.provider.without_secret().into_owned(),
+            refreshed.token,
+        ),
+    );
     Ok(access_token)
 }
 
 fn keep_refresh(
     shared: &Shared,
     account: AccountId,
-    provider: OAuthProvider,
+    provider: &OAuthProvider,
     secret: &str,
 ) -> Result<(), Error> {
     if secret.is_empty() {
@@ -476,14 +506,34 @@ fn keep_refresh(
         )
         .into());
     }
+    if secret.contains('\n') {
+        return Err(AuthError::new(
+            AuthErrorKind::Invalid,
+            "the provider returned a refresh token with a line break",
+        )
+        .into());
+    }
     // Keep the provider and token in one keychain value so they rotate together.
-    let secret = format!("{}\n{secret}", provider_name(provider));
+    // A custom provider is kept whole, with its client secret, which the
+    // account settings never hold.
+    let secret = match provider {
+        OAuthProvider::Custom(custom) => {
+            let descriptor = serde_json::to_string(custom.as_ref()).map_err(|error| {
+                AuthError::new(
+                    AuthErrorKind::Invalid,
+                    format!("cannot keep the provider's description: {error}"),
+                )
+            })?;
+            format!("{CUSTOM_GRANT}\n{secret}\n{descriptor}")
+        }
+        _ => format!("{}\n{secret}", provider_name(provider)),
+    };
     Ok(shared
         .secrets
         .set(SecretSlot::OAuthRefresh(account), &secret)?)
 }
 
-fn provider_name(provider: OAuthProvider) -> &'static str {
+fn provider_name(provider: &OAuthProvider) -> &'static str {
     match provider {
         OAuthProvider::Google => "google",
         OAuthProvider::Microsoft => "microsoft",
@@ -491,15 +541,57 @@ fn provider_name(provider: OAuthProvider) -> &'static str {
         OAuthProvider::Aol => "aol",
         OAuthProvider::Yandex => "yandex",
         OAuthProvider::Fastmail => "fastmail",
+        OAuthProvider::Custom(_) => CUSTOM_GRANT,
     }
 }
 
-/// The provider a stored grant names: the inverse of [`provider_name`], which
-/// spells the same snake_case names the settings are serialized with.
+/// A grant as [`keep_refresh`] saved it.
+struct Saved<'a> {
+    provider: OAuthProvider,
+    refresh: &'a str,
+}
+
+/// The provider and refresh token a saved grant names; `None` for a value in
+/// no known format.
+fn parse_saved(saved: &str) -> Option<Saved<'_>> {
+    let (name, rest) = saved.split_once('\n')?;
+    if name == CUSTOM_GRANT {
+        let (refresh, descriptor) = rest.split_once('\n')?;
+        let custom = serde_json::from_str::<CustomOAuth>(descriptor).ok()?;
+        return Some(Saved {
+            provider: OAuthProvider::Custom(Box::new(custom)),
+            refresh,
+        });
+    }
+    Some(Saved {
+        provider: provider_of(name)?,
+        refresh: rest,
+    })
+}
+
+/// The built-in provider a stored grant names: the inverse of
+/// [`provider_name`], which spells the same snake_case names the settings
+/// are serialized with.
 fn provider_of(name: &str) -> Option<OAuthProvider> {
     use serde::Deserialize as _;
     use serde::de::{IntoDeserializer, value::Error};
     OAuthProvider::deserialize(IntoDeserializer::<Error>::into_deserializer(name)).ok()
+}
+
+/// Whether a grant (and the access tokens made from it) of `left` is one of
+/// `right`: the same built-in provider, or the same client at the same
+/// server. What only changes how a token is presented (SASL mechanism, client
+/// authentication), the scopes and the client secret do not separate grants.
+fn same_grant(left: &OAuthProvider, right: &OAuthProvider) -> bool {
+    match (left, right) {
+        (OAuthProvider::Custom(left), OAuthProvider::Custom(right)) => {
+            left.issuer == right.issuer
+                && left.token_endpoint == right.token_endpoint
+                && left.client_id == right.client_id
+        }
+        (OAuthProvider::Custom(_), _) | (_, OAuthProvider::Custom(_)) => false,
+        _ => left == right,
+    }
 }
 
 /// Tells the provider to drop the grant kept for `account`, before the engine
@@ -515,27 +607,23 @@ pub(super) fn revoke_grant(shared: &Shared, account: AccountId) {
             return;
         }
     };
-    let Some((provider, refresh)) = saved
-        .split_once('\n')
-        .and_then(|(name, refresh)| Some((provider_of(name)?, refresh)))
-        .filter(|(_, refresh)| !refresh.is_empty())
-    else {
+    let Some(saved) = parse_saved(&saved).filter(|saved| !saved.refresh.is_empty()) else {
         log::warn!("the OAuth grant of removed account {account} is not in a known format");
         return;
     };
-    if let Err(error) = shared.authorizer.revoke(provider, refresh) {
+    if let Err(error) = shared.authorizer.revoke(&saved.provider, saved.refresh) {
         log::warn!(
             "cannot revoke the {} grant of removed account {account}: {error}",
-            provider_name(provider)
+            provider_name(&saved.provider)
         );
     }
 }
 
-fn same_address(provider: OAuthProvider, left: &str, right: &str) -> bool {
+fn same_address(provider: &OAuthProvider, left: &str, right: &str) -> bool {
     if left.eq_ignore_ascii_case(right) {
         return true;
     }
-    if provider != OAuthProvider::Google {
+    if !matches!(provider, OAuthProvider::Google) {
         return false;
     }
     let (Some((left_name, left_domain)), Some((right_name, right_domain))) =
@@ -595,9 +683,9 @@ pub(crate) fn forget_access(ctx: &crate::shared::Ctx<'_>) -> Result<bool, Error>
     else {
         return Ok(false);
     };
-    let Auth::OAuth2(provider) = settings.auth() else {
+    if !matches!(settings.auth(), Auth::OAuth2(_)) {
         return Ok(false);
-    };
+    }
     let purpose = if matches!(settings, ServerSettings::Graph(_)) {
         TokenPurpose::Graph
     } else {
@@ -605,7 +693,7 @@ pub(crate) fn forget_access(ctx: &crate::shared::Ctx<'_>) -> Result<bool, Error>
     };
     let tokens = ctx.shared.oauth_state.tokens(ctx.account)?;
     let mut tokens = tokens.lock().map_err(|_| Error::Poisoned)?;
-    tokens.tokens.remove(&(provider, purpose));
+    tokens.tokens.remove(&purpose);
     Ok(true)
 }
 

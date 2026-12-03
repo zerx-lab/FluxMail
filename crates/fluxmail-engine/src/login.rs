@@ -1,5 +1,7 @@
 use std::fmt;
 
+use fluxmail_proto::OAuthSasl;
+
 use crate::{RemoteError, RemoteErrorKind};
 
 /// What a connector logs in with: the login name and the secret that proves
@@ -16,11 +18,76 @@ pub enum Credential<'a> {
     /// A password or app password (SASL PLAIN / LOGIN, HTTP Basic).
     Password(&'a str),
     /// An OAuth 2.0 access token or a static API token (SASL XOAUTH2 /
-    /// OAUTHBEARER, HTTP bearer).
+    /// OAUTHBEARER, HTTP bearer). A mail protocol tries the mechanisms in its
+    /// own order (see [`BearerMechanism`]).
     Bearer(&'a str),
+    /// An OAuth 2.0 access token of a provider that names how mail servers
+    /// take it. HTTP protocols send it like a [`Credential::Bearer`].
+    OAuth {
+        token: &'a str,
+        /// What the provider asks for; [`OAuthSasl::Auto`] is
+        /// [`Credential::Bearer`].
+        sasl: OAuthSasl,
+    },
     /// A TLS client certificate: presented in the handshake, and named by
     /// SASL `EXTERNAL` on the mail protocols. No password is sent.
     ClientCertificate(ClientCertificate<'a>),
+}
+
+/// A SASL mechanism an access token goes by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BearerMechanism {
+    /// `XOAUTH2`, which Google, Microsoft and Yahoo defined.
+    XOAuth2,
+    /// `OAUTHBEARER` (RFC 7628).
+    OAuthBearer,
+}
+
+impl BearerMechanism {
+    /// The order a protocol that prefers `OAUTHBEARER` tries them in.
+    pub const OAUTHBEARER_FIRST: &'static [Self] = &[Self::OAuthBearer, Self::XOAuth2];
+    /// The order a protocol that prefers `XOAUTH2` tries them in.
+    pub const XOAUTH2_FIRST: &'static [Self] = &[Self::XOAuth2, Self::OAuthBearer];
+
+    /// The name the server announces it by.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::XOAuth2 => "XOAUTH2",
+            Self::OAuthBearer => "OAUTHBEARER",
+        }
+    }
+}
+
+impl<'a> Credential<'a> {
+    /// The access or API token, for a protocol that sends it as an HTTP
+    /// bearer token; `None` for a password or a certificate.
+    pub fn bearer(&self) -> Option<&'a str> {
+        match *self {
+            Self::Bearer(token) | Self::OAuth { token, .. } => Some(token),
+            Self::Password(_) | Self::ClientCertificate(_) => None,
+        }
+    }
+
+    /// The mechanisms a mail protocol may present the token with, in the
+    /// order to try them; empty for a credential that is not a token. A
+    /// provider that names its mechanism ([`Credential::OAuth`]) gets that one
+    /// alone, else the protocol's own order, `habit`
+    /// ([`BearerMechanism::OAUTHBEARER_FIRST`] or
+    /// [`BearerMechanism::XOAUTH2_FIRST`]).
+    pub fn bearer_mechanisms(
+        &self,
+        habit: &'static [BearerMechanism],
+    ) -> &'static [BearerMechanism] {
+        match self {
+            Self::Bearer(_) => habit,
+            Self::OAuth { sasl, .. } => match sasl {
+                OAuthSasl::Auto => habit,
+                OAuthSasl::XOAuth2 => &[BearerMechanism::XOAuth2],
+                OAuthSasl::OAuthBearer => &[BearerMechanism::OAuthBearer],
+            },
+            Self::Password(_) | Self::ClientCertificate(_) => &[],
+        }
+    }
 }
 
 impl Credential<'_> {
@@ -34,7 +101,9 @@ impl Credential<'_> {
         }
         let message = match self {
             Self::Password(_) => return Ok(()),
-            Self::Bearer(_) => "an access token is never sent over an unencrypted connection",
+            Self::Bearer(_) | Self::OAuth { .. } => {
+                "an access token is never sent over an unencrypted connection"
+            }
             Self::ClientCertificate(_) => "a TLS client certificate needs an encrypted connection",
         };
         Err(RemoteError::new(RemoteErrorKind::Unsupported, message))
@@ -66,6 +135,7 @@ impl fmt::Debug for Credential<'_> {
         match self {
             Self::Password(_) => f.write_str("Password(<redacted>)"),
             Self::Bearer(_) => f.write_str("Bearer(<redacted>)"),
+            Self::OAuth { sasl, .. } => write!(f, "OAuth(<redacted>, {sasl:?})"),
             Self::ClientCertificate(_) => f.write_str("ClientCertificate(<redacted>)"),
         }
     }
@@ -92,6 +162,29 @@ mod tests {
     }
 
     #[test]
+    fn a_named_mechanism_replaces_the_protocols_order() {
+        let habit = BearerMechanism::XOAUTH2_FIRST;
+        let named = |sasl| Credential::OAuth { token: "t", sasl };
+        assert_eq!(Credential::Bearer("t").bearer_mechanisms(habit), habit);
+        assert_eq!(named(OAuthSasl::Auto).bearer_mechanisms(habit), habit);
+        assert_eq!(
+            named(OAuthSasl::OAuthBearer).bearer_mechanisms(habit),
+            [BearerMechanism::OAuthBearer]
+        );
+        assert_eq!(
+            named(OAuthSasl::XOAuth2).bearer_mechanisms(BearerMechanism::OAUTHBEARER_FIRST),
+            [BearerMechanism::XOAuth2]
+        );
+        assert!(
+            Credential::Password("p")
+                .bearer_mechanisms(habit)
+                .is_empty()
+        );
+        assert_eq!(named(OAuthSasl::XOAuth2).bearer(), Some("t"));
+        assert_eq!(Credential::Password("p").bearer(), None);
+    }
+
+    #[test]
     fn only_a_password_may_cross_an_unencrypted_connection() {
         let certificate = ClientCertificate {
             certificates: b"",
@@ -104,6 +197,10 @@ mod tests {
         );
         for credential in [
             Credential::Bearer("ya29.token"),
+            Credential::OAuth {
+                token: "ya29.token",
+                sasl: OAuthSasl::OAuthBearer,
+            },
             Credential::ClientCertificate(certificate),
         ] {
             let error = credential.require_encryption(false).unwrap_err();

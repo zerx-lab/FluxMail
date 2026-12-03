@@ -1,22 +1,24 @@
-//! DMARC (RFC 7489) evaluated here: the policy record at the `From` domain
-//! or its organizational domain, and whether a passing DKIM signature or
-//! the receiving server's SPF pass aligns with the `From` domain.
+//! DMARC (RFC 9989) evaluated here: the policy record found by the DNS
+//! Tree Walk from the `From` domain (its own, its organizational domain's or
+//! a public suffix domain's), and whether a passing DKIM signature or SPF
+//! result aligns with the `From` domain.
 //!
-//! SPF is not evaluated by this client. It would need the IP address that
-//! delivered the message to the receiving server, which only that server
-//! knows with certainty; so SPF counts only as the trusted
-//! `Authentication-Results` field of the account's own server reports it.
+//! SPF counts as the trusted `Authentication-Results` field of the account's
+//! own server reports it; when it reports none, as the check this crate made
+//! from the message's `Received` chain (see [`crate::spf`]).
 
+use std::collections::HashMap;
+
+use fluxmail_engine::RemoteError;
 use fluxmail_proto::{
-    AuthVerdict, DkimSignatureResult, DmarcAlignment, DmarcPolicy, DmarcResult,
-    ReportedAuthentication, SpfVerdict,
+    AuthVerdict, DkimSignatureResult, DmarcAlignment, DmarcPolicy, DmarcPsd, DmarcResult,
+    ReportedAuthentication, SpfCheck, SpfVerdict,
 };
 use mail_parser::MessageParser;
 
 use crate::canon::Message;
 use crate::dkim::{dns_name, trim_fws};
 use crate::net::Dns;
-use crate::results::organizational_domain;
 
 /// The one domain a message's `From` header field names (the author
 /// domain), lowercase, or why there is none.
@@ -56,9 +58,12 @@ pub(crate) fn author_domain(message: &Message<'_>) -> Result<String, &'static st
     Ok(domain)
 }
 
+/// What a DMARC policy record says (RFC 9989 section 4.7), read.
 struct Record {
     policy: DmarcPolicy,
     subdomain_policy: Option<DmarcPolicy>,
+    non_existent_policy: Option<DmarcPolicy>,
+    testing: bool,
     dkim_alignment: DmarcAlignment,
     spf_alignment: DmarcAlignment,
     percent: Option<u8>,
@@ -80,29 +85,64 @@ fn alignment(value: Option<&str>) -> DmarcAlignment {
     }
 }
 
-fn parse_record(text: &str) -> Result<Record, &'static str> {
-    let tag = |wanted: &str| {
-        text.split(';').find_map(|item| {
-            let (name, value) = item.split_once('=')?;
-            trim_fws(name)
-                .eq_ignore_ascii_case(wanted)
-                .then(|| trim_fws(value))
+/// The first tag called `wanted` of a record.
+fn tag<'a>(text: &'a str, wanted: &str) -> Option<&'a str> {
+    text.split(';').find_map(|item| {
+        let (name, value) = item.split_once('=')?;
+        trim_fws(name)
+            .eq_ignore_ascii_case(wanted)
+            .then(|| trim_fws(value))
+    })
+}
+
+/// The `psd` tag: `y`, `n`, or anything else for "unspecified".
+fn psd(text: &str) -> DmarcPsd {
+    match tag(text, "psd").map(str::to_ascii_lowercase).as_deref() {
+        Some("y") => DmarcPsd::Public,
+        Some("n") => DmarcPsd::Organizational,
+        _ => DmarcPsd::Unspecified,
+    }
+}
+
+/// Whether `rua` lists at least one syntactically valid URI (`scheme:rest`,
+/// with the optional `!size` limit).
+fn has_reporting_uri(value: &str) -> bool {
+    value.split(',').any(|item| {
+        let item = trim_fws(item);
+        item.split_once(':').is_some_and(|(scheme, rest)| {
+            scheme
+                .chars()
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+                && !rest.is_empty()
         })
-    };
-    let policy_tag = tag("p").and_then(policy);
-    // RFC 7489 §6.3: a record without a usable p= still asks for reports
-    // when it has rua=, and then counts as p=none.
-    let chosen = match (policy_tag, tag("rua")) {
-        (Some(found), _) => found,
-        (None, Some(rua)) if !rua.is_empty() => DmarcPolicy::None,
-        (None, _) => return Err("the DMARC record has no valid policy"),
+    })
+}
+
+fn parse_record(text: &str) -> Result<Record, &'static str> {
+    let (sp, np) = (tag(text, "sp"), tag(text, "np"));
+    let extras_valid = sp.is_none_or(|value| policy(value).is_some())
+        && np.is_none_or(|value| policy(value).is_some());
+    let reports = tag(text, "rua").is_some_and(has_reporting_uri);
+    // RFC 9989 section 4.10.1: a record without a usable p= (or with an
+    // unusable sp= or np=) still asks for reports when it has a reporting
+    // URI, and then counts as p=none.
+    let (chosen, subdomain_policy, non_existent_policy) = match tag(text, "p").and_then(policy) {
+        Some(found) if extras_valid => (found, sp.and_then(policy), np.and_then(policy)),
+        _ if reports => (DmarcPolicy::None, None, None),
+        _ => return Err("the DMARC record has no valid policy"),
     };
     Ok(Record {
         policy: chosen,
-        subdomain_policy: tag("sp").and_then(policy),
-        dkim_alignment: alignment(tag("adkim")),
-        spf_alignment: alignment(tag("aspf")),
-        percent: tag("pct")
+        subdomain_policy,
+        non_existent_policy,
+        testing: tag(text, "t").is_some_and(|value| value.eq_ignore_ascii_case("y")),
+        dkim_alignment: alignment(tag(text, "adkim")),
+        spf_alignment: alignment(tag(text, "aspf")),
+        percent: tag(text, "pct")
             .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
             .and_then(|value| value.parse().ok())
             .filter(|percent| *percent <= 100),
@@ -110,46 +150,201 @@ fn parse_record(text: &str) -> Result<Record, &'static str> {
 }
 
 /// What looking for the record at one domain found.
+#[derive(Clone)]
 enum Found {
     Record(String),
     None,
+    /// Several records: all are discarded (RFC 9989 section 4.10).
     Several,
 }
 
-fn find(dns: &dyn Dns, domain: &str) -> Result<Found, fluxmail_engine::RemoteError> {
-    let mut records: Vec<String> = dns
-        .txt(&format!("_dmarc.{domain}."))?
-        .into_iter()
-        .filter(|record| {
-            record
-                .split(';')
-                .next()
-                .and_then(|first| first.split_once('='))
-                .is_some_and(|(name, value)| trim_fws(name) == "v" && trim_fws(value) == "DMARC1")
-        })
-        .collect();
-    Ok(match records.len() {
-        0 => Found::None,
-        1 => records.pop().map_or(Found::None, Found::Record),
-        _ => Found::Several,
-    })
+/// A DMARC policy record found while walking the DNS tree.
+struct Published {
+    domain: String,
+    text: String,
+    psd: DmarcPsd,
 }
 
-fn aligned(authenticated: &str, author: &str, mode: DmarcAlignment) -> bool {
-    match mode {
-        DmarcAlignment::Strict => authenticated.eq_ignore_ascii_case(author),
-        DmarcAlignment::Relaxed => {
-            organizational_domain(authenticated) == organizational_domain(author)
+/// The DNS lookups of one evaluation. Walks for different domains share
+/// their upper names, so every answer is remembered.
+struct Lookups<'a> {
+    dns: &'a dyn Dns,
+    names: HashMap<String, Found>,
+    organizations: HashMap<String, String>,
+}
+
+impl<'a> Lookups<'a> {
+    fn new(dns: &'a dyn Dns) -> Self {
+        Self {
+            dns,
+            names: HashMap::new(),
+            organizations: HashMap::new(),
         }
+    }
+
+    /// The DMARC policy record published at `_dmarc.<domain>`: the one TXT
+    /// record that starts with the version tag.
+    fn find(&mut self, domain: &str) -> Result<Found, RemoteError> {
+        if let Some(found) = self.names.get(domain) {
+            return Ok(found.clone());
+        }
+        let mut records: Vec<String> = self
+            .dns
+            .txt(&format!("_dmarc.{domain}."))?
+            .into_iter()
+            .filter(|record| {
+                record
+                    .split(';')
+                    .next()
+                    .and_then(|first| first.split_once('='))
+                    .is_some_and(|(name, value)| {
+                        trim_fws(name) == "v" && trim_fws(value) == "DMARC1"
+                    })
+            })
+            .collect();
+        let found = match records.len() {
+            0 => Found::None,
+            1 => records.pop().map_or(Found::None, Found::Record),
+            _ => Found::Several,
+        };
+        self.names.insert(domain.to_owned(), found.clone());
+        Ok(found)
+    }
+
+    /// The DNS Tree Walk (RFC 9989 section 4.10) from `domain`: the policy
+    /// records on its way up, longest name first. It starts with `domain`
+    /// itself, jumps to the last seven labels of a longer name, then drops one
+    /// label at a time, and stops at a record that has `psd=y` or `psd=n`.
+    fn walk(&mut self, domain: &str) -> Result<Vec<Published>, RemoteError> {
+        let labels: Vec<&str> = domain.split('.').collect();
+        let mut found = Vec::new();
+        let mut start = 0;
+        while let Some(rest) = labels.get(start..).filter(|rest| !rest.is_empty()) {
+            let target = rest.join(".");
+            if let Found::Record(text) = self.find(&target)? {
+                let psd = psd(&text);
+                found.push(Published {
+                    domain: target,
+                    text,
+                    psd,
+                });
+                if psd != DmarcPsd::Unspecified {
+                    break;
+                }
+            }
+            start = if start == 0 && labels.len() > WALK_LABELS {
+                labels.len() - WALK_LABELS
+            } else {
+                start + 1
+            };
+        }
+        Ok(found)
+    }
+
+    /// The organizational domain of `domain` (RFC 9989 section 4.10.2).
+    fn organizational(&mut self, domain: &str) -> Result<String, RemoteError> {
+        if let Some(known) = self.organizations.get(domain) {
+            return Ok(known.clone());
+        }
+        let records = self.walk(domain)?;
+        let organizational = organizational(domain, &records);
+        self.organizations
+            .insert(domain.to_owned(), organizational.clone());
+        Ok(organizational)
     }
 }
 
-/// Evaluates DMARC for the message. `dkim` are the DKIM results made for
-/// it and `reported` the trusted `Authentication-Results` fields.
+/// The labels at which a tree walk jumps down to (RFC 9989 section 4.10
+/// step 4): a name with more than eight labels continues with its last
+/// seven.
+const WALK_LABELS: usize = 7;
+
+/// The organizational domain of `start` given the records its tree walk
+/// found, longest name first (RFC 9989 section 4.10.2): the record with
+/// `psd=n`; else the name one label below a `psd=y` record other than the
+/// one at `start`; else the shortest name with a record. Without a record
+/// it is `start` itself.
+fn organizational(start: &str, records: &[Published]) -> String {
+    for record in records {
+        match record.psd {
+            DmarcPsd::Organizational => return record.domain.clone(),
+            DmarcPsd::Public if record.domain != start => {
+                return below(start, &record.domain);
+            }
+            DmarcPsd::Public | DmarcPsd::Unspecified => {}
+        }
+    }
+    records
+        .last()
+        .map_or_else(|| start.to_owned(), |record| record.domain.clone())
+}
+
+/// The name one label below `ancestor` on the way to `start`.
+fn below(start: &str, ancestor: &str) -> String {
+    let wanted = ancestor.split('.').count() + 1;
+    let labels: Vec<&str> = start.split('.').collect();
+    labels
+        .get(labels.len().saturating_sub(wanted)..)
+        .map_or_else(|| start.to_owned(), |rest| rest.join("."))
+}
+
+/// The record that governs `from` (RFC 9989 section 4.10.1): its own, else
+/// the organizational domain's, else its public suffix domain's.
+fn applicable<'a>(
+    from: &str,
+    records: &'a [Published],
+    organization: &str,
+) -> Option<&'a Published> {
+    records
+        .first()
+        .filter(|record| record.domain == from)
+        .or_else(|| records.iter().find(|record| record.domain == organization))
+        .or_else(|| {
+            records
+                .last()
+                .filter(|record| record.psd == DmarcPsd::Public)
+        })
+}
+
+/// One level milder: what a failing message gets while the owner tests
+/// (`t=y`).
+fn milder(policy: DmarcPolicy) -> DmarcPolicy {
+    match policy {
+        DmarcPolicy::Reject => DmarcPolicy::Quarantine,
+        DmarcPolicy::Quarantine | DmarcPolicy::None => DmarcPolicy::None,
+    }
+}
+
+/// Whether `identifier`, authenticated by DKIM or SPF, aligns with `from`.
+/// Names that differ only in their organizational domain need tree walks;
+/// a name under another top-level domain cannot share one.
+fn aligned(
+    lookups: &mut Lookups<'_>,
+    identifier: &str,
+    from: &str,
+    mode: DmarcAlignment,
+) -> Result<bool, RemoteError> {
+    let identifier = identifier.trim_end_matches('.').to_ascii_lowercase();
+    if identifier == from {
+        return Ok(true);
+    }
+    if mode == DmarcAlignment::Strict
+        || !dns_name(&identifier)
+        || identifier.rsplit('.').next() != from.rsplit('.').next()
+    {
+        return Ok(false);
+    }
+    Ok(lookups.organizational(&identifier)? == lookups.organizational(from)?)
+}
+
+/// Evaluates DMARC (RFC 9989) for the message. `dkim` are the DKIM results
+/// made for it, `reported` the trusted `Authentication-Results` fields and
+/// `spf` the SPF check made here, which counts only when it passed.
 pub(crate) fn evaluate(
     message: &Message<'_>,
     dkim: &[DkimSignatureResult],
     reported: &[ReportedAuthentication],
+    spf: Option<&SpfCheck>,
     dns: &dyn Dns,
 ) -> DmarcResult {
     let mut result = DmarcResult {
@@ -159,6 +354,11 @@ pub(crate) fn evaluate(
         record_domain: None,
         policy: None,
         subdomain_policy: None,
+        non_existent_subdomain_policy: None,
+        psd: DmarcPsd::Unspecified,
+        testing: false,
+        organizational_domain: None,
+        effective_policy: None,
         percent: None,
         dkim_alignment: DmarcAlignment::Relaxed,
         spf_alignment: DmarcAlignment::Relaxed,
@@ -173,36 +373,34 @@ pub(crate) fn evaluate(
         }
     };
     result.from_domain = Some(from.clone());
-    let organizational = organizational_domain(&from);
-    let mut domains = vec![from.as_str()];
-    if organizational != from {
-        domains.push(&organizational);
-    }
-    let mut found = None;
-    for domain in domains {
-        match find(dns, domain) {
-            Ok(Found::Record(text)) => {
-                found = Some((domain.to_owned(), text));
-                break;
-            }
-            Ok(Found::None) => {}
-            Ok(Found::Several) => {
-                result.reason = Some("the domain publishes several DMARC records".to_owned());
-                return result;
-            }
-            Err(error) => {
-                result.result = AuthVerdict::TempError;
-                result.reason = Some(error.to_string());
-                return result;
-            }
+    let mut lookups = Lookups::new(dns);
+    let records = match lookups.walk(&from) {
+        Ok(records) => records,
+        Err(error) => {
+            result.result = AuthVerdict::TempError;
+            result.reason = Some(error.to_string());
+            return result;
         }
-    }
-    let Some((record_domain, text)) = found else {
-        result.reason = Some("the domain publishes no DMARC record".to_owned());
+    };
+    let organization = organizational(&from, &records);
+    let Some(published) = applicable(&from, &records, &organization) else {
+        result.reason = Some(
+            if matches!(lookups.names.get(&from), Some(Found::Several)) {
+                "the domain publishes several DMARC records"
+            } else {
+                "the domain publishes no DMARC record"
+            }
+            .to_owned(),
+        );
         return result;
     };
-    result.record_domain = Some(record_domain.clone());
-    let record = match parse_record(&text) {
+    lookups
+        .organizations
+        .insert(from.clone(), organization.clone());
+    result.record_domain = Some(published.domain.clone());
+    result.organizational_domain = Some(organization);
+    result.psd = published.psd;
+    let record = match parse_record(&published.text) {
         Ok(record) => record,
         Err(reason) => {
             result.result = AuthVerdict::PermError;
@@ -212,26 +410,79 @@ pub(crate) fn evaluate(
     };
     result.policy = Some(record.policy);
     result.subdomain_policy = record.subdomain_policy;
+    result.non_existent_subdomain_policy = record.non_existent_policy;
+    result.testing = record.testing;
     result.percent = record.percent;
     result.dkim_alignment = record.dkim_alignment;
     result.spf_alignment = record.spf_alignment;
-    result.dkim_aligned = dkim.iter().any(|signature| {
-        signature.result == AuthVerdict::Pass
-            && !signature.domain.is_empty()
-            && aligned(&signature.domain, &from, record.dkim_alignment)
+    // The record of a parent domain speaks of its subdomains with `sp`, and
+    // with `np` for one that does not exist.
+    let mut effective = record.policy;
+    if published.domain != from {
+        let missing = match record.non_existent_policy {
+            Some(_) => match dns.exists(&format!("{from}.")) {
+                Ok(exists) => !exists,
+                Err(error) => {
+                    result.result = AuthVerdict::TempError;
+                    result.reason = Some(error.to_string());
+                    return result;
+                }
+            },
+            None => false,
+        };
+        effective = match (missing, record.non_existent_policy) {
+            (true, Some(np)) => np,
+            (true, None) | (false, _) => record.subdomain_policy.unwrap_or(record.policy),
+        };
+    }
+    result.effective_policy = Some(if record.testing {
+        milder(effective)
+    } else {
+        effective
     });
-    result.spf_aligned = reported
+    let mut error = None;
+    let mut remember = |outcome: Result<bool, RemoteError>| match outcome {
+        Ok(aligned) => aligned,
+        Err(failure) => {
+            error.get_or_insert(failure);
+            false
+        }
+    };
+    for signature in dkim {
+        if signature.result == AuthVerdict::Pass && !signature.domain.is_empty() {
+            let outcome = aligned(
+                &mut lookups,
+                &signature.domain,
+                &from,
+                record.dkim_alignment,
+            );
+            if remember(outcome) {
+                result.dkim_aligned = true;
+                break;
+            }
+        }
+    }
+    let passed = reported
         .iter()
         .filter_map(|server| server.spf.as_ref())
-        .any(|spf| {
-            spf.result == SpfVerdict::Pass
-                && spf
-                    .domain
-                    .as_deref()
-                    .is_some_and(|domain| aligned(domain, &from, record.spf_alignment))
-        });
+        .filter(|spf| spf.result == SpfVerdict::Pass)
+        .filter_map(|spf| spf.domain.as_deref())
+        .chain(
+            spf.filter(|check| check.result == SpfVerdict::Pass)
+                .map(|check| check.domain.as_str()),
+        );
+    for domain in passed {
+        let outcome = aligned(&mut lookups, domain, &from, record.spf_alignment);
+        if remember(outcome) {
+            result.spf_aligned = true;
+            break;
+        }
+    }
     if result.dkim_aligned || result.spf_aligned {
         result.result = AuthVerdict::Pass;
+    } else if let Some(failure) = error {
+        result.result = AuthVerdict::TempError;
+        result.reason = Some(failure.to_string());
     } else {
         result.result = AuthVerdict::Fail;
         result.reason = Some("no authenticated domain aligns with the From domain".to_owned());

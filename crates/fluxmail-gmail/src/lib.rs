@@ -16,9 +16,9 @@ mod vacation;
 mod write;
 
 use fluxmail_engine::{
-    BackfillPage, Clock, Credential, Delta, Envelope, IdleOutcome, Interrupt, Login, PubSub,
-    RemoteError, RemoteErrorKind, RemoteFolder, RemoteItem, ServerRule, StoreConnector,
-    StoreFeatures, StoreSession, SystemClock,
+    BackfillPage, Clock, Delta, Envelope, IdleOutcome, Interrupt, Login, PubSub, RemoteError,
+    RemoteErrorKind, RemoteFolder, RemoteItem, ServerRule, StoreConnector, StoreFeatures,
+    StoreSession, SystemClock,
 };
 use fluxmail_net::Network;
 use fluxmail_proto::{Identity, MessageFlags, Quota, SearchCriteria, Vacation};
@@ -60,7 +60,7 @@ impl GmailConnector {
     }
 
     fn http(&self, login: &Login<'_>) -> Result<Http, RemoteError> {
-        let Credential::Bearer(token) = login.credential else {
+        let Some(token) = login.credential.bearer() else {
             return Err(auth_error("Gmail requires a Google OAuth access token"));
         };
         if token.is_empty() {

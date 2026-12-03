@@ -1,0 +1,580 @@
+# The OpenSPF test suite for RFC 7208 (release 2014.04, rfc7208-tests.yml,
+# http://www.openspf.org/Test_Suite), converted to tab-separated records.
+# Contributors: Stuart D Gathman, Julian Mehnle, Frank Ellermann, Scott
+# Kitterman, Wayne Schlitt, Craig Whitmore, Norman Maurer, Mark Shewmaker,
+# Philip Gladstone. The original file and its three-clause BSD license are
+# kept by https://github.com/sdgathman/pyspf (test/).
+#
+# '@' starts a section with its own zone; 'z' adds a record (txt a aaaa mx
+# ptr cname), 'x' makes a name exist without records of the type asked, 'o'
+# makes queries for a name time out ('o' name 'txt' also for TXT), and 't'
+# is a test: name, HELO, client, MAIL FROM, accepted results, explanation
+# ('-' when none is asserted, 'DEFAULT' when the receiver's own text applies).
+# The zone's SPF-type records stand for TXT records only when the name has
+# no TXT entry at all (RFC 7208 removed the SPF type).
+# Text fields write a backslash as \\ and a control character as \xNN.
+@	Initial processing
+o	example.com	txt
+z	example.net	txt	v=spf1 -all exp=exp.example.net
+z	a.example.net	txt	v=spf1 -all exp=exp.example.net
+z	exp.example.net	txt	%{l}
+z	a12345678901234567890123456789012345678901234567890123456789012.example.com	txt	v=spf1 -all
+z	hosed.example.com	txt	v=spf1 a:ï»¿garbage.example.net -all
+z	hosed2.example.com	txt	v=spf1 a:example.net -all
+z	hosed3.example.com	txt	v=spf1 a:example.net all
+z	nothosed.example.com	txt	v=spf1 a:example.net -all
+z	nothosed.example.com	txt	
+z	ctrl.example.com	a	192.0.2.3
+z	ctrl.example.com	txt	v=spf1 a:ctrl.example.com\x0dptr -all
+z	fine.example.com	txt	v=spf1 a  -all
+z	trail.example.com	txt	v=spf1 a -all 
+t	toolonglabel	mail.example.net	1.2.3.5	lyme.eater@A123456789012345678901234567890123456789012345678901234567890123.example.com	none	-
+t	longlabel	mail.example.net	1.2.3.5	lyme.eater@A12345678901234567890123456789012345678901234567890123456789012.example.com	fail	-
+t	emptylabel	mail.example.net	1.2.3.5	lyme.eater@A...example.com	none	-
+t	helo-not-fqdn	A2345678	1.2.3.5		none	-
+t	helo-domain-literal	[1.2.3.5]	1.2.3.5		none	-
+t	nolocalpart	mail.example.net	1.2.3.4	@example.net	fail	postmaster
+t	domain-literal	OEMCOMPUTER	1.2.3.5	foo@[1.2.3.5]	none	-
+t	non-ascii-policy	hosed	1.2.3.4	foobar@hosed.example.com	permerror	-
+t	non-ascii-mech	hosed	1.2.3.4	foobar@hosed2.example.com	permerror	-
+t	non-ascii-result	hosed	1.2.3.4	foobar@hosed3.example.com	permerror	-
+t	non-ascii-non-spf	hosed	1.2.3.4	foobar@nothosed.example.com	fail	DEFAULT
+t	control-char-policy	hosed	192.0.2.3	foobar@ctrl.example.com	permerror	-
+t	two-spaces	hosed	1.2.3.4	actually@fine.example.com	fail	-
+t	trailing-space	hosed	192.0.2.5	silly@trail.example.com	fail	-
+@	Record lookup
+z	both.example.net	txt	v=spf1 -all
+z	txtonly.example.net	txt	v=spf1 -all
+x	spfonly.example.net
+z	spftimeout.example.net	txt	v=spf1 -all
+o	spftimeout.example.net
+x	txttimeout.example.net
+o	txttimeout.example.net	txt
+x	nospftxttimeout.example.net
+o	nospftxttimeout.example.net	txt
+o	alltimeout.example.net	txt
+t	both	mail.example.net	1.2.3.4	foo@both.example.net	fail	-
+t	txtonly	mail.example.net	1.2.3.4	foo@txtonly.example.net	fail	-
+t	spfonly	mail.example.net	1.2.3.4	foo@spfonly.example.net	none	-
+t	spftimeout	mail.example.net	1.2.3.4	foo@spftimeout.example.net	fail	-
+t	txttimeout	mail.example.net	1.2.3.4	foo@txttimeout.example.net	temperror	-
+t	nospftxttimeout	mail.example.net	1.2.3.4	foo@nospftxttimeout.example.net	temperror	-
+t	alltimeout	mail.example.net	1.2.3.4	foo@alltimeout.example.net	temperror	-
+@	Selecting records
+z	example3.com	mx	0	mail.example1.com
+z	example3.com	txt	v=spf10
+z	example3.com	txt	v=spf1 mx
+z	example1.com	txt	v=spf1
+z	example2.com	txt	v=spf1mx
+z	mail.example1.com	a	1.2.3.4
+z	example4.com	txt	v=spf1 -all
+z	example5.com	txt	v=spf1 -all
+z	example5.com	txt	v=spf1 +all
+z	example6.com	txt	v=spf1 -all
+z	example6.com	txt	V=sPf1 +all
+z	example7.com	txt	v=spf1 -all
+z	example7.com	txt	v=spf1 -all
+z	example8.com	txt	v=spf1 +all
+z	example9.com	txt	v=SpF1 ~all
+t	nospace1	mail.example1.com	1.2.3.4	foo@example2.com	none	-
+t	empty	mail1.example1.com	1.2.3.4	foo@example1.com	neutral	-
+t	nospace2	mail.example1.com	1.2.3.4	foo@example3.com	pass	-
+t	spfoverride	mail.example1.com	1.2.3.4	foo@example4.com	fail	-
+t	multitxt1	mail.example1.com	1.2.3.4	foo@example5.com	permerror	-
+t	multitxt2	mail.example1.com	1.2.3.4	foo@example6.com	permerror	-
+t	multispf1	mail.example1.com	1.2.3.4	foo@example7.com	permerror|fail	-
+t	multispf2	mail.example1.com	1.2.3.4	foo@example8.com	pass	-
+t	nospf	mail.example1.com	1.2.3.4	foo@mail.example1.com	none	-
+t	case-insensitive	mail.example1.com	1.2.3.4	foo@example9.com	softfail	-
+@	Record evaluation
+z	mail.example.com	a	1.2.3.4
+z	t1.example.com	txt	v=spf1 ip4:1.2.3.4 -all moo
+z	t2.example.com	txt	v=spf1 moo.cow-far_out=man:dog/cat ip4:1.2.3.4 -all
+z	t3.example.com	txt	v=spf1 moo.cow/far_out=man:dog/cat ip4:1.2.3.4 -all
+z	t4.example.com	txt	v=spf1 moo.cow:far_out=man:dog/cat ip4:1.2.3.4 -all
+z	t5.example.com	txt	v=spf1 redirect=t5.example.com ~all
+z	t6.example.com	txt	v=spf1 ip4:1.2.3.4 redirect=t2.example.com
+z	t7.example.com	txt	v=spf1 ip4:1.2.3.4
+z	t8.example.com	txt	v=spf1 ip4:1.2.3.4 redirect:t2.example.com
+z	t9.example.com	txt	v=spf1 a:foo-bar -all
+z	t10.example.com	txt	v=spf1 a:mail.example...com -all
+z	t11.example.com	txt	v=spf1 a:a123456789012345678901234567890123456789012345678901234567890123.example.com -all
+z	t12.example.com	txt	v=spf1 a:%{H}.bar -all
+t	detect-errors-anywhere	mail.example.com	1.2.3.4	foo@t1.example.com	permerror	-
+t	modifier-charset-good	mail.example.com	1.2.3.4	foo@t2.example.com	pass	-
+t	modifier-charset-bad1	mail.example.com	1.2.3.4	foo@t3.example.com	permerror	-
+t	modifier-charset-bad2	mail.example.com	1.2.3.4	foo@t4.example.com	permerror	-
+t	redirect-after-mechanisms1	mail.example.com	1.2.3.4	foo@t5.example.com	softfail	-
+t	redirect-after-mechanisms2	mail.example.com	1.2.3.5	foo@t6.example.com	fail	-
+t	default-result	mail.example.com	1.2.3.5	foo@t7.example.com	neutral	-
+t	redirect-is-modifier	mail.example.com	1.2.3.4	foo@t8.example.com	permerror	-
+t	invalid-domain	mail.example.com	1.2.3.4	foo@t9.example.com	permerror	-
+t	invalid-domain-empty-label	mail.example.com	1.2.3.4	foo@t10.example.com	fail|permerror	-
+t	invalid-domain-long	mail.example.com	1.2.3.4	foo@t11.example.com	fail|permerror	-
+t	invalid-domain-long-via-macro	%%%%%%%%%%%%%%%%%%%%%%	1.2.3.4	foo@t12.example.com	fail|permerror	-
+@	ALL mechanism syntax
+z	mail.example.com	a	1.2.3.4
+z	e1.example.com	txt	v=spf1 -all.
+z	e2.example.com	txt	v=spf1 -all:foobar
+z	e3.example.com	txt	v=spf1 -all/8
+z	e4.example.com	txt	v=spf1 ?all
+z	e5.example.com	txt	v=spf1 all -all
+t	all-dot	mail.example.com	1.2.3.4	foo@e1.example.com	permerror	-
+t	all-arg	mail.example.com	1.2.3.4	foo@e2.example.com	permerror	-
+t	all-cidr	mail.example.com	1.2.3.4	foo@e3.example.com	permerror	-
+t	all-neutral	mail.example.com	1.2.3.4	foo@e4.example.com	neutral	-
+t	all-double	mail.example.com	1.2.3.4	foo@e5.example.com	pass	-
+@	PTR mechanism syntax
+z	mail.example.com	a	1.2.3.4
+z	mail.example.com	aaaa	2001:db8::1
+z	e1.example.com	txt	v=spf1 ptr/0 -all
+z	e2.example.com	txt	v=spf1 ptr:example.com -all
+z	4.3.2.1.in-addr.arpa	ptr	e3.example.com
+z	4.3.2.1.in-addr.arpa	ptr	e4.example.com
+z	4.3.2.1.in-addr.arpa	ptr	mail.example.com
+z	1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.E.B.A.B.E.F.A.C.ip6.arpa	ptr	e3.example.com
+z	1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.D.0.1.0.0.2.ip6.arpa	ptr	mail.Example.com
+z	e3.example.com	a	1.2.3.4
+z	e3.example.com	aaaa	CAFE:BABE::1
+z	e3.example.com	txt	v=spf1 ptr -all
+z	e4.example.com	txt	v=spf1 ptr -all
+z	e5.example.com	txt	v=spf1 ptr:
+z	e6.example.com	txt	v=spf1 ptr:example.Com -all
+z	loop.example.com	txt	v=spf1 ptr
+z	4.2.0.192.in-addr.arpa	ptr	loop4.example.com.
+z	loop4.example.com	cname	CNAME.example.com.
+z	cname.example.com	cname	CNAME.example.com.
+t	ptr-cidr	mail.example.com	1.2.3.4	foo@e1.example.com	permerror	-
+t	ptr-match-target	mail.example.com	1.2.3.4	foo@e2.example.com	pass	-
+t	ptr-match-implicit	mail.example.com	1.2.3.4	foo@e3.example.com	pass	-
+t	ptr-nomatch-invalid	mail.example.com	1.2.3.4	foo@e4.example.com	fail	-
+t	ptr-match-ip6	mail.example.com	CAFE:BABE::1	foo@e3.example.com	pass	-
+t	ptr-empty-domain	mail.example.com	1.2.3.4	foo@e5.example.com	permerror	-
+t	ptr-case-change	mail.example.com	2001:db8::1	bar@e6.example.com	pass	-
+t	ptr-cname-loop	loop.example.com	192.0.2.4	postmaster@loop.example.com	neutral	-
+@	A mechanism syntax
+z	mail.example.com	a	1.2.3.4
+z	e1.example.com	txt	v=spf1 a/0 -all
+z	e2.example.com	a	1.1.1.1
+z	e2.example.com	aaaa	1234::2
+z	e2.example.com	txt	v=spf1 a/0 -all
+z	e2a.example.com	aaaa	1234::1
+z	e2a.example.com	txt	v=spf1 a//0 -all
+z	e2b.example.com	a	1.1.1.1
+z	e2b.example.com	txt	v=spf1 a//0 -all
+z	ipv6.example.com	aaaa	1234::1
+z	ipv6.example.com	a	1.1.1.1
+z	ipv6.example.com	txt	v=spf1 a -all
+z	e3.example.com	txt	v=spf1 a:foo.example.com\x00
+z	e4.example.com	txt	v=spf1 a:111.222.33.44
+z	e5.example.com	txt	v=spf1 a:abc.123
+z	e5a.example.com	txt	v=spf1 a:museum
+z	e5b.example.com	txt	v=spf1 a:museum.
+z	e6.example.com	txt	v=spf1 a//33 -all
+z	e6a.example.com	txt	v=spf1 a/33 -all
+z	e7.example.com	txt	v=spf1 a//129 -all
+z	e8.example.com	a	1.2.3.5
+z	e8.example.com	aaaa	2001:db8:1234::dead:beef
+z	e8.example.com	txt	v=spf1 a/24//64 -all
+z	e8e.example.com	a	1.2.3.5
+z	e8e.example.com	aaaa	2001:db8:1234::dead:beef
+z	e8e.example.com	txt	v=spf1 a/24/64 -all
+z	e8a.example.com	a	1.2.3.5
+z	e8a.example.com	aaaa	2001:db8:1234::dead:beef
+z	e8a.example.com	txt	v=spf1 a/24 -all
+z	e8b.example.com	a	1.2.3.5
+z	e8b.example.com	aaaa	2001:db8:1234::dead:beef
+z	e8b.example.com	txt	v=spf1 a//64 -all
+z	e9.example.com	txt	v=spf1 a:example.com:8080
+z	e10.example.com	txt	v=spf1 a:foo.example.com/24
+z	foo.example.com	a	1.1.1.1
+z	foo.example.com	a	1.2.3.5
+z	e11.example.com	txt	v=spf1 a:foo:bar/baz.example.com
+z	foo:bar/baz.example.com	a	1.2.3.4
+z	e12.example.com	txt	v=spf1 a:example.-com
+z	e13.example.com	txt	v=spf1 a:
+z	e14.example.com	txt	v=spf1 a:foo.example.xn--zckzah -all
+z	foo.example.xn--zckzah	a	1.2.3.4
+t	a-cidr6	mail.example.com	1.2.3.4	foo@e6.example.com	fail	-
+t	a-bad-cidr4	mail.example.com	1.2.3.4	foo@e6a.example.com	permerror	-
+t	a-bad-cidr6	mail.example.com	1.2.3.4	foo@e7.example.com	permerror	-
+t	a-dual-cidr-ip4-match	mail.example.com	1.2.3.4	foo@e8.example.com	pass	-
+t	a-dual-cidr-ip4-err	mail.example.com	1.2.3.4	foo@e8e.example.com	permerror	-
+t	a-dual-cidr-ip6-match	mail.example.com	2001:db8:1234::cafe:babe	foo@e8.example.com	pass	-
+t	a-dual-cidr-ip4-default	mail.example.com	1.2.3.4	foo@e8b.example.com	fail	-
+t	a-dual-cidr-ip6-default	mail.example.com	2001:db8:1234::cafe:babe	foo@e8a.example.com	fail	-
+t	a-multi-ip1	mail.example.com	1.2.3.4	foo@e10.example.com	pass	-
+t	a-multi-ip2	mail.example.com	1.2.3.4	foo@e10.example.com	pass	-
+t	a-bad-domain	mail.example.com	1.2.3.4	foo@e9.example.com	permerror	-
+t	a-nxdomain	mail.example.com	1.2.3.4	foo@e1.example.com	fail	-
+t	a-cidr4-0	mail.example.com	1.2.3.4	foo@e2.example.com	pass	-
+t	a-cidr4-0-ip6	mail.example.com	1234::1	foo@e2.example.com	fail	-
+t	a-cidr6-0-ip4	mail.example.com	1.2.3.4	foo@e2a.example.com	fail	-
+t	a-cidr6-0-ip4mapped	mail.example.com	::FFFF:1.2.3.4	foo@e2a.example.com	fail	-
+t	a-cidr6-0-ip6	mail.example.com	1234::1	foo@e2a.example.com	pass	-
+t	a-ip6-dualstack	mail.example.com	1234::1	foo@ipv6.example.com	pass	-
+t	a-cidr6-0-nxdomain	mail.example.com	1234::1	foo@e2b.example.com	fail	-
+t	a-null	mail.example.com	1.2.3.5	foo@e3.example.com	permerror	-
+t	a-numeric	mail.example.com	1.2.3.4	foo@e4.example.com	permerror	-
+t	a-numeric-toplabel	mail.example.com	1.2.3.4	foo@e5.example.com	permerror	-
+t	a-dash-in-toplabel	mail.example.com	1.2.3.4	foo@e14.example.com	pass	-
+t	a-bad-toplabel	mail.example.com	1.2.3.4	foo@e12.example.com	permerror	-
+t	a-only-toplabel	mail.example.com	1.2.3.4	foo@e5a.example.com	permerror	-
+t	a-only-toplabel-trailing-dot	mail.example.com	1.2.3.4	foo@e5b.example.com	permerror	-
+t	a-colon-domain	mail.example.com	1.2.3.4	foo@e11.example.com	pass	-
+t	a-colon-domain-ip4mapped	mail.example.com	::FFFF:1.2.3.4	foo@e11.example.com	pass	-
+t	a-empty-domain	mail.example.com	1.2.3.4	foo@e13.example.com	permerror	-
+@	Include mechanism semantics and syntax
+z	mail.example.com	a	1.2.3.4
+z	ip5.example.com	txt	v=spf1 ip4:1.2.3.5 -all
+z	ip6.example.com	txt	v=spf1 ip4:1.2.3.6 ~all
+z	ip7.example.com	txt	v=spf1 ip4:1.2.3.7 ?all
+o	ip8.example.com	txt
+z	erehwon.example.com	txt	v=spfl am not an SPF record
+z	e1.example.com	txt	v=spf1 include:ip5.example.com ~all
+z	e2.example.com	txt	v=spf1 include:ip6.example.com all
+z	e3.example.com	txt	v=spf1 include:ip7.example.com -all
+z	e4.example.com	txt	v=spf1 include:ip8.example.com -all
+z	e5.example.com	txt	v=spf1 include:e6.example.com -all
+z	e6.example.com	txt	v=spf1 include +all
+z	e7.example.com	txt	v=spf1 include:erehwon.example.com -all
+z	e8.example.com	txt	v=spf1 include: -all
+z	e9.example.com	txt	v=spf1 include:ip5.example.com/24 -all
+t	include-fail	mail.example.com	1.2.3.4	foo@e1.example.com	softfail	-
+t	include-softfail	mail.example.com	1.2.3.4	foo@e2.example.com	pass	-
+t	include-neutral	mail.example.com	1.2.3.4	foo@e3.example.com	fail	-
+t	include-temperror	mail.example.com	1.2.3.4	foo@e4.example.com	temperror	-
+t	include-permerror	mail.example.com	1.2.3.4	foo@e5.example.com	permerror	-
+t	include-syntax-error	mail.example.com	1.2.3.4	foo@e6.example.com	permerror	-
+t	include-cidr	mail.example.com	1.2.3.4	foo@e9.example.com	permerror	-
+t	include-none	mail.example.com	1.2.3.4	foo@e7.example.com	permerror	-
+t	include-empty-domain	mail.example.com	1.2.3.4	foo@e8.example.com	permerror	-
+@	MX mechanism syntax
+z	mail.example.com	a	1.2.3.4
+z	mail.example.com	mx	0	
+z	mail.example.com	txt	v=spf1 mx
+z	e1.example.com	mx	0	e1.example.com
+z	e1.example.com	txt	v=spf1 mx/0 -all
+z	e2.example.com	a	1.1.1.1
+z	e2.example.com	aaaa	1234::2
+z	e2.example.com	mx	0	e2.example.com
+z	e2.example.com	txt	v=spf1 mx/0 -all
+z	e2a.example.com	aaaa	1234::1
+z	e2a.example.com	mx	0	e2a.example.com
+z	e2a.example.com	txt	v=spf1 mx//0 -all
+z	e2b.example.com	a	1.1.1.1
+z	e2b.example.com	mx	0	e2b.example.com
+z	e2b.example.com	txt	v=spf1 mx//0 -all
+z	e3.example.com	txt	v=spf1 mx:foo.example.com\x00
+z	e4.example.com	a	1.2.3.4
+z	e4.example.com	txt	v=spf1 mx
+z	e5.example.com	txt	v=spf1 mx:abc.123
+z	e6.example.com	txt	v=spf1 mx//33 -all
+z	e6a.example.com	txt	v=spf1 mx/33 -all
+z	e7.example.com	txt	v=spf1 mx//129 -all
+z	e9.example.com	txt	v=spf1 mx:example.com:8080
+z	e10.example.com	txt	v=spf1 mx:foo.example.com/24
+z	foo.example.com	mx	0	foo1.example.com
+z	foo1.example.com	a	1.1.1.1
+z	foo1.example.com	a	1.2.3.5
+z	e11.example.com	txt	v=spf1 mx:foo:bar/baz.example.com
+z	foo:bar/baz.example.com	mx	0	foo:bar/baz.example.com
+z	foo:bar/baz.example.com	a	1.2.3.4
+z	e12.example.com	txt	v=spf1 mx:example.-com
+z	e13.example.com	txt	v=spf1 mx: -all
+t	mx-cidr6	mail.example.com	1.2.3.4	foo@e6.example.com	fail	-
+t	mx-bad-cidr4	mail.example.com	1.2.3.4	foo@e6a.example.com	permerror	-
+t	mx-bad-cidr6	mail.example.com	1.2.3.4	foo@e7.example.com	permerror	-
+t	mx-multi-ip1	mail.example.com	1.2.3.4	foo@e10.example.com	pass	-
+t	mx-multi-ip2	mail.example.com	1.2.3.4	foo@e10.example.com	pass	-
+t	mx-bad-domain	mail.example.com	1.2.3.4	foo@e9.example.com	permerror	-
+t	mx-nxdomain	mail.example.com	1.2.3.4	foo@e1.example.com	fail	-
+t	mx-cidr4-0	mail.example.com	1.2.3.4	foo@e2.example.com	pass	-
+t	mx-cidr4-0-ip6	mail.example.com	1234::1	foo@e2.example.com	fail	-
+t	mx-cidr6-0-ip4	mail.example.com	1.2.3.4	foo@e2a.example.com	fail	-
+t	mx-cidr6-0-ip4mapped	mail.example.com	::FFFF:1.2.3.4	foo@e2a.example.com	fail	-
+t	mx-cidr6-0-ip6	mail.example.com	1234::1	foo@e2a.example.com	pass	-
+t	mx-cidr6-0-nxdomain	mail.example.com	1234::1	foo@e2b.example.com	fail	-
+t	mx-null	mail.example.com	1.2.3.5	foo@e3.example.com	permerror	-
+t	mx-numeric-top-label	mail.example.com	1.2.3.4	foo@e5.example.com	permerror	-
+t	mx-colon-domain	mail.example.com	1.2.3.4	foo@e11.example.com	pass	-
+t	mx-colon-domain-ip4mapped	mail.example.com	::FFFF:1.2.3.4	foo@e11.example.com	pass	-
+t	mx-bad-toplab	mail.example.com	1.2.3.4	foo@e12.example.com	permerror	-
+t	mx-empty	mail.example.com	1.2.3.4		neutral	-
+t	mx-implicit	mail.example.com	1.2.3.4	foo@e4.example.com	neutral	-
+t	mx-empty-domain	mail.example.com	1.2.3.4	foo@e13.example.com	permerror	-
+@	EXISTS mechanism syntax
+z	mail.example.com	a	1.2.3.4
+z	mail6.example.com	aaaa	CAFE:BABE::4
+o	err.example.com	txt
+z	e1.example.com	txt	v=spf1 exists:
+z	e2.example.com	txt	v=spf1 exists
+z	e3.example.com	txt	v=spf1 exists:mail.example.com/24
+z	e4.example.com	txt	v=spf1 exists:mail.example.com
+z	e5.example.com	txt	v=spf1 exists:mail6.example.com -all
+z	e6.example.com	txt	v=spf1 exists:err.example.com -all
+t	exists-empty-domain	mail.example.com	1.2.3.4	foo@e1.example.com	permerror	-
+t	exists-implicit	mail.example.com	1.2.3.4	foo@e2.example.com	permerror	-
+t	exists-cidr	mail.example.com	1.2.3.4	foo@e3.example.com	permerror	-
+t	exists-ip4	mail.example.com	1.2.3.4	foo@e4.example.com	pass	-
+t	exists-ip6	mail.example.com	CAFE:BABE::3	foo@e4.example.com	pass	-
+t	exists-ip6only	mail.example.com	CAFE:BABE::3	foo@e5.example.com	fail	-
+t	exists-dnserr	mail.example.com	CAFE:BABE::3	foo@e6.example.com	temperror	-
+@	IP4 mechanism syntax
+z	mail.example.com	a	1.2.3.4
+z	e1.example.com	txt	v=spf1 ip4:1.1.1.1/0 -all
+z	e2.example.com	txt	v=spf1 ip4:1.2.3.4/32 -all
+z	e3.example.com	txt	v=spf1 ip4:1.2.3.4/33 -all
+z	e4.example.com	txt	v=spf1 ip4:1.2.3.4/032 -all
+z	e5.example.com	txt	v=spf1 ip4
+z	e6.example.com	txt	v=spf1 ip4:1.2.3.4//32
+z	e7.example.com	txt	v=spf1 -ip4:1.2.3.4 ip6:::FFFF:1.2.3.4
+z	e8.example.com	txt	v=spf1 ip4:1.2.3.4:8080
+z	e9.example.com	txt	v=spf1 ip4:1.2.3
+t	cidr4-0	mail.example.com	1.2.3.4	foo@e1.example.com	pass	-
+t	cidr4-32	mail.example.com	1.2.3.4	foo@e2.example.com	pass	-
+t	cidr4-33	mail.example.com	1.2.3.4	foo@e3.example.com	permerror	-
+t	cidr4-032	mail.example.com	1.2.3.4	foo@e4.example.com	permerror	-
+t	bare-ip4	mail.example.com	1.2.3.4	foo@e5.example.com	permerror	-
+t	bad-ip4-port	mail.example.com	1.2.3.4	foo@e8.example.com	permerror	-
+t	bad-ip4-short	mail.example.com	1.2.3.4	foo@e9.example.com	permerror	-
+t	ip4-dual-cidr	mail.example.com	1.2.3.4	foo@e6.example.com	permerror	-
+t	ip4-mapped-ip6	mail.example.com	::FFFF:1.2.3.4	foo@e7.example.com	fail	-
+@	IP6 mechanism syntax
+z	mail.example.com	a	1.2.3.4
+z	e1.example.com	txt	v=spf1 -all ip6
+z	e2.example.com	txt	v=spf1 ip6:::1.1.1.1/0
+z	e3.example.com	txt	v=spf1 ip6:::1.1.1.1/129
+z	e4.example.com	txt	v=spf1 ip6:::1.1.1.1//33
+z	e5.example.com	txt	v=spf1 ip6:Cafe:Babe:8000::/33
+z	e6.example.com	txt	v=spf1 ip6::CAFE::BABE
+t	bare-ip6	mail.example.com	1.2.3.4	foo@e1.example.com	permerror	-
+t	cidr6-0-ip4	mail.example.com	1.2.3.4	foo@e2.example.com	neutral	-
+t	cidr6-ip4	mail.example.com	::FFFF:1.2.3.4	foo@e2.example.com	neutral	-
+t	cidr6-0	mail.example.com	DEAF:BABE::CAB:FEE	foo@e2.example.com	pass	-
+t	cidr6-129	mail.example.com	1.2.3.4	foo@e3.example.com	permerror	-
+t	cidr6-bad	mail.example.com	1.2.3.4	foo@e4.example.com	permerror	-
+t	cidr6-33	mail.example.com	CAFE:BABE:8000::	foo@e5.example.com	pass	-
+t	cidr6-33-ip4	mail.example.com	1.2.3.4	foo@e5.example.com	neutral	-
+t	ip6-bad1	mail.example.com	1.2.3.4	foo@e6.example.com	permerror	-
+@	Semantics of exp and other modifiers
+z	mail.example.com	a	1.2.3.4
+z	e1.example.com	txt	v=spf1 exp=exp1.example.com redirect=e2.example.com
+z	e2.example.com	txt	v=spf1 -all
+z	e3.example.com	txt	v=spf1 exp=exp1.example.com redirect=e4.example.com
+z	e4.example.com	txt	v=spf1 -all exp=exp2.example.com
+z	exp1.example.com	txt	No-see-um
+z	exp2.example.com	txt	See me.
+z	exp3.example.com	txt	Correct!
+z	exp4.example.com	txt	%{l} in implementation
+z	e5.example.com	txt	v=spf1 1up=foo
+z	e6.example.com	txt	v=spf1 =all
+z	e7.example.com	txt	v=spf1 include:e3.example.com -all exp=exp3.example.com
+z	e8.example.com	txt	v=spf1 -all exp=exp4.example.com
+z	e9.example.com	txt	v=spf1 -all foo=%abc
+z	e10.example.com	txt	v=spf1 redirect=erehwon.example.com
+z	e11.example.com	txt	v=spf1 -all exp=e11msg.example.com
+z	e11msg.example.com	txt	Answer a fool according to his folly.
+z	e11msg.example.com	txt	Do not answer a fool according to his folly.
+z	e12.example.com	txt	v=spf1 exp= -all
+z	e13.example.com	txt	v=spf1 exp=e13msg.example.com -all
+z	e13msg.example.com	txt	The %{x}-files.
+z	e14.example.com	txt	v=spf1 exp=e13msg.example.com -all exp=e11msg.example.com
+z	e15.example.com	txt	v=spf1 redirect=e12.example.com -all redirect=e12.example.com
+z	e16.example.com	txt	v=spf1 exp=-all
+z	e17.example.com	txt	v=spf1 redirect=-all ?all
+z	e18.example.com	txt	v=spf1 ?all redirect=
+z	e19.example.com	txt	v=spf1 default=pass
+z	e20.example.com	txt	v=spf1 default=+
+z	e21.example.com	txt	v=spf1 exp=e21msg.example.com -all
+o	e21msg.example.com	txt
+z	e22.example.com	txt	v=spf1 exp=mail.example.com -all
+z	nonascii.example.com	txt	v=spf1 exp=badexp.example.com -all
+z	badexp.example.com	txt	ï»¿Explanation
+z	tworecs.example.com	txt	v=spf1 exp=twoexp.example.com -all
+z	twoexp.example.com	txt	one
+z	twoexp.example.com	txt	two
+z	e23.example.com	txt	v=spf1 a:erehwon.example.com a:foobar.com exp=nxdomain.com -all
+z	e24.example.com	a	192.0.2.1
+z	e24.example.com	txt	v=spf1 redirect=testimplicit.example.com
+z	testimplicit.example.com	a	192.0.2.2
+z	testimplicit.example.com	txt	v=spf1 a -all
+t	redirect-none	mail.example.com	1.2.3.4	foo@e10.example.com	permerror	-
+t	redirect-cancels-exp	mail.example.com	1.2.3.4	foo@e1.example.com	fail	DEFAULT
+t	redirect-syntax-error	mail.example.com	1.2.3.4	foo@e17.example.com	permerror	-
+t	include-ignores-exp	mail.example.com	1.2.3.4	foo@e7.example.com	fail	Correct!
+t	redirect-cancels-prior-exp	mail.example.com	1.2.3.4	foo@e3.example.com	fail	See me.
+t	invalid-modifier	mail.example.com	1.2.3.4	foo@e5.example.com	permerror	-
+t	empty-modifier-name	mail.example.com	1.2.3.4	foo@e6.example.com	permerror	-
+t	dorky-sentinel	mail.example.com	1.2.3.4	Macro Error@e8.example.com	fail	Macro Error in implementation
+t	exp-multiple-txt	mail.example.com	1.2.3.4	foo@e11.example.com	fail	DEFAULT
+t	exp-no-txt	mail.example.com	1.2.3.4	foo@e22.example.com	fail	DEFAULT
+t	exp-dns-error	mail.example.com	1.2.3.4	foo@e21.example.com	fail	DEFAULT
+t	exp-empty-domain	mail.example.com	1.2.3.4	foo@e12.example.com	permerror	-
+t	explanation-syntax-error	mail.example.com	1.2.3.4	foo@e13.example.com	fail	DEFAULT
+t	exp-syntax-error	mail.example.com	1.2.3.4	foo@e16.example.com	permerror	-
+t	exp-twice	mail.example.com	1.2.3.4	foo@e14.example.com	permerror	-
+t	redirect-empty-domain	mail.example.com	1.2.3.4	foo@e18.example.com	permerror	-
+t	redirect-twice	mail.example.com	1.2.3.4	foo@e15.example.com	permerror	-
+t	unknown-modifier-syntax	mail.example.com	1.2.3.4	foo@e9.example.com	permerror	-
+t	default-modifier-obsolete	mail.example.com	1.2.3.4	foo@e19.example.com	neutral	-
+t	default-modifier-obsolete2	mail.example.com	1.2.3.4	foo@e20.example.com	neutral	-
+t	non-ascii-exp	hosed	1.2.3.4	foobar@nonascii.example.com	fail	DEFAULT
+t	two-exp-records	hosed	1.2.3.4	foobar@tworecs.example.com	fail	DEFAULT
+t	exp-void	mail.example.com	1.2.3.4	foo@e23.example.com	fail	-
+t	redirect-implicit	e24.example.com	192.0.2.2	bar@e24.example.com	pass	-
+@	Macro expansion rules
+z	example.com.d.spf.example.com	txt	v=spf1 redirect=a.spf.example.com
+z	a.spf.example.com	txt	v=spf1 include:o.spf.example.com. ~all
+z	o.spf.example.com	txt	v=spf1 ip4:192.168.218.40
+z	msgbas2x.cos.example.com	a	192.168.218.40
+z	example.com	a	192.168.90.76
+z	example.com	txt	v=spf1 redirect=%{d}.d.spf.example.com.
+z	exp.example.com	txt	v=spf1 exp=msg.example.com. -all
+z	msg.example.com	txt	This is a test.
+z	e1.example.com	txt	v=spf1 -exists:%(ir).sbl.example.com ?all
+z	e1e.example.com	txt	v=spf1 exists:foo%(ir).sbl.example.com ?all
+z	e1t.example.com	txt	v=spf1 exists:foo%.sbl.example.com ?all
+z	e1a.example.com	txt	v=spf1 a:macro%%percent%_%_space%-url-space.example.com -all
+z	macro%percent  space%20url-space.example.com	a	1.2.3.4
+z	e2.example.com	txt	v=spf1 -all exp=%{r}.example.com
+z	e3.example.com	txt	v=spf1 -all exp=%{ir}.example.com
+z	40.218.168.192.example.com	txt	Connections from %{c} not authorized.
+z	somewhat.long.exp.example.com	txt	v=spf1 -all exp=foobar.%{o}.%{o}.%{o}.%{o}.%{o}.%{o}.%{o}.%{o}.example.com
+z	somewhat.long.exp.example.com.somewhat.long.exp.example.com.somewhat.long.exp.example.com.somewhat.long.exp.example.com.somewhat.long.exp.example.com.somewhat.long.exp.example.com.somewhat.long.exp.example.com.somewhat.long.exp.example.com.example.com	txt	Congratulations!  That was tricky.
+z	e4.example.com	txt	v=spf1 -all exp=e4msg.example.com
+z	e4msg.example.com	txt	%{c} is queried as %{ir}.%{v}.arpa
+z	e5.example.com	txt	v=spf1 a:%{a}.example.com -all
+z	e6.example.com	txt	v=spf1 -all exp=e6msg.example.com
+z	e6msg.example.com	txt	connect from %{p}
+z	mx.example.com	a	192.168.218.41
+z	mx.example.com	a	192.168.218.42
+z	mx.example.com	aaaa	CAFE:BABE::2
+z	mx.example.com	aaaa	CAFE:BABE::3
+z	40.218.168.192.in-addr.arpa	ptr	mx.example.com
+z	41.218.168.192.in-addr.arpa	ptr	mx.example.com
+z	42.218.168.192.in-addr.arpa	ptr	mx.example.com
+z	42.218.168.192.in-addr.arpa	ptr	mx.e7.example.com
+z	1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.E.B.A.B.E.F.A.C.ip6.arpa	ptr	mx.example.com
+z	3.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.E.B.A.B.E.F.A.C.ip6.arpa	ptr	mx.example.com
+z	mx.e7.example.com	a	192.168.218.42
+z	mx.e7.example.com.should.example.com	a	127.0.0.2
+z	mx.example.com.ok.example.com	a	127.0.0.2
+z	e7.example.com	txt	v=spf1 exists:%{p}.should.example.com ~exists:%{p}.ok.example.com
+z	e8.example.com	txt	v=spf1 -all exp=msg8.%{D2}
+z	msg8.example.com	txt	http://example.com/why.html?l=%{L}
+z	e9.example.com	txt	v=spf1 a:%{H} -all
+z	e10.example.com	txt	v=spf1 -include:_spfh.%{d2} ip4:1.2.3.0/24 -all
+z	_spfh.example.com	txt	v=spf1 -a:%{h} +all
+z	e11.example.com	txt	v=spf1 exists:%{i}.%{l2r-}.user.%{d2}
+z	1.2.3.4.gladstone.philip.user.example.com	a	127.0.0.2
+z	e12.example.com	txt	v=spf1 exists:%{l2r+-}.user.%{d2}
+z	bar.foo.user.example.com	a	127.0.0.2
+t	trailing-dot-domain	msgbas2x.cos.example.com	192.168.218.40	test@example.com	pass	-
+t	trailing-dot-exp	msgbas2x.cos.example.com	192.168.218.40	test@exp.example.com	fail	This is a test.
+t	exp-only-macro-char	msgbas2x.cos.example.com	192.168.218.40	test@e2.example.com	permerror	-
+t	invalid-macro-char	msgbas2x.cos.example.com	192.168.218.40	test@e1.example.com	permerror	-
+t	invalid-embedded-macro-char	msgbas2x.cos.example.com	192.168.218.40	test@e1e.example.com	permerror	-
+t	invalid-trailing-macro-char	msgbas2x.cos.example.com	192.168.218.40	test@e1t.example.com	permerror	-
+t	macro-mania-in-domain	mail.example.com	1.2.3.4	test@e1a.example.com	pass	-
+t	exp-txt-macro-char	msgbas2x.cos.example.com	192.168.218.40	test@e3.example.com	fail	Connections from 192.168.218.40 not authorized.
+t	domain-name-truncation	msgbas2x.cos.example.com	192.168.218.40	test@somewhat.long.exp.example.com	fail	Congratulations!  That was tricky.
+t	v-macro-ip4	msgbas2x.cos.example.com	192.168.218.40	test@e4.example.com	fail	192.168.218.40 is queried as 40.218.168.192.in-addr.arpa
+t	v-macro-ip6	msgbas2x.cos.example.com	CAFE:BABE::1	test@e4.example.com	fail	cafe:babe::1 is queried as 1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.E.B.A.B.E.F.A.C.ip6.arpa
+t	undef-macro	msgbas2x.cos.example.com	CAFE:BABE::192.168.218.40	test@e5.example.com	permerror	-
+t	p-macro-ip4-novalid	msgbas2x.cos.example.com	192.168.218.40	test@e6.example.com	fail	connect from unknown
+t	p-macro-ip4-valid	msgbas2x.cos.example.com	192.168.218.41	test@e6.example.com	fail	connect from mx.example.com
+t	p-macro-ip6-novalid	msgbas2x.cos.example.com	CAFE:BABE::1	test@e6.example.com	fail	connect from unknown
+t	p-macro-ip6-valid	msgbas2x.cos.example.com	CAFE:BABE::3	test@e6.example.com	fail	connect from mx.example.com
+t	p-macro-multiple	msgbas2x.cos.example.com	192.168.218.42	test@e7.example.com	pass|softfail	-
+t	upper-macro	msgbas2x.cos.example.com	192.168.218.42	~jack&jill=up-a_b3.c@e8.example.com	fail	http://example.com/why.html?l=~jack%26jill%3Dup-a_b3.c
+t	hello-macro	msgbas2x.cos.example.com	192.168.218.40	test@e9.example.com	pass	-
+t	invalid-hello-macro	JUMPIN' JUPITER	192.168.218.40	test@e9.example.com	fail	-
+t	hello-domain-literal	[192.168.218.40]	192.168.218.40	test@e9.example.com	fail	-
+t	require-valid-helo	OEMCOMPUTER	1.2.3.4	test@e10.example.com	fail	-
+t	macro-reverse-split-on-dash	mail.example.com	1.2.3.4	philip-gladstone-test@e11.example.com	pass	-
+t	macro-multiple-delimiters	mail.example.com	1.2.3.4	foo-bar+zip+quux@e12.example.com	pass	-
+@	Processing limits
+z	mail.example.com	a	1.2.3.4
+z	e1.example.com	a	1.2.3.6
+z	e1.example.com	txt	v=spf1 ip4:1.1.1.1 redirect=e1.example.com
+z	e2.example.com	a	1.2.3.7
+z	e2.example.com	txt	v=spf1 include:e3.example.com
+z	e3.example.com	a	1.2.3.8
+z	e3.example.com	txt	v=spf1 include:e2.example.com
+z	e4.example.com	mx	0	mail.example.com
+z	e4.example.com	mx	1	mail.example.com
+z	e4.example.com	mx	2	mail.example.com
+z	e4.example.com	mx	3	mail.example.com
+z	e4.example.com	mx	4	mail.example.com
+z	e4.example.com	mx	5	mail.example.com
+z	e4.example.com	mx	6	mail.example.com
+z	e4.example.com	mx	7	mail.example.com
+z	e4.example.com	mx	8	mail.example.com
+z	e4.example.com	mx	9	mail.example.com
+z	e4.example.com	mx	10	e4.example.com
+z	e4.example.com	a	1.2.3.5
+z	e4.example.com	txt	v=spf1 mx
+z	e5.example.com	a	1.2.3.5
+z	e5.example.com	txt	v=spf1 ptr
+z	5.3.2.1.in-addr.arpa	ptr	e1.example.com.
+z	5.3.2.1.in-addr.arpa	ptr	e2.example.com.
+z	5.3.2.1.in-addr.arpa	ptr	e3.example.com.
+z	5.3.2.1.in-addr.arpa	ptr	e4.example.com.
+z	5.3.2.1.in-addr.arpa	ptr	example.com.
+z	5.3.2.1.in-addr.arpa	ptr	e6.example.com.
+z	5.3.2.1.in-addr.arpa	ptr	e7.example.com.
+z	5.3.2.1.in-addr.arpa	ptr	e8.example.com.
+z	5.3.2.1.in-addr.arpa	ptr	e9.example.com.
+z	5.3.2.1.in-addr.arpa	ptr	e10.example.com.
+z	5.3.2.1.in-addr.arpa	ptr	e5.example.com.
+z	e6.example.com	a	1.2.3.8
+z	e6.example.com	mx	10	e6.example.com
+z	e6.example.com	txt	v=spf1 a mx a mx a mx a mx a ptr ip4:1.2.3.4 -all
+z	e7.example.com	a	1.2.3.20
+z	e7.example.com	txt	v=spf1 a mx a mx a mx a mx a ptr a ip4:1.2.3.4 -all
+z	e8.example.com	a	1.2.3.4
+z	e8.example.com	txt	v=spf1 a include:inc.example.com ip4:1.2.3.4 mx -all
+z	inc.example.com	a	1.2.3.10
+z	inc.example.com	txt	v=spf1 a a a a a a a a
+z	e9.example.com	a	1.2.3.21
+z	e9.example.com	txt	v=spf1 a include:inc.example.com a ip4:1.2.3.4 -all
+z	e10.example.com	a	1.2.3.1
+z	e10.example.com	a	1.2.3.2
+z	e10.example.com	a	1.2.3.3
+z	e10.example.com	a	1.2.3.4
+z	e10.example.com	a	1.2.3.5
+z	e10.example.com	a	1.2.3.6
+z	e10.example.com	a	1.2.3.7
+z	e10.example.com	a	1.2.3.8
+z	e10.example.com	a	1.2.3.9
+z	e10.example.com	a	1.2.3.10
+z	e10.example.com	a	1.2.3.11
+z	e10.example.com	a	1.2.3.12
+z	e10.example.com	txt	v=spf1 a -all
+z	e11.example.com	txt	v=spf1 a:err.example.com a:err1.example.com a:err2.example.com ?all
+z	e12.example.com	txt	v=spf1 a:err.example.com a:err1.example.com ?all
+t	redirect-loop	mail.example.com	1.2.3.4	foo@e1.example.com	permerror	-
+t	include-loop	mail.example.com	1.2.3.4	foo@e2.example.com	permerror	-
+t	mx-limit	mail.example.com	1.2.3.5	foo@e4.example.com	permerror	-
+t	ptr-limit	mail.example.com	1.2.3.5	foo@e5.example.com	neutral|pass	-
+t	false-a-limit	mail.example.com	1.2.3.12	foo@e10.example.com	pass	-
+t	mech-at-limit	mail.example.com	1.2.3.4	foo@e6.example.com	pass	-
+t	mech-over-limit	mail.example.com	1.2.3.4	foo@e7.example.com	permerror	-
+t	include-at-limit	mail.example.com	1.2.3.4	foo@e8.example.com	pass	-
+t	include-over-limit	mail.example.com	1.2.3.4	foo@e9.example.com	permerror	-
+t	void-at-limit	mail.example.com	1.2.3.4	foo@e12.example.com	neutral	-
+t	void-over-limit	mail.example.com	1.2.3.4	foo@e11.example.com	permerror	-
+@	Test cases from implementation bugs
+z	example.org	mx	10	smtp.example.org
+z	example.org	mx	10	smtp1.example.com
+z	example.org	txt	v=spf1 mx redirect=_spf.example.com
+z	smtp.example.org	a	198.51.100.2
+z	smtp.example.org	aaaa	2001:db8:ff0:100::3
+z	smtp1.example.com	a	192.0.2.26
+z	smtp1.example.com	aaaa	2001:db8:ff0:200::2
+z	2.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.1.0.0.F.F.0.8.B.D.0.1.0.0.2.ip6.arpa	ptr	smtp6-v.fe.example.org
+z	smtp6-v.fe.example.org	aaaa	2001:db8:ff0:100::2
+z	_spf.example.com	txt	v=spf1 ptr:fe.example.org ptr:sgp.example.com exp=_expspf.example.org -all
+z	_expspf.example.org	txt	Sender domain not allowed from this host. Please see http://www.openspf.org/Why?s=mfrom&id=%{S}&ip=%{C}&r=%{R}
+t	bytes-bug	example.org	2001:db8:ff0:100::2	test@example.org	pass	-

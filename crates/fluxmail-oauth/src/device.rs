@@ -5,15 +5,18 @@
 //! before the next one (the provider's interval, and 5 seconds more for every
 //! `slow_down`); the engine does the waiting.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
 use fluxmail_engine::{AuthError, AuthErrorKind, Clock, DeviceCode, DevicePoll, PendingDevice};
+use fluxmail_proto::OAuthClientAuth;
 
 use crate::authorizer::{ClientConfig, add_client, grant};
 use crate::error::from_provider;
 use crate::http::{DeviceReply, Http, Polled};
 use crate::id_token;
+use crate::identity::{self, Identity};
 
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
@@ -28,7 +31,7 @@ const SLOW_DOWN: Duration = Duration::from_secs(5);
 /// A device sign-in under way.
 pub(crate) struct Device {
     /// The provider's name for messages.
-    name: &'static str,
+    name: Cow<'static, str>,
     /// What the polls present; it is a secret, not for the person's eyes.
     device_code: String,
     code: DeviceCode,
@@ -36,6 +39,10 @@ pub(crate) struct Device {
     interval: Duration,
     token_url: String,
     client: ClientConfig,
+    client_auth: OAuthClientAuth,
+    /// Where the address of the account that signed in comes from when the
+    /// token answer carries no identity token.
+    identity: Identity,
     http: Http,
     clock: Arc<dyn Clock>,
 }
@@ -43,13 +50,15 @@ pub(crate) struct Device {
 impl Device {
     /// A sign-in for the codes `issued` just now.
     pub(crate) fn new(
-        name: &'static str,
+        name: Cow<'static, str>,
         issued: DeviceReply,
         token_url: String,
-        client: ClientConfig,
+        client: (ClientConfig, OAuthClientAuth),
+        identity: Identity,
         http: Http,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        let (client, client_auth) = client;
         // A provider's interval is a minimum; never poll in a tight loop.
         let interval = Duration::from_secs(
             issued
@@ -71,6 +80,8 @@ impl Device {
             interval,
             token_url,
             client,
+            client_auth,
+            identity,
             http,
             clock,
         }
@@ -102,15 +113,22 @@ impl PendingDevice for Device {
             ("grant_type", DEVICE_GRANT),
             ("device_code", self.device_code.as_str()),
         ];
-        add_client(&mut form, &self.client);
-        match self.http.poll_device(&self.token_url, &form) {
+        let basic = add_client(&mut form, &self.client, self.client_auth);
+        match self
+            .http
+            .poll_device(&self.token_url, &form, basic.as_deref())
+        {
             Ok(Polled::Tokens(reply)) => {
-                // Microsoft's device grant has no account lookup endpoint here:
+                // Microsoft's device grant has no account lookup endpoint:
                 // the identity token is the only source of the address.
-                let email = reply.id_token.as_deref().and_then(id_token::email);
+                let email = match reply.id_token.as_deref().and_then(id_token::email) {
+                    Some(email) => Some(email),
+                    None => identity::lookup(&self.http, &self.identity, &reply.access_token, None)
+                        .map_err(|error| from_provider(&self.name, error))?,
+                };
                 grant(self.clock.as_ref(), reply, email)
                     .map(DevicePoll::Approved)
-                    .map_err(|error| from_provider(self.name, error))
+                    .map_err(|error| from_provider(&self.name, error))
             }
             Ok(Polled::Pending) => Ok(self.waiting()),
             Ok(Polled::SlowDown) => {
@@ -127,7 +145,7 @@ impl PendingDevice for Device {
                 );
                 Ok(self.waiting())
             }
-            Err(error) => Err(from_provider(self.name, error)),
+            Err(error) => Err(from_provider(&self.name, error)),
         }
     }
 }

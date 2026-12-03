@@ -34,7 +34,7 @@ pub(crate) fn listen(ctx: &Ctx<'_>, stop: &IdleStop) -> Result<(), Error> {
         log::debug!("account {id}: no inbox to listen on yet");
         return Ok(());
     };
-    let secret = credentials::resolve(ctx.shared, id, imap.auth, None)?;
+    let secret = credentials::resolve(ctx.shared, id, &imap.auth, None)?;
     let connect = || {
         ctx.shared.connector.connect(
             &imap.incoming,

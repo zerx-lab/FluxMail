@@ -3,7 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use fluxmail_engine::{RemoteError, SessionFeatures, sasl};
+use fluxmail_engine::{BearerMechanism, RemoteError, SessionFeatures, sasl};
 use fluxmail_net::Transport;
 
 use crate::client::{Answer, Client};
@@ -23,6 +23,8 @@ enum Secret<'a> {
         token: &'a str,
         host: &'a str,
         port: u16,
+        /// The mechanisms to try, in order.
+        mechanisms: &'static [BearerMechanism],
     },
     /// The TLS client certificate of the handshake, named by SASL
     /// `EXTERNAL`.
@@ -101,9 +103,23 @@ impl<'a> Credentials<'a> {
         }
         Ok(Self {
             username,
-            secret: Secret::Bearer { token, host, port },
+            secret: Secret::Bearer {
+                token,
+                host,
+                port,
+                mechanisms: BearerMechanism::OAUTHBEARER_FIRST,
+            },
             nonce: sasl::Nonce::Random,
         })
+    }
+
+    /// The same credentials, if they carry an access token, trying
+    /// `mechanisms` for it in that order instead of `OAUTHBEARER` first.
+    pub(crate) fn with_mechanisms(mut self, order: &'static [BearerMechanism]) -> Self {
+        if let Secret::Bearer { mechanisms, .. } = &mut self.secret {
+            *mechanisms = order;
+        }
+        self
     }
 }
 
@@ -331,23 +347,36 @@ no usable AUTH= mechanism, and LOGIN is disabled",
                 )),
             }
         }
-        Secret::Bearer { token, host, port } => {
-            if capabilities.auth("OAUTHBEARER") {
-                Ok(Method::Sasl {
-                    mechanism: "OAUTHBEARER",
-                    exchange: sasl::Client::oauthbearer(credentials.username, host, port, token)?,
-                })
-            } else if capabilities.auth("XOAUTH2") {
-                Ok(Method::Sasl {
-                    mechanism: "XOAUTH2",
-                    exchange: sasl::Client::xoauth2(credentials.username, token)?,
-                })
-            } else {
-                Err(protocol(
-                    "the server offers neither AUTH=OAUTHBEARER nor AUTH=XOAUTH2, \
-so OAuth 2.0 sign-in is not possible",
-                ))
-            }
+        Secret::Bearer {
+            token,
+            host,
+            port,
+            mechanisms,
+        } => {
+            let Some(mechanism) = mechanisms
+                .iter()
+                .copied()
+                .find(|mechanism| capabilities.auth(mechanism.name()))
+            else {
+                return Err(protocol(match mechanisms {
+                    [only] => format!(
+                        "the server does not offer AUTH={}, so OAuth 2.0 sign-in is not possible",
+                        only.name()
+                    ),
+                    _ => "the server offers neither AUTH=OAUTHBEARER nor AUTH=XOAUTH2, \
+so OAuth 2.0 sign-in is not possible"
+                        .to_owned(),
+                }));
+            };
+            Ok(Method::Sasl {
+                mechanism: mechanism.name(),
+                exchange: match mechanism {
+                    BearerMechanism::OAuthBearer => {
+                        sasl::Client::oauthbearer(credentials.username, host, port, token)?
+                    }
+                    BearerMechanism::XOAuth2 => sasl::Client::xoauth2(credentials.username, token)?,
+                },
+            })
         }
         Secret::Certificate => {
             if capabilities.auth("EXTERNAL") {
@@ -489,7 +518,8 @@ mod tests {
         assert!(!plain.preauth);
         assert!(plain.capabilities.is_none());
 
-        let preauth = check_greeting("* PREAUTH [CAPABILITY IMAP4rev1 IDLE] logged in\r\n").unwrap();
+        let preauth =
+            check_greeting("* PREAUTH [CAPABILITY IMAP4rev1 IDLE] logged in\r\n").unwrap();
         assert!(preauth.preauth);
         assert!(preauth.capabilities.unwrap().has("IDLE"));
 

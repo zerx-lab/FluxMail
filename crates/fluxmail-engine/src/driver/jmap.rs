@@ -38,7 +38,7 @@ pub(super) fn validate<'a>(
     {
         return Err(Error::InvalidHost);
     }
-    credentials::kept(settings.auth, secret)
+    credentials::kept(&settings.auth, secret)
 }
 
 /// Proves the credentials work before they are stored.
@@ -58,7 +58,7 @@ fn open(
     settings: &JmapSettings,
     supplied: Option<&str>,
 ) -> Result<Box<dyn StoreSession>, Error> {
-    let secret = credentials::resolve(shared, account, settings.auth, supplied)?;
+    let secret = credentials::resolve(shared, account, &settings.auth, supplied)?;
     let login = Login {
         username: &settings.username,
         credential: secret.credential(),

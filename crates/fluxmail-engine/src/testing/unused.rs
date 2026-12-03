@@ -4,7 +4,7 @@
 use std::any::Any;
 
 use fluxmail_proto::{
-    AccountId, CertificateInfo, CryptoScheme, DkimKeySource, Directory, EmailAddress, Endpoint,
+    AccountId, CertificateInfo, CryptoScheme, Directory, DkimKeySource, EmailAddress, Endpoint,
     MessageAuthentication, OAuthProvider, SenderLogo, ServerProtocol, ServerSettings,
 };
 
@@ -12,10 +12,9 @@ use super::engine::{
     AuthError, Authority, Authorizer, AutocryptHeader, CertificateFetcher, Connector, Crypto,
     CryptoError, DirectoryConnector, DirectoryQuery, DirectoryRecord, Discovery, DiscoveryError,
     DkimSigner, Generate, KeyLookup, KeyMaterial, Login, MailAuth, MailAuthError, MailSession,
-    Network, NetworkConfig, NewDkimKey, PendingGrant, PopConnector, PopSession, Protect,
-    Refreshed, RemoteError, Revocation, SecretExport, SieveConnector, SieveSession,
-    StoreConnector, StoreSession, Submission, Submitter, TokenPurpose, Unprotected,
-    UnsubscribeHttp,
+    Network, NetworkConfig, NewDkimKey, PendingGrant, PopConnector, PopSession, Protect, Refreshed,
+    RemoteError, Revocation, SecretExport, SieveConnector, SieveSession, StoreConnector,
+    StoreSession, Submission, Submitter, TokenPurpose, Unprotected, UnsubscribeHttp,
 };
 
 pub(crate) struct UnusedService;
@@ -74,7 +73,7 @@ impl Submitter for UnusedService {
 impl Authorizer for UnusedService {
     fn begin(
         &self,
-        _provider: OAuthProvider,
+        _provider: &OAuthProvider,
         _purpose: TokenPurpose,
         _login_hint: Option<&str>,
     ) -> Result<Box<dyn PendingGrant>, AuthError> {
@@ -83,14 +82,14 @@ impl Authorizer for UnusedService {
 
     fn refresh(
         &self,
-        _provider: OAuthProvider,
+        _provider: &OAuthProvider,
         _purpose: TokenPurpose,
         _refresh_token: &str,
     ) -> Result<Refreshed, AuthError> {
         unexpected("Authorizer::refresh")
     }
 
-    fn revoke(&self, _provider: OAuthProvider, _refresh_token: &str) -> Result<(), AuthError> {
+    fn revoke(&self, _provider: &OAuthProvider, _refresh_token: &str) -> Result<(), AuthError> {
         unexpected("Authorizer::revoke")
     }
 }

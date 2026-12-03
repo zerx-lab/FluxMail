@@ -20,7 +20,7 @@ pub(super) fn connect(ctx: &Ctx<'_>, settings: &GraphSettings) -> Result<Box<dyn
 
 /// Checks which credential is kept before sign-in.
 pub(super) fn validate(secret: Option<&str>) -> Result<Option<&str>, Error> {
-    credentials::kept(GraphSettings::AUTH, secret)
+    credentials::kept(&GraphSettings::AUTH, secret)
 }
 
 /// Proves the OAuth grant works, and that the signed-in person may open the
@@ -46,7 +46,7 @@ fn open(
     let secret = credentials::resolve_for(
         shared,
         account,
-        GraphSettings::AUTH,
+        &GraphSettings::AUTH,
         supplied,
         TokenPurpose::Graph,
     )?;

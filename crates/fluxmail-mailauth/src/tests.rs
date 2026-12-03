@@ -1,8 +1,9 @@
 use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use fluxmail_engine::RemoteErrorKind;
-use fluxmail_proto::{DkimAlgorithm, DmarcPolicy, SpfVerdict};
+use fluxmail_proto::{DkimAlgorithm, DmarcPolicy, DmarcPsd, SpfIdentity, SpfVerdict};
 use rcgen::{
     BasicConstraints, CertificateParams, CustomExtension, DistinguishedName, DnType,
     ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, date_time_ymd,
@@ -24,43 +25,218 @@ impl Clock for At {
     }
 }
 
-/// DNS answering from memory.
+/// DNS answering from memory. Names are compared without case and without
+/// the trailing dot.
 #[derive(Default)]
-struct Zone {
-    records: Mutex<HashMap<String, Vec<String>>>,
-    broken: Mutex<HashSet<String>>,
+pub(crate) struct Zone(Mutex<Records>);
+
+#[derive(Default)]
+struct Records {
+    txt: HashMap<String, Vec<String>>,
+    addresses: HashMap<String, Vec<IpAddr>>,
+    exchangers: HashMap<String, Vec<(u16, String)>>,
+    /// By reverse zone name.
+    pointers: HashMap<String, Vec<String>>,
+    aliases: HashMap<String, String>,
+    /// Names that exist without any record.
+    present: HashSet<String>,
+    /// Names whose queries time out; the flag says TXT queries do too.
+    broken: HashMap<String, bool>,
+    asked: Vec<String>,
+}
+
+fn key(name: &str) -> String {
+    name.trim_end_matches('.').to_ascii_lowercase()
 }
 
 impl Zone {
-    fn put(&self, name: &str, record: &str) {
-        self.records
+    pub(crate) fn put(&self, name: &str, record: &str) {
+        self.0
             .lock()
             .unwrap()
-            .entry(name.to_owned())
+            .txt
+            .entry(key(name))
             .or_default()
             .push(record.to_owned());
     }
 
-    fn break_name(&self, name: &str) {
-        self.broken.lock().unwrap().insert(name.to_owned());
+    /// Forgets the TXT records at `name`.
+    pub(crate) fn remove(&self, name: &str) {
+        self.0.lock().unwrap().txt.remove(&key(name));
+    }
+
+    pub(crate) fn address(&self, name: &str, ip: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .addresses
+            .entry(key(name))
+            .or_default()
+            .push(ip.parse().unwrap());
+    }
+
+    pub(crate) fn exchanger(&self, name: &str, preference: u16, host: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .exchangers
+            .entry(key(name))
+            .or_default()
+            .push((preference, host.to_owned()));
+    }
+
+    /// A reverse record at the reverse zone name `reverse`.
+    pub(crate) fn pointer_at(&self, reverse: &str, host: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .pointers
+            .entry(key(reverse))
+            .or_default()
+            .push(host.to_owned());
+    }
+
+    pub(crate) fn alias(&self, name: &str, target: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .aliases
+            .insert(key(name), key(target));
+    }
+
+    /// `name` exists but has no record.
+    pub(crate) fn declare(&self, name: &str) {
+        self.0.lock().unwrap().present.insert(key(name));
+    }
+
+    /// Queries for `name` time out; `with_txt` includes the TXT ones.
+    pub(crate) fn time_out(&self, name: &str, with_txt: bool) {
+        self.0.lock().unwrap().broken.insert(key(name), with_txt);
+    }
+
+    /// Every query for `name` times out.
+    pub(crate) fn break_name(&self, name: &str) {
+        self.time_out(name, true);
+    }
+
+    pub(crate) fn clear(&self) {
+        *self.0.lock().unwrap() = Records::default();
+    }
+
+    /// The names asked for so far, in order, as `kind name`.
+    pub(crate) fn asked(&self) -> Vec<String> {
+        self.0.lock().unwrap().asked.clone()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Txt,
+    Address,
+    Exchanger,
+    Pointer,
+    Exists,
+}
+
+impl Records {
+    /// Follows aliases to the name that holds the records; a loop or a timeout
+    /// is an error.
+    fn resolve(&mut self, name: &str, kind: Kind) -> Result<String, RemoteError> {
+        let mut name = key(name);
+        self.asked.push(format!(
+            "{} {name}",
+            match kind {
+                Kind::Txt => "txt",
+                Kind::Address => "address",
+                Kind::Exchanger => "mx",
+                Kind::Pointer => "ptr",
+                Kind::Exists => "exists",
+            }
+        ));
+        for _ in 0..8 {
+            if let Some(with_txt) = self.broken.get(&name)
+                && (*with_txt || kind != Kind::Txt)
+            {
+                return Err(RemoteError::new(
+                    RemoteErrorKind::Unreachable,
+                    "DNS timeout",
+                ));
+            }
+            match self.aliases.get(&name) {
+                Some(target) if kind != Kind::Pointer => name.clone_from(target),
+                _ => return Ok(name),
+            }
+        }
+        Err(RemoteError::new(RemoteErrorKind::Unreachable, "CNAME loop"))
     }
 }
 
 impl Dns for Zone {
     fn txt(&self, name: &str) -> Result<Vec<String>, RemoteError> {
-        if self.broken.lock().unwrap().contains(name) {
-            return Err(RemoteError::new(
-                RemoteErrorKind::Unreachable,
-                "DNS timeout",
-            ));
-        }
-        Ok(self
-            .records
-            .lock()
-            .unwrap()
-            .get(name)
-            .cloned()
-            .unwrap_or_default())
+        let mut zone = self.0.lock().unwrap();
+        let name = zone.resolve(name, Kind::Txt)?;
+        Ok(zone.txt.get(&name).cloned().unwrap_or_default())
+    }
+
+    fn a(&self, name: &str) -> Result<Vec<Ipv4Addr>, RemoteError> {
+        let mut zone = self.0.lock().unwrap();
+        let name = zone.resolve(name, Kind::Address)?;
+        Ok(zone
+            .addresses
+            .get(&name)
+            .into_iter()
+            .flatten()
+            .filter_map(|ip| match ip {
+                IpAddr::V4(ip) => Some(*ip),
+                IpAddr::V6(_) => None,
+            })
+            .collect())
+    }
+
+    fn aaaa(&self, name: &str) -> Result<Vec<Ipv6Addr>, RemoteError> {
+        let mut zone = self.0.lock().unwrap();
+        let name = zone.resolve(name, Kind::Address)?;
+        Ok(zone
+            .addresses
+            .get(&name)
+            .into_iter()
+            .flatten()
+            .filter_map(|ip| match ip {
+                IpAddr::V6(ip) => Some(*ip),
+                IpAddr::V4(_) => None,
+            })
+            .collect())
+    }
+
+    fn mx(&self, name: &str) -> Result<Vec<String>, RemoteError> {
+        let mut zone = self.0.lock().unwrap();
+        let name = zone.resolve(name, Kind::Exchanger)?;
+        let mut exchangers = zone.exchangers.get(&name).cloned().unwrap_or_default();
+        exchangers.sort_by_key(|(preference, _)| *preference);
+        Ok(exchangers.into_iter().map(|(_, host)| host).collect())
+    }
+
+    fn ptr(&self, ip: IpAddr) -> Result<Vec<String>, RemoteError> {
+        let mut zone = self.0.lock().unwrap();
+        let name = zone.resolve(&crate::net::reverse_name(ip), Kind::Pointer)?;
+        Ok(zone.pointers.get(&name).cloned().unwrap_or_default())
+    }
+
+    fn exists(&self, name: &str) -> Result<bool, RemoteError> {
+        let mut zone = self.0.lock().unwrap();
+        let name = zone.resolve(name, Kind::Exists)?;
+        let below = format!(".{name}");
+        let names = zone
+            .txt
+            .keys()
+            .chain(zone.addresses.keys())
+            .chain(zone.exchangers.keys())
+            .chain(zone.pointers.keys())
+            .chain(zone.aliases.keys())
+            .chain(zone.present.iter());
+        Ok(names
+            .into_iter()
+            .any(|owner| *owner == name || owner.ends_with(&below)))
     }
 }
 
@@ -302,7 +478,7 @@ fn an_unpublished_key_is_a_permanent_error() {
         "mail",
         DkimAlgorithm::Ed25519,
     );
-    w.zone.records.lock().unwrap().clear();
+    w.zone.clear();
     assert_eq!(check(&w, &signed).dkim[0].result, AuthVerdict::PermError);
 }
 
@@ -852,6 +1028,341 @@ fn an_unreadable_message_gets_an_empty_result() {
     assert_eq!(result.dmarc.result, AuthVerdict::None);
 }
 
+// ---------------------------------------------------- DMARC tree walk
+
+fn dmarc_of(w: &World, author: &str) -> DmarcResult {
+    check(w, &mail("", &format!("ada@{author}"), BODY)).dmarc
+}
+
+#[test]
+fn a_name_with_more_than_eight_labels_costs_eight_queries() {
+    let w = world();
+    let author = "a.b.c.d.e.f.g.h.i.j.example.test";
+    dmarc_of(&w, author);
+    let queried: Vec<String> = w
+        .zone
+        .asked()
+        .into_iter()
+        .filter_map(|asked| asked.strip_prefix("txt _dmarc.").map(str::to_owned))
+        .collect();
+    assert_eq!(
+        queried,
+        [
+            "a.b.c.d.e.f.g.h.i.j.example.test",
+            "f.g.h.i.j.example.test",
+            "g.h.i.j.example.test",
+            "h.i.j.example.test",
+            "i.j.example.test",
+            "j.example.test",
+            "example.test",
+            "test",
+        ]
+    );
+}
+
+#[test]
+fn a_public_suffix_record_governs_the_names_below_it() {
+    let w = world();
+    w.zone.put(
+        "_dmarc.test.",
+        "v=DMARC1; p=reject; psd=y; rua=mailto:r@nic.test",
+    );
+    let signed = sign(
+        &w,
+        &mail("", "ada@a.mail.example.test", BODY),
+        "example.test",
+        "mail",
+        DkimAlgorithm::Ed25519,
+    );
+    let result = check(&w, &signed).dmarc;
+    // The organizational domain is the name one label below the suffix.
+    assert_eq!(
+        result.organizational_domain.as_deref(),
+        Some("example.test")
+    );
+    assert_eq!(result.record_domain.as_deref(), Some("test"));
+    assert_eq!(result.psd, DmarcPsd::Public);
+    assert_eq!(result.effective_policy, Some(DmarcPolicy::Reject));
+    assert!(result.dkim_aligned);
+    assert_eq!(result.result, AuthVerdict::Pass);
+}
+
+#[test]
+fn a_record_with_psd_n_is_its_own_organizational_domain() {
+    let w = world();
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+    w.zone
+        .put("_dmarc.mail.example.test.", "v=DMARC1; p=none; psd=n");
+    let signed = sign(
+        &w,
+        &mail("", "ada@a.mail.example.test", BODY),
+        "example.test",
+        "mail",
+        DkimAlgorithm::Ed25519,
+    );
+    let result = check(&w, &signed).dmarc;
+    assert_eq!(
+        result.organizational_domain.as_deref(),
+        Some("mail.example.test")
+    );
+    assert_eq!(result.record_domain.as_deref(), Some("mail.example.test"));
+    assert_eq!(result.effective_policy, Some(DmarcPolicy::None));
+    // `example.test` is another organization: relaxed alignment fails.
+    assert!(!result.dkim_aligned);
+    assert_eq!(result.result, AuthVerdict::Fail);
+}
+
+#[test]
+fn the_shortest_record_is_the_organizational_domain_without_psd_tags() {
+    let w = world();
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+    w.zone.put("_dmarc.mail.example.test.", "v=DMARC1; p=none");
+    let result = dmarc_of(&w, "a.mail.example.test");
+    assert_eq!(
+        result.organizational_domain.as_deref(),
+        Some("example.test")
+    );
+    // The record nearest to the author governs it, though.
+    assert_eq!(result.record_domain.as_deref(), Some("example.test"));
+    assert_eq!(result.effective_policy, Some(DmarcPolicy::Reject));
+}
+
+#[test]
+fn several_records_at_one_name_are_discarded_and_the_walk_goes_on() {
+    let w = world();
+    w.zone.put("_dmarc.news.example.test.", "v=DMARC1; p=none");
+    w.zone.put("_dmarc.news.example.test.", "v=DMARC1; p=none");
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=quarantine");
+    let result = dmarc_of(&w, "news.example.test");
+    assert_eq!(result.record_domain.as_deref(), Some("example.test"));
+    assert_eq!(result.effective_policy, Some(DmarcPolicy::Quarantine));
+}
+
+#[test]
+fn the_policy_for_a_subdomain_depends_on_whether_it_exists() {
+    let w = world();
+    w.zone.put(
+        "_dmarc.example.test.",
+        "v=DMARC1; p=none; sp=quarantine; np=reject",
+    );
+    w.zone.declare("real.example.test.");
+    for (author, expected) in [
+        ("example.test", DmarcPolicy::None),
+        ("real.example.test", DmarcPolicy::Quarantine),
+        ("ghost.example.test", DmarcPolicy::Reject),
+    ] {
+        let result = dmarc_of(&w, author);
+        assert_eq!(result.effective_policy, Some(expected), "{author}");
+        assert_eq!(result.policy, Some(DmarcPolicy::None));
+        assert_eq!(result.subdomain_policy, Some(DmarcPolicy::Quarantine));
+        assert_eq!(
+            result.non_existent_subdomain_policy,
+            Some(DmarcPolicy::Reject)
+        );
+    }
+}
+
+#[test]
+fn without_np_a_missing_subdomain_gets_sp_then_p() {
+    for (record, expected) in [
+        ("v=DMARC1; p=reject; sp=none", DmarcPolicy::None),
+        ("v=DMARC1; p=reject", DmarcPolicy::Reject),
+    ] {
+        let w = world();
+        w.zone.put("_dmarc.example.test.", record);
+        let result = dmarc_of(&w, "ghost.example.test");
+        assert_eq!(result.effective_policy, Some(expected), "{record}");
+        // Without `np` the existence of the name is not even asked.
+        assert!(
+            !w.zone
+                .asked()
+                .iter()
+                .any(|asked| asked.starts_with("exists ")),
+            "{record}"
+        );
+    }
+}
+
+#[test]
+fn a_lookup_that_fails_while_asking_whether_a_subdomain_exists_is_temporary() {
+    let w = world();
+    w.zone
+        .put("_dmarc.example.test.", "v=DMARC1; p=none; np=reject");
+    w.zone.break_name("ghost.example.test.");
+    let result = dmarc_of(&w, "ghost.example.test");
+    assert_eq!(result.result, AuthVerdict::TempError);
+}
+
+#[test]
+fn the_test_flag_asks_for_a_policy_one_level_milder() {
+    for (record, expected) in [
+        ("v=DMARC1; p=reject; t=y", DmarcPolicy::Quarantine),
+        ("v=DMARC1; p=quarantine; t=y", DmarcPolicy::None),
+        ("v=DMARC1; p=none; t=y", DmarcPolicy::None),
+        ("v=DMARC1; p=reject; t=n", DmarcPolicy::Reject),
+    ] {
+        let w = world();
+        w.zone.put("_dmarc.example.test.", record);
+        let result = dmarc_of(&w, "example.test");
+        assert_eq!(result.effective_policy, Some(expected), "{record}");
+        assert_eq!(result.testing, record.ends_with("t=y"), "{record}");
+    }
+}
+
+#[test]
+fn an_unusable_policy_with_a_reporting_uri_counts_as_none() {
+    for (record, usable) in [
+        ("v=DMARC1; p=bogus; rua=mailto:r@example.test", true),
+        (
+            "v=DMARC1; p=reject; np=bogus; rua=mailto:r@example.test",
+            true,
+        ),
+        ("v=DMARC1; p=reject; sp=bogus", false),
+        ("v=DMARC1; p=bogus; rua=nonsense", false),
+    ] {
+        let w = world();
+        w.zone.put("_dmarc.example.test.", record);
+        let result = dmarc_of(&w, "example.test");
+        if usable {
+            assert_eq!(result.effective_policy, Some(DmarcPolicy::None), "{record}");
+            assert_eq!(result.result, AuthVerdict::Fail, "{record}");
+        } else {
+            assert_eq!(result.result, AuthVerdict::PermError, "{record}");
+            assert_eq!(result.effective_policy, None, "{record}");
+        }
+    }
+}
+
+// ------------------------------------------------------------------ SPF
+
+const BORDER_HOP: &str = "Received: from relay.example.test (relay.example.test [192.0.2.5])\r\n\tby mx.recv.test with ESMTP id 7; Tue, 01 Dec 2026 10:00:01 +0000\r\n";
+const RETURN_PATH: &str = "Return-Path: <bounce@example.test>\r\n";
+
+fn spf_world(record: &str) -> World {
+    let w = world();
+    w.zone.put("example.test.", record);
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+    w
+}
+
+#[test]
+fn spf_is_evaluated_from_the_received_chain_and_feeds_dmarc() {
+    let w = spf_world("v=spf1 ip4:192.0.2.0/24 -all");
+    let raw = mail(
+        &format!("{RETURN_PATH}{BORDER_HOP}"),
+        "ada@example.test",
+        BODY,
+    );
+    let result = check(&w, &raw);
+    let spf = result.spf.unwrap();
+    assert_eq!(spf.result, SpfVerdict::Pass);
+    assert_eq!(spf.identity, SpfIdentity::MailFrom);
+    assert_eq!(spf.domain, "example.test");
+    assert_eq!(spf.client_ip, "192.0.2.5".parse::<IpAddr>().unwrap());
+    assert_eq!(spf.helo.as_deref(), Some("relay.example.test"));
+    assert!(result.reported.is_empty());
+    assert!(result.dmarc.spf_aligned);
+    assert_eq!(result.dmarc.result, AuthVerdict::Pass);
+}
+
+#[test]
+fn a_failing_check_does_not_align() {
+    let w = spf_world("v=spf1 ip4:203.0.113.0/24 -all");
+    let raw = mail(
+        &format!("{RETURN_PATH}{BORDER_HOP}"),
+        "ada@example.test",
+        BODY,
+    );
+    let result = check(&w, &raw);
+    assert_eq!(result.spf.unwrap().result, SpfVerdict::Fail);
+    assert!(!result.dmarc.spf_aligned);
+    assert_eq!(result.dmarc.result, AuthVerdict::Fail);
+}
+
+#[test]
+fn a_pass_for_an_unaligned_domain_does_not_align() {
+    let w = spf_world("v=spf1 -all");
+    w.zone
+        .put("bounce.other.test.", "v=spf1 ip4:192.0.2.5 -all");
+    let raw = mail(
+        &format!("Return-Path: <ada@bounce.other.test>\r\n{BORDER_HOP}"),
+        "ada@example.test",
+        BODY,
+    );
+    let result = check(&w, &raw);
+    assert_eq!(result.spf.unwrap().result, SpfVerdict::Pass);
+    assert!(!result.dmarc.spf_aligned);
+    assert_eq!(result.dmarc.result, AuthVerdict::Fail);
+}
+
+#[test]
+fn the_servers_own_report_replaces_the_check_made_here() {
+    let w = spf_world("v=spf1 -all");
+    let raw = mail(
+        &format!("{REPORT}{RETURN_PATH}{BORDER_HOP}"),
+        "ada@example.test",
+        BODY,
+    );
+    let result = check(&w, &raw);
+    assert_eq!(result.spf, None);
+    // The report says pass although the record would fail: the report counts.
+    assert!(result.dmarc.spf_aligned);
+    assert!(
+        !w.zone
+            .asked()
+            .iter()
+            .any(|asked| asked == "txt example.test"),
+        "the SPF record was fetched"
+    );
+}
+
+#[test]
+fn a_null_return_path_checks_the_helo_name() {
+    let w = spf_world("v=spf1 -all");
+    w.zone
+        .put("relay.example.test.", "v=spf1 ip4:192.0.2.5 -all");
+    let raw = mail(
+        &format!("Return-Path: <>\r\n{BORDER_HOP}"),
+        "ada@example.test",
+        BODY,
+    );
+    let result = check(&w, &raw);
+    let spf = result.spf.unwrap();
+    assert_eq!(spf.identity, SpfIdentity::Helo);
+    assert_eq!(spf.domain, "relay.example.test");
+    assert_eq!(spf.result, SpfVerdict::Pass);
+}
+
+#[test]
+fn no_border_hop_or_no_return_path_means_no_check() {
+    let w = spf_world("v=spf1 +all");
+    for headers in [
+        // A hop without a `from` clause.
+        format!("{RETURN_PATH}{OWN_HOP}"),
+        // No envelope sender recorded.
+        BORDER_HOP.to_owned(),
+        // The border hop belongs to another server.
+        format!("{RETURN_PATH}{UPSTREAM_HOP}"),
+    ] {
+        let result = check(&w, &mail(&headers, "ada@example.test", BODY));
+        assert_eq!(result.spf, None, "{headers}");
+    }
+}
+
+#[test]
+fn a_dns_failure_makes_the_check_a_temporary_error_that_does_not_align() {
+    let w = spf_world("v=spf1 -all");
+    w.zone.break_name("example.test.");
+    let raw = mail(
+        &format!("{RETURN_PATH}{BORDER_HOP}"),
+        "ada@example.test",
+        BODY,
+    );
+    let result = check(&w, &raw);
+    assert_eq!(result.spf.unwrap().result, SpfVerdict::TempError);
+    assert!(!result.dmarc.spf_aligned);
+}
+
 // ---------------------------------------------------------- one-click
 
 const LIST_VALUES: &[(&str, &str)] = &[
@@ -1052,11 +1563,7 @@ fn bimi_needs_an_enforcing_policy() {
         "v=DMARC1; p=none; rua=mailto:r@example.test",
     ] {
         let w = bimi_world();
-        w.zone
-            .records
-            .lock()
-            .unwrap()
-            .remove("_dmarc.example.test.");
+        w.zone.remove("_dmarc.example.test.");
         w.zone.put("_dmarc.example.test.", record);
         assert_eq!(
             request_refusal(&w, &passing_mail("")),
@@ -1069,11 +1576,7 @@ fn bimi_needs_an_enforcing_policy() {
 #[test]
 fn a_subdomain_policy_decides_for_a_subdomain_author() {
     let w = bimi_world();
-    w.zone
-        .records
-        .lock()
-        .unwrap()
-        .remove("_dmarc.example.test.");
+    w.zone.remove("_dmarc.example.test.");
     w.zone
         .put("_dmarc.example.test.", "v=DMARC1; p=none; sp=quarantine");
     let report =
@@ -1086,11 +1589,7 @@ fn a_subdomain_policy_decides_for_a_subdomain_author() {
     assert!(bimi::request(&Message::parse(&raw).unwrap(), &check(&w, &raw)).is_ok());
     // The author domain's own record is governed by p, not sp.
     let w2 = bimi_world();
-    w2.zone
-        .records
-        .lock()
-        .unwrap()
-        .remove("_dmarc.example.test.");
+    w2.zone.remove("_dmarc.example.test.");
     w2.zone
         .put("_dmarc.example.test.", "v=DMARC1; p=reject; sp=none");
     assert!(
@@ -1111,11 +1610,7 @@ fn bimi_needs_the_policy_to_cover_all_mail() {
         ("v=DMARC1; p=quarantine", true),
     ] {
         let w = bimi_world();
-        w.zone
-            .records
-            .lock()
-            .unwrap()
-            .remove("_dmarc.example.test.");
+        w.zone.remove("_dmarc.example.test.");
         w.zone.put("_dmarc.example.test.", record);
         let raw = passing_mail("");
         let outcome = bimi::request(&Message::parse(&raw).unwrap(), &check(&w, &raw));
@@ -1134,11 +1629,7 @@ fn bimi_needs_the_policy_to_cover_all_mail() {
 #[test]
 fn a_domain_without_a_bimi_record_has_no_logo() {
     let w = bimi_world();
-    w.zone
-        .records
-        .lock()
-        .unwrap()
-        .remove("default._bimi.example.test.");
+    w.zone.remove("default._bimi.example.test.");
     assert_eq!(refused(&w, &passing_mail("")), Refused::NoRecord);
     assert_eq!(logo(&w, &passing_mail("")).unwrap(), None);
 }
@@ -1163,20 +1654,12 @@ fn records_that_are_not_bimi_are_ignored() {
 #[test]
 fn an_empty_location_declines_and_a_missing_one_names_no_logo() {
     let w = bimi_world();
-    w.zone
-        .records
-        .lock()
-        .unwrap()
-        .remove("default._bimi.example.test.");
+    w.zone.remove("default._bimi.example.test.");
     w.zone.put("default._bimi.example.test.", "v=BIMI1; l=;");
     assert_eq!(refused(&w, &passing_mail("")), Refused::Declined);
 
     let w = bimi_world();
-    w.zone
-        .records
-        .lock()
-        .unwrap()
-        .remove("default._bimi.example.test.");
+    w.zone.remove("default._bimi.example.test.");
     w.zone.put(
         "default._bimi.example.test.",
         "v=BIMI1; a=https://logo.example.test/mark.pem;",
@@ -1196,11 +1679,7 @@ fn a_logo_location_must_be_an_https_url_with_a_named_host() {
         "https:///logo.svg",
     ] {
         let w = bimi_world();
-        w.zone
-            .records
-            .lock()
-            .unwrap()
-            .remove("default._bimi.example.test.");
+        w.zone.remove("default._bimi.example.test.");
         w.zone.put(
             "default._bimi.example.test.",
             &format!("v=BIMI1; l={location};"),
@@ -1688,7 +2167,7 @@ impl Web {
 #[test]
 fn an_evidence_location_that_is_not_https_is_refused_without_a_download() {
     let (w, roots) = evidence_world(&Mark::valid());
-    w.zone.records.lock().unwrap().clear();
+    w.zone.clear();
     w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
     w.zone.put(
         "default._bimi.example.test.",

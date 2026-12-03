@@ -29,7 +29,7 @@ struct ImapDriver {
 
 /// Logs in to the account's IMAP server.
 pub(super) fn connect(ctx: &Ctx<'_>, imap: &ImapSettings) -> Result<Box<dyn Driver>, Error> {
-    let secret = credentials::resolve(ctx.shared, ctx.account, imap.auth, None)?;
+    let secret = credentials::resolve(ctx.shared, ctx.account, &imap.auth, None)?;
     let session = ctx.shared.connector.connect(
         &imap.incoming,
         &Login {
@@ -50,10 +50,10 @@ pub(super) fn validate<'a>(
         .chain(imap.sieve.iter())
     {
         check_endpoint(endpoint)?;
-        check_transport(imap.auth, endpoint)?;
+        check_transport(&imap.auth, endpoint)?;
     }
     check_username(&imap.username)?;
-    credentials::kept(imap.auth, secret)
+    credentials::kept(&imap.auth, secret)
 }
 
 /// See [`super::verify`].
@@ -63,7 +63,7 @@ pub(super) fn verify(
     imap: &ImapSettings,
     supplied: Option<&str>,
 ) -> Result<(), Error> {
-    let secret = credentials::resolve(shared, account, imap.auth, supplied)?;
+    let secret = credentials::resolve(shared, account, &imap.auth, supplied)?;
     shared
         .connector
         .connect(

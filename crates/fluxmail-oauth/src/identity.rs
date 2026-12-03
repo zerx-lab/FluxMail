@@ -10,6 +10,7 @@ use crate::http::Http;
 use crate::id_token::is_address;
 
 /// Where a provider tells the address of the account that signed in.
+#[derive(Clone)]
 pub(crate) enum Identity {
     /// The OpenID Connect identity token of the token answer.
     IdToken,
@@ -18,6 +19,9 @@ pub(crate) enum Identity {
     /// The `username` of the JMAP session resource, which at Fastmail is the
     /// account's address.
     JmapSession { url: String },
+    /// OpenID Connect's user information endpoint (Core section 5.3): the
+    /// `email` claim, unless the server says it is not verified.
+    UserInfo { url: String },
 }
 
 impl Identity {
@@ -26,7 +30,9 @@ impl Identity {
     pub(crate) fn url_mut(&mut self) -> Option<&mut String> {
         match self {
             Self::IdToken => None,
-            Self::YandexInfo { url } | Self::JmapSession { url } => Some(url),
+            Self::YandexInfo { url } | Self::JmapSession { url } | Self::UserInfo { url } => {
+                Some(url)
+            }
         }
     }
 }
@@ -36,6 +42,29 @@ struct YandexInfo {
     default_email: Option<String>,
     #[serde(default)]
     emails: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct UserInfo {
+    email: Option<String>,
+    email_verified: Option<Verified>,
+}
+
+/// `email_verified` is a boolean, though some servers quote it.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Verified {
+    Flag(bool),
+    Text(String),
+}
+
+impl Verified {
+    fn is_false(&self) -> bool {
+        match self {
+            Self::Flag(flag) => !flag,
+            Self::Text(text) => text.trim().eq_ignore_ascii_case("false"),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -83,6 +112,19 @@ pub(crate) fn lookup(
                 .or(default)
                 .or_else(|| owned.first().copied())
                 .map(str::to_owned))
+        }
+        Identity::UserInfo { url } => {
+            let body = http.get(url, &format!("Bearer {access_token}"))?;
+            let info: UserInfo = parse(&body)?;
+            Ok(info
+                .email
+                .map(|email| email.trim().to_owned())
+                .filter(|email| is_address(email))
+                .filter(|_| {
+                    !info
+                        .email_verified
+                        .is_some_and(|verified| verified.is_false())
+                }))
         }
         Identity::JmapSession { url } => {
             let body = http.get(url, &format!("Bearer {access_token}"))?;

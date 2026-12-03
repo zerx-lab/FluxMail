@@ -35,7 +35,7 @@ pub(super) fn validate<'a>(
     if let Some(pubsub) = &settings.pubsub {
         check_names(pubsub)?;
     }
-    credentials::kept(GmailSettings::AUTH, secret)
+    credentials::kept(&GmailSettings::AUTH, secret)
 }
 
 /// Proves the Google grant works before the settings are stored.
@@ -67,7 +67,7 @@ fn open_for(
     settings: &GmailSettings,
     purpose: TokenPurpose,
 ) -> Result<Box<dyn StoreSession>, Error> {
-    let secret = credentials::resolve_for(shared, account, GmailSettings::AUTH, None, purpose)?;
+    let secret = credentials::resolve_for(shared, account, &GmailSettings::AUTH, None, purpose)?;
     let login = Login {
         username: address,
         credential: secret.credential(),

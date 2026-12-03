@@ -12,7 +12,7 @@ use fluxmail_engine::{
     SieveSession, sasl,
 };
 use fluxmail_net::{Network, NetworkConfig, Pin};
-use fluxmail_proto::{Endpoint, Security};
+use fluxmail_proto::{Endpoint, OAuthSasl, Security};
 
 use crate::ManageSieveConnector;
 use crate::fake::{
@@ -265,6 +265,53 @@ mod connecting {
         let session = connect(network, server.port(), Security::Tls, &bearer()).unwrap();
         drop(session);
         assert_eq!(server.finish(), [expected, "CAPABILITY".to_owned()]);
+    }
+
+    #[test]
+    fn a_provider_that_names_its_mechanism_overrides_the_usual_order() {
+        let named = |sasl| Login {
+            username: USER,
+            credential: Credential::OAuth {
+                token: "ya29.token",
+                sasl,
+            },
+        };
+        // OAUTHBEARER is the habit, XOAUTH2 what the provider asks for.
+        let (network, config) = self_signed("localhost");
+        let capabilities = caps("PLAIN OAUTHBEARER XOAUTH2", false, true);
+        let expected = auth("XOAUTH2", &sasl::xoauth2(USER, "ya29.token"));
+        let server = FakeServer::start(
+            Transport::ImplicitTls(config),
+            &capabilities,
+            vec![
+                expect(&expected, "OK\r\n"),
+                expect("CAPABILITY", &capabilities),
+            ],
+        );
+        let session = connect(
+            network,
+            server.port(),
+            Security::Tls,
+            &named(OAuthSasl::XOAuth2),
+        );
+        drop(session.unwrap());
+        assert_eq!(server.finish(), [expected, "CAPABILITY".to_owned()]);
+
+        // The mechanism it names is the only one tried.
+        let (network, config) = self_signed("localhost");
+        let server = FakeServer::start(
+            Transport::ImplicitTls(config),
+            &caps("PLAIN XOAUTH2", false, true),
+            vec![],
+        );
+        let error = connect_error(
+            network,
+            server.port(),
+            Security::Tls,
+            &named(OAuthSasl::OAuthBearer),
+        );
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        server.finish();
     }
 
     #[test]

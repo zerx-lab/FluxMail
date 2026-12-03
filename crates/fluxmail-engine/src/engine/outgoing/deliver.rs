@@ -1036,7 +1036,7 @@ fn imap_session(
     let ServerSettings::Imap(imap) = settings else {
         return Err(protocol("the account no longer has an IMAP server"));
     };
-    let secret = credentials::resolve(ctx.shared, account.id, imap.auth, None)?;
+    let secret = credentials::resolve(ctx.shared, account.id, &imap.auth, None)?;
     Ok(ctx.shared.connector.connect(
         &imap.incoming,
         &Login {
@@ -1069,7 +1069,7 @@ fn store_session(
         }
         _ => return Err(protocol("the account no longer uses an object store")),
     };
-    let secret = credentials::resolve_for(ctx.shared, account.id, settings.auth(), None, purpose)?;
+    let secret = credentials::resolve_for(ctx.shared, account.id, &settings.auth(), None, purpose)?;
     let session = connector.connect(
         endpoint,
         &Login {

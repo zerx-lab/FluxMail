@@ -5,7 +5,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use fluxmail_engine::{
-    BodyPart, Namespace, Namespaces, Notified, PartEncoding, QresyncSelect, QresyncState, sasl,
+    BearerMechanism, BodyPart, Namespace, Namespaces, Notified, PartEncoding, QresyncSelect,
+    QresyncState, sasl,
 };
 use fluxmail_proto::QuotaResource;
 
@@ -87,6 +88,45 @@ mod oauth {
         let session = open_bearer(&server).unwrap();
         drop(session);
         server.finish();
+    }
+
+    #[test]
+    fn a_provider_that_names_its_mechanism_overrides_the_usual_order() {
+        let open = |server: &FakeServer, order| {
+            login::open(
+                server.connect(),
+                Credentials::bearer(USERNAME, TOKEN, HOST, 993)
+                    .unwrap()
+                    .with_mechanisms(order),
+            )
+        };
+        let steps = vec![
+            capability("AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR"),
+            expect(
+                &format!(
+                    "AUTHENTICATE XOAUTH2 {}",
+                    b64(&sasl::xoauth2(USERNAME, TOKEN))
+                ),
+                "<TAG> OK Authenticated\r\n",
+            ),
+            capability("UIDPLUS"),
+        ];
+        let server = FakeServer::start(Transport::Plain, GREETING, steps);
+        drop(open(&server, &[BearerMechanism::XOAuth2]).unwrap());
+        server.finish();
+
+        // A mechanism the server lacks is an error, not a fallback.
+        let server = FakeServer::start(
+            Transport::Plain,
+            GREETING,
+            vec![capability("AUTH=XOAUTH2 SASL-IR")],
+        );
+        let error = open(&server, &[BearerMechanism::OAuthBearer])
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("AUTH=OAUTHBEARER"), "{error}");
+        assert_eq!(server.finish(), ["CAPABILITY"]);
     }
 
     #[test]
@@ -433,10 +473,7 @@ mod moving {
 
     #[test]
     fn a_failed_copy_deletes_nothing() {
-        let steps = vec![expect(
-            "UID COPY 5 \"Archive\"",
-            "<TAG> NO Copy failed\r\n",
-        )];
+        let steps = vec![expect("UID COPY 5 \"Archive\"", "<TAG> NO Copy failed\r\n")];
         after_login(steps, |session| {
             let error = session.move_messages(&[5], "Archive").unwrap_err();
             assert_eq!(error.kind, RemoteErrorKind::Protocol);

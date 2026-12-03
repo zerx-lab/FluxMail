@@ -3,7 +3,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use fluxmail_engine::{Credential, Login, RemoteError, sasl};
+use fluxmail_engine::{BearerMechanism, Credential, Login, RemoteError, sasl};
 use fluxmail_proto::Endpoint;
 
 use crate::capabilities::Capabilities;
@@ -61,22 +61,27 @@ impl Method {
                     challenges,
                 })
             }
-            Credential::Bearer(token) if offered.offers("OAUTHBEARER") => Ok(Self {
-                name: "OAUTHBEARER",
-                exchange: sasl::Client::oauthbearer(
-                    login.username,
-                    &server.host,
-                    server.port,
-                    token,
-                )?,
-                challenges: 1,
-            }),
-            Credential::Bearer(token) if offered.offers("XOAUTH2") => Ok(Self {
-                name: "XOAUTH2",
-                exchange: sasl::Client::xoauth2(login.username, token)?,
-                challenges: 1,
-            }),
-            Credential::Bearer(_) => Err(no_way("an OAuth token", offered)),
+            credential @ (Credential::Bearer(token) | Credential::OAuth { token, .. }) => {
+                let mechanism = credential
+                    .bearer_mechanisms(BearerMechanism::OAUTHBEARER_FIRST)
+                    .iter()
+                    .copied()
+                    .find(|mechanism| offered.offers(mechanism.name()))
+                    .ok_or_else(|| no_way("an OAuth token", offered))?;
+                Ok(Self {
+                    name: mechanism.name(),
+                    exchange: match mechanism {
+                        BearerMechanism::OAuthBearer => sasl::Client::oauthbearer(
+                            login.username,
+                            &server.host,
+                            server.port,
+                            token,
+                        )?,
+                        BearerMechanism::XOAuth2 => sasl::Client::xoauth2(login.username, token)?,
+                    },
+                    challenges: 1,
+                })
+            }
             Credential::ClientCertificate(_) if offered.offers("EXTERNAL") => Ok(Self {
                 name: "EXTERNAL",
                 exchange: sasl::Client::external("")?,

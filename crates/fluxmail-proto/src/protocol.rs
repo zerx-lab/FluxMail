@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Account, AccountId, AccountSync, AclEntry, AclRights, AutocryptPreference, Bytes,
-    CertificateInfo, Directory, DirectoryEntry, DirectoryId, DiscoveredKey, DkimKeyConfig,
+    CertificateInfo, CustomOAuth, Directory, DirectoryEntry, DirectoryId, DiscoveredKey, DkimKeyConfig,
     DkimKeySource, Draft, EmailAddress, EncryptionRecommendation, Endpoint, Failure, FlagChange,
     Identity, IdentityFields, IdentityId, InvitationResponse, JunkFilter, KeyGeneration, KeyId, KeyImport, KeyInfo,
     Mailbox, MailboxId, MessageAuthentication, MessageBody, MessageFormat, MessageId, MessageScope,
@@ -196,6 +196,14 @@ pub enum Query {
     /// [`Command::SendAutocryptSetupMessage`] uses it; the engine does not
     /// keep it.
     AutocryptSetupCode,
+    /// What the OAuth 2.0 authorization server at `issuer` (an `https`
+    /// address, or a bare host name) says about itself, read from its
+    /// metadata document (RFC 8414, else OpenID Connect Discovery) and
+    /// checked: the document names the issuer it was asked under, every
+    /// endpoint is `https`, and the server supports PKCE `S256`. The answer
+    /// has no client registration (`client_id` is empty): the person
+    /// registers the app at the server and adds it. Reaches the network.
+    DiscoverOAuth { issuer: String },
 }
 
 /// The answer to a [`Query`].
@@ -244,6 +252,7 @@ pub enum Response {
     AutocryptPreference(AutocryptPreference),
     EncryptionRecommendation(EncryptionRecommendation),
     AutocryptSetupCode(String),
+    DiscoverOAuth(CustomOAuth),
 }
 
 /// A change request. Accepting it returns nothing; its effect arrives as
@@ -939,13 +948,13 @@ mod tests {
     use crate::{
         ArcResult, Attachment, AttachmentContent, Auth, AuthVerdict, ComposeId, Correspondent,
         CryptoScheme, DeliveryAction, DkimAlgorithm, DkimSignatureResult, DmarcAlignment,
-        DmarcPolicy, DmarcResult, Endpoint, FailureKind, GmailSettings, GraphSettings,
+        DmarcPolicy, DmarcPsd, DmarcResult, Endpoint, FailureKind, GmailSettings, GraphSettings,
         ImapSettings, JmapSettings, KeyAlgorithm, KeyOrigin, MailboxRole, MarkCertificate,
         MatchKind, MessageFlags, MessageSecurity, NewAttachment, OperationKind, OutboxKind,
         OutboxState, Pop3Retention, Pop3Settings, ProtectedHeaders, Protection, QuotaResource,
         ReceiptDisposition, ReceiptKind, RemoteSearch, Report, ReportKind, ReportRecipient,
         ReportedAuthentication, ReportedDkim, RuleAction, RuleCondition, RuleHost, SearchCriteria,
-        SearchScope, SearchSnippet, SecretKeyFormat, Security, Signature, SignatureStatus,
+        SearchScope, SearchSnippet, SecretKeyFormat, Security, Signature, SignatureStatus, SpfCheck, SpfIdentity,
         SpfReport, SpfVerdict, TextMatch, Unsubscribe,
     };
     use serde::de::DeserializeOwned;
@@ -954,6 +963,22 @@ mod tests {
         let json = serde_json::to_string(value).unwrap();
         let back: T = serde_json::from_str(&json).unwrap();
         assert_eq!(&back, value, "through {json}");
+    }
+
+    fn custom_oauth() -> CustomOAuth {
+        CustomOAuth {
+            issuer: Some("https://id.example.org".to_owned()),
+            authorization_endpoint: "https://id.example.org/authorize".to_owned(),
+            token_endpoint: "https://id.example.org/token".to_owned(),
+            revocation_endpoint: Some("https://id.example.org/revoke".to_owned()),
+            device_authorization_endpoint: Some("https://id.example.org/device".to_owned()),
+            userinfo_endpoint: None,
+            client_id: "client".to_owned(),
+            client_secret: Some("secret".to_owned()),
+            scopes: vec!["openid".to_owned(), "email".to_owned()],
+            sasl: crate::OAuthSasl::OAuthBearer,
+            client_auth: crate::OAuthClientAuth::Basic,
+        }
     }
 
     /// A client that has no byte ranges or shared folders yet keeps working.
@@ -1299,12 +1324,25 @@ mod tests {
                 record_domain: Some("example.org".to_owned()),
                 policy: Some(DmarcPolicy::Reject),
                 subdomain_policy: Some(DmarcPolicy::Quarantine),
+                non_existent_subdomain_policy: Some(DmarcPolicy::Reject),
+                psd: DmarcPsd::Organizational,
+                testing: true,
+                organizational_domain: Some("example.org".to_owned()),
+                effective_policy: Some(DmarcPolicy::Quarantine),
                 percent: Some(100),
                 dkim_alignment: DmarcAlignment::Relaxed,
                 spf_alignment: DmarcAlignment::Strict,
                 dkim_aligned: true,
                 spf_aligned: false,
             },
+            spf: Some(SpfCheck {
+                result: SpfVerdict::Pass,
+                identity: SpfIdentity::MailFrom,
+                domain: "example.org".to_owned(),
+                client_ip: "2001:db8::1".parse().unwrap(),
+                helo: Some("mail.example.org".to_owned()),
+                explanation: None,
+            }),
         }
     }
 
@@ -1418,6 +1456,9 @@ mod tests {
         round_trip(&Query::ReceiptReport { message: id });
         round_trip(&Query::SubmissionCapabilities { account });
         round_trip(&Query::ReceiptPolicy { account });
+        round_trip(&Query::DiscoverOAuth {
+            issuer: "id.example.org".to_owned(),
+        });
 
         round_trip(&Response::Accounts(vec![stored_account()]));
         round_trip(&Response::ServerSettings(vec![settings()]));
@@ -1747,6 +1788,7 @@ mod tests {
             original_envelope_id: Some("msg-11".to_owned()),
         })));
         round_trip(&Response::ReceiptReport(None));
+        round_trip(&Response::DiscoverOAuth(custom_oauth()));
         round_trip(&Response::Rules(rule_set()));
         round_trip(&Response::Vacation(vacation()));
         round_trip(&Response::Vacation(Vacation::default()));
@@ -1797,6 +1839,10 @@ mod tests {
             Command::Authorize {
                 account,
                 provider: OAuthProvider::Microsoft,
+            },
+            Command::Authorize {
+                account,
+                provider: OAuthProvider::Custom(Box::new(custom_oauth())),
             },
             Command::AuthorizeWithDeviceCode {
                 account,
@@ -2377,7 +2423,7 @@ mod tests {
             serde_json::json!("plain")
         );
         let auth = Auth::ClientCertificate(KeyId::new(5));
-        let json = serde_json::to_value(auth).unwrap();
+        let json = serde_json::to_value(&auth).unwrap();
         assert_eq!(
             json,
             serde_json::json!({ "type": "client_certificate", "data": 5 })

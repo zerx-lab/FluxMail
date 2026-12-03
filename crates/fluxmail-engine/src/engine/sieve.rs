@@ -112,7 +112,7 @@ impl Engine {
             .ok_or(Error::AccountNotConfigured(account))?;
         let server = settings.sieve().ok_or_else(no_sieve)?;
         let username = settings.username().ok_or_else(no_sieve)?;
-        let secret = credentials::resolve(&self.shared, account, settings.auth(), None)?;
+        let secret = credentials::resolve(&self.shared, account, &settings.auth(), None)?;
         let mut session = self.shared.sieve.connect(
             server,
             &Login {

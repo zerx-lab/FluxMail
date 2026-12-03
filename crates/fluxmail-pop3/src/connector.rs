@@ -59,7 +59,7 @@ impl Pop3Connector {
                 ClientIdentity::from_parts(certificate.certificates, certificate.private_key)
                     .map_err(from_connect)?,
             ),
-            Credential::Password(_) | Credential::Bearer(_) => None,
+            Credential::Password(_) | Credential::Bearer(_) | Credential::OAuth { .. } => None,
         };
         let tcp = self
             .network

@@ -79,7 +79,10 @@ async fn sign_in<F: Future<Output = bool>>(
 ) -> Result<(), Message> {
     let provider = OAuthProvider::Google;
     backend
-        .send(Command::Authorize { account, provider })
+        .send(Command::Authorize {
+            account,
+            provider: provider.clone(),
+        })
         .await
         .map_err(|failure| Message::GoogleSignIn(failure.message))?;
     while let Ok(event) = events.recv().await {
@@ -166,7 +169,7 @@ mod tests {
                     self.events
                         .try_send(Event::AuthorizationCompleted {
                             account: AccountId::new(-1),
-                            provider,
+                            provider: provider.clone(),
                         })
                         .unwrap();
                     self.events

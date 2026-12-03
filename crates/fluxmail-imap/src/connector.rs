@@ -1,7 +1,7 @@
 use std::net::TcpStream;
 use std::time::Duration;
 
-use fluxmail_engine::{Connector, Credential, Login, MailSession, RemoteError};
+use fluxmail_engine::{BearerMechanism, Connector, Credential, Login, MailSession, RemoteError};
 use fluxmail_net::{ClientIdentity, Network, Timeouts, Transport};
 use fluxmail_proto::{Endpoint, Security};
 
@@ -86,8 +86,11 @@ impl Connector for ImapConnector {
             .require_encryption(server.security != Security::Plain)?;
         let (credentials, identity) = match login.credential {
             Credential::Password(password) => (Credentials::new(login.username, password)?, None),
-            Credential::Bearer(token) => (
-                Credentials::bearer(login.username, token, &server.host, server.port)?,
+            credential @ (Credential::Bearer(token) | Credential::OAuth { token, .. }) => (
+                Credentials::bearer(login.username, token, &server.host, server.port)?
+                    .with_mechanisms(
+                        credential.bearer_mechanisms(BearerMechanism::OAUTHBEARER_FIRST),
+                    ),
                 None,
             ),
             Credential::ClientCertificate(certificate) => (

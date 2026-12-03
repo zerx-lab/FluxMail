@@ -33,14 +33,31 @@ pub(crate) fn organizational_domain(host: &str) -> String {
     psl::domain_str(&host).map_or(host.clone(), str::to_owned)
 }
 
+/// The hosts of the account's receiving infrastructure, by organizational
+/// domain: a host belongs to it when it shares one with a host the engine
+/// names.
+pub(crate) struct Infrastructure(Vec<String>);
+
+impl Infrastructure {
+    pub(crate) fn new(receiving: &[String]) -> Self {
+        Self(
+            receiving
+                .iter()
+                .map(|host| organizational_domain(host))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn owns(&self, host: &str) -> bool {
+        self.0.contains(&organizational_domain(host))
+    }
+}
+
 /// The `Authentication-Results` fields of `message` that its receiving
 /// infrastructure wrote, top to bottom.
 pub(crate) fn trusted(message: &Message<'_>, receiving: &[String]) -> Vec<ReportedAuthentication> {
-    let owners: Vec<String> = receiving
-        .iter()
-        .map(|host| organizational_domain(host))
-        .collect();
-    let ours = |host: &str| owners.contains(&organizational_domain(host));
+    let infrastructure = Infrastructure::new(receiving);
+    let ours = |host: &str| infrastructure.owns(host);
     let mut reported: Vec<ReportedAuthentication> = Vec::new();
     for field in &message.headers {
         if field.is("Received") {
@@ -62,7 +79,7 @@ pub(crate) fn trusted(message: &Message<'_>, receiving: &[String]) -> Vec<Report
     reported
 }
 
-enum By {
+pub(crate) enum By {
     Host(String),
     /// An address (an internal hop).
     Internal,
@@ -70,7 +87,7 @@ enum By {
 }
 
 /// The host in the `by` clause of a `Received` field.
-fn received_by(value: &[u8]) -> By {
+pub(crate) fn received_by(value: &[u8]) -> By {
     let Some(text) = std::str::from_utf8(value).ok().map(strip_comments) else {
         return By::Missing;
     };

@@ -54,6 +54,35 @@ fn a_token_signs_in_as_bearer() {
 }
 
 #[test]
+fn a_provider_token_is_a_bearer_whichever_sasl_mechanism_it_names() {
+    for sasl in [
+        fluxmail_proto::OAuthSasl::Auto,
+        fluxmail_proto::OAuthSasl::XOAuth2,
+        fluxmail_proto::OAuthSasl::OAuthBearer,
+    ] {
+        let fake = Fake::start();
+        fake.with(|model| model.config.auth = Some("Bearer ya29.token".to_owned()));
+        let login = Login {
+            username: USER,
+            credential: Credential::OAuth {
+                token: "ya29.token",
+                sasl,
+            },
+        };
+        let mut session = JmapConnector::plain_http()
+            .connect(&fake.session_url(), &login)
+            .unwrap();
+        session.folders().unwrap();
+        assert!(
+            fake.requests()
+                .iter()
+                .all(|r| r.auth.as_deref() == Some("Bearer ya29.token")),
+            "{sasl:?}"
+        );
+    }
+}
+
+#[test]
 fn wrong_credentials_and_forbidden_are_rejected() {
     let fake = Fake::start();
     fake.with(|model| model.config.auth = Some("Bearer right".to_owned()));

@@ -1,6 +1,10 @@
 //! Commands on accounts: add, configure, remove and sync.
 
-use fluxmail_proto::{AccountId, Auth, EmailAddress, Event, NewAccount, ServerSettings};
+use std::borrow::Cow;
+
+use fluxmail_proto::{
+    AccountId, Auth, EmailAddress, Event, NewAccount, OAuthProvider, ServerSettings,
+};
 
 use super::{Engine, authorize, keys, outgoing};
 use crate::{AuthError, AuthErrorKind, DiscoveryError, Error, SecretSlot, StorageError, driver};
@@ -140,6 +144,10 @@ impl Engine {
     /// Keeps the account's new settings, announces them and has its worker
     /// log in again. `false` when the account no longer exists.
     fn store_settings(&self, id: AccountId, settings: &ServerSettings) -> Result<bool, Error> {
+        // A custom OAuth client's secret belongs to its grant in the secret
+        // store, never to the settings the app and the database hold.
+        let settings = without_oauth_secret(settings);
+        let settings = settings.as_ref();
         let mut storage = self.shared.lock()?;
         // Submission ids belong to the server and account that accepted the message.
         if let Some(ServerSettings::Jmap(previous)) =
@@ -265,6 +273,36 @@ impl Engine {
             }
         }
         Ok(())
+    }
+}
+
+/// `settings` without the client secret of a custom OAuth provider.
+fn without_oauth_secret(settings: &ServerSettings) -> Cow<'_, ServerSettings> {
+    fn holds_secret(auth: &Auth) -> bool {
+        matches!(auth, Auth::OAuth2(OAuthProvider::Custom(custom)) if custom.client_secret.is_some())
+    }
+    fn strip(auth: &mut Auth) {
+        if let Auth::OAuth2(provider) = auth {
+            *provider = provider.without_secret().into_owned();
+        }
+    }
+    match settings {
+        ServerSettings::Imap(imap) if holds_secret(&imap.auth) => {
+            let mut imap = imap.clone();
+            strip(&mut imap.auth);
+            Cow::Owned(ServerSettings::Imap(imap))
+        }
+        ServerSettings::Pop3(pop3) if holds_secret(&pop3.auth) => {
+            let mut pop3 = pop3.clone();
+            strip(&mut pop3.auth);
+            Cow::Owned(ServerSettings::Pop3(pop3))
+        }
+        ServerSettings::Jmap(jmap) if holds_secret(&jmap.auth) => {
+            let mut jmap = jmap.clone();
+            strip(&mut jmap.auth);
+            Cow::Owned(ServerSettings::Jmap(jmap))
+        }
+        _ => Cow::Borrowed(settings),
     }
 }
 

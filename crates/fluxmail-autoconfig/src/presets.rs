@@ -451,13 +451,13 @@ fn settings(preset: &Preset, identity: &Identity<'_>) -> ServerSettings {
             incoming: incoming.endpoint(),
             outgoing: outgoing.endpoint(),
             username: expand(preset.username, identity),
-            auth: preset.auth,
+            auth: preset.auth.clone(),
             sieve: sieve.as_ref().map(Server::endpoint),
         }),
         Access::Jmap { session_url } => ServerSettings::Jmap(JmapSettings {
             session_url: (*session_url).to_owned(),
             username: expand(preset.username, identity),
-            auth: preset.auth,
+            auth: preset.auth.clone(),
         }),
         Access::Gmail => ServerSettings::Gmail(GmailSettings::default()),
     }
@@ -468,7 +468,7 @@ pub(crate) fn oauth_provider(host: &str) -> Option<OAuthProvider> {
     OAUTH_HOSTS
         .iter()
         .find(|(domain, _)| valid::within(host, domain))
-        .map(|(_, provider)| *provider)
+        .map(|(_, provider)| provider.clone())
 }
 
 #[cfg(test)]
@@ -559,10 +559,10 @@ mod tests {
             let hosted_by = oauth_provider(&imap.incoming.host);
             match imap.auth {
                 Auth::OAuth2(provider) => {
-                    assert_eq!(hosted_by, Some(provider), "{domain}");
+                    assert_eq!(hosted_by.as_ref(), Some(&provider), "{domain}");
                     assert_eq!(
-                        oauth_provider(&imap.outgoing.host),
-                        Some(provider),
+                        oauth_provider(&imap.outgoing.host).as_ref(),
+                        Some(&provider),
                         "{domain}"
                     );
                 }

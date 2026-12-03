@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::fmt;
+
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{EmailAddress, KeyId};
@@ -30,8 +33,121 @@ pub struct Endpoint {
     pub security: Security,
 }
 
+/// How an access token of a [`CustomOAuth`] provider is presented to a mail
+/// server in SASL (IMAP, POP3, SMTP, ManageSieve). HTTP protocols send it as
+/// a bearer token whatever this says.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthSasl {
+    /// The mechanism the server offers: `OAUTHBEARER` or `XOAUTH2`, in the
+    /// order each protocol prefers.
+    #[default]
+    Auto,
+    /// `XOAUTH2`, which Google, Microsoft and Yahoo defined and many others
+    /// copied.
+    XOAuth2,
+    /// `OAUTHBEARER` (RFC 7628), the standard one.
+    OAuthBearer,
+}
+
+/// How a client with a secret proves it at the token endpoint (RFC 6749
+/// section 2.3.1). A client without a secret names itself in the request
+/// body whichever this says.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthClientAuth {
+    /// In the request body (`client_secret_post`), which most providers
+    /// accept.
+    #[default]
+    Post,
+    /// With HTTP Basic (`client_secret_basic`), the method every server has
+    /// to support.
+    Basic,
+}
+
+/// An OAuth 2.0 authorization server FluxMail has no built-in entry for: a
+/// company's identity provider, a self-hosted one. Found by
+/// [`Query::DiscoverOAuth`](crate::Query::DiscoverOAuth) from its issuer
+/// (RFC 8414, OpenID Connect Discovery) or typed in by hand.
+///
+/// Sign-in is the authorization code flow with PKCE `S256` and a loopback
+/// redirect, and the device authorization grant (RFC 8628) when
+/// [`device_authorization_endpoint`](Self::device_authorization_endpoint) is
+/// set. Every endpoint is an `https` address.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CustomOAuth {
+    /// The issuer identifier (RFC 8414 section 2), an `https` address
+    /// without query or fragment. It names the server in messages and is
+    /// what the grant belongs to; `None` for endpoints typed in by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// Where the person is sent to sign in.
+    pub authorization_endpoint: String,
+    /// Where codes and refresh tokens are traded for access tokens.
+    pub token_endpoint: String,
+    /// Where a removed account's grant is given back (RFC 7009); without
+    /// one the grant stays until the person withdraws it at the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_endpoint: Option<String>,
+    /// The device authorization endpoint (RFC 8628); without one the
+    /// provider offers no device code sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_authorization_endpoint: Option<String>,
+    /// OpenID Connect's user information endpoint, asked for the address
+    /// that signed in when the token answer carries no identity token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userinfo_endpoint: Option<String>,
+    /// The app's registration at the server; empty until the person gives
+    /// one, which discovery cannot.
+    pub client_id: String,
+    /// The registration's secret, when it has one. A secret of an installed
+    /// app is not confidential, but when there is one the engine keeps it in
+    /// its secret store, not in the account settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    /// The scopes asked for: the mail access the server defines, and
+    /// `openid email` for the address that signed in, `offline_access`
+    /// where the server needs it for a refresh token.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// How the access token is presented to IMAP, POP3, SMTP and
+    /// ManageSieve servers.
+    #[serde(default)]
+    pub sasl: OAuthSasl,
+    #[serde(default)]
+    pub client_auth: OAuthClientAuth,
+}
+
+impl fmt::Debug for CustomOAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CustomOAuth")
+            .field("issuer", &self.issuer)
+            .field("authorization_endpoint", &self.authorization_endpoint)
+            .field("token_endpoint", &self.token_endpoint)
+            .field("revocation_endpoint", &self.revocation_endpoint)
+            .field(
+                "device_authorization_endpoint",
+                &self.device_authorization_endpoint,
+            )
+            .field("userinfo_endpoint", &self.userinfo_endpoint)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("scopes", &self.scopes)
+            .field("sasl", &self.sasl)
+            .field("client_auth", &self.client_auth)
+            .finish()
+    }
+}
+
 /// A provider FluxMail can sign in to with OAuth 2.0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OAuthProvider {
     /// Gmail and Google Workspace.
@@ -47,11 +163,30 @@ pub enum OAuthProvider {
     Yandex,
     /// Fastmail, read and sent over JMAP.
     Fastmail,
+    /// Any other authorization server, described by its endpoints.
+    Custom(Box<CustomOAuth>),
+}
+
+impl OAuthProvider {
+    /// This provider as the account settings and events hold it: a custom
+    /// client's secret is kept in the secret store and shown nowhere else.
+    /// Borrowed when there is no secret to leave out.
+    pub fn without_secret(&self) -> Cow<'_, Self> {
+        match self {
+            Self::Custom(custom) if custom.client_secret.is_some() => {
+                Cow::Owned(Self::Custom(Box::new(CustomOAuth {
+                    client_secret: None,
+                    ..(**custom).clone()
+                })))
+            }
+            _ => Cow::Borrowed(self),
+        }
+    }
 }
 
 /// How an account proves who it is to its servers. The secret itself is
 /// never part of the settings: the engine keeps it in its secret store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Auth {
     /// A password or app password (SASL PLAIN / LOGIN, HTTP Basic).
@@ -71,7 +206,7 @@ pub enum Auth {
 
 impl Auth {
     /// Whether the account is configured with a secret the person types.
-    pub const fn takes_secret(self) -> bool {
+    pub const fn takes_secret(&self) -> bool {
         matches!(self, Self::Password | Self::Token)
     }
 }
@@ -283,11 +418,11 @@ pub enum ServerSettings {
 
 impl ServerSettings {
     /// How the account signs in.
-    pub const fn auth(&self) -> Auth {
+    pub fn auth(&self) -> Auth {
         match self {
-            Self::Imap(imap) => imap.auth,
-            Self::Pop3(pop3) => pop3.auth,
-            Self::Jmap(jmap) => jmap.auth,
+            Self::Imap(imap) => imap.auth.clone(),
+            Self::Pop3(pop3) => pop3.auth.clone(),
+            Self::Jmap(jmap) => jmap.auth.clone(),
             Self::Graph(_) => GraphSettings::AUTH,
             Self::Gmail(_) => GmailSettings::AUTH,
         }
@@ -428,5 +563,54 @@ mod tests {
                 settings
             );
         }
+    }
+
+    fn custom() -> CustomOAuth {
+        CustomOAuth {
+            issuer: Some("https://id.example.org".to_owned()),
+            authorization_endpoint: "https://id.example.org/authorize".to_owned(),
+            token_endpoint: "https://id.example.org/token".to_owned(),
+            revocation_endpoint: None,
+            device_authorization_endpoint: None,
+            userinfo_endpoint: None,
+            client_id: "app".to_owned(),
+            client_secret: Some("hunter2".to_owned()),
+            scopes: vec!["mail".to_owned()],
+            sasl: OAuthSasl::Auto,
+            client_auth: OAuthClientAuth::Post,
+        }
+    }
+
+    #[test]
+    fn a_built_in_provider_is_still_stored_as_its_name() {
+        let json = serde_json::to_string(&Auth::OAuth2(OAuthProvider::Google)).unwrap();
+        assert_eq!(json, r#"{"type":"o_auth2","data":"google"}"#);
+        let back: Auth = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, Auth::OAuth2(OAuthProvider::Google));
+    }
+
+    #[test]
+    fn a_custom_provider_stored_without_optional_fields_reads_with_their_defaults() {
+        let json = r#"{"type":"o_auth2","data":{"custom":{
+            "authorization_endpoint":"https://id.example.org/authorize",
+            "token_endpoint":"https://id.example.org/token",
+            "client_id":"app"}}}"#;
+        let Auth::OAuth2(OAuthProvider::Custom(provider)) = serde_json::from_str(json).unwrap()
+        else {
+            panic!("not a custom provider");
+        };
+        assert_eq!(provider.issuer, None);
+        assert_eq!(provider.client_secret, None);
+        assert_eq!(provider.scopes, Vec::<String>::new());
+        assert_eq!(provider.sasl, OAuthSasl::Auto);
+        assert_eq!(provider.client_auth, OAuthClientAuth::Post);
+    }
+
+    #[test]
+    fn a_custom_provider_round_trips_and_its_secret_stays_out_of_debug_output() {
+        let auth = Auth::OAuth2(OAuthProvider::Custom(Box::new(custom())));
+        let json = serde_json::to_string(&auth).unwrap();
+        assert_eq!(serde_json::from_str::<Auth>(&json).unwrap(), auth);
+        assert!(!format!("{auth:?}").contains("hunter2"));
     }
 }

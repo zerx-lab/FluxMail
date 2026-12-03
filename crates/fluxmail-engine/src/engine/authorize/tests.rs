@@ -7,7 +7,8 @@ use crate::{
     PendingGrant, Refreshed, SecretSlot, Secrets, Storage,
 };
 use fluxmail_proto::{
-    AccountId, Auth, Command, Event, Failure, FailureKind, OAuthProvider, ServerSettings,
+    AccountId, Auth, Command, CustomOAuth, Event, Failure, FailureKind, OAuthClientAuth,
+    OAuthProvider, OAuthSasl, Query, Response, ServerSettings,
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak, mpsc};
@@ -66,11 +67,11 @@ struct Provider {
 impl Authorizer for Provider {
     fn begin(
         &self,
-        provider: OAuthProvider,
+        provider: &OAuthProvider,
         purpose: TokenPurpose,
         login_hint: Option<&str>,
     ) -> Result<Box<dyn PendingGrant>, AuthError> {
-        if (provider, purpose) != (OAuthProvider::Microsoft, TokenPurpose::Graph) {
+        if (provider, purpose) != (&OAuthProvider::Microsoft, TokenPurpose::Graph) {
             return Err(AuthError::new(
                 AuthErrorKind::Invalid,
                 "expected a Microsoft Graph grant",
@@ -87,11 +88,11 @@ impl Authorizer for Provider {
 
     fn refresh(
         &self,
-        provider: OAuthProvider,
+        provider: &OAuthProvider,
         purpose: TokenPurpose,
         secret: &str,
     ) -> Result<Refreshed, AuthError> {
-        if provider != OAuthProvider::Microsoft {
+        if *provider != OAuthProvider::Microsoft {
             return Err(AuthError::new(
                 AuthErrorKind::Invalid,
                 "expected a Microsoft refresh",
@@ -127,7 +128,7 @@ impl Authorizer for Provider {
     }
 
     // Microsoft has no revocation endpoint: there is nothing to ask.
-    fn revoke(&self, _: OAuthProvider, _: &str) -> Result<(), AuthError> {
+    fn revoke(&self, _: &OAuthProvider, _: &str) -> Result<(), AuthError> {
         Ok(())
     }
 }
@@ -144,11 +145,11 @@ fn oauth_grant_is_bound_to_resource_and_rotation_survives_restart() {
     let engine = Engine::new(services, manual_sync(10));
     let events = engine.subscribe();
     let provider = OAuthProvider::Microsoft;
-    let auth = Auth::OAuth2(provider);
+    let auth = Auth::OAuth2(provider.clone());
     engine
         .execute(Command::Authorize {
             account: id,
-            provider,
+            provider: provider.clone(),
         })
         .unwrap();
     assert!(
@@ -168,12 +169,12 @@ fn oauth_grant_is_bound_to_resource_and_rotation_survives_restart() {
         }
     );
     let token =
-        credentials::resolve_for(&engine.shared, id, auth, None, TokenPurpose::Graph).unwrap();
+        credentials::resolve_for(&engine.shared, id, &auth, None, TokenPurpose::Graph).unwrap();
     assert!(matches!(
         token.credential(),
         Credential::Bearer("initial-access")
     ));
-    let token = credentials::resolve(&engine.shared, id, auth, None).unwrap();
+    let token = credentials::resolve(&engine.shared, id, &auth, None).unwrap();
     assert!(matches!(
         token.credential(),
         Credential::Bearer("mail-access")
@@ -185,7 +186,7 @@ fn oauth_grant_is_bound_to_resource_and_rotation_survives_restart() {
     services.authorizer = Box::new(Provider::default());
     let engine = Engine::new(services, manual_sync(10));
     let token =
-        credentials::resolve_for(&engine.shared, id, auth, None, TokenPurpose::Graph).unwrap();
+        credentials::resolve_for(&engine.shared, id, &auth, None, TokenPurpose::Graph).unwrap();
     assert!(matches!(
         token.credential(),
         Credential::Bearer("graph-access")
@@ -193,7 +194,7 @@ fn oauth_grant_is_bound_to_resource_and_rotation_survives_restart() {
     let wrong = credentials::resolve(
         &engine.shared,
         id,
-        Auth::OAuth2(OAuthProvider::Google),
+        &Auth::OAuth2(OAuthProvider::Google),
         None,
     );
     assert!(matches!(wrong, Err(crate::Error::Auth(error)) if error.kind == AuthErrorKind::Denied));
@@ -236,22 +237,22 @@ fn google_oauth_recognizes_the_same_gmail_and_googlemail_address() {
     use super::same_address;
 
     assert!(same_address(
-        OAuthProvider::Google,
+        &OAuthProvider::Google,
         "ADA@GMAIL.COM",
         "ada@googlemail.com"
     ));
     assert!(!same_address(
-        OAuthProvider::Google,
+        &OAuthProvider::Google,
         "else@gmail.com",
         "ada@googlemail.com"
     ));
     assert!(!same_address(
-        OAuthProvider::Google,
+        &OAuthProvider::Google,
         "ada@example.com",
         "ada@googlemail.com"
     ));
     assert!(!same_address(
-        OAuthProvider::Microsoft,
+        &OAuthProvider::Microsoft,
         "ada@gmail.com",
         "ada@googlemail.com"
     ));
@@ -263,18 +264,18 @@ fn api_token_is_a_bearer_on_configuration_and_reconnect() {
     let account = fx.account("ada@example.com").id;
     let raw = "api-token";
     let engine = Engine::new(fx.services(), manual_sync(10));
-    let supplied = credentials::resolve(&engine.shared, account, Auth::Token, Some(raw)).unwrap();
+    let supplied = credentials::resolve(&engine.shared, account, &Auth::Token, Some(raw)).unwrap();
     assert!(matches!(
         supplied.credential(),
         Credential::Bearer("api-token")
     ));
     fx.secrets.set(SecretSlot::Password(account), raw).unwrap();
-    let stored = credentials::resolve(&engine.shared, account, Auth::Token, None).unwrap();
+    let stored = credentials::resolve(&engine.shared, account, &Auth::Token, None).unwrap();
     assert!(matches!(
         stored.credential(),
         Credential::Bearer("api-token")
     ));
-    assert!(credentials::kept(Auth::Token, Some("invalid\r\nvalue")).is_err());
+    assert!(credentials::kept(&Auth::Token, Some("invalid\r\nvalue")).is_err());
 }
 
 const CODE_EXPIRES_AT: i64 = 1_764_548_160;
@@ -341,7 +342,7 @@ impl DeviceProvider {
 impl Authorizer for DeviceProvider {
     fn begin(
         &self,
-        _provider: OAuthProvider,
+        _provider: &OAuthProvider,
         _purpose: TokenPurpose,
         _login_hint: Option<&str>,
     ) -> Result<Box<dyn PendingGrant>, AuthError> {
@@ -350,23 +351,23 @@ impl Authorizer for DeviceProvider {
 
     fn refresh(
         &self,
-        _provider: OAuthProvider,
+        _provider: &OAuthProvider,
         _purpose: TokenPurpose,
         _refresh_token: &str,
     ) -> Result<Refreshed, AuthError> {
         Err(AuthError::new(AuthErrorKind::Invalid, "no refresh"))
     }
 
-    fn revoke(&self, _provider: OAuthProvider, _refresh_token: &str) -> Result<(), AuthError> {
+    fn revoke(&self, _provider: &OAuthProvider, _refresh_token: &str) -> Result<(), AuthError> {
         Ok(())
     }
 
     fn begin_device(
         &self,
-        provider: OAuthProvider,
+        provider: &OAuthProvider,
         purpose: TokenPurpose,
     ) -> Result<Box<dyn PendingDevice>, AuthError> {
-        if (provider, purpose) != (OAuthProvider::Microsoft, TokenPurpose::Graph) {
+        if (provider, purpose) != (&OAuthProvider::Microsoft, TokenPurpose::Graph) {
             return Err(AuthError::new(
                 AuthErrorKind::Invalid,
                 "expected a Microsoft Graph device grant",
@@ -405,14 +406,14 @@ fn device_code_sign_in_is_announced_polled_and_kept() {
     engine
         .execute(Command::AuthorizeWithDeviceCode {
             account: id,
-            provider,
+            provider: provider.clone(),
         })
         .unwrap();
     assert_eq!(
         events.try_recv().unwrap(),
         Event::DeviceCodeIssued {
             account: id,
-            provider,
+            provider: provider.clone(),
             user_code: "WDJB-MJHT".into(),
             verification_uri: "https://login.example.test/device".into(),
             expires_at: CODE_EXPIRES_AT,
@@ -422,7 +423,7 @@ fn device_code_sign_in_is_announced_polled_and_kept() {
         events.recv_blocking().unwrap(),
         Event::AuthorizationCompleted {
             account: id,
-            provider
+            provider: provider.clone()
         }
     );
     dropped.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -433,7 +434,7 @@ fn device_code_sign_in_is_announced_polled_and_kept() {
     let token = credentials::resolve_for(
         &engine.shared,
         id,
-        Auth::OAuth2(provider),
+        &Auth::OAuth2(provider),
         None,
         TokenPurpose::Graph,
     )
@@ -544,14 +545,14 @@ struct Recording {
 impl Authorizer for Recording {
     fn begin(
         &self,
-        _: OAuthProvider,
+        _: &OAuthProvider,
         _: TokenPurpose,
         _: Option<&str>,
     ) -> Result<Box<dyn PendingGrant>, AuthError> {
         Err(AuthError::new(AuthErrorKind::Invalid, "no sign-in here"))
     }
 
-    fn refresh(&self, _: OAuthProvider, _: TokenPurpose, _: &str) -> Result<Refreshed, AuthError> {
+    fn refresh(&self, _: &OAuthProvider, _: TokenPurpose, _: &str) -> Result<Refreshed, AuthError> {
         // What a provider says of a grant made before a scope was required.
         Err(AuthError::new(
             AuthErrorKind::Denied,
@@ -559,7 +560,7 @@ impl Authorizer for Recording {
         ))
     }
 
-    fn revoke(&self, provider: OAuthProvider, refresh_token: &str) -> Result<(), AuthError> {
+    fn revoke(&self, provider: &OAuthProvider, refresh_token: &str) -> Result<(), AuthError> {
         let shared = self.shared.lock().unwrap().upgrade();
         let storage_free = shared.is_some_and(|shared| {
             let (sender, receiver) = mpsc::channel();
@@ -569,10 +570,11 @@ impl Authorizer for Recording {
             });
             receiver.recv_timeout(Duration::from_secs(5)).is_ok()
         });
-        self.revoked
-            .lock()
-            .unwrap()
-            .push((provider, refresh_token.to_owned(), storage_free));
+        self.revoked.lock().unwrap().push((
+            provider.clone(),
+            refresh_token.to_owned(),
+            storage_free,
+        ));
         if self.fail {
             return Err(AuthError::new(
                 AuthErrorKind::Unreachable,
@@ -679,7 +681,7 @@ fn a_grant_that_lacks_a_newly_required_scope_asks_for_a_new_sign_in() {
     let Err(error) = credentials::resolve(
         &engine.shared,
         id,
-        Auth::OAuth2(OAuthProvider::Google),
+        &Auth::OAuth2(OAuthProvider::Google),
         None,
     ) else {
         panic!("a refresh without the scope must not yield a token");
@@ -698,7 +700,7 @@ fn stored_provider_names_name_their_provider_back() {
     use OAuthProvider::{Aol, Fastmail, Google, Microsoft, Yahoo, Yandex};
 
     for provider in [Google, Microsoft, Yahoo, Aol, Yandex, Fastmail] {
-        assert_eq!(provider_of(provider_name(provider)), Some(provider));
+        assert_eq!(provider_of(provider_name(&provider)), Some(provider));
     }
     assert_eq!(provider_of("Google"), None);
     assert_eq!(provider_of(""), None);
@@ -716,7 +718,7 @@ fn a_gmail_account_asks_for_the_pubsub_permission_only_when_it_names_a_subscript
             .clone()
             .set_account_settings(id, settings)
             .unwrap();
-        engine.sign_in_target(id, OAuthProvider::Google).unwrap().1
+        engine.sign_in_target(id, &OAuthProvider::Google).unwrap().1
     };
     assert_eq!(
         purpose(&ServerSettings::Gmail(GmailSettings::default())),
@@ -731,4 +733,293 @@ fn a_gmail_account_asks_for_the_pubsub_permission_only_when_it_names_a_subscript
         })),
         TokenPurpose::GmailPubSub
     );
+}
+
+/// A provider of the person's own, registered with `client_id`.
+fn custom(client_id: &str, secret: Option<&str>, sasl: OAuthSasl) -> CustomOAuth {
+    CustomOAuth {
+        issuer: Some("https://id.example.org".to_owned()),
+        authorization_endpoint: "https://id.example.org/authorize".to_owned(),
+        token_endpoint: "https://id.example.org/token".to_owned(),
+        revocation_endpoint: Some("https://id.example.org/revoke".to_owned()),
+        device_authorization_endpoint: None,
+        userinfo_endpoint: None,
+        client_id: client_id.to_owned(),
+        client_secret: secret.map(str::to_owned),
+        scopes: vec!["mail".to_owned(), "openid".to_owned(), "email".to_owned()],
+        sasl,
+        client_auth: OAuthClientAuth::Post,
+    }
+}
+
+/// An authorizer for custom providers: its browser answers at once, a
+/// refresh rotates the token, and it knows one issuer.
+#[derive(Default)]
+struct CustomServer {
+    /// The provider of each sign-in and refresh.
+    seen: Arc<Mutex<Vec<(OAuthProvider, String)>>>,
+    /// Keeps each browser's loopback open.
+    loopbacks: Mutex<Vec<mpsc::Sender<Grant>>>,
+}
+
+impl Authorizer for CustomServer {
+    fn begin(
+        &self,
+        provider: &OAuthProvider,
+        _: TokenPurpose,
+        login_hint: Option<&str>,
+    ) -> Result<Box<dyn PendingGrant>, AuthError> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((provider.clone(), "begin".to_owned()));
+        // The redirect never arrives by itself: the test completes the
+        // sign-in with the address the host caught.
+        let (sender, loopback) = mpsc::channel();
+        self.loopbacks.lock().unwrap().push(sender);
+        Ok(Box::new(Browser {
+            email: login_hint.unwrap_or_default().to_owned(),
+            loopback,
+        }))
+    }
+
+    fn refresh(
+        &self,
+        provider: &OAuthProvider,
+        _: TokenPurpose,
+        refresh_token: &str,
+    ) -> Result<Refreshed, AuthError> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((provider.clone(), refresh_token.to_owned()));
+        Ok(Refreshed {
+            token: Token {
+                access_token: "custom-access".into(),
+                expires_at: i64::MAX,
+            },
+            refresh_token: Some("rotated".into()),
+        })
+    }
+
+    fn revoke(&self, _: &OAuthProvider, _: &str) -> Result<(), AuthError> {
+        Ok(())
+    }
+
+    fn discover(&self, issuer: &str) -> Result<CustomOAuth, AuthError> {
+        if issuer == "id.example.org" {
+            Ok(custom("", None, OAuthSasl::Auto))
+        } else {
+            Err(AuthError::new(
+                AuthErrorKind::Unreachable,
+                format!("{issuer} publishes no OAuth server metadata"),
+            ))
+        }
+    }
+}
+
+#[test]
+fn a_custom_providers_grant_keeps_its_client_secret_out_of_the_settings_and_events() {
+    let fx = Fixture::new();
+    let id = fx.account("ada@example.com").id;
+    let server = CustomServer::default();
+    let seen = Arc::clone(&server.seen);
+    let mut services = fx.services();
+    services.authorizer = Box::new(server);
+    let engine = Engine::new(services, manual_sync(10));
+    let events = engine.subscribe();
+
+    let with_secret = custom("client-1", Some("s3cret"), OAuthSasl::OAuthBearer);
+    let provider = OAuthProvider::Custom(Box::new(with_secret));
+    engine
+        .execute(Command::Authorize {
+            account: id,
+            provider: provider.clone(),
+        })
+        .unwrap();
+    // The sign-in got the secret, the event announcing it does not.
+    assert_eq!(seen.lock().unwrap()[0].0, provider);
+    let Event::AuthorizationRequested {
+        provider: announced,
+        ..
+    } = events.try_recv().unwrap()
+    else {
+        panic!("not an authorization request");
+    };
+    assert_eq!(announced, *provider.without_secret());
+
+    engine
+        .execute(Command::CompleteAuthorization {
+            account: id,
+            redirect_url: "app://callback?code=answer".into(),
+        })
+        .unwrap();
+    assert_eq!(
+        events.try_recv().unwrap(),
+        Event::AuthorizationCompleted {
+            account: id,
+            provider: provider.without_secret().into_owned(),
+        }
+    );
+    // The grant is in the secret store whole, secret included.
+    let saved = fx
+        .secrets
+        .get(SecretSlot::OAuthRefresh(id))
+        .unwrap()
+        .unwrap();
+    assert!(saved.starts_with("custom\ninitial-refresh\n"), "{saved}");
+    assert!(saved.contains("s3cret"), "{saved}");
+
+    // The account's settings name the provider without it; refreshing uses
+    // the grant's, and presents the token as the settings say.
+    let settings_provider = provider.without_secret().into_owned();
+    let auth = Auth::OAuth2(settings_provider.clone());
+    let secret = credentials::resolve(&engine.shared, id, &auth, None).unwrap();
+    assert!(matches!(
+        secret.credential(),
+        Credential::OAuth {
+            token: "initial-access",
+            sasl: OAuthSasl::OAuthBearer
+        }
+    ));
+    fx.clock.set(fx.clock.now() + 86_400 * 365 * 10);
+    let secret = credentials::resolve(&engine.shared, id, &auth, None).unwrap();
+    assert!(matches!(
+        secret.credential(),
+        Credential::OAuth {
+            token: "custom-access",
+            sasl: OAuthSasl::OAuthBearer
+        }
+    ));
+    let (refreshed_with, refresh_token) = seen.lock().unwrap().last().unwrap().clone();
+    assert_eq!(refreshed_with, provider);
+    assert_eq!(refresh_token, "initial-refresh");
+    let saved = fx
+        .secrets
+        .get(SecretSlot::OAuthRefresh(id))
+        .unwrap()
+        .unwrap();
+    assert!(saved.starts_with("custom\nrotated\n"), "{saved}");
+    assert!(saved.contains("s3cret"), "{saved}");
+}
+
+#[test]
+fn the_mechanism_in_the_settings_decides_how_a_custom_token_is_presented() {
+    let fx = Fixture::new();
+    let id = fx.account("ada@example.com").id;
+    let kept = custom("client-1", Some("s3cret"), OAuthSasl::Auto);
+    fx.secrets
+        .set(
+            SecretSlot::OAuthRefresh(id),
+            &format!(
+                "custom\nrefresh-1\n{}",
+                serde_json::to_string(&kept).unwrap()
+            ),
+        )
+        .unwrap();
+    let mut services = fx.services();
+    services.authorizer = Box::new(CustomServer::default());
+    let engine = Engine::new(services, manual_sync(10));
+    let presented = |sasl| {
+        let settings = custom("client-1", None, sasl);
+        let auth = Auth::OAuth2(OAuthProvider::Custom(Box::new(settings)));
+        let secret = credentials::resolve(&engine.shared, id, &auth, None).unwrap();
+        match secret.credential() {
+            Credential::OAuth { sasl, .. } => Some(sasl),
+            Credential::Bearer(_) => None,
+            other => panic!("{other:?}"),
+        }
+    };
+    // `Auto` is a plain bearer credential: each protocol picks its own order.
+    assert_eq!(presented(OAuthSasl::Auto), None);
+    assert_eq!(presented(OAuthSasl::XOAuth2), Some(OAuthSasl::XOAuth2));
+    assert_eq!(
+        presented(OAuthSasl::OAuthBearer),
+        Some(OAuthSasl::OAuthBearer)
+    );
+}
+
+#[test]
+fn a_grant_of_another_client_or_server_is_not_used_for_a_custom_provider() {
+    let fx = Fixture::new();
+    let id = fx.account("ada@example.com").id;
+    let kept = custom("client-1", None, OAuthSasl::Auto);
+    fx.secrets
+        .set(
+            SecretSlot::OAuthRefresh(id),
+            &format!(
+                "custom\nrefresh-1\n{}",
+                serde_json::to_string(&kept).unwrap()
+            ),
+        )
+        .unwrap();
+    let server = CustomServer::default();
+    let seen = Arc::clone(&server.seen);
+    let mut services = fx.services();
+    services.authorizer = Box::new(server);
+    let engine = Engine::new(services, manual_sync(10));
+    let mut other_server = custom("client-1", None, OAuthSasl::Auto);
+    other_server.token_endpoint = "https://other.example.net/token".to_owned();
+    for other in [custom("client-2", None, OAuthSasl::Auto), other_server] {
+        let auth = Auth::OAuth2(OAuthProvider::Custom(Box::new(other)));
+        let error = credentials::resolve(&engine.shared, id, &auth, None)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error, crate::Error::Auth(ref error) if error.kind == AuthErrorKind::Denied),
+            "{error}"
+        );
+    }
+    // Neither a built-in provider.
+    let auth = Auth::OAuth2(OAuthProvider::Google);
+    assert!(credentials::resolve(&engine.shared, id, &auth, None).is_err());
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn removing_a_custom_provider_account_gives_the_grant_back_to_its_own_server() {
+    let fx = Fixture::new();
+    let kept = custom("client-1", Some("s3cret"), OAuthSasl::Auto);
+    let grant = format!(
+        "custom\nrefresh-1\n{}",
+        serde_json::to_string(&kept).unwrap()
+    );
+    let provider = OAuthProvider::Custom(Box::new(kept));
+    let id = oauth_account(&fx, provider.without_secret().into_owned(), &grant);
+    assert_eq!(
+        remove(&fx, id, false),
+        [(provider, "refresh-1".to_owned(), true)]
+    );
+}
+
+#[test]
+fn an_issuer_is_looked_up_through_the_authorizer() {
+    let fx = Fixture::new();
+    let mut services = fx.services();
+    services.authorizer = Box::new(CustomServer::default());
+    let engine = Engine::new(services, manual_sync(10));
+    let found = engine
+        .query(Query::DiscoverOAuth {
+            issuer: "id.example.org".to_owned(),
+        })
+        .unwrap();
+    assert_eq!(
+        found,
+        Response::DiscoverOAuth(custom("", None, OAuthSasl::Auto))
+    );
+    let error = engine
+        .query(Query::DiscoverOAuth {
+            issuer: "nowhere.example.org".to_owned(),
+        })
+        .unwrap_err();
+    assert_eq!(Failure::from(error).kind, FailureKind::Unavailable);
+
+    // An authorizer that cannot look up servers says so.
+    let engine = Engine::new(fx.services(), manual_sync(10));
+    let error = engine
+        .query(Query::DiscoverOAuth {
+            issuer: "id.example.org".to_owned(),
+        })
+        .unwrap_err();
+    assert_eq!(Failure::from(error).kind, FailureKind::Unsupported);
 }

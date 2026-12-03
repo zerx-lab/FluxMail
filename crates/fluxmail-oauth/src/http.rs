@@ -87,9 +87,16 @@ impl Http {
         }
     }
 
-    /// Posts `form` to `url` and reads the tokens out of the answer.
-    pub(crate) fn token(&self, url: &str, form: &[(&str, &str)]) -> Result<Reply, AuthError> {
-        let (status, body) = self.post(url, form)?;
+    /// Posts `form` to `url` and reads the tokens out of the answer. `basic`
+    /// is the whole `Authorization` header value of a client that proves
+    /// itself with HTTP Basic.
+    pub(crate) fn token(
+        &self,
+        url: &str,
+        form: &[(&str, &str)],
+        basic: Option<&str>,
+    ) -> Result<Reply, AuthError> {
+        let (status, body) = self.post(url, form, basic)?;
         if status.is_success() {
             reply(&body)
         } else {
@@ -103,8 +110,9 @@ impl Http {
         &self,
         url: &str,
         form: &[(&str, &str)],
+        basic: Option<&str>,
     ) -> Result<DeviceReply, AuthError> {
-        let (status, body) = self.post(url, form)?;
+        let (status, body) = self.post(url, form, basic)?;
         if status.is_success() {
             device_reply(&body)
         } else {
@@ -118,8 +126,9 @@ impl Http {
         &self,
         url: &str,
         form: &[(&str, &str)],
+        basic: Option<&str>,
     ) -> Result<Polled, AuthError> {
-        let (status, body) = self.post(url, form)?;
+        let (status, body) = self.post(url, form, basic)?;
         if status.is_success() {
             return reply(&body).map(Polled::Tokens);
         }
@@ -130,22 +139,34 @@ impl Http {
         }
     }
 
-    fn post(&self, url: &str, form: &[(&str, &str)]) -> Result<(StatusCode, Vec<u8>), AuthError> {
-        let response = self
-            .agent
-            .post(url)
-            .send_form(form.iter().copied())
-            .map_err(transport)?;
+    fn post(
+        &self,
+        url: &str,
+        form: &[(&str, &str)],
+        basic: Option<&str>,
+    ) -> Result<(StatusCode, Vec<u8>), AuthError> {
+        let mut request = self.agent.post(url);
+        if let Some(basic) = basic {
+            request = request.header("Authorization", basic);
+        }
+        let response = request.send_form(form.iter().copied()).map_err(transport)?;
         read(response)
     }
 
     /// Posts `form` to the revocation endpoint at `url` (RFC 7009). A token
     /// the provider calls invalid is as good as revoked: the grant is gone
     /// either way.
-    pub(crate) fn revoke(&self, url: &str, form: &[(&str, &str)]) -> Result<(), AuthError> {
-        let response = self
-            .agent
-            .post(url)
+    pub(crate) fn revoke(
+        &self,
+        url: &str,
+        form: &[(&str, &str)],
+        basic: Option<&str>,
+    ) -> Result<(), AuthError> {
+        let mut request = self.agent.post(url);
+        if let Some(basic) = basic {
+            request = request.header("Authorization", basic);
+        }
+        let response = request
             .config()
             .timeout_global(Some(REVOKE_TIMEOUT))
             .build()
@@ -160,6 +181,33 @@ impl Http {
                 error: Some(code), ..
             }) if matches!(code.as_str(), "invalid_token" | "invalid_grant") => Ok(()),
             _ => Err(refusal("the revocation endpoint", status, &body)),
+        }
+    }
+
+    /// Gets the JSON document at `url` (an authorization server's metadata),
+    /// or `None` when there is none there: no document, or the server does not
+    /// serve that path. Nothing is presented with the request.
+    pub(crate) fn document(&self, url: &str) -> Result<Option<Vec<u8>>, AuthError> {
+        let response = self
+            .agent
+            .get(url)
+            .header("Accept", "application/json")
+            .call()
+            .map_err(transport)?;
+        let (status, body) = read(response)?;
+        if status.is_success() {
+            Ok(Some(body))
+        } else if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
+            Ok(None)
+        } else {
+            Err(AuthError::new(
+                if transient(status) {
+                    AuthErrorKind::Unreachable
+                } else {
+                    AuthErrorKind::Invalid
+                },
+                format!("the metadata document answered {status}"),
+            ))
         }
     }
 

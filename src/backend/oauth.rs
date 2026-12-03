@@ -44,7 +44,7 @@ impl NativeAuthorizer {
 impl Authorizer for NativeAuthorizer {
     fn begin(
         &self,
-        provider: OAuthProvider,
+        provider: &OAuthProvider,
         purpose: TokenPurpose,
         login_hint: Option<&str>,
     ) -> Result<Box<dyn PendingGrant>, AuthError> {
@@ -53,7 +53,7 @@ impl Authorizer for NativeAuthorizer {
 
     fn begin_device(
         &self,
-        provider: OAuthProvider,
+        provider: &OAuthProvider,
         purpose: TokenPurpose,
     ) -> Result<Box<dyn PendingDevice>, AuthError> {
         self.0.begin_device(provider, purpose)
@@ -61,14 +61,14 @@ impl Authorizer for NativeAuthorizer {
 
     fn refresh(
         &self,
-        provider: OAuthProvider,
+        provider: &OAuthProvider,
         purpose: TokenPurpose,
         refresh_token: &str,
     ) -> Result<Refreshed, AuthError> {
         self.0.refresh(provider, purpose, refresh_token)
     }
 
-    fn revoke(&self, provider: OAuthProvider, refresh_token: &str) -> Result<(), AuthError> {
+    fn revoke(&self, provider: &OAuthProvider, refresh_token: &str) -> Result<(), AuthError> {
         self.0.revoke(provider, refresh_token)
     }
 }

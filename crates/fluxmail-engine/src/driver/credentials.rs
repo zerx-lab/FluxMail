@@ -6,7 +6,9 @@
 
 use std::borrow::Cow;
 
-use fluxmail_proto::{AccountId, Auth, CryptoScheme, Endpoint, KeyId, Security};
+use fluxmail_proto::{
+    AccountId, Auth, CryptoScheme, Endpoint, KeyId, OAuthProvider, OAuthSasl, Security,
+};
 
 use crate::engine::authorize::resolve_token;
 use crate::engine::keys::secret_of;
@@ -19,8 +21,9 @@ use crate::{
 pub(crate) enum Secret<'a> {
     /// A password or app password.
     Password(Cow<'a, str>),
-    /// A static API token or an OAuth 2.0 access token.
-    Bearer(Cow<'a, str>),
+    /// A static API token or an OAuth 2.0 access token, and how mail
+    /// servers take it.
+    Bearer(Cow<'a, str>, OAuthSasl),
     /// An S/MIME certificate of the key store and its private key.
     ClientCertificate {
         /// The end-entity certificate and its chain, DER, concatenated.
@@ -35,7 +38,8 @@ impl Secret<'_> {
     pub(crate) fn credential(&self) -> Credential<'_> {
         match self {
             Self::Password(password) => Credential::Password(password),
-            Self::Bearer(token) => Credential::Bearer(token),
+            Self::Bearer(token, OAuthSasl::Auto) => Credential::Bearer(token),
+            Self::Bearer(token, sasl) => Credential::OAuth { token, sasl: *sasl },
             Self::ClientCertificate {
                 certificates,
                 private_key,
@@ -53,7 +57,7 @@ impl Secret<'_> {
 pub(crate) fn resolve<'a>(
     shared: &Shared,
     account: AccountId,
-    auth: Auth,
+    auth: &Auth,
     supplied: Option<&'a str>,
 ) -> Result<Secret<'a>, Error> {
     resolve_for(shared, account, auth, supplied, TokenPurpose::Mail)
@@ -63,7 +67,7 @@ pub(crate) fn resolve<'a>(
 pub(crate) fn resolve_for<'a>(
     shared: &Shared,
     account: AccountId,
-    auth: Auth,
+    auth: &Auth,
     supplied: Option<&'a str>,
     purpose: TokenPurpose,
 ) -> Result<Secret<'a>, Error> {
@@ -84,21 +88,25 @@ pub(crate) fn resolve_for<'a>(
                         _ => Error::PasswordMissing(account),
                     })?,
             };
-            if auth == Auth::Token {
+            if *auth == Auth::Token {
                 validate_token(&value)?;
-                Ok(Secret::Bearer(value))
+                Ok(Secret::Bearer(value, OAuthSasl::Auto))
             } else {
                 Ok(Secret::Password(value))
             }
         }
         Auth::OAuth2(provider) => {
             reject_oauth_secret(supplied)?;
+            let sasl = match provider {
+                OAuthProvider::Custom(custom) => custom.sasl,
+                _ => OAuthSasl::Auto,
+            };
             resolve_token(shared, account, provider, purpose)
-                .map(|token| Secret::Bearer(Cow::Owned(token)))
+                .map(|token| Secret::Bearer(Cow::Owned(token), sasl))
         }
         Auth::ClientCertificate(key) => {
             reject_certificate_secret(supplied)?;
-            client_certificate(shared, key)
+            client_certificate(shared, *key)
         }
     }
 }
@@ -132,7 +140,7 @@ fn client_certificate<'a>(shared: &Shared, id: KeyId) -> Result<Secret<'a>, Erro
 
 /// The secret to keep in the secret store for `auth`, of the `secret` that
 /// came with the settings; `None` when `auth` keeps none there.
-pub(crate) fn kept(auth: Auth, secret: Option<&str>) -> Result<Option<&str>, Error> {
+pub(crate) fn kept<'a>(auth: &Auth, secret: Option<&'a str>) -> Result<Option<&'a str>, Error> {
     match auth {
         Auth::Password => match secret {
             Some(password) if !password.is_empty() => Ok(Some(password)),
@@ -198,7 +206,7 @@ pub(crate) fn check_endpoint(endpoint: &Endpoint) -> Result<(), Error> {
 /// Whether `auth` may be used over `endpoint`: an OAuth 2.0 token never
 /// crosses an unencrypted connection, and a TLS client certificate needs TLS.
 /// A password may, as the person configured the endpoint by hand.
-pub(crate) fn check_transport(auth: Auth, endpoint: &Endpoint) -> Result<(), Error> {
+pub(crate) fn check_transport(auth: &Auth, endpoint: &Endpoint) -> Result<(), Error> {
     if endpoint.security != Security::Plain {
         return Ok(());
     }

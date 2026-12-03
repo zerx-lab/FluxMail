@@ -1,6 +1,8 @@
 //! Message authentication (DKIM, ARC, SPF as the receiving server reports
 //! it, DMARC), the sender logo (BIMI) and DKIM signing keys.
 
+use std::net::IpAddr;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{Bytes, IdentityId};
@@ -82,6 +84,35 @@ pub struct SpfReport {
     pub domain: Option<String>,
 }
 
+/// Which identity an SPF check evaluated (RFC 7208 section 2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpfIdentity {
+    /// The envelope sender (`MAIL FROM`).
+    MailFrom,
+    /// The `HELO`/`EHLO` name: the envelope sender was empty (a bounce), so
+    /// `postmaster@<helo>` stands in for it.
+    Helo,
+}
+
+/// An SPF check made on this device (RFC 7208), used only when the
+/// account's receiving server reports no SPF result of its own. The
+/// address it checks is the one the receiving infrastructure's border
+/// server accepted the message from, read from the `Received` chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpfCheck {
+    pub result: SpfVerdict,
+    pub identity: SpfIdentity,
+    /// The domain checked: that of the envelope sender, or the `HELO` name.
+    pub domain: String,
+    /// The address the message came from.
+    pub client_ip: IpAddr,
+    /// The `HELO` name the client gave, when the `Received` field has one.
+    pub helo: Option<String>,
+    /// The explanation string (`exp=`) the domain gives for a `Fail`.
+    pub explanation: Option<String>,
+}
+
 /// One DKIM result the receiving server reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportedDkim {
@@ -114,6 +145,22 @@ pub enum DmarcPolicy {
     Reject,
 }
 
+/// What the `psd` tag of a DMARC record (RFC 9989) says about its domain.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DmarcPsd {
+    /// No `psd` tag, or `psd=u`: the domain may or may not be an
+    /// organizational domain.
+    #[default]
+    Unspecified,
+    /// `psd=y`: a public suffix domain; the organizational domain lies one
+    /// label below it.
+    Public,
+    /// `psd=n`: not a public suffix domain; it is its own organizational
+    /// domain.
+    Organizational,
+}
+
 /// How closely an authenticated domain must match the `From` domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -134,20 +181,42 @@ pub struct DmarcResult {
     pub reason: Option<String>,
     /// The `From` domain (the author domain).
     pub from_domain: Option<String>,
-    /// The domain whose DMARC record applies: the author domain or its
-    /// organizational domain.
+    /// The domain whose DMARC record applies: the author domain, its
+    /// organizational domain or the public suffix domain above them.
     pub record_domain: Option<String>,
     /// The record's `p=`.
     pub policy: Option<DmarcPolicy>,
     /// The record's `sp=`, when it has one.
     pub subdomain_policy: Option<DmarcPolicy>,
-    /// The record's `pct=`, when it has one.
+    /// The record's `np=`, when it has one: the policy for subdomains that
+    /// do not exist (RFC 9989).
+    #[serde(default)]
+    pub non_existent_subdomain_policy: Option<DmarcPolicy>,
+    /// The record's `psd=` flag.
+    #[serde(default)]
+    pub psd: DmarcPsd,
+    /// The record's `t=y`: the owner is testing the policy and asks
+    /// receivers to treat a failure one level milder.
+    #[serde(default)]
+    pub testing: bool,
+    /// The organizational domain of the author domain, found by the DNS
+    /// tree walk (RFC 9989 section 4.10).
+    #[serde(default)]
+    pub organizational_domain: Option<String>,
+    /// The policy the domain owner asks for on a failure of this message:
+    /// `p=`, or `sp=`/`np=` when the record is a parent domain's and the
+    /// author domain is an existing or a non-existent subdomain of it, and
+    /// one level milder under `t=y`. `None` when no record applies.
+    #[serde(default)]
+    pub effective_policy: Option<DmarcPolicy>,
+    /// The record's `pct=`, when it has one (RFC 7489; RFC 9989 dropped it).
     pub percent: Option<u8>,
     pub dkim_alignment: DmarcAlignment,
     pub spf_alignment: DmarcAlignment,
     /// A passing DKIM signature of an aligned domain exists.
     pub dkim_aligned: bool,
-    /// The receiving server reports an SPF pass for an aligned domain.
+    /// A passing SPF result for an aligned domain exists: the receiving
+    /// server's own report, or else the check made here.
     pub spf_aligned: bool,
 }
 
@@ -160,6 +229,10 @@ pub struct MessageAuthentication {
     /// The trusted `Authentication-Results` header fields, top to bottom.
     pub reported: Vec<ReportedAuthentication>,
     pub dmarc: DmarcResult,
+    /// The SPF check made here, only when no trusted report carries an SPF
+    /// result and the `Received` chain names the connecting address.
+    #[serde(default)]
+    pub spf: Option<SpfCheck>,
 }
 
 /// The facts of a validated BIMI mark certificate.

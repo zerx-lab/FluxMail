@@ -40,10 +40,10 @@ pub(super) fn validate<'a>(
 ) -> Result<Option<&'a str>, Error> {
     for endpoint in [&settings.incoming, &settings.outgoing] {
         check_endpoint(endpoint)?;
-        check_transport(settings.auth, endpoint)?;
+        check_transport(&settings.auth, endpoint)?;
     }
     check_username(&settings.username)?;
-    credentials::kept(settings.auth, secret)
+    credentials::kept(&settings.auth, secret)
 }
 
 /// See [`super::verify`].
@@ -63,7 +63,7 @@ fn open(
     settings: &Pop3Settings,
     supplied: Option<&str>,
 ) -> Result<Box<dyn PopSession>, Error> {
-    let secret = credentials::resolve(shared, account, settings.auth, supplied)?;
+    let secret = credentials::resolve(shared, account, &settings.auth, supplied)?;
     Ok(shared.pop3.connect(
         &settings.incoming,
         &Login {

@@ -1,19 +1,23 @@
 //! [`OAuthAuthorizer`]: the authorization code flow with PKCE and a loopback
 //! or app-claimed redirect (RFC 6749 section 4.1, RFC 7636, RFC 8252), the
-//! device authorization grant (RFC 8628), and refresh tokens.
+//! device authorization grant (RFC 8628), refresh tokens, and the metadata
+//! of a custom provider's authorization server (RFC 8414).
 
+use std::borrow::Cow;
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use fluxmail_engine::{
     AuthError, AuthErrorKind, Authorizer, Clock, Grant, Interrupt, PendingDevice, PendingGrant,
-    Refreshed, Token, TokenPurpose,
+    Refreshed, Token, TokenPurpose, is_https_endpoint, metadata_urls, parse_metadata,
 };
 use fluxmail_net::Network;
-use fluxmail_proto::OAuthProvider;
+use fluxmail_proto::{CustomOAuth, OAuthClientAuth, OAuthProvider};
 
 use crate::device::Device;
 use crate::error::{from_provider, invalid};
@@ -155,7 +159,9 @@ impl OAuthAuthorizer {
         self
     }
 
-    fn client(&self, provider: OAuthProvider) -> Result<&ClientConfig, AuthError> {
+    /// The registration to sign in to `provider` with: the app's, or for a
+    /// custom provider the one the person gave with it.
+    fn client(&self, provider: &OAuthProvider) -> Result<Cow<'_, ClientConfig>, AuthError> {
         let client = match provider {
             OAuthProvider::Google => &self.clients.google,
             OAuthProvider::Microsoft => &self.clients.microsoft,
@@ -163,10 +169,14 @@ impl OAuthAuthorizer {
             OAuthProvider::Aol => &self.clients.aol,
             OAuthProvider::Yandex => &self.clients.yandex,
             OAuthProvider::Fastmail => &self.clients.fastmail,
+            OAuthProvider::Custom(custom) => {
+                return custom_client(provider, custom).map(Cow::Owned);
+            }
         };
         client
             .as_ref()
             .filter(|client| !client.client_id.is_empty())
+            .map(Cow::Borrowed)
             .ok_or_else(|| {
                 AuthError::new(
                     AuthErrorKind::NotConfigured,
@@ -185,7 +195,7 @@ impl OAuthAuthorizer {
             .unwrap_or("common")
     }
 
-    fn spec(&self, provider: OAuthProvider, purpose: TokenPurpose) -> Result<Spec, AuthError> {
+    fn spec(&self, provider: &OAuthProvider, purpose: TokenPurpose) -> Result<Spec, AuthError> {
         let spec = provider::spec(provider, purpose, self.tenant())?;
         #[cfg(test)]
         let spec = self.redirect_to_fake(spec);
@@ -196,7 +206,7 @@ impl OAuthAuthorizer {
     /// send the browser to.
     fn catch_redirect(
         &self,
-        provider: OAuthProvider,
+        provider: &OAuthProvider,
         client: &ClientConfig,
         spec: &Spec,
         state: &str,
@@ -241,16 +251,62 @@ impl OAuthAuthorizer {
     fn device_url(&self, provider_url: String) -> String {
         provider_url
     }
+
+    /// Where a metadata document is fetched: `url`, or in a test the same
+    /// path on the fake server.
+    #[cfg(test)]
+    fn metadata_url(&self, url: String) -> String {
+        match (&self.fake, url.split_once("://")) {
+            (Some(server), Some((_, rest))) => {
+                format!(
+                    "{server}/{}",
+                    rest.split_once('/').map_or("", |(_, path)| path)
+                )
+            }
+            _ => url,
+        }
+    }
+
+    #[cfg(not(test))]
+    fn metadata_url(&self, url: String) -> String {
+        url
+    }
+}
+
+/// The registration a custom provider carries. It is the person's own, so
+/// nothing is assumed of it: a missing client id is a provider that was
+/// discovered but never registered with.
+fn custom_client(
+    provider: &OAuthProvider,
+    custom: &CustomOAuth,
+) -> Result<ClientConfig, AuthError> {
+    if custom.client_id.is_empty() {
+        return Err(AuthError::new(
+            AuthErrorKind::NotConfigured,
+            format!(
+                "{} has no client id: register the app at the server and enter it",
+                provider::name(provider)
+            ),
+        ));
+    }
+    Ok(ClientConfig {
+        client_id: custom.client_id.clone(),
+        client_secret: custom
+            .client_secret
+            .clone()
+            .filter(|secret| !secret.is_empty()),
+        redirect: Redirect::Loopback,
+    })
 }
 
 impl Authorizer for OAuthAuthorizer {
     fn begin(
         &self,
-        provider: OAuthProvider,
+        provider: &OAuthProvider,
         purpose: TokenPurpose,
         login_hint: Option<&str>,
     ) -> Result<Box<dyn PendingGrant>, AuthError> {
-        let client = self.client(provider)?.clone();
+        let client = self.client(provider)?.into_owned();
         let spec = self.spec(provider, purpose)?;
         let pkce = Pkce::generate()?;
         let state = random_state()?;
@@ -266,11 +322,13 @@ impl Authorizer for OAuthAuthorizer {
                 ("response_type", "code"),
                 ("client_id", client.client_id.as_str()),
                 ("redirect_uri", redirect_uri.as_str()),
-                ("scope", spec.scope),
                 ("state", state.as_str()),
                 ("code_challenge", pkce.challenge.as_str()),
                 ("code_challenge_method", "S256"),
             ];
+            if !spec.scope.is_empty() {
+                params.push(("scope", spec.scope.as_ref()));
+            }
             params.extend(spec.authorize_params.iter().copied());
             if let Some(device) = &device {
                 params.push(("device_id", device.as_str()));
@@ -282,7 +340,7 @@ impl Authorizer for OAuthAuthorizer {
             redirect::with_query(&spec.authorize_url, &params)
         };
         Ok(Box::new(Pending {
-            provider,
+            name: provider::name(provider),
             url,
             redirect_uri,
             state,
@@ -300,7 +358,7 @@ impl Authorizer for OAuthAuthorizer {
 
     fn refresh(
         &self,
-        provider: OAuthProvider,
+        provider: &OAuthProvider,
         purpose: TokenPurpose,
         refresh_token: &str,
     ) -> Result<Refreshed, AuthError> {
@@ -310,9 +368,9 @@ impl Authorizer for OAuthAuthorizer {
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
         ];
-        add_client(&mut form, client);
+        let basic = add_client(&mut form, &client, spec.client_auth);
         if spec.token_scope {
-            form.push(("scope", spec.scope));
+            form.push(("scope", spec.scope.as_ref()));
         }
         if let Some(redirect_uri) = spec.refresh_redirect {
             form.push(("redirect_uri", redirect_uri));
@@ -320,9 +378,9 @@ impl Authorizer for OAuthAuthorizer {
         let name = provider::name(provider);
         let reply = self
             .http
-            .token(&spec.token_url, &form)
-            .map_err(|error| from_provider(name, error))?;
-        check_scope(&spec, &reply).map_err(|error| from_provider(name, error))?;
+            .token(&spec.token_url, &form, basic.as_deref())
+            .map_err(|error| from_provider(&name, error))?;
+        check_scope(&spec, &reply).map_err(|error| from_provider(&name, error))?;
         // Providers that do not rotate omit the refresh token, or repeat it.
         let rotated = reply
             .refresh_token
@@ -335,7 +393,7 @@ impl Authorizer for OAuthAuthorizer {
 
     fn begin_device(
         &self,
-        provider: OAuthProvider,
+        provider: &OAuthProvider,
         purpose: TokenPurpose,
     ) -> Result<Box<dyn PendingDevice>, AuthError> {
         let name = provider::name(provider);
@@ -345,25 +403,37 @@ impl Authorizer for OAuthAuthorizer {
                 format!("{name} offers no device code sign-in for mail"),
             ));
         };
+        // A custom provider's endpoint is the person's to name: the client
+        // secret goes to it.
+        if !is_https_endpoint(&device_url) {
+            return Err(AuthError::new(
+                AuthErrorKind::NotConfigured,
+                format!("the device authorization endpoint of {name} is not an https address"),
+            ));
+        }
         let client = self.client(provider)?;
         let spec = self.spec(provider, purpose)?;
-        let mut form = vec![("scope", spec.scope)];
-        add_client(&mut form, client);
+        let mut form = Vec::with_capacity(3);
+        if !spec.scope.is_empty() {
+            form.push(("scope", spec.scope.as_ref()));
+        }
+        let basic = add_client(&mut form, &client, spec.client_auth);
         let issued = self
             .http
-            .device_authorization(&self.device_url(device_url), &form)
-            .map_err(|error| from_provider(name, error))?;
+            .device_authorization(&self.device_url(device_url), &form, basic.as_deref())
+            .map_err(|error| from_provider(&name, error))?;
         Ok(Box::new(Device::new(
             name,
             issued,
             spec.token_url,
-            client.clone(),
+            (client.into_owned(), spec.client_auth),
+            spec.identity,
             self.http.clone(),
             Arc::clone(&self.clock),
         )))
     }
 
-    fn revoke(&self, provider: OAuthProvider, refresh_token: &str) -> Result<(), AuthError> {
+    fn revoke(&self, provider: &OAuthProvider, refresh_token: &str) -> Result<(), AuthError> {
         let spec = self.spec(provider, TokenPurpose::Mail)?;
         let Some(revocation) = &spec.revocation else {
             return Ok(());
@@ -381,16 +451,39 @@ impl Authorizer for OAuthAuthorizer {
         } else {
             refresh_token
         };
+        let (form, basic) = revocation.form(token, &client, spec.client_auth);
         self.http
-            .revoke(&revocation.url, &revocation.form(token, client))
-            .map_err(|error| from_provider(provider::name(provider), error))
+            .revoke(&revocation.url, &form, basic.as_deref())
+            .map_err(|error| from_provider(&provider::name(provider), error))
+    }
+
+    fn discover(&self, issuer: &str) -> Result<CustomOAuth, AuthError> {
+        let located = metadata_urls(issuer)?;
+        let mut failure = None;
+        for url in located.urls {
+            match self.http.document(&self.metadata_url(url)) {
+                Ok(Some(body)) => match parse_metadata(&located.issuer, &body) {
+                    Ok(found) => return Ok(found),
+                    Err(error) => failure = Some(error),
+                },
+                Ok(None) => {}
+                Err(error) => failure = Some(error),
+            }
+        }
+        Err(failure.unwrap_or_else(|| {
+            AuthError::new(
+                AuthErrorKind::Unreachable,
+                format!("{} publishes no OAuth server metadata", located.issuer),
+            )
+        }))
     }
 }
 
 /// A sign-in under way: what catches the redirect is ready (a listener, or
 /// the host app) and the person has the address to open.
 struct Pending {
-    provider: OAuthProvider,
+    /// The provider's name for messages.
+    name: Cow<'static, str>,
     url: String,
     /// The redirect address of the authorization request, repeated verbatim
     /// in the token request.
@@ -437,18 +530,18 @@ impl Pending {
             ("redirect_uri", self.redirect_uri.as_str()),
             ("code_verifier", self.verifier.as_str()),
         ];
-        add_client(&mut form, &self.client);
+        let basic = add_client(&mut form, &self.client, self.spec.client_auth);
         if self.spec.token_scope {
-            form.push(("scope", self.spec.scope));
+            form.push(("scope", self.spec.scope.as_ref()));
         }
         if let Some(device) = &self.device {
             form.push(("device_id", device.as_str()));
             form.push(("device_name", provider::DEVICE_NAME));
         }
-        let name = provider::name(self.provider);
+        let name = self.name.as_ref();
         let reply = self
             .http
-            .token(&self.spec.token_url, &form)
+            .token(&self.spec.token_url, &form, basic.as_deref())
             .map_err(|error| from_provider(name, error))?;
         check_scope(&self.spec, &reply).map_err(|error| from_provider(name, error))?;
         let email = match reply.id_token.as_deref().and_then(id_token::email) {
@@ -531,7 +624,7 @@ fn redirect_host(registered: &'static str, listening: SocketAddr) -> &'static st
 /// scheme (RFC 8252 section 7.1) or `https` (section 7.2). Plain `http` is
 /// for the loopback listener alone, which a registration asks for with a
 /// port.
-fn registered_uri(provider: OAuthProvider, uri: &str) -> Result<&str, AuthError> {
+fn registered_uri<'a>(provider: &OAuthProvider, uri: &'a str) -> Result<&'a str, AuthError> {
     let uri = uri.trim();
     let scheme = uri.split_once(':').map(|(scheme, _)| scheme);
     let named = scheme.is_some_and(|scheme| {
@@ -555,12 +648,34 @@ fn registered_uri(provider: OAuthProvider, uri: &str) -> Result<&str, AuthError>
     }
 }
 
-/// Adds the client's identity to a token request (RFC 6749 section 2.3.1,
-/// in the request body, which every provider here accepts).
-pub(crate) fn add_client<'a>(form: &mut Vec<(&'a str, &'a str)>, client: &'a ClientConfig) {
-    form.push(("client_id", client.client_id.as_str()));
-    if let Some(secret) = &client.client_secret {
-        form.push(("client_secret", secret.as_str()));
+/// Adds the client's identity to a request to the token, device
+/// authorization or revocation endpoint (RFC 6749 section 2.3.1): in the
+/// request body, which every built-in provider accepts. A client with a
+/// secret that proves itself with HTTP Basic (`auth`) is named in the
+/// returned `Authorization` header value instead; a client without a secret
+/// names itself in the body whichever `auth` says.
+pub(crate) fn add_client<'a>(
+    form: &mut Vec<(&'a str, &'a str)>,
+    client: &'a ClientConfig,
+    auth: OAuthClientAuth,
+) -> Option<String> {
+    match (&client.client_secret, auth) {
+        (Some(secret), OAuthClientAuth::Basic) => {
+            // Both parts are form-encoded before they are joined (section 2.3.1).
+            let credentials = format!(
+                "{}:{}",
+                redirect::encode(&client.client_id),
+                redirect::encode(secret)
+            );
+            Some(format!("Basic {}", STANDARD.encode(credentials)))
+        }
+        _ => {
+            form.push(("client_id", client.client_id.as_str()));
+            if let Some(secret) = &client.client_secret {
+                form.push(("client_secret", secret.as_str()));
+            }
+            None
+        }
     }
 }
 

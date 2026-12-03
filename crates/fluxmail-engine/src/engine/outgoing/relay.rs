@@ -196,7 +196,7 @@ fn connect(route: &Route<'_, '_>) -> Result<Box<dyn Submission>, Error> {
         settings,
         endpoint,
     } = route;
-    let secret = credentials::resolve(ctx.shared, account.id, settings.auth(), None)?;
+    let secret = credentials::resolve(ctx.shared, account.id, &settings.auth(), None)?;
     let login = Login {
         username: settings.username().unwrap_or(account.address.as_str()),
         credential: secret.credential(),

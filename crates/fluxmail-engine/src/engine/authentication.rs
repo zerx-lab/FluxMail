@@ -10,7 +10,7 @@ use std::sync::{Mutex, PoisonError};
 
 use fluxmail_proto::{
     Account, AuthVerdict, MessageAuthentication, MessageId, OAuthProvider, SenderLogo,
-    ServerSettings,
+    ServerSettings, SpfVerdict,
 };
 
 use super::Engine;
@@ -43,7 +43,11 @@ impl Cache {
             .iter()
             .map(|signature| signature.result)
             .chain([results.arc.result, results.dmarc.result])
-            .any(|verdict| verdict == AuthVerdict::TempError);
+            .any(|verdict| verdict == AuthVerdict::TempError)
+            || results
+                .spf
+                .as_ref()
+                .is_some_and(|spf| spf.result == SpfVerdict::TempError);
         if unanswered {
             return;
         }
@@ -139,13 +143,15 @@ fn receiving_hosts(account: &Account) -> Vec<String> {
         ServerSettings::Graph(_) | ServerSettings::Gmail(_) => {}
     }
     if let fluxmail_proto::Auth::OAuth2(provider) = settings.auth() {
-        let domains: &[&str] = match provider {
+        let domains: &[&str] = match &provider {
             OAuthProvider::Google => &["google.com", "gmail.com"],
             OAuthProvider::Microsoft => &["outlook.com", "office365.com", "microsoft.com"],
             // AOL runs on Yahoo's mail servers.
             OAuthProvider::Yahoo | OAuthProvider::Aol => &["yahoo.com", "aol.com"],
             OAuthProvider::Yandex => &["yandex.ru", "yandex.net", "yandex.com"],
             OAuthProvider::Fastmail => &["fastmail.com", "messagingengine.com"],
+            // Its mail server is the account's own endpoint, named above.
+            OAuthProvider::Custom(_) => &[],
         };
         hosts.extend(domains.iter().map(|domain| (*domain).to_owned()));
     }

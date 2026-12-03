@@ -1,5 +1,7 @@
 //! Giving a grant back to the provider (RFC 7009) when an account is removed.
 
+use fluxmail_proto::OAuthClientAuth;
+
 use crate::authorizer::{ClientConfig, add_client};
 
 /// How to revoke a grant at one provider.
@@ -24,27 +26,30 @@ pub(crate) enum Request {
 }
 
 impl Revocation {
-    /// The form to post to revoke `token` for `client`. For
-    /// [`Request::AccessToken`], `token` is an access token; for the other
-    /// kinds, the refresh token.
+    /// The form to post to revoke `token` for `client`, and the
+    /// `Authorization` header value when the client proves itself with HTTP
+    /// Basic. For [`Request::AccessToken`], `token` is an access token; for
+    /// the other kinds, the refresh token.
     pub(crate) fn form<'a>(
         &self,
         token: &'a str,
         client: &'a ClientConfig,
-    ) -> Vec<(&'a str, &'a str)> {
+        auth: OAuthClientAuth,
+    ) -> (Vec<(&'a str, &'a str)>, Option<String>) {
         let mut form = Vec::with_capacity(4);
+        let mut basic = None;
         match self.request {
             Request::Token => form.push(("token", token)),
             Request::Standard => {
                 form.push(("token", token));
                 form.push(("token_type_hint", "refresh_token"));
-                add_client(&mut form, client);
+                basic = add_client(&mut form, client, auth);
             }
             Request::AccessToken => {
                 form.push(("access_token", token));
-                add_client(&mut form, client);
+                basic = add_client(&mut form, client, auth);
             }
         }
-        form
+        (form, basic)
     }
 }

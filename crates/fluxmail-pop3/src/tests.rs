@@ -12,7 +12,7 @@ use fluxmail_engine::{
     RemoteErrorKind, sasl,
 };
 use fluxmail_net::{Network, NetworkConfig, Pin, Transport as ClientTransport};
-use fluxmail_proto::{Endpoint, Security};
+use fluxmail_proto::{Endpoint, OAuthSasl, Security};
 
 use crate::Pop3Connector;
 use crate::fake::{
@@ -305,6 +305,51 @@ fn xoauth2_signs_in_with_a_token() {
         capa(FULL),
     ]);
     let (server, result) = connect_with(|_| steps, &bearer_login(token));
+    drop(result.unwrap());
+    server.finish();
+}
+
+#[test]
+fn a_provider_that_names_its_mechanism_overrides_the_usual_order() {
+    let token = "ya29.token";
+    let named = |sasl| Login {
+        username: USER,
+        credential: Credential::OAuth { token, sasl },
+    };
+    let (server, result) = connect_with(
+        |port| {
+            join(vec![
+                vec![send(READY)],
+                capa("SASL PLAIN XOAUTH2 OAUTHBEARER\r\n"),
+                talk("AUTH OAUTHBEARER", "+ \r\n"),
+                talk(
+                    &b64(&sasl::oauthbearer(USER, "localhost", port, token)),
+                    "+OK welcome\r\n",
+                ),
+                capa(FULL),
+            ])
+        },
+        &named(OAuthSasl::OAuthBearer),
+    );
+    drop(result.unwrap());
+    server.finish();
+
+    // A mechanism the server lacks is an error, not a fallback.
+    let steps = join(vec![vec![send(READY)], capa("SASL PLAIN XOAUTH2\r\n")]);
+    let (server, result) = connect_with(|_| steps, &named(OAuthSasl::OAuthBearer));
+    let error = result.err().unwrap();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(error.message.contains("OAUTHBEARER"), "{error}");
+    server.finish();
+
+    let steps = join(vec![
+        vec![send(READY)],
+        capa("SASL OAUTHBEARER XOAUTH2\r\n"),
+        talk("AUTH XOAUTH2", "+ \r\n"),
+        talk(&b64(&sasl::xoauth2(USER, token)), "+OK welcome\r\n"),
+        capa(FULL),
+    ]);
+    let (server, result) = connect_with(|_| steps, &named(OAuthSasl::XOAuth2));
     drop(result.unwrap());
     server.finish();
 }

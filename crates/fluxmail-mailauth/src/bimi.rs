@@ -38,7 +38,7 @@ use x509_cert::{
 };
 
 use crate::canon::Message;
-use crate::dkim::{dns_name, get, tags, trim_fws};
+use crate::dkim::{dns_name, get, same_or_subdomain, tags, trim_fws};
 use crate::net::{Dns, Https};
 use crate::results::organizational_domain;
 
@@ -205,23 +205,23 @@ pub(crate) fn request(
     if dmarc.result != AuthVerdict::Pass {
         return Err(Refused::DmarcNotPassed);
     }
-    // RFC 7489 §6.3: a record found at the organizational domain governs a
-    // subdomain author through `sp`, when it has one.
-    let policy = if dmarc.record_domain.as_deref() == Some(author.as_str()) {
-        dmarc.policy
-    } else {
-        dmarc.subdomain_policy.or(dmarc.policy)
-    };
+    // The policy the record asks for this author: `sp` or `np` when the
+    // record is a parent's, one level milder under `t=y` (RFC 9989).
+    let policy = dmarc.effective_policy;
     if !matches!(policy, Some(DmarcPolicy::Quarantine | DmarcPolicy::Reject)) {
         return Err(Refused::PolicyNotEnforcing);
     }
     if dmarc.percent.is_some_and(|percent| percent != 100) {
         return Err(Refused::PartialEnforcement);
     }
-    let selector =
-        signed_selector(message, authentication, &author).unwrap_or_else(|| "default".to_owned());
+    let organizational = dmarc
+        .organizational_domain
+        .clone()
+        .unwrap_or_else(|| organizational_domain(&author));
+    let selector = signed_selector(message, authentication, &author, &organizational)
+        .unwrap_or_else(|| "default".to_owned());
     Ok(Request {
-        organizational: organizational_domain(&author),
+        organizational,
         author,
         selector,
     })
@@ -234,6 +234,7 @@ fn signed_selector(
     message: &Message<'_>,
     authentication: &MessageAuthentication,
     author: &str,
+    organizational: &str,
 ) -> Option<String> {
     let mut fields = message
         .headers
@@ -254,7 +255,7 @@ fn signed_selector(
                     signature.domain.eq_ignore_ascii_case(author)
                 }
                 fluxmail_proto::DmarcAlignment::Relaxed => {
-                    organizational_domain(&signature.domain) == organizational_domain(author)
+                    same_or_subdomain(&signature.domain.to_ascii_lowercase(), organizational)
                 }
             }
     });

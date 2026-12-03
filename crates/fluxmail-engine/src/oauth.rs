@@ -6,9 +6,15 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fluxmail_proto::OAuthProvider;
+use fluxmail_proto::{CustomOAuth, OAuthProvider};
 
 use crate::Interrupt;
+
+mod metadata;
+
+pub use metadata::{
+    MetadataUrls, is_https_endpoint, metadata_urls, normalize_issuer, parse_metadata,
+};
 
 /// What an access token is for. A token only works with the servers of the
 /// resource it was issued for, so one provider can need several.
@@ -101,7 +107,7 @@ pub trait Authorizer: Send + Sync {
     /// has no client for `provider`.
     fn begin(
         &self,
-        provider: OAuthProvider,
+        provider: &OAuthProvider,
         purpose: TokenPurpose,
         login_hint: Option<&str>,
     ) -> Result<Box<dyn PendingGrant>, AuthError>;
@@ -111,7 +117,7 @@ pub trait Authorizer: Send + Sync {
     /// sign-in.
     fn refresh(
         &self,
-        provider: OAuthProvider,
+        provider: &OAuthProvider,
         purpose: TokenPurpose,
         refresh_token: &str,
     ) -> Result<Refreshed, AuthError>;
@@ -125,7 +131,7 @@ pub trait Authorizer: Send + Sync {
     /// `provider`.
     fn begin_device(
         &self,
-        provider: OAuthProvider,
+        provider: &OAuthProvider,
         _purpose: TokenPurpose,
     ) -> Result<Box<dyn PendingDevice>, AuthError> {
         Err(AuthError::new(
@@ -139,7 +145,20 @@ pub trait Authorizer: Send + Sync {
     /// behind (RFC 7009). A provider without a revocation endpoint succeeds
     /// without a request. The engine calls this best effort: a failure is
     /// logged and never stops the account's removal.
-    fn revoke(&self, provider: OAuthProvider, refresh_token: &str) -> Result<(), AuthError>;
+    fn revoke(&self, provider: &OAuthProvider, refresh_token: &str) -> Result<(), AuthError>;
+
+    /// Reads the metadata of the authorization server at `issuer` (an
+    /// `https` address or a bare host name), as [`metadata_urls`] and
+    /// [`parse_metadata`] define it. Fails with
+    /// [`AuthErrorKind::Unreachable`] when no document could be fetched, and
+    /// with [`AuthErrorKind::Unsupported`] in an authorizer that leaves this
+    /// method out.
+    fn discover(&self, _issuer: &str) -> Result<CustomOAuth, AuthError> {
+        Err(AuthError::new(
+            AuthErrorKind::Unsupported,
+            "this app cannot look up an OAuth server",
+        ))
+    }
 }
 
 /// A sign-in under way: the person has to open [`url`](Self::url), and the

@@ -193,20 +193,26 @@ impl Discovery for Autoconfig {
     /// later features need. IMAP with OAuth 2.0 stays as the second choice
     /// for tenants whose consent policy blocks the Graph permissions.
     fn discover(&self, address: &EmailAddress) -> Result<Vec<ServerSettings>, DiscoveryError> {
-        Ok(candidates(self.best(address)?))
+        let (best, password) = self.search(address)?;
+        Ok(candidates(best, password))
     }
 }
 
 /// The settings to offer for the one `best` answer: a Microsoft IMAP
-/// preset gets the Graph alternative in front of it.
-fn candidates(best: Option<ServerSettings>) -> Vec<ServerSettings> {
+/// preset gets the Graph alternative in front of it, and settings that sign
+/// in with an OAuth 2.0 server of the person's own are followed by the
+/// `password` ones the document also accepts.
+fn candidates(
+    best: Option<ServerSettings>,
+    password: Option<ServerSettings>,
+) -> Vec<ServerSettings> {
     match best {
         Some(imap @ ServerSettings::Imap(_))
             if imap.auth() == Auth::OAuth2(OAuthProvider::Microsoft) =>
         {
             vec![ServerSettings::Graph(GraphSettings::default()), imap]
         }
-        Some(settings) => vec![settings],
+        Some(settings) => std::iter::once(settings).chain(password).collect(),
         None => Vec::new(),
     }
 }
@@ -214,16 +220,26 @@ fn candidates(best: Option<ServerSettings>) -> Vec<ServerSettings> {
 impl Autoconfig {
     /// The single most likely settings for `address`, from the first source
     /// that has any.
+    #[cfg(test)]
     fn best(&self, address: &EmailAddress) -> Result<Option<ServerSettings>, DiscoveryError> {
+        self.search(address).map(|(best, _)| best)
+    }
+
+    /// The most likely settings for `address` and, for an OAuth 2.0 server
+    /// the document describes, the password sign-in to the same servers.
+    fn search(
+        &self,
+        address: &EmailAddress,
+    ) -> Result<(Option<ServerSettings>, Option<ServerSettings>), DiscoveryError> {
         let Some(identity) = Identity::new(address) else {
-            return Ok(None);
+            return Ok((None, None));
         };
         if let Some(settings) = presets::lookup(&identity) {
-            return Ok(Some(settings));
+            return Ok((Some(settings), None));
         }
         let domain = identity.domain();
         if !valid::is_host(domain) {
-            return Ok(None);
+            return Ok((None, None));
         }
 
         let fetch = &*self.fetcher;
@@ -239,12 +255,17 @@ impl Autoconfig {
             identity: &identity,
             tally: Tally::default(),
             pop3: None,
+            password: None,
         };
         match search.run() {
-            Some(settings) => Ok(Some(search.with_sieve(settings))),
+            Some(settings) => {
+                let settings = search.with_sieve(settings);
+                let password = search.password_for(&settings);
+                Ok((Some(settings), password))
+            }
             None => match search.tally.into_failure() {
                 Some(failure) => Err(DiscoveryError::new(NoSourceReachable(failure))),
-                None => Ok(None),
+                None => Ok((None, None)),
             },
         }
     }
@@ -260,6 +281,9 @@ struct Search<'a> {
     /// The first POP3 account a source offered, kept in case nothing better
     /// turns up.
     pop3: Option<ServerSettings>,
+    /// The password sign-in a document offered next to OAuth 2.0 at a
+    /// server of its own.
+    password: Option<ServerSettings>,
 }
 
 impl Search<'_> {
@@ -315,7 +339,34 @@ impl Search<'_> {
     /// The settings in the autoconfig document at `url`.
     fn document(&mut self, url: &str) -> Option<ServerSettings> {
         let document = self.tally.note(fetch::document(self.fetch, url))?;
-        parse::parse(&document, self.identity)
+        let parsed = parse::parse(&document, self.identity)?;
+        if let Some(password) = parsed.password {
+            self.password.get_or_insert(password);
+        }
+        Some(parsed.settings)
+    }
+
+    /// The password sign-in kept for `settings`, when it is to the servers
+    /// `settings` signs in to with OAuth 2.0, with the sieve server of
+    /// `settings`.
+    fn password_for(&mut self, settings: &ServerSettings) -> Option<ServerSettings> {
+        let password = self.password.take()?;
+        match (settings, password) {
+            (ServerSettings::Imap(oauth), ServerSettings::Imap(mut password))
+                if (&oauth.incoming, &oauth.outgoing)
+                    == (&password.incoming, &password.outgoing) =>
+            {
+                password.sieve.clone_from(&oauth.sieve);
+                Some(ServerSettings::Imap(password))
+            }
+            (ServerSettings::Pop3(oauth), ServerSettings::Pop3(password))
+                if (&oauth.incoming, &oauth.outgoing)
+                    == (&password.incoming, &password.outgoing) =>
+            {
+                Some(ServerSettings::Pop3(password))
+            }
+            _ => None,
+        }
     }
 
     fn jmap(&mut self) -> Option<ServerSettings> {
@@ -544,6 +595,38 @@ mod tests {
             srv_url("_autodiscover"),
             AUTODISCOVER.into(),
         ]
+    }
+
+    #[test]
+    fn an_ispdb_oauth2_element_offers_the_custom_provider_then_the_password() {
+        let document = r#"<clientConfig><emailProvider id="example.org">
+            <incomingServer type="imap"><hostname>imap.example.org</hostname><port>993</port>
+              <socketType>SSL</socketType><username>%EMAILADDRESS%</username>
+              <authentication>OAuth2</authentication>
+              <authentication>password-cleartext</authentication></incomingServer>
+            <outgoingServer type="smtp"><hostname>smtp.example.org</hostname><port>587</port>
+              <socketType>STARTTLS</socketType><username>%EMAILADDRESS%</username>
+              <authentication>OAuth2</authentication>
+              <authentication>password-cleartext</authentication></outgoingServer>
+            <oAuth2><issuer>id.example.org</issuer><scope>mail</scope>
+              <authURL>https://id.example.org/authorize</authURL>
+              <tokenURL>https://id.example.org/token</tokenURL></oAuth2>
+            </emailProvider></clientConfig>"#;
+        let script = Script::default().reply(ISPDB, Reply::Document(document.to_owned()));
+        let found = discovery(&script)
+            .discover(&address("ann@example.org"))
+            .unwrap();
+        let [ServerSettings::Imap(oauth), ServerSettings::Imap(password)] = found.as_slice() else {
+            panic!("expected OAuth 2.0 then password: {found:?}");
+        };
+        let Auth::OAuth2(OAuthProvider::Custom(custom)) = &oauth.auth else {
+            panic!("not custom: {:?}", oauth.auth);
+        };
+        assert_eq!(custom.issuer.as_deref(), Some("https://id.example.org"));
+        assert_eq!(custom.token_endpoint, "https://id.example.org/token");
+        assert_eq!(password.auth, Auth::Password);
+        assert_eq!(password.incoming, oauth.incoming);
+        assert_eq!(password.outgoing, oauth.outgoing);
     }
 
     #[test]

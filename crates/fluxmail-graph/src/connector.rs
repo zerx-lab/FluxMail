@@ -55,8 +55,10 @@ impl StoreConnector for GraphConnector {
         login: &Login<'_>,
     ) -> Result<Box<dyn StoreSession>, RemoteError> {
         let token = match login.credential {
-            Credential::Bearer(token) if !token.is_empty() => token,
-            Credential::Bearer(_) => {
+            Credential::Bearer(token) | Credential::OAuth { token, .. } if !token.is_empty() => {
+                token
+            }
+            Credential::Bearer(_) | Credential::OAuth { .. } => {
                 return Err(RemoteError::new(
                     RemoteErrorKind::Rejected,
                     "the access token for Graph is empty",

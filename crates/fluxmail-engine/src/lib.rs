@@ -62,12 +62,13 @@ pub use engine::Engine;
 pub use engine::rules::script as rule_script;
 pub use error::Error;
 pub use fluxmail_proto::{DsnNotify, DsnRequest, DsnReturn};
-pub use login::{ClientCertificate, Credential, Login};
+pub use login::{BearerMechanism, ClientCertificate, Credential, Login};
 pub use mailauth::{DkimSigner, MailAuth, MailAuthError, NewDkimKey};
 pub use network::{Authority, Network, NetworkConfig};
 pub use oauth::{
-    AuthError, AuthErrorKind, Authorizer, DeviceCode, DevicePoll, Grant, PendingDevice,
-    PendingGrant, Refreshed, Token, TokenPurpose,
+    AuthError, AuthErrorKind, Authorizer, DeviceCode, DevicePoll, Grant, MetadataUrls,
+    PendingDevice, PendingGrant, Refreshed, Token, TokenPurpose, is_https_endpoint, metadata_urls,
+    normalize_issuer, parse_metadata,
 };
 pub use pop::{PopConnector, PopEntry, PopExpire, PopFeatures, PopSession};
 pub use remote::{

@@ -1139,7 +1139,9 @@ impl Connector for FakeConnector {
             }
             let accepted = match login.credential {
                 Credential::Password(password) => data.password == password,
-                Credential::Bearer(token) => data.bearer.as_deref() == Some(token),
+                Credential::Bearer(token) | Credential::OAuth { token, .. } => {
+                    data.bearer.as_deref() == Some(token)
+                }
                 Credential::ClientCertificate(certificate) => {
                     data.client_certificate.as_deref() == Some(certificate.certificates)
                 }
@@ -2475,12 +2477,18 @@ impl FakeMailAuth {
                 record_domain: None,
                 policy: None,
                 subdomain_policy: None,
+                non_existent_subdomain_policy: None,
+                psd: fluxmail_proto::DmarcPsd::Unspecified,
+                testing: false,
+                organizational_domain: None,
+                effective_policy: None,
                 percent: None,
                 dkim_alignment: DmarcAlignment::Relaxed,
                 spf_alignment: DmarcAlignment::Relaxed,
                 dkim_aligned: false,
                 spf_aligned: false,
             },
+            spf: None,
         }
     }
 

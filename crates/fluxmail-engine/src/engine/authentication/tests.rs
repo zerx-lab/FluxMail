@@ -2,7 +2,7 @@ use async_channel::Receiver;
 use fluxmail_proto::{
     AccountSync, Auth, AuthVerdict, Command, Endpoint, Event, FailureKind, ImapSettings,
     MailboxRole, MessageId, MessageScope, OAuthProvider, Query, Response, Security, SenderLogo,
-    SyncState,
+    SpfCheck, SpfIdentity, SpfVerdict, SyncState,
 };
 
 use super::{Engine, receiving_hosts, url_host};
@@ -133,6 +133,41 @@ fn a_lookup_that_failed_to_answer_is_asked_again() {
     authentication(&engine, message);
     authentication(&engine, message);
     assert_eq!(fixture.mail_auth.receiving_calls().len(), 2);
+}
+
+/// The SPF check the host made from the message, when the server reported
+/// none.
+fn spf_check(result: SpfVerdict) -> SpfCheck {
+    SpfCheck {
+        result,
+        identity: SpfIdentity::MailFrom,
+        domain: "example.org".to_owned(),
+        client_ip: "192.0.2.1".parse().unwrap(),
+        helo: Some("mx.example.org".to_owned()),
+        explanation: None,
+    }
+}
+
+#[test]
+fn the_hosts_own_spf_check_is_surfaced_and_a_failed_one_is_asked_again() {
+    let fixture = Fixture::new();
+    let mut checked = FakeMailAuth::authentication(AuthVerdict::Pass);
+    checked.spf = Some(spf_check(SpfVerdict::Pass));
+    fixture.mail_auth.set_authentication(checked.clone());
+    let (engine, message) = start(&fixture);
+    let results = authentication(&engine, message);
+    assert_eq!(results.spf, checked.spf);
+    assert!(results.reported.is_empty());
+    authentication(&engine, message);
+    assert_eq!(fixture.mail_auth.receiving_calls().len(), 1);
+
+    // A DNS failure during the SPF check may pass on a later try.
+    checked.spf = Some(spf_check(SpfVerdict::TempError));
+    fixture.mail_auth.set_authentication(checked);
+    fixture.clock.set(fixture.clock.now() + 601);
+    authentication(&engine, message);
+    authentication(&engine, message);
+    assert_eq!(fixture.mail_auth.receiving_calls().len(), 3);
 }
 
 #[test]

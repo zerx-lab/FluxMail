@@ -763,7 +763,7 @@ impl Authorizer for NativeGrant {
     )]
     fn begin(
         &self,
-        _: OAuthProvider,
+        _: &OAuthProvider,
         _: TokenPurpose,
         _: Option<&str>,
     ) -> Result<Box<dyn PendingGrant>, AuthError> {
@@ -776,13 +776,13 @@ impl Authorizer for NativeGrant {
     )]
     fn refresh(
         &self,
-        provider: OAuthProvider,
+        provider: &OAuthProvider,
         purpose: TokenPurpose,
         refresh_token: &str,
     ) -> Result<Refreshed, AuthError> {
         assert_eq!(
             (provider, purpose, refresh_token),
-            (self.0, self.1, "refresh")
+            (&self.0, self.1, "refresh")
         );
         Ok(Refreshed {
             token: Token {
@@ -797,8 +797,8 @@ impl Authorizer for NativeGrant {
         clippy::panic_in_result_fn,
         reason = "Assert the scripted OAuth token revocation"
     )]
-    fn revoke(&self, provider: OAuthProvider, refresh_token: &str) -> Result<(), AuthError> {
-        assert_eq!((provider, refresh_token), (self.0, "refresh"));
+    fn revoke(&self, provider: &OAuthProvider, refresh_token: &str) -> Result<(), AuthError> {
+        assert_eq!((provider, refresh_token), (&self.0, "refresh"));
         Ok(())
     }
 }
@@ -1670,7 +1670,7 @@ impl Authorizer for PurposeGrant {
     )]
     fn begin(
         &self,
-        _: OAuthProvider,
+        _: &OAuthProvider,
         _: TokenPurpose,
         _: Option<&str>,
     ) -> Result<Box<dyn PendingGrant>, AuthError> {
@@ -1679,7 +1679,7 @@ impl Authorizer for PurposeGrant {
 
     fn refresh(
         &self,
-        _: OAuthProvider,
+        _: &OAuthProvider,
         purpose: TokenPurpose,
         _: &str,
     ) -> Result<Refreshed, AuthError> {
@@ -1693,7 +1693,7 @@ impl Authorizer for PurposeGrant {
         })
     }
 
-    fn revoke(&self, _: OAuthProvider, _: &str) -> Result<(), AuthError> {
+    fn revoke(&self, _: &OAuthProvider, _: &str) -> Result<(), AuthError> {
         Ok(())
     }
 }

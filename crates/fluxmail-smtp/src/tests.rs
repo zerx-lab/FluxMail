@@ -11,7 +11,7 @@ use fluxmail_engine::{
     RemoteErrorKind, Submission, SubmissionFeatures, Submitter, sasl,
 };
 use fluxmail_net::{Network, NetworkConfig, Pin};
-use fluxmail_proto::{Endpoint, Security};
+use fluxmail_proto::{Endpoint, OAuthSasl, Security};
 
 use crate::SmtpSubmitter;
 use crate::fake::{
@@ -454,6 +454,55 @@ mod sign_in_mechanisms {
             ]
         });
         let mut session = submitter.connect(&endpoint, &token_login()).unwrap();
+        session.quit();
+        server.finish();
+    }
+
+    #[test]
+    fn a_provider_that_names_its_mechanism_overrides_the_usual_order() {
+        let named = |sasl| Login {
+            username: USER,
+            credential: Credential::OAuth { token: TOKEN, sasl },
+        };
+        // The server offers both and the habit is XOAUTH2 first.
+        let (server, submitter, endpoint) = serve_with(Security::Tls, GREETING, |port| {
+            vec![
+                expect(EHLO, &ehlo_reply(&["AUTH XOAUTH2 OAUTHBEARER"])),
+                expect(
+                    &format!(
+                        "AUTH OAUTHBEARER {}",
+                        b64(sasl::oauthbearer(USER, "localhost", port, TOKEN))
+                    ),
+                    "235 2.7.0 Accepted\r\n",
+                ),
+                quit(),
+            ]
+        });
+        let mut session = submitter
+            .connect(&endpoint, &named(OAuthSasl::OAuthBearer))
+            .unwrap();
+        session.quit();
+        server.finish();
+
+        // Naming a mechanism the server lacks does not fall back to the other.
+        let steps = vec![expect(EHLO, &ehlo_reply(&["AUTH PLAIN XOAUTH2"]))];
+        let (server, error) = connect_error(steps, &named(OAuthSasl::OAuthBearer));
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        server.finish();
+
+        // `Auto` is the usual order.
+        let steps = vec![
+            expect(EHLO, &ehlo_reply(&["AUTH OAUTHBEARER XOAUTH2"])),
+            expect(
+                &format!("AUTH XOAUTH2 {}", b64(sasl::xoauth2(USER, TOKEN))),
+                "235 2.7.0 Accepted\r\n",
+            ),
+            quit(),
+        ];
+        let (server, submitter, endpoint) = serve(steps);
+        let mut session = submitter
+            .connect(&endpoint, &named(OAuthSasl::Auto))
+            .unwrap();
         session.quit();
         server.finish();
     }

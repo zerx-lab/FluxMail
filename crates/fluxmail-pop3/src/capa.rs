@@ -3,7 +3,8 @@
 
 use std::time::Duration;
 
-use fluxmail_engine::{Credential, PopExpire, RemoteError, sasl};
+use fluxmail_engine::{BearerMechanism, Credential, PopExpire, RemoteError, sasl};
+use fluxmail_proto::OAuthSasl;
 
 use crate::error::protocol;
 
@@ -124,17 +125,27 @@ pub(crate) fn choose(
     protection: sasl::Protection,
 ) -> Result<Method, RemoteError> {
     match credential {
-        Credential::Bearer(_) => {
-            if capabilities.offers("XOAUTH2") {
-                Ok(Method::XOAuth2)
-            } else if capabilities.offers("OAUTHBEARER") {
-                Ok(Method::OAuthBearer)
-            } else {
-                Err(protocol(
-                    "the server offers no OAuth sign-in (XOAUTH2 or OAUTHBEARER)",
-                ))
-            }
-        }
+        Credential::Bearer(_) | Credential::OAuth { .. } => credential
+            .bearer_mechanisms(BearerMechanism::XOAUTH2_FIRST)
+            .iter()
+            .find(|mechanism| capabilities.offers(mechanism.name()))
+            .map(|mechanism| match mechanism {
+                BearerMechanism::XOAuth2 => Method::XOAuth2,
+                BearerMechanism::OAuthBearer => Method::OAuthBearer,
+            })
+            .ok_or_else(|| {
+                protocol(match credential {
+                    Credential::OAuth {
+                        sasl: OAuthSasl::XOAuth2,
+                        ..
+                    } => "the server does not offer XOAUTH2, so OAuth sign-in is not possible",
+                    Credential::OAuth {
+                        sasl: OAuthSasl::OAuthBearer,
+                        ..
+                    } => "the server does not offer OAUTHBEARER, so OAuth sign-in is not possible",
+                    _ => "the server offers no OAuth sign-in (XOAUTH2 or OAUTHBEARER)",
+                })
+            }),
         Credential::ClientCertificate(_) => {
             if capabilities.offers("EXTERNAL") {
                 Ok(Method::External)

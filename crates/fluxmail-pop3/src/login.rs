@@ -45,7 +45,9 @@ pub(crate) fn authenticate(
     nonce: sasl::Nonce<'_>,
 ) -> Result<(), RemoteError> {
     let secret = match login.credential {
-        Credential::Password(secret) | Credential::Bearer(secret) => secret,
+        Credential::Password(secret)
+        | Credential::Bearer(secret)
+        | Credential::OAuth { token: secret, .. } => secret,
         // `EXTERNAL` sends no secret: the handshake presented it.
         Credential::ClientCertificate(_) => "",
     };

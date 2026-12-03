@@ -9,8 +9,10 @@
 //! guide with its authorization server metadata (RFC 8414); the client ids
 //! and scopes Thunderbird for Android ships agree.
 
-use fluxmail_engine::{AuthError, AuthErrorKind, TokenPurpose};
-use fluxmail_proto::OAuthProvider;
+use std::borrow::Cow;
+
+use fluxmail_engine::{AuthError, AuthErrorKind, TokenPurpose, is_https_endpoint};
+use fluxmail_proto::{CustomOAuth, OAuthClientAuth, OAuthProvider};
 
 use crate::identity::Identity;
 use crate::redirect::encode;
@@ -106,8 +108,9 @@ pub(crate) struct Spec {
     pub(crate) authorize_url: String,
     /// Where codes and refresh tokens are traded for access tokens.
     pub(crate) token_url: String,
-    /// Space-separated, as the authorization request wants it.
-    pub(crate) scope: &'static str,
+    /// Space-separated, as the authorization request wants it; empty for a
+    /// custom provider whose scopes are not known.
+    pub(crate) scope: Cow<'static, str>,
     /// Parameters the authorization request carries besides the standard ones.
     pub(crate) authorize_params: &'static [(&'static str, &'static str)],
     /// The host of the loopback redirect address the provider has on record
@@ -133,6 +136,9 @@ pub(crate) struct Spec {
     /// How a removed account's grant is given back; `None` where the
     /// provider has no endpoint for it.
     pub(crate) revocation: Option<Revocation>,
+    /// How a client with a secret proves it at the token, device and
+    /// revocation endpoints.
+    pub(crate) client_auth: OAuthClientAuth,
 }
 
 impl Spec {
@@ -146,22 +152,32 @@ impl Spec {
     }
 }
 
-/// The provider's name for messages.
-pub(crate) fn name(provider: OAuthProvider) -> &'static str {
-    match provider {
+/// The provider's name for messages: for a custom one, its issuer, else the
+/// address of its token endpoint.
+pub(crate) fn name(provider: &OAuthProvider) -> Cow<'static, str> {
+    Cow::Borrowed(match provider {
         OAuthProvider::Google => "Google",
         OAuthProvider::Microsoft => "Microsoft",
         OAuthProvider::Yahoo => "Yahoo",
         OAuthProvider::Aol => "AOL",
         OAuthProvider::Yandex => "Yandex",
         OAuthProvider::Fastmail => "Fastmail",
-    }
+        OAuthProvider::Custom(custom) => {
+            return Cow::Owned(
+                custom
+                    .issuer
+                    .as_deref()
+                    .unwrap_or(&custom.token_endpoint)
+                    .to_owned(),
+            );
+        }
+    })
 }
 
 /// The registry entry for `provider` and `purpose`; `tenant` is the Microsoft
 /// Entra tenant (`common`, `organizations`, `consumers`, an id or a domain).
 pub(crate) fn spec(
-    provider: OAuthProvider,
+    provider: &OAuthProvider,
     purpose: TokenPurpose,
     tenant: &str,
 ) -> Result<Spec, AuthError> {
@@ -178,10 +194,11 @@ pub(crate) fn spec(
         }
         (OAuthProvider::Yahoo, TokenPurpose::Mail) => Ok(yahoo("api.login.yahoo.com")),
         (OAuthProvider::Aol, TokenPurpose::Mail) => Ok(yahoo("api.login.aol.com")),
+        (OAuthProvider::Custom(custom), TokenPurpose::Mail) => custom_spec(provider, custom),
         (OAuthProvider::Yandex, TokenPurpose::Mail) => Ok(Spec {
             authorize_url: "https://oauth.yandex.com/authorize".to_owned(),
             token_url: "https://oauth.yandex.com/token".to_owned(),
-            scope: YANDEX_SCOPE,
+            scope: Cow::Borrowed(YANDEX_SCOPE),
             authorize_params: &[],
             // Yandex matches the redirect address exactly, port included, so
             // the address of the loopback listener has to be the registered one.
@@ -197,12 +214,13 @@ pub(crate) fn spec(
                 url: "https://oauth.yandex.com/revoke_token".to_owned(),
                 request: Request::AccessToken,
             }),
+            client_auth: OAuthClientAuth::Post,
         }),
         (OAuthProvider::Fastmail, TokenPurpose::Mail) => Ok(Spec {
             authorize_url: "https://api.fastmail.com/oauth/authorize".to_owned(),
             // One endpoint trades codes and refresh tokens alike.
             token_url: "https://api.fastmail.com/oauth/refresh".to_owned(),
-            scope: FASTMAIL_SCOPE,
+            scope: Cow::Borrowed(FASTMAIL_SCOPE),
             authorize_params: &[],
             // A native client registers `http://localhost/`; any port and
             // any loopback address stand for it.
@@ -218,13 +236,15 @@ pub(crate) fn spec(
                 url: "https://api.fastmail.com/oauth/revoke".to_owned(),
                 request: Request::Standard,
             }),
+            client_auth: OAuthClientAuth::Post,
         }),
         (
             OAuthProvider::Google
             | OAuthProvider::Yahoo
             | OAuthProvider::Aol
             | OAuthProvider::Yandex
-            | OAuthProvider::Fastmail,
+            | OAuthProvider::Fastmail
+            | OAuthProvider::Custom(_),
             TokenPurpose::Graph,
         ) => Err(AuthError::new(
             AuthErrorKind::Invalid,
@@ -235,7 +255,8 @@ pub(crate) fn spec(
             | OAuthProvider::Yahoo
             | OAuthProvider::Aol
             | OAuthProvider::Yandex
-            | OAuthProvider::Fastmail,
+            | OAuthProvider::Fastmail
+            | OAuthProvider::Custom(_),
             TokenPurpose::GmailPubSub,
         ) => Err(AuthError::new(
             AuthErrorKind::Invalid,
@@ -248,7 +269,7 @@ fn google(scope: &'static str, required_scopes: &'static [&'static str]) -> Spec
     Spec {
         authorize_url: "https://accounts.google.com/o/oauth2/v2/auth".to_owned(),
         token_url: "https://oauth2.googleapis.com/token".to_owned(),
-        scope,
+        scope: Cow::Borrowed(scope),
         authorize_params: GOOGLE_AUTHORIZE_PARAMS,
         // Desktop clients accept any loopback address and port.
         redirect_host: "127.0.0.1",
@@ -261,6 +282,7 @@ fn google(scope: &'static str, required_scopes: &'static [&'static str]) -> Spec
             url: "https://oauth2.googleapis.com/revoke".to_owned(),
             request: Request::Token,
         }),
+        client_auth: OAuthClientAuth::Post,
     }
 }
 
@@ -269,7 +291,7 @@ fn microsoft(tenant: &str, scope: &'static str) -> Spec {
     Spec {
         authorize_url: format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize"),
         token_url: format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"),
-        scope,
+        scope: Cow::Borrowed(scope),
         authorize_params: &[],
         // Public clients register `http://localhost`, which Microsoft matches
         // whatever the port; the portal refuses `http://127.0.0.1`.
@@ -284,6 +306,7 @@ fn microsoft(tenant: &str, scope: &'static str) -> Spec {
         // Entra has no endpoint to revoke the refresh token of a public
         // client: the grant lives until the person removes the app.
         revocation: None,
+        client_auth: OAuthClientAuth::Post,
     }
 }
 
@@ -292,7 +315,7 @@ fn yahoo(host: &str) -> Spec {
     Spec {
         authorize_url: format!("https://{host}/oauth2/request_auth"),
         token_url: format!("https://{host}/oauth2/get_token"),
-        scope: YAHOO_SCOPE,
+        scope: Cow::Borrowed(YAHOO_SCOPE),
         authorize_params: &[],
         redirect_host: "localhost",
         token_scope: false,
@@ -304,18 +327,82 @@ fn yahoo(host: &str) -> Spec {
             url: format!("https://{host}/oauth2/revoke"),
             request: Request::Standard,
         }),
+        client_auth: OAuthClientAuth::Post,
     }
+}
+
+/// A custom provider: its own endpoints and scopes, the authorization code
+/// flow with PKCE, and a loopback redirect on `127.0.0.1` (RFC 8252 section
+/// 7.3). A refresh token is not tied to a scope, so a refresh names none; the
+/// address that signed in comes from the identity token, else from the
+/// user information endpoint.
+fn custom_spec(provider: &OAuthProvider, custom: &CustomOAuth) -> Result<Spec, AuthError> {
+    let not_configured = |message: String| AuthError::new(AuthErrorKind::NotConfigured, message);
+    let https = |url: &str, what: &str| {
+        if is_https_endpoint(url) {
+            Ok(url.to_owned())
+        } else {
+            Err(not_configured(format!(
+                "the {what} of {} is not an https address",
+                name(provider)
+            )))
+        }
+    };
+    let optional = |url: &Option<String>, what: &str| {
+        url.as_deref()
+            .filter(|url| !url.is_empty())
+            .map(|url| https(url, what))
+            .transpose()
+    };
+    if custom.scopes.iter().any(|scope| {
+        scope.is_empty()
+            || scope
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+    }) {
+        return Err(not_configured(format!(
+            "a scope of {} is empty or has a space in it",
+            name(provider)
+        )));
+    }
+    Ok(Spec {
+        authorize_url: https(&custom.authorization_endpoint, "authorization endpoint")?,
+        token_url: https(&custom.token_endpoint, "token endpoint")?,
+        scope: Cow::Owned(custom.scopes.join(" ")),
+        authorize_params: &[],
+        redirect_host: "127.0.0.1",
+        token_scope: false,
+        refresh_redirect: None,
+        required_scopes: &[],
+        device_tokens: false,
+        identity: match optional(&custom.userinfo_endpoint, "user information endpoint")? {
+            Some(url) => Identity::UserInfo { url },
+            None => Identity::IdToken,
+        },
+        revocation: optional(&custom.revocation_endpoint, "revocation endpoint")?.map(|url| {
+            Revocation {
+                url,
+                request: Request::Standard,
+            }
+        }),
+        client_auth: custom.client_auth,
+    })
 }
 
 /// The device authorization endpoint (RFC 8628) of `provider`, when it
 /// offers the grant for mail. Google does not: its device flow admits a
 /// short list of scopes, none of them Gmail's.
-pub(crate) fn device_url(provider: OAuthProvider, tenant: &str) -> Option<String> {
+pub(crate) fn device_url(provider: &OAuthProvider, tenant: &str) -> Option<String> {
     match provider {
         OAuthProvider::Microsoft => Some(format!(
             "https://login.microsoftonline.com/{}/oauth2/v2.0/devicecode",
             encode(tenant)
         )),
+        // The endpoint the server's metadata names, when it does.
+        OAuthProvider::Custom(custom) => custom
+            .device_authorization_endpoint
+            .clone()
+            .filter(|url| !url.is_empty()),
         _ => None,
     }
 }

@@ -74,7 +74,9 @@ impl Http {
                 let pair = format!("{}:{password}", login.username);
                 (Some(format!("Basic {}", STANDARD.encode(pair))), None)
             }
-            Credential::Bearer(token) => (Some(format!("Bearer {token}")), None),
+            Credential::Bearer(token) | Credential::OAuth { token, .. } => {
+                (Some(format!("Bearer {token}")), None)
+            }
             Credential::ClientCertificate(certificate) => {
                 let identity =
                     ClientIdentity::from_parts(certificate.certificates, certificate.private_key)
