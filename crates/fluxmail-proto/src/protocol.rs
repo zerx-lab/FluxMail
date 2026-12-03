@@ -1529,6 +1529,7 @@ mod tests {
                 encrypted: true,
                 subject: Some("Plans".to_owned()),
                 from: Some(person("bob@example.org")),
+                from_mismatch: false,
                 to: vec![person("ada@example.org")],
                 cc: Vec::new(),
                 reply_to: Vec::new(),

@@ -30,9 +30,12 @@ pub(crate) mod flowed;
 #[cfg(test)]
 mod formats;
 pub(crate) mod ical;
+mod protected;
 pub(crate) mod receipt;
 mod report;
 mod tnef;
+
+pub(crate) use protected::protected_headers;
 
 /// How many characters of a body's text a preview keeps.
 pub(crate) const PREVIEW_CHARS: usize = 200;

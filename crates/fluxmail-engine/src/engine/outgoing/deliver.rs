@@ -7,7 +7,7 @@ use fluxmail_proto::{
 
 use super::relay::{Failed, Relay, Route};
 use super::{MDN_SENT, announce_outbox, configured, finish_cancel};
-use crate::compose::receipt_note;
+use crate::compose::{self, receipt_note};
 use crate::driver::{self, credentials};
 use crate::engine::place::announce_mailboxes;
 use crate::ops::{self, Op, Origin};
@@ -1194,7 +1194,13 @@ fn cache(
         vec![NewMessage {
             uid,
             remote_id,
-            subject: listing.subject,
+            // Encrypted mail hides its subject outside (RFC 9788); the
+            // sender's own copy lists the subject they wrote.
+            subject: if listing.subject == compose::HIDDEN_SUBJECT {
+                entry.item.subject.clone()
+            } else {
+                listing.subject
+            },
             from: listing.from,
             to: listing.to,
             cc: listing.cc,

@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use fluxmail_proto::{
     AccountId, AutocryptPreference, Bytes, CryptoScheme, DiscoveredKey, EmailAddress,
     EncryptionRecommendation, Event, KeyGeneration, KeyId, KeyImport, KeyInfo, KeyOrigin,
-    MessageBody, MessageId, PartId, Protection, SecretKeyExport, SecretKeyFormat,
+    MessageBody, MessageId, PartId, ProtectedHeaders, Protection, SecretKeyExport, SecretKeyFormat,
 };
 
 use super::Engine;
@@ -607,7 +607,7 @@ fn protect(
     option: Protection,
     pgp: Vec<HeldKey>,
     now: i64,
-) -> Result<Vec<u8>, Error> {
+) -> Result<compose::Protected, Error> {
     let scheme = option.scheme;
     let from = &outgoing.from.address;
     let storage = shared.lock()?;
@@ -658,14 +658,24 @@ fn protect(
     } else {
         compose::TextFormat::Flowed
     };
-    let entity = compose::inner_entity(outgoing, text);
-    Ok(shared.crypto.protect(&Protect {
+    // Inline OpenPGP protects the text itself: it has no entity of its own
+    // to carry the headers (RFC 9788), which stay outside as they are.
+    let entity = if option.inline {
+        compose::inner_entity(outgoing, text)
+    } else {
+        compose::protected_entity(outgoing, text, option.encrypt)
+    };
+    let entity = shared.crypto.protect(&Protect {
         scheme,
         entity: &entity,
         sign: sign.as_ref(),
         encrypt_to: &encrypt_to,
         inline: option.inline,
-    })?)
+    })?;
+    Ok(compose::Protected {
+        entity,
+        hides_subject: option.encrypt && !option.inline,
+    })
 }
 
 /// Mail is not encrypted to a certificate its issuer revoked. A certificate
@@ -849,6 +859,10 @@ pub(super) fn received_body(
             announce_keys(&storage)?;
         }
     }
+    let protected = opened
+        .entity
+        .as_deref()
+        .and_then(|entity| parse::protected_headers(entity, sender, &opened.security));
     if let Some(entity) = opened.entity {
         let content = parse::body(body.id, &entity);
         body.text = content.text;
@@ -862,8 +876,39 @@ pub(super) fn received_body(
         body.html = None;
         body.attachments.clear();
     }
+    if let Some(protected) = protected {
+        adopt_protected(shared, &mut body, protected)?;
+    }
     body.security = Some(opened.security);
     Ok(body)
+}
+
+/// Puts the headers a payload protected (RFC 9788) in place of the outer
+/// ones, which a relay may have changed: the body names them, replaces its
+/// `Cc` and `Reply-To`, and the subject of an encrypted message, which
+/// outside only says it is hidden, becomes the one the listing shows.
+///
+/// A signed message whose inner `From` is not the outer one's has no
+/// inner headers to adopt (see [`parse::protected_headers`]).
+fn adopt_protected(
+    shared: &Shared,
+    body: &mut MessageBody,
+    protected: ProtectedHeaders,
+) -> Result<(), Error> {
+    if !protected.from_mismatch || protected.encrypted {
+        body.cc.clone_from(&protected.cc);
+        body.reply_to.clone_from(&protected.reply_to);
+    }
+    if protected.encrypted
+        && let Some(subject) = &protected.subject
+    {
+        let mut storage = shared.lock()?;
+        if let Some(summary) = storage.set_message_subject(body.id, subject)? {
+            storage.publish(Event::MessagesUpserted(vec![summary]));
+        }
+    }
+    body.protected_headers = Some(Box::new(protected));
+    Ok(())
 }
 
 pub(super) fn received_part(

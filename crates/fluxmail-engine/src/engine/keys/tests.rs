@@ -17,7 +17,11 @@ const CLEAR: &[u8] = b"Content-Type: multipart/mixed; boundary=box\r\n\r\n--box\
 const SEALED: &[u8] =
     b"Content-Type: application/pkcs7-mime; smime-type=enveloped-data\r\n\r\nciphertext\r\n";
 
-struct CryptoBox;
+/// `loopback` seals mail that carries protected headers by labelling it,
+/// and opens it again: see `header_protection`.
+struct CryptoBox {
+    loopback: bool,
+}
 
 fn key(address: &str, scheme: CryptoScheme, secret: bool) -> KeyMaterial {
     KeyMaterial {
@@ -130,6 +134,11 @@ impl Crypto for CryptoBox {
         reason = "Scripted crypto adapter must reject a mismatch as a test failure, even when the caller expects a crypto error"
     )]
     fn protect(&self, request: &Protect<'_>) -> Result<Vec<u8>, CryptoError> {
+        if self.loopback
+            && let Some(sealed) = header_protection::seal(request)
+        {
+            return Ok(sealed);
+        }
         assert!(matches!(
             request.scheme,
             CryptoScheme::OpenPgp | CryptoScheme::Smime
@@ -160,6 +169,11 @@ impl Crypto for CryptoBox {
         sender: Option<&str>,
         keys: &dyn KeyLookup,
     ) -> Result<Option<Unprotected>, CryptoError> {
+        if self.loopback
+            && let Some(opened) = header_protection::open(raw)
+        {
+            return Ok(Some(opened));
+        }
         assert!(raw.ends_with(SEALED));
         assert_eq!(sender, Some("bob@example.com"));
         let decrypted = keys
@@ -229,7 +243,7 @@ impl Crypto for CryptoBox {
 
 fn engine(fx: &Fixture) -> Engine {
     let mut services = fx.services();
-    services.crypto = Box::new(CryptoBox);
+    services.crypto = Box::new(CryptoBox { loopback: false });
     Engine::new(services, manual_sync(10))
 }
 
@@ -1515,3 +1529,5 @@ fn mail_is_not_encrypted_to_an_expired_certificate() {
         "{error:?}"
     );
 }
+
+mod header_protection;

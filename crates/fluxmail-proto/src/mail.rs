@@ -248,6 +248,11 @@ pub struct ProtectedHeaders {
     /// Shown only when its address is the outer `From`'s: a sender cannot
     /// speak in another's name through the payload.
     pub from: Option<Correspondent>,
+    /// The payload has a `From` whose address is not the outer one's. Then
+    /// `from` is empty, and a message that is only signed keeps no inner
+    /// header at all (RFC 9788 section 4.4).
+    #[serde(default)]
+    pub from_mismatch: bool,
     pub to: Vec<Correspondent>,
     pub cc: Vec<Correspondent>,
     pub reply_to: Vec<Correspondent>,

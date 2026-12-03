@@ -52,6 +52,10 @@ use crate::Envelope;
 use crate::invites;
 use crate::parse::{flowed, is_token_char};
 
+mod protected;
+
+pub(crate) use protected::{HIDDEN_SUBJECT, Protected, protected_entity};
+
 /// How many ids a `References` header keeps: the first one, which names the
 /// thread, and the newest ones. Servers and clients limit the line, and a
 /// long thread would grow it with every reply.
@@ -211,7 +215,12 @@ pub fn build_copy(outgoing: &Outgoing<'_>) -> Vec<u8> {
 /// including `MIME-Version`, each ended by CRLF; see the
 /// [module docs](self).
 pub fn headers(outgoing: &Outgoing<'_>) -> Vec<u8> {
-    top_headers(outgoing, false, outgoing.autocrypt.as_deref())
+    top_headers(
+        outgoing,
+        false,
+        outgoing.autocrypt.as_deref(),
+        &outgoing.subject,
+    )
 }
 
 /// The MIME entity of the message: its content with its own `Content-*`
@@ -652,33 +661,45 @@ pub(crate) fn render_protected(
     outgoing: &Outgoing<'_>,
     with_bcc: bool,
     autocrypt: Option<&str>,
-    protected: Option<Vec<u8>>,
+    protected: Option<Protected>,
 ) -> Vec<u8> {
-    if let Some(entity) = protected {
-        let mut message = top_headers(outgoing, with_bcc, autocrypt);
-        message.extend_from_slice(&entity);
+    if let Some(protected) = protected {
+        let subject = if protected.hides_subject {
+            HIDDEN_SUBJECT
+        } else {
+            &outgoing.subject
+        };
+        let mut message = top_headers(outgoing, with_bcc, autocrypt, subject);
+        message.extend_from_slice(&protected.entity);
         return message;
     }
     let mut out = Vec::new();
-    top(outgoing, with_bcc, autocrypt)
+    top(outgoing, with_bcc, autocrypt, &outgoing.subject)
         .body(content(outgoing, TextFormat::Flowed))
         .serialize(&mut out);
     out
 }
 
-fn top_headers(outgoing: &Outgoing<'_>, with_bcc: bool, autocrypt: Option<&str>) -> Vec<u8> {
+fn top_headers(
+    outgoing: &Outgoing<'_>,
+    with_bcc: bool,
+    autocrypt: Option<&str>,
+    subject: &str,
+) -> Vec<u8> {
     let mut out = Vec::new();
-    top(outgoing, with_bcc, autocrypt)
+    top(outgoing, with_bcc, autocrypt, subject)
         .body(MimePart::raw(Vec::<u8>::new()))
         .serialize(&mut out);
     out
 }
 
-/// The builder with every top-level header field of `outgoing`.
+/// The builder with every top-level header field of `outgoing`, its
+/// `Subject` being `subject`.
 fn top<'b>(
     outgoing: &'b Outgoing<'_>,
     with_bcc: bool,
     autocrypt: Option<&str>,
+    subject: &'b str,
 ) -> MessageBuilder<'b> {
     let mut builder = MessageBuilder::new()
         .date(Date::new(outgoing.date))
@@ -692,7 +713,7 @@ fn top<'b>(
         builder = with_list(builder, "Bcc", &outgoing.bcc);
     }
     builder = builder
-        .header("Subject", Text::new(line(&outgoing.subject)))
+        .header("Subject", Text::new(line(subject)))
         .header("Message-ID", MessageId::new(clean_id(&outgoing.message_id)));
     if let Some(reply) = &outgoing.reply {
         let parent = clean_id(&reply.message_id);
