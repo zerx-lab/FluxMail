@@ -91,6 +91,20 @@ a server's limit, is held on this device.
 so it also covers mail never downloaded here and works offline. Mail that reached the server
 afterwards stays unread.
 
+`MoveMessages` and `CopyMessages` also take a folder of another account. The copy is stored in
+the target account with its flags, and a move deletes the original only after the target's server
+holds the copy, so a refused upload leaves the original where it was. Messages whose body was
+never downloaded are fetched first.
+
+`FetchThread` completes a conversation with the members the server holds that this device has not
+synced: Gmail, JMAP and Graph list a conversation themselves, IMAP searches every stored folder for
+the conversation's `Message-ID`, `References` and `In-Reply-To`.
+
+Each account has a local junk filter, off until `SetJunkFilter` switches it on. `MarkJunk` always
+teaches it, so it is useful at once. Once it has learned at least 20 messages of each kind, new
+unread inbox mail it scores as junk goes to the junk folder the way `MarkJunk` moves it. Mail the
+server already marked `$Junk` or `$NotJunk` is left alone.
+
 ## Title bar, theme, languages and window glass
 
 On the desktops the window hides the system's title bar and the app draws its own: each column of the mail window
