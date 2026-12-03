@@ -6,9 +6,9 @@ use crate::{
     KeyGeneration, KeyId, KeyImport, KeyInfo, Mailbox, MailboxId, MessageAuthentication,
     MessageBody, MessageFormat, MessageId, MessageScope, MessageSource, MessageSummary,
     NetworkSettings, NewAccount, NewProxy, OAuthProvider, OperationId, OutboxId, OutboxItem,
-    PartId, PendingOperation, Quota, Report, Search, SearchResult, SecretKeyExport, SenderLogo,
-    ServerProtocol, ServerSettings, SieveScript, SyncState, ThreadId, ThreadSummary,
-    UnsubscribeMethod,
+    PartId, PendingOperation, Quota, Report, Rule, RuleSet, Search, SearchResult, SecretKeyExport,
+    SenderLogo, ServerProtocol, ServerSettings, SieveScript, SyncState, ThreadId, ThreadSummary,
+    UnsubscribeMethod, Vacation,
 };
 
 /// A read. The engine answers each with exactly one [`Response`] variant:
@@ -123,6 +123,14 @@ pub enum Query {
     CertificateRequest { id: KeyId },
     /// The account's Sieve scripts, read from its ManageSieve server.
     SieveScripts { account: AccountId },
+    /// The account's filter rules and who runs them: the server's own, a
+    /// Sieve script FluxMail keeps for the account, or nobody yet. Reads
+    /// the server (and, for folders, what is stored here).
+    Rules { account: AccountId },
+    /// The account's automatic reply, as its server (or its Sieve script)
+    /// has it. Refused with [`FailureKind::Unsupported`](crate::FailureKind)
+    /// when nothing can send one for the account.
+    Vacation { account: AccountId },
     /// The account's quotas, read from its server.
     Quota { account: AccountId },
     /// What the read receipt (MDN, RFC 8098) a message carries says, parsed
@@ -164,6 +172,8 @@ pub enum Response {
     ExportSecretKey(SecretKeyExport),
     CertificateRequest(String),
     SieveScripts(Vec<SieveScript>),
+    Rules(RuleSet),
+    Vacation(Vacation),
     Quota(Vec<Quota>),
     ReceiptReport(Option<Report>),
 }
@@ -466,6 +476,31 @@ pub enum Command {
         account: AccountId,
         name: Option<String>,
     },
+    /// Renames a Sieve script on the account's ManageSieve server; it stays
+    /// active if it was. Answered with [`Event::SieveScriptsChanged`].
+    RenameSieveScript {
+        account: AccountId,
+        from: String,
+        to: String,
+    },
+    /// Replaces the account's filter rules with `rules`, in order. Folders
+    /// are the account's own mailboxes. A rule the account's host cannot
+    /// express (a Sieve server without the extension it needs) refuses the
+    /// whole command with [`FailureKind::Unsupported`](crate::FailureKind),
+    /// and so does an account whose rules [`RuleSet::editable`] says are
+    /// not FluxMail's to change; nothing changes then. Answered with
+    /// [`Event::RulesChanged`].
+    SetRules {
+        account: AccountId,
+        rules: Vec<Rule>,
+    },
+    /// Sets the account's automatic reply, refused like
+    /// [`Command::SetRules`] when the host cannot express it. Answered with
+    /// [`Event::VacationChanged`].
+    SetVacation {
+        account: AccountId,
+        vacation: Vacation,
+    },
     SetMailboxColor {
         mailbox: MailboxId,
         color: Option<crate::MailboxColor>,
@@ -568,6 +603,19 @@ pub enum Event {
         account: AccountId,
         scripts: Vec<SieveScript>,
     },
+    /// The account's rules after a change made here, replacing what was
+    /// known. Also sent when a change to its Sieve scripts changed them.
+    RulesChanged {
+        account: AccountId,
+        rules: RuleSet,
+    },
+    /// The account's automatic reply after a change made here, replacing
+    /// what was known. Also sent when a change to its Sieve scripts changed
+    /// it.
+    VacationChanged {
+        account: AccountId,
+        vacation: Vacation,
+    },
     /// The network settings after a change made here, replacing what was
     /// known.
     NetworkSettingsChanged(NetworkSettings),
@@ -591,12 +639,12 @@ mod tests {
         ArcResult, Attachment, AttachmentContent, Auth, AuthVerdict, ComposeId, Correspondent,
         CryptoScheme, DeliveryAction, DkimAlgorithm, DkimSignatureResult, DmarcAlignment,
         DmarcPolicy, DmarcResult, Endpoint, FailureKind, GraphSettings, ImapSettings, JmapSettings,
-        KeyAlgorithm, KeyOrigin, MailboxRole, MarkCertificate, MessageFlags, MessageSecurity,
-        NewAttachment, OperationKind, OutboxKind, OutboxState, Pop3Retention, Pop3Settings,
-        Protection, QuotaResource, ReceiptDisposition, ReceiptKind, RemoteSearch, Report,
-        ReportKind, ReportRecipient, ReportedAuthentication, ReportedDkim, SearchCriteria,
-        SearchScope, SearchSnippet, SecretKeyFormat, Security, Signature, SignatureStatus,
-        SpfReport, SpfVerdict, Unsubscribe,
+        KeyAlgorithm, KeyOrigin, MailboxRole, MarkCertificate, MatchKind, MessageFlags,
+        MessageSecurity, NewAttachment, OperationKind, OutboxKind, OutboxState, Pop3Retention,
+        Pop3Settings, Protection, QuotaResource, ReceiptDisposition, ReceiptKind, RemoteSearch,
+        Report, ReportKind, ReportRecipient, ReportedAuthentication, ReportedDkim, RuleAction,
+        RuleCondition, RuleHost, SearchCriteria, SearchScope, SearchSnippet, SecretKeyFormat,
+        Security, Signature, SignatureStatus, SpfReport, SpfVerdict, TextMatch, Unsubscribe,
     };
     use serde::de::DeserializeOwned;
 
@@ -626,6 +674,43 @@ mod tests {
         fields.remove("rights");
         let read: Mailbox = serde_json::from_value(json).unwrap();
         assert_eq!(read, mailbox());
+    }
+
+    fn rule_set() -> RuleSet {
+        RuleSet {
+            host: RuleHost::Sieve,
+            rules: vec![Rule {
+                id: None,
+                name: "Invoices".to_owned(),
+                enabled: true,
+                all: true,
+                conditions: vec![
+                    RuleCondition::Subject(TextMatch {
+                        how: MatchKind::Contains,
+                        value: "invoice".to_owned(),
+                        negated: false,
+                    }),
+                    RuleCondition::HasAttachment,
+                ],
+                actions: vec![
+                    RuleAction::MoveTo(MailboxId::new(3)),
+                    RuleAction::Forward(address()),
+                ],
+                stop: true,
+            }],
+            editable: true,
+        }
+    }
+
+    fn vacation() -> Vacation {
+        Vacation {
+            enabled: true,
+            subject: Some("Away".to_owned()),
+            text: "Back on Monday.".to_owned(),
+            html: Some("<p>Back on Monday.</p>".to_owned()),
+            from: Some(1_764_547_200),
+            until: Some(1_765_152_000),
+        }
     }
 
     fn address() -> EmailAddress {
@@ -945,6 +1030,8 @@ mod tests {
         });
         round_trip(&Query::CertificateRequest { id: KeyId::new(1) });
         round_trip(&Query::SieveScripts { account });
+        round_trip(&Query::Rules { account });
+        round_trip(&Query::Vacation { account });
         round_trip(&Query::Quota { account });
         round_trip(&Query::ReceiptReport { message: id });
 
@@ -1203,6 +1290,9 @@ mod tests {
             }],
         })));
         round_trip(&Response::ReceiptReport(None));
+        round_trip(&Response::Rules(rule_set()));
+        round_trip(&Response::Vacation(vacation()));
+        round_trip(&Response::Vacation(Vacation::default()));
     }
 
     #[test]
@@ -1393,6 +1483,23 @@ mod tests {
                 account,
                 name: None,
             },
+            Command::RenameSieveScript {
+                account,
+                from: "old".to_owned(),
+                to: "new".to_owned(),
+            },
+            Command::SetRules {
+                account,
+                rules: rule_set().rules,
+            },
+            Command::SetRules {
+                account,
+                rules: Vec::new(),
+            },
+            Command::SetVacation {
+                account,
+                vacation: vacation(),
+            },
         ];
         for command in &commands {
             round_trip(command);
@@ -1466,6 +1573,22 @@ mod tests {
             Event::SieveScriptsChanged {
                 account,
                 scripts: Vec::new(),
+            },
+            Event::RulesChanged {
+                account,
+                rules: rule_set(),
+            },
+            Event::RulesChanged {
+                account,
+                rules: RuleSet {
+                    host: RuleHost::Unavailable,
+                    rules: Vec::new(),
+                    editable: false,
+                },
+            },
+            Event::VacationChanged {
+                account,
+                vacation: vacation(),
             },
         ];
         for event in &events {

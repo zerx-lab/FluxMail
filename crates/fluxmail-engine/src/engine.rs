@@ -21,6 +21,7 @@ pub(crate) mod outgoing;
 mod place;
 mod queue;
 mod read;
+mod rules;
 mod sieve;
 pub(crate) mod snooze;
 mod transfer;
@@ -148,6 +149,8 @@ impl Engine {
             Query::ReceiptReport { message } => {
                 self.receipt_report(message).map(Response::ReceiptReport)
             }
+            Query::Rules { account } => self.rules(account).map(Response::Rules),
+            Query::Vacation { account } => self.vacation(account).map(Response::Vacation),
         }
     }
 
@@ -241,6 +244,11 @@ impl Engine {
             Command::ActivateSieveScript { account, name } => {
                 self.activate_sieve_script(account, name)
             }
+            Command::RenameSieveScript { account, from, to } => {
+                self.rename_sieve_script(account, from, to)
+            }
+            Command::SetRules { account, rules } => self.set_rules(account, rules),
+            Command::SetVacation { account, vacation } => self.set_vacation(account, vacation),
             Command::SetMailboxColor { mailbox, color } => {
                 self.set_mailbox_color(mailbox, color.as_ref())
             }

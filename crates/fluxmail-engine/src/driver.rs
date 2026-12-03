@@ -16,13 +16,13 @@ use std::time::Duration;
 
 use fluxmail_proto::{
     AccountId, Event, MailboxId, MessageBody, MessageId, MessageSummary, PartId, Quota, Report,
-    SearchCriteria, SearchSnippet, ServerSettings,
+    SearchCriteria, SearchSnippet, ServerSettings, Vacation,
 };
 
 use crate::idle::IdleStop;
 use crate::shared::{Ctx, Shared};
 use crate::{
-    Error, Login, MessageLocation, MessageText, RemoteError, RemoteErrorKind, Storage,
+    Error, Login, MessageLocation, MessageText, RemoteError, RemoteErrorKind, ServerRule, Storage,
     StoreSession, cut, parse,
 };
 
@@ -110,6 +110,16 @@ pub(crate) enum Request {
         id: MessageId,
         location: MessageLocation,
     },
+    /// The account's filter rules, as its server keeps them.
+    Rules,
+    /// Replaces the account's filter rules (see
+    /// [`StoreSession::set_rules`]); answered with the rules as stored.
+    SetRules(Vec<ServerRule>),
+    /// The account's automatic reply.
+    Vacation,
+    /// Sets the account's automatic reply; answered with the reply as the
+    /// server then has it.
+    SetVacation(Vacation),
 }
 
 /// The answer to a [`Request`].
@@ -130,6 +140,8 @@ pub(crate) enum Reply {
     },
     Quotas(Vec<Quota>),
     Receipt(Option<Report>),
+    Rules(Vec<ServerRule>),
+    Vacation(Vacation),
 }
 
 impl Reply {
@@ -197,6 +209,24 @@ impl Reply {
     pub(crate) fn quotas(self) -> Result<Vec<Quota>, Error> {
         match self {
             Self::Quotas(quotas) => Ok(quotas),
+            other => Err(other.mismatch()),
+        }
+    }
+
+    /// The rules this answers a [`Request::Rules`] or [`Request::SetRules`]
+    /// with.
+    pub(crate) fn rules(self) -> Result<Vec<ServerRule>, Error> {
+        match self {
+            Self::Rules(rules) => Ok(rules),
+            other => Err(other.mismatch()),
+        }
+    }
+
+    /// The automatic reply this answers a [`Request::Vacation`] or
+    /// [`Request::SetVacation`] with.
+    pub(crate) fn vacation(self) -> Result<Vacation, Error> {
+        match self {
+            Self::Vacation(vacation) => Ok(vacation),
             other => Err(other.mismatch()),
         }
     }
@@ -457,7 +487,11 @@ pub(crate) fn stored_reply(
         Request::Older { .. }
         | Request::Search { .. }
         | Request::Quota
-        | Request::Receipt { .. } => Ok(None),
+        | Request::Receipt { .. }
+        | Request::Rules
+        | Request::SetRules(_)
+        | Request::Vacation
+        | Request::SetVacation(_) => Ok(None),
     }
 }
 

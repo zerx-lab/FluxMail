@@ -1,0 +1,1089 @@
+use std::sync::mpsc::{self, Receiver as GateReceiver};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_channel::Receiver;
+use fluxmail_proto::{
+    Auth, Command, Endpoint, Event, Failure, FailureKind, JmapSettings, MatchKind, Pop3Retention,
+    Pop3Settings, Query, Response, RuleCondition, Security, TextMatch,
+};
+
+use super::super::rig::{self, Rig, is_idle};
+use super::*;
+use crate::engine::sieve::fake::Server;
+use crate::testing::{Fixture, imap_settings, manual_sync};
+use crate::{
+    BackfillPage, Delta, IdleOutcome, Interrupt, Login, RemoteFolder, RemoteItem, StoreConnector,
+    StoreFeatures, StoreSession,
+};
+
+const EXTENSIONS: &[&str] = &[
+    "fileinto",
+    "copy",
+    "imap4flags",
+    "body",
+    "vacation",
+    "date",
+    "relational",
+];
+
+fn rule(name: &str, actions: Vec<RuleAction>) -> Rule {
+    Rule {
+        id: None,
+        name: name.to_owned(),
+        enabled: true,
+        all: true,
+        conditions: vec![RuleCondition::Subject(TextMatch {
+            how: MatchKind::Contains,
+            value: "invoice".to_owned(),
+            negated: false,
+        })],
+        actions,
+        stop: false,
+    }
+}
+
+fn away() -> Vacation {
+    Vacation {
+        enabled: true,
+        subject: Some("Away".to_owned()),
+        text: "Back on Monday.".to_owned(),
+        html: None,
+        from: None,
+        until: Some(1_765_152_000),
+    }
+}
+
+fn failure(error: Error) -> Failure {
+    Failure::from(error)
+}
+
+/// A running engine, its events and the account under test.
+struct Harness {
+    _fx: Fixture,
+    engine: Engine,
+    events: Receiver<Event>,
+    account: AccountId,
+}
+
+impl Harness {
+    fn rules(&self) -> RuleSet {
+        match self
+            .engine
+            .query(Query::Rules {
+                account: self.account,
+            })
+            .unwrap()
+        {
+            Response::Rules(rules) => rules,
+            other => panic!("not rules: {other:?}"),
+        }
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "A response of another kind fails the test"
+    )]
+    fn vacation(&self) -> Result<Vacation, Error> {
+        self.engine
+            .query(Query::Vacation {
+                account: self.account,
+            })
+            .map(|response| match response {
+                Response::Vacation(vacation) => vacation,
+                other => panic!("not a vacation: {other:?}"),
+            })
+    }
+
+    fn set_rules(&self, rules: Vec<Rule>) -> Result<(), Error> {
+        self.engine.execute(Command::SetRules {
+            account: self.account,
+            rules,
+        })
+    }
+
+    fn set_vacation(&self, vacation: Vacation) -> Result<(), Error> {
+        self.engine.execute(Command::SetVacation {
+            account: self.account,
+            vacation,
+        })
+    }
+
+    fn mailbox(&self, name: &str) -> MailboxId {
+        let Response::Mailboxes(mailboxes) = self.engine.query(Query::Mailboxes).unwrap() else {
+            panic!("not mailboxes");
+        };
+        mailboxes
+            .into_iter()
+            .find(|mailbox| mailbox.path == [name])
+            .unwrap_or_else(|| panic!("no mailbox {name}"))
+            .id
+    }
+
+    /// The events that arrived since the last call.
+    fn drain(&self) -> Vec<Event> {
+        std::iter::from_fn(|| self.events.try_recv().ok()).collect()
+    }
+
+    fn rules_event(&self, rules: Vec<Rule>, host: RuleHost) -> Event {
+        Event::RulesChanged {
+            account: self.account,
+            rules: RuleSet {
+                host,
+                rules,
+                editable: true,
+            },
+        }
+    }
+
+    fn until_idle(&self) {
+        loop {
+            if is_idle(&self.events.recv_blocking().unwrap()) {
+                break;
+            }
+        }
+        self.drain();
+    }
+}
+
+// ------------------------------------------------------------- Sieve host
+
+/// An IMAP account whose server has a ManageSieve endpoint, an `Archive`,
+/// a trash folder and a folder with a non-ASCII name (modified UTF-7).
+fn start_sieve(sieve: &Server) -> Harness {
+    let fx = rig::server();
+    fx.server.add_mailbox("Trash", Some(MailboxRole::Trash));
+    fx.server.add_mailbox("&AOQ-pfel", None);
+    let account = fx.configured_account("ada@example.com").id;
+    let mut settings = imap_settings();
+    settings.sieve = Some(Endpoint {
+        host: "sieve.example.com".to_owned(),
+        port: 4190,
+        security: Security::StartTls,
+    });
+    fx.storage
+        .clone()
+        .set_account_settings(account, &ServerSettings::Imap(settings))
+        .unwrap();
+    let mut services = fx.services();
+    services.sieve = Box::new(sieve.clone());
+    let release = fx.server.hold_next_connect();
+    let engine = Engine::new(services, manual_sync(50));
+    let events = engine.subscribe();
+    release.send(()).unwrap();
+    let harness = Harness {
+        _fx: fx,
+        engine,
+        events,
+        account,
+    };
+    harness.until_idle();
+    harness
+}
+
+#[test]
+fn an_account_without_a_script_has_no_rules_and_an_off_reply() {
+    let sieve = Server::offering(EXTENSIONS);
+    let harness = start_sieve(&sieve);
+    assert_eq!(
+        harness.rules(),
+        RuleSet {
+            host: RuleHost::Sieve,
+            rules: Vec::new(),
+            editable: true,
+        }
+    );
+    assert_eq!(harness.vacation().unwrap(), Vacation::default());
+    assert!(sieve.calls().is_empty());
+}
+
+#[test]
+fn set_rules_writes_one_checked_script_and_announces_what_it_holds() {
+    let sieve = Server::offering(EXTENSIONS);
+    sieve.add("other", false, "keep;\r\n");
+    let harness = start_sieve(&sieve);
+    let archive = harness.mailbox("Archive");
+    let rules = vec![
+        rule(
+            "Invoices",
+            vec![RuleAction::MarkRead, RuleAction::MoveTo(archive)],
+        ),
+        rule("Junk", vec![RuleAction::Delete]),
+    ];
+
+    harness.set_rules(rules.clone()).unwrap();
+
+    assert_eq!(
+        sieve.calls(),
+        ["check", "put fluxmail", "activate fluxmail"]
+    );
+    let script = sieve.script("fluxmail").unwrap();
+    assert!(script.active);
+    assert!(script.content.starts_with("# FluxMail rules v1"));
+    assert!(script.content.contains("fileinto \"Archive\";"));
+    assert!(script.content.contains("fileinto \"Trash\";"));
+    let other = sieve.script("other").unwrap();
+    assert!(!other.active);
+    assert_eq!(other.content, "keep;\r\n");
+    let events = harness.drain();
+    assert!(events.contains(&harness.rules_event(rules.clone(), RuleHost::Sieve)));
+    assert!(events.contains(&Event::VacationChanged {
+        account: harness.account,
+        vacation: Vacation::default(),
+    }));
+    assert!(events.contains(&Event::SieveScriptsChanged {
+        account: harness.account,
+        scripts: vec![
+            script,
+            fluxmail_proto::SieveScript {
+                name: "other".to_owned(),
+                active: false,
+                content: "keep;\r\n".to_owned(),
+            },
+        ],
+    }));
+    assert_eq!(harness.rules().rules, rules);
+}
+
+#[test]
+fn folders_are_named_as_sieve_names_them_and_read_back_as_mailboxes() {
+    let sieve = Server::offering(EXTENSIONS);
+    let harness = start_sieve(&sieve);
+    let apple = harness.mailbox("&AOQ-pfel");
+    let rules = vec![rule(
+        "Apples",
+        vec![RuleAction::CopyTo(apple), RuleAction::MoveTo(apple)],
+    )];
+
+    harness.set_rules(rules.clone()).unwrap();
+
+    let content = sieve.script("fluxmail").unwrap().content;
+    assert!(content.contains("fileinto :copy \"äpfel\";"), "{content}");
+    assert!(content.contains("fileinto \"äpfel\";"), "{content}");
+    assert_eq!(harness.rules().rules, rules);
+}
+
+#[test]
+fn a_rule_naming_a_folder_the_account_lacks_is_invalid_and_changes_nothing() {
+    let sieve = Server::offering(EXTENSIONS);
+    let harness = start_sieve(&sieve);
+    let rules = vec![rule(
+        "Lost",
+        vec![RuleAction::MoveTo(MailboxId::new(9_999))],
+    )];
+
+    let error = failure(harness.set_rules(rules).unwrap_err());
+
+    assert_eq!(error.kind, FailureKind::InvalidInput);
+    assert!(error.message.contains("Lost"), "{}", error.message);
+    assert!(sieve.calls().is_empty());
+    assert!(
+        !harness
+            .drain()
+            .iter()
+            .any(|event| matches!(event, Event::RulesChanged { .. }))
+    );
+}
+
+#[test]
+fn a_rule_the_servers_sieve_cannot_run_is_unsupported_and_changes_nothing() {
+    let sieve = Server::offering(&["vacation"]);
+    let harness = start_sieve(&sieve);
+    let archive = harness.mailbox("Archive");
+
+    let error = failure(
+        harness
+            .set_rules(vec![rule("Filing", vec![RuleAction::MoveTo(archive)])])
+            .unwrap_err(),
+    );
+
+    assert_eq!(error.kind, FailureKind::Unsupported);
+    assert!(error.message.contains("fileinto"), "{}", error.message);
+    assert!(sieve.calls().is_empty());
+    assert!(sieve.script("fluxmail").is_none());
+}
+
+#[test]
+fn the_reply_and_the_rules_share_one_script_and_keep_each_other() {
+    let sieve = Server::offering(EXTENSIONS);
+    let harness = start_sieve(&sieve);
+    let archive = harness.mailbox("Archive");
+    let rules = vec![rule("Filing", vec![RuleAction::MoveTo(archive)])];
+
+    harness.set_vacation(away()).unwrap();
+    assert_eq!(harness.vacation().unwrap(), away());
+    assert!(harness.rules().rules.is_empty());
+    harness.drain();
+
+    harness.set_rules(rules.clone()).unwrap();
+    assert_eq!(harness.vacation().unwrap(), away());
+    assert_eq!(harness.rules().rules, rules);
+    let events = harness.drain();
+    assert!(events.contains(&Event::VacationChanged {
+        account: harness.account,
+        vacation: away(),
+    }));
+
+    let off = Vacation {
+        enabled: false,
+        ..away()
+    };
+    harness.set_vacation(off.clone()).unwrap();
+    assert_eq!(harness.vacation().unwrap(), off);
+    assert_eq!(harness.rules().rules, rules);
+    assert!(harness.drain().contains(&Event::VacationChanged {
+        account: harness.account,
+        vacation: off,
+    }));
+    assert_eq!(
+        sieve.calls(),
+        [
+            "check",
+            "put fluxmail",
+            "activate fluxmail",
+            "check",
+            "put fluxmail",
+            "activate fluxmail",
+            "check",
+            "put fluxmail",
+            "activate fluxmail",
+        ]
+    );
+}
+
+#[test]
+fn a_script_somebody_else_made_active_is_never_replaced() {
+    let foreign = "require [\"fileinto\"];\r\nif header :contains \"subject\" \"x\" {\r\n    fileinto \"X\";\r\n}\r\n";
+    let sieve = Server::offering(EXTENSIONS);
+    sieve.add("main", true, foreign);
+    let harness = start_sieve(&sieve);
+    let archive = harness.mailbox("Archive");
+
+    assert_eq!(
+        harness.rules(),
+        RuleSet {
+            host: RuleHost::Sieve,
+            rules: Vec::new(),
+            editable: false,
+        }
+    );
+    for result in [
+        harness.set_rules(vec![rule("New", vec![RuleAction::MoveTo(archive)])]),
+        harness.set_vacation(away()),
+        harness.vacation().map(drop),
+    ] {
+        let error = failure(result.unwrap_err());
+        assert_eq!(error.kind, FailureKind::Unsupported);
+        assert!(
+            error.message.contains("not written by FluxMail"),
+            "{}",
+            error.message
+        );
+    }
+    assert!(sieve.calls().is_empty());
+    let kept = sieve.script("main").unwrap();
+    assert!(kept.active);
+    assert_eq!(kept.content, foreign);
+}
+
+#[test]
+fn activating_a_foreign_script_makes_the_rules_read_only() {
+    let sieve = Server::offering(EXTENSIONS);
+    let harness = start_sieve(&sieve);
+    harness
+        .set_rules(vec![rule("Mine", vec![RuleAction::Flag])])
+        .unwrap();
+    harness.drain();
+
+    harness
+        .engine
+        .execute(Command::PutSieveScript {
+            account: harness.account,
+            script: fluxmail_proto::SieveScript {
+                name: "theirs".to_owned(),
+                active: true,
+                content: "keep;\r\n".to_owned(),
+            },
+        })
+        .unwrap();
+
+    let events = harness.drain();
+    assert!(events.contains(&Event::RulesChanged {
+        account: harness.account,
+        rules: RuleSet {
+            host: RuleHost::Sieve,
+            rules: Vec::new(),
+            editable: false,
+        },
+    }));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::VacationChanged { .. }))
+    );
+    assert!(!harness.rules().editable);
+}
+
+#[test]
+fn flux_mails_script_is_found_whatever_its_name_and_updated_in_place() {
+    let sieve = Server::offering(EXTENSIONS);
+    let harness = start_sieve(&sieve);
+    harness
+        .set_rules(vec![rule("Mine", vec![RuleAction::Flag])])
+        .unwrap();
+
+    harness
+        .engine
+        .execute(Command::RenameSieveScript {
+            account: harness.account,
+            from: "fluxmail".to_owned(),
+            to: "mine".to_owned(),
+        })
+        .unwrap();
+    harness.set_vacation(away()).unwrap();
+
+    assert!(sieve.script("fluxmail").is_none());
+    let script = sieve.script("mine").unwrap();
+    assert!(script.active);
+    assert!(script.content.contains("vacation :days 1"));
+    assert!(script.content.contains("# rule \"Mine\""));
+    assert_eq!(
+        sieve.calls(),
+        [
+            "check",
+            "put fluxmail",
+            "activate fluxmail",
+            "rename fluxmail mine",
+            "check",
+            "put mine",
+            "activate mine",
+        ]
+    );
+}
+
+#[test]
+fn an_inactive_script_called_fluxmail_is_taken_over() {
+    let sieve = Server::offering(EXTENSIONS);
+    sieve.add("fluxmail", false, "# FluxMail rules v1\r\n");
+    let harness = start_sieve(&sieve);
+    assert!(harness.rules().editable);
+
+    harness
+        .set_rules(vec![rule("Mine", vec![RuleAction::Flag])])
+        .unwrap();
+
+    assert!(sieve.script("fluxmail").unwrap().active);
+}
+
+#[test]
+fn the_servers_message_for_a_script_it_refuses_reaches_the_caller() {
+    let sieve = Server::offering(EXTENSIONS);
+    let harness = start_sieve(&sieve);
+    sieve.refuse_scripts("line 4: unknown command \"foo\"");
+
+    let by_rules = failure(
+        harness
+            .set_rules(vec![rule("Mine", vec![RuleAction::Flag])])
+            .unwrap_err(),
+    );
+    let by_reply = failure(harness.set_vacation(away()).unwrap_err());
+    let by_script = failure(
+        harness
+            .engine
+            .execute(Command::PutSieveScript {
+                account: harness.account,
+                script: fluxmail_proto::SieveScript {
+                    name: "typed".to_owned(),
+                    active: true,
+                    content: "foo;\r\n".to_owned(),
+                },
+            })
+            .unwrap_err(),
+    );
+
+    for error in [by_rules, by_reply, by_script] {
+        assert_eq!(error.kind, FailureKind::InvalidInput);
+        assert!(
+            error.message.contains("line 4: unknown command \"foo\""),
+            "{}",
+            error.message
+        );
+    }
+    assert_eq!(sieve.calls(), ["check", "check", "check"]);
+    assert!(sieve.script("fluxmail").is_none());
+    assert!(sieve.script("typed").is_none());
+}
+
+#[test]
+fn a_server_that_predates_checkscript_stores_the_script_unchecked() {
+    let sieve = Server::legacy(EXTENSIONS);
+    let harness = start_sieve(&sieve);
+
+    harness
+        .set_rules(vec![rule("Mine", vec![RuleAction::Flag])])
+        .unwrap();
+
+    assert_eq!(
+        sieve.calls(),
+        ["check", "put fluxmail", "activate fluxmail"]
+    );
+    assert!(sieve.script("fluxmail").unwrap().active);
+}
+
+#[test]
+fn renaming_a_script_keeps_it_active_and_announces_the_scripts() {
+    let sieve = Server::offering(EXTENSIONS);
+    sieve.add("old", true, "keep;\r\n");
+    let harness = start_sieve(&sieve);
+    harness.drain();
+
+    harness
+        .engine
+        .execute(Command::RenameSieveScript {
+            account: harness.account,
+            from: "old".to_owned(),
+            to: "new".to_owned(),
+        })
+        .unwrap();
+
+    assert!(harness.drain().contains(&Event::SieveScriptsChanged {
+        account: harness.account,
+        scripts: vec![fluxmail_proto::SieveScript {
+            name: "new".to_owned(),
+            active: true,
+            content: "keep;\r\n".to_owned(),
+        }],
+    }));
+    assert!(sieve.script("old").is_none());
+    let taken = harness
+        .engine
+        .execute(Command::RenameSieveScript {
+            account: harness.account,
+            from: "missing".to_owned(),
+            to: "new".to_owned(),
+        })
+        .unwrap_err();
+    assert!(matches!(taken, Error::Remote(_)), "{taken:?}");
+}
+
+// -------------------------------------------------------------- no host
+
+#[test]
+fn an_account_nobody_runs_rules_for_reads_as_none_and_refuses_changes() {
+    let rig = Rig::new(rig::server());
+    let harness = Harness {
+        events: rig.events.clone(),
+        engine: rig.engine,
+        account: rig.account,
+        _fx: rig.fx,
+    };
+    harness.drain();
+
+    assert_eq!(
+        harness.rules(),
+        RuleSet {
+            host: RuleHost::Unavailable,
+            rules: Vec::new(),
+            editable: false,
+        }
+    );
+    let archive = harness.mailbox("Archive");
+    for result in [
+        harness.set_rules(vec![rule("Filing", vec![RuleAction::MoveTo(archive)])]),
+        harness.set_vacation(away()),
+        harness.vacation().map(drop),
+    ] {
+        assert_eq!(failure(result.unwrap_err()).kind, FailureKind::Unsupported);
+    }
+    assert!(harness.drain().is_empty());
+}
+
+#[test]
+fn the_host_follows_the_accounts_server() {
+    let mut imap = imap_settings();
+    assert_eq!(host(&ServerSettings::Imap(imap.clone())), Host::None);
+    imap.sieve = Some(Endpoint {
+        host: "sieve.example.com".to_owned(),
+        port: 4190,
+        security: Security::StartTls,
+    });
+    assert_eq!(host(&ServerSettings::Imap(imap.clone())), Host::Sieve);
+    let pop3 = ServerSettings::Pop3(Pop3Settings {
+        incoming: imap.incoming,
+        outgoing: imap.outgoing,
+        username: imap.username,
+        auth: imap.auth,
+        retention: Pop3Retention::Keep,
+    });
+    assert_eq!(host(&pop3), Host::None);
+    assert_eq!(host(&ServerSettings::Gmail), Host::Server);
+    assert_eq!(
+        host(&ServerSettings::Jmap(JmapSettings {
+            session_url: "https://mail.example.com/jmap".to_owned(),
+            username: "ada@example.com".to_owned(),
+            auth: Auth::Password,
+        })),
+        Host::Server
+    );
+    assert_eq!(
+        host(&ServerSettings::Graph(
+            fluxmail_proto::GraphSettings::default()
+        )),
+        Host::Server
+    );
+}
+
+#[test]
+fn modified_utf7_names_decode_and_other_names_pass_through() {
+    assert_eq!(sieve_name("&AOQ-pfel"), "äpfel");
+    assert_eq!(sieve_name("Work/&ZeVnLIqe-"), "Work/日本語");
+    assert_eq!(sieve_name("Tom &- Jerry"), "Tom & Jerry");
+    assert_eq!(sieve_name("INBOX"), "INBOX");
+    // Names a UTF8=ACCEPT session lists are UTF-8 already.
+    assert_eq!(sieve_name("äpfel"), "äpfel");
+    assert_eq!(sieve_name("R&D team"), "R&D team");
+    assert_eq!(sieve_name("A&B-C"), "A&B-C");
+}
+
+// ------------------------------------------------------ a server's own rules
+
+#[derive(Default)]
+struct StoreState {
+    features: StoreFeatures,
+    rules: Vec<ServerRule>,
+    vacation: Vacation,
+    /// The rules and replies the server was asked to set, in order.
+    set_rules_calls: Vec<Vec<ServerRule>>,
+    set_vacation_calls: Vec<Vacation>,
+    /// Refuses the next `set_rules` with this error.
+    refusal: Option<RemoteError>,
+    next_id: u32,
+    gate: Option<GateReceiver<()>>,
+}
+
+/// A JMAP-like server with an inbox, a folder `label-7` and a trash folder.
+#[derive(Clone)]
+struct Store(Arc<Mutex<StoreState>>);
+
+impl Store {
+    fn new(rules: bool, vacation: bool) -> Self {
+        Self(Arc::new(Mutex::new(StoreState {
+            features: StoreFeatures {
+                rules,
+                vacation,
+                ..StoreFeatures::default()
+            },
+            ..StoreState::default()
+        })))
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, StoreState> {
+        self.0.lock().unwrap()
+    }
+}
+
+fn folder(id: &str, name: &str, role: Option<MailboxRole>) -> RemoteFolder {
+    RemoteFolder {
+        id: id.to_owned(),
+        parent: None,
+        name: name.to_owned(),
+        role,
+        total: 0,
+        unread: 0,
+        subscribed: true,
+        color: None,
+    }
+}
+
+fn unexpected<T>() -> Result<T, RemoteError> {
+    Err(RemoteError::new(
+        RemoteErrorKind::Protocol,
+        "unexpected store operation",
+    ))
+}
+
+impl StoreConnector for Store {
+    fn connect(&self, _: &str, _: &Login<'_>) -> Result<Box<dyn StoreSession>, RemoteError> {
+        let gate = self.state().gate.take();
+        if let Some(gate) = gate {
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl StoreSession for Store {
+    fn features(&self) -> StoreFeatures {
+        self.state().features
+    }
+
+    fn folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError> {
+        Ok(vec![
+            folder("inbox", "Inbox", Some(MailboxRole::Inbox)),
+            folder("label-7", "Label 7", None),
+            folder("trash", "Trash", Some(MailboxRole::Trash)),
+        ])
+    }
+
+    fn changes(&mut self, _: &str, _: Option<&str>, _: u32) -> Result<Delta, RemoteError> {
+        Ok(Delta {
+            upserted: Vec::new(),
+            removed: Vec::new(),
+            state: "unchanged".into(),
+            more: false,
+            reset: false,
+        })
+    }
+
+    fn older(&mut self, _: &str, _: &str, _: u32) -> Result<BackfillPage, RemoteError> {
+        unexpected()
+    }
+
+    fn fetch_raw(&mut self, _: &str) -> Result<Option<Vec<u8>>, RemoteError> {
+        unexpected()
+    }
+
+    fn fetch_part(&mut self, _: &str, _: &str) -> Result<Option<Vec<u8>>, RemoteError> {
+        unexpected()
+    }
+
+    fn set_flags(
+        &mut self,
+        _: &[(String, fluxmail_proto::MessageFlags, Vec<String>)],
+    ) -> Result<(), RemoteError> {
+        unexpected()
+    }
+
+    fn move_items(
+        &mut self,
+        _: &[String],
+        _: &str,
+        _: &str,
+    ) -> Result<Vec<(String, String)>, RemoteError> {
+        unexpected()
+    }
+
+    fn copy_items(&mut self, _: &[String], _: &str) -> Result<Vec<(String, String)>, RemoteError> {
+        unexpected()
+    }
+
+    fn destroy(&mut self, _: &[String]) -> Result<(), RemoteError> {
+        unexpected()
+    }
+
+    fn create_folder(&mut self, _: Option<&str>, _: &str) -> Result<String, RemoteError> {
+        unexpected()
+    }
+
+    fn rename_folder(&mut self, _: &str, _: Option<&str>, _: &str) -> Result<(), RemoteError> {
+        unexpected()
+    }
+
+    fn delete_folder(&mut self, _: &str) -> Result<(), RemoteError> {
+        unexpected()
+    }
+
+    fn set_subscribed(&mut self, _: &str, _: bool) -> Result<(), RemoteError> {
+        unexpected()
+    }
+
+    fn append(
+        &mut self,
+        _: &str,
+        _: &[u8],
+        _: fluxmail_proto::MessageFlags,
+    ) -> Result<String, RemoteError> {
+        unexpected()
+    }
+
+    fn submit(
+        &mut self,
+        _: &[u8],
+        _: &crate::Envelope,
+        _: Option<&str>,
+    ) -> Result<(), RemoteError> {
+        unexpected()
+    }
+
+    fn search(
+        &mut self,
+        _: Option<&str>,
+        _: &fluxmail_proto::SearchCriteria,
+        _: u32,
+    ) -> Result<Vec<RemoteItem>, RemoteError> {
+        unexpected()
+    }
+
+    fn quota(&mut self) -> Result<Vec<fluxmail_proto::Quota>, RemoteError> {
+        unexpected()
+    }
+
+    fn wait(&mut self, _: Duration) -> Result<IdleOutcome, RemoteError> {
+        unexpected()
+    }
+
+    fn rules(&mut self) -> Result<Vec<ServerRule>, RemoteError> {
+        Ok(self.state().rules.clone())
+    }
+
+    fn set_rules(&mut self, rules: &[ServerRule]) -> Result<Vec<ServerRule>, RemoteError> {
+        let mut state = self.state();
+        state.set_rules_calls.push(rules.to_vec());
+        if let Some(refusal) = state.refusal.take() {
+            return Err(refusal);
+        }
+        let mut stored = Vec::new();
+        for rule in rules {
+            let mut rule = rule.clone();
+            if rule.id.is_none() {
+                state.next_id += 1;
+                rule.id = Some(format!("filter-{}", state.next_id));
+            }
+            stored.push(rule);
+        }
+        state.rules.clone_from(&stored);
+        Ok(stored)
+    }
+
+    fn vacation(&mut self) -> Result<Vacation, RemoteError> {
+        Ok(self.state().vacation.clone())
+    }
+
+    fn set_vacation(&mut self, vacation: &Vacation) -> Result<(), RemoteError> {
+        let mut state = self.state();
+        state.set_vacation_calls.push(vacation.clone());
+        state.vacation = vacation.clone();
+        Ok(())
+    }
+
+    fn interrupter(&self) -> Option<Arc<dyn Interrupt>> {
+        None
+    }
+
+    fn close(&mut self) {}
+}
+
+fn start_store(store: &Store) -> Harness {
+    let fx = Fixture::new();
+    let account = fx.configured_account("ada@example.com").id;
+    fx.storage
+        .clone()
+        .set_account_settings(
+            account,
+            &ServerSettings::Jmap(JmapSettings {
+                session_url: "https://mail.example.com/jmap".to_owned(),
+                username: "ada@example.com".to_owned(),
+                auth: Auth::Password,
+            }),
+        )
+        .unwrap();
+    let (release, gate) = mpsc::channel();
+    store.state().gate = Some(gate);
+    let mut services = fx.services();
+    services.jmap = Box::new(store.clone());
+    let engine = Engine::new(services, manual_sync(50));
+    let events = engine.subscribe();
+    release.send(()).unwrap();
+    let harness = Harness {
+        _fx: fx,
+        engine,
+        events,
+        account,
+    };
+    harness.until_idle();
+    harness
+}
+
+fn filter(id: Option<&str>, name: &str, actions: Vec<RuleAction<String>>) -> ServerRule {
+    Rule {
+        id: id.map(str::to_owned),
+        name: name.to_owned(),
+        enabled: true,
+        all: true,
+        conditions: vec![RuleCondition::HasAttachment],
+        actions,
+        stop: false,
+    }
+}
+
+#[test]
+fn a_servers_rules_are_read_with_its_folder_ids_as_mailboxes() {
+    let store = Store::new(true, true);
+    store.state().rules = vec![filter(
+        Some("filter-1"),
+        "Labelled",
+        vec![RuleAction::MoveTo("label-7".to_owned()), RuleAction::Delete],
+    )];
+    let harness = start_store(&store);
+    let label = harness.mailbox("Label 7");
+
+    assert_eq!(
+        harness.rules(),
+        RuleSet {
+            host: RuleHost::Server,
+            rules: vec![Rule {
+                id: Some("filter-1".to_owned()),
+                name: "Labelled".to_owned(),
+                enabled: true,
+                all: true,
+                conditions: vec![RuleCondition::HasAttachment],
+                actions: vec![RuleAction::MoveTo(label), RuleAction::Delete],
+                stop: false,
+            }],
+            editable: true,
+        }
+    );
+}
+
+#[test]
+fn set_rules_sends_the_servers_folder_ids_and_announces_what_the_server_stored() {
+    let store = Store::new(true, true);
+    let harness = start_store(&store);
+    let label = harness.mailbox("Label 7");
+    let trash = harness.mailbox("Trash");
+    let rules = vec![
+        rule("New", vec![RuleAction::MoveTo(label)]),
+        Rule {
+            id: Some("filter-old".to_owned()),
+            ..rule("Old", vec![RuleAction::CopyTo(trash), RuleAction::MarkRead])
+        },
+    ];
+
+    harness.set_rules(rules.clone()).unwrap();
+
+    let sent = store.state().set_rules_calls.clone();
+    assert_eq!(sent.len(), 1);
+    let [new, old] = &sent[0][..] else {
+        panic!("two rules were sent");
+    };
+    assert_eq!(new.id, None);
+    assert_eq!(new.actions, [RuleAction::MoveTo("label-7".to_owned())]);
+    assert_eq!(old.id.as_deref(), Some("filter-old"));
+    assert_eq!(
+        old.actions,
+        [RuleAction::CopyTo("trash".to_owned()), RuleAction::MarkRead]
+    );
+    let stored = vec![
+        Rule {
+            id: Some("filter-1".to_owned()),
+            ..rules[0].clone()
+        },
+        rules[1].clone(),
+    ];
+    assert!(
+        harness
+            .drain()
+            .contains(&harness.rules_event(stored.clone(), RuleHost::Server))
+    );
+    assert_eq!(harness.rules().rules, stored);
+}
+
+#[test]
+fn a_rule_naming_a_folder_the_account_lacks_is_refused_before_the_server_is_asked() {
+    let store = Store::new(true, true);
+    let harness = start_store(&store);
+
+    let error = failure(
+        harness
+            .set_rules(vec![rule(
+                "Lost",
+                vec![RuleAction::MoveTo(MailboxId::new(9_999))],
+            )])
+            .unwrap_err(),
+    );
+
+    assert_eq!(error.kind, FailureKind::InvalidInput);
+    assert!(store.state().set_rules_calls.is_empty());
+}
+
+#[test]
+fn a_rule_the_server_cannot_express_is_unsupported_and_announces_nothing() {
+    let store = Store::new(true, true);
+    store.state().refusal = Some(RemoteError::new(
+        RemoteErrorKind::Unsupported,
+        "Gmail filters cannot hold a body test",
+    ));
+    let harness = start_store(&store);
+    let label = harness.mailbox("Label 7");
+
+    let error = failure(
+        harness
+            .set_rules(vec![rule("Body", vec![RuleAction::MoveTo(label)])])
+            .unwrap_err(),
+    );
+
+    assert_eq!(error.kind, FailureKind::Unsupported);
+    assert!(error.message.contains("body test"), "{}", error.message);
+    assert!(
+        !harness
+            .drain()
+            .iter()
+            .any(|event| matches!(event, Event::RulesChanged { .. }))
+    );
+    assert!(harness.rules().rules.is_empty());
+}
+
+#[test]
+fn a_server_rule_in_a_folder_this_device_has_not_synced_is_an_error_not_a_gap() {
+    let store = Store::new(true, true);
+    store.state().rules = vec![filter(
+        Some("filter-1"),
+        "Ghost",
+        vec![RuleAction::MoveTo("ghost-folder".to_owned())],
+    )];
+    let harness = start_store(&store);
+
+    let error = failure(
+        harness
+            .engine
+            .query(Query::Rules {
+                account: harness.account,
+            })
+            .unwrap_err(),
+    );
+
+    assert_eq!(error.kind, FailureKind::Unavailable);
+    assert!(error.message.contains("ghost-folder"), "{}", error.message);
+}
+
+#[test]
+fn a_servers_automatic_reply_is_read_set_and_announced() {
+    let store = Store::new(true, true);
+    let harness = start_store(&store);
+    assert_eq!(harness.vacation().unwrap(), Vacation::default());
+
+    harness.set_vacation(away()).unwrap();
+
+    assert_eq!(store.state().set_vacation_calls, [away()]);
+    assert!(harness.drain().contains(&Event::VacationChanged {
+        account: harness.account,
+        vacation: away(),
+    }));
+    assert_eq!(harness.vacation().unwrap(), away());
+}
+
+#[test]
+fn a_server_without_rules_or_replies_reads_as_none_and_refuses_changes() {
+    let store = Store::new(false, false);
+    let harness = start_store(&store);
+    let label = harness.mailbox("Label 7");
+
+    assert_eq!(
+        harness.rules(),
+        RuleSet {
+            host: RuleHost::Unavailable,
+            rules: Vec::new(),
+            editable: false,
+        }
+    );
+    for result in [
+        harness.set_rules(vec![rule("Filing", vec![RuleAction::MoveTo(label)])]),
+        harness.set_vacation(away()),
+        harness.vacation().map(drop),
+    ] {
+        assert_eq!(failure(result.unwrap_err()).kind, FailureKind::Unsupported);
+    }
+    let state = store.state();
+    assert!(state.set_rules_calls.is_empty());
+    assert!(state.set_vacation_calls.is_empty());
+}

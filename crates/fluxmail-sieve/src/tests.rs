@@ -1034,8 +1034,9 @@ mod scripts {
         );
         session.check(SCRIPT).unwrap();
         let error = session.check("foo;").unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::InvalidInput, "{error}");
         assert!(
-            protocol_error(&error).contains("line 1: unknown command 'foo'"),
+            error.message.contains("line 1: unknown command 'foo'"),
             "{error}"
         );
         drop(session);
@@ -1043,12 +1044,82 @@ mod scripts {
     }
 
     #[test]
-    fn check_on_a_server_that_predates_checkscript_says_so() {
+    fn check_on_a_server_that_predates_checkscript_is_unsupported() {
         let (server, mut session) = session(&legacy(), vec![]);
         let error = session.check("keep;").unwrap_err();
-        assert!(protocol_error(&error).contains("CHECKSCRIPT"), "{error}");
+        assert_eq!(error.kind, RemoteErrorKind::Unsupported, "{error}");
+        assert!(error.message.contains("CHECKSCRIPT"), "{error}");
         drop(session);
         assert!(after_sign_in(server.finish()).is_empty());
+    }
+
+    #[test]
+    fn noop_round_trips() {
+        let (server, mut session) = session(
+            &modern(),
+            vec![expect("NOOP", "OK (TAG \"x\") \"Done\"\r\n")],
+        );
+        session.noop().unwrap();
+        drop(session);
+        assert_eq!(after_sign_in(server.finish()), ["NOOP"]);
+    }
+
+    #[test]
+    fn noop_on_a_server_that_predates_it_is_unsupported_and_never_sent() {
+        let (server, mut session) = session(&legacy(), vec![]);
+        let error = session.noop().unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Unsupported, "{error}");
+        drop(session);
+        assert!(after_sign_in(server.finish()).is_empty());
+    }
+
+    #[test]
+    fn capabilities_report_everything_the_server_announced_after_sign_in() {
+        let announced = "\"IMPLEMENTATION\" \"Dovecot Pigeonhole\"\r\n\
+            \"SASL\" \"PLAIN\"\r\n\
+            \"SIEVE\" \"fileinto vacation body comparator-i;unicode-casemap\"\r\n\
+            \"MAXREDIRECTS\" \"5\"\r\n\
+            \"NOTIFY\" \"mailto xmpp\"\r\n\
+            \"OWNER\" \"ada@example.com\"\r\n\
+            \"LANGUAGE\" \"en-US\"\r\n\
+            \"VERSION\" \"1.0\"\r\n\
+            \"X-UNKNOWN\" \"ignored\"\r\n\
+            OK \"Ready.\"\r\n";
+        let (server, session) = session(announced, vec![]);
+        let capabilities = session.capabilities();
+        assert_eq!(
+            capabilities.implementation.as_deref(),
+            Some("Dovecot Pigeonhole")
+        );
+        assert_eq!(
+            capabilities.extensions,
+            [
+                "fileinto",
+                "vacation",
+                "body",
+                "comparator-i;unicode-casemap"
+            ]
+        );
+        assert!(capabilities.supports("FILEINTO"));
+        assert!(!capabilities.supports("copy"));
+        assert_eq!(capabilities.max_redirects, Some(5));
+        assert_eq!(capabilities.notify, ["mailto", "xmpp"]);
+        assert_eq!(capabilities.owner.as_deref(), Some("ada@example.com"));
+        assert_eq!(capabilities.language.as_deref(), Some("en-US"));
+        assert_eq!(capabilities.version.as_deref(), Some("1.0"));
+        drop(session);
+        server.finish();
+    }
+
+    #[test]
+    fn capabilities_of_a_legacy_server_have_no_version() {
+        let (server, session) = session(&legacy(), vec![]);
+        let capabilities = session.capabilities();
+        assert_eq!(capabilities.version, None);
+        assert_eq!(capabilities.max_redirects, None);
+        assert_eq!(capabilities.extensions, ["fileinto", "vacation"]);
+        drop(session);
+        server.finish();
     }
 
     #[test]

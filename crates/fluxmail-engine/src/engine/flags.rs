@@ -18,7 +18,7 @@ const MAX_KEYWORD_CHARS: usize = 255;
 
 /// Whether `keyword` is a protocol atom: ASCII without controls, blanks,
 /// `( ) { ] % * " \`, which also keeps it from naming a system flag.
-fn is_keyword(keyword: &str) -> bool {
+pub(super) fn is_keyword(keyword: &str) -> bool {
     !keyword.is_empty()
         && keyword.len() <= MAX_KEYWORD_CHARS
         && keyword.chars().all(|ch| {

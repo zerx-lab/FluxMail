@@ -85,7 +85,9 @@ pub use network::{
 };
 pub use operation::{OperationId, OperationKind, PendingOperation};
 pub use protocol::{Command, Event, Query, Response};
-pub use rules::{MatchKind, Rule, RuleAction, RuleCondition, TextMatch, Vacation};
+pub use rules::{
+    MatchKind, Rule, RuleAction, RuleCondition, RuleHost, RuleSet, TextMatch, Vacation,
+};
 pub use search::{
     RemoteSearch, Search, SearchCriteria, SearchResult, SearchScope, SearchSnippet, ThreadSummary,
 };

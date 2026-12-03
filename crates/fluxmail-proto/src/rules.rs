@@ -90,6 +90,34 @@ pub enum RuleAction<F = MailboxId> {
     Forward(EmailAddress),
 }
 
+/// Who runs an account's rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleHost {
+    /// The mail server's own rules, set through its API (Gmail filters,
+    /// Outlook inbox rules).
+    Server,
+    /// A Sieve script FluxMail keeps on the account's ManageSieve server.
+    Sieve,
+    /// Nothing runs rules for the account: its server has none and no
+    /// ManageSieve server is set. Changing the rules is refused.
+    Unavailable,
+}
+
+/// An account's rules as its host keeps them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleSet {
+    pub host: RuleHost,
+    /// In the order the host runs them. Empty when the host holds rules
+    /// FluxMail cannot show (see `editable`).
+    pub rules: Vec<Rule>,
+    /// Whether [`Command::SetRules`](crate::Command::SetRules) can change
+    /// them. `false` when no host runs rules, and when the host's rules are
+    /// not FluxMail's own: the account's active Sieve script was not written
+    /// by FluxMail, and replacing it would destroy it.
+    pub editable: bool,
+}
+
 /// The automatic reply sent while the account's owner is away.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Vacation {

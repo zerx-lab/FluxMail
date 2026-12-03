@@ -257,7 +257,9 @@ impl Store {
             | Event::AuthorizationFailed { .. }
             | Event::DeviceCodeIssued { .. }
             | Event::SieveScriptsChanged { .. }
-            | Event::JunkFilterChanged(_) => {}
+            | Event::JunkFilterChanged(_)
+            | Event::RulesChanged { .. }
+            | Event::VacationChanged { .. } => {}
         }
     }
 }

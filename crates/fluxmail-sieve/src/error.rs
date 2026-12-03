@@ -21,6 +21,17 @@ pub(crate) fn protocol(message: impl Into<String>) -> RemoteError {
     RemoteError::new(RemoteErrorKind::Protocol, message)
 }
 
+/// The server refused the script it was asked to check: the person's input
+/// is at fault, and so is not the connection.
+pub(crate) fn invalid(message: impl Into<String>) -> RemoteError {
+    RemoteError::new(RemoteErrorKind::InvalidInput, message)
+}
+
+/// The server predates the command.
+pub(crate) fn unsupported(message: impl Into<String>) -> RemoteError {
+    RemoteError::new(RemoteErrorKind::Unsupported, message)
+}
+
 /// A failed read or write. TLS failures (an untrusted or mismatched
 /// certificate, a bad handshake) arrive here too, as `io::Error`s wrapping
 /// rustls's; a certificate that is not trusted is told apart, with the

@@ -239,6 +239,10 @@ fn protocol(message: impl Into<String>) -> Error {
     RemoteError::new(RemoteErrorKind::Protocol, message).into()
 }
 
+fn unsupported(message: impl Into<String>) -> Error {
+    RemoteError::new(RemoteErrorKind::Unsupported, message).into()
+}
+
 fn usable(mailbox: &StoredMailbox) -> bool {
     mailbox.mailbox.selectable && !mailbox.local && !ops::is_placeholder(&mailbox.remote)
 }

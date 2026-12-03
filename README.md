@@ -33,6 +33,9 @@ the `nsh` you run (keep the `nsh-*` dependencies at that version when you upgrad
 The native engine provides IMAP, POP3, JMAP, Gmail REST and Microsoft Graph through `fluxmail-proto`.
 IMAP and POP3 accounts send through SMTP. JMAP, Gmail and Graph use their own submission APIs.
 The engine also exposes server filters through ManageSieve and supports OpenPGP and S/MIME.
+Filter rules and the automatic reply go through the same protocol on every account whose server runs them:
+a Sieve script that FluxMail writes (and never overwrites if somebody else wrote the active one), or the
+server's own rules API.
 The desktop and mobile screens currently expose a subset of the engine's operations.
 
 OAuth uses an application registration for each provider. Set `FLUXMAIL_OAUTH_CLIENTS` to a JSON

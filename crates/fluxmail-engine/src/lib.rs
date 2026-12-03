@@ -13,6 +13,7 @@
 //! for its one user; a server hosting engines for many users keeps
 //! authentication and tenant isolation in its own layer.
 
+mod calendar;
 mod clock;
 pub mod compose;
 mod crypto;
@@ -71,7 +72,7 @@ pub use remote::{
 pub use retry_after::parse_retry_after;
 pub use secrets::{SecretSlot, Secrets, SecretsError};
 pub use services::{EngineOptions, ListVerifier, Services, UnsubscribeHttp};
-pub use sieve::{SieveConnector, SieveSession};
+pub use sieve::{SieveCapabilities, SieveConnector, SieveSession};
 pub use storage::{
     AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, JunkModel, JunkTraining,
     MailboxAccess, MailboxRecord, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef,

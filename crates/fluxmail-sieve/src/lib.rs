@@ -5,7 +5,10 @@
 //! (port 4190) or, only when the person configured it by hand, stays
 //! unencrypted; it signs in with `AUTHENTICATE` and returns a
 //! [`fluxmail_engine::SieveSession`] that lists, reads, checks, stores,
-//! deletes, renames and activates the account's Sieve scripts.
+//! deletes, renames and activates the account's Sieve scripts, probes the
+//! connection with `NOOP` and reports what the server announced (`SIEVE`
+//! extensions, `MAXREDIRECTS`, `NOTIFY`, `OWNER`, `IMPLEMENTATION`,
+//! `LANGUAGE`, `VERSION`), read again after sign-in.
 //!
 //! Sign-in uses SASL with the first response sent along (SASL-IR) where the
 //! mechanism has one. A password goes by the best mechanism the server
@@ -26,8 +29,8 @@
 //! Servers that predate RFC 5804 (no `VERSION` capability) lack
 //! `RENAMESCRIPT`; a rename there is emulated as the RFC describes: download
 //! the script, upload it under the new name, move the active mark, delete
-//! the old script. They lack `CHECKSCRIPT` too, and the check fails with a
-//! `Protocol` error saying so.
+//! the old script. They lack `CHECKSCRIPT` and `NOOP` too: those fail with
+//! [`RemoteErrorKind::Unsupported`](fluxmail_engine::RemoteErrorKind::Unsupported).
 //!
 //! TLS is rustls on the `ring` provider, so the crate builds for macOS,
 //! Windows, Linux, iOS and Android without a C toolchain beyond `ring`'s.

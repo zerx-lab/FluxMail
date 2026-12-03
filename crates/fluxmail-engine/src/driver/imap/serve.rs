@@ -52,6 +52,11 @@ pub(super) fn answer(
             crate::RemoteErrorKind::Unsupported,
             "IMAP cannot parse read receipts",
         ))),
+        Request::Rules | Request::SetRules(_) | Request::Vacation | Request::SetVacation(_) => {
+            Err(unsupported(
+                "IMAP keeps its filters in Sieve scripts, which are not on this connection",
+            ))
+        }
     }
 }
 

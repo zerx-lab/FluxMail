@@ -330,6 +330,9 @@ impl Transaction<'_> {
             } => Ok(Reply::Found(self.search(ctx, mailboxes, criteria, *limit)?)),
             Request::Quota => Err(unsupported("POP3 does not report account quotas")),
             Request::Receipt { .. } => Err(unsupported("POP3 cannot parse read receipts")),
+            Request::Rules | Request::SetRules(_) | Request::Vacation | Request::SetVacation(_) => {
+                Err(unsupported("POP3 has no server-side filter rules"))
+            }
         }
     }
 }

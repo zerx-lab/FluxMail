@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use fluxmail_engine::{Interrupt, RemoteError, SieveSession};
+use fluxmail_engine::{Interrupt, RemoteError, SieveCapabilities, SieveSession};
 
 use crate::capabilities::Capabilities;
-use crate::error::{no_connection, protocol};
+use crate::error::{invalid, no_connection, protocol, unsupported};
 use crate::wire::{Channel, Command, Response, Status, Token, Verdict, malformed};
 
 /// One logged-in connection. A call that fails on the network, or on a
@@ -155,14 +155,24 @@ impl SieveSession for ManageSieveSession {
     }
 
     fn check(&mut self, content: &str) -> Result<(), RemoteError> {
-        if !self.capabilities.version {
-            return Err(protocol("the server does not support CHECKSCRIPT"));
+        if !self.capabilities.rfc5804() {
+            return Err(unsupported("the server does not support CHECKSCRIPT"));
         }
-        self.call_ok(
-            "CHECKSCRIPT",
-            Command::new("CHECKSCRIPT").literal(content.as_bytes()),
-        )
-        .map(drop)
+        let response = self.call(Command::new("CHECKSCRIPT").literal(content.as_bytes()))?;
+        if response.status.verdict == Verdict::Ok {
+            if response.status.has_code("WARNINGS") {
+                log::warn!(
+                    "ManageSieve server warns about a script: {}",
+                    response.status.text
+                );
+            }
+            Ok(())
+        } else {
+            Err(invalid(format!(
+                "the server refused the script: {}",
+                response.status.describe()
+            )))
+        }
     }
 
     fn put(&mut self, name: &str, content: &str) -> Result<(), RemoteError> {
@@ -178,7 +188,7 @@ impl SieveSession for ManageSieveSession {
     fn rename(&mut self, from: &str, to: &str) -> Result<(), RemoteError> {
         let from = script_name(from)?;
         let to = script_name(to)?;
-        if self.capabilities.version {
+        if self.capabilities.rfc5804() {
             self.call_ok(
                 "RENAMESCRIPT",
                 Command::new("RENAMESCRIPT").string(from).string(to),
@@ -197,6 +207,17 @@ impl SieveSession for ManageSieveSession {
         };
         self.call_ok("SETACTIVE", Command::new("SETACTIVE").string(name))
             .map(drop)
+    }
+
+    fn capabilities(&self) -> &SieveCapabilities {
+        &self.capabilities.sieve
+    }
+
+    fn noop(&mut self) -> Result<(), RemoteError> {
+        if !self.capabilities.rfc5804() {
+            return Err(unsupported("the server does not support NOOP"));
+        }
+        self.call_ok("NOOP", Command::new("NOOP")).map(drop)
     }
 
     fn interrupter(&self) -> Option<Arc<dyn Interrupt>> {

@@ -4,7 +4,9 @@ use std::collections::HashMap;
 
 use fluxmail_proto::{MailboxId, MessageId, MessageSummary, PartId, SearchCriteria, SearchSnippet};
 
-use super::{Protected, Reply, Request, announce_upserts, protocol, sync::store_items, usable};
+use super::{
+    Protected, Reply, Request, announce_upserts, protocol, sync::store_items, unsupported, usable,
+};
 use crate::driver::text_of;
 use crate::shared::Ctx;
 use crate::{Error, MessageLocation, StoreSession, parse};
@@ -48,6 +50,23 @@ pub(super) fn answer(
         Request::Receipt { .. } => Err(protocol("the server does not parse read receipts")),
         Request::Quota if session.features().quota => Ok(Reply::Quotas(session.quota()?)),
         Request::Quota => Err(protocol("the server does not report mail quotas")),
+        Request::Rules if session.features().rules => Ok(Reply::Rules(session.rules()?)),
+        Request::SetRules(rules) if session.features().rules => {
+            Ok(Reply::Rules(session.set_rules(rules)?))
+        }
+        Request::Rules | Request::SetRules(_) => {
+            Err(unsupported("the server runs no filter rules"))
+        }
+        Request::Vacation if session.features().vacation => {
+            Ok(Reply::Vacation(session.vacation()?))
+        }
+        Request::SetVacation(vacation) if session.features().vacation => {
+            session.set_vacation(vacation)?;
+            Ok(Reply::Vacation(session.vacation()?))
+        }
+        Request::Vacation | Request::SetVacation(_) => {
+            Err(unsupported("the server sends no automatic replies"))
+        }
     }
 }
 

@@ -111,6 +111,10 @@ pub enum Error {
     InvalidMailboxColor,
     #[error("{0:?} is not a valid keyword")]
     InvalidKeyword(String),
+    /// A filter rule or automatic reply that cannot be kept as given: a
+    /// folder the account lacks, a value its host cannot write.
+    #[error("{0}")]
+    InvalidRule(String),
     #[error("account {0} has no server settings yet")]
     AccountNotConfigured(AccountId),
     #[error("no password is kept for account {0}")]
@@ -188,6 +192,7 @@ impl From<Error> for Failure {
             | Error::InvalidMailboxName
             | Error::InvalidMailboxColor
             | Error::InvalidKeyword(_)
+            | Error::InvalidRule(_)
             | Error::AccountNotConfigured(_) => FailureKind::InvalidInput,
             Error::PasswordMissing(_) => FailureKind::Unauthenticated,
             Error::NotPermitted { .. } => FailureKind::Unsupported,

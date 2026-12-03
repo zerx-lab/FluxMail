@@ -43,9 +43,13 @@ pub trait SieveSession: Send {
 
     /// Has the server validate `content` without storing it. A script it
     /// refuses fails with [`RemoteErrorKind::Protocol`] carrying the server's
-    /// message, which names the offending lines.
+    /// message, which names the offending lines. A server that predates
+    /// `CHECKSCRIPT` (no `VERSION` capability) fails with
+    /// [`RemoteErrorKind::Unsupported`]: storing the script is then the only
+    /// way to have it validated.
     ///
     /// [`RemoteErrorKind::Protocol`]: crate::RemoteErrorKind::Protocol
+    /// [`RemoteErrorKind::Unsupported`]: crate::RemoteErrorKind::Unsupported
     fn check(&mut self, content: &str) -> Result<(), RemoteError>;
 
     /// Stores `content` as script `name`, replacing the script of that name.
@@ -67,6 +71,18 @@ pub trait SieveSession: Send {
     /// Makes script `name` the active one, or with `None` leaves none active.
     fn activate(&mut self, name: Option<&str>) -> Result<(), RemoteError>;
 
+    /// What the server announced about itself when the session signed in:
+    /// the Sieve extensions it supports, among others. Answered from the
+    /// session's memory, without a round trip.
+    fn capabilities(&self) -> &SieveCapabilities;
+
+    /// Does nothing, round trip included: proves that the session and the
+    /// server are alive. A server that predates the command (RFC 5804
+    /// without `VERSION`) fails with [`RemoteErrorKind::Unsupported`].
+    ///
+    /// [`RemoteErrorKind::Unsupported`]: crate::RemoteErrorKind::Unsupported
+    fn noop(&mut self) -> Result<(), RemoteError>;
+
     /// Ends the session from another thread: a call blocked on it, and every
     /// later one, fails with [`RemoteErrorKind::Unreachable`] at once.
     ///
@@ -76,4 +92,37 @@ pub trait SieveSession: Send {
     /// Says goodbye to the server and closes the connection. Never fails; the
     /// session is unusable afterwards.
     fn logout(&mut self);
+}
+
+/// What a ManageSieve server announces about itself (RFC 5804 section 1.7)
+/// beyond how to sign in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SieveCapabilities {
+    /// `IMPLEMENTATION`: the server's name and version.
+    pub implementation: Option<String>,
+    /// `SIEVE`: the Sieve extensions the server supports (`fileinto`,
+    /// `vacation`, `comparator-i;unicode-casemap`), as it names them.
+    pub extensions: Vec<String>,
+    /// `MAXREDIRECTS`: the most `redirect` actions one script run may take.
+    pub max_redirects: Option<u32>,
+    /// `NOTIFY`: the notification method URI schemes the `enotify`
+    /// extension takes.
+    pub notify: Vec<String>,
+    /// `OWNER`: the user the server signed in as.
+    pub owner: Option<String>,
+    /// `LANGUAGE`: the language of the server's messages (RFC 5646).
+    pub language: Option<String>,
+    /// `VERSION`: the ManageSieve version; servers that predate RFC 5804
+    /// announce none and lack `CHECKSCRIPT`, `RENAMESCRIPT` and `NOOP`.
+    pub version: Option<String>,
+}
+
+impl SieveCapabilities {
+    /// Whether the server supports Sieve extension `name`. Extension names
+    /// are matched without regard to letter case.
+    pub fn supports(&self, name: &str) -> bool {
+        self.extensions
+            .iter()
+            .any(|extension| extension.eq_ignore_ascii_case(name))
+    }
 }
