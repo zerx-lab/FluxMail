@@ -14,9 +14,10 @@
 //! - The RFC 8058 one-click unsubscribe gate.
 //!
 //! The crate implements the engine's [`MailAuth`] and [`ListVerifier`]
-//! traits. Its own HTTP and DNS access sit behind [`Dns`] and [`Https`] so
-//! tests answer from memory; the defaults are a DNS-over-HTTPS resolver and
-//! an HTTPS-only client.
+//! traits. Its own HTTP and DNS access sit behind [`Dns`], [`Https`] and
+//! [`RevocationSource`] so tests answer from memory; the defaults are a
+//! DNS-over-HTTPS resolver, an HTTPS-only client and a client for the plain
+//! HTTP that revocation data is often served over.
 //!
 //! The crate was written instead of using `mail-auth`: that crate brings
 //! an async runtime into the engine's blocking threads, resolves DNS
@@ -42,11 +43,11 @@ use fluxmail_engine::{
 };
 use fluxmail_proto::{
     ArcResult, AuthVerdict, DkimKeySource, DmarcAlignment, DmarcPsd, DmarcResult, MarkCertificate,
-    MessageAuthentication, SenderLogo,
+    MessageAuthentication, ReportedAuthentication, SenderLogo,
 };
 
 pub use bimi::BimiRoots;
-pub use net::{Dns, DohResolver, Https, HttpsClient};
+pub use net::{Dns, DohResolver, Https, HttpsClient, RevocationClient, RevocationSource};
 
 use bimi::{Evidence, Failure, Logo};
 use canon::Message;
@@ -69,18 +70,26 @@ pub struct Authenticator {
     clock: Arc<dyn Clock>,
     dns: Arc<dyn Dns>,
     https: Arc<dyn Https>,
+    revocation: Arc<dyn RevocationSource>,
     roots: BimiRoots,
     logos: Mutex<HashMap<LogoKey, Cached>>,
 }
 
 impl Authenticator {
     /// An authenticator that looks names up through `dns`, downloads
-    /// through `https` and trusts the official BIMI mark roots.
-    pub fn new(clock: Arc<dyn Clock>, dns: Arc<dyn Dns>, https: Arc<dyn Https>) -> Self {
+    /// through `https`, asks `revocation` whether a mark certificate was
+    /// revoked and trusts the official BIMI mark roots.
+    pub fn new(
+        clock: Arc<dyn Clock>,
+        dns: Arc<dyn Dns>,
+        https: Arc<dyn Https>,
+        revocation: Arc<dyn RevocationSource>,
+    ) -> Self {
         Self {
             clock,
             dns,
             https,
+            revocation,
             roots: BimiRoots::official(),
             logos: Mutex::new(HashMap::new()),
         }
@@ -105,7 +114,14 @@ impl Authenticator {
                 return hit.logo.clone().map_err(Failure::Refused);
             }
         }
-        let outcome = bimi::discover(&*self.dns, &*self.https, &self.roots, request, now);
+        let outcome = bimi::discover(
+            &*self.dns,
+            &*self.https,
+            &*self.revocation,
+            &self.roots,
+            request,
+            now,
+        );
         // A lookup that may succeed later is not remembered.
         let remembered = match &outcome {
             Ok(logo) => Some(Ok(logo.clone())),
@@ -138,6 +154,16 @@ impl Authenticator {
 }
 
 impl MailAuth for Authenticator {
+    fn reported_authentication(
+        &self,
+        raw: &[u8],
+        receiving: &[String],
+    ) -> Vec<ReportedAuthentication> {
+        Message::parse(raw)
+            .map(|message| results::trusted(&message, receiving))
+            .unwrap_or_default()
+    }
+
     fn authenticate(&self, raw: &[u8], receiving: &[String]) -> MessageAuthentication {
         let now = self.now();
         let Some(message) = Message::parse(raw) else {

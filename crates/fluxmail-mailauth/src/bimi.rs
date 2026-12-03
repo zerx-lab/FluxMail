@@ -16,7 +16,9 @@
 //! BIMI mark root with the brand-indicator extended key usage, name the
 //! author or organizational domain, and carry a logotype extension
 //! (RFC 3709) whose embedded image hashes the same as the downloaded one.
-//! Certificate Transparency proofs and revocation are not checked.
+//! Certificate Transparency proofs are not checked. The certificate is asked
+//! about at its OCSP responder and its revocation lists (a revoked one
+//! shows no logo at all); an answer that cannot be had counts for nothing.
 
 use std::io::Read;
 use std::net::IpAddr;
@@ -26,6 +28,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use der::Decode;
 use flate2::read::GzDecoder;
 use fluxmail_engine::{RemoteError, RemoteErrorKind};
+use fluxmail_net::Status;
 use fluxmail_proto::{AuthVerdict, DmarcPolicy, MarkCertificate, MessageAuthentication};
 use rustls_pki_types::{CertificateDer, SignatureVerificationAlgorithm, TrustAnchor, UnixTime};
 use sha1::Sha1;
@@ -39,7 +42,7 @@ use x509_cert::{
 
 use crate::canon::Message;
 use crate::dkim::{dns_name, get, same_or_subdomain, tags, trim_fws};
-use crate::net::{Dns, Https};
+use crate::net::{Dns, Https, RevocationSource};
 use crate::results::organizational_domain;
 
 /// The size cap of a logo (and of its compressed form).
@@ -134,6 +137,8 @@ pub(crate) enum Refused {
     LogoTooLarge,
     #[error("the logo is not an SVG Tiny PS document: {0}")]
     BadLogo(&'static str),
+    #[error("the mark certificate of the logo was revoked")]
+    MarkRevoked,
 }
 
 /// Why an evidence document does not vouch for the logo.
@@ -151,6 +156,8 @@ pub(crate) enum EvidenceRefused {
     NoLogotype,
     #[error("the certificate's logotype is not the logo of the record")]
     LogoMismatch,
+    #[error("the certificate was revoked by its issuer")]
+    Revoked,
 }
 
 /// What a lookup can end in short of a logo.
@@ -276,6 +283,7 @@ fn signed_selector(
 pub(crate) fn discover(
     dns: &dyn Dns,
     https: &dyn Https,
+    revocation: &dyn RevocationSource,
     roots: &BimiRoots,
     request: &Request,
     now: u64,
@@ -298,7 +306,7 @@ pub(crate) fn discover(
         None | Some("") => Evidence::Absent,
         Some(location) => match https_url(location) {
             None => Evidence::Refused(EvidenceRefused::BadLocation),
-            Some(location) => evidence(https, roots, location, request, &svg, now)?,
+            Some(location) => evidence(https, revocation, roots, location, request, &svg, now)?,
         },
     };
     Ok(Logo {
@@ -501,6 +509,7 @@ fn external_url(value: &str) -> bool {
 /// `svg`. A download that may succeed later is a [`Failure::Retry`].
 fn evidence(
     https: &dyn Https,
+    revocation: &dyn RevocationSource,
     roots: &BimiRoots,
     location: &str,
     request: &Request,
@@ -514,10 +523,74 @@ fn evidence(
         }
         Err(error) => return Err(Failure::Retry(error)),
     };
-    Ok(match vouches(&document, roots, request, svg, now) {
-        Ok(certificate) => Evidence::Valid(certificate),
-        Err(refused) => Evidence::Refused(refused),
-    })
+    match vouches(&document, revocation, roots, request, svg, now) {
+        Ok(certificate) => Ok(Evidence::Valid(certificate)),
+        // A logo whose certificate was withdrawn is not shown at all.
+        Err(EvidenceRefused::Revoked) => Err(Refused::MarkRevoked.into()),
+        Err(refused) => Ok(Evidence::Refused(refused)),
+    }
+}
+
+/// The most revocation URLs of each kind asked about one certificate.
+const REVOCATION_ASKS: usize = 3;
+/// The size cap of a revocation list or an OCSP response.
+const REVOCATION_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Whether the issuer revoked `leaf` (DER), going by the first OCSP answer
+/// or revocation list that can be used: OCSP first, as it is the shorter
+/// document. Only the certificate itself is asked about, and only after the
+/// chain verified, so a certificate nobody vouches for makes nobody fetch
+/// anything.
+///
+/// Not knowing is not revoked: a responder that is down, or an answer that
+/// is stale or about another certificate, leaves the certificate in use
+/// (the same rule a TLS connection follows), and is logged.
+fn revoked(
+    source: &dyn RevocationSource,
+    leaf: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+    roots: &[TrustAnchor<'static>],
+    now: u64,
+) -> bool {
+    let now = i64::try_from(now).unwrap_or(i64::MAX);
+    let leaf = leaf.as_ref();
+    let judge = |what: &str, url: &str, status: Status| match status {
+        Status::Good => Some(false),
+        Status::Revoked => Some(true),
+        Status::Unknown(why) => {
+            log::debug!("the {what} at {url} does not settle revocation: {why}");
+            None
+        }
+    };
+    match fluxmail_net::ocsp_request(leaf, intermediates, roots) {
+        Ok(request) => {
+            for url in fluxmail_net::ocsp_urls(leaf).iter().take(REVOCATION_ASKS) {
+                match source.ocsp(url, &request, REVOCATION_LIMIT) {
+                    Ok(response) => {
+                        let status =
+                            fluxmail_net::ocsp_status(&response, leaf, intermediates, roots, now);
+                        if let Some(answer) = judge("OCSP response", url, status) {
+                            return answer;
+                        }
+                    }
+                    Err(error) => log::debug!("the OCSP responder at {url} fails: {error}"),
+                }
+            }
+        }
+        Err(why) => log::debug!("no OCSP request can be made: {why}"),
+    }
+    for url in fluxmail_net::crl_urls(leaf).iter().take(REVOCATION_ASKS) {
+        match source.crl(url, REVOCATION_LIMIT) {
+            Ok(list) => {
+                let status = fluxmail_net::crl_status(&list, leaf, intermediates, roots, now);
+                if let Some(answer) = judge("revocation list", url, status) {
+                    return answer;
+                }
+            }
+            Err(error) => log::debug!("the revocation list at {url} cannot be fetched: {error}"),
+        }
+    }
+    false
 }
 
 /// The signature algorithms certificate chains may use (the `ring` backend
@@ -536,6 +609,7 @@ static CHAIN_ALGORITHMS: &[&dyn SignatureVerificationAlgorithm] = &[
 
 fn vouches(
     document: &[u8],
+    revocation: &dyn RevocationSource,
     roots: &BimiRoots,
     request: &Request,
     svg: &[u8],
@@ -589,6 +663,9 @@ fn vouches(
         .ok_or(EvidenceRefused::NoLogotype)?;
     if !logotype_embeds(logotype.extn_value.as_bytes(), svg) {
         return Err(EvidenceRefused::LogoMismatch);
+    }
+    if revoked(revocation, &leaf_der, &intermediates, &roots.anchors, now) {
+        return Err(EvidenceRefused::Revoked);
     }
     let validity = &certificate.tbs_certificate.validity;
     let seconds = |time: x509_cert::time::Time| {

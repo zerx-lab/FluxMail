@@ -79,11 +79,26 @@ pub trait Https: Send + Sync {
     fn get(&self, url: &str, limit: usize) -> Result<Vec<u8>, RemoteError>;
 }
 
-/// The one place this crate builds an HTTP client: HTTPS only, even across
-/// redirects, through `network`'s proxy, trusted authorities and pins.
-fn agent(network: &Network, timeout: Duration, redirects: u32) -> Agent {
+/// Downloads what says whether a certificate was revoked: certificate
+/// revocation lists and OCSP responses. Both live at `http://` URLs as
+/// often as at `https://` ones, so they cannot go through [`Https`]; what
+/// comes back is checked against the certificate's issuer, so the transport
+/// need not be trusted.
+pub trait RevocationSource: Send + Sync {
+    /// The revocation list at `url`, at most `limit` bytes.
+    fn crl(&self, url: &str, limit: usize) -> Result<Vec<u8>, RemoteError>;
+
+    /// The answer of the OCSP responder at `url` to the DER OCSP `request`,
+    /// at most `limit` bytes.
+    fn ocsp(&self, url: &str, request: &[u8], limit: usize) -> Result<Vec<u8>, RemoteError>;
+}
+
+/// The one place this crate builds an HTTP client, through `network`'s
+/// proxy, trusted authorities and pins. `https_only` refuses plain HTTP,
+/// even across redirects.
+fn agent(network: &Network, timeout: Duration, redirects: u32, https_only: bool) -> Agent {
     let config = Agent::config_builder()
-        .https_only(true)
+        .https_only(https_only)
         .timeout_global(Some(timeout))
         .max_redirects(redirects);
     fluxmail_net::http::agent(network, None, config)
@@ -98,7 +113,7 @@ impl DohResolver {
     /// A resolver whose connections run through `network`.
     pub fn new(network: &Network) -> Self {
         Self {
-            agent: agent(network, DNS_TIMEOUT, 0),
+            agent: agent(network, DNS_TIMEOUT, 0, true),
         }
     }
 }
@@ -195,7 +210,7 @@ impl HttpsClient {
     /// A client whose connections run through `network`.
     pub fn new(network: &Network) -> Self {
         Self {
-            agent: agent(network, DOWNLOAD_TIMEOUT, MAX_DOWNLOAD_REDIRECTS),
+            agent: agent(network, DOWNLOAD_TIMEOUT, MAX_DOWNLOAD_REDIRECTS, true),
         }
     }
 }
@@ -209,6 +224,48 @@ impl Https for HttpsClient {
             .limit(u64::try_from(limit).unwrap_or(u64::MAX))
             .read_to_vec()
             .map_err(download_error)
+    }
+}
+
+/// Downloads revocation data through `ureq`.
+pub struct RevocationClient {
+    agent: Agent,
+}
+
+impl RevocationClient {
+    /// A client whose connections run through `network`.
+    pub fn new(network: &Network) -> Self {
+        Self {
+            agent: agent(network, DOWNLOAD_TIMEOUT, MAX_DOWNLOAD_REDIRECTS, false),
+        }
+    }
+}
+
+fn read_limited(
+    mut response: ureq::http::Response<ureq::Body>,
+    limit: usize,
+) -> Result<Vec<u8>, RemoteError> {
+    response
+        .body_mut()
+        .with_config()
+        .limit(u64::try_from(limit).unwrap_or(u64::MAX))
+        .read_to_vec()
+        .map_err(download_error)
+}
+
+impl RevocationSource for RevocationClient {
+    fn crl(&self, url: &str, limit: usize) -> Result<Vec<u8>, RemoteError> {
+        read_limited(self.agent.get(url).call().map_err(download_error)?, limit)
+    }
+
+    fn ocsp(&self, url: &str, request: &[u8], limit: usize) -> Result<Vec<u8>, RemoteError> {
+        let response = self
+            .agent
+            .post(url)
+            .content_type("application/ocsp-request")
+            .send(request)
+            .map_err(download_error)?;
+        read_limited(response, limit)
     }
 }
 

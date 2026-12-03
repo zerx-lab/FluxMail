@@ -5,8 +5,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use fluxmail_engine::RemoteErrorKind;
 use fluxmail_proto::{DkimAlgorithm, DmarcPolicy, DmarcPsd, SpfIdentity, SpfVerdict};
 use rcgen::{
-    BasicConstraints, CertificateParams, CustomExtension, DistinguishedName, DnType,
-    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, date_time_ymd,
+    BasicConstraints, CertificateParams, CertificateRevocationListParams, CrlDistributionPoint,
+    CustomExtension, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyIdMethod,
+    KeyPair, KeyUsagePurpose, RevocationReason, RevokedCertParams, SerialNumber, date_time_ymd,
 };
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use sha2::{Digest, Sha256};
@@ -278,17 +279,87 @@ impl Https for Web {
     }
 }
 
+/// Revocation data answering from memory; it records what was asked, and
+/// what an OCSP request held.
+#[derive(Default)]
+struct Revoker {
+    lists: Mutex<HashMap<String, Vec<u8>>>,
+    answers: Mutex<HashMap<String, Vec<u8>>>,
+    asked: Mutex<Vec<String>>,
+    requests: Mutex<Vec<Vec<u8>>>,
+}
+
+impl Revoker {
+    fn list(&self, url: &str, der: &[u8]) {
+        self.lists
+            .lock()
+            .unwrap()
+            .insert(url.to_owned(), der.to_vec());
+    }
+
+    fn answer(&self, url: &str, der: &[u8]) {
+        self.answers
+            .lock()
+            .unwrap()
+            .insert(url.to_owned(), der.to_vec());
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+/// What a responder that is down gives.
+fn down() -> RemoteError {
+    RemoteError::new(RemoteErrorKind::Unreachable, "the responder is down")
+}
+
+impl RevocationSource for Revoker {
+    fn crl(&self, url: &str, _limit: usize) -> Result<Vec<u8>, RemoteError> {
+        self.asked.lock().unwrap().push(format!("crl {url}"));
+        self.lists
+            .lock()
+            .unwrap()
+            .get(url)
+            .cloned()
+            .ok_or_else(down)
+    }
+
+    fn ocsp(&self, url: &str, request: &[u8], _limit: usize) -> Result<Vec<u8>, RemoteError> {
+        self.asked.lock().unwrap().push(format!("ocsp {url}"));
+        self.requests.lock().unwrap().push(request.to_vec());
+        self.answers
+            .lock()
+            .unwrap()
+            .get(url)
+            .cloned()
+            .ok_or_else(down)
+    }
+}
+
 struct World {
     zone: Arc<Zone>,
     web: Arc<Web>,
+    revocation: Arc<Revoker>,
     auth: Authenticator,
 }
 
 fn world() -> World {
     let zone = Arc::new(Zone::default());
     let web = Arc::new(Web::default());
-    let auth = Authenticator::new(Arc::new(At(NOW)), zone.clone(), web.clone());
-    World { zone, web, auth }
+    let revocation = Arc::new(Revoker::default());
+    let auth = Authenticator::new(
+        Arc::new(At(NOW)),
+        zone.clone(),
+        web.clone(),
+        revocation.clone(),
+    );
+    World {
+        zone,
+        web,
+        revocation,
+        auth,
+    }
 }
 
 /// The hosts of the account's receiving infrastructure.
@@ -1489,6 +1560,7 @@ fn discovered(w: &World, raw: &[u8], roots: &BimiRoots) -> Result<bimi::Logo, bi
     bimi::discover(
         &*w.zone,
         &*w.web,
+        &*w.revocation,
         roots,
         &request,
         u64::try_from(NOW).unwrap(),
@@ -1923,6 +1995,22 @@ struct Mark {
     usage: bool,
     logotype: bool,
     expired: bool,
+    /// Where the certificate says its issuer's revocation list is.
+    list_url: Option<&'static str>,
+    /// Where the certificate says its OCSP responder is.
+    ocsp_url: Option<&'static str>,
+    /// Whether the issuer's list revokes the certificate.
+    revoked: bool,
+}
+
+/// The serial number of every test mark certificate.
+const MARK_SERIAL: u64 = 4242;
+
+/// DER of an `AuthorityInfoAccessSyntax` with one OCSP responder at `url`.
+fn access_description(url: &str) -> Vec<u8> {
+    let method = der(0x06, &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01]);
+    let location = der(0x86, url.as_bytes());
+    der(0x30, &der(0x30, &[method, location].concat()))
 }
 
 impl Mark {
@@ -1934,11 +2022,21 @@ impl Mark {
             usage: true,
             logotype: true,
             expired: false,
+            list_url: None,
+            ocsp_url: None,
+            revoked: false,
         }
     }
 
     /// The root that signs the certificate and the PEM of the certificate.
     fn issue(&self) -> (Vec<u8>, String) {
+        let (root, pem, _) = self.issue_with_list();
+        (root, pem)
+    }
+
+    /// [`Mark::issue`] and the DER of the root's revocation list, which
+    /// names the certificate when `revoked`.
+    fn issue_with_list(&self) -> (Vec<u8>, String, Vec<u8>) {
         let root_key = KeyPair::generate().unwrap();
         let mut root = CertificateParams::new(Vec::<String>::new()).unwrap();
         root.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -1962,6 +2060,7 @@ impl Mark {
         let mut name = DistinguishedName::new();
         name.push(DnType::OrganizationName, "Example Brand Inc.");
         leaf.distinguished_name = name;
+        leaf.serial_number = Some(SerialNumber::from(MARK_SERIAL));
         leaf.not_before = date_time_ymd(2026, 1, 1);
         leaf.not_after = if self.expired {
             date_time_ymd(2026, 6, 1)
@@ -1975,25 +2074,59 @@ impl Mark {
         } else {
             leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         }
+        let mut extensions = Vec::new();
         if self.logotype {
-            leaf.custom_extensions = vec![CustomExtension::from_oid_content(
+            extensions.push(CustomExtension::from_oid_content(
                 &[1, 3, 6, 1, 5, 5, 7, 1, 12],
                 logotype(&self.embedded, &self.hashed),
-            )];
+            ));
+        }
+        if let Some(url) = self.ocsp_url {
+            extensions.push(CustomExtension::from_oid_content(
+                &[1, 3, 6, 1, 5, 5, 7, 1, 1],
+                access_description(url),
+            ));
+        }
+        leaf.custom_extensions = extensions;
+        if let Some(url) = self.list_url {
+            leaf.crl_distribution_points = vec![CrlDistributionPoint {
+                uris: vec![url.to_owned()],
+            }];
         }
         let cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
+        let list = CertificateRevocationListParams {
+            this_update: date_time_ymd(2026, 1, 1),
+            next_update: date_time_ymd(2040, 1, 1),
+            crl_number: SerialNumber::from(1u64),
+            issuing_distribution_point: None,
+            revoked_certs: if self.revoked {
+                vec![RevokedCertParams {
+                    serial_number: SerialNumber::from(MARK_SERIAL),
+                    revocation_time: date_time_ymd(2026, 3, 1),
+                    reason_code: Some(RevocationReason::KeyCompromise),
+                    invalidity_date: None,
+                }]
+            } else {
+                Vec::new()
+            },
+            key_identifier_method: KeyIdMethod::Sha256,
+        }
+        .signed_by(&issuer)
+        .unwrap();
         (
             root_cert.der().to_vec(),
             format!(
                 "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
                 STANDARD.encode(cert.der())
             ),
+            list.der().to_vec(),
         )
     }
 }
 
 /// A world whose record points at the evidence `mark` issues, and the
-/// roots that trust it.
+/// roots that trust it. The issuer's revocation list is served at the
+/// mark's `list_url`, if it has one.
 fn evidence_world(mark: &Mark) -> (World, BimiRoots) {
     let w = world();
     w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
@@ -2002,8 +2135,11 @@ fn evidence_world(mark: &Mark) -> (World, BimiRoots) {
         &format!("v=BIMI1; l={LOGO_URL}; a={EVIDENCE_URL};"),
     );
     w.web.put(LOGO_URL, SVG.as_bytes());
-    let (root, pem) = mark.issue();
+    let (root, pem, list) = mark.issue_with_list();
     w.web.put(EVIDENCE_URL, pem.as_bytes());
+    if let Some(url) = mark.list_url {
+        w.revocation.list(url, &list);
+    }
     (w, BimiRoots::from_der(&[root]).unwrap())
 }
 
@@ -2016,8 +2152,13 @@ fn evidence_of(mark: &Mark) -> bimi::Evidence {
 fn a_mark_certificate_that_vouches_for_the_logo_verifies_it() {
     let (w, roots) = evidence_world(&Mark::valid());
     let w = World {
-        auth: Authenticator::new(Arc::new(At(NOW)), w.zone.clone(), w.web.clone())
-            .with_bimi_roots(roots),
+        auth: Authenticator::new(
+            Arc::new(At(NOW)),
+            w.zone.clone(),
+            w.web.clone(),
+            w.revocation.clone(),
+        )
+        .with_bimi_roots(roots),
         ..w
     };
     let found = logo(&w, &passing_mail("")).unwrap().unwrap();
@@ -2178,4 +2319,102 @@ fn an_evidence_location_that_is_not_https_is_refused_without_a_download() {
         bimi::Evidence::Refused(EvidenceRefused::BadLocation)
     );
     assert_eq!(w.web.requests(), 1);
+}
+
+const LIST_URL: &str = "http://crl.example.test/mark.crl";
+const OCSP_URL: &str = "http://ocsp.example.test/";
+
+/// What a message of the BIMI world shows of `mark`: the logo, or none.
+fn shown(mark: &Mark) -> (World, Option<SenderLogo>) {
+    let (w, roots) = evidence_world(mark);
+    let w = World {
+        auth: Authenticator::new(
+            Arc::new(At(NOW)),
+            w.zone.clone(),
+            w.web.clone(),
+            w.revocation.clone(),
+        )
+        .with_bimi_roots(roots),
+        ..w
+    };
+    let found = logo(&w, &passing_mail("")).unwrap();
+    (w, found)
+}
+
+#[test]
+fn a_mark_certificate_its_issuer_revoked_shows_no_logo() {
+    let mark = Mark {
+        list_url: Some(LIST_URL),
+        revoked: true,
+        ..Mark::valid()
+    };
+    let (w, found) = shown(&mark);
+    assert_eq!(found, None);
+    assert_eq!(w.revocation.asked(), [format!("crl {LIST_URL}")]);
+    let (w, roots) = evidence_world(&mark);
+    assert!(matches!(
+        discovered(&w, &passing_mail(""), &roots),
+        Err(bimi::Failure::Refused(Refused::MarkRevoked))
+    ));
+}
+
+#[test]
+fn a_mark_certificate_the_list_does_not_name_stays_verified() {
+    let mark = Mark {
+        list_url: Some(LIST_URL),
+        ..Mark::valid()
+    };
+    let (w, found) = shown(&mark);
+    assert!(found.unwrap().verified);
+    assert_eq!(w.revocation.asked(), [format!("crl {LIST_URL}")]);
+}
+
+#[test]
+fn revocation_data_that_cannot_be_had_or_used_revokes_nothing() {
+    let mark = Mark {
+        list_url: Some(LIST_URL),
+        revoked: true,
+        ..Mark::valid()
+    };
+    // The list server is down.
+    let (w, roots) = evidence_world(&mark);
+    w.revocation.lists.lock().unwrap().clear();
+    let found = discovered(&w, &passing_mail(""), &roots).unwrap();
+    assert!(matches!(found.evidence, bimi::Evidence::Valid(_)));
+    // A list another authority signed names the certificate too, but it
+    // is nobody's word about this one.
+    let (_, _, forged) = mark.issue_with_list();
+    w.revocation.list(LIST_URL, &forged);
+    let found = discovered(&w, &passing_mail(""), &roots).unwrap();
+    assert!(matches!(found.evidence, bimi::Evidence::Valid(_)));
+}
+
+#[test]
+fn ocsp_is_asked_first_and_an_answer_that_cannot_be_used_falls_back_to_the_list() {
+    let mark = Mark {
+        list_url: Some(LIST_URL),
+        ocsp_url: Some(OCSP_URL),
+        revoked: true,
+        ..Mark::valid()
+    };
+    let (w, roots) = evidence_world(&mark);
+    w.revocation.answer(OCSP_URL, b"not an OCSP response");
+    assert!(matches!(
+        discovered(&w, &passing_mail(""), &roots),
+        Err(bimi::Failure::Refused(Refused::MarkRevoked))
+    ));
+    assert_eq!(
+        w.revocation.asked(),
+        [format!("ocsp {OCSP_URL}"), format!("crl {LIST_URL}")]
+    );
+    // What was sent is a request that carries this certificate's serial
+    // number (4242, an INTEGER of two bytes).
+    let requests = w.revocation.requests.lock().unwrap().clone();
+    let request = requests.first().unwrap();
+    assert_eq!(request.first(), Some(&0x30));
+    assert!(
+        request
+            .windows(4)
+            .any(|window| window == [0x02, 0x02, 0x10, 0x92])
+    );
 }
