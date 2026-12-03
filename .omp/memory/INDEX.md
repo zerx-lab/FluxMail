@@ -12,10 +12,18 @@
 - [engine-workers-start-early](entries/engine-workers-start-early.md) · gotcha · Engine::new 返回前已为配置好的账户启动同步线程。当前 store 先订阅再读 Accounts；邮件消费者也须在订阅后读取 SyncStates 和 Mailboxes 快照
 - [seaorm-sync-storage](entries/seaorm-sync-storage.md) · decision · 存储选 sea-orm-sync 而非 async sea-orm(Storage 同步、跑在引擎线程);坑:连接 !Send、读不了 u64、STRICT 表 u16/bool 需显式 column_type、schema sync 不发现类型漂移
 - [engine-test-barriers](entries/engine-test-barriers.md) · gotcha · PushFlags 通常不发 Idle；发件箱到期会触发完整同步。发件测试等目标条目的结果事件，IMAP 正文请求用暂停点作屏障
-- [fts-trigram-search](entries/fts-trigram-search.md) · gotcha · message_search 是 FTS5 trigram 虚拟表:<3 字符查询返回空,存储层改走转义 % _ \ 的 LIKE;SeaORM schema sync 不认识虚拟表,只能手写迁移并在实体一致性测试中排除
+- [fts-trigram-search](entries/fts-trigram-search.md) · gotcha · message_search 是 FTS5 trigram 虚拟表:<3 字符查询走转义 % _ \ 的 LIKE;加列只能重建表(重建删除触发器);文本条件须用 {subject sender recipients body} 列过滤;SeaORM 不认识虚拟表,只能手写迁移
 - [oauth-provider-quirks](entries/oauth-provider-quirks.md) · fact · OAuth 服务商怪癖:Entra 拒绝 [::1] 回调(重定向主机保持 localhost);设备码只给 Microsoft(Google 禁 Gmail 范围);Fastmail 令牌端点是 /oauth/refresh;Yandex 回调须精确匹配含端口,只能吊销设备令牌
 - [doh-resolver-limits](entries/doh-resolver-limits.md) · fact · DoH JSON 接口差异:doh.pub 不支持 SRV 查询(400),不能作默认解析器;Google/AliDNS 用 /resolve,Cloudflare 用 /dns-query;发现阶段顺序中 Microsoft v2 必须最后(会发送完整地址)
-- [ovnfs-apply-gaps](entries/ovnfs-apply-gaps.md) · gotcha · ovnfs apply 合并子代理 checkout 时可能漏掉重新生成的测试夹具(crypto smime 的 .key/.pem/.p12),解决冲突后不要再跑 apply(会把主区已改动重新标成冲突);合并后对 checkout 改过的目录 diff -rq 核对
+- [ovnfs-apply-gaps](entries/ovnfs-apply-gaps.md) · gotcha · ovnfs apply / 任务自动合并可能漏掉子代理新增或重新生成的非 .rs 文件(smime .key/.pem/.p12、oauth testdata/*.pem),解决冲突后不要再跑 apply;合并后对 checkout 改过的目录 diff -rq 核对
 - [server-api-quirks](entries/server-api-quirks.md) · fact · Graph messageRule PATCH 整体替换 conditions/actions,无旗标动作，定时自动回复须起止俱全;Gmail 过滤器无 update、转发需已验证地址;JMAP 状态随计数变化、延迟发送靠 HOLDFOR 而非 holdUntil;SMTP FUTURERELEASE 不可撤回
 - [carddav-single-host](entries/carddav-single-host.md) · decision · fluxmail-carddav 只把凭据发往账户配置 URL 的主机,重定向或 href 指向其他主机即报 Protocol 错误;iCloud 这类跨主机服务商因此不可用,放宽前先设计按主机授权
 - [cargo-shared-target-lock](entries/cargo-shared-target-lock.md) · gotcha · 本机 huacnlee cargo 忽略 CARGO_TARGET_DIR/build-dir,所有检出共用 ~/.cargo/targets 并按单元 flock;多个子代理同时冷编译(如 rustup 更新后)会互锁挂死,需杀掉卡住的 cargo 后串行构建
+- [mail-parser-charset-gaps](entries/mail-parser-charset-gaps.md) · gotcha · mail-parser(full_encoding)把 ISO-2022-KR 与 HZ-GB-2312 整段替换为占位符,引擎在 parse/charsets.rs 自行解码;新增字符集问题先查这里
+- [pgp-crate-quirks](entries/pgp-crate-quirks.md) · gotcha · pgp 0.21.1:锁定私钥签名只报 invalid input(先查 is_encrypted 返回 PassphraseRequired);v6 有效期在直接密钥签名里;secret::export 忽略 public 参数，吊销/续期后用 Crypto::update_secret 同步
+- [carddav-ntlm-connection](entries/carddav-ntlm-connection.md) · decision · CardDAV 的 HTTP NTLM 每个请求在同一连接上走完三步握手,依赖 agent 每主机只留一条空闲连接加交换锁;服务器在 NTLM 质询里回 Connection: close 即报 Protocol 错误
+- [wks-protocol-facts](entries/wks-protocol-facts.md) · fact · WKS 确认请求外层 multipart/signed,内层 application/vnd.gnupg.wks 部分是 ASCII 装甲的加密消息;keyserver 找到的提供方密钥签名状态为 Unverified,引擎接受 Valid/Unverified 但要求签名指纹等于该密钥
+- [arrival-hooks-per-round](entries/arrival-hooks-per-round.md) · decision · 新邮件到达类钩子(如回复提醒取消)挂在 worker 每轮同步末按轮扫描,不挂某个驱动的 store_items;定时任务(snooze、回复提醒到期、保留策略)共用 snooze::round 计时线程
+- [jscontact-vcard-bridge](entries/jscontact-vcard-bridge.md) · gotcha · JMAP 联系人经 vCard 桥接:VCard::new 只有全名时会猜 N 拆分,回写 JSContact 须区分猜测与真实编辑;ContactCard state 整账户共享,增量要按 addressBookIds 自行过滤
+- [people-api-quirks](entries/people-api-quirks.md) · fact · Google People API:syncToken 约 7 天过期回 400 EXPIRED_SYNC_TOKEN(或 410)须全量重拉且绑定首次 personFields;updateContact etag 冲突是 400 FAILED_PRECONDITION 非 412;contactGroups.list 不带成员需 batchGet+maxMembers;缺 contacts 作用域回 403 ACCESS_TOKEN_SCOPE_INSUFFICIENT
+- [graph-contacts-facts](entries/graph-contacts-facts.md) · fact · Graph 联系人:v1.0 GET contactFolders 不列默认文件夹(用 contactFolders/contacts 或 /me/contacts 的 parentFolderId);delta 只有按文件夹;无 UID 查找(丢应答重试会建出重复卡)、无分组、无删除照片接口

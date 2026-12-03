@@ -10,9 +10,12 @@ verified: 2026-12-03
 - Graph `messageRule` 的 PATCH 把 `conditions`/`exceptions`/`actions` 当整体替换，改一条动作也要发完整对象。
 - Graph 没有"加旗标"规则动作(`markImportance` 不是旗标);`headerContains` 匹配整个头部块，不能限定头名。两者 FluxMail 以 Unsupported 拒绝。
 - Graph 自动回复只接受未来时间段，`scheduled` 必须同时给起止。引擎侧若只给一端需自行补"现在"。
+- Graph、Gmail、JMAP 的自动回复都表达不了回复间隔(`days`/`seconds`)、发件身份和 `fcc`:写入时任一有值即 Unsupported,读回为 `None`;需要这些时规则宿主回退本机或 Sieve。
 - Gmail `users.settings.filters` 没有 update:改规则 = 先建新再删旧(失败时旧规则还在)，规则 id 因此变化。转发动作要求地址已在 Gmail 验证，否则服务器报错。
 - JMAP `Mailbox/changes` 的状态串在邮件计数变化时也会前进，缓存的文件夹计数要随 `updated` 重新读取。
 - JMAP `EmailSubmission` 没有 `holdUntil` 属性：延迟发送是 `envelope.mailFrom.parameters` 里的 SMTP `HOLDFOR`,上限看能力里的 `maxDelayedSend`(RFC 8621 §1.3.2、§7);取消用 `undoStatus: canceled`。
+- JMAP 共享(RFC 9670):principals 能力的 accountId 取 `primaryAccounts["urn:ietf:params:jmap:principals"]`,缺则回退主邮件账户;带 `role` 建邮箱而该 role 已被占用时服务器回 `invalidProperties: ["role"]`,引擎映射为 Unsupported。
+- Graph 延迟发送的邮件在到点前留在 Outbox 文件夹,按 `internetMessageId` 找到并删除即取消发送;`/me?$select=` 的逗号客户端不做百分号编码。
 - SMTP `FUTURERELEASE`(RFC 4865)交给服务器后无法撤回：只在声明的最大间隔与最晚日期内使用，并标记条目不可取消。
 
 ## 如何应用

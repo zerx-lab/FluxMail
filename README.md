@@ -63,6 +63,14 @@ in the Google Cloud project that owns the OAuth client. Sign in with the mailbox
 address. The client requests the [full mail scope](https://developers.google.com/workspace/gmail/api/auth/scopes)
 for permanent deletion. Gmail synchronizes with the mailbox history during the account's sync rounds.
 
+Contacts sync with the account's own server when it keeps them and no CardDAV server is configured:
+JMAP Contacts (RFC 9610), Google People for Gmail, and Outlook contacts for Microsoft Graph. Gmail
+needs the [People API](https://console.cloud.google.com/apis/library/people.googleapis.com) enabled
+in the same Google Cloud project, and the sign-in requests the contacts scope; a Microsoft
+registration needs the delegated `Contacts.ReadWrite` permission (and `Contacts.ReadWrite.Shared`
+for shared mailboxes). An account signed in before FluxMail asked for contacts keeps its mail
+working; only its contacts fail until the person signs in again. Graph has no contact groups.
+
 Discovery can send a domain to a DNS-over-HTTPS resolver and the full email address to Microsoft
 Autodiscover. Microsoft discovery runs after the domain-based lookups.
 One-click unsubscribe verifies the original message's DKIM signature over both unsubscribe headers.
@@ -104,6 +112,13 @@ Each account has a local junk filter, off until `SetJunkFilter` switches it on. 
 teaches it, so it is useful at once. Once it has learned at least 20 messages of each kind, new
 unread inbox mail it scores as junk goes to the junk folder the way `MarkJunk` moves it. Mail the
 server already marked `$Junk` or `$NotJunk` is left alone.
+
+A folder or a whole account exports to mbox or Maildir, written in chunks, so a large mailbox does
+not have to fit in memory; Maildir folders and trees import back with their flags. `ExportBackup`
+writes the settings, rules, local contacts, saved searches and public keys as one file, without
+passwords or tokens (private keys only when a passphrase protects them). `RestoreBackup` only adds:
+an account already here keeps its server settings and credentials, and a restored account asks for
+its credentials again.
 
 ## Title bar, theme, languages and window glass
 
