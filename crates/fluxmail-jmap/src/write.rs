@@ -12,7 +12,7 @@ use crate::api::{
     unsupported,
 };
 use crate::client::{JmapSession, SubmitContext};
-use crate::email::{DRAFT, IdentityDoc, MailboxDoc, keyword_object};
+use crate::email::{DRAFT, IdentityDoc, MailboxDoc, format_utc, keyword_object};
 use crate::session::expand;
 
 /// The creation id of the one message or submission a request creates.
@@ -242,12 +242,14 @@ impl JmapSession {
             .map_err(|error| protocol(format!("malformed upload response: {error}")))
     }
 
-    /// Stores `raw` in `folder`; returns the email's id.
+    /// Stores `raw` in `folder`, received at `received` (Unix seconds) when
+    /// given, else now; returns the email's id.
     pub(crate) fn append(
         &mut self,
         folder: &str,
         raw: &[u8],
         flags: MessageFlags,
+        received: Option<i64>,
     ) -> Result<String, RemoteError> {
         let blob = self.upload(raw)?;
         let account = self.account();
@@ -255,11 +257,12 @@ impl JmapSession {
         let import = batch.call(
             "Email/import",
             &account,
-            json!({ "emails": { MESSAGE: {
-                "blobId": blob,
-                "mailboxIds": single(folder, true),
-                "keywords": Value::Object(keyword_object(flags, &[])),
-            } } }),
+            json!({ "emails": { MESSAGE: import_entry(
+                &blob,
+                folder,
+                Value::Object(keyword_object(flags, &[])),
+                received,
+            ) } }),
         );
         let reply = self.run(&batch)?;
         let set: SetResult = reply.require(&import)?;
@@ -271,6 +274,52 @@ impl JmapSession {
             }
             (None, Some(error)) => Err(error.describe("cannot store the message")),
             (None, None) => Err(protocol("the server did not store the message")),
+        }
+    }
+
+    /// Stores `raw` in `folder` as the replacement of the email `replaces`,
+    /// then removes that email. JMAP can run the removal only
+    /// unconditionally, so it follows a replacement the server has stored: a
+    /// failure on the way leaves both messages, never none. The boolean is
+    /// true when the old email is gone.
+    pub(crate) fn append_replacing(
+        &mut self,
+        folder: &str,
+        raw: &[u8],
+        flags: MessageFlags,
+        received: Option<i64>,
+        replaces: &str,
+    ) -> Result<(String, bool), RemoteError> {
+        let id = self.append(folder, raw, flags, received)?;
+        // The server answered that the very message is stored already: it is
+        // the replacement, and must stay.
+        let removed = id == replaces || self.remove_replaced(replaces);
+        Ok((id, removed))
+    }
+
+    /// Sends `raw` like [`submit`](Self::submit), then removes the draft
+    /// `replaces` it was written in. Whether the draft is gone.
+    pub(crate) fn submit_replacing(
+        &mut self,
+        raw: &[u8],
+        envelope: &Envelope,
+        sent_folder: Option<&str>,
+        replaces: &str,
+    ) -> Result<bool, RemoteError> {
+        self.submit(raw, envelope, sent_folder)?;
+        Ok(self.remove_replaced(replaces))
+    }
+
+    /// Destroys the email a stored replacement stands in for. A failure
+    /// leaves it to the engine, which removes it again and reports what
+    /// stops it: the message the replacement holds is stored or sent.
+    fn remove_replaced(&mut self, replaces: &str) -> bool {
+        match self.destroy(&[replaces.to_owned()]) {
+            Ok(()) => true,
+            Err(error) => {
+                log::warn!("JMAP: cannot remove the replaced message {replaces}: {error}");
+                false
+            }
         }
     }
 
@@ -412,6 +461,20 @@ impl JmapSession {
                 "the server does not offer delivery status notifications (no DSN extension)",
             ));
         }
+        if envelope.hold_until.is_some() {
+            if hold.is_some() {
+                return Err(protocol(
+                    "a message is held for a delay or until a time, not both",
+                ));
+            }
+            // Never sent at once: a server that holds no message until a time
+            // refuses it.
+            if self.session.future_release.is_none() {
+                return Err(unsupported(
+                    "the server does not hold messages for later release (no FUTURERELEASE extension)",
+                ));
+            }
+        }
         let (identity, drafts) = self.sender(&envelope.from, envelope.identity.as_deref())?;
         let Some(staging) = drafts.as_deref().or(sent_folder) else {
             return Err(protocol(
@@ -428,11 +491,12 @@ impl JmapSession {
         let import = batch.call(
             "Email/import",
             &account,
-            json!({ "emails": { MESSAGE: {
-                "blobId": blob,
-                "mailboxIds": single(staging, true),
-                "keywords": { DRAFT: true, "$seen": true },
-            } } }),
+            json!({ "emails": { MESSAGE: import_entry(
+                &blob,
+                staging,
+                json!({ DRAFT: true, "$seen": true }),
+                None,
+            ) } }),
         );
         let mut args = json!({ "create": { SUBMISSION: {
             "identityId": identity,
@@ -589,6 +653,9 @@ fn envelope_json(envelope: &Envelope, hold: Option<u32>) -> Value {
     if let Some(seconds) = hold {
         parameters.insert("HOLDFOR".into(), json!(seconds.to_string()));
     }
+    if let Some(at) = envelope.hold_until {
+        parameters.insert("HOLDUNTIL".into(), json!(format_utc(at)));
+    }
     let mut notify = None;
     if let Some(dsn) = &envelope.dsn {
         // DSN parameters share MAIL FROM with HOLDFOR.
@@ -652,6 +719,20 @@ fn after_sending(staging: &str, sent_folder: Option<&str>) -> (&'static str, Val
             Value::Array(vec![Value::String(format!("#{SUBMISSION}"))]),
         ),
     }
+}
+
+/// The `Email/import` entry that stores `blob` in `mailbox`, received at
+/// `received` (Unix seconds) when given.
+fn import_entry(blob: &str, mailbox: &str, keywords: Value, received: Option<i64>) -> Value {
+    let mut entry = json!({
+        "blobId": blob,
+        "mailboxIds": single(mailbox, true),
+        "keywords": keywords,
+    });
+    if let (Some(at), Some(map)) = (received, entry.as_object_mut()) {
+        map.insert("receivedAt".to_owned(), json!(format_utc(at)));
+    }
+    entry
 }
 
 /// The identity to send as `from`: one with exactly that address, else one

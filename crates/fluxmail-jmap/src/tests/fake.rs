@@ -16,7 +16,7 @@ use tungstenite::protocol::Role;
 use tungstenite::{Bytes, Error, Message, WebSocket};
 
 use super::server::{Handler, Request, Response, serve};
-use crate::email::format_utc;
+use crate::email::{format_utc, parse_date};
 
 pub(super) const ACCOUNT: &str = "A1";
 pub(super) const USER: &str = "ada@example.com";
@@ -266,6 +266,7 @@ pub(super) struct Identity {
     pub(super) reply_to: Option<String>,
     pub(super) text_signature: String,
     pub(super) html_signature: String,
+    pub(super) bcc: Option<String>,
 }
 
 impl Identity {
@@ -273,7 +274,7 @@ impl Identity {
         json!({
             "id": id, "name": self.name, "email": self.email,
             "replyTo": self.reply_to.as_ref().map(|address| json!([{ "name": null, "email": address }])),
-            "bcc": null,
+            "bcc": self.bcc.as_ref().map(|address| json!([{ "name": null, "email": address }])),
             "textSignature": self.text_signature, "htmlSignature": self.html_signature,
             "mayDelete": false,
         })
@@ -438,6 +439,11 @@ pub(super) struct Config {
     pub(super) sieve_extensions: Vec<&'static str>,
     /// The largest script the server stores.
     pub(super) max_script_size: Option<u64>,
+    /// The submission capability lists FUTURERELEASE: the longest interval
+    /// in seconds and the latest release time, in Unix seconds.
+    pub(super) future_release: Option<(u32, i64)>,
+    /// `Identity/set` refuses with this error type.
+    pub(super) refuse_identity_set: Option<&'static str>,
 }
 
 /// One request the server saw.
@@ -486,6 +492,9 @@ pub(super) struct Model {
     pub(super) scripts: BTreeMap<String, Script>,
     pub(super) quotas: Vec<Value>,
     pub(super) sent: Vec<Sent>,
+    /// Messages the server holds until a time (`HOLDUNTIL`), with that time
+    /// as the submission wrote it.
+    pub(super) held: Vec<(Sent, String)>,
     pub(super) receipts: Vec<SentReceipt>,
     pub(super) sockets: Vec<Socket>,
     pub(super) log: Vec<Logged>,
@@ -518,6 +527,8 @@ impl Model {
                 query_changes: true,
                 submission: true,
                 max_delayed_send: 0,
+                future_release: None,
+                refuse_identity_set: None,
                 omit_created_undo_status: false,
                 primary_account: ACCOUNT,
                 quota: true,
@@ -577,6 +588,7 @@ impl Model {
             mailboxes_log: History::default(),
             identities_log: History::default(),
             snapshots: vec![BTreeMap::new()],
+            held: Vec::new(),
             pushes: Vec::new(),
             epoch: 0,
             streams: 0,
@@ -876,6 +888,7 @@ impl Model {
             "VacationResponse/set" => one(self.vacation_set(args)),
             "SieveScript/get" => one(self.script_get(args)),
             "SieveScript/set" => one(self.script_set(args, created)),
+            "Identity/set" => one(self.identity_set(args)?),
             "SearchSnippet/get" => one(self.snippet_get(args)?),
             "MDN/send" => self.mdn_send(args),
             "EmailSubmission/get" => one(self.submission_get(args)),
@@ -1126,6 +1139,58 @@ impl Model {
 
     fn email_changes(&self, args: &Value) -> Result<Value, Fault> {
         self.mail.changes(args, 'e')
+    }
+
+    /// `Identity/set` (RFC 8621 §6.3): the name, reply-to address, bcc and
+    /// signatures change; identities are neither created nor destroyed.
+    fn identity_set(&mut self, args: &Value) -> Result<Value, Fault> {
+        let old = self.identity_state();
+        let (mut updated, mut not_updated) = (Map::new(), Map::new());
+        let address = |value: &Value| {
+            value
+                .as_array()
+                .and_then(|list| list.first())
+                .and_then(|address| address["email"].as_str())
+                .map(str::to_owned)
+        };
+        for (id, patch) in args["update"].as_object().cloned().unwrap_or_default() {
+            let Some(current) = self.identities.get(&id).cloned() else {
+                not_updated.insert(id, json!({"type": "notFound"}));
+                continue;
+            };
+            if let Some(kind) = self.config.refuse_identity_set {
+                not_updated.insert(id, json!({"type": kind}));
+                continue;
+            }
+            let mut next = current.clone();
+            let mut unknown = None;
+            for (key, value) in patch.as_object().into_iter().flatten() {
+                let text = value.as_str().unwrap_or_default().to_owned();
+                match key.as_str() {
+                    "name" => next.name = text,
+                    "textSignature" => next.text_signature = text,
+                    "htmlSignature" => next.html_signature = text,
+                    "replyTo" => next.reply_to = address(value),
+                    "bcc" => next.bcc = address(value),
+                    other => unknown = Some(other.to_owned()),
+                }
+            }
+            if let Some(property) = unknown {
+                not_updated.insert(
+                    id,
+                    json!({"type": "invalidProperties", "properties": [property]}),
+                );
+                continue;
+            }
+            self.identities.insert(id.clone(), next);
+            self.identities_log.record(&id, Kind::Updated);
+            updated.insert(id, Value::Null);
+        }
+        Ok(json!({
+            "accountId": ACCOUNT, "oldState": old, "newState": self.identity_state(),
+            "created": null, "updated": updated, "destroyed": null,
+            "notCreated": null, "notUpdated": not_updated, "notDestroyed": null,
+        }))
     }
 
     fn identity_get(&self, args: &Value) -> Value {
@@ -1383,7 +1448,10 @@ impl Model {
                 to: parsed.to,
                 cc: Vec::new(),
                 bcc: Vec::new(),
-                received: self.clock,
+                received: spec["receivedAt"]
+                    .as_str()
+                    .and_then(parse_date)
+                    .unwrap_or(self.clock),
                 sent: None,
                 size: u64::try_from(raw.len()).unwrap_or(0),
                 attachment: false,
@@ -1444,6 +1512,20 @@ impl Model {
                 .and_then(Value::as_str)
                 .and_then(|value| value.parse::<u32>().ok())
                 .unwrap_or_default();
+            let hold_until = spec["envelope"]["mailFrom"]["parameters"]
+                .get("HOLDUNTIL")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            // RFC 4865: HOLDUNTIL needs the extension and a time within what
+            // the server advertises, and it excludes HOLDFOR.
+            let release_refused = hold_until.as_deref().is_some_and(|text| {
+                hold.is_some()
+                    || !self.config.future_release.is_some_and(|(interval, last)| {
+                        parse_date(text).is_some_and(|at| {
+                            at > self.clock && at <= last && at - self.clock <= i64::from(interval)
+                        })
+                    })
+            });
             let refusal = if let Some(kind) = self.config.refuse_submission {
                 Some(json!({"type": kind}))
             } else if identity.is_none() {
@@ -1457,7 +1539,9 @@ impl Model {
                 Some(json!({"type": "forbiddenFrom"}))
             } else if recipients.is_empty() {
                 Some(json!({"type": "noRecipients"}))
-            } else if hold.is_some() && (seconds == 0 || seconds > self.config.max_delayed_send) {
+            } else if (hold.is_some() && (seconds == 0 || seconds > self.config.max_delayed_send))
+                || release_refused
+            {
                 Some(json!({"type": "invalidProperties", "properties": ["envelope"]}))
             } else {
                 None
@@ -1481,7 +1565,10 @@ impl Model {
             let submission = if seconds > 0 {
                 Submission::Pending(delivery)
             } else {
-                self.sent.push(delivery);
+                match hold_until {
+                    Some(until) => self.held.push((delivery, until)),
+                    None => self.sent.push(delivery),
+                }
                 Submission::Final
             };
             let id = self.next_id("sub");
@@ -1611,13 +1698,10 @@ impl Model {
                 if self.config.dsn {
                     extensions.insert("DSN".into(), json!([]));
                 }
-                if self.config.max_delayed_send > 0 {
+                if let Some((interval, last)) = self.config.future_release {
                     extensions.insert(
                         "FUTURERELEASE".into(),
-                        json!([
-                            self.config.max_delayed_send.to_string(),
-                            format_utc(self.clock + i64::from(self.config.max_delayed_send)),
-                        ]),
+                        json!([interval.to_string(), format_utc(last)]),
                     );
                 }
                 map.insert(
@@ -2449,6 +2533,11 @@ impl Model {
         self.identities_log.forget();
     }
 
+    /// The server's clock, in Unix seconds.
+    pub(super) fn now(&self) -> i64 {
+        self.clock
+    }
+
     /// Adds an identity, as a second client would.
     pub(super) fn add_identity(&mut self, id: &str, email: &str) {
         self.identities.insert(
@@ -2459,6 +2548,7 @@ impl Model {
                 reply_to: None,
                 text_signature: String::new(),
                 html_signature: String::new(),
+                bcc: None,
             },
         );
         self.identities_log.record(id, Kind::Created);

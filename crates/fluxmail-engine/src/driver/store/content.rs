@@ -62,6 +62,10 @@ pub(super) fn answer(
         Request::Vacation | Request::SetVacation(_) => {
             Err(unsupported("the server sends no automatic replies"))
         }
+        Request::UpdateIdentity(identity) => {
+            session.update_identity(identity)?;
+            Ok(Reply::Done)
+        }
         Request::Thread { links } => {
             thread(session, ctx, links)?;
             Ok(Reply::Done)

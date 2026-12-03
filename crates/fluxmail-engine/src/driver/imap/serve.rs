@@ -53,6 +53,8 @@ pub(super) fn answer(
         Request::Rules | Request::SetRules(_) | Request::Vacation | Request::SetVacation(_) => {
             Err(unsupported("IMAP does not serve this request"))
         }
+        // An IMAP account has no server identities to write to.
+        Request::UpdateIdentity(_) => Err(unsupported("IMAP does not serve this request")),
         Request::Thread { links } => thread(session, ctx, links).map(|()| Reply::Done),
         Request::Acl { remote } => Ok(Reply::Acl(session.acl(remote)?)),
         Request::AclRights { remote, identifier } => {

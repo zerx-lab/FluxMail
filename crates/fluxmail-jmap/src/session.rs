@@ -3,13 +3,14 @@
 
 use std::collections::HashMap;
 
-use fluxmail_engine::RemoteError;
+use fluxmail_engine::{FutureRelease, RemoteError};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::api::{
     CORE, MAIL, MDN, QUOTA, SIEVE, SUBMISSION, VACATION, WEBSOCKET, protocol, unsupported,
 };
+use crate::email::parse_date;
 use crate::http::Http;
 
 /// The RFC 8620 §2 minimums, for a server that leaves a limit out.
@@ -67,6 +68,12 @@ pub(crate) struct Session {
     /// The SMTP extensions the account's submission capability lists, in
     /// upper case; `None` when the server does not say (RFC 8621 §1.3.2).
     pub(crate) smtp_extensions: Option<Vec<String>>,
+    /// How far ahead, and until when, the submission server holds a message
+    /// for later release (`FUTURERELEASE`, RFC 4865): the interval in
+    /// seconds and the date-time it lists. A server that lists the extension
+    /// without them counts as not offering it, as in SMTP: no limit could be
+    /// kept.
+    pub(crate) future_release: Option<FutureRelease>,
     /// The account has quotas (`urn:ietf:params:jmap:quota`).
     pub(crate) quota: bool,
     /// The account sends and parses read receipts
@@ -176,6 +183,15 @@ impl Session {
                         .map(|name| name.to_ascii_uppercase())
                         .collect()
                 }),
+            future_release: submission
+                .and_then(|capability| capability.get("submissionExtensions"))
+                .and_then(Value::as_object)
+                .and_then(|extensions| {
+                    extensions
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("FUTURERELEASE"))
+                })
+                .and_then(|(_, arguments)| future_release(arguments)),
             quota: account.account_capabilities.contains_key(QUOTA)
                 || doc.capabilities.contains_key(QUOTA),
             vacation: account.account_capabilities.contains_key(VACATION)
@@ -229,6 +245,17 @@ impl Session {
             },
         })
     }
+}
+
+/// The arguments of `FUTURERELEASE` as its EHLO line gives them (RFC 4865
+/// §3): the longest interval in seconds, then the latest release time as an
+/// RFC 3339 date-time.
+fn future_release(arguments: &Value) -> Option<FutureRelease> {
+    let mut arguments = arguments.as_array()?.iter().filter_map(Value::as_str);
+    Some(FutureRelease {
+        max_interval: arguments.next()?.parse().ok()?,
+        max_until: parse_date(arguments.next()?)?,
+    })
 }
 
 /// A server limit as a count of at least one.
@@ -433,5 +460,47 @@ mod tests {
             "https://x/d/A%201/Gabc%2Fdef/%C3%BCn%C3%AF.txt?type=message%2Frfc822&none="
         );
         assert_eq!(expand("a{b", &[]), "a{b");
+    }
+
+    #[test]
+    fn future_release_is_read_with_its_limits_and_missing_them_is_not_offered() {
+        let offered = |extension: Value| {
+            let capability = json!({
+                "urn:ietf:params:jmap:mail": {},
+                "urn:ietf:params:jmap:submission": {
+                    "maxDelayedSend": 0,
+                    "submissionExtensions": { "FUTURERELEASE": extension },
+                },
+            });
+            let session = Session::parse(&doc(json!({
+                "accounts": {"A1": {"accountCapabilities": capability}},
+            })))
+            .unwrap();
+            assert!(
+                session
+                    .smtp_extensions
+                    .as_ref()
+                    .is_some_and(|names| names.iter().any(|name| name == "FUTURERELEASE"))
+            );
+            session.future_release
+        };
+        assert_eq!(
+            offered(json!(["86400", "2030-01-02T03:04:05Z"])),
+            Some(FutureRelease {
+                max_interval: 86_400,
+                max_until: 1_893_553_445,
+            })
+        );
+        // Listed without a limit, or with one that cannot be read: no limit
+        // could be kept, so it is not offered.
+        for unreadable in [
+            json!([]),
+            json!(["86400"]),
+            json!(["soon", "2030-01-02T03:04:05Z"]),
+            json!(["86400", "2030-01-02"]),
+            json!(null),
+        ] {
+            assert_eq!(offered(unreadable.clone()), None, "{unreadable}");
+        }
     }
 }

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use fluxmail_engine::{RemoteError, ServerIdentity};
 use serde_json::json;
 
-use crate::api::{Batch, ChangesResult, GetResult, unsupported};
+use crate::api::{Batch, ChangesResult, GetResult, SetResult, protocol, single, unsupported};
 use crate::client::JmapSession;
 use crate::email::IdentityDoc;
 
@@ -45,6 +45,53 @@ impl JmapSession {
             .collect();
         self.identities = Some(current);
         Ok(identities)
+    }
+
+    /// Writes the name, reply-to address and signatures of `identity` to the
+    /// server identity it is bound to (`Identity/set`, RFC 8621 §6.3). The
+    /// identity's `bcc`, which the engine does not keep, stays as the server
+    /// has it.
+    pub(crate) fn update_identity(
+        &mut self,
+        identity: &fluxmail_proto::Identity,
+    ) -> Result<(), RemoteError> {
+        let Some(remote) = identity.remote_id.as_deref() else {
+            return Err(unsupported("the identity is not a JMAP identity"));
+        };
+        if !self.session.submission {
+            return Err(unsupported(
+                "the account has no identities to change (no submission capability)",
+            ));
+        }
+        let reply_to = identity
+            .reply_to
+            .as_ref()
+            .map(|address| json!([{ "name": null, "email": address.as_str() }]));
+        let patch = json!({
+            "name": identity.name,
+            "replyTo": reply_to,
+            "textSignature": identity.signature,
+            "htmlSignature": identity.signature_html.as_deref().unwrap_or_default(),
+        });
+        let account = self.account();
+        let mut batch = Batch::new();
+        let call = batch.call(
+            "Identity/set",
+            &account,
+            single("update", single(remote, patch)),
+        );
+        let reply = self.run(&batch)?;
+        let set: SetResult = reply.require(&call)?;
+        if let Some(error) = set.not_updated.get(remote) {
+            return Err(error.describe(&format!("cannot update identity {remote}")));
+        }
+        if set.updated.contains_key(remote) {
+            Ok(())
+        } else {
+            Err(protocol(format!(
+                "the server did not confirm the change of identity {remote}"
+            )))
+        }
     }
 
     fn fetch_identities(&mut self) -> Result<Identities, RemoteError> {

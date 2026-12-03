@@ -20,6 +20,9 @@ enum Call {
     Capability,
     Delayed(u32),
     Immediate,
+    /// Handed over to be held until a time (FUTURERELEASE), into the Sent
+    /// folder.
+    Held(i64),
     Status,
     Cancel,
 }
@@ -45,6 +48,8 @@ impl Gate {
 struct State {
     max_delay: u32,
     max_upload: Option<u64>,
+    /// How far ahead the server holds a message until a time, when it does.
+    hold: Option<crate::FutureRelease>,
     status: SubmissionStatus,
     cancellation: CancelResult,
     calls: Vec<Call>,
@@ -68,6 +73,7 @@ impl Jmap {
         Self(Arc::new(Mutex::new(State {
             max_delay,
             max_upload: None,
+            hold: None,
             status: SubmissionStatus::Pending,
             cancellation: CancelResult::Confirmed,
             calls: Vec::new(),
@@ -75,6 +81,16 @@ impl Jmap {
             capability_gate: None,
             status_gate: None,
         })))
+    }
+
+    /// The server also holds messages until a time (FUTURERELEASE), up to
+    /// `max_interval` seconds ahead.
+    fn holding(self, max_interval: u32) -> Self {
+        self.0.lock().unwrap().hold = Some(crate::FutureRelease {
+            max_interval,
+            max_until: i64::MAX,
+        });
+        self
     }
 
     fn assert_calls(&self, expected: &[Call]) {
@@ -94,8 +110,11 @@ impl StoreConnector for Jmap {
 
 impl StoreSession for Jmap {
     fn features(&self) -> StoreFeatures {
+        let state = self.0.lock().unwrap();
         StoreFeatures {
-            max_upload: self.0.lock().unwrap().max_upload,
+            max_upload: state.max_upload,
+            deferred_send: state.hold.is_some(),
+            hold_limit: state.hold,
             ..StoreFeatures::default()
         }
     }
@@ -151,8 +170,24 @@ impl StoreSession for Jmap {
         Ok((SUBMISSION.into(), SubmissionStatus::Pending))
     }
 
-    fn submit(&mut self, _: &[u8], _: &Envelope, _: Option<&str>) -> Result<(), RemoteError> {
-        self.0.lock().unwrap().calls.push(Call::Immediate);
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the sent copy of a held message is filed"
+    )]
+    fn submit(
+        &mut self,
+        _: &[u8],
+        envelope: &Envelope,
+        sent: Option<&str>,
+    ) -> Result<(), RemoteError> {
+        let call = match envelope.hold_until {
+            Some(until) => {
+                assert_eq!(sent, Some("sent"));
+                Call::Held(until)
+            }
+            None => Call::Immediate,
+        };
+        self.0.lock().unwrap().calls.push(call);
         Ok(())
     }
 
@@ -826,4 +861,59 @@ fn a_scheduled_send_beyond_the_jmap_delay_limit_is_held_on_this_device() {
     sync(&engine, &events, account);
     jmap.assert_calls(&[Call::Capability, Call::Immediate]);
     assert!(outbox(&engine).is_empty());
+}
+
+#[test]
+fn a_scheduled_send_beyond_the_jmap_delay_limit_is_held_by_a_server_that_holds_until_a_time() {
+    let (fixture, account) = jmap_fixture();
+    let jmap = Jmap::new(WINDOW - 1).holding(3600);
+    let (engine, events) = start_jmap(&fixture, &jmap);
+    idle(&events);
+    let id = queue_later(&engine, account, UNTIL, true);
+    idle(&events);
+    // Past the delay a person can cancel, the server's FUTURERELEASE keeps
+    // the message, and files the sent copy.
+    jmap.assert_calls(&[Call::Capability, Call::Held(UNTIL)]);
+    assert_eq!(
+        phase(&fixture, id),
+        OutboxPhase::ServerHeld { until: UNTIL }
+    );
+    assert_eq!(scheduled(&engine).map(|s| s.on_server), Some(true));
+}
+
+#[test]
+fn a_scheduled_send_past_what_the_jmap_server_holds_stays_on_this_device() {
+    let (fixture, account) = jmap_fixture();
+    // The server holds for 10 seconds, the person wants 20.
+    let jmap = Jmap::new(WINDOW - 1).holding(10);
+    let (engine, events) = start_jmap(&fixture, &jmap);
+    idle(&events);
+    let id = queue_later(&engine, account, UNTIL, true);
+    idle(&events);
+    assert_eq!(phase(&fixture, id), OutboxPhase::LocalHold { until: UNTIL });
+
+    fixture.clock.set(UNTIL);
+    sync(&engine, &events, account);
+    jmap.assert_calls(&[Call::Capability, Call::Immediate]);
+    assert!(outbox(&engine).is_empty());
+}
+
+#[test]
+fn a_jmap_server_that_does_not_hold_until_a_time_is_not_asked_to() {
+    let (fixture, account) = jmap_fixture();
+    let jmap = Jmap::new(WINDOW - 1);
+    let (engine, events) = start_jmap(&fixture, &jmap);
+    idle(&events);
+    let id = queue_later(&engine, account, UNTIL, true);
+    idle(&events);
+    assert_eq!(phase(&fixture, id), OutboxPhase::LocalHold { until: UNTIL });
+    assert!(
+        !jmap
+            .0
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|call| matches!(call, Call::Held(_)))
+    );
 }

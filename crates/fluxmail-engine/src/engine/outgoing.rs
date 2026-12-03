@@ -12,6 +12,7 @@ use mail_parser::html_to_text;
 
 use super::{Engine, keys};
 use crate::compose::{self, File, Outgoing, Reply};
+use crate::driver::Request;
 use crate::shared::Locked;
 use crate::{
     Error, NewOutbox, OutboxPhase, RemoteError, RemoteErrorKind, Schedule, SecretSlot, Storage,
@@ -73,12 +74,48 @@ impl Engine {
         announce_identities(&storage, account.id)
     }
 
+    /// Edits an identity. One the mail server keeps (`remote_id`) is written to
+    /// the server first, so that its next sync keeps the edit; when the server
+    /// cannot be reached or refuses, nothing changes here and the error
+    /// is returned.
     pub(super) fn update_identity(
         &self,
         id: IdentityId,
         fields: IdentityFields,
     ) -> Result<(), Error> {
-        let fields = identity_fields(fields)?;
+        let mut fields = identity_fields(fields)?;
+        let current = self
+            .shared
+            .lock()?
+            .identity(id)?
+            .ok_or(Error::IdentityNotFound(id))?;
+        if current.remote_id.is_some() {
+            // The address is what the server knows the identity by.
+            if !current
+                .address
+                .as_str()
+                .eq_ignore_ascii_case(fields.address.as_str())
+            {
+                return Err(invalid(
+                    "the address of an identity the mail server keeps cannot be changed",
+                ));
+            }
+            fields.address = current.address.clone();
+            let edited = Identity {
+                id,
+                account: current.account,
+                name: fields.name.clone(),
+                address: fields.address.clone(),
+                reply_to: fields.reply_to.clone(),
+                signature: fields.signature.clone(),
+                signature_html: fields.signature_html.clone(),
+                is_default: fields.is_default || current.is_default,
+                remote_id: current.remote_id,
+            };
+            self.shared
+                .ask(current.account, Request::UpdateIdentity(edited))?
+                .done()?;
+        }
         let mut storage = self.shared.lock()?;
         let identity = storage
             .update_identity(id, &fields)?

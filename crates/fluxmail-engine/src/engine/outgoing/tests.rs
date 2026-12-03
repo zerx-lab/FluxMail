@@ -1389,6 +1389,7 @@ fn a_signature_with_trailing_blanks_is_not_added_again_after_a_draft_round_trip(
     assert_eq!(received(&smtp).text.unwrap().replace("\r\n", "\n"), text);
 }
 
+mod identity;
 mod undo;
 
 #[test]

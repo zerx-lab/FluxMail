@@ -15,8 +15,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use fluxmail_proto::{
-    AccountId, AclEntry, AclRights, Event, MailboxId, MessageBody, MessageId, MessageSummary,
-    PartId, Quota, SearchCriteria, SearchSnippet, ServerSettings, Vacation,
+    AccountId, AclEntry, AclRights, Event, Identity, MailboxId, MessageBody, MessageId,
+    MessageSummary, PartId, Quota, SearchCriteria, SearchSnippet, ServerSettings, Vacation,
 };
 
 use crate::idle::IdleStop;
@@ -115,6 +115,9 @@ pub(crate) enum Request {
     /// Sets the account's automatic reply; answered with the reply as the
     /// server then has it.
     SetVacation(Vacation),
+    /// Writes `identity` (bound to a server identity) to the server; answered
+    /// with [`Reply::Done`].
+    UpdateIdentity(Identity),
     /// The members of the conversations `links` (those of the stored
     /// members of one conversation) belong to that are not stored: the
     /// driver downloads and stores them, with their folders.
@@ -506,7 +509,8 @@ pub(crate) fn stored_reply(
         | Request::Acl { .. }
         | Request::AclRights { .. }
         | Request::SetAcl { .. }
-        | Request::DeleteAcl { .. } => Ok(None),
+        | Request::DeleteAcl { .. }
+        | Request::UpdateIdentity(_) => Ok(None),
     }
 }
 

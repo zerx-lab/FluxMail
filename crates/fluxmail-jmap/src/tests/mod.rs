@@ -11,6 +11,7 @@ mod mutate;
 mod push;
 mod receipts;
 mod rules;
+mod replace;
 mod server;
 mod snippets;
 mod submit;

@@ -244,8 +244,16 @@ fn start_hold(
     };
     let limit = i64::from(session.max_delayed_send());
     if limit < until.saturating_sub(ctx.shared.clock.now()) {
+        let features = session.features();
         session.close();
-        return hold_locally(ctx, account, entry, until);
+        // Past the delay the server lets a person take back, a server that
+        // holds until a time (FUTURERELEASE) keeps the message, when the
+        // person accepted that nothing then takes it back.
+        return if features.deferred_send && entry.schedule.is_some_and(|plan| plan.server_hold) {
+            hold_on_server(ctx, account, entry, settings, until)
+        } else {
+            hold_locally(ctx, account, entry, until)
+        };
     }
     let sent = sent_folder(ctx, session.as_mut())?;
     let id = entry.item.id;
@@ -394,7 +402,11 @@ fn hand_to_store(
         Err(error) => return Err(error),
     };
     let features = session.features();
-    if !features.deferred_send {
+    if !features.deferred_send
+        || features
+            .hold_limit
+            .is_some_and(|limit| !limit.allows(ctx.shared.clock.now(), until))
+    {
         session.close();
         return Ok(Handoff::Declined);
     }
@@ -407,8 +419,21 @@ fn hand_to_store(
         session.close();
         return Err(error);
     }
+    // JMAP keeps no copy on its own: the sent copy goes where the account's
+    // Sent folder is. Graph files its own.
+    let filed_in = if matches!(settings, ServerSettings::Jmap(_)) {
+        match sent_folder(ctx, session.as_mut()) {
+            Ok(folder) => Some(folder),
+            Err(error) => {
+                session.close();
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     set_phase(ctx, id, &OutboxPhase::Submitting)?;
-    let sent = session.submit(&raw, envelope, None);
+    let sent = session.submit(&raw, envelope, filed_in.as_deref());
     session.close();
     handed(ctx, id, until, sent)
 }

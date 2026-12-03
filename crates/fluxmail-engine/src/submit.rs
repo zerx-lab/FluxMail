@@ -32,8 +32,9 @@ pub struct Envelope {
     /// and release it then, with no way to take it back. SMTP carries it as
     /// `HOLDUNTIL` (RFC 4865) and a session refuses the message, never
     /// sending it at once, when the server does not offer FUTURERELEASE;
-    /// Microsoft Graph carries it as a deferred send. A JMAP submission
-    /// holds with its own cancelable delay and ignores this.
+    /// Microsoft Graph carries it as a deferred send; JMAP as `HOLDUNTIL`,
+    /// refused when the account's submission lists no FUTURERELEASE. A JMAP
+    /// submission held for a cancelable delay takes no `hold_until`.
     pub hold_until: Option<i64>,
 }
 

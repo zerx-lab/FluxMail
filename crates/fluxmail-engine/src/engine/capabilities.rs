@@ -127,11 +127,15 @@ fn from_store(
         max_size: features.max_upload,
         dsn: matches!(settings, ServerSettings::Jmap(_)),
         require_tls: false,
-        // The server states no limit: both bounds are the largest values.
-        future_release: features.deferred_send.then_some(HoldLimit {
-            max_interval: u32::MAX,
-            max_until: i64::MAX,
-        }),
+        // A store that states no limit holds for as long as asked: both
+        // bounds are the largest values.
+        future_release: features.deferred_send.then_some(features.hold_limit.map_or(
+            HoldLimit {
+                max_interval: u32::MAX,
+                max_until: i64::MAX,
+            },
+            hold_limit,
+        )),
         priority: false,
         utf8: true,
         max_recipients: None,
@@ -237,6 +241,46 @@ mod tests {
         assert_eq!(stale.observed_at, None);
         let stale = capabilities(&pop3(), Some((Seen::Store(features), 42)));
         assert_eq!(stale.observed_at, None);
+    }
+
+    #[test]
+    fn a_store_that_states_how_far_ahead_it_holds_is_asked_no_more_than_that() {
+        let jmap = ServerSettings::Jmap(fluxmail_proto::JmapSettings {
+            session_url: "https://mail.example.com/jmap".to_owned(),
+            username: "ada@example.com".to_owned(),
+            auth: fluxmail_proto::Auth::Password,
+        });
+        let held = StoreFeatures {
+            deferred_send: true,
+            hold_limit: Some(FutureRelease {
+                max_interval: 86_400,
+                max_until: 2_000_000_000,
+            }),
+            ..StoreFeatures::default()
+        };
+        let answer = capabilities(&jmap, Some((Seen::Store(held), 7)));
+        assert_eq!(
+            answer.future_release,
+            Some(HoldLimit {
+                max_interval: 86_400,
+                max_until: 2_000_000_000,
+            })
+        );
+        // A store that holds with no stated limit holds as long as asked; one
+        // that does not hold offers nothing.
+        let unlimited = StoreFeatures {
+            deferred_send: true,
+            ..StoreFeatures::default()
+        };
+        assert_eq!(
+            capabilities(&jmap, Some((Seen::Store(unlimited), 7))).future_release,
+            Some(HoldLimit {
+                max_interval: u32::MAX,
+                max_until: i64::MAX,
+            })
+        );
+        let none = capabilities(&jmap, Some((Seen::Store(StoreFeatures::default()), 7)));
+        assert_eq!(none.future_release, None);
     }
 
     #[test]

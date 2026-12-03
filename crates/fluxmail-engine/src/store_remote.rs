@@ -9,7 +9,7 @@ use fluxmail_proto::{
     Correspondent, MailboxRole, MessageFlags, Quota, Rule, SearchCriteria, Vacation,
 };
 
-use crate::{Envelope, IdleOutcome, Interrupt, Login, RemoteError};
+use crate::{Envelope, FutureRelease, IdleOutcome, Interrupt, Login, RemoteError};
 
 /// A filter rule as the server keeps it: folders by the server's id.
 pub type ServerRule = Rule<String>;
@@ -74,6 +74,9 @@ pub struct StoreFeatures {
     /// [`Envelope::hold_until`] works with [`StoreSession::submit`]: the
     /// server holds the message until then, with no way to take it back.
     pub deferred_send: bool,
+    /// How far ahead, and until when, the server holds a message with
+    /// [`deferred_send`](Self::deferred_send); `None`: it states no limit.
+    pub hold_limit: Option<FutureRelease>,
 }
 
 /// A folder as the server lists it.

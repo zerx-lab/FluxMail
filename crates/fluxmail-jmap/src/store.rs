@@ -9,7 +9,7 @@ use fluxmail_engine::{
     RemoteReceipt, SearchHits, ServerIdentity, ServerRule, StoreFeatures, StoreSession,
     SubmissionStatus,
 };
-use fluxmail_proto::{MessageFlags, Quota, SearchCriteria, Vacation};
+use fluxmail_proto::{Identity, MessageFlags, Quota, SearchCriteria, Vacation};
 
 use crate::client::JmapSession;
 
@@ -23,7 +23,8 @@ impl StoreSession for JmapSession {
             receipts: self.session.mdn,
             rules: self.session.sieve.is_some(),
             vacation: self.session.vacation,
-            ..StoreFeatures::default()
+            deferred_send: self.session.future_release.is_some(),
+            hold_limit: self.session.future_release,
         }
     }
 
@@ -127,9 +128,20 @@ impl StoreSession for JmapSession {
         folder: &str,
         raw: &[u8],
         flags: MessageFlags,
-        _received: Option<i64>,
+        received: Option<i64>,
     ) -> Result<String, RemoteError> {
-        self.append(folder, raw, flags)
+        self.append(folder, raw, flags, received)
+    }
+
+    fn append_replacing(
+        &mut self,
+        folder: &str,
+        raw: &[u8],
+        flags: MessageFlags,
+        received: Option<i64>,
+        replaces: &str,
+    ) -> Result<(String, bool), RemoteError> {
+        self.append_replacing(folder, raw, flags, received, replaces)
     }
 
     fn submit(
@@ -139,6 +151,16 @@ impl StoreSession for JmapSession {
         sent_folder: Option<&str>,
     ) -> Result<(), RemoteError> {
         self.submit(raw, envelope, sent_folder)
+    }
+
+    fn submit_replacing(
+        &mut self,
+        raw: &[u8],
+        envelope: &Envelope,
+        sent_folder: Option<&str>,
+        replaces: &str,
+    ) -> Result<bool, RemoteError> {
+        self.submit_replacing(raw, envelope, sent_folder, replaces)
     }
 
     fn max_delayed_send(&self) -> u32 {
@@ -187,6 +209,10 @@ impl StoreSession for JmapSession {
 
     fn server_identities(&mut self) -> Result<Vec<ServerIdentity>, RemoteError> {
         JmapSession::server_identities(self)
+    }
+
+    fn update_identity(&mut self, identity: &Identity) -> Result<(), RemoteError> {
+        JmapSession::update_identity(self, identity)
     }
 
     fn quota(&mut self) -> Result<Vec<Quota>, RemoteError> {

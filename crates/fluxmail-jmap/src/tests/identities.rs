@@ -198,3 +198,100 @@ fn a_changed_identity_is_not_sent_as_from_a_stale_list() {
     let as_moved = Envelope::new("moved@example.com", vec!["bob@example.org".to_owned()]);
     session.submit(RAW, &as_moved, None).unwrap();
 }
+
+fn edited(remote_id: Option<&str>) -> fluxmail_proto::Identity {
+    fluxmail_proto::Identity {
+        id: fluxmail_proto::IdentityId::new(1),
+        account: fluxmail_proto::AccountId::new(1),
+        name: "Ada Lovelace".to_owned(),
+        address: fluxmail_proto::EmailAddress::parse(USER).unwrap(),
+        reply_to: Some(fluxmail_proto::EmailAddress::parse("replies@example.org").unwrap()),
+        signature: "-- Ada".to_owned(),
+        signature_html: Some("<b>Ada</b>".to_owned()),
+        is_default: true,
+        remote_id: remote_id.map(str::to_owned),
+    }
+}
+
+#[test]
+fn an_edited_identity_is_written_to_the_server_and_listed_as_edited() {
+    let fake = Fake::start();
+    // A bcc the engine does not model must survive the edit.
+    fake.with(|model| {
+        model.edit_identity("i1", |identity| {
+            identity.bcc = Some("audit@example.com".to_owned());
+        });
+    });
+    let mut session = connect(&fake);
+    session.server_identities().unwrap();
+    fake.clear_log();
+    session.update_identity(&edited(Some("i1"))).unwrap();
+
+    assert_eq!(calls(&fake), [["Identity/set"]]);
+    fake.with(|model| {
+        let identity = &model.identities["i1"];
+        assert_eq!(identity.name, "Ada Lovelace");
+        assert_eq!(identity.reply_to.as_deref(), Some("replies@example.org"));
+        assert_eq!(identity.text_signature, "-- Ada");
+        assert_eq!(identity.html_signature, "<b>Ada</b>");
+        assert_eq!(identity.bcc.as_deref(), Some("audit@example.com"));
+    });
+    let listed = session.server_identities().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "Ada Lovelace");
+    assert_eq!(
+        listed[0].reply_to.as_ref().map(|address| address.as_str()),
+        Some("replies@example.org")
+    );
+    assert_eq!(listed[0].signature, "-- Ada");
+    assert_eq!(listed[0].signature_html.as_deref(), Some("<b>Ada</b>"));
+}
+
+#[test]
+fn removing_the_reply_to_and_the_html_signature_clears_them_on_the_server() {
+    let fake = Fake::start();
+    fake.with(|model| {
+        model.edit_identity("i1", |identity| {
+            identity.reply_to = Some("old@example.org".to_owned());
+            identity.html_signature = "<i>old</i>".to_owned();
+        });
+    });
+    let mut session = connect(&fake);
+    let plain = fluxmail_proto::Identity {
+        reply_to: None,
+        signature_html: None,
+        ..edited(Some("i1"))
+    };
+    session.update_identity(&plain).unwrap();
+    fake.with(|model| {
+        let identity = &model.identities["i1"];
+        assert_eq!(identity.reply_to, None);
+        assert_eq!(identity.html_signature, "");
+        assert_eq!(identity.text_signature, "-- Ada");
+    });
+}
+
+#[test]
+fn an_identity_the_server_does_not_keep_is_refused_without_a_request() {
+    let fake = Fake::start();
+    let mut session = connect(&fake);
+    fake.clear_log();
+    let error = session.update_identity(&edited(None)).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+    assert!(fake.requests().is_empty());
+}
+
+#[test]
+fn a_refused_or_vanished_identity_reports_what_the_server_said() {
+    let fake = Fake::start();
+    let mut session = connect(&fake);
+    let gone = session.update_identity(&edited(Some("i9"))).unwrap_err();
+    assert_eq!(gone.kind, RemoteErrorKind::Protocol);
+    assert!(gone.message.contains("notFound"), "{}", gone.message);
+
+    fake.with(|model| model.config.refuse_identity_set = Some("forbidden"));
+    let refused = session.update_identity(&edited(Some("i1"))).unwrap_err();
+    assert_eq!(refused.kind, RemoteErrorKind::Protocol);
+    assert!(refused.message.contains("forbidden"), "{}", refused.message);
+    fake.with(|model| assert_eq!(model.identities["i1"].name, "Ada"));
+}

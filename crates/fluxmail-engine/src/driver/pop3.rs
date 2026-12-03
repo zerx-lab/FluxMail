@@ -335,6 +335,7 @@ impl Transaction<'_> {
             | Request::SetRules(_)
             | Request::Vacation
             | Request::SetVacation(_)
+            | Request::UpdateIdentity(_)
             | Request::Acl { .. }
             | Request::AclRights { .. }
             | Request::SetAcl { .. }
