@@ -398,19 +398,64 @@ mod moving {
         });
     }
 
+    const OTHER_DELETED: &str = "* SEARCH 5 9\r\n<TAG> OK Search completed\r\n";
+
     #[test]
-    fn without_exact_expunge_targeted_operations_send_no_mutating_commands() {
-        let server = selected_session(login_without_uidplus(""), Vec::new());
+    fn without_exact_expunge_other_deleted_messages_refuse_before_any_mutation() {
+        let server = selected_session(
+            login_without_uidplus(""),
+            vec![
+                expect("UID SEARCH DELETED", OTHER_DELETED),
+                expect("UID SEARCH DELETED", OTHER_DELETED),
+            ],
+        );
         let mut session = session_of(&server);
         session.select("INBOX").unwrap();
         session.expunge(&[]).unwrap();
         assert!(session.move_messages(&[], "Archive").unwrap().is_empty());
+        // Message 9 is marked \Deleted too: a plain EXPUNGE would take it.
         let error = session.expunge(&[5]).unwrap_err();
         assert_eq!(error.kind, RemoteErrorKind::Protocol);
         assert!(error.message.contains("UID EXPUNGE"));
         let error = session.move_messages(&[5], "Archive").unwrap_err();
         assert_eq!(error.kind, RemoteErrorKind::Protocol);
         assert!(error.message.contains("UID EXPUNGE"));
+        drop(session);
+        server.finish();
+    }
+
+    #[test]
+    fn without_exact_expunge_a_plain_expunge_runs_when_only_the_targets_are_marked() {
+        let server = selected_session(
+            login_without_uidplus(""),
+            vec![
+                expect(
+                    "UID SEARCH DELETED",
+                    "* SEARCH 5\r\n<TAG> OK Search completed\r\n",
+                ),
+                expect(
+                    "UID STORE 5 +FLAGS.SILENT (\\Deleted)",
+                    "<TAG> OK Store completed\r\n",
+                ),
+                expect("EXPUNGE", "* 3 EXPUNGE\r\n<TAG> OK Expunged\r\n"),
+                // A move: copy first, then the same safeguard and the plain
+                // expunge of the copied message.
+                expect("UID SEARCH DELETED", "<TAG> OK Search completed\r\n"),
+                expect(
+                    "UID COPY 6 \"Archive\"",
+                    "* OK [COPYUID 42 6 7] Copied\r\n<TAG> OK Copy completed\r\n",
+                ),
+                expect(
+                    "UID STORE 6 +FLAGS.SILENT (\\Deleted)",
+                    "<TAG> OK Store completed\r\n",
+                ),
+                expect("EXPUNGE", "* 4 EXPUNGE\r\n<TAG> OK Expunged\r\n"),
+            ],
+        );
+        let mut session = session_of(&server);
+        session.select("INBOX").unwrap();
+        session.expunge(&[5]).unwrap();
+        assert_eq!(session.move_messages(&[6], "Archive").unwrap(), [(6, 7)]);
         drop(session);
         server.finish();
     }
@@ -460,7 +505,13 @@ mod moving {
     fn rev2_refusal_leaves_targeted_operations_unsupported() {
         let mut script = login_without_uidplus("IMAP4rev2");
         script.push(expect("ENABLE IMAP4rev2", "<TAG> OK Nothing enabled\r\n"));
-        let server = selected_session(script, Vec::new());
+        let server = selected_session(
+            script,
+            vec![
+                expect("UID SEARCH DELETED", OTHER_DELETED),
+                expect("UID SEARCH DELETED", OTHER_DELETED),
+            ],
+        );
         let mut session = session_of(&server);
         session.select("INBOX").unwrap();
         let error = session.expunge(&[5]).unwrap_err();
@@ -903,6 +954,61 @@ BODY[HEADER.FIELDS (DATE FROM)] {})\r\n<TAG> OK Fetch completed\r\n",
             assert_eq!(message.mod_seq, Some(9001));
             assert!(message.has_attachments);
             assert_eq!(message.header, HEADER_104.as_bytes());
+        });
+    }
+
+    #[test]
+    fn labels_are_written_with_x_gm_labels_and_the_rest_as_flags() {
+        let mut steps = select_inbox(4);
+        steps.extend([
+            expect(
+                "UID STORE 101:102 -X-GM-LABELS (\"Old\")",
+                "<TAG> OK Store completed\r\n",
+            ),
+            expect(
+                "UID STORE 101:102 +X-GM-LABELS (\"Work Review\" \"Z\\\\Q\")",
+                "<TAG> OK Store completed\r\n",
+            ),
+            expect(
+                "UID STORE 101:102 +FLAGS.SILENT (\\Seen $Junk)",
+                "<TAG> OK Store completed\r\n",
+            ),
+        ]);
+        after_login_with("X-GM-EXT-1", steps, |session| {
+            session.select("INBOX").unwrap();
+            let update = |uid| FlagUpdate {
+                uid,
+                seen: Some(true),
+                add_keywords: vec![
+                    "Work Review".to_owned(),
+                    "$Junk".to_owned(),
+                    "Z\\Q".to_owned(),
+                ],
+                remove_keywords: vec!["Old".to_owned()],
+                ..FlagUpdate::default()
+            };
+            assert!(
+                session
+                    .store_flags(&[update(101), update(102)])
+                    .unwrap()
+                    .is_empty()
+            );
+        });
+    }
+
+    #[test]
+    fn the_flags_of_a_gmail_message_carry_its_labels_as_keywords() {
+        let mut steps = select_inbox(4);
+        steps.push(expect(
+            "UID FETCH 101:102 (UID FLAGS X-GM-LABELS)",
+            "* 1 FETCH (UID 101 FLAGS (\\Seen $Junk) X-GM-LABELS (\"\\\\Inbox\" Work \"Two Words\"))\r\n\
+* 2 FETCH (UID 102 FLAGS () X-GM-LABELS ())\r\n<TAG> OK Fetch completed\r\n",
+        ));
+        after_login_with("X-GM-EXT-1", steps, |session| {
+            session.select("INBOX").unwrap();
+            let states = session.fetch_flags(101..=102, None).unwrap();
+            assert_eq!(states[0].keywords, ["$Junk", "Two Words", "Work"]);
+            assert!(states[1].keywords.is_empty());
         });
     }
 
@@ -2178,6 +2284,53 @@ mod shared_mailboxes {
     }
 
     #[test]
+    fn the_list_itself_carries_colors_and_rights_where_the_server_can() {
+        let listing = "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
+* METADATA \"INBOX\" (/private/vendor/fluxmail/color \"#ffffff,#336699\")\r\n\
+* LIST (\\Noselect \\HasChildren) \"/\" \"Other Users\"\r\n\
+* LIST (\\HasNoChildren) \"/\" \"Other Users/bob\"\r\n\
+* MYRIGHTS \"Other Users/bob\" lr\r\n\
+* METADATA \"Other Users/bob\" (/private/color NIL)\r\n\
+* LIST (\\HasNoChildren) \"/\" \"Shared/Team\"\r\n\
+* MYRIGHTS \"Shared/Team\" lrswipkxtea\r\n\
+<TAG> OK List completed\r\n";
+        // One LIST, then NAMESPACE: no `MYRIGHTS` or `GETMETADATA` for each
+        // mailbox.
+        let steps = vec![
+            expect(
+                "LIST \"\" \"*\" RETURN (SUBSCRIBED METADATA (/private/vendor/fluxmail/color \
+/private/color) MYRIGHTS)",
+                listing,
+            ),
+            expect("NAMESPACE", NAMESPACES),
+        ];
+        after_login_with(
+            "LIST-EXTENDED NAMESPACE ACL METADATA LIST-METADATA LIST-MYRIGHTS",
+            steps,
+            |session| {
+                let mailboxes = session.list().unwrap();
+                let inbox = named(&mailboxes, "INBOX");
+                assert_eq!(inbox.color.as_ref().unwrap().background, "#336699");
+                // Rights are the shared mailboxes' alone, as without it.
+                assert_eq!(inbox.rights, None);
+                let bob = named(&mailboxes, "Other Users/bob");
+                assert!(bob.shared && bob.color.is_none());
+                assert_eq!(
+                    bob.rights,
+                    Some(MailboxRights {
+                        read: true,
+                        ..MailboxRights::default()
+                    })
+                );
+                assert_eq!(
+                    named(&mailboxes, "Shared/Team").rights,
+                    Some(MailboxRights::ALL)
+                );
+            },
+        );
+    }
+
+    #[test]
     fn other_users_and_shared_mailboxes_are_marked_with_their_rights() {
         let mut steps = listing();
         steps.push(expect(
@@ -2256,6 +2409,375 @@ mod shared_mailboxes {
             let mailboxes = session.list().unwrap();
             assert!(mailboxes.iter().all(|mailbox| !mailbox.shared));
             assert!(mailboxes.iter().all(|mailbox| mailbox.rights.is_none()));
+        });
+    }
+}
+
+mod setting_quotas {
+    use super::*;
+    use fluxmail_proto::QuotaLimit;
+
+    #[test]
+    fn limits_go_in_the_units_the_server_counts() {
+        let steps = vec![expect(
+            "SETQUOTA \"user\" (STORAGE 3 MESSAGE 100)",
+            "* QUOTA \"user\" (STORAGE 0 3 MESSAGE 0 100)\r\n<TAG> OK Setquota completed\r\n",
+        )];
+        after_login_with("QUOTA", steps, |session| {
+            session
+                .set_quota(
+                    "user",
+                    &[
+                        QuotaLimit {
+                            resource: QuotaResource::Storage,
+                            limit: 2049,
+                        },
+                        QuotaLimit {
+                            resource: QuotaResource::Messages,
+                            limit: 100,
+                        },
+                    ],
+                )
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn a_refusal_keeps_its_kind_and_a_server_without_quota_is_not_asked() {
+        let steps = vec![expect(
+            "SETQUOTA \"\" (MESSAGE 5)",
+            "<TAG> NO [NOPERM] Only an administrator may\r\n",
+        )];
+        let limits = [QuotaLimit {
+            resource: QuotaResource::Messages,
+            limit: 5,
+        }];
+        after_login_with("QUOTA", steps, |session| {
+            let error = session.set_quota("", &limits).unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Denied);
+        });
+        after_login(Vec::new(), |session| {
+            let error = session.set_quota("", &limits).unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        });
+    }
+}
+
+mod multisearch {
+    use fluxmail_proto::SearchCriteria;
+
+    use super::*;
+
+    fn criteria() -> SearchCriteria {
+        SearchCriteria {
+            subject: Some("invoice".to_owned()),
+            ..SearchCriteria::default()
+        }
+    }
+
+    #[test]
+    fn one_command_searches_every_mailbox_and_names_the_hits_by_mailbox() {
+        let steps = vec![expect(
+            "ESEARCH IN (\"INBOX\" \"Archive\" \"Empty\") RETURN (ALL) SUBJECT \"invoice\"",
+            "* ESEARCH (TAG \"a1\" MAILBOX \"INBOX\" UIDVALIDITY 7) UID ALL 4,6:8\r\n\
+* ESEARCH (TAG \"a1\" MAILBOX \"Archive\" UIDVALIDITY 9) UID ALL 3:4\r\n\
+* ESEARCH (TAG \"a1\" MAILBOX \"Empty\" UIDVALIDITY 2) UID\r\n\
+<TAG> OK Search completed\r\n",
+        )];
+        after_login_with("ESEARCH MULTISEARCH", steps, |session| {
+            let names: Vec<String> = ["INBOX", "Archive", "Empty"].map(str::to_owned).into();
+            let hits = session
+                .search_mailboxes(&names, &criteria(), 3)
+                .unwrap()
+                .unwrap();
+            // Newest three of the inbox's four; the mailbox without hits is
+            // left out.
+            assert_eq!(hits.len(), 2);
+            assert_eq!(
+                (
+                    hits[0].remote.as_str(),
+                    hits[0].uid_validity,
+                    hits[0].uids.clone()
+                ),
+                ("INBOX", 7, vec![6, 7, 8])
+            );
+            assert_eq!(
+                (
+                    hits[1].remote.as_str(),
+                    hits[1].uid_validity,
+                    hits[1].uids.clone()
+                ),
+                ("Archive", 9, vec![3, 4])
+            );
+        });
+    }
+
+    #[test]
+    fn a_server_without_multisearch_is_not_asked() {
+        after_login_with("ESEARCH", Vec::new(), |session| {
+            let names = vec!["INBOX".to_owned(), "Archive".to_owned()];
+            assert!(
+                session
+                    .search_mailboxes(&names, &criteria(), 3)
+                    .unwrap()
+                    .is_none()
+            );
+        });
+    }
+}
+
+mod search_extensions {
+    use fluxmail_proto::SearchCriteria;
+
+    use super::*;
+
+    #[test]
+    fn the_capabilities_switch_the_keys_that_are_sent() {
+        let steps = vec![expect(
+            "UID SEARCH RETURN (ALL) FUZZY SUBJECT \"offer\" SAVEDSINCE 07-Feb-2024 OLDER 3600",
+            "* ESEARCH (TAG \"a1\") UID ALL 5\r\n<TAG> OK Search completed\r\n",
+        )];
+        after_login_with("ESEARCH SEARCH=FUZZY SAVEDATE WITHIN", steps, |session| {
+            let criteria = SearchCriteria {
+                subject: Some("offer".to_owned()),
+                fuzzy: true,
+                saved_since: Some(1_707_307_200),
+                older_than: Some(3600),
+                ..SearchCriteria::default()
+            };
+            assert_eq!(session.search(&criteria).unwrap(), [5]);
+        });
+    }
+}
+
+mod catenate_and_urlauth {
+    use fluxmail_engine::{CatenatePart, MessageUrl, UrlAccess};
+
+    use super::*;
+
+    const SENT_MESSAGE: MessageUrl<'static> = MessageUrl {
+        mailbox: "Sent",
+        uid_validity: 7,
+        uid: 20,
+        section: None,
+        partial: None,
+    };
+
+    fn known(session: &mut ImapSession) {
+        session.set_origin(USERNAME, HOST, 993);
+    }
+
+    #[test]
+    fn catenate_mixes_texts_and_urls_in_one_append() {
+        let steps = vec![
+            expect(
+                "APPEND \"Sent\" (\\Seen) CATENATE (URL \"/Drafts;UIDVALIDITY=7/;UID=20/;SECTION=1\" TEXT {5}",
+                "+ go\r\n",
+            ),
+            expect(
+                "Hello URL \"/Drafts;UIDVALIDITY=7/;UID=20/;SECTION=2.1\")",
+                "<TAG> OK [APPENDUID 42 107] Appended\r\n",
+            ),
+        ];
+        after_login_with("CATENATE", steps, |session| {
+            let section = |section| MessageUrl {
+                mailbox: "Drafts",
+                uid_validity: 7,
+                uid: 20,
+                section: Some(section),
+                partial: None,
+            };
+            let seen = MessageFlags {
+                seen: true,
+                ..MessageFlags::default()
+            };
+            let stored = session
+                .append_catenated(
+                    "Sent",
+                    &[
+                        CatenatePart::Url(section("1")),
+                        CatenatePart::Text(b"Hello"),
+                        CatenatePart::Url(section("2.1")),
+                    ],
+                    seen,
+                    &[],
+                    None,
+                )
+                .unwrap();
+            assert_eq!(stored, Some((42, 107)));
+        });
+    }
+
+    #[test]
+    fn catenate_creates_a_missing_mailbox_like_append() {
+        let steps = vec![
+            expect("APPEND \"Sent\" CATENATE (TEXT {5}", "+ go\r\n"),
+            expect("Hello)", "<TAG> NO [TRYCREATE] No such mailbox\r\n"),
+            expect("CREATE \"Sent\"", "<TAG> OK Created\r\n"),
+            expect("APPEND \"Sent\" CATENATE (TEXT {5}", "+ go\r\n"),
+            expect("Hello)", "<TAG> OK [APPENDUID 42 1] Appended\r\n"),
+        ];
+        after_login_with("CATENATE", steps, |session| {
+            let stored = session
+                .append_catenated(
+                    "Sent",
+                    &[CatenatePart::Text(b"Hello")],
+                    MessageFlags::default(),
+                    &[],
+                    None,
+                )
+                .unwrap();
+            assert_eq!(stored, Some((42, 1)));
+        });
+    }
+
+    #[test]
+    fn a_refused_url_is_a_refusal_that_names_the_cause() {
+        let steps = vec![expect(
+            "APPEND \"Sent\" CATENATE (URL \"/Drafts;UIDVALIDITY=7/;UID=20\")",
+            "<TAG> NO [BADURL \"/Drafts;UIDVALIDITY=7/;UID=20\"] No such message\r\n",
+        )];
+        after_login_with("CATENATE", steps, |session| {
+            let error = session
+                .append_catenated(
+                    "Sent",
+                    &[CatenatePart::Url(MessageUrl {
+                        mailbox: "Drafts",
+                        ..SENT_MESSAGE
+                    })],
+                    MessageFlags::default(),
+                    &[],
+                    None,
+                )
+                .unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Protocol);
+            assert!(error.message.contains("could not resolve a URL"));
+        });
+    }
+
+    #[test]
+    fn catenate_without_the_capability_sends_nothing() {
+        let seen = after_login(vec![], |session| {
+            let error = session
+                .append_catenated(
+                    "Sent",
+                    &[CatenatePart::Text(b"Hello")],
+                    MessageFlags::default(),
+                    &[],
+                    None,
+                )
+                .unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+        });
+        assert_eq!(seen.len(), 4);
+    }
+
+    #[test]
+    fn genurlauth_names_the_account_and_returns_the_authorized_urls() {
+        let rump = "imap://alice%40example.org@imap.example.org/Sent;UIDVALIDITY=7/;UID=20;URLAUTH=submit+alice%40example.org";
+        let steps = vec![expect(
+            &format!("GENURLAUTH \"{rump}\" INTERNAL"),
+            &format!(
+                "* GENURLAUTH \"{rump}:internal:91354a473744909de610943775f92038\"\r\n<TAG> OK GENURLAUTH completed\r\n"
+            ),
+        )];
+        after_login_with("URLAUTH", steps, |session| {
+            known(session);
+            let urls = session
+                .authorize_urls(&[(SENT_MESSAGE, UrlAccess::Submit)])
+                .unwrap();
+            assert_eq!(
+                urls,
+                [format!("{rump}:internal:91354a473744909de610943775f92038")]
+            );
+        });
+    }
+
+    #[test]
+    fn genurlauth_that_answers_fewer_urls_than_asked_fails() {
+        let steps = vec![expect(
+            "GENURLAUTH \"imap://alice%40example.org@imap.example.org/Sent;UIDVALIDITY=7/;UID=20;URLAUTH=user+alice%40example.org\" INTERNAL",
+            "<TAG> OK GENURLAUTH completed\r\n",
+        )];
+        after_login_with("URLAUTH", steps, |session| {
+            known(session);
+            let error = session
+                .authorize_urls(&[(SENT_MESSAGE, UrlAccess::User)])
+                .unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        });
+    }
+
+    #[test]
+    fn urlauth_needs_the_capability_and_a_known_user() {
+        let seen = after_login(vec![], |session| {
+            known(session);
+            let error = session
+                .authorize_urls(&[(SENT_MESSAGE, UrlAccess::Submit)])
+                .unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+            let error = session.reset_url_key(Some("Sent")).unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+            let error = session.fetch_url("imap://x").unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+        });
+        assert_eq!(seen.len(), 4);
+        // The server offers it, but a client certificate login names nobody.
+        let seen = after_login_with("URLAUTH", vec![], |session| {
+            let error = session
+                .authorize_urls(&[(SENT_MESSAGE, UrlAccess::Submit)])
+                .unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+            assert!(error.message.contains("user name"));
+        });
+        assert_eq!(seen.len(), 4);
+    }
+
+    #[test]
+    fn urlfetch_returns_the_data_or_none_for_a_url_the_server_cannot_resolve() {
+        let steps = vec![
+            expect(
+                "URLFETCH \"imap://a/Sent;UID=1;URLAUTH=user+a:internal:00\"",
+                &format!(
+                    "* URLFETCH \"imap://a/Sent;UID=1;URLAUTH=user+a:internal:00\" {}\r\n<TAG> OK URLFETCH completed\r\n",
+                    literal("Si vis pacem")
+                ),
+            ),
+            expect(
+                "URLFETCH \"imap://a/Sent;UID=2;URLAUTH=user+a:internal:00\"",
+                "* URLFETCH \"imap://a/Sent;UID=2;URLAUTH=user+a:internal:00\" NIL\r\n<TAG> OK URLFETCH completed\r\n",
+            ),
+        ];
+        after_login_with("URLAUTH", steps, |session| {
+            assert_eq!(
+                session
+                    .fetch_url("imap://a/Sent;UID=1;URLAUTH=user+a:internal:00")
+                    .unwrap(),
+                Some(b"Si vis pacem".to_vec())
+            );
+            assert_eq!(
+                session
+                    .fetch_url("imap://a/Sent;UID=2;URLAUTH=user+a:internal:00")
+                    .unwrap(),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn resetkey_revokes_the_urls_of_one_mailbox_or_of_all() {
+        let steps = vec![
+            expect("RESETKEY \"Sent\"", "<TAG> OK [URLMECH INTERNAL] mechs\r\n"),
+            expect("RESETKEY", "<TAG> OK All keys removed\r\n"),
+            expect("RESETKEY \"Gone\"", "<TAG> NO Cannot change the key\r\n"),
+        ];
+        after_login_with("URLAUTH", steps, |session| {
+            session.reset_url_key(Some("Sent")).unwrap();
+            session.reset_url_key(None).unwrap();
+            assert_eq!(
+                session.reset_url_key(Some("Gone")).unwrap_err().kind,
+                RemoteErrorKind::Protocol
+            );
         });
     }
 }

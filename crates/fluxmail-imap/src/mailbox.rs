@@ -47,6 +47,18 @@ pub(crate) fn list_command(features: SessionFeatures) -> Command<'static> {
     if features.list_status {
         options.push(format!("STATUS {}", status_items(features)));
     }
+    // The colors and the account's rights come with the list (RFC 9590 and
+    // RFC 8440), not one command for each mailbox.
+    if features.list_extended && features.list_metadata && features.metadata {
+        options.push(format!(
+            "METADATA ({} {})",
+            crate::session::COLOR_ENTRY,
+            crate::session::PLAIN_COLOR_ENTRY
+        ));
+    }
+    if features.list_extended && features.list_myrights && features.acl {
+        options.push(String::from("MYRIGHTS"));
+    }
     let command = Command::new("LIST").arg("\"\"").arg("\"*\"");
     if options.is_empty() {
         command

@@ -51,14 +51,17 @@ impl ImapConnector {
             .network
             .connect(&server.host, server.port, self.timeouts)
             .map_err(from_connect)?;
-        match server.security {
-            Security::Plain => login::open(Transport::plain(tcp), credentials),
-            Security::Tls => login::open(self.secure(server, tcp, identity)?, credentials),
+        let user = credentials.username().to_owned();
+        let mut session = match server.security {
+            Security::Plain => login::open(Transport::plain(tcp), credentials)?,
+            Security::Tls => login::open(self.secure(server, tcp, identity)?, credentials)?,
             Security::StartTls => {
                 let tcp = starttls::negotiate(tcp)?;
-                login::open_greeted(self.secure(server, tcp, identity)?, credentials)
+                login::open_greeted(self.secure(server, tcp, identity)?, credentials)?
             }
-        }
+        };
+        session.set_origin(&user, &server.host, server.port);
+        Ok(session)
     }
 
     fn secure(

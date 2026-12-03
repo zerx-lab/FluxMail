@@ -197,8 +197,12 @@ pub(crate) enum Response<'a> {
     /// `* SORT 5 2 9` (RFC 5256): uids (or numbers) in the order sorted.
     Sort(Vec<u32>),
     /// `* MYRIGHTS "Other Users/bob" lrs` (RFC 4314): what the account may
-    /// do in the mailbox asked about, as the server's rights letters.
-    MyRights(String),
+    /// do in the mailbox, as the server's rights letters. The server names
+    /// the mailbox as it sends it (modified UTF-7 unless UTF-8 is on).
+    MyRights {
+        mailbox: String,
+        rights: String,
+    },
     /// `* THREAD (2)(3 6 (4 23))` (RFC 5256): each top-level group is one
     /// conversation; its numbers are uids after `UID THREAD`.
     Thread(Vec<Vec<u32>>),
@@ -218,7 +222,17 @@ pub(crate) enum Response<'a> {
     /// `* METADATA "mailbox" (entry value ...)` (RFC 5464): the entries a
     /// `GETMETADATA` returned, with `None` for `NIL`.
     Metadata {
+        mailbox: String,
         entries: Vec<(String, Option<String>)>,
+    },
+    /// `* GENURLAUTH "url" ...` (RFC 4467): the URLs a `GENURLAUTH`
+    /// authorized, in the order asked.
+    GenUrlAuth(Vec<String>),
+    /// `* URLFETCH "url" data` (RFC 4467): what an authorized URL names;
+    /// `None` for `NIL`, a URL the server cannot resolve. The URL the
+    /// server repeats is not kept: a client asks for one at a time.
+    UrlFetch {
+        data: Option<Cow<'a, [u8]>>,
     },
     /// Something this crate has no use for (`FLAGS`, `ID`, ...).
     Other,
@@ -272,6 +286,11 @@ pub(crate) struct Esearch {
     /// `PARTIAL (range results)` (RFC 9394): the results in the range the
     /// search asked for, empty for `NIL`. `None` when the answer has none.
     pub(crate) partial: Option<Vec<RangeInclusive<u32>>>,
+    /// The mailbox of an answer to a search over several mailboxes
+    /// (`MAILBOX`, RFC 7377), as the server names it.
+    pub(crate) mailbox: Option<String>,
+    /// The UIDVALIDITY of that mailbox.
+    pub(crate) uid_validity: Option<u32>,
 }
 
 /// One `FETCH` answer: the items it carried.
@@ -341,6 +360,12 @@ fn untagged<'a>(lexer: &mut Lexer<'a>) -> Option<Response<'a>> {
             b"EXISTS" => Some(Response::Exists(number)),
             b"EXPUNGE" => Some(Response::Expunge),
             b"FETCH" => fetch(lexer).map(|fetch| Response::Fetch(Box::new(fetch))),
+            // UIDONLY (RFC 9586): the number is the uid, and the answer
+            // otherwise a `FETCH`'s.
+            b"UIDFETCH" => fetch(lexer).map(|mut fetch| {
+                fetch.uid.get_or_insert(number);
+                Response::Fetch(Box::new(fetch))
+            }),
             _ => Some(Response::Other),
         };
     }
@@ -367,6 +392,8 @@ fn untagged<'a>(lexer: &mut Lexer<'a>) -> Option<Response<'a>> {
         b"ACL" => acl(lexer),
         b"LISTRIGHTS" => list_rights(lexer),
         b"METADATA" => metadata(lexer),
+        b"GENURLAUTH" => gen_url_auth(lexer),
+        b"URLFETCH" => url_fetch(lexer),
         _ => Some(Response::Other),
     }
 }
@@ -466,11 +493,26 @@ fn search_numbers(lexer: &mut Lexer<'_>) -> Vec<u32> {
 
 fn esearch<'a>(lexer: &mut Lexer<'_>) -> Option<Response<'a>> {
     lexer.skip_spaces();
-    if lexer.peek() == Some(b'(') {
-        // `(TAG "a1")`, and the extension items of RFC 7377.
-        lexer.value()?;
-    }
     let mut data = Esearch::default();
+    if lexer.peek() == Some(b'(') {
+        // `(TAG "a1" MAILBOX "INBOX" UIDVALIDITY 7)`: the correlator, and the
+        // mailbox of a multi-mailbox answer (RFC 7377).
+        let correlator = lexer.value()?;
+        let items = correlator.list().unwrap_or_default();
+        for pair in items.chunks(2) {
+            let (Some(name), Some(value)) = (pair.first().and_then(Value::string), pair.get(1))
+            else {
+                continue;
+            };
+            match name.to_ascii_uppercase().as_str() {
+                "MAILBOX" => data.mailbox = value.string(),
+                "UIDVALIDITY" => {
+                    data.uid_validity = value.number().and_then(|n| u32::try_from(n).ok());
+                }
+                _ => {}
+            }
+        }
+    }
     while let Some(name) = lexer.word() {
         match name.to_ascii_uppercase().as_slice() {
             b"UID" => data.uid = true,
@@ -569,9 +611,11 @@ fn vanished<'a>(lexer: &mut Lexer<'_>) -> Option<Response<'a>> {
 
 /// `* MYRIGHTS INBOX lrswipkxtea`.
 fn my_rights<'a>(lexer: &mut Lexer<'_>) -> Option<Response<'a>> {
-    // The mailbox name comes first; the command asked about one mailbox.
-    lexer.value()?;
-    Some(Response::MyRights(lexer.value()?.string()?))
+    let mailbox = lexer.value()?.string()?;
+    Some(Response::MyRights {
+        mailbox,
+        rights: lexer.value()?.string()?,
+    })
 }
 
 /// `* THREAD (2)(3 6 (4 23)(44 7 96))`: the numbers of each top-level
@@ -639,7 +683,7 @@ fn list_rights<'a>(lexer: &mut Lexer<'_>) -> Option<Response<'a>> {
 /// `* METADATA "INBOX" (/private/comment "My comment" /private/x NIL)`. A
 /// notification that only names the entries that changed carries none.
 fn metadata<'a>(lexer: &mut Lexer<'_>) -> Option<Response<'a>> {
-    lexer.value()?.string()?;
+    let mailbox = lexer.value()?.string()?;
     let mut entries = Vec::new();
     if let Value::List(items) = lexer.value()? {
         for pair in items.chunks(2) {
@@ -648,7 +692,23 @@ fn metadata<'a>(lexer: &mut Lexer<'_>) -> Option<Response<'a>> {
             }
         }
     }
-    Some(Response::Metadata { entries })
+    Some(Response::Metadata { mailbox, entries })
+}
+
+/// `* GENURLAUTH "url" "url"` (RFC 4467).
+fn gen_url_auth<'a>(lexer: &mut Lexer<'_>) -> Option<Response<'a>> {
+    let mut urls = Vec::new();
+    while let Some(url) = lexer.value() {
+        urls.push(url.string()?);
+    }
+    Some(Response::GenUrlAuth(urls))
+}
+
+/// `* URLFETCH "url" {n}` and the data, or `NIL` (RFC 4467).
+fn url_fetch<'a>(lexer: &mut Lexer<'a>) -> Option<Response<'a>> {
+    lexer.value()?.string()?;
+    let data = lexer.value()?.into_data()?;
+    Some(Response::UrlFetch { data })
 }
 
 fn fetch<'a>(lexer: &mut Lexer<'a>) -> Option<Fetch<'a>> {
@@ -1198,6 +1258,26 @@ mod tests {
             Some((12, b"EXISTS".as_slice()))
         );
         assert_eq!(numeric(b"* OK hi\r\n"), None);
+    }
+
+    #[test]
+    fn uidfetch_numbers_the_message_by_uid() {
+        let Response::Fetch(fetch) = text("* 25996 UIDFETCH (FLAGS (\\Seen) MODSEQ (7))\r\n")
+        else {
+            panic!("not a fetch");
+        };
+        assert_eq!(fetch.uid, Some(25996));
+        assert_eq!(fetch.flags, Some(vec!["\\Seen".to_owned()]));
+        assert_eq!(fetch.mod_seq, Some(7));
+        // The redundant `UID` item says the same.
+        let Response::Fetch(fetch) = text("* 26311 UIDFETCH (FLAGS () UID 26311)\r\n") else {
+            panic!("not a fetch");
+        };
+        assert_eq!(fetch.uid, Some(26311));
+        assert_eq!(
+            numeric(b"* 26311 UIDFETCH (FLAGS ())\r\n"),
+            Some((26311, b"UIDFETCH".as_slice()))
+        );
     }
 
     #[test]

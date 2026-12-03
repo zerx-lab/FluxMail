@@ -143,7 +143,19 @@ pub(crate) fn flag_states(answer: &Answer, uids: &RangeInclusive<Uid>) -> Vec<Fl
                 return None;
             };
             let uid = fetch.uid.filter(|uid| uids.contains(uid))?;
-            let (flags, keywords) = flags_of(fetch.flags.as_deref()?);
+            let (flags, mut keywords) = flags_of(fetch.flags.as_deref()?);
+            // Gmail's labels, where the fetch asked for them, are keywords
+            // (its system labels, `\Inbox` and the like, are mailboxes).
+            if let Some(labels) = &fetch.gmail_labels {
+                keywords.extend(
+                    labels
+                        .iter()
+                        .filter(|label| !label.starts_with('\\'))
+                        .cloned(),
+                );
+                keywords.sort_unstable();
+                keywords.dedup();
+            }
             Some(FlagState {
                 uid,
                 flags,

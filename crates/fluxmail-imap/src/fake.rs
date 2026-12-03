@@ -48,6 +48,11 @@ pub(crate) enum Step {
     Compress,
     /// Closes the connection without a word.
     Hangup,
+    /// From here on the server plays one that enabled UIDONLY (RFC 9586): a
+    /// command that takes message numbers is answered `BAD [UIDREQUIRED]`
+    /// without using up its turn in the script, and the script fails once
+    /// it ends.
+    RequireUids,
 }
 
 pub(crate) fn expect(command: &str, reply: &str) -> Step {
@@ -252,9 +257,12 @@ fn serve(
     let mut received = Vec::new();
     let mut tag = String::new();
     let mut continuation = false;
+    let mut require_uids = false;
+    let mut numbered: Option<String> = None;
     for step in steps {
         match step {
-            Step::Hangup => return Ok(received),
+            Step::Hangup => return outcome(received, numbered),
+            Step::RequireUids => require_uids = true,
             Step::Upgrade => {
                 let Transport::StartTls(config) = &transport else {
                     return Err("Upgrade needs a StartTls transport".to_owned());
@@ -277,17 +285,31 @@ fn serve(
                 })));
             }
             Step::Expect { command, reply } => {
-                let line = read_line(&mut reader)?
-                    .ok_or_else(|| format!("the client hung up; expected {command:?}"))?;
-                let sent = match line.split_once(' ') {
-                    _ if continuation => line.as_str(),
-                    Some((line_tag, sent)) => {
-                        tag = line_tag.to_owned();
-                        sent
+                let sent = loop {
+                    let line = read_line(&mut reader)?
+                        .ok_or_else(|| format!("the client hung up; expected {command:?}"))?;
+                    let sent = match line.split_once(' ') {
+                        _ if continuation => line.as_str(),
+                        Some((line_tag, sent)) => {
+                            tag = line_tag.to_owned();
+                            sent
+                        }
+                        None => line.as_str(),
+                    };
+                    if require_uids && !continuation && takes_numbers(sent) {
+                        numbered.get_or_insert_with(|| sent.to_owned());
+                        send(
+                            &mut reader,
+                            &format!(
+                                "{tag} BAD [UIDREQUIRED] Message numbers are not allowed once \
+UIDONLY is enabled\r\n"
+                            ),
+                        )?;
+                        continue;
                     }
-                    None => line.as_str(),
+                    break sent.to_owned();
                 };
-                received.push(sent.to_owned());
+                received.push(sent.clone());
                 if sent != command {
                     return Err(format!("expected {command:?}, got {sent:?}"));
                 }
@@ -305,9 +327,29 @@ fn serve(
         }
     }
     match read_line(&mut reader)? {
-        None => Ok(received),
+        None => outcome(received, numbered),
         Some(extra) => Err(format!("unexpected command after the script: {extra:?}")),
     }
+}
+
+/// What a script that ran to its end returns: the commands the client sent,
+/// unless one of them used message numbers after [`Step::RequireUids`].
+fn outcome(received: Vec<String>, numbered: Option<String>) -> Result<Vec<String>, String> {
+    match numbered {
+        None => Ok(received),
+        Some(command) => Err(format!(
+            "the client used message numbers under UIDONLY: {command:?}"
+        )),
+    }
+}
+
+/// Whether `command` is one that takes message numbers, which UIDONLY
+/// forbids (RFC 9586 sections 3.2 and 3.8): the `UID` forms are fine.
+fn takes_numbers(command: &str) -> bool {
+    let verb = command.split(' ').next().unwrap_or_default();
+    ["FETCH", "STORE", "COPY", "MOVE", "SEARCH", "SORT", "THREAD"]
+        .iter()
+        .any(|numbered| verb.eq_ignore_ascii_case(numbered))
 }
 
 #[expect(

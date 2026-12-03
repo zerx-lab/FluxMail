@@ -89,6 +89,11 @@ impl<'a> Credentials<'a> {
         }
     }
 
+    /// The name the login uses; empty for a client certificate.
+    pub(crate) fn username(&self) -> &str {
+        self.username
+    }
+
     /// A name and an OAuth 2.0 access token for the server at `host:port`.
     pub(crate) fn bearer(
         username: &'a str,
@@ -161,9 +166,9 @@ impl Capabilities {
         })
     }
 
-    /// The extensions the session can use. `compress`, `qresync` and
-    /// `utf8_accept` are only offered here: the session turns them on, and
-    /// sets them when it did.
+    /// The extensions the session can use. `compress`, `qresync`,
+    /// `utf8_accept` and `uidonly` are only offered here: the session turns
+    /// them on, and sets them when it did.
     pub(crate) fn features(&self) -> SessionFeatures {
         let qresync = self.has("QRESYNC");
         SessionFeatures {
@@ -200,9 +205,16 @@ impl Capabilities {
             esort: self.has("ESORT"),
             context_sort: self.has("CONTEXT=SORT"),
             catenate: self.has("CATENATE"),
+            urlauth: self.has("URLAUTH"),
             savedate: self.has("SAVEDATE"),
             create_special_use: self.has("CREATE-SPECIAL-USE"),
             metadata: self.has("METADATA"),
+            within: self.has("WITHIN"),
+            fuzzy_search: self.has("SEARCH=FUZZY"),
+            multisearch: self.has("MULTISEARCH"),
+            uidonly: false,
+            list_metadata: self.has("LIST-METADATA"),
+            list_myrights: self.has("LIST-MYRIGHTS"),
         }
     }
 }

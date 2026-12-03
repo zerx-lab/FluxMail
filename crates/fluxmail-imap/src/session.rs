@@ -1,27 +1,28 @@
 //! A logged-in IMAP connection as the engine's [`MailSession`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
 
 use fluxmail_engine::{
-    AppendMessage, Appended, BodyPart, FlagState, FlagUpdate, IdleOutcome, Interrupt, MailSession,
-    MailboxStatus, Namespace, Namespaces, Notified, PartEncoding, QresyncSelect, QresyncState,
-    RemoteError, RemoteErrorKind, RemoteMailbox, RemoteMessage, SelectedMailbox, SessionFeatures,
-    Uid,
+    AppendMessage, Appended, BodyPart, CatenatePart, FlagState, FlagUpdate, IdleOutcome, Interrupt,
+    MailSession, MailboxHits, MailboxStatus, MessageUrl, Namespace, Namespaces, Notified,
+    PartEncoding, QresyncSelect, QresyncState, RemoteError, RemoteErrorKind, RemoteMailbox,
+    RemoteMessage, SelectedMailbox, SessionFeatures, Uid, UrlAccess,
 };
 use fluxmail_proto::{
-    AclEntry, AclRights, MailboxColor, MailboxRights, MailboxRole, MessageFlags, Quota,
+    AclEntry, AclRights, MailboxColor, MailboxRights, MailboxRole, MessageFlags, Quota, QuotaLimit,
     QuotaResource, SearchCriteria,
 };
 
 use crate::client::{Answer, Client, IdleStart};
-use crate::command::{self, Command, expand, pairs, top_uids, uid_sets};
-use crate::error::{needs_mailbox, no_connection, protocol};
+use crate::command::{self, Command, expand, pairs, quote, top_uids, uid_sets};
+use crate::error::{needs_mailbox, no_connection, protocol, unsupported};
 use crate::response::{self, Code, Response, Status};
 use crate::search::Return;
 use crate::transport::Link;
+use crate::url::{self, Origin};
 use crate::{datetime, decode, login, mailbox, message, search, store, utf7};
 
 /// Sent after login to servers that advertise `ID` (RFC 2971). NetEase's
@@ -43,10 +44,10 @@ const MIN_IDLE: Duration = Duration::from_millis(1);
 
 /// The annotation (METADATA, RFC 5464) that keeps a mailbox's color for
 /// FluxMail: the text color and the background, joined by a comma.
-const COLOR_ENTRY: &str = "/private/vendor/fluxmail/color";
+pub(crate) const COLOR_ENTRY: &str = "/private/vendor/fluxmail/color";
 
 /// The annotation some servers and clients keep a mailbox's background in.
-const PLAIN_COLOR_ENTRY: &str = "/private/color";
+pub(crate) const PLAIN_COLOR_ENTRY: &str = "/private/color";
 
 /// A session the engine drives. Every method is a few commands; none
 /// retries, and one that returns [`RemoteErrorKind::Unreachable`] means the
@@ -78,6 +79,9 @@ pub(crate) struct ImapSession {
     /// The prefixes of the other-users and shared namespaces (RFC 2342):
     /// asked once, when the first listing needs them.
     foreign: Option<Vec<String>>,
+    /// Who the account is on this server, which the URLs of URLAUTH name;
+    /// `None` when the login does not say (a client certificate).
+    origin: Option<Origin>,
 }
 
 /// What the session knows of its selected mailbox.
@@ -126,11 +130,23 @@ impl ImapSession {
             append_limit_per_mailbox: false,
             append_limits: HashMap::new(),
             foreign: None,
+            origin: None,
         }
     }
 
+    /// Tells the session who the account is on `host:port`, so that it can
+    /// name the account in the URLs of URLAUTH. An empty `user` (a client
+    /// certificate login) leaves it unknown.
+    pub(crate) fn set_origin(&mut self, user: &str, host: &str, port: u16) {
+        self.origin = (!user.is_empty()).then(|| Origin {
+            user: user.to_owned(),
+            host: host.to_owned(),
+            port,
+        });
+    }
+
     /// Learns what the server offers, switches on what the session uses
-    /// (compression, QRESYNC, UTF8=ACCEPT), then tells the server who the
+    /// (compression, QRESYNC, UTF8=ACCEPT, UIDONLY), then tells the server who the
     /// client is when it asks to know. A server that refuses any of that is
     /// not an error: only a lost connection is.
     pub(crate) fn introduce(
@@ -186,6 +202,11 @@ impl ImapSession {
         if capabilities.has("UTF8=ACCEPT") || utf8_only {
             enable.push("UTF8=ACCEPT");
         }
+        // UIDONLY (RFC 9586): once on, the server numbers messages by uid
+        // alone, so the session must never send a message number.
+        if capabilities.has("UIDONLY") {
+            enable.push("UIDONLY");
+        }
         if !enable.is_empty() {
             let answer = self.exchange(&Command::new("ENABLE").arg(&enable.join(" ")))?;
             if answer.completion.status == Status::Ok {
@@ -195,6 +216,7 @@ impl ImapSession {
                         self.rev2 |= has("IMAP4REV2");
                         self.features.qresync |= has("QRESYNC");
                         self.features.utf8_accept |= has("UTF8=ACCEPT");
+                        self.features.uidonly |= has("UIDONLY");
                     }
                 }
             }
@@ -315,7 +337,9 @@ so mailbox names cannot be exchanged with it",
                         selected.exists = selected.exists.map(|count| count.saturating_sub(1));
                     }
                     self.report_selected(true);
-                } else if word.eq_ignore_ascii_case(b"FETCH") {
+                } else if word.eq_ignore_ascii_case(b"FETCH")
+                    || word.eq_ignore_ascii_case(b"UIDFETCH")
+                {
                     self.report_selected(!fetching);
                 }
                 continue;
@@ -472,17 +496,95 @@ so mailbox names cannot be exchanged with it",
         }
     }
 
-    fn require_uid_expunge(&self) -> Result<(), RemoteError> {
+    /// Makes sure that expunging exactly `uids` is possible before anything
+    /// is sent that changes a message. With UIDPLUS (or IMAP4rev2) that is
+    /// `UID EXPUNGE`. Without it only a plain `EXPUNGE` is left, which
+    /// removes every message marked `\Deleted`: it is safe only when the
+    /// mailbox holds none but `uids` (`UID SEARCH DELETED`); otherwise it is
+    /// refused, so that no message the person did not ask about goes.
+    fn ensure_exact_expunge(&mut self, uids: &[Uid]) -> Result<(), RemoteError> {
         if self.features.uidplus {
+            return Ok(());
+        }
+        let answer = self.exec(&Command::new("UID SEARCH").arg("DELETED"))?;
+        let wanted: HashSet<Uid> = uids.iter().copied().collect();
+        if expand(&Self::ranges_of(&answer))
+            .iter()
+            .all(|uid| wanted.contains(uid))
+        {
             Ok(())
         } else {
-            Err(protocol("the server does not support UID EXPUNGE"))
+            Err(protocol(
+                "the server does not support UID EXPUNGE, and the mailbox holds other \
+messages marked \\Deleted, which a plain EXPUNGE would remove too",
+            ))
         }
     }
 
-    /// Marks and expunges only the requested UIDs. The caller has checked
-    /// that UID EXPUNGE is available before sending any mutating command.
+    /// Writes the Gmail labels `updates` add and remove (`X-GM-LABELS`):
+    /// the keywords that are not flags (`\...`) and not reserved
+    /// (`$...`). Messages that change the same way go in one command.
+    fn store_labels(&mut self, updates: &[FlagUpdate]) -> Result<(), RemoteError> {
+        let mut groups: BTreeMap<(Vec<String>, Vec<String>), Vec<Uid>> = BTreeMap::new();
+        for update in updates {
+            let labels = |names: &[String]| {
+                let mut labels: Vec<String> = names
+                    .iter()
+                    .filter(|name| is_label(name))
+                    .cloned()
+                    .collect();
+                labels.sort_unstable();
+                labels.dedup();
+                labels
+            };
+            let (add, remove) = (
+                labels(&update.add_keywords),
+                labels(&update.remove_keywords),
+            );
+            if !add.is_empty() || !remove.is_empty() {
+                groups.entry((add, remove)).or_default().push(update.uid);
+            }
+        }
+        for ((add, remove), uids) in groups {
+            for (operation, labels) in [("-X-GM-LABELS", &remove), ("+X-GM-LABELS", &add)] {
+                if labels.is_empty() {
+                    continue;
+                }
+                let names = labels
+                    .iter()
+                    .map(|label| quote(&self.server_name(label)))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .join(" ");
+                let commands: Vec<Command<'_>> = uid_sets(&uids)
+                    .iter()
+                    .map(|set| {
+                        Command::new("UID STORE")
+                            .arg(set)
+                            .arg(&format!("{operation} ({names})"))
+                    })
+                    .collect();
+                self.exec_all(&commands)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Marks and expunges only the requested UIDs. The caller has made sure
+    /// of that with [`ensure_exact_expunge`](Self::ensure_exact_expunge)
+    /// before sending any mutating command.
     fn delete_marked(&mut self, sets: &[String]) -> Result<(), RemoteError> {
+        if !self.features.uidplus {
+            let mut commands: Vec<Command<'_>> = sets
+                .iter()
+                .map(|set| {
+                    Command::new("UID STORE")
+                        .arg(set)
+                        .arg("+FLAGS.SILENT (\\Deleted)")
+                })
+                .collect();
+            commands.push(Command::new("EXPUNGE"));
+            return self.exec_all(&commands).map(drop);
+        }
         for set in sets {
             let mark = Command::new("UID STORE")
                 .arg(set)
@@ -678,7 +780,17 @@ so mailbox names cannot be exchanged with it",
     /// The colors the account kept as annotations of its mailboxes
     /// (METADATA): one `GETMETADATA` for each selectable mailbox, sent
     /// together. A mailbox the server will not tell keeps no color.
-    fn read_colors(&mut self, mailboxes: &mut [RemoteMailbox]) -> Result<(), RemoteError> {
+    fn read_colors(
+        &mut self,
+        mailboxes: &mut [RemoteMailbox],
+        listed: Option<HashMap<String, Option<MailboxColor>>>,
+    ) -> Result<(), RemoteError> {
+        if let Some(mut listed) = listed {
+            for mailbox in mailboxes.iter_mut().filter(|mailbox| mailbox.selectable) {
+                mailbox.color = listed.remove(&mailbox.remote).flatten();
+            }
+            return Ok(());
+        }
         let mut asked = Vec::new();
         for mailbox in mailboxes.iter_mut().filter(|mailbox| mailbox.selectable) {
             if let Ok(command) = Command::new("GETMETADATA").mailbox(&mailbox.remote) {
@@ -720,20 +832,32 @@ impl MailSession for ImapSession {
     fn list(&mut self) -> Result<Vec<RemoteMailbox>, RemoteError> {
         let list = mailbox::list_command(self.features);
         self.check_open()?;
+        let mut listed = None;
         let mut mailboxes = if self.features.list_extended {
             let answer = self.exec(&list)?;
-            mailbox::parse_list(&[&answer], self.utf8_mailboxes())
+            let mailboxes = mailbox::parse_list(&[&answer], self.utf8_mailboxes());
+            listed = Some(answer);
+            mailboxes
         } else {
             // Without LIST-EXTENDED the subscriptions are a second list.
             let answers = self.exec_all(&[list, mailbox::lsub_command()])?;
             let answers: Vec<&Answer> = answers.iter().collect();
             mailbox::parse_list(&answers, self.utf8_mailboxes())
         };
+        // What the list itself carried (LIST-METADATA, LIST-MYRIGHTS) is not
+        // asked for again mailbox by mailbox.
+        let utf8 = self.utf8_mailboxes();
+        let rights = (self.features.list_myrights && self.features.acl)
+            .then(|| listed.as_ref().map(|answer| listed_rights(answer, utf8)))
+            .flatten();
+        let colors = (self.features.list_metadata && self.features.metadata)
+            .then(|| listed.as_ref().map(|answer| listed_colors(answer, utf8)))
+            .flatten();
         if self.features.namespace {
-            self.mark_shared(&mut mailboxes)?;
+            self.mark_shared(&mut mailboxes, rights)?;
         }
         if self.features.metadata {
-            self.read_colors(&mut mailboxes)?;
+            self.read_colors(&mut mailboxes, colors)?;
         }
         Ok(mailboxes)
     }
@@ -831,6 +955,9 @@ impl MailSession for ImapSession {
 
     fn fetch_newest(&mut self, count: u32) -> Result<Vec<RemoteMessage>, RemoteError> {
         self.check_open()?;
+        if self.features.uidonly {
+            return self.fetch_newest_by_uid(count);
+        }
         let exists = self.exists()?;
         if count == 0 || exists == 0 {
             return Ok(Vec::new());
@@ -887,9 +1014,12 @@ impl MailSession for ImapSession {
         if uids.is_empty() {
             return Ok(Vec::new());
         }
-        let items = match changed_since {
-            Some(mod_seq) => format!("(UID FLAGS) (CHANGEDSINCE {mod_seq})"),
-            None => String::from("(UID FLAGS)"),
+        // Gmail's labels are keywords here: they come with the flags.
+        let items = match (changed_since, self.features.gmail) {
+            (Some(mod_seq), true) => format!("(UID FLAGS X-GM-LABELS) (CHANGEDSINCE {mod_seq})"),
+            (Some(mod_seq), false) => format!("(UID FLAGS) (CHANGEDSINCE {mod_seq})"),
+            (None, true) => String::from("(UID FLAGS X-GM-LABELS)"),
+            (None, false) => String::from("(UID FLAGS)"),
         };
         let command = Command::new("UID FETCH")
             .arg(&format!("{}:{}", uids.start(), uids.end()))
@@ -1004,8 +1134,7 @@ impl MailSession for ImapSession {
             if self.features.esort && self.features.context_sort {
                 // The server cuts the window itself (RFC 5267): only the
                 // `count` newest by date come back.
-                let search =
-                    search::command(criteria, self.features, Return::NewestByDate(count))?;
+                let search = search::command(criteria, self.features, Return::NewestByDate(count))?;
                 let answer = self.exec(&search.command)?;
                 return Ok(Self::window_of(&answer));
             }
@@ -1137,6 +1266,24 @@ impl MailSession for ImapSession {
 
     fn store_flags(&mut self, updates: &[FlagUpdate]) -> Result<Vec<Uid>, RemoteError> {
         let mut refused = Vec::new();
+        // Gmail keeps its labels apart from the flags: they are written with
+        // `X-GM-LABELS`, and the rest goes as flags.
+        let plain: Vec<FlagUpdate>;
+        let updates = if self.features.gmail {
+            self.store_labels(updates)?;
+            plain = updates
+                .iter()
+                .map(|update| {
+                    let mut update = update.clone();
+                    update.add_keywords.retain(|name| !is_label(name));
+                    update.remove_keywords.retain(|name| !is_label(name));
+                    update
+                })
+                .collect();
+            &plain[..]
+        } else {
+            updates
+        };
         for batch in store::batches(updates)? {
             // A keyword the mailbox cannot keep is left out instead of
             // failing the whole `STORE`.
@@ -1177,6 +1324,73 @@ impl MailSession for ImapSession {
         Ok(refused)
     }
 
+    fn set_quota(&mut self, root: &str, limits: &[QuotaLimit]) -> Result<(), RemoteError> {
+        if !self.features.quota {
+            return Err(protocol("the server does not offer QUOTA"));
+        }
+        let resources: Vec<String> = limits
+            .iter()
+            .map(|limit| {
+                let (name, unit) = quota_resource_name(limit.resource);
+                format!("{name} {}", limit.limit.div_ceil(unit))
+            })
+            .collect();
+        // The server's own words come back when it refuses (a missing
+        // permission is `Denied`).
+        let command = Command::new("SETQUOTA")
+            .mailbox(root)?
+            .arg(&format!("({})", resources.join(" ")));
+        self.exec(&command).map(drop)
+    }
+
+    fn search_mailboxes(
+        &mut self,
+        remotes: &[String],
+        criteria: &SearchCriteria,
+        count: u32,
+    ) -> Result<Option<Vec<MailboxHits>>, RemoteError> {
+        if !self.features.multisearch || !self.features.esearch || remotes.is_empty() {
+            return Ok(None);
+        }
+        let names: Vec<String> = remotes
+            .iter()
+            .map(|remote| self.server_name(remote))
+            .collect();
+        let search = search::command_in(criteria, self.features, &names)?;
+        if search.attachments.is_some() {
+            // A filter the server cannot apply runs on each mailbox's hits.
+            return Ok(None);
+        }
+        let answer = self.exec(&search.command)?;
+        let keep = usize::try_from(count).unwrap_or(usize::MAX);
+        let mut hits = Vec::new();
+        for line in &answer.untagged {
+            let Some(Response::Esearch(data)) = response::parse(line) else {
+                continue;
+            };
+            let (Some(name), Some(uid_validity)) = (data.mailbox, data.uid_validity) else {
+                continue;
+            };
+            let Some(remote) = names
+                .iter()
+                .zip(remotes)
+                .find_map(|(sent, remote)| (*sent == name).then(|| remote.clone()))
+            else {
+                continue;
+            };
+            let mut uids = expand(&data.all);
+            uids.drain(..uids.len().saturating_sub(keep));
+            if !uids.is_empty() {
+                hits.push(MailboxHits {
+                    remote,
+                    uid_validity,
+                    uids,
+                });
+            }
+        }
+        Ok(Some(hits))
+    }
+
     fn mark_seen(&mut self, uids: RangeInclusive<Uid>) -> Result<(), RemoteError> {
         if uids.is_empty() {
             return Ok(());
@@ -1198,7 +1412,7 @@ impl MailSession for ImapSession {
             "UID MOVE"
         } else {
             // Refuse before copying if the source cannot be removed by UID.
-            self.require_uid_expunge()?;
+            self.ensure_exact_expunge(uids)?;
             "UID COPY"
         };
         let sets = uid_sets(uids);
@@ -1217,7 +1431,8 @@ impl MailSession for ImapSession {
     fn copy_messages(&mut self, uids: &[Uid], to: &str) -> Result<Vec<(Uid, Uid)>, RemoteError> {
         let mut copied = Vec::new();
         for set in uid_sets(uids) {
-            let answer = self.exec_or_create(&Command::new("UID COPY").arg(&set).mailbox(to)?, to)?;
+            let answer =
+                self.exec_or_create(&Command::new("UID COPY").arg(&set).mailbox(to)?, to)?;
             copied.extend(Self::copied(&answer));
         }
         Ok(copied)
@@ -1227,7 +1442,7 @@ impl MailSession for ImapSession {
         if uids.is_empty() {
             return Ok(());
         }
-        self.require_uid_expunge()?;
+        self.ensure_exact_expunge(uids)?;
         self.delete_marked(&uid_sets(uids))
     }
 
@@ -1249,6 +1464,94 @@ impl MailSession for ImapSession {
         let command = self.append_command(Command::new("APPEND").mailbox(remote)?, &[message])?;
         let answer = self.exec_or_create(&command, remote)?;
         Ok(Self::appended(&answer, 1).pop().flatten())
+    }
+
+    fn append_catenated(
+        &mut self,
+        remote: &str,
+        parts: &[CatenatePart<'_>],
+        flags: MessageFlags,
+        keywords: &[String],
+        internal_date: Option<i64>,
+    ) -> Result<Option<(u32, Uid)>, RemoteError> {
+        if !self.features.catenate {
+            return Err(unsupported("the server does not offer CATENATE"));
+        }
+        if parts.is_empty() {
+            return Err(protocol("a CATENATE message needs at least one part"));
+        }
+        let command = Command::new("APPEND").mailbox(remote)?;
+        let command = self.append_attributes(command, flags, keywords, internal_date)?;
+        let command = self.catenate_command(command, parts)?;
+        let answer = self.exec_or_create(&command, remote)?;
+        Ok(Self::appended(&answer, 1).pop().flatten())
+    }
+
+    fn authorize_urls(
+        &mut self,
+        urls: &[(MessageUrl<'_>, UrlAccess)],
+    ) -> Result<Vec<String>, RemoteError> {
+        if !self.features.urlauth {
+            return Err(unsupported("the server does not offer URLAUTH"));
+        }
+        let Some(origin) = &self.origin else {
+            return Err(unsupported(
+                "the session does not know the account's user name, which the URLs of URLAUTH name",
+            ));
+        };
+        if urls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let utf8 = self.utf8_mailboxes();
+        let mut command = Command::new("GENURLAUTH");
+        for (at, access) in urls {
+            command = command
+                .string(url::rump(origin, at, *access, utf8)?, false)?
+                .arg("INTERNAL");
+        }
+        let answer = self.exec(&command)?;
+        let authorized = answer
+            .untagged
+            .iter()
+            .find_map(|line| match response::parse(line) {
+                Some(Response::GenUrlAuth(authorized)) => Some(authorized),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if authorized.len() != urls.len() {
+            return Err(protocol(format!(
+                "the server authorized {} of {} URLs",
+                authorized.len(),
+                urls.len()
+            )));
+        }
+        Ok(authorized)
+    }
+
+    fn fetch_url(&mut self, url: &str) -> Result<Option<Vec<u8>>, RemoteError> {
+        if !self.features.urlauth {
+            return Err(unsupported("the server does not offer URLAUTH"));
+        }
+        let answer = self.exec(&Command::new("URLFETCH").string(url, false)?)?;
+        answer
+            .untagged
+            .iter()
+            .find_map(|line| match response::parse(line) {
+                Some(Response::UrlFetch { data }) => Some(data.map(std::borrow::Cow::into_owned)),
+                _ => None,
+            })
+            .ok_or_else(|| protocol("the server answered URLFETCH without data"))
+    }
+
+    fn reset_url_key(&mut self, remote: Option<&str>) -> Result<(), RemoteError> {
+        if !self.features.urlauth {
+            return Err(unsupported("the server does not offer URLAUTH"));
+        }
+        let command = match remote {
+            Some(name) => Command::new("RESETKEY").mailbox(name)?,
+            None => Command::new("RESETKEY"),
+        };
+        self.exec(&command).map(drop)
     }
 
     fn append_limit(&mut self, remote: &str) -> Result<Option<u64>, RemoteError> {
@@ -1528,7 +1831,13 @@ impl MailSession for ImapSession {
                 response::numeric(line),
                 Some((_, word)) if word.eq_ignore_ascii_case(b"EXISTS")
                     || word.eq_ignore_ascii_case(b"EXPUNGE")
-            )
+            ) || (line
+                .get(2)
+                .is_some_and(|byte| byte.eq_ignore_ascii_case(&b'V'))
+                && matches!(
+                    response::parse(line),
+                    Some(Response::Vanished { earlier: false, .. })
+                ))
         });
         if changed {
             Ok(IdleOutcome::Changed)
@@ -1636,12 +1945,7 @@ impl MailSession for ImapSession {
             .ok_or_else(|| protocol("the server sent no LISTRIGHTS answer"))
     }
 
-    fn set_acl(
-        &mut self,
-        remote: &str,
-        identifier: &str,
-        rights: &str,
-    ) -> Result<(), RemoteError> {
+    fn set_acl(&mut self, remote: &str, identifier: &str, rights: &str) -> Result<(), RemoteError> {
         self.require_acl()?;
         let command = Command::new("SETACL")
             .mailbox(remote)?
@@ -1710,27 +2014,12 @@ impl ImapSession {
         messages: &[AppendMessage<'c>],
     ) -> Result<Command<'c>, RemoteError> {
         for message in messages {
-            let flags = message.flags;
-            let update = FlagUpdate {
-                seen: flags.seen.then_some(true),
-                flagged: flags.flagged.then_some(true),
-                answered: flags.answered.then_some(true),
-                draft: flags.draft.then_some(true),
-                forwarded: flags.forwarded.then_some(true),
-                add_keywords: message.keywords.to_vec(),
-                ..FlagUpdate::default()
-            };
-            let planned = store::batches(&[update])?;
-            let names = planned
-                .first()
-                .map(|batch| batch.add.join(" "))
-                .unwrap_or_default();
-            if !names.is_empty() {
-                command = command.arg(&format!("({names})"));
-            }
-            if let Some(date) = message.internal_date {
-                command = command.arg(&format!("\"{}\"", datetime::format(date)));
-            }
+            command = self.append_attributes(
+                command,
+                message.flags,
+                message.keywords,
+                message.internal_date,
+            )?;
             command = if self.features.utf8_accept && header_is_utf8(message.raw) {
                 command.arg("UTF8 (").literal(message.raw, true).raw(")")
             } else {
@@ -1738,6 +2027,59 @@ impl ImapSession {
             };
         }
         Ok(command)
+    }
+
+    /// The flags and the date that precede the data of one message in an
+    /// `APPEND`.
+    fn append_attributes<'c>(
+        &self,
+        mut command: Command<'c>,
+        flags: MessageFlags,
+        keywords: &[String],
+        internal_date: Option<i64>,
+    ) -> Result<Command<'c>, RemoteError> {
+        let update = FlagUpdate {
+            seen: flags.seen.then_some(true),
+            flagged: flags.flagged.then_some(true),
+            answered: flags.answered.then_some(true),
+            draft: flags.draft.then_some(true),
+            forwarded: flags.forwarded.then_some(true),
+            add_keywords: keywords.to_vec(),
+            ..FlagUpdate::default()
+        };
+        let planned = store::batches(&[update])?;
+        let names = planned
+            .first()
+            .map(|batch| batch.add.join(" "))
+            .unwrap_or_default();
+        if !names.is_empty() {
+            command = command.arg(&format!("({names})"));
+        }
+        if let Some(date) = internal_date {
+            command = command.arg(&format!("\"{}\"", datetime::format(date)));
+        }
+        Ok(command)
+    }
+
+    /// `command` followed by the `CATENATE` data of one message (RFC 4469):
+    /// the texts as literals and the URLs of the sections the server holds.
+    fn catenate_command<'c>(
+        &self,
+        command: Command<'c>,
+        parts: &[CatenatePart<'c>],
+    ) -> Result<Command<'c>, RemoteError> {
+        let utf8 = self.utf8_mailboxes();
+        let mut command = command.arg("CATENATE (");
+        for (index, part) in parts.iter().enumerate() {
+            if index > 0 {
+                command = command.raw(" ");
+            }
+            command = match part {
+                CatenatePart::Text(bytes) => command.raw("TEXT ").literal(bytes, false),
+                CatenatePart::Url(at) => command.raw("URL").string(url::path(at, utf8)?, false)?,
+            };
+        }
+        Ok(command.raw(")"))
     }
 
     /// Sends `messages` in one `APPEND` (MULTIAPPEND).
@@ -1839,6 +2181,34 @@ impl ImapSession {
         }
     }
 
+    /// `fetch_newest` for a session that must not send message numbers
+    /// (UIDONLY): the newest `count` messages are those with the highest
+    /// uids, which a search names.
+    fn fetch_newest_by_uid(&mut self, count: u32) -> Result<Vec<RemoteMessage>, RemoteError> {
+        if self.selected.is_none() {
+            return Err(protocol("no mailbox is selected"));
+        }
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let criteria = SearchCriteria::default();
+        let uids = if self.features.esearch && self.features.partial {
+            // The server cuts the window itself (RFC 9394).
+            let search = search::command(&criteria, self.features, Return::Newest(count))?;
+            let answer = self.exec(&search.command)?;
+            Self::window_of(&answer)
+        } else {
+            let search = search::command(&criteria, self.features, Return::All)?;
+            let answer = self.exec(&search.command)?;
+            let wanted = usize::try_from(count).unwrap_or(usize::MAX);
+            top_uids(&Self::ranges_of(&answer), wanted)
+        };
+        if uids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.envelopes_of(&uids)
+    }
+
     /// The uids of the window an `ESEARCH ... PARTIAL` answer holds,
     /// ascending.
     fn window_of(answer: &Answer) -> Vec<Uid> {
@@ -1896,7 +2266,11 @@ impl ImapSession {
     /// namespace (RFC 2342), and with ACL asks what the account may do in
     /// each of them (`MYRIGHTS`, RFC 4314). A mailbox whose rights the
     /// server will not tell keeps `None`: the server decides, as before.
-    fn mark_shared(&mut self, mailboxes: &mut [RemoteMailbox]) -> Result<(), RemoteError> {
+    fn mark_shared(
+        &mut self,
+        mailboxes: &mut [RemoteMailbox],
+        listed: Option<HashMap<String, MailboxRights>>,
+    ) -> Result<(), RemoteError> {
         if self.foreign.is_none() {
             let namespaces = self.namespace()?;
             self.foreign = Some(
@@ -1916,6 +2290,15 @@ impl ImapSession {
                 .any(|prefix| within(&mailbox.remote, prefix));
         }
         if !self.features.acl {
+            return Ok(());
+        }
+        if let Some(listed) = listed {
+            for mailbox in mailboxes
+                .iter_mut()
+                .filter(|mailbox| mailbox.shared && mailbox.selectable)
+            {
+                mailbox.rights = listed.get(&mailbox.remote).copied();
+            }
             return Ok(());
         }
         let mut asked = Vec::new();
@@ -1938,7 +2321,9 @@ impl ImapSession {
                 .untagged
                 .iter()
                 .find_map(|line| match response::parse(line) {
-                    Some(Response::MyRights(rights)) => Some(MailboxRights::from_letters(&rights)),
+                    Some(Response::MyRights { rights, .. }) => {
+                        Some(MailboxRights::from_letters(&rights))
+                    }
                     _ => None,
                 });
         }
@@ -1946,22 +2331,74 @@ impl ImapSession {
     }
 }
 
+/// The rights the `MYRIGHTS` answers of a `LIST ... RETURN (MYRIGHTS)` carry
+/// (RFC 8440), by the mailbox's name.
+fn listed_rights(answer: &Answer, utf8: bool) -> HashMap<String, MailboxRights> {
+    answer
+        .untagged
+        .iter()
+        .filter_map(|line| match response::parse(line) {
+            Some(Response::MyRights { mailbox, rights }) => Some((
+                listed_name(mailbox, utf8),
+                MailboxRights::from_letters(&rights),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The color the `METADATA` answers of a `LIST ... RETURN (METADATA (...))`
+/// carry (RFC 9590), by the mailbox's name; `None` for a mailbox without one.
+fn listed_colors(answer: &Answer, utf8: bool) -> HashMap<String, Option<MailboxColor>> {
+    let mut entries: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
+    for line in &answer.untagged {
+        if let Some(Response::Metadata {
+            mailbox,
+            entries: found,
+        }) = response::parse(line)
+        {
+            entries
+                .entry(listed_name(mailbox, utf8))
+                .or_default()
+                .extend(found);
+        }
+    }
+    entries
+        .into_iter()
+        .map(|(mailbox, entries)| (mailbox, color_in(entries)))
+        .collect()
+}
+
+/// A mailbox name as the answers of a `LIST` send it, as it is stored.
+fn listed_name(name: String, utf8: bool) -> String {
+    if utf8 { name } else { utf7::decode(&name) }
+}
+
 /// The color a `GETMETADATA` answer carries: FluxMail's own entry, else the
 /// plain one.
 fn color_of(answer: &Answer) -> Option<MailboxColor> {
+    color_in(
+        answer
+            .untagged
+            .iter()
+            .filter_map(|line| match response::parse(line) {
+                Some(Response::Metadata { entries, .. }) => Some(entries),
+                _ => None,
+            })
+            .flatten(),
+    )
+}
+
+/// The color among metadata `entries`: FluxMail's own, else the plain one.
+fn color_in(entries: impl IntoIterator<Item = (String, Option<String>)>) -> Option<MailboxColor> {
     let mut own = None;
     let mut plain = None;
-    for line in &answer.untagged {
-        let Some(Response::Metadata { entries, .. }) = response::parse(line) else {
-            continue;
-        };
-        for (name, value) in entries {
-            let Some(value) = value else { continue };
-            if name.eq_ignore_ascii_case(COLOR_ENTRY) {
-                own = own_color(&value);
-            } else if name.eq_ignore_ascii_case(PLAIN_COLOR_ENTRY) {
-                plain = plain_color(&value);
-            }
+    for (name, value) in entries {
+        let Some(value) = value else { continue };
+        if name.eq_ignore_ascii_case(COLOR_ENTRY) {
+            own = own_color(&value);
+        } else if name.eq_ignore_ascii_case(PLAIN_COLOR_ENTRY) {
+            plain = plain_color(&value);
         }
     }
     own.or(plain)
@@ -2074,6 +2511,23 @@ impl QuotaAnswers {
 /// The resource a `QUOTA` answer names and the number of bytes or items its
 /// numbers count (RFC 9208 section 5: storage is counted in units of 1024
 /// octets).
+/// Whether the keyword `name` is a Gmail label: not a flag (`\...`) and not
+/// in the reserved space of `$...` keywords.
+fn is_label(name: &str) -> bool {
+    !name.starts_with(['\\', '$'])
+}
+
+/// The name `SETQUOTA` gives `resource` and the bytes or items one of its
+/// units counts: the inverse of [`quota_resource`].
+fn quota_resource_name(resource: QuotaResource) -> (&'static str, u64) {
+    match resource {
+        QuotaResource::Storage => ("STORAGE", 1024),
+        QuotaResource::Messages => ("MESSAGE", 1),
+        QuotaResource::Mailboxes => ("MAILBOX", 1),
+        QuotaResource::AnnotationStorage => ("ANNOTATION-STORAGE", 1024),
+    }
+}
+
 fn quota_resource(name: &str) -> Option<(QuotaResource, u64)> {
     match name {
         "STORAGE" => Some((QuotaResource::Storage, 1024)),

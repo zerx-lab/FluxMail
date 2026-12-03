@@ -3,7 +3,7 @@
 use fluxmail_engine::{RemoteError, SessionFeatures};
 use fluxmail_proto::SearchCriteria;
 
-use crate::command::Command;
+use crate::command::{Command, quote};
 use crate::datetime;
 use crate::error::protocol;
 use crate::store::is_keyword;
@@ -63,9 +63,8 @@ pub(crate) fn command<'a>(
 
     let mut command = match returning {
         Return::ByDate => Command::new("UID SORT").arg("(REVERSE DATE) UTF-8"),
-        Return::NewestByDate(count) => {
-            Command::new("UID SORT").arg(&format!("RETURN (PARTIAL 1:{count}) (REVERSE DATE) UTF-8"))
-        }
+        Return::NewestByDate(count) => Command::new("UID SORT")
+            .arg(&format!("RETURN (PARTIAL 1:{count}) (REVERSE DATE) UTF-8")),
         Return::All => {
             let search = Command::new("UID SEARCH");
             if features.esearch {
@@ -85,7 +84,59 @@ pub(crate) fn command<'a>(
         command = command.arg("CHARSET UTF-8");
     }
 
+    add_criteria(command, criteria, features)
+}
+
+/// `ESEARCH IN (mailboxes)` for `criteria` (MULTISEARCH, RFC 7377): every
+/// hit, uid and mailbox, of each of the mailboxes named as the server takes
+/// them, none of them selected. The answer is one `ESEARCH` for each
+/// mailbox with hits.
+pub(crate) fn command_in<'a>(
+    criteria: &'a SearchCriteria,
+    features: SessionFeatures,
+    mailboxes: &[String],
+) -> Result<Search<'a>, RemoteError> {
+    let mut command = Command::new("ESEARCH").arg("IN (");
+    for (at, mailbox) in mailboxes.iter().enumerate() {
+        command = if at == 0 {
+            command.raw(&quote(mailbox)?)
+        } else {
+            command.mailbox(mailbox)?
+        };
+    }
+    command = command.raw(")").arg("RETURN (ALL)");
+    let wide = [
+        &criteria.text,
+        &criteria.from,
+        &criteria.to,
+        &criteria.subject,
+        &criteria.body,
+    ]
+    .iter()
+    .filter_map(|text| text.as_deref())
+    .any(|text| !text.is_ascii());
+    if wide && !features.utf8_accept {
+        command = command.arg("CHARSET UTF-8");
+    }
+    add_criteria(command, criteria, features)
+}
+
+/// `command` with the keys of `criteria`, each required.
+fn add_criteria<'a>(
+    mut command: Command<'a>,
+    criteria: &'a SearchCriteria,
+    features: SessionFeatures,
+) -> Result<Search<'a>, RemoteError> {
+    let utf8 = features.utf8_accept;
     let mut any = false;
+    // FUZZY (RFC 6203) goes before each text key the server may match
+    // approximately; a server without it, and Gmail's own search, match as
+    // they always do.
+    let fuzzy = if criteria.fuzzy && features.fuzzy_search {
+        "FUZZY "
+    } else {
+        ""
+    };
     let mut attachments = criteria.has_attachments;
     if features.gmail && (criteria.text.is_some() || criteria.has_attachments.is_some()) {
         // Gmail searches `text` and the attachment filter in one go.
@@ -103,17 +154,17 @@ pub(crate) fn command<'a>(
         command = command.arg("X-GM-RAW").string(raw, utf8)?;
         any = true;
     } else if let Some(text) = &criteria.text {
-        command = command.arg("TEXT").string(text, utf8)?;
+        command = command.arg(&format!("{fuzzy}TEXT")).string(text, utf8)?;
         any = true;
     }
     if let Some(from) = &criteria.from {
-        command = command.arg("FROM").string(from, utf8)?;
+        command = command.arg(&format!("{fuzzy}FROM")).string(from, utf8)?;
         any = true;
     }
     if let Some(to) = &criteria.to {
         // Any recipient: `To`, `Cc` or `Bcc`.
         command = command
-            .arg("OR OR TO")
+            .arg(&format!("{fuzzy}OR OR TO"))
             .string(to, utf8)?
             .arg("CC")
             .string(to, utf8)?
@@ -122,12 +173,52 @@ pub(crate) fn command<'a>(
         any = true;
     }
     if let Some(subject) = &criteria.subject {
-        command = command.arg("SUBJECT").string(subject, utf8)?;
+        command = command
+            .arg(&format!("{fuzzy}SUBJECT"))
+            .string(subject, utf8)?;
         any = true;
     }
     if let Some(body) = &criteria.body {
-        command = command.arg("BODY").string(body, utf8)?;
+        command = command.arg(&format!("{fuzzy}BODY")).string(body, utf8)?;
         any = true;
+    }
+    // The save date (SAVEDATE, RFC 8514); a server without it knows only
+    // the internal date, which is what the engine stores as the save date
+    // of a message whose server says none.
+    if let Some(since) = criteria.saved_since {
+        let key = if features.savedate {
+            "SAVEDSINCE"
+        } else {
+            "SINCE"
+        };
+        command = command.arg(&format!("{key} {}", date(since)));
+        any = true;
+    }
+    if let Some(before) = criteria.saved_before {
+        let key = if features.savedate {
+            "SAVEDBEFORE"
+        } else {
+            "BEFORE"
+        };
+        command = command.arg(&format!("{key} {}", date(before)));
+        any = true;
+    }
+    // Ages go to the server as they are (WITHIN, RFC 5032); the engine turns
+    // them into dates for a server without it, so one that arrives here
+    // anyway is a mistake to report, not to guess at.
+    for (key, age) in [
+        ("OLDER", criteria.older_than),
+        ("YOUNGER", criteria.younger_than),
+    ] {
+        if let Some(seconds) = age {
+            if !features.within {
+                return Err(protocol(format!(
+                    "the server does not offer WITHIN for {key} {seconds}"
+                )));
+            }
+            command = command.arg(&format!("{key} {seconds}"));
+            any = true;
+        }
     }
     if let Some(since) = criteria.since {
         command = command.arg(&format!("SENTSINCE {}", date(since)));
@@ -171,7 +262,7 @@ fn date(seconds: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use fluxmail_engine::SessionFeatures;
+    use fluxmail_engine::{RemoteErrorKind, SessionFeatures};
     use fluxmail_proto::SearchCriteria;
 
     use super::{Return, command};
@@ -216,6 +307,7 @@ mod tests {
             flagged: Some(false),
             keyword: Some("$label1".to_owned()),
             has_attachments: None,
+            ..SearchCriteria::default()
         };
         assert_eq!(
             line(&criteria, SessionFeatures::default()),
@@ -223,6 +315,74 @@ mod tests {
 OR OR TO \"bob@example.org\" CC \"bob@example.org\" BCC \"bob@example.org\" \
 SUBJECT \"Q1\" BODY \"total\" SENTSINCE 07-Feb-2024 SENTBEFORE 05-Mar-2024 \
 UNSEEN UNFLAGGED KEYWORD $label1"
+        );
+    }
+
+    #[test]
+    fn save_dates_use_savedate_keys_or_fall_back_to_the_internal_date() {
+        let criteria = SearchCriteria {
+            saved_since: Some(1_707_307_200),
+            saved_before: Some(1_709_640_000),
+            ..SearchCriteria::default()
+        };
+        let savedate = SessionFeatures {
+            savedate: true,
+            ..SessionFeatures::default()
+        };
+        assert_eq!(
+            line(&criteria, savedate),
+            "UID SEARCH SAVEDSINCE 07-Feb-2024 SAVEDBEFORE 05-Mar-2024"
+        );
+        assert_eq!(
+            line(&criteria, SessionFeatures::default()),
+            "UID SEARCH SINCE 07-Feb-2024 BEFORE 05-Mar-2024"
+        );
+    }
+
+    #[test]
+    fn ages_go_to_a_within_server_and_are_refused_without_it() {
+        let criteria = SearchCriteria {
+            older_than: Some(86_400),
+            younger_than: Some(604_800),
+            ..SearchCriteria::default()
+        };
+        let within = SessionFeatures {
+            within: true,
+            ..SessionFeatures::default()
+        };
+        assert_eq!(
+            line(&criteria, within),
+            "UID SEARCH OLDER 86400 YOUNGER 604800"
+        );
+        let error = command(&criteria, SessionFeatures::default(), Return::All)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    }
+
+    #[test]
+    fn fuzzy_marks_each_text_key_only_where_the_server_has_it() {
+        let criteria = SearchCriteria {
+            text: Some("invoice".to_owned()),
+            to: Some("bob".to_owned()),
+            subject: Some("Q1".to_owned()),
+            unread: Some(true),
+            fuzzy: true,
+            ..SearchCriteria::default()
+        };
+        let fuzzy = SessionFeatures {
+            fuzzy_search: true,
+            ..SessionFeatures::default()
+        };
+        assert_eq!(
+            line(&criteria, fuzzy),
+            "UID SEARCH FUZZY TEXT \"invoice\" FUZZY OR OR TO \"bob\" CC \"bob\" BCC \"bob\" \
+FUZZY SUBJECT \"Q1\" UNSEEN"
+        );
+        assert_eq!(
+            line(&criteria, SessionFeatures::default()),
+            "UID SEARCH TEXT \"invoice\" OR OR TO \"bob\" CC \"bob\" BCC \"bob\" \
+SUBJECT \"Q1\" UNSEEN"
         );
     }
 

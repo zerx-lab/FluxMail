@@ -23,6 +23,11 @@ pub(crate) fn protocol(message: impl Into<String>) -> RemoteError {
     RemoteError::new(RemoteErrorKind::Protocol, message)
 }
 
+/// The server lacks an extension the request needs.
+pub(crate) fn unsupported(message: impl Into<String>) -> RemoteError {
+    RemoteError::new(RemoteErrorKind::Unsupported, message)
+}
+
 /// A failed read or write. TLS failures (an untrusted or mismatched
 /// certificate, a bad handshake) arrive here too, as `io::Error`s wrapping
 /// rustls's; a certificate that is not trusted is told apart, with the
@@ -76,6 +81,10 @@ pub(crate) fn refusal(completion: &Completion) -> Option<RemoteError> {
                 },
             })
         }
+        // RFC 9586: a command with message numbers after UIDONLY is enabled.
+        Status::Bad if code_name(completion) == Some("UIDREQUIRED") => Some(protocol(format!(
+            "the server takes only uids (UIDONLY) but the command used message numbers: {text}"
+        ))),
         Status::Bad | Status::Bye | Status::PreAuth => Some(protocol(format!(
             "the server did not accept the command: {text}"
         ))),
@@ -105,6 +114,8 @@ fn cause(name: &str) -> Option<&'static str> {
         "CONTACTADMIN" => "the server asks to contact its administrator",
         "PRIVACYREQUIRED" => "the server requires an encrypted connection for this",
         "INPROGRESS" => "the server is still busy with an earlier command",
+        "BADURL" => "the server could not resolve a URL of the command",
+        "TOOBIG" => "the message is larger than the server takes",
         _ => return None,
     })
 }
@@ -129,9 +140,9 @@ const TEMPORARY_LOGIN_CODES: [&str; 4] = ["UNAVAILABLE", "INUSE", "LIMIT", "SERV
 pub(crate) fn refused_login(completion: &Completion) -> RemoteError {
     let text = &completion.text;
     match code_name(completion) {
-        Some(name) if TEMPORARY_LOGIN_CODES.contains(&name) => no_connection(format!(
-            "the server cannot log anyone in right now: {text}"
-        )),
+        Some(name) if TEMPORARY_LOGIN_CODES.contains(&name) => {
+            no_connection(format!("the server cannot log anyone in right now: {text}"))
+        }
         Some("AUTHORIZATIONFAILED") => RemoteError::new(
             RemoteErrorKind::Denied,
             format!("the account is not authorized to log in: {text}"),
@@ -225,6 +236,21 @@ mod code_tests {
             ..no("", "nope")
         };
         assert!(refusal(&plain).unwrap().message.contains("refused"));
+    }
+
+    #[test]
+    fn a_message_number_after_uidonly_is_a_protocol_error() {
+        let bad = Completion {
+            status: Status::Bad,
+            ..no(
+                "UIDREQUIRED",
+                "Message numbers are not allowed once UIDONLY is enabled",
+            )
+        };
+        let error = refusal(&bad).unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains("UIDONLY"), "{}", error.message);
+        assert!(error.message.contains("not allowed"), "{}", error.message);
     }
 
     #[test]

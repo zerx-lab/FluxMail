@@ -25,7 +25,10 @@
 //! account may do in them), CONDSTORE and QRESYNC, MOVE, UIDPLUS, ESEARCH
 //! with PARTIAL (the newest hits of a search), SORT and SEARCHRES, OBJECTID
 //! (a message's id across folders), BINARY (also for byte ranges of a part),
-//! UTF8=ACCEPT, QUOTA, NOTIFY, IDLE and Gmail's `X-GM-EXT-1`.
+//! UTF8=ACCEPT, QUOTA, NOTIFY, IDLE and Gmail's `X-GM-EXT-1`. With UIDONLY
+//! (RFC 9586) the session enables it and never sends a message number: the
+//! newest messages are found by a search of uids, and `UIDFETCH` and
+//! `VANISHED` answers stand for `FETCH` and `EXPUNGE`.
 //!
 //! Sessions block on the network;
 //! [`MailSession::interrupter`](fluxmail_engine::MailSession::interrupter)
@@ -49,6 +52,7 @@ mod session;
 mod starttls;
 mod store;
 mod transport;
+mod url;
 mod utf7;
 
 #[cfg(test)]

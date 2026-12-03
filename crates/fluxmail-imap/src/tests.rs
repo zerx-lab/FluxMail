@@ -603,6 +603,13 @@ mod extensions {
                     f.max_upload = Some(35_651_584);
                 }),
             ),
+            (
+                "CATENATE URLAUTH",
+                offered(|f| {
+                    f.catenate = true;
+                    f.urlauth = true;
+                }),
+            ),
         ];
         for (offered, expected) in cases {
             after_login_with(offered, vec![], |session| {
@@ -2365,3 +2372,63 @@ mod connecting {
 }
 
 mod features;
+mod uidonly;
+
+mod ntlm {
+    use std::net::TcpStream;
+
+    use fluxmail_net::Transport as ClientTransport;
+
+    use super::*;
+    use crate::fake::self_signed;
+
+    /// The exchange of MS-NLMP 4.2.4 (user `Domain\User`, password
+    /// `Password`, server challenge `0123456789abcdef`, client challenge
+    /// `aaaaaaaa`, no server timestamp), as base64.
+    const NEGOTIATE: &str = "TlRMTVNTUAABAAAABYKIoAAAAAAgAAAAAAAAACAAAAA=";
+    const CHALLENGE: &str = "TlRMTVNTUAACAAAAAAAAADAAAAAFgoigASNFZ4mrze8AAAAAAAAAACQAJAAwAAAAAgAMAEQAbwBtAGEAaQBuAAEADABTAGUAcgB2AGUAcgAAAAAA";
+    const AUTHENTICATE: &str = "TlRMTVNTUAADAAAAGAAYAEAAAABUAFQAWAAAAAwADACsAAAACAAIALgAAAAAAAAAwAAAAAAAAADAAAAABYKIoDFGF8cj32VDW/a6OVMcCLlhYWFhYWFhYZEMb0ViojTnwL+31v6o0d0BAQAAAAAAAAAAAAAAAAAAYWFhYWFhYWEAAAAAAgAMAEQAbwBtAGEAaQBuAAEADABTAGUAcgB2AGUAcgAAAAAAAAAAAEQAbwBtAGEAaQBuAFUAcwBlAHIA";
+
+    fn open(steps: Vec<Step>) -> (FakeServer, Result<ImapSession, RemoteError>) {
+        let (network, config) = self_signed("localhost");
+        let server = FakeServer::start(Transport::ImplicitTls(config), GREETING, steps);
+        let tcp = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+        let tls = network.tls("localhost", server.port(), None).unwrap();
+        let transport = ClientTransport::tls(&tls, "localhost", tcp).unwrap();
+        let credentials = Credentials::new("Domain\\User", "Password")
+            .unwrap()
+            .with_nonce("aaaaaaaa");
+        (server, login::open(transport, credentials))
+    }
+
+    #[test]
+    fn ntlm_logs_in_in_three_steps_under_tls() {
+        let (server, result) = open(vec![
+            capability("AUTH=PLAIN AUTH=NTLM"),
+            expect("AUTHENTICATE NTLM", "+ \r\n"),
+            expect(NEGOTIATE, &format!("+ {CHALLENGE}\r\n")),
+            expect(AUTHENTICATE, "<TAG> OK Authenticated\r\n"),
+            capability(""),
+        ]);
+        drop(result.unwrap());
+        // The password itself never went over the wire.
+        assert!(
+            server
+                .finish()
+                .iter()
+                .all(|line| !line.contains("Password"))
+        );
+    }
+
+    #[test]
+    fn a_refused_ntlm_login_is_rejected() {
+        let (server, result) = open(vec![
+            capability("AUTH=NTLM"),
+            expect("AUTHENTICATE NTLM", "+ \r\n"),
+            expect(NEGOTIATE, &format!("+ {CHALLENGE}\r\n")),
+            expect(AUTHENTICATE, "<TAG> NO [AUTHENTICATIONFAILED] Denied\r\n"),
+        ]);
+        assert_eq!(result.err().unwrap().kind, RemoteErrorKind::Rejected);
+        server.finish();
+    }
+}
