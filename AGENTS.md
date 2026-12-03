@@ -29,6 +29,7 @@ Engine::subscribe() ─▶ async_channel<Event> ─▶ store 在 nsh `spawn` 中
 |`crates/fluxmail-net`|TCP 连接、TLS、超时和中断，供行协议共用|rustls + ring + webpki-roots。移动端避免 aws-lc|
 |`crates/fluxmail-imap`、`fluxmail-pop3`|自行解析 IMAP 与 POP3 协议。IMAP 按能力协商增量同步和扩展。POP3 用 UIDL 跟踪下载|只在完成 TLS 或 STARTTLS/STLS 后发送凭据|
 |`crates/fluxmail-jmap`、`fluxmail-gmail`、`fluxmail-graph`|用不透明远端 ID 和状态串同步，原生接口提交邮件|实现引擎的 `StoreConnector` 与 `StoreSession`|
+|`crates/fluxmail-carddav`|CardDAV(RFC 6352)通讯录同步:发现、`sync-collection` 或 ctag/etag 增量、`PUT`/`DELETE` 带 `If-Match`/`If-None-Match`|实现引擎的 `AddressBookConnector` 与 `AddressBookSession`;凭据只发往账户配置的那台主机,重定向与 `href` 指向别处即拒绝|
 |`crates/fluxmail-smtp`、`fluxmail-sieve`|SMTP 投递与服务器规则管理|通过引擎的 `Submitter`、`SieveConnector` 注入|
 |`crates/fluxmail-oauth`、`fluxmail-crypto`|PKCE 和本地回调、刷新令牌，以及 OpenPGP、S/MIME、Autocrypt|凭据和私钥经 `Secrets` 存储|
 |`crates/fluxmail-autoconfig`|服务商预设、Mozilla autoconfig 与 ISPDB、JMAP 探测、DNS SRV/MX 和 Microsoft Autodiscover|验证端点与传输安全，区分密码与 OAuth 登录|

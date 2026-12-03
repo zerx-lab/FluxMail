@@ -17,6 +17,7 @@ ttl_days: 180
 - schema sync 只增、只比较存在性,不发现类型漂移;STRICT 表上 `u16` 列会生成 `smallint` 报错,`bool` 会生成 BOOLEAN 与迁移的 INTEGER 不符,两者实体字段都需显式 `column_type = "Integer"`。
 - 实体改了但漏写迁移:`migrations_produce_the_entity_schema` 与结构对比测试会失败,这是 release 安全的保障,别删。
 - 带 `WHERE` 的唯一部分索引在实体里表达不了，结构对比测试会把它报成"被删除"。改用实体声明的可空复合唯一键，SQLite 允许多个 NULL(`identities_by_remote`)。
+- SeaORM 的 `contains()` 生成 `LIKE` 但不转义 `%` `_`;字面子串匹配用 `instr`(`contacts.rs`)。
 
 ## 证据
 2026-12-01 SeaOrmStore 子代理实现与测试(44 项,debug/release 均通过)。
