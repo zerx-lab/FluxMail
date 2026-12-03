@@ -2,16 +2,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Account, AccountId, AccountSync, AclEntry, AclRights, AutocryptPreference, Bytes,
-    CertificateInfo, CustomOAuth, Directory, DirectoryEntry, DirectoryId, DiscoveredKey, DkimKeyConfig,
-    DkimKeySource, Draft, EmailAddress, EncryptionRecommendation, Endpoint, Failure, FlagChange,
-    Identity, IdentityFields, IdentityId, InvitationResponse, JunkFilter, KeyGeneration, KeyId, KeyImport, KeyInfo,
-    Mailbox, MailboxId, MessageAuthentication, MessageBody, MessageFormat, MessageId, MessageScope,
-    MessageSource, MessageSummary, NetworkSettings, NewAccount, NewDirectory, NewProxy,
-    NewProxyRoute, OAuthProvider, OperationId, OutboxId, OutboxItem, PartId, PendingOperation,
-    ProxyMode, Quota, ReceiptPolicy, Report, RevocationPolicy, Rule, RuleSet, Search,
-    SearchResult, SecretKeyExport, SenderLogo, ServerProtocol, ServerSettings, SieveScript,
-    SmimeTrust, SubmissionCapabilities, SyncState, ThreadId, ThreadSummary, UnsubscribeMethod,
-    Vacation,
+    CardDavSettings, CertificateInfo, Contact, ContactFields, ContactId, CustomOAuth, Directory,
+    DirectoryEntry, DirectoryId, DiscoveredKey, DkimKeyConfig, DkimKeySource, Draft, EmailAddress,
+    EncryptionRecommendation, Endpoint, Failure, FlagChange, Identity, IdentityFields, IdentityId,
+    InvitationResponse, JunkFilter, KeyGeneration, KeyId, KeyImport, KeyInfo, Mailbox, MailboxId,
+    MessageAuthentication, MessageBody, MessageFormat, MessageId, MessageScope, MessageSource,
+    MessageSummary, NetworkSettings, NewAccount, NewDirectory, NewProxy, NewProxyRoute,
+    OAuthProvider, OperationId, OutboxId, OutboxItem, PartId, PendingOperation, ProxyMode, Quota,
+    ReceiptPolicy, Report, RevocationPolicy, Rule, RuleSet, Search, SearchResult, SecretKeyExport,
+    SenderLogo, ServerProtocol, ServerSettings, SieveScript, SmimeTrust, SubmissionCapabilities,
+    SyncState, ThreadId, ThreadSummary, UnsubscribeMethod, Vacation,
 };
 
 /// A read. The engine answers each with exactly one [`Response`] variant:
@@ -155,7 +155,10 @@ pub enum Query {
     /// whose protocol has no access lists or whose server lacks ACL, and
     /// with [`FailureKind::PermissionDenied`](crate::FailureKind) when the
     /// account may not read the list.
-    MailboxAcl { account: AccountId, mailbox: MailboxId },
+    MailboxAcl {
+        account: AccountId,
+        mailbox: MailboxId,
+    },
     /// What the server lets `identifier` have in a mailbox (`LISTRIGHTS`):
     /// the rights it always has and the groups of rights that can change.
     /// Refused like [`Query::MailboxAcl`].
@@ -204,6 +207,25 @@ pub enum Query {
     /// has no client registration (`client_id` is empty): the person
     /// registers the app at the server and adds it. Reaches the network.
     DiscoverOAuth { issuer: String },
+    /// The contacts that match `search`, best match first, for address
+    /// autocomplete and the address book list. A word of `search` matches
+    /// the start of the contact's name, of a word in it, or of an address
+    /// (and of the parts of one, split at `.`, `-`, `_` and `@`); every word
+    /// must match. A contact the person saved ranks before one the engine
+    /// collected; each group ranks by how often and how recently the person
+    /// wrote to the contact. An empty `search` lists the whole address book
+    /// in that order. At most `limit` contacts, and never more than
+    /// `MAX_PAGE_SIZE` of the engine; 0 asks for that many.
+    Contacts { search: String, limit: u32 },
+    /// One contact. Refused with
+    /// [`FailureKind::NotFound`](crate::FailureKind) when there is none.
+    Contact { id: ContactId },
+    /// The contacts as one vCard 4.0 file (RFC 6350), in the order of `ids`;
+    /// an id that does not exist is refused. An empty `ids` exports every
+    /// contact the person saved (not the collected ones).
+    ExportVcard { ids: Vec<ContactId> },
+    /// The CardDAV server of an account; `None` when it has none.
+    CardDav { account: AccountId },
 }
 
 /// The answer to a [`Query`].
@@ -253,6 +275,10 @@ pub enum Response {
     EncryptionRecommendation(EncryptionRecommendation),
     AutocryptSetupCode(String),
     DiscoverOAuth(CustomOAuth),
+    Contacts(Vec<Contact>),
+    Contact(Contact),
+    ExportVcard(Bytes),
+    CardDav(Option<CardDavSettings>),
 }
 
 /// A change request. Accepting it returns nothing; its effect arrives as
@@ -786,6 +812,55 @@ pub enum Command {
         message: MessageId,
         setup_code: String,
     },
+    /// Adds a contact. With `account`, the contact is created in that
+    /// account's first CardDAV address book at the next sync of its
+    /// contacts; the account must have a CardDAV server. At least one
+    /// address or a name is needed. Answered with
+    /// [`Event::ContactsChanged`].
+    AddContact {
+        fields: ContactFields,
+        #[serde(default)]
+        account: Option<AccountId>,
+    },
+    /// Replaces a contact's fields, and saves it if it was collected. A
+    /// synced contact is uploaded at the next sync of its contacts.
+    /// Answered with [`Event::ContactsChanged`].
+    UpdateContact {
+        id: ContactId,
+        fields: ContactFields,
+    },
+    /// Removes a contact. A synced contact is removed from its server at
+    /// the next sync of its contacts. Answered with
+    /// [`Event::ContactsChanged`].
+    RemoveContact {
+        id: ContactId,
+    },
+    /// Imports the contacts of vCard text (versions 3.0 and 4.0, one card
+    /// or many). A card whose `UID` matches a contact held here replaces
+    /// that contact. Answered with [`Event::ContactsChanged`]; a text that
+    /// holds no card is refused with
+    /// [`FailureKind::InvalidInput`](crate::FailureKind).
+    ImportVcard {
+        data: Bytes,
+    },
+    /// Keeps the account's CardDAV server, or forgets it with `None` (the
+    /// contacts synced from it go too). `password` is kept in the secret
+    /// store as the server's own password; `None` keeps the one held, and an
+    /// account without one signs in with its mail credentials. Answered with
+    /// [`Event::CardDavChanged`]; the first sync follows with the account's
+    /// next round, or [`Command::SyncContacts`].
+    SetCardDav {
+        account: AccountId,
+        settings: Option<CardDavSettings>,
+        #[serde(default)]
+        password: Option<String>,
+    },
+    /// Syncs the account's CardDAV address books now: uploads what changed
+    /// here, then reads what changed on the server. Blocks on the server.
+    /// Answered with [`Event::ContactsChanged`].
+    SyncContacts {
+        account: AccountId,
+    },
 }
 
 /// A change to the engine's state, in the order the engine applied it.
@@ -929,6 +1004,14 @@ pub enum Event {
     /// The whole directory list after a change made here, replacing what
     /// was known.
     DirectoriesChanged(Vec<Directory>),
+    /// The contacts changed (added, edited, removed, collected, imported or
+    /// synced): ask again with [`Query::Contacts`].
+    ContactsChanged,
+    /// The account's CardDAV server after a change made here.
+    CardDavChanged {
+        account: AccountId,
+        settings: Option<CardDavSettings>,
+    },
 }
 
 impl Event {
@@ -954,8 +1037,8 @@ mod tests {
         OutboxState, Pop3Retention, Pop3Settings, ProtectedHeaders, Protection, QuotaResource,
         ReceiptDisposition, ReceiptKind, RemoteSearch, Report, ReportKind, ReportRecipient,
         ReportedAuthentication, ReportedDkim, RuleAction, RuleCondition, RuleHost, SearchCriteria,
-        SearchScope, SearchSnippet, SecretKeyFormat, Security, Signature, SignatureStatus, SpfCheck, SpfIdentity,
-        SpfReport, SpfVerdict, TextMatch, Unsubscribe,
+        SearchScope, SearchSnippet, SecretKeyFormat, Security, Signature, SignatureStatus,
+        SpfCheck, SpfIdentity, SpfReport, SpfVerdict, TextMatch, Unsubscribe,
     };
     use serde::de::DeserializeOwned;
 
@@ -2564,5 +2647,117 @@ mod tests {
     fn the_revoked_status_and_directory_origin_round_trip() {
         round_trip(&SignatureStatus::Revoked);
         round_trip(&KeyOrigin::Directory);
+    }
+
+    #[test]
+    fn contacts_and_card_dav_round_trip() {
+        use crate::{
+            CardDavSettings, Contact, ContactEmail, ContactFields, ContactId, ContactPhone,
+            ContactSource,
+        };
+
+        let fields = ContactFields {
+            name: "Ada Lovelace".to_owned(),
+            emails: vec![
+                ContactEmail {
+                    address: "ada@example.com".to_owned(),
+                    label: Some("work".to_owned()),
+                },
+                ContactEmail {
+                    address: "countess@example.org".to_owned(),
+                    label: None,
+                },
+            ],
+            phones: vec![ContactPhone {
+                number: "+44 20 7946 0958".to_owned(),
+                label: Some("cell".to_owned()),
+            }],
+            organization: "Analytical Engines".to_owned(),
+            notes: "Wrote the first program.\nLikes poetry.".to_owned(),
+        };
+        let contact = Contact {
+            id: ContactId::new(7),
+            fields: fields.clone(),
+            uid: "urn:uuid:5b1d1e3a".to_owned(),
+            collected: false,
+            uses: 3,
+            last_used: Some(1_764_547_200),
+            source: Some(ContactSource {
+                account: AccountId::new(2),
+                addressbook: "Contacts".to_owned(),
+            }),
+        };
+        let settings = CardDavSettings {
+            url: "https://dav.example.com".to_owned(),
+            username: Some("ada".to_owned()),
+        };
+        round_trip(&Query::Contacts {
+            search: "ada lo".to_owned(),
+            limit: 8,
+        });
+        round_trip(&Query::Contact {
+            id: ContactId::new(7),
+        });
+        round_trip(&Query::ExportVcard {
+            ids: vec![ContactId::new(7), ContactId::new(9)],
+        });
+        round_trip(&Query::CardDav {
+            account: AccountId::new(2),
+        });
+        round_trip(&Response::Contacts(vec![contact.clone()]));
+        round_trip(&Response::Contact(contact));
+        round_trip(&Response::ExportVcard(Bytes(b"BEGIN:VCARD\r\n".to_vec())));
+        round_trip(&Response::CardDav(Some(settings.clone())));
+        round_trip(&Response::CardDav(None));
+        for command in [
+            Command::AddContact {
+                fields: fields.clone(),
+                account: Some(AccountId::new(2)),
+            },
+            Command::UpdateContact {
+                id: ContactId::new(7),
+                fields,
+            },
+            Command::RemoveContact {
+                id: ContactId::new(7),
+            },
+            Command::ImportVcard {
+                data: Bytes(b"BEGIN:VCARD\r\nEND:VCARD\r\n".to_vec()),
+            },
+            Command::SetCardDav {
+                account: AccountId::new(2),
+                settings: Some(settings.clone()),
+                password: Some("hunter2".to_owned()),
+            },
+            Command::SyncContacts {
+                account: AccountId::new(2),
+            },
+        ] {
+            round_trip(&command);
+        }
+        round_trip(&Event::ContactsChanged);
+        round_trip(&Event::CardDavChanged {
+            account: AccountId::new(2),
+            settings: Some(settings),
+        });
+        // A client that sends only an address, and a command without the
+        // optional fields, read as the fields they leave out being empty.
+        let command: Command = serde_json::from_str(
+            r#"{"type":"add_contact","data":{"fields":{"emails":[{"address":"a@b.c"}]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            command,
+            Command::AddContact {
+                fields: ContactFields {
+                    emails: vec![ContactEmail {
+                        address: "a@b.c".to_owned(),
+                        label: None,
+                    }],
+                    ..ContactFields::default()
+                },
+                account: None,
+            }
+        );
     }
 }

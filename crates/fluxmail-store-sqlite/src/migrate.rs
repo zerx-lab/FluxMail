@@ -131,6 +131,10 @@ const PROBLEMS_SHOWN: usize = 5;
 /// `accounts.autocrypt_prefer_encrypt` (what the account's own header says).
 /// Step 22 adds `invitations`: what an account remembers of each calendar
 /// event (iTIP, RFC 5546) per UID and instance.
+///
+/// Step 23 adds the address book: `contacts` (kept, collected and synced
+/// ones), `address_books` (what an account's CardDAV server holds and where
+/// the last sync stands) and `card_dav_settings` (an account's server).
 pub(crate) const MIGRATIONS: &[&str] = &[
     "CREATE TABLE accounts (
         id INTEGER PRIMARY KEY,
@@ -512,6 +516,46 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         attendees TEXT NOT NULL,
         PRIMARY KEY (account_id, uid, instance)
     ) STRICT, WITHOUT ROWID;",
+    // The address book: a CardDAV server per account, its address books and
+    // the contacts. A contact's `search` is the lowercase text a search looks
+    // in; `state` is where the contact stands against its server. The
+    // server's password is in the secret store.
+    "CREATE TABLE card_dav_settings (
+        account_id INTEGER PRIMARY KEY REFERENCES accounts (id) ON DELETE CASCADE,
+        url TEXT NOT NULL,
+        username TEXT
+    ) STRICT;
+    CREATE TABLE address_books (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        href TEXT NOT NULL,
+        name TEXT NOT NULL,
+        ctag TEXT,
+        sync_token TEXT,
+        UNIQUE (account_id, href)
+    ) STRICT;
+    CREATE TABLE contacts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        uid TEXT NOT NULL,
+        name TEXT NOT NULL,
+        emails TEXT NOT NULL,
+        phones TEXT NOT NULL,
+        organization TEXT NOT NULL,
+        notes TEXT NOT NULL,
+        search TEXT NOT NULL,
+        collected INTEGER NOT NULL,
+        uses INTEGER NOT NULL,
+        last_used INTEGER,
+        account_id INTEGER REFERENCES accounts (id) ON DELETE CASCADE,
+        addressbook TEXT NOT NULL,
+        book_href TEXT,
+        href TEXT,
+        etag TEXT,
+        vcard TEXT,
+        state TEXT NOT NULL
+    ) STRICT;
+    CREATE INDEX contacts_by_uid ON contacts (uid);
+    CREATE INDEX contacts_by_book ON contacts (account_id, book_href);",
 ];
 
 /// How [`SqliteStorage`](crate::SqliteStorage) brings a database's schema up

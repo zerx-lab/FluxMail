@@ -9,13 +9,13 @@ use fluxmail_proto::{
 };
 
 use super::engine::{
-    AuthError, Authority, Authorizer, AutocryptHeader, AutocryptSetupKey, CertificateFetcher,
-    Connector, Crypto,
-    CryptoError, DirectoryConnector, DirectoryQuery, DirectoryRecord, Discovery, DiscoveryError,
-    DkimSigner, Generate, KeyLookup, KeyMaterial, Login, MailAuth, MailAuthError, MailSession,
-    Network, NetworkConfig, NewDkimKey, PendingGrant, PopConnector, PopSession, Protect, Refreshed,
-    RemoteError, Revocation, SecretExport, SieveConnector, SieveSession, StoreConnector,
-    StoreSession, Submission, Submitter, TokenPurpose, Unprotected, UnsubscribeHttp,
+    AddressBookConnector, AddressBookSession, AuthError, Authority, Authorizer, AutocryptHeader,
+    AutocryptSetupKey, CertificateFetcher, Connector, Crypto, CryptoError, DirectoryConnector,
+    DirectoryQuery, DirectoryRecord, Discovery, DiscoveryError, DkimSigner, Generate, KeyLookup,
+    KeyMaterial, Login, MailAuth, MailAuthError, MailSession, Network, NetworkConfig, NewDkimKey,
+    PendingGrant, PopConnector, PopSession, Protect, Refreshed, RemoteError, Revocation,
+    SecretExport, SieveConnector, SieveSession, StoreConnector, StoreSession, Submission,
+    Submitter, TokenPurpose, Unprotected, UnsubscribeHttp,
 };
 
 pub(crate) struct UnusedService;
@@ -245,6 +245,16 @@ impl DirectoryConnector for UnusedService {
         _query: &DirectoryQuery<'_>,
     ) -> Result<Vec<DirectoryRecord>, RemoteError> {
         unexpected("DirectoryConnector::search")
+    }
+}
+
+impl AddressBookConnector for UnusedService {
+    fn connect(
+        &self,
+        _url: &str,
+        _login: &Login<'_>,
+    ) -> Result<Box<dyn AddressBookSession>, RemoteError> {
+        unexpected("AddressBookConnector::connect")
     }
 }
 

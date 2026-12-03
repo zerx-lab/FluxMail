@@ -1,0 +1,21 @@
+[package]
+name = "fluxmail-carddav"
+description = "CardDAV (RFC 6352) address book client for FluxMail's mail engine, over HTTPS"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# No `nsh-*` dependency, no async runtime and no C TLS stack: `ureq` runs on
+# rustls with the `ring` provider (see `fluxmail-autoconfig`), through the
+# shared `fluxmail-net` transport. WebDAV answers are read with `roxmltree`,
+# which refuses DTDs.
+[dependencies]
+fluxmail-engine.workspace = true
+fluxmail-net.workspace = true
+base64.workspace = true
+percent-encoding.workspace = true
+roxmltree.workspace = true
+ureq.workspace = true
+
+[lints]
+workspace = true

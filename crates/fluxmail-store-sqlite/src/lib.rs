@@ -9,6 +9,7 @@
 
 mod accounts;
 mod bodies;
+mod contacts;
 mod convert;
 mod db;
 mod dkim;
@@ -39,18 +40,18 @@ use std::path::{Path, PathBuf};
 
 use fluxmail_engine::{
     Authority, AutocryptPeer, BodyState, DirectoryFields, DirtyMessage, DkimSetup, HeldKey,
-    Inserted, InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxStatus,
-    MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText, NetworkOptions,
-    NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp,
-    Relocated, Relocation, Storage, StorageError, StoredMailbox, StoredNetwork, StoredSmimeTrust,
-    ThreadLinks, Uid,
+    Inserted, InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord,
+    MailboxStatus, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText,
+    NetworkOptions, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxEntry,
+    OutboxPhase, QueuedOp, Relocated, Relocation, Storage, StorageError, StoredAddressBook,
+    StoredContact, StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks, Uid,
 };
 use fluxmail_proto::{
-    Account, AccountId, CertificatePin, CryptoScheme, Directory, DirectoryId, Failure, FailureKind,
-    Identity, IdentityFields, IdentityId, KeyId, KeyInfo, MailboxId, MailboxRole, MessageFlags,
-    MessageId, MessageScope, MessageSummary, NewAccount, OutboxId, OutboxState, PartId, Proxy,
-    ProxyRoute, ReceiptPolicy, SearchCriteria, SearchScope, ServerSettings, ThreadId,
-    ThreadSummary, TrustedCertificate,
+    Account, AccountId, CardDavSettings, CertificatePin, ContactId, CryptoScheme, Directory,
+    DirectoryId, Failure, FailureKind, Identity, IdentityFields, IdentityId, KeyId, KeyInfo,
+    MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount,
+    OutboxId, OutboxState, PartId, Proxy, ProxyRoute, ReceiptPolicy, SearchCriteria, SearchScope,
+    ServerSettings, ThreadId, ThreadSummary, TrustedCertificate,
 };
 use rusqlite::Connection;
 
@@ -1109,5 +1110,71 @@ impl Storage for SqliteStorage {
     fn put_invitation(&mut self, record: &InvitationRecord) -> Result<bool, StorageError> {
         let record = record.clone();
         self.worker.run(move |db| invitations::put(db, &record))
+    }
+
+    fn contacts(&self, terms: &[String]) -> Result<Vec<StoredContact>, StorageError> {
+        let terms = terms.to_vec();
+        self.worker.run(move |db| contacts::contacts(db, &terms))
+    }
+
+    fn contact(&self, id: ContactId) -> Result<Option<StoredContact>, StorageError> {
+        self.worker.run(move |db| contacts::contact(db, id))
+    }
+
+    fn insert_contact(&mut self, contact: &StoredContact) -> Result<ContactId, StorageError> {
+        let contact = contact.clone();
+        self.worker
+            .run(move |db| contacts::insert_contact(db, &contact))
+    }
+
+    fn update_contact(&mut self, contact: &StoredContact) -> Result<bool, StorageError> {
+        let contact = contact.clone();
+        self.worker
+            .run(move |db| contacts::update_contact(db, &contact))
+    }
+
+    fn delete_contact(&mut self, id: ContactId) -> Result<bool, StorageError> {
+        self.worker.run(move |db| contacts::delete_contact(db, id))
+    }
+
+    fn book_contacts(
+        &self,
+        account: AccountId,
+        book: &str,
+    ) -> Result<Vec<StoredContact>, StorageError> {
+        let book = book.to_owned();
+        self.worker
+            .run(move |db| contacts::book_contacts(db, account, &book))
+    }
+
+    fn address_books(&self, account: AccountId) -> Result<Vec<StoredAddressBook>, StorageError> {
+        self.worker
+            .run(move |db| contacts::address_books(db, account))
+    }
+
+    fn put_address_book(&mut self, book: &StoredAddressBook) -> Result<(), StorageError> {
+        let book = book.clone();
+        self.worker
+            .run(move |db| contacts::put_address_book(db, &book))
+    }
+
+    fn delete_address_book(&mut self, account: AccountId, href: &str) -> Result<(), StorageError> {
+        let href = href.to_owned();
+        self.worker
+            .run(move |db| contacts::delete_address_book(db, account, &href))
+    }
+
+    fn card_dav(&self, account: AccountId) -> Result<Option<CardDavSettings>, StorageError> {
+        self.worker.run(move |db| contacts::card_dav(db, account))
+    }
+
+    fn set_card_dav(
+        &mut self,
+        account: AccountId,
+        settings: Option<&CardDavSettings>,
+    ) -> Result<(), StorageError> {
+        let settings = settings.cloned();
+        self.worker
+            .run(move |db| contacts::set_card_dav(db, account, settings.as_ref()))
     }
 }

@@ -44,6 +44,10 @@ pub(crate) struct Shared {
     pub(crate) mail_auth: Box<dyn crate::MailAuth>,
     pub(crate) certificates: Box<dyn crate::CertificateFetcher>,
     pub(crate) directory: Box<dyn crate::DirectoryConnector>,
+    pub(crate) addressbook: Box<dyn crate::AddressBookConnector>,
+    /// Held while an account's address books sync, so that the account's
+    /// worker and an explicit request never sync them at the same time.
+    pub(crate) contact_sync: Mutex<()>,
     pub(crate) authentications: crate::engine::authentication::Cache,
     /// The secret parts of passphrase-protected keys, while unlocked.
     pub(crate) unlocked: Mutex<HashMap<KeyId, String>>,
@@ -292,6 +296,8 @@ impl Shared {
             clock: services.clock,
             certificates: services.certificates,
             directory: services.directory,
+            addressbook: services.addressbook,
+            contact_sync: Mutex::new(()),
             options,
             states: Mutex::new(HashMap::new()),
             workers: Mutex::new(HashMap::new()),

@@ -29,11 +29,13 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // ---------------------------------------------------------------- storage
 
+mod addressbook;
 mod directory;
 mod memory;
 mod pgp;
 mod unused;
 
+pub(crate) use addressbook::FakeAddressBook;
 pub(crate) use directory::{FakeCertificates, FakeDirectory};
 pub(crate) use memory::MemoryStorage;
 pub(crate) use pgp::ScriptedPgp;
@@ -2641,6 +2643,7 @@ pub(crate) struct Fixture {
     pub(crate) mail_auth: FakeMailAuth,
     pub(crate) directory: FakeDirectory,
     pub(crate) certificates: FakeCertificates,
+    pub(crate) addressbook: FakeAddressBook,
 }
 
 impl Fixture {
@@ -2655,6 +2658,7 @@ impl Fixture {
             mail_auth: FakeMailAuth::default(),
             directory: FakeDirectory::default(),
             certificates: FakeCertificates::default(),
+            addressbook: FakeAddressBook::default(),
         }
     }
 
@@ -2679,6 +2683,7 @@ impl Fixture {
             mail_auth: Box::new(self.mail_auth.clone()),
             certificates: Box::new(self.certificates.clone()),
             directory: Box::new(self.directory.clone()),
+            addressbook: Box::new(self.addressbook.clone()),
         }
     }
 

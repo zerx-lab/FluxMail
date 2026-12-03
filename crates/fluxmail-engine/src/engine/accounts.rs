@@ -202,6 +202,7 @@ impl Engine {
                 .account_proxies
                 .iter()
                 .any(|entry| entry.account == id);
+            let had_card_dav = storage.card_dav(id)?.is_some();
             if !storage.delete_account(id)? {
                 return Err(Error::AccountNotFound(id));
             }
@@ -224,6 +225,9 @@ impl Engine {
             // Its own proxy's password goes with it; the proxy row went with the account.
             if had_proxy {
                 keys::forget_secret(shared, SecretSlot::AccountProxyPassword(id));
+            }
+            if had_card_dav {
+                keys::forget_secret(shared, SecretSlot::CardDavPassword(id));
             }
             // The key changes are done; the provider may now take its time.
             drop(key_changes);

@@ -253,6 +253,8 @@ impl Store {
             | Event::KeysChanged(_)
             | Event::SmimeTrustChanged(_)
             | Event::DirectoriesChanged(_)
+            | Event::ContactsChanged
+            | Event::CardDavChanged { .. }
             | Event::NetworkSettingsChanged(_)
             | Event::AuthorizationRequested { .. }
             | Event::AuthorizationCompleted { .. }

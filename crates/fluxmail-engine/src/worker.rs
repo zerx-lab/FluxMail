@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use fluxmail_proto::{AccountId, Event, Failure, FailureKind, MailboxId, SyncState};
 
 use crate::driver::{self, Driver, Job, Reply, Request, Scope, Serve};
-use crate::engine::{authorize, outgoing, rules};
+use crate::engine::{authorize, contacts, outgoing, rules};
 use crate::idle;
 use crate::shared::{Control, Ctx, Shared, Signals};
 use crate::{AuthError, AuthErrorKind, Error, OutboxPhase, RemoteErrorKind, retry};
@@ -292,6 +292,7 @@ impl Worker<'_> {
                         .set_state(account, SyncState::Idle, self.signals);
                     self.start_listener();
                     self.index();
+                    self.sync_contacts();
                 }
             }
             Err(error) => {
@@ -345,6 +346,20 @@ impl Worker<'_> {
         match rules::local::arrival::run(shared, signals, account, arrivals, &mut source) {
             Ok(()) | Err(Error::SyncStopped) => {}
             Err(error) => log::warn!("account {account}: cannot run its rules: {error}"),
+        }
+    }
+
+    /// Syncs the account's address books when it has a CardDAV server. The
+    /// mail does not depend on them: a failure is logged and nothing else.
+    fn sync_contacts(&mut self) {
+        if self.signals.is_stopped() {
+            return;
+        }
+        if let Err(error) = contacts::sync_account(self.ctx.shared, self.ctx.account) {
+            log::warn!(
+                "account {}: the address books did not sync: {error}",
+                self.ctx.account
+            );
         }
     }
 

@@ -14,7 +14,7 @@ use crate::driver::store::tests::{Action, NativeGrant, Script};
 use crate::shared::{Ctx, Shared, Signals};
 use crate::testing::{Call, Fixture, manual_sync, person, unseen};
 use crate::{
-    Envelope, Error, ListVerifier, Login, MailboxRecord, NewOutbox, OutboxPhase, RemoteError,
+    Clock, Envelope, Error, ListVerifier, Login, MailboxRecord, NewOutbox, OutboxPhase, RemoteError,
     RemoteErrorKind, SecretSlot, Secrets, Storage, StoreFeatures, Submission, SubmissionFeatures,
     Submitter, TokenPurpose, UnsubscribeHttp, parse,
 };
@@ -1987,4 +1987,92 @@ fn what_the_server_said_it_lacks_refuses_a_draft_before_it_is_queued() {
     tls.require_tls = true;
     queue(&engine, tls);
     until(&events, |event| matches!(event, Event::MessageSent { .. }));
+}
+
+#[test]
+fn sending_collects_the_recipients_and_the_sender_answered_as_contacts() {
+    let contacts = |engine: &Engine| match engine
+        .query(Query::Contacts {
+            search: String::new(),
+            limit: 0,
+        })
+        .unwrap()
+    {
+        Response::Contacts(found) => found,
+        response => panic!("unexpected response: {response:?}"),
+    };
+    let (fixture, account, smtp) = setup();
+    fixture.server.deliver_raw(
+        "INBOX",
+        b"From: Bob <bob@example.org>\r\nMessage-ID: <original@example.org>\r\nSubject: Original\r\n\r\nbody",
+        unseen(),
+    );
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let original = latest(&engine, MailboxRole::Inbox);
+    let mut reply = draft(account);
+    reply.to = vec![
+        person(Some("Rec Ipient"), "recipient@example.com"),
+        // The person's own address is not somebody to collect.
+        person(None, "ada@example.com"),
+    ];
+    reply.reply_of = Some(original);
+    queue(&engine, reply);
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    let found = contacts(&engine);
+    let mut addresses: Vec<&str> = found
+        .iter()
+        .map(|contact| contact.fields.emails[0].address.as_str())
+        .collect();
+    addresses.sort_unstable();
+    assert_eq!(
+        addresses,
+        ["blind@example.org", "bob@example.org", "recipient@example.com"]
+    );
+    assert!(found.iter().all(|contact| contact.collected && contact.uses == 1));
+    let recipient = found
+        .iter()
+        .find(|contact| contact.fields.emails[0].address == "recipient@example.com")
+        .unwrap();
+    assert_eq!(recipient.fields.name, "Rec Ipient");
+    assert_eq!(recipient.last_used, Some(fixture.clock.now()));
+
+    // The next message adds a use instead of a contact.
+    let mut again = draft(account);
+    again.compose = ComposeId(43);
+    queue(&engine, again);
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    let found = contacts(&engine);
+    assert_eq!(found.len(), 3);
+    let uses: Vec<(&str, u32)> = found
+        .iter()
+        .map(|contact| (contact.fields.emails[0].address.as_str(), contact.uses))
+        .collect();
+    assert!(uses.contains(&("recipient@example.com", 2)), "{uses:?}");
+    assert!(uses.contains(&("blind@example.org", 2)), "{uses:?}");
+    assert!(uses.contains(&("bob@example.org", 1)), "{uses:?}");
+    // The ones written to most come first.
+    assert_eq!(found[0].uses, 2);
+
+    // The person saving one of them keeps its uses.
+    engine
+        .execute(Command::AddContact {
+            fields: fluxmail_proto::ContactFields {
+                name: "Bob Smith".to_owned(),
+                emails: vec![fluxmail_proto::ContactEmail {
+                    address: "Bob@Example.org".to_owned(),
+                    label: None,
+                }],
+                ..fluxmail_proto::ContactFields::default()
+            },
+            account: None,
+        })
+        .unwrap();
+    let found = contacts(&engine);
+    assert_eq!(found.len(), 3);
+    let bob = found
+        .iter()
+        .find(|contact| contact.fields.name == "Bob Smith")
+        .unwrap();
+    assert!(!bob.collected);
+    assert_eq!(bob.uses, 1);
 }

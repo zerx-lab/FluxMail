@@ -68,6 +68,7 @@ fn user(slot: SecretSlot) -> String {
         SecretSlot::ProxyPassword => "proxy".to_owned(),
         SecretSlot::AccountProxyPassword(account) => format!("proxy-{account}"),
         SecretSlot::DirectoryPassword(directory) => format!("directory-{directory}"),
+        SecretSlot::CardDavPassword(account) => format!("carddav-{account}"),
     }
 }
 

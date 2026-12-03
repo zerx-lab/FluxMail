@@ -7,7 +7,8 @@ use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
 
 use fluxmail_proto::{
-    Account, AccountId, AccountProxy, CertificatePin, Correspondent, CryptoScheme, Directory,
+    Account, AccountId, AccountProxy, CardDavSettings, CertificatePin, ContactId, ContactSource,
+    Correspondent, CryptoScheme, Directory,
     DirectoryId, Identity, IdentityFields, IdentityId, KeyId, KeyInfo, KeyVerification, Mailbox,
     MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount,
     OutboxId, OutboxItem, OutboxState, PartId, Proxy, ProxyRoute, ReceiptPolicy, SearchCriteria,
@@ -16,8 +17,9 @@ use fluxmail_proto::{
 
 use super::locked;
 use crate::{
-    Authority, AutocryptPeer, BodyState, DirectoryFields, DirtyMessage, DkimSetup, HeldKey,
-    Inserted, InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxStatus,
+    Authority, AutocryptPeer, BodyState, ContactState, DirectoryFields, DirtyMessage, DkimSetup,
+    HeldKey, Inserted, InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess,
+    MailboxRecord, MailboxStatus, StoredAddressBook, StoredContact, contact_search_text,
     MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText, NetworkOptions,
     NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp,
     Relocated, Relocation, Storage, StorageError, StoredMailbox, StoredNetwork, StoredSmimeTrust,
@@ -61,6 +63,10 @@ struct StorageData {
     last_outbox: i64,
     last_key: i64,
     last_directory: i64,
+    last_contact: i64,
+    contacts: Vec<StoredContact>,
+    address_books: Vec<StoredAddressBook>,
+    card_dav: HashMap<AccountId, CardDavSettings>,
     last_op: i64,
     last_part: u64,
     /// Calls that changed what is stored.
@@ -646,6 +652,15 @@ impl Storage for MemoryStorage {
         data.invitations.retain(|(owner, _, _), _| *owner != id);
         data.account_proxies.retain(|entry| entry.account != id);
         data.ops.retain(|op| op.account != id);
+        data.card_dav.remove(&id);
+        data.address_books.retain(|book| book.account != id);
+        data.contacts.retain(|stored| {
+            stored
+                .contact
+                .source
+                .as_ref()
+                .is_none_or(|source| source.account != id)
+        });
         let dropped: Vec<KeyId> = data
             .keys
             .iter()
@@ -3072,8 +3087,184 @@ impl Storage for MemoryStorage {
         }
         Ok(true)
     }
+
+    fn contacts(&self, terms: &[String]) -> Result<Vec<StoredContact>, StorageError> {
+        let data = locked(&self.0);
+        Ok(data
+            .contacts
+            .iter()
+            .filter(|stored| stored.state != ContactState::Deleted)
+            .filter(|stored| {
+                let text = contact_search_text(&stored.contact.fields);
+                terms.iter().all(|term| text.contains(term.as_str()))
+            })
+            .map(|stored| data.resolved(stored))
+            .collect())
+    }
+
+    fn contact(&self, id: ContactId) -> Result<Option<StoredContact>, StorageError> {
+        let data = locked(&self.0);
+        Ok(data
+            .contacts
+            .iter()
+            .find(|stored| stored.contact.id == id)
+            .map(|stored| data.resolved(stored)))
+    }
+
+    fn insert_contact(&mut self, contact: &StoredContact) -> Result<ContactId, StorageError> {
+        let mut data = locked(&self.0);
+        data.last_contact += 1;
+        let id = ContactId::new(data.last_contact);
+        let mut stored = contact.clone();
+        stored.contact.id = id;
+        data.contacts.push(stored);
+        data.writes += 1;
+        Ok(id)
+    }
+
+    fn update_contact(&mut self, contact: &StoredContact) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(slot) = data
+            .contacts
+            .iter_mut()
+            .find(|stored| stored.contact.id == contact.contact.id)
+        else {
+            return Ok(false);
+        };
+        *slot = contact.clone();
+        data.writes += 1;
+        Ok(true)
+    }
+
+    fn delete_contact(&mut self, id: ContactId) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let before = data.contacts.len();
+        data.contacts.retain(|stored| stored.contact.id != id);
+        let removed = data.contacts.len() != before;
+        if removed {
+            data.writes += 1;
+        }
+        Ok(removed)
+    }
+
+    fn book_contacts(
+        &self,
+        account: AccountId,
+        book: &str,
+    ) -> Result<Vec<StoredContact>, StorageError> {
+        let data = locked(&self.0);
+        let mut found: Vec<StoredContact> = data
+            .contacts
+            .iter()
+            .filter(|stored| {
+                stored.link.as_ref().is_some_and(|link| link.book == book)
+                    && stored
+                        .contact
+                        .source
+                        .as_ref()
+                        .is_some_and(|source| source.account == account)
+            })
+            .map(|stored| data.resolved(stored))
+            .collect();
+        found.sort_by_key(|stored| stored.contact.id);
+        Ok(found)
+    }
+
+    fn address_books(&self, account: AccountId) -> Result<Vec<StoredAddressBook>, StorageError> {
+        Ok(locked(&self.0)
+            .address_books
+            .iter()
+            .filter(|book| book.account == account)
+            .cloned()
+            .collect())
+    }
+
+    fn put_address_book(&mut self, book: &StoredAddressBook) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        if !data.accounts.iter().any(|account| account.id == book.account) {
+            return Err(StorageError::backend(io::Error::other("no such account")));
+        }
+        match data
+            .address_books
+            .iter_mut()
+            .find(|known| known.account == book.account && known.href == book.href)
+        {
+            Some(known) => *known = book.clone(),
+            None => data.address_books.push(book.clone()),
+        }
+        data.writes += 1;
+        Ok(())
+    }
+
+    fn delete_address_book(&mut self, account: AccountId, href: &str) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        data.address_books
+            .retain(|book| !(book.account == account && book.href == href));
+        data.contacts.retain(|stored| {
+            !(stored.link.as_ref().is_some_and(|link| link.book == href)
+                && stored
+                    .contact
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| source.account == account))
+        });
+        data.writes += 1;
+        Ok(())
+    }
+
+    fn card_dav(&self, account: AccountId) -> Result<Option<CardDavSettings>, StorageError> {
+        Ok(locked(&self.0).card_dav.get(&account).cloned())
+    }
+
+    fn set_card_dav(
+        &mut self,
+        account: AccountId,
+        settings: Option<&CardDavSettings>,
+    ) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        if !data.accounts.iter().any(|known| known.id == account) {
+            return Err(StorageError::backend(io::Error::other("no such account")));
+        }
+        match settings {
+            Some(settings) => {
+                data.card_dav.insert(account, settings.clone());
+            }
+            None => {
+                data.card_dav.remove(&account);
+                data.address_books.retain(|book| book.account != account);
+                data.contacts.retain(|stored| {
+                    stored
+                        .contact
+                        .source
+                        .as_ref()
+                        .is_none_or(|source| source.account != account)
+                });
+            }
+        }
+        data.writes += 1;
+        Ok(())
+    }
 }
 
+
+impl StorageData {
+    /// `stored` with the name of its address book as the book is known now.
+    fn resolved(&self, stored: &StoredContact) -> StoredContact {
+        let mut stored = stored.clone();
+        if let (Some(source), Some(link)) = (&mut stored.contact.source, &stored.link)
+            && let Some(book) = self
+                .address_books
+                .iter()
+                .find(|book| book.account == source.account && book.href == link.book)
+        {
+            *source = ContactSource {
+                account: source.account,
+                addressbook: book.name.clone(),
+            };
+        }
+        stored
+    }
+}
 /// Removes the key and the peers' reference to it.
 fn forget_key(data: &mut StorageData, id: KeyId) {
     data.keys.retain(|key| key.info.id != id);

@@ -3,9 +3,10 @@ use std::error::Error as StdError;
 use std::ops::RangeInclusive;
 
 use fluxmail_proto::{
-    Account, AccountId, AccountProxy, CertificatePin, ComposeId, Correspondent, CryptoScheme,
-    DkimAlgorithm, Directory, DirectoryId, Identity, IdentityFields, IdentityId, InvitationResponse,
-    KeyId, KeyInfo, KeyOrigin, Mailbox, MailboxId, MailboxRights, MailboxRole, MessageFlags, MessageId,
+    Account, AccountId, AccountProxy, CardDavSettings, CertificatePin, ComposeId, ContactId,
+    Correspondent, CryptoScheme, DkimAlgorithm, Directory, DirectoryId, Identity, IdentityFields,
+    IdentityId, InvitationResponse, KeyId, KeyInfo, KeyOrigin, Mailbox, MailboxId, MailboxRights,
+    MailboxRole, MessageFlags, MessageId,
     MessageScope, MessageSummary, NewAccount, OutboxId, OutboxItem, OutboxKind, OutboxState,
     PartId, Participant, Proxy, ProxyMode, ProxyRoute, ReceiptPolicy, RevocationPolicy, Rule, Scheduled,
     SearchCriteria, SearchScope, Security, SendUndo, ServerSettings, ThreadId, ThreadSummary,
@@ -13,7 +14,7 @@ use fluxmail_proto::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{Authority, Envelope, MailboxStatus, Uid};
+use crate::{Authority, Envelope, MailboxStatus, StoredAddressBook, StoredContact, Uid};
 
 /// Where an [`Engine`](crate::Engine) keeps its state.
 ///
@@ -951,6 +952,58 @@ pub trait Storage: Send {
     /// Keeps what is known of an event, replacing the earlier record of its
     /// account, `uid` and `instance`. `Ok(false)` when the account is gone.
     fn put_invitation(&mut self, record: &InvitationRecord) -> Result<bool, StorageError>;
+
+    // Contacts
+
+    /// The contacts that are not waiting to be removed from their server,
+    /// whose name, addresses, phone numbers or organization hold every one
+    /// of `terms` (lowercase) somewhere, in any order and case. No terms
+    /// lists them all. In no particular order.
+    fn contacts(&self, terms: &[String]) -> Result<Vec<StoredContact>, StorageError>;
+
+    /// The contact with `id`, in whatever state.
+    fn contact(&self, id: ContactId) -> Result<Option<StoredContact>, StorageError>;
+
+    /// Keeps a new contact, ignoring the id it carries, and returns its id.
+    fn insert_contact(&mut self, contact: &StoredContact) -> Result<ContactId, StorageError>;
+
+    /// Replaces the contact that has the id `contact` carries, whatever its
+    /// state; `Ok(false)` when there is none.
+    fn update_contact(&mut self, contact: &StoredContact) -> Result<bool, StorageError>;
+
+    /// Forgets the contact; `Ok(false)` when there is none.
+    fn delete_contact(&mut self, id: ContactId) -> Result<bool, StorageError>;
+
+    /// Every contact of the address book at `book` of `account`, in every
+    /// state, in the order of their ids.
+    fn book_contacts(
+        &self,
+        account: AccountId,
+        book: &str,
+    ) -> Result<Vec<StoredContact>, StorageError>;
+
+    /// The address books found on the account's server, in the order they
+    /// were found.
+    fn address_books(&self, account: AccountId) -> Result<Vec<StoredAddressBook>, StorageError>;
+
+    /// Keeps an address book; one with the same account and URL is updated
+    /// in place. The account must exist.
+    fn put_address_book(&mut self, book: &StoredAddressBook) -> Result<(), StorageError>;
+
+    /// Forgets the address book and every contact synced with it.
+    fn delete_address_book(&mut self, account: AccountId, href: &str) -> Result<(), StorageError>;
+
+    /// The account's CardDAV server.
+    fn card_dav(&self, account: AccountId) -> Result<Option<CardDavSettings>, StorageError>;
+
+    /// Keeps the account's CardDAV server, or with `None` forgets it, its
+    /// address books and the contacts synced with them. The account must
+    /// exist.
+    fn set_card_dav(
+        &mut self,
+        account: AccountId,
+        settings: Option<&CardDavSettings>,
+    ) -> Result<(), StorageError>;
 }
 
 /// What an account remembers of one calendar event, or one instance of a

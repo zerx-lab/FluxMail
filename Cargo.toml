@@ -29,6 +29,7 @@ fluxmail-crypto = { path = "crates/fluxmail-crypto" }
 fluxmail-graph = { path = "crates/fluxmail-graph" }
 fluxmail-gmail = { path = "crates/fluxmail-gmail" }
 fluxmail-jmap = { path = "crates/fluxmail-jmap" }
+fluxmail-carddav = { path = "crates/fluxmail-carddav" }
 fluxmail-mailauth = { path = "crates/fluxmail-mailauth" }
 async-channel = "2.5"
 base64 = "0.22"
@@ -160,6 +161,7 @@ fluxmail-crypto.workspace = true
 fluxmail-graph.workspace = true
 fluxmail-gmail.workspace = true
 fluxmail-jmap.workspace = true
+fluxmail-carddav.workspace = true
 fluxmail-mailauth.workspace = true
 ureq.workspace = true
 keyring-core = "1.1"

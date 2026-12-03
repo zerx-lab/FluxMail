@@ -9,6 +9,7 @@ use super::relay::{Failed, Relay, Route};
 use super::{MDN_SENT, announce_outbox, configured, finish_cancel};
 use crate::compose::{self, receipt_note};
 use crate::driver::{self, credentials};
+use crate::engine::contacts;
 use crate::engine::place::announce_mailboxes;
 use crate::ops::{self, Op, Origin};
 use crate::shared::{Ctx, Locked};
@@ -1292,6 +1293,7 @@ fn finish(
         OutboxKind::Send => {
             mark_receipt(storage, entry)?;
             mark_originals(storage, entry)?;
+            collect_contacts(storage, entry, now);
             Event::MessageSent {
                 id,
                 account: account.id,
@@ -1307,6 +1309,16 @@ fn finish(
     announce_outbox(storage)?;
     storage.publish(event);
     Ok(())
+}
+
+/// Keeps the address book up to date with who the person wrote to. It is
+/// bookkeeping, so a failure does not fail the send.
+fn collect_contacts(storage: &mut Locked<'_>, entry: &OutboxEntry, now: i64) {
+    match contacts::record_sent(&mut **storage, entry, now) {
+        Ok(true) => storage.publish(Event::ContactsChanged),
+        Ok(false) => {}
+        Err(error) => log::warn!("cannot record the recipients as contacts: {error}"),
+    }
 }
 
 fn mark_originals(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), Error> {

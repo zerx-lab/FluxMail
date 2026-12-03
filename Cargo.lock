@@ -1952,6 +1952,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fluxmail-carddav"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "fluxmail-engine",
+ "fluxmail-net",
+ "percent-encoding",
+ "roxmltree 0.21.2",
+ "ureq",
+]
+
+[[package]]
 name = "fluxmail-crypto"
 version = "0.1.0"
 dependencies = [
@@ -3850,6 +3862,7 @@ dependencies = [
  "async-channel",
  "env_logger",
  "fluxmail-autoconfig",
+ "fluxmail-carddav",
  "fluxmail-crypto",
  "fluxmail-engine",
  "fluxmail-gmail",

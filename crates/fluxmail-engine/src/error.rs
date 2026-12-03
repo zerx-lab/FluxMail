@@ -1,5 +1,6 @@
 use fluxmail_proto::{
-    AccountId, DirectoryId, EmailAddress, Failure, FailureKind, IdentityId, KeyId, MailboxId,
+    AccountId, ContactId, DirectoryId, EmailAddress, Failure, FailureKind, IdentityId, KeyId,
+    MailboxId,
     MailboxRole, MessageId, OperationId, OutboxId, ThreadId,
 };
 
@@ -159,6 +160,11 @@ pub enum Error {
         fingerprint: String,
         address: String,
     },
+    #[error("no contact has id {0}")]
+    ContactNotFound(ContactId),
+    /// A contact, vCard or CardDAV setting that cannot be kept as given.
+    #[error("{0}")]
+    InvalidContact(String),
 }
 
 fn describe(error: &RemoteError) -> String {
@@ -190,6 +196,7 @@ impl From<Error> for Failure {
             | Error::KeyNotFound(_)
             | Error::AuthorityNotFound(_)
             | Error::DirectoryNotFound(_)
+            | Error::ContactNotFound(_)
             | Error::DirectoryCertificateNotFound(_)
             | Error::TrustNotFound { .. }
             | Error::PinNotFound { .. }
@@ -225,6 +232,7 @@ impl From<Error> for Failure {
             | Error::InvalidRule(_)
             | Error::InvalidAcl(_)
             | Error::InvalidDirectory(_)
+            | Error::InvalidContact(_)
             | Error::AccountNotConfigured(_) => FailureKind::InvalidInput,
             Error::PasswordMissing(_) => FailureKind::Unauthenticated,
             Error::NotPermitted { .. } => FailureKind::PermissionDenied,

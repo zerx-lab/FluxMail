@@ -8,19 +8,22 @@ use std::sync::Mutex;
 
 use fluxmail_engine as engine;
 use fluxmail_engine::{
-    AutocryptPeer, BodyState, DirtyMessage, DsnNotify, DsnRequest, DsnReturn, Engine,
-    EngineOptions, Envelope, InvitationAttendee, InvitationRecord, MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate,
-    MessageText, NewKey, NewMessage, NewOutbox, OpId, OpKind, OutboxPhase, Relocation, Schedule,
-    SecretSlot, Secrets, SecretsError, Services, Storage, StorageError, StoredMailbox, SystemClock,
+    AutocryptPeer, BodyState, BookState, ContactLink, ContactState, DirtyMessage, DsnNotify,
+    DsnRequest, DsnReturn, Engine, EngineOptions, Envelope, InvitationAttendee, InvitationRecord,
+    MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate, MessageText, NewKey, NewMessage,
+    NewOutbox, OpId, OpKind, OutboxPhase, Relocation, Schedule, SecretSlot, Secrets, SecretsError,
+    Services, Storage, StorageError, StoredAddressBook, StoredContact, StoredMailbox, SystemClock,
     ThreadLinks,
 };
 use fluxmail_proto::{
-    Account, AccountId, Auth, CertificateInfo, CertificatePin, Command, ComposeId, Correspondent,
-    CryptoScheme, EmailAddress, Endpoint, Event, Failure, FailureKind, IdentityFields, IdentityId,
-    ImapSettings, InvitationResponse, KeyId, KeyOrigin, KeyVerification, MailboxId, MailboxRights, MailboxRole,
-    MessageFlags, MessageId, MessageScope, NewAccount, OutboxId, OutboxKind, OutboxState, Participant, ParticipantRole, ParticipationStatus, PartId,
-    Proxy, ProxyKind, Query, Response, Scheduled, SearchCriteria, SearchScope, Security, SendUndo,
-    ServerSettings, ThreadId, TrustedCertificate,
+    Account, AccountId, Auth, CardDavSettings, CertificateInfo, CertificatePin, Command, ComposeId,
+    Contact, ContactEmail, ContactFields, ContactId, ContactSource, Correspondent, CryptoScheme,
+    EmailAddress, Endpoint, Event, Failure, FailureKind, IdentityFields, IdentityId, ImapSettings,
+    InvitationResponse, KeyId, KeyOrigin, KeyVerification, MailboxId, MailboxRights, MailboxRole,
+    MessageFlags, MessageId, MessageScope, NewAccount, OutboxId, OutboxKind, OutboxState, PartId,
+    Participant, ParticipantRole, ParticipationStatus, Proxy, ProxyKind, Query, Response,
+    Scheduled, SearchCriteria, SearchScope, Security, SendUndo, ServerSettings, ThreadId,
+    TrustedCertificate,
 };
 use fluxmail_store_sqlite::{OpenError, SchemaMode, SqliteStorage};
 use rusqlite::Connection;
@@ -1591,6 +1594,7 @@ fn engine_over_sqlite_applies_commands_and_publishes_events() {
             network: Box::new(UnusedService),
             certificates: Box::new(UnusedService),
             directory: Box::new(UnusedService),
+            addressbook: Box::new(UnusedService),
         },
         EngineOptions::default(),
     );
@@ -5599,7 +5603,11 @@ fn smime_trust_keeps_authorities_in_order_and_one_trust_per_certificate_and_addr
             .delete_smime_trust(&first, "bob@example.com")
             .unwrap()
     );
-    assert!(storage.delete_smime_authority(&first.to_lowercase()).unwrap());
+    assert!(
+        storage
+            .delete_smime_authority(&first.to_lowercase())
+            .unwrap()
+    );
     assert!(!storage.delete_smime_authority(&first).unwrap());
     let held = storage.smime_trust().unwrap();
     assert_eq!(held.authorities, [authority("second", &second)]);
@@ -5622,7 +5630,10 @@ fn directories_get_ids_in_order_and_survive_a_reopen() {
         let mut storage = SqliteStorage::open(&path).unwrap();
         assert!(storage.directories().unwrap().is_empty());
         let one = storage
-            .insert_directory(&fields("one.example.com", Some("cn=reader,dc=example,dc=com")))
+            .insert_directory(&fields(
+                "one.example.com",
+                Some("cn=reader,dc=example,dc=com"),
+            ))
             .unwrap();
         let two = storage
             .insert_directory(&fields("two.example.com", None))
@@ -6652,4 +6663,272 @@ fn deleting_an_account_deletes_its_local_rules_vacation_replies_and_receipt_poli
         fluxmail_proto::ReceiptPolicy::Ask
     );
     assert_eq!(storage.local_rules(bob.id).unwrap(), local_rules_of("Rule"));
+}
+
+fn stored_contact(name: &str, address: &str) -> StoredContact {
+    StoredContact {
+        contact: Contact {
+            id: ContactId::new(0),
+            fields: ContactFields {
+                name: name.to_owned(),
+                emails: vec![ContactEmail {
+                    address: address.to_owned(),
+                    label: Some("work".to_owned()),
+                }],
+                ..ContactFields::default()
+            },
+            uid: format!("uid-{address}"),
+            collected: false,
+            uses: 0,
+            last_used: None,
+            source: None,
+        },
+        link: None,
+        vcard: None,
+        state: ContactState::Clean,
+    }
+}
+
+fn synced_contact(account: AccountId, name: &str, address: &str, href: &str) -> StoredContact {
+    let mut stored = stored_contact(name, address);
+    stored.contact.source = Some(ContactSource {
+        account,
+        addressbook: "Old name".to_owned(),
+    });
+    stored.link = Some(ContactLink {
+        book: "/dav/book/".to_owned(),
+        href: href.to_owned(),
+        etag: Some("\"1\"".to_owned()),
+    });
+    stored.vcard = Some("BEGIN:VCARD\r\nEND:VCARD\r\n".to_owned());
+    stored
+}
+
+fn names(contacts: Vec<StoredContact>) -> Vec<String> {
+    let mut names: Vec<String> = contacts
+        .into_iter()
+        .map(|stored| stored.contact.fields.name)
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn contacts_are_kept_found_by_literal_text_and_hidden_once_deleted() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = stored_contact("Ada Lovelace", "ada@example.com");
+    let id = storage.insert_contact(&ada).unwrap();
+    storage
+        .insert_contact(&stored_contact("50% Off Shop", "deals@example.com"))
+        .unwrap();
+    let mut collected = stored_contact("", "grace@example.com");
+    collected.contact.collected = true;
+    collected.contact.uses = 3;
+    collected.contact.last_used = Some(1_764_000_000);
+    storage.insert_contact(&collected).unwrap();
+
+    let read = storage.contact(id).unwrap().unwrap();
+    assert_eq!(read.contact.id, id);
+    assert_eq!(read.contact.fields, ada.contact.fields);
+    assert_eq!(read.contact.uid, "uid-ada@example.com");
+    assert_eq!(read.link, None);
+    assert_eq!(names(storage.contacts(&[]).unwrap()).len(), 3);
+    assert_eq!(
+        names(storage.contacts(&["lovelace".to_owned()]).unwrap()),
+        ["Ada Lovelace"]
+    );
+    assert_eq!(
+        names(storage.contacts(&["grace@".to_owned()]).unwrap()),
+        [""]
+    );
+    assert_eq!(
+        names(
+            storage
+                .contacts(&["ada".to_owned(), "example.com".to_owned()])
+                .unwrap()
+        ),
+        ["Ada Lovelace"]
+    );
+    // `%` and `_` are what the person typed, not wildcards.
+    assert_eq!(
+        names(storage.contacts(&["50%".to_owned()]).unwrap()),
+        ["50% Off Shop"]
+    );
+    assert!(
+        storage
+            .contacts(&["%".to_owned(), "zzz".to_owned()])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(storage.contacts(&["a_a".to_owned()]).unwrap().is_empty());
+    let found = storage.contacts(&["grace@".to_owned()]).unwrap().remove(0);
+    assert!(found.contact.collected);
+    assert_eq!(found.contact.uses, 3);
+    assert_eq!(found.contact.last_used, Some(1_764_000_000));
+
+    let mut edited = read.clone();
+    edited.contact.fields.name = "Augusta Ada".to_owned();
+    edited.state = ContactState::Modified;
+    assert!(storage.update_contact(&edited).unwrap());
+    assert_eq!(
+        storage.contacts(&["lovelace".to_owned()]).unwrap().len(),
+        0,
+        "the search text follows the fields"
+    );
+    assert_eq!(storage.contact(id).unwrap().unwrap(), edited);
+
+    edited.state = ContactState::Deleted;
+    assert!(storage.update_contact(&edited).unwrap());
+    assert!(
+        storage
+            .contacts(&["augusta".to_owned()])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        storage.contact(id).unwrap().unwrap().state,
+        ContactState::Deleted,
+        "a deleted contact is still there for the sync"
+    );
+    assert!(storage.delete_contact(id).unwrap());
+    assert!(!storage.delete_contact(id).unwrap());
+    assert!(storage.contact(id).unwrap().is_none());
+    let mut missing = edited;
+    missing.contact.id = ContactId::new(9_999);
+    assert!(!storage.update_contact(&missing).unwrap());
+}
+
+#[test]
+fn a_synced_contact_keeps_its_link_and_follows_its_books_name() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap()
+        .id;
+    let book = StoredAddressBook {
+        account: ada,
+        href: "/dav/book/".to_owned(),
+        name: "Friends".to_owned(),
+        state: BookState {
+            ctag: Some("c1".to_owned()),
+            sync_token: None,
+        },
+    };
+    storage.put_address_book(&book).unwrap();
+    let id = storage
+        .insert_contact(&synced_contact(
+            ada,
+            "Bob",
+            "bob@example.com",
+            "/dav/book/bob.vcf",
+        ))
+        .unwrap();
+    storage
+        .insert_contact(&stored_contact("Local", "local@example.com"))
+        .unwrap();
+
+    let read = storage.contact(id).unwrap().unwrap();
+    assert_eq!(
+        read.contact.source,
+        Some(ContactSource {
+            account: ada,
+            addressbook: "Friends".to_owned()
+        }),
+        "the book's name as it is now"
+    );
+    assert_eq!(
+        read.link,
+        Some(ContactLink {
+            book: "/dav/book/".to_owned(),
+            href: "/dav/book/bob.vcf".to_owned(),
+            etag: Some("\"1\"".to_owned()),
+        })
+    );
+    assert_eq!(read.vcard.as_deref(), Some("BEGIN:VCARD\r\nEND:VCARD\r\n"));
+    assert_eq!(
+        names(storage.book_contacts(ada, "/dav/book/").unwrap()),
+        ["Bob"]
+    );
+
+    let renamed = StoredAddressBook {
+        name: "Family".to_owned(),
+        state: BookState {
+            ctag: Some("c2".to_owned()),
+            sync_token: Some("t2".to_owned()),
+        },
+        ..book
+    };
+    storage.put_address_book(&renamed).unwrap();
+    assert_eq!(storage.address_books(ada).unwrap(), [renamed]);
+    assert_eq!(
+        storage
+            .contact(id)
+            .unwrap()
+            .unwrap()
+            .contact
+            .source
+            .unwrap()
+            .addressbook,
+        "Family"
+    );
+
+    storage.delete_address_book(ada, "/dav/book/").unwrap();
+    assert!(storage.address_books(ada).unwrap().is_empty());
+    assert!(storage.contact(id).unwrap().is_none());
+    assert_eq!(names(storage.contacts(&[]).unwrap()), ["Local"]);
+}
+
+#[test]
+fn a_card_dav_server_goes_with_its_books_and_contacts_and_with_its_account() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap()
+        .id;
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap()
+        .id;
+    assert_eq!(storage.card_dav(ada).unwrap(), None);
+    let settings = CardDavSettings {
+        url: "https://dav.example.com".to_owned(),
+        username: Some("ada".to_owned()),
+    };
+    storage.set_card_dav(ada, Some(&settings)).unwrap();
+    let changed = CardDavSettings {
+        url: "https://dav.example.net/".to_owned(),
+        username: None,
+    };
+    storage.set_card_dav(ada, Some(&changed)).unwrap();
+    storage.set_card_dav(bob, Some(&settings)).unwrap();
+    assert_eq!(storage.card_dav(ada).unwrap(), Some(changed));
+    for account in [ada, bob] {
+        storage
+            .put_address_book(&StoredAddressBook {
+                account,
+                href: "/dav/book/".to_owned(),
+                name: "Book".to_owned(),
+                state: BookState::default(),
+            })
+            .unwrap();
+        storage
+            .insert_contact(&synced_contact(
+                account,
+                &format!("Friend {account}"),
+                &format!("friend{account}@example.com"),
+                "/dav/book/f.vcf",
+            ))
+            .unwrap();
+    }
+
+    storage.set_card_dav(ada, None).unwrap();
+    assert_eq!(storage.card_dav(ada).unwrap(), None);
+    assert!(storage.address_books(ada).unwrap().is_empty());
+    assert!(storage.book_contacts(ada, "/dav/book/").unwrap().is_empty());
+    assert_eq!(storage.book_contacts(bob, "/dav/book/").unwrap().len(), 1);
+
+    assert!(storage.delete_account(bob).unwrap());
+    assert_eq!(storage.card_dav(bob).unwrap(), None);
+    assert!(storage.address_books(bob).unwrap().is_empty());
+    assert!(storage.contacts(&[]).unwrap().is_empty());
 }

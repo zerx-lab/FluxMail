@@ -14,6 +14,7 @@
 //! authentication and tenant isolation in its own layer.
 
 mod calendar;
+mod contacts;
 mod clock;
 pub mod compose;
 mod crypto;
@@ -46,6 +47,7 @@ mod store_remote;
 mod submit;
 #[cfg(test)]
 mod testing;
+mod vcard;
 mod worker;
 
 pub use clock::{Clock, SystemClock};
@@ -53,6 +55,11 @@ pub use crypto::{
     AutocryptHeader, AutocryptSetupKey, CertificateTrust, Crypto, CryptoError, Fetch, Generate,
     KeyLookup,
     KeyMaterial, KeyQuery, Protect, Revocation, SecretExport, StoredKey, Unprotected,
+};
+pub use contacts::{
+    AddressBookConnector, AddressBookSession, BookChanges, BookState, Condition, ContactLink,
+    ContactState, RemoteAddressBook, RemoteCard, RemoteEntry, Removed, Stored, StoredAddressBook,
+    StoredContact, contact_search_text,
 };
 pub use directory::{DirectoryConnector, DirectoryQuery, DirectoryRecord};
 pub use discovery::{Discovery, DiscoveryError};

@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use crate::{
-    Authorizer, Clock, Connector, Crypto, Discovery, DirectoryConnector, MailAuth, Network,
-    PopConnector, RemoteError, Secrets, SieveConnector, Storage, StoreConnector, Submitter,
+    AddressBookConnector, Authorizer, Clock, Connector, Crypto, Discovery, DirectoryConnector,
+    MailAuth, Network, PopConnector, RemoteError, Secrets, SieveConnector, Storage, StoreConnector,
+    Submitter,
 };
 
 /// Posts an RFC 8058 one-click unsubscribe request to an HTTPS endpoint.
@@ -50,6 +51,7 @@ pub struct Services {
     pub clock: Box<dyn Clock>,
     pub certificates: Box<dyn CertificateFetcher>,
     pub directory: Box<dyn DirectoryConnector>,
+    pub addressbook: Box<dyn AddressBookConnector>,
 }
 
 /// How an [`Engine`](crate::Engine) syncs.

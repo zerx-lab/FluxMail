@@ -44,6 +44,7 @@ mod autocrypt;
 mod bytes;
 mod calendar;
 mod compose;
+mod contacts;
 mod directory;
 mod failure;
 mod junk;
@@ -78,6 +79,9 @@ pub use compose::{
     AttachmentContent, ComposeId, Draft, DraftHeader, DsnNotify, DsnRequest, DsnReturn, Identity,
     IdentityFields, IdentityId, NewAttachment, OutboxId, OutboxItem, OutboxKind, OutboxState,
     Priority, Protection, Scheduled, SendUndo, Sensitivity,
+};
+pub use contacts::{
+    CardDavSettings, Contact, ContactEmail, ContactFields, ContactId, ContactPhone, ContactSource,
 };
 pub use failure::{Failure, FailureKind};
 pub use junk::JunkFilter;

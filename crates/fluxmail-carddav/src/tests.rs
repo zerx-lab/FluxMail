@@ -1,0 +1,474 @@
+//! The CardDAV connector against a scripted server on loopback HTTP.
+
+mod fake;
+
+use fluxmail_engine::{
+    AddressBookConnector, AddressBookSession, BookChanges, BookState, Condition, Credential, Login,
+    RemoteAddressBook, RemoteErrorKind, Removed, Stored,
+};
+use fluxmail_net::Network;
+
+use self::fake::{BOOK, Dav, HOME};
+use crate::CardDavConnector;
+use crate::http::Http;
+
+const PASSWORD: &str = "app password";
+
+fn login() -> Login<'static> {
+    Login {
+        username: "ada",
+        credential: Credential::Password(PASSWORD),
+    }
+}
+
+fn open(url: &str) -> Box<dyn AddressBookSession> {
+    CardDavConnector::plain_http()
+        .connect(url, &login())
+        .unwrap()
+}
+
+fn vcard(uid: &str, name: &str) -> String {
+    format!("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\nFN:{name}\r\nEND:VCARD\r\n")
+}
+
+fn hrefs(changes: &BookChanges) -> Vec<String> {
+    match changes {
+        BookChanges::Full { entries, .. } => {
+            entries.iter().map(|entry| entry.href.clone()).collect()
+        }
+        BookChanges::Delta { changed, .. } => {
+            changed.iter().map(|entry| entry.href.clone()).collect()
+        }
+        BookChanges::Unchanged => Vec::new(),
+    }
+}
+
+fn state_of(changes: &BookChanges) -> BookState {
+    match changes {
+        BookChanges::Full { state, .. } | BookChanges::Delta { state, .. } => state.clone(),
+        BookChanges::Unchanged => panic!("no state: {changes:?}"),
+    }
+}
+
+#[test]
+fn discovery_finds_the_address_books_from_any_place_on_the_way() {
+    let dav = Dav::start();
+    let expected = vec![RemoteAddressBook {
+        href: dav.book(),
+        name: "Friends".to_owned(),
+    }];
+
+    // A bare server address: nothing is there, the well-known address
+    // redirects to the service, the principal names the home.
+    let books = open(&dav.url).address_books().unwrap();
+    assert_eq!(books, expected);
+    let log = dav.log();
+    assert!(
+        log.contains(&"PROPFIND /.well-known/carddav".to_owned()),
+        "{log:?}"
+    );
+    assert!(
+        log.contains(&"PROPFIND /dav/principals/ada/".to_owned()),
+        "{log:?}"
+    );
+
+    // The service, the principal, the home and the book itself.
+    for path in ["/dav/", "/dav/principals/ada/", HOME, BOOK] {
+        let books = open(&format!("{}{path}", dav.url)).address_books().unwrap();
+        assert_eq!(books, expected, "from {path}");
+    }
+}
+
+#[test]
+fn a_first_sync_lists_every_card_and_the_cards_are_read_in_batches() {
+    let dav = Dav::start();
+    let ada = vcard("ada", "Ada Lovelace");
+    let grace = vcard("grace", "Grace Hopper");
+    let ada_etag = dav.write("ada.vcf", &ada);
+    dav.write("grace.vcf", &grace);
+    let mut session = open(&dav.url);
+    let book = dav.book();
+
+    let changes = session.changes(&book, &BookState::default()).unwrap();
+    let BookChanges::Full { state, entries } = &changes else {
+        panic!("a first sync lists everything: {changes:?}");
+    };
+    assert!(state.sync_token.is_some());
+    assert_eq!(entries.len(), 2);
+    let entry = entries
+        .iter()
+        .find(|entry| entry.href == dav.card_url("ada.vcf"))
+        .unwrap();
+    assert_eq!(entry.etag, ada_etag);
+
+    let cards = session
+        .fetch(
+            &book,
+            &[dav.card_url("ada.vcf"), dav.card_url("missing.vcf")],
+        )
+        .unwrap();
+    assert_eq!(cards.len(), 1, "a card that is not there is left out");
+    assert_eq!(cards[0].href, dav.card_url("ada.vcf"));
+    assert_eq!(cards[0].etag, ada_etag);
+    assert_eq!(cards[0].vcard, ada);
+}
+
+#[test]
+fn an_incremental_sync_gives_what_changed_and_what_went_away() {
+    let dav = Dav::start();
+    dav.write("ada.vcf", &vcard("ada", "Ada"));
+    dav.write("grace.vcf", &vcard("grace", "Grace"));
+    dav.write("alan.vcf", &vcard("alan", "Alan"));
+    let mut session = open(&dav.url);
+    let book = dav.book();
+    let first = session.changes(&book, &BookState::default()).unwrap();
+    let state = state_of(&first);
+
+    let edited = dav.write("ada.vcf", &vcard("ada", "Ada King"));
+    dav.write("edsger.vcf", &vcard("edsger", "Edsger"));
+    dav.remove("grace.vcf");
+    dav.clear_log();
+
+    let changes = session.changes(&book, &state).unwrap();
+    let BookChanges::Delta {
+        state: next,
+        changed,
+        removed,
+    } = &changes
+    else {
+        panic!("a known token gives a delta: {changes:?}");
+    };
+    let mut names = hrefs(&changes);
+    names.sort();
+    assert_eq!(names, [dav.card_url("ada.vcf"), dav.card_url("edsger.vcf")]);
+    assert_eq!(
+        changed
+            .iter()
+            .find(|entry| entry.href == dav.card_url("ada.vcf"))
+            .unwrap()
+            .etag,
+        edited
+    );
+    assert_eq!(removed, &[dav.card_url("grace.vcf")]);
+    assert_ne!(next.sync_token, state.sync_token);
+    assert_eq!(
+        dav.log(),
+        ["REPORT /dav/books/ada/main/"],
+        "a delta is one report, with no listing"
+    );
+
+    assert_eq!(
+        session.changes(&book, next).unwrap(),
+        BookChanges::Unchanged,
+        "nothing changed since"
+    );
+}
+
+#[test]
+fn a_token_the_server_does_not_know_starts_over() {
+    let dav = Dav::start();
+    dav.write("ada.vcf", &vcard("ada", "Ada"));
+    let mut session = open(&dav.url);
+    let state = BookState {
+        ctag: None,
+        sync_token: Some("stale".to_owned()),
+    };
+    let changes = session.changes(&dav.book(), &state).unwrap();
+    let BookChanges::Full { state, entries } = &changes else {
+        panic!("{changes:?}");
+    };
+    assert_eq!(entries.len(), 1);
+    assert!(
+        state
+            .sync_token
+            .as_deref()
+            .is_some_and(|token| token != "stale")
+    );
+}
+
+#[test]
+fn a_truncated_answer_is_followed_to_its_end() {
+    let dav = Dav::start();
+    for index in 0..5 {
+        dav.write(&format!("c{index}.vcf"), &vcard(&format!("c{index}"), "C"));
+    }
+    dav.page_of(2);
+    let mut session = open(&dav.url);
+    let book = dav.book();
+
+    let first = session.changes(&book, &BookState::default()).unwrap();
+    assert_eq!(hrefs(&first).len(), 5, "every page, merged");
+    let state = state_of(&first);
+
+    dav.write("c0.vcf", &vcard("c0", "C0 again"));
+    dav.write("c1.vcf", &vcard("c1", "C1 again"));
+    dav.write("c2.vcf", &vcard("c2", "C2 again"));
+    let changes = session.changes(&book, &state).unwrap();
+    assert_eq!(hrefs(&changes).len(), 3);
+}
+
+#[test]
+fn a_server_without_sync_collection_is_served_by_its_change_tag() {
+    let dav = Dav::start();
+    dav.without_sync_collection();
+    let ada_etag = dav.write("ada.vcf", &vcard("ada", "Ada"));
+    let mut session = open(&dav.url);
+    let book = dav.book();
+
+    let first = session.changes(&book, &BookState::default()).unwrap();
+    let BookChanges::Full { state, entries } = &first else {
+        panic!("{first:?}");
+    };
+    assert!(state.ctag.is_some());
+    assert_eq!(state.sync_token, None);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].etag, ada_etag);
+
+    dav.clear_log();
+    assert_eq!(
+        session.changes(&book, state).unwrap(),
+        BookChanges::Unchanged
+    );
+    assert_eq!(
+        dav.log(),
+        ["PROPFIND /dav/books/ada/main/"],
+        "the change tag alone says nothing changed"
+    );
+
+    let edited = dav.write("ada.vcf", &vcard("ada", "Ada King"));
+    dav.write("grace.vcf", &vcard("grace", "Grace"));
+    let second = session.changes(&book, state).unwrap();
+    let BookChanges::Full {
+        state: next,
+        entries,
+    } = &second
+    else {
+        panic!("a changed tag lists every card again: {second:?}");
+    };
+    assert_ne!(next.ctag, state.ctag);
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().any(|entry| entry.etag == edited));
+}
+
+#[test]
+fn cards_are_read_one_by_one_from_a_server_without_multiget() {
+    let dav = Dav::start();
+    let etag = dav.write("ada.vcf", &vcard("ada", "Ada"));
+    dav.without_multiget();
+    let mut session = open(&dav.url);
+    let cards = session
+        .fetch(
+            &dav.book(),
+            &[dav.card_url("ada.vcf"), dav.card_url("no.vcf")],
+        )
+        .unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].etag, etag);
+    assert_eq!(cards[0].vcard, vcard("ada", "Ada"));
+    assert!(dav.log().iter().any(|line| line.starts_with("GET ")));
+}
+
+#[test]
+fn an_edit_is_uploaded_only_to_the_version_it_was_made_from() {
+    let dav = Dav::start();
+    let mut session = open(&dav.url);
+    let book = dav.book();
+    let href = dav.card_url("ada.vcf");
+    let first = vcard("ada", "Ada");
+
+    // A new card goes only where there is none.
+    let Stored::Saved {
+        etag: Some(created),
+    } = session.put(&href, &first, &Condition::Create).unwrap()
+    else {
+        panic!("a new card is saved, with its entity tag");
+    };
+    assert_eq!(dav.card("ada.vcf"), Some((created.clone(), first.clone())));
+    assert_eq!(
+        session.put(&href, "other", &Condition::Create).unwrap(),
+        Stored::Conflict,
+        "a card made elsewhere meanwhile is not overwritten"
+    );
+    assert_eq!(dav.card("ada.vcf").unwrap().1, first);
+
+    // An edit goes to the version it was made from.
+    let second = vcard("ada", "Ada King");
+    let Stored::Saved { etag: Some(edited) } = session
+        .put(&href, &second, &Condition::Match(created.clone()))
+        .unwrap()
+    else {
+        panic!("an edit is saved");
+    };
+    assert_ne!(edited, created);
+    assert_eq!(dav.card("ada.vcf"), Some((edited.clone(), second.clone())));
+
+    // Somebody else edited the card since: 412 is a conflict, and reading the
+    // card again gives their version.
+    let theirs = vcard("ada", "Countess of Lovelace");
+    let their_etag = dav.write("ada.vcf", &theirs);
+    assert_eq!(
+        session
+            .put(
+                &href,
+                &vcard("ada", "Mine"),
+                &Condition::Match(edited.clone())
+            )
+            .unwrap(),
+        Stored::Conflict
+    );
+    assert_eq!(
+        dav.card("ada.vcf").unwrap().1,
+        theirs,
+        "the server is unchanged"
+    );
+    let again = session.fetch(&book, std::slice::from_ref(&href)).unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].etag, their_etag);
+    assert_eq!(again[0].vcard, theirs);
+
+    // A card that was removed meanwhile is a conflict too.
+    dav.remove("ada.vcf");
+    assert_eq!(
+        session
+            .put(&href, &second, &Condition::Match(their_etag))
+            .unwrap(),
+        Stored::Conflict
+    );
+    assert!(dav.card("ada.vcf").is_none());
+}
+
+#[test]
+fn a_server_that_does_not_say_the_new_entity_tag_is_not_held_to_one() {
+    let dav = Dav::start();
+    dav.silent_puts();
+    let mut session = open(&dav.url);
+    let href = dav.card_url("ada.vcf");
+    assert_eq!(
+        session
+            .put(&href, &vcard("ada", "Ada"), &Condition::Create)
+            .unwrap(),
+        Stored::Saved { etag: None }
+    );
+    // The engine reads the card again and has the tag; an empty one (a
+    // server that never says) still lets an edit through.
+    assert_eq!(
+        session
+            .put(
+                &href,
+                &vcard("ada", "Ada King"),
+                &Condition::Match(String::new())
+            )
+            .unwrap(),
+        Stored::Saved { etag: None }
+    );
+    assert_eq!(dav.card("ada.vcf").unwrap().1, vcard("ada", "Ada King"));
+}
+
+#[test]
+fn a_card_is_removed_only_if_it_is_the_version_the_engine_knows() {
+    let dav = Dav::start();
+    let mut session = open(&dav.url);
+    let first = dav.write("ada.vcf", &vcard("ada", "Ada"));
+    let href = dav.card_url("ada.vcf");
+    let second = dav.write("ada.vcf", &vcard("ada", "Ada King"));
+
+    assert_eq!(session.delete(&href, &first).unwrap(), Removed::Conflict);
+    assert!(dav.card("ada.vcf").is_some());
+    assert_eq!(session.delete(&href, &second).unwrap(), Removed::Removed);
+    assert!(dav.card("ada.vcf").is_none());
+    assert_eq!(session.delete(&href, &second).unwrap(), Removed::Missing);
+}
+
+#[test]
+fn the_login_is_what_the_server_checks() {
+    let dav = Dav::start();
+    // `ada:app password`, as HTTP Basic.
+    dav.require_authorization("Basic YWRhOmFwcCBwYXNzd29yZA==");
+    assert_eq!(open(&dav.url).address_books().unwrap().len(), 1);
+
+    let mut wrong = CardDavConnector::plain_http()
+        .connect(
+            &dav.url,
+            &Login {
+                username: "ada",
+                credential: Credential::Password("guess"),
+            },
+        )
+        .unwrap();
+    let error = wrong.address_books().unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Rejected);
+}
+
+#[test]
+fn a_credential_is_never_sent_over_a_plain_connection() {
+    let dav = Dav::start();
+    let https_only = CardDavConnector::new(Network::new());
+    let error = https_only.connect(&dav.url, &login()).err().unwrap();
+    assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+
+    let token = Login {
+        username: "ada",
+        credential: Credential::Bearer("ya29.token"),
+    };
+    let error = CardDavConnector::plain_http()
+        .connect(&dav.url, &token)
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+
+    let error = CardDavConnector::plain_http()
+        .connect("ftp://example.com/", &login())
+        .err()
+        .unwrap();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(dav.log().is_empty(), "nothing was sent: {:?}", dav.log());
+}
+
+#[test]
+fn a_redirect_to_another_host_is_not_followed() {
+    let dav = Dav::start();
+    let http = Http::new(&Network::new(), &dav.url, &login(), false).unwrap();
+    // `localhost` is not the host the account was set up with, though it is
+    // this machine: the credential goes to the host it was given for only.
+    let port = dav.url.rsplit(':').next().unwrap();
+    let away = Http::new(
+        &Network::new(),
+        &format!("http://localhost:{port}"),
+        &login(),
+        false,
+    )
+    .unwrap();
+    let reply = http
+        .call(
+            "PROPFIND",
+            &format!("{}/dav/", dav.url),
+            &[("Depth", "0")],
+            &[],
+        )
+        .unwrap();
+    assert_eq!(reply.status, 207);
+    // A server address that sends the client elsewhere.
+    let error = away
+        .call(
+            "PROPFIND",
+            &format!("{}/dav/", dav.url),
+            &[("Depth", "0")],
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(
+        error.message.contains("only the server"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn cards_come_back_with_the_line_endings_of_a_vcard() {
+    use crate::session::crlf;
+
+    assert_eq!(crlf("A\nB\r\nC\n"), "A\r\nB\r\nC\r\n");
+    assert_eq!(crlf("A"), "A");
+    assert_eq!(crlf(""), "");
+}

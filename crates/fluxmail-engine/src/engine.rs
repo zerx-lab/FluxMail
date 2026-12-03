@@ -12,6 +12,7 @@ mod acl;
 pub(crate) mod authentication;
 pub(crate) mod authorize;
 pub(crate) mod capabilities;
+pub(crate) mod contacts;
 mod directories;
 mod dkim;
 mod flags;
@@ -139,6 +140,12 @@ impl Engine {
             Query::Identities => self.identities().map(Response::Identities),
             Query::SmimeTrust => self.smime_trust().map(Response::SmimeTrust),
             Query::Directories => self.directories().map(Response::Directories),
+            Query::Contacts { search, limit } => {
+                self.contacts(&search, limit).map(Response::Contacts)
+            }
+            Query::Contact { id } => self.contact(id).map(Response::Contact),
+            Query::ExportVcard { ids } => self.export_vcard(&ids).map(Response::ExportVcard),
+            Query::CardDav { account } => self.card_dav(account).map(Response::CardDav),
             Query::DirectorySearch { query } => {
                 self.directory_search(&query).map(Response::DirectorySearch)
             }
@@ -232,6 +239,16 @@ impl Engine {
                 address,
             } => self.untrust_smime_certificate(&fingerprint, &address),
             Command::AddDirectory(directory) => self.add_directory(directory),
+            Command::AddContact { fields, account } => self.add_contact(fields, account),
+            Command::UpdateContact { id, fields } => self.update_contact(id, fields),
+            Command::RemoveContact { id } => self.remove_contact(id),
+            Command::ImportVcard { data } => self.import_vcard(data),
+            Command::SetCardDav {
+                account,
+                settings,
+                password,
+            } => self.set_card_dav(account, settings, password),
+            Command::SyncContacts { account } => self.sync_contacts(account),
             Command::RemoveDirectory { id } => self.remove_directory(id),
             Command::DiscoverCertificate { address } => self.discover_certificate(&address),
             Command::SetProxy { proxy } => self.set_proxy(proxy),

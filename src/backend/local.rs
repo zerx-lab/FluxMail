@@ -4,6 +4,7 @@ use std::{path::PathBuf, rc::Rc, sync::Arc};
 
 use async_channel::Receiver;
 use fluxmail_autoconfig::Autoconfig;
+use fluxmail_carddav::CardDavConnector;
 use fluxmail_crypto::Cryptography;
 use fluxmail_engine::{Engine, EngineOptions, Services, SystemClock};
 use fluxmail_gmail::GmailConnector;
@@ -89,6 +90,7 @@ impl LocalBackend {
                     discovery: Box::new(Autoconfig::new(&network)),
                     certificates: Box::new(HttpCertificates::new(network.clone())),
                     directory: Box::new(LdapConnector::new(network.clone())),
+                    addressbook: Box::new(CardDavConnector::new(network.clone())),
                     network: Box::new(SharedNetwork(network)),
                     clock: Box::new(SystemClock),
                 },

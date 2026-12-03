@@ -12,8 +12,11 @@
 //! explicitly (`Text`, `Integer`, `Blob`), as the default Rust-type mapping
 //! would name types a `STRICT` table refuses.
 pub mod account;
+pub mod address_book;
 pub mod account_proxy;
 pub mod autocrypt_peer;
+pub mod card_dav_setting;
+pub mod contact;
 pub mod directory;
 pub mod certificate_pin;
 pub mod dkim_key;

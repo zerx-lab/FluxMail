@@ -20,6 +20,9 @@ pub enum SecretSlot {
     AccountProxyPassword(AccountId),
     /// The bind password of an LDAP directory.
     DirectoryPassword(DirectoryId),
+    /// The password of an account's CardDAV server, when it is not the one
+    /// of the account's mail login.
+    CardDavPassword(AccountId),
 }
 
 /// Where the engine keeps secrets, apart from [`Storage`](crate::Storage):
