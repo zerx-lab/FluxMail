@@ -14,6 +14,7 @@ ttl_days: 90
 - 发件箱到期与定期轮询都会触发完整同步。发件测试按条目 ID 等 `MessageSent`、`OutgoingCanceled`、`DraftSaved` 或出箱失败状态；单个 `Idle` 不能证明该邮件已处理。
 - 导入（`ImportMessages`）会唤起一轮 `PushFlags`，而每轮都会先重放队列。测试不能假定自己发的 `Sync` 才会带走导入，要等结果事件(`Rig::until_failed`)或只断言最终状态。
 - 同一封邮件在 `MarkJunk`(或任何移动)排队后、同步结算前再次移动会报 `Error::MessageBusy`。连续标记同一封的测试在两次之间 `rig.sync()`。
+- 离线时每个排队命令(复制、移动、删除)都会唤起一轮推送并各自报一次 `Failed(Unavailable)`。回滚测试要逐条消费这些失败，否则旧的失败会冒充恢复连接后那一轮的结果。检查队列中间状态的测试要离线进行(在线 worker 可能先把操作发走)，但移动未下载正文的邮件要在线(需先取正文)。
 
 ## 证据
 `worker.rs` 的 `take_scope`、`next_outbox_wake`，`driver/imap/sync.rs` 的 `sync_all` 和 `push_flags`，以及 `engine/tests.rs` 的 `flush` 和正文请求测试。
