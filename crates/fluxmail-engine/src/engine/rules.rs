@@ -53,7 +53,9 @@ enum Host {
 /// implementation.
 fn host(settings: &ServerSettings) -> Host {
     match settings {
-        ServerSettings::Jmap(_) | ServerSettings::Graph(_) | ServerSettings::Gmail => Host::Server,
+        ServerSettings::Jmap(_) | ServerSettings::Graph(_) | ServerSettings::Gmail(_) => {
+            Host::Server
+        }
         ServerSettings::Imap(_) | ServerSettings::Pop3(_) if settings.sieve().is_some() => {
             Host::Sieve
         }

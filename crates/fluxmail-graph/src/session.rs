@@ -150,9 +150,20 @@ impl StoreSession for GraphSession {
         folder: &str,
         raw: &[u8],
         flags: MessageFlags,
-        _received: Option<i64>,
+        received: Option<i64>,
     ) -> Result<String, RemoteError> {
-        GraphSession::append(self, folder, raw, flags)
+        GraphSession::append(self, folder, raw, flags, received)
+    }
+
+    fn append_replacing(
+        &mut self,
+        folder: &str,
+        raw: &[u8],
+        flags: MessageFlags,
+        received: Option<i64>,
+        replaces: &str,
+    ) -> Result<(String, bool), RemoteError> {
+        GraphSession::append_replacing(self, folder, raw, flags, received, replaces)
     }
 
     /// Graph keeps the sent copy in Sent Items, so `sent_folder` goes unused.
@@ -163,6 +174,16 @@ impl StoreSession for GraphSession {
         _sent_folder: Option<&str>,
     ) -> Result<(), RemoteError> {
         GraphSession::submit(self, raw, envelope)
+    }
+
+    fn submit_replacing(
+        &mut self,
+        raw: &[u8],
+        envelope: &Envelope,
+        _sent_folder: Option<&str>,
+        replaces: &str,
+    ) -> Result<bool, RemoteError> {
+        GraphSession::submit_replacing(self, raw, envelope, replaces)
     }
 
     fn search(

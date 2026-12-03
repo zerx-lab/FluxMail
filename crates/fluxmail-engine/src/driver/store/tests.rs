@@ -98,6 +98,8 @@ pub(crate) struct Script {
     features: StoreFeatures,
     cancel: Option<Arc<Cancel>>,
     connects: Arc<AtomicUsize>,
+    /// The Pub/Sub sessions opened: topic, subscription and bearer token.
+    pubsubs: Arc<Mutex<Vec<(String, String, String)>>>,
 }
 
 impl Script {
@@ -107,6 +109,7 @@ impl Script {
             features: StoreFeatures::default(),
             cancel: None,
             connects: Arc::default(),
+            pubsubs: Arc::default(),
         }
     }
 
@@ -119,6 +122,11 @@ impl Script {
     /// How many sessions were opened.
     pub(crate) fn connects(&self) -> usize {
         self.connects.load(Ordering::Acquire)
+    }
+
+    /// The Pub/Sub sessions opened, as (topic, subscription, bearer token).
+    pub(crate) fn pubsubs(&self) -> Vec<(String, String, String)> {
+        self.pubsubs.lock().unwrap().clone()
     }
 
     fn next(&self) -> Option<Action> {
@@ -166,6 +174,24 @@ impl StoreConnector for Script {
             actions.pop_front();
         }
         Ok(Box::new(self.clone()))
+    }
+
+    fn connect_pubsub(
+        &self,
+        endpoint: &str,
+        login: &Login<'_>,
+        pubsub: &crate::PubSub<'_>,
+    ) -> Result<Box<dyn StoreSession>, RemoteError> {
+        let token = match login.credential {
+            crate::Credential::Bearer(token) => token.to_owned(),
+            _ => String::new(),
+        };
+        self.pubsubs.lock().unwrap().push((
+            pubsub.topic.to_owned(),
+            pubsub.subscription.to_owned(),
+            token,
+        ));
+        self.connect(endpoint, login)
     }
 }
 
@@ -821,7 +847,7 @@ fn gmail_configuration_syncs_and_keeps_cached_attachments_across_deltas() {
     let configure = || {
         engine.execute(Command::ConfigureAccount {
             id: account,
-            settings: ServerSettings::Gmail,
+            settings: ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
             secret: None,
         })
     };
@@ -1634,6 +1660,160 @@ fn jmap_event_source_requests_a_full_sync_and_shutdown_interrupts_the_wait() {
     script.assert_done();
 }
 
+/// Grants Google tokens, naming the purpose each was asked for.
+struct PurposeGrant(Arc<Mutex<Vec<TokenPurpose>>>);
+
+impl Authorizer for PurposeGrant {
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Unexpected OAuth grants fail the test"
+    )]
+    fn begin(
+        &self,
+        _: OAuthProvider,
+        _: TokenPurpose,
+        _: Option<&str>,
+    ) -> Result<Box<dyn PendingGrant>, AuthError> {
+        panic!("unexpected OAuth grant")
+    }
+
+    fn refresh(
+        &self,
+        _: OAuthProvider,
+        purpose: TokenPurpose,
+        _: &str,
+    ) -> Result<Refreshed, AuthError> {
+        self.0.lock().unwrap().push(purpose);
+        Ok(Refreshed {
+            token: Token {
+                access_token: format!("access-{purpose:?}"),
+                expires_at: i64::MAX,
+            },
+            refresh_token: None,
+        })
+    }
+
+    fn revoke(&self, _: OAuthProvider, _: &str) -> Result<(), AuthError> {
+        Ok(())
+    }
+}
+
+fn gmail_pubsub_settings() -> ServerSettings {
+    ServerSettings::Gmail(fluxmail_proto::GmailSettings {
+        pubsub: Some(fluxmail_proto::GmailPubSub {
+            topic: "projects/p/topics/mail".to_owned(),
+            subscription: "projects/p/subscriptions/mail-pull".to_owned(),
+        }),
+    })
+}
+
+/// A shared engine core over a Gmail account with `settings`, served by
+/// `script`; the purposes of the tokens asked for are recorded.
+fn gmail_shared(
+    settings: &ServerSettings,
+    script: &Script,
+) -> (Arc<Shared>, AccountId, Arc<Mutex<Vec<TokenPurpose>>>) {
+    let fixture = Fixture::new();
+    let account = fixture.account("ada@example.com").id;
+    fixture
+        .secrets
+        .set(SecretSlot::OAuthRefresh(account), "google\nrefresh")
+        .unwrap();
+    fixture
+        .storage
+        .clone()
+        .set_account_settings(account, settings)
+        .unwrap();
+    let purposes = Arc::new(Mutex::new(Vec::new()));
+    let mut services = fixture.services();
+    services.gmail = Box::new(script.clone());
+    services.authorizer = Box::new(PurposeGrant(Arc::clone(&purposes)));
+    (
+        Arc::new(Shared::new(services, manual_sync(3))),
+        account,
+        purposes,
+    )
+}
+
+#[test]
+fn a_gmail_pubsub_account_listens_over_a_session_with_the_pubsub_grant() {
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (cancel_tx, cancel_rx) = mpsc::sync_channel(1);
+    let (closed_tx, closed_rx) = mpsc::sync_channel(1);
+    let mut script = Script::new([
+        Action::Changed,
+        Action::Wait {
+            entered: entered_tx,
+            cancelled: cancel_rx,
+        },
+        Action::Closed(closed_tx),
+    ])
+    .with_features(StoreFeatures {
+        push: true,
+        ..StoreFeatures::default()
+    });
+    script.cancel = Some(Arc::new(Cancel(cancel_tx)));
+    let (shared, account, purposes) = gmail_shared(&gmail_pubsub_settings(), &script);
+    let (inbox, signals) = shared.attach_worker(account);
+    let ctx = Ctx {
+        shared: &shared,
+        account,
+        signals: &signals,
+    };
+    let mut driver = crate::driver::connect(&ctx).unwrap();
+    let listen = driver.listener().unwrap();
+    driver.hang_up();
+    assert!(crate::idle::start(&shared, account, &signals, listen));
+    let timeout = Duration::from_secs(3);
+    assert!(matches!(
+        inbox.recv_timeout(timeout).unwrap(),
+        crate::shared::Control::Sync
+    ));
+    entered_rx.recv_timeout(timeout).unwrap();
+    signals.stop();
+    closed_rx.recv_timeout(timeout).unwrap();
+    script.assert_done();
+    let topic = "projects/p/topics/mail".to_owned();
+    let subscription = "projects/p/subscriptions/mail-pull".to_owned();
+    // The worker syncs over the mail grant: only the listener, which pulls
+    // the subscription, asks for the Pub/Sub permission.
+    assert_eq!(
+        script.pubsubs(),
+        [
+            (
+                topic.clone(),
+                subscription.clone(),
+                "access-Mail".to_owned()
+            ),
+            (topic, subscription, "access-GmailPubSub".to_owned()),
+        ]
+    );
+    assert_eq!(
+        *purposes.lock().unwrap(),
+        [TokenPurpose::Mail, TokenPurpose::GmailPubSub]
+    );
+}
+
+#[test]
+fn a_gmail_account_without_a_subscription_polls() {
+    let script = Script::new([]).with_features(StoreFeatures {
+        push: true,
+        ..StoreFeatures::default()
+    });
+    let settings = ServerSettings::Gmail(fluxmail_proto::GmailSettings::default());
+    let (shared, account, _) = gmail_shared(&settings, &script);
+    let (_inbox, signals) = shared.attach_worker(account);
+    let ctx = Ctx {
+        shared: &shared,
+        account,
+        signals: &signals,
+    };
+    let driver = crate::driver::connect(&ctx).unwrap();
+    assert!(driver.listener().is_none());
+    assert!(script.pubsubs().is_empty());
+    assert_eq!(script.connects(), 1);
+}
+
 #[test]
 fn quota_enabled_session_returns_server_limits() {
     let rig = Rig::new(Placement::Direct);
@@ -1787,7 +1967,7 @@ fn started(
 ) -> (Fixture, Engine, async_channel::Receiver<Event>, AccountId) {
     let fx = Fixture::new();
     let account = fx.account("ada@example.com").id;
-    let gmail = matches!(settings, ServerSettings::Gmail);
+    let gmail = matches!(settings, ServerSettings::Gmail(_));
     let (provider, purpose, refresh) = if gmail {
         (OAuthProvider::Google, TokenPurpose::Mail, "google\nrefresh")
     } else {
@@ -1854,7 +2034,7 @@ fn remote_message(fx: &Fixture, mailbox: MailboxId, remote: &str) -> Option<Mess
 #[test]
 fn subscriptions_and_quota_are_refused_up_front_for_gmail_and_graph() {
     for settings in [
-        ServerSettings::Gmail,
+        ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
         ServerSettings::Graph(GraphSettings::default()),
     ] {
         let script = Script::new([
@@ -1920,7 +2100,10 @@ fn deleting_a_gmail_label_files_its_only_messages_under_all_mail() {
         ),
         Action::DeleteFolder("work"),
     ]);
-    let (fx, engine, events, account) = started(ServerSettings::Gmail, &script);
+    let (fx, engine, events, account) = started(
+        ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
+        &script,
+    );
     let work = remote_mailbox(&fx, account, "work");
     let all = remote_mailbox(&fx, account, "all");
     let only = remote_message(&fx, work, "only").unwrap();
@@ -2165,7 +2348,10 @@ fn a_search_shows_the_servers_excerpt_and_falls_back_to_the_local_text() {
             vec![("c", "an <mark>invoice</mark> from the server")],
         ),
     ]);
-    let (fx, engine, _events, account) = started(ServerSettings::Gmail, &script);
+    let (fx, engine, _events, account) = started(
+        ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
+        &script,
+    );
     let inbox = remote_mailbox(&fx, account, "in");
     let (a, b, c) = (
         remote_message(&fx, inbox, "a").unwrap(),

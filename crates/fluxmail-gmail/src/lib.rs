@@ -6,6 +6,7 @@ mod fake;
 mod folders;
 mod http;
 mod message;
+mod push;
 mod rules;
 mod sync;
 #[cfg(test)]
@@ -15,27 +16,62 @@ mod vacation;
 mod write;
 
 use fluxmail_engine::{
-    BackfillPage, Credential, Delta, Envelope, IdleOutcome, Interrupt, Login, RemoteError,
-    RemoteErrorKind, RemoteFolder, RemoteItem, ServerRule, StoreConnector, StoreFeatures,
-    StoreSession,
+    BackfillPage, Clock, Credential, Delta, Envelope, IdleOutcome, Interrupt, Login, PubSub,
+    RemoteError, RemoteErrorKind, RemoteFolder, RemoteItem, ServerRule, StoreConnector,
+    StoreFeatures, StoreSession, SystemClock,
 };
 use fluxmail_net::Network;
-use fluxmail_proto::{MessageFlags, Quota, SearchCriteria, Vacation};
+use fluxmail_proto::{Identity, MessageFlags, Quota, SearchCriteria, Vacation};
 use http::{Http, unsupported};
+use push::{PUBSUB_API, Push};
 use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
 
+/// Gmail's limit on a message sent or stored through the upload endpoints:
+/// 35 MB of RFC 822 text.
+const MAX_UPLOAD: u64 = 35 * 1024 * 1024;
+
 /// Connects to the Gmail mailbox owned by the signed-in Google user.
 /// Connections go through the [`Network`] it is given: its proxy, trusted
-/// certificate authorities and pins.
-#[derive(Debug)]
+/// certificate authorities and pins. Push notifications are timed by the
+/// [`Clock`] it is given.
 pub struct GmailConnector {
     network: Network,
+    clock: Arc<dyn Clock>,
+}
+
+impl std::fmt::Debug for GmailConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GmailConnector")
+            .field("network", &self.network)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GmailConnector {
     pub fn new(network: Network) -> Self {
-        Self { network }
+        Self::with_clock(network, Arc::new(SystemClock))
+    }
+
+    /// A connector whose sessions read the time from `clock`: when a watch
+    /// of Gmail's push is due for renewal is told by it.
+    pub fn with_clock(network: Network, clock: Arc<dyn Clock>) -> Self {
+        Self { network, clock }
+    }
+
+    fn http(&self, login: &Login<'_>) -> Result<Http, RemoteError> {
+        let Credential::Bearer(token) = login.credential else {
+            return Err(auth_error("Gmail requires a Google OAuth access token"));
+        };
+        if token.is_empty() {
+            return Err(auth_error("the Gmail access token is empty"));
+        }
+        Ok(Http::new(
+            &self.network,
+            "https://gmail.googleapis.com/gmail/v1/users/me",
+            token,
+            true,
+        ))
     }
 }
 
@@ -45,19 +81,25 @@ impl StoreConnector for GmailConnector {
         _endpoint: &str,
         login: &Login<'_>,
     ) -> Result<Box<dyn StoreSession>, RemoteError> {
-        let Credential::Bearer(token) = login.credential else {
-            return Err(auth_error("Gmail requires a Google OAuth access token"));
-        };
-        if token.is_empty() {
-            return Err(auth_error("the Gmail access token is empty"));
-        }
-        let http = Http::new(
-            &self.network,
-            "https://gmail.googleapis.com/gmail/v1/users/me",
-            token,
-            true,
+        Ok(Box::new(Session::open(self.http(login)?, login.username)?))
+    }
+
+    fn connect_pubsub(
+        &self,
+        _endpoint: &str,
+        login: &Login<'_>,
+        pubsub: &PubSub<'_>,
+    ) -> Result<Box<dyn StoreSession>, RemoteError> {
+        let push = Push::new(
+            pubsub.topic,
+            pubsub.subscription,
+            PUBSUB_API,
+            login.username,
+            Arc::clone(&self.clock),
         );
-        Ok(Box::new(Session::open(http, login.username)?))
+        Ok(Box::new(
+            Session::open(self.http(login)?, login.username)?.pushing(push),
+        ))
     }
 }
 
@@ -116,9 +158,70 @@ fn server_identities(http: &Http) -> Result<Vec<fluxmail_engine::ServerIdentity>
         .collect()
 }
 
-struct Session(Http);
+/// Writes the name, reply-to address and signature of the send-as address
+/// `identity` is bound to. The HTML signature is what Gmail keeps; an
+/// identity with a plain-text signature only gets it as HTML.
+fn update_identity(http: &Http, identity: &Identity) -> Result<(), RemoteError> {
+    let Some(address) = identity.remote_id.as_deref() else {
+        return Err(unsupported("the identity is not a Gmail send-as address"));
+    };
+    let signature = identity
+        .signature_html
+        .clone()
+        .unwrap_or_else(|| html_signature(&identity.signature));
+    let mut fields = serde_json::json!({
+        "displayName": identity.name,
+        // An empty address takes the Reply-To header away.
+        "replyToAddress": identity.reply_to.as_ref().map_or("", |reply_to| reply_to.as_str()),
+        "signature": signature,
+    });
+    // Gmail takes only `true` here: the default moves to this address.
+    if identity.is_default
+        && let Some(map) = fields.as_object_mut()
+    {
+        map.insert("isDefault".to_owned(), serde_json::Value::Bool(true));
+    }
+    http.patch::<serde_json::Value>(
+        &format!("/settings/sendAs/{}", http::segment(address)),
+        &fields,
+    )
+    .map(|_| ())
+}
+
+/// A plain-text signature as the HTML Gmail keeps: escaped, with a `<br>`
+/// at each line break.
+fn html_signature(text: &str) -> String {
+    let mut html = String::with_capacity(text.len());
+    for (index, line) in text.lines().enumerate() {
+        if index > 0 {
+            html.push_str("<br>");
+        }
+        for ch in line.chars() {
+            match ch {
+                '&' => html.push_str("&amp;"),
+                '<' => html.push_str("&lt;"),
+                '>' => html.push_str("&gt;"),
+                '"' => html.push_str("&quot;"),
+                '\'' => html.push_str("&#39;"),
+                _ => html.push(ch),
+            }
+        }
+    }
+    html
+}
+
+struct Session {
+    http: Http,
+    /// Where the account's push notifications come from, when it names a
+    /// Pub/Sub subscription.
+    push: Option<Push>,
+}
 
 impl Session {
+    fn new(http: Http) -> Self {
+        Self { http, push: None }
+    }
+
     fn open(http: Http, username: &str) -> Result<Self, RemoteError> {
         #[derive(Deserialize)]
         struct Profile {
@@ -129,7 +232,12 @@ impl Session {
         if !same_mailbox(&profile.address, username) {
             return Err(auth_error("Google authorized a different Gmail mailbox"));
         }
-        Ok(Self(http))
+        Ok(Self::new(http))
+    }
+
+    fn pushing(mut self, push: Push) -> Self {
+        self.push = Some(push);
+        self
     }
 }
 
@@ -152,13 +260,15 @@ fn same_mailbox(left: &str, right: &str) -> bool {
 impl StoreSession for Session {
     fn features(&self) -> StoreFeatures {
         StoreFeatures {
+            push: self.push.is_some(),
+            max_upload: Some(MAX_UPLOAD),
             rules: true,
             vacation: true,
             ..StoreFeatures::default()
         }
     }
     fn folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError> {
-        folders::folders(&self.0)
+        folders::folders(&self.http)
     }
     fn changes(
         &mut self,
@@ -166,7 +276,7 @@ impl StoreSession for Session {
         state: Option<&str>,
         limit: u32,
     ) -> Result<Delta, RemoteError> {
-        sync::changes(&self.0, folder, state, limit)
+        sync::changes(&self.http, folder, state, limit)
     }
     fn checkpoint_has_older(&self, state: Option<&str>) -> Option<bool> {
         Some(state.is_some_and(sync::checkpoint_has_older))
@@ -177,28 +287,28 @@ impl StoreSession for Session {
         boundary: &str,
         count: u32,
     ) -> Result<BackfillPage, RemoteError> {
-        sync::older(&self.0, folder, boundary, count)
+        sync::older(&self.http, folder, boundary, count)
     }
     fn thread(&mut self, id: &str) -> Result<Vec<RemoteItem>, RemoteError> {
-        message::thread(&self.0, id)
+        message::thread(&self.http, id)
     }
     fn fetch_raw(&mut self, id: &str) -> Result<Option<Vec<u8>>, RemoteError> {
-        message::fetch_raw(&self.0, id)
+        message::fetch_raw(&self.http, id)
     }
     fn fetch_part(&mut self, id: &str, part: &str) -> Result<Option<Vec<u8>>, RemoteError> {
-        message::fetch_part(&self.0, id, part)
+        message::fetch_part(&self.http, id, part)
     }
     fn set_flags(
         &mut self,
         changes: &[(String, MessageFlags, Vec<String>)],
     ) -> Result<(), RemoteError> {
-        write::set_flags(&self.0, changes)
+        write::set_flags(&self.http, changes)
     }
     fn unread_ids(&mut self, folder: &str, before: i64) -> Result<Vec<String>, RemoteError> {
-        sync::unread_ids(&self.0, folder, before)
+        sync::unread_ids(&self.http, folder, before)
     }
     fn mark_read(&mut self, ids: &[String]) -> Result<(), RemoteError> {
-        write::mark_read(&self.0, ids)
+        write::mark_read(&self.http, ids)
     }
     fn move_items(
         &mut self,
@@ -206,20 +316,20 @@ impl StoreSession for Session {
         from: &str,
         to: &str,
     ) -> Result<Vec<(String, String)>, RemoteError> {
-        write::move_items(&self.0, ids, from, to)
+        write::move_items(&self.http, ids, from, to)
     }
     fn copy_items(
         &mut self,
         ids: &[String],
         to: &str,
     ) -> Result<Vec<(String, String)>, RemoteError> {
-        write::copy_items(&self.0, ids, to)
+        write::copy_items(&self.http, ids, to)
     }
     fn destroy(&mut self, ids: &[String]) -> Result<(), RemoteError> {
-        write::destroy(&self.0, ids)
+        write::destroy(&self.http, ids)
     }
     fn create_folder(&mut self, parent: Option<&str>, name: &str) -> Result<String, RemoteError> {
-        folders::create_folder(&self.0, parent, name)
+        folders::create_folder(&self.http, parent, name)
     }
     fn rename_folder(
         &mut self,
@@ -227,10 +337,10 @@ impl StoreSession for Session {
         parent: Option<&str>,
         name: &str,
     ) -> Result<(), RemoteError> {
-        folders::rename_folder(&self.0, id, parent, name)
+        folders::rename_folder(&self.http, id, parent, name)
     }
     fn delete_folder(&mut self, id: &str) -> Result<(), RemoteError> {
-        folders::delete_folder(&self.0, id)
+        folders::delete_folder(&self.http, id)
     }
     fn set_subscribed(&mut self, _id: &str, _subscribed: bool) -> Result<(), RemoteError> {
         Err(unsupported(
@@ -242,19 +352,19 @@ impl StoreSession for Session {
         folder: &str,
         raw: &[u8],
         flags: MessageFlags,
-        _received: Option<i64>,
+        received: Option<i64>,
     ) -> Result<String, RemoteError> {
-        write::append(&self.0, folder, raw, flags)
+        write::append(&self.http, folder, raw, flags, received)
     }
     fn append_replacing(
         &mut self,
         folder: &str,
         raw: &[u8],
         flags: MessageFlags,
-        _received: Option<i64>,
+        received: Option<i64>,
         replaces: &str,
     ) -> Result<(String, bool), RemoteError> {
-        write::append_replacing(&self.0, folder, raw, flags, replaces)
+        write::append_replacing(&self.http, folder, raw, flags, received, replaces)
     }
     fn submit(
         &mut self,
@@ -262,7 +372,7 @@ impl StoreSession for Session {
         envelope: &Envelope,
         _sent_folder: Option<&str>,
     ) -> Result<(), RemoteError> {
-        write::submit(&self.0, raw, envelope, None).map(|_| ())
+        write::submit(&self.http, raw, envelope, None).map(|_| ())
     }
     fn submit_replacing(
         &mut self,
@@ -271,29 +381,32 @@ impl StoreSession for Session {
         _sent_folder: Option<&str>,
         replaces: &str,
     ) -> Result<bool, RemoteError> {
-        write::submit(&self.0, raw, envelope, Some(replaces))
+        write::submit(&self.http, raw, envelope, Some(replaces))
     }
     fn set_mailbox_color(
         &mut self,
         id: &str,
         color: Option<&fluxmail_proto::MailboxColor>,
     ) -> Result<Option<fluxmail_proto::MailboxColor>, fluxmail_engine::Error> {
-        folders::set_color(&self.0, id, color)
+        folders::set_color(&self.http, id, color)
     }
     fn server_identities(&mut self) -> Result<Vec<fluxmail_engine::ServerIdentity>, RemoteError> {
-        server_identities(&self.0)
+        server_identities(&self.http)
+    }
+    fn update_identity(&mut self, identity: &Identity) -> Result<(), RemoteError> {
+        update_identity(&self.http, identity)
     }
     fn rules(&mut self) -> Result<Vec<ServerRule>, RemoteError> {
-        rules::rules(&self.0)
+        rules::rules(&self.http)
     }
     fn set_rules(&mut self, rules: &[ServerRule]) -> Result<Vec<ServerRule>, RemoteError> {
-        rules::set_rules(&self.0, rules)
+        rules::set_rules(&self.http, rules)
     }
     fn vacation(&mut self) -> Result<Vacation, RemoteError> {
-        vacation::vacation(&self.0)
+        vacation::vacation(&self.http)
     }
     fn set_vacation(&mut self, vacation: &Vacation) -> Result<(), RemoteError> {
-        vacation::set_vacation(&self.0, vacation)
+        vacation::set_vacation(&self.http, vacation)
     }
     fn search(
         &mut self,
@@ -301,20 +414,23 @@ impl StoreSession for Session {
         criteria: &SearchCriteria,
         limit: u32,
     ) -> Result<Vec<RemoteItem>, RemoteError> {
-        sync::search(&self.0, folder, criteria, limit)
+        sync::search(&self.http, folder, criteria, limit)
     }
     fn quota(&mut self) -> Result<Vec<Quota>, RemoteError> {
         Err(unsupported("Gmail REST does not expose storage quota"))
     }
-    fn wait(&mut self, _timeout: Duration) -> Result<IdleOutcome, RemoteError> {
-        Err(unsupported(
-            "Gmail push requires a Google Cloud Pub/Sub subscription",
-        ))
+    fn wait(&mut self, timeout: Duration) -> Result<IdleOutcome, RemoteError> {
+        match &mut self.push {
+            Some(push) => push.wait(&self.http, timeout),
+            None => Err(unsupported(
+                "Gmail push requires a Google Cloud Pub/Sub subscription",
+            )),
+        }
     }
     fn interrupter(&self) -> Option<Arc<dyn Interrupt>> {
-        Some(self.0.interrupter())
+        Some(self.http.interrupter())
     }
     fn close(&mut self) {
-        self.0.close();
+        self.http.close();
     }
 }

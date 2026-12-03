@@ -29,6 +29,8 @@ pub enum Error {
     InvalidHost,
     #[error("a server port is 0")]
     InvalidPort,
+    #[error("{0}")]
+    InvalidPubSub(String),
     #[error("the username is empty or contains control characters")]
     InvalidUsername,
     #[error("the password is empty")]
@@ -189,6 +191,7 @@ impl From<Error> for Failure {
             | Error::DisplayNameControlCharacters
             | Error::InvalidHost
             | Error::InvalidPort
+            | Error::InvalidPubSub(_)
             | Error::InvalidUsername
             | Error::InvalidCertificate(_)
             | Error::InvalidBypass(_)

@@ -806,13 +806,14 @@ mod tests {
     use crate::{
         ArcResult, Attachment, AttachmentContent, Auth, AuthVerdict, ComposeId, Correspondent,
         CryptoScheme, DeliveryAction, DkimAlgorithm, DkimSignatureResult, DmarcAlignment,
-        DmarcPolicy, DmarcResult, Endpoint, FailureKind, GraphSettings, ImapSettings, JmapSettings,
-        KeyAlgorithm, KeyOrigin, MailboxRole, MarkCertificate, MatchKind, MessageFlags,
-        MessageSecurity, NewAttachment, OperationKind, OutboxKind, OutboxState, Pop3Retention,
-        Pop3Settings, Protection, QuotaResource, ReceiptDisposition, ReceiptKind, RemoteSearch,
-        Report, ReportKind, ReportRecipient, ReportedAuthentication, ReportedDkim, RuleAction,
-        RuleCondition, RuleHost, SearchCriteria, SearchScope, SearchSnippet, SecretKeyFormat,
-        Security, Signature, SignatureStatus, SpfReport, SpfVerdict, TextMatch, Unsubscribe,
+        DmarcPolicy, DmarcResult, Endpoint, FailureKind, GmailSettings, GraphSettings,
+        ImapSettings, JmapSettings, KeyAlgorithm, KeyOrigin, MailboxRole, MarkCertificate,
+        MatchKind, MessageFlags, MessageSecurity, NewAttachment, OperationKind, OutboxKind,
+        OutboxState, Pop3Retention, Pop3Settings, Protection, QuotaResource, ReceiptDisposition,
+        ReceiptKind, RemoteSearch, Report, ReportKind, ReportRecipient, ReportedAuthentication,
+        ReportedDkim, RuleAction, RuleCondition, RuleHost, SearchCriteria, SearchScope,
+        SearchSnippet, SecretKeyFormat, Security, Signature, SignatureStatus, SpfReport,
+        SpfVerdict, TextMatch, Unsubscribe,
     };
     use serde::de::DeserializeOwned;
 
@@ -1256,7 +1257,7 @@ mod tests {
             ServerSettings::Graph(GraphSettings {
                 mailbox: Some(EmailAddress::parse("support@example.com").unwrap()),
             }),
-            ServerSettings::Gmail,
+            ServerSettings::Gmail(GmailSettings::default()),
         ]));
         round_trip(&Response::ServerSettings(vec![ServerSettings::Jmap(
             JmapSettings {
@@ -1545,7 +1546,7 @@ mod tests {
             },
             Command::ConfigureAccount {
                 id: account,
-                settings: ServerSettings::Gmail,
+                settings: ServerSettings::Gmail(GmailSettings::default()),
                 secret: None,
             },
             Command::RemoveAccount { id: account },
@@ -1871,10 +1872,14 @@ mod tests {
         );
         let json = serde_json::to_value(ServerSettings::Graph(GraphSettings::default())).unwrap();
         assert_eq!(json, serde_json::json!({ "protocol": "graph", "data": {} }));
+        // What older versions stored for Gmail, a variant without data.
         let json = serde_json::json!({ "protocol": "gmail" });
-        let gmail: ServerSettings = serde_json::from_value(json.clone()).unwrap();
-        assert_eq!(gmail, ServerSettings::Gmail);
-        assert_eq!(serde_json::to_value(&gmail).unwrap(), json);
+        let gmail: ServerSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(gmail, ServerSettings::Gmail(GmailSettings::default()));
+        assert_eq!(
+            serde_json::to_value(&gmail).unwrap(),
+            serde_json::json!({ "protocol": "gmail", "data": {} })
+        );
         assert_eq!(gmail.auth(), Auth::OAuth2(OAuthProvider::Google));
         assert_eq!(gmail.username(), None);
         assert_eq!(gmail.smtp(), None);
@@ -1931,6 +1936,38 @@ mod tests {
         let old: Mailbox = serde_json::from_value(json).unwrap();
         assert_eq!(old.size, None);
         round_trip(&mailbox());
+    }
+
+    #[test]
+    fn gmail_settings_read_with_and_without_pub_sub() {
+        let own = ServerSettings::Gmail(GmailSettings::default());
+        for json in [
+            serde_json::json!({ "protocol": "gmail" }),
+            serde_json::json!({ "protocol": "gmail", "data": null }),
+            serde_json::json!({ "protocol": "gmail", "data": {} }),
+        ] {
+            let read: ServerSettings = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(read, own, "from {json}");
+        }
+        let push: ServerSettings = serde_json::from_value(serde_json::json!({
+            "protocol": "gmail",
+            "data": { "pubsub": {
+                "topic": "projects/p/topics/mail",
+                "subscription": "projects/p/subscriptions/mail-pull",
+            } },
+        }))
+        .unwrap();
+        let ServerSettings::Gmail(settings) = &push else {
+            panic!("not Gmail settings");
+        };
+        let pubsub = settings.pubsub.as_ref().unwrap();
+        assert_eq!(pubsub.topic, "projects/p/topics/mail");
+        assert_eq!(pubsub.subscription, "projects/p/subscriptions/mail-pull");
+        assert_eq!(push.auth(), Auth::OAuth2(OAuthProvider::Google));
+        round_trip(&push);
+        let bad =
+            serde_json::json!({ "protocol": "gmail", "data": { "pubsub": { "topic": "t" } } });
+        assert!(serde_json::from_value::<ServerSettings>(bad).is_err());
     }
 
     #[test]

@@ -620,12 +620,12 @@ fn object_stores_submit_once_and_keep_their_own_sent_copy() {
             auth: fluxmail_proto::Auth::Password,
         }),
         ServerSettings::Graph(GraphSettings::default()),
-        ServerSettings::Gmail,
+        ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
     ] {
         let fixture = Fixture::new();
         let account = fixture.configured_account("ada@example.com").id;
         let jmap = matches!(settings, ServerSettings::Jmap(_));
-        let gmail = matches!(settings, ServerSettings::Gmail);
+        let gmail = matches!(settings, ServerSettings::Gmail(_));
         let mut storage = fixture.storage.clone();
         storage.set_account_settings(account, &settings).unwrap();
         if !jmap {
@@ -721,7 +721,10 @@ fn gmail_draft_is_cached_under_its_message_id_with_blind_recipients() {
         .unwrap();
     let mut storage = fixture.storage.clone();
     storage
-        .set_account_settings(account, &ServerSettings::Gmail)
+        .set_account_settings(
+            account,
+            &ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
+        )
         .unwrap();
     let drafts = storage
         .insert_mailbox(
@@ -808,7 +811,10 @@ fn replacing_store_draft(native: bool) {
         .unwrap();
     let mut storage = fixture.storage.clone();
     storage
-        .set_account_settings(account, &ServerSettings::Gmail)
+        .set_account_settings(
+            account,
+            &ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
+        )
         .unwrap();
     let drafts = storage
         .insert_mailbox(
@@ -1475,14 +1481,24 @@ fn a_draft_asking_for_what_its_way_of_sending_cannot_carry_is_refused_before_que
     // (the account's settings, asks for DSN, asks for REQUIRETLS, refused)
     let cases = [
         (smtp_settings, true, true, false),
-        (ServerSettings::Gmail, true, false, true),
+        (
+            ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
+            true,
+            false,
+            true,
+        ),
         (
             ServerSettings::Graph(GraphSettings::default()),
             true,
             false,
             true,
         ),
-        (ServerSettings::Gmail, false, true, true),
+        (
+            ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
+            false,
+            true,
+            true,
+        ),
         (
             ServerSettings::Graph(GraphSettings::default()),
             false,
@@ -1492,7 +1508,12 @@ fn a_draft_asking_for_what_its_way_of_sending_cannot_carry_is_refused_before_que
         (jmap.clone(), false, true, true),
         // A JMAP server may offer DSN: its submission says.
         (jmap, true, false, false),
-        (ServerSettings::Gmail, false, false, false),
+        (
+            ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
+            false,
+            false,
+            false,
+        ),
     ];
     for (settings, dsn, require_tls, refused) in cases {
         let account = Account {

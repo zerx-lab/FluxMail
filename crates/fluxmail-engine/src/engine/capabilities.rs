@@ -231,7 +231,7 @@ mod tests {
 
         // What an SMTP session saw says nothing of a store, nor the reverse.
         let stale = capabilities(
-            &ServerSettings::Gmail,
+            &ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
             Some((Seen::Smtp(SubmissionFeatures::default()), 42)),
         );
         assert_eq!(stale.observed_at, None);

@@ -10,7 +10,7 @@ use mail_parser::MessageParser;
 use serde_json::{Value, json};
 use ureq::http::Method;
 
-use crate::batch::Call;
+use crate::batch::{Answer, Call};
 use crate::http::{Body, Reply, protocol, segment, unsupported};
 use crate::large::MIME_LIMIT;
 use crate::session::GraphSession;
@@ -19,6 +19,12 @@ use crate::wire::{Id, PROP_VERB};
 
 /// `PidTagDeferredSendTime`: the time Exchange sends a message at.
 const PROP_DEFERRED_SEND: &str = "SystemTime 0x3FEF";
+
+/// `PidTagMessageDeliveryTime`: what Graph reports as `receivedDateTime`.
+const PROP_DELIVERY_TIME: &str = "SystemTime 0x0E06";
+
+/// `PidTagClientSubmitTime`: what Graph reports as `sentDateTime`.
+const PROP_SUBMIT_TIME: &str = "SystemTime 0x0039";
 
 /// `isRead` and `flag`: what a message's flags are to Graph, and its
 /// categories when `categories` is given. Graph has no draft flag to set: a
@@ -39,12 +45,31 @@ fn flag_fields(flags: MessageFlags, categories: Option<&[String]>) -> Value {
 /// message. A message both answered and forwarded keeps whichever the server
 /// has, and neither flag is ever cleared: a verb is history, not a toggle.
 fn verb(flags: MessageFlags) -> Option<Value> {
+    verb_property(flags).map(|property| json!({ "singleValueExtendedProperties": [property] }))
+}
+
+fn verb_property(flags: MessageFlags) -> Option<Value> {
     let verb = match (flags.answered, flags.forwarded) {
         (true, false) => "102",
         (false, true) => "104",
         _ => return None,
     };
-    Some(json!({ "singleValueExtendedProperties": [{ "id": PROP_VERB, "value": verb }] }))
+    Some(json!({ "id": PROP_VERB, "value": verb }))
+}
+
+/// The extended properties a stored message needs beyond its flags, as a
+/// `PATCH` body: the verb, and the time it was received (`received`, Unix
+/// seconds) as both its delivery and its submit time, so that a message
+/// imported or copied from another mailbox keeps its date. `None` when
+/// there is nothing to set.
+fn extended(flags: MessageFlags, received: Option<i64>) -> Option<Value> {
+    let mut properties: Vec<Value> = verb_property(flags).into_iter().collect();
+    if let Some(at) = received {
+        let time = stamp::format(at);
+        properties.push(json!({ "id": PROP_DELIVERY_TIME, "value": time }));
+        properties.push(json!({ "id": PROP_SUBMIT_TIME, "value": time }));
+    }
+    (!properties.is_empty()).then(|| json!({ "singleValueExtendedProperties": properties }))
 }
 
 /// Whether `address` can stand in a header as it is.
@@ -99,15 +124,18 @@ impl GraphSession {
         for (id, flags, keywords) in changes {
             let target = self.http.under(&format!("/messages/{}", segment(id)));
             let fields = flag_fields(*flags, Some(keywords));
+            let first = calls.len();
             calls.push(Call::patch(target.clone(), fields));
             // Its own request: a server that refuses the verb must not
-            // undo the flags.
+            // undo the flags. It runs after them, since two changes to one
+            // message at once can conflict.
             if let Some(verb) = verb(*flags) {
-                calls.push(Call::patch(target, verb));
+                calls.push(Call::patch(target, verb).after(first));
             }
         }
-        // A message that is gone has no flags to set.
-        self.first_failure(calls, &[404])
+        // A message that is gone has no flags to set, and so no verb (424:
+        // what it waited for was not done).
+        self.first_failure(calls, &[404, 424])
     }
 
     /// Marks the messages read: one `PATCH` each, in `$batch` requests.
@@ -143,28 +171,44 @@ impl GraphSession {
         to: &str,
         action: &str,
     ) -> Result<Vec<(String, String)>, RemoteError> {
+        let copying = action == "copy";
         let calls: Vec<Call> = ids
             .iter()
             .map(|id| {
-                Call::post(
+                let call = Call::post(
                     self.http
                         .under(&format!("/messages/{}/{action}", segment(id))),
                     Some(json!({ "destinationId": to })),
-                )
+                );
+                // A message moved twice to one place stays where it is (ids
+                // are stable); a copy made twice is two copies.
+                if copying { call } else { call.idempotent() }
             })
             .collect();
         let mut placed = Vec::with_capacity(ids.len());
-        let answers = self.http.batch(&calls).map_err(|error| {
+        let answers = self.http.batch_settled(&calls).map_err(|error| {
             // A batch-level error can hide a copy that was already made.
-            if action == "copy" && error.kind == RemoteErrorKind::Protocol {
+            if copying && error.kind == RemoteErrorKind::Protocol {
                 uncertain_copy(error)
             } else {
                 error
             }
         })?;
+        // Copies that landed are not in the error a failed sibling raises:
+        // the engine is told that what was copied is unknown, not that
+        // nothing was.
+        let landed = copying && answers.iter().any(Answer::is_success);
         for (id, answer) in ids.iter().zip(answers) {
-            let Id { id: new } = answer.ok()?.json().map_err(|error| {
-                if action == "copy" {
+            let unknown = answer.outcome_unknown();
+            let answer = answer.ok().map_err(|error| {
+                if copying && (landed || unknown) {
+                    uncertain_copy(error)
+                } else {
+                    error
+                }
+            })?;
+            let Id { id: new } = answer.json().map_err(|error| {
+                if copying {
                     uncertain_copy(error)
                 } else {
                     error
@@ -184,6 +228,8 @@ impl GraphSession {
                         .under(&format!("/messages/{}/permanentDelete", segment(id))),
                     None,
                 )
+                // Gone already is as good as gone.
+                .idempotent()
             })
             .collect();
         // Gone already is as good as gone.
@@ -191,28 +237,105 @@ impl GraphSession {
     }
 
     /// Uploads `raw` as a MIME message. Graph files such a message as a
-    /// draft whatever the folder; flags other than that are set right after,
-    /// in one more request.
+    /// draft whatever the folder; flags other than that, and the date
+    /// `received` names, are set right after, in one more batch.
     pub(crate) fn append(
         &self,
         folder: &str,
         raw: &[u8],
         flags: MessageFlags,
+        received: Option<i64>,
     ) -> Result<String, RemoteError> {
-        let id = self.create_message(
-            &self
-                .http
-                .under(&format!("/mailFolders/{}/messages", segment(folder))),
-            raw,
+        let id = self.create_message(&self.folder_messages(folder), raw)?;
+        self.first_failure(
+            Self::stored_calls(&self.message_target(&id), flags, received),
+            &[],
         )?;
-
-        let target = self.http.under(&format!("/messages/{}", segment(&id)));
-        let mut calls = vec![Call::patch(target.clone(), flag_fields(flags, None))];
-        if let Some(verb) = verb(flags) {
-            calls.push(Call::patch(target, verb));
-        }
-        self.first_failure(calls, &[])?;
         Ok(id)
+    }
+
+    /// Stores `raw` as [`Self::append`] does, and takes `replaces` out in the
+    /// same batch, after the new message is complete: a draft saved over
+    /// another is then never seen twice. The boolean is whether the old one
+    /// is gone. A new message that cannot be finished is deleted again, so a
+    /// retry does not pile them up.
+    pub(crate) fn append_replacing(
+        &self,
+        folder: &str,
+        raw: &[u8],
+        flags: MessageFlags,
+        received: Option<i64>,
+        replaces: &str,
+    ) -> Result<(String, bool), RemoteError> {
+        let id = self.create_message(&self.folder_messages(folder), raw)?;
+        let mut calls = Self::stored_calls(&self.message_target(&id), flags, received);
+        let stored = calls.len();
+        calls.push(
+            Call::post(
+                self.http
+                    .under(&format!("/messages/{}/permanentDelete", segment(replaces))),
+                None,
+            )
+            .idempotent()
+            .after(stored.saturating_sub(1)),
+        );
+        let answers = match self.http.batch_settled(&calls) {
+            Ok(answers) => answers,
+            Err(error) => {
+                drop(self.destroy(std::slice::from_ref(&id)));
+                return Err(error);
+            }
+        };
+        let mut answers = answers.into_iter();
+        for answer in answers.by_ref().take(stored) {
+            if let Err(error) = answer.ok() {
+                drop(self.destroy(std::slice::from_ref(&id)));
+                return Err(error);
+            }
+        }
+        // Gone already is as good as gone; a draft that cannot be removed now
+        // is the engine's to remove, and to report.
+        let removed = answers
+            .next()
+            .is_some_and(|answer| answer.is_success() || answer.status == 404);
+        Ok((id, removed))
+    }
+
+    /// Sends `raw` as [`Self::submit`] does, then takes the draft it replaces
+    /// out. Graph cannot change a draft's MIME content, so a draft that
+    /// stands for what is sent is removed rather than patched into it. The
+    /// boolean is whether it is gone.
+    pub(crate) fn submit_replacing(
+        &self,
+        raw: &[u8],
+        envelope: &Envelope,
+        replaces: &str,
+    ) -> Result<bool, RemoteError> {
+        self.submit(raw, envelope)?;
+        // The message is out: a draft that cannot be removed now is the
+        // engine's to remove, and to report.
+        Ok(self.destroy(&[replaces.to_owned()]).is_ok())
+    }
+
+    fn folder_messages(&self, folder: &str) -> String {
+        self.http
+            .under(&format!("/mailFolders/{}/messages", segment(folder)))
+    }
+
+    fn message_target(&self, id: &str) -> String {
+        self.http.under(&format!("/messages/{}", segment(id)))
+    }
+
+    /// The requests that finish a message uploaded as a draft: its flags,
+    /// then the properties that go beyond them (after them: two changes to
+    /// one message at once can conflict). A server that refuses the extra
+    /// properties must not undo the flags.
+    fn stored_calls(target: &str, flags: MessageFlags, received: Option<i64>) -> Vec<Call> {
+        let mut calls = vec![Call::patch(target.to_owned(), flag_fields(flags, None))];
+        if let Some(properties) = extended(flags, received) {
+            calls.push(Call::patch(target.to_owned(), properties).after(0));
+        }
+        calls
     }
 
     /// Sends `raw` as the mailbox's owner: Graph takes the sender from the
@@ -265,10 +388,15 @@ impl GraphSession {
 }
 
 fn uncertain_copy(error: RemoteError) -> RemoteError {
-    RemoteError::new(
+    let wait = error.retry_after;
+    let uncertain = RemoteError::new(
         RemoteErrorKind::Unreachable,
         format!("Microsoft Graph's copy result is unknown: {error}"),
-    )
+    );
+    match wait {
+        Some(wait) => uncertain.with_retry_after(wait),
+        None => uncertain,
+    }
 }
 
 #[cfg(test)]

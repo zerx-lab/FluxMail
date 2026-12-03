@@ -77,7 +77,9 @@ use std::time::Duration;
 
 use fluxmail_engine::{Discovery, DiscoveryError};
 use fluxmail_net::Network;
-use fluxmail_proto::{Auth, EmailAddress, GraphSettings, OAuthProvider, ServerSettings};
+use fluxmail_proto::{
+    Auth, EmailAddress, GmailSettings, GraphSettings, OAuthProvider, ServerSettings,
+};
 
 pub use crate::dns::InvalidResolver;
 use crate::dns::Resolver;
@@ -289,7 +291,7 @@ impl Search<'_> {
                         .username()
                         .is_some_and(|name| name.eq_ignore_ascii_case(self.identity.address())) =>
             {
-                Some(ServerSettings::Gmail)
+                Some(ServerSettings::Gmail(GmailSettings::default()))
             }
             Some(pop3 @ ServerSettings::Pop3(_)) => {
                 self.pop3.get_or_insert(pop3);
@@ -551,7 +553,10 @@ mod tests {
         let found = |text: &str| discovery.best(&address(text)).unwrap().unwrap();
 
         for domain in ["gmail.com", "googlemail.com"] {
-            assert_eq!(found(&format!("ann@{domain}")), ServerSettings::Gmail);
+            assert_eq!(
+                found(&format!("ann@{domain}")),
+                ServerSettings::Gmail(GmailSettings::default())
+            );
         }
 
         let ServerSettings::Imap(outlook) = found("ann@Hotmail.com") else {
@@ -630,7 +635,10 @@ mod tests {
             "<authentication>OAuth2</authentication><username>",
         );
         let script = Script::default().reply(OWN, Reply::Document(config));
-        assert_eq!(discover(&script), Some(ServerSettings::Gmail));
+        assert_eq!(
+            discover(&script),
+            Some(ServerSettings::Gmail(GmailSettings::default()))
+        );
         assert_eq!(script.asked(), [OWN]);
     }
 
@@ -714,7 +722,10 @@ mod tests {
             &doh("example.org", "MX"),
             records(15, &["5 alt1.aspmx.l.google.com.", "1 aspmx.l.google.com."]),
         );
-        assert_eq!(discover(&script), Some(ServerSettings::Gmail));
+        assert_eq!(
+            discover(&script),
+            Some(ServerSettings::Gmail(GmailSettings::default()))
+        );
         // The built-in table answered: Thunderbird's database was not asked
         // for Google, nor was Microsoft.
         let asked = script.asked();
@@ -1164,7 +1175,7 @@ mod tests {
         let discovery = discovery(&script);
         assert_eq!(
             discovery.discover(&address("ann@gmail.com")).unwrap(),
-            [ServerSettings::Gmail]
+            [ServerSettings::Gmail(GmailSettings::default())]
         );
         let yahoo = discovery.discover(&address("ann@yahoo.com")).unwrap();
         assert_eq!(yahoo.len(), 1);

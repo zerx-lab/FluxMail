@@ -422,8 +422,16 @@ fn configuring_an_unknown_account_is_not_found_without_a_login() {
 #[test]
 fn gmail_and_imap_cannot_reuse_each_others_remote_cache() {
     for (previous, next, secret) in [
-        (settings(), ServerSettings::Gmail, None),
-        (ServerSettings::Gmail, settings(), Some(PASSWORD.to_owned())),
+        (
+            settings(),
+            ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
+            None,
+        ),
+        (
+            ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
+            settings(),
+            Some(PASSWORD.to_owned()),
+        ),
     ] {
         let fx = Fixture::new();
         let id = fx.account("ada@gmail.com").id;

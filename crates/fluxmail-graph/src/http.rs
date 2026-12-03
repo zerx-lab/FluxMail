@@ -14,6 +14,8 @@ use ureq::http::request::Builder;
 use ureq::http::{Method, Request};
 use ureq::{Agent, AsSendBody};
 
+use crate::batch::Pause;
+
 /// The largest body read: a raw message is at most 150 MB on Exchange Online.
 const MAX_BODY: u64 = 256 * 1024 * 1024;
 
@@ -197,12 +199,17 @@ pub(crate) fn failure(
     }
 }
 
-/// Ends a session from another thread by shutting its sockets.
-struct Interrupter(Agent);
+/// Ends a session from another thread by shutting its sockets and ending
+/// the waits between repeated requests.
+struct Interrupter {
+    agent: Agent,
+    pause: Arc<Pause>,
+}
 
 impl Interrupt for Interrupter {
     fn interrupt(&self) {
-        self.0.clone().shutdown();
+        self.pause.stop();
+        self.agent.clone().shutdown();
     }
 }
 
@@ -220,6 +227,8 @@ pub(crate) struct Http {
     /// The shared mailbox's address, as given.
     shared: Option<String>,
     authorization: String,
+    /// The waits between repeated batch requests.
+    pub(crate) pause: Arc<Pause>,
 }
 
 impl Http {
@@ -263,16 +272,21 @@ impl Http {
             },
             shared: (!mailbox.is_empty()).then(|| mailbox.to_owned()),
             authorization: format!("Bearer {token}"),
+            pause: Arc::new(Pause::default()),
         }
     }
 
     /// A handle that ends this connection from another thread.
     pub(crate) fn interrupter(&self) -> Arc<dyn Interrupt> {
-        Arc::new(Interrupter(self.agent.clone()))
+        Arc::new(Interrupter {
+            agent: self.agent.clone(),
+            pause: Arc::clone(&self.pause),
+        })
     }
 
     /// Closes the connection; every later request fails.
     pub(crate) fn close(&self) {
+        self.pause.stop();
         self.agent.clone().shutdown();
     }
 

@@ -81,7 +81,7 @@ pub use storage::{
     Storage, StorageError, StoredMailbox, StoredNetwork, ThreadLinks, TokenCounts,
 };
 pub use store_remote::{
-    BackfillPage, Delta, RemoteFolder, RemoteItem, RemoteReceipt, SearchHits, ServerIdentity,
-    ServerRule, StoreConnector, StoreFeatures, StoreSession, SubmissionStatus,
+    BackfillPage, Delta, PubSub, RemoteFolder, RemoteItem, RemoteReceipt, SearchHits,
+    ServerIdentity, ServerRule, StoreConnector, StoreFeatures, StoreSession, SubmissionStatus,
 };
 pub use submit::{Envelope, FutureRelease, Submission, SubmissionFeatures, Submitter};

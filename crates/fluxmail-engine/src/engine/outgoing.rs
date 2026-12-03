@@ -742,7 +742,7 @@ fn check_delivery_options(account: &Account, draft: &Draft) -> Result<(), Error>
         return Ok(());
     }
     let (name, dsn_possible) = match settings {
-        ServerSettings::Gmail => ("Gmail", false),
+        ServerSettings::Gmail(_) => ("Gmail", false),
         ServerSettings::Graph(_) => ("Microsoft Graph", false),
         _ => ("JMAP", true),
     };

@@ -104,6 +104,12 @@ impl Authorizer for Provider {
                 Some("rotated-refresh".into()),
             ),
             TokenPurpose::Graph => ("rotated-refresh", "graph-access", None),
+            TokenPurpose::GmailPubSub => {
+                return Err(AuthError::new(
+                    AuthErrorKind::Invalid,
+                    "expected a Microsoft refresh",
+                ));
+            }
         };
         if secret != expected {
             return Err(AuthError::new(
@@ -696,4 +702,33 @@ fn stored_provider_names_name_their_provider_back() {
     }
     assert_eq!(provider_of("Google"), None);
     assert_eq!(provider_of(""), None);
+}
+
+#[test]
+fn a_gmail_account_asks_for_the_pubsub_permission_only_when_it_names_a_subscription() {
+    use fluxmail_proto::{GmailPubSub, GmailSettings, ServerSettings};
+
+    let fx = Fixture::new();
+    let id = fx.account("ada@example.com").id;
+    let engine = Engine::new(fx.services(), manual_sync(10));
+    let purpose = |settings: &ServerSettings| {
+        fx.storage
+            .clone()
+            .set_account_settings(id, settings)
+            .unwrap();
+        engine.sign_in_target(id, OAuthProvider::Google).unwrap().1
+    };
+    assert_eq!(
+        purpose(&ServerSettings::Gmail(GmailSettings::default())),
+        TokenPurpose::Mail
+    );
+    assert_eq!(
+        purpose(&ServerSettings::Gmail(GmailSettings {
+            pubsub: Some(GmailPubSub {
+                topic: "projects/p/topics/t".to_owned(),
+                subscription: "projects/p/subscriptions/s".to_owned(),
+            }),
+        })),
+        TokenPurpose::GmailPubSub
+    );
 }

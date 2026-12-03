@@ -15,7 +15,9 @@ use fluxmail_proto::{Correspondent, MailboxRole, MessageFlags, SearchCriteria};
 use mail_parser::MessageParser;
 
 use crate::GraphConnector;
-use crate::fake::{DRAFTS, FakeGraph, Gate, INBOX, JUNK, PutFault, ROOT, SENT, TOKEN, TRASH};
+use crate::fake::{
+    BatchFault, DRAFTS, FakeGraph, Gate, INBOX, JUNK, PutFault, ROOT, SENT, TOKEN, TRASH,
+};
 
 const T0: i64 = 1_700_000_000;
 
@@ -1890,4 +1892,363 @@ fn a_message_that_is_too_large_without_attachments_is_refused_by_graph() {
     assert!(error.message.contains("413"), "{}", error.message);
     assert_eq!(calls_since(&fake, mark), ["POST /v1.0/me/messages"]);
     assert!(fake.state().messages.is_empty());
+}
+
+// ---- batches that fail in part, drafts that replace, dates ---------------
+
+fn fault(method: &'static str, needle: &str, status: u16, retry_after: Option<u32>) -> BatchFault {
+    BatchFault {
+        method,
+        needle: needle.to_owned(),
+        status,
+        retry_after,
+        committed: false,
+    }
+}
+
+/// Every batch the server got after the one that opened the session (it
+/// resolves the well-known folders), as the requests it held, each with the
+/// places of what it waited for.
+fn batches(fake: &FakeGraph) -> Vec<Vec<(String, Vec<String>)>> {
+    fake.state()
+        .batches
+        .iter()
+        .skip(1)
+        .map(|batch| {
+            batch
+                .iter()
+                .map(|item| (item.request.clone(), item.depends_on.clone()))
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_verb_waits_for_the_flags_of_its_message() {
+    let fake = FakeGraph::start();
+    let a = add(&fake, INBOX, "a", T0);
+    let b = add(&fake, INBOX, "b", T0 + 1);
+    let mut session = open(&fake);
+    let answered = MessageFlags {
+        answered: true,
+        ..flags(true, false)
+    };
+
+    session
+        .set_flags(&[
+            (a.clone(), answered, Vec::new()),
+            (b.clone(), flags(true, false), Vec::new()),
+        ])
+        .unwrap();
+
+    assert_eq!(
+        batches(&fake),
+        [vec![
+            (format!("PATCH /me/messages/{a}"), vec![]),
+            (format!("PATCH /me/messages/{a}"), vec!["0".to_owned()]),
+            (format!("PATCH /me/messages/{b}"), vec![]),
+        ]]
+    );
+    assert_eq!(fake.state().message_ref(&a).verb, Some(102));
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_throttled_flag_change_is_repeated_alone_with_its_verb_and_the_rest_stand() {
+    let fake = FakeGraph::start();
+    let a = add(&fake, INBOX, "a", T0);
+    let b = add(&fake, INBOX, "b", T0 + 1);
+    let c = add(&fake, INBOX, "c", T0 + 2);
+    fake.state()
+        .batch_faults
+        .push(fault("PATCH", &format!("/messages/{a}"), 429, Some(1)));
+    let mut session = open(&fake);
+    let answered = MessageFlags {
+        answered: true,
+        ..flags(true, false)
+    };
+
+    session
+        .set_flags(&[
+            (a.clone(), answered, Vec::new()),
+            (b.clone(), flags(true, false), Vec::new()),
+            (c.clone(), flags(true, true), Vec::new()),
+        ])
+        .unwrap();
+
+    let sent = batches(&fake);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].len(), 4);
+    // The message whose change was throttled: its flags and, blocked by their
+    // failure, its verb. Nothing else.
+    assert_eq!(
+        sent[1],
+        [
+            (format!("PATCH /me/messages/{a}"), vec![]),
+            (format!("PATCH /me/messages/{a}"), vec!["0".to_owned()]),
+        ]
+    );
+    let state = fake.state();
+    assert!(state.messages.iter().all(|m| m.read));
+    assert_eq!(state.message_ref(&a).verb, Some(102));
+    assert!(state.message_ref(&c).flagged);
+    drop(state);
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_message_that_is_gone_skips_its_flags_and_its_verb() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let answered = MessageFlags {
+        answered: true,
+        ..flags(true, false)
+    };
+
+    session
+        .set_flags(&[("gone".to_owned(), answered, Vec::new())])
+        .unwrap();
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_move_throttled_in_its_batch_is_repeated_alone() {
+    let fake = FakeGraph::start();
+    let a = add(&fake, INBOX, "a", T0);
+    let b = add(&fake, INBOX, "b", T0 + 1);
+    fake.state()
+        .batch_faults
+        .push(fault("POST", &format!("{b}/move"), 503, None));
+    let mut session = open(&fake);
+
+    let moved = session
+        .move_items(&[a.clone(), b.clone()], INBOX, TRASH)
+        .unwrap();
+
+    assert_eq!(moved.len(), 2);
+    let sent = batches(&fake);
+    assert_eq!(sent.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
+    let state = fake.state();
+    assert_eq!(state.message_ref(&a).folder, TRASH);
+    assert_eq!(state.message_ref(&b).folder, TRASH);
+}
+
+#[test]
+fn a_copy_that_landed_beside_one_that_gave_out_is_reported_as_unknown() {
+    let fake = FakeGraph::start();
+    let a = add(&fake, INBOX, "a", T0);
+    let b = add(&fake, INBOX, "b", T0 + 1);
+    fake.state().batch_faults.push(BatchFault {
+        committed: true,
+        ..fault("POST", &format!("{b}/copy"), 503, None)
+    });
+    let mut session = open(&fake);
+
+    let error = session.copy_items(&[a, b], TRASH).unwrap_err();
+
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert!(
+        error.message.contains("copy result is unknown"),
+        "{}",
+        error.message
+    );
+    assert_eq!(batches(&fake).len(), 1, "a copy repeated is two copies");
+    let copies = fake
+        .state()
+        .messages
+        .iter()
+        .filter(|m| m.folder == TRASH)
+        .count();
+    assert_eq!(copies, 2);
+}
+
+#[test]
+fn an_appended_message_keeps_the_date_it_was_received() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let raw = b"From: a@example.com\r\nSubject: Imported\r\n\r\nhello\r\n";
+    let received = 1_600_000_000;
+
+    let sub = sub_mark(&fake);
+    let wanted = MessageFlags {
+        forwarded: true,
+        ..flags(true, false)
+    };
+    let id = session.append(INBOX, raw, wanted, Some(received)).unwrap();
+
+    assert_eq!(sub_calls_since(&fake, sub).len(), 2, "flags, then the rest");
+    assert_eq!(
+        batches(&fake),
+        [vec![
+            (format!("PATCH /me/messages/{id}"), vec![]),
+            (format!("PATCH /me/messages/{id}"), vec!["0".to_owned()]),
+        ]]
+    );
+    let state = fake.state();
+    let stored = state.message_ref(&id);
+    assert_eq!((stored.received, stored.sent), (received, received));
+    assert_eq!(stored.verb, Some(104));
+    drop(state);
+    assert_clean(&fake);
+}
+
+#[test]
+fn an_appended_message_without_a_date_is_left_as_graph_dated_it() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let raw = b"From: a@example.com\r\nSubject: Saved\r\n\r\nhello\r\n";
+
+    let sub = sub_mark(&fake);
+    let id = session
+        .append(INBOX, raw, flags(true, false), None)
+        .unwrap();
+
+    assert_eq!(sub_calls_since(&fake, sub).len(), 1, "the flags alone");
+    assert_eq!(fake.state().message_ref(&id).received, 1_700_000_000);
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_replacing_append_removes_the_old_draft_after_the_new_one_is_complete() {
+    let fake = FakeGraph::start();
+    let old = add(&fake, DRAFTS, "old", T0);
+    let mut session = open(&fake);
+    let raw = b"From: a@example.com\r\nSubject: New\r\n\r\nhello\r\n";
+    let wanted = MessageFlags {
+        answered: true,
+        ..flags(true, false)
+    };
+
+    let (id, removed) = session
+        .append_replacing(DRAFTS, raw, wanted, Some(1_600_000_000), &old)
+        .unwrap();
+
+    assert!(removed);
+    assert_eq!(
+        batches(&fake),
+        [vec![
+            (format!("PATCH /me/messages/{id}"), vec![]),
+            (format!("PATCH /me/messages/{id}"), vec!["0".to_owned()]),
+            (
+                format!("POST /me/messages/{old}/permanentDelete"),
+                vec!["1".to_owned()]
+            ),
+        ]]
+    );
+    let state = fake.state();
+    assert!(state.messages.iter().all(|m| m.id != old));
+    assert_eq!(state.message_ref(&id).raw, raw);
+    assert_eq!(state.message_ref(&id).received, 1_600_000_000);
+    drop(state);
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_replacing_append_over_a_draft_that_is_gone_still_stores_the_new_one() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let raw = b"From: a@example.com\r\nSubject: New\r\n\r\nhello\r\n";
+
+    let (id, removed) = session
+        .append_replacing(DRAFTS, raw, flags(true, false), None, "gone")
+        .unwrap();
+
+    assert!(removed, "gone already is as good as gone");
+    assert_eq!(fake.state().message_ref(&id).folder, DRAFTS);
+}
+
+#[test]
+fn a_replacing_append_that_cannot_finish_the_new_draft_keeps_the_old_and_leaves_no_new() {
+    let fake = FakeGraph::start();
+    let old = add(&fake, DRAFTS, "old", T0);
+    fake.state()
+        .batch_faults
+        .push(fault("PATCH", "/messages/", 400, None));
+    let mut session = open(&fake);
+    let raw = b"From: a@example.com\r\nSubject: New\r\n\r\nhello\r\n";
+
+    let error = session
+        .append_replacing(DRAFTS, raw, flags(true, false), None, &old)
+        .unwrap_err();
+
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    let state = fake.state();
+    assert_eq!(state.messages.len(), 1, "only the old draft is left");
+    assert_eq!(state.messages[0].id, old);
+}
+
+#[test]
+fn a_replacing_append_reports_an_old_draft_that_would_not_go() {
+    let fake = FakeGraph::start();
+    let old = add(&fake, DRAFTS, "old", T0);
+    fake.state()
+        .batch_faults
+        .push(fault("POST", "permanentDelete", 403, None));
+    let mut session = open(&fake);
+    let raw = b"From: a@example.com\r\nSubject: New\r\n\r\nhello\r\n";
+
+    let (id, removed) = session
+        .append_replacing(DRAFTS, raw, flags(true, false), None, &old)
+        .unwrap();
+
+    // The engine deletes it itself and reports why it could not.
+    assert!(!removed);
+    let state = fake.state();
+    assert!(state.messages.iter().any(|m| m.id == old));
+    assert!(state.messages.iter().any(|m| m.id == id));
+}
+
+#[test]
+fn a_replacing_submit_sends_the_message_and_removes_the_draft_it_stands_for() {
+    let fake = FakeGraph::start();
+    let draft = add(&fake, DRAFTS, "draft", T0);
+    let mut session = open(&fake);
+    let raw = b"From: me@example.com\r\nTo: to@example.com\r\nSubject: Hi\r\n\r\nhello\r\n";
+    let envelope = Envelope::new("me@example.com", vec!["to@example.com".into()]);
+
+    let removed = session
+        .submit_replacing(raw, &envelope, Some(SENT), &draft)
+        .unwrap();
+
+    assert!(removed);
+    let state = fake.state();
+    assert_eq!(state.sent_mail.len(), 1);
+    assert!(state.messages.iter().all(|m| m.id != draft));
+}
+
+#[test]
+fn a_replacing_submit_whose_draft_would_not_go_is_still_sent() {
+    let fake = FakeGraph::start();
+    let draft = add(&fake, DRAFTS, "draft", T0);
+    fake.state()
+        .batch_faults
+        .push(fault("POST", "permanentDelete", 403, None));
+    let mut session = open(&fake);
+    let raw = b"From: me@example.com\r\nTo: to@example.com\r\nSubject: Hi\r\n\r\nhello\r\n";
+    let envelope = Envelope::new("me@example.com", vec!["to@example.com".into()]);
+
+    let removed = session
+        .submit_replacing(raw, &envelope, Some(SENT), &draft)
+        .unwrap();
+
+    assert!(!removed, "the engine removes it and says why it could not");
+    let state = fake.state();
+    assert_eq!(state.sent_mail.len(), 1, "sent once");
+    assert!(state.messages.iter().any(|m| m.id == draft));
+}
+
+#[test]
+fn a_replacing_submit_that_fails_to_send_leaves_the_draft_alone() {
+    let fake = FakeGraph::start();
+    let draft = add(&fake, DRAFTS, "draft", T0);
+    let mut session = open(&fake);
+    // A recipient that cannot stand in a header is refused before sending.
+    let envelope = Envelope::new("me@example.com", vec!["to example.com".into()]);
+
+    let error = session
+        .submit_replacing(b"Subject: x\r\n\r\nhi\r\n", &envelope, Some(SENT), &draft)
+        .unwrap_err();
+
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(fake.state().messages.iter().any(|m| m.id == draft));
 }

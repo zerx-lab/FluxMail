@@ -792,7 +792,7 @@ mod tests {
     /// Sets `rule` on a fresh server and returns what the server holds.
     fn written(rule: ServerRule) -> (Value, Value) {
         let fake = FakeGmail::start();
-        Session(fake.http()).set_rules(&[rule]).unwrap();
+        Session::new(fake.http()).set_rules(&[rule]).unwrap();
         let mut filters = stored(&fake);
         assert_eq!(filters.len(), 1);
         filters.remove(0)
@@ -801,7 +801,7 @@ mod tests {
     #[test]
     fn gmail_runs_rules_and_the_vacation_responder() {
         let fake = FakeGmail::start();
-        let features = Session(fake.http()).features();
+        let features = Session::new(fake.http()).features();
         assert!(features.rules && features.vacation);
     }
 
@@ -880,7 +880,7 @@ mod tests {
     #[test]
     fn a_full_address_may_be_matched_whole_and_reads_back_as_is() {
         let fake = FakeGmail::start();
-        let mut session = Session(fake.http());
+        let mut session = Session::new(fake.http());
         let stored = session
             .set_rules(&[rule(
                 vec![
@@ -939,7 +939,7 @@ mod tests {
     #[test]
     fn rules_read_back_in_the_form_gmail_can_keep() {
         let fake = FakeGmail::start();
-        let mut session = Session(fake.http());
+        let mut session = Session::new(fake.http());
         let stored = session
             .set_rules(&[
                 rule(
@@ -1032,7 +1032,9 @@ mod tests {
             vec![RuleCondition::Subject(contains("fine"))],
             vec![RuleAction::Flag],
         );
-        let error = Session(fake.http()).set_rules(&[good, rule]).unwrap_err();
+        let error = Session::new(fake.http())
+            .set_rules(&[good, rule])
+            .unwrap_err();
         assert!(
             fake.state().changes().is_empty(),
             "changed: {:?}",
@@ -1151,7 +1153,7 @@ mod tests {
     #[test]
     fn a_rule_listed_twice_is_refused() {
         let fake = FakeGmail::start();
-        let mut session = Session(fake.http());
+        let mut session = Session::new(fake.http());
         let stored = session
             .set_rules(&[rule(
                 vec![RuleCondition::HasAttachment],
@@ -1168,7 +1170,7 @@ mod tests {
     #[test]
     fn a_changed_rule_is_created_before_the_old_filter_is_deleted() {
         let fake = FakeGmail::start();
-        let mut session = Session(fake.http());
+        let mut session = Session::new(fake.http());
         let first = session
             .set_rules(&[rule(
                 vec![RuleCondition::From(contains("ada"))],
@@ -1196,7 +1198,7 @@ mod tests {
     #[test]
     fn an_unchanged_rule_keeps_its_filter() {
         let fake = FakeGmail::start();
-        let mut session = Session(fake.http());
+        let mut session = Session::new(fake.http());
         let first = session
             .set_rules(&[rule(
                 vec![RuleCondition::From(contains("ada"))],
@@ -1216,7 +1218,7 @@ mod tests {
             json!({"from": "ada"}),
             json!({"addLabelIds": ["STARRED"]}),
         );
-        let stored = Session(fake.http())
+        let stored = Session::new(fake.http())
             .set_rules(&[rule(
                 vec![RuleCondition::From(contains("ada"))],
                 vec![RuleAction::Flag],
@@ -1253,7 +1255,7 @@ mod tests {
                 json!({"addLabelIds": ["STARRED"]}),
             );
         }
-        let mut session = Session(fake.http());
+        let mut session = Session::new(fake.http());
         let listed = session.rules().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id.as_deref(), Some("mine"));
@@ -1265,7 +1267,7 @@ mod tests {
     #[test]
     fn a_failed_creation_removes_the_filters_made_before_it() {
         let fake = FakeGmail::start();
-        let mut session = Session(fake.http());
+        let mut session = Session::new(fake.http());
         let first = session
             .set_rules(&[rule(
                 vec![RuleCondition::From(contains("ada"))],

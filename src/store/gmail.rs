@@ -1,6 +1,7 @@
 use async_channel::{Receiver, Sender};
 use fluxmail_proto::{
-    AccountId, Command, EmailAddress, Event, NewAccount, OAuthProvider, ServerSettings,
+    AccountId, Command, EmailAddress, Event, GmailSettings, NewAccount, OAuthProvider,
+    ServerSettings,
 };
 use nsh_core::prelude::open_url;
 
@@ -99,7 +100,7 @@ async fn sign_in<F: Future<Output = bool>>(
                 return backend
                     .send(Command::ConfigureAccount {
                         id: account,
-                        settings: ServerSettings::Gmail,
+                        settings: ServerSettings::Gmail(GmailSettings::default()),
                         secret: None,
                     })
                     .await
@@ -221,6 +222,9 @@ mod tests {
             setup.as_mut().poll(&mut Context::from_waker(Waker::noop())),
             Poll::Ready(Ok(()))
         );
-        assert_eq!(*backend.configured.borrow(), [ServerSettings::Gmail]);
+        assert_eq!(
+            *backend.configured.borrow(),
+            [ServerSettings::Gmail(GmailSettings::default())]
+        );
     }
 }

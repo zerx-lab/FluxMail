@@ -323,6 +323,7 @@ pub(crate) fn append_replacing(
     folder: &str,
     raw: &[u8],
     flags: MessageFlags,
+    received: Option<i64>,
     replaces: &str,
 ) -> Result<(String, bool), RemoteError> {
     if folder == DRAFT
@@ -331,14 +332,22 @@ pub(crate) fn append_replacing(
     {
         return Ok((updated.message.id, true));
     }
-    append(http, folder, raw, flags).map(|id| (id, false))
+    append(http, folder, raw, flags, received).map(|id| (id, false))
 }
 
+/// Stores a message so that it is dated like mail that arrived. Gmail's
+/// internal date is the message's `Date` header when `received` says the
+/// message came from somewhere else, and the time of the store otherwise;
+/// the API takes no other instant. Other folders get `messages.import`, with
+/// Gmail's spam filter told to leave the message where it was put. Sent gets
+/// `messages.insert`, which is what applies the SENT label to a message from
+/// this account.
 pub(crate) fn append(
     http: &Http,
     folder: &str,
     raw: &[u8],
     flags: MessageFlags,
+    received: Option<i64>,
 ) -> Result<String, RemoteError> {
     if flags.draft && folder != DRAFT {
         return Err(protocol("Gmail drafts can only be appended to Drafts"));
@@ -357,10 +366,20 @@ pub(crate) fn append(
             .into_iter()
             .filter_map(|(label, on)| on.then_some(label)),
     );
+    let source = if received.is_some() {
+        "dateHeader"
+    } else {
+        "receivedTime"
+    };
+    let path = if folder == SENT {
+        format!("/messages?internalDateSource={source}")
+    } else {
+        format!("/messages/import?internalDateSource={source}&neverMarkSpam=true")
+    };
     let message: MessageId = upload(
         http,
         Method::POST,
-        "/messages",
+        &path,
         &json!({"labelIds":label_ids}),
         raw,
     )?
@@ -548,7 +567,10 @@ mod tests {
     ) -> Wire {
         wire(
             method,
-            &format!("/upload/gmail/v1/users/me{path}?uploadType=multipart"),
+            &format!(
+                "/upload/gmail/v1/users/me{path}{}uploadType=multipart",
+                if path.contains('?') { '&' } else { '?' }
+            ),
             status,
             "Content-Type: application/json\r\n",
             reply.to_string(),
@@ -781,8 +803,8 @@ mod tests {
             draft: true,
             ..MessageFlags::default()
         };
-        let id = append(&http, DRAFT, RAW, flags).unwrap();
-        let (id, replaced) = append_replacing(&http, DRAFT, RAW, flags, &id).unwrap();
+        let id = append(&http, DRAFT, RAW, flags, None).unwrap();
+        let (id, replaced) = append_replacing(&http, DRAFT, RAW, flags, None, &id).unwrap();
         assert!(replaced);
         assert_eq!(id, "m2");
         assert!(
@@ -795,6 +817,79 @@ mod tests {
             .unwrap()
         );
         destroy(&http, &["other".into()]).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn imported_mail_is_dated_by_its_header_and_kept_out_of_spam() {
+        let labels = json!({"labelIds":["INBOX","UNREAD"]});
+        let (http, server) = serve_wire(vec![
+            media(
+                "POST",
+                "/messages/import?internalDateSource=dateHeader&neverMarkSpam=true",
+                labels.clone(),
+                RAW,
+                200,
+                json!({"id":"m9","labelIds":["INBOX","UNREAD"]}),
+            ),
+            media(
+                "POST",
+                "/messages/import?internalDateSource=receivedTime&neverMarkSpam=true",
+                labels,
+                RAW,
+                200,
+                json!({"id":"m10","labelIds":["INBOX","UNREAD"]}),
+            ),
+        ]);
+        let came = append(
+            &http,
+            "INBOX",
+            RAW,
+            MessageFlags::default(),
+            Some(1_700_000_000),
+        );
+        assert_eq!(came.unwrap(), "m9");
+        let made = append(&http, "INBOX", RAW, MessageFlags::default(), None);
+        assert_eq!(made.unwrap(), "m10");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_copy_for_sent_is_inserted_so_that_gmail_labels_it_sent() {
+        let (http, server) = serve_wire(vec![media(
+            "POST",
+            "/messages?internalDateSource=receivedTime",
+            json!({"labelIds":[]}),
+            RAW,
+            200,
+            json!({"id":"s1","labelIds":["SENT"]}),
+        )]);
+        let seen = MessageFlags {
+            seen: true,
+            ..MessageFlags::default()
+        };
+        assert_eq!(append(&http, SENT, RAW, seen, None).unwrap(), "s1");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_replacing_append_outside_drafts_imports_with_its_date() {
+        // Only drafts are replaced in place: nothing is looked up.
+        let (http, server) = serve_wire(vec![media(
+            "POST",
+            "/messages/import?internalDateSource=dateHeader&neverMarkSpam=true",
+            json!({"labelIds":["INBOX"]}),
+            RAW,
+            200,
+            json!({"id":"m11","labelIds":["INBOX"]}),
+        )]);
+        let seen = MessageFlags {
+            seen: true,
+            ..MessageFlags::default()
+        };
+        let (id, replaced) =
+            append_replacing(&http, "INBOX", RAW, seen, Some(1_700_000_000), "m1").unwrap();
+        assert_eq!((id.as_str(), replaced), ("m11", false));
         server.join().unwrap();
     }
 

@@ -25,6 +25,31 @@ pub trait StoreConnector: Send + Sync {
         endpoint: &str,
         login: &Login<'_>,
     ) -> Result<Box<dyn StoreSession>, RemoteError>;
+
+    /// Like [`connect`](Self::connect), for an account whose server pushes
+    /// news through a Cloud Pub/Sub subscription of the account's own: the
+    /// session's [`StoreFeatures::push`] is set, and [`StoreSession::wait`]
+    /// pulls the subscription. A server with no such push refuses it.
+    fn connect_pubsub(
+        &self,
+        _endpoint: &str,
+        _login: &Login<'_>,
+        _pubsub: &PubSub<'_>,
+    ) -> Result<Box<dyn StoreSession>, RemoteError> {
+        Err(unsupported(
+            "the server does not push through Cloud Pub/Sub",
+        ))
+    }
+}
+
+/// The Cloud Pub/Sub topic a server publishes its news to and the pull
+/// subscription on it, as their full names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PubSub<'a> {
+    /// `projects/{project}/topics/{topic}`.
+    pub topic: &'a str,
+    /// `projects/{project}/subscriptions/{subscription}`.
+    pub subscription: &'a str,
 }
 
 /// What a [`StoreSession`]'s server offers.
@@ -351,6 +376,18 @@ pub trait StoreSession: Send {
         Err(RemoteError::new(
             crate::RemoteErrorKind::Unsupported,
             "the server does not expose sending identities",
+        ))
+    }
+
+    /// Writes the name, reply-to address and signature of `identity` to the
+    /// server identity it is bound to ([`Identity::remote_id`](fluxmail_proto::Identity)),
+    /// so that the next sync of the server's identities keeps the edit. A
+    /// server that cannot change them refuses with
+    /// [`RemoteErrorKind::Unsupported`](crate::RemoteErrorKind).
+    fn update_identity(&mut self, _identity: &fluxmail_proto::Identity) -> Result<(), RemoteError> {
+        Err(RemoteError::new(
+            crate::RemoteErrorKind::Unsupported,
+            "the server does not change sending identities",
         ))
     }
 

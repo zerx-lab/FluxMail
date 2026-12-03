@@ -16,7 +16,16 @@ pub(crate) fn upload<T: DeserializeOwned>(
     raw: &[u8],
 ) -> Result<Option<T>, RemoteError> {
     let metadata = metadata.to_string();
+    // `path` may carry the method's own query parameters.
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let path = format!("/upload/gmail/v1/users/me{path}");
+    let target = |kind: &str| {
+        if query.is_empty() {
+            format!("{path}?uploadType={kind}")
+        } else {
+            format!("{path}?{query}&uploadType={kind}")
+        }
+    };
     let response = if raw.len() <= SIMPLE_LIMIT {
         let mut boundary = String::from("fluxmail_gmail_upload");
         while raw
@@ -35,7 +44,7 @@ pub(crate) fn upload<T: DeserializeOwned>(
         body.extend_from_slice(tail.as_bytes());
         http.send_bytes(
             method,
-            &http.endpoint(&format!("{path}?uploadType=multipart"))?,
+            &http.endpoint(&target("multipart"))?,
             &[(
                 "Content-Type",
                 &format!("multipart/related; boundary={boundary}"),
@@ -43,7 +52,7 @@ pub(crate) fn upload<T: DeserializeOwned>(
             &body,
         )?
     } else {
-        let endpoint = http.endpoint(&format!("{path}?uploadType=resumable"))?;
+        let endpoint = http.endpoint(&target("resumable"))?;
         let response = http.send_bytes(
             method,
             &endpoint,

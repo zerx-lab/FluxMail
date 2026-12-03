@@ -86,7 +86,8 @@ impl Engine {
             .ok_or(Error::AccountNotFound(id))?;
         // Operations and the cache still address mail on the old server.
         if account.settings.is_some_and(|previous| {
-            matches!(previous, ServerSettings::Gmail) != matches!(settings, ServerSettings::Gmail)
+            matches!(previous, ServerSettings::Gmail(_))
+                != matches!(settings, ServerSettings::Gmail(_))
         }) {
             return Err(Error::GmailProtocolChange);
         }

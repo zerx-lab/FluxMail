@@ -96,7 +96,7 @@ pub use search::{
 };
 pub use server::{Quota, QuotaResource, SieveScript};
 pub use settings::{
-    Auth, Endpoint, GraphSettings, ImapSettings, JmapSettings, OAuthProvider, Pop3Retention,
-    Pop3Settings, ReceiptPolicy, Security, ServerSettings,
+    Auth, Endpoint, GmailPubSub, GmailSettings, GraphSettings, ImapSettings, JmapSettings,
+    OAuthProvider, Pop3Retention, Pop3Settings, ReceiptPolicy, Security, ServerSettings,
 };
 pub use submission::{HoldLimit, SubmissionCapabilities};

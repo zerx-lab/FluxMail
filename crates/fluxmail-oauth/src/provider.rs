@@ -31,6 +31,19 @@ const GOOGLE_REQUIRED: &[&str] = &[
     "https://www.googleapis.com/auth/gmail.settings.basic",
 ];
 
+/// [`GOOGLE_SCOPE`] and Cloud Pub/Sub, which an account that pulls a
+/// subscription for Gmail's push notifications needs.
+const GOOGLE_PUBSUB_SCOPE: &str = "https://mail.google.com/ \
+     https://www.googleapis.com/auth/gmail.settings.basic \
+     https://www.googleapis.com/auth/pubsub openid email";
+
+/// What a Google grant for Gmail push must carry.
+const GOOGLE_PUBSUB_REQUIRED: &[&str] = &[
+    "https://mail.google.com/",
+    "https://www.googleapis.com/auth/gmail.settings.basic",
+    "https://www.googleapis.com/auth/pubsub",
+];
+
 /// Outlook IMAP, POP and SMTP AUTH. All three belong to one resource, so a
 /// single access token serves them.
 const MICROSOFT_MAIL_SCOPE: &str = "https://outlook.office.com/IMAP.AccessAsUser.All \
@@ -148,23 +161,10 @@ pub(crate) fn spec(
     tenant: &str,
 ) -> Result<Spec, AuthError> {
     match (provider, purpose) {
-        (OAuthProvider::Google, TokenPurpose::Mail) => Ok(Spec {
-            authorize_url: "https://accounts.google.com/o/oauth2/v2/auth".to_owned(),
-            token_url: "https://oauth2.googleapis.com/token".to_owned(),
-            scope: GOOGLE_SCOPE,
-            authorize_params: GOOGLE_AUTHORIZE_PARAMS,
-            // Desktop clients accept any loopback address and port.
-            redirect_host: "127.0.0.1",
-            token_scope: false,
-            refresh_redirect: None,
-            required_scopes: GOOGLE_REQUIRED,
-            device_tokens: false,
-            identity: Identity::IdToken,
-            revocation: Some(Revocation {
-                url: "https://oauth2.googleapis.com/revoke".to_owned(),
-                request: Request::Token,
-            }),
-        }),
+        (OAuthProvider::Google, TokenPurpose::Mail) => Ok(google(GOOGLE_SCOPE, GOOGLE_REQUIRED)),
+        (OAuthProvider::Google, TokenPurpose::GmailPubSub) => {
+            Ok(google(GOOGLE_PUBSUB_SCOPE, GOOGLE_PUBSUB_REQUIRED))
+        }
         (OAuthProvider::Microsoft, TokenPurpose::Mail) => {
             Ok(microsoft(tenant, MICROSOFT_MAIL_SCOPE))
         }
@@ -225,6 +225,37 @@ pub(crate) fn spec(
             AuthErrorKind::Invalid,
             format!("{} has no Microsoft Graph access", name(provider)),
         )),
+        (
+            OAuthProvider::Microsoft
+            | OAuthProvider::Yahoo
+            | OAuthProvider::Aol
+            | OAuthProvider::Yandex
+            | OAuthProvider::Fastmail,
+            TokenPurpose::GmailPubSub,
+        ) => Err(AuthError::new(
+            AuthErrorKind::Invalid,
+            format!("{} has no Gmail push access", name(provider)),
+        )),
+    }
+}
+
+fn google(scope: &'static str, required_scopes: &'static [&'static str]) -> Spec {
+    Spec {
+        authorize_url: "https://accounts.google.com/o/oauth2/v2/auth".to_owned(),
+        token_url: "https://oauth2.googleapis.com/token".to_owned(),
+        scope,
+        authorize_params: GOOGLE_AUTHORIZE_PARAMS,
+        // Desktop clients accept any loopback address and port.
+        redirect_host: "127.0.0.1",
+        token_scope: false,
+        refresh_redirect: None,
+        required_scopes,
+        device_tokens: false,
+        identity: Identity::IdToken,
+        revocation: Some(Revocation {
+            url: "https://oauth2.googleapis.com/revoke".to_owned(),
+            request: Request::Token,
+        }),
     }
 }
 

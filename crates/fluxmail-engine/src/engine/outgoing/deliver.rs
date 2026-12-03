@@ -769,7 +769,7 @@ fn append(
             imap.logout();
             return Ok(copy);
         }
-        ServerSettings::Jmap(_) | ServerSettings::Graph(_) | ServerSettings::Gmail => {
+        ServerSettings::Jmap(_) | ServerSettings::Graph(_) | ServerSettings::Gmail(_) => {
             let mut session = store_session(ctx, account, settings)?;
             if let Err(error) = within_limit(raw, session.features().max_upload) {
                 session.close();
@@ -1015,8 +1015,8 @@ fn store_session(
             graph.mailbox.as_ref().map_or("", EmailAddress::as_str),
             TokenPurpose::Graph,
         ),
-        ServerSettings::Gmail => {
-            return driver::open_gmail(ctx.shared, account.id, account.address.as_str());
+        ServerSettings::Gmail(gmail) => {
+            return driver::gmail::open(ctx.shared, account.id, account.address.as_str(), gmail);
         }
         _ => return Err(protocol("the account no longer uses an object store")),
     };

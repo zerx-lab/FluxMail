@@ -20,6 +20,11 @@ pub enum TokenPurpose {
     /// `Mail.Send`, `MailboxSettings.ReadWrite` and the shared-mailbox
     /// variants). Only Microsoft has it.
     Graph,
+    /// The Gmail API as [`Mail`](Self::Mail) has it, and Google Cloud
+    /// Pub/Sub (the `pubsub` scope), through which Gmail pushes news. Only
+    /// Google has it, and only a Gmail account that names a subscription
+    /// asks for the extra permission.
+    GmailPubSub,
 }
 
 /// An access token and when it stops working.

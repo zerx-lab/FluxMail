@@ -157,6 +157,13 @@ impl Engine {
             (OAuthProvider::Microsoft, None | Some(ServerSettings::Graph(_))) => {
                 TokenPurpose::Graph
             }
+            // The permission to pull the subscription is asked for with the
+            // sign-in, and only by an account that names one.
+            (OAuthProvider::Google, Some(ServerSettings::Gmail(gmail)))
+                if gmail.pubsub.is_some() =>
+            {
+                TokenPurpose::GmailPubSub
+            }
             _ => TokenPurpose::Mail,
         };
         Ok((row.address.as_str().to_owned(), purpose))

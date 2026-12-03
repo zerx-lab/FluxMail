@@ -1645,6 +1645,75 @@ fn a_failed_address_lookup_fails_the_sign_in() {
     assert_eq!(error.kind, AuthErrorKind::Invalid, "{error}");
 }
 
+// --- Gmail push through Cloud Pub/Sub ---
+
+const GOOGLE_PUBSUB_SCOPE: &str = "https://www.googleapis.com/auth/pubsub";
+
+#[test]
+fn the_pubsub_permission_is_asked_for_only_by_the_pubsub_purpose() {
+    let (_server, auth) = harness();
+    let mail = query_params(auth.begin(Google, TokenPurpose::Mail, None).unwrap().url());
+    assert!(
+        !mail["scope"].contains(GOOGLE_PUBSUB_SCOPE),
+        "{}",
+        mail["scope"]
+    );
+    let push = query_params(
+        auth.begin(Google, TokenPurpose::GmailPubSub, None)
+            .unwrap()
+            .url(),
+    );
+    assert_eq!(
+        push["scope"],
+        format!(
+            "https://mail.google.com/ {GOOGLE_SETTINGS_SCOPE} {GOOGLE_PUBSUB_SCOPE} openid email"
+        )
+    );
+}
+
+#[test]
+fn a_grant_without_the_pubsub_permission_must_sign_in_again_for_push() {
+    let (server, auth) = harness();
+    let mail_only = answer_with_scope(&format!(
+        "https://mail.google.com/ {GOOGLE_SETTINGS_SCOPE} openid"
+    ));
+    // The same grant serves mail, and is refused for push.
+    server.reply(200, &mail_only);
+    auth.refresh(Google, TokenPurpose::Mail, "r").unwrap();
+    server.reply(200, &mail_only);
+    let error = auth
+        .refresh(Google, TokenPurpose::GmailPubSub, "r")
+        .unwrap_err();
+    assert_eq!(error.kind, AuthErrorKind::Denied, "{error}");
+    assert!(error.message.contains(GOOGLE_PUBSUB_SCOPE), "{error}");
+
+    server.reply(
+        200,
+        &answer_with_scope(&format!(
+            "https://mail.google.com/ {GOOGLE_SETTINGS_SCOPE} {GOOGLE_PUBSUB_SCOPE} openid"
+        )),
+    );
+    auth.refresh(Google, TokenPurpose::GmailPubSub, "r")
+        .unwrap();
+}
+
+#[test]
+fn only_google_has_gmail_push() {
+    let (server, auth) = harness();
+    for provider in [Microsoft, Yahoo, Aol, Yandex, Fastmail] {
+        let error = auth
+            .begin(provider, TokenPurpose::GmailPubSub, None)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, AuthErrorKind::Invalid, "{error}");
+        let error = auth
+            .refresh(provider, TokenPurpose::GmailPubSub, "r")
+            .unwrap_err();
+        assert_eq!(error.kind, AuthErrorKind::Invalid, "{error}");
+    }
+    assert!(server.requests().is_empty());
+}
+
 // --- a grant that lacks a scope the app needs ---
 
 #[test]

@@ -22,11 +22,12 @@ use fluxmail_proto::{
 use crate::idle::IdleStop;
 use crate::shared::{Ctx, Shared};
 use crate::{
-    Error, Login, MessageLocation, MessageText, RemoteError, RemoteErrorKind, ServerRule, Storage,
-    StoreSession, ThreadLinks, cut, parse,
+    Error, MessageLocation, MessageText, RemoteError, RemoteErrorKind, ServerRule, Storage,
+    ThreadLinks, cut, parse,
 };
 
 pub(crate) mod credentials;
+pub(crate) mod gmail;
 mod graph;
 pub(crate) mod imap;
 mod jmap;
@@ -325,14 +326,7 @@ pub(crate) fn connect(ctx: &Ctx<'_>) -> Result<Box<dyn Driver>, Error> {
         ServerSettings::Pop3(pop3) => pop3::connect(ctx, pop3),
         ServerSettings::Jmap(jmap) => jmap::connect(ctx, jmap),
         ServerSettings::Graph(graph) => graph::connect(ctx, graph),
-        ServerSettings::Gmail => {
-            let session = open_gmail(ctx.shared, id, account.address.as_str())?;
-            Ok(Box::new(store::StoreDriver::new(
-                session,
-                Placement::Direct,
-                None,
-            )))
-        }
+        ServerSettings::Gmail(gmail) => gmail::connect(ctx, gmail, account.address.as_str()),
     }
 }
 
@@ -349,7 +343,7 @@ pub(crate) fn validate<'a>(
         ServerSettings::Pop3(pop3) => pop3::validate(pop3, secret),
         ServerSettings::Jmap(jmap) => jmap::validate(jmap, secret),
         ServerSettings::Graph(_) => graph::validate(secret),
-        ServerSettings::Gmail => credentials::kept(settings.auth(), secret),
+        ServerSettings::Gmail(gmail) => gmail::validate(gmail, secret),
     }
 }
 
@@ -367,32 +361,15 @@ pub(crate) fn verify(
         ServerSettings::Pop3(pop3) => pop3::verify(shared, account, pop3, secret),
         ServerSettings::Jmap(jmap) => jmap::verify(shared, account, jmap, secret),
         ServerSettings::Graph(graph) => graph::verify(shared, account, graph, secret),
-        ServerSettings::Gmail => {
+        ServerSettings::Gmail(gmail) => {
             let address = shared
                 .lock()?
                 .account(account)?
                 .ok_or(Error::AccountNotFound(account))?
                 .address;
-            open_gmail(shared, account, address.as_str())?.close();
-            Ok(())
+            gmail::verify(shared, account, gmail, address.as_str())
         }
     }
-}
-
-/// Opens a Gmail session with the Google mail grant and the expected account address.
-pub(crate) fn open_gmail(
-    shared: &Shared,
-    account: AccountId,
-    address: &str,
-) -> Result<Box<dyn StoreSession>, Error> {
-    let secret = credentials::resolve(shared, account, ServerSettings::Gmail.auth(), None)?;
-    Ok(shared.gmail.connect(
-        "",
-        &Login {
-            username: address,
-            credential: secret.credential(),
-        },
-    )?)
 }
 
 /// How a change of where a message lives reaches the account's server.
@@ -414,7 +391,7 @@ pub(crate) enum Placement {
 pub(crate) fn placement(settings: &ServerSettings) -> Placement {
     match settings {
         ServerSettings::Imap(_) | ServerSettings::Graph(_) => Placement::Pending,
-        ServerSettings::Jmap(_) | ServerSettings::Gmail => Placement::Direct,
+        ServerSettings::Jmap(_) | ServerSettings::Gmail(_) => Placement::Direct,
         ServerSettings::Pop3(_) => Placement::Local,
     }
 }
@@ -424,7 +401,7 @@ pub(crate) fn placement(settings: &ServerSettings) -> Placement {
 pub(crate) fn parent_by_id(settings: &ServerSettings) -> bool {
     matches!(
         settings,
-        ServerSettings::Jmap(_) | ServerSettings::Graph(_) | ServerSettings::Gmail
+        ServerSettings::Jmap(_) | ServerSettings::Graph(_) | ServerSettings::Gmail(_)
     )
 }
 
@@ -432,7 +409,7 @@ pub(crate) fn parent_by_id(settings: &ServerSettings) -> bool {
 /// message sits in every label it has, and deleting a label leaves the
 /// messages where they are.
 pub(crate) fn folders_are_labels(settings: &ServerSettings) -> bool {
-    matches!(settings, ServerSettings::Gmail)
+    matches!(settings, ServerSettings::Gmail(_))
 }
 
 /// What a request needs of the account's protocol, for those requests whose
@@ -457,18 +434,18 @@ pub(crate) fn lacks(settings: &ServerSettings, capability: Capability) -> Option
     let message = match (settings, capability) {
         (ServerSettings::Pop3(_), Capability::Quota) => "POP3 does not report account quotas",
         (ServerSettings::Graph(_), Capability::Quota) => "Graph has no mail quota to report",
-        (ServerSettings::Gmail, Capability::Quota) => "Gmail REST does not expose storage quota",
+        (ServerSettings::Gmail(_), Capability::Quota) => "Gmail REST does not expose storage quota",
         (ServerSettings::Graph(_), Capability::Subscriptions) => {
             "folder subscriptions are not offered by Graph"
         }
-        (ServerSettings::Gmail, Capability::Subscriptions) => {
+        (ServerSettings::Gmail(_), Capability::Subscriptions) => {
             "Gmail labels do not support folder subscriptions"
         }
         (
             ServerSettings::Pop3(_)
             | ServerSettings::Jmap(_)
             | ServerSettings::Graph(_)
-            | ServerSettings::Gmail,
+            | ServerSettings::Gmail(_),
             Capability::Acl,
         ) => "this account's server has no access control lists on its mailboxes",
         (

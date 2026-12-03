@@ -700,7 +700,12 @@ fn the_host_follows_the_accounts_server() {
         sieve: None,
     });
     assert_eq!(host(&pop3), Host::Local);
-    assert_eq!(host(&ServerSettings::Gmail), Host::Server);
+    assert_eq!(
+        host(&ServerSettings::Gmail(
+            fluxmail_proto::GmailSettings::default()
+        )),
+        Host::Server
+    );
     assert_eq!(
         host(&ServerSettings::Jmap(JmapSettings {
             session_url: "https://mail.example.com/jmap".to_owned(),

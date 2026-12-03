@@ -150,6 +150,40 @@ impl Http {
         headers: &[(&str, &str)],
         bytes: &[u8],
     ) -> Result<Response<Body>, RemoteError> {
+        let request = self.build(method, uri, headers, bytes)?;
+        self.agent.run(request).map_err(transport)
+    }
+
+    /// Like [`send_bytes`](Self::send_bytes), giving up after `wait`: `None`
+    /// when the server had not answered by then. A long poll ends that way.
+    pub(crate) fn send_bytes_within(
+        &self,
+        method: Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+        bytes: &[u8],
+        wait: Duration,
+    ) -> Result<Option<Response<Body>>, RemoteError> {
+        let request = self.build(method, uri, headers, bytes)?;
+        let request = self
+            .agent
+            .configure_request(request)
+            .timeout_global(Some(wait))
+            .build();
+        match self.agent.run(request) {
+            Ok(response) => Ok(Some(response)),
+            Err(ureq::Error::Timeout(_)) => Ok(None),
+            Err(error) => Err(transport(error)),
+        }
+    }
+
+    fn build<'a>(
+        &self,
+        method: Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+        bytes: &'a [u8],
+    ) -> Result<Request<&'a [u8]>, RemoteError> {
         let mut builder = Request::builder()
             .method(method)
             .uri(uri)
@@ -158,10 +192,15 @@ impl Http {
         for (name, value) in headers {
             builder = builder.header(*name, *value);
         }
-        let request = builder
+        builder
             .body(bytes)
-            .map_err(|error| protocol(error.to_string()))?;
-        self.agent.run(request).map_err(transport)
+            .map_err(|error| protocol(error.to_string()))
+    }
+
+    /// The API root the session talks to.
+    #[cfg(test)]
+    pub(crate) fn api(&self) -> &str {
+        &self.api
     }
 
     fn request(

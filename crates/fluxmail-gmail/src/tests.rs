@@ -6,8 +6,11 @@ use std::{
 };
 
 use super::{Http, Session};
-use fluxmail_engine::{DsnNotify, DsnRequest, Envelope, RemoteError, RemoteErrorKind};
+use fluxmail_engine::{
+    DsnNotify, DsnRequest, Envelope, RemoteError, RemoteErrorKind, StoreSession as _,
+};
 use fluxmail_net::Network;
+use fluxmail_proto::{AccountId, EmailAddress, Identity, IdentityId};
 use serde_json::{Value, json};
 
 pub(crate) fn serve(steps: Vec<(&str, &str, u16, Value)>) -> (Http, JoinHandle<()>) {
@@ -186,7 +189,7 @@ fn imports_send_as_aliases_with_default_reply_to_and_signature() {
             {"sendAsEmail":"alias@example.org", "replyToAddress":""}
         ]}),
     )]);
-    let identities = Session(http).server_identities().unwrap();
+    let identities = Session::new(http).server_identities().unwrap();
     assert_eq!(identities[0].remote_id, "me@example.org");
     assert_eq!(identities[0].address.as_str(), "me@example.org");
     assert_eq!(identities[0].name, "Ada");
@@ -348,5 +351,94 @@ fn a_delivery_status_request_is_refused_because_gmail_cannot_carry_it() {
         });
     let error = crate::write::submit(&http, b"Subject: x\r\n\r\n", &envelope, None).unwrap_err();
     assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+    server.join().unwrap();
+}
+
+fn identity(remote_id: Option<&str>) -> Identity {
+    Identity {
+        id: IdentityId::new(3),
+        account: AccountId::new(1),
+        name: "Ada L.".to_owned(),
+        address: EmailAddress::parse("alias@example.org").unwrap(),
+        reply_to: Some(EmailAddress::parse("replies@example.org").unwrap()),
+        signature: "Ada".to_owned(),
+        signature_html: Some("<b>Ada</b>".to_owned()),
+        is_default: false,
+        remote_id: remote_id.map(str::to_owned),
+    }
+}
+
+#[test]
+fn identity_edits_patch_the_send_as_address() {
+    let (http, server) = serve_checked(vec![
+        (
+            "PATCH",
+            "/settings/sendAs/alias%40example.org",
+            Some(json!({
+                "displayName": "Ada L.",
+                "replyToAddress": "replies@example.org",
+                "signature": "<b>Ada</b>",
+            })),
+            200,
+            json!({"sendAsEmail": "alias@example.org"}),
+        ),
+        (
+            "PATCH",
+            "/settings/sendAs/alias%40example.org",
+            Some(json!({
+                "displayName": "Ada L.",
+                "replyToAddress": "",
+                "signature": "Ada &lt;3<br>Bye &amp; &quot;thanks&quot;",
+                "isDefault": true,
+            })),
+            200,
+            json!({"sendAsEmail": "alias@example.org"}),
+        ),
+    ]);
+    let mut session = Session::new(http);
+    session
+        .update_identity(&identity(Some("alias@example.org")))
+        .unwrap();
+    let mut plain = identity(Some("alias@example.org"));
+    plain.reply_to = None;
+    plain.signature_html = None;
+    plain.signature = "Ada <3\nBye & \"thanks\"".to_owned();
+    plain.is_default = true;
+    session.update_identity(&plain).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn an_identity_without_a_send_as_address_is_not_written() {
+    let (http, server) = serve(Vec::new());
+    let error = Session::new(http)
+        .update_identity(&identity(None))
+        .unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_refused_identity_edit_is_the_error() {
+    let (http, server) = serve(vec![(
+        "PATCH",
+        "/settings/sendAs/alias%40example.org",
+        400,
+        json!({"error": {"message": "Invalid signature", "errors": [{"reason": "invalidArgument"}]}}),
+    )]);
+    let error = Session::new(http)
+        .update_identity(&identity(Some("alias@example.org")))
+        .unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(error.message.contains("Invalid signature"), "{error}");
+    server.join().unwrap();
+}
+
+#[test]
+fn the_send_limit_is_the_upload_limit_of_the_api() {
+    let (http, server) = serve(Vec::new());
+    let features = Session::new(http).features();
+    assert_eq!(features.max_upload, Some(35 * 1024 * 1024));
+    assert!(!features.push);
     server.join().unwrap();
 }

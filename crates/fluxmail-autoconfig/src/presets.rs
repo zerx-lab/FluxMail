@@ -7,7 +7,8 @@
 
 use fluxmail_proto::Security::{StartTls, Tls};
 use fluxmail_proto::{
-    Auth, Endpoint, ImapSettings, JmapSettings, OAuthProvider, Security, ServerSettings,
+    Auth, Endpoint, GmailSettings, ImapSettings, JmapSettings, OAuthProvider, Security,
+    ServerSettings,
 };
 
 use crate::template::{Identity, expand};
@@ -458,7 +459,7 @@ fn settings(preset: &Preset, identity: &Identity<'_>) -> ServerSettings {
             username: expand(preset.username, identity),
             auth: preset.auth,
         }),
-        Access::Gmail => ServerSettings::Gmail,
+        Access::Gmail => ServerSettings::Gmail(GmailSettings::default()),
     }
 }
 
@@ -541,7 +542,7 @@ mod tests {
                     assert!(valid::https_host(&jmap.session_url).is_some(), "{label}");
                     assert_eq!(jmap.auth, FASTMAIL, "{label}");
                 }
-                ServerSettings::Gmail => {}
+                ServerSettings::Gmail(_) => {}
                 other => panic!("{label}: {other:?}"),
             }
         }
@@ -615,7 +616,10 @@ mod tests {
             "smtp.google.com",
             "aspmx2.googlemail.com",
         ] {
-            assert_eq!(hosted(host, &identity), Some(ServerSettings::Gmail));
+            assert_eq!(
+                hosted(host, &identity),
+                Some(ServerSettings::Gmail(GmailSettings::default()))
+            );
         }
         assert!(hosted("mx.notgoogle.com", &identity).is_none());
         assert!(hosted("mx.example.org", &identity).is_none());

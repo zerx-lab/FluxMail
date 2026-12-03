@@ -146,7 +146,7 @@ mod tests {
     #[test]
     fn a_scheduled_reply_round_trips_in_seconds() {
         let fake = FakeGmail::start();
-        let mut session = Session(fake.http());
+        let mut session = Session::new(fake.http());
         session.set_vacation(&away()).unwrap();
         assert_eq!(session.vacation().unwrap(), away());
         let raw = fake.state().vacation.clone();
@@ -160,7 +160,7 @@ mod tests {
     #[test]
     fn a_reply_without_a_subject_or_window_leaves_them_unset() {
         let fake = FakeGmail::start();
-        let mut session = Session(fake.http());
+        let mut session = Session::new(fake.http());
         let plain = Vacation {
             days: None,
             identity: None,
@@ -201,7 +201,7 @@ mod tests {
             "restrictToContacts": true,
             "restrictToDomain": true
         });
-        Session(fake.http()).set_vacation(&away()).unwrap();
+        Session::new(fake.http()).set_vacation(&away()).unwrap();
         let raw = fake.state().vacation.clone();
         assert_eq!(raw["restrictToContacts"], true);
         assert_eq!(raw["restrictToDomain"], true);
@@ -216,7 +216,7 @@ mod tests {
             "startTime": "1700000000000",
             "endTime": 1_700_600_000_500_i64
         });
-        let vacation = Session(fake.http()).vacation().unwrap();
+        let vacation = Session::new(fake.http()).vacation().unwrap();
         assert!(vacation.text.contains("Gone fishing"), "{}", vacation.text);
         assert_eq!(vacation.html.as_deref(), Some("<p>Gone fishing</p>"));
         assert_eq!(vacation.subject, None);
@@ -227,7 +227,7 @@ mod tests {
     #[test]
     fn a_time_beyond_gmails_range_is_refused_before_any_request() {
         let fake = FakeGmail::start();
-        let error = Session(fake.http())
+        let error = Session::new(fake.http())
             .set_vacation(&Vacation {
                 until: Some(i64::MAX),
                 ..away()
@@ -240,7 +240,7 @@ mod tests {
     #[test]
     fn what_gmail_refuses_comes_back_with_its_reason() {
         let fake = FakeGmail::start();
-        let error = Session(fake.http())
+        let error = Session::new(fake.http())
             .set_vacation(&Vacation {
                 days: None,
                 identity: None,

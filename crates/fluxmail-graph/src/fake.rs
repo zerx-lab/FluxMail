@@ -84,6 +84,26 @@ pub(crate) struct PutFault {
     pub(crate) retry_after: Option<u32>,
 }
 
+/// How a request of a batch fails, once: the first not yet served whose
+/// `method` and `needle` (a part of its `url`) match.
+#[derive(Clone)]
+pub(crate) struct BatchFault {
+    pub(crate) method: &'static str,
+    pub(crate) needle: String,
+    pub(crate) status: u16,
+    pub(crate) retry_after: Option<u32>,
+    /// The server does the request, then answers with the failure anyway.
+    pub(crate) committed: bool,
+}
+
+/// One request of a batch as the server read it.
+#[derive(Clone, Debug)]
+pub(crate) struct BatchItem {
+    pub(crate) request: String,
+    /// The `dependsOn` ids it carried.
+    pub(crate) depends_on: Vec<String>,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Event {
     Upsert,
@@ -173,6 +193,10 @@ pub(crate) struct State {
     pub(crate) throttle: Option<(u32, u32)>,
     /// Answer every request of a batch with 429 and this `Retry-After`.
     pub(crate) throttle_batched: Option<u32>,
+    /// Failures for single requests of batches, first first.
+    pub(crate) batch_faults: Vec<BatchFault>,
+    /// Every `$batch` the server got, its requests in order.
+    pub(crate) batches: Vec<Vec<BatchItem>>,
     /// Apply the next copy normally, then omit its subresponse.
     pub(crate) omit_copy_answer: bool,
     /// A move gives the message a new id, as Graph does without the
@@ -214,6 +238,8 @@ impl State {
             violations: Vec::new(),
             throttle: None,
             throttle_batched: None,
+            batch_faults: Vec::new(),
+            batches: Vec::new(),
             omit_copy_answer: false,
             renumber_on_move: false,
             hold: None,
@@ -607,7 +633,29 @@ fn batch(state: &mut State, body: &[u8]) -> Response {
             .violations
             .push(format!("a batch of {} requests", requests.len()));
     }
+    state.batches.push(
+        requests
+            .iter()
+            .map(|request| BatchItem {
+                request: format!(
+                    "{} {}",
+                    request["method"].as_str().unwrap(),
+                    request["url"].as_str().unwrap()
+                ),
+                depends_on: request["dependsOn"]
+                    .as_array()
+                    .map(|ids| {
+                        ids.iter()
+                            .map(|id| id.as_str().unwrap().to_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+            .collect(),
+    );
     let mut responses = Vec::new();
+    // What each request answered so far, by id.
+    let mut statuses: HashMap<String, u16> = HashMap::new();
     for request in &requests {
         let method = request["method"].as_str().unwrap();
         let url = request["url"].as_str().unwrap();
@@ -627,12 +675,44 @@ fn batch(state: &mut State, body: &[u8]) -> Response {
             ));
         }
         let id = request["id"].clone();
+        let key = id.as_str().unwrap().to_owned();
         if let Some(seconds) = state.throttle_batched {
+            statuses.insert(key, 429);
             responses.push(json!({
                 "id": id, "status": 429,
                 "headers": {"Retry-After": seconds.to_string()},
                 "body": {"error": {"code": "TooManyRequests", "message": "slow down"}}
             }));
+            continue;
+        }
+        let mut blocked = false;
+        for dependency in request["dependsOn"].as_array().into_iter().flatten() {
+            match statuses.get(dependency.as_str().unwrap()) {
+                Some(status) => blocked |= !(200..300).contains(status),
+                None => {
+                    state.violations.push(format!(
+                        "batched {method} {url} waits for {dependency}, which did not come before it"
+                    ));
+                    blocked = true;
+                }
+            }
+        }
+        if blocked {
+            statuses.insert(key, 424);
+            responses.push(json!({
+                "id": id, "status": 424,
+                "body": {"error": {"code": "FailedDependency", "message": "a request it depends on failed"}}
+            }));
+            continue;
+        }
+        let fault = state
+            .batch_faults
+            .iter()
+            .position(|fault| fault.method == method && url.contains(&fault.needle))
+            .map(|at| state.batch_faults.remove(at));
+        if let Some(fault) = fault.as_ref().filter(|fault| !fault.committed) {
+            statuses.insert(key, fault.status);
+            responses.push(fault_answer(&id, fault));
             continue;
         }
         let (path, query) = url.split_once('?').unwrap_or((url, ""));
@@ -645,16 +725,34 @@ fn batch(state: &mut State, body: &[u8]) -> Response {
             "application/json",
             &serde_json::to_vec(&request["body"]).unwrap(),
         );
+        if let Some(fault) = fault {
+            statuses.insert(key, fault.status);
+            responses.push(fault_answer(&id, &fault));
+            continue;
+        }
         if path.ends_with("/copy")
             && (200..300).contains(&status)
             && std::mem::take(&mut state.omit_copy_answer)
         {
             continue;
         }
+        statuses.insert(key, status);
         let body = serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
         responses.push(json!({"id": id, "status": status, "body": body}));
     }
     Response::json(200, &json!({ "responses": responses }))
+}
+
+/// The answer of a request that `fault` fails.
+fn fault_answer(id: &Value, fault: &BatchFault) -> Value {
+    let mut answer = json!({
+        "id": id, "status": fault.status,
+        "body": {"error": {"code": "Scripted", "message": "a scripted failure"}}
+    });
+    if let Some(seconds) = fault.retry_after {
+        answer["headers"] = json!({"Retry-After": seconds.to_string()});
+    }
+    answer
 }
 
 fn parse_query(query: &str) -> HashMap<String, String> {
@@ -1154,6 +1252,8 @@ fn patch_message(state: &mut State, id: &str, body: &Value) -> Response {
             match property["id"].as_str().unwrap() {
                 "Integer 0x1081" => message.verb = value.parse().ok(),
                 "SystemTime 0x3FEF" => message.deferred = Some(value.to_owned()),
+                "SystemTime 0x0E06" => message.received = stamp::parse(value).unwrap(),
+                "SystemTime 0x0039" => message.sent = stamp::parse(value).unwrap(),
                 other => panic!("the fake does not know the property {other:?}"),
             }
         }

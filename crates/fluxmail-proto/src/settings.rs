@@ -218,6 +218,54 @@ impl GraphSettings {
     pub const AUTH: Auth = Auth::OAuth2(OAuthProvider::Microsoft);
 }
 
+/// Where Gmail reports changes without a public endpoint: a Cloud Pub/Sub
+/// topic and a pull subscription on it, both in the Google Cloud project of
+/// the person who runs the app. Gmail publishes to the topic (the account
+/// grants `gmail-api-push@system.gserviceaccount.com` the Publisher role on
+/// it) and the app pulls the subscription with the account's own grant.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GmailPubSub {
+    /// The topic's full name: `projects/{project}/topics/{topic}`.
+    pub topic: String,
+    /// A pull subscription on the topic, by its full name:
+    /// `projects/{project}/subscriptions/{subscription}`.
+    pub subscription: String,
+}
+
+/// A Gmail or Google Workspace account: mail read and sent over the Gmail
+/// API.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize)]
+pub struct GmailSettings {
+    /// Push through Cloud Pub/Sub. `None` leaves the account to poll.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pubsub: Option<GmailPubSub>,
+}
+
+impl<'de> Deserialize<'de> for GmailSettings {
+    /// Reads `{"pubsub": …}`, and reads a missing or `null` `data` as "no
+    /// fields": older versions wrote Gmail as a variant without data
+    /// (`{"protocol": "gmail"}`), and stored settings still look like that.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields {
+            #[serde(default)]
+            pubsub: Option<GmailPubSub>,
+        }
+        Ok(
+            Option::<Fields>::deserialize(deserializer)?.map_or_else(Self::default, |fields| {
+                Self {
+                    pubsub: fields.pubsub,
+                }
+            }),
+        )
+    }
+}
+
+impl GmailSettings {
+    /// How a Gmail account signs in.
+    pub const AUTH: Auth = Auth::OAuth2(OAuthProvider::Google);
+}
+
 /// Where an account's mail lives and how the engine reaches it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "protocol", content = "data", rename_all = "snake_case")]
@@ -230,7 +278,7 @@ pub enum ServerSettings {
     Graph(GraphSettings),
     /// Gmail and Google Workspace: mail read and sent over the Gmail API,
     /// always signed in with [`OAuthProvider::Google`].
-    Gmail,
+    Gmail(GmailSettings),
 }
 
 impl ServerSettings {
@@ -241,7 +289,7 @@ impl ServerSettings {
             Self::Pop3(pop3) => pop3.auth,
             Self::Jmap(jmap) => jmap.auth,
             Self::Graph(_) => GraphSettings::AUTH,
-            Self::Gmail => Auth::OAuth2(OAuthProvider::Google),
+            Self::Gmail(_) => GmailSettings::AUTH,
         }
     }
 
@@ -251,7 +299,7 @@ impl ServerSettings {
             Self::Imap(imap) => Some(&imap.username),
             Self::Pop3(pop3) => Some(&pop3.username),
             Self::Jmap(jmap) => Some(&jmap.username),
-            Self::Graph(_) | Self::Gmail => None,
+            Self::Graph(_) | Self::Gmail(_) => None,
         }
     }
 
@@ -270,7 +318,7 @@ impl ServerSettings {
                     || plain(&pop3.outgoing)
                     || pop3.sieve.as_ref().is_some_and(plain)
             }
-            Self::Jmap(_) | Self::Graph(_) | Self::Gmail => false,
+            Self::Jmap(_) | Self::Graph(_) | Self::Gmail(_) => false,
         }
     }
 
@@ -280,7 +328,7 @@ impl ServerSettings {
         match self {
             Self::Imap(imap) => imap.sieve.as_ref(),
             Self::Pop3(pop3) => pop3.sieve.as_ref(),
-            Self::Jmap(_) | Self::Graph(_) | Self::Gmail => None,
+            Self::Jmap(_) | Self::Graph(_) | Self::Gmail(_) => None,
         }
     }
 
@@ -290,7 +338,7 @@ impl ServerSettings {
         match self {
             Self::Imap(imap) => Some(&imap.outgoing),
             Self::Pop3(pop3) => Some(&pop3.outgoing),
-            Self::Jmap(_) | Self::Graph(_) | Self::Gmail => None,
+            Self::Jmap(_) | Self::Graph(_) | Self::Gmail(_) => None,
         }
     }
 }
