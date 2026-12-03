@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use fluxmail_engine::{RemoteFolder, RemoteItem, ServerIdentity};
-use fluxmail_proto::{Correspondent, EmailAddress, MailboxRole, MessageFlags};
+use fluxmail_proto::{Correspondent, EmailAddress, MailboxRights, MailboxRole, MessageFlags};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -33,14 +33,16 @@ pub(crate) const LIST_PROPERTIES: [&str; 17] = [
 ];
 
 /// What `Mailbox/get` fetches.
-pub(crate) const MAILBOX_PROPERTIES: [&str; 7] = [
+pub(crate) const MAILBOX_PROPERTIES: [&str; 9] = [
     "id",
     "name",
     "parentId",
     "role",
+    "sortOrder",
     "totalEmails",
     "unreadEmails",
     "isSubscribed",
+    "myRights",
 ];
 
 const SEEN: &str = "$seen";
@@ -166,16 +168,59 @@ pub(crate) struct MailboxDoc {
     parent_id: Option<String>,
     #[serde(default)]
     pub(crate) role: Option<String>,
+    /// Where the server would list the mailbox among its siblings; lower
+    /// first (RFC 8621 §2).
+    #[serde(default)]
+    pub(crate) sort_order: u32,
     #[serde(default)]
     total_emails: u64,
     #[serde(default)]
     unread_emails: u64,
     #[serde(default)]
     is_subscribed: bool,
+    /// What the account may do in it; the server may leave it out.
+    #[serde(default, deserialize_with = "nullable")]
+    my_rights: Option<RightsDoc>,
+}
+
+/// `MailboxRights` (RFC 8621 §2).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RightsDoc {
+    #[serde(default)]
+    may_read_items: bool,
+    #[serde(default)]
+    may_add_items: bool,
+    #[serde(default)]
+    may_remove_items: bool,
+    #[serde(default)]
+    may_set_seen: bool,
+    #[serde(default)]
+    may_set_keywords: bool,
+    #[serde(default)]
+    may_rename: bool,
+    #[serde(default)]
+    may_delete: bool,
+}
+
+impl RightsDoc {
+    /// The rights FluxMail acts on: changing the folder itself needs both
+    /// renaming and deleting.
+    fn into_rights(self) -> MailboxRights {
+        MailboxRights {
+            read: self.may_read_items,
+            write: self.may_set_seen || self.may_set_keywords,
+            insert: self.may_add_items,
+            delete: self.may_remove_items,
+            admin: self.may_rename && self.may_delete,
+        }
+    }
 }
 
 impl MailboxDoc {
-    pub(crate) fn into_folder(self) -> RemoteFolder {
+    /// The folder; `shared` when the account is another user's (RFC 8620
+    /// §1.6.2, `isPersonal` false).
+    pub(crate) fn into_folder(self, shared: bool) -> RemoteFolder {
         RemoteFolder {
             role: self.role.as_deref().and_then(role),
             id: self.id,
@@ -185,13 +230,16 @@ impl MailboxDoc {
             unread: u32::try_from(self.unread_emails).unwrap_or(u32::MAX),
             subscribed: self.is_subscribed,
             color: None,
+            shared,
+            rights: self.my_rights.map(RightsDoc::into_rights),
         }
     }
 }
 
 /// The engine's role for a JMAP mailbox role (the IANA "JMAP Mailbox Name
-/// Attributes" registry). Roles without a counterpart (`important`,
-/// `flagged`, `subscribed`) leave the folder to name-based recognition.
+/// Attributes" registry). Roles without a counterpart (`subscribed`, the
+/// ones the registry adds later) leave the folder to name-based
+/// recognition.
 pub(crate) fn role(role: &str) -> Option<MailboxRole> {
     match role.to_ascii_lowercase().as_str() {
         "inbox" => Some(MailboxRole::Inbox),
@@ -201,6 +249,11 @@ pub(crate) fn role(role: &str) -> Option<MailboxRole> {
         "junk" => Some(MailboxRole::Junk),
         "trash" => Some(MailboxRole::Trash),
         "all" => Some(MailboxRole::All),
+        "important" => Some(MailboxRole::Important),
+        "flagged" => Some(MailboxRole::Flagged),
+        "snoozed" => Some(MailboxRole::Snoozed),
+        "scheduled" => Some(MailboxRole::Scheduled),
+        "memos" => Some(MailboxRole::Memos),
         _ => None,
     }
 }
@@ -298,7 +351,9 @@ pub(crate) fn keyword_object(flags: MessageFlags, others: &[String]) -> Map<Stri
         .filter(|(_, set)| *set)
         .map(|(keyword, _)| keyword.to_owned())
         .chain(others.iter().cloned())
-        .map(|keyword| (keyword, Value::Bool(true)))
+        // JMAP keywords are lower case (RFC 8621 §4.1.1): `$Junk` of IMAP
+        // is `$junk` here.
+        .map(|keyword| (keyword.to_ascii_lowercase(), Value::Bool(true)))
         .collect()
 }
 
@@ -463,7 +518,44 @@ mod tests {
         assert_eq!(role("inbox"), Some(MailboxRole::Inbox));
         assert_eq!(role("Sent"), Some(MailboxRole::Sent));
         assert_eq!(role("all"), Some(MailboxRole::All));
-        assert_eq!(role("important"), None);
+        assert_eq!(role("important"), Some(MailboxRole::Important));
+        assert_eq!(role("FLAGGED"), Some(MailboxRole::Flagged));
+        assert_eq!(role("snoozed"), Some(MailboxRole::Snoozed));
+        assert_eq!(role("scheduled"), Some(MailboxRole::Scheduled));
+        assert_eq!(role("memos"), Some(MailboxRole::Memos));
+        assert_eq!(role("subscribed"), None);
+    }
+
+    #[test]
+    fn mailbox_rights_fold_into_what_the_engine_acts_on() {
+        let doc: MailboxDoc = serde_json::from_value(json!({
+            "id": "m1", "name": "Team", "sortOrder": 7,
+            "myRights": {
+                "mayReadItems": true, "mayAddItems": false, "mayRemoveItems": true,
+                "maySetSeen": true, "maySetKeywords": false,
+                "mayCreateChild": true, "mayRename": true, "mayDelete": false,
+                "maySubmit": false
+            }
+        }))
+        .unwrap();
+        assert_eq!(doc.sort_order, 7);
+        let folder = doc.into_folder(true);
+        assert!(folder.shared);
+        assert_eq!(
+            folder.rights,
+            Some(MailboxRights {
+                read: true,
+                write: true,
+                insert: false,
+                delete: true,
+                admin: false,
+            })
+        );
+        let bare: MailboxDoc =
+            serde_json::from_value(json!({"id": "m2", "myRights": null})).unwrap();
+        let folder = bare.into_folder(false);
+        assert!(!folder.shared);
+        assert_eq!(folder.rights, None);
     }
 
     #[test]

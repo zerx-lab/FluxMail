@@ -1475,6 +1475,7 @@ mod tests {
                 session_url: "https://api.fastmail.com/jmap/session".to_owned(),
                 username: "ada@example.com".to_owned(),
                 auth: Auth::Token,
+                account_id: Some("A9".to_owned()),
             },
         )]));
         round_trip(&Response::ServerSettings(vec![ServerSettings::Pop3(

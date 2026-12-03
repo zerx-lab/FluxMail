@@ -1562,7 +1562,14 @@ impl MailSession for ImapSession {
             MailboxRole::Trash => Some("\\Trash"),
             MailboxRole::Junk => Some("\\Junk"),
             MailboxRole::Archive => Some("\\Archive"),
-            MailboxRole::Inbox | MailboxRole::All | MailboxRole::Other => None,
+            MailboxRole::Inbox
+            | MailboxRole::All
+            | MailboxRole::Important
+            | MailboxRole::Flagged
+            | MailboxRole::Snoozed
+            | MailboxRole::Scheduled
+            | MailboxRole::Memos
+            | MailboxRole::Other => None,
         };
         let mut command = Command::new("CREATE").mailbox(&remote)?;
         if let Some(attribute) = attribute

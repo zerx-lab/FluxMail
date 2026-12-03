@@ -96,7 +96,7 @@ impl JmapSession {
     fn update_emails(&mut self, updates: Vec<(String, Value)>) -> Result<Vec<String>, RemoteError> {
         let account = self.account();
         let limits = &self.session.limits;
-        let requests = plan(updates, limits.max_set, limits.max_calls);
+        let requests = plan(updates, limits.max_set, limits.chunk_calls());
         let mut done = Vec::new();
         let mut failure: Option<RemoteError> = None;
         for request in requests {
@@ -130,7 +130,7 @@ impl JmapSession {
     pub(crate) fn destroy(&mut self, ids: &[String]) -> Result<(), RemoteError> {
         let account = self.account();
         let limits = &self.session.limits;
-        let requests = plan(ids.to_vec(), limits.max_set, limits.max_calls);
+        let requests = plan(ids.to_vec(), limits.max_set, limits.chunk_calls());
         let mut failure: Option<RemoteError> = None;
         for request in requests {
             let mut batch = Batch::new();
@@ -236,7 +236,10 @@ impl JmapSession {
             &self.session.upload_url,
             &[("accountId", self.session.account_id.as_str())],
         );
-        let bytes = self.http.upload(&url, "message/rfc822", raw)?;
+        let bytes = {
+            let _place = self.gates.uploads.enter(|| self.http.interrupted())?;
+            self.http.upload(&url, "message/rfc822", raw)?
+        };
         serde_json::from_slice::<Uploaded>(&bytes)
             .map(|uploaded| uploaded.blob_id)
             .map_err(|error| protocol(format!("malformed upload response: {error}")))

@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 
 use fluxmail_engine::{RemoteError, RemoteFolder};
+use fluxmail_proto::MailboxRole;
 use serde_json::json;
 
 use crate::api::{Batch, ChangesResult, GetResult};
@@ -20,11 +21,63 @@ use crate::email::{MAILBOX_PROPERTIES, MailboxDoc};
 pub(crate) struct Mailboxes {
     /// The mailbox state the list is as of.
     state: String,
-    by_id: BTreeMap<String, RemoteFolder>,
+    by_id: BTreeMap<String, Entry>,
+}
+
+/// A mailbox and where the server would list it.
+#[derive(Debug)]
+struct Entry {
+    /// `sortOrder` (RFC 8621 §2).
+    order: u32,
+    folder: RemoteFolder,
+}
+
+impl Entry {
+    /// The id of `doc` and its entry; `shared` when the account is another
+    /// user's.
+    fn of(doc: MailboxDoc, shared: bool) -> (String, Self) {
+        (
+            doc.id.clone(),
+            Self {
+                order: doc.sort_order,
+                folder: doc.into_folder(shared),
+            },
+        )
+    }
+}
+
+impl Mailboxes {
+    /// The ids of the mailboxes a search of the whole account leaves out:
+    /// Trash and Junk.
+    fn discarded(&self) -> impl Iterator<Item = String> + '_ {
+        self.by_id
+            .values()
+            .filter(|entry| {
+                matches!(
+                    entry.folder.role,
+                    Some(MailboxRole::Trash | MailboxRole::Junk)
+                )
+            })
+            .map(|entry| entry.folder.id.clone())
+    }
 }
 
 impl JmapSession {
-    /// Every mailbox of the account.
+    /// The ids of the mailboxes a search of the whole account leaves out:
+    /// Trash and Junk.
+    pub(crate) fn discarded_folders(&mut self) -> Result<Vec<String>, RemoteError> {
+        if self.mailboxes.is_none() {
+            self.list_folders()?;
+        }
+        Ok(self
+            .mailboxes
+            .iter()
+            .flat_map(Mailboxes::discarded)
+            .collect())
+    }
+
+    /// Every mailbox of the account, in the server's order: `sortOrder`,
+    /// then name.
     pub(crate) fn list_folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError> {
         let current = match self.mailboxes.take() {
             Some(known) => match self.catch_up(known)? {
@@ -33,7 +86,18 @@ impl JmapSession {
             },
             None => self.fetch_mailboxes()?,
         };
-        let folders = current.by_id.values().cloned().collect();
+        let mut entries: Vec<&Entry> = current.by_id.values().collect();
+        entries.sort_by(|left, right| {
+            (left.order, &left.folder.name, &left.folder.id).cmp(&(
+                right.order,
+                &right.folder.name,
+                &right.folder.id,
+            ))
+        });
+        let folders = entries
+            .into_iter()
+            .map(|entry| entry.folder.clone())
+            .collect();
         self.mailboxes = Some(current);
         Ok(folders)
     }
@@ -49,12 +113,13 @@ impl JmapSession {
         );
         let reply = self.run(&batch)?;
         let got: GetResult<MailboxDoc> = reply.require(&get)?;
+        let shared = !self.session.personal;
         Ok(Mailboxes {
             state: got.state,
             by_id: got
                 .list
                 .into_iter()
-                .map(|doc| (doc.id.clone(), doc.into_folder()))
+                .map(|doc| Entry::of(doc, shared))
                 .collect(),
         })
     }
@@ -98,10 +163,12 @@ impl JmapSession {
                 Err(error) if error.is("cannotCalculateChanges") => return Ok(None),
                 Err(error) => return Err(error.into_remote("Mailbox/changes")),
             };
+            let shared = !self.session.personal;
             for call in [&created, &updated] {
                 let got: GetResult<MailboxDoc> = reply.require(call)?;
                 for doc in got.list {
-                    by_id.insert(doc.id.clone(), doc.into_folder());
+                    let (id, entry) = Entry::of(doc, shared);
+                    by_id.insert(id, entry);
                 }
             }
             for id in &changed.destroyed {

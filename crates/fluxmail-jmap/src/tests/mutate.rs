@@ -350,3 +350,33 @@ fn marking_read_skips_a_message_that_is_gone() {
         .unwrap();
     assert_eq!(keywords(&fake, &ids[0]), set(&["$seen"]));
 }
+
+#[test]
+fn junk_keywords_of_imap_spelling_are_stored_as_jmap_spells_them() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 1);
+    let mut session = connect(&fake);
+    let flags = MessageFlags::default();
+    session
+        .set_flags(&[(
+            ids[0].clone(),
+            flags,
+            vec!["$Junk".to_owned(), "Work".to_owned()],
+        )])
+        .unwrap();
+    assert_eq!(keywords(&fake, &ids[0]), set(&["$junk", "work"]));
+
+    // Marking it as not junk replaces the one with the other.
+    session
+        .set_flags(&[(
+            ids[0].clone(),
+            flags,
+            vec!["$NotJunk".to_owned(), "Work".to_owned()],
+        )])
+        .unwrap();
+    assert_eq!(keywords(&fake, &ids[0]), set(&["$notjunk", "work"]));
+    // Listed again, the server's spelling is what the engine matches
+    // without regard to case.
+    let delta = session.changes(&inbox(&fake), None, 10).unwrap();
+    assert_eq!(delta.upserted[0].keywords, ["$notjunk", "work"]);
+}

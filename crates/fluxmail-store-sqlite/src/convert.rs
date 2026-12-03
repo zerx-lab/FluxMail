@@ -51,6 +51,11 @@ pub(crate) fn role_text(role: MailboxRole) -> &'static str {
         MailboxRole::Junk => "junk",
         MailboxRole::Trash => "trash",
         MailboxRole::All => "all",
+        MailboxRole::Important => "important",
+        MailboxRole::Flagged => "flagged",
+        MailboxRole::Snoozed => "snoozed",
+        MailboxRole::Scheduled => "scheduled",
+        MailboxRole::Memos => "memos",
         MailboxRole::Other => "other",
     }
 }
@@ -64,6 +69,11 @@ fn role_from_text(text: &str) -> Result<MailboxRole, StorageError> {
         "junk" => MailboxRole::Junk,
         "trash" => MailboxRole::Trash,
         "all" => MailboxRole::All,
+        "important" => MailboxRole::Important,
+        "flagged" => MailboxRole::Flagged,
+        "snoozed" => MailboxRole::Snoozed,
+        "scheduled" => MailboxRole::Scheduled,
+        "memos" => MailboxRole::Memos,
         "other" => MailboxRole::Other,
         value => {
             return Err(StorageError::backend(Unrecognized {

@@ -87,6 +87,8 @@ impl StoreSession for Server {
             unread: 0,
             subscribed: true,
             color: None,
+            shared: false,
+            rights: None,
         }])
     }
 
@@ -311,6 +313,7 @@ fn stores() -> [ServerSettings; 2] {
             session_url: "https://mail.example.com/jmap".to_owned(),
             username: "ada@example.com".to_owned(),
             auth: fluxmail_proto::Auth::Password,
+            account_id: None,
         }),
         ServerSettings::Gmail(GmailSettings::default()),
     ]

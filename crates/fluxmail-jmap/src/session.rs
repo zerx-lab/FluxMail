@@ -11,6 +11,7 @@ use crate::api::{
     CORE, MAIL, MDN, QUOTA, SIEVE, SUBMISSION, VACATION, WEBSOCKET, protocol, unsupported,
 };
 use crate::email::parse_date;
+use crate::client::GET_CHUNK;
 use crate::http::Http;
 
 /// The RFC 8620 §2 minimums, for a server that leaves a limit out.
@@ -28,6 +29,54 @@ pub(crate) struct Limits {
     pub(crate) max_set: usize,
     /// `maxSizeUpload`, when the server says.
     pub(crate) max_upload: Option<u64>,
+    /// `maxSizeRequest`: the bytes one API request may have, when the
+    /// server says.
+    pub(crate) max_request: Option<u64>,
+    /// `maxConcurrentRequests`: API requests in flight at once.
+    pub(crate) max_concurrent_requests: Option<usize>,
+    /// `maxConcurrentUpload`: blob uploads in flight at once.
+    pub(crate) max_concurrent_uploads: Option<usize>,
+}
+
+/// Bytes an object (an id, an entry of an update) is assumed to take in a
+/// request: an id is at most 255 bytes, and an entry's patch is small.
+const OBJECT_BYTES: u64 = 512;
+/// Bytes a request takes besides its objects: `using`, method names and
+/// account ids.
+const REQUEST_OVERHEAD: u64 = 2048;
+
+impl Limits {
+    /// The objects (ids, entries of an update) a request may carry within
+    /// `maxSizeRequest`; `None` when the server does not say.
+    fn request_objects(&self) -> Option<usize> {
+        self.max_request.map(|max| {
+            usize::try_from(max.saturating_sub(REQUEST_OVERHEAD) / OBJECT_BYTES)
+                .unwrap_or(usize::MAX)
+                .max(1)
+        })
+    }
+
+    /// These limits with the objects of a call lowered so that one call
+    /// stays within `maxSizeRequest`.
+    fn fit_to_request_size(mut self) -> Self {
+        if let Some(objects) = self.request_objects() {
+            self.max_get = self.max_get.min(objects);
+            self.max_set = self.max_set.min(objects);
+        }
+        self
+    }
+
+    /// How many calls of a chunked `/get` or `/set` one request carries:
+    /// as many as `maxCallsInRequest` lets, and as `maxSizeRequest` leaves
+    /// room for. Requests that need several calls to depend on each other
+    /// are bound by `max_calls` alone.
+    pub(crate) fn chunk_calls(&self) -> usize {
+        let Some(objects) = self.request_objects() else {
+            return self.max_calls;
+        };
+        let per_call = self.max_get.min(GET_CHUNK).max(self.max_set);
+        self.max_calls.min((objects / per_call).max(1))
+    }
 }
 
 /// What the account's Sieve capability says (RFC 9661 §1.2.1).
@@ -47,8 +96,12 @@ pub(crate) struct SieveCapability {
 /// The session resource, reduced to what a mail session uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Session {
-    /// The primary account for mail.
+    /// The mail account in use: the primary one, or the one the account
+    /// settings name.
     pub(crate) account_id: String,
+    /// The account is the signed-in person's own, not one shared with them
+    /// (`isPersonal`).
+    pub(crate) personal: bool,
     /// Where method calls go.
     pub(crate) api_url: String,
     /// Template with `{accountId}`, `{blobId}`, `{name}`, `{type}`.
@@ -114,6 +167,9 @@ struct Doc {
 struct AccountDoc {
     #[serde(default)]
     account_capabilities: HashMap<String, Value>,
+    /// The account is the signed-in person's own (RFC 8620 §2).
+    #[serde(default)]
+    is_personal: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -127,15 +183,23 @@ struct CoreCapability {
     max_objects_in_get: Option<u64>,
     #[serde(default)]
     max_objects_in_set: Option<u64>,
+    #[serde(default)]
+    max_size_request: Option<u64>,
+    #[serde(default)]
+    max_concurrent_requests: Option<u64>,
+    #[serde(default)]
+    max_concurrent_upload: Option<u64>,
 }
 
 impl Session {
     /// Fetches the session resource at `url`.
-    pub(crate) fn fetch(http: &Http, url: &str) -> Result<Self, RemoteError> {
-        Self::parse(&http.get_json(url)?)
+    pub(crate) fn fetch(http: &Http, url: &str, wanted: Option<&str>) -> Result<Self, RemoteError> {
+        Self::parse(&http.get_json(url)?, wanted)
     }
 
-    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, RemoteError> {
+    /// The session in `bytes`, for the mail account `wanted` when named,
+    /// else for the primary one.
+    pub(crate) fn parse(bytes: &[u8], wanted: Option<&str>) -> Result<Self, RemoteError> {
         let doc: Doc = serde_json::from_slice(bytes)
             .map_err(|error| protocol(format!("malformed JMAP session: {error}")))?;
         let core: CoreCapability = doc
@@ -146,20 +210,7 @@ impl Session {
                 CoreCapability::deserialize(value)
                     .map_err(|error| protocol(format!("malformed JMAP core capability: {error}")))
             })?;
-        let account_id = match doc.primary_accounts.get(MAIL) {
-            Some(id) => id.clone(),
-            None => {
-                let mut with_mail = doc
-                    .accounts
-                    .iter()
-                    .filter(|(_, account)| account.account_capabilities.contains_key(MAIL))
-                    .map(|(id, _)| id.clone());
-                match (with_mail.next(), with_mail.next()) {
-                    (Some(only), None) => only,
-                    _ => return Err(unsupported("the server offers no JMAP mail account")),
-                }
-            }
-        };
+        let account_id = choose_account(&doc, wanted)?;
         let account = doc
             .accounts
             .get(&account_id)
@@ -169,6 +220,7 @@ impl Session {
         }
         let submission = account.account_capabilities.get(SUBMISSION);
         Ok(Self {
+            personal: account.is_personal != Some(false),
             submission: submission.is_some(),
             max_delayed_send: submission
                 .and_then(|capability| capability.get("maxDelayedSend"))
@@ -242,7 +294,11 @@ impl Session {
                 max_get: limit(core.max_objects_in_get, DEFAULT_MAX_OBJECTS),
                 max_set: limit(core.max_objects_in_set, DEFAULT_MAX_OBJECTS),
                 max_upload: core.max_size_upload,
-            },
+                max_request: core.max_size_request,
+                max_concurrent_requests: core.max_concurrent_requests.map(|n| limit(Some(n), 1)),
+                max_concurrent_uploads: core.max_concurrent_upload.map(|n| limit(Some(n), 1)),
+            }
+            .fit_to_request_size(),
         })
     }
 }
@@ -263,6 +319,60 @@ fn limit(value: Option<u64>, default: usize) -> usize {
     value.map_or(default, |value| {
         usize::try_from(value).unwrap_or(usize::MAX).max(1)
     })
+}
+
+/// The ids of the accounts with mail, in order.
+fn mail_accounts(doc: &Doc) -> Vec<&str> {
+    let mut ids: Vec<&str> = doc
+        .accounts
+        .iter()
+        .filter(|(_, account)| account.account_capabilities.contains_key(MAIL))
+        .map(|(id, _)| id.as_str())
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// The mail account to open: `wanted` when named, else the primary one,
+/// else the only one, else the only personal one.
+fn choose_account(doc: &Doc, wanted: Option<&str>) -> Result<String, RemoteError> {
+    if let Some(wanted) = wanted {
+        let accounts = mail_accounts(doc);
+        return if accounts.contains(&wanted) {
+            Ok(wanted.to_owned())
+        } else {
+            Err(unsupported(format!(
+                "the server has no JMAP mail account {wanted} (mail accounts: {})",
+                accounts.join(", ")
+            )))
+        };
+    }
+    if let Some(id) = doc.primary_accounts.get(MAIL) {
+        return Ok(id.clone());
+    }
+    let accounts = mail_accounts(doc);
+    match accounts.as_slice() {
+        [] => Err(unsupported("the server offers no JMAP mail account")),
+        [only] => Ok((*only).to_owned()),
+        several => {
+            let own: Vec<&str> = several
+                .iter()
+                .copied()
+                .filter(|id| {
+                    doc.accounts
+                        .get(*id)
+                        .is_none_or(|account| account.is_personal != Some(false))
+                })
+                .collect();
+            match own.as_slice() {
+                [personal] => Ok((*personal).to_owned()),
+                _ => Err(unsupported(format!(
+                    "the server offers several JMAP mail accounts and no primary one: {}",
+                    several.join(", ")
+                ))),
+            }
+        }
+    }
 }
 
 /// The session URL for what the person typed: a full URL stays as it is; a
@@ -353,7 +463,7 @@ mod tests {
 
     #[test]
     fn limits_and_capabilities_are_read() {
-        let session = Session::parse(&doc(json!({}))).unwrap();
+        let session = Session::parse(&doc(json!({})), None).unwrap();
         assert_eq!(session.account_id, "A1");
         assert_eq!(
             session.limits,
@@ -361,12 +471,100 @@ mod tests {
                 max_calls: 4,
                 max_get: 10,
                 max_set: 20,
-                max_upload: Some(1000)
+                max_upload: Some(1000),
+                max_request: None,
+                max_concurrent_requests: None,
+                max_concurrent_uploads: None,
             }
         );
+        assert!(session.personal);
         assert!(!session.submission);
         assert!(!session.quota);
         assert_eq!(session.event_source_url, None);
+    }
+
+    #[test]
+    fn a_named_account_is_opened_even_when_it_is_shared() {
+        let mail = json!({"urn:ietf:params:jmap:mail": {}});
+        let bytes = doc(json!({"accounts": {
+            "A1": {"isPersonal": true, "accountCapabilities": mail},
+            "S1": {"isPersonal": false, "accountCapabilities": mail},
+            "N1": {"isPersonal": false, "accountCapabilities": {}}
+        }}));
+        let primary = Session::parse(&bytes, None).unwrap();
+        assert_eq!(primary.account_id, "A1");
+        assert!(primary.personal);
+        let shared = Session::parse(&bytes, Some("S1")).unwrap();
+        assert_eq!(shared.account_id, "S1");
+        assert!(!shared.personal);
+        for missing in ["N1", "nobody"] {
+            let message = Session::parse(&bytes, Some(missing)).unwrap_err().message;
+            assert!(message.contains(missing), "{message}");
+            assert!(message.contains("A1, S1"), "{message}");
+        }
+    }
+
+    #[test]
+    fn several_mail_accounts_without_a_primary_pick_the_personal_one_or_list_them() {
+        let mail = json!({"urn:ietf:params:jmap:mail": {}});
+        let account = |own: bool| json!({"isPersonal": own, "accountCapabilities": mail});
+        let chosen = doc(json!({
+            "primaryAccounts": {},
+            "accounts": {"S1": account(false), "A1": account(true)}
+        }));
+        assert_eq!(Session::parse(&chosen, None).unwrap().account_id, "A1");
+        for accounts in [
+            json!({"A1": account(true), "A2": account(true)}),
+            json!({"S1": account(false), "S2": account(false)}),
+        ] {
+            let bytes = doc(json!({"primaryAccounts": {}, "accounts": accounts}));
+            let error = Session::parse(&bytes, None).unwrap_err();
+            assert_eq!(error.kind, fluxmail_engine::RemoteErrorKind::Unsupported);
+            let ids: Vec<&str> = accounts
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert!(error.message.contains(&ids.join(", ")), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn the_request_size_bounds_what_a_request_carries() {
+        let capabilities = |size: u64| {
+            json!({"capabilities": {
+                "urn:ietf:params:jmap:core": {
+                    "maxSizeRequest": size,
+                    "maxConcurrentRequests": 3,
+                    "maxConcurrentUpload": 2,
+                    "maxCallsInRequest": 4,
+                    "maxObjectsInGet": 10,
+                    "maxObjectsInSet": 20
+                },
+                "urn:ietf:params:jmap:mail": {}
+            }})
+        };
+        // Room for 10 objects over the envelope of a request.
+        let small = Session::parse(&doc(capabilities(2048 + 10 * 512)), None).unwrap();
+        assert_eq!(small.limits.max_get, 10);
+        assert_eq!(small.limits.max_set, 10);
+        // The server's own limit stays: some reads need several calls.
+        assert_eq!(small.limits.max_calls, 4);
+        assert_eq!(small.limits.chunk_calls(), 1);
+        assert_eq!(small.limits.max_request, Some(2048 + 10 * 512));
+        assert_eq!(small.limits.max_concurrent_requests, Some(3));
+        assert_eq!(small.limits.max_concurrent_uploads, Some(2));
+        // A generous limit changes nothing.
+        let large = Session::parse(&doc(capabilities(10_000_000)), None).unwrap();
+        assert_eq!(
+            (
+                large.limits.max_calls,
+                large.limits.max_get,
+                large.limits.max_set
+            ),
+            (4, 10, 20)
+        );
     }
 
     #[test]
@@ -375,7 +573,7 @@ mod tests {
             "urn:ietf:params:jmap:core": {},
             "urn:ietf:params:jmap:mail": {}
         }}));
-        let session = Session::parse(&bytes).unwrap();
+        let session = Session::parse(&bytes, None).unwrap();
         assert_eq!(session.limits.max_calls, 16);
         assert_eq!(session.limits.max_get, 500);
         assert_eq!(session.limits.max_upload, None);
@@ -384,7 +582,7 @@ mod tests {
     #[test]
     fn a_lone_mail_account_stands_in_for_a_missing_primary() {
         let bytes = doc(json!({"primaryAccounts": {}}));
-        assert_eq!(Session::parse(&bytes).unwrap().account_id, "A1");
+        assert_eq!(Session::parse(&bytes, None).unwrap().account_id, "A1");
     }
 
     #[test]
@@ -394,7 +592,7 @@ mod tests {
             "accounts": {"A1": {"accountCapabilities": {}}}
         }));
         assert!(
-            Session::parse(&bytes)
+            Session::parse(&bytes, None)
                 .unwrap_err()
                 .message
                 .contains("no JMAP mail account")
@@ -403,9 +601,14 @@ mod tests {
 
     #[test]
     fn a_session_that_is_not_jmap_is_refused() {
-        assert!(Session::parse(b"<html>").is_err());
+        assert!(Session::parse(b"<html>", None).is_err());
         let bytes = doc(json!({"capabilities": {}}));
-        assert!(Session::parse(&bytes).unwrap_err().message.contains("core"));
+        assert!(
+            Session::parse(&bytes, None)
+                .unwrap_err()
+                .message
+                .contains("core")
+        );
     }
 
     #[test]
@@ -413,11 +616,11 @@ mod tests {
         let account = doc(json!({"accounts": {"A1": {"accountCapabilities": {
             "urn:ietf:params:jmap:mail": {}, "urn:ietf:params:jmap:quota": {}
         }}}}));
-        assert!(Session::parse(&account).unwrap().quota);
+        assert!(Session::parse(&account, None).unwrap().quota);
         let server = doc(json!({"capabilities": {
             "urn:ietf:params:jmap:core": {}, "urn:ietf:params:jmap:quota": {}
         }}));
-        assert!(Session::parse(&server).unwrap().quota);
+        assert!(Session::parse(&server, None).unwrap().quota);
     }
 
     #[test]
@@ -474,7 +677,7 @@ mod tests {
             });
             let session = Session::parse(&doc(json!({
                 "accounts": {"A1": {"accountCapabilities": capability}},
-            })))
+            })), None)
             .unwrap();
             assert!(
                 session

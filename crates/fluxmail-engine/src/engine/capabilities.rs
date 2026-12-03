@@ -266,6 +266,7 @@ mod tests {
             session_url: "https://mail.example.com/jmap".to_owned(),
             username: "ada@example.com".to_owned(),
             auth: fluxmail_proto::Auth::Password,
+            account_id: None,
         });
         let held = StoreFeatures {
             deferred_send: true,

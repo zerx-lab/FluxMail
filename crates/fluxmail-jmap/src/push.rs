@@ -7,12 +7,18 @@
 //! so a wait honors its timeout without a clock and ends at once when the
 //! client's [`Interrupt`](fluxmail_engine::Interrupt) cuts the stream.
 //! Events that arrive between two waits stay queued: none is lost.
+//!
+//! Both kinds of connection share a [`Resume`]: what the session heard of
+//! the server's state before the connection ended. The next connection
+//! resumes from the last push state (`Last-Event-ID` on the stream,
+//! `pushState` of `WebSocketPushEnable`), and a change counts as news only
+//! when the state of one of its types differs from the one heard before.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -26,6 +32,8 @@ use crate::http::{Http, interrupted};
 use crate::session::{Session, expand};
 use crate::web_socket;
 
+/// The kinds of object whose changes the client hears of.
+pub(crate) const TYPES: [&str; 4] = ["Email", "Mailbox", "EmailSubmission", "Identity"];
 /// How often the server is asked to send a keep-alive `ping` event, in
 /// seconds. Servers may raise it (Stalwart never goes below 30).
 const PING_SECONDS: &str = "60";
@@ -44,6 +52,88 @@ pub(crate) enum Frame {
     End(String),
 }
 
+/// A `StateChange` (RFC 8620 §7.1), reduced to what a session uses.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StateChange {
+    /// `StateChange` on a WebSocket; an event stream leaves it out.
+    #[serde(rename = "@type", default)]
+    pub(crate) kind: Option<String>,
+    /// For each account, the new state of each type that changed.
+    #[serde(default)]
+    changed: HashMap<String, HashMap<String, Value>>,
+    /// Encodes the entire server state visible to the user.
+    #[serde(default)]
+    push_state: Option<String>,
+}
+
+impl StateChange {
+    /// The change in `text`, when it is one.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        serde_json::from_str(text).ok()
+    }
+}
+
+/// What a session heard of the server's state, kept from one push
+/// connection to the next.
+#[derive(Debug, Default)]
+pub(crate) struct Resume {
+    heard: Mutex<Heard>,
+}
+
+#[derive(Debug, Default)]
+struct Heard {
+    /// Where to resume from: the last `pushState`, or event id.
+    push_state: Option<String>,
+    /// The state of each type of the account's objects as of the last change.
+    states: BTreeMap<String, String>,
+}
+
+impl Resume {
+    fn lock(&self) -> MutexGuard<'_, Heard> {
+        self.heard.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The push state a new connection resumes from.
+    pub(crate) fn push_state(&self) -> Option<String> {
+        self.lock().push_state.clone()
+    }
+
+    /// Remembers `state` as the point to resume from.
+    pub(crate) fn note_push_state(&self, state: &str) {
+        if !state.is_empty() {
+            self.lock().push_state = Some(state.to_owned());
+        }
+    }
+
+    /// Takes in `change`; whether it is news for `account`: the state of
+    /// one of its types differs from the one heard before.
+    pub(crate) fn news(&self, change: &StateChange, account: &str) -> bool {
+        let mut heard = self.lock();
+        if let Some(state) = change
+            .push_state
+            .as_deref()
+            .filter(|state| !state.is_empty())
+        {
+            heard.push_state = Some(state.to_owned());
+        }
+        let Some(types) = change.changed.get(account) else {
+            return false;
+        };
+        let mut news = false;
+        for (kind, state) in types {
+            let state = state
+                .as_str()
+                .map_or_else(|| state.to_string(), str::to_owned);
+            if heard.states.get(kind) != Some(&state) {
+                heard.states.insert(kind.clone(), state);
+                news = true;
+            }
+        }
+        news
+    }
+}
+
 /// A connected stream.
 #[derive(Debug)]
 pub(crate) struct Push {
@@ -58,10 +148,11 @@ impl Push {
     }
 
     /// Opens the push connection: the WebSocket when the server offers one,
-    /// else (or when it cannot be opened) the EventSource stream.
-    fn open(http: &Http, session: &Session) -> Result<Self, RemoteError> {
+    /// else (or when it cannot be opened) the EventSource stream. It
+    /// resumes from what `resume` heard.
+    fn open(http: &Http, session: &Session, resume: &Arc<Resume>) -> Result<Self, RemoteError> {
         if let Some(url) = &session.web_socket_push {
-            match web_socket::open(http, url, &session.account_id) {
+            match web_socket::open(http, url, &session.account_id, resume) {
                 Ok(push) => return Ok(push),
                 Err(error) if session.event_source_url.is_some() && !http.interrupted() => {
                     log::warn!("the JMAP WebSocket push failed, using EventSource: {error}");
@@ -75,19 +166,29 @@ impl Push {
         let url = expand(
             template,
             &[
-                ("types", "Email,Mailbox"),
+                ("types", &TYPES.join(",")),
                 ("closeafter", "no"),
                 ("ping", PING_SECONDS),
             ],
         );
-        let body = http.open_stream(&url, SILENCE)?;
+        let last_event_id = resume.push_state();
+        let body = http.open_stream(&url, SILENCE, last_event_id.as_deref())?;
         let (sender, events) = mpsc::channel();
         let heard = Arc::new(AtomicBool::new(false));
         let account = session.account_id.clone();
         let reader_heard = Arc::clone(&heard);
+        let reader_resume = Arc::clone(resume);
         thread::Builder::new()
             .name("fluxmail-jmap-push".to_owned())
-            .spawn(move || read_events(body.into_reader(), &account, &sender, &reader_heard))
+            .spawn(move || {
+                read_events(
+                    body.into_reader(),
+                    &account,
+                    &sender,
+                    &reader_heard,
+                    &reader_resume,
+                );
+            })
             .map_err(|error| {
                 RemoteError::new(
                     RemoteErrorKind::Unreachable,
@@ -111,7 +212,7 @@ impl JmapSession {
         }
         let push = match &mut self.push {
             Some(push) => push,
-            slot => slot.insert(Push::open(&self.http, &self.session)?),
+            slot => slot.insert(Push::open(&self.http, &self.session, &self.resume)?),
         };
         match push.events.recv_timeout(timeout) {
             Ok(Frame::State) => {
@@ -148,18 +249,21 @@ impl JmapSession {
 }
 
 /// Reads server-sent events from `reader` until it ends, sending a
-/// [`Frame::State`] for every `state` event that concerns `account` and a
-/// final [`Frame::End`]. Returns early when nobody listens any more.
+/// [`Frame::State`] for every `state` event that is news for `account` and a
+/// final [`Frame::End`]. An `id` field is the push state to resume from.
+/// Returns early when nobody listens any more.
 pub(crate) fn read_events(
     reader: impl Read,
     account: &str,
     frames: &Sender<Frame>,
     heard: &AtomicBool,
+    resume: &Resume,
 ) {
     let mut reader = BufReader::new(reader);
     let mut line = String::new();
     let mut event = String::new();
     let mut data = String::new();
+    let mut id = String::new();
     let reason = loop {
         line.clear();
         match reader.by_ref().take(MAX_LINE).read_line(&mut line) {
@@ -175,7 +279,11 @@ pub(crate) fn read_events(
         heard.store(true, Ordering::SeqCst);
         let text = line.trim_end_matches(['\r', '\n']);
         if text.is_empty() {
-            if event == "state" && concerns(&data, account) && frames.send(Frame::State).is_err() {
+            resume.note_push_state(&id);
+            if event == "state"
+                && news(&data, account, resume)
+                && frames.send(Frame::State).is_err()
+            {
                 return;
             }
             event.clear();
@@ -194,6 +302,10 @@ pub(crate) fn read_events(
                     }
                     data.push_str(value);
                 }
+                "id" if !value.contains('\0') => {
+                    id.clear();
+                    id.push_str(value);
+                }
                 _ => {}
             }
         }
@@ -201,17 +313,12 @@ pub(crate) fn read_events(
     drop(frames.send(Frame::End(reason)));
 }
 
-/// Whether the `StateChange` in `data` names `account`. Text that is not
-/// one counts as a change: looking at the account costs little.
-fn concerns(data: &str, account: &str) -> bool {
-    #[derive(Deserialize)]
-    struct StateChange {
-        #[serde(default)]
-        changed: HashMap<String, Value>,
-    }
-    match serde_json::from_str::<StateChange>(data) {
-        Ok(change) => change.changed.contains_key(account),
-        Err(_) => true,
+/// Whether the `StateChange` in `data` is news for `account`. Text that is
+/// not one counts as news: looking at the account costs little.
+fn news(data: &str, account: &str, resume: &Resume) -> bool {
+    match StateChange::parse(data) {
+        Some(change) => resume.news(&change, account),
+        None => true,
     }
 }
 
@@ -219,12 +326,16 @@ fn concerns(data: &str, account: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn frames(stream: &str) -> (Vec<Frame>, bool) {
+    fn read(stream: &str, resume: &Resume) -> (Vec<Frame>, bool) {
         let (sender, receiver) = mpsc::channel();
         let heard = AtomicBool::new(false);
-        read_events(stream.as_bytes(), "A1", &sender, &heard);
+        read_events(stream.as_bytes(), "A1", &sender, &heard, resume);
         drop(sender);
         (receiver.iter().collect(), heard.load(Ordering::SeqCst))
+    }
+
+    fn frames(stream: &str) -> (Vec<Frame>, bool) {
+        read(stream, &Resume::default())
     }
 
     #[test]
@@ -274,5 +385,51 @@ mod tests {
         let (frames, heard) = frames("");
         assert!(!heard);
         assert_eq!(frames.len(), 1);
+    }
+
+    #[test]
+    fn the_last_event_id_is_where_a_new_stream_resumes() {
+        let resume = Resume::default();
+        assert_eq!(resume.push_state(), None);
+        read(
+            "id: p1\nevent: state\ndata: {\"changed\":{\"A1\":{\"Email\":\"1\"}}}\n\n\
+             id: p2\nevent: ping\ndata: {}\n\n",
+            &resume,
+        );
+        assert_eq!(resume.push_state().as_deref(), Some("p2"));
+        // A change that names its push state moves the resume point too.
+        read(
+            "event: state\ndata: {\"changed\":{\"A1\":{\"Email\":\"2\"}},\"pushState\":\"p3\"}\n\n",
+            &resume,
+        );
+        assert_eq!(resume.push_state().as_deref(), Some("p3"));
+    }
+
+    #[test]
+    fn a_resumed_stream_reports_only_the_types_whose_state_differs() {
+        let resume = Resume::default();
+        let (first, _) = read(
+            "event: state\ndata: {\"changed\":{\"A1\":{\"Email\":\"s1\",\"Mailbox\":\"m1\"}}}\n\n",
+            &resume,
+        );
+        assert_eq!(first.first(), Some(&Frame::State));
+        // The server repeats the state on resuming: nothing is new.
+        let (repeat, _) = read(
+            "event: state\ndata: {\"changed\":{\"A1\":{\"Email\":\"s1\",\"Mailbox\":\"m1\"}}}\n\n",
+            &resume,
+        );
+        assert_eq!(repeat, [Frame::End("the server closed the stream".into())]);
+        // One type moved, another did not.
+        let (moved, _) = read(
+            "event: state\ndata: {\"changed\":{\"A1\":{\"Email\":\"s1\",\"Mailbox\":\"m2\"}}}\n\n",
+            &resume,
+        );
+        assert_eq!(moved.first(), Some(&Frame::State));
+        // A type not heard of before is news too.
+        let (added, _) = read(
+            "event: state\ndata: {\"changed\":{\"A1\":{\"Identity\":\"i1\"}}}\n\n",
+            &resume,
+        );
+        assert_eq!(added.first(), Some(&Frame::State));
     }
 }

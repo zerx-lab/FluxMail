@@ -315,6 +315,12 @@ pub struct JmapSettings {
     pub session_url: String,
     pub username: String,
     pub auth: Auth,
+    /// The JMAP account to open when the server offers several mail
+    /// accounts: a shared or delegated one (`isPersonal` false), or a
+    /// personal one that is not the primary. `None` opens the primary mail
+    /// account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
 }
 
 /// A Microsoft Graph account (Outlook.com, Microsoft 365): mail read and

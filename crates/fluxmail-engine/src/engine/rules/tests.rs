@@ -711,6 +711,7 @@ fn the_host_follows_the_accounts_server() {
             session_url: "https://mail.example.com/jmap".to_owned(),
             username: "ada@example.com".to_owned(),
             auth: Auth::Password,
+            account_id: None,
         })),
         Host::Server
     );
@@ -781,6 +782,8 @@ fn folder(id: &str, name: &str, role: Option<MailboxRole>) -> RemoteFolder {
         unread: 0,
         subscribed: true,
         color: None,
+        shared: false,
+        rights: None,
     }
 }
 
@@ -972,6 +975,7 @@ fn start_store(store: &Store) -> Harness {
                 session_url: "https://mail.example.com/jmap".to_owned(),
                 username: "ada@example.com".to_owned(),
                 auth: Auth::Password,
+                account_id: None,
             }),
         )
         .unwrap();

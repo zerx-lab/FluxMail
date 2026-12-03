@@ -35,6 +35,16 @@ pub enum MailboxRole {
     All,
     /// A folder of the person's own.
     Other,
+    /// Messages the server judged important (JMAP `important`).
+    Important,
+    /// Messages the person starred, as a folder (JMAP `flagged`).
+    Flagged,
+    /// Messages snoozed until later (JMAP `snoozed`).
+    Snoozed,
+    /// Messages held to be sent later (JMAP `scheduled`).
+    Scheduled,
+    /// Notes to oneself (JMAP `memos`).
+    Memos,
 }
 
 /// A folder on an account's server, or on this device for a POP3 account.

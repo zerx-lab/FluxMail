@@ -190,6 +190,8 @@ pub(crate) fn folders(http: &Http) -> Result<Vec<RemoteFolder>, RemoteError> {
             unread,
             subscribed: true,
             color: color.map(Into::into),
+            shared: false,
+            rights: None,
         });
     }
 
@@ -210,6 +212,8 @@ pub(crate) fn folders(http: &Http) -> Result<Vec<RemoteFolder>, RemoteError> {
         unread: unread.min(total),
         subscribed: true,
         color: None,
+        shared: false,
+        rights: None,
     });
     Ok(folders)
 }

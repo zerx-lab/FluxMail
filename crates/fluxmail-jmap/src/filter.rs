@@ -60,6 +60,20 @@ pub(crate) fn email_filter(folder: Option<&str>, criteria: &SearchCriteria) -> V
     }
 }
 
+/// `filter` also requiring a mailbox other than `hidden`: for a message to
+/// match, it must be in at least one mailbox not listed (RFC 8621 §4.4.1).
+pub(crate) fn outside(filter: Value, hidden: &[String]) -> Value {
+    if hidden.is_empty() {
+        return filter;
+    }
+    let others = json!({ "inMailboxOtherThan": hidden });
+    if filter.is_null() {
+        others
+    } else {
+        json!({ "operator": "AND", "conditions": [filter, others] })
+    }
+}
+
 /// A condition on one keyword: set, or not.
 fn keyword_condition(keyword: &str, set: bool) -> Value {
     if set {

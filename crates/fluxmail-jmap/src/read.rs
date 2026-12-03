@@ -14,7 +14,7 @@ use crate::api::{
 use crate::client::JmapSession;
 use crate::email::{EmailDoc, LIST_PROPERTIES, QuotaDoc};
 use crate::email::{format_utc, parse_date};
-use crate::filter::{email_filter, sort};
+use crate::filter::{email_filter, outside, sort};
 use crate::session::expand;
 use crate::state::DeltaState;
 
@@ -393,11 +393,26 @@ impl JmapSession {
         criteria: &SearchCriteria,
         limit: u32,
     ) -> Result<Vec<RemoteItem>, RemoteError> {
-        let filter = email_filter(folder, criteria);
+        let filter = self.search_filter(folder, criteria)?;
         let listing = self
             .list(&filter, None, usize_of(limit), false)
             .map_err(|error| error.into_remote("the server lost an anchor it was not given"))?;
         Ok(listing.items)
+    }
+
+    /// The filter of a search: `criteria` in `folder`. A search of the
+    /// whole account leaves out the Trash and Junk mailboxes, as the person
+    /// does not look for mail there unless they open them.
+    pub(crate) fn search_filter(
+        &mut self,
+        folder: Option<&str>,
+        criteria: &SearchCriteria,
+    ) -> Result<Value, RemoteError> {
+        let filter = email_filter(folder, criteria);
+        if folder.is_some() {
+            return Ok(filter);
+        }
+        Ok(outside(filter, &self.discarded_folders()?))
     }
 
     /// The ids of the unread emails of mailbox `folder` that arrived before
@@ -477,6 +492,18 @@ impl JmapSession {
         self.download(part, "attachment", "application/octet-stream")
     }
 
+    /// At most `length` bytes of the part held by blob `part`, from
+    /// `offset`; the server is asked for just that range.
+    pub(crate) fn download_part_range(
+        &mut self,
+        part: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<Vec<u8>>, RemoteError> {
+        let url = self.download_url(part, "attachment", "application/octet-stream");
+        self.http.download_range(&url, offset, length)
+    }
+
     /// The blob of email `id`; `None` when the email is gone.
     pub(crate) fn lookup_blob(&mut self, id: &str) -> Result<Option<String>, RemoteError> {
         #[derive(Deserialize)]
@@ -508,7 +535,13 @@ impl JmapSession {
         name: &str,
         content_type: &str,
     ) -> Result<Option<Vec<u8>>, RemoteError> {
-        let url = expand(
+        let url = self.download_url(blob, name, content_type);
+        self.http.download(&url)
+    }
+
+    /// The URL of blob `blob` (RFC 8620 §6.2).
+    fn download_url(&self, blob: &str, name: &str, content_type: &str) -> String {
+        expand(
             &self.session.download_url,
             &[
                 ("accountId", self.session.account_id.as_str()),
@@ -516,8 +549,7 @@ impl JmapSession {
                 ("name", name),
                 ("type", content_type),
             ],
-        );
-        self.http.download(&url)
+        )
     }
 
     /// The account's quotas that count mail.

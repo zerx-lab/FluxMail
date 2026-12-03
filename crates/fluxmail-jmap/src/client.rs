@@ -2,20 +2,22 @@
 //! runner and the helpers every operation shares.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use fluxmail_engine::{RemoteError, RemoteItem};
 
 use crate::api::{Batch, CallId, GetResult, Reply, protocol};
 use crate::email::{EmailDoc, IdentityDoc, LIST_PROPERTIES};
 use crate::folders::Mailboxes;
+use crate::gate::Gates;
 use crate::http::Http;
 use crate::identities::Identities;
-use crate::push::Push;
+use crate::push::{Push, Resume};
 use crate::session::Session;
 
 /// The most ids one `/get` is asked for, whatever the server allows: keeps
 /// answers to a few MiB.
-const GET_CHUNK: usize = 500;
+pub(crate) const GET_CHUNK: usize = 500;
 
 /// Email ids whose blob ids are remembered; the cache starts over when full.
 const BLOB_CACHE: usize = 4096;
@@ -32,7 +34,12 @@ pub(crate) struct SubmitContext {
 pub(crate) struct JmapSession {
     pub(crate) http: Http,
     session_url: String,
+    /// The mail account the settings name; the primary one when `None`.
+    wanted: Option<String>,
     pub(crate) session: Session,
+    /// The places the server leaves this account for requests and uploads,
+    /// shared with its other sessions.
+    pub(crate) gates: Arc<Gates>,
     /// The server's session state changed: fetch the resource again before
     /// the next call.
     stale: bool,
@@ -40,6 +47,8 @@ pub(crate) struct JmapSession {
     blobs: HashMap<String, String>,
     pub(crate) submit: Option<SubmitContext>,
     pub(crate) push: Option<Push>,
+    /// What push connections heard, so that the next one resumes from it.
+    pub(crate) resume: Arc<Resume>,
     /// The account's mailboxes as of the state `Mailbox/changes` continues
     /// from.
     pub(crate) mailboxes: Option<Mailboxes>,
@@ -49,15 +58,24 @@ pub(crate) struct JmapSession {
 }
 
 impl JmapSession {
-    pub(crate) fn new(http: Http, session_url: String, session: Session) -> Self {
+    pub(crate) fn new(
+        http: Http,
+        session_url: String,
+        session: Session,
+        wanted: Option<String>,
+        gates: Arc<Gates>,
+    ) -> Self {
         Self {
             http,
             session_url,
+            wanted,
             session,
+            gates,
             stale: false,
             blobs: HashMap::new(),
             submit: None,
             push: None,
+            resume: Arc::default(),
             mailboxes: None,
             identities: None,
         }
@@ -76,12 +94,15 @@ impl JmapSession {
     /// Fetches the session resource again when the server reports a new state.
     pub(crate) fn refresh_session(&mut self) -> Result<(), RemoteError> {
         if self.stale {
-            let refreshed = Session::fetch(&self.http, &self.session_url)?;
+            let refreshed = Session::fetch(&self.http, &self.session_url, self.wanted.as_deref())?;
             if refreshed.account_id != self.session.account_id {
                 self.submit = None;
                 self.mailboxes = None;
                 self.identities = None;
+                self.push = None;
+                self.resume = Arc::default();
             }
+            self.gates.adopt(&refreshed.limits);
             self.session = refreshed;
             self.stale = false;
         }
@@ -98,9 +119,19 @@ impl JmapSession {
                 batch.len()
             )));
         }
-        let bytes = self
-            .http
-            .post_json(&self.session.api_url, &batch.encode()?)?;
+        let body = batch.encode()?;
+        if let Some(max) = self.session.limits.max_request
+            && u64::try_from(body.len()).is_ok_and(|size| size > max)
+        {
+            return Err(protocol(format!(
+                "a request of {} bytes exceeds the server's limit of {max}",
+                body.len()
+            )));
+        }
+        let bytes = {
+            let _place = self.gates.requests.enter(|| self.http.interrupted())?;
+            self.http.post_json(&self.session.api_url, &body)?
+        };
         let reply = Reply::parse(&bytes)?;
         if reply
             .session_state
@@ -117,7 +148,11 @@ impl JmapSession {
     pub(crate) fn fetch_docs(&mut self, ids: &[String]) -> Result<Vec<EmailDoc>, RemoteError> {
         let account = self.account();
         let mut found: HashMap<String, EmailDoc> = HashMap::with_capacity(ids.len());
-        let groups = crate::api::plan(ids.to_vec(), self.chunk(), self.session.limits.max_calls);
+        let groups = crate::api::plan(
+            ids.to_vec(),
+            self.chunk(),
+            self.session.limits.chunk_calls(),
+        );
         for group in groups {
             let mut batch = Batch::new();
             let calls: Vec<CallId> = group

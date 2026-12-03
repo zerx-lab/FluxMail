@@ -173,6 +173,8 @@ impl GraphSession {
                     unread: folder.unread_item_count.unwrap_or(0),
                     subscribed: true,
                     color: None,
+                    shared: false,
+                    rights: None,
                 });
             }
         }

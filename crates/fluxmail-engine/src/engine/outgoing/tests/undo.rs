@@ -129,6 +129,8 @@ impl StoreSession for Jmap {
             unread: 0,
             subscribed: true,
             color: None,
+            shared: false,
+            rights: None,
         }])
     }
 
@@ -339,6 +341,7 @@ fn jmap_fixture() -> (Fixture, AccountId) {
                 session_url: "https://mail.example.com/jmap".into(),
                 username: "ada@example.com".into(),
                 auth: fluxmail_proto::Auth::Password,
+                account_id: None,
             }),
         )
         .unwrap();

@@ -153,7 +153,8 @@ impl Engine {
         if let Some(ServerSettings::Jmap(previous)) =
             storage.account(id)?.and_then(|account| account.settings)
             && !matches!(settings, ServerSettings::Jmap(next)
-                if next.session_url == previous.session_url && next.username == previous.username)
+                if next.session_url == previous.session_url && next.username == previous.username
+                    && next.account_id == previous.account_id)
             && storage.outbox(Some(id))?.iter().any(|entry| {
                 matches!(
                     entry.phase,

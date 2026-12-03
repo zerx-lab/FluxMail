@@ -63,7 +63,11 @@ fn open(
         username: &settings.username,
         credential: secret.credential(),
     };
-    Ok(shared.jmap.connect(&settings.session_url, &login)?)
+    Ok(shared.jmap.connect_account(
+        &settings.session_url,
+        &login,
+        settings.account_id.as_deref(),
+    )?)
 }
 
 fn listen(ctx: &Ctx<'_>, stop: &IdleStop) -> Result<(), Error> {

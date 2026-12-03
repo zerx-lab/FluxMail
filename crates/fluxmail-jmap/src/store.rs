@@ -25,6 +25,7 @@ impl StoreSession for JmapSession {
             vacation: self.session.vacation,
             deferred_send: self.session.future_release.is_some(),
             hold_limit: self.session.future_release,
+            part_ranges: true,
         }
     }
 
@@ -64,6 +65,18 @@ impl StoreSession for JmapSession {
     /// A JMAP part id is a blob id; the blob needs no message to name it.
     fn fetch_part(&mut self, _id: &str, part: &str) -> Result<Option<Vec<u8>>, RemoteError> {
         self.download_part(part)
+    }
+
+    /// A range of a part: the server cuts it when it honors `Range`; one
+    /// that does not sends the whole blob, which is cut here.
+    fn fetch_part_range(
+        &mut self,
+        _id: &str,
+        part: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<Vec<u8>>, RemoteError> {
+        self.download_part_range(part, offset, length)
     }
 
     fn set_flags(

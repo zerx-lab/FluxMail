@@ -12,7 +12,6 @@
 //! session runs on (proxy, custom authorities, pins), and is registered with
 //! the session's [`Http`] so that an interruption or shutdown cuts it.
 
-use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,15 +21,14 @@ use std::time::Duration;
 
 use fluxmail_engine::{RemoteError, RemoteErrorKind};
 use fluxmail_net::{Link, Timeouts, Transport};
-use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use tungstenite::client::client;
 use tungstenite::http::Uri;
 use tungstenite::{Bytes, ClientRequestBuilder, Error, HandshakeError, Message, WebSocket};
 
 use crate::api::protocol;
 use crate::http::{Http, interrupted, status_error};
-use crate::push::{Frame, Push};
+use crate::push::{Frame, Push, Resume, StateChange, TYPES};
 
 /// The sub-protocol RFC 8887 §3 names.
 const SUB_PROTOCOL: &str = "jmap";
@@ -40,12 +38,25 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PING_EVERY: Duration = Duration::from_secs(30);
 /// Pings that went unanswered before the connection counts as dead.
 const MISSED_PINGS: u32 = 3;
-/// What the client enables: changes of mail, mailboxes and identities.
-const ENABLE: &str =
-    r#"{"@type":"WebSocketPushEnable","dataTypes":["Email","Mailbox","Identity"]}"#;
+/// The `WebSocketPushEnable` message (RFC 8887 §4.3.5): the types whose
+/// changes the client hears of, and the push state to resume from.
+fn enable(push_state: Option<&str>) -> String {
+    let mut message = Map::new();
+    message.insert("@type".to_owned(), "WebSocketPushEnable".into());
+    message.insert("dataTypes".to_owned(), json!(TYPES));
+    if let Some(state) = push_state {
+        message.insert("pushState".to_owned(), state.into());
+    }
+    Value::Object(message).to_string()
+}
 
 /// Connects to the WebSocket endpoint at `url` and starts its reader.
-pub(crate) fn open(http: &Http, url: &str, account: &str) -> Result<Push, RemoteError> {
+pub(crate) fn open(
+    http: &Http,
+    url: &str,
+    account: &str,
+    resume: &Arc<Resume>,
+) -> Result<Push, RemoteError> {
     let uri: Uri = url
         .parse()
         .map_err(|_| protocol(format!("the server sent a malformed WebSocket URL ({url})")))?;
@@ -96,15 +107,16 @@ pub(crate) fn open(http: &Http, url: &str, account: &str) -> Result<Push, Remote
         }
     })?;
     socket
-        .send(Message::text(ENABLE))
+        .send(Message::text(enable(resume.push_state().as_deref())))
         .map_err(|error| unreachable_error(error.to_string()))?;
     let (sender, events) = mpsc::channel();
     let heard = Arc::new(AtomicBool::new(false));
     let reader_heard = Arc::clone(&heard);
     let account = account.to_owned();
+    let reader_resume = Arc::clone(resume);
     thread::Builder::new()
         .name("fluxmail-jmap-websocket".to_owned())
-        .spawn(move || read_messages(socket, &account, &sender, &reader_heard))
+        .spawn(move || read_messages(socket, &account, &sender, &reader_heard, &reader_resume))
         .map_err(|error| unreachable_error(format!("cannot start the push reader: {error}")))?;
     Ok(Push::new(events, heard))
 }
@@ -143,6 +155,7 @@ fn read_messages<S: Read + Write>(
     account: &str,
     frames: &Sender<Frame>,
     heard: &AtomicBool,
+    resume: &Resume,
 ) {
     let mut missed = 0;
     let reason = loop {
@@ -150,7 +163,9 @@ fn read_messages<S: Read + Write>(
             Ok(Message::Text(text)) => {
                 missed = 0;
                 heard.store(true, Ordering::SeqCst);
-                if state_change(text.as_str(), account) && frames.send(Frame::State).is_err() {
+                if state_change(text.as_str(), account, resume)
+                    && frames.send(Frame::State).is_err()
+                {
                     return;
                 }
             }
@@ -185,17 +200,12 @@ fn read_messages<S: Read + Write>(
 }
 
 /// Whether `text` is a `StateChange` (RFC 8887 §4.3.2, RFC 8620 §7.1) that
-/// names `account`. Other messages (responses, errors) are not news.
-fn state_change(text: &str, account: &str) -> bool {
-    #[derive(Deserialize)]
-    struct Message {
-        #[serde(rename = "@type")]
-        kind: String,
-        #[serde(default)]
-        changed: HashMap<String, Value>,
-    }
-    serde_json::from_str::<Message>(text)
-        .is_ok_and(|message| message.kind == "StateChange" && message.changed.contains_key(account))
+/// is news for `account`: the state of one of its types differs from the one
+/// heard before. Other messages (responses, errors) are not news.
+fn state_change(text: &str, account: &str, resume: &Resume) -> bool {
+    StateChange::parse(text).is_some_and(|change| {
+        change.kind.as_deref() == Some("StateChange") && resume.news(&change, account)
+    })
 }
 
 #[cfg(test)]
@@ -204,13 +214,43 @@ mod tests {
 
     #[test]
     fn only_a_state_change_of_the_account_is_news() {
+        let resume = Resume::default();
         let change = r#"{"@type":"StateChange","changed":{"A1":{"Email":"s2"}}}"#;
-        assert!(state_change(change, "A1"));
-        assert!(!state_change(change, "B2"));
+        assert!(!state_change(change, "B2", &resume));
+        assert!(state_change(change, "A1", &resume));
         assert!(!state_change(
             r#"{"@type":"Response","methodResponses":[]}"#,
-            "A1"
+            "A1",
+            &resume
         ));
-        assert!(!state_change("not json", "A1"));
+        assert!(!state_change("not json", "A1", &resume));
+    }
+
+    #[test]
+    fn a_state_heard_again_is_not_news_and_a_new_one_is() {
+        let resume = Resume::default();
+        let change = |state: &str, push_state: &str| {
+            format!(
+                r#"{{"@type":"StateChange","changed":{{"A1":{{"Email":"{state}"}}}},"pushState":"{push_state}"}}"#
+            )
+        };
+        assert!(state_change(&change("s1", "p1"), "A1", &resume));
+        assert!(!state_change(&change("s1", "p2"), "A1", &resume));
+        assert_eq!(resume.push_state().as_deref(), Some("p2"));
+        assert!(state_change(&change("s2", "p3"), "A1", &resume));
+    }
+
+    #[test]
+    fn the_enable_message_names_the_types_and_the_push_state_to_resume_from() {
+        let fresh: Value = serde_json::from_str(&enable(None)).unwrap();
+        assert_eq!(
+            fresh,
+            json!({
+                "@type": "WebSocketPushEnable",
+                "dataTypes": ["Email", "Mailbox", "EmailSubmission", "Identity"]
+            })
+        );
+        let resumed: Value = serde_json::from_str(&enable(Some("p7"))).unwrap();
+        assert_eq!(resumed.get("pushState"), Some(&json!("p7")));
     }
 }

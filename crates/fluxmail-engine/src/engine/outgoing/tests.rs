@@ -645,6 +645,7 @@ fn object_stores_submit_once_and_keep_their_own_sent_copy() {
             session_url: "https://mail.example.com/jmap".into(),
             username: "ada@example.com".into(),
             auth: fluxmail_proto::Auth::Password,
+            account_id: None,
         }),
         ServerSettings::Graph(GraphSettings::default()),
         ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
@@ -1060,6 +1061,7 @@ fn a_message_over_the_upload_limit_is_refused_before_a_store_submission_or_appen
                 session_url: "https://mail.example.com/jmap".into(),
                 username: "ada@example.com".into(),
                 auth: fluxmail_proto::Auth::Password,
+                account_id: None,
             }),
         )
         .unwrap();
@@ -1494,6 +1496,7 @@ fn a_draft_asking_for_what_its_way_of_sending_cannot_carry_is_refused_before_que
         session_url: "https://mail.example.com/jmap".into(),
         username: "ada@example.com".into(),
         auth: fluxmail_proto::Auth::Password,
+        account_id: None,
     });
     let asking = |dsn: bool, require_tls: bool| {
         let mut asking = draft(smtp_account.id);
@@ -1567,6 +1570,7 @@ fn jmap_settings() -> ServerSettings {
         session_url: "https://mail.example.com/jmap".into(),
         username: "ada@example.com".into(),
         auth: fluxmail_proto::Auth::Password,
+        account_id: None,
     })
 }
 

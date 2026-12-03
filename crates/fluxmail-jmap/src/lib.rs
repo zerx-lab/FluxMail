@@ -53,6 +53,7 @@ mod connector;
 mod email;
 mod filter;
 mod folders;
+mod gate;
 mod http;
 mod identities;
 mod mdn;

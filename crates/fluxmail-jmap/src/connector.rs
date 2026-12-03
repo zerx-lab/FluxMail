@@ -1,8 +1,11 @@
+use std::sync::Arc;
+
 use fluxmail_engine::{Login, RemoteError, StoreConnector, StoreSession};
 use fluxmail_net::Network;
 
 use crate::api::protocol;
 use crate::client::JmapSession;
+use crate::gate::Registry;
 use crate::http::Http;
 use crate::session::{Session, session_url};
 
@@ -15,11 +18,13 @@ use crate::session::{Session, session_url};
 /// §2.2).
 ///
 /// Connections go through the [`Network`] it is given: its proxy, trusted
-/// certificate authorities and pins.
+/// certificate authorities and pins. The sessions it opens for one account
+/// share the server's limits on concurrent requests and uploads.
 #[derive(Debug, Clone)]
 pub struct JmapConnector {
     network: Network,
     https_only: bool,
+    registry: Arc<Registry>,
 }
 
 impl JmapConnector {
@@ -29,6 +34,7 @@ impl JmapConnector {
         Self {
             network,
             https_only: true,
+            registry: Arc::default(),
         }
     }
 
@@ -39,6 +45,7 @@ impl JmapConnector {
         Self {
             network: Network::new(),
             https_only: false,
+            registry: Arc::default(),
         }
     }
 }
@@ -48,6 +55,18 @@ impl StoreConnector for JmapConnector {
         &self,
         endpoint: &str,
         login: &Login<'_>,
+    ) -> Result<Box<dyn StoreSession>, RemoteError> {
+        self.connect_account(endpoint, login, None)
+    }
+
+    /// Opens the mail account `account` of the session resource: a shared
+    /// or delegated one, or a personal one that is not the primary. The
+    /// primary mail account when `None`.
+    fn connect_account(
+        &self,
+        endpoint: &str,
+        login: &Login<'_>,
+        account: Option<&str>,
     ) -> Result<Box<dyn StoreSession>, RemoteError> {
         let url = session_url(endpoint);
         if self.https_only
@@ -60,7 +79,17 @@ impl StoreConnector for JmapConnector {
             )));
         }
         let http = Http::new(&self.network, login, self.https_only)?;
-        let session = Session::fetch(&http, &url)?;
-        Ok(Box::new(JmapSession::new(http, url, session)))
+        let session = Session::fetch(&http, &url, account)?;
+        // The server limits requests and uploads per user: the sessions of
+        // one account share the limits.
+        let key = format!("{}\n{}", session.api_url, login.username);
+        let gates = self.registry.gates(key, &session.limits);
+        Ok(Box::new(JmapSession::new(
+            http,
+            url,
+            session,
+            account.map(str::to_owned),
+            gates,
+        )))
     }
 }

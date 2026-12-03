@@ -29,10 +29,16 @@ pub(super) fn answer(
             save(ctx, *id, raw.clone(), &body)?;
             Ok(Reply::Source(raw))
         }
-        Request::Part { id, location, part }
-        | Request::PartRange {
-            id, location, part, ..
-        } => part_bytes(session, ctx, *id, location, part).map(Reply::Part),
+        Request::Part { id, location, part } => {
+            part_bytes(session, ctx, *id, location, part).map(Reply::Part)
+        }
+        Request::PartRange {
+            id,
+            location,
+            part,
+            offset,
+            length,
+        } => part_range(session, ctx, *id, location, part, (*offset, *length)),
         Request::Older { mailbox, count } => {
             older(session, ctx, *mailbox, *count)?;
             Ok(Reply::Done)
@@ -113,6 +119,38 @@ fn save(
     Ok(())
 }
 
+/// Whether `part` names a MIME section of the message (`1`, `2.1`), which
+/// the message's own bytes hold, rather than a part the server issued an
+/// identifier for.
+fn is_mime_section(part: &PartId) -> bool {
+    !part.0.is_empty()
+        && part
+            .0
+            .split('.')
+            .all(|node| node.parse::<usize>().is_ok_and(|number| number > 0))
+}
+
+/// The bytes `range` (offset, length) of a part: cut by the server when it
+/// can and the part is one it issued an identifier for, else the whole
+/// part, which the caller cuts.
+fn part_range(
+    session: &mut dyn StoreSession,
+    ctx: &Ctx<'_>,
+    id: MessageId,
+    location: &MessageLocation,
+    part: &PartId,
+    range: (u64, u64),
+) -> Result<Reply, Error> {
+    if is_mime_section(part) || !session.features().part_ranges {
+        return part_bytes(session, ctx, id, location, part).map(Reply::Part);
+    }
+    let (offset, length) = range;
+    session
+        .fetch_part_range(remote(id, location)?, &part.0, offset, length)?
+        .map(Reply::Range)
+        .ok_or_else(|| protocol(format!("message {id} has no part {}", part.0)))
+}
+
 fn part_bytes(
     session: &mut dyn StoreSession,
     ctx: &Ctx<'_>,
@@ -120,11 +158,7 @@ fn part_bytes(
     location: &MessageLocation,
     part: &PartId,
 ) -> Result<Vec<u8>, Error> {
-    let mime_section = !part.0.is_empty()
-        && part
-            .0
-            .split('.')
-            .all(|node| node.parse::<usize>().is_ok_and(|number| number > 0));
+    let mime_section = is_mime_section(part);
     if mime_section {
         // A section already returned by Body can be served from the MIME
         // cache. A bare attachment request may arrive before Body did.

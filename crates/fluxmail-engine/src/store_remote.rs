@@ -40,6 +40,22 @@ pub trait StoreConnector: Send + Sync {
             "the server does not push through Cloud Pub/Sub",
         ))
     }
+
+    /// Like [`connect`](Self::connect), for the JMAP account `account` of
+    /// the server's session resource: a shared or delegated account, or a
+    /// personal one that is not the primary. `None` is `connect`. A server
+    /// with no accounts to choose from refuses a named one.
+    fn connect_account(
+        &self,
+        endpoint: &str,
+        login: &Login<'_>,
+        account: Option<&str>,
+    ) -> Result<Box<dyn StoreSession>, RemoteError> {
+        match account {
+            None => self.connect(endpoint, login),
+            Some(_) => Err(unsupported("the server has no accounts to choose from")),
+        }
+    }
 }
 
 /// The Cloud Pub/Sub topic a server publishes its news to and the pull
@@ -77,6 +93,9 @@ pub struct StoreFeatures {
     /// How far ahead, and until when, the server holds a message with
     /// [`deferred_send`](Self::deferred_send); `None`: it states no limit.
     pub hold_limit: Option<FutureRelease>,
+    /// [`StoreSession::fetch_part_range`] cuts a range of a part on the
+    /// server, so that the rest of the part is not downloaded.
+    pub part_ranges: bool,
 }
 
 /// A folder as the server lists it.
@@ -97,6 +116,11 @@ pub struct RemoteFolder {
     pub unread: u32,
     pub subscribed: bool,
     pub color: Option<fluxmail_proto::MailboxColor>,
+    /// The folder belongs to another user and is shared with the account.
+    pub shared: bool,
+    /// What the account may do in it, when the server says; `None` leaves
+    /// the server to refuse what is not allowed.
+    pub rights: Option<fluxmail_proto::MailboxRights>,
 }
 
 /// An identity configured on the mail server.
@@ -269,6 +293,19 @@ pub trait StoreSession: Send {
     /// blob id, Graph attachment id or Gmail attachment id. `None` when the
     /// message or part is gone.
     fn fetch_part(&mut self, id: &str, part: &str) -> Result<Option<Vec<u8>>, RemoteError>;
+
+    /// The decoded bytes of a part from `offset`, at most `length` of them;
+    /// `None` when the message or part is gone. Only for a session whose
+    /// [`StoreFeatures::part_ranges`] is set.
+    fn fetch_part_range(
+        &mut self,
+        _id: &str,
+        _part: &str,
+        _offset: u64,
+        _length: u64,
+    ) -> Result<Option<Vec<u8>>, RemoteError> {
+        Err(unsupported("the server cannot cut a range of a part"))
+    }
 
     /// Sets each message's flags and keywords to those given (the system
     /// flags and the other keywords, as the server names them).

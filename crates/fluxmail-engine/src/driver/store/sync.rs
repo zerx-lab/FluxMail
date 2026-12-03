@@ -14,8 +14,8 @@ use crate::engine::junk;
 use crate::ops::{self, Op};
 use crate::shared::{Locked, Shared};
 use crate::{
-    Delta, Error, MailboxRecord, NewMessage, RemoteError, RemoteErrorKind, RemoteFolder,
-    RemoteItem, StorageError, StoredMailbox, ThreadLinks, Uid, roles,
+    Delta, Error, MailboxAccess, MailboxRecord, NewMessage, RemoteError, RemoteErrorKind,
+    RemoteFolder, RemoteItem, StorageError, StoredMailbox, ThreadLinks, Uid, roles,
 };
 
 // Distinguish a locally wrapped reset checkpoint from an opaque server state.
@@ -99,6 +99,18 @@ impl Round<'_, '_, '_> {
         let replaced = storage.replace_mailboxes(account, &records)?;
         announce_removals(&storage, replaced.removed);
         let mut changed = replaced.changed;
+        // Which folders belong to other users, and what the account may do
+        // in them, as the server's listing says.
+        let access: Vec<MailboxAccess> = folders
+            .iter()
+            .filter(|folder| folder.shared || folder.rights.is_some())
+            .map(|folder| MailboxAccess {
+                remote: folder.id.clone(),
+                shared: folder.shared,
+                rights: folder.rights,
+            })
+            .collect();
+        changed |= storage.set_mailbox_access(account, &access)?;
         for stored in replaced.stored {
             let Some(folder) = by_remote.get(stored.remote.as_str()) else {
                 continue;

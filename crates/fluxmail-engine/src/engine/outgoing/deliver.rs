@@ -1051,17 +1051,19 @@ fn store_session(
     account: &Account,
     settings: &ServerSettings,
 ) -> Result<Box<dyn StoreSession>, Error> {
-    let (connector, endpoint, username, purpose) = match settings {
+    let (connector, endpoint, username, account_id, purpose) = match settings {
         ServerSettings::Jmap(jmap) => (
             &ctx.shared.jmap,
             jmap.session_url.as_str(),
             jmap.username.as_str(),
+            jmap.account_id.as_deref(),
             TokenPurpose::Mail,
         ),
         ServerSettings::Graph(graph) => (
             &ctx.shared.graph,
             "",
             graph.mailbox.as_ref().map_or("", EmailAddress::as_str),
+            None,
             TokenPurpose::Graph,
         ),
         ServerSettings::Gmail(gmail) => {
@@ -1070,12 +1072,13 @@ fn store_session(
         _ => return Err(protocol("the account no longer uses an object store")),
     };
     let secret = credentials::resolve_for(ctx.shared, account.id, &settings.auth(), None, purpose)?;
-    let session = connector.connect(
+    let session = connector.connect_account(
         endpoint,
         &Login {
             username,
             credential: secret.credential(),
         },
+        account_id,
     )?;
     ctx.shared
         .submissions

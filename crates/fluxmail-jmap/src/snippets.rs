@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 
 use crate::api::{Batch, nullable};
 use crate::client::JmapSession;
-use crate::filter::email_filter;
 
 /// A `SearchSnippet` (RFC 8621 §5.1).
 #[derive(Debug, Deserialize)]
@@ -65,7 +64,8 @@ impl JmapSession {
     ) -> Result<SearchHits, RemoteError> {
         let items = self.search(folder, criteria, limit)?;
         let snippets = if wants_snippets(criteria) && !items.is_empty() {
-            match self.snippets(&email_filter(folder, criteria), &items) {
+            let filter = self.search_filter(folder, criteria)?;
+            match self.snippets(&filter, &items) {
                 Ok(snippets) => snippets,
                 Err(error) => {
                     log::warn!("JMAP: SearchSnippet/get failed, listing without excerpts: {error}");

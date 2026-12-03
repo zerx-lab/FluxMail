@@ -68,6 +68,7 @@ fn probe(
         session_url: response.url,
         username: identity.address().to_owned(),
         auth,
+        account_id: None,
     }))
 }
 

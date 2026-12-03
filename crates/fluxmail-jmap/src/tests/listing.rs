@@ -436,3 +436,69 @@ fn a_thread_is_every_email_of_it_in_whatever_mailbox_in_one_request() {
     // A thread the server does not know has no emails.
     assert!(session.thread("nowhere").unwrap().is_empty());
 }
+
+#[test]
+fn an_account_wide_search_leaves_out_trash_and_junk() {
+    let fake = Fake::start();
+    let (trash, junk) = fake.with(|model| {
+        let trash = model.add_mailbox("Trash", None, Some("trash"));
+        let junk = model.add_mailbox("Junk", None, Some("junk"));
+        model.add_email(&["Inbox"], Mail::new("Invoice kept"));
+        model.add_email(&["Trash"], Mail::new("Invoice deleted"));
+        model.add_email(&["Junk"], Mail::new("Invoice spam"));
+        // Kept in Archive too: not lost to a search.
+        model.add_email(&["Trash", "Archive"], Mail::new("Invoice filed"));
+        (trash, junk)
+    });
+    let mut session = connect(&fake);
+    let criteria = SearchCriteria {
+        text: Some("invoice".to_owned()),
+        ..SearchCriteria::default()
+    };
+    let found = |items: &[fluxmail_engine::RemoteItem]| {
+        let mut subjects: Vec<String> = items.iter().map(|i| i.subject.clone()).collect();
+        subjects.sort_unstable();
+        subjects
+    };
+
+    fake.clear_log();
+    let everywhere = session.search(None, &criteria, 10).unwrap();
+    assert_eq!(found(&everywhere), ["Invoice filed", "Invoice kept"]);
+    let query = fake
+        .api_requests()
+        .iter()
+        .flat_map(|r| r.calls())
+        .find(|(name, _)| name == "Email/query")
+        .unwrap()
+        .1;
+    let conditions = &query["filter"]["conditions"];
+    assert_eq!(conditions[0], json!({"text": "invoice"}));
+    let mut hidden: Vec<String> =
+        serde_json::from_value(conditions[1]["inMailboxOtherThan"].clone()).unwrap();
+    hidden.sort_unstable();
+    let mut expected = vec![trash.clone(), junk];
+    expected.sort_unstable();
+    assert_eq!(hidden, expected);
+
+    // Looking at the mailbox itself shows what is in it.
+    let inside = session.search(Some(&trash), &criteria, 10).unwrap();
+    assert_eq!(found(&inside), ["Invoice deleted", "Invoice filed"]);
+    // So do the excerpts of a search.
+    let hits = session.search_hits(None, &criteria, 10).unwrap();
+    assert_eq!(found(&hits.items), ["Invoice filed", "Invoice kept"]);
+
+    // A search of everything with nothing to leave out has no extra condition.
+    let plain = Fake::start();
+    plain.with(|model| model.add_email(&["Inbox"], Mail::new("Invoice")));
+    let mut session = connect(&plain);
+    plain.clear_log();
+    assert_eq!(session.search(None, &criteria, 10).unwrap().len(), 1);
+    let query = plain
+        .api_requests()
+        .iter()
+        .flat_map(|r| r.calls())
+        .find(|(name, _)| name == "Email/query")
+        .unwrap()
+        .1;
+    assert_eq!(query["filter"], json!({"text": "invoice"}));
+}

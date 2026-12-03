@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -236,6 +236,10 @@ pub(super) struct Mailbox {
     pub(super) parent: Option<String>,
     pub(super) role: Option<String>,
     pub(super) subscribed: bool,
+    /// `sortOrder`.
+    pub(super) sort_order: u32,
+    /// `myRights`; `None` leaves it null.
+    pub(super) rights: Option<Value>,
 }
 
 /// What a message the server sent looked like.
@@ -412,6 +416,15 @@ pub(super) struct Config {
     pub(super) max_delayed_send: u32,
     pub(super) omit_created_undo_status: bool,
     pub(super) primary_account: &'static str,
+    /// The account whose mail the server keeps: API calls name it.
+    pub(super) served_account: &'static str,
+    /// A second mail account of the session, one shared with the person
+    /// (`isPersonal` false).
+    pub(super) shared_account: Option<&'static str>,
+    /// `maxSizeRequest`.
+    pub(super) max_request: u64,
+    /// A download honors the `Range` header.
+    pub(super) range: bool,
     pub(super) quota: bool,
     pub(super) push: bool,
     pub(super) session_state: String,
@@ -444,6 +457,12 @@ pub(super) struct Config {
     pub(super) future_release: Option<(u32, i64)>,
     /// `Identity/set` refuses with this error type.
     pub(super) refuse_identity_set: Option<&'static str>,
+    /// `maxConcurrentRequests` and `maxConcurrentUpload`.
+    pub(super) max_concurrent_requests: u64,
+    pub(super) max_concurrent_uploads: u64,
+    /// How long the server takes over an API request or an upload, so that
+    /// requests in flight together are seen.
+    pub(super) latency: Duration,
 }
 
 /// One request the server saw.
@@ -454,6 +473,10 @@ pub(super) struct Logged {
     pub(super) query: String,
     pub(super) auth: Option<String>,
     pub(super) content_type: Option<String>,
+    /// The `Last-Event-ID` header of an event stream.
+    pub(super) last_event_id: Option<String>,
+    /// The `Range` header of a download.
+    pub(super) range: Option<String>,
     pub(super) length: usize,
     /// The parsed body of an API request.
     pub(super) body: Value,
@@ -531,6 +554,10 @@ impl Model {
                 refuse_identity_set: None,
                 omit_created_undo_status: false,
                 primary_account: ACCOUNT,
+                served_account: ACCOUNT,
+                shared_account: None,
+                max_request: 10_000_000,
+                range: true,
                 quota: true,
                 push: true,
                 session_state: "s1".to_owned(),
@@ -556,6 +583,9 @@ impl Model {
                     "mailboxid",
                 ],
                 max_script_size: None,
+                max_concurrent_requests: 4,
+                max_concurrent_uploads: 4,
+                latency: Duration::ZERO,
             },
             mailboxes: BTreeMap::new(),
             emails: BTreeMap::new(),
@@ -620,6 +650,8 @@ impl Model {
                 parent: parent.map(str::to_owned),
                 role: role.map(str::to_owned),
                 subscribed: true,
+                sort_order: 0,
+                rights: None,
             },
         );
         self.mailboxes_log.record(&id, Kind::Created);
@@ -774,6 +806,12 @@ impl Model {
         for (key, value) in map {
             let ok = match key.as_str() {
                 "inMailbox" => email.mailboxes.contains(value.as_str().unwrap_or_default()),
+                // In at least one mailbox that is not listed.
+                "inMailboxOtherThan" => email.mailboxes.iter().any(|mailbox| {
+                    !value
+                        .as_array()
+                        .is_some_and(|hidden| hidden.iter().any(|id| id == mailbox.as_str()))
+                }),
                 "hasKeyword" => email.keywords.contains(value.as_str().unwrap_or_default()),
                 "notKeyword" => !email.keywords.contains(value.as_str().unwrap_or_default()),
                 "subject" => contains(&email.subject, value),
@@ -863,7 +901,7 @@ impl Model {
                 &format!("{name} needs {needs} in using"),
             ));
         }
-        if args["accountId"] != ACCOUNT {
+        if args["accountId"] != self.config.served_account {
             return Err(fault("accountNotFound", "no such account"));
         }
         let one = |value: Value| Ok(vec![(name.to_owned(), value)]);
@@ -920,7 +958,8 @@ impl Model {
             list.push(json!({
                 "id": id, "name": mailbox.name, "parentId": mailbox.parent,
                 "role": mailbox.role, "totalEmails": total, "unreadEmails": unread,
-                "isSubscribed": mailbox.subscribed, "sortOrder": 0,
+                "isSubscribed": mailbox.subscribed, "sortOrder": mailbox.sort_order,
+                "myRights": mailbox.rights,
             }));
         }
         let not_found: Vec<&String> = wanted
@@ -1740,8 +1779,9 @@ impl Model {
                     "maxCallsInRequest": self.config.max_calls,
                     "maxObjectsInGet": self.config.max_get,
                     "maxObjectsInSet": self.config.max_set,
-                    "maxConcurrentUpload": 4, "maxConcurrentRequests": 4,
-                    "maxSizeRequest": 10_000_000, "collationAlgorithms": [],
+                    "maxConcurrentUpload": self.config.max_concurrent_uploads,
+                    "maxConcurrentRequests": self.config.max_concurrent_requests,
+                    "maxSizeRequest": self.config.max_request, "collationAlgorithms": [],
                 },
                 "urn:ietf:params:jmap:mail": {},
             },
@@ -1755,6 +1795,12 @@ impl Model {
             "uploadUrl": format!("{}/jmap/upload/{{accountId}}/", self.base),
             "state": self.config.session_state,
         });
+        if let Some(shared) = self.config.shared_account {
+            session["accounts"][shared] = json!({
+                "name": "Shared", "isPersonal": false, "isReadOnly": false,
+                "accountCapabilities": { "urn:ietf:params:jmap:mail": {} },
+            });
+        }
         if self.config.push {
             session["eventSourceUrl"] = json!(format!(
                 "{}/jmap/events?types={{types}}&closeafter={{closeafter}}&ping={{ping}}",
@@ -2180,10 +2226,20 @@ fn pointer(value: &Value, path: &str) -> Option<Value> {
     }
 }
 
+/// How many requests of one kind the server has under way, and the most it
+/// had at once.
+#[derive(Default)]
+struct Flight {
+    active: AtomicUsize,
+    peak: AtomicUsize,
+}
+
 struct Shared {
     model: Mutex<Model>,
     changed: Condvar,
     stop: Arc<AtomicBool>,
+    api: Flight,
+    uploads: Flight,
 }
 
 impl Shared {
@@ -2294,10 +2350,36 @@ impl Shared {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a handler thread of the fake server; waiting makes requests overlap"
+)]
+fn pause(duration: Duration) {
+    std::thread::sleep(duration);
+}
+
 struct Handle(Arc<Shared>);
 
 impl Handler for Handle {
     fn handle(&self, request: Request) -> Response {
+        let shared = &self.0;
+        let flight = match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/jmap/api") => &shared.api,
+            ("POST", path) if path.starts_with("/jmap/upload/") => &shared.uploads,
+            _ => return self.respond(request),
+        };
+        let latency = shared.lock().config.latency;
+        let now = flight.active.fetch_add(1, Ordering::SeqCst) + 1;
+        flight.peak.fetch_max(now, Ordering::SeqCst);
+        pause(latency);
+        let response = self.respond(request);
+        flight.active.fetch_sub(1, Ordering::SeqCst);
+        response
+    }
+}
+
+impl Handle {
+    fn respond(&self, request: Request) -> Response {
         let shared = &self.0;
         let mut model = shared.lock();
         let body = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
@@ -2307,6 +2389,8 @@ impl Handler for Handle {
             query: request.query.clone(),
             auth: request.header("authorization").map(str::to_owned),
             content_type: request.header("content-type").map(str::to_owned),
+            last_event_id: request.header("last-event-id").map(str::to_owned),
+            range: request.header("range").map(str::to_owned),
             length: request.body.len(),
             body,
         });
@@ -2347,12 +2431,37 @@ impl Handler for Handle {
             ("GET", path) if path.starts_with("/jmap/download/") => {
                 let blob = path.split('/').nth(4).unwrap_or_default();
                 match model.blobs.get(blob) {
-                    Some(bytes) => Response::Full {
-                        status: 200,
-                        headers: Vec::new(),
-                        content_type: "application/octet-stream",
-                        body: bytes.clone(),
-                    },
+                    Some(bytes) => {
+                        let wanted = request
+                            .header("range")
+                            .filter(|_| model.config.range)
+                            .and_then(|range| range.strip_prefix("bytes="))
+                            .and_then(|range| range.split_once('-'))
+                            .and_then(|(from, to)| {
+                                Some((from.parse::<usize>().ok()?, to.parse::<usize>().ok()?))
+                            });
+                        match wanted {
+                            Some((from, _)) if from >= bytes.len() => Response::status(416),
+                            Some((from, to)) => {
+                                let last = to.min(bytes.len() - 1);
+                                Response::Full {
+                                    status: 206,
+                                    headers: vec![(
+                                        "Content-Range".to_owned(),
+                                        format!("bytes {from}-{last}/{}", bytes.len()),
+                                    )],
+                                    content_type: "application/octet-stream",
+                                    body: bytes[from..=last].to_vec(),
+                                }
+                            }
+                            None => Response::Full {
+                                status: 200,
+                                headers: Vec::new(),
+                                content_type: "application/octet-stream",
+                                body: bytes.clone(),
+                            },
+                        }
+                    }
                     None => Response::status(404),
                 }
             }
@@ -2408,6 +2517,8 @@ impl Fake {
             model: Mutex::new(Model::new(base.clone())),
             changed: Condvar::new(),
             stop: Arc::clone(&stop),
+            api: Flight::default(),
+            uploads: Flight::default(),
         });
         serve(listener, stop, Arc::new(Handle(Arc::clone(&shared))));
         Self { shared, base }
@@ -2431,6 +2542,16 @@ impl Fake {
     /// Every request so far.
     pub(super) fn requests(&self) -> Vec<Logged> {
         self.with(|model| model.log.clone())
+    }
+
+    /// The most API requests the server had under way at once.
+    pub(super) fn peak_api_requests(&self) -> usize {
+        self.shared.api.peak.load(Ordering::SeqCst)
+    }
+
+    /// The most uploads the server had under way at once.
+    pub(super) fn peak_uploads(&self) -> usize {
+        self.shared.uploads.peak.load(Ordering::SeqCst)
     }
 
     /// The API requests so far.
@@ -2465,6 +2586,25 @@ impl Fake {
         );
         self.push(
             &format!("event: state\ndata: {change}\n\n"),
+            Some(Message::text(change)),
+        );
+    }
+
+    /// A `StateChange` for `account` with the new `state` of each of
+    /// `types`; its event carries `push_state` as `id`.
+    pub(super) fn push_change(&self, account: &str, types: &[(&str, &str)], push_state: &str) {
+        let changed: Map<String, Value> = types
+            .iter()
+            .map(|(kind, state)| ((*kind).to_owned(), json!(state)))
+            .collect();
+        let change = json!({
+            "@type": "StateChange",
+            "changed": { (account): changed },
+            "pushState": push_state,
+        })
+        .to_string();
+        self.push(
+            &format!("id: {push_state}\nevent: state\ndata: {change}\n\n"),
             Some(Message::text(change)),
         );
     }

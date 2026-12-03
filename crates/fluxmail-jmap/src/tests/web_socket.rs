@@ -55,7 +55,7 @@ fn a_wait_opens_the_socket_signed_in_and_enables_push() {
         assert_eq!(enable["@type"], "WebSocketPushEnable");
         assert_eq!(
             enable["dataTypes"],
-            serde_json::json!(["Email", "Mailbox", "Identity"])
+            serde_json::json!(["Email", "Mailbox", "EmailSubmission", "Identity"])
         );
     });
     // The EventSource was never needed.
@@ -224,4 +224,44 @@ fn a_socket_capability_without_push_is_not_used() {
     assert!(!session.features().push);
     let error = session.wait(SHORT).unwrap_err();
     assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+}
+
+#[test]
+fn a_new_socket_resumes_from_the_last_push_state_and_reports_only_real_changes() {
+    let fake = socket_only();
+    let mut session = connect(&fake);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            fake.await_sockets(1);
+            fake.push_change(ACCOUNT, &[("Email", "s1")], "p1");
+        });
+        assert_eq!(session.wait(LONG).unwrap(), IdleOutcome::Changed);
+    });
+    // The socket ends: look again, and open the next one.
+    thread::scope(|scope| {
+        scope.spawn(|| fake.close_streams());
+        assert_eq!(session.wait(LONG).unwrap(), IdleOutcome::Changed);
+    });
+    // The server repeats the state it told before: nothing is news.
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            fake.await_sockets(2);
+            fake.push_change(ACCOUNT, &[("Email", "s1")], "p2");
+        });
+        assert_eq!(
+            session.wait(Duration::from_millis(300)).unwrap(),
+            IdleOutcome::TimedOut
+        );
+    });
+    fake.push_change(ACCOUNT, &[("Email", "s2")], "p3");
+    assert_eq!(session.wait(LONG).unwrap(), IdleOutcome::Changed);
+
+    fake.with(|model| {
+        assert_eq!(model.sockets.len(), 2);
+        let enable = |index: usize| -> Value {
+            serde_json::from_str(&model.sockets[index].messages[0]).unwrap()
+        };
+        assert_eq!(enable(0).get("pushState"), None);
+        assert_eq!(enable(1)["pushState"], "p1");
+    });
 }

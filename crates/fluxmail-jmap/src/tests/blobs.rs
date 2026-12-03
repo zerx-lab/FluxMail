@@ -188,3 +188,57 @@ fn appending_to_a_folder_that_is_gone_is_a_protocol_error() {
         error.message
     );
 }
+
+fn blob_of_bytes(fake: &Fake) {
+    fake.with(|model| model.blobs.insert("bx".to_owned(), (0..=255u8).collect()));
+}
+
+#[test]
+fn a_range_of_a_part_is_asked_for_with_a_range_request() {
+    let fake = Fake::start();
+    blob_of_bytes(&fake);
+    let mut session = connect(&fake);
+    assert!(session.features().part_ranges);
+    fake.clear_log();
+
+    let got = session.fetch_part_range("e1", "bx", 10, 5).unwrap();
+    assert_eq!(got, Some(vec![10, 11, 12, 13, 14]));
+    let requests = downloads(&fake);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].range.as_deref(), Some("bytes=10-14"));
+
+    // A range that runs past the end gets what there is.
+    let tail = session.fetch_part_range("e1", "bx", 250, 20).unwrap();
+    assert_eq!(tail, Some(vec![250, 251, 252, 253, 254, 255]));
+    // One that starts at the end gets nothing, which is no error.
+    let beyond = session.fetch_part_range("e1", "bx", 256, 20).unwrap();
+    assert_eq!(beyond, Some(Vec::new()));
+    // A blob that is gone is `None`; nothing is asked for a range of no bytes.
+    assert_eq!(session.fetch_part_range("e1", "nope", 0, 5).unwrap(), None);
+    fake.clear_log();
+    assert_eq!(
+        session.fetch_part_range("e1", "bx", 0, 0).unwrap(),
+        Some(Vec::new())
+    );
+    assert!(fake.requests().is_empty());
+}
+
+#[test]
+fn a_server_that_ignores_range_has_its_whole_answer_cut() {
+    let fake = Fake::start();
+    blob_of_bytes(&fake);
+    fake.with(|model| model.config.range = false);
+    let mut session = connect(&fake);
+    fake.clear_log();
+
+    let got = session.fetch_part_range("e1", "bx", 10, 5).unwrap();
+    assert_eq!(got, Some(vec![10, 11, 12, 13, 14]));
+    let past = session.fetch_part_range("e1", "bx", 254, 10).unwrap();
+    assert_eq!(past, Some(vec![254, 255]));
+    let beyond = session.fetch_part_range("e1", "bx", 400, 10).unwrap();
+    assert_eq!(beyond, Some(Vec::new()));
+    // The header was sent all the same; the server answered `200`.
+    let requests = downloads(&fake);
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].range.as_deref(), Some("bytes=10-14"));
+}

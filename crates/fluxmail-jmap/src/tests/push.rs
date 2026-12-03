@@ -168,3 +168,53 @@ fn a_refused_stream_is_reported_like_any_refused_request() {
         RemoteErrorKind::Rejected
     );
 }
+
+#[test]
+fn the_stream_asks_for_the_types_the_socket_does() {
+    let fake = Fake::start();
+    let mut session = connect(&fake);
+    assert_eq!(session.wait(SHORT).unwrap(), IdleOutcome::TimedOut);
+    let opened = streams(&fake);
+    let query = &opened[0].query;
+    assert!(
+        query.contains("types=Email%2CMailbox%2CEmailSubmission%2CIdentity"),
+        "{query}"
+    );
+}
+
+#[test]
+fn a_new_stream_resumes_from_the_last_event_id_and_reports_only_real_changes() {
+    let fake = Fake::start();
+    let mut session = connect(&fake);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            fake.await_streams(1);
+            fake.push_change(ACCOUNT, &[("Email", "s1")], "p1");
+        });
+        assert_eq!(session.wait(LONG).unwrap(), IdleOutcome::Changed);
+    });
+    // The stream ends: look again, and open the next one.
+    thread::scope(|scope| {
+        scope.spawn(|| fake.close_streams());
+        assert_eq!(session.wait(LONG).unwrap(), IdleOutcome::Changed);
+    });
+    // The server repeats the state it told before: nothing is news.
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            fake.await_streams(2);
+            fake.push_change(ACCOUNT, &[("Email", "s1")], "p2");
+        });
+        assert_eq!(
+            session.wait(Duration::from_millis(300)).unwrap(),
+            IdleOutcome::TimedOut
+        );
+    });
+    // A type with a new state is.
+    fake.push_change(ACCOUNT, &[("Email", "s1"), ("Mailbox", "m1")], "p3");
+    assert_eq!(session.wait(LONG).unwrap(), IdleOutcome::Changed);
+
+    let opened = streams(&fake);
+    assert_eq!(opened.len(), 2);
+    assert_eq!(opened[0].last_event_id, None);
+    assert_eq!(opened[1].last_event_id.as_deref(), Some("p1"));
+}

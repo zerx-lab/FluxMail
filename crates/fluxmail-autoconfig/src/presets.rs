@@ -458,6 +458,7 @@ fn settings(preset: &Preset, identity: &Identity<'_>) -> ServerSettings {
             session_url: (*session_url).to_owned(),
             username: expand(preset.username, identity),
             auth: preset.auth.clone(),
+            account_id: None,
         }),
         Access::Gmail => ServerSettings::Gmail(GmailSettings::default()),
     }

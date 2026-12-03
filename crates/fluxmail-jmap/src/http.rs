@@ -10,7 +10,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use fluxmail_engine::{
-    Credential, Interrupt, Login, RemoteError, RemoteErrorKind, parse_retry_after,
+    Credential, Interrupt, Login, RemoteError, RemoteErrorKind, cut, parse_retry_after,
 };
 use fluxmail_net::{ClientIdentity, Link, Network};
 use serde::Deserialize;
@@ -254,23 +254,91 @@ impl Http {
             .map_err(|error| self.settle(error))
     }
 
+    /// Downloads at most `length` bytes of a blob from `offset`, with a
+    /// `Range` request (RFC 9110 §14). A server that ignores the header
+    /// answers `200` with the whole blob; it is cut here. `None` when the
+    /// blob does not exist.
+    pub(crate) fn download_range(
+        &self,
+        url: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<Vec<u8>>, RemoteError> {
+        if length == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let last = offset.saturating_add(length - 1);
+        let request = self
+            .signed(self.agent.get(url))
+            .header("Range", format!("bytes={offset}-{last}"));
+        let response = match request.call() {
+            Ok(response) => response,
+            Err(error) => return Err(self.settle(transport_error(&error))),
+        };
+        match response.status().as_u16() {
+            404 | 410 => return Ok(None),
+            // The range starts at or after the end of the blob.
+            416 => return Ok(Some(Vec::new())),
+            _ => {}
+        }
+        let partial = response.status().as_u16() == 206;
+        let start = response
+            .headers()
+            .get("content-range")
+            .and_then(|value| value.to_str().ok())
+            .and_then(content_range_start);
+        let mut response = checked(Ok(response)).map_err(|error| self.settle(error))?;
+        if !partial {
+            return read_body(response.body_mut(), MAX_BLOB)
+                .map(|whole| Some(cut(whole, offset, length)))
+                .map_err(|error| self.settle(error));
+        }
+        if start != Some(offset) {
+            return Err(protocol(
+                "the server answered a range request with another range",
+            ));
+        }
+        read_body(response.body_mut(), length.min(MAX_BLOB))
+            .map(Some)
+            .map_err(|error| self.settle(error))
+    }
+
     /// Opens a server-sent events stream. Every read waits at most
-    /// `read_timeout`; there is no limit on the stream as a whole.
+    /// `read_timeout`; there is no limit on the stream as a whole. A
+    /// `last_event_id` has the server resume from there (`Last-Event-ID`).
     pub(crate) fn open_stream(
         &self,
         url: &str,
         read_timeout: Duration,
+        last_event_id: Option<&str>,
     ) -> Result<Body, RemoteError> {
-        let request = self
+        let mut request = self
             .signed(self.agent.get(url))
             .header("Accept", "text/event-stream")
-            .header("Cache-Control", "no-cache")
+            .header("Cache-Control", "no-cache");
+        // A header value takes visible ASCII only; any other id is not one
+        // the server could have sent.
+        if let Some(id) =
+            last_event_id.filter(|id| id.bytes().all(|byte| (0x20..0x7f).contains(&byte)))
+        {
+            request = request.header("Last-Event-ID", id);
+        }
+        let request = request
             .config()
             .timeout_per_read(Some(read_timeout))
             .build();
         let response = checked(request.call()).map_err(|error| self.settle(error))?;
         Ok(response.into_body())
     }
+}
+
+/// The first byte of a `Content-Range: bytes 100-199/1000` header.
+fn content_range_start(value: &str) -> Option<u64> {
+    let (unit, range) = value.trim().split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    range.split_once('-')?.0.trim().parse().ok()
 }
 
 /// The error of a call that another thread ended.
@@ -446,6 +514,15 @@ mod tests {
             status_error(413, None, None).kind,
             RemoteErrorKind::Protocol
         );
+    }
+
+    #[test]
+    fn a_content_range_names_its_first_byte() {
+        assert_eq!(content_range_start("bytes 100-199/1000"), Some(100));
+        assert_eq!(content_range_start(" BYTES 0-0/*"), Some(0));
+        assert_eq!(content_range_start("items 1-2/3"), None);
+        assert_eq!(content_range_start("bytes */1000"), None);
+        assert_eq!(content_range_start("bytes"), None);
     }
 
     #[test]

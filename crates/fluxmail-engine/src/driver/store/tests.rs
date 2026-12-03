@@ -719,6 +719,8 @@ fn folder(id: &str, name: &str, parent: Option<&str>, total: u32) -> RemoteFolde
         unread: total,
         subscribed: true,
         color: None,
+        shared: false,
+        rights: None,
     }
 }
 
@@ -1620,6 +1622,7 @@ fn jmap_event_source_requests_a_full_sync_and_shutdown_interrupts_the_wait() {
                 session_url: "https://mail.example.com/.well-known/jmap".to_owned(),
                 username: "ada@example.com".to_owned(),
                 auth: Auth::Password,
+                account_id: None,
             }),
         )
         .unwrap();

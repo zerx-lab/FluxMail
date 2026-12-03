@@ -466,6 +466,7 @@ fn a_server_held_submission_keeps_its_account_until_resolved() {
         session_url: "https://mail.example.com/jmap/session".to_owned(),
         username: "ada".to_owned(),
         auth: fluxmail_proto::Auth::Password,
+        account_id: None,
     });
     storage.set_account_settings(id, &previous).unwrap();
     let held = storage

@@ -221,3 +221,114 @@ fn a_mailbox_created_and_removed_between_two_looks_never_shows() {
         ["Archive", "Drafts", "Inbox", "Sent"]
     );
 }
+
+#[test]
+fn rights_sort_order_and_the_newer_roles_come_with_the_listing() {
+    use fluxmail_proto::{MailboxRights, MailboxRole};
+
+    let fake = Fake::start();
+    fake.with(|model| {
+        for (name, order) in [("Archive", 5), ("Inbox", 10), ("Drafts", 20), ("Sent", 20)] {
+            let id = model.mailbox(name);
+            model.edit_mailbox(&id, |mailbox| mailbox.sort_order = order);
+        }
+        let all = json!({
+            "mayReadItems": true, "mayAddItems": true, "mayRemoveItems": true,
+            "maySetSeen": true, "maySetKeywords": true, "mayCreateChild": true,
+            "mayRename": true, "mayDelete": true, "maySubmit": true
+        });
+        let read_only = json!({
+            "mayReadItems": true, "mayAddItems": false, "mayRemoveItems": false,
+            "maySetSeen": false, "maySetKeywords": false, "mayCreateChild": false,
+            "mayRename": false, "mayDelete": false, "maySubmit": false
+        });
+        let inbox = model.mailbox("Inbox");
+        model.edit_mailbox(&inbox, |mailbox| mailbox.rights = Some(all));
+        let archive = model.mailbox("Archive");
+        model.edit_mailbox(&archive, |mailbox| mailbox.rights = Some(read_only));
+        for (name, role) in [
+            ("Important", "important"),
+            ("Starred", "flagged"),
+            ("Later", "snoozed"),
+            ("Outbox", "scheduled"),
+            ("Notes", "memos"),
+        ] {
+            model.add_mailbox(name, None, Some(role));
+        }
+    });
+    let mut session = connect(&fake);
+    fake.clear_log();
+    let folders = session.folders().unwrap();
+
+    let properties = &fake.api_requests()[0].calls()[0].1["properties"];
+    for property in ["sortOrder", "myRights"] {
+        assert!(
+            properties
+                .as_array()
+                .is_some_and(|all| all.iter().any(|p| p == property)),
+            "{property} is not asked for: {properties}"
+        );
+    }
+    let listed = |folders: &[RemoteFolder]| -> Vec<String> {
+        folders.iter().map(|f| f.name.clone()).collect()
+    };
+    // The server's order: `sortOrder`, then name.
+    assert_eq!(
+        listed(&folders),
+        [
+            "Important",
+            "Later",
+            "Notes",
+            "Outbox",
+            "Starred",
+            "Archive",
+            "Inbox",
+            "Drafts",
+            "Sent"
+        ]
+    );
+    let roles: Vec<Option<MailboxRole>> = folders.iter().map(|f| f.role).collect();
+    assert_eq!(
+        roles[..5],
+        [
+            Some(MailboxRole::Important),
+            Some(MailboxRole::Snoozed),
+            Some(MailboxRole::Memos),
+            Some(MailboxRole::Scheduled),
+            Some(MailboxRole::Flagged),
+        ]
+    );
+    assert_eq!(
+        folder(&folders, "Inbox").rights,
+        Some(MailboxRights {
+            read: true,
+            write: true,
+            insert: true,
+            delete: true,
+            admin: true,
+        })
+    );
+    assert_eq!(
+        folder(&folders, "Archive").rights,
+        Some(MailboxRights {
+            read: true,
+            write: false,
+            insert: false,
+            delete: false,
+            admin: false,
+        })
+    );
+    // A server that does not say leaves the rights open.
+    assert_eq!(folder(&folders, "Sent").rights, None);
+    assert!(folders.iter().all(|f| !f.shared));
+
+    // A new order arrives with the changes, not with a second full listing.
+    fake.with(|model| {
+        let id = model.mailbox("Archive");
+        model.edit_mailbox(&id, |mailbox| mailbox.sort_order = 99);
+    });
+    fake.clear_log();
+    let later = session.folders().unwrap();
+    assert_eq!(listed(&later).last().map(String::as_str), Some("Archive"));
+    assert_eq!(methods(&fake)[0][0], "Mailbox/changes");
+}
