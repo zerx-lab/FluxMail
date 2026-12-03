@@ -261,7 +261,9 @@ pub fn envelope(outgoing: &Outgoing<'_>) -> Envelope {
         .filter(|address| !address.is_empty() && seen.insert(address.to_lowercase()))
         .map(Cow::into_owned)
         .collect();
-    Envelope::new(bare(&outgoing.from.address).into_owned(), recipients)
+    let mut envelope = Envelope::new(bare(&outgoing.from.address).into_owned(), recipients);
+    envelope.priority = outgoing.priority;
+    envelope
 }
 
 /// The `type/subtype` for a file name, by its extension; `application/octet-stream`

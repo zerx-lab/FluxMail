@@ -3,6 +3,7 @@
 mod deliver;
 mod invitation;
 mod receipt;
+mod relay;
 
 use fluxmail_proto::{
     Account, AccountId, AttachmentContent, ComposeId, Correspondent, Draft, EmailAddress, Event,
@@ -19,7 +20,7 @@ use crate::invites;
 use crate::shared::Locked;
 use crate::{
     Error, NewOutbox, OutboxPhase, RemoteError, RemoteErrorKind, Schedule, SecretSlot, Storage,
-    parse,
+    SubmissionFeatures, parse,
 };
 
 pub(crate) use deliver::drain;
@@ -198,12 +199,16 @@ impl Engine {
         hold: Option<Hold>,
     ) -> Result<(), Error> {
         let sending = kind == OutboxKind::Send;
+        let known = self
+            .shared
+            .submissions
+            .smtp_features(draft.account, self.shared.clock.now());
         let (identity, reply) = {
             let mut storage = self.shared.lock()?;
             let account = configured(&*storage, draft.account)?;
             check_replacement(&*storage, draft.account, replaces)?;
             if sending {
-                check_delivery_options(&account, &draft)?;
+                check_delivery_options(&account, &draft, known)?;
             }
             check_draft_fields(&draft)?;
             let reply = if let Some(id) = draft.reply_of {
@@ -384,6 +389,18 @@ impl Engine {
         // The message is final here, protection included: sign last.
         if new.kind == OutboxKind::Send {
             new.raw = self.dkim_sign(account, &new.envelope.from, new.raw)?;
+            // A message the server has said it will not take is refused now,
+            // not after a round in the outbox.
+            let known = self
+                .shared
+                .submissions
+                .smtp_features(account, self.shared.clock.now());
+            if let Some(limit) = known.and_then(|features| features.max_size) {
+                let size = u64::try_from(new.raw.len()).unwrap_or(u64::MAX);
+                if size > limit {
+                    return Err(Error::TooLarge { size, limit });
+                }
+            }
         }
         let mut storage = self.shared.lock()?;
         configured(&*storage, account)?;
@@ -826,13 +843,31 @@ fn invalid(message: &str) -> Error {
 /// account's way of sending cannot carry: Gmail's API and Microsoft Graph
 /// take no delivery status notifications, and only SMTP submission takes
 /// REQUIRETLS. A JMAP server may or may not offer DSN; the submission
-/// says.
-fn check_delivery_options(account: &Account, draft: &Draft) -> Result<(), Error> {
+/// says. An SMTP server says what it offers when a session opens: when the
+/// engine has seen that (`known`), what it lacks is refused here too.
+fn check_delivery_options(
+    account: &Account,
+    draft: &Draft,
+    known: Option<SubmissionFeatures>,
+) -> Result<(), Error> {
     let Some(settings) = &account.settings else {
         return Ok(());
     };
     if settings.smtp().is_some() {
-        return Ok(());
+        let Some(features) = known else {
+            return Ok(());
+        };
+        let lacking = if draft.require_tls && !features.require_tls {
+            "REQUIRETLS"
+        } else if draft.dsn.is_some() && !features.dsn {
+            "DSN"
+        } else {
+            return Ok(());
+        };
+        return Err(Error::Remote(RemoteError::new(
+            RemoteErrorKind::Unsupported,
+            format!("the mail server does not offer {lacking}"),
+        )));
     }
     let (name, dsn_possible) = match settings {
         ServerSettings::Gmail(_) => ("Gmail", false),

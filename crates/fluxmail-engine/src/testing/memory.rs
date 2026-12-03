@@ -2474,6 +2474,24 @@ impl Storage for MemoryStorage {
         Ok(Some(entry))
     }
 
+    fn set_outbox_recipients(
+        &mut self,
+        id: OutboxId,
+        recipients: &[String],
+    ) -> Result<Option<OutboxEntry>, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(row) = data.outbox.iter_mut().find(|row| row.entry.item.id == id) else {
+            return Ok(None);
+        };
+        let changed = row.entry.envelope.recipients != recipients;
+        if changed {
+            row.entry.envelope.recipients = recipients.to_vec();
+        }
+        let entry = row.entry.clone();
+        data.writes += usize::from(changed);
+        Ok(Some(entry))
+    }
+
     fn delete_outbox(&mut self, id: OutboxId) -> Result<bool, StorageError> {
         let mut data = locked(&self.0);
         let before = data.outbox.len();

@@ -4,9 +4,10 @@
 use std::borrow::Cow;
 
 use fluxmail_engine::{DsnNotify, DsnRequest, DsnReturn, Envelope, RemoteError};
+use fluxmail_proto::Priority;
 
 use crate::body::Body;
-use crate::capabilities::Capabilities;
+use crate::capabilities::{Capabilities, PriorityPolicy};
 use crate::error::{invalid, protocol, unsupported};
 use crate::stamp;
 
@@ -47,10 +48,45 @@ impl<'a> Plan<'a> {
             targets.push(wire_address(address, server.smtp_utf8)?);
         }
         let international = !sender.is_ascii() || targets.iter().any(|address| !address.is_ascii());
-        if body.is_eight_bit() && !server.eight_bit_mime {
+        if body.has_nul() && !server.binary() {
             return Err(unsupported(
-                "the message has 8-bit content and the server does not offer 8BITMIME",
+                "the message has binary content and the server does not offer BINARYMIME with CHUNKING",
             ));
+        }
+        // BINARYMIME says the most: it is for what 8BITMIME cannot carry
+        // (a NUL, an over-long line), and for 8-bit text to a server that
+        // offers no 8BITMIME. Plain 8-bit text keeps to 8BITMIME, which every
+        // later hop that relays the message can honor.
+        let body_type = if server.binary()
+            && (body.is_binary() || (body.is_eight_bit() && !server.eight_bit_mime))
+        {
+            Some("BINARYMIME")
+        } else if body.is_eight_bit() {
+            if !server.eight_bit_mime {
+                return Err(unsupported(
+                    "the message has 8-bit content and the server does not offer 8BITMIME",
+                ));
+            }
+            Some("8BITMIME")
+        } else {
+            None
+        };
+        if server.limits.rcpt_max.is_some() || server.limits.rcpt_domain_max.is_some() {
+            let asked: Vec<String> = distinct.iter().map(|&address| address.to_owned()).collect();
+            if server.features().group_len(&asked) < asked.len() {
+                return Err(unsupported(format!(
+                    "the message has {} recipients and the server takes fewer in one transaction (LIMITS: RCPTMAX {}, RCPTDOMAINMAX {})",
+                    asked.len(),
+                    server
+                        .limits
+                        .rcpt_max
+                        .map_or_else(|| "none".to_owned(), |n| n.to_string()),
+                    server
+                        .limits
+                        .rcpt_domain_max
+                        .map_or_else(|| "none".to_owned(), |n| n.to_string()),
+                )));
+            }
         }
         if envelope.dsn.is_some() && !server.dsn {
             return Err(unsupported(
@@ -101,8 +137,9 @@ impl<'a> Plan<'a> {
         if server.size.is_some() {
             mail.push_str(&format!(" SIZE={size}"));
         }
-        if body.is_eight_bit() {
-            mail.push_str(" BODY=8BITMIME");
+        if let Some(body_type) = body_type {
+            mail.push_str(" BODY=");
+            mail.push_str(body_type);
         }
         if international {
             mail.push_str(" SMTPUTF8");
@@ -112,6 +149,15 @@ impl<'a> Plan<'a> {
         }
         if let Some(at) = envelope.hold_until {
             mail.push_str(&format!(" HOLDUNTIL={}", stamp::format(at)));
+        }
+        // A server that does not rank its queue by priority ignores it; the
+        // message's own header fields still say it.
+        if let Some(value) = envelope
+            .priority
+            .zip(server.mt_priority)
+            .and_then(|(priority, policy)| mt_priority(policy, priority))
+        {
+            mail.push_str(&format!(" MT-PRIORITY={value}"));
         }
         let dsn = envelope.dsn.as_ref();
         if let Some(dsn) = dsn {
@@ -130,6 +176,22 @@ impl<'a> Plan<'a> {
             })
             .collect();
         Ok(Self { mail, recipients })
+    }
+}
+
+/// The `MT-PRIORITY` value (RFC 6710) for `priority` under the server's
+/// priority assignment policy; `None` when the policy has no value that
+/// says it. High is MIXER's urgent (4) and STANAG 4406's Immediate (2), low
+/// MIXER's non-urgent (-4) and STANAG 4406's Routine (-2). NS/EP knows only
+/// emergency levels, which an ordinary message must not claim, so only low
+/// (its lowest, -2) is sent there.
+fn mt_priority(policy: PriorityPolicy, priority: Priority) -> Option<i8> {
+    match (policy, priority) {
+        (PriorityPolicy::Mixer, Priority::High) => Some(4),
+        (PriorityPolicy::Mixer, Priority::Low) => Some(-4),
+        (PriorityPolicy::Stanag4406, Priority::High) => Some(2),
+        (PriorityPolicy::Stanag4406 | PriorityPolicy::Nsep, Priority::Low) => Some(-2),
+        (PriorityPolicy::Nsep, Priority::High) => None,
     }
 }
 

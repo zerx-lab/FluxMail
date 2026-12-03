@@ -29,6 +29,15 @@ struct SmtpState {
     sends: Vec<(Envelope, Vec<u8>)>,
     max_size: Option<u64>,
     future_release: Option<crate::FutureRelease>,
+    max_recipients: Option<u32>,
+    max_recipient_domains: Option<u32>,
+    max_transactions: Option<u32>,
+    dsn: bool,
+    require_tls: bool,
+    /// Fails, once, the send that finds this many sends recorded.
+    refuse_at: Option<(usize, RemoteErrorKind)>,
+    connects: u32,
+    quits: u32,
 }
 
 impl Submitter for Smtp {
@@ -37,9 +46,12 @@ impl Submitter for Smtp {
         _: &fluxmail_proto::Endpoint,
         _: &Login<'_>,
     ) -> Result<Box<dyn Submission>, RemoteError> {
-        if let Some(kind) = self.0.lock().unwrap().connect_errors.pop_front() {
+        let mut state = self.0.lock().unwrap();
+        if let Some(kind) = state.connect_errors.pop_front() {
             return Err(RemoteError::new(kind, "test: submission login unavailable"));
         }
+        state.connects += 1;
+        drop(state);
         Ok(Box::new(self.clone()))
     }
 }
@@ -50,14 +62,26 @@ impl Submission for Smtp {
         SubmissionFeatures {
             max_size: state.max_size,
             future_release: state.future_release,
+            max_recipients: state.max_recipients,
+            max_recipient_domains: state.max_recipient_domains,
+            max_transactions: state.max_transactions,
+            dsn: state.dsn,
+            require_tls: state.require_tls,
             ..SubmissionFeatures::default()
         }
     }
 
     fn send(&mut self, envelope: &Envelope, raw: &[u8]) -> Result<(), RemoteError> {
         let mut state = self.0.lock().unwrap();
+        let refused = state
+            .refuse_at
+            .filter(|(at, _)| state.sends.len() >= *at)
+            .map(|(_, kind)| kind);
+        if refused.is_some() {
+            state.refuse_at = None;
+        }
         state.sends.push((envelope.clone(), raw.to_vec()));
-        match state.send_errors.pop_front() {
+        match refused.or_else(|| state.send_errors.pop_front()) {
             Some(kind) => Err(RemoteError::new(kind, "test: reply lost after DATA")),
             None => Ok(()),
         }
@@ -67,7 +91,9 @@ impl Submission for Smtp {
         None
     }
 
-    fn quit(&mut self) {}
+    fn quit(&mut self) {
+        self.0.lock().unwrap().quits += 1;
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1522,7 +1548,7 @@ fn a_draft_asking_for_what_its_way_of_sending_cannot_carry_is_refused_before_que
             settings: Some(settings.clone()),
             ..smtp_account.clone()
         };
-        match super::check_delivery_options(&account, &asking(dsn, require_tls)) {
+        match super::check_delivery_options(&account, &asking(dsn, require_tls), None) {
             Ok(()) => assert!(!refused, "{settings:?} dsn={dsn} tls={require_tls}"),
             Err(Error::Remote(error)) => {
                 assert!(refused, "{settings:?} dsn={dsn} tls={require_tls}");
@@ -1672,4 +1698,289 @@ fn a_receipt_the_server_cannot_send_goes_out_as_an_ordinary_message() {
     });
     assert_eq!(deliver_receipt(&unknown, None), 0);
     unknown.assert_done();
+}
+
+/// Queues a message for `to` straight into the outbox, as a restart finds it.
+fn queued_send(
+    storage: &mut impl Storage,
+    account: AccountId,
+    compose: u64,
+    to: &[&str],
+) -> OutboxId {
+    storage
+        .enqueue_outbox(NewOutbox {
+            compose: ComposeId(compose),
+            account,
+            kind: OutboxKind::Send,
+            phase: OutboxPhase::Ready,
+            raw: format!("Message-ID: <m{compose}@example.com>\r\nSubject: m{compose}\r\n\r\nbody")
+                .into_bytes(),
+            envelope: Envelope::new(
+                "ada@example.com",
+                to.iter().map(|address| (*address).to_owned()).collect(),
+            ),
+            subject: format!("m{compose}"),
+            to: Vec::new(),
+            replaces: None,
+            reply_of: None,
+            forward_of: None,
+            receipt_for: None,
+            queued_at: 0,
+            schedule: None,
+        })
+        .unwrap()
+        .item
+        .id
+}
+
+#[test]
+fn one_smtp_session_serves_every_entry_of_a_round_and_quits_once() {
+    let (fixture, account, smtp) = setup();
+    let mut storage = fixture.storage.clone();
+    for compose in 1..=3 {
+        queued_send(&mut storage, account, compose, &["bob@example.org"]);
+    }
+    let (engine, _) = start(&fixture, &smtp, Http::default());
+    assert!(outbox(&engine).is_empty());
+    let state = smtp.0.lock().unwrap();
+    assert_eq!(state.sends.len(), 3);
+    assert_eq!((state.connects, state.quits), (1, 1));
+    drop(state);
+    assert_eq!(fixture.server.uids_of("Sent"), [1, 2, 3]);
+}
+
+#[test]
+fn a_session_goes_on_after_a_refused_message_and_is_replaced_after_a_lost_one() {
+    use RemoteErrorKind::{
+        Deferred, Denied, InvalidInput, OverQuota, Protocol, Rejected, Unreachable, Unsupported,
+    };
+    for (kind, sessions) in [
+        (Protocol, 1),
+        (Denied, 1),
+        (OverQuota, 1),
+        (InvalidInput, 1),
+        (Unsupported, 1),
+        (Deferred, 2),
+        (Unreachable, 2),
+        (Rejected, 2),
+    ] {
+        let (fixture, account, smtp) = setup();
+        smtp.0.lock().unwrap().send_errors.push_back(kind);
+        let mut storage = fixture.storage.clone();
+        let first = queued_send(&mut storage, account, 1, &["bob@example.org"]);
+        queued_send(&mut storage, account, 2, &["bob@example.org"]);
+        let (engine, _) = start(&fixture, &smtp, Http::default());
+        let state = smtp.0.lock().unwrap();
+        assert_eq!(state.sends.len(), 2, "{kind:?}");
+        assert_eq!(
+            (state.connects, state.quits),
+            (sessions, sessions),
+            "{kind:?}"
+        );
+        drop(state);
+        let left = outbox(&engine);
+        assert_eq!(left.len(), 1, "{kind:?}");
+        assert_eq!(left.first().unwrap().id, first, "{kind:?}");
+        assert_eq!(fixture.server.uids_of("Sent"), [1], "{kind:?}");
+    }
+}
+
+#[test]
+fn a_session_with_no_transactions_left_is_replaced_by_a_new_one() {
+    let (fixture, account, smtp) = setup();
+    smtp.0.lock().unwrap().max_transactions = Some(2);
+    let mut storage = fixture.storage.clone();
+    for compose in 1..=3 {
+        queued_send(&mut storage, account, compose, &["bob@example.org"]);
+    }
+    let (engine, _) = start(&fixture, &smtp, Http::default());
+    assert!(outbox(&engine).is_empty());
+    let state = smtp.0.lock().unwrap();
+    assert_eq!(state.sends.len(), 3);
+    assert_eq!((state.connects, state.quits), (2, 2));
+}
+
+const FIVE: [&str; 5] = [
+    "a@x.example",
+    "b@x.example",
+    "c@y.example",
+    "d@y.example",
+    "e@z.example",
+];
+
+fn recipients_of(smtp: &Smtp) -> Vec<Vec<String>> {
+    let state = smtp.0.lock().unwrap();
+    state
+        .sends
+        .iter()
+        .map(|(envelope, _)| envelope.recipients.clone())
+        .collect()
+}
+
+#[test]
+fn more_recipients_than_a_transaction_takes_go_in_groups_of_one_session() {
+    let (fixture, account, smtp) = setup();
+    smtp.0.lock().unwrap().max_recipients = Some(2);
+    let mut storage = fixture.storage.clone();
+    queued_send(&mut storage, account, 1, &FIVE);
+    let (engine, _) = start(&fixture, &smtp, Http::default());
+    assert!(outbox(&engine).is_empty());
+    assert_eq!(
+        recipients_of(&smtp),
+        [
+            vec!["a@x.example", "b@x.example"],
+            vec!["c@y.example", "d@y.example"],
+            vec!["e@z.example"],
+        ]
+    );
+    let state = smtp.0.lock().unwrap();
+    // One message, one copy, one session.
+    assert!(state.sends.iter().all(|(_, raw)| *raw == state.sends[0].1));
+    assert_eq!((state.connects, state.quits), (1, 1));
+    drop(state);
+    assert_eq!(fixture.server.uids_of("Sent"), [1]);
+}
+
+#[test]
+fn recipient_domains_are_counted_per_transaction() {
+    let (fixture, account, smtp) = setup();
+    smtp.0.lock().unwrap().max_recipient_domains = Some(1);
+    let mut storage = fixture.storage.clone();
+    queued_send(&mut storage, account, 1, &FIVE);
+    let (engine, _) = start(&fixture, &smtp, Http::default());
+    assert!(outbox(&engine).is_empty());
+    assert_eq!(
+        recipients_of(&smtp),
+        [
+            vec!["a@x.example", "b@x.example"],
+            vec!["c@y.example", "d@y.example"],
+            vec!["e@z.example"],
+        ]
+    );
+}
+
+#[test]
+fn a_retry_after_a_failed_group_sends_only_the_recipients_not_yet_reached() {
+    let (fixture, account, smtp) = setup();
+    {
+        let mut state = smtp.0.lock().unwrap();
+        state.max_recipients = Some(2);
+        state.refuse_at = Some((1, RemoteErrorKind::InvalidInput));
+    }
+    let mut storage = fixture.storage.clone();
+    let id = queued_send(&mut storage, account, 1, &FIVE[..4]);
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    // The first group went through; the second was refused.
+    assert_eq!(failure_of(&engine, id).kind, FailureKind::InvalidInput);
+    assert_eq!(
+        storage
+            .outbox_entry(id)
+            .unwrap()
+            .unwrap()
+            .envelope
+            .recipients,
+        ["c@y.example", "d@y.example"]
+    );
+    assert!(fixture.server.uids_of("Sent").is_empty());
+
+    engine.execute(Command::RetryOutgoing { id }).unwrap();
+    until(
+        &events,
+        |event| matches!(event, Event::MessageSent { id: sent, .. } if *sent == id),
+    );
+    assert_eq!(
+        recipients_of(&smtp),
+        [
+            vec!["a@x.example", "b@x.example"],
+            vec!["c@y.example", "d@y.example"],
+            vec!["c@y.example", "d@y.example"],
+        ]
+    );
+    assert_eq!(fixture.server.uids_of("Sent"), [1]);
+}
+
+#[test]
+fn a_drafts_priority_goes_to_the_submission_in_the_envelope() {
+    let (fixture, account, smtp) = setup();
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let mut urgent = draft(account);
+    urgent.priority = Some(fluxmail_proto::Priority::High);
+    queue(&engine, urgent);
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    let state = smtp.0.lock().unwrap();
+    assert_eq!(
+        state.sends.first().unwrap().0.priority,
+        Some(fluxmail_proto::Priority::High)
+    );
+}
+
+#[test]
+fn what_the_server_said_it_lacks_refuses_a_draft_before_it_is_queued() {
+    let (fixture, account, smtp) = setup();
+    {
+        let mut state = smtp.0.lock().unwrap();
+        state.max_size = Some(5_000);
+        state.dsn = false;
+        state.require_tls = false;
+    }
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let ask = |engine: &Engine, draft: Draft| {
+        engine
+            .execute(Command::SendMessage {
+                draft,
+                replaces: None,
+            })
+            .unwrap_err()
+    };
+    let dsn = |mut draft: Draft| {
+        draft.dsn = Some(DsnRequest {
+            notify: DsnNotify::Never,
+            ret: None,
+            envelope_id: None,
+        });
+        draft
+    };
+
+    // Nobody has seen the server yet: the draft is queued, and the session
+    // that sends it learns what the server offers.
+    queue(&engine, dsn(draft(account)));
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    let mut big = draft(account);
+    big.text = Some("x".repeat(10_000));
+    let mut tls = draft(account);
+    tls.require_tls = true;
+
+    let error = ask(&engine, dsn(draft(account)));
+    assert!(
+        matches!(&error, Error::Remote(remote)
+            if remote.kind == RemoteErrorKind::Unsupported && remote.message.contains("DSN")),
+        "{error}"
+    );
+    let error = ask(&engine, tls);
+    assert!(
+        matches!(&error, Error::Remote(remote) if remote.message.contains("REQUIRETLS")),
+        "{error}"
+    );
+    let error = ask(&engine, big);
+    assert!(
+        matches!(error, Error::TooLarge { limit: 5_000, .. }),
+        "{error}"
+    );
+    assert!(outbox(&engine).is_empty());
+    assert_eq!(smtp.0.lock().unwrap().sends.len(), 1);
+
+    // A server that offers them takes the drafts.
+    {
+        let mut state = smtp.0.lock().unwrap();
+        state.dsn = true;
+        state.require_tls = true;
+    }
+    queue(&engine, draft(account));
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    queue(&engine, dsn(draft(account)));
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    let mut tls = draft(account);
+    tls.require_tls = true;
+    queue(&engine, tls);
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
 }

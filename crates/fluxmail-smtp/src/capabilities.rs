@@ -23,6 +23,64 @@ pub(crate) struct Capabilities {
     /// `Some(0)`: `SIZE` is offered with no limit stated.
     pub(crate) size: Option<u64>,
     pub(crate) auth: AuthMechanisms,
+    /// `BINARYMIME` (RFC 3030). Only usable with CHUNKING: see [`Self::binary`].
+    binary_mime: bool,
+    /// `MT-PRIORITY` (RFC 6710) with the priority assignment policy it
+    /// names; a policy not known counts as no offer, since no value of it
+    /// could be chosen.
+    pub(crate) mt_priority: Option<PriorityPolicy>,
+    /// `DELIVERBY` (RFC 2852): the shortest deadline the server accepts, in
+    /// seconds (`Some(0)`: no minimum stated).
+    pub(crate) deliver_by: Option<u32>,
+    /// `ENHANCEDSTATUSCODES` (RFC 2034): replies lead with a status code
+    /// that says more than the reply code does.
+    pub(crate) enhanced_status_codes: bool,
+    pub(crate) limits: Limits,
+}
+
+/// The priority assignment policy a server names after `MT-PRIORITY`
+/// (RFC 6710 section 3): what its numbers stand for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PriorityPolicy {
+    /// Appendix B: the default when the server names none.
+    Mixer,
+    /// Appendix A: military messaging.
+    Stanag4406,
+    /// Appendix C: national security and emergency preparedness.
+    Nsep,
+}
+
+/// `LIMITS` (RFC 9422): what the server takes in one transaction or session.
+/// A limit not stated, or not a positive number, is `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Limits {
+    /// `RCPTMAX`: recipients in one transaction.
+    pub(crate) rcpt_max: Option<u32>,
+    /// `MAILMAX`: transactions in one session.
+    pub(crate) mail_max: Option<u32>,
+    /// `RCPTDOMAINMAX`: distinct recipient domains in one transaction.
+    pub(crate) rcpt_domain_max: Option<u32>,
+}
+
+impl Limits {
+    /// Reads the parameters of a `LIMITS` line; the ones not known are skipped.
+    fn parse<'a>(parameters: impl Iterator<Item = &'a str>) -> Self {
+        let mut limits = Self::default();
+        for parameter in parameters {
+            let Some((name, value)) = parameter.split_once('=') else {
+                continue;
+            };
+            let value = value.parse::<u32>().ok().filter(|&n| n > 0);
+            if name.eq_ignore_ascii_case("RCPTMAX") {
+                limits.rcpt_max = value;
+            } else if name.eq_ignore_ascii_case("MAILMAX") {
+                limits.mail_max = value;
+            } else if name.eq_ignore_ascii_case("RCPTDOMAINMAX") {
+                limits.rcpt_domain_max = value;
+            }
+        }
+        limits
+    }
 }
 
 /// The SASL mechanisms the server lists in `AUTH`.
@@ -78,6 +136,26 @@ impl Capabilities {
                 capabilities.chunking = true;
             } else if keyword.eq_ignore_ascii_case("REQUIRETLS") {
                 capabilities.require_tls = true;
+            } else if keyword.eq_ignore_ascii_case("BINARYMIME") {
+                capabilities.binary_mime = true;
+            } else if keyword.eq_ignore_ascii_case("MT-PRIORITY") {
+                capabilities.mt_priority = match words.next() {
+                    None => Some(PriorityPolicy::Mixer),
+                    Some(name) if name.eq_ignore_ascii_case("MIXER") => Some(PriorityPolicy::Mixer),
+                    Some(name) if name.eq_ignore_ascii_case("STANAG4406") => {
+                        Some(PriorityPolicy::Stanag4406)
+                    }
+                    Some(name) if name.eq_ignore_ascii_case("NSEP") => Some(PriorityPolicy::Nsep),
+                    Some(_) => None,
+                };
+            } else if keyword.eq_ignore_ascii_case("DELIVERBY") {
+                // A missing or unreadable minimum counts as none stated.
+                capabilities.deliver_by =
+                    Some(words.next().and_then(|n| n.parse().ok()).unwrap_or(0));
+            } else if keyword.eq_ignore_ascii_case("ENHANCEDSTATUSCODES") {
+                capabilities.enhanced_status_codes = true;
+            } else if keyword.eq_ignore_ascii_case("LIMITS") {
+                capabilities.limits = Limits::parse(words);
             } else if keyword.eq_ignore_ascii_case("FUTURERELEASE") {
                 capabilities.future_release = words
                     .next()
@@ -120,7 +198,20 @@ impl Capabilities {
             require_tls: self.require_tls,
             pipelining: self.pipelining,
             future_release: self.future_release,
+            binary_mime: self.binary(),
+            priority: self.mt_priority.is_some(),
+            deliver_by: self.deliver_by,
+            enhanced_status_codes: self.enhanced_status_codes,
+            max_recipients: self.limits.rcpt_max,
+            max_transactions: self.limits.mail_max,
+            max_recipient_domains: self.limits.rcpt_domain_max,
         }
+    }
+
+    /// Whether a message may hold any bytes: `BINARYMIME` is only usable
+    /// with the `BDAT` command of `CHUNKING` (RFC 3030 section 3).
+    pub(crate) fn binary(&self) -> bool {
+        self.binary_mime && self.chunking
     }
 }
 
@@ -168,7 +259,8 @@ mod tests {
                 chunking: true,
                 require_tls: true,
                 pipelining: true,
-                future_release: None,
+                enhanced_status_codes: true,
+                ..SubmissionFeatures::default()
             }
         );
     }
@@ -192,6 +284,74 @@ mod tests {
             assert_eq!(ehlo(&["mx", line]).future_release, None, "{line}");
         }
         assert_eq!(ehlo(&["mx"]).future_release, None);
+    }
+
+    #[test]
+    fn binarymime_counts_only_with_chunking() {
+        let both = ehlo(&["mx", "BINARYMIME", "CHUNKING"]);
+        assert!(both.binary());
+        assert!(both.features().binary_mime);
+        let alone = ehlo(&["mx", "BINARYMIME"]);
+        assert!(!alone.binary());
+        assert!(!alone.features().binary_mime);
+    }
+
+    #[test]
+    fn mt_priority_names_its_policy() {
+        for (line, policy) in [
+            ("MT-PRIORITY", Some(PriorityPolicy::Mixer)),
+            ("MT-PRIORITY MIXER", Some(PriorityPolicy::Mixer)),
+            ("mt-priority stanag4406", Some(PriorityPolicy::Stanag4406)),
+            ("MT-PRIORITY NSEP", Some(PriorityPolicy::Nsep)),
+            ("MT-PRIORITY SOMETHING-NEW", None),
+        ] {
+            let capabilities = ehlo(&["mx", line]);
+            assert_eq!(capabilities.mt_priority, policy, "{line}");
+            assert_eq!(capabilities.features().priority, policy.is_some(), "{line}");
+        }
+        assert_eq!(ehlo(&["mx"]).mt_priority, None);
+    }
+
+    #[test]
+    fn deliverby_names_the_shortest_deadline() {
+        assert_eq!(
+            ehlo(&["mx", "DELIVERBY 300"]).features().deliver_by,
+            Some(300)
+        );
+        for line in ["DELIVERBY", "DELIVERBY soon"] {
+            assert_eq!(ehlo(&["mx", line]).features().deliver_by, Some(0), "{line}");
+        }
+        assert_eq!(ehlo(&["mx"]).features().deliver_by, None);
+    }
+
+    #[test]
+    fn enhanced_status_codes_are_noted_only_when_offered() {
+        assert!(
+            ehlo(&["mx", "ENHANCEDSTATUSCODES"])
+                .features()
+                .enhanced_status_codes
+        );
+        assert!(!ehlo(&["mx", "PIPELINING"]).features().enhanced_status_codes);
+    }
+
+    #[test]
+    fn limits_are_read_by_name_and_what_is_not_a_limit_is_skipped() {
+        let features = ehlo(&[
+            "mx",
+            "LIMITS RCPTMAX=100 mailmax=5 RCPTDOMAINMAX=3 NEWTHING=9",
+        ])
+        .features();
+        assert_eq!(features.max_recipients, Some(100));
+        assert_eq!(features.max_transactions, Some(5));
+        assert_eq!(features.max_recipient_domains, Some(3));
+
+        let features = ehlo(&["mx", "LIMITS RCPTMAX=0 MAILMAX=many RCPTDOMAINMAX"]).features();
+        assert_eq!(features.max_recipients, None);
+        assert_eq!(features.max_transactions, None);
+        assert_eq!(features.max_recipient_domains, None);
+
+        let features = ehlo(&["mx", "LIMITS"]).features();
+        assert_eq!(features.max_recipients, None);
     }
 
     #[test]

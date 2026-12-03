@@ -450,7 +450,11 @@ fn recipients_error(refused: &[(&str, &Reply)], asked: usize) -> RemoteError {
 fn keeps_session(kind: RemoteErrorKind) -> bool {
     matches!(
         kind,
-        RemoteErrorKind::Protocol | RemoteErrorKind::Unsupported | RemoteErrorKind::InvalidInput
+        RemoteErrorKind::Protocol
+            | RemoteErrorKind::Unsupported
+            | RemoteErrorKind::InvalidInput
+            | RemoteErrorKind::Denied
+            | RemoteErrorKind::OverQuota
     )
 }
 

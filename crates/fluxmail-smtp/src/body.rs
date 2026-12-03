@@ -5,12 +5,18 @@
 use std::borrow::Cow;
 use std::io::{self, Write};
 
+/// The longest line of text RFC 5322 section 2.1.1 allows, in bytes, line
+/// break not counted.
+const LINE_LIMIT: usize = 998;
+
 /// A message ready to send. Messages from the engine's composer already
 /// have CRLF line ends, and then this borrows the bytes it is given; text
 /// from elsewhere gets one corrected copy.
 pub(crate) struct Body<'a> {
     bytes: Cow<'a, [u8]>,
     eight_bit: bool,
+    nul: bool,
+    long_line: bool,
 }
 
 impl<'a> Body<'a> {
@@ -19,10 +25,20 @@ impl<'a> Body<'a> {
     /// of data from a lenient one ("SMTP smuggling").
     pub(crate) fn new(message: &'a [u8]) -> Self {
         let mut eight_bit = false;
+        let mut nul = false;
+        let mut long_line = false;
+        let mut line = 0_usize;
         let mut canonical = true;
         let mut previous = 0_u8;
         for &byte in message {
             eight_bit |= byte >= 0x80;
+            nul |= byte == 0;
+            line = if matches!(byte, b'\r' | b'\n') {
+                0
+            } else {
+                line.saturating_add(1)
+            };
+            long_line |= line > LINE_LIMIT;
             // An LF must follow a CR, and a CR must be followed by an LF.
             canonical &= match byte {
                 b'\n' => previous == b'\r',
@@ -36,7 +52,12 @@ impl<'a> Body<'a> {
         } else {
             Cow::Owned(with_crlf(message))
         };
-        Self { bytes, eight_bit }
+        Self {
+            bytes,
+            eight_bit,
+            nul,
+            long_line,
+        }
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
@@ -46,6 +67,17 @@ impl<'a> Body<'a> {
     /// Whether any byte is outside ASCII.
     pub(crate) fn is_eight_bit(&self) -> bool {
         self.eight_bit
+    }
+
+    /// Whether a NUL byte is in the message, which only BINARYMIME carries.
+    pub(crate) fn has_nul(&self) -> bool {
+        self.nul
+    }
+
+    /// Whether the message is not text as SMTP knows it: it has a NUL byte
+    /// or a line over 998 bytes.
+    pub(crate) fn is_binary(&self) -> bool {
+        self.nul || self.long_line
     }
 
     /// Writes the message as the text of a `DATA` command: a dot that
@@ -130,6 +162,21 @@ mod tests {
         assert!(!Body::new(b"plain ascii\r\n").is_eight_bit());
         assert!(Body::new("caf\u{e9}\r\n".as_bytes()).is_eight_bit());
         assert!(Body::new(&[b'a', 0x80, b'\r', b'\n']).is_eight_bit());
+    }
+
+    #[test]
+    fn nul_bytes_and_over_long_lines_are_binary() {
+        assert!(!Body::new(b"plain\r\ntext\r\n").is_binary());
+        let nul = Body::new(b"a\0b\r\n");
+        assert!(nul.has_nul() && nul.is_binary());
+        let at_limit = [vec![b'x'; 998], b"\r\n".to_vec()].concat();
+        assert!(!Body::new(&at_limit).is_binary());
+        let over = [vec![b'x'; 999], b"\r\n".to_vec()].concat();
+        let over = Body::new(&over);
+        assert!(over.is_binary() && !over.has_nul());
+        // The length counts per line, not for the whole message.
+        let many = [at_limit.clone(), at_limit].concat();
+        assert!(!Body::new(&many).is_binary());
     }
 
     #[test]

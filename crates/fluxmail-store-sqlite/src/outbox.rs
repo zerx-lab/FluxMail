@@ -5,7 +5,9 @@ use fluxmail_engine::{
     DsnNotify, DsnRequest, DsnReturn, Envelope, NewOutbox, OutboxEntry, OutboxPhase, Schedule,
     StorageError,
 };
-use fluxmail_proto::{AccountId, ComposeId, MessageId, OutboxId, OutboxItem, OutboxState};
+use fluxmail_proto::{
+    AccountId, ComposeId, MessageId, OutboxId, OutboxItem, OutboxState, Priority,
+};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
     FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Select, Set,
@@ -24,6 +26,8 @@ struct EnvelopeRow {
     dsn: Option<DsnRow>,
     #[serde(default)]
     require_tls: bool,
+    #[serde(default)]
+    priority: Option<Priority>,
     #[serde(default)]
     identity: Option<String>,
     #[serde(default)]
@@ -69,6 +73,7 @@ fn envelope_text(
         from: envelope.from,
         recipients: envelope.recipients,
         require_tls: envelope.require_tls,
+        priority: envelope.priority,
         identity: envelope.identity,
         receipt_for,
         phase,
@@ -103,6 +108,7 @@ impl EnvelopeRow {
             require_tls: self.require_tls,
             identity: self.identity,
             hold_until: None,
+            priority: self.priority,
             dsn: self.dsn.map(|dsn| DsnRequest {
                 notify: match dsn.notify {
                     NotifyRow::Never => DsnNotify::Never,
@@ -347,6 +353,43 @@ pub(crate) fn set_progress(
             state,
             envelope,
             attempts,
+            ..row
+        }
+        .into_entry()
+        .map(Some)
+    })
+}
+
+pub(crate) fn set_recipients(
+    db: &DatabaseConnection,
+    id: OutboxId,
+    recipients: &[String],
+) -> Result<Option<OutboxEntry>, StorageError> {
+    write(db, |txn| {
+        let Some(row) = select()
+            .filter(outbox::Column::Id.eq(id.get()))
+            .into_model::<Row>()
+            .one(txn)
+            .map_err(backend)?
+        else {
+            return Ok(None);
+        };
+        let mut envelope: EnvelopeRow = decode(&row.envelope)?;
+        if envelope.recipients == recipients {
+            return row.into_entry().map(Some);
+        }
+        recipients.clone_into(&mut envelope.recipients);
+        let text = encode(&envelope)?;
+        outbox::Entity::update_many()
+            .set(outbox::ActiveModel {
+                envelope: Set(text.clone()),
+                ..Default::default()
+            })
+            .filter(outbox::Column::Id.eq(id.get()))
+            .exec(txn)
+            .map_err(backend)?;
+        Row {
+            envelope: text,
             ..row
         }
         .into_entry()

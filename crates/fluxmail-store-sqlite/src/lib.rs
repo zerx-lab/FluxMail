@@ -833,6 +833,16 @@ impl Storage for SqliteStorage {
             .run(move |db| outbox::set_progress(db, id, state.as_ref(), phase.as_ref()))
     }
 
+    fn set_outbox_recipients(
+        &mut self,
+        id: OutboxId,
+        recipients: &[String],
+    ) -> Result<Option<OutboxEntry>, StorageError> {
+        let recipients = recipients.to_vec();
+        self.worker
+            .run(move |db| outbox::set_recipients(db, id, &recipients))
+    }
+
     fn delete_outbox(&mut self, id: OutboxId) -> Result<bool, StorageError> {
         self.worker.run(move |db| outbox::delete(db, id))
     }

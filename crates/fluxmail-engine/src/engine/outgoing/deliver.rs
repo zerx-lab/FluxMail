@@ -1,10 +1,11 @@
 //! Runs queued work. Checkpoint every operation that can succeed despite a lost reply.
 
 use fluxmail_proto::{
-    Account, EmailAddress, Endpoint, Event, Failure, FailureKind, MailboxId, MailboxRole,
-    MessageFlags, MessageId, OutboxId, OutboxKind, OutboxState, ReceiptKind, ServerSettings,
+    Account, EmailAddress, Event, Failure, FailureKind, MailboxId, MailboxRole, MessageFlags,
+    MessageId, OutboxId, OutboxKind, OutboxState, ReceiptKind, ServerSettings,
 };
 
+use super::relay::{Failed, Relay, Route};
 use super::{MDN_SENT, announce_outbox, configured, finish_cancel};
 use crate::compose::receipt_note;
 use crate::driver::{self, credentials};
@@ -14,7 +15,7 @@ use crate::shared::{Ctx, Locked};
 use crate::{
     AuthErrorKind, Envelope, Error, Login, MailSession, MailboxRecord, NewMessage, OutboxCopy,
     OutboxEntry, OutboxPhase, RemoteError, RemoteErrorKind, RemoteReceipt, StoreSession,
-    StoredMailbox, Submission, SubmissionStatus, ThreadLinks, TokenPurpose, Uid, parse,
+    StoredMailbox, SubmissionStatus, ThreadLinks, TokenPurpose, Uid, parse,
 };
 
 struct Delivery {
@@ -26,6 +27,8 @@ struct Delivery {
 pub(crate) fn drain(ctx: &Ctx<'_>, mut between: impl FnMut() -> bool) -> Result<bool, Error> {
     let entries = ctx.lock()?.outbox(Some(ctx.account))?;
     let mut changed = false;
+    // One SMTP session serves the round, and ends with it.
+    let mut relay = Relay::default();
     for entry in entries {
         if !between() {
             break;
@@ -34,7 +37,7 @@ pub(crate) fn drain(ctx: &Ctx<'_>, mut between: impl FnMut() -> bool) -> Result<
         let Some(Delivery { entry, account }) = claim(ctx, id)? else {
             continue;
         };
-        match deliver(ctx, &account, &entry) {
+        match deliver(ctx, &account, &entry, &mut relay) {
             Ok(delivered) => changed |= delivered,
             Err(Error::SyncStopped) => break,
             Err(error) => mark_failed(ctx, &entry, error)?,
@@ -79,7 +82,12 @@ fn claim(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Delivery>, Error> {
     Ok(Some(Delivery { entry, account }))
 }
 
-fn deliver(ctx: &Ctx<'_>, account: &Account, entry: &OutboxEntry) -> Result<bool, Error> {
+fn deliver(
+    ctx: &Ctx<'_>,
+    account: &Account,
+    entry: &OutboxEntry,
+    relay: &mut Relay,
+) -> Result<bool, Error> {
     let id = entry.item.id;
     let settings = account
         .settings
@@ -94,7 +102,7 @@ fn deliver(ctx: &Ctx<'_>, account: &Account, entry: &OutboxEntry) -> Result<bool
     };
     let (raw, copy) = match &entry.phase {
         OutboxPhase::UndoWindow { until } => {
-            return start_hold(ctx, account, entry, settings, *until);
+            return start_hold(ctx, account, entry, settings, *until, relay);
         }
         OutboxPhase::ServerPending {
             submission,
@@ -120,7 +128,7 @@ fn deliver(ctx: &Ctx<'_>, account: &Account, entry: &OutboxEntry) -> Result<bool
                     entry.phase,
                     OutboxPhase::Submitted | OutboxPhase::ServerHeld { .. }
                 )
-                || submit(ctx, account, entry, &raw, settings)?;
+                || submit(ctx, account, entry, &raw, settings, relay)?;
             let copy = if file_separately {
                 let role = if sending {
                     MailboxRole::Sent
@@ -225,21 +233,24 @@ fn start_hold(
     entry: &OutboxEntry,
     settings: &ServerSettings,
     until: i64,
+    relay: &mut Relay,
 ) -> Result<bool, Error> {
     let remaining = until.saturating_sub(ctx.shared.clock.now());
     if remaining <= 0 {
-        return hold_locally(ctx, account, entry, until);
+        return hold_locally(ctx, account, entry, until, relay);
     }
     if !matches!(settings, ServerSettings::Jmap(_)) {
         return if entry.schedule.is_some_and(|schedule| schedule.server_hold) {
-            hold_on_server(ctx, account, entry, settings, until)
+            hold_on_server(ctx, account, entry, settings, until, relay)
         } else {
-            hold_locally(ctx, account, entry, until)
+            hold_locally(ctx, account, entry, until, relay)
         };
     }
     let mut session = match store_session(ctx, account, settings) {
         Ok(session) => session,
-        Err(Error::Remote(_) | Error::Auth(_)) => return hold_locally(ctx, account, entry, until),
+        Err(Error::Remote(_) | Error::Auth(_)) => {
+            return hold_locally(ctx, account, entry, until, relay);
+        }
         Err(error) => return Err(error),
     };
     let limit = i64::from(session.max_delayed_send());
@@ -250,9 +261,9 @@ fn start_hold(
         // holds until a time (FUTURERELEASE) keeps the message, when the
         // person accepted that nothing then takes it back.
         return if features.deferred_send && entry.schedule.is_some_and(|plan| plan.server_hold) {
-            hold_on_server(ctx, account, entry, settings, until)
+            hold_on_server(ctx, account, entry, settings, until, relay)
         } else {
-            hold_locally(ctx, account, entry, until)
+            hold_locally(ctx, account, entry, until, relay)
         };
     }
     let sent = sent_folder(ctx, session.as_mut())?;
@@ -266,7 +277,7 @@ fn start_hold(
         if remaining > limit {
             drop(storage);
             session.close();
-            return hold_locally(ctx, account, entry, until);
+            return hold_locally(ctx, account, entry, until, relay);
         }
         let seconds = u32::try_from(remaining).unwrap_or(0);
         let Some(raw) = storage.outbox_raw(id)? else {
@@ -328,10 +339,19 @@ fn hold_on_server(
     entry: &OutboxEntry,
     settings: &ServerSettings,
     until: i64,
+    relay: &mut Relay,
 ) -> Result<bool, Error> {
     let envelope = entry.envelope.clone().with_hold_until(until);
     let handoff = match settings.smtp() {
-        Some(endpoint) => hand_to_smtp(ctx, account, entry, settings, endpoint, &envelope, until)?,
+        Some(endpoint) => {
+            let route = Route {
+                ctx,
+                account,
+                settings,
+                endpoint,
+            };
+            hand_to_smtp(&route, entry, &envelope, until, relay)?
+        }
         None => hand_to_store(ctx, account, entry, settings, &envelope, until)?,
     };
     match handoff {
@@ -345,46 +365,48 @@ fn hold_on_server(
             announce_outbox(&ctx.lock()?)?;
             Ok(false)
         }
-        Handoff::Declined => hold_locally(ctx, account, entry, until),
+        Handoff::Declined => hold_locally(ctx, account, entry, until, relay),
         Handoff::Canceled => Ok(false),
     }
 }
 
 fn hand_to_smtp(
-    ctx: &Ctx<'_>,
-    account: &Account,
+    route: &Route<'_, '_>,
     entry: &OutboxEntry,
-    settings: &ServerSettings,
-    endpoint: &Endpoint,
     envelope: &Envelope,
     until: i64,
+    relay: &mut Relay,
 ) -> Result<Handoff, Error> {
-    let mut smtp = match smtp_session(ctx, account, settings, endpoint) {
-        Ok(smtp) => smtp,
+    let ctx = route.ctx;
+    let features = match relay.features(route) {
+        Ok(features) => features,
         Err(Error::Remote(_) | Error::Auth(_)) => return Ok(Handoff::Declined),
         Err(error) => return Err(error),
     };
-    let features = smtp.features();
     let now = ctx.shared.clock.now();
+    // The server holds one transaction: a message for more recipients than it
+    // takes at once is held here, and goes out in groups.
     if !features
         .future_release
         .is_some_and(|limit| limit.allows(now, until))
+        || features.group_len(&envelope.recipients) < envelope.recipients.len()
     {
-        smtp.quit();
         return Ok(Handoff::Declined);
     }
     let id = entry.item.id;
     let Some(raw) = ctx.lock()?.outbox_raw(id)? else {
-        smtp.quit();
         return Ok(Handoff::Canceled);
     };
-    if let Err(error) = within_limit(&raw, features.max_size) {
-        smtp.quit();
-        return Err(error);
-    }
+    within_limit(&raw, features.max_size)?;
     set_phase(ctx, id, &OutboxPhase::Submitting)?;
-    let sent = smtp.send(envelope, &raw);
-    smtp.quit();
+    let sent = match relay.send(route, id, envelope, &raw) {
+        Ok(()) => Ok(()),
+        Err(Failed {
+            error: Error::Remote(remote),
+            ..
+        }) => Err(remote),
+        Err(failed) => return Err(failed.error),
+    };
     handed(ctx, id, until, sent)
 }
 
@@ -465,6 +487,7 @@ fn hold_locally(
     account: &Account,
     entry: &OutboxEntry,
     until: i64,
+    relay: &mut Relay,
 ) -> Result<bool, Error> {
     let mut storage = ctx.lock()?;
     let waiting = until > ctx.shared.clock.now();
@@ -483,7 +506,7 @@ fn hold_locally(
         return Ok(false);
     }
     drop(storage);
-    deliver(ctx, account, &current)
+    deliver(ctx, account, &current, relay)
 }
 
 fn reconcile_submission(
@@ -569,27 +592,28 @@ fn submit(
     entry: &OutboxEntry,
     raw: &[u8],
     settings: &ServerSettings,
+    relay: &mut Relay,
 ) -> Result<bool, Error> {
     let id = entry.item.id;
     if let Some(endpoint) = settings.smtp() {
-        let mut smtp = smtp_session(ctx, account, settings, endpoint)?;
-        if let Err(error) = within_limit(raw, smtp.features().max_size) {
-            smtp.quit();
-            return Err(error);
-        }
+        let route = Route {
+            ctx,
+            account,
+            settings,
+            endpoint,
+        };
+        within_limit(raw, relay.features(&route)?.max_size)?;
         set_phase(ctx, id, &OutboxPhase::Submitting)?;
-        if let Err(error) = smtp.send(&entry.envelope, raw) {
-            smtp.quit();
+        if let Err(failed) = relay.send(&route, id, &entry.envelope, raw) {
             // Only a lost connection leaves it open whether the message
             // arrived: any other failure is the server's answer that it did
             // not take the message, so the entry stays safe to send again.
-            if error.kind != RemoteErrorKind::Unreachable {
+            if failed.safe_to_retry {
                 set_phase(ctx, id, &OutboxPhase::Ready)?;
             }
-            return Err(error.into());
+            return Err(failed.error);
         }
         mark_submitted(ctx, entry, &OutboxPhase::Submitted, None)?;
-        smtp.quit();
         return Ok(true);
     }
     let mut session = store_session(ctx, account, settings)?;
@@ -1068,24 +1092,6 @@ fn checkpoint(storage: &mut Locked<'_>, id: OutboxId, phase: &OutboxPhase) -> Re
         .set_outbox_progress(id, None, Some(phase))?
         .ok_or(Error::OutboxNotFound(id))?;
     Ok(())
-}
-
-fn smtp_session(
-    ctx: &Ctx<'_>,
-    account: &Account,
-    settings: &ServerSettings,
-    endpoint: &Endpoint,
-) -> Result<Box<dyn Submission>, Error> {
-    let secret = credentials::resolve(ctx.shared, account.id, settings.auth(), None)?;
-    let login = Login {
-        username: settings.username().unwrap_or(account.address.as_str()),
-        credential: secret.credential(),
-    };
-    let session = ctx.shared.submitter.connect(endpoint, &login)?;
-    ctx.shared
-        .submissions
-        .smtp(account.id, session.features(), ctx.shared.clock.now());
-    Ok(session)
 }
 
 fn mark_submitted(

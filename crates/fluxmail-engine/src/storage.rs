@@ -715,6 +715,17 @@ pub trait Storage: Send {
         phase: Option<&OutboxPhase>,
     ) -> Result<Option<OutboxEntry>, StorageError>;
 
+    /// Narrows the envelope of the entry to `recipients`, the ones a message
+    /// sent in several transactions has not reached yet, so that a retry
+    /// does not send it to the others twice. Returns the entry; `Ok(None)`
+    /// when there is none with `id`. The recipients listed in the outbox
+    /// item are kept as they were.
+    fn set_outbox_recipients(
+        &mut self,
+        id: OutboxId,
+        recipients: &[String],
+    ) -> Result<Option<OutboxEntry>, StorageError>;
+
     /// Removes the entry; `Ok(false)` when there is none with `id`.
     fn delete_outbox(&mut self, id: OutboxId) -> Result<bool, StorageError>;
 

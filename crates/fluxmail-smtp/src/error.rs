@@ -87,35 +87,53 @@ pub(crate) enum Stage {
 }
 
 /// What a refusing reply to a step of a mail transaction means, by its
-/// enhanced status code (RFC 3463) where it has one.
+/// enhanced status code (RFC 3463) where it has one. A code counts when
+/// its class agrees with the reply code's: a server that does not announce
+/// ENHANCEDSTATUSCODES may still lead with one, and text that only looks
+/// like a code (`5.1.1` after a 4xx) says nothing.
 ///
 /// A 4xx is the server's "not now" ([`RemoteErrorKind::Deferred`]), except
-/// 421, which is the server closing the connection. Among the final
-/// refusals, subject 1 (addressing) on the sender or a recipient names an
-/// address the server cannot take ([`RemoteErrorKind::InvalidInput`]), and
-/// subject 7 (security and policy) there means this login may not send
-/// that way ([`RemoteErrorKind::Rejected`]). At the message itself a policy
-/// refusal is about the content, which another login would not change: it
-/// is a plain refusal, unless the detail says it is about the login
-/// (5.7.8 to 5.7.14: credentials, mechanism, encryption, account).
+/// 421, which is the server closing the connection. A full mailbox or
+/// mail system (x.2.2, x.3.1; without a code, 552 past the sender, and 452
+/// at the message) is [`RemoteErrorKind::OverQuota`], which waiting does
+/// not mend.
+/// Among the final refusals, subject 1 (addressing) on the sender or a
+/// recipient names an address the server cannot take
+/// ([`RemoteErrorKind::InvalidInput`]). Subject 7 (security and policy)
+/// is [`RemoteErrorKind::Denied`]: the server's policy forbids the sender,
+/// the recipient or the message, and a retry would meet the same answer,
+/// unless the detail says it is about the login (5.7.8 to 5.7.14:
+/// credentials, mechanism, encryption, account, and the codes 530, 534,
+/// 535 and 538), which is [`RemoteErrorKind::Rejected`].
 pub(crate) fn classify(reply: &Reply, stage: Stage) -> RemoteErrorKind {
-    match reply.code {
-        421 => RemoteErrorKind::Unreachable,
-        400..=499 => RemoteErrorKind::Deferred,
-        500..=599 => match reply.enhanced() {
-            Some(code) if code.class == 5 && code.subject == 1 && stage != Stage::Message => {
-                RemoteErrorKind::InvalidInput
+    if reply.code == 421 {
+        return RemoteErrorKind::Unreachable;
+    }
+    if matches!(reply.code, 530 | 534 | 535 | 538) {
+        return RemoteErrorKind::Rejected;
+    }
+    let enhanced = reply
+        .enhanced()
+        .filter(|code| u16::from(code.class) == reply.code / 100);
+    match enhanced.map(|code| (code.class, code.subject, code.detail)) {
+        Some((4 | 5, 2, 2) | (4 | 5, 3, 1)) => RemoteErrorKind::OverQuota,
+        Some((5, 7, 8..=14)) => RemoteErrorKind::Rejected,
+        Some((5, 7, _)) => RemoteErrorKind::Denied,
+        Some((5, 1, _)) if stage != Stage::Message => RemoteErrorKind::InvalidInput,
+        // The reply code alone tells what a reply says only when it leads
+        // with no code of its own: 5.3.4 under a 552 is a message too big
+        // for the server, not a full mailbox. A 452 at a recipient is
+        // "too many recipients" (RFC 5321 section 4.5.3.1.10), which is
+        // for another try, not a full mailbox.
+        status => {
+            let uncoded = status.is_none();
+            match reply.code {
+                452 if uncoded && stage != Stage::Recipient => RemoteErrorKind::OverQuota,
+                552 if uncoded && stage != Stage::Sender => RemoteErrorKind::OverQuota,
+                400..=499 => RemoteErrorKind::Deferred,
+                _ => kind_of(reply.code),
             }
-            Some(code)
-                if code.class == 5
-                    && code.subject == 7
-                    && (stage != Stage::Message || (8..=14).contains(&code.detail)) =>
-            {
-                RemoteErrorKind::Rejected
-            }
-            _ => kind_of(reply.code),
-        },
-        _ => kind_of(reply.code),
+        }
     }
 }
 
@@ -150,23 +168,67 @@ mod tests {
 
     #[test]
     fn enhanced_codes_tell_a_wrong_address_from_a_refused_login_from_a_refused_message() {
-        use RemoteErrorKind::{Deferred, InvalidInput, Protocol, Rejected, Unreachable};
+        use RemoteErrorKind::{
+            Deferred, Denied, InvalidInput, OverQuota, Protocol, Rejected, Unreachable,
+        };
         use Stage::{Message, Recipient, Sender};
         let cases = [
             // Addressing: the person has to change the address.
             (reply(550, "5.1.1 no such user"), Recipient, InvalidInput),
             (reply(553, "5.1.3 bad syntax"), Recipient, InvalidInput),
             (reply(550, "5.1.8 bad sender system"), Sender, InvalidInput),
-            // Security and policy on the envelope: this login may not send.
-            (reply(550, "5.7.1 relay access denied"), Recipient, Rejected),
-            (reply(553, "5.7.1 not owned by user"), Sender, Rejected),
-            // At the message the content is judged, not the login.
-            (reply(554, "5.7.1 rejected as spam"), Message, Protocol),
+            // Security and policy: the server's policy forbids it, and
+            // another try would meet the same answer.
+            (reply(550, "5.7.1 relay access denied"), Recipient, Denied),
+            (reply(553, "5.7.1 not owned by user"), Sender, Denied),
+            (reply(554, "5.7.1 rejected as spam"), Message, Denied),
+            (
+                reply(550, "5.7.26 sender not authenticated"),
+                Message,
+                Denied,
+            ),
+            // What is about the login is a rejection of the login.
             (reply(550, "5.7.9 mechanism too weak"), Message, Rejected),
+            (reply(554, "5.7.13 account disabled"), Sender, Rejected),
+            (
+                reply(530, "5.7.0 authentication required"),
+                Sender,
+                Rejected,
+            ),
             // An address problem has no meaning at the message.
             (reply(550, "5.1.1 no such user"), Message, Protocol),
+            // A full mailbox or mail system is a quota, with or without a
+            // code, temporary or final: waiting does not mend it.
+            (reply(552, "5.2.2 mailbox full"), Recipient, OverQuota),
+            (reply(452, "4.2.2 mailbox full"), Recipient, OverQuota),
+            (reply(451, "4.3.1 mail system full"), Message, OverQuota),
+            (
+                reply(552, "exceeded storage allocation"),
+                Recipient,
+                OverQuota,
+            ),
+            (
+                reply(552, "exceeded storage allocation"),
+                Message,
+                OverQuota,
+            ),
+            (
+                reply(452, "insufficient system storage"),
+                Message,
+                OverQuota,
+            ),
+            // A 452 at a recipient is too many recipients: for another try.
+            (reply(452, "too many recipients"), Recipient, Deferred),
+            // At the sender a bare 552 is about the size declared; and a
+            // code of its own says what it is, which is not a quota here.
+            (reply(552, "message size exceeds limit"), Sender, Protocol),
+            (reply(552, "5.3.4 message too big"), Message, Protocol),
+            (
+                reply(552, "5.2.3 message length exceeds limit"),
+                Message,
+                Protocol,
+            ),
             // Other final refusals, and codes without an enhanced code.
-            (reply(552, "5.2.2 mailbox full"), Recipient, Protocol),
             (reply(550, "no such user"), Recipient, Protocol),
             (reply(530, "authentication required"), Sender, Rejected),
             // Temporary: try again later. 421 is the connection going away.
@@ -181,5 +243,13 @@ mod tests {
         for (reply, stage, kind) in cases {
             assert_eq!(classify(&reply, stage), kind, "{reply} at {stage:?}");
         }
+    }
+
+    #[test]
+    fn only_a_code_of_the_replys_own_class_counts() {
+        let odd = reply(450, "5.2.2 mailbox full");
+        assert_eq!(classify(&odd, Stage::Recipient), RemoteErrorKind::Deferred);
+        let odd = reply(550, "4.7.1 odd");
+        assert_eq!(classify(&odd, Stage::Recipient), RemoteErrorKind::Protocol);
     }
 }

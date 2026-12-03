@@ -15,6 +15,10 @@ use fluxmail_proto::{AccountId, HoldLimit, ServerSettings, SubmissionCapabilitie
 use super::Engine;
 use crate::{Error, FutureRelease, StoreFeatures, SubmissionFeatures};
 
+/// How long, in seconds, what was seen of an SMTP server counts for refusing
+/// mail before it is sent.
+const KNOWN_FOR: i64 = 86_400;
+
 /// What a server offered when a session opened.
 #[derive(Debug, Clone, Copy)]
 enum Seen {
@@ -36,6 +40,18 @@ impl Cache {
     /// Keeps what the account's store server offered at `at`.
     pub(crate) fn store(&self, account: AccountId, features: StoreFeatures, at: i64) {
         self.put(account, Seen::Store(features), at);
+    }
+
+    /// What the account's SMTP submission server offered, when the engine
+    /// saw it at most a day before `now`: a server may change what it
+    /// offers, and an old sighting must not refuse mail for good.
+    pub(crate) fn smtp_features(&self, account: AccountId, now: i64) -> Option<SubmissionFeatures> {
+        match self.get(account) {
+            Some((Seen::Smtp(features), at)) if now.saturating_sub(at) <= KNOWN_FOR => {
+                Some(features)
+            }
+            _ => None,
+        }
     }
 
     /// Forgets what was seen: the account's servers changed or it is gone.
@@ -99,10 +115,9 @@ fn from_smtp(features: &SubmissionFeatures, at: impl Into<Option<i64>>) -> Submi
         dsn: features.dsn,
         require_tls: features.require_tls,
         future_release: features.future_release.map(hold_limit),
-        // The session does not report these yet.
-        priority: false,
+        priority: features.priority,
         utf8: features.eight_bit_mime && features.smtp_utf8,
-        max_recipients: None,
+        max_recipients: features.max_recipients,
         observed_at: at.into(),
     }
 }
@@ -181,6 +196,8 @@ mod tests {
             smtp_utf8: true,
             dsn: true,
             require_tls: true,
+            priority: true,
+            max_recipients: Some(100),
             future_release: Some(FutureRelease {
                 max_interval: 86_400,
                 max_until: 1_800_000_000,
@@ -198,9 +215,9 @@ mod tests {
                     max_interval: 86_400,
                     max_until: 1_800_000_000,
                 }),
-                priority: false,
+                priority: true,
                 utf8: true,
-                max_recipients: None,
+                max_recipients: Some(100),
                 observed_at: Some(1_700_000_000),
             }
         );
@@ -291,5 +308,25 @@ mod tests {
         cache.forget(AccountId::new(1));
         assert!(cache.get(AccountId::new(1)).is_none());
         assert_eq!(cache.get(AccountId::new(2)).map(|(_, at)| at), Some(11));
+    }
+
+    #[test]
+    fn what_was_seen_of_an_smtp_server_counts_for_a_day() {
+        let cache = Cache::default();
+        cache.smtp(AccountId::new(1), SubmissionFeatures::default(), 1_000);
+        cache.store(AccountId::new(2), StoreFeatures::default(), 1_000);
+        assert!(
+            cache
+                .smtp_features(AccountId::new(1), 1_000 + 86_400)
+                .is_some()
+        );
+        assert!(
+            cache
+                .smtp_features(AccountId::new(1), 1_000 + 86_401)
+                .is_none()
+        );
+        // A store, and an account nobody has seen, are no SMTP server.
+        assert!(cache.smtp_features(AccountId::new(2), 1_000).is_none());
+        assert!(cache.smtp_features(AccountId::new(3), 1_000).is_none());
     }
 }
