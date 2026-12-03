@@ -18,6 +18,7 @@ pub mod directory;
 pub mod certificate_pin;
 pub mod dkim_key;
 pub mod identity;
+pub mod invitation;
 pub mod junk_filter;
 pub mod junk_token;
 pub mod junk_training;

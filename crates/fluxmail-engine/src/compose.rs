@@ -35,7 +35,9 @@ use std::collections::HashSet;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fluxmail_proto::{Correspondent, DraftHeader, Priority, ReceiptKind, Sensitivity};
+use fluxmail_proto::{
+    Correspondent, DraftHeader, InvitationMethod, Priority, ReceiptKind, Sensitivity,
+};
 use mail_builder::MessageBuilder;
 use mail_builder::headers::address::Address;
 use mail_builder::headers::content_type::ContentType;
@@ -47,6 +49,7 @@ use mail_builder::mime::{BodyPart, MimePart};
 use mail_parser::html_to_text;
 
 use crate::Envelope;
+use crate::invites;
 use crate::parse::{flowed, is_token_char};
 
 /// How many ids a `References` header keeps: the first one, which names the
@@ -93,6 +96,21 @@ pub struct Outgoing<'a> {
     /// Header fields to write as they are; see [`header_refusal`] for the
     /// ones that are refused.
     pub headers: Vec<DraftHeader>,
+    /// A calendar part (iMIP, RFC 6047) beside the text, as the last
+    /// alternative.
+    pub calendar: Option<Calendar>,
+}
+
+/// The `text/calendar` part of an invitation, a reply to one or a
+/// cancellation.
+#[derive(Debug, Clone)]
+pub struct Calendar {
+    /// What the iCalendar object asks; written as the part's `method`
+    /// parameter, which must equal the object's `METHOD` (RFC 6047 section
+    /// 2.4).
+    pub method: InvitationMethod,
+    /// The iCalendar object, with CRLF line ends.
+    pub ics: String,
 }
 
 /// A file of an [`Outgoing`] message.
@@ -756,6 +774,14 @@ fn content<'b>(outgoing: &'b Outgoing<'_>, format: TextFormat) -> MimePart<'b> {
         .html
         .as_deref()
         .map(|html| MimePart::new("text/html", Cow::Borrowed(html)));
+    let calendar = outgoing.calendar.as_ref().map(|calendar| {
+        MimePart::new(
+            ContentType::new("text/calendar")
+                .attribute("charset", "utf-8")
+                .attribute("method", invites::method_name(calendar.method)),
+            Cow::Borrowed(calendar.ics.as_str()),
+        )
+    });
     let has_html = html.is_some();
     let (inline, attached): (Vec<&File<'_>>, Vec<&File<'_>>) =
         outgoing.files.iter().partition(|file| {
@@ -766,14 +792,23 @@ fn content<'b>(outgoing: &'b Outgoing<'_>, format: TextFormat) -> MimePart<'b> {
                     .is_some_and(|id| !clean_id(id).is_empty())
         });
 
-    let (mut main, main_type) = match (text, html) {
-        (Some(text), Some(html)) => (
-            Some(MimePart::new("multipart/alternative", vec![text, html])),
-            "multipart/alternative",
-        ),
-        (Some(text), None) => (Some(text), "text/plain"),
-        (None, Some(html)) => (Some(html), "text/html"),
-        (None, None) => (None, ""),
+    let mut alternatives: Vec<MimePart<'b>> = Vec::new();
+    let mut main_type = "";
+    for (part, kind) in [
+        (text, "text/plain"),
+        (html, "text/html"),
+        (calendar, "text/calendar"),
+    ] {
+        if let Some(part) = part {
+            alternatives.push(part);
+            main_type = kind;
+        }
+    }
+    let mut main = if alternatives.len() > 1 {
+        main_type = "multipart/alternative";
+        Some(MimePart::new("multipart/alternative", alternatives))
+    } else {
+        alternatives.pop()
     };
     if !inline.is_empty() {
         let mut parts: Vec<MimePart<'b>> = main.into_iter().collect();
@@ -928,6 +963,7 @@ mod tests {
             priority: None,
             sensitivity: None,
             headers: Vec::new(),
+            calendar: None,
         }
     }
 

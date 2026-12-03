@@ -118,6 +118,7 @@ impl Engine {
         if body.receipt_to.is_some() && !outgoing::receipt_pending(&*self.shared.lock()?, id)? {
             body.receipt_to = None;
         }
+        self.track_invitation(account, &mut body)?;
         Ok(body)
     }
 

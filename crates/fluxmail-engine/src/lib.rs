@@ -23,6 +23,7 @@ mod driver;
 mod engine;
 mod error;
 mod idle;
+mod invites;
 mod junk;
 mod login;
 mod mailauth;
@@ -81,7 +82,7 @@ pub use services::{CertificateFetcher, EngineOptions, ListVerifier, Services, Un
 pub use sieve::{SieveCapabilities, SieveConnector, SieveSession};
 pub use storage::{
     AutocryptPeer, BodyState, DirectoryFields, DirtyMessage, DkimSetup, HeldKey, Inserted,
-    JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxUpdate,
+    InvitationAttendee, InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxUpdate,
     MailboxesReplaced, MessageLocation, MessageRef, MessageText, NetworkOptions, NewKey,
     NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxCopy, OutboxEntry, OutboxPhase, QueuedOp,
     Relocated, Relocation, Schedule, Storage, StorageError, StoredMailbox, StoredNetwork,

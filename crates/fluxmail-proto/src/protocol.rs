@@ -4,7 +4,7 @@ use crate::{
     Account, AccountId, AccountSync, AclEntry, AclRights, AutocryptPreference, Bytes,
     CertificateInfo, Directory, DirectoryEntry, DirectoryId, DiscoveredKey, DkimKeyConfig,
     DkimKeySource, Draft, EmailAddress, EncryptionRecommendation, Endpoint, Failure, FlagChange,
-    Identity, IdentityFields, IdentityId, JunkFilter, KeyGeneration, KeyId, KeyImport, KeyInfo,
+    Identity, IdentityFields, IdentityId, InvitationResponse, JunkFilter, KeyGeneration, KeyId, KeyImport, KeyInfo,
     Mailbox, MailboxId, MessageAuthentication, MessageBody, MessageFormat, MessageId, MessageScope,
     MessageSource, MessageSummary, NetworkSettings, NewAccount, NewDirectory, NewProxy,
     NewProxyRoute, OAuthProvider, OperationId, OutboxId, OutboxItem, PartId, PendingOperation,
@@ -529,6 +529,18 @@ pub enum Command {
     /// Sends the read receipt a message asks for (RFC 8098).
     SendReceipt {
         message: MessageId,
+    },
+    /// Answers the invitation `message` holds: queues an iTIP `REPLY` (RFC
+    /// 5546) to its organizer from the account address the event invites.
+    /// Refused when the message holds no invitation, the event is
+    /// withdrawn or a later version is known, or none of the account's
+    /// addresses is among the attendees.
+    RespondToInvitation {
+        account: AccountId,
+        message: MessageId,
+        response: InvitationResponse,
+        /// A note the organizer reads with the answer.
+        comment: Option<String>,
     },
     /// Leaves the mailing list a message came from: a one-click POST (RFC
     /// 8058) or a mail to its `mailto:` address.
@@ -1166,6 +1178,32 @@ mod tests {
                 name: "X-Mailer".to_owned(),
                 value: "FluxMail".to_owned(),
             }],
+            invitation: Some(new_invitation()),
+        }
+    }
+
+    fn new_invitation() -> crate::NewInvitation {
+        crate::NewInvitation {
+            method: crate::InvitationMethod::Request,
+            uid: Some("event-1@example.com".to_owned()),
+            sequence: 2,
+            summary: Some("Planning".to_owned()),
+            location: Some("Room 4".to_owned()),
+            description: None,
+            start: crate::EventTime {
+                seconds: 1_765_875_600,
+                zone: crate::EventZone::Named("Europe/Berlin".to_owned()),
+                all_day: false,
+            },
+            end: None,
+            recurrence: None,
+            attendees: vec![crate::Participant {
+                address: "bob@example.org".to_owned(),
+                name: Some("Bob".to_owned()),
+                role: crate::ParticipantRole::Optional,
+                status: crate::ParticipationStatus::NeedsAction,
+                rsvp: true,
+            }],
         }
     }
 
@@ -1499,6 +1537,42 @@ mod tests {
                 in_reply_to: vec!["m0@example.org".to_owned()],
                 references: vec!["m0@example.org".to_owned()],
             })),
+            invitation: Some(Box::new(crate::Invitation {
+                method: crate::InvitationMethod::Request,
+                uid: "event-1@example.com".to_owned(),
+                sequence: 2,
+                recurrence_id: Some(crate::EventTime {
+                    seconds: 1_765_875_600,
+                    zone: crate::EventZone::Utc,
+                    all_day: false,
+                }),
+                stamp: Some(1_764_550_000),
+                summary: Some("Planning".to_owned()),
+                location: None,
+                description: Some("Agenda".to_owned()),
+                start: Some(crate::EventTime {
+                    seconds: 1_765_875_600,
+                    zone: crate::EventZone::Floating,
+                    all_day: true,
+                }),
+                end: None,
+                recurrence: Some("FREQ=WEEKLY".to_owned()),
+                status: Some(crate::EventStatus::Confirmed),
+                comment: None,
+                organizer: Some(crate::Participant {
+                    address: "ada@example.org".to_owned(),
+                    name: None,
+                    role: crate::ParticipantRole::Chair,
+                    status: crate::ParticipationStatus::Accepted,
+                    rsvp: false,
+                }),
+                attendees: Vec::new(),
+                state: crate::InvitationState {
+                    cancelled: false,
+                    superseded: true,
+                    response: Some(InvitationResponse::Tentative),
+                },
+            })),
         }));
         // A body stored or sent before reports existed has no `report`.
         let older = serde_json::json!({
@@ -1516,6 +1590,7 @@ mod tests {
         let body: MessageBody = serde_json::from_value(older).unwrap();
         assert_eq!(body.report, None);
         assert_eq!(body.protected_headers, None);
+        assert_eq!(body.invitation, None);
         assert!(
             !serde_json::to_string(&body).unwrap().contains("report"),
             "an absent report is not written"
@@ -1832,6 +1907,12 @@ mod tests {
                 id: OutboxId::new(5),
             },
             Command::SendReceipt { message: id },
+            Command::RespondToInvitation {
+                account: AccountId::new(7),
+                message: id,
+                response: InvitationResponse::Declined,
+                comment: Some("Away that week".to_owned()),
+            },
             Command::Unsubscribe { message: id },
             Command::SetDkimKey {
                 identity: IdentityId::new(2),

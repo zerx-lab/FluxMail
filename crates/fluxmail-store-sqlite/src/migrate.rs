@@ -129,6 +129,8 @@ const PROBLEMS_SHOWN: usize = 5;
 /// `gossip_timestamp` (the key a third party's `Autocrypt-Gossip` header
 /// carried, and the date of that message) and
 /// `accounts.autocrypt_prefer_encrypt` (what the account's own header says).
+/// Step 22 adds `invitations`: what an account remembers of each calendar
+/// event (iTIP, RFC 5546) per UID and instance.
 pub(crate) const MIGRATIONS: &[&str] = &[
     "CREATE TABLE accounts (
         id INTEGER PRIMARY KEY,
@@ -497,6 +499,19 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE autocrypt_peers ADD COLUMN gossip_key_id INTEGER REFERENCES keys (id) ON DELETE SET NULL;
     ALTER TABLE autocrypt_peers ADD COLUMN gossip_timestamp INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE accounts ADD COLUMN autocrypt_prefer_encrypt INTEGER NOT NULL DEFAULT 0;",
+    // What an account remembers of calendar events from the iTIP messages it
+    // saw and sent (`instance` is empty for the event itself).
+    "CREATE TABLE invitations (
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        uid TEXT NOT NULL,
+        instance TEXT NOT NULL,
+        sequence INTEGER NOT NULL,
+        cancelled INTEGER NOT NULL,
+        organizer TEXT,
+        response TEXT,
+        attendees TEXT NOT NULL,
+        PRIMARY KEY (account_id, uid, instance)
+    ) STRICT, WITHOUT ROWID;",
 ];
 
 /// How [`SqliteStorage`](crate::SqliteStorage) brings a database's schema up

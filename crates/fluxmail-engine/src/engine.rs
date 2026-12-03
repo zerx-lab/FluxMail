@@ -296,6 +296,12 @@ impl Engine {
             Command::CancelOutgoing { id } => self.cancel_outgoing(id),
             Command::RetryOutgoing { id } => self.retry_outgoing(id),
             Command::SendReceipt { message } => self.send_receipt(message),
+            Command::RespondToInvitation {
+                account,
+                message,
+                response,
+                comment,
+            } => self.respond_to_invitation(account, message, response, comment),
             Command::Unsubscribe { message } => self.unsubscribe(message),
             Command::SetDkimKey {
                 identity,

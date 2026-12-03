@@ -17,7 +17,7 @@ use fluxmail_proto::{
 use super::locked;
 use crate::{
     Authority, AutocryptPeer, BodyState, DirectoryFields, DirtyMessage, DkimSetup, HeldKey,
-    Inserted, JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxStatus,
+    Inserted, InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxStatus,
     MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText, NetworkOptions,
     NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp,
     Relocated, Relocation, Storage, StorageError, StoredMailbox, StoredNetwork, StoredSmimeTrust,
@@ -53,6 +53,7 @@ struct StorageData {
     local_rules: HashMap<AccountId, LocalRules>,
     vacation_replies: HashMap<(AccountId, String), i64>,
     receipt_policies: HashMap<AccountId, ReceiptPolicy>,
+    invitations: HashMap<(AccountId, String, String), InvitationRecord>,
     last_account: i64,
     last_mailbox: i64,
     last_message: i64,
@@ -642,6 +643,7 @@ impl Storage for MemoryStorage {
         data.local_rules.remove(&id);
         data.vacation_replies.retain(|(owner, _), _| *owner != id);
         data.receipt_policies.remove(&id);
+        data.invitations.retain(|(owner, _, _), _| *owner != id);
         data.account_proxies.retain(|entry| entry.account != id);
         data.ops.retain(|op| op.account != id);
         let dropped: Vec<KeyId> = data
@@ -3026,6 +3028,31 @@ impl Storage for MemoryStorage {
             data.writes += 1;
         }
         Ok(removed)
+    }
+
+    fn invitation(
+        &self,
+        account: AccountId,
+        uid: &str,
+        instance: &str,
+    ) -> Result<Option<InvitationRecord>, StorageError> {
+        Ok(locked(&self.0)
+            .invitations
+            .get(&(account, uid.to_owned(), instance.to_owned()))
+            .cloned())
+    }
+
+    fn put_invitation(&mut self, record: &InvitationRecord) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        if !data.account_exists(record.account) {
+            return Ok(false);
+        }
+        let key = (record.account, record.uid.clone(), record.instance.clone());
+        if data.invitations.get(&key) != Some(record) {
+            data.invitations.insert(key, record.clone());
+            data.writes += 1;
+        }
+        Ok(true)
     }
 }
 

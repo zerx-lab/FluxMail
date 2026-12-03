@@ -61,6 +61,8 @@ rustls-native-certs = "0.8"
 hmac = "0.12"
 stringprep = "0.1"
 idna = "1"
+# fluxmail-engine: IANA time zones for the TZID of iCalendar invitations, from the bundled database so every platform resolves the same names.
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 
 # fluxmail-crypto: OpenPGP through rPGP; S/MIME on the RustCrypto generation
 # rPGP builds on (der 0.7, rsa 0.9, p256 0.13, sha2 0.10), so each compiles

@@ -223,6 +223,11 @@ pub struct MessageBody {
     /// by value in every [`Response`](crate::Response).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<Box<Report>>,
+    /// The calendar event the message invites to, answers, changes or
+    /// withdraws (iMIP, RFC 6047), with what this account knows of it. Boxed
+    /// for the reason `report` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invitation: Option<Box<crate::Invitation>>,
     /// The headers the sender protected inside the signed or encrypted
     /// content (RFC 9788); they stand in for the outer ones. Boxed for the
     /// same reason as `report`.

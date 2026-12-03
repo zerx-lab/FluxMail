@@ -1,0 +1,99 @@
+//! What accounts remember of calendar events (`invitations`).
+
+use fluxmail_engine::{InvitationRecord, StorageError};
+use fluxmail_proto::{AccountId, InvitationResponse};
+use sea_orm::{ConnectionTrait, DatabaseConnection};
+
+use crate::convert::{Unrecognized, decode, encode};
+use crate::db::{column, exec, query, write};
+
+fn response_text(response: InvitationResponse) -> &'static str {
+    match response {
+        InvitationResponse::Accepted => "accepted",
+        InvitationResponse::Tentative => "tentative",
+        InvitationResponse::Declined => "declined",
+    }
+}
+
+fn response_from_text(text: &str) -> Result<InvitationResponse, StorageError> {
+    match text {
+        "accepted" => Ok(InvitationResponse::Accepted),
+        "tentative" => Ok(InvitationResponse::Tentative),
+        "declined" => Ok(InvitationResponse::Declined),
+        value => Err(StorageError::backend(Unrecognized {
+            what: "invitation response",
+            value: value.to_owned(),
+        })),
+    }
+}
+
+pub(crate) fn get(
+    db: &impl ConnectionTrait,
+    account: AccountId,
+    uid: &str,
+    instance: &str,
+) -> Result<Option<InvitationRecord>, StorageError> {
+    let rows = query(
+        db,
+        "SELECT sequence, cancelled, organizer, response, attendees FROM invitations
+         WHERE account_id = ? AND uid = ? AND instance = ?",
+        vec![account.get().into(), uid.into(), instance.into()],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let sequence: i64 = column(row, "sequence")?;
+    let cancelled: i64 = column(row, "cancelled")?;
+    let organizer: Option<String> = column(row, "organizer")?;
+    let response: Option<String> = column(row, "response")?;
+    let attendees: String = column(row, "attendees")?;
+    Ok(Some(InvitationRecord {
+        account,
+        uid: uid.to_owned(),
+        instance: instance.to_owned(),
+        sequence: u32::try_from(sequence).map_err(StorageError::backend)?,
+        cancelled: cancelled != 0,
+        organizer,
+        response: response.as_deref().map(response_from_text).transpose()?,
+        attendees: decode(&attendees)?,
+    }))
+}
+
+pub(crate) fn put(
+    db: &DatabaseConnection,
+    record: &InvitationRecord,
+) -> Result<bool, StorageError> {
+    let attendees = encode(&record.attendees)?;
+    let response = record.response.map(response_text);
+    write(db, |txn| {
+        let held = query(
+            txn,
+            "SELECT 1 AS held FROM accounts WHERE id = ?",
+            vec![record.account.get().into()],
+        )?;
+        if held.is_empty() {
+            return Ok(false);
+        }
+        exec(
+            txn,
+            "INSERT INTO invitations
+                 (account_id, uid, instance, sequence, cancelled, organizer, response, attendees)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (account_id, uid, instance) DO UPDATE SET
+                 sequence = excluded.sequence, cancelled = excluded.cancelled,
+                 organizer = excluded.organizer, response = excluded.response,
+                 attendees = excluded.attendees",
+            vec![
+                record.account.get().into(),
+                record.uid.as_str().into(),
+                record.instance.as_str().into(),
+                i64::from(record.sequence).into(),
+                i64::from(record.cancelled).into(),
+                record.organizer.clone().into(),
+                response.map(str::to_owned).into(),
+                attendees.as_str().into(),
+            ],
+        )?;
+        Ok(true)
+    })
+}

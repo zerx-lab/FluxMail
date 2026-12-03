@@ -42,6 +42,7 @@ mod address;
 mod auth;
 mod autocrypt;
 mod bytes;
+mod calendar;
 mod compose;
 mod directory;
 mod failure;
@@ -68,6 +69,10 @@ pub use auth::{
 };
 pub use autocrypt::{AutocryptPreference, DiscoveredKey, EncryptionRecommendation};
 pub use bytes::Bytes;
+pub use calendar::{
+    EventStatus, EventTime, EventZone, Invitation, InvitationMethod, InvitationResponse,
+    InvitationState, NewInvitation, Participant, ParticipantRole, ParticipationStatus,
+};
 pub use compose::{
     AttachmentContent, ComposeId, Draft, DraftHeader, DsnNotify, DsnRequest, DsnReturn, Identity,
     IdentityFields, IdentityId, NewAttachment, OutboxId, OutboxItem, OutboxKind, OutboxState,

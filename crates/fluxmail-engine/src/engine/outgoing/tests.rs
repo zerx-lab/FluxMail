@@ -191,6 +191,7 @@ fn draft(account: AccountId) -> Draft {
         sensitivity: None,
         reply_to: None,
         headers: Vec::new(),
+        invitation: None,
     }
 }
 
@@ -1532,6 +1533,7 @@ fn a_draft_asking_for_what_its_way_of_sending_cannot_carry_is_refused_before_que
     }
 }
 
+mod invitation;
 mod unsubscribe;
 
 fn jmap_settings() -> ServerSettings {

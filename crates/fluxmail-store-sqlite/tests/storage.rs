@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use fluxmail_engine as engine;
 use fluxmail_engine::{
     AutocryptPeer, BodyState, DirtyMessage, DsnNotify, DsnRequest, DsnReturn, Engine,
-    EngineOptions, Envelope, MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate,
+    EngineOptions, Envelope, InvitationAttendee, InvitationRecord, MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate,
     MessageText, NewKey, NewMessage, NewOutbox, OpId, OpKind, OutboxPhase, Relocation, Schedule,
     SecretSlot, Secrets, SecretsError, Services, Storage, StorageError, StoredMailbox, SystemClock,
     ThreadLinks,
@@ -17,8 +17,8 @@ use fluxmail_engine::{
 use fluxmail_proto::{
     Account, AccountId, Auth, CertificateInfo, CertificatePin, Command, ComposeId, Correspondent,
     CryptoScheme, EmailAddress, Endpoint, Event, Failure, FailureKind, IdentityFields, IdentityId,
-    ImapSettings, KeyId, KeyOrigin, KeyVerification, MailboxId, MailboxRights, MailboxRole,
-    MessageFlags, MessageId, MessageScope, NewAccount, OutboxId, OutboxKind, OutboxState, PartId,
+    ImapSettings, InvitationResponse, KeyId, KeyOrigin, KeyVerification, MailboxId, MailboxRights, MailboxRole,
+    MessageFlags, MessageId, MessageScope, NewAccount, OutboxId, OutboxKind, OutboxState, Participant, ParticipantRole, ParticipationStatus, PartId,
     Proxy, ProxyKind, Query, Response, Scheduled, SearchCriteria, SearchScope, Security, SendUndo,
     ServerSettings, ThreadId, TrustedCertificate,
 };
@@ -6285,4 +6285,89 @@ fn a_decrypted_subject_replaces_the_stored_one_and_is_searchable() {
         storage.thread(message.thread).unwrap()[0].subject,
         "Quarterly plans"
     );
+}
+
+fn invitation_record(account: AccountId, instance: &str) -> InvitationRecord {
+    InvitationRecord {
+        account,
+        uid: "event-1@example.org".to_owned(),
+        instance: instance.to_owned(),
+        sequence: 2,
+        cancelled: false,
+        organizer: Some("grace@example.org".to_owned()),
+        response: Some(InvitationResponse::Tentative),
+        attendees: vec![InvitationAttendee {
+            participant: Participant {
+                address: "ada@example.com".to_owned(),
+                name: Some("Ada \"Countess\", FRS".to_owned()),
+                role: ParticipantRole::Optional,
+                status: ParticipationStatus::Tentative,
+                rsvp: true,
+            },
+            stamp: 1_764_547_200,
+        }],
+    }
+}
+
+#[test]
+fn what_an_account_remembers_of_an_event_is_kept_per_instance_and_goes_with_the_account() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap()
+        .id;
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap()
+        .id;
+    assert_eq!(
+        storage.invitation(ada, "event-1@example.org", "").unwrap(),
+        None
+    );
+
+    let event = invitation_record(ada, "");
+    assert!(storage.put_invitation(&event).unwrap());
+    assert_eq!(
+        storage.invitation(ada, "event-1@example.org", "").unwrap(),
+        Some(event.clone())
+    );
+
+    // Putting again replaces; an instance and another account's event are
+    // kept apart.
+    let mut changed = event.clone();
+    changed.sequence = 3;
+    changed.cancelled = true;
+    changed.response = None;
+    changed.organizer = None;
+    assert!(storage.put_invitation(&changed).unwrap());
+    let instance = invitation_record(ada, "20261215T090000Z");
+    assert!(storage.put_invitation(&instance).unwrap());
+    let theirs = invitation_record(bob, "");
+    assert!(storage.put_invitation(&theirs).unwrap());
+    assert_eq!(
+        storage.invitation(ada, "event-1@example.org", "").unwrap(),
+        Some(changed)
+    );
+    assert_eq!(
+        storage
+            .invitation(ada, "event-1@example.org", "20261215T090000Z")
+            .unwrap(),
+        Some(instance)
+    );
+    assert_eq!(
+        storage.invitation(bob, "event-1@example.org", "").unwrap(),
+        Some(theirs.clone())
+    );
+
+    assert!(storage.delete_account(ada).unwrap());
+    assert_eq!(
+        storage.invitation(ada, "event-1@example.org", "").unwrap(),
+        None
+    );
+    assert_eq!(
+        storage.invitation(bob, "event-1@example.org", "").unwrap(),
+        Some(theirs)
+    );
+    // An account that is gone keeps nothing.
+    assert!(!storage.put_invitation(&invitation_record(ada, "")).unwrap());
 }

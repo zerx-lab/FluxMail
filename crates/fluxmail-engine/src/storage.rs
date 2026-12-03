@@ -4,10 +4,10 @@ use std::ops::RangeInclusive;
 
 use fluxmail_proto::{
     Account, AccountId, AccountProxy, CertificatePin, ComposeId, Correspondent, CryptoScheme,
-    DkimAlgorithm, Directory, DirectoryId, Identity, IdentityFields, IdentityId, KeyId, KeyInfo,
-    KeyOrigin, Mailbox, MailboxId, MailboxRights, MailboxRole, MessageFlags, MessageId,
+    DkimAlgorithm, Directory, DirectoryId, Identity, IdentityFields, IdentityId, InvitationResponse,
+    KeyId, KeyInfo, KeyOrigin, Mailbox, MailboxId, MailboxRights, MailboxRole, MessageFlags, MessageId,
     MessageScope, MessageSummary, NewAccount, OutboxId, OutboxItem, OutboxKind, OutboxState,
-    PartId, Proxy, ProxyMode, ProxyRoute, ReceiptPolicy, RevocationPolicy, Rule, Scheduled,
+    PartId, Participant, Proxy, ProxyMode, ProxyRoute, ReceiptPolicy, RevocationPolicy, Rule, Scheduled,
     SearchCriteria, SearchScope, Security, SendUndo, ServerSettings, ThreadId, ThreadSummary,
     TrustedCertificate, Vacation,
 };
@@ -924,6 +924,53 @@ pub trait Storage: Send {
 
     /// Forgets the directory; `Ok(false)` when there is none.
     fn delete_directory(&mut self, id: DirectoryId) -> Result<bool, StorageError>;
+
+    // Calendar invitations
+
+    /// What is remembered of the event `uid` of `account`; `instance` is the
+    /// [`InvitationRecord::instance`] of the recurring event's instance, or
+    /// empty for the event itself.
+    fn invitation(
+        &self,
+        account: AccountId,
+        uid: &str,
+        instance: &str,
+    ) -> Result<Option<InvitationRecord>, StorageError>;
+
+    /// Keeps what is known of an event, replacing the earlier record of its
+    /// account, `uid` and `instance`. `Ok(false)` when the account is gone.
+    fn put_invitation(&mut self, record: &InvitationRecord) -> Result<bool, StorageError>;
+}
+
+/// What an account remembers of one calendar event, or one instance of a
+/// recurring event, from the iTIP messages it saw and sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitationRecord {
+    pub account: AccountId,
+    pub uid: String,
+    /// The `RECURRENCE-ID` of the instance as iCalendar writes it
+    /// (`20261215T090000Z`, `20261215`); empty for the event itself.
+    pub instance: String,
+    /// The highest `SEQUENCE` seen.
+    pub sequence: u32,
+    /// The organizer withdrew the event at `sequence`.
+    pub cancelled: bool,
+    /// The organizer's address.
+    pub organizer: Option<String>,
+    /// How the person answered the version at `sequence`.
+    pub response: Option<InvitationResponse>,
+    /// Who is invited and what they answered, from the invitations and
+    /// replies seen.
+    pub attendees: Vec<InvitationAttendee>,
+}
+
+/// An attendee of an [`InvitationRecord`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitationAttendee {
+    pub participant: Participant,
+    /// The `DTSTAMP` of the message the status comes from, so that an older
+    /// reply read later does not undo a newer one; 0 when it had none.
+    pub stamp: i64,
 }
 
 /// The network settings that are not a proxy, an authority or a pin.

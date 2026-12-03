@@ -1,18 +1,21 @@
 //! Identities, offline composition and outbound commands.
 
 mod deliver;
+mod invitation;
 mod receipt;
 
 use fluxmail_proto::{
     Account, AccountId, AttachmentContent, ComposeId, Correspondent, Draft, EmailAddress, Event,
     Identity, IdentityFields, IdentityId, MailboxRole, MessageId, OutboxId, OutboxItem, OutboxKind,
-    OutboxState, ServerSettings, UnsubscribeMethod,
+    OutboxState, Participant, ParticipantRole, ParticipationStatus, ServerSettings,
+    UnsubscribeMethod,
 };
 use mail_parser::html_to_text;
 
 use super::{Engine, keys};
-use crate::compose::{self, File, Outgoing, Reply};
+use crate::compose::{self, Calendar, File, Outgoing, Reply};
 use crate::driver::Request;
+use crate::invites;
 use crate::shared::Locked;
 use crate::{
     Error, NewOutbox, OutboxPhase, RemoteError, RemoteErrorKind, Schedule, SecretSlot, Storage,
@@ -240,6 +243,44 @@ impl Engine {
         let from = sender(&identity);
         validate_address(&from.address)?;
         let message_id = compose::new_message_id(&from.address);
+        let prepared = match &draft.invitation {
+            Some(new) => {
+                let organizer = Participant {
+                    address: from.address.clone(),
+                    name: from.name.clone(),
+                    role: ParticipantRole::Chair,
+                    status: ParticipationStatus::NeedsAction,
+                    rsvp: false,
+                };
+                Some(
+                    invites::prepare(
+                        new,
+                        &organizer,
+                        &draft.subject,
+                        || compose::new_message_id(&from.address),
+                        date,
+                    )
+                    .map_err(|reason| invalid(&reason))?,
+                )
+            }
+            None => None,
+        };
+        for attendee in prepared
+            .iter()
+            .flat_map(|prepared| &prepared.invitation.attendees)
+        {
+            validate_address(&attendee.address)?;
+        }
+        // An invitation without words of its own says what the event is.
+        let text = match &prepared {
+            Some(prepared)
+                if draft.text.as_deref().is_none_or(|text| text.trim().is_empty())
+                    && draft.html.as_deref().is_none_or(|html| html.trim().is_empty()) =>
+            {
+                Some(prepared.text.clone())
+            }
+            _ => draft.text,
+        };
         let outgoing = Outgoing {
             from,
             reply_to: draft.reply_to.or_else(|| {
@@ -252,7 +293,7 @@ impl Engine {
             cc: draft.cc,
             bcc: draft.bcc,
             subject: draft.subject,
-            text: sign_text(draft.text, &identity.signature),
+            text: sign_text(text, &identity.signature),
             html: sign_html(
                 draft.html,
                 &identity.signature,
@@ -275,6 +316,13 @@ impl Engine {
             priority: draft.priority,
             sensitivity: draft.sensitivity,
             headers: draft.headers,
+            calendar: match (&prepared, &draft.invitation) {
+                (Some(prepared), Some(new)) => Some(Calendar {
+                    method: new.method,
+                    ics: prepared.ics.clone(),
+                }),
+                _ => None,
+            },
         };
         let mut envelope = match identity.remote_id {
             Some(remote) => compose::envelope(&outgoing).with_identity(remote),
@@ -297,7 +345,7 @@ impl Engine {
             draft.protection,
             !sending,
         )?;
-        self.enqueue(NewOutbox {
+        let queued = self.enqueue(NewOutbox {
             compose: draft.compose,
             account: draft.account,
             kind,
@@ -321,7 +369,14 @@ impl Engine {
             forward_of: draft.forward_of,
             receipt_for: None,
             queued_at: date,
-        })
+        });
+        queued?;
+        match &prepared {
+            Some(prepared) if sending => {
+                self.remember_sent_invitation(draft.account, &prepared.invitation)
+            }
+            _ => Ok(()),
+        }
     }
 
     fn enqueue(&self, mut new: NewOutbox) -> Result<(), Error> {
@@ -511,6 +566,7 @@ impl Engine {
             priority: None,
             sensitivity: None,
             headers: Vec::new(),
+            calendar: None,
         };
         let envelope = compose::envelope(&outgoing);
         let raw = compose::build(&outgoing);

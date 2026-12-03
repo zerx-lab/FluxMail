@@ -115,6 +115,12 @@ pub struct Draft {
     /// `List-Unsubscribe`.
     #[serde(default)]
     pub headers: Vec<DraftHeader>,
+    /// Make the message an invitation (or a cancellation) to a calendar
+    /// event, with the draft's identity as the organizer (iMIP, RFC 6047):
+    /// a `text/calendar` part beside the text. Recipients are those of the
+    /// draft; the people the event invites are the invitation's own list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invitation: Option<crate::NewInvitation>,
 }
 
 /// How urgent the sender calls a message. A recipient's client may sort or

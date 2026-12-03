@@ -1,0 +1,41 @@
+//! What an account remembers of a calendar event from the iTIP messages it
+//! saw and sent: the highest `SEQUENCE`, whether the event was withdrawn, how
+//! the person answered, and the attendees' answers (as JSON, a
+//! `Vec<InvitationAttendee>`). `instance` is the `RECURRENCE-ID` of one
+//! instance of a recurring event, empty for the event itself.
+
+use sea_orm::entity::prelude::*;
+
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+#[sea_orm(table_name = "invitations")]
+pub struct Model {
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub account_id: i64,
+    #[sea_orm(primary_key, auto_increment = false, column_type = "Text")]
+    pub uid: String,
+    #[sea_orm(primary_key, auto_increment = false, column_type = "Text")]
+    pub instance: String,
+    pub sequence: i64,
+    #[sea_orm(column_type = "Integer")]
+    pub cancelled: bool,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub organizer: Option<String>,
+    /// `accepted`, `tentative` or `declined`.
+    #[sea_orm(column_type = "Text", nullable)]
+    pub response: Option<String>,
+    #[sea_orm(column_type = "Text")]
+    pub attendees: String,
+}
+
+#[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+pub enum Relation {
+    #[sea_orm(
+        belongs_to = "super::account::Entity",
+        from = "Column::AccountId",
+        to = "super::account::Column::Id",
+        on_delete = "Cascade"
+    )]
+    Account,
+}
+
+impl ActiveModelBehavior for ActiveModel {}

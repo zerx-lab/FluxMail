@@ -15,7 +15,7 @@
 use std::{borrow::Cow, sync::LazyLock};
 
 use fluxmail_proto::{
-    Attachment, Correspondent, MessageBody, MessageId, PartId, Report, Unsubscribe,
+    Attachment, Correspondent, Invitation, MessageBody, MessageId, PartId, Report, Unsubscribe,
 };
 use http::{Uri, uri::Scheme};
 use mail_parser::{
@@ -29,6 +29,7 @@ use crate::{NewMessage, RemoteMessage, ThreadLinks};
 pub(crate) mod flowed;
 #[cfg(test)]
 mod formats;
+pub(crate) mod ical;
 pub(crate) mod receipt;
 mod report;
 mod tnef;
@@ -283,6 +284,34 @@ pub fn report(raw: &[u8]) -> Option<Report> {
     report::read(&PARSER.parse(raw)?)
 }
 
+/// The calendar event a message invites to, answers, changes or withdraws
+/// (iMIP, RFC 6047): what its first `text/calendar` part says. `state` is
+/// left at its default: what the account knows beyond the message is the
+/// engine's to add.
+pub fn invitation(raw: &[u8]) -> Option<Invitation> {
+    invitation_of(&PARSER.parse(raw)?)
+}
+
+/// Whether a part of this `type/subtype` may hold a calendar: iMIP's
+/// `text/calendar`, and the `application/ics` some producers attach.
+fn is_calendar_part(mime_type: &str) -> bool {
+    mime_type == "text/calendar" || mime_type == "application/ics"
+}
+
+fn invitation_of(content: &Message<'_>) -> Option<Invitation> {
+    let mut parts = Vec::new();
+    number(entities(content.root()), "", false, &mut parts);
+    parts
+        .iter()
+        .filter(|(_, part)| is_calendar_part(&mime_type(part)))
+        .find_map(|(_, part)| {
+            let method = part
+                .content_type()
+                .and_then(|content_type| content_type.attribute("method"));
+            ical::read(&part.decoded(), method)
+        })
+}
+
 /// The decoded bytes of the part `part` names, from the message's raw
 /// bytes: transfer encoding undone, charset left alone. A `message/rfc822`
 /// part gives the nested message with its headers; a multipart gives its
@@ -424,6 +453,7 @@ pub fn body_sections(structure: &Structure) -> Vec<String> {
         .filter(|(_, part)| {
             (part.is_text() && (part.in_text_body() || part.in_html_body()))
                 || report::is_status_part(&mime_type(part))
+                || is_calendar_part(&mime_type(part))
         })
         .map(|(section, _)| section)
         .collect()
@@ -569,12 +599,14 @@ fn assemble(id: MessageId, head: Option<&Message<'_>>, content: &Message<'_>) ->
     }
     let attachments = attachments(numbered, &containers, html.as_deref());
     let report = report::read(content).map(Box::new);
+    let invitation = invitation_of(content).map(Box::new);
     let Some(head) = head else {
         return MessageBody {
             text,
             html,
             attachments,
             report,
+            invitation,
             ..empty_body(id)
         };
     };
@@ -596,6 +628,7 @@ fn assemble(id: MessageId, head: Option<&Message<'_>>, content: &Message<'_>) ->
         unsubscribe: unsubscribe(&headers),
         report,
         protected_headers: None,
+        invitation,
     }
 }
 
@@ -613,6 +646,7 @@ fn empty_body(id: MessageId) -> MessageBody {
         unsubscribe: None,
         report: None,
         protected_headers: None,
+        invitation: None,
     }
 }
 

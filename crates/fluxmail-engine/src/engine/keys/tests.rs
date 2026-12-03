@@ -354,6 +354,7 @@ fn autocrypt_ignores_forged_addresses_and_expires_after_unprotected_mail() {
         priority: None,
         sensitivity: None,
         headers: Vec::new(),
+        calendar: None,
     };
     let choice = Some(Protection {
         scheme: CryptoScheme::OpenPgp,
@@ -432,6 +433,7 @@ fn plain_outgoing() -> Outgoing<'static> {
         priority: None,
         sensitivity: None,
         headers: Vec::new(),
+        calendar: None,
     }
 }
 

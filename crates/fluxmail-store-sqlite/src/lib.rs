@@ -14,6 +14,7 @@ mod db;
 mod dkim;
 pub mod entity;
 mod identities;
+mod invitations;
 mod junk;
 mod keys;
 mod local_rules;
@@ -38,7 +39,7 @@ use std::path::{Path, PathBuf};
 
 use fluxmail_engine::{
     Authority, AutocryptPeer, BodyState, DirectoryFields, DirtyMessage, DkimSetup, HeldKey,
-    Inserted, JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxStatus,
+    Inserted, InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxStatus,
     MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText, NetworkOptions,
     NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp,
     Relocated, Relocation, Storage, StorageError, StoredMailbox, StoredNetwork, StoredSmimeTrust,
@@ -1080,5 +1081,23 @@ impl Storage for SqliteStorage {
 
     fn delete_directory(&mut self, id: DirectoryId) -> Result<bool, StorageError> {
         self.worker.run(move |db| smime::delete_directory(db, id))
+    }
+
+    // Calendar invitations
+
+    fn invitation(
+        &self,
+        account: AccountId,
+        uid: &str,
+        instance: &str,
+    ) -> Result<Option<InvitationRecord>, StorageError> {
+        let (uid, instance) = (uid.to_owned(), instance.to_owned());
+        self.worker
+            .run(move |db| invitations::get(db, account, &uid, &instance))
+    }
+
+    fn put_invitation(&mut self, record: &InvitationRecord) -> Result<bool, StorageError> {
+        let record = record.clone();
+        self.worker.run(move |db| invitations::put(db, &record))
     }
 }
