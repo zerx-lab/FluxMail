@@ -15,7 +15,8 @@ mod smime;
 use std::sync::Arc;
 
 use fluxmail_engine::{
-    Authority, AutocryptHeader, Clock, Crypto, CryptoError, Generate, KeyLookup, KeyMaterial,
+    Authority, AutocryptHeader, AutocryptSetupKey, Clock, Crypto, CryptoError, Generate,
+    KeyLookup, KeyMaterial,
     Protect, Revocation, SecretExport, SystemClock, Unprotected,
 };
 use fluxmail_proto::{CryptoScheme, MessageSecurity};
@@ -204,6 +205,23 @@ impl Crypto for Cryptography {
 
     fn discovered_keys(&self, data: &[u8], address: &str) -> Result<Vec<KeyMaterial>, CryptoError> {
         pgp::keys::discovered(data, address, self.clock.now())
+    }
+
+    fn autocrypt_setup_seal(
+        &self,
+        secret: &str,
+        prefer_encrypt: bool,
+        setup_code: &str,
+    ) -> Result<String, CryptoError> {
+        pgp::setup::seal(secret, prefer_encrypt, setup_code)
+    }
+
+    fn autocrypt_setup_open(
+        &self,
+        message: &str,
+        setup_code: &str,
+    ) -> Result<AutocryptSetupKey, CryptoError> {
+        pgp::setup::open(message, setup_code)
     }
 
     fn export(&self, scheme: CryptoScheme, public: &[u8]) -> Result<String, CryptoError> {

@@ -9,7 +9,8 @@ use fluxmail_proto::{
 };
 
 use super::engine::{
-    AuthError, Authority, Authorizer, AutocryptHeader, CertificateFetcher, Connector, Crypto,
+    AuthError, Authority, Authorizer, AutocryptHeader, AutocryptSetupKey, CertificateFetcher,
+    Connector, Crypto,
     CryptoError, DirectoryConnector, DirectoryQuery, DirectoryRecord, Discovery, DiscoveryError,
     DkimSigner, Generate, KeyLookup, KeyMaterial, Login, MailAuth, MailAuthError, MailSession,
     Network, NetworkConfig, NewDkimKey, PendingGrant, PopConnector, PopSession, Protect, Refreshed,
@@ -190,6 +191,23 @@ impl Crypto for UnusedService {
 
     fn autocrypt_parse(&self, _header: &str) -> Result<AutocryptHeader, CryptoError> {
         unexpected("Crypto::autocrypt_parse")
+    }
+
+    fn autocrypt_setup_seal(
+        &self,
+        _secret: &str,
+        _prefer_encrypt: bool,
+        _setup_code: &str,
+    ) -> Result<String, CryptoError> {
+        unexpected("Crypto::autocrypt_setup_seal")
+    }
+
+    fn autocrypt_setup_open(
+        &self,
+        _message: &str,
+        _setup_code: &str,
+    ) -> Result<AutocryptSetupKey, CryptoError> {
+        unexpected("Crypto::autocrypt_setup_open")
     }
 
     fn export(&self, _scheme: CryptoScheme, _public: &[u8]) -> Result<String, CryptoError> {

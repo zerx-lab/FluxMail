@@ -31,10 +31,12 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 mod directory;
 mod memory;
+mod pgp;
 mod unused;
 
 pub(crate) use directory::{FakeCertificates, FakeDirectory};
 pub(crate) use memory::MemoryStorage;
+pub(crate) use pgp::ScriptedPgp;
 use unused::UnusedService;
 
 // ---------------------------------------------------------------- secrets

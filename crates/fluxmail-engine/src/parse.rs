@@ -30,6 +30,7 @@ pub(crate) mod arrival;
 pub(crate) mod flowed;
 #[cfg(test)]
 mod formats;
+pub(crate) mod gossip;
 pub(crate) mod ical;
 mod protected;
 pub(crate) mod receipt;

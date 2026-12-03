@@ -144,6 +144,30 @@ pub trait Crypto: Send + Sync {
     /// [`CryptoError::Malformed`] when `data` holds no OpenPGP public key.
     fn discovered_keys(&self, data: &[u8], address: &str) -> Result<Vec<KeyMaterial>, CryptoError>;
 
+    /// The OpenPGP message of an Autocrypt Setup Message (Autocrypt Level 1,
+    /// section 4): the armored OpenPGP `secret` key (unprotected), marked
+    /// with `Autocrypt-Prefer-Encrypt: mutual` when `prefer_encrypt`,
+    /// encrypted symmetrically with the Setup Code and armored with
+    /// `Passphrase-Format: numeric9x4` and `Passphrase-Begin`. `setup_code`
+    /// is the 36 digits, with or without the dashes between the blocks of
+    /// four; anything else is [`CryptoError::Malformed`].
+    fn autocrypt_setup_seal(
+        &self,
+        secret: &str,
+        prefer_encrypt: bool,
+        setup_code: &str,
+    ) -> Result<String, CryptoError>;
+
+    /// Opens the armored OpenPGP message of an Autocrypt Setup Message with
+    /// its Setup Code. A code that does not open it is
+    /// [`CryptoError::WrongPassphrase`]; text that is no Setup Message is
+    /// [`CryptoError::Malformed`].
+    fn autocrypt_setup_open(
+        &self,
+        message: &str,
+        setup_code: &str,
+    ) -> Result<AutocryptSetupKey, CryptoError>;
+
     /// A public key as it is shared: the armored OpenPGP key, or the PEM of
     /// an S/MIME certificate and its chain.
     fn export(&self, scheme: CryptoScheme, public: &[u8]) -> Result<String, CryptoError>;
@@ -412,6 +436,24 @@ pub struct AutocryptHeader {
     pub prefer_encrypt: bool,
     /// The key, public part only; its `addresses` hold `address`.
     pub key: KeyMaterial,
+}
+
+/// What an Autocrypt Setup Message carried.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AutocryptSetupKey {
+    /// The armored OpenPGP secret key, unprotected.
+    pub secret: String,
+    /// The message's `Autocrypt-Prefer-Encrypt` armor header said `mutual`.
+    pub prefer_encrypt: bool,
+}
+
+impl fmt::Debug for AutocryptSetupKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AutocryptSetupKey")
+            .field("secret", &"<redacted>")
+            .field("prefer_encrypt", &self.prefer_encrypt)
+            .finish()
+    }
 }
 
 /// Why a [`Crypto`] call failed.

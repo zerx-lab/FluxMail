@@ -50,7 +50,8 @@ mod worker;
 
 pub use clock::{Clock, SystemClock};
 pub use crypto::{
-    AutocryptHeader, CertificateTrust, Crypto, CryptoError, Fetch, Generate, KeyLookup,
+    AutocryptHeader, AutocryptSetupKey, CertificateTrust, Crypto, CryptoError, Fetch, Generate,
+    KeyLookup,
     KeyMaterial, KeyQuery, Protect, Revocation, SecretExport, StoredKey, Unprotected,
 };
 pub use directory::{DirectoryConnector, DirectoryQuery, DirectoryRecord};

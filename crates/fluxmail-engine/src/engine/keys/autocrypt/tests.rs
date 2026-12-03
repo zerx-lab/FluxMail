@@ -1,0 +1,754 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use fluxmail_proto::{
+    AccountId, AutocryptPreference, Command, CryptoScheme, EmailAddress, Endpoint,
+    EncryptionRecommendation,
+    Failure, FailureKind, KeyGeneration, KeyId, KeyInfo, KeyOrigin, MailboxRole, MessageId,
+    Protection, Query, Response,
+};
+
+use super::super::render_outgoing;
+use super::AUTOCRYPT_FRESHNESS;
+use crate::compose::Outgoing;
+use crate::testing::{Fixture, ScriptedPgp, manual_sync, person};
+use crate::{
+    AutocryptPeer, Crypto, CryptoError, Engine, Error, Login, NewKey, NewMessage, RemoteError,
+    RemoteErrorKind, SecretSlot, Secrets, Storage, Submission, Submitter,
+};
+
+const NOW: i64 = 1_764_547_200;
+const DAY: i64 = 24 * 60 * 60;
+const CODE: &str = "1742-0185-6197-1303-7016-8412-3581-4441-0597";
+const ENCRYPTED: &[u8] = b"MIME-Version: 1.0\r\nContent-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=x\r\n\r\n--x--\r\n";
+
+use EncryptionRecommendation::{Available, Disable, Discourage, Encrypt};
+
+/// A submission server that cannot be reached, so queued mail stays queued.
+struct Down;
+
+impl Submitter for Down {
+    fn connect(&self, _: &Endpoint, _: &Login<'_>) -> Result<Box<dyn Submission>, RemoteError> {
+        Err(RemoteError::new(
+            RemoteErrorKind::Unsupported,
+            "test: no submission server",
+        ))
+    }
+}
+
+fn start(fx: &Fixture) -> (Engine, ScriptedPgp) {
+    let pgp = ScriptedPgp::default();
+    let mut services = fx.services();
+    services.crypto = Box::new(pgp.clone());
+    services.submitter = Box::new(Down);
+    (Engine::new(services, manual_sync(10)), pgp)
+}
+
+fn generate(engine: &Engine, account: AccountId) -> KeyInfo {
+    engine
+        .execute(Command::GenerateKey {
+            account,
+            options: KeyGeneration::default(),
+        })
+        .unwrap();
+    let Response::Keys(mut keys) = engine.query(Query::Keys).unwrap() else {
+        panic!("wrong response")
+    };
+    keys.pop().unwrap()
+}
+
+fn key_of(fx: &Fixture, address: &str, origin: KeyOrigin, expires: Option<i64>) -> KeyId {
+    let scheme = if origin == KeyOrigin::Directory {
+        CryptoScheme::Smime
+    } else {
+        CryptoScheme::OpenPgp
+    };
+    fx.storage
+        .clone()
+        .put_key(NewKey {
+            scheme,
+            fingerprint: format!("{}-{origin:?}-{expires:?}", address.to_ascii_uppercase()),
+            addresses: vec![address.to_owned()],
+            names: Vec::new(),
+            secret: false,
+            account: None,
+            created: 1,
+            expires,
+            origin,
+            protected: false,
+            pending: false,
+            public: address.as_bytes().to_vec(),
+        })
+        .unwrap()
+        .info
+        .id
+}
+
+/// A peer whose Autocrypt key arrived `age` seconds before the newest
+/// message seen from it, that message being a day old.
+fn autocrypt_peer(
+    fx: &Fixture,
+    account: AccountId,
+    address: &str,
+    age: i64,
+    prefer_encrypt: bool,
+    expires: Option<i64>,
+) {
+    let key = key_of(fx, address, KeyOrigin::Autocrypt, expires);
+    fx.storage
+        .clone()
+        .put_autocrypt_peer(&AutocryptPeer {
+            account,
+            address: address.to_owned(),
+            key: Some(key),
+            last_seen: NOW - DAY,
+            autocrypt_timestamp: NOW - DAY - age,
+            prefer_encrypt,
+            gossip_key: None,
+            gossip_timestamp: 0,
+        })
+        .unwrap();
+}
+
+fn gossip_peer(fx: &Fixture, account: AccountId, address: &str) {
+    let key = key_of(fx, address, KeyOrigin::Autocrypt, None);
+    fx.storage
+        .clone()
+        .put_autocrypt_peer(&AutocryptPeer {
+            account,
+            address: address.to_owned(),
+            key: None,
+            last_seen: 0,
+            autocrypt_timestamp: i64::MIN,
+            prefer_encrypt: false,
+            gossip_key: Some(key),
+            gossip_timestamp: NOW - DAY,
+        })
+        .unwrap();
+}
+
+fn recommend(
+    engine: &Engine,
+    account: AccountId,
+    to: &[&str],
+    reply_to: Option<MessageId>,
+) -> EncryptionRecommendation {
+    let recipients = to
+        .iter()
+        .map(|address| EmailAddress::parse(address).unwrap())
+        .collect();
+    let Response::EncryptionRecommendation(found) = engine
+        .query(Query::EncryptionRecommendation {
+            account,
+            recipients,
+            reply_to,
+        })
+        .unwrap()
+    else {
+        panic!("wrong response")
+    };
+    found
+}
+
+static MAILBOXES: AtomicUsize = AtomicUsize::new(0);
+
+fn seed(fx: &Fixture, account: AccountId, raw: &[u8]) -> MessageId {
+    let mut storage = fx.storage.clone();
+    let name = format!("Box{}", MAILBOXES.fetch_add(1, Ordering::Relaxed));
+    let mailbox = storage
+        .create_local_mailbox(account, vec![name], MailboxRole::Other)
+        .unwrap();
+    storage
+        .insert_messages(
+            mailbox.mailbox.id,
+            vec![NewMessage {
+                raw: Some(raw.to_vec()),
+                ..NewMessage::default()
+            }],
+        )
+        .unwrap()
+        .added
+        .first()
+        .unwrap()
+        .id
+}
+
+fn read(engine: &Engine, id: MessageId) {
+    let Response::MessageBody(_) = engine.query(Query::MessageBody { id }).unwrap() else {
+        panic!("wrong response")
+    };
+}
+
+fn peer_of(fx: &Fixture, account: AccountId, address: &str) -> Option<AutocryptPeer> {
+    fx.storage.autocrypt_peer(account, address).unwrap()
+}
+
+#[test]
+fn a_single_recipients_recommendation_follows_what_the_account_knows_of_the_key() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, _) = start(&fx);
+    generate(&engine, account);
+
+    // (recipient, what the account holds, the account asks for mutual)
+    let set_mutual = |mutual| {
+        engine
+            .execute(Command::SetAutocryptPreference {
+                account,
+                preference: if mutual {
+                    AutocryptPreference::Mutual
+                } else {
+                    AutocryptPreference::NoPreference
+                },
+            })
+            .unwrap();
+    };
+    type Hold = fn(&Fixture, AccountId, &str);
+    let table: [(&str, Hold, bool, EncryptionRecommendation); 16] = [
+        ("nothing", |_, _, _| {}, true, Disable),
+        (
+            "a current key without a preference",
+            |fx, account, who| autocrypt_peer(fx, account, who, 0, false, None),
+            true,
+            Available,
+        ),
+        (
+            "a current key that wants mutual, for an account that does not",
+            |fx, account, who| autocrypt_peer(fx, account, who, 0, true, None),
+            false,
+            Available,
+        ),
+        (
+            "a current key that wants mutual, for an account that does",
+            |fx, account, who| autocrypt_peer(fx, account, who, 0, true, None),
+            true,
+            Encrypt,
+        ),
+        (
+            "a key exactly 35 days behind the newest mail",
+            |fx, account, who| autocrypt_peer(fx, account, who, 35 * DAY, true, None),
+            true,
+            Encrypt,
+        ),
+        (
+            "a key 35 days and a second behind the newest mail",
+            |fx, account, who| autocrypt_peer(fx, account, who, 35 * DAY + 1, false, None),
+            true,
+            Discourage,
+        ),
+        (
+            "a stale key that wanted mutual",
+            |fx, account, who| autocrypt_peer(fx, account, who, 90 * DAY, true, None),
+            true,
+            Discourage,
+        ),
+        (
+            "a stale key next to an imported one",
+            |fx, account, who| {
+                autocrypt_peer(fx, account, who, 90 * DAY, true, None);
+                key_of(fx, who, KeyOrigin::Imported, None);
+            },
+            true,
+            Available,
+        ),
+        (
+            "a gossip key only",
+            |fx, account, who| gossip_peer(fx, account, who),
+            true,
+            Discourage,
+        ),
+        (
+            "an imported key that nobody advertises",
+            |fx, _, who| {
+                key_of(fx, who, KeyOrigin::Imported, None);
+            },
+            true,
+            Available,
+        ),
+        (
+            "an S/MIME certificate from a directory",
+            |fx, _, who| {
+                key_of(fx, who, KeyOrigin::Directory, None);
+            },
+            true,
+            Available,
+        ),
+        (
+            "a key found by Web Key Directory",
+            |fx, _, who| {
+                key_of(fx, who, KeyOrigin::Wkd, None);
+            },
+            true,
+            Available,
+        ),
+        (
+            "an imported key that has expired",
+            |fx, _, who| {
+                key_of(fx, who, KeyOrigin::Imported, Some(NOW - 1));
+            },
+            true,
+            Disable,
+        ),
+        (
+            "an advertised key that has expired",
+            |fx, account, who| autocrypt_peer(fx, account, who, 0, true, Some(NOW - 1)),
+            true,
+            Disable,
+        ),
+        (
+            "an Autocrypt key that was never stored for anybody",
+            |fx, _, who| {
+                key_of(fx, who, KeyOrigin::Autocrypt, None);
+            },
+            true,
+            Disable,
+        ),
+        (
+            "an advertised key and a gossip key",
+            |fx, account, who| {
+                autocrypt_peer(fx, account, who, 0, false, None);
+                let gossip = key_of(fx, who, KeyOrigin::Autocrypt, Some(NOW + 10 * DAY));
+                let mut peer = fx.storage.autocrypt_peer(account, who).unwrap().unwrap();
+                peer.gossip_key = Some(gossip);
+                fx.storage.clone().put_autocrypt_peer(&peer).unwrap();
+            },
+            true,
+            Available,
+        ),
+    ];
+    assert_eq!(AUTOCRYPT_FRESHNESS, 35 * DAY);
+    for (index, (what, hold, mutual, expected)) in table.into_iter().enumerate() {
+        let who = format!("peer{index}@example.org");
+        hold(&fx, account, &who);
+        set_mutual(mutual);
+        assert_eq!(recommend(&engine, account, &[&who], None), expected, "{what}");
+    }
+}
+
+#[test]
+fn a_message_to_several_recipients_is_as_good_as_its_weakest() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, _) = start(&fx);
+    generate(&engine, account);
+    engine
+        .execute(Command::SetAutocryptPreference {
+            account,
+            preference: AutocryptPreference::Mutual,
+        })
+        .unwrap();
+    autocrypt_peer(&fx, account, "mutual@example.org", 0, true, None);
+    autocrypt_peer(&fx, account, "also-mutual@example.org", 0, true, None);
+    autocrypt_peer(&fx, account, "plain@example.org", 0, false, None);
+    autocrypt_peer(&fx, account, "stale@example.org", 60 * DAY, true, None);
+    gossip_peer(&fx, account, "gossip@example.org");
+
+    let all = |to: &[&str]| recommend(&engine, account, to, None);
+    assert_eq!(all(&["mutual@example.org", "also-mutual@example.org"]), Encrypt);
+    assert_eq!(all(&["mutual@example.org", "plain@example.org"]), Available);
+    assert_eq!(all(&["plain@example.org", "stale@example.org"]), Discourage);
+    assert_eq!(all(&["mutual@example.org", "gossip@example.org"]), Discourage);
+    assert_eq!(all(&["plain@example.org", "stranger@example.org"]), Disable);
+    assert_eq!(
+        all(&["stale@example.org", "stranger@example.org", "plain@example.org"]),
+        Disable
+    );
+    assert_eq!(all(&[]), Disable);
+}
+
+#[test]
+fn an_account_without_a_key_of_its_own_cannot_encrypt() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, _) = start(&fx);
+    autocrypt_peer(&fx, account, "bob@example.org", 0, true, None);
+    assert_eq!(recommend(&engine, account, &["bob@example.org"], None), Disable);
+    generate(&engine, account);
+    assert_ne!(recommend(&engine, account, &["bob@example.org"], None), Disable);
+    assert!(matches!(
+        engine.query(Query::EncryptionRecommendation {
+            account: AccountId::new(999),
+            recipients: Vec::new(),
+            reply_to: None,
+        }),
+        Err(Error::AccountNotFound(_))
+    ));
+}
+
+#[test]
+fn an_answer_to_an_encrypted_message_is_encrypted_unless_a_key_is_doubtful() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, pgp) = start(&fx);
+    generate(&engine, account);
+    autocrypt_peer(&fx, account, "bob@example.org", 0, false, None);
+    autocrypt_peer(&fx, account, "old@example.org", 60 * DAY, false, None);
+    let plain = seed(
+        &fx,
+        account,
+        b"From: bob@example.org\r\nTo: ada@example.com\r\nContent-Type: text/plain\r\n\r\nhi\r\n",
+    );
+    let sealed = seed(
+        &fx,
+        account,
+        &[b"From: bob@example.org\r\nTo: ada@example.com\r\n".as_slice(), ENCRYPTED].concat(),
+    );
+    pgp.opens_as(b"Content-Type: text/plain\r\n\r\nsecret\r\n");
+    let bob = ["bob@example.org"];
+    // Mail that was not encrypted does not make its answer encrypted.
+    assert_eq!(recommend(&engine, account, &bob, Some(plain)), Available);
+    assert_eq!(recommend(&engine, account, &bob, Some(sealed)), Encrypt);
+    assert_eq!(recommend(&engine, account, &bob, None), Available);
+    assert_eq!(
+        recommend(&engine, account, &["old@example.org"], Some(sealed)),
+        Discourage
+    );
+    assert_eq!(
+        recommend(&engine, account, &["stranger@example.org"], Some(sealed)),
+        Disable
+    );
+    assert!(matches!(
+        engine.query(Query::EncryptionRecommendation {
+            account,
+            recipients: Vec::new(),
+            reply_to: Some(MessageId::new(404)),
+        }),
+        Err(Error::MessageNotFound(_))
+    ));
+}
+
+fn outgoing(to: &[&str], cc: &[&str], bcc: &[&str]) -> Outgoing<'static> {
+    let people = |list: &[&str]| list.iter().map(|address| person(None, address)).collect();
+    Outgoing {
+        from: person(None, "ada@example.com"),
+        reply_to: None,
+        to: people(to),
+        cc: people(cc),
+        bcc: people(bcc),
+        subject: "private".into(),
+        text: Some("plaintext".into()),
+        html: None,
+        files: Vec::new(),
+        reply: None,
+        date: NOW,
+        message_id: "1@example.com".into(),
+        request_receipt: false,
+        autocrypt: None,
+        priority: None,
+        sensitivity: None,
+        headers: Vec::new(),
+        calendar: None,
+    }
+}
+
+const ENCRYPT: Protection = Protection {
+    scheme: CryptoScheme::OpenPgp,
+    sign: false,
+    encrypt: true,
+    inline: false,
+};
+
+fn headers_of(entity: &[u8]) -> String {
+    let text = String::from_utf8_lossy(entity);
+    text.split("\r\n\r\n").next().unwrap_or_default().to_owned()
+}
+
+#[test]
+fn an_encrypted_message_to_several_people_gossips_the_visible_recipients_keys() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, pgp) = start(&fx);
+    generate(&engine, account);
+    for who in ["bob@example.org", "carol@example.org", "dave@example.org"] {
+        autocrypt_peer(&fx, account, who, 0, false, None);
+    }
+    let send = |message: &Outgoing<'_>, protection| {
+        render_outgoing(&engine.shared, account, message, Some(protection), false).unwrap();
+        pgp.protected().pop().unwrap()
+    };
+
+    let entity = send(
+        &outgoing(&["bob@example.org"], &["carol@example.org"], &["dave@example.org"]),
+        ENCRYPT,
+    );
+    let head = headers_of(&entity);
+    assert!(head.contains("Autocrypt-Gossip: addr=bob@example.org; keydata=bob@example.org"), "{head}");
+    assert!(head.contains("Autocrypt-Gossip: addr=carol@example.org; keydata=carol@example.org"), "{head}");
+    // A blind copy stays blind, and the sender is not gossiped about. The
+    // protected headers (RFC 9788) name the sender, so look at gossip only.
+    assert!(!head.contains("dave@example.org"), "{head}");
+    assert!(!head.contains("addr=ada@example.com"), "{head}");
+    assert!(String::from_utf8_lossy(&entity).contains("plaintext"));
+
+    // One recipient has nobody to be told of.
+    let alone = send(&outgoing(&["bob@example.org"], &[], &[]), ENCRYPT);
+    assert!(!headers_of(&alone).contains("Autocrypt-Gossip"));
+
+    // Mail that is only signed is not encrypted: no keys go with it.
+    let signed = send(
+        &outgoing(&["bob@example.org", "carol@example.org"], &[], &[]),
+        Protection {
+            sign: true,
+            encrypt: false,
+            ..ENCRYPT
+        },
+    );
+    assert!(!headers_of(&signed).contains("Autocrypt-Gossip"));
+
+    // Inline PGP has no header block of its own for them.
+    let inline = send(
+        &outgoing(&["bob@example.org", "carol@example.org"], &[], &[]),
+        Protection {
+            inline: true,
+            ..ENCRYPT
+        },
+    );
+    assert!(!headers_of(&inline).contains("Autocrypt-Gossip"));
+}
+
+#[test]
+fn gossip_in_an_encrypted_message_teaches_the_keys_of_its_other_recipients() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, pgp) = start(&fx);
+    generate(&engine, account);
+    let raw = |date: &str| {
+        [
+            format!(
+                "From: bob@example.org\r\nTo: ada@example.com, Carol <carol@example.org>\r\nCc: dave@example.org\r\nDate: {date}\r\n"
+            )
+            .into_bytes(),
+            ENCRYPTED.to_vec(),
+        ]
+        .concat()
+    };
+    let inner = |carol: &str| {
+        format!(
+            "Autocrypt-Gossip: addr=carol@example.org;\r\n keydata={carol}\r\nAutocrypt-Gossip: addr=Dave@Example.org; keydata=dave-key\r\nAutocrypt-Gossip: addr=mallory@example.org; keydata=mallory-key\r\nAutocrypt-Gossip: addr=ada@example.com; keydata=ada-forged\r\nAutocrypt-Gossip: nonsense\r\nContent-Type: text/plain\r\n\r\nhello\r\n"
+        )
+    };
+
+    pgp.opens_as(inner("carol-old").as_bytes());
+    let first = seed(&fx, account, &raw("Sat, 29 Nov 2025 00:00:00 +0000"));
+    read(&engine, first);
+    let carol = peer_of(&fx, account, "carol@example.org").unwrap();
+    let old_key = carol.gossip_key.unwrap();
+    assert_eq!(carol.gossip_timestamp, 1_764_374_400);
+    assert_eq!(carol.key, None);
+    assert!(!carol.prefer_encrypt);
+    let dave = peer_of(&fx, account, "dave@example.org").unwrap();
+    assert!(dave.gossip_key.is_some());
+    // Only the people the message went to, and not the account itself.
+    assert!(peer_of(&fx, account, "mallory@example.org").is_none());
+    assert!(peer_of(&fx, account, "ada@example.com").is_none());
+    assert!(peer_of(&fx, account, "bob@example.org").is_none());
+    let Response::Keys(keys) = engine.query(Query::Keys).unwrap() else {
+        panic!("wrong response")
+    };
+    assert!(keys.iter().any(|key| key.id == old_key && key.origin == KeyOrigin::Autocrypt));
+    assert!(!keys.iter().any(|key| key.addresses.iter().any(|a| a == "mallory@example.org")));
+
+    // The gossip key serves, with misgivings.
+    assert_eq!(recommend(&engine, account, &["carol@example.org"], None), Discourage);
+    render_outgoing(
+        &engine.shared,
+        account,
+        &outgoing(&["carol@example.org"], &[], &[]),
+        Some(ENCRYPT),
+        false,
+    )
+    .unwrap();
+
+    // An older message cannot take the place of a newer one's gossip.
+    pgp.opens_as(inner("carol-older").as_bytes());
+    let older = seed(&fx, account, &raw("Fri, 28 Nov 2025 00:00:00 +0000"));
+    read(&engine, older);
+    assert_eq!(peer_of(&fx, account, "carol@example.org").unwrap().gossip_key, Some(old_key));
+
+    // A newer one does.
+    pgp.opens_as(inner("carol-new").as_bytes());
+    let newer = seed(&fx, account, &raw("Sun, 30 Nov 2025 00:00:00 +0000"));
+    read(&engine, newer);
+    let carol = peer_of(&fx, account, "carol@example.org").unwrap();
+    assert_ne!(carol.gossip_key, Some(old_key));
+    assert_eq!(carol.gossip_timestamp, 1_764_460_800);
+}
+
+#[test]
+fn gossip_outside_an_encrypted_payload_is_not_believed() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, _) = start(&fx);
+    generate(&engine, account);
+    let header = "Autocrypt-Gossip: addr=carol@example.org; keydata=carol-key\r\n";
+    // In the clear: anybody on the way could have written it.
+    let plain = seed(
+        &fx,
+        account,
+        format!("From: bob@example.org\r\nTo: ada@example.com, carol@example.org\r\n{header}Content-Type: text/plain\r\n\r\nhi\r\n").as_bytes(),
+    );
+    read(&engine, plain);
+    assert!(peer_of(&fx, account, "carol@example.org").is_none());
+}
+
+#[test]
+fn a_setup_message_is_read_with_its_code_and_gives_the_account_its_key_back() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, pgp) = start(&fx);
+    let message = |code: &str, prefer| {
+        let sealed = pgp
+            .autocrypt_setup_seal("secret-key:ada@example.com", prefer, code)
+            .unwrap();
+        seed(
+            &fx,
+            account,
+            format!(
+                "From: ada@example.com\r\nTo: ada@example.com\r\nSubject: Autocrypt Setup Message\r\nAutocrypt-Setup-Message: v1\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nexplanation\r\n--b\r\nContent-Type: application/autocrypt-setup\r\nContent-Disposition: attachment; filename=\"autocrypt-setup-message.html\"\r\n\r\n<html><body>\r\n<pre>\r\n{sealed}\r\n</pre>\r\n</body></html>\r\n--b--\r\n"
+            )
+            .as_bytes(),
+        )
+    };
+    let import = |id, code: &str| {
+        engine.execute(Command::ImportAutocryptSetupMessage {
+            message: id,
+            setup_code: code.to_owned(),
+        })
+    };
+    let keys = || {
+        let Response::Keys(keys) = engine.query(Query::Keys).unwrap() else {
+            panic!("wrong response")
+        };
+        keys
+    };
+    let preference = || {
+        let Response::AutocryptPreference(found) = engine
+            .query(Query::AutocryptPreference { account })
+            .unwrap()
+        else {
+            panic!("wrong response")
+        };
+        found
+    };
+
+    let id = message(CODE, true);
+    // A wrong code, and one that is no code, change nothing.
+    let wrong = "1742-0185-6197-1303-7016-8412-3581-4441-0000";
+    let error = import(id, wrong).unwrap_err();
+    assert!(matches!(&error, Error::Crypto(CryptoError::WrongPassphrase)), "{error}");
+    assert_eq!(Failure::from(error).kind, FailureKind::InvalidInput);
+    assert!(matches!(import(id, "1234"), Err(Error::Crypto(CryptoError::Malformed(_)))));
+    assert!(keys().is_empty());
+    assert_eq!(preference(), AutocryptPreference::NoPreference);
+
+    // The right one, however the person typed it, gives the key.
+    import(id, &CODE.replace('-', " ")).unwrap();
+    let held = keys();
+    let key = held.first().unwrap();
+    assert!(key.secret && !key.pending);
+    assert_eq!(key.account, Some(account));
+    assert_eq!(key.origin, KeyOrigin::Imported);
+    assert_eq!(key.addresses, ["ada@example.com"]);
+    assert_eq!(
+        fx.secrets
+            .get(SecretSlot::PrivateKey(key.id))
+            .unwrap()
+            .as_deref(),
+        Some("secret-key:ada@example.com")
+    );
+    assert_eq!(preference(), AutocryptPreference::Mutual);
+
+    // A key that asked for no preference takes the preference back.
+    let calm = message(CODE, false);
+    import(calm, CODE).unwrap();
+    assert_eq!(preference(), AutocryptPreference::NoPreference);
+    assert_eq!(keys().len(), 1);
+
+    // Mail that is no Setup Message is refused as such.
+    let other = seed(&fx, account, b"From: bob@example.org\r\nContent-Type: text/plain\r\n\r\nhi\r\n");
+    let error = import(other, CODE).unwrap_err();
+    assert!(matches!(error, Error::Crypto(CryptoError::Malformed(_))), "{error}");
+    assert!(matches!(import(MessageId::new(404), CODE), Err(Error::MessageNotFound(_))));
+}
+
+#[test]
+fn a_setup_message_is_queued_unencrypted_to_the_accounts_own_address_and_opens_with_its_code() {
+    let fx = Fixture::new();
+    let account = fx.configured_account("ada@example.com").id;
+    let (engine, _) = start(&fx);
+    let send = |code: &str| {
+        engine.execute(Command::SendAutocryptSetupMessage {
+            account,
+            setup_code: code.to_owned(),
+        })
+    };
+    // No key, nothing to send; a code that is no code, nothing either.
+    assert!(matches!(
+        send(CODE),
+        Err(Error::Crypto(CryptoError::Unusable(_)))
+    ));
+    let own = generate(&engine, account);
+    assert!(matches!(
+        send("1234"),
+        Err(Error::Crypto(CryptoError::Malformed(_)))
+    ));
+    assert!(fx.storage.outbox(None).unwrap().is_empty());
+    assert!(matches!(
+        engine.execute(Command::SendAutocryptSetupMessage {
+            account: AccountId::new(999),
+            setup_code: CODE.to_owned(),
+        }),
+        Err(Error::AccountNotFound(_))
+    ));
+
+    engine
+        .execute(Command::SetAutocryptPreference {
+            account,
+            preference: AutocryptPreference::Mutual,
+        })
+        .unwrap();
+    send(CODE).unwrap();
+    let queued = fx.storage.outbox(None).unwrap();
+    let [entry] = queued.as_slice() else {
+        panic!("expected one queued message, found {}", queued.len())
+    };
+    assert_eq!(entry.envelope.recipients, ["ada@example.com"]);
+    let raw = fx.storage.outbox_raw(entry.item.id).unwrap().unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.contains("Autocrypt-Setup-Message: v1\r\n"), "{text}");
+    assert!(text.contains("multipart/mixed"), "{text}");
+    assert!(text.contains("application/autocrypt-setup"), "{text}");
+    assert!(!text.contains("multipart/encrypted"), "{text}");
+
+    // What another device receives opens with the code, and only with it.
+    let received = seed(&fx, account, &raw);
+    let wrong = engine
+        .execute(Command::ImportAutocryptSetupMessage {
+            message: received,
+            setup_code: "1742-0185-6197-1303-7016-8412-3581-4441-0000".to_owned(),
+        })
+        .unwrap_err();
+    assert!(matches!(wrong, Error::Crypto(CryptoError::WrongPassphrase)));
+    // The device forgets the key, as a new one would not have it.
+    engine.execute(Command::RemoveKey { id: own.id }).unwrap();
+    engine
+        .execute(Command::ImportAutocryptSetupMessage {
+            message: received,
+            setup_code: CODE.to_owned(),
+        })
+        .unwrap();
+    let Response::AutocryptPreference(preference) = engine
+        .query(Query::AutocryptPreference { account })
+        .unwrap()
+    else {
+        panic!("wrong response")
+    };
+    assert_eq!(preference, AutocryptPreference::Mutual);
+    let Response::Keys(keys) = engine.query(Query::Keys).unwrap() else {
+        panic!("wrong response")
+    };
+    let [key] = keys.as_slice() else {
+        panic!("expected the one key back, found {}", keys.len())
+    };
+    assert!(key.secret);
+    assert_eq!(key.account, Some(account));
+}

@@ -4,8 +4,9 @@ use std::collections::HashSet;
 
 use fluxmail_proto::{
     AccountId, AutocryptPreference, Bytes, CryptoScheme, DiscoveredKey, EmailAddress,
-    EncryptionRecommendation, Event, KeyGeneration, KeyId, KeyImport, KeyInfo, KeyOrigin,
+    Event, KeyGeneration, KeyId, KeyImport, KeyInfo, KeyOrigin,
     MessageBody, MessageId, PartId, ProtectedHeaders, Protection, SecretKeyExport, SecretKeyFormat,
+    SignatureStatus,
 };
 
 use super::Engine;
@@ -18,7 +19,8 @@ use crate::{
     Unprotected,
 };
 
-const AUTOCRYPT_FRESHNESS: i64 = 35 * 24 * 60 * 60;
+mod autocrypt;
+
 pub(super) const PROTECTED_PART: &str = "secure:";
 
 impl Engine {
@@ -138,31 +140,6 @@ impl Engine {
         fingerprint: &str,
     ) -> Result<(), Error> {
         discovery::import(self, address, fingerprint)
-    }
-
-    pub(super) fn encryption_recommendation(
-        &self,
-        _account: AccountId,
-        _recipients: &[EmailAddress],
-        _reply_to: Option<MessageId>,
-    ) -> Result<EncryptionRecommendation, Error> {
-        Err(CryptoError::Unsupported("the Autocrypt encryption recommendation".into()).into())
-    }
-
-    pub(super) fn send_autocrypt_setup_message(
-        &self,
-        _account: AccountId,
-        _setup_code: &str,
-    ) -> Result<(), Error> {
-        Err(CryptoError::Unsupported("creating an Autocrypt Setup Message".into()).into())
-    }
-
-    pub(super) fn import_autocrypt_setup_message(
-        &self,
-        _message: MessageId,
-        _setup_code: &str,
-    ) -> Result<(), Error> {
-        Err(CryptoError::Unsupported("importing an Autocrypt Setup Message".into()).into())
     }
 
     pub(super) fn export_key(&self, id: KeyId) -> Result<String, Error> {
@@ -638,6 +615,8 @@ fn protect(
     };
     let sender = own_key(&sender_keys, account, now).ok_or_else(|| missing_key(from))?;
     let mut recipients: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut gossip: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut others = 0_usize;
     if option.encrypt {
         let mut unique = HashSet::new();
         unique.insert(sender.info.id);
@@ -647,6 +626,16 @@ fn protect(
             }
             let key = recipient_key(&*storage, account, &address, scheme, now)?
                 .ok_or_else(|| missing_key(&address))?;
+            others += 1;
+            if scheme == CryptoScheme::OpenPgp
+                && outgoing
+                    .to
+                    .iter()
+                    .chain(&outgoing.cc)
+                    .any(|person| person.address.eq_ignore_ascii_case(&address))
+            {
+                gossip.push((address.clone(), key.public.clone()));
+            }
             if unique.insert(key.info.id) {
                 recipients.push((address, key.public));
             }
@@ -680,11 +669,17 @@ fn protect(
     };
     // Inline OpenPGP protects the text itself: it has no entity of its own
     // to carry the headers (RFC 9788), which stay outside as they are.
-    let entity = if option.inline {
+    let mut entity = if option.inline {
         compose::inner_entity(outgoing, text)
     } else {
         compose::protected_entity(outgoing, text, option.encrypt)
     };
+    // Autocrypt-Gossip (section 2.3): the keys of the visible recipients,
+    // for each of them to write to the others. Inline PGP has no header
+    // block to put them in.
+    if option.encrypt && !option.inline && scheme == CryptoScheme::OpenPgp && others > 1 {
+        entity = autocrypt::with_gossip(entity, &autocrypt::gossip_headers(shared, &gossip)?);
+    }
     let entity = shared.crypto.protect(&Protect {
         scheme,
         entity: &entity,
@@ -813,16 +808,21 @@ fn recipient_key(
     let Some(peer) = storage.autocrypt_peer(account, address)? else {
         return Ok(None);
     };
-    let Some(id) = peer
-        .key
-        .filter(|_| peer.last_seen.saturating_sub(peer.autocrypt_timestamp) <= AUTOCRYPT_FRESHNESS)
-    else {
-        return Ok(None);
-    };
-    match storage.key(id)? {
-        Some(key) if active(&key.info, now) => Ok(Some(key)),
-        Some(key) if has_expired(&key.info, now) => Err(expired_key(address).into()),
-        _ => Ok(None),
+    // The key the peer's own header gave, however old: the recommendation
+    // discourages a stale one, and the person may still choose it. A key
+    // only a third party's gossip gave comes second.
+    let mut expired = false;
+    for id in [peer.key, peer.gossip_key].into_iter().flatten() {
+        match storage.key(id)? {
+            Some(key) if active(&key.info, now) => return Ok(Some(key)),
+            Some(key) if has_expired(&key.info, now) => expired = true,
+            _ => {}
+        }
+    }
+    if expired {
+        Err(expired_key(address).into())
+    } else {
+        Ok(None)
     }
 }
 
@@ -878,6 +878,16 @@ pub(super) fn received_body(
             storage.put_key(new_key(key, None, KeyOrigin::Signature).0)?;
             announce_keys(&storage)?;
         }
+    }
+    if let Some(entity) = &opened.entity
+        && opened.security.decrypted
+        && !opened
+            .security
+            .signature
+            .as_ref()
+            .is_some_and(|signature| signature.status == SignatureStatus::Invalid)
+    {
+        autocrypt::learn_gossip(shared, account, raw, entity, headers.date)?;
     }
     let protected = opened
         .entity

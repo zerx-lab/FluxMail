@@ -6,10 +6,10 @@ mod receipt;
 mod relay;
 
 use fluxmail_proto::{
-    Account, AccountId, AttachmentContent, ComposeId, Correspondent, Draft, EmailAddress, Event,
-    Identity, IdentityFields, IdentityId, MailboxRole, MessageId, OutboxId, OutboxItem, OutboxKind,
-    OutboxState, Participant, ParticipantRole, ParticipationStatus, ServerSettings,
-    UnsubscribeMethod,
+    Account, AccountId, AttachmentContent, ComposeId, Correspondent, Draft, DraftHeader,
+    EmailAddress, Event, Identity, IdentityFields, IdentityId, MailboxRole, MessageId, OutboxId,
+    OutboxItem, OutboxKind, OutboxState, Participant, ParticipantRole, ParticipationStatus,
+    ServerSettings, UnsubscribeMethod,
 };
 use mail_parser::html_to_text;
 
@@ -194,12 +194,34 @@ impl Engine {
         self.queue_draft(draft, replaces, OutboxKind::SaveDraft, None)
     }
 
+    /// Queues `draft` for sending with `header` added to its header fields:
+    /// a field the engine itself writes, which a draft's own may not be
+    /// (see [`compose::header_refusal`]).
+    pub(super) fn send_with_engine_header(
+        &self,
+        draft: Draft,
+        header: DraftHeader,
+    ) -> Result<(), Error> {
+        self.queue_with_header(draft, None, OutboxKind::Send, None, Some(header))
+    }
+
     fn queue_draft(
         &self,
         draft: Draft,
         replaces: Option<MessageId>,
         kind: OutboxKind,
         hold: Option<Hold>,
+    ) -> Result<(), Error> {
+        self.queue_with_header(draft, replaces, kind, hold, None)
+    }
+
+    fn queue_with_header(
+        &self,
+        draft: Draft,
+        replaces: Option<MessageId>,
+        kind: OutboxKind,
+        hold: Option<Hold>,
+        engine_header: Option<DraftHeader>,
     ) -> Result<(), Error> {
         let sending = kind == OutboxKind::Send;
         let known = self
@@ -323,7 +345,7 @@ impl Engine {
             autocrypt: None,
             priority: draft.priority,
             sensitivity: draft.sensitivity,
-            headers: draft.headers,
+            headers: draft.headers.into_iter().chain(engine_header).collect(),
             calendar: match (&prepared, &draft.invitation) {
                 (Some(prepared), Some(new)) => Some(Calendar {
                     method: new.method,

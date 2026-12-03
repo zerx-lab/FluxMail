@@ -4,7 +4,8 @@ use super::{CryptoError, KeyLookup, KeyMaterial, KeyQuery, Lookup, Protect, Unpr
 use crate::compose::Outgoing;
 use crate::testing::{Fixture, manual_sync, person};
 use crate::{
-    AutocryptHeader, Authority, Crypto, DirectoryRecord, Engine, Error, Fetch, Generate,
+    AutocryptHeader, AutocryptSetupKey, Authority, Crypto, DirectoryRecord, Engine, Error, Fetch,
+    Generate,
     NewMessage, Revocation, SecretExport, SecretSlot, Secrets, Storage,
 };
 use fluxmail_proto::{
@@ -231,6 +232,14 @@ impl Crypto for CryptoBox {
         })
     }
 
+    fn autocrypt_setup_seal(&self, _: &str, _: bool, _: &str) -> Result<String, CryptoError> {
+        Err(CryptoError::Unsupported("Setup Messages".into()))
+    }
+
+    fn autocrypt_setup_open(&self, _: &str, _: &str) -> Result<AutocryptSetupKey, CryptoError> {
+        Err(CryptoError::Unsupported("Setup Messages".into()))
+    }
+
     fn export(&self, _: CryptoScheme, public: &[u8]) -> Result<String, CryptoError> {
         Ok(String::from_utf8(public.to_vec()).unwrap())
     }
@@ -367,7 +376,7 @@ fn encrypted_body_attachment_and_source_use_the_account_key() {
 }
 
 #[test]
-fn autocrypt_ignores_forged_addresses_and_expires_after_unprotected_mail() {
+fn autocrypt_ignores_forged_addresses_and_keeps_a_key_after_unprotected_mail() {
     let fx = Fixture::new();
     let account = fx.account("ada@example.com").id;
     let engine = engine(&fx);
@@ -431,7 +440,9 @@ fn autocrypt_ignores_forged_addresses_and_expires_after_unprotected_mail() {
     assert!(!raw.contains("Bcc:"));
     let newer = b"From: bob@example.com\r\nDate: 15 Feb 2025 00:00:00 +0000\r\n\r\nold key\r\n";
     super::received_headers(&engine.shared, account, newer).unwrap();
-    assert!(render().is_err());
+    // The key is out of date, which the recommendation says; the person
+    // may still choose to encrypt with it.
+    assert!(render().is_ok());
 }
 
 fn keys_of(engine: &Engine) -> Vec<KeyInfo> {

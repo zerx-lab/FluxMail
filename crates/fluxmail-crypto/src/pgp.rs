@@ -5,4 +5,5 @@ pub(crate) mod autocrypt;
 pub(crate) mod keys;
 pub(crate) mod protect;
 pub(crate) mod secret;
+pub(crate) mod setup;
 pub(crate) mod unprotect;
