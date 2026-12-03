@@ -3,7 +3,7 @@ id: netease-imap-id
 kind: gotcha
 summary: 网易 163/126/yeah 登录后不发 IMAP ID 命令就拒绝 SELECT(Unsafe Login);fluxmail-imap 在服务器声明 ID 时登录后立即发送
 anchors: [crates/fluxmail-imap/src/session.rs]
-verified: 2026-12-01
+verified: 2026-12-03
 ttl_days: 90
 ---
 
