@@ -31,6 +31,7 @@ fn convert(row: key::Model) -> Result<HeldKey, StorageError> {
             verification: row.verified_at.map_or(KeyVerification::Unverified, |at| {
                 KeyVerification::Verified { at }
             }),
+            revoked: row.revoked,
         },
         public: row.public,
     })
@@ -129,6 +130,7 @@ impl<'a> Normalized<'a> {
                 protected: self.new.protected,
                 pending: self.new.pending,
                 verification,
+                revoked: self.new.revoked,
             },
             public: self.new.public.clone(),
         }
@@ -150,6 +152,7 @@ impl<'a> Normalized<'a> {
             protected: Set(self.new.protected),
             pending: Set(self.new.pending),
             verified_at: ActiveValue::NotSet,
+            revoked: Set(self.new.revoked),
         })
     }
 

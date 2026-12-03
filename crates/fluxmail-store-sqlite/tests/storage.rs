@@ -12,8 +12,8 @@ use fluxmail_engine::{
     DsnRequest, DsnReturn, Engine, EngineOptions, Envelope, InvitationAttendee, InvitationRecord,
     MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate, MessageText, NewKey, NewMessage,
     NewOutbox, OpId, OpKind, OutboxPhase, Relocation, Schedule, SecretSlot, Secrets, SecretsError,
-    Services, Storage, StorageError, StoredAddressBook, StoredContact, StoredMailbox, SystemClock,
-    ThreadLinks,
+    Services, Storage, StorageError, StoredAddressBook, StoredContact, StoredMailbox, StoredPart,
+    SystemClock, ThreadLinks,
 };
 use fluxmail_proto::{
     Account, AccountId, Auth, CardDavSettings, CertificateInfo, CertificatePin, Command, ComposeId,
@@ -21,9 +21,10 @@ use fluxmail_proto::{
     EmailAddress, Endpoint, Event, Failure, FailureKind, IdentityFields, IdentityId, ImapSettings,
     InvitationResponse, KeyId, KeyOrigin, KeyVerification, MailboxId, MailboxRights, MailboxRole,
     MessageFlags, MessageId, MessageScope, NewAccount, OutboxId, OutboxKind, OutboxState, PartId,
-    Participant, ParticipantRole, ParticipationStatus, Proxy, ProxyKind, Query, Response,
-    Scheduled, SearchCriteria, SearchScope, Security, SendUndo, ServerSettings, ThreadId,
-    TrustedCertificate,
+    Participant, ParticipantRole, ParticipationStatus, Proxy, ProxyKind, Query, ReplyReminder,
+    Response, RetentionAction, RetentionPolicy, SavedSearch, SavedSearchId, Scheduled, Search,
+    SearchCriteria, SearchScope, Security, SendUndo, ServerSettings, Template, TemplateDraft,
+    TemplateId, ThreadId, TrustedCertificate,
 };
 use fluxmail_store_sqlite::{OpenError, SchemaMode, SqliteStorage};
 use rusqlite::Connection;
@@ -1595,6 +1596,7 @@ fn engine_over_sqlite_applies_commands_and_publishes_events() {
             certificates: Box::new(UnusedService),
             directory: Box::new(UnusedService),
             addressbook: Box::new(UnusedService),
+            files: Box::new(UnusedService),
         },
         EngineOptions::default(),
     );
@@ -2904,6 +2906,7 @@ fn a_copy_carries_flags_keywords_thread_body_and_text_but_is_not_dirty() {
                 text: "unicorn sighting".to_owned(),
                 preview: "prev".to_owned(),
                 has_attachments: true,
+                ..MessageText::default()
             },
         )
         .unwrap();
@@ -2948,6 +2951,7 @@ fn a_copy_carries_flags_keywords_thread_body_and_text_but_is_not_dirty() {
                 body: Some("unicorn".to_owned()),
                 ..SearchCriteria::default()
             },
+            None,
             10,
         )
         .unwrap();
@@ -3080,6 +3084,7 @@ fn bodies_move_from_missing_through_partial_to_complete() {
                 text: "Dear Ada, the quarterly numbers".to_owned(),
                 preview: "Dear Ada".to_owned(),
                 has_attachments: true,
+                ..MessageText::default()
             },
         )
         .unwrap()
@@ -3096,6 +3101,7 @@ fn bodies_move_from_missing_through_partial_to_complete() {
                     text: String::new(),
                     preview: String::new(),
                     has_attachments: false,
+                    ..MessageText::default()
                 }
             )
             .unwrap()
@@ -3114,6 +3120,7 @@ fn bodies_move_from_missing_through_partial_to_complete() {
                 body: Some("quarterly".to_owned()),
                 ..SearchCriteria::default()
             },
+            None,
             10,
         )
         .unwrap();
@@ -3140,6 +3147,7 @@ fn bodies_move_from_missing_through_partial_to_complete() {
                 text: "indexed".to_owned(),
                 preview: String::new(),
                 has_attachments: false,
+                ..MessageText::default()
             },
         )
         .unwrap();
@@ -3701,7 +3709,7 @@ fn named(name: &str, address: &str) -> Correspondent {
 }
 
 fn find(storage: &SqliteStorage, scope: SearchScope, criteria: SearchCriteria) -> Vec<MessageId> {
-    ids(&storage.search(scope, &criteria, 100).unwrap())
+    ids(&storage.search(scope, &criteria, None, 100).unwrap())
 }
 
 fn text(needle: &str) -> SearchCriteria {
@@ -3824,6 +3832,7 @@ fn corpus() -> Corpus {
                     text: text.to_owned(),
                     preview: String::new(),
                     has_attachments,
+                    ..MessageText::default()
                 },
             )
             .unwrap();
@@ -4097,12 +4106,12 @@ fn column_filters_combine_with_text_and_scope() {
     // The limit cuts the newest first; ties in date go by id, newest first.
     let limited = c
         .storage
-        .search(SearchScope::All, &text("quarterly"), 2)
+        .search(SearchScope::All, &text("quarterly"), None, 2)
         .unwrap();
     assert_eq!(ids(&limited), [m5, m3]);
     assert!(
         c.storage
-            .search(SearchScope::All, &text("quarterly"), 0)
+            .search(SearchScope::All, &text("quarterly"), None, 0)
             .unwrap()
             .is_empty()
     );
@@ -4121,6 +4130,7 @@ fn search_follows_changes_to_the_messages() {
                 text: "Everything changed".to_owned(),
                 preview: String::new(),
                 has_attachments: false,
+                ..MessageText::default()
             },
         )
         .unwrap();
@@ -4170,6 +4180,7 @@ fn identity_fields(name: &str, address: &str, is_default: bool) -> IdentityField
         signature: String::new(),
         signature_html: None,
         is_default,
+        signature_position: fluxmail_proto::SignaturePosition::default(),
     }
 }
 
@@ -4448,7 +4459,7 @@ fn the_outbox_keeps_everything_needed_to_send_or_save_in_order() {
         .insert_account(&new_account("Bob", "bob@example.com"))
         .unwrap();
 
-    let dsn = Envelope::new(
+    let mut dsn = Envelope::new(
         "ada@example.com",
         strings(&["bob@example.org", "carol@example.net"]),
     )
@@ -4462,6 +4473,20 @@ fn the_outbox_keeps_everything_needed_to_send_or_save_in_order() {
         envelope_id: Some("env-1".to_owned()),
     })
     .with_require_tls();
+    dsn.stored_parts = vec![
+        StoredPart {
+            message: MessageId::new(8),
+            part: PartId("2".to_owned()),
+            start: 120,
+            end: 5_000,
+        },
+        StoredPart {
+            message: MessageId::new(8),
+            part: PartId("3".to_owned()),
+            start: 5_100,
+            end: 9_000,
+        },
+    ];
     let late = storage
         .enqueue_outbox(NewOutbox {
             kind: OutboxKind::SaveDraft,
@@ -4480,6 +4505,8 @@ fn the_outbox_keeps_everything_needed_to_send_or_save_in_order() {
     assert_eq!(late.item.to, vec![named("Bob", "bob@example.org")]);
     assert_eq!(late.item.queued_at, 200);
     assert_eq!(late.envelope, dsn);
+    let reopened = storage.outbox_entry(late.item.id).unwrap().unwrap();
+    assert_eq!(reopened.envelope.stored_parts, dsn.stored_parts);
     assert_eq!(
         (late.replaces, late.reply_of, late.forward_of),
         (
@@ -4648,6 +4675,38 @@ fn outbox_acceptance_and_receipt_origin_survive_reopening() {
     assert_eq!(entry.receipt_for, Some(original));
     assert_eq!(entry.item.state, OutboxState::Working);
     assert_eq!(entry.attempts, 1);
+}
+
+#[test]
+fn a_staged_submission_copy_survives_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let phase = engine::OutboxPhase::Staged {
+        copy: engine::OutboxCopy::Imap {
+            mailbox: MailboxId::new(3),
+            validity: 7,
+            first: 40,
+            uid: Some(42),
+        },
+        submitting: true,
+    };
+    let id = {
+        let mut storage = SqliteStorage::open(&path).unwrap();
+        let account = storage
+            .insert_account(&new_account("Ada", "ada@example.com"))
+            .unwrap();
+        let id = storage
+            .enqueue_outbox(queued(account.id, 1, "staged", 0))
+            .unwrap()
+            .item
+            .id;
+        storage
+            .set_outbox_progress(id, Some(&OutboxState::Working), Some(&phase))
+            .unwrap();
+        id
+    };
+    let storage = SqliteStorage::open(&path).unwrap();
+    assert_eq!(storage.outbox_entry(id).unwrap().unwrap().phase, phase);
 }
 
 #[test]
@@ -4921,6 +4980,7 @@ fn new_key(scheme: CryptoScheme, fingerprint: &str, addresses: &[&str]) -> NewKe
         origin: KeyOrigin::Imported,
         protected: false,
         pending: false,
+        revoked: false,
         public: vec![1, 2, 3],
     }
 }
@@ -5160,6 +5220,52 @@ fn replacing_a_pending_key_pair_with_its_certificate_keeps_its_id_and_flags() {
             .replace_key(KeyId::new(99), new_key(CryptoScheme::Smime, "9999", &[]))
             .unwrap(),
         None
+    );
+}
+
+#[test]
+fn a_key_revoked_in_place_stays_revoked_with_its_id_and_the_persons_verdict() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let own = NewKey {
+        secret: true,
+        account: Some(ada.id),
+        origin: KeyOrigin::Generated,
+        public: vec![1],
+        ..new_key(CryptoScheme::OpenPgp, "ADA1", &["ada@example.com"])
+    };
+    let held = storage.put_key(own.clone()).unwrap();
+    assert!(!held.info.revoked);
+    storage.set_key_verified(held.info.id, Some(5)).unwrap();
+
+    let revoked = storage
+        .replace_key(
+            held.info.id,
+            NewKey {
+                revoked: true,
+                public: vec![1, 2],
+                ..own.clone()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(revoked.info.revoked);
+    assert_eq!(revoked.info.id, held.info.id);
+    assert_eq!(
+        revoked.info.verification,
+        KeyVerification::Verified { at: 5 }
+    );
+    // What a reader gets is what was stored, not what the writer answered.
+    assert_eq!(storage.key(held.info.id).unwrap(), Some(revoked));
+    assert!(storage.keys().unwrap()[0].revoked);
+    assert!(
+        storage
+            .keys_for_address("ada@example.com", Some(CryptoScheme::OpenPgp))
+            .unwrap()[0]
+            .info
+            .revoked
     );
 }
 
@@ -5625,6 +5731,8 @@ fn directories_get_ids_in_order_and_survive_a_reopen() {
         security: Security::Tls,
         base_dn: "dc=example,dc=com".to_owned(),
         bind_dn: bind_dn.map(str::to_owned),
+        client_certificate: None,
+        search: fluxmail_proto::DirectorySearch::default(),
     };
     let (one, two) = {
         let mut storage = SqliteStorage::open(&path).unwrap();
@@ -5658,6 +5766,53 @@ fn directories_get_ids_in_order_and_survive_a_reopen() {
         .insert_directory(&fields("three.example.com", None))
         .unwrap();
     assert!(three.id > one.id);
+}
+
+#[test]
+fn a_directorys_search_settings_and_certificate_survive_a_reopen_and_old_rows_have_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let search = fluxmail_proto::DirectorySearch {
+        result_limit: Some(300),
+        filter: Some("(|(cn=*%s*)(proxyAddresses=smtp:%s))".to_owned()),
+        attributes: vec![
+            "proxyAddresses".to_owned(),
+            "userCertificate;binary".to_owned(),
+        ],
+    };
+    let kept = {
+        let mut storage = SqliteStorage::open(&path).unwrap();
+        storage
+            .insert_directory(&engine::DirectoryFields {
+                name: "Corp".to_owned(),
+                host: "ldap.example.com".to_owned(),
+                port: 636,
+                security: Security::Tls,
+                base_dn: "dc=example,dc=com".to_owned(),
+                bind_dn: None,
+                client_certificate: Some(fluxmail_proto::KeyId::new(7)),
+                search: search.clone(),
+            })
+            .unwrap()
+    };
+    assert_eq!(kept.search, search);
+    assert_eq!(kept.client_certificate, Some(fluxmail_proto::KeyId::new(7)));
+
+    // A row written before the settings existed has only the old columns.
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO directories (name, host, port, security, base_dn, bind_dn)
+             VALUES ('Old', 'old.example.com', 389, '\"start_tls\"', 'dc=old', NULL)",
+            [],
+        )
+        .unwrap();
+    let storage = SqliteStorage::open(&path).unwrap();
+    let all = storage.directories().unwrap();
+    assert_eq!(all[0], kept);
+    assert_eq!(all[1].security, Security::StartTls);
+    assert_eq!(all[1].search, fluxmail_proto::DirectorySearch::default());
+    assert_eq!(all[1].client_certificate, None);
 }
 
 #[test]
@@ -5902,6 +6057,7 @@ fn a_snippet_marks_the_match_and_escapes_the_rest_as_html() {
                 text: "<script>alert(1)</script> pay the invoice & oblige".to_owned(),
                 preview: String::new(),
                 has_attachments: false,
+                ..MessageText::default()
             },
         )
         .unwrap();
@@ -6390,16 +6546,26 @@ fn local_rules_of(name: &str) -> engine::LocalRules {
             name: name.to_owned(),
             enabled: true,
             all: false,
-            conditions: vec![fluxmail_proto::RuleCondition::Subject(
-                fluxmail_proto::TextMatch {
+            conditions: vec![
+                fluxmail_proto::RuleCondition::Subject(fluxmail_proto::TextMatch {
                     how: fluxmail_proto::MatchKind::Contains,
                     value: "invoice".to_owned(),
                     negated: true,
+                }),
+                fluxmail_proto::RuleCondition::SpamScore {
+                    at_least: 5,
+                    negated: false,
                 },
-            )],
+                fluxmail_proto::RuleCondition::Duplicate {
+                    header: None,
+                    seconds: Some(60),
+                    negated: true,
+                },
+            ],
             actions: vec![
                 fluxmail_proto::RuleAction::AddKeyword("Bills".to_owned()),
                 fluxmail_proto::RuleAction::MarkRead,
+                fluxmail_proto::RuleAction::Reject("No thanks".to_owned()),
             ],
             stop: true,
         }],
@@ -6412,6 +6578,8 @@ fn local_rules_of(name: &str) -> engine::LocalRules {
             until: Some(1_765_152_000),
             days: Some(3),
             identity: Some(IdentityId::new(7)),
+            seconds: Some(120),
+            fcc: Some(fluxmail_proto::MailboxId::new(9)),
         },
     }
 }
@@ -6577,6 +6745,89 @@ fn vacation_replies_older_than_a_year_are_forgotten_when_a_new_one_is_recorded()
 }
 
 #[test]
+fn duplicate_ids_are_kept_per_account_replaced_and_gone_with_the_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let ada = storage
+        .insert_account(&new_account("", "ada@example.com"))
+        .unwrap();
+    let bob = storage
+        .insert_account(&new_account("", "bob@example.com"))
+        .unwrap();
+    assert_eq!(
+        storage.duplicate_seen(ada.id, "<1@example.org>").unwrap(),
+        None
+    );
+
+    storage
+        .record_duplicate(ada.id, "<1@example.org>", 1_000)
+        .unwrap();
+    assert_eq!(
+        storage.duplicate_seen(ada.id, "<1@example.org>").unwrap(),
+        Some(1_000)
+    );
+    // An id is the text as it was: case counts, and so does the account.
+    assert_eq!(
+        storage.duplicate_seen(ada.id, "<1@EXAMPLE.org>").unwrap(),
+        None
+    );
+    assert_eq!(
+        storage.duplicate_seen(bob.id, "<1@example.org>").unwrap(),
+        None
+    );
+
+    storage
+        .record_duplicate(ada.id, "<1@example.org>", 2_000)
+        .unwrap();
+    assert_eq!(
+        storage.duplicate_seen(ada.id, "<1@example.org>").unwrap(),
+        Some(2_000),
+        "the later time replaces the earlier one"
+    );
+    assert_eq!(count(&path, "duplicate_ids"), 1);
+
+    storage
+        .record_duplicate(bob.id, "<1@example.org>", 3_000)
+        .unwrap();
+    assert!(storage.delete_account(ada.id).unwrap());
+    assert_eq!(count(&path, "duplicate_ids"), 1, "only Ada's went");
+    assert_eq!(
+        storage.duplicate_seen(bob.id, "<1@example.org>").unwrap(),
+        Some(3_000)
+    );
+}
+
+#[test]
+fn duplicate_ids_older_than_thirty_days_are_forgotten_when_a_new_one_is_recorded() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("", "ada@example.com"))
+        .unwrap();
+    let bob = storage
+        .insert_account(&new_account("", "bob@example.com"))
+        .unwrap();
+    let month = 2_592_000;
+    storage.record_duplicate(ada.id, "old", 1_000).unwrap();
+    storage.record_duplicate(bob.id, "old", 1_000).unwrap();
+    storage
+        .record_duplicate(ada.id, "edge", 1_000 + month)
+        .unwrap();
+    // Exactly thirty days old is kept; older is not, and only in the account
+    // that records.
+    assert_eq!(storage.duplicate_seen(ada.id, "old").unwrap(), Some(1_000));
+    storage
+        .record_duplicate(ada.id, "new", 1_001 + month)
+        .unwrap();
+    assert_eq!(storage.duplicate_seen(ada.id, "old").unwrap(), None);
+    assert_eq!(storage.duplicate_seen(bob.id, "old").unwrap(), Some(1_000));
+    assert_eq!(
+        storage.duplicate_seen(ada.id, "edge").unwrap(),
+        Some(1_000 + month)
+    );
+}
+
+#[test]
 fn receipt_policies_default_to_ask_and_round_trip_per_account() {
     use fluxmail_proto::ReceiptPolicy;
     let mut storage = SqliteStorage::open_in_memory().unwrap();
@@ -6685,6 +6936,7 @@ fn stored_contact(name: &str, address: &str) -> StoredContact {
         },
         link: None,
         vcard: None,
+        members: None,
         state: ContactState::Clean,
     }
 }
@@ -6796,6 +7048,41 @@ fn contacts_are_kept_found_by_literal_text_and_hidden_once_deleted() {
     let mut missing = edited;
     missing.contact.id = ContactId::new(9_999);
     assert!(!storage.update_contact(&missing).unwrap());
+}
+
+#[test]
+fn contact_details_and_groups_survive_sqlite_round_trip() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let mut ada = stored_contact("Ada", "ada@example.com");
+    ada.contact.fields.nickname = "Enchantress".to_owned();
+    ada.contact.fields.birthday = Some(fluxmail_proto::ContactDate {
+        year: None,
+        month: 12,
+        day: 10,
+    });
+    ada.contact.fields.photo = Some(fluxmail_proto::ContactPhoto {
+        media_type: "image/png".to_owned(),
+        data: fluxmail_proto::Bytes(b"\x89PNG\r\n\x1a\n".to_vec()),
+    });
+    let id = storage.insert_contact(&ada).unwrap();
+    assert_eq!(
+        storage.contact(id).unwrap().unwrap().contact.fields,
+        ada.contact.fields
+    );
+    assert_eq!(
+        names(storage.contacts(&["enchantress".to_owned()]).unwrap()),
+        ["Ada"]
+    );
+
+    let mut group = stored_contact("Friends", "group@example.com");
+    group.contact.fields.emails.clear();
+    group.members = Some(vec![ada.contact.uid]);
+    group.contact.id = storage.insert_contact(&group).unwrap();
+    assert_eq!(storage.contact_groups().unwrap(), [group.clone()]);
+    assert_eq!(names(storage.contacts(&[]).unwrap()), ["Ada"]);
+    group.members = Some(Vec::new());
+    storage.update_contact(&group).unwrap();
+    assert_eq!(storage.contact_groups().unwrap(), [group]);
 }
 
 #[test]
@@ -6931,4 +7218,855 @@ fn a_card_dav_server_goes_with_its_books_and_contacts_and_with_its_account() {
     assert_eq!(storage.card_dav(bob).unwrap(), None);
     assert!(storage.address_books(bob).unwrap().is_empty());
     assert!(storage.contacts(&[]).unwrap().is_empty());
+}
+
+#[test]
+fn search_by_save_date_goes_by_the_date_for_a_message_that_has_none() {
+    let (mut storage, _account, inbox) = with_inbox();
+    // Written at 100, filed in the mailbox at 500; written at 300 with no
+    // save date known.
+    let moved = NewMessage {
+        saved: Some(500),
+        ..message(1, 100)
+    };
+    let undated = message(2, 300);
+    let inserted = storage
+        .insert_messages(inbox, vec![moved, undated])
+        .unwrap();
+    let ids: Vec<MessageId> = inserted.added.iter().map(|summary| summary.id).collect();
+    let (moved, undated) = (ids[0], ids[1]);
+    let saved = |since, before| {
+        find(
+            &storage,
+            SearchScope::All,
+            SearchCriteria {
+                saved_since: since,
+                saved_before: before,
+                ..SearchCriteria::default()
+            },
+        )
+    };
+    assert_eq!(saved(Some(400), None), [moved]);
+    assert_eq!(saved(Some(300), Some(400)), [undated]);
+    assert_eq!(saved(None, Some(300)), Vec::<MessageId>::new());
+    // The date criteria still see the date the message was written.
+    let dated = find(
+        &storage,
+        SearchScope::All,
+        SearchCriteria {
+            before: Some(200),
+            ..SearchCriteria::default()
+        },
+    );
+    assert_eq!(dated, [moved]);
+}
+
+/// A message with a subject and the links its headers give; `message_id`
+/// empty for one that has no `Message-ID`.
+fn subjected(message_id: &str, subject: &str, date: i64, references: &[&str]) -> NewMessage {
+    NewMessage {
+        subject: subject.to_owned(),
+        links: ThreadLinks {
+            message_id: (!message_id.is_empty()).then(|| message_id.to_owned()),
+            references: strings(references),
+            ..linked(message_id, date, &[], references).links
+        },
+        ..linked(message_id, date, &[], references)
+    }
+}
+
+#[test]
+fn a_reply_that_lost_its_headers_joins_the_conversation_of_its_subject() {
+    let (mut storage, _, inbox) = with_inbox();
+    let first = storage
+        .insert_messages(inbox, vec![subjected("a@x", "Lunch plans", 10, &[])])
+        .unwrap()
+        .added
+        .remove(0);
+
+    let reply = storage
+        .insert_messages(
+            inbox,
+            vec![subjected("b@x", "AW: Re: Lunch plans", 20, &[])],
+        )
+        .unwrap()
+        .added
+        .remove(0);
+    // Not a reply: it merely has the same subject.
+    let unrelated = storage
+        .insert_messages(inbox, vec![subjected("c@x", "Lunch plans", 30, &[])])
+        .unwrap()
+        .added
+        .remove(0);
+    let other = storage
+        .insert_messages(inbox, vec![subjected("d@x", "Re: Dinner plans", 40, &[])])
+        .unwrap()
+        .added
+        .remove(0);
+
+    assert_eq!(reply.thread, first.thread);
+    assert_ne!(unrelated.thread, first.thread);
+    assert_ne!(other.thread, first.thread);
+    assert_eq!(storage.thread(first.thread).unwrap().len(), 2);
+}
+
+#[test]
+fn the_subject_rule_has_a_time_window_and_yields_to_references() {
+    const WINDOW: i64 = 30 * 24 * 60 * 60;
+    let (mut storage, _, inbox) = with_inbox();
+    let first = storage
+        .insert_messages(inbox, vec![subjected("a@x", "Lunch plans", 100, &[])])
+        .unwrap()
+        .added
+        .remove(0);
+
+    let in_window = storage
+        .insert_messages(
+            inbox,
+            vec![subjected("b@x", "Re: Lunch plans", 100 + WINDOW, &[])],
+        )
+        .unwrap()
+        .added
+        .remove(0);
+    let standup = storage
+        .insert_messages(inbox, vec![subjected("s@x", "Standup", 101, &[])])
+        .unwrap()
+        .added
+        .remove(0);
+    let too_late = storage
+        .insert_messages(
+            inbox,
+            vec![subjected("c@x", "Re: Standup", 101 + WINDOW + 1, &[])],
+        )
+        .unwrap()
+        .added
+        .remove(0);
+    // A reply that names a parent the store never saw is not guessed.
+    let named = storage
+        .insert_messages(
+            inbox,
+            vec![subjected("d@x", "Re: Lunch plans", 200, &["gone@x"])],
+        )
+        .unwrap()
+        .added
+        .remove(0);
+
+    assert_eq!(in_window.thread, first.thread);
+    assert_ne!(too_late.thread, standup.thread);
+    assert_ne!(named.thread, first.thread);
+}
+
+#[test]
+fn a_reply_without_a_message_id_still_joins_by_subject() {
+    let (mut storage, _, inbox) = with_inbox();
+    let first = storage
+        .insert_messages(inbox, vec![subjected("", "Plans", 10, &[])])
+        .unwrap()
+        .added
+        .remove(0);
+
+    let reply = storage
+        .insert_messages(inbox, vec![subjected("", "Re: Plans", 20, &[])])
+        .unwrap()
+        .added
+        .remove(0);
+
+    assert_eq!(reply.thread, first.thread);
+}
+
+#[test]
+fn what_a_message_says_about_its_urgency_privacy_and_list_survives_storage() {
+    let (mut storage, _, inbox) = with_inbox();
+
+    let added = storage
+        .insert_messages(
+            inbox,
+            vec![NewMessage {
+                priority: Some(fluxmail_proto::Priority::High),
+                sensitivity: Some(fluxmail_proto::Sensitivity::CompanyConfidential),
+                list_id: Some("dev.lists.example.org".to_owned()),
+                ..message(1, 10)
+            }],
+        )
+        .unwrap()
+        .added;
+    let plain = storage
+        .insert_messages(inbox, vec![message(2, 20)])
+        .unwrap()
+        .added;
+
+    let [read] = storage
+        .summaries(&[added[0].id])
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(read.priority, Some(fluxmail_proto::Priority::High));
+    assert_eq!(
+        read.sensitivity,
+        Some(fluxmail_proto::Sensitivity::CompanyConfidential)
+    );
+    assert_eq!(read.list_id.as_deref(), Some("dev.lists.example.org"));
+    let [read] = storage
+        .summaries(&[plain[0].id])
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        (read.priority, read.sensitivity, read.list_id),
+        (None, None, None)
+    );
+}
+
+/// Every page of a search, by the position of the last message of the page
+/// before it.
+fn paged(
+    storage: &SqliteStorage,
+    scope: SearchScope,
+    criteria: &SearchCriteria,
+    size: u32,
+) -> Vec<Vec<MessageId>> {
+    let mut pages: Vec<Vec<MessageId>> = Vec::new();
+    let mut after = None;
+    loop {
+        let page = storage.search(scope, criteria, after, size).unwrap();
+        let Some(last) = page.last() else {
+            return pages;
+        };
+        after = Some((last.date, last.id));
+        let full = page.len() == usize::try_from(size).unwrap();
+        pages.push(ids(&page));
+        if !full {
+            return pages;
+        }
+        assert!(pages.len() < 100, "the pages never end: {pages:?}");
+    }
+}
+
+#[test]
+fn search_pages_follow_each_other_without_repeating_or_skipping_among_equal_dates() {
+    let (mut storage, _account, inbox) = with_inbox();
+    // Seven messages of one date, two of another, one newer than all.
+    let rows = (1..=10)
+        .map(|uid| NewMessage {
+            uid,
+            date: match uid {
+                1..=7 => 500,
+                8 | 9 => 400,
+                _ => 900,
+            },
+            subject: format!("Invoice {uid}"),
+            ..NewMessage::default()
+        })
+        .collect();
+    storage.insert_messages(inbox, rows).unwrap();
+    let invoices = text("invoice");
+    let whole = find(&storage, SearchScope::All, invoices.clone());
+    assert_eq!(whole.len(), 10);
+    // Newest first, and the greater id first among messages of one date.
+    let dated: Vec<i64> = storage
+        .search(SearchScope::All, &invoices, None, 100)
+        .unwrap()
+        .iter()
+        .map(|message| message.date)
+        .collect();
+    assert_eq!(dated, [900, 500, 500, 500, 500, 500, 500, 500, 400, 400]);
+
+    for size in 1..=11 {
+        let pages = paged(&storage, SearchScope::All, &invoices, size);
+        let flat: Vec<MessageId> = pages.iter().flatten().copied().collect();
+        assert_eq!(flat, whole, "pages of {size}: {pages:?}");
+    }
+    // A page cut inside the messages of one date goes on from the next id.
+    let first = storage
+        .search(SearchScope::All, &invoices, None, 3)
+        .unwrap();
+    let last = first.last().unwrap();
+    let rest = storage
+        .search(SearchScope::All, &invoices, Some((last.date, last.id)), 100)
+        .unwrap();
+    assert_eq!([ids(&first), ids(&rest)].concat(), whole);
+    // A position after everything, and one before everything.
+    let oldest = storage
+        .search(SearchScope::All, &invoices, None, 100)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(
+        storage
+            .search(
+                SearchScope::All,
+                &invoices,
+                Some((oldest.date, oldest.id)),
+                10
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        storage
+            .search(
+                SearchScope::All,
+                &invoices,
+                Some((i64::MAX, MessageId::new(i64::MAX))),
+                100
+            )
+            .unwrap()
+            .len(),
+        10
+    );
+}
+
+#[test]
+fn a_role_scope_searches_the_folders_of_that_role_of_every_account() {
+    let c = corpus();
+    let (m1, m2, m3, m4, m5) = (c.m[0], c.m[1], c.m[2], c.m[3], c.m[4]);
+    let role = |role| SearchScope::Role(role);
+    // Ada's inbox and Bob's, together, newest first.
+    assert_eq!(
+        find(
+            &c.storage,
+            role(MailboxRole::Inbox),
+            SearchCriteria::default()
+        ),
+        [m5, m4, m2, m1]
+    );
+    assert_eq!(
+        find(&c.storage, role(MailboxRole::Inbox), text("quarterly")),
+        [m5, m1]
+    );
+    assert_eq!(
+        find(&c.storage, role(MailboxRole::Sent), text("quarterly")),
+        [m3]
+    );
+    assert!(
+        find(
+            &c.storage,
+            role(MailboxRole::Trash),
+            SearchCriteria::default()
+        )
+        .is_empty()
+    );
+
+    // Filters and pages combine with it.
+    let unread = SearchCriteria {
+        unread: Some(true),
+        ..SearchCriteria::default()
+    };
+    assert_eq!(
+        find(&c.storage, role(MailboxRole::Inbox), unread.clone()),
+        [m5, m4, m1]
+    );
+    let flagged = SearchCriteria {
+        flagged: Some(true),
+        ..SearchCriteria::default()
+    };
+    assert_eq!(find(&c.storage, role(MailboxRole::Sent), flagged), [m3]);
+    assert_eq!(
+        paged(&c.storage, role(MailboxRole::Inbox), &unread, 2),
+        [vec![m5, m4], vec![m1]]
+    );
+}
+
+fn with_files(storage: &mut SqliteStorage, id: MessageId, names: &[&str], types: &[&str]) {
+    storage
+        .set_message_text(
+            id,
+            &MessageText {
+                text: "See the attached files".to_owned(),
+                has_attachments: !names.is_empty(),
+                attachment_names: names.iter().map(|name| (*name).to_owned()).collect(),
+                attachment_types: types.iter().map(|kind| (*kind).to_owned()).collect(),
+                ..MessageText::default()
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn file_names_and_types_are_searched_like_text_with_short_criteria_scanned() {
+    let mut c = corpus();
+    let (m1, m2, m3, m4) = (c.m[0], c.m[1], c.m[2], c.m[3]);
+    with_files(
+        &mut c.storage,
+        m1,
+        &["Report-Q3.PDF", "résumé 简历.docx"],
+        &[
+            "application/pdf",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ],
+    );
+    with_files(&mut c.storage, m2, &["a_b%.txt"], &["text/plain"]);
+    with_files(&mut c.storage, m4, &["beach.jpg"], &["image/jpeg"]);
+    // m3 never had its body read: it has no file names to match.
+    let name = |needle: &str| SearchCriteria {
+        attachment_name: Some(needle.to_owned()),
+        ..SearchCriteria::default()
+    };
+    let kind = |needle: &str| SearchCriteria {
+        attachment_type: Some(needle.to_owned()),
+        ..SearchCriteria::default()
+    };
+    let all = |criteria| find(&c.storage, SearchScope::All, criteria);
+
+    // Three characters and more go through the index, in any case and script.
+    assert_eq!(all(name("report-q3")), [m1]);
+    assert_eq!(all(name(" .pdf ")), [m1], "trimmed");
+    assert_eq!(all(name("简历")), [m1], "two characters of another script");
+    assert_eq!(all(name("简历.doc")), [m1]);
+    assert_eq!(all(name("RÉSUMÉ")), [m1]);
+    assert_eq!(all(name("beach")), [m4]);
+    assert!(all(name("holiday")).is_empty());
+    // Under three characters they are matched as literal substrings.
+    assert_eq!(all(name("q3")), [m1]);
+    assert_eq!(all(name("jp")), [m4]);
+    assert_eq!(all(name("_b")), [m2], "an underscore is no wildcard");
+    assert_eq!(all(name("%.")), [m2], "a percent sign is no wildcard");
+    assert!(all(name("zz")).is_empty());
+
+    assert_eq!(all(kind("application/pdf")), [m1]);
+    assert_eq!(all(kind("IMAGE/")), [m4]);
+    assert_eq!(all(kind("word")), [m1]);
+    assert_eq!(all(kind("text")), [m2]);
+    assert_eq!(all(kind("pd")), [m1], "a short type is scanned");
+    assert!(all(kind("audio/")).is_empty());
+
+    // Both, and with other criteria.
+    let both = SearchCriteria {
+        attachment_name: Some("report".to_owned()),
+        attachment_type: Some("pdf".to_owned()),
+        ..SearchCriteria::default()
+    };
+    assert_eq!(all(both), [m1]);
+    let mismatch = SearchCriteria {
+        attachment_name: Some("report".to_owned()),
+        attachment_type: Some("image/".to_owned()),
+        ..SearchCriteria::default()
+    };
+    assert!(all(mismatch).is_empty());
+    let in_ada_inbox = SearchCriteria {
+        attachment_type: Some("/".to_owned()),
+        text: Some("quarterly".to_owned()),
+        ..SearchCriteria::default()
+    };
+    assert_eq!(all(in_ada_inbox), [m1]);
+    assert!(!all(kind("/")).contains(&m3));
+    // Blank criteria are no criteria.
+    assert_eq!(all(name("   ")).len(), 5);
+
+    // The names do not leak into the text criteria or their excerpts.
+    assert!(all(text("beach")).is_empty());
+    assert!(
+        c.storage
+            .search_snippets(&name("report"), &[m1])
+            .unwrap()
+            .is_empty()
+    );
+
+    // Reading the text again with other files replaces them; the same ones
+    // change nothing.
+    with_files(&mut c.storage, m1, &["notes.txt"], &["text/plain"]);
+    assert!(find(&c.storage, SearchScope::All, name("report")).is_empty());
+    assert_eq!(find(&c.storage, SearchScope::All, name("notes")), [m1]);
+    with_files(&mut c.storage, m1, &[], &[]);
+    assert!(find(&c.storage, SearchScope::All, name("notes")).is_empty());
+}
+
+#[test]
+fn a_copy_keeps_the_file_names_of_its_original_and_a_deleted_message_loses_them() {
+    let mut c = corpus();
+    let m1 = c.m[0];
+    with_files(&mut c.storage, m1, &["contract.pdf"], &["application/pdf"]);
+    let copy = c.storage.copy_messages(&[m1], c.sent, false).unwrap();
+    let copied = copy[0].1.id;
+    let named = SearchCriteria {
+        attachment_name: Some("contract".to_owned()),
+        ..SearchCriteria::default()
+    };
+    assert_eq!(
+        find(&c.storage, SearchScope::Mailbox(c.sent), named.clone()),
+        [copied]
+    );
+    assert_eq!(
+        find(&c.storage, SearchScope::All, named.clone()),
+        [copied, m1]
+    );
+    c.storage.delete_messages(&[m1]).unwrap();
+    assert_eq!(find(&c.storage, SearchScope::All, named), [copied]);
+}
+
+fn saved(name: &str, text: &str) -> Search {
+    Search {
+        scope: SearchScope::Role(MailboxRole::Inbox),
+        criteria: SearchCriteria {
+            text: Some(format!("{name} {text}")),
+            unread: Some(true),
+            ..SearchCriteria::default()
+        },
+        remote: false,
+        limit: 30,
+        cursor: None,
+    }
+}
+
+fn saved_names(list: &[SavedSearch]) -> Vec<&str> {
+    list.iter().map(|saved| saved.name.as_str()).collect()
+}
+
+#[test]
+fn saved_searches_are_kept_listed_by_name_updated_and_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let (zebra, apple) = {
+        let mut storage = SqliteStorage::open(&path).unwrap();
+        assert!(storage.saved_searches().unwrap().is_empty());
+        let zebra = storage
+            .insert_saved_search("zebra", &saved("zebra", "1"))
+            .unwrap();
+        let apple = storage
+            .insert_saved_search("Apple", &saved("Apple", "2"))
+            .unwrap();
+        let mango = storage
+            .insert_saved_search("mango", &saved("mango", "3"))
+            .unwrap();
+        assert!(zebra.id < apple.id && apple.id < mango.id);
+        assert_eq!(zebra.search, saved("zebra", "1"));
+        // By name regardless of case.
+        assert_eq!(
+            saved_names(&storage.saved_searches().unwrap()),
+            ["Apple", "mango", "zebra"]
+        );
+
+        // A name another holds is a duplicate, whatever its case.
+        assert!(matches!(
+            storage.insert_saved_search("APPLE", &saved("x", "x")),
+            Err(StorageError::Duplicate)
+        ));
+        assert!(matches!(
+            storage.update_saved_search(mango.id, "zEbRa", &saved("x", "x")),
+            Err(StorageError::Duplicate)
+        ));
+        assert_eq!(storage.saved_searches().unwrap().len(), 3);
+
+        // Renaming and replacing keep the id; another case of its own name
+        // is its own.
+        let renamed = storage
+            .update_saved_search(mango.id, "MANGO", &saved("MANGO", "4"))
+            .unwrap()
+            .unwrap();
+        assert_eq!((renamed.id, renamed.name.as_str()), (mango.id, "MANGO"));
+        let moved = storage
+            .update_saved_search(mango.id, "Zulu", &saved("Zulu", "5"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.search, saved("Zulu", "5"));
+        assert_eq!(
+            saved_names(&storage.saved_searches().unwrap()),
+            ["Apple", "zebra", "Zulu"]
+        );
+        assert_eq!(
+            storage
+                .update_saved_search(SavedSearchId::new(999), "ghost", &saved("g", "g"))
+                .unwrap(),
+            None
+        );
+
+        assert!(storage.delete_saved_search(mango.id).unwrap());
+        assert!(!storage.delete_saved_search(mango.id).unwrap());
+        (zebra.id, apple.id)
+    };
+
+    // They survive reopening, and an id is not handed out again.
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let kept = storage.saved_searches().unwrap();
+    assert_eq!(saved_names(&kept), ["Apple", "zebra"]);
+    assert_eq!((kept[0].id, kept[1].id), (apple, zebra));
+    assert_eq!(kept[1].search, saved("zebra", "1"));
+    let again = storage
+        .insert_saved_search("again", &saved("again", "6"))
+        .unwrap();
+    assert!(again.id > zebra.max(apple));
+}
+
+fn template_draft(subject: &str) -> TemplateDraft {
+    TemplateDraft {
+        identity: None,
+        to: vec![person("team@example.org")],
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject: subject.to_owned(),
+        text: Some("Dear {{name}}".to_owned()),
+        html: None,
+        attachments: vec![fluxmail_proto::NewAttachment {
+            name: "terms.pdf".to_owned(),
+            mime_type: "application/pdf".to_owned(),
+            content_id: None,
+            content: fluxmail_proto::AttachmentContent::Bytes(vec![1, 2, 3].into()),
+        }],
+    }
+}
+
+fn template_names(list: &[Template]) -> Vec<&str> {
+    list.iter().map(|template| template.name.as_str()).collect()
+}
+
+#[test]
+fn templates_are_kept_listed_by_name_updated_and_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let (zebra, apple) = {
+        let mut storage = SqliteStorage::open(&path).unwrap();
+        assert!(storage.templates().unwrap().is_empty());
+        let zebra = storage
+            .insert_template("zebra", &template_draft("1"))
+            .unwrap();
+        let apple = storage
+            .insert_template("Apple", &template_draft("2"))
+            .unwrap();
+        let mango = storage
+            .insert_template("mango", &template_draft("3"))
+            .unwrap();
+        assert!(zebra.id < apple.id && apple.id < mango.id);
+        assert_eq!(zebra.draft, template_draft("1"));
+        assert_eq!(storage.template(apple.id).unwrap(), Some(apple.clone()));
+        assert_eq!(storage.template(TemplateId::new(999)).unwrap(), None);
+        // By name regardless of case.
+        assert_eq!(
+            template_names(&storage.templates().unwrap()),
+            ["Apple", "mango", "zebra"]
+        );
+
+        // A name another holds is a duplicate, whatever its case.
+        assert!(matches!(
+            storage.insert_template("APPLE", &template_draft("x")),
+            Err(StorageError::Duplicate)
+        ));
+        assert!(matches!(
+            storage.update_template(mango.id, "zEbRa", &template_draft("x")),
+            Err(StorageError::Duplicate)
+        ));
+        assert_eq!(storage.templates().unwrap().len(), 3);
+
+        // Renaming and replacing keep the id; another case of its own name
+        // is its own.
+        let renamed = storage
+            .update_template(mango.id, "MANGO", &template_draft("4"))
+            .unwrap()
+            .unwrap();
+        assert_eq!((renamed.id, renamed.name.as_str()), (mango.id, "MANGO"));
+        let moved = storage
+            .update_template(mango.id, "Zulu", &template_draft("5"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.draft, template_draft("5"));
+        assert_eq!(
+            template_names(&storage.templates().unwrap()),
+            ["Apple", "zebra", "Zulu"]
+        );
+        assert_eq!(
+            storage
+                .update_template(TemplateId::new(999), "ghost", &template_draft("g"))
+                .unwrap(),
+            None
+        );
+
+        assert!(storage.delete_template(mango.id).unwrap());
+        assert!(!storage.delete_template(mango.id).unwrap());
+        (zebra.id, apple.id)
+    };
+
+    // They survive reopening, attachment bytes included, and an id is not
+    // handed out again.
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let kept = storage.templates().unwrap();
+    assert_eq!(template_names(&kept), ["Apple", "zebra"]);
+    assert_eq!((kept[0].id, kept[1].id), (apple, zebra));
+    assert_eq!(kept[1].draft, template_draft("1"));
+    let again = storage
+        .insert_template("again", &template_draft("6"))
+        .unwrap();
+    assert!(again.id > zebra.max(apple));
+}
+
+#[test]
+fn reply_reminders_list_soonest_first_replace_and_go_with_their_message() {
+    let (mut storage, account, inbox) = with_inbox();
+    let inserted = storage
+        .insert_messages(
+            inbox,
+            vec![message(1, 100), message(2, 200), message(3, 300)],
+        )
+        .unwrap();
+    let [first, second, third] = [0, 1, 2].map(|index| inserted.added[index].id);
+    let reminder = |message, due, fired| ReplyReminder {
+        message,
+        account: account.id,
+        due,
+        fired,
+    };
+    assert!(storage.reply_reminders().unwrap().is_empty());
+
+    storage
+        .put_reply_reminder(&reminder(first, 900, false))
+        .unwrap();
+    storage
+        .put_reply_reminder(&reminder(second, 500, false))
+        .unwrap();
+    storage
+        .put_reply_reminder(&reminder(third, 500, true))
+        .unwrap();
+    assert_eq!(
+        storage.reply_reminders().unwrap(),
+        [
+            reminder(second, 500, false),
+            reminder(third, 500, true),
+            reminder(first, 900, false)
+        ]
+    );
+    // Putting again replaces the message's reminder.
+    storage
+        .put_reply_reminder(&reminder(first, 100, true))
+        .unwrap();
+    assert_eq!(
+        storage.reply_reminders().unwrap()[0],
+        reminder(first, 100, true)
+    );
+    assert_eq!(storage.reply_reminders().unwrap().len(), 3);
+
+    let unknown = MessageId::new(9999);
+    assert_eq!(
+        storage
+            .reminded_messages(&[third, unknown, first, MessageId::new(1_000_000)])
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(storage.reminded_messages(&[]).unwrap().is_empty());
+    // A reminder needs its message.
+    assert!(
+        storage
+            .put_reply_reminder(&reminder(unknown, 1, false))
+            .is_err()
+    );
+
+    assert!(storage.delete_reply_reminder(second).unwrap());
+    assert!(!storage.delete_reply_reminder(second).unwrap());
+    // It goes with its message.
+    storage.delete_messages(&[first]).unwrap();
+    assert_eq!(
+        storage.reply_reminders().unwrap(),
+        [reminder(third, 500, true)]
+    );
+    assert_eq!(storage.reminded_messages(&[first, third]).unwrap(), [third]);
+}
+
+#[test]
+fn a_large_set_of_messages_is_checked_for_reminders_whole() {
+    let (mut storage, account, inbox) = with_inbox();
+    let batch: Vec<NewMessage> = (1..=1000).map(|uid| message(uid, i64::from(uid))).collect();
+    let added = storage.insert_messages(inbox, batch).unwrap().added;
+    let ids = ids(&added);
+    let reminded = [ids[5], ids[500], ids[999]];
+    for message in reminded {
+        storage
+            .put_reply_reminder(&ReplyReminder {
+                message,
+                account: account.id,
+                due: 10,
+                fired: false,
+            })
+            .unwrap();
+    }
+
+    let mut found = storage.reminded_messages(&ids).unwrap();
+    found.sort();
+    assert_eq!(found, reminded);
+}
+
+fn policy(mailbox: MailboxId, days: u32, action: RetentionAction) -> RetentionPolicy {
+    RetentionPolicy {
+        mailbox,
+        older_than_days: days,
+        action,
+        only_read: true,
+        skip_flagged: false,
+    }
+}
+
+#[test]
+fn retention_policies_are_kept_one_per_folder_and_go_with_their_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let (inbox, archive) = {
+        let (mut storage, account, inbox) = {
+            let mut storage = SqliteStorage::open(&path).unwrap();
+            let account = storage
+                .insert_account(&new_account("Ada", "ada@example.com"))
+                .unwrap();
+            let inbox = add_mailbox(&mut storage, account.id, "INBOX", MailboxRole::Inbox);
+            (storage, account, inbox)
+        };
+        let archive = add_mailbox(&mut storage, account.id, "Archive", MailboxRole::Archive);
+        assert!(storage.retention_policies().unwrap().is_empty());
+
+        for action in [
+            RetentionAction::Archive,
+            RetentionAction::Trash,
+            RetentionAction::Delete,
+        ] {
+            storage
+                .put_retention_policy(&policy(inbox, 30, action))
+                .unwrap();
+            assert_eq!(
+                storage.retention_policies().unwrap(),
+                [policy(inbox, 30, action)]
+            );
+        }
+        let spare = RetentionPolicy {
+            only_read: false,
+            skip_flagged: true,
+            ..policy(archive, 365, RetentionAction::Delete)
+        };
+        storage.put_retention_policy(&spare).unwrap();
+        assert_eq!(
+            storage.retention_policies().unwrap(),
+            [policy(inbox, 30, RetentionAction::Delete), spare]
+        );
+        // A policy needs its folder.
+        assert!(
+            storage
+                .put_retention_policy(&policy(MailboxId::new(999), 1, RetentionAction::Delete))
+                .is_err()
+        );
+        assert!(storage.delete_retention_policy(archive).unwrap());
+        assert!(!storage.delete_retention_policy(archive).unwrap());
+        storage.put_retention_policy(&spare).unwrap();
+        (inbox, archive)
+    };
+
+    // They survive reopening, and a folder takes its policy with it.
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    assert_eq!(storage.retention_policies().unwrap().len(), 2);
+    storage.delete_mailbox(archive).unwrap();
+    assert_eq!(
+        storage.retention_policies().unwrap(),
+        [policy(inbox, 30, RetentionAction::Delete)]
+    );
+}
+
+#[test]
+fn an_unknown_retention_action_surfaces_as_a_storage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut storage, _observer, _account, inbox) = with_inbox_on_disk(&dir);
+    storage
+        .put_retention_policy(&policy(inbox, 30, RetentionAction::Archive))
+        .unwrap();
+    Connection::open(dir.path().join("fluxmail.sqlite"))
+        .unwrap()
+        .execute("UPDATE retention_policies SET action = 'shred'", [])
+        .unwrap();
+
+    assert!(matches!(
+        storage.retention_policies(),
+        Err(StorageError::Backend(_))
+    ));
 }

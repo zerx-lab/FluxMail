@@ -9,13 +9,15 @@ use fluxmail_engine::{
     contact_search_text,
 };
 use fluxmail_proto::{
-    AccountId, CardDavSettings, Contact, ContactFields, ContactId, ContactSource,
+    AccountId, CardDavSettings, Contact, ContactAddress, ContactDate, ContactFields, ContactId,
+    ContactPhoto, ContactSource, ContactUrl,
 };
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
     QueryFilter, QueryOrder, Set,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::convert::{decode, encode};
 use crate::db::{backend, write};
@@ -44,6 +46,39 @@ fn state_of(text: &str) -> Result<ContactState, StorageError> {
     })
 }
 
+/// What `contacts.details` holds, as it is written: the fields of a
+/// contact that have no column of their own.
+#[derive(Serialize)]
+struct DetailsRef<'a> {
+    given_name: &'a str,
+    family_name: &'a str,
+    nickname: &'a str,
+    title: &'a str,
+    addresses: &'a [ContactAddress],
+    birthday: Option<ContactDate>,
+    anniversary: Option<ContactDate>,
+    urls: &'a [ContactUrl],
+    photo: Option<&'a ContactPhoto>,
+    categories: &'a [String],
+}
+
+/// What `contacts.details` holds, as it is read. A key a row lacks is the
+/// field being empty.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Details {
+    given_name: String,
+    family_name: String,
+    nickname: String,
+    title: String,
+    addresses: Vec<ContactAddress>,
+    birthday: Option<ContactDate>,
+    anniversary: Option<ContactDate>,
+    urls: Vec<ContactUrl>,
+    photo: Option<ContactPhoto>,
+    categories: Vec<String>,
+}
+
 /// A contact as stored, with the address book's name as the book is known
 /// now.
 fn convert(
@@ -69,6 +104,7 @@ fn convert(
             addressbook: known.map_or_else(|| row.addressbook.clone(), |book| book.name.clone()),
         }
     });
+    let details: Details = decode(&row.details)?;
     Ok(StoredContact {
         contact: Contact {
             id: ContactId::new(row.id),
@@ -78,6 +114,16 @@ fn convert(
                 phones: decode(&row.phones)?,
                 organization: row.organization,
                 notes: row.notes,
+                given_name: details.given_name,
+                family_name: details.family_name,
+                nickname: details.nickname,
+                title: details.title,
+                addresses: details.addresses,
+                birthday: details.birthday,
+                anniversary: details.anniversary,
+                urls: details.urls,
+                photo: details.photo,
+                categories: details.categories,
             },
             uid: row.uid,
             collected: row.collected,
@@ -87,6 +133,7 @@ fn convert(
         },
         link,
         vcard: row.vcard,
+        members: row.members.as_deref().map(decode).transpose()?,
         state: state_of(&row.state)?,
     })
 }
@@ -109,6 +156,18 @@ fn converted(
 fn active(stored: &StoredContact) -> Result<contact::ActiveModel, StorageError> {
     let fields = &stored.contact.fields;
     let source = stored.contact.source.as_ref();
+    let details = DetailsRef {
+        given_name: &fields.given_name,
+        family_name: &fields.family_name,
+        nickname: &fields.nickname,
+        title: &fields.title,
+        addresses: &fields.addresses,
+        birthday: fields.birthday,
+        anniversary: fields.anniversary,
+        urls: &fields.urls,
+        photo: fields.photo.as_ref(),
+        categories: &fields.categories,
+    };
     Ok(contact::ActiveModel {
         uid: Set(stored.contact.uid.clone()),
         name: Set(fields.name.clone()),
@@ -129,6 +188,8 @@ fn active(stored: &StoredContact) -> Result<contact::ActiveModel, StorageError> 
         etag: Set(stored.link.as_ref().and_then(|link| link.etag.clone())),
         vcard: Set(stored.vcard.clone()),
         state: Set(state_text(stored.state).to_owned()),
+        details: Set(encode(&details)?),
+        members: Set(stored.members.as_ref().map(encode).transpose()?),
         ..Default::default()
     })
 }
@@ -137,7 +198,9 @@ pub(crate) fn contacts(
     db: &impl ConnectionTrait,
     terms: &[String],
 ) -> Result<Vec<StoredContact>, StorageError> {
-    let mut query = contact::Entity::find().filter(contact::Column::State.ne("deleted"));
+    let mut query = contact::Entity::find()
+        .filter(contact::Column::State.ne("deleted"))
+        .filter(contact::Column::Members.is_null());
     for term in terms {
         // `instr` reads the term literally: `LIKE` would take a `%` or `_`
         // the person typed as a wildcard.
@@ -147,6 +210,18 @@ pub(crate) fn contacts(
         ));
     }
     let rows = query
+        .order_by_asc(contact::Column::Id)
+        .all(db)
+        .map_err(backend)?;
+    converted(db, rows)
+}
+
+pub(crate) fn contact_groups(
+    db: &impl ConnectionTrait,
+) -> Result<Vec<StoredContact>, StorageError> {
+    let rows = contact::Entity::find()
+        .filter(contact::Column::State.ne("deleted"))
+        .filter(contact::Column::Members.is_not_null())
         .order_by_asc(contact::Column::Id)
         .all(db)
         .map_err(backend)?;

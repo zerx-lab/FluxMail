@@ -75,6 +75,53 @@ fn migrations_produce_the_entity_schema() {
 }
 
 #[test]
+fn contact_migration_recovers_details_and_group_members_from_saved_cards() {
+    let mut db = Connection::open_in_memory().unwrap();
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| *step == CONTACT_FIELDS_STEP)
+        .unwrap();
+    prepare(&mut db, &MIGRATIONS[..step], None).unwrap();
+    for (uid, vcard) in [
+        (
+            "abc",
+            "BEGIN:VCARD\nVERSION:4.0\nUID:abc\nFN:Ada\nNICKNAME:Enchantress\nEND:VCARD\n",
+        ),
+        (
+            "team",
+            "BEGIN:VCARD\nVERSION:4.0\nUID:team\nFN:Team\nKIND:group\nMEMBER:urn:uuid:abc\nEND:VCARD\n",
+        ),
+    ] {
+        db.execute(
+            "INSERT INTO contacts (uid, name, emails, phones, organization, notes, search,
+                 collected, uses, addressbook, vcard, state)
+             VALUES (?1, '', '[]', '[]', '', '', '', 0, 0, '', ?2, 'clean')",
+            [uid, vcard],
+        )
+        .unwrap();
+    }
+
+    prepare(&mut db, MIGRATIONS, None).unwrap();
+    let nickname: String = db
+        .query_row(
+            "SELECT json_extract(details, '$.nickname') FROM contacts
+         WHERE instr(search, 'enchantress') > 0 AND members IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(nickname, "Enchantress");
+    let member: String = db
+        .query_row(
+            "SELECT json_extract(members, '$[0]') FROM contacts WHERE uid = 'team'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(member, "abc");
+}
+
+#[test]
 fn migration_preserves_local_identities_and_adds_mailbox_colors() {
     let mut db = Connection::open_in_memory().unwrap();
     let previous = &MIGRATIONS[..10];
@@ -553,7 +600,7 @@ fn step_four_keeps_the_rows_of_a_released_database_and_fills_what_it_adds() {
     // in any script.
     let by = |criteria: SearchCriteria| -> Vec<String> {
         storage
-            .search(SearchScope::All, &criteria, 10)
+            .search(SearchScope::All, &criteria, None, 10)
             .unwrap()
             .into_iter()
             .map(|summary| summary.subject)
@@ -1274,4 +1321,145 @@ fn adding_the_junk_filter_leaves_every_account_with_a_switched_off_empty_one() {
             "{table}"
         );
     }
+}
+
+/// The step that rebuilds `message_search` with file names, found by what it
+/// does: steps that other work appends after it move its number.
+fn search_step() -> usize {
+    MIGRATIONS
+        .iter()
+        .position(|step| step.contains("message_search_next"))
+        .unwrap()
+}
+
+#[test]
+fn the_search_step_keeps_the_index_and_the_trigger_and_queues_read_bodies_for_their_file_names() {
+    use fluxmail_proto::{MessageId, SearchCriteria, SearchScope};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let step = search_step();
+    {
+        let connection = Connection::open(&path).unwrap();
+        for earlier in &MIGRATIONS[..step] {
+            connection.execute_batch(earlier).unwrap();
+        }
+        connection
+            .execute_batch(
+                "INSERT INTO accounts (display_name, address) VALUES ('Ada', 'ada@example.com');
+                 INSERT INTO mailboxes (account_id, remote, path, role)
+                    VALUES (1, 'INBOX', '[\"INBOX\"]', 'inbox');
+                 INSERT INTO messages (mailbox_id, uid, subject, sender, recipients, date,
+                        seen, flagged, answered, draft, size)
+                    VALUES (1, 1, 'Quarterly report', NULL, '[]', 100, 0, 0, 0, 0, 10),
+                           (1, 2, 'Lunch', NULL, '[]', 200, 0, 0, 0, 0, 10),
+                           (1, 3, 'Never read', NULL, '[]', 300, 0, 0, 0, 0, 10);
+                 INSERT INTO message_search (rowid, subject, sender, recipients, body) VALUES
+                    (1, 'Quarterly report', '', '', 'Revenue grew'),
+                    (2, 'Lunch', '', '', 'Noon'),
+                    (3, 'Never read', '', '', NULL);
+                 INSERT INTO message_bodies (message_id, raw) VALUES (1, X'48656C6C6F');",
+            )
+            .unwrap();
+        connection
+            .pragma_update(None, "user_version", i64::try_from(step).unwrap())
+            .unwrap();
+    }
+
+    let mut storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+
+    // What the index held is searchable as before, and a deleted message
+    // still takes its entry with it.
+    let by = |storage: &SqliteStorage, criteria: SearchCriteria| -> Vec<i64> {
+        storage
+            .search(SearchScope::All, &criteria, None, 10)
+            .unwrap()
+            .into_iter()
+            .map(|summary| summary.id.get())
+            .collect()
+    };
+    let body = |text: &str| SearchCriteria {
+        body: Some(text.to_owned()),
+        ..SearchCriteria::default()
+    };
+    assert_eq!(by(&storage, body("revenue")), [1]);
+    assert_eq!(by(&storage, body("noon")), [2]);
+    assert_eq!(by(&storage, SearchCriteria::default()), [3, 2, 1]);
+    let entries = |path: &Path| -> i64 {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM message_search", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(entries(&path), 3);
+
+    // No message has file names yet: the one with a stored body is queued to
+    // be read again, the others have no body to read.
+    assert_eq!(storage.unindexed_bodies(10).unwrap(), [MessageId::new(1)]);
+    let named = |name: &str| SearchCriteria {
+        attachment_name: Some(name.to_owned()),
+        ..SearchCriteria::default()
+    };
+    assert!(by(&storage, named("report")).is_empty());
+    storage
+        .set_message_text(
+            MessageId::new(1),
+            &fluxmail_engine::MessageText {
+                text: "Revenue grew".to_owned(),
+                preview: "Revenue".to_owned(),
+                has_attachments: true,
+                attachment_names: vec!["Report-Q3.pdf".to_owned()],
+                attachment_types: vec!["application/pdf".to_owned()],
+            },
+        )
+        .unwrap();
+    assert!(storage.unindexed_bodies(10).unwrap().is_empty());
+    assert_eq!(by(&storage, named("report-q3")), [1]);
+    assert_eq!(by(&storage, body("revenue")), [1]);
+
+    // The table the step adds is there and empty.
+    assert!(storage.saved_searches().unwrap().is_empty());
+    storage
+        .worker
+        .run(|db| crate::db::exec(db, "DELETE FROM messages WHERE id = 1", Vec::new()).map(drop))
+        .unwrap();
+    assert_eq!(entries(&path), 2);
+}
+
+#[test]
+fn the_mail_organization_step_adds_its_tables_and_keeps_stored_mail() {
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| step.contains("CREATE TABLE templates"))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    {
+        let connection = Connection::open(&path).unwrap();
+        for step in &MIGRATIONS[..step] {
+            connection.execute_batch(step).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO accounts (display_name, address) VALUES ('Ada', 'ada@example.com')",
+                [],
+            )
+            .unwrap();
+        connection
+            .pragma_update(None, "user_version", i64::try_from(step).unwrap())
+            .unwrap();
+    }
+    for table in ["templates", "reply_reminders", "retention_policies"] {
+        assert!(!object_exists(&path, table), "{table}");
+    }
+
+    let storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+
+    assert_eq!(storage.accounts().unwrap().len(), 1);
+    for table in ["templates", "reply_reminders", "retention_policies"] {
+        assert!(object_exists(&path, table), "{table}");
+    }
+    assert!(storage.templates().unwrap().is_empty());
+    assert!(storage.reply_reminders().unwrap().is_empty());
+    assert!(storage.retention_policies().unwrap().is_empty());
 }

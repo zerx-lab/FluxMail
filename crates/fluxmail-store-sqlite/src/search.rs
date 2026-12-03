@@ -1,6 +1,9 @@
 //! Search: SQLite's FTS5 over subject, sender, recipients and body text,
 //! combined with column filters.
 //!
+//! The index also holds the names and media types of a message's files
+//! (`attachments`, `media_types`), which the attachment criteria look in.
+//!
 //! `message_search` uses the trigram tokenizer, so a phrase query finds any
 //! substring of three characters or more, case-insensitively and in any
 //! script. A shorter criterion cannot be answered by trigrams: it is matched
@@ -13,6 +16,7 @@ use fluxmail_proto::{MessageId, MessageSummary, SearchCriteria, SearchScope};
 use sea_orm::ConnectionTrait;
 use sea_orm::sea_query::Value;
 
+use crate::convert::role_text;
 use crate::db::{column, query};
 use crate::messages::summaries_in_order;
 
@@ -45,10 +49,11 @@ impl Text {
     fn add(&mut self, needle: &str, columns: &[&str]) {
         if needle.chars().count() >= 3 {
             let phrase = phrase(needle);
+            // Without a filter a phrase would look in the file columns too.
             self.matches.push(if let [only] = columns {
                 format!("({only} : {phrase})")
             } else {
-                format!("({phrase})")
+                format!("({{{}}} : {phrase})", columns.join(" "))
             });
         } else {
             let lowered = needle.to_ascii_lowercase();
@@ -72,17 +77,18 @@ impl Text {
 }
 
 /// Up to `limit` messages of `scope` that satisfy every criterion, newest
-/// first.
+/// first, those after the message `after` (date and id) when it is given.
 pub(crate) fn search(
     db: &impl ConnectionTrait,
     scope: SearchScope,
     criteria: &SearchCriteria,
+    after: Option<(i64, MessageId)>,
     limit: u32,
 ) -> Result<Vec<MessageSummary>, StorageError> {
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let text = text_of(criteria);
+    let text = text_of(criteria, true);
 
     let mut joins = String::new();
     let mut conditions: Vec<String> = Vec::new();
@@ -111,6 +117,16 @@ pub(crate) fn search(
             conditions.push("m.mailbox_id = ?".to_owned());
             values.push(mailbox.get().into());
         }
+        SearchScope::Role(role) => {
+            joins.push_str(" JOIN mailboxes AS b ON b.id = m.mailbox_id");
+            conditions.push("b.role = ?".to_owned());
+            values.push(role_text(role).into());
+        }
+    }
+    if let Some((date, id)) = after {
+        conditions.push("(m.date, m.id) < (?, ?)".to_owned());
+        values.push(date.into());
+        values.push(id.get().into());
     }
     if let Some(since) = criteria.since {
         conditions.push("m.date >= ?".to_owned());
@@ -118,6 +134,15 @@ pub(crate) fn search(
     }
     if let Some(before) = criteria.before {
         conditions.push("m.date < ?".to_owned());
+        values.push(before.into());
+    }
+    // A message whose server tells no save date counts by its date.
+    if let Some(since) = criteria.saved_since {
+        conditions.push("COALESCE(m.saved_at, m.date) >= ?".to_owned());
+        values.push(since.into());
+    }
+    if let Some(before) = criteria.saved_before {
+        conditions.push("COALESCE(m.saved_at, m.date) < ?".to_owned());
         values.push(before.into());
     }
     if let Some(unread) = criteria.unread {
@@ -161,7 +186,9 @@ pub(crate) fn search(
 }
 
 /// The text criteria of `criteria`, as the index and the scans take them.
-fn text_of(criteria: &SearchCriteria) -> Text {
+/// The criteria on file names and types count with `files` only: a snippet
+/// excerpts the subject or the body, never a file name.
+fn text_of(criteria: &SearchCriteria, files: bool) -> Text {
     let mut text = Text::default();
     if let Some(needle) = needle(criteria.text.as_ref()) {
         text.add(needle, &ALL);
@@ -177,6 +204,14 @@ fn text_of(criteria: &SearchCriteria) -> Text {
     }
     if let Some(needle) = needle(criteria.body.as_ref()) {
         text.add(needle, &["body"]);
+    }
+    if files {
+        if let Some(needle) = needle(criteria.attachment_name.as_ref()) {
+            text.add(needle, &["attachments"]);
+        }
+        if let Some(needle) = needle(criteria.attachment_type.as_ref()) {
+            text.add(needle, &["media_types"]);
+        }
     }
     text
 }
@@ -197,7 +232,7 @@ pub(crate) fn snippets(
     criteria: &SearchCriteria,
     ids: &[MessageId],
 ) -> Result<Vec<(MessageId, String)>, StorageError> {
-    let text = text_of(criteria);
+    let text = text_of(criteria, false);
     if text.matches.is_empty() || ids.is_empty() {
         return Ok(Vec::new());
     }

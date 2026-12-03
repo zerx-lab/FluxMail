@@ -52,6 +52,15 @@ pub struct Model {
     /// `clean`, `created`, `modified` or `deleted`.
     #[sea_orm(column_type = "Text")]
     pub state: String,
+    /// JSON object of what a contact has besides the columns above: its
+    /// given and family name, nickname, title, postal addresses, birthday,
+    /// anniversary, web addresses, photo and categories (`ContactDetails`).
+    #[sea_orm(column_type = "Text", default_value = "{}")]
+    pub details: String,
+    /// JSON array of the `UID`s a contact group lists; `NULL` for a
+    /// contact.
+    #[sea_orm(column_type = "Text")]
+    pub members: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -182,10 +182,11 @@ pub(crate) fn copy_messages(
                 txn,
                 "INSERT INTO messages (mailbox_id, uid, subject, sender, recipients, cc, date,
                      seen, flagged, answered, draft, forwarded, keywords, size, has_attachments,
-                     preview, focused, thread, remote_id, email_id, pending, dirty)
+                     preview, focused, follow_up_due, follow_up_done, thread, remote_id, email_id,
+                     pending, dirty)
                  SELECT ?, ?, subject, sender, recipients, cc, date,
                      seen, flagged, answered, draft, forwarded, keywords, size, has_attachments,
-                     preview, focused, thread, ?, email_id, ?, 0
+                     preview, focused, follow_up_due, follow_up_done, thread, ?, email_id, ?, 0
                  FROM messages WHERE id = ?
                  RETURNING id",
                 vec![
@@ -225,8 +226,9 @@ fn copy_attachments(db: &impl ConnectionTrait, from: i64, to: i64) -> Result<(),
     )?;
     exec(
         db,
-        "INSERT INTO message_search (rowid, subject, sender, recipients, body)
-         SELECT ?, subject, sender, recipients, body FROM message_search WHERE rowid = ?",
+        "INSERT INTO message_search (rowid, subject, sender, recipients, body, attachments, media_types)
+         SELECT ?, subject, sender, recipients, body, attachments, media_types
+         FROM message_search WHERE rowid = ?",
         values(),
     )?;
     exec(

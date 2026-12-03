@@ -17,18 +17,25 @@ pub mod entity;
 mod identities;
 mod invitations;
 mod junk;
+mod key_publications;
 mod keys;
 mod local_rules;
 mod mailboxes;
 mod messages;
 mod migrate;
 mod network;
+mod notifications;
 mod outbox;
 mod pop;
 mod queue;
 mod relocate;
+mod reminders;
+mod remote_content;
+mod retention;
+mod saved_searches;
 mod search;
 mod smime;
+mod templates;
 mod threads;
 mod uids;
 mod worker;
@@ -49,8 +56,9 @@ use fluxmail_engine::{
 use fluxmail_proto::{
     Account, AccountId, CardDavSettings, CertificatePin, ContactId, CryptoScheme, Directory,
     DirectoryId, Failure, FailureKind, Identity, IdentityFields, IdentityId, KeyId, KeyInfo,
-    MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount,
-    OutboxId, OutboxState, PartId, Proxy, ProxyRoute, ReceiptPolicy, SearchCriteria, SearchScope,
+    KeyPublication, Keyserver, MailboxId, MailboxRole, MessageFlags, MessageId, MessageScope,
+    MessageSummary, NewAccount, OutboxId, OutboxState, PartId, Proxy, ProxyRoute, ReceiptPolicy,
+    RemoteContentRule, SavedSearch, SavedSearchId, Search, SearchCriteria, SearchScope,
     ServerSettings, ThreadId, ThreadSummary, TrustedCertificate,
 };
 use rusqlite::Connection;
@@ -458,6 +466,15 @@ impl Storage for SqliteStorage {
             .run(move |db| messages::set_focused(db, &changes))
     }
 
+    fn set_follow_ups(
+        &mut self,
+        changes: &[(MessageId, Option<fluxmail_proto::FollowUp>)],
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let changes = changes.to_vec();
+        self.worker
+            .run(move |db| messages::set_follow_ups(db, &changes))
+    }
+
     fn clear_dirty(&mut self, sent: &[DirtyMessage]) -> Result<(), StorageError> {
         let sent = sent.to_vec();
         self.worker.run(move |db| messages::clear_dirty(db, &sent))
@@ -622,11 +639,12 @@ impl Storage for SqliteStorage {
         &self,
         scope: SearchScope,
         criteria: &SearchCriteria,
+        after: Option<(i64, MessageId)>,
         limit: u32,
     ) -> Result<Vec<MessageSummary>, StorageError> {
         let criteria = criteria.clone();
         self.worker
-            .run(move |db| search::search(db, scope, &criteria, limit))
+            .run(move |db| search::search(db, scope, &criteria, after, limit))
     }
 
     fn search_snippets(
@@ -638,6 +656,37 @@ impl Storage for SqliteStorage {
         let ids = ids.to_vec();
         self.worker
             .run(move |db| search::snippets(db, &criteria, &ids))
+    }
+
+    // Saved searches
+
+    fn saved_searches(&self) -> Result<Vec<SavedSearch>, StorageError> {
+        self.worker.run(saved_searches::list)
+    }
+
+    fn insert_saved_search(
+        &mut self,
+        name: &str,
+        search: &Search,
+    ) -> Result<SavedSearch, StorageError> {
+        let (name, search) = (name.to_owned(), search.clone());
+        self.worker
+            .run(move |db| saved_searches::insert(db, &name, &search))
+    }
+
+    fn update_saved_search(
+        &mut self,
+        id: SavedSearchId,
+        name: &str,
+        search: &Search,
+    ) -> Result<Option<SavedSearch>, StorageError> {
+        let (name, search) = (name.to_owned(), search.clone());
+        self.worker
+            .run(move |db| saved_searches::update(db, id, &name, &search))
+    }
+
+    fn delete_saved_search(&mut self, id: SavedSearchId) -> Result<bool, StorageError> {
+        self.worker.run(move |db| saved_searches::delete(db, id))
     }
 
     // Junk filter
@@ -1005,6 +1054,23 @@ impl Storage for SqliteStorage {
             .run(move |db| local_rules::clear_replies(db, account))
     }
 
+    fn duplicate_seen(&self, account: AccountId, key: &str) -> Result<Option<i64>, StorageError> {
+        let key = key.to_owned();
+        self.worker
+            .run(move |db| local_rules::duplicate_seen(db, account, &key))
+    }
+
+    fn record_duplicate(
+        &mut self,
+        account: AccountId,
+        key: &str,
+        at: i64,
+    ) -> Result<(), StorageError> {
+        let key = key.to_owned();
+        self.worker
+            .run(move |db| local_rules::record_duplicate(db, account, &key, at))
+    }
+
     fn receipt_policy(&self, account: AccountId) -> Result<ReceiptPolicy, StorageError> {
         self.worker.run(move |db| local_rules::policy(db, account))
     }
@@ -1076,6 +1142,23 @@ impl Storage for SqliteStorage {
             .run(move |db| smime::delete_trust(db, &fingerprint, &address))
     }
 
+    fn remote_content_rules(&self) -> Result<Vec<RemoteContentRule>, StorageError> {
+        self.worker.run(remote_content::read)
+    }
+
+    fn put_remote_content_rule(&mut self, rule: &RemoteContentRule) -> Result<bool, StorageError> {
+        let rule = rule.clone();
+        self.worker.run(move |db| remote_content::put(db, &rule))
+    }
+
+    fn delete_remote_content_rule(
+        &mut self,
+        rule: &RemoteContentRule,
+    ) -> Result<bool, StorageError> {
+        let rule = rule.clone();
+        self.worker.run(move |db| remote_content::delete(db, &rule))
+    }
+
     fn directories(&self) -> Result<Vec<Directory>, StorageError> {
         self.worker.run(smime::directories)
     }
@@ -1115,6 +1198,10 @@ impl Storage for SqliteStorage {
     fn contacts(&self, terms: &[String]) -> Result<Vec<StoredContact>, StorageError> {
         let terms = terms.to_vec();
         self.worker.run(move |db| contacts::contacts(db, &terms))
+    }
+
+    fn contact_groups(&self) -> Result<Vec<StoredContact>, StorageError> {
+        self.worker.run(contacts::contact_groups)
     }
 
     fn contact(&self, id: ContactId) -> Result<Option<StoredContact>, StorageError> {
@@ -1176,5 +1263,127 @@ impl Storage for SqliteStorage {
         let settings = settings.cloned();
         self.worker
             .run(move |db| contacts::set_card_dav(db, account, settings.as_ref()))
+    }
+
+    fn keyservers(&self) -> Result<Option<Vec<Keyserver>>, StorageError> {
+        self.worker.run(key_publications::keyservers)
+    }
+
+    fn set_keyservers(&mut self, servers: &[Keyserver]) -> Result<(), StorageError> {
+        let servers = servers.to_vec();
+        self.worker
+            .run(move |db| key_publications::set_keyservers(db, &servers))
+    }
+
+    fn key_publications(&self) -> Result<Vec<KeyPublication>, StorageError> {
+        self.worker.run(key_publications::list)
+    }
+
+    fn put_key_publication(&mut self, publication: &KeyPublication) -> Result<(), StorageError> {
+        let publication = publication.clone();
+        self.worker
+            .run(move |db| key_publications::put(db, &publication))
+    }
+
+    // Message templates
+
+    fn templates(&self) -> Result<Vec<fluxmail_proto::Template>, StorageError> {
+        self.worker.run(templates::list)
+    }
+
+    fn template(
+        &self,
+        id: fluxmail_proto::TemplateId,
+    ) -> Result<Option<fluxmail_proto::Template>, StorageError> {
+        self.worker.run(move |db| templates::get(db, id))
+    }
+
+    fn insert_template(
+        &mut self,
+        name: &str,
+        draft: &fluxmail_proto::TemplateDraft,
+    ) -> Result<fluxmail_proto::Template, StorageError> {
+        let (name, draft) = (name.to_owned(), draft.clone());
+        self.worker
+            .run(move |db| templates::insert(db, &name, &draft))
+    }
+
+    fn update_template(
+        &mut self,
+        id: fluxmail_proto::TemplateId,
+        name: &str,
+        draft: &fluxmail_proto::TemplateDraft,
+    ) -> Result<Option<fluxmail_proto::Template>, StorageError> {
+        let (name, draft) = (name.to_owned(), draft.clone());
+        self.worker
+            .run(move |db| templates::update(db, id, &name, &draft))
+    }
+
+    fn delete_template(&mut self, id: fluxmail_proto::TemplateId) -> Result<bool, StorageError> {
+        self.worker.run(move |db| templates::delete(db, id))
+    }
+
+    // Reply reminders
+
+    fn reply_reminders(&self) -> Result<Vec<fluxmail_proto::ReplyReminder>, StorageError> {
+        self.worker.run(reminders::list)
+    }
+
+    fn put_reply_reminder(
+        &mut self,
+        reminder: &fluxmail_proto::ReplyReminder,
+    ) -> Result<(), StorageError> {
+        let reminder = *reminder;
+        self.worker.run(move |db| reminders::put(db, &reminder))
+    }
+
+    fn delete_reply_reminder(&mut self, message: MessageId) -> Result<bool, StorageError> {
+        self.worker.run(move |db| reminders::delete(db, message))
+    }
+
+    fn reminded_messages(&self, messages: &[MessageId]) -> Result<Vec<MessageId>, StorageError> {
+        let messages = messages.to_vec();
+        self.worker.run(move |db| reminders::among(db, &messages))
+    }
+
+    // Retention policies
+
+    fn retention_policies(&self) -> Result<Vec<fluxmail_proto::RetentionPolicy>, StorageError> {
+        self.worker.run(retention::list)
+    }
+
+    fn put_retention_policy(
+        &mut self,
+        policy: &fluxmail_proto::RetentionPolicy,
+    ) -> Result<(), StorageError> {
+        let policy = *policy;
+        self.worker.run(move |db| retention::put(db, &policy))
+    }
+
+    fn delete_retention_policy(&mut self, mailbox: MailboxId) -> Result<bool, StorageError> {
+        self.worker.run(move |db| retention::delete(db, mailbox))
+    }
+
+    fn mailbox_notifications(&self) -> Result<Vec<(MailboxId, bool)>, StorageError> {
+        self.worker.run(notifications::mailbox_notifications)
+    }
+
+    fn set_mailbox_notification(
+        &mut self,
+        mailbox: MailboxId,
+        notify: Option<bool>,
+    ) -> Result<bool, StorageError> {
+        self.worker
+            .run(move |db| notifications::set_mailbox_notification(db, mailbox, notify))
+    }
+
+    fn vip_senders(&self) -> Result<Vec<String>, StorageError> {
+        self.worker.run(notifications::vip_senders)
+    }
+
+    fn set_vip_senders(&mut self, addresses: &[String]) -> Result<(), StorageError> {
+        let addresses = addresses.to_vec();
+        self.worker
+            .run(move |db| notifications::set_vip_senders(db, &addresses))
     }
 }

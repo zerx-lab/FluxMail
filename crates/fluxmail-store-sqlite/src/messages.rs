@@ -6,11 +6,14 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::RangeInclusive;
 
+use fluxmail_engine::threading::subject_key;
 use fluxmail_engine::{
     DirtyMessage, Inserted, MessageLocation, MessageRef, NewMessage, ObjectRef, StorageError,
     ThreadLinks, Uid,
 };
-use fluxmail_proto::{AccountId, MailboxId, MessageFlags, MessageId, MessageScope, MessageSummary};
+use fluxmail_proto::{
+    AccountId, FollowUp, MailboxId, MessageFlags, MessageId, MessageScope, MessageSummary,
+};
 use sea_orm::sea_query::{Expr, ExprTrait, Query};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, FromQueryResult,
@@ -18,10 +21,12 @@ use sea_orm::{
 };
 
 use crate::convert::{
-    NoSuchMailbox, SummaryRow, decode, encode, flags, keywords_text, people_text, role_text,
+    NoSuchMailbox, SummaryRow, decode, encode, flags, follow_up_of, keywords_text, people_text,
+    priority_code, role_text, sensitivity_code,
 };
 use crate::db::{CHUNK, backend, exec, id_values, placeholders, write};
 use crate::entity::{mailbox, message, message_body, message_link};
+use crate::threads::Subject;
 use crate::uids;
 
 /// The original header identifiers without downloading a message.
@@ -90,6 +95,11 @@ pub(crate) fn summary_select() -> Select<message::Entity> {
             Column::Preview,
             Column::SnoozedUntil,
             Column::Focused,
+            Column::Priority,
+            Column::Sensitivity,
+            Column::ListId,
+            Column::FollowUpDue,
+            Column::FollowUpDone,
         ])
         .column(mailbox::Column::AccountId)
         .join(JoinType::InnerJoin, message::Relation::Mailbox.def())
@@ -220,6 +230,8 @@ struct RefRow {
     forwarded: bool,
     keywords: String,
     focused: Option<bool>,
+    follow_up_due: Option<i64>,
+    follow_up_done: Option<i64>,
     dirty: bool,
 }
 
@@ -239,6 +251,7 @@ impl RefRow {
             ),
             keywords: decode(&self.keywords)?,
             focused: self.focused,
+            follow_up: follow_up_of(self.follow_up_due, self.follow_up_done),
             dirty: self.dirty,
         })
     }
@@ -263,6 +276,8 @@ fn ref_select(mailbox: MailboxId) -> Select<message::Entity> {
             Column::Forwarded,
             Column::Keywords,
             Column::Focused,
+            Column::FollowUpDue,
+            Column::FollowUpDone,
             Column::Dirty,
         ])
         .filter(Column::MailboxId.eq(mailbox.get()))
@@ -505,8 +520,16 @@ pub(crate) fn insert(
                         has_attachments: Set(new.has_attachments),
                         remote_id: Set(new.remote_id.clone()),
                         email_id: Set(new.email_id.clone()),
+                        saved_at: Set(new.saved),
                         preview: Set(new.preview.clone()),
                         focused: Set(new.focused),
+                        priority: Set(priority_code(new.priority)),
+                        sensitivity: Set(sensitivity_code(new.sensitivity)),
+                        list_id: Set(new.list_id.clone()),
+                        follow_up_due: Set(new.follow_up.and_then(|follow_up| follow_up.due)),
+                        follow_up_done: Set(new
+                            .follow_up
+                            .and_then(|follow_up| follow_up.completed)),
                         thread: Set(0),
                         pending: Set(new.pending),
                         dirty: Set(false),
@@ -560,7 +583,16 @@ pub(crate) fn insert(
         let batch: HashSet<i64> = stored.iter().map(|(id, _)| *id).collect();
         let mut rethreaded = BTreeSet::new();
         for (id, new) in &stored {
-            crate::threads::join(txn, account, *id, &new.links, &batch, &mut rethreaded)?;
+            let subject = subject_of(new);
+            crate::threads::join(
+                txn,
+                account,
+                *id,
+                &new.links,
+                subject.as_ref(),
+                &batch,
+                &mut rethreaded,
+            )?;
         }
 
         let ids: Vec<i64> = stored.iter().map(|(id, _)| *id).collect();
@@ -620,8 +652,16 @@ fn store_bodies(
     }
 }
 
+/// What files a message by its subject, when it names no other.
+fn subject_of(new: &NewMessage) -> Option<Subject> {
+    subject_key(&new.subject, &new.links).map(|key| Subject {
+        key,
+        date: new.date,
+    })
+}
+
 /// Records what links each message to others: its own Message-ID, the ids it
-/// names and the server's thread.
+/// names, the server's thread and its subject.
 fn store_links(
     db: &impl ConnectionTrait,
     account: i64,
@@ -649,6 +689,17 @@ fn store_links(
                 *id,
                 message_link::SERVER_THREAD,
                 std::borrow::Cow::Borrowed(thread.as_str()),
+            ));
+        }
+        if let Some(subject) = subject_of(new) {
+            rows.push((
+                *id,
+                if subject.key.reply {
+                    message_link::SUBJECT_REPLY
+                } else {
+                    message_link::SUBJECT_PLAIN
+                },
+                std::borrow::Cow::Owned(subject.key.base),
             ));
         }
         if !links.in_reply_to.is_empty() || !links.references.is_empty() {
@@ -874,6 +925,40 @@ pub(crate) fn set_focused(
                 })
                 .filter(Column::Id.eq(id.get()))
                 .filter(Expr::col(Column::Focused).is_not(*focused))
+                .exec(txn)
+                .map_err(backend)?;
+        }
+        let ids: Vec<i64> = changes.iter().map(|(id, _)| id.get()).collect();
+        summaries_in_order(txn, &ids)
+    })
+}
+
+/// Sets each message's follow-up dates: the server's, so no dirty mark.
+pub(crate) fn set_follow_ups(
+    db: &DatabaseConnection,
+    changes: &[(MessageId, Option<FollowUp>)],
+) -> Result<Vec<MessageSummary>, StorageError> {
+    use message::Column;
+
+    if changes.is_empty() {
+        return Ok(Vec::new());
+    }
+    write(db, |txn| {
+        for (id, follow_up) in changes {
+            let due = follow_up.and_then(|follow_up| follow_up.due);
+            let done = follow_up.and_then(|follow_up| follow_up.completed);
+            message::Entity::update_many()
+                .set(message::ActiveModel {
+                    follow_up_due: Set(due),
+                    follow_up_done: Set(done),
+                    ..Default::default()
+                })
+                .filter(Column::Id.eq(id.get()))
+                .filter(
+                    Condition::any()
+                        .add(Expr::col(Column::FollowUpDue).is_not(due))
+                        .add(Expr::col(Column::FollowUpDone).is_not(done)),
+                )
                 .exec(txn)
                 .map_err(backend)?;
         }

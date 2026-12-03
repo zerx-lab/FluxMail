@@ -4,7 +4,7 @@
 
 use fluxmail_engine::{Authority, DirectoryFields, StorageError, StoredSmimeTrust};
 use fluxmail_proto::{
-    CertificateInfo, Directory, DirectoryId, TrustedCertificate,
+    CertificateInfo, Directory, DirectoryId, DirectorySearch, KeyId, TrustedCertificate,
 };
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
@@ -106,9 +106,12 @@ pub(crate) fn put_trust(
         ..Default::default()
     })
     .on_conflict(
-        OnConflict::columns([smime_trust::Column::Fingerprint, smime_trust::Column::Address])
-            .do_nothing()
-            .to_owned(),
+        OnConflict::columns([
+            smime_trust::Column::Fingerprint,
+            smime_trust::Column::Address,
+        ])
+        .do_nothing()
+        .to_owned(),
     )
     .exec_without_returning(db)
     .map_err(backend)?;
@@ -137,6 +140,16 @@ fn convert(row: directory::Model) -> Result<Directory, StorageError> {
         security: decode(&row.security)?,
         base_dn: row.base_dn,
         bind_dn: row.bind_dn,
+        client_certificate: row.client_certificate.map(KeyId::new),
+        search: DirectorySearch {
+            result_limit: row
+                .result_limit
+                .map(u32::try_from)
+                .transpose()
+                .map_err(StorageError::backend)?,
+            filter: row.search_filter,
+            attributes: decode(&row.extra_attributes)?,
+        },
     })
 }
 
@@ -172,6 +185,10 @@ pub(crate) fn insert_directory(
         security: Set(encode(&fields.security)?),
         base_dn: Set(fields.base_dn.clone()),
         bind_dn: Set(fields.bind_dn.clone()),
+        client_certificate: Set(fields.client_certificate.map(KeyId::get)),
+        result_limit: Set(fields.search.result_limit.map(i64::from)),
+        search_filter: Set(fields.search.filter.clone()),
+        extra_attributes: Set(encode(&fields.search.attributes)?),
         ..Default::default()
     }
     .insert(db)

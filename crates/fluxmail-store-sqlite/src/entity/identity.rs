@@ -24,6 +24,10 @@ pub struct Model {
     pub is_default: bool,
     #[sea_orm(column_type = "Text", unique_key = "account_remote")]
     pub remote_id: Option<String>,
+    /// Where the signature goes in a message that quotes another: `0` below
+    /// the quote, `1` above it.
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub signature_position: i64,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

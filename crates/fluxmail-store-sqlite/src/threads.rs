@@ -3,10 +3,18 @@
 //! A message's `thread` is the lowest id among the messages linked to it,
 //! directly or through others. `message_links` holds what links messages:
 //! their own Message-ID, the ids their In-Reply-To and References headers
-//! name, and the server's thread id, per account.
+//! name, the server's thread id, and, for a message that names no other,
+//! its base subject (see [`fluxmail_engine::threading`]), per account.
+//!
+//! The subject links file a reply that lost its headers: a reply (a subject
+//! with a marker) joins the nearest earlier message of its base subject
+//! within [`SUBJECT_WINDOW`], and every later reply of that subject within
+//! the window joins it. Two plain messages of one title are never joined by
+//! it.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use fluxmail_engine::threading::{SUBJECT_WINDOW, SubjectKey};
 use fluxmail_engine::{StorageError, ThreadLinks};
 use fluxmail_proto::{AccountId, MessageId, MessageScope, ThreadId, ThreadSummary};
 use sea_orm::sea_query::Value;
@@ -30,14 +38,23 @@ fn named(links: &ThreadLinks) -> Vec<&str> {
         .collect()
 }
 
+/// What files a message that names no other by its subject.
+pub(crate) struct Subject {
+    pub(crate) key: SubjectKey,
+    /// The message's date.
+    pub(crate) date: i64,
+}
+
 /// The threads of the account's stored messages that are linked to a
 /// message with `links`, other than message `except`: those with its
 /// Message-ID, with a Message-ID it names, naming its Message-ID or one of
-/// its references, or with its server thread.
+/// its references, with its server thread, or, by `subject`, those the
+/// subject rule files it with.
 pub(crate) fn linked(
     db: &impl ConnectionTrait,
     account: i64,
     links: &ThreadLinks,
+    subject: Option<&Subject>,
     except: Option<i64>,
 ) -> Result<BTreeSet<i64>, StorageError> {
     let mut threads = BTreeSet::new();
@@ -77,6 +94,55 @@ pub(crate) fn linked(
             threads.insert(column::<i64>(row, "thread")?);
         }
     }
+    if let Some(Subject { key, date }) = subject {
+        // A reply joins the nearest message of its subject before it...
+        if key.reply {
+            let rows = query(
+                db,
+                &format!(
+                    "SELECT m.thread AS thread
+                     FROM message_links AS l JOIN messages AS m ON m.id = l.message_id
+                     WHERE l.account_id = ? AND l.message_id IS NOT ? AND l.kind IN ({}, {})
+                       AND l.link = ? AND m.date <= ? AND m.date >= ?
+                     ORDER BY m.date DESC, m.id DESC LIMIT 1",
+                    message_link::SUBJECT_PLAIN,
+                    message_link::SUBJECT_REPLY
+                ),
+                vec![
+                    account.into(),
+                    except.into(),
+                    key.base.as_str().into(),
+                    (*date).into(),
+                    date.saturating_sub(SUBJECT_WINDOW).into(),
+                ],
+            )?;
+            for row in &rows {
+                threads.insert(column::<i64>(row, "thread")?);
+            }
+        }
+        // ...and the replies that came before it was stored, within the
+        // window after it, join it.
+        let rows = query(
+            db,
+            &format!(
+                "SELECT DISTINCT m.thread AS thread
+                 FROM message_links AS l JOIN messages AS m ON m.id = l.message_id
+                 WHERE l.account_id = ? AND l.message_id IS NOT ? AND l.kind = {}
+                   AND l.link = ? AND m.date >= ? AND m.date <= ?",
+                message_link::SUBJECT_REPLY
+            ),
+            vec![
+                account.into(),
+                except.into(),
+                key.base.as_str().into(),
+                (*date).into(),
+                date.saturating_add(SUBJECT_WINDOW).into(),
+            ],
+        )?;
+        for row in &rows {
+            threads.insert(column::<i64>(row, "thread")?);
+        }
+    }
     Ok(threads)
 }
 
@@ -86,7 +152,7 @@ pub(crate) fn find(
     account: AccountId,
     links: &ThreadLinks,
 ) -> Result<Option<ThreadId>, StorageError> {
-    Ok(linked(db, account.get(), links, None)?
+    Ok(linked(db, account.get(), links, None, None)?
         .into_iter()
         .next()
         .map(ThreadId::new))
@@ -101,10 +167,11 @@ pub(crate) fn join(
     account: i64,
     id: i64,
     links: &ThreadLinks,
+    subject: Option<&Subject>,
     batch: &HashSet<i64>,
     rethreaded: &mut BTreeSet<i64>,
 ) -> Result<(), StorageError> {
-    let mut group = linked(db, account, links, Some(id))?;
+    let mut group = linked(db, account, links, subject, Some(id))?;
     if group.is_empty() {
         return Ok(());
     }

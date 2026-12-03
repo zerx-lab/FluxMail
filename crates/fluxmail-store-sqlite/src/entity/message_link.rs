@@ -14,6 +14,13 @@ pub const REFERENCED: i64 = 1;
 pub const SERVER_THREAD: i64 = 2;
 /// The ordered RFC 5322 In-Reply-To and References lists, encoded as JSON.
 pub const ORDERED_HEADERS: i64 = 3;
+/// The base subject of a message that names no other (no In-Reply-To or
+/// References) and carries no reply marker: a conversation's possible
+/// start, which a reply that lost its headers is filed under.
+pub const SUBJECT_PLAIN: i64 = 4;
+/// The base subject of a message that names no other and carries a reply
+/// marker (`Re:`, `Fwd:`, `AW:`...).
+pub const SUBJECT_REPLY: i64 = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
 #[sea_orm(table_name = "message_links")]

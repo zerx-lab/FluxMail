@@ -12,6 +12,9 @@ use crate::db::{column, exec, query, write};
 
 /// How long a reply record is kept: a year, more than any reply's days.
 const KEEP_SECONDS: i64 = 31_536_000;
+/// How long a seen message id is kept: thirty days, as long as a `duplicate`
+/// condition remembers.
+const KEEP_IDS_SECONDS: i64 = 2_592_000;
 
 fn account_exists(db: &impl ConnectionTrait, account: AccountId) -> Result<bool, StorageError> {
     Ok(!query(
@@ -163,5 +166,45 @@ pub(crate) fn set_policy(
             vec![account.get().into(), text.into()],
         )?;
         Ok(true)
+    })
+}
+
+pub(crate) fn duplicate_seen(
+    db: &impl ConnectionTrait,
+    account: AccountId,
+    key: &str,
+) -> Result<Option<i64>, StorageError> {
+    let rows = query(
+        db,
+        "SELECT seen_at FROM duplicate_ids WHERE account_id = ? AND id = ?",
+        vec![account.get().into(), key.into()],
+    )?;
+    rows.first()
+        .map(|row| column::<i64>(row, "seen_at"))
+        .transpose()
+}
+
+pub(crate) fn record_duplicate(
+    db: &DatabaseConnection,
+    account: AccountId,
+    key: &str,
+    at: i64,
+) -> Result<(), StorageError> {
+    write(db, |txn| {
+        exec(
+            txn,
+            "DELETE FROM duplicate_ids WHERE account_id = ? AND seen_at < ?",
+            vec![
+                account.get().into(),
+                at.saturating_sub(KEEP_IDS_SECONDS).into(),
+            ],
+        )?;
+        exec(
+            txn,
+            "INSERT INTO duplicate_ids (account_id, id, seen_at) VALUES (?, ?, ?)
+             ON CONFLICT (account_id, id) DO UPDATE SET seen_at = excluded.seen_at",
+            vec![account.get().into(), key.into(), at.into()],
+        )?;
+        Ok(())
     })
 }

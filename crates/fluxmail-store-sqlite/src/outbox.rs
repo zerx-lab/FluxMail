@@ -3,10 +3,10 @@
 
 use fluxmail_engine::{
     DsnNotify, DsnRequest, DsnReturn, Envelope, NewOutbox, OutboxEntry, OutboxPhase, Schedule,
-    StorageError,
+    StorageError, StoredPart,
 };
 use fluxmail_proto::{
-    AccountId, ComposeId, MessageId, OutboxId, OutboxItem, OutboxState, Priority,
+    AccountId, ComposeId, DeliverBy, MessageId, OutboxId, OutboxItem, OutboxState, Priority,
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
@@ -29,6 +29,8 @@ struct EnvelopeRow {
     #[serde(default)]
     priority: Option<Priority>,
     #[serde(default)]
+    deliver_by: Option<DeliverBy>,
+    #[serde(default)]
     identity: Option<String>,
     #[serde(default)]
     receipt_for: Option<MessageId>,
@@ -36,6 +38,8 @@ struct EnvelopeRow {
     phase: OutboxPhase,
     #[serde(default)]
     schedule: Option<Schedule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stored_parts: Vec<StoredPart>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -74,6 +78,8 @@ fn envelope_text(
         recipients: envelope.recipients,
         require_tls: envelope.require_tls,
         priority: envelope.priority,
+        deliver_by: envelope.deliver_by,
+        stored_parts: envelope.stored_parts,
         identity: envelope.identity,
         receipt_for,
         phase,
@@ -108,6 +114,8 @@ impl EnvelopeRow {
             require_tls: self.require_tls,
             identity: self.identity,
             hold_until: None,
+            deliver_by: self.deliver_by,
+            stored_parts: self.stored_parts,
             priority: self.priority,
             dsn: self.dsn.map(|dsn| DsnRequest {
                 notify: match dsn.notify {

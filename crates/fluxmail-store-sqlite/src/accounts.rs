@@ -1,7 +1,9 @@
 //! Account operations of the [`Storage`](fluxmail_engine::Storage) impl.
 
 use fluxmail_engine::StorageError;
-use fluxmail_proto::{Account, AccountId, Identity, IdentityId, NewAccount, ServerSettings};
+use fluxmail_proto::{
+    Account, AccountId, Identity, IdentityId, NewAccount, ServerSettings, SignaturePosition,
+};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
     QueryOrder, Set,
@@ -115,6 +117,7 @@ fn ensure_default_identity(
         signature_html: None,
         is_default: true,
         remote_id: None,
+        signature_position: SignaturePosition::default(),
     }))
 }
 

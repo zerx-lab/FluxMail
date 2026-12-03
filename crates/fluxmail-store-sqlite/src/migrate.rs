@@ -29,6 +29,22 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many integrity problems an error reports.
 const PROBLEMS_SHOWN: usize = 5;
 
+/// Message content slice: what a message says about its own urgency and
+/// list (`messages.priority`: -1 low, 1 high, `NULL` normal;
+/// `messages.sensitivity`: 1 personal, 2 private, 3 company confidential;
+/// `messages.list_id`), and `remote_content_rules`, the senders and domains
+/// whose messages may load remote content; and `identities.signature_position`
+/// (0 below a quoted message, 1 above it).
+const MESSAGE_CONTENT_STEP: &str = "ALTER TABLE messages ADD COLUMN priority INTEGER;
+    ALTER TABLE identities ADD COLUMN signature_position INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE messages ADD COLUMN sensitivity INTEGER;
+    ALTER TABLE messages ADD COLUMN list_id TEXT;
+    CREATE TABLE remote_content_rules (
+        kind TEXT NOT NULL,
+        value TEXT NOT NULL,
+        PRIMARY KEY (kind, value)
+    ) STRICT, WITHOUT ROWID;";
+
 /// Schema steps; the database's `user_version` is the number applied.
 /// Append only: a released step never changes, and an entity edit comes with
 /// the step that makes the same change.
@@ -554,9 +570,145 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         vcard TEXT,
         state TEXT NOT NULL
     ) STRICT;
-    CREATE INDEX contacts_by_uid ON contacts (uid);
     CREATE INDEX contacts_by_book ON contacts (account_id, book_href);",
+    RULES_SIEVE_STEP,
+    IMAP_EXTENSIONS_STEP,
+    MESSAGE_CONTENT_STEP,
+    OPENPGP_LIFECYCLE_STEP,
+    GRAPH_GAPS_STEP,
+    SEARCH_STEP,
+    LDAP_DIRECTORY_STEP,
+    CONTACT_FIELDS_STEP,
+    KEY_PUBLISH_STEP,
+    MAIL_ORGANIZATION_STEP,
+    TRANSFER_STEP,
 ];
+
+/// Schema step of the transfer slice (backup, export and new mail
+/// settings): `mailbox_notifications` (whether a folder announces its new
+/// mail, against the default of its role; a row goes with its folder) and
+/// `vip_senders` (the senders whose new mail is marked, lowercase).
+const TRANSFER_STEP: &str = "CREATE TABLE mailbox_notifications (
+        mailbox_id INTEGER PRIMARY KEY REFERENCES mailboxes (id) ON DELETE CASCADE,
+        notify INTEGER NOT NULL
+    ) STRICT;
+    CREATE TABLE vip_senders (
+        address TEXT PRIMARY KEY
+    ) STRICT, WITHOUT ROWID;";
+
+/// Schema step of the rules and Sieve slice: the ids the local `duplicate`
+/// rule condition has seen (when each was last delivered).
+const RULES_SIEVE_STEP: &str = "CREATE TABLE duplicate_ids (
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        id TEXT NOT NULL,
+        seen_at INTEGER NOT NULL,
+        PRIMARY KEY (account_id, id)
+    ) STRICT, WITHOUT ROWID;";
+
+/// Slice "IMAP extensions": `messages.saved_at`, when the message reached
+/// its mailbox (IMAP `SAVEDATE`, RFC 8514), which searches by save date
+/// read. Rows from before the step have none and count by `date`.
+const IMAP_EXTENSIONS_STEP: &str = "ALTER TABLE messages ADD COLUMN saved_at INTEGER;";
+
+/// Schema step of the OpenPGP key lifecycle slice: whether a key carries a
+/// revocation signature (`keys.revoked`).
+const OPENPGP_LIFECYCLE_STEP: &str =
+    "ALTER TABLE keys ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0;";
+
+/// Schema step of the Graph gaps slice: the due and completion dates of a
+/// message's follow-up flag (`messages.follow_up_due`, `messages.follow_up_done`,
+/// Unix seconds, `NULL` where the server gives none).
+const GRAPH_GAPS_STEP: &str = "ALTER TABLE messages ADD COLUMN follow_up_due INTEGER;
+    ALTER TABLE messages ADD COLUMN follow_up_done INTEGER;";
+
+/// Schema step of the search slice. `message_search` gains `attachments`
+/// (the names of a message's files, one per line) and `media_types` (their
+/// types, one per line), `NULL` until the message's body was read, like
+/// `body`. An FTS5 table cannot take columns, so the step builds a new one,
+/// copies the rows over (the trigram index is rebuilt by the inserts) and
+/// puts it in the old one's place; the bodies stored before the step get
+/// their file names when the engine next reads their text
+/// (`Storage::unindexed_bodies`). `saved_searches` keeps named searches
+/// (`search` is the JSON of the proto `Search`).
+const SEARCH_STEP: &str = "DROP TRIGGER messages_search_delete;
+    CREATE VIRTUAL TABLE message_search_next USING fts5 (
+        subject, sender, recipients, body, attachments, media_types, tokenize = 'trigram'
+    );
+    INSERT INTO message_search_next (rowid, subject, sender, recipients, body)
+    SELECT rowid, subject, sender, recipients, body FROM message_search;
+    DROP TABLE message_search;
+    ALTER TABLE message_search_next RENAME TO message_search;
+    CREATE TRIGGER messages_search_delete AFTER DELETE ON messages
+    BEGIN
+        DELETE FROM message_search WHERE rowid = old.id;
+    END;
+
+    CREATE TABLE saved_searches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        search TEXT NOT NULL
+    ) STRICT;";
+
+/// Schema step of the LDAP directory slice: a client certificate to
+/// authenticate with (SASL `EXTERNAL`), the result limit, the filter
+/// template and the extra attributes of a directory's searches. A directory
+/// from before the step has none of them, which is the default search.
+const LDAP_DIRECTORY_STEP: &str = "ALTER TABLE directories ADD COLUMN client_certificate INTEGER;
+    ALTER TABLE directories ADD COLUMN result_limit INTEGER;
+    ALTER TABLE directories ADD COLUMN search_filter TEXT;
+    ALTER TABLE directories ADD COLUMN extra_attributes TEXT NOT NULL DEFAULT '[]';";
+
+/// Schema step of the contact fields and groups slice: `contacts.details`
+/// (JSON of the fields beyond name, addresses, numbers, organization and
+/// notes: given and family name, nickname, title, postal addresses,
+/// birthday, anniversary, web addresses, photo, categories) and
+/// `contacts.members` (the `UID`s a contact group lists; `NULL` for a
+/// contact, which is how groups are told from contacts).
+const CONTACT_FIELDS_STEP: &str =
+    "ALTER TABLE contacts ADD COLUMN details TEXT NOT NULL DEFAULT '{}';
+    ALTER TABLE contacts ADD COLUMN members TEXT;";
+
+/// Schema step of the key publishing slice: the keyserver list the person
+/// set (`key_settings`, one row; without it the engine's default list
+/// applies) and how far publishing each key came (`key_publications`, one
+/// row per key and target, gone with the key).
+const KEY_PUBLISH_STEP: &str = "CREATE TABLE key_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        keyservers TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE key_publications (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        key_id INTEGER NOT NULL REFERENCES keys (id) ON DELETE CASCADE,
+        target TEXT NOT NULL,
+        state TEXT NOT NULL,
+        updated INTEGER NOT NULL,
+        UNIQUE (key_id, target)
+    ) STRICT;";
+
+/// Schema step of the mail organization slice: `templates` (message
+/// templates, `draft` is the JSON of the proto `TemplateDraft`),
+/// `reply_reminders` (a sent message's reminder to follow up when nobody
+/// answers; it goes with its message) and `retention_policies` (what the
+/// engine does from time to time with the old messages of a mailbox; it goes
+/// with its mailbox; `action` is `archive`, `trash` or `delete`).
+const MAIL_ORGANIZATION_STEP: &str = "CREATE TABLE templates (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        draft TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE reply_reminders (
+        message_id INTEGER PRIMARY KEY REFERENCES messages (id) ON DELETE CASCADE,
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        due INTEGER NOT NULL,
+        fired INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+    CREATE TABLE retention_policies (
+        mailbox_id INTEGER PRIMARY KEY REFERENCES mailboxes (id) ON DELETE CASCADE,
+        older_than_days INTEGER NOT NULL,
+        action TEXT NOT NULL,
+        only_read INTEGER NOT NULL DEFAULT 0,
+        skip_flagged INTEGER NOT NULL DEFAULT 0
+    ) STRICT;";
 
 /// How [`SqliteStorage`](crate::SqliteStorage) brings a database's schema up
 /// to date when it opens it.
@@ -627,8 +779,49 @@ pub(crate) fn prepare(
 fn apply(connection: &mut Connection, version: i64, step: &str) -> rusqlite::Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute_batch(step)?;
+    if step == CONTACT_FIELDS_STEP {
+        backfill_contact_vcards(&transaction)?;
+    }
     transaction.pragma_update(None, "user_version", version)?;
     transaction.commit()
+}
+
+/// Older releases stored the full card even when its fields were hidden.
+fn backfill_contact_vcards(db: &Connection) -> rusqlite::Result<()> {
+    let mut select = db.prepare("SELECT id, vcard FROM contacts WHERE vcard IS NOT NULL")?;
+    let mut update = db.prepare(
+        "UPDATE contacts SET details = ?1, members = ?2, search = search || ?3 WHERE id = ?4",
+    )?;
+    let mut rows = select.query([])?;
+    while let Some(row) = rows.next()? {
+        let Some((fields, members)) =
+            fluxmail_engine::saved_vcard_details(row.get_ref(1)?.as_str()?)
+        else {
+            continue;
+        };
+        let mut search = String::new();
+        for word in [&fields.nickname, &fields.title]
+            .into_iter()
+            .chain(&fields.categories)
+        {
+            search.push('\n');
+            search.push_str(&word.to_lowercase());
+        }
+        let details = serde_json::to_string(&fields)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let members = members
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        update.execute(rusqlite::params![
+            details,
+            members,
+            search,
+            row.get::<_, i64>(0)?
+        ])?;
+    }
+    Ok(())
 }
 
 fn user_version(connection: &Connection) -> rusqlite::Result<i64> {

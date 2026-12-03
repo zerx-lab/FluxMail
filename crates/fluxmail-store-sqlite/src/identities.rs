@@ -3,7 +3,7 @@
 //! transaction each.
 
 use fluxmail_engine::StorageError;
-use fluxmail_proto::{AccountId, Identity, IdentityFields, IdentityId};
+use fluxmail_proto::{AccountId, Identity, IdentityFields, IdentityId, SignaturePosition};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
     QueryOrder, Set,
@@ -24,7 +24,24 @@ fn convert(row: identity::Model) -> Result<Identity, StorageError> {
         signature_html: row.signature_html,
         is_default: row.is_default,
         remote_id: row.remote_id,
+        signature_position: position_of(row.signature_position),
     })
+}
+
+/// How `identities.signature_position` stores where a signature goes.
+fn position_code(position: SignaturePosition) -> i64 {
+    match position {
+        SignaturePosition::Below => 0,
+        SignaturePosition::Above => 1,
+    }
+}
+
+fn position_of(code: i64) -> SignaturePosition {
+    if code == 1 {
+        SignaturePosition::Above
+    } else {
+        SignaturePosition::Below
+    }
 }
 
 pub(crate) fn list(
@@ -103,6 +120,7 @@ pub(crate) fn insert(
             signature: Set(fields.signature.clone()),
             signature_html: Set(fields.signature_html.clone()),
             is_default: Set(is_default),
+            signature_position: Set(position_code(fields.signature_position)),
             ..Default::default()
         }
         .insert(txn)
@@ -131,6 +149,7 @@ pub(crate) fn update(
             // An account's default stays one until another takes over.
             is_default: fields.is_default || current.is_default,
             remote_id: current.remote_id.clone(),
+            signature_position: fields.signature_position,
         };
         if next == current {
             return Ok(Some(next));
@@ -149,6 +168,7 @@ pub(crate) fn update(
                 signature: Set(next.signature.clone()),
                 signature_html: Set(next.signature_html.clone()),
                 is_default: Set(next.is_default),
+                signature_position: Set(position_code(next.signature_position)),
                 ..Default::default()
             })
             .filter(identity::Column::Id.eq(id.get()))

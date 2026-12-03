@@ -63,17 +63,33 @@ pub(crate) fn set_body(
     })
 }
 
-/// The body text search holds for the message; `None` before it was read.
-fn indexed_text(db: &impl ConnectionTrait, id: MessageId) -> Result<Option<String>, StorageError> {
+/// What search holds of the message's body: its text and the names and
+/// media types of its files, each `NULL` before the body was read.
+struct Indexed {
+    body: Option<String>,
+    attachments: Option<String>,
+    media_types: Option<String>,
+}
+
+fn indexed_text(db: &impl ConnectionTrait, id: MessageId) -> Result<Option<Indexed>, StorageError> {
     let rows = query(
         db,
-        "SELECT body FROM message_search WHERE rowid = ?",
+        "SELECT body, attachments, media_types FROM message_search WHERE rowid = ?",
         vec![id.get().into()],
     )?;
-    match rows.first() {
-        Some(row) => column::<Option<String>>(row, "body"),
-        None => Ok(None),
-    }
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    Ok(Some(Indexed {
+        body: column(row, "body")?,
+        attachments: column(row, "attachments")?,
+        media_types: column(row, "media_types")?,
+    }))
+}
+
+/// How the names of `text` sit in the index: one per line.
+fn lines(values: &[String]) -> String {
+    values.join("\n")
 }
 
 pub(crate) fn set_text(
@@ -85,9 +101,16 @@ pub(crate) fn set_text(
         let Some(current) = summary(txn, id)? else {
             return Ok(None);
         };
+        let (attachments, media_types) =
+            (lines(&text.attachment_names), lines(&text.attachment_types));
+        let held = indexed_text(txn, id)?;
         let unchanged = current.preview.as_deref() == Some(text.preview.as_str())
             && current.has_attachments == text.has_attachments
-            && indexed_text(txn, id)?.as_deref() == Some(text.text.as_str());
+            && held.is_some_and(|held| {
+                held.body.as_deref() == Some(text.text.as_str())
+                    && held.attachments.as_deref() == Some(attachments.as_str())
+                    && held.media_types.as_deref() == Some(media_types.as_str())
+            });
         if unchanged {
             return Ok(Some(current));
         }
@@ -102,8 +125,14 @@ pub(crate) fn set_text(
             .map_err(backend)?;
         exec(
             txn,
-            "UPDATE message_search SET body = ? WHERE rowid = ?",
-            vec![text.text.as_str().into(), id.get().into()],
+            "UPDATE message_search SET body = ?, attachments = ?, media_types = ?
+             WHERE rowid = ?",
+            vec![
+                text.text.as_str().into(),
+                attachments.into(),
+                media_types.into(),
+                id.get().into(),
+            ],
         )?;
         summary(txn, id)
     })
@@ -169,7 +198,8 @@ pub(crate) fn unindexed(
         db,
         "SELECT b.message_id AS id FROM message_bodies AS b
          JOIN message_search AS s ON s.rowid = b.message_id
-         WHERE s.body IS NULL ORDER BY b.message_id LIMIT ?",
+         WHERE s.body IS NULL OR s.attachments IS NULL
+         ORDER BY b.message_id LIMIT ?",
         vec![i64::from(limit).into()],
     )?;
     rows.iter()

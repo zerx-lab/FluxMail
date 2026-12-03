@@ -2,8 +2,8 @@
 
 use fluxmail_engine::{MailboxStatus, OpKind, StorageError, StoredMailbox};
 use fluxmail_proto::{
-    Account, AccountId, Correspondent, EmailAddress, Mailbox, MailboxId, MailboxRole, MessageFlags,
-    MessageId, MessageSummary, ThreadId,
+    Account, AccountId, Correspondent, EmailAddress, FollowUp, Mailbox, MailboxId, MailboxRole,
+    MessageFlags, MessageId, MessageSummary, Priority, Sensitivity, ThreadId,
 };
 use sea_orm::FromQueryResult;
 use serde::Serialize;
@@ -273,6 +273,11 @@ pub(crate) struct SummaryRow {
     preview: Option<String>,
     snoozed_until: Option<i64>,
     focused: Option<bool>,
+    priority: Option<i64>,
+    sensitivity: Option<i64>,
+    list_id: Option<String>,
+    follow_up_due: Option<i64>,
+    follow_up_done: Option<i64>,
 }
 
 impl SummaryRow {
@@ -300,6 +305,53 @@ impl SummaryRow {
             preview: self.preview,
             snoozed_until: self.snoozed_until,
             focused: self.focused,
+            priority: priority_of(self.priority),
+            sensitivity: sensitivity_of(self.sensitivity),
+            list_id: self.list_id,
+            follow_up: follow_up_of(self.follow_up_due, self.follow_up_done),
         })
+    }
+}
+
+/// The follow-up dates a message's two columns hold; `None` when both are
+/// `NULL`.
+pub(crate) fn follow_up_of(due: Option<i64>, done: Option<i64>) -> Option<FollowUp> {
+    (due.is_some() || done.is_some()).then_some(FollowUp {
+        due,
+        completed: done,
+    })
+}
+
+/// How `messages.priority` stores a message's urgency.
+pub(crate) fn priority_code(priority: Option<Priority>) -> Option<i64> {
+    priority.map(|priority| match priority {
+        Priority::Low => -1,
+        Priority::High => 1,
+    })
+}
+
+fn priority_of(code: Option<i64>) -> Option<Priority> {
+    match code? {
+        -1 => Some(Priority::Low),
+        1 => Some(Priority::High),
+        _ => None,
+    }
+}
+
+/// How `messages.sensitivity` stores a message's sensitivity.
+pub(crate) fn sensitivity_code(sensitivity: Option<Sensitivity>) -> Option<i64> {
+    sensitivity.map(|sensitivity| match sensitivity {
+        Sensitivity::Personal => 1,
+        Sensitivity::Private => 2,
+        Sensitivity::CompanyConfidential => 3,
+    })
+}
+
+fn sensitivity_of(code: Option<i64>) -> Option<Sensitivity> {
+    match code? {
+        1 => Some(Sensitivity::Personal),
+        2 => Some(Sensitivity::Private),
+        3 => Some(Sensitivity::CompanyConfidential),
+        _ => None,
     }
 }

@@ -39,6 +39,9 @@ pub struct Model {
     /// When the person verified the key (seconds since the Unix epoch);
     /// `NULL` while they have not.
     pub verified_at: Option<i64>,
+    /// The public key carries a revocation signature.
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub revoked: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

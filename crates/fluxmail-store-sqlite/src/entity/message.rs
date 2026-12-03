@@ -70,6 +70,30 @@ pub struct Model {
     /// message moved by another client by it.
     #[sea_orm(column_type = "Text")]
     pub email_id: Option<String>,
+    /// When the message reached its mailbox: the server's save date (IMAP
+    /// `SAVEDATE`, RFC 8514), else when it received the message, seconds
+    /// since the Unix epoch. `NULL` when the server tells neither; searches
+    /// by save date then go by `date`.
+    pub saved_at: Option<i64>,
+    /// How urgent the sender calls the message: `-1` low, `1` high, `NULL`
+    /// normal.
+    #[sea_orm(column_type = "Integer")]
+    pub priority: Option<i64>,
+    /// `Sensitivity` (RFC 2156): `1` personal, `2` private, `3` company
+    /// confidential, `NULL` normal.
+    #[sea_orm(column_type = "Integer")]
+    pub sensitivity: Option<i64>,
+    /// The `List-Id` of the mailing list the message came through.
+    #[sea_orm(column_type = "Text")]
+    pub list_id: Option<String>,
+    /// Until when the follow-up flag asks the message to be dealt with,
+    /// seconds since the Unix epoch; `NULL` when it has no due date.
+    #[sea_orm(column_type = "Integer")]
+    pub follow_up_due: Option<i64>,
+    /// When the follow-up flag was marked complete, seconds since the Unix
+    /// epoch; `NULL` while it is not.
+    #[sea_orm(column_type = "Integer")]
+    pub follow_up_done: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
