@@ -49,7 +49,7 @@ pub(crate) fn export(secret: &str, passphrase: &str) -> Result<SecretExport, Cry
 #[cfg(test)]
 mod tests {
     use fluxmail_engine::Generate;
-    use fluxmail_proto::CryptoScheme;
+    use fluxmail_proto::{CryptoScheme, OpenPgpVersion};
 
     use super::*;
     use crate::pgp::keys::{generate, import};
@@ -62,6 +62,7 @@ mod tests {
                 address: "ada@example.com",
                 algorithm: None,
                 expires_in_days: None,
+                version: OpenPgpVersion::V4,
             },
             1_700_000_000,
         )

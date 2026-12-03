@@ -3,9 +3,13 @@
 //! messages made by GnuPG are read from `tests/fixtures/pgp`.
 
 use fluxmail_engine::{
-    Crypto, CryptoError, Generate, KeyMaterial, Protect, StoredKey, Unprotected,
+    Crypto, CryptoError, Generate, KeyMaterial, Protect, ProtectFile, Revoke, StoredKey,
+    Unprotected,
 };
-use fluxmail_proto::{CryptoScheme, KeyAlgorithm, SecretKeyFormat, SignatureStatus};
+use fluxmail_proto::{
+    CryptoScheme, KeyAlgorithm, KeyRevocationReason, OpenPgpVersion, SecretKeyFormat,
+    SignatureStatus,
+};
 
 use crate::ring::{
     NOW, Ring, crypto, crypto_at, fixture, fixture_text, import_one, inner, public_only, split,
@@ -20,6 +24,7 @@ fn generate(name: &str, address: &str) -> KeyMaterial {
             address,
             algorithm: None,
             expires_in_days: None,
+            version: OpenPgpVersion::V4,
         })
         .unwrap()
 }
@@ -1174,6 +1179,110 @@ fn inline_protection_refuses_what_is_not_a_plain_text_body() {
     }
 }
 
+fn protect_file(
+    sign: Option<&KeyMaterial>,
+    encrypt_to: &[&KeyMaterial],
+    data: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    let sign = sign.map(stored);
+    let publics: Vec<&[u8]> = encrypt_to.iter().map(|key| key.public.as_slice()).collect();
+    crypto().protect_file(&ProtectFile {
+        scheme: CryptoScheme::OpenPgp,
+        data,
+        sign: sign.as_ref(),
+        encrypt_to: &publics,
+    })
+}
+
+/// A message of Bob's with one attachment, `data` base64-encoded.
+fn with_attachment(name: &str, data: &[u8]) -> Vec<u8> {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+    let mut message = format!(
+        "Content-Type: multipart/mixed; boundary=m\r\n\r\n\
+         --m\r\nContent-Type: text/plain\r\n\r\nsee attached\r\n\
+         --m\r\nContent-Type: application/octet-stream; name=\"{name}\"\r\n\
+         Content-Disposition: attachment; filename=\"{name}\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\r\n"
+    )
+    .into_bytes();
+    for chunk in encoded.as_bytes().chunks(76) {
+        message.extend_from_slice(chunk);
+        message.extend_from_slice(b"\r\n");
+    }
+    message.extend_from_slice(b"--m--\r\n");
+    message
+}
+
+#[test]
+fn an_armored_block_in_an_html_body_is_opened_and_the_part_becomes_text() {
+    let (alice, bob) = (alice(), bob());
+    let sealed = protect_inline(Some(&alice), &[&bob], TEXT).unwrap();
+    let (_, armored) = split(&sealed);
+    // A mail program that writes HTML puts a break at every line.
+    let page = format!(
+        "<html><body><p>Hi</p><pre>{}</pre></body></html>\r\n",
+        armored.trim_end().replace("\r\n", "<br>\r\n")
+    );
+    let message = format!("Content-Type: text/html; charset=utf-8\r\n\r\n{page}");
+    let ring = Ring::new().own(&bob).held(&public_only(&alice));
+    let found = opened(message.as_bytes(), Some("alice@example.com"), &ring);
+    assert!(found.security.encrypted && found.security.decrypted);
+    assert_eq!(signature_of(&found).status, SignatureStatus::Valid);
+    let (head, shown) = split(&found.entity.unwrap());
+    assert!(head.contains("text/plain"), "{head}");
+    assert!(shown.contains("Hello Bob,"), "{shown:?}");
+    assert!(shown.contains("- a dashed line"), "{shown:?}");
+    assert!(!shown.contains("BEGIN PGP"));
+    // Without the key the page stays as it is, and is said to be shut.
+    let found = opened(message.as_bytes(), None, &Ring::new());
+    assert!(found.security.encrypted && !found.security.decrypted);
+}
+
+#[test]
+fn a_file_encrypted_one_by_one_is_decrypted_under_its_original_name() {
+    use base64::Engine as _;
+    let (alice, bob) = (alice(), bob());
+    let data = b"\x00\x01PDF contents\xff";
+    let sealed = protect_file(Some(&alice), &[&bob], data).unwrap();
+    assert!(!sealed.windows(data.len()).any(|window| window == data));
+    let message = with_attachment("report.pdf.pgp", &sealed);
+
+    let ring = Ring::new().own(&bob).held(&public_only(&alice));
+    let found = opened(&message, Some("alice@example.com"), &ring);
+    assert!(found.security.encrypted && found.security.decrypted);
+    let text = String::from_utf8(found.entity.unwrap()).unwrap();
+    assert!(text.contains("see attached"), "{text}");
+    assert!(!text.contains("report.pdf.pgp"), "{text}");
+    assert!(text.contains("filename=\"report.pdf\""), "{text}");
+    assert!(text.contains("application/pdf"), "{text}");
+    let encoded = base64::engine::general_purpose::STANDARD.encode(data);
+    assert!(text.contains(&encoded), "{text}");
+
+    // Not for this reader: the file stays as it came.
+    let found = opened(&message, None, &Ring::new().own(&alice));
+    assert!(found.security.encrypted);
+}
+
+#[test]
+fn an_attachment_that_is_no_encrypted_message_is_left_alone() {
+    let message = with_attachment("OpenPGP_key.asc", b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n");
+    assert!(open(&message, None, &Ring::new()).unwrap().is_none());
+}
+
+#[test]
+fn a_file_is_encrypted_or_signed_on_its_own_and_never_left_unprotected() {
+    let (alice, bob) = (alice(), bob());
+    let data = b"plain file bytes, long enough to find";
+    let encrypted = protect_file(None, &[&bob], data).unwrap();
+    assert!(!encrypted.windows(data.len()).any(|window| window == data));
+    let signed = protect_file(Some(&alice), &[], data).unwrap();
+    assert!(!signed.is_empty());
+    assert!(!signed.windows(data.len()).any(|window| window == data));
+    let error = protect_file(None, &[], data).unwrap_err();
+    assert!(matches!(error, CryptoError::Malformed(_)), "{error:?}");
+}
+
 // ---------------------------------------------------------------------------
 // Generation options, protected storage and backups
 // ---------------------------------------------------------------------------
@@ -1188,6 +1297,7 @@ fn generate_as(
         address: "dana@example.com",
         algorithm,
         expires_in_days,
+        version: OpenPgpVersion::V4,
     })
 }
 
@@ -1233,15 +1343,422 @@ fn an_expiry_that_cannot_be_expressed_is_refused() {
     }
 }
 
+const VERSIONS: [OpenPgpVersion; 2] = [OpenPgpVersion::V4, OpenPgpVersion::V6];
+
+fn generate_version(
+    version: OpenPgpVersion,
+    algorithm: Option<KeyAlgorithm>,
+    address: &str,
+) -> KeyMaterial {
+    crypto()
+        .generate(&Generate {
+            scheme: CryptoScheme::OpenPgp,
+            name: "Dana Example",
+            address,
+            algorithm,
+            expires_in_days: None,
+            version,
+        })
+        .unwrap()
+}
+
+/// The version of the SEIPD packet of the armored OpenPGP message in a
+/// PGP/MIME entity: 1 is the MDC-protected data every program reads, 2 the
+/// AEAD protected data of RFC 9580.
+fn seipd_version(encrypted: &[u8]) -> usize {
+    let (_, body) = split(encrypted);
+    let armored: String = body
+        .lines()
+        .skip_while(|line| *line != "-----BEGIN PGP MESSAGE-----")
+        .take_while(|line| *line != "-----END PGP MESSAGE-----")
+        .chain(["-----END PGP MESSAGE-----"])
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let binary = pgp::armor::Dearmor::new(std::io::Cursor::new(armored.as_bytes()));
+    pgp::packet::PacketParser::new(std::io::BufReader::new(binary))
+        .filter_map(Result::ok)
+        .find_map(|packet| match packet {
+            pgp::packet::Packet::SymEncryptedProtectedData(data) => Some(data.version()),
+            _ => None,
+        })
+        .expect("an encrypted data packet")
+}
+
 #[test]
-fn an_openpgp_key_on_a_nist_curve_is_refused_by_name() {
-    for algorithm in [KeyAlgorithm::P256, KeyAlgorithm::P384, KeyAlgorithm::P521] {
-        let error = generate_as(Some(algorithm), None).unwrap_err();
+fn a_version_6_key_is_a_version_6_key() {
+    let v4 = generate_version(OpenPgpVersion::V4, None, "dana@example.com");
+    let v6 = generate_version(OpenPgpVersion::V6, None, "dana@example.com");
+    // A v4 fingerprint is the 20 bytes of SHA-1, a v6 the 32 of SHA-256.
+    assert_eq!(v4.fingerprint.len(), 40);
+    assert_eq!(v6.fingerprint.len(), 64);
+    assert_eq!(v6.addresses, ["dana@example.com"]);
+    assert_eq!(v6.expires, None);
+    assert!(!v6.revoked);
+    // Read back from either part, it is the same key.
+    let from_public = import_one(&v6.public, None);
+    assert_eq!(from_public.fingerprint, v6.fingerprint);
+    let from_secret = import_one(v6.secret.as_deref().unwrap().as_bytes(), None);
+    assert_eq!(from_secret.fingerprint, v6.fingerprint);
+    assert_eq!(from_secret.public, v6.public);
+}
+
+#[test]
+fn keys_of_every_version_and_curve_sign_and_receive_each_others_mail() {
+    let algorithms = [
+        KeyAlgorithm::Curve25519,
+        KeyAlgorithm::P256,
+        KeyAlgorithm::P384,
+        KeyAlgorithm::P521,
+    ];
+    let bob = bob();
+    for version in VERSIONS {
+        for algorithm in algorithms {
+            let dana = generate_version(version, Some(algorithm), "dana@example.com");
+            let label = format!("{version:?} {algorithm:?}");
+            // Dana signs to Bob and Bob replies encrypted to Dana.
+            let signed = protect(Some(&dana), &[&bob], &inner()).expect(&label);
+            let ring = Ring::new().own(&bob).held(&public_only(&dana));
+            let found = opened(&signed, Some("dana@example.com"), &ring);
+            assert!(found.security.decrypted, "{label}");
+            assert_eq!(
+                signature_of(&found).status,
+                SignatureStatus::Valid,
+                "{label}"
+            );
+            let reply = protect(Some(&bob), &[&dana], &inner()).expect(&label);
+            let found = opened(&reply, Some("bob@example.com"), &Ring::new().own(&dana));
+            assert!(found.security.decrypted, "{label}");
+        }
+    }
+}
+
+#[test]
+fn mail_to_version_6_keys_is_aead_protected_and_other_mail_is_not() {
+    let (v6_a, v6_b) = (
+        generate_version(OpenPgpVersion::V6, None, "a@example.com"),
+        generate_version(OpenPgpVersion::V6, None, "b@example.com"),
+    );
+    let v4 = bob();
+    let to_both_v6 = protect(Some(&v6_a), &[&v6_a, &v6_b], &inner()).unwrap();
+    assert_eq!(seipd_version(&to_both_v6), 2);
+    // Every recipient opens it, and the signature inside is the sender's.
+    for (own, sender) in [(&v6_b, &v6_a), (&v6_a, &v6_a)] {
+        let ring = Ring::new().own(own).held(&public_only(sender));
+        let found = opened(&to_both_v6, Some("a@example.com"), &ring);
+        assert!(found.security.decrypted);
+        assert_eq!(signature_of(&found).status, SignatureStatus::Valid);
+    }
+    // One recipient who may not read AEAD makes the message the old kind.
+    let mixed = protect(None, &[&v6_a, &v4], &inner()).unwrap();
+    assert_eq!(seipd_version(&mixed), 1);
+    for own in [&v6_a, &v4] {
         assert!(
-            matches!(&error, CryptoError::Unsupported(text) if text.contains("Curve25519")),
-            "{error:?}"
+            opened(&mixed, None, &Ring::new().own(own))
+                .security
+                .decrypted
         );
     }
+    let to_v4 = protect(None, &[&v4], &inner()).unwrap();
+    assert_eq!(seipd_version(&to_v4), 1);
+}
+
+#[test]
+fn a_version_6_key_with_an_expiry_expires_and_an_s_mime_key_is_not_version_6() {
+    let key = generate_as_version(OpenPgpVersion::V6, Some(10));
+    assert_eq!(key.expires, Some(NOW + 10 * 86_400));
+    assert_eq!(import_one(&key.public, None).expires, key.expires);
+    let error = crypto()
+        .generate(&Generate {
+            scheme: CryptoScheme::Smime,
+            name: "Dana",
+            address: "dana@example.com",
+            algorithm: None,
+            expires_in_days: None,
+            version: OpenPgpVersion::V6,
+        })
+        .unwrap_err();
+    assert!(matches!(error, CryptoError::Unsupported(_)), "{error:?}");
+}
+
+fn generate_as_version(version: OpenPgpVersion, expires_in_days: Option<u32>) -> KeyMaterial {
+    crypto()
+        .generate(&Generate {
+            scheme: CryptoScheme::OpenPgp,
+            name: "Dana Example",
+            address: "dana@example.com",
+            algorithm: None,
+            expires_in_days,
+            version,
+        })
+        .unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// Revocation and expiry of a key of one's own
+// ---------------------------------------------------------------------------
+
+fn revoke(key: &KeyMaterial) -> Result<KeyMaterial, CryptoError> {
+    crypto().revoke(
+        &key.public,
+        key.secret.as_deref().unwrap(),
+        &Revoke {
+            reason: KeyRevocationReason::Compromised,
+            description: "the laptop was lost",
+        },
+    )
+}
+
+#[test]
+fn a_revoked_key_of_one_s_own_is_refused_for_use_and_hands_out_its_certificate() {
+    let bob = bob();
+    for version in VERSIONS {
+        let key = generate_as_version(version, None);
+        assert!(!key.revoked);
+        let revoked = revoke(&key).unwrap();
+        let label = format!("{version:?}");
+        // The key is the same key, now revoked, in both parts.
+        assert!(revoked.revoked, "{label}");
+        assert_eq!(revoked.fingerprint, key.fingerprint);
+        assert_eq!(revoked.addresses, key.addresses);
+        assert!(import_one(&revoked.public, None).revoked, "{label}");
+        let secret = revoked.secret.as_deref().unwrap();
+        assert!(import_one(secret.as_bytes(), None).revoked, "{label}");
+        // It signs and receives no more.
+        let error = protect(Some(&revoked), &[&bob], &inner()).unwrap_err();
+        assert!(
+            matches!(error, CryptoError::Unusable(_)),
+            "{label}: {error:?}"
+        );
+        let error = protect(Some(&bob), &[&revoked], &inner()).unwrap_err();
+        assert!(
+            matches!(error, CryptoError::Unusable(_)),
+            "{label}: {error:?}"
+        );
+        // The key as it was before still does.
+        assert!(protect(Some(&key), &[&bob], &inner()).is_ok(), "{label}");
+        // The certificate names the key and revokes it, and nothing else.
+        let certificate = crypto().revocation_certificate(&revoked.public).unwrap();
+        assert!(
+            certificate.starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----"),
+            "{label}"
+        );
+        assert!(!certificate.contains("PRIVATE"), "{label}");
+        // Its owner's own copy of the key reads it as the revocation of that
+        // key; a bare certificate is not a key that can be imported.
+        let (parsed, _) =
+            <pgp::composed::SignedPublicKey as pgp::composed::Deserializable>::from_string(
+                &certificate,
+            )
+            .unwrap();
+        assert_eq!(
+            format!(
+                "{:X}",
+                pgp::types::KeyDetails::fingerprint(&parsed.primary_key)
+            ),
+            key.fingerprint,
+            "{label}"
+        );
+        assert_eq!(parsed.details.revocation_signatures.len(), 1, "{label}");
+        assert!(parsed.details.users.is_empty(), "{label}");
+        assert!(parsed.public_subkeys.is_empty(), "{label}");
+    }
+}
+
+#[test]
+fn revoking_what_cannot_be_revoked_is_refused() {
+    let key = alice();
+    let revoked = revoke(&key).unwrap();
+    // Twice.
+    let error = revoke(&revoked).unwrap_err();
+    assert!(matches!(error, CryptoError::Unusable(_)), "{error:?}");
+    // With the secret part of another key.
+    let error = crypto()
+        .revoke(
+            &key.public,
+            bob().secret.as_deref().unwrap(),
+            &Revoke {
+                reason: KeyRevocationReason::Retired,
+                description: "",
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(error, CryptoError::Malformed(_)), "{error:?}");
+    // With a secret part that is protected.
+    let sealed = crypto()
+        .seal(CryptoScheme::OpenPgp, key.secret.as_deref().unwrap(), "pw")
+        .unwrap();
+    let error = crypto()
+        .revoke(
+            &key.public,
+            &sealed,
+            &Revoke {
+                reason: KeyRevocationReason::Retired,
+                description: "",
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, CryptoError::PassphraseRequired),
+        "{error:?}"
+    );
+    // A key that is not revoked has no certificate.
+    let error = crypto().revocation_certificate(&key.public).unwrap_err();
+    assert!(matches!(error, CryptoError::Unusable(_)), "{error:?}");
+}
+
+#[test]
+fn a_protected_secret_part_keeps_its_passphrase_and_takes_the_revocation_along() {
+    let key = alice();
+    let revoked = revoke(&key).unwrap();
+    let sealed = crypto()
+        .seal(CryptoScheme::OpenPgp, key.secret.as_deref().unwrap(), "pw")
+        .unwrap();
+    let updated = crypto().update_secret(&sealed, &revoked.public).unwrap();
+    // Still protected.
+    assert!(matches!(
+        crypto().import(updated.as_bytes(), None),
+        Err(CryptoError::PassphraseRequired)
+    ));
+    assert!(matches!(
+        crypto().unseal(CryptoScheme::OpenPgp, &updated, "wrong"),
+        Err(CryptoError::WrongPassphrase)
+    ));
+    // Opened, it is the revoked key with its secret material intact.
+    let opened_secret = crypto()
+        .unseal(CryptoScheme::OpenPgp, &updated, "pw")
+        .unwrap();
+    let back = import_one(opened_secret.as_bytes(), None);
+    assert!(back.revoked);
+    assert_eq!(back.fingerprint, key.fingerprint);
+    assert_eq!(back.public, revoked.public);
+    // The public key of another key is not its.
+    let error = crypto().update_secret(&sealed, &bob().public).unwrap_err();
+    assert!(matches!(error, CryptoError::Malformed(_)), "{error:?}");
+}
+
+#[test]
+fn setting_an_expiry_changes_what_the_key_says_for_both_versions() {
+    let bob = bob();
+    for version in VERSIONS {
+        let label = format!("{version:?}");
+        let key = generate_as_version(version, None);
+        let day = 86_400;
+        // Dated 30 days from now.
+        let dated = crypto()
+            .set_expiry(&key.public, key.secret.as_deref().unwrap(), Some(30))
+            .unwrap();
+        let ends = NOW + 30 * day;
+        assert_eq!(dated.expires, Some(ends), "{label}");
+        assert_eq!(dated.fingerprint, key.fingerprint, "{label}");
+        assert_eq!(
+            import_one(&dated.public, None).expires,
+            Some(ends),
+            "{label}"
+        );
+        let secret = dated.secret.as_deref().unwrap();
+        assert_eq!(
+            import_one(secret.as_bytes(), None).expires,
+            Some(ends),
+            "{label}"
+        );
+        // It works until then, and not after.
+        let at = |now: i64, key: &KeyMaterial| {
+            crypto_at(now).protect(&Protect {
+                scheme: CryptoScheme::OpenPgp,
+                entity: &inner(),
+                sign: Some(&stored(key)),
+                encrypt_to: &[],
+                inline: false,
+            })
+        };
+        assert!(at(ends - 60, &dated).is_ok(), "{label}");
+        let error = at(ends + 60, &dated).unwrap_err();
+        assert!(
+            matches!(error, CryptoError::Unusable(_)),
+            "{label}: {error:?}"
+        );
+        let error = protect(Some(&bob), &[&dated], &inner());
+        assert!(error.is_ok(), "{label}");
+        let error = crypto_at(ends + 60)
+            .protect(&Protect {
+                scheme: CryptoScheme::OpenPgp,
+                entity: &inner(),
+                sign: Some(&stored(&bob)),
+                encrypt_to: &[dated.public.as_slice()],
+                inline: false,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, CryptoError::Unusable(_)),
+            "{label}: {error:?}"
+        );
+        // After it ended, the key is dated again: 10 days from then.
+        let later = ends + 60;
+        let renewed = crypto_at(later)
+            .set_expiry(&dated.public, secret, Some(10))
+            .unwrap();
+        assert_eq!(renewed.expires, Some(later + 10 * day), "{label}");
+        assert!(at(later + day, &renewed).is_ok(), "{label}");
+        let error = crypto_at(later + 11 * day)
+            .protect(&Protect {
+                scheme: CryptoScheme::OpenPgp,
+                entity: &inner(),
+                sign: Some(&stored(&bob)),
+                encrypt_to: &[renewed.public.as_slice()],
+                inline: false,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, CryptoError::Unusable(_)),
+            "{label}: {error:?}"
+        );
+        // And never.
+        let endless = crypto_at(later)
+            .set_expiry(&renewed.public, renewed.secret.as_deref().unwrap(), None)
+            .unwrap();
+        assert_eq!(endless.expires, None, "{label}");
+        assert_eq!(import_one(&endless.public, None).expires, None, "{label}");
+        assert!(at(later + 3_650 * day, &endless).is_ok(), "{label}");
+        // A subkey that encrypts stays usable with the key.
+        let reply = crypto_at(later + 3_650 * day)
+            .protect(&Protect {
+                scheme: CryptoScheme::OpenPgp,
+                entity: &inner(),
+                sign: Some(&stored(&bob)),
+                encrypt_to: &[endless.public.as_slice()],
+                inline: false,
+            })
+            .unwrap();
+        let found = crypto_at(later + 3_650 * day)
+            .unprotect(&reply, None, &Ring::new().own(&endless))
+            .unwrap()
+            .expect("a protected message");
+        assert!(found.security.decrypted, "{label}");
+    }
+}
+
+#[test]
+fn an_expiry_that_cannot_be_set_is_refused() {
+    let key = alice();
+    let secret = key.secret.as_deref().unwrap();
+    for days in [0, u32::MAX] {
+        let error = crypto()
+            .set_expiry(&key.public, secret, Some(days))
+            .unwrap_err();
+        assert!(
+            matches!(error, CryptoError::Malformed(_)),
+            "{days}: {error:?}"
+        );
+    }
+    let revoked = revoke(&key).unwrap();
+    let error = crypto()
+        .set_expiry(
+            &revoked.public,
+            revoked.secret.as_deref().unwrap(),
+            Some(30),
+        )
+        .unwrap_err();
+    assert!(matches!(error, CryptoError::Unusable(_)), "{error:?}");
 }
 
 #[test]

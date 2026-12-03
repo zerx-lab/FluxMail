@@ -3,8 +3,10 @@
 
 use std::io::Cursor;
 
+use fluxmail_engine::compose::mime_type_for;
 use fluxmail_engine::{CryptoError, KeyLookup, KeyQuery, Unprotected};
 use fluxmail_proto::{CryptoScheme, MessageSecurity, Signature, SignatureStatus};
+use mail_parser::{MessageParser, html_to_text};
 use pgp::composed::{
     CleartextSignedMessage, DecryptionOptions, Deserializable, DetachedSignature, Message,
     SignedPublicKey, SignedSecretKey, TheRing,
@@ -136,7 +138,8 @@ fn candidates(
                         known.key.primary_key.fingerprint() == key.primary_key.fingerprint()
                     }) {
                         let verified = !for_sender
-                            || keys.verified(CryptoScheme::OpenPgp, &summarize(&key).fingerprint)?;
+                            || keys
+                                .verified(CryptoScheme::OpenPgp, &summarize(&key).fingerprint)?;
                         found.push(Candidate {
                             key,
                             for_sender,
@@ -167,14 +170,26 @@ fn candidates(
     Ok(found)
 }
 
+/// What [`unprotect`] opened.
+pub(crate) struct Layer {
+    pub opened: Unprotected,
+    /// The message was protected in place (inline PGP): the parts it holds
+    /// are opened already, and nothing nests in what is left.
+    pub inline: bool,
+}
+
 pub(crate) fn unprotect(
     entity: &Entity<'_>,
     sender: Option<&str>,
     keys: &dyn KeyLookup,
     now: i64,
-) -> Result<Option<Unprotected>, CryptoError> {
+) -> Result<Option<Layer>, CryptoError> {
     let content_type = entity.content_type();
     let protocol = content_type.param("protocol").map(str::to_ascii_lowercase);
+    let wrapped = |opened: Unprotected| Layer {
+        opened,
+        inline: false,
+    };
     match (content_type.essence.as_str(), protocol.as_deref()) {
         ("multipart/encrypted", Some("application/pgp-encrypted")) => {
             let Some(boundary) = content_type.param("boundary") else {
@@ -188,7 +203,7 @@ pub(crate) fn unprotect(
                 payload.body,
                 payload.header("content-transfer-encoding").as_deref(),
             );
-            decrypt(&data, sender, keys, now).map(Some)
+            decrypt(&data, sender, keys, now).map(wrapped).map(Some)
         }
         ("multipart/signed", Some("application/pgp-signature")) => {
             let Some(boundary) = content_type.param("boundary") else {
@@ -204,7 +219,7 @@ pub(crate) fn unprotect(
                 signature.header("content-transfer-encoding").as_deref(),
             );
             let signature = verify_detached(content, &armored, sender, keys, now)?;
-            Ok(Some(Unprotected {
+            Ok(Some(wrapped(Unprotected {
                 security: MessageSecurity {
                     scheme: CryptoScheme::OpenPgp,
                     encrypted: false,
@@ -213,11 +228,224 @@ pub(crate) fn unprotect(
                 },
                 entity: Some((*content).to_vec()),
                 learned: None,
+            })))
+        }
+        (
+            "text/plain"
+            | "text/html"
+            | "multipart/mixed"
+            | "multipart/alternative"
+            | "multipart/related",
+            _,
+        ) => {
+            let mut walk = Inline {
+                sender,
+                keys,
+                now,
+                security: None,
+            };
+            let replaced = walk.entity(entity, 0)?;
+            Ok(walk.security.map(|security| Layer {
+                opened: Unprotected {
+                    security,
+                    entity: replaced,
+                    learned: None,
+                },
+                inline: true,
             }))
         }
-        ("text/plain", _) => inline(entity, sender, keys, now),
         _ => Ok(None),
     }
+}
+
+/// How deep inline PGP is looked for in nested multiparts.
+const MAX_DEPTH: u8 = 4;
+
+/// A walk through the parts of a message that may be protected in place:
+/// the text and HTML parts that hold an armored block, and the attachments
+/// that were encrypted one by one (`<name>.pgp`, `.gpg`, `.asc`).
+struct Inline<'a> {
+    sender: Option<&'a str>,
+    keys: &'a dyn KeyLookup,
+    now: i64,
+    /// What the parts opened so far say: encrypted if any was, decrypted if
+    /// all of those were, and the signature of the first text that has one
+    /// (that of an attachment says nothing of the message). `None` while
+    /// nothing protected was found.
+    security: Option<MessageSecurity>,
+}
+
+impl Inline<'_> {
+    fn note(&mut self, found: MessageSecurity, signs: bool) {
+        let (found_encrypted, found_decrypted) = (found.encrypted, found.decrypted);
+        let signature = if signs { found.signature } else { None };
+        self.security = Some(match self.security.take() {
+            None => MessageSecurity {
+                scheme: CryptoScheme::OpenPgp,
+                encrypted: found_encrypted,
+                decrypted: found_decrypted,
+                signature,
+            },
+            Some(held) => {
+                let encrypted = held.encrypted || found_encrypted;
+                MessageSecurity {
+                    scheme: CryptoScheme::OpenPgp,
+                    encrypted,
+                    decrypted: encrypted
+                        && (!held.encrypted || held.decrypted)
+                        && (!found_encrypted || found_decrypted),
+                    signature: held.signature.or(signature),
+                }
+            }
+        });
+    }
+
+    /// `entity` as it reads once opened: `None` when it is left as it is.
+    fn entity(&mut self, entity: &Entity<'_>, depth: u8) -> Result<Option<Vec<u8>>, CryptoError> {
+        if let Some(name) = encrypted_file_name(entity) {
+            return self.file(entity, &name);
+        }
+        let content_type = entity.content_type();
+        match content_type.essence.as_str() {
+            "text/plain" => self.text(entity, false),
+            "text/html" => self.text(entity, true),
+            "multipart/mixed" | "multipart/alternative" | "multipart/related"
+                if depth < MAX_DEPTH =>
+            {
+                self.multipart(entity, &content_type, depth)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn text(&mut self, entity: &Entity<'_>, html: bool) -> Result<Option<Vec<u8>>, CryptoError> {
+        let Some(opened) = inline(entity, html, self.sender, self.keys, self.now)? else {
+            return Ok(None);
+        };
+        self.note(opened.security, true);
+        Ok(opened.entity)
+    }
+
+    fn multipart(
+        &mut self,
+        entity: &Entity<'_>,
+        content_type: &mime::ContentType,
+        depth: u8,
+    ) -> Result<Option<Vec<u8>>, CryptoError> {
+        let Some(boundary) = content_type.param("boundary") else {
+            return Ok(None);
+        };
+        let mut changed = false;
+        let mut parts: Vec<(&[u8], Option<Vec<u8>>)> = Vec::new();
+        for raw in mime::multipart_parts(entity.body, boundary) {
+            let replaced = self.entity(&Entity::split(raw), depth.saturating_add(1))?;
+            changed |= replaced.is_some();
+            parts.push((raw, replaced));
+        }
+        if !changed {
+            return Ok(None);
+        }
+        let mut out = entity.head.to_vec();
+        out.extend_from_slice(b"\r\n");
+        for (raw, replaced) in &parts {
+            out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+            out.extend_from_slice(replaced.as_deref().unwrap_or(raw));
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        Ok(Some(out))
+    }
+
+    /// An attachment that may be an encrypted file: the file itself when a
+    /// key opens it, named as it was before it was encrypted. A file that
+    /// is no encrypted OpenPGP message, or that no key opens, stays as it
+    /// is (the latter is noted as encrypted and not decrypted).
+    fn file(&mut self, entity: &Entity<'_>, name: &str) -> Result<Option<Vec<u8>>, CryptoError> {
+        let data = mime::decode_transfer(
+            entity.body,
+            entity.header("content-transfer-encoding").as_deref(),
+        );
+        let Ok(message) = parse_message(&data) else {
+            return Ok(None);
+        };
+        if !message.is_encrypted() {
+            return Ok(None);
+        }
+        let opened = decrypt_message(message, self.sender, self.keys, self.now)?;
+        self.note(opened.security, false);
+        Ok(opened.entity.map(|plain| {
+            let original = without_extension(name).filter(|stem| !stem.is_empty());
+            file_entity(entity, original.unwrap_or("attachment"), &plain)
+        }))
+    }
+}
+
+/// The name of an attachment that looks like a file encrypted with OpenPGP:
+/// `.pgp`, `.gpg` or `.asc` at its end.
+fn encrypted_file_name(entity: &Entity<'_>) -> Option<String> {
+    let mut head = entity.head.to_vec();
+    head.extend_from_slice(b"\r\n");
+    let message = MessageParser::new().parse(&head)?;
+    let name = message.root_part().attachment_name()?.to_owned();
+    without_extension(&name)?;
+    Some(name)
+}
+
+/// `name` without its last extension, when that is one of an OpenPGP file.
+fn without_extension(name: &str) -> Option<&str> {
+    let (stem, extension) = name.rsplit_once('.')?;
+    ["pgp", "gpg", "asc"]
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known))
+        .then_some(stem)
+}
+
+/// The entity of a decrypted file: base64, named `name`, with the
+/// disposition and `Content-ID` the encrypted one had.
+fn file_entity(original: &Entity<'_>, name: &str, data: &[u8]) -> Vec<u8> {
+    let disposition = original
+        .header("content-disposition")
+        .map(|value| mime::ContentType::parse(&value).essence)
+        .filter(|kind| kind == "inline")
+        .unwrap_or_else(|| "attachment".to_owned());
+    let mut head = format!(
+        "Content-Type: {}; {}\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: {disposition}; {}\r\n",
+        mime_type_for(name),
+        parameter("name", name),
+        parameter("filename", name),
+    );
+    if let Some(id) = original.header("content-id") {
+        head.push_str(&format!("Content-ID: {id}\r\n"));
+    }
+    head.push_str("\r\n");
+    let mut out = head.into_bytes();
+    out.extend_from_slice(mime::base64_lines(data).as_bytes());
+    out
+}
+
+/// A `Content-Type` or `Content-Disposition` parameter: a quoted string,
+/// or for a value that is not plain ASCII the form of RFC 2231.
+fn parameter(attribute: &str, value: &str) -> String {
+    if value
+        .bytes()
+        .all(|byte| byte.is_ascii() && !byte.is_ascii_control() && byte != b'"' && byte != b'\\')
+    {
+        return format!("{attribute}=\"{value}\"");
+    }
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            for digit in [byte >> 4, byte & 0x0F] {
+                if let Some(digit) = char::from_digit(u32::from(digit), 16) {
+                    encoded.push(digit.to_ascii_uppercase());
+                }
+            }
+        }
+    }
+    format!("{attribute}*=UTF-8''{encoded}")
 }
 
 /// The own secret keys that parse.
@@ -254,7 +482,16 @@ fn decrypt(
     keys: &dyn KeyLookup,
     now: i64,
 ) -> Result<Unprotected, CryptoError> {
-    let message = parse_message(data)?;
+    decrypt_message(parse_message(data)?, sender, keys, now)
+}
+
+/// [`decrypt`] for a message that is parsed already.
+fn decrypt_message(
+    message: Message<'static>,
+    sender: Option<&str>,
+    keys: &dyn KeyLookup,
+    now: i64,
+) -> Result<Unprotected, CryptoError> {
     let encrypted = message.is_encrypted();
     let undecryptable = || Unprotected {
         security: MessageSecurity {
@@ -388,10 +625,12 @@ const MESSAGE_END: &str = "-----END PGP MESSAGE-----";
 const CLEARTEXT_BEGIN: &str = "-----BEGIN PGP SIGNED MESSAGE-----";
 const CLEARTEXT_END: &str = "-----END PGP SIGNATURE-----";
 
-/// Inline PGP: an armored message or a cleartext signature somewhere in a
-/// plain text body. Best effort: single part bodies only.
+/// Inline PGP in one text part: an armored message or a cleartext signature
+/// somewhere in its text. `html` says the part is HTML: the block is looked
+/// for in the text the page shows, and the part becomes plain text.
 fn inline(
     entity: &Entity<'_>,
+    html: bool,
     sender: Option<&str>,
     keys: &dyn KeyLookup,
     now: i64,
@@ -400,12 +639,23 @@ fn inline(
         entity.body,
         entity.header("content-transfer-encoding").as_deref(),
     );
-    let text = String::from_utf8_lossy(&body);
-    let charset = entity
-        .content_type()
-        .param("charset")
-        .unwrap_or("utf-8")
-        .to_owned();
+    let decoded = String::from_utf8_lossy(&body);
+    let shown;
+    let text: &str = if html {
+        shown = html_to_text(&decoded);
+        &shown
+    } else {
+        &decoded
+    };
+    let charset = if html {
+        "utf-8".to_owned()
+    } else {
+        entity
+            .content_type()
+            .param("charset")
+            .unwrap_or("utf-8")
+            .to_owned()
+    };
     let wrap = |before: &str, middle: &[u8], after: &str| -> Vec<u8> {
         let mut out = format!(
             "Content-Type: text/plain; charset={charset}\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
@@ -417,14 +667,14 @@ fn inline(
         out
     };
 
-    if let Some((before, block, after)) = armor_block(&text, MESSAGE_BEGIN, MESSAGE_END) {
+    if let Some((before, block, after)) = armor_block(text, MESSAGE_BEGIN, MESSAGE_END) {
         let mut opened = decrypt(block.as_bytes(), sender, keys, now)?;
         if let Some(plain) = opened.entity.take() {
             opened.entity = Some(wrap(before, &plain, after));
         }
         return Ok(Some(opened));
     }
-    if let Some((before, block, after)) = armor_block(&text, CLEARTEXT_BEGIN, CLEARTEXT_END) {
+    if let Some((before, block, after)) = armor_block(text, CLEARTEXT_BEGIN, CLEARTEXT_END) {
         let Ok((message, _)) = CleartextSignedMessage::from_string(block) else {
             return Ok(None);
         };

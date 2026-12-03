@@ -75,7 +75,10 @@ pub(crate) fn seal(
         )
         .map_err(|error| CryptoError::Failed(error.to_string()))?;
     let mut outer = Headers::new();
-    outer.insert("Passphrase-Format".to_owned(), vec!["numeric9x4".to_owned()]);
+    outer.insert(
+        "Passphrase-Format".to_owned(),
+        vec!["numeric9x4".to_owned()],
+    );
     outer.insert(
         "Passphrase-Begin".to_owned(),
         vec![passphrase.chars().take(2).collect()],
@@ -125,9 +128,10 @@ pub(crate) fn open(message: &str, setup_code: &str) -> Result<AutocryptSetupKey,
             message = message.decompress().map_err(malformed)?;
         }
     }
-    let plain = message.as_data_vec().map_err(|_| CryptoError::WrongPassphrase)?;
-    let (key, inner) =
-        SignedSecretKey::from_armor_single(Cursor::new(plain)).map_err(malformed)?;
+    let plain = message
+        .as_data_vec()
+        .map_err(|_| CryptoError::WrongPassphrase)?;
+    let (key, inner) = SignedSecretKey::from_armor_single(Cursor::new(plain)).map_err(malformed)?;
     let prefer_encrypt = header(&inner, PREFER_ENCRYPT)
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("mutual"));
     let secret = key.to_armored_string(armor_options()).map_err(malformed)?;
@@ -149,7 +153,7 @@ fn header<'a>(headers: &'a Headers, name: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use fluxmail_engine::Generate;
-    use fluxmail_proto::CryptoScheme;
+    use fluxmail_proto::{CryptoScheme, OpenPgpVersion};
 
     use super::*;
     use crate::pgp::keys::{generate, import};
@@ -164,6 +168,7 @@ mod tests {
                 address: "ada@example.com",
                 algorithm: None,
                 expires_in_days: None,
+                version: OpenPgpVersion::V4,
             },
             1_700_000_000,
         )
@@ -196,8 +201,14 @@ mod tests {
     #[test]
     fn the_message_carries_the_standards_armor_headers() {
         let message = seal(&key(), true, CODE).unwrap();
-        assert!(message.starts_with("-----BEGIN PGP MESSAGE-----"), "{message}");
-        assert!(message.contains("Passphrase-Format: numeric9x4"), "{message}");
+        assert!(
+            message.starts_with("-----BEGIN PGP MESSAGE-----"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Passphrase-Format: numeric9x4"),
+            "{message}"
+        );
         assert!(message.contains("Passphrase-Begin: 17"), "{message}");
         // The key is not readable in it.
         assert!(!message.contains("PRIVATE KEY"));
@@ -222,17 +233,35 @@ mod tests {
         let message = seal(&key(), true, CODE).unwrap();
         // Same first two digits, so only the encryption can tell.
         let wrong = "1799-0185-6197-1303-7016-8412-3581-4441-0597";
-        assert!(matches!(open(&message, wrong), Err(CryptoError::WrongPassphrase)));
+        assert!(matches!(
+            open(&message, wrong),
+            Err(CryptoError::WrongPassphrase)
+        ));
         // A different start is told from the armor.
         let other = "9942-0185-6197-1303-7016-8412-3581-4441-0597";
-        assert!(matches!(open(&message, other), Err(CryptoError::WrongPassphrase)));
-        assert!(matches!(open(&message, "12"), Err(CryptoError::Malformed(_))));
+        assert!(matches!(
+            open(&message, other),
+            Err(CryptoError::WrongPassphrase)
+        ));
+        assert!(matches!(
+            open(&message, "12"),
+            Err(CryptoError::Malformed(_))
+        ));
     }
 
     #[test]
     fn something_else_is_not_a_setup_message() {
-        assert!(matches!(open("hello", CODE), Err(CryptoError::Malformed(_))));
-        assert!(matches!(seal("not a key", false, CODE), Err(CryptoError::Malformed(_))));
-        assert!(matches!(seal(&key(), false, "12"), Err(CryptoError::Malformed(_))));
+        assert!(matches!(
+            open("hello", CODE),
+            Err(CryptoError::Malformed(_))
+        ));
+        assert!(matches!(
+            seal("not a key", false, CODE),
+            Err(CryptoError::Malformed(_))
+        ));
+        assert!(matches!(
+            seal(&key(), false, "12"),
+            Err(CryptoError::Malformed(_))
+        ));
     }
 }

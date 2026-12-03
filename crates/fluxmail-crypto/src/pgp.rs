@@ -3,6 +3,7 @@
 
 pub(crate) mod autocrypt;
 pub(crate) mod keys;
+pub(crate) mod lifecycle;
 pub(crate) mod protect;
 pub(crate) mod secret;
 pub(crate) mod setup;

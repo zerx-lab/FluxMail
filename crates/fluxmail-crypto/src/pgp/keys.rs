@@ -4,20 +4,24 @@
 use std::io::Cursor;
 
 use fluxmail_engine::{CryptoError, Generate, KeyMaterial};
-use fluxmail_proto::{CryptoScheme, KeyAlgorithm};
+use fluxmail_proto::{CryptoScheme, KeyAlgorithm, OpenPgpVersion};
 use pgp::composed::{
     ArmorOptions, Deserializable, EncryptionCaps, KeyType, SecretKeyParamsBuilder,
     SignedKeyDetails, SignedPublicKey, SignedPublicSubKey, SignedSecretKey, SignedSecretSubKey,
     SubkeyParamsBuilder,
 };
+use pgp::crypto::aead::AeadAlgorithm;
 use pgp::crypto::ecc_curve::ECCCurve;
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
-use pgp::packet::{KeyFlags, Signature, SignatureType, Subpacket, SubpacketData};
+use pgp::packet::{KeyFlags, Signature, SignatureType};
 use pgp::ser::Serialize;
 use pgp::types::{
-    CompressionAlgorithm, KeyDetails, Password, SignedUser, Tag, Timestamp, VerifyingKey,
+    CompressionAlgorithm, KeyDetails, KeyVersion, Password, SignedUser, Tag, Timestamp,
+    VerifyingKey,
 };
+
+use super::lifecycle;
 
 /// What the engine's key list shows of a public key.
 #[derive(Debug, Clone)]
@@ -54,7 +58,7 @@ pub(crate) fn timestamp(seconds: i64) -> Result<Timestamp, CryptoError> {
         .map_err(|_| CryptoError::Failed("the time is outside what OpenPGP can express".into()))
 }
 
-fn seconds(timestamp: Timestamp) -> i64 {
+pub(crate) fn seconds(timestamp: Timestamp) -> i64 {
     i64::from(timestamp.as_secs())
 }
 
@@ -219,7 +223,9 @@ pub(crate) fn user_id_address(id: &str) -> Option<String> {
         .then(|| candidate.to_lowercase())
 }
 
-/// The self-signatures that state key properties, newest first.
+/// The self-signatures that state key properties, newest first. A version 6
+/// key states them in its direct-key signatures (RFC 9580 section 5.2.3.13),
+/// which come before the certifications of its user ids.
 fn self_signatures(key: &SignedPublicKey) -> Vec<&Signature> {
     let mut signatures: Vec<&Signature> = key
         .details
@@ -244,7 +250,13 @@ fn self_signatures(key: &SignedPublicKey) -> Vec<&Signature> {
             )
         })
         .collect();
-    signatures.sort_by_key(|signature| std::cmp::Reverse(signature.created()));
+    let direct_first = key.primary_key.version() == KeyVersion::V6;
+    signatures.sort_by_key(|signature| {
+        (
+            direct_first && signature.typ() != Some(SignatureType::Key),
+            std::cmp::Reverse(signature.created()),
+        )
+    });
     signatures
 }
 
@@ -298,6 +310,7 @@ pub(crate) fn material(
         names: summary.names,
         created: summary.created,
         expires: summary.expires,
+        revoked: summary.revoked,
         public: public.to_bytes().map_err(malformed)?,
         secret,
     })
@@ -688,10 +701,12 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-/// Generates a v4 key: by default Ed25519 to certify and sign and
-/// Curve25519 ECDH to encrypt, the "Ed25519/X25519" keys GnuPG, Sequoia, RNP
-/// and Autocrypt know (RFC 9580's native v6 algorithms are not yet read
-/// everywhere); or RSA for both, as `request` asks.
+/// Generates a key. A version 4 key (the default) is by default Ed25519 to
+/// certify and sign and Curve25519 ECDH to encrypt, the "Ed25519/X25519" keys
+/// GnuPG, Sequoia, RNP and Autocrypt know; a version 6 key (RFC 9580) uses the
+/// native Ed25519 and X25519 algorithms, which not every program reads yet,
+/// and says that it reads AEAD encryption. Either is RSA or NIST P-256,
+/// P-384 or P-521 for both parts when `request` asks.
 pub(crate) fn generate(request: &Generate<'_>, now: i64) -> Result<KeyMaterial, CryptoError> {
     let (name, address) = crate::check_identity(request.name, request.address)?;
     let user_id = if name.is_empty() {
@@ -700,18 +715,28 @@ pub(crate) fn generate(request: &Generate<'_>, now: i64) -> Result<KeyMaterial, 
         format!("{name} <{address}>")
     };
     let created = timestamp(now)?;
+    let v6 = request.version == OpenPgpVersion::V6;
+    let version = if v6 { KeyVersion::V6 } else { KeyVersion::V4 };
     let (primary_type, subkey_type) = match request.algorithm.unwrap_or(KeyAlgorithm::Curve25519) {
+        KeyAlgorithm::Curve25519 if v6 => (KeyType::Ed25519, KeyType::X25519),
         KeyAlgorithm::Curve25519 => (
             KeyType::Ed25519Legacy,
             KeyType::ECDH(ECCCurve::Curve25519Legacy),
         ),
         KeyAlgorithm::Rsa3072 => (KeyType::Rsa(3072), KeyType::Rsa(3072)),
         KeyAlgorithm::Rsa4096 => (KeyType::Rsa(4096), KeyType::Rsa(4096)),
-        KeyAlgorithm::P256 | KeyAlgorithm::P384 | KeyAlgorithm::P521 => {
-            return Err(CryptoError::Unsupported(
-                "OpenPGP keys on NIST curves: choose Curve25519 or RSA".into(),
-            ));
-        }
+        KeyAlgorithm::P256 => (
+            KeyType::ECDSA(ECCCurve::P256),
+            KeyType::ECDH(ECCCurve::P256),
+        ),
+        KeyAlgorithm::P384 => (
+            KeyType::ECDSA(ECCCurve::P384),
+            KeyType::ECDH(ECCCurve::P384),
+        ),
+        KeyAlgorithm::P521 => (
+            KeyType::ECDSA(ECCCurve::P521),
+            KeyType::ECDH(ECCCurve::P521),
+        ),
     };
     let lifetime = request
         .expires_in_days
@@ -724,16 +749,19 @@ pub(crate) fn generate(request: &Generate<'_>, now: i64) -> Result<KeyMaterial, 
         })
         .transpose()?;
     let subkey = SubkeyParamsBuilder::default()
+        .version(version)
         .key_type(subkey_type)
         .can_encrypt(EncryptionCaps::Communication)
         .created_at(created)
         .build()
         .map_err(|error| CryptoError::Failed(error.to_string()))?;
     let params = SecretKeyParamsBuilder::default()
+        .version(version)
         .key_type(primary_type)
         .can_certify(true)
         .can_sign(true)
         .created_at(created)
+        .feature_seipd_v2(v6)
         .primary_user_id(user_id)
         .preferred_symmetric_algorithms(
             [
@@ -759,6 +787,16 @@ pub(crate) fn generate(request: &Generate<'_>, now: i64) -> Result<KeyMaterial, 
                 .into_iter()
                 .collect(),
         )
+        .preferred_aead_algorithms(if v6 {
+            [
+                (SymmetricKeyAlgorithm::AES256, AeadAlgorithm::Ocb),
+                (SymmetricKeyAlgorithm::AES128, AeadAlgorithm::Ocb),
+            ]
+            .into_iter()
+            .collect()
+        } else {
+            Default::default()
+        })
         .subkey(subkey)
         .build()
         .map_err(|error| CryptoError::Failed(error.to_string()))?;
@@ -766,56 +804,19 @@ pub(crate) fn generate(request: &Generate<'_>, now: i64) -> Result<KeyMaterial, 
         .generate(rand::rngs::OsRng)
         .map_err(|error| CryptoError::Failed(error.to_string()))?;
     if let Some(lifetime) = lifetime {
-        expire(&mut secret, lifetime)?;
+        let public = lifecycle::redate(
+            secret.to_public_key(),
+            &secret.primary_key,
+            Some(now.saturating_add(i64::from(lifetime))),
+            now,
+        )?;
+        secret = lifecycle::with_public(secret, &public)?;
     }
     let public = secret.to_public_key();
     let armored = secret
         .to_armored_string(armor_options())
         .map_err(malformed)?;
     material(&public, Some(armored))
-}
-
-/// Gives the key a lifetime: the self-signatures that state the key's
-/// properties (the user id certifications and the subkey bindings) are made
-/// again with a `KeyExpirationTime`, which counts from the key's creation.
-fn expire(key: &mut SignedSecretKey, lifetime: u32) -> Result<(), CryptoError> {
-    let failed = |error: pgp::errors::Error| CryptoError::Failed(error.to_string());
-    let expiry = Subpacket::regular(SubpacketData::KeyExpirationTime(
-        pgp::types::Duration::from_secs(lifetime),
-    ))
-    .map_err(failed)?;
-    let primary = key.primary_key.clone();
-    let public = primary.public_key();
-    let password = Password::empty();
-    for user in &mut key.details.users {
-        for signature in &mut user.signatures {
-            let Some(config) = signature.config() else {
-                continue;
-            };
-            let mut config = config.clone();
-            config.hashed_subpackets.push(expiry.clone());
-            *signature = config
-                .sign_certification(&primary, &public, &password, Tag::UserId, &user.id)
-                .map_err(failed)?;
-        }
-    }
-    for subkey in &mut key.secret_subkeys {
-        let public_subkey = subkey.key.public_key();
-        for signature in &mut subkey.signatures {
-            if signature.typ() != Some(SignatureType::SubkeyBinding) {
-                continue;
-            }
-            let Some(config) = signature.config() else {
-                continue;
-            };
-            let mut config = config.clone();
-            config.hashed_subpackets.push(expiry.clone());
-            *signature = config
-                .sign_subkey_binding(&primary, &public, &password, &public_subkey)
-                .map_err(failed)?;
-        }
-    }
-    Ok(())
 }
 
 /// The armored form of a public key.

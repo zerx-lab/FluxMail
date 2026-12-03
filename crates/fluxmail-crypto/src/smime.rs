@@ -30,9 +30,7 @@ use fluxmail_engine::{
     Authority, CryptoError, Fetch, KeyLookup, KeyMaterial, KeyQuery, Protect, Revocation,
     StoredKey, Unprotected,
 };
-use fluxmail_proto::{
-    CertificateInfo, CryptoScheme, MessageSecurity, Signature, SignatureStatus,
-};
+use fluxmail_proto::{CertificateInfo, CryptoScheme, MessageSecurity, Signature, SignatureStatus};
 
 use self::cert::{
     Cert, Usage, certificates_in, chain_of, check_usable, material, parse_chain, parse_private,
@@ -448,9 +446,7 @@ fn trust_in(
         address: &address,
     };
     let now = signing.now;
-    let links = validation.chain(signing.cert, &mut |cert| {
-        issuers_of(cert, keys, cache, now)
-    });
+    let links = validation.chain(signing.cert, &mut |cert| issuers_of(cert, keys, cache, now));
     let links = match links {
         Ok(links) => links,
         Err(reason) => return Ok((SignatureStatus::Untrusted, Some(reason))),
@@ -582,7 +578,7 @@ pub(crate) fn certificate_revocation(
 }
 
 pub(crate) use self::cert::{export, import};
-pub(crate) use self::revocation::Cache;
 pub(crate) use self::pair::{
     binding, export as export_secret, generate, request as certificate_request, seal, unseal,
 };
+pub(crate) use self::revocation::Cache;

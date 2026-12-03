@@ -82,7 +82,11 @@ fn issued(params: &CertificateParams, issuer: Option<&Ca>, with_chain: bool) -> 
             params
                 .signed_by(&key, &Issuer::from_params(&ca.params, &ca.key))
                 .unwrap(),
-            if with_chain { ca.pem.clone() } else { String::new() },
+            if with_chain {
+                ca.pem.clone()
+            } else {
+                String::new()
+            },
         ),
         None => (params.self_signed(&key).unwrap(), String::new()),
     };
@@ -111,7 +115,12 @@ fn open(message: &[u8], sender: &str, ring: &Ring) -> Unprotected {
 }
 
 fn status(found: &Unprotected) -> SignatureStatus {
-    found.security.signature.as_ref().expect("a signature").status
+    found
+        .security
+        .signature
+        .as_ref()
+        .expect("a signature")
+        .status
 }
 
 fn note(found: &Unprotected) -> String {
@@ -206,7 +215,10 @@ fn what_the_certificate_said_when_it_signed_decides_not_what_it_says_now() {
     // Signed on 2027-01-15, inside the certificate's validity.
     let message = sign(&alice);
     let ring = Ring::new().authority(&ca.der);
-    assert_eq!(status(&open(&message, ALICE, &ring)), SignatureStatus::Valid);
+    assert_eq!(
+        status(&open(&message, ALICE, &ring)),
+        SignatureStatus::Valid
+    );
 }
 
 #[test]
@@ -267,7 +279,9 @@ fn crl(ca: &Ca, serial: Option<u64>) -> Vec<u8> {
 fn a_certificate_on_the_issuers_revocation_list_is_revoked() {
     let ca = ca();
     let message = sign(&with_crl(&ca));
-    let ring = Ring::new().authority(&ca.der).serving(CRL_URL, &crl(&ca, Some(42)));
+    let ring = Ring::new()
+        .authority(&ca.der)
+        .serving(CRL_URL, &crl(&ca, Some(42)));
     let found = open(&message, ALICE, &ring);
     assert_eq!(status(&found), SignatureStatus::Revoked);
     assert!(note(&found).contains("revoked"), "{}", note(&found));
@@ -278,7 +292,9 @@ fn a_certificate_on_the_issuers_revocation_list_is_revoked() {
 fn a_certificate_missing_from_the_revocation_list_is_valid() {
     let ca = ca();
     let message = sign(&with_crl(&ca));
-    let ring = Ring::new().authority(&ca.der).serving(CRL_URL, &crl(&ca, Some(7)));
+    let ring = Ring::new()
+        .authority(&ca.der)
+        .serving(CRL_URL, &crl(&ca, Some(7)));
     let found = open(&message, ALICE, &ring);
     assert_eq!(status(&found), SignatureStatus::Valid, "{}", note(&found));
 }
@@ -293,7 +309,10 @@ fn a_revocation_list_signed_by_someone_else_revokes_nothing() {
         .serving(CRL_URL, &crl(&impostor, Some(42)));
     let found = open(&message, ALICE, &ring);
     assert_eq!(status(&found), SignatureStatus::Valid);
-    assert!(!note(&found).is_empty(), "the unverifiable list is mentioned");
+    assert!(
+        !note(&found).is_empty(),
+        "the unverifiable list is mentioned"
+    );
 }
 
 #[test]
@@ -302,17 +321,26 @@ fn an_unreachable_revocation_list_is_a_soft_failure_recorded_in_the_note() {
     let message = sign(&with_crl(&ca));
     let found = open(&message, ALICE, &Ring::new().authority(&ca.der));
     assert_eq!(status(&found), SignatureStatus::Valid);
-    assert!(note(&found).contains("could not be checked"), "{}", note(&found));
+    assert!(
+        note(&found).contains("could not be checked"),
+        "{}",
+        note(&found)
+    );
 }
 
 #[test]
 fn a_revoked_trust_anchor_chain_is_asked_once_per_list() {
     let ca = ca();
     let message = sign(&with_crl(&ca));
-    let ring = Ring::new().authority(&ca.der).serving(CRL_URL, &crl(&ca, None));
+    let ring = Ring::new()
+        .authority(&ca.der)
+        .serving(CRL_URL, &crl(&ca, None));
     let crypto = crypto();
     for _ in 0..3 {
-        let found = crypto.unprotect(&message, Some(ALICE), &ring).unwrap().unwrap();
+        let found = crypto
+            .unprotect(&message, Some(ALICE), &ring)
+            .unwrap()
+            .unwrap();
         assert_eq!(status(&found), SignatureStatus::Valid);
     }
     // The list is good until its next update: it was fetched once.
@@ -540,8 +568,13 @@ fn a_path_longer_than_an_authority_allows_is_not_valid() {
         let cert = leaf_params(ALICE)
             .signed_by(&key, &Issuer::from_params(&second.params, &second.key))
             .unwrap();
-        let data = [cert.pem(), key.serialize_pem(), second.pem.clone(), first.pem.clone()]
-            .concat();
+        let data = [
+            cert.pem(),
+            key.serialize_pem(),
+            second.pem.clone(),
+            first.pem.clone(),
+        ]
+        .concat();
         let message = sign(&import_one(data.as_bytes(), None));
         let found = open(&message, ALICE, &Ring::new().authority(&root.der));
         assert_eq!(status(&found), expected, "{allowed}: {}", note(&found));

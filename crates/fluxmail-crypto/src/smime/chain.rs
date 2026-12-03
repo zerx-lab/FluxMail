@@ -23,8 +23,8 @@ use const_oid::db::rfc5280::{
     ID_CE_SUBJECT_ALT_NAME, ID_CE_SUBJECT_DIRECTORY_ATTRIBUTES, ID_CE_SUBJECT_KEY_IDENTIFIER,
     ID_KP_EMAIL_PROTECTION, ID_PE_AUTHORITY_INFO_ACCESS,
 };
-use der::asn1::BitString;
 use der::Decode;
+use der::asn1::BitString;
 use fluxmail_engine::CryptoError;
 use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
 use x509_cert::ext::Extension;
@@ -252,7 +252,9 @@ fn signer_ok(cert: &Cert, at: i64, address: &str) -> Result<(), String> {
         return Err("the certificate may not sign".into());
     }
     if !email_eku(cert) {
-        return Err("the certificate is not for email: its extended key usage lacks emailProtection".into());
+        return Err(
+            "the certificate is not for email: its extended key usage lacks emailProtection".into(),
+        );
     }
     let certified = cert.certified_addresses();
     if certified.is_empty() {
@@ -376,12 +378,17 @@ impl Validation<'_> {
     ) -> Result<Vec<Link>, String> {
         signer_ok(signer, self.at, self.address)?;
         // A certificate that is itself one a person added as an authority.
-        if let Some(anchor) = self.anchors.iter().flat_map(|set| set.iter()).find(|anchor| {
-            anchor
-                .cert
-                .as_ref()
-                .is_some_and(|cert| cert.der == signer.der)
-        }) {
+        if let Some(anchor) = self
+            .anchors
+            .iter()
+            .flat_map(|set| set.iter())
+            .find(|anchor| {
+                anchor
+                    .cert
+                    .as_ref()
+                    .is_some_and(|cert| cert.der == signer.der)
+            })
+        {
             return Ok(vec![Link {
                 cert: signer.clone(),
                 issuer: anchor.spki.clone(),
@@ -458,7 +465,10 @@ impl Search<'_, '_> {
             .filter(|candidate| {
                 candidate.subject_der() == issuer
                     && !certs.iter().any(|known| known.der == candidate.der)
-                    && issued_by(current, &candidate.parsed.tbs_certificate.subject_public_key_info)
+                    && issued_by(
+                        current,
+                        &candidate.parsed.tbs_certificate.subject_public_key_info,
+                    )
             })
             .cloned()
             .collect();
@@ -508,7 +518,9 @@ impl Search<'_, '_> {
         if let Some(limit) = anchor.max_path
             && below > usize::from(limit)
         {
-            return Err("the authority allows fewer certificates below it than the chain has".into());
+            return Err(
+                "the authority allows fewer certificates below it than the chain has".into(),
+            );
         }
         if let Some(constraints) = &anchor.constraints {
             constraints_allow(constraints, &addresses)?;
@@ -539,7 +551,10 @@ pub(crate) fn issuers(chain: &[Cert], anchors: [&[Anchor]; 2]) -> (Vec<Link>, Ve
         let from_chain = chain.iter().find(|candidate| {
             candidate.der != cert.der
                 && candidate.subject_der() == issuer
-                && issued_by(cert, &candidate.parsed.tbs_certificate.subject_public_key_info)
+                && issued_by(
+                    cert,
+                    &candidate.parsed.tbs_certificate.subject_public_key_info,
+                )
         });
         let key = match from_chain {
             Some(candidate) => Some(

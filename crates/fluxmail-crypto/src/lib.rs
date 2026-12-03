@@ -15,9 +15,8 @@ mod smime;
 use std::sync::Arc;
 
 use fluxmail_engine::{
-    Authority, AutocryptHeader, AutocryptSetupKey, Clock, Crypto, CryptoError, Generate,
-    KeyLookup, KeyMaterial,
-    Protect, Revocation, SecretExport, SystemClock, Unprotected,
+    Authority, AutocryptHeader, AutocryptSetupKey, Clock, Crypto, CryptoError, Generate, KeyLookup,
+    KeyMaterial, Protect, ProtectFile, Revocation, Revoke, SecretExport, SystemClock, Unprotected,
 };
 use fluxmail_proto::{CryptoScheme, MessageSecurity};
 
@@ -181,6 +180,15 @@ impl Crypto for Cryptography {
         }
     }
 
+    fn protect_file(&self, request: &ProtectFile<'_>) -> Result<Vec<u8>, CryptoError> {
+        match request.scheme {
+            CryptoScheme::OpenPgp => pgp::protect::protect_file(request, self.clock.now()),
+            CryptoScheme::Smime => Err(CryptoError::Unsupported(
+                "S/MIME has no inline form to protect a file in".into(),
+            )),
+        }
+    }
+
     fn unprotect(
         &self,
         entity: &[u8],
@@ -242,6 +250,32 @@ impl Crypto for Cryptography {
     ) -> Result<Revocation, CryptoError> {
         smime::certificate_revocation(public, keys, self.clock.now(), &self.revocations)
     }
+
+    fn revoke(
+        &self,
+        public: &[u8],
+        secret: &str,
+        revocation: &Revoke<'_>,
+    ) -> Result<KeyMaterial, CryptoError> {
+        pgp::lifecycle::revoke(public, secret, revocation, self.clock.now())
+    }
+
+    fn set_expiry(
+        &self,
+        public: &[u8],
+        secret: &str,
+        expires_in_days: Option<u32>,
+    ) -> Result<KeyMaterial, CryptoError> {
+        pgp::lifecycle::set_expiry(public, secret, expires_in_days, self.clock.now())
+    }
+
+    fn update_secret(&self, secret: &str, public: &[u8]) -> Result<String, CryptoError> {
+        pgp::lifecycle::update_secret(secret, public)
+    }
+
+    fn revocation_certificate(&self, public: &[u8]) -> Result<String, CryptoError> {
+        pgp::lifecycle::revocation_certificate(public)
+    }
 }
 
 /// Opens one layer, then what it holds: a decrypted entity may itself be
@@ -259,7 +293,10 @@ fn open(
     }
     let entity = Entity::split(raw);
     let outer = match pgp::unprotect::unprotect(&entity, sender, keys, now)? {
-        Some(found) => found,
+        // Inline PGP opened every part that held some: what is left holds
+        // nothing more, and a part that no key opens would be asked again.
+        Some(layer) if layer.inline => return Ok(Some(layer.opened)),
+        Some(layer) => layer.opened,
         None => match smime::unprotect(&entity, sender, keys, now, cache)? {
             Some(found) => found,
             None => return Ok(None),

@@ -2,14 +2,16 @@
 //! detached signature, and `multipart/encrypted` (RFC 3156), whose payload
 //! carries the signature inside when the message is signed too.
 
-use fluxmail_engine::{CryptoError, Protect, StoredKey};
+use fluxmail_engine::{CryptoError, Protect, ProtectFile, StoredKey};
 use pgp::composed::{
-    CleartextSignedMessage, DetachedSignature, MessageBuilder, SignedPublicKey, SignedSecretKey,
-    SubpacketConfig,
+    CleartextSignedMessage, DetachedSignature, DummyReader, Encryption, MessageBuilder,
+    SignedPublicKey, SignedSecretKey, SubpacketConfig,
 };
+use pgp::crypto::aead::{AeadAlgorithm, ChunkSize};
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
 use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
+use pgp::ser::Serialize as _;
 use pgp::types::{CompressionAlgorithm, KeyDetails, KeyVersion, Password, SigningKey};
 
 use super::keys::{
@@ -38,24 +40,7 @@ fn load_signer(key: &StoredKey) -> Result<Signer, CryptoError> {
 
 pub(crate) fn protect(request: &Protect<'_>, now: i64) -> Result<Vec<u8>, CryptoError> {
     let signer = request.sign.map(load_signer).transpose()?;
-    let mut recipients: Vec<SignedPublicKey> = Vec::new();
-    for public in request.encrypt_to {
-        let key = parse_public(public)?;
-        if !recipients
-            .iter()
-            .any(|known| known.primary_key.fingerprint() == key.primary_key.fingerprint())
-        {
-            recipients.push(key);
-        }
-    }
-    if let Some(signer) = &signer
-        && !recipients.is_empty()
-        && !recipients
-            .iter()
-            .any(|known| known.primary_key.fingerprint() == signer.public.primary_key.fingerprint())
-    {
-        recipients.push(signer.public.clone());
-    }
+    let recipients = recipients_of(request.encrypt_to, signer.as_ref())?;
     let entity = mime::canonicalize(request.entity);
     match (signer, recipients.is_empty(), request.inline) {
         (None, true, _) => Err(CryptoError::Malformed(
@@ -66,6 +51,51 @@ pub(crate) fn protect(request: &Protect<'_>, now: i64) -> Result<Vec<u8>, Crypto
         (signer, false, false) => encrypt(entity, signer.as_ref(), &recipients, now),
         (signer, false, true) => inline_encrypted(&entity, signer.as_ref(), &recipients, now),
     }
+}
+
+/// One file of an inline message: encrypted as a binary OpenPGP message, or
+/// only signed, as a binary detached signature. The bytes are what they
+/// are: no canonical form, no text.
+pub(crate) fn protect_file(request: &ProtectFile<'_>, now: i64) -> Result<Vec<u8>, CryptoError> {
+    let signer = request.sign.map(load_signer).transpose()?;
+    let recipients = recipients_of(request.encrypt_to, signer.as_ref())?;
+    match (signer, recipients.is_empty()) {
+        (None, true) => Err(CryptoError::Malformed(
+            "nothing to do: neither signing nor encrypting".into(),
+        )),
+        (Some(signer), true) => detached(&signer, request.data, now)?
+            .1
+            .to_bytes()
+            .map_err(malformed),
+        (signer, false) => encrypt_binary(request.data.to_vec(), signer.as_ref(), &recipients, now),
+    }
+}
+
+/// The keys to encrypt to, each once, and the signer's own among them when
+/// there is anyone to encrypt to, so the sent copy stays readable.
+fn recipients_of(
+    encrypt_to: &[&[u8]],
+    signer: Option<&Signer>,
+) -> Result<Vec<SignedPublicKey>, CryptoError> {
+    let mut recipients: Vec<SignedPublicKey> = Vec::new();
+    for public in encrypt_to {
+        let key = parse_public(public)?;
+        if !recipients
+            .iter()
+            .any(|known| known.primary_key.fingerprint() == key.primary_key.fingerprint())
+        {
+            recipients.push(key);
+        }
+    }
+    if let Some(signer) = signer
+        && !recipients.is_empty()
+        && !recipients
+            .iter()
+            .any(|known| known.primary_key.fingerprint() == signer.public.primary_key.fingerprint())
+    {
+        recipients.push(signer.public.clone());
+    }
+    Ok(recipients)
 }
 
 /// The hashed and unhashed subpackets of a signature: creation time from the
@@ -122,47 +152,57 @@ fn micalg(hash: HashAlgorithm) -> &'static str {
     }
 }
 
+/// The detached signature of `data` by `signer`, and the hash it uses.
+fn detached(
+    signer: &Signer,
+    data: &[u8],
+    now: i64,
+) -> Result<(HashAlgorithm, DetachedSignature), CryptoError> {
+    let (hash, signature) = match signing_target(&signer.secret, &signer.public, now)
+        .ok_or_else(|| cannot_sign(signer))?
+    {
+        SigningTarget::Primary(key) => {
+            let hash = signature_hash(key.hash_alg());
+            let config = subpackets(now, key)?;
+            (
+                hash,
+                DetachedSignature::sign_binary_data_with_subpackets(
+                    rand::rngs::OsRng,
+                    key,
+                    &Password::empty(),
+                    hash,
+                    data,
+                    config,
+                ),
+            )
+        }
+        SigningTarget::Subkey(subkey) => {
+            let hash = signature_hash(subkey.key.hash_alg());
+            let config = subpackets(now, &subkey.key)?;
+            (
+                hash,
+                DetachedSignature::sign_binary_data_with_subpackets(
+                    rand::rngs::OsRng,
+                    &subkey.key,
+                    &Password::empty(),
+                    hash,
+                    data,
+                    config,
+                ),
+            )
+        }
+    };
+    let signature = signature.map_err(|error| CryptoError::Failed(error.to_string()))?;
+    Ok((hash, signature))
+}
+
 fn sign_only(entity: &[u8], signer: &Signer, now: i64) -> Result<Vec<u8>, CryptoError> {
     if mime::has_8bit(entity) {
         return Err(CryptoError::Malformed(
             "a signed entity must be 7-bit: encode it as quoted-printable or base64".into(),
         ));
     }
-    let unusable = || cannot_sign(signer);
-    let (hash, signature) =
-        match signing_target(&signer.secret, &signer.public, now).ok_or_else(unusable)? {
-            SigningTarget::Primary(key) => {
-                let hash = signature_hash(key.hash_alg());
-                let config = subpackets(now, key)?;
-                (
-                    hash,
-                    DetachedSignature::sign_binary_data_with_subpackets(
-                        rand::rngs::OsRng,
-                        key,
-                        &Password::empty(),
-                        hash,
-                        entity,
-                        config,
-                    ),
-                )
-            }
-            SigningTarget::Subkey(subkey) => {
-                let hash = signature_hash(subkey.key.hash_alg());
-                let config = subpackets(now, &subkey.key)?;
-                (
-                    hash,
-                    DetachedSignature::sign_binary_data_with_subpackets(
-                        rand::rngs::OsRng,
-                        &subkey.key,
-                        &Password::empty(),
-                        hash,
-                        entity,
-                        config,
-                    ),
-                )
-            }
-        };
-    let signature = signature.map_err(|error| CryptoError::Failed(error.to_string()))?;
+    let (hash, signature) = detached(signer, entity, now)?;
     let armored = signature
         .to_armored_string(armor_options())
         .map_err(malformed)?;
@@ -223,29 +263,102 @@ fn encrypt(
 }
 
 /// `entity` as an armored OpenPGP message to every recipient, signed inside
-/// by `signer` when set; CRLF line ends.
+/// by `signer` when set; CRLF line ends. When every recipient has a version 6
+/// key (RFC 9580) the message is AEAD protected (SEIPD version 2), which
+/// software that reads such keys reads; otherwise it is SEIPD version 1,
+/// which every OpenPGP program reads.
 fn encrypt_armored(
     entity: Vec<u8>,
     signer: Option<&Signer>,
     recipients: &[SignedPublicKey],
     now: i64,
 ) -> Result<String, CryptoError> {
+    let armored = encrypt_with(entity, signer, recipients, now, Output::Armored)?;
+    Ok(String::from_utf8_lossy(&mime::crlf(&armored)).into_owned())
+}
+
+/// `data` as a binary OpenPGP message to every recipient, signed inside by
+/// `signer` when set; SEIPD version as in [`encrypt_armored`].
+fn encrypt_binary(
+    data: Vec<u8>,
+    signer: Option<&Signer>,
+    recipients: &[SignedPublicKey],
+    now: i64,
+) -> Result<Vec<u8>, CryptoError> {
+    encrypt_with(data, signer, recipients, now, Output::Binary)
+}
+
+/// How an encrypted message is written out.
+#[derive(Clone, Copy)]
+enum Output {
+    /// ASCII armor (RFC 9580 section 6).
+    Armored,
+    /// OpenPGP packets as they are.
+    Binary,
+}
+
+/// Builds the encrypted (and signed) message of `entity` and writes it out
+/// as `output` says.
+fn encrypt_with(
+    entity: Vec<u8>,
+    signer: Option<&Signer>,
+    recipients: &[SignedPublicKey],
+    now: i64,
+    output: Output,
+) -> Result<Vec<u8>, CryptoError> {
     let mut rng = rand::rngs::OsRng;
-    let mut builder =
-        MessageBuilder::from_bytes("", entity).seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
-    for recipient in recipients {
-        let result = match encryption_target(recipient, now) {
-            Some(EncryptionTarget::Subkey(subkey)) => builder.encrypt_to_key(&mut rng, subkey),
-            Some(EncryptionTarget::Primary(key)) => builder.encrypt_to_key(&mut rng, key),
-            None => {
-                return Err(CryptoError::Unusable(format!(
+    let targets = recipients
+        .iter()
+        .map(|recipient| {
+            encryption_target(recipient, now).ok_or_else(|| {
+                CryptoError::Unusable(format!(
                     "the key {} cannot encrypt: it has no encryption subkey, or is expired or revoked",
                     fingerprint_hex(&recipient.primary_key)
-                )));
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let failed = |error: pgp::errors::Error| CryptoError::Failed(error.to_string());
+    let source = MessageBuilder::from_bytes("", entity);
+    if recipients
+        .iter()
+        .all(|recipient| recipient.primary_key.version() == KeyVersion::V6)
+    {
+        let mut builder = source.seipd_v2(
+            &mut rng,
+            SymmetricKeyAlgorithm::AES256,
+            AeadAlgorithm::Ocb,
+            ChunkSize::default(),
+        );
+        for target in &targets {
+            match target {
+                EncryptionTarget::Subkey(subkey) => builder.encrypt_to_key(&mut rng, *subkey),
+                EncryptionTarget::Primary(key) => builder.encrypt_to_key(&mut rng, *key),
             }
-        };
-        result.map_err(|error| CryptoError::Failed(error.to_string()))?;
+            .map_err(failed)?;
+        }
+        write_message(builder, signer, now, output)
+    } else {
+        let mut builder = source.seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
+        for target in &targets {
+            match target {
+                EncryptionTarget::Subkey(subkey) => builder.encrypt_to_key(&mut rng, *subkey),
+                EncryptionTarget::Primary(key) => builder.encrypt_to_key(&mut rng, *key),
+            }
+            .map_err(failed)?;
+        }
+        write_message(builder, signer, now, output)
     }
+}
+
+/// The message `builder` makes, signed by `signer` when set, compressed and
+/// written out as `output` says.
+fn write_message<'a, E: Encryption>(
+    mut builder: MessageBuilder<'a, DummyReader, E>,
+    signer: Option<&'a Signer>,
+    now: i64,
+    output: Output,
+) -> Result<Vec<u8>, CryptoError> {
     if let Some(signer) = signer {
         let key = signing_key(signer, now)?;
         builder.sign_with_subpackets(
@@ -256,10 +369,14 @@ fn encrypt_armored(
         );
     }
     builder.compression(CompressionAlgorithm::ZLIB);
-    let armored = builder
-        .to_armored_string(rng, armor_options())
-        .map_err(|error| CryptoError::Failed(error.to_string()))?;
-    Ok(String::from_utf8_lossy(&mime::crlf(armored.as_bytes())).into_owned())
+    let rng = rand::rngs::OsRng;
+    match output {
+        Output::Armored => builder
+            .to_armored_string(rng, armor_options())
+            .map(String::into_bytes),
+        Output::Binary => builder.to_vec(rng),
+    }
+    .map_err(|error| CryptoError::Failed(error.to_string()))
 }
 
 /// Inline PGP, signed only: the text of the entity as a cleartext signature

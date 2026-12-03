@@ -90,12 +90,20 @@ impl Cert {
 
     /// The DER of the issuer name.
     pub fn issuer_der(&self) -> Vec<u8> {
-        self.parsed.tbs_certificate.issuer.to_der().unwrap_or_default()
+        self.parsed
+            .tbs_certificate
+            .issuer
+            .to_der()
+            .unwrap_or_default()
     }
 
     /// The DER of the subject name.
     pub fn subject_der(&self) -> Vec<u8> {
-        self.parsed.tbs_certificate.subject.to_der().unwrap_or_default()
+        self.parsed
+            .tbs_certificate
+            .subject
+            .to_der()
+            .unwrap_or_default()
     }
 
     /// The bytes the issuer signed: the certificate's first element, as it
@@ -331,6 +339,7 @@ pub(crate) fn material(chain: &[Cert], secret: Option<String>) -> Result<KeyMate
         names: vec![summary.name],
         created: summary.created,
         expires: Some(summary.expires),
+        revoked: false,
         public: chain_der(chain),
         secret,
     })

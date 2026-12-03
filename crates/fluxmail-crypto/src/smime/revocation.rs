@@ -135,12 +135,7 @@ fn unix(duration: std::time::Duration) -> i64 {
 }
 
 fn date(time: der::DateTime) -> String {
-    format!(
-        "{:04}-{:02}-{:02}",
-        time.year(),
-        time.month(),
-        time.day()
-    )
+    format!("{:04}-{:02}-{:02}", time.year(), time.month(), time.day())
 }
 
 /// The URLs of `cert`'s AIA entries with `method`, and of its CRL
@@ -168,10 +163,8 @@ fn ocsp_urls(cert: &Cert) -> Vec<String> {
 /// certificate's own issuer: the others (partitioned or indirect lists)
 /// are not read.
 fn crl_urls(cert: &Cert) -> Vec<String> {
-    let Ok(Some((_, CrlDistributionPoints(points)))) = cert
-        .parsed
-        .tbs_certificate
-        .get::<CrlDistributionPoints>()
+    let Ok(Some((_, CrlDistributionPoints(points)))) =
+        cert.parsed.tbs_certificate.get::<CrlDistributionPoints>()
     else {
         return Vec::new();
     };
@@ -457,8 +450,8 @@ fn crl_answer(
         .iter()
         .find(|extension| extension.extn_id == ID_CE_ISSUING_DISTRIBUTION_POINT)
     {
-        let scope = IssuingDistributionPoint::from_der(extension.extn_value.as_bytes())
-            .map_err(failed)?;
+        let scope =
+            IssuingDistributionPoint::from_der(extension.extn_value.as_bytes()).map_err(failed)?;
         if scope.indirect_crl || scope.only_some_reasons.is_some() {
             return Err("the list covers only some certificates or reasons".into());
         }
@@ -601,10 +594,7 @@ fn check_one(link: &Link, keys: &dyn KeyLookup, cache: &Cache, now: i64) -> Revo
             until,
         })) => (Revocation::Revoked(text), until),
         Err(problems) => (
-            Revocation::Unknown(format!(
-                "it could not be checked: {}",
-                problems.join("; ")
-            )),
+            Revocation::Unknown(format!("it could not be checked: {}", problems.join("; "))),
             now.saturating_add(RETRY_AFTER),
         ),
     };
@@ -630,7 +620,10 @@ mod tests {
         assert_eq!(cache.verdict("A", 50), Some(Revocation::Good));
         assert_eq!(cache.verdict("A", 100), None);
         cache.remember_failure("http://ca.example/crl", 0);
-        assert_eq!(cache.document("http://ca.example/crl", 10), Some(Vec::new()));
+        assert_eq!(
+            cache.document("http://ca.example/crl", 10),
+            Some(Vec::new())
+        );
         assert_eq!(cache.document("http://ca.example/crl", RETRY_AFTER), None);
     }
 }

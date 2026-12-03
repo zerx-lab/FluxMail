@@ -7,7 +7,7 @@ use der::asn1::{
 };
 use der::{Decode, Encode};
 use fluxmail_engine::{CryptoError, Generate, KeyMaterial, SecretExport};
-use fluxmail_proto::{CryptoScheme, KeyAlgorithm, SecretKeyFormat};
+use fluxmail_proto::{CryptoScheme, KeyAlgorithm, OpenPgpVersion, SecretKeyFormat};
 use sha2::Digest;
 use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
 use x509_cert::attr::{Attribute, AttributeTypeAndValue, Attributes};
@@ -35,6 +35,11 @@ pub(crate) fn generate(request: &Generate<'_>, now: i64) -> Result<KeyMaterial, 
             "an expiry for an S/MIME key pair: the certificate authority sets the validity".into(),
         ));
     }
+    if request.version == OpenPgpVersion::V6 {
+        return Err(CryptoError::Unsupported(
+            "OpenPGP version 6 for an S/MIME key pair".into(),
+        ));
+    }
     let key = PrivateKey::generate(request.algorithm.unwrap_or(KeyAlgorithm::Rsa3072))?;
     let spki = key.spki_der()?;
     Ok(KeyMaterial {
@@ -48,6 +53,7 @@ pub(crate) fn generate(request: &Generate<'_>, now: i64) -> Result<KeyMaterial, 
         },
         created: now,
         expires: None,
+        revoked: false,
         public: spki,
         secret: Some(secret_pem(&key)?),
     })
@@ -228,6 +234,7 @@ mod tests {
             address: "Ada@Example.com",
             algorithm,
             expires_in_days: None,
+            version: OpenPgpVersion::V4,
         }
     }
 
