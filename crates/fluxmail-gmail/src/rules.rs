@@ -296,6 +296,9 @@ fn text(how: &TextMatch, address: bool) -> Result<&str, RemoteError> {
         MatchKind::Is => Err(unsupported(
             "Gmail matches words and phrases, not a whole field: use contains (a full address can be matched with is)",
         )),
+        MatchKind::Matches | MatchKind::Regex => Err(unsupported(
+            "Gmail matches words and phrases: it has no wildcard patterns and no regular expressions",
+        )),
     }
 }
 
@@ -407,6 +410,21 @@ fn criteria_of(rule: &ServerRule) -> Result<Criteria, RemoteError> {
             RuleCondition::LargerThan(bytes) => terms.size("larger", *bytes),
             RuleCondition::SmallerThan(bytes) => terms.size("smaller", *bytes),
             RuleCondition::HasAttachment => terms.criteria.has_attachment = true,
+            RuleCondition::EnvelopeFrom(_) | RuleCondition::EnvelopeTo(_) => {
+                return Err(unsupported(
+                    "Gmail filters cannot read the envelope of a message",
+                ));
+            }
+            RuleCondition::SpamScore { .. } | RuleCondition::Virus { .. } => {
+                return Err(unsupported(
+                    "Gmail filters cannot test the spam score or the virus verdict of a message",
+                ));
+            }
+            RuleCondition::Duplicate { .. } => {
+                return Err(unsupported(
+                    "Gmail filters cannot tell whether a message came before",
+                ));
+            }
         }
     }
     let Terms {
@@ -511,6 +529,36 @@ fn action_of(rule: &ServerRule, labels: &[(String, String)]) -> Result<Action, R
                 if forward.replace(address.as_str().to_owned()).is_some() {
                     return Err(unsupported("a Gmail filter forwards to one address"));
                 }
+            }
+            RuleAction::Reject(_) | RuleAction::Ereject(_) => {
+                return Err(unsupported(
+                    "Gmail filters cannot refuse a message and tell its sender",
+                ));
+            }
+            RuleAction::Discard => {
+                return Err(unsupported(
+                    "Gmail filters cannot drop a message without a trace: use delete for the trash",
+                ));
+            }
+            RuleAction::AddHeader { .. } | RuleAction::DeleteHeader { .. } => {
+                return Err(unsupported(
+                    "Gmail filters cannot change a message's header",
+                ));
+            }
+            RuleAction::Notify { .. } => {
+                return Err(unsupported(
+                    "Gmail filters cannot send a notification about a message",
+                ));
+            }
+            RuleAction::Redirect(_) => {
+                return Err(unsupported(
+                    "Gmail keeps every message it forwards: use forward",
+                ));
+            }
+            RuleAction::ForwardAsAttachment(_) => {
+                return Err(unsupported(
+                    "Gmail filters cannot forward a message as an attachment: use forward",
+                ));
             }
         }
     }
@@ -1128,6 +1176,119 @@ mod tests {
                         RuleAction::Forward(EmailAddress::parse("a@example.org").unwrap()),
                         RuleAction::Forward(EmailAddress::parse("b@example.org").unwrap()),
                     ],
+                ),
+            ),
+            (
+                "wildcard pattern",
+                rule(
+                    vec![RuleCondition::Subject(TextMatch {
+                        how: MatchKind::Matches,
+                        value: "a*".to_owned(),
+                        negated: false,
+                    })],
+                    flag(),
+                ),
+            ),
+            (
+                "regular expression",
+                rule(
+                    vec![RuleCondition::Subject(TextMatch {
+                        how: MatchKind::Regex,
+                        value: "^a".to_owned(),
+                        negated: false,
+                    })],
+                    flag(),
+                ),
+            ),
+            (
+                "envelope sender",
+                rule(vec![RuleCondition::EnvelopeFrom(contains("a"))], flag()),
+            ),
+            (
+                "envelope recipient",
+                rule(vec![RuleCondition::EnvelopeTo(contains("a"))], flag()),
+            ),
+            (
+                "spam score",
+                rule(
+                    vec![RuleCondition::SpamScore {
+                        at_least: 5,
+                        negated: false,
+                    }],
+                    flag(),
+                ),
+            ),
+            (
+                "virus verdict",
+                rule(vec![RuleCondition::Virus { negated: false }], flag()),
+            ),
+            (
+                "duplicate",
+                rule(
+                    vec![RuleCondition::Duplicate {
+                        header: None,
+                        seconds: None,
+                        negated: false,
+                    }],
+                    flag(),
+                ),
+            ),
+            (
+                "reject",
+                rule(seen(), vec![RuleAction::Reject("No.".to_owned())]),
+            ),
+            (
+                "ereject",
+                rule(seen(), vec![RuleAction::Ereject("No.".to_owned())]),
+            ),
+            ("discard", rule(seen(), vec![RuleAction::Discard])),
+            (
+                "add header",
+                rule(
+                    seen(),
+                    vec![RuleAction::AddHeader {
+                        name: "X-Flux".to_owned(),
+                        value: "1".to_owned(),
+                        last: false,
+                    }],
+                ),
+            ),
+            (
+                "delete header",
+                rule(
+                    seen(),
+                    vec![RuleAction::DeleteHeader {
+                        name: "X-Flux".to_owned(),
+                        value: None,
+                    }],
+                ),
+            ),
+            (
+                "notify",
+                rule(
+                    seen(),
+                    vec![RuleAction::Notify {
+                        to: EmailAddress::parse("a@example.org").unwrap(),
+                        message: None,
+                    }],
+                ),
+            ),
+            (
+                "redirect",
+                rule(
+                    seen(),
+                    vec![RuleAction::Redirect(
+                        EmailAddress::parse("a@example.org").unwrap(),
+                    )],
+                ),
+            ),
+            (
+                "forward as attachment",
+                rule(
+                    seen(),
+                    vec![RuleAction::ForwardAsAttachment(
+                        EmailAddress::parse("a@example.org").unwrap(),
+                    )],
                 ),
             ),
         ];

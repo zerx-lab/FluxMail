@@ -365,6 +365,7 @@ fn identity(remote_id: Option<&str>) -> Identity {
         signature_html: Some("<b>Ada</b>".to_owned()),
         is_default: false,
         remote_id: remote_id.map(str::to_owned),
+        signature_position: fluxmail_proto::SignaturePosition::Below,
     }
 }
 

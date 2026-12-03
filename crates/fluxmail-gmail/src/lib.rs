@@ -1,6 +1,7 @@
 //! Gmail REST v1 sessions for the engine's object-store driver.
 
 mod batch;
+mod contacts;
 #[cfg(test)]
 mod fake;
 mod folders;
@@ -15,10 +16,11 @@ mod upload;
 mod vacation;
 mod write;
 
+use contacts::ContactSession;
 use fluxmail_engine::{
-    BackfillPage, Clock, Delta, Envelope, IdleOutcome, Interrupt, Login, PubSub, RemoteError,
-    RemoteErrorKind, RemoteFolder, RemoteItem, ServerRule, StoreConnector, StoreFeatures,
-    StoreSession, SystemClock,
+    AddressBookSession, BackfillPage, Clock, Delta, Envelope, IdleOutcome, Interrupt, Login,
+    PubSub, RemoteError, RemoteErrorKind, RemoteFolder, RemoteItem, ServerRule, StoreConnector,
+    StoreFeatures, StoreSession, SystemClock,
 };
 use fluxmail_net::Network;
 use fluxmail_proto::{Identity, MessageFlags, Quota, SearchCriteria, Vacation};
@@ -60,18 +62,18 @@ impl GmailConnector {
     }
 
     fn http(&self, login: &Login<'_>) -> Result<Http, RemoteError> {
+        self.http_at(login, "https://gmail.googleapis.com/gmail/v1/users/me")
+    }
+
+    /// A client for the Google API rooted at `api`, signed in as `login`.
+    fn http_at(&self, login: &Login<'_>, api: &str) -> Result<Http, RemoteError> {
         let Some(token) = login.credential.bearer() else {
             return Err(auth_error("Gmail requires a Google OAuth access token"));
         };
         if token.is_empty() {
             return Err(auth_error("the Gmail access token is empty"));
         }
-        Ok(Http::new(
-            &self.network,
-            "https://gmail.googleapis.com/gmail/v1/users/me",
-            token,
-            true,
-        ))
+        Ok(Http::new(&self.network, api, token, true))
     }
 }
 
@@ -100,6 +102,16 @@ impl StoreConnector for GmailConnector {
         Ok(Box::new(
             Session::open(self.http(login)?, login.username)?.pushing(push),
         ))
+    }
+
+    fn address_book(
+        &self,
+        _endpoint: &str,
+        login: &Login<'_>,
+    ) -> Result<Box<dyn AddressBookSession>, RemoteError> {
+        Ok(Box::new(ContactSession::new(
+            self.http_at(login, contacts::PEOPLE_API)?,
+        )))
     }
 }
 
@@ -328,7 +340,12 @@ impl StoreSession for Session {
     fn destroy(&mut self, ids: &[String]) -> Result<(), RemoteError> {
         write::destroy(&self.http, ids)
     }
-    fn create_folder(&mut self, parent: Option<&str>, name: &str) -> Result<String, RemoteError> {
+    fn create_folder(
+        &mut self,
+        parent: Option<&str>,
+        name: &str,
+        _role: Option<fluxmail_proto::MailboxRole>,
+    ) -> Result<String, RemoteError> {
         folders::create_folder(&self.http, parent, name)
     }
     fn rename_folder(

@@ -194,6 +194,8 @@ impl Message {
             has_attachments: self.payload.is_some_and(|part| part.has_files(false)),
             preview: self.snippet.filter(|value| !value.is_empty()),
             focused: None,
+            priority: None,
+            follow_up: None,
         })
     }
 }

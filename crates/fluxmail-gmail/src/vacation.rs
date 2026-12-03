@@ -71,6 +71,8 @@ pub(crate) fn vacation(http: &Http) -> Result<Vacation, RemoteError> {
     Ok(Vacation {
         days: None,
         identity: None,
+        seconds: None,
+        fcc: None,
         enabled: settings.enable_auto_reply,
         subject: settings
             .response_subject
@@ -91,9 +93,13 @@ pub(crate) fn vacation(http: &Http) -> Result<Vacation, RemoteError> {
 }
 
 pub(crate) fn set_vacation(http: &Http, vacation: &Vacation) -> Result<(), RemoteError> {
-    if vacation.days.is_some() || vacation.identity.is_some() {
+    if vacation.days.is_some()
+        || vacation.identity.is_some()
+        || vacation.seconds.is_some()
+        || vacation.fcc.is_some()
+    {
         return Err(unsupported(
-            "Gmail's vacation responder has no waiting period and no sending identity of its own",
+            "Gmail's vacation responder has no waiting period, no sending identity and no folder for copies of its own",
         ));
     }
     let mut body = Map::new();
@@ -142,6 +148,8 @@ mod tests {
         Vacation {
             days: None,
             identity: None,
+            seconds: None,
+            fcc: None,
             enabled: true,
             subject: Some("Away".to_owned()),
             text: "Back on Monday".to_owned(),
@@ -172,6 +180,8 @@ mod tests {
         let plain = Vacation {
             days: None,
             identity: None,
+            seconds: None,
+            fcc: None,
             enabled: true,
             subject: None,
             text: "Out of office".to_owned(),
@@ -246,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_period_or_a_sending_identity_is_refused_before_any_request() {
+    fn a_waiting_period_a_sending_identity_or_a_copy_folder_is_refused_before_any_request() {
         let fake = FakeGmail::start();
         let mut session = Session::new(fake.http());
         for vacation in [
@@ -256,6 +266,14 @@ mod tests {
             },
             Vacation {
                 identity: Some(fluxmail_proto::IdentityId::new(1)),
+                ..away()
+            },
+            Vacation {
+                seconds: Some(3_600),
+                ..away()
+            },
+            Vacation {
+                fcc: Some(fluxmail_proto::MailboxId::new(1)),
                 ..away()
             },
         ] {
@@ -277,6 +295,8 @@ mod tests {
             .set_vacation(&Vacation {
                 days: None,
                 identity: None,
+                seconds: None,
+                fcc: None,
                 enabled: true,
                 subject: None,
                 text: String::new(),

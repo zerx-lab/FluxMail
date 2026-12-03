@@ -99,6 +99,57 @@ impl Interrupt for Stop {
     }
 }
 
+/// What a server answered, for a caller that treats some failures as
+/// answers (a sync token that expired, a contact somebody else changed).
+pub(crate) struct Answer {
+    pub(crate) status: u16,
+    body: Vec<u8>,
+    retry_after: Option<Duration>,
+}
+
+impl Answer {
+    pub(crate) fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// The reason Google gives for a failure: the one of an `ErrorInfo`
+    /// (`EXPIRED_SYNC_TOKEN`, `ACCESS_TOKEN_SCOPE_INSUFFICIENT`), else the
+    /// first of the older `errors` list.
+    pub(crate) fn reason(&self) -> Option<String> {
+        let error = serde_json::from_slice::<Value>(&self.body).ok()?;
+        let info = error
+            .pointer("/error/details")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find_map(|detail| detail.get("reason").and_then(Value::as_str));
+        info.or_else(|| {
+            error
+                .pointer("/error/errors/0/reason")
+                .and_then(Value::as_str)
+        })
+        .map(str::to_owned)
+    }
+
+    /// The canonical status name of a failure (`FAILED_PRECONDITION`).
+    pub(crate) fn status_name(&self) -> Option<String> {
+        let error = serde_json::from_slice::<Value>(&self.body).ok()?;
+        error
+            .pointer("/error/status")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+
+    pub(crate) fn json<T: DeserializeOwned>(&self) -> Result<T, RemoteError> {
+        serde_json::from_slice(&self.body)
+            .map_err(|error| protocol(format!("invalid Gmail response: {error}")))
+    }
+
+    pub(crate) fn error(&self) -> RemoteError {
+        failure(self.status, &self.body, self.retry_after)
+    }
+}
+
 pub(crate) struct Http {
     agent: Agent,
     api: String,
@@ -118,6 +169,69 @@ impl Http {
             agent: fluxmail_net::http::agent(network, None, config),
             api: api.into(),
             authorization: format!("Bearer {token}"),
+        }
+    }
+
+    /// A request whose answer is read whatever its status.
+    pub(crate) fn exchange(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Answer, RemoteError> {
+        let mut response = self.request(method, path, body)?;
+        let status = response.status().as_u16();
+        let retry_after = retry_after(&response);
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_JSON)
+            .read_to_vec()
+            .map_err(transport)?;
+        Ok(Answer {
+            status,
+            body,
+            retry_after,
+        })
+    }
+
+    /// The picture at `url`, a public address: no credential goes with the
+    /// request. `None` when nothing is there, it is no image or it is longer
+    /// than `limit` bytes.
+    pub(crate) fn picture(
+        &self,
+        url: &str,
+        limit: u64,
+    ) -> Result<Option<(String, Vec<u8>)>, RemoteError> {
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(url)
+            .body(&[][..])
+            .map_err(|error| protocol(error.to_string()))?;
+        let mut response = self.agent.run(request).map_err(transport)?;
+        if !response.status().is_success() {
+            return Ok(None);
+        }
+        let media_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .map(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .filter(|media_type| media_type.starts_with("image/"));
+        let Some(media_type) = media_type else {
+            return Ok(None);
+        };
+        match response.body_mut().with_config().limit(limit).read_to_vec() {
+            Ok(bytes) => Ok(Some((media_type, bytes))),
+            Err(ureq::Error::BodyExceedsLimit(_)) => Ok(None),
+            Err(error) => Err(transport(error)),
         }
     }
 
