@@ -6,6 +6,9 @@
 //! [`Vacation`] has a place. `updateVacation` is a `PUT` that replaces the
 //! whole resource: the two switches FluxMail has no word for (reply only to
 //! contacts, only to the domain) are read first and sent back unchanged.
+//! The resource has no waiting period before a sender is answered again and
+//! no choice of the address the reply goes out as, so [`Vacation::days`] and
+//! [`Vacation::identity`] are refused.
 
 use fluxmail_engine::RemoteError;
 use fluxmail_proto::Vacation;
@@ -88,6 +91,11 @@ pub(crate) fn vacation(http: &Http) -> Result<Vacation, RemoteError> {
 }
 
 pub(crate) fn set_vacation(http: &Http, vacation: &Vacation) -> Result<(), RemoteError> {
+    if vacation.days.is_some() || vacation.identity.is_some() {
+        return Err(unsupported(
+            "Gmail's vacation responder has no waiting period and no sending identity of its own",
+        ));
+    }
     let mut body = Map::new();
     for (key, seconds) in [("startTime", vacation.from), ("endTime", vacation.until)] {
         if let Some(seconds) = seconds {
@@ -234,6 +242,31 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+        assert!(fake.state().requests.is_empty());
+    }
+
+    #[test]
+    fn a_waiting_period_or_a_sending_identity_is_refused_before_any_request() {
+        let fake = FakeGmail::start();
+        let mut session = Session::new(fake.http());
+        for vacation in [
+            Vacation {
+                days: Some(3),
+                ..away()
+            },
+            Vacation {
+                identity: Some(fluxmail_proto::IdentityId::new(1)),
+                ..away()
+            },
+        ] {
+            let error = session.set_vacation(&vacation).unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Unsupported);
+            assert!(
+                error.message.contains("waiting period"),
+                "{}",
+                error.message
+            );
+        }
         assert!(fake.state().requests.is_empty());
     }
 

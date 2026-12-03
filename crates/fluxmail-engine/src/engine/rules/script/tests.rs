@@ -1,5 +1,5 @@
 use fluxmail_proto::EmailAddress;
-use fluxmail_proto::Rule;
+use fluxmail_proto::{IdentityId, Rule};
 
 use super::*;
 
@@ -69,17 +69,42 @@ fn script_of(rules: Vec<ServerRule>) -> Script {
     }
 }
 
+/// The identities of the account the tests write scripts for.
+const IDENTITIES: [(IdentityId, &str); 2] = [
+    (IdentityId::new(1), "ada@example.com"),
+    (IdentityId::new(2), "alias@example.com"),
+];
+
+fn with_identities<T>(use_account: impl FnOnce(&Account<'_>) -> T) -> T {
+    let identities: Vec<(IdentityId, String)> = IDENTITIES
+        .iter()
+        .map(|(id, address)| (*id, (*address).to_owned()))
+        .collect();
+    use_account(&Account {
+        trash: Some(TRASH),
+        identities: &identities,
+    })
+}
+
+/// The account with trash and no identities.
+fn account() -> Account<'static> {
+    Account {
+        trash: Some(TRASH),
+        identities: &[],
+    }
+}
+
 fn written(script: &Script, capabilities: &SieveCapabilities) -> String {
-    generate(script, capabilities, Some(TRASH)).unwrap()
+    generate(script, capabilities, &account()).unwrap()
 }
 
 fn read_back(script: &Script, capabilities: &SieveCapabilities) -> Script {
     let source = written(script, capabilities);
-    parse(&source, Some(TRASH)).unwrap_or_else(|| panic!("the script reads as foreign:\n{source}"))
+    parse(&source, &account()).unwrap_or_else(|| panic!("the script reads as foreign:\n{source}"))
 }
 
 fn refusal(script: &Script, capabilities: &SieveCapabilities) -> Refusal {
-    generate(script, capabilities, Some(TRASH)).unwrap_err()
+    generate(script, capabilities, &account()).unwrap_err()
 }
 
 fn address(text: &str) -> EmailAddress {
@@ -410,7 +435,7 @@ fn the_script_layout_is_what_the_documentation_shows() {
         "{HEADER}\n{NOTE}\n\n\
          require [\"fileinto\", \"imap4flags\", \"vacation\"];\n\n\
          # vacation\n\
-         if true {{\n    vacation :days 1 :subject \"Away\" \"Back on Monday.\";\n}}\n\n\
+         if true {{\n    vacation :days 1 :handle \"fluxmail\" :subject \"Away\" \"Back on Monday.\";\n}}\n\n\
          # rule \"Invoices\"\n\
          if allof (header :contains \"subject\" \"invoice\", size :over 100000) {{\n    \
          addflag \"\\\\Seen\";\n    fileinto \"Invoices\";\n    stop;\n}}\n"
@@ -513,17 +538,125 @@ fn the_automatic_reply_is_written_with_its_dates_and_days() {
         "{source}"
     );
     assert!(
-        source.contains("vacation :days 1 :subject \"Away until \\\"Monday\\\"\" :mime "),
+        source.contains(
+            "vacation :days 1 :handle \"fluxmail\" :subject \"Away until \\\"Monday\\\"\" :mime "
+        ),
         "{source}"
     );
     assert!(source.contains("multipart/alternative"), "{source}");
 }
 
 #[test]
+fn the_reply_names_its_days_addresses_sender_and_handle() {
+    with_identities(|account| {
+        let script = Script {
+            rules: Vec::new(),
+            vacation: Vacation {
+                days: Some(3),
+                identity: Some(IDENTITIES[1].0),
+                ..away()
+            },
+        };
+        let source = generate(&script, &everything(), account).unwrap();
+        assert!(
+            source.contains(
+                "vacation :days 3 :addresses [\"ada@example.com\", \"alias@example.com\"] :from \"alias@example.com\" :handle \"fluxmail\" :subject "
+            ),
+            "{source}"
+        );
+        assert_eq!(parse(&source, account), Some(script));
+
+        // The default is one day, and writes and reads back as none.
+        let script = Script {
+            rules: Vec::new(),
+            vacation: away(),
+        };
+        let source = generate(&script, &everything(), account).unwrap();
+        assert!(source.contains("vacation :days 1 :addresses ["), "{source}");
+        assert!(!source.contains(":from"), "{source}");
+        assert_eq!(parse(&source, account), Some(script));
+    });
+}
+
+#[test]
+fn a_sender_that_is_no_identity_any_more_reads_back_as_none() {
+    let script = Script {
+        rules: Vec::new(),
+        vacation: Vacation {
+            identity: Some(IDENTITIES[1].0),
+            ..away()
+        },
+    };
+    let source = with_identities(|account| generate(&script, &everything(), account).unwrap());
+    let read = parse(&source, &account()).unwrap();
+    assert_eq!(read.vacation.identity, None);
+}
+
+#[test]
+fn a_reply_as_an_identity_the_account_lacks_is_refused() {
+    let script = Script {
+        rules: Vec::new(),
+        vacation: Vacation {
+            identity: Some(IdentityId::new(99)),
+            ..away()
+        },
+    };
+    with_identities(|account| {
+        let Refusal::Invalid(message) = generate(&script, &everything(), account).unwrap_err()
+        else {
+            panic!("an unknown identity is not refused as invalid");
+        };
+        assert!(message.contains("identity"), "{message}");
+    });
+}
+
+#[test]
+fn folders_are_created_where_the_server_has_the_mailbox_extension() {
+    let script = script_of(vec![
+        Rule {
+            name: "Move".to_owned(),
+            actions: vec![RuleAction::MoveTo("Bills".to_owned())],
+            ..base()
+        },
+        Rule {
+            name: "Copy".to_owned(),
+            actions: vec![RuleAction::CopyTo("Archive".to_owned())],
+            ..base()
+        },
+    ]);
+    let mut capabilities = everything();
+    capabilities.extensions.push("mailbox".to_owned());
+    let source = written(&script, &capabilities);
+    assert!(
+        source.contains("require [\"copy\", \"fileinto\", \"mailbox\"];"),
+        "{source}"
+    );
+    assert!(source.contains("fileinto :create \"Bills\";"), "{source}");
+    assert!(
+        source.contains("fileinto :copy :create \"Archive\";"),
+        "{source}"
+    );
+    assert_eq!(parse(&source, &account()), Some(script.clone()));
+
+    let source = written(&script, &everything());
+    assert!(!source.contains("mailbox"), "{source}");
+    assert!(!source.contains(":create"), "{source}");
+}
+
+#[test]
 fn a_blank_reply_writes_nothing() {
     let source = written(&Script::default(), &everything());
     assert!(!source.contains("vacation"), "{source}");
-    assert_eq!(parse(&source, None), Some(Script::default()));
+    assert_eq!(
+        parse(
+            &source,
+            &Account {
+                trash: None,
+                identities: &[]
+            }
+        ),
+        Some(Script::default())
+    );
 }
 
 #[test]
@@ -644,7 +777,7 @@ fn a_rule_that_forwards_more_than_the_server_allows_is_refused() {
         actions: vec![forward("a@example.com")],
         ..base()
     }]);
-    assert!(generate(&one, &capabilities, Some(TRASH)).is_ok());
+    assert!(generate(&one, &capabilities, &account()).is_ok());
 }
 
 #[test]
@@ -652,7 +785,10 @@ fn what_sieve_cannot_say_is_refused_as_invalid() {
     let invalid = |rule: ServerRule, trash: Option<&str>| match generate(
         &script_of(vec![rule]),
         &everything(),
-        trash,
+        &Account {
+            trash,
+            identities: &[],
+        },
     )
     .unwrap_err()
     {
@@ -728,7 +864,7 @@ fn a_script_that_flux_mail_did_not_write_is_foreign() {
         "# FluxMail rules v1\r\nredirect \"a@example.com\";\r\n",
         "# FluxMail rules v1\r\n# rule \"x\"\r\nif true {\r\n    discard;\r\n}\r\n",
     ] {
-        assert_eq!(parse(source, Some(TRASH)), None, "{source}");
+        assert_eq!(parse(source, &account()), None, "{source}");
     }
 }
 
@@ -740,14 +876,14 @@ fn a_script_edited_after_flux_mail_wrote_it_is_foreign() {
         ..base()
     }]);
     let source = written(&script, &everything());
-    assert_eq!(parse(&source, Some(TRASH)), Some(script));
+    assert_eq!(parse(&source, &account()), Some(script));
     for edited in [
         source.replace("    addflag", "    discard;\r\n    addflag"),
         format!("{source}keep;\r\n"),
         format!("{source}\r\n# rule \"extra\"\r\nif true {{\r\n    keep;\r\n}}\r\n"),
         source.replace("size :over 10", "size :over 10 :comparator \"i;octet\""),
     ] {
-        assert_eq!(parse(&edited, Some(TRASH)), None, "{edited}");
+        assert_eq!(parse(&edited, &account()), None, "{edited}");
     }
 }
 
@@ -760,8 +896,16 @@ fn with_mailbox_ids() -> SieveCapabilities {
 
 const TRASH_ID: &str = "mb-trash";
 
+/// The account of a server that names folders by id: no identities.
+fn account_by_id() -> Account<'static> {
+    Account {
+        trash: Some(TRASH_ID),
+        identities: &[],
+    }
+}
+
 fn written_by_id(script: &Script, capabilities: &SieveCapabilities) -> Result<String, Refusal> {
-    generate_with(script, capabilities, Some(TRASH_ID), Naming::MailboxId)
+    generate_with(script, capabilities, &account_by_id(), Naming::MailboxId)
 }
 
 #[test]
@@ -782,7 +926,7 @@ fn folders_named_by_id_are_filed_by_mailbox_id_and_read_back() {
     assert!(source.contains("    fileinto :copy :mailboxid \"mb\\\"8\\\\\" \"mb\\\"8\\\\\";\r\n"));
     assert!(source.contains("    fileinto :mailboxid \"mb-trash\" \"mb-trash\";\r\n"));
     assert_eq!(
-        parse_with(&source, Some(TRASH_ID), Naming::MailboxId),
+        parse_with(&source, &account_by_id(), Naming::MailboxId),
         Some(script)
     );
 }
@@ -798,7 +942,7 @@ fn a_server_without_mailboxid_refuses_only_the_rules_that_file_mail() {
         other => panic!("not refused as unsupported: {other:?}"),
     }
     // Names need no such extension.
-    assert!(generate(&files, &everything(), Some(TRASH)).is_ok());
+    assert!(generate(&files, &everything(), &account()).is_ok());
     // A rule that files nothing needs none either.
     let flags = script_of(vec![base()]);
     let source = written_by_id(&flags, &everything()).unwrap();
@@ -813,11 +957,11 @@ fn a_script_naming_folders_one_way_is_foreign_to_the_other() {
     }]);
     let by_id = written_by_id(&script, &with_mailbox_ids()).unwrap();
     let by_name = written(&script, &with_mailbox_ids());
-    assert_eq!(parse(&by_id, Some(TRASH)), None);
-    assert_eq!(parse_with(&by_name, Some(TRASH), Naming::MailboxId), None);
-    assert_eq!(parse(&by_name, Some(TRASH)), Some(script.clone()));
+    assert_eq!(parse(&by_id, &account()), None);
+    assert_eq!(parse_with(&by_name, &account(), Naming::MailboxId), None);
+    assert_eq!(parse(&by_name, &account()), Some(script.clone()));
     assert_eq!(
-        parse_with(&by_id, Some(TRASH_ID), Naming::MailboxId),
+        parse_with(&by_id, &account_by_id(), Naming::MailboxId),
         Some(script)
     );
 }

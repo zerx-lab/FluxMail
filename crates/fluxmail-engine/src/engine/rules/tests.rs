@@ -354,6 +354,72 @@ fn the_reply_and_the_rules_share_one_script_and_keep_each_other() {
 }
 
 #[test]
+fn what_the_server_warns_about_in_a_stored_script_is_announced_once() {
+    let sieve = Server::offering(EXTENSIONS);
+    sieve.warn_about_scripts(&["line 3: redundant action"]);
+    let harness = start_sieve(&sieve);
+    let archive = harness.mailbox("Archive");
+    let rules = vec![rule("Filing", vec![RuleAction::MoveTo(archive)])];
+
+    harness.set_rules(rules.clone()).unwrap();
+
+    let events = harness.drain();
+    let warned: Vec<&Event> = events
+        .iter()
+        .filter(|event| matches!(event, Event::SieveWarnings { .. }))
+        .collect();
+    assert_eq!(
+        warned,
+        [&Event::SieveWarnings {
+            account: harness.account,
+            script: "fluxmail".to_owned(),
+            warnings: vec!["line 3: redundant action".to_owned()],
+        }],
+        "the check and the store warned about the same line"
+    );
+    let rules_changed = events
+        .iter()
+        .position(|event| matches!(event, Event::RulesChanged { .. }));
+    let warnings = events
+        .iter()
+        .position(|event| matches!(event, Event::SieveWarnings { .. }));
+    assert!(rules_changed < warnings, "{events:?}");
+    assert_eq!(
+        harness.rules().rules,
+        rules,
+        "a script with warnings is stored"
+    );
+
+    let quiet = Server::offering(EXTENSIONS);
+    let harness = start_sieve(&quiet);
+    harness.set_vacation(away()).unwrap();
+    assert!(
+        !harness
+            .drain()
+            .iter()
+            .any(|event| matches!(event, Event::SieveWarnings { .. }))
+    );
+}
+
+#[test]
+fn the_server_is_asked_for_room_before_the_script_is_uploaded() {
+    let sieve = Server::offering(EXTENSIONS);
+    let harness = start_sieve(&sieve);
+    harness.set_vacation(away()).unwrap();
+    let content = sieve.script("fluxmail").unwrap().content;
+    assert_eq!(sieve.spaces(), [("fluxmail".to_owned(), content.len())]);
+
+    let full = Server::offering(EXTENSIONS);
+    full.fill_quota();
+    let harness = start_sieve(&full);
+    let error = failure(harness.set_vacation(away()).unwrap_err());
+    assert_eq!(error.kind, FailureKind::QuotaExceeded);
+    assert_eq!(full.spaces().len(), 1);
+    assert_eq!(full.calls(), ["check"], "a full quota costs no upload");
+    assert!(full.script("fluxmail").is_none());
+}
+
+#[test]
 fn a_script_somebody_else_made_active_is_never_replaced() {
     let foreign = "require [\"fileinto\"];\r\nif header :contains \"subject\" \"x\" {\r\n    fileinto \"X\";\r\n}\r\n";
     let sieve = Server::offering(EXTENSIONS);
@@ -700,6 +766,13 @@ fn the_host_follows_the_accounts_server() {
         sieve: None,
     });
     assert_eq!(host(&pop3), Host::Local);
+    let ServerSettings::Pop3(mut with_sieve) = pop3 else {
+        panic!("not POP3");
+    };
+    with_sieve.sieve = imap.sieve.clone();
+    let with_sieve = ServerSettings::Pop3(with_sieve);
+    assert_eq!(host(&with_sieve), Host::Sieve);
+    assert_eq!(with_sieve.sieve(), imap.sieve.as_ref());
     assert_eq!(
         host(&ServerSettings::Gmail(
             fluxmail_proto::GmailSettings::default()

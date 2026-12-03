@@ -7,7 +7,7 @@ use fluxmail_proto::{
     MessageId, OutboxKind, Participant, ParticipationStatus,
 };
 
-use super::{Engine, choose_identity, configured, invalid, sender, validate_address};
+use super::{Engine, choose_identity, configured, enqueue, invalid, sender, validate_address};
 use crate::compose::{self, Calendar, Outgoing, Reply};
 use crate::invites::{self, Event};
 use crate::{Error, NewOutbox, OutboxPhase};
@@ -188,22 +188,25 @@ impl Engine {
         };
         let envelope = compose::envelope(&outgoing);
         let raw = compose::build(&outgoing);
-        self.enqueue(NewOutbox {
-            compose: ComposeId(0),
-            account,
-            kind: OutboxKind::Send,
-            phase: OutboxPhase::Ready,
-            raw,
-            envelope,
-            subject: outgoing.subject,
-            to: outgoing.to,
-            replaces: None,
-            reply_of: Some(message),
-            forward_of: None,
-            receipt_for: None,
-            queued_at: now,
-            schedule: None,
-        })?;
+        enqueue(
+            &self.shared,
+            NewOutbox {
+                compose: ComposeId(0),
+                account,
+                kind: OutboxKind::Send,
+                phase: OutboxPhase::Ready,
+                raw,
+                envelope,
+                subject: outgoing.subject,
+                to: outgoing.to,
+                replaces: None,
+                reply_of: Some(message),
+                forward_of: None,
+                receipt_for: None,
+                queued_at: now,
+                schedule: None,
+            },
+        )?;
         let mut storage = self.shared.lock()?;
         let instance = invites::instance_key(invitation.recurrence_id.as_ref());
         let held = storage.invitation(account, &invitation.uid, &instance)?;

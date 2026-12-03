@@ -106,6 +106,9 @@ pub(crate) struct Signals {
     /// The mailboxes with a [`Control::SyncMailbox`] waiting that no round
     /// has taken up yet.
     mailboxes_queued: Mutex<Vec<MailboxId>>,
+    /// The messages that arrived in an inbox whose rules the engine runs
+    /// itself and have not been through them yet.
+    arrivals: Mutex<Vec<MessageId>>,
     /// The account's IDLE listener, while it has one.
     idler: Mutex<Option<Arc<IdleStop>>>,
     session_interrupt: Mutex<Option<Arc<dyn crate::Interrupt>>>,
@@ -182,6 +185,21 @@ impl Signals {
         self.mailboxes_queued
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes mail that arrived in an inbox of the account, whose rules this
+    /// device runs: the worker applies them once its round is over.
+    pub(crate) fn note_arrivals(&self, messages: &[MessageId]) {
+        self.arrivals().extend_from_slice(messages);
+    }
+
+    /// The mail noted since the last call, in the order it arrived.
+    pub(crate) fn take_arrivals(&self) -> Vec<MessageId> {
+        std::mem::take(&mut *self.arrivals())
+    }
+
+    fn arrivals(&self) -> MutexGuard<'_, Vec<MessageId>> {
+        self.arrivals.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn idler(&self) -> MutexGuard<'_, Option<Arc<IdleStop>>> {

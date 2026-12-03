@@ -21,8 +21,8 @@ use std::collections::BTreeMap;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use fluxmail_proto::{
-    AccountId, Event, MailboxId, MailboxRole, Rule, RuleAction, RuleHost, RuleSet, ServerSettings,
-    SieveScript, Vacation,
+    AccountId, Event, IdentityId, MailboxId, MailboxRole, Rule, RuleAction, RuleHost, RuleSet,
+    ServerSettings, SieveScript, Vacation,
 };
 
 use super::Engine;
@@ -31,7 +31,7 @@ use crate::driver::{Reply, Request};
 use crate::{Error, RemoteError, RemoteErrorKind, ServerRule, SieveSession, Storage, ops};
 use script::{Refusal, SCRIPT_NAME, Script};
 
-mod local;
+pub(crate) mod local;
 pub mod script;
 #[cfg(test)]
 mod tests;
@@ -167,9 +167,8 @@ impl Engine {
 
     fn sieve_rules(&self, account: AccountId) -> Result<RuleSet, Error> {
         let folders = self.folders(account, sieve_name)?;
-        let managed = self.with_sieve(account, |session| {
-            find_managed(session, folders.trash.as_deref())
-        })?;
+        let info = folders.script_account();
+        let managed = self.with_sieve(account, |session| find_managed(session, &info))?;
         let (rules, editable) = match managed.state {
             State::Foreign => (Vec::new(), false),
             State::Empty => (Vec::new(), true),
@@ -183,9 +182,9 @@ impl Engine {
     }
 
     fn sieve_vacation(&self, account: AccountId) -> Result<Vacation, Error> {
-        let trash = self.folders(account, sieve_name)?.trash;
-        let managed =
-            self.with_sieve(account, |session| find_managed(session, trash.as_deref()))?;
+        let folders = self.folders(account, sieve_name)?;
+        let info = folders.script_account();
+        let managed = self.with_sieve(account, |session| find_managed(session, &info))?;
         match managed.state {
             State::Foreign => Err(foreign()),
             State::Empty => Ok(Vacation::default()),
@@ -222,22 +221,25 @@ impl Engine {
         folders: &Folders,
         change: impl FnOnce(Script) -> Script,
     ) -> Result<(), Error> {
-        let trash = folders.trash.as_deref();
+        let account_info = folders.script_account();
         let outcome = self.with_sieve(account, |session| {
-            let managed = find_managed(session, trash)?;
+            let managed = find_managed(session, &account_info)?;
             let current = match managed.state {
                 State::Foreign => return Ok(Outcome::Foreign),
                 State::Empty => Script::default(),
                 State::Ours(script) => script,
             };
-            let content = match script::generate(&change(current), session.capabilities(), trash) {
-                Ok(content) => content,
-                Err(refusal) => return Ok(Outcome::Refused(refusal)),
-            };
-            store(session, &managed.name, &content)?;
+            let content =
+                match script::generate(&change(current), session.capabilities(), &account_info) {
+                    Ok(content) => content,
+                    Err(refusal) => return Ok(Outcome::Refused(refusal)),
+                };
+            let warnings = store(session, &managed.name, &content)?;
             let activation = session.activate(Some(&managed.name));
             Ok(Outcome::Saved {
                 scripts: list(session)?,
+                warnings,
+                name: managed.name,
                 activation,
             })
         })?;
@@ -246,9 +248,12 @@ impl Engine {
             Outcome::Refused(refusal) => Err(refused(refusal)),
             Outcome::Saved {
                 scripts,
+                warnings,
+                name,
                 activation,
             } => {
                 self.announce_scripts(account, scripts)?;
+                self.announce_warnings(account, &name, warnings)?;
                 Ok(activation?)
             }
         }
@@ -274,7 +279,7 @@ pub(super) fn sieve_events(
         .find(|script| exists && script.name == name)
         .map(|script| script.content.as_str());
     let state = match content {
-        Some(content) => classify(content, folders.trash.as_deref()),
+        Some(content) => classify(content, &folders.script_account()),
         None => State::Empty,
     };
     let (rules, editable, vacation) = match state {
@@ -323,6 +328,8 @@ enum Outcome {
     Refused(Refusal),
     Saved {
         scripts: Vec<SieveScript>,
+        warnings: Vec<String>,
+        name: String,
         activation: Result<(), RemoteError>,
     },
 }
@@ -331,7 +338,7 @@ enum Outcome {
 /// one called [`SCRIPT_NAME`].
 fn find_managed(
     session: &mut dyn SieveSession,
-    trash: Option<&str>,
+    account: &script::Account<'_>,
 ) -> Result<Managed, RemoteError> {
     let listing = session.list()?;
     let (name, exists) = candidate(
@@ -340,7 +347,7 @@ fn find_managed(
             .map(|(name, active)| (name.as_str(), *active)),
     );
     let state = if exists {
-        classify(&session.get(&name)?, trash)
+        classify(&session.get(&name)?, account)
     } else {
         State::Empty
     };
@@ -357,11 +364,11 @@ fn candidate<'a>(scripts: impl Iterator<Item = (&'a str, bool)> + Clone) -> (Str
     (SCRIPT_NAME.to_owned(), exists)
 }
 
-fn classify(content: &str, trash: Option<&str>) -> State {
+fn classify(content: &str, account: &script::Account<'_>) -> State {
     if content.trim().is_empty() {
         return State::Empty;
     }
-    match script::parse(content, trash) {
+    match script::parse(content, account) {
         Some(script) => State::Ours(script),
         None => State::Foreign,
     }
@@ -443,6 +450,8 @@ struct Folders {
     by_name: BTreeMap<String, MailboxId>,
     /// The trash folder, which `Delete` moves mail to.
     trash: Option<String>,
+    /// The account's identities with their addresses.
+    identities: Vec<(IdentityId, String)>,
 }
 
 impl Folders {
@@ -457,6 +466,7 @@ impl Folders {
             by_id: BTreeMap::new(),
             by_name: BTreeMap::new(),
             trash: None,
+            identities: Vec::new(),
         };
         for stored in storage.mailboxes(Some(account))? {
             if stored.local || ops::is_placeholder(&stored.remote) || !stored.mailbox.selectable {
@@ -469,7 +479,20 @@ impl Folders {
             folders.by_id.insert(stored.mailbox.id, name.clone());
             folders.by_name.insert(name, stored.mailbox.id);
         }
+        folders.identities = storage
+            .identities(Some(account))?
+            .into_iter()
+            .map(|identity| (identity.id, identity.address.as_str().to_owned()))
+            .collect();
         Ok(folders)
+    }
+
+    /// What a script is written and read against about the account.
+    fn script_account(&self) -> script::Account<'_> {
+        script::Account {
+            trash: self.trash.as_deref(),
+            identities: &self.identities,
+        }
     }
 
     /// `rules` with the host's names for their folders. A folder the account

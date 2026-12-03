@@ -7,7 +7,7 @@ use fluxmail_proto::{
     ReceiptPolicy,
 };
 
-use super::{Engine, invalid, receipt_pending, validate_address};
+use super::{Engine, enqueue, invalid, receipt_pending, validate_address};
 use crate::compose::{self, Receipt};
 use crate::parse::receipt::{self, ReceiptRequest};
 use crate::{Error, NewOutbox, OutboxPhase};
@@ -72,6 +72,11 @@ impl Engine {
     /// when the account's policy is to send them without asking and
     /// RFC 8098 section 2.1 allows it. The message is read by now, so a
     /// failure here is logged and nothing more.
+    ///
+    /// Opening is the one message marked read by [`Engine::set_flags`]:
+    /// reading a body ([`Query::MessageBody`](fluxmail_proto::Query::MessageBody))
+    /// changes no flag, so it sends nothing, and the page that shows the
+    /// message marks it read afterwards.
     pub(in crate::engine) fn answer_opened(&self, message: MessageId) {
         if let Err(error) = self.send_automatic_receipt(message) {
             log::warn!("cannot send the read receipt of message {message}: {error}");
@@ -159,21 +164,27 @@ impl Engine {
             date,
             message_id,
         };
-        self.enqueue(NewOutbox {
-            compose: ComposeId(0),
-            account,
-            kind: OutboxKind::Send,
-            phase: OutboxPhase::Ready,
-            raw: compose::receipt(&receipt),
-            envelope: receipt.envelope(),
-            subject: receipt.title(),
-            to: vec![receipt.to],
-            replaces: None,
-            reply_of: None,
-            forward_of: None,
-            receipt_for: Some(message),
-            queued_at: date,
-            schedule: None,
-        })
+        enqueue(
+            &self.shared,
+            NewOutbox {
+                compose: ComposeId(0),
+                account,
+                kind: OutboxKind::Send,
+                phase: OutboxPhase::Ready,
+                raw: compose::receipt(&receipt),
+                envelope: receipt.envelope(),
+                subject: receipt.title(),
+                to: vec![receipt.to],
+                replaces: None,
+                reply_of: None,
+                forward_of: None,
+                receipt_for: Some(message),
+                queued_at: date,
+                schedule: None,
+            },
+        )
     }
 }
+
+#[cfg(test)]
+mod tests;

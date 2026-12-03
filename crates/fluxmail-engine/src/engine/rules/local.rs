@@ -10,6 +10,8 @@ use fluxmail_proto::{AccountId, Event, MailboxId, Rule, RuleAction, RuleHost, Ru
 use super::Engine;
 use crate::{Error, LocalRules, Storage, ops};
 
+pub(crate) mod arrival;
+
 impl Engine {
     pub(super) fn local_rule_set(&self, account: AccountId) -> Result<RuleSet, Error> {
         let kept = self.shared.lock()?.local_rules(account)?;

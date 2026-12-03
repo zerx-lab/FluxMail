@@ -51,9 +51,10 @@ pub(crate) struct Status {
     /// The response code's name in upper case (`QUOTA/MAXSIZE`,
     /// `NONEXISTENT`); its arguments are dropped.
     pub(crate) code: Option<String>,
-    /// The data of a `SASL` response code (RFC 5804 section 2.1): what a
-    /// server adds to its success, as the exchange's last message.
-    pub(crate) sasl: Option<Vec<u8>>,
+    /// The code's first string argument: the data of a `SASL` code (RFC 5804
+    /// section 2.1, what a server adds to its success, as the exchange's last
+    /// message), the URL of a `REFERRAL`.
+    pub(crate) argument: Option<Vec<u8>>,
     pub(crate) text: String,
 }
 
@@ -66,6 +67,20 @@ impl Status {
             (text, None) => text.to_owned(),
             (text, Some(code)) => format!("{text} [{code}]"),
         }
+    }
+
+    /// The data of a `SASL` response code.
+    pub(crate) fn sasl(&self) -> Option<&[u8]> {
+        self.argument.as_deref().filter(|_| self.has_code("SASL"))
+    }
+
+    /// The URL of a `REFERRAL` response code (RFC 5804 section 1.3).
+    pub(crate) fn referral(&self) -> Option<String> {
+        let url = self
+            .argument
+            .as_deref()
+            .filter(|_| self.has_code("REFERRAL"))?;
+        Some(String::from_utf8_lossy(url).trim().to_owned())
     }
 
     /// Whether the code is `name` or one of its subcodes (`QUOTA` covers
@@ -392,16 +407,14 @@ impl Channel {
     /// [SP string]`.
     fn status(&mut self, verdict: Verdict) -> Result<Status, RemoteError> {
         let mut code = None;
-        let mut sasl = None;
+        let mut argument = None;
         let mut text = String::new();
         loop {
             match self.token()? {
                 Token::Eol => break,
                 Token::Open if code.is_none() => {
-                    let (name, argument) = self.code()?;
-                    if name == "SASL" {
-                        sasl = argument;
-                    }
+                    let (name, first) = self.code()?;
+                    argument = first;
                     code = Some(name);
                 }
                 Token::Text(bytes) => text = String::from_utf8_lossy(&bytes).into_owned(),
@@ -411,7 +424,7 @@ impl Channel {
         Ok(Status {
             verdict,
             code,
-            sasl,
+            argument,
             text,
         })
     }

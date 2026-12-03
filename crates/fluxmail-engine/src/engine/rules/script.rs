@@ -15,7 +15,7 @@
 //!
 //! # vacation
 //! if true {
-//!     vacation :days 1 :subject "Away" "Back on Monday.";
+//!     vacation :days 1 :addresses ["ada@example.com"] :handle "fluxmail" :subject "Away" "Back on Monday.";
 //! }
 //!
 //! # rule "Invoices"
@@ -53,7 +53,16 @@
 //!   `redirect :copy`, so the message stays where it is, as it does when the
 //!   server runs a forwarding rule of its own.
 //! * The automatic reply comes first, so that no `stop` of a rule keeps it
-//!   from answering. `currentdate` tests compare against UTC.
+//!   from answering. `currentdate` tests compare against UTC. It is written
+//!   with the account's identities as `:addresses` (the addresses its owner
+//!   answers to), the chosen identity as `:from`, and a `:handle`, so that
+//!   the server keeps the senders it answered whatever the text becomes;
+//!   `:days` is [`Vacation::days`] (one without it, which reads back as
+//!   none). A `:from` that is no identity's address reads back as no
+//!   identity.
+//! * Where the server has the `mailbox` extension, `fileinto` carries
+//!   `:create`, so that a folder the server lacks is made instead of the
+//!   mail landing in the inbox.
 //! * Line breaks in text read back as `\n`.
 //! * Where the server names folders by id (JMAP), a `fileinto` is `fileinto
 //!   :mailboxid "<id>" "<id>"` (RFC 9042, [`Naming::MailboxId`]) and the script
@@ -64,7 +73,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::iter::Peekable;
 use std::vec::IntoIter;
 
-use fluxmail_proto::{EmailAddress, MatchKind, RuleAction, RuleCondition, TextMatch, Vacation};
+use fluxmail_proto::{
+    EmailAddress, IdentityId, MatchKind, RuleAction, RuleCondition, TextMatch, Vacation,
+};
 
 use crate::calendar::{iso8601_utc, parse_iso8601_utc};
 use crate::{ServerRule, SieveCapabilities};
@@ -79,6 +90,12 @@ const UNICODE_CASEMAP_EXTENSION: &str = "comparator-i;unicode-casemap";
 const BOUNDARY: &str = "fluxmail-alternative";
 const SEEN: &str = "\\Seen";
 const FLAGGED: &str = "\\Flagged";
+/// How many days the automatic reply waits before it answers a sender again
+/// when the person set none: one, as `Vacation::days` says.
+pub(super) const DEFAULT_DAYS: u32 = 1;
+/// What the script's `vacation` command is called, so that the server keeps
+/// the senders it answered by it, whatever the reply's text becomes.
+const HANDLE: &str = "fluxmail";
 
 /// What a script holds: the rules, folders named as the server's Sieve names
 /// them (UTF-8), and the automatic reply.
@@ -112,29 +129,38 @@ pub enum Naming {
     MailboxId,
 }
 
+/// What a script is written and read against about its account.
+#[derive(Debug, Clone, Copy)]
+pub struct Account<'a> {
+    /// The trash folder, which `Delete` files into: its name, or its id
+    /// where the script names folders by [`Naming::MailboxId`].
+    pub trash: Option<&'a str>,
+    /// The account's identities with their addresses: the addresses its
+    /// owner answers to (`:addresses`), and the ones the automatic reply
+    /// can go out as (`:from`). Empty where the server keeps no identities.
+    pub identities: &'a [(IdentityId, String)],
+}
+
 /// Writes `script` as the server's Sieve takes it, with CRLF line breaks.
-/// `trash` is the name of the account's trash folder, which `Delete` files
-/// into.
 pub fn generate(
     script: &Script,
     capabilities: &SieveCapabilities,
-    trash: Option<&str>,
+    account: &Account<'_>,
 ) -> Result<String, Refusal> {
-    generate_with(script, capabilities, trash, Naming::Name)
+    generate_with(script, capabilities, account, Naming::Name)
 }
 
-/// [`generate`] with folders named as `naming` says; `trash` names the
-/// trash folder the same way.
+/// [`generate`] with folders named as `naming` says.
 pub fn generate_with(
     script: &Script,
     capabilities: &SieveCapabilities,
-    trash: Option<&str>,
+    account: &Account<'_>,
     naming: Naming,
 ) -> Result<String, Refusal> {
     let mut writer = Writer {
         capabilities,
-        trash,
         naming,
+        account,
         extensions: BTreeSet::new(),
     };
     let mut body = String::new();
@@ -162,13 +188,25 @@ pub fn generate_with(
 
 struct Writer<'a> {
     capabilities: &'a SieveCapabilities,
-    trash: Option<&'a str>,
     naming: Naming,
+    account: &'a Account<'a>,
     /// What the script has to `require`.
     extensions: BTreeSet<&'static str>,
 }
 
 impl Writer<'_> {
+    /// ` :create` where the server's Sieve has the `mailbox` extension, so
+    /// that filing mail in a folder the server lacks makes it instead of
+    /// falling back to the inbox; nothing where it has not.
+    fn create(&mut self) -> &'static str {
+        if self.capabilities.supports("mailbox") {
+            self.extensions.insert("mailbox");
+            " :create"
+        } else {
+            ""
+        }
+    }
+
     /// Notes that the script needs `extension` for `who`, or refuses when the
     /// server lacks it.
     fn need(&mut self, extension: &'static str, who: &str) -> Result<(), Refusal> {
@@ -238,21 +276,21 @@ impl Writer<'_> {
                 }
                 RuleAction::MoveTo(folder) => {
                     self.need("fileinto", &who)?;
-                    others.push(self.fileinto(false, folder, &who)?);
+                    others.push(self.fileinto(false, true, folder, &who)?);
                 }
                 RuleAction::CopyTo(folder) => {
                     self.need("fileinto", &who)?;
                     self.need("copy", &who)?;
-                    others.push(self.fileinto(true, folder, &who)?);
+                    others.push(self.fileinto(true, true, folder, &who)?);
                 }
                 RuleAction::Delete => {
                     self.need("fileinto", &who)?;
-                    let trash = self.trash.ok_or_else(|| {
+                    let trash = self.account.trash.ok_or_else(|| {
                         Refusal::Invalid(format!(
                             "the account has no trash folder for {who} to move mail to"
                         ))
                     })?;
-                    others.push(self.fileinto(false, trash, &who)?);
+                    others.push(self.fileinto(false, false, trash, &who)?);
                 }
                 RuleAction::Forward(address) => {
                     self.need("copy", &who)?;
@@ -278,11 +316,23 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// A `fileinto` of `folder`, which `naming` says how to name.
-    fn fileinto(&mut self, copy: bool, folder: &str, who: &str) -> Result<String, Refusal> {
+    /// A `fileinto` of `folder`, which `naming` says how to name. With
+    /// `create`, and where the server has `mailbox`, a folder named by name
+    /// is made when it is missing (`:create`); one named by id exists
+    /// already.
+    fn fileinto(
+        &mut self,
+        copy: bool,
+        create: bool,
+        folder: &str,
+        who: &str,
+    ) -> Result<String, Refusal> {
         let copy = if copy { " :copy" } else { "" };
         Ok(match self.naming {
-            Naming::Name => format!("fileinto{copy} {};", quote(folder)?),
+            Naming::Name => {
+                let create = if create { self.create() } else { "" };
+                format!("fileinto{copy}{create} {};", quote(folder)?)
+            }
             Naming::MailboxId => {
                 self.need("mailboxid", who)?;
                 let id = quote(folder)?;
@@ -382,7 +432,32 @@ impl Writer<'_> {
         } else {
             format!("allof (false, {test})")
         };
-        let mut command = String::from("vacation :days 1");
+        let days = vacation.days.unwrap_or(DEFAULT_DAYS);
+        let mut command = format!("vacation :days {days}");
+        let addresses: Vec<String> = self
+            .account
+            .identities
+            .iter()
+            .map(|(_, address)| quote(address))
+            .collect::<Result<_, _>>()?;
+        if !addresses.is_empty() {
+            command.push_str(&format!(" :addresses [{}]", addresses.join(", ")));
+        }
+        if let Some(id) = vacation.identity {
+            let (_, address) = self
+                .account
+                .identities
+                .iter()
+                .find(|(candidate, _)| *candidate == id)
+                .ok_or_else(|| {
+                    Refusal::Invalid(
+                        "the automatic reply goes out as an identity the account does not have"
+                            .to_owned(),
+                    )
+                })?;
+            command.push_str(&format!(" :from {}", quote(address)?));
+        }
+        command.push_str(&format!(" :handle {}", quote(HANDLE)?));
         if let Some(subject) = &vacation.subject {
             command.push_str(&format!(" :subject {}", quote(subject)?));
         }
@@ -524,16 +599,16 @@ fn split_alternative(reason: &str) -> Option<(String, String)> {
 // ------------------------------------------------------------------ parse
 
 /// What FluxMail's own script says; `None` for any script it did not
-/// write in the layout [`generate`] gives. `trash` is the name of the
-/// account's trash folder: a `fileinto` of it reads as `Delete`.
-pub fn parse(content: &str, trash: Option<&str>) -> Option<Script> {
-    parse_with(content, trash, Naming::Name)
+/// write in the layout [`generate`] gives. The account's trash folder is
+/// the one a `fileinto` of which reads as `Delete`.
+pub fn parse(content: &str, account: &Account<'_>) -> Option<Script> {
+    parse_with(content, account, Naming::Name)
 }
 
 /// [`parse`] for a script that names folders as `naming` says (what
-/// [`generate_with`] wrote); `trash` names the trash folder the same way. A
-/// `fileinto` that names its folder the other way is not FluxMail's.
-pub fn parse_with(content: &str, trash: Option<&str>, naming: Naming) -> Option<Script> {
+/// [`generate_with`] wrote). A `fileinto` that names its folder the other
+/// way is not FluxMail's.
+pub fn parse_with(content: &str, account: &Account<'_>, naming: Naming) -> Option<Script> {
     let text = content.replace("\r\n", "\n");
     let rest = text.strip_prefix(HEADER)?;
     if !(rest.is_empty() || rest.starts_with('\n')) {
@@ -548,13 +623,15 @@ pub fn parse_with(content: &str, trash: Option<&str>, naming: Naming) -> Option<
     for command in commands {
         match (command.name.as_str(), &command.marker) {
             ("require", None) => {}
-            ("if", Some(Marker::Rule(_))) => script.rules.push(rule(command, trash, naming)?),
+            ("if", Some(Marker::Rule(_))) => {
+                script.rules.push(rule(command, account.trash, naming)?)
+            }
             ("if", Some(Marker::Vacation)) => {
                 if vacation_seen {
                     return None;
                 }
                 vacation_seen = true;
-                script.vacation = vacation(command)?;
+                script.vacation = vacation(command, account)?;
             }
             _ => return None,
         }
@@ -826,11 +903,12 @@ struct Parts {
     over: bool,
     under: bool,
     copy: bool,
+    create: bool,
     mime: bool,
     anychild: bool,
     text: bool,
     /// Tags that take a value: `:comparator`, `:zone`, `:value`, `:days`,
-    /// `:subject`, `:mailboxid`.
+    /// `:subject`, `:addresses`, `:from`, `:handle`, `:mailboxid`.
     named: BTreeMap<String, Arg>,
     positional: Vec<Arg>,
 }
@@ -853,7 +931,9 @@ impl Parts {
                 "mime" => parts.mime = true,
                 "anychild" => parts.anychild = true,
                 "text" => parts.text = true,
-                "comparator" | "zone" | "value" | "days" | "subject" | "mailboxid" => {
+                "create" => parts.create = true,
+                "comparator" | "zone" | "value" | "days" | "subject" | "addresses" | "from"
+                | "handle" | "mailboxid" => {
                     if parts.named.insert(tag, args.next()?).is_some() {
                         return None;
                     }
@@ -980,7 +1060,7 @@ fn rule(command: Command, trash: Option<&str>, naming: Naming) -> Option<ServerR
             }
             "redirect" => {
                 let parts = Parts::of(action.args)?;
-                if !parts.copy {
+                if !parts.copy || parts.create {
                     return None;
                 }
                 let [address] = *parts.lists()?.as_slice() else {
@@ -1135,7 +1215,7 @@ fn condition(test: Test) -> Option<RuleCondition> {
     }
 }
 
-fn vacation(command: Command) -> Option<Vacation> {
+fn vacation(command: Command, account: &Account<'_>) -> Option<Vacation> {
     if !command.args.is_empty() {
         return None;
     }
@@ -1182,9 +1262,35 @@ fn vacation(command: Command) -> Option<Vacation> {
         return None;
     }
     let parts = Parts::of(reply.args)?;
-    if !matches!(parts.named.get("days"), Some(Arg::Number(1))) {
+    let days = match parts.named.get("days") {
+        Some(Arg::Number(days)) => u32::try_from(*days).ok().filter(|days| *days >= 1)?,
+        _ => return None,
+    };
+    let days = (days != DEFAULT_DAYS).then_some(days);
+    // The addresses are written again from the account's identities at
+    // every save: whatever list is there reads back the same.
+    if parts
+        .named
+        .get("addresses")
+        .is_some_and(|addresses| !matches!(addresses, Arg::Strings(_)))
+    {
         return None;
     }
+    if parts.named.contains_key("handle") && parts.string("handle") != Some(HANDLE) {
+        return None;
+    }
+    // A sender address that is no identity's (any more) reads as none.
+    let identity = match parts.named.get("from") {
+        None => None,
+        Some(_) => {
+            let from = parts.string("from")?;
+            account
+                .identities
+                .iter()
+                .find(|(_, address)| address.eq_ignore_ascii_case(from))
+                .map(|(id, _)| *id)
+        }
+    };
     let subject = match parts.named.get("subject") {
         None => None,
         Some(_) => Some(parts.string("subject")?.to_owned()),
@@ -1205,8 +1311,8 @@ fn vacation(command: Command) -> Option<Vacation> {
         html,
         from,
         until,
-        days: None,
-        identity: None,
+        days,
+        identity,
     })
 }
 

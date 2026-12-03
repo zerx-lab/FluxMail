@@ -42,23 +42,41 @@ pub trait SieveSession: Send {
     fn get(&mut self, name: &str) -> Result<String, RemoteError>;
 
     /// Has the server validate `content` without storing it. A script it
-    /// refuses fails with [`RemoteErrorKind::Protocol`] carrying the server's
-    /// message, which names the offending lines. A server that predates
-    /// `CHECKSCRIPT` (no `VERSION` capability) fails with
+    /// refuses fails with [`RemoteErrorKind::InvalidInput`] carrying the
+    /// server's message, which names the offending lines. A server that
+    /// predates `CHECKSCRIPT` (no `VERSION` capability) fails with
     /// [`RemoteErrorKind::Unsupported`]: storing the script is then the only
-    /// way to have it validated.
+    /// way to have it validated. A script the server takes but warns about
+    /// (`WARNINGS`) returns the warnings, one per line of the server's
+    /// message; empty when there are none.
     ///
-    /// [`RemoteErrorKind::Protocol`]: crate::RemoteErrorKind::Protocol
+    /// [`RemoteErrorKind::InvalidInput`]: crate::RemoteErrorKind::InvalidInput
     /// [`RemoteErrorKind::Unsupported`]: crate::RemoteErrorKind::Unsupported
-    fn check(&mut self, content: &str) -> Result<(), RemoteError>;
+    fn check(&mut self, content: &str) -> Result<Vec<String>, RemoteError>;
+
+    /// Asks whether the server has room for script `name` of `size` bytes
+    /// (`HAVESPACE`), so that a full quota costs no upload. A server that
+    /// is out of room fails with [`RemoteErrorKind::OverQuota`]; one that
+    /// does not know the command, with [`RemoteErrorKind::Unsupported`]:
+    /// storing the script is then the only way to find out.
+    ///
+    /// [`RemoteErrorKind::OverQuota`]: crate::RemoteErrorKind::OverQuota
+    /// [`RemoteErrorKind::Unsupported`]: crate::RemoteErrorKind::Unsupported
+    fn have_space(&mut self, name: &str, size: usize) -> Result<(), RemoteError>;
 
     /// Stores `content` as script `name`, replacing the script of that name.
     /// Which script is active does not change, unless this replaces the
     /// active one. A script the server refuses is not stored and fails with
-    /// [`RemoteErrorKind::Protocol`] carrying the server's message.
+    /// [`RemoteErrorKind::Protocol`] carrying the server's message (a
+    /// full quota with [`RemoteErrorKind::OverQuota`], a server that cannot
+    /// take it now with [`RemoteErrorKind::Deferred`]). Asks for no room:
+    /// see [`have_space`](Self::have_space). A script the server stores but
+    /// warns about returns the warnings, as [`check`](Self::check) does.
     ///
     /// [`RemoteErrorKind::Protocol`]: crate::RemoteErrorKind::Protocol
-    fn put(&mut self, name: &str, content: &str) -> Result<(), RemoteError>;
+    /// [`RemoteErrorKind::OverQuota`]: crate::RemoteErrorKind::OverQuota
+    /// [`RemoteErrorKind::Deferred`]: crate::RemoteErrorKind::Deferred
+    fn put(&mut self, name: &str, content: &str) -> Result<Vec<String>, RemoteError>;
 
     /// Deletes script `name`. Servers refuse to delete the active script:
     /// [`activate(None)`](Self::activate) first.
@@ -81,6 +99,14 @@ pub trait SieveSession: Send {
     ///
     /// [`RemoteErrorKind::Unreachable`]: crate::RemoteErrorKind::Unreachable
     fn interrupter(&self) -> Option<Arc<dyn Interrupt>>;
+
+    /// Takes the session back to the state before sign-in (`UNAUTHENTICATE`,
+    /// RFC 5804 section 2.14), so that the connection can sign in as another
+    /// user; no script command works until it does. A server that does not
+    /// announce the command fails with [`RemoteErrorKind::Unsupported`].
+    ///
+    /// [`RemoteErrorKind::Unsupported`]: crate::RemoteErrorKind::Unsupported
+    fn unauthenticate(&mut self) -> Result<(), RemoteError>;
 
     /// Says goodbye to the server and closes the connection. Never fails; the
     /// session is unusable afterwards.

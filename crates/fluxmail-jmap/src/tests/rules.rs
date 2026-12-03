@@ -2,7 +2,7 @@
 //! codec, folders named by mailbox id, activated by the same
 //! `SieveScript/set`.
 
-use fluxmail_engine::rule_script::{self, Naming, Script};
+use fluxmail_engine::rule_script::{self, Account, Naming, Script};
 use fluxmail_engine::{RemoteErrorKind, ServerRule, SieveCapabilities};
 use fluxmail_proto::{MatchKind, Rule, RuleAction, RuleCondition, TextMatch, Vacation};
 use serde_json::Value;
@@ -281,7 +281,10 @@ fn a_reply_an_earlier_script_held_survives_a_save_of_the_rules() {
             vacation: away,
         },
         &capabilities,
-        None,
+        &Account {
+            trash: None,
+            identities: &[],
+        },
         Naming::MailboxId,
     )
     .unwrap();

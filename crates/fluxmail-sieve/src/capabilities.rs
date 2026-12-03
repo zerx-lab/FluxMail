@@ -13,6 +13,8 @@ pub(crate) struct Capabilities {
     sasl: Vec<String>,
     /// `STARTTLS`.
     pub(crate) starttls: bool,
+    /// `UNAUTHENTICATE`: the server takes the command of that name.
+    pub(crate) unauthenticate: bool,
     /// Everything else, which the engine reads: `SIEVE`, `VERSION`,
     /// `MAXREDIRECTS`, `NOTIFY`, `OWNER`, `IMPLEMENTATION`, `LANGUAGE`.
     /// Servers without `VERSION` predate RFC 5804 and lack `RENAMESCRIPT`,
@@ -49,6 +51,8 @@ impl Capabilities {
                     .collect();
             } else if name.eq_ignore_ascii_case("STARTTLS") {
                 capabilities.starttls = true;
+            } else if name.eq_ignore_ascii_case("UNAUTHENTICATE") {
+                capabilities.unauthenticate = true;
             } else if name.eq_ignore_ascii_case("VERSION") {
                 sieve.version = Some(value.as_deref().unwrap_or_default().trim().to_owned());
             } else if name.eq_ignore_ascii_case("SIEVE") {

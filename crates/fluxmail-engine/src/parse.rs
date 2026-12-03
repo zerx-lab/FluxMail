@@ -26,6 +26,7 @@ use percent_encoding::percent_decode_str;
 
 use crate::{NewMessage, RemoteMessage, ThreadLinks};
 
+pub(crate) mod arrival;
 pub(crate) mod flowed;
 #[cfg(test)]
 mod formats;

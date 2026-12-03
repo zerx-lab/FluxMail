@@ -5,10 +5,10 @@
 //! (port 4190) or, only when the person configured it by hand, stays
 //! unencrypted; it signs in with `AUTHENTICATE` and returns a
 //! [`fluxmail_engine::SieveSession`] that lists, reads, checks, stores,
-//! deletes, renames and activates the account's Sieve scripts, probes the
-//! connection with `NOOP` and reports what the server announced (`SIEVE`
-//! extensions, `MAXREDIRECTS`, `NOTIFY`, `OWNER`, `IMPLEMENTATION`,
-//! `LANGUAGE`, `VERSION`), read again after sign-in.
+//! deletes, renames and activates the account's Sieve scripts and reports
+//! what the server announced (`SIEVE` extensions, `MAXREDIRECTS`, `NOTIFY`,
+//! `OWNER`, `IMPLEMENTATION`, `LANGUAGE`, `VERSION`), read again after
+//! sign-in.
 //!
 //! Sign-in uses SASL with the first response sent along (SASL-IR) where the
 //! mechanism has one. A password goes by the best mechanism the server
@@ -21,10 +21,24 @@
 //! before any credential is sent.
 //!
 //! A script the server refuses (`NO`) fails with
+//! [`RemoteErrorKind::InvalidInput`](fluxmail_engine::RemoteErrorKind::InvalidInput)
+//! (`CHECKSCRIPT`) or
 //! [`RemoteErrorKind::Protocol`](fluxmail_engine::RemoteErrorKind::Protocol)
-//! carrying the server's message, which names the offending lines. Storing a
-//! script asks the server first (`HAVESPACE`) so that a full quota does not
-//! cost an upload.
+//! (`PUTSCRIPT`) carrying the server's message, which names the offending
+//! lines. `TRYLATER` (a server that cannot take the request now) is
+//! [`RemoteErrorKind::Deferred`](fluxmail_engine::RemoteErrorKind::Deferred)
+//! and `QUOTA` [`RemoteErrorKind::OverQuota`](fluxmail_engine::RemoteErrorKind::OverQuota),
+//! whatever the command; neither ends the session. `HAVESPACE` is a
+//! command of its own, which the engine sends before it stores a script so
+//! that a full quota does not cost an upload. A script the server takes but
+//! warns about (`WARNINGS`) returns the warnings from `CHECKSCRIPT` and
+//! `PUTSCRIPT`.
+//!
+//! A server that answers `AUTHENTICATE` with `BYE (REFERRAL "sieve://...")`
+//! sends the client to the server that holds the account's scripts: the
+//! connector follows up to three referrals in a row, to servers it reaches
+//! over TLS only. `UNAUTHENTICATE` takes the sign-in back where the server
+//! announces it.
 //!
 //! Servers that predate RFC 5804 (no `VERSION` capability) lack
 //! `RENAMESCRIPT`; a rename there is emulated as the RFC describes: download
@@ -49,6 +63,7 @@ mod capabilities;
 mod connector;
 mod error;
 mod login;
+mod referral;
 mod session;
 mod transport;
 mod wire;

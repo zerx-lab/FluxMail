@@ -6371,3 +6371,285 @@ fn what_an_account_remembers_of_an_event_is_kept_per_instance_and_goes_with_the_
     // An account that is gone keeps nothing.
     assert!(!storage.put_invitation(&invitation_record(ada, "")).unwrap());
 }
+
+fn local_rules_of(name: &str) -> engine::LocalRules {
+    engine::LocalRules {
+        rules: vec![fluxmail_proto::Rule {
+            id: None,
+            name: name.to_owned(),
+            enabled: true,
+            all: false,
+            conditions: vec![fluxmail_proto::RuleCondition::Subject(
+                fluxmail_proto::TextMatch {
+                    how: fluxmail_proto::MatchKind::Contains,
+                    value: "invoice".to_owned(),
+                    negated: true,
+                },
+            )],
+            actions: vec![
+                fluxmail_proto::RuleAction::AddKeyword("Bills".to_owned()),
+                fluxmail_proto::RuleAction::MarkRead,
+            ],
+            stop: true,
+        }],
+        vacation: fluxmail_proto::Vacation {
+            enabled: true,
+            subject: Some("Away".to_owned()),
+            text: "Back on Monday.".to_owned(),
+            html: Some("<p>Back on Monday.</p>".to_owned()),
+            from: Some(1_764_547_200),
+            until: Some(1_765_152_000),
+            days: Some(3),
+            identity: Some(IdentityId::new(7)),
+        },
+    }
+}
+
+#[test]
+fn local_rules_round_trip_per_account_and_are_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let ada = storage
+        .insert_account(&new_account("", "ada@example.com"))
+        .unwrap();
+    let bob = storage
+        .insert_account(&new_account("", "bob@example.com"))
+        .unwrap();
+    assert_eq!(
+        storage.local_rules(ada.id).unwrap(),
+        engine::LocalRules::default()
+    );
+
+    let first = local_rules_of("First");
+    assert!(storage.set_local_rules(ada.id, &first).unwrap());
+    assert_eq!(storage.local_rules(ada.id).unwrap(), first);
+    assert_eq!(
+        storage.local_rules(bob.id).unwrap(),
+        engine::LocalRules::default(),
+        "another account's rules are its own"
+    );
+
+    let second = local_rules_of("Second");
+    assert!(storage.set_local_rules(ada.id, &second).unwrap());
+    assert_eq!(storage.local_rules(ada.id).unwrap(), second);
+    assert_eq!(count(&path, "local_rules"), 1, "replaced, not added");
+    drop(storage);
+
+    let storage = SqliteStorage::open(&path).unwrap();
+    assert_eq!(storage.local_rules(ada.id).unwrap(), second, "kept on disk");
+}
+
+#[test]
+fn local_rules_of_an_account_that_does_not_exist_are_refused_without_a_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let gone = AccountId::new(99);
+
+    assert!(!storage.set_local_rules(gone, &local_rules_of("x")).unwrap());
+    assert!(
+        !storage
+            .set_receipt_policy(gone, fluxmail_proto::ReceiptPolicy::Always)
+            .unwrap()
+    );
+    assert_eq!(count(&path, "local_rules"), 0);
+    assert_eq!(count(&path, "receipt_policies"), 0);
+    assert_eq!(
+        storage.local_rules(gone).unwrap(),
+        engine::LocalRules::default()
+    );
+    assert_eq!(
+        storage.receipt_policy(gone).unwrap(),
+        fluxmail_proto::ReceiptPolicy::Ask
+    );
+}
+
+#[test]
+fn vacation_replies_are_kept_per_account_and_sender_without_regard_to_case() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("", "ada@example.com"))
+        .unwrap();
+    let bob = storage
+        .insert_account(&new_account("", "bob@example.com"))
+        .unwrap();
+    assert_eq!(
+        storage
+            .vacation_reply_sent(ada.id, "x@example.org")
+            .unwrap(),
+        None
+    );
+
+    storage
+        .record_vacation_reply(ada.id, "X@Example.org", 1_000)
+        .unwrap();
+    assert_eq!(
+        storage
+            .vacation_reply_sent(ada.id, "x@EXAMPLE.org")
+            .unwrap(),
+        Some(1_000)
+    );
+    assert_eq!(
+        storage
+            .vacation_reply_sent(bob.id, "x@example.org")
+            .unwrap(),
+        None,
+        "the other account never answered them"
+    );
+
+    storage
+        .record_vacation_reply(ada.id, "x@example.org", 2_000)
+        .unwrap();
+    assert_eq!(
+        storage
+            .vacation_reply_sent(ada.id, "x@example.org")
+            .unwrap(),
+        Some(2_000),
+        "the later time replaces the earlier one"
+    );
+
+    storage
+        .record_vacation_reply(bob.id, "x@example.org", 3_000)
+        .unwrap();
+    storage.clear_vacation_replies(ada.id).unwrap();
+    assert_eq!(
+        storage
+            .vacation_reply_sent(ada.id, "x@example.org")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        storage
+            .vacation_reply_sent(bob.id, "x@example.org")
+            .unwrap(),
+        Some(3_000),
+        "clearing one account's replies leaves the others"
+    );
+}
+
+#[test]
+fn vacation_replies_older_than_a_year_are_forgotten_when_a_new_one_is_recorded() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("", "ada@example.com"))
+        .unwrap();
+    let year = 31_536_000;
+    storage
+        .record_vacation_reply(ada.id, "old@example.org", 1_000)
+        .unwrap();
+    storage
+        .record_vacation_reply(ada.id, "recent@example.org", 1_000 + year)
+        .unwrap();
+    // Exactly a year old is kept; older is not.
+    assert_eq!(
+        storage
+            .vacation_reply_sent(ada.id, "old@example.org")
+            .unwrap(),
+        Some(1_000)
+    );
+    storage
+        .record_vacation_reply(ada.id, "new@example.org", 1_001 + year)
+        .unwrap();
+    assert_eq!(
+        storage
+            .vacation_reply_sent(ada.id, "old@example.org")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        storage
+            .vacation_reply_sent(ada.id, "recent@example.org")
+            .unwrap(),
+        Some(1_000 + year)
+    );
+}
+
+#[test]
+fn receipt_policies_default_to_ask_and_round_trip_per_account() {
+    use fluxmail_proto::ReceiptPolicy;
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let ada = storage
+        .insert_account(&new_account("", "ada@example.com"))
+        .unwrap();
+    let bob = storage
+        .insert_account(&new_account("", "bob@example.com"))
+        .unwrap();
+    assert_eq!(storage.receipt_policy(ada.id).unwrap(), ReceiptPolicy::Ask);
+
+    for policy in [
+        ReceiptPolicy::Always,
+        ReceiptPolicy::Never,
+        ReceiptPolicy::Ask,
+    ] {
+        assert!(storage.set_receipt_policy(ada.id, policy).unwrap());
+        assert_eq!(storage.receipt_policy(ada.id).unwrap(), policy);
+        assert_eq!(storage.receipt_policy(bob.id).unwrap(), ReceiptPolicy::Ask);
+    }
+}
+
+#[test]
+fn an_unreadable_receipt_policy_surfaces_as_a_storage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let ada = storage
+        .insert_account(&new_account("", "ada@example.com"))
+        .unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO receipt_policies (account_id, policy) VALUES (?, 'sometimes')",
+            [ada.id.get()],
+        )
+        .unwrap();
+    assert!(storage.receipt_policy(ada.id).is_err());
+}
+
+#[test]
+fn deleting_an_account_deletes_its_local_rules_vacation_replies_and_receipt_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let ada = storage
+        .insert_account(&new_account("", "ada@example.com"))
+        .unwrap();
+    let bob = storage
+        .insert_account(&new_account("", "bob@example.com"))
+        .unwrap();
+    for account in [&ada, &bob] {
+        storage
+            .set_local_rules(account.id, &local_rules_of("Rule"))
+            .unwrap();
+        storage
+            .record_vacation_reply(account.id, "x@example.org", 1_000)
+            .unwrap();
+        storage
+            .set_receipt_policy(account.id, fluxmail_proto::ReceiptPolicy::Always)
+            .unwrap();
+    }
+    for table in ["local_rules", "vacation_replies", "receipt_policies"] {
+        assert_eq!(count(&path, table), 2, "{table}");
+    }
+
+    assert!(storage.delete_account(ada.id).unwrap());
+
+    for table in ["local_rules", "vacation_replies", "receipt_policies"] {
+        assert_eq!(count(&path, table), 1, "{table}");
+    }
+    assert_eq!(
+        storage.local_rules(ada.id).unwrap(),
+        engine::LocalRules::default()
+    );
+    assert_eq!(
+        storage
+            .vacation_reply_sent(ada.id, "x@example.org")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        storage.receipt_policy(ada.id).unwrap(),
+        fluxmail_proto::ReceiptPolicy::Ask
+    );
+    assert_eq!(storage.local_rules(bob.id).unwrap(), local_rules_of("Rule"));
+}

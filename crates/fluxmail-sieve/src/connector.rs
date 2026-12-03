@@ -8,10 +8,14 @@ use fluxmail_proto::{Endpoint, Security};
 
 use crate::capabilities::Capabilities;
 use crate::error::{from_connect, protocol};
-use crate::login::authenticate;
+use crate::login::{SignIn, authenticate};
+use crate::referral::Referral;
 use crate::session::{ManageSieveSession, read_response};
 use crate::transport::Link;
 use crate::wire::{Channel, Command, Verdict};
+
+/// The most referrals followed in a row.
+const MAX_REFERRALS: usize = 3;
 
 /// Opens ManageSieve sessions: over TLS from the first byte, upgraded with
 /// STARTTLS, or, when the person configured it by hand, unencrypted. The
@@ -108,12 +112,10 @@ impl ManageSieveConnector {
     }
 }
 
-impl SieveConnector for ManageSieveConnector {
-    fn connect(
-        &self,
-        server: &Endpoint,
-        login: &Login<'_>,
-    ) -> Result<Box<dyn SieveSession>, RemoteError> {
+impl ManageSieveConnector {
+    /// Connects to `server` and signs in, or learns where a server that
+    /// refers the client to another one wants it to go.
+    fn sign_in(&self, server: &Endpoint, login: &Login<'_>) -> Result<SignedIn, RemoteError> {
         login
             .credential
             .require_encryption(server.security != Security::Plain)?;
@@ -131,8 +133,59 @@ impl SieveConnector for ManageSieveConnector {
         let link = Arc::new(Link::new(&tcp)?);
         let (channel, capabilities) = self.open(server, identity.as_ref(), tcp, link)?;
         let mut session = ManageSieveSession::new(channel, capabilities);
-        authenticate(&mut session, server, login, self.nonce)?;
-        Ok(Box::new(session))
+        Ok(
+            match authenticate(&mut session, server, login, self.nonce)? {
+                SignIn::Done => SignedIn::Session(Box::new(session)),
+                SignIn::Referred(url) => SignedIn::Referred(url),
+            },
+        )
+    }
+}
+
+/// What signing in to one server came to.
+enum SignedIn {
+    Session(Box<dyn SieveSession>),
+    Referred(String),
+}
+
+impl SieveConnector for ManageSieveConnector {
+    /// A server may refer the client to the server that holds the account's
+    /// scripts (`BYE (REFERRAL "sieve://host")`, RFC 5804 section 1.3). The
+    /// referral is followed, at most [`MAX_REFERRALS`] times in a row, and
+    /// only over TLS: the referred server is reached by `STARTTLS` (or by
+    /// TLS from the first byte when the URL names the port of a server
+    /// that was reached so), and nothing is sent to it before the
+    /// handshake. A login name in the URL replaces the account's for that
+    /// server; a password in it is never used.
+    fn connect(
+        &self,
+        server: &Endpoint,
+        login: &Login<'_>,
+    ) -> Result<Box<dyn SieveSession>, RemoteError> {
+        let mut endpoint = server.clone();
+        let mut username: Option<String> = None;
+        for referrals in 0..=MAX_REFERRALS {
+            let current = Login {
+                username: username.as_deref().unwrap_or(login.username),
+                credential: login.credential,
+            };
+            match self.sign_in(&endpoint, &current)? {
+                SignedIn::Session(session) => return Ok(session),
+                SignedIn::Referred(url) if referrals == MAX_REFERRALS => {
+                    return Err(protocol(format!(
+                        "the server referred the client to {url}, after {MAX_REFERRALS} referrals already; not following more"
+                    )));
+                }
+                SignedIn::Referred(url) => {
+                    let referral = Referral::parse(&url)?;
+                    endpoint = referral.endpoint(&endpoint);
+                    if referral.username.is_some() {
+                        username = referral.username;
+                    }
+                }
+            }
+        }
+        Err(protocol("the server referred the client too often"))
     }
 }
 

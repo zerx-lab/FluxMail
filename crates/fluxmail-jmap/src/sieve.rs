@@ -13,7 +13,7 @@
 //! write is never replaced. The automatic reply is not part of the script:
 //! JMAP has its own object for it (see `vacation.rs`).
 
-use fluxmail_engine::rule_script::{self, Naming, Refusal, SCRIPT_NAME, Script};
+use fluxmail_engine::rule_script::{self, Account, Naming, Refusal, SCRIPT_NAME, Script};
 use fluxmail_engine::{RemoteError, RemoteErrorKind, ServerRule, SieveCapabilities};
 use fluxmail_proto::MailboxRole;
 use serde::Deserialize;
@@ -116,9 +116,13 @@ impl JmapSession {
                     script.name
                 ))
             })?;
+        let account = Account {
+            trash,
+            identities: &[],
+        };
         let state = match String::from_utf8(bytes) {
             Ok(content) if content.trim().is_empty() => State::Empty,
-            Ok(content) => match rule_script::parse_with(&content, trash, Naming::MailboxId) {
+            Ok(content) => match rule_script::parse_with(&content, &account, Naming::MailboxId) {
                 Some(script) => State::Ours(script),
                 None => State::Foreign,
             },
@@ -168,8 +172,13 @@ impl JmapSession {
             max_redirects: capability.max_redirects,
             ..SieveCapabilities::default()
         };
+        // JMAP keeps its identities (and the reply) apart from the script.
+        let account = Account {
+            trash: trash.as_deref(),
+            identities: &[],
+        };
         let content =
-            rule_script::generate_with(&script, &capabilities, trash.as_deref(), Naming::MailboxId)
+            rule_script::generate_with(&script, &capabilities, &account, Naming::MailboxId)
                 .map_err(refused)?;
         if let Some(most) = capability.max_script_size
             && u64::try_from(content.len()).is_ok_and(|length| length > most)
@@ -182,7 +191,7 @@ impl JmapSession {
                 ),
             ));
         }
-        let stored = rule_script::parse_with(&content, trash.as_deref(), Naming::MailboxId)
+        let stored = rule_script::parse_with(&content, &account, Naming::MailboxId)
             .ok_or_else(|| protocol("the Sieve script written for the rules does not read back"))?
             .rules;
         let blob = self.upload_script(content.as_bytes())?;

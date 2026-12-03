@@ -7,8 +7,8 @@ use fluxmail_engine::{BearerMechanism, Credential, Login, RemoteError, sasl};
 use fluxmail_proto::Endpoint;
 
 use crate::capabilities::Capabilities;
-use crate::error::{no_connection, protocol, rejected};
-use crate::session::ManageSieveSession;
+use crate::error::{deferred, protocol, rejected};
+use crate::session::{ManageSieveSession, ended};
 use crate::wire::{Command, Item, Status, Token, Verdict, malformed};
 
 /// A mechanism picked for a login, and the exchange that runs it.
@@ -122,13 +122,14 @@ fn response(message: &[u8]) -> Vec<u8> {
 /// with `*`. A SCRAM server may send its last message with its `OK`, as a
 /// `SASL` response code; either way the server must have proved that it knows
 /// the password. Capabilities are read again afterwards: they may differ once
-/// signed in.
+/// signed in. A server that answers with `BYE` and a `REFERRAL` sends the
+/// client to the server that holds the account's scripts instead.
 pub(crate) fn authenticate(
     session: &mut ManageSieveSession,
     server: &Endpoint,
     login: &Login<'_>,
     nonce: sasl::Nonce<'_>,
-) -> Result<(), RemoteError> {
+) -> Result<SignIn, RemoteError> {
     // The handshake has run by now: the greeting was read.
     let binding = session.channel.channel_binding();
     let protection = sasl::Protection {
@@ -173,7 +174,7 @@ pub(crate) fn authenticate(
     })?;
     match status.verdict {
         Verdict::Ok => {
-            if let Some(last) = &status.sasl {
+            if let Some(last) = status.sasl() {
                 method.exchange.respond(&decode(last)?)?;
             }
             // A server that says yes without having proved that it knows
@@ -182,15 +183,15 @@ pub(crate) fn authenticate(
         }
         Verdict::No => return Err(refused_login(&status)),
         Verdict::Bye => {
-            return Err(no_connection(format!(
-                "the server ended the session: {}",
-                status.describe()
-            )));
+            return match status.referral() {
+                Some(url) => Ok(SignIn::Referred(url)),
+                None => Err(ended(&status)),
+            };
         }
     }
     let response = session.call_ok("CAPABILITY", Command::new("CAPABILITY"))?;
     session.capabilities = Capabilities::parse(&response.lines);
-    Ok(())
+    Ok(SignIn::Done)
 }
 
 /// What a `NO` to `AUTHENTICATE` means: `TRYLATER` says the server cannot
@@ -200,7 +201,7 @@ pub(crate) fn authenticate(
 fn refused_login(status: &Status) -> RemoteError {
     let reason = status.describe();
     if status.has_code("TRYLATER") {
-        no_connection(format!(
+        deferred(format!(
             "the server cannot log anyone in right now: {reason}"
         ))
     } else if status.has_code("ENCRYPT-NEEDED") || status.has_code("AUTH-TOO-WEAK") {
@@ -208,4 +209,13 @@ fn refused_login(status: &Status) -> RemoteError {
     } else {
         rejected(format!("the server refused the login: {reason}"))
     }
+}
+
+/// How an `AUTHENTICATE` ended.
+pub(crate) enum SignIn {
+    /// The session is signed in.
+    Done,
+    /// The server said `BYE` with a `REFERRAL`: the URL of the server that
+    /// holds the account's scripts.
+    Referred(String),
 }

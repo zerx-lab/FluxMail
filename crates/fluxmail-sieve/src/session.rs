@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use fluxmail_engine::{Interrupt, RemoteError, SieveCapabilities, SieveSession};
+use fluxmail_engine::{Interrupt, RemoteError, RemoteErrorKind, SieveCapabilities, SieveSession};
 
 use crate::capabilities::Capabilities;
-use crate::error::{invalid, no_connection, protocol, unsupported};
+use crate::error::{deferred, invalid, no_connection, over_quota, protocol, unsupported};
 use crate::wire::{Channel, Command, Response, Status, Token, Verdict, malformed};
 
 /// One logged-in connection. A call that fails on the network, or on a
@@ -15,6 +15,9 @@ pub(crate) struct ManageSieveSession {
     pub(crate) channel: Channel,
     pub(crate) capabilities: Capabilities,
     closed: bool,
+    /// `UNAUTHENTICATE` took the sign-in back: the connection is open, but
+    /// no script command works on it.
+    signed_out: bool,
 }
 
 impl ManageSieveSession {
@@ -23,6 +26,7 @@ impl ManageSieveSession {
             channel,
             capabilities,
             closed: false,
+            signed_out: false,
         }
     }
 
@@ -31,6 +35,9 @@ impl ManageSieveSession {
         &mut self,
         body: impl FnOnce(&mut Channel) -> Result<T, RemoteError>,
     ) -> Result<T, RemoteError> {
+        if self.signed_out {
+            return Err(protocol("the session is signed out"));
+        }
         if self.closed || self.channel.link().interrupted() {
             return Err(no_connection("the session is closed"));
         }
@@ -85,30 +92,35 @@ impl ManageSieveSession {
         script_text(response)
     }
 
-    /// Stores a script after asking whether the server has room for it.
-    /// `HAVESPACE` costs a round trip but spares uploading a script that a
-    /// full quota would refuse; a server that answers it with anything but a
-    /// quota error (it may not know the command) is asked to store the
-    /// script anyway, and has the final word.
-    fn put_bytes(&mut self, name: &str, content: &[u8]) -> Result<(), RemoteError> {
+    /// Asks whether the server has room for a script. A server that does not
+    /// know `HAVESPACE` (it answers `NO` without a code about room or about
+    /// trying later) is [`RemoteErrorKind::Unsupported`]: the caller stores
+    /// the script anyway, and the server has the final word.
+    fn space(&mut self, name: &str, size: usize) -> Result<(), RemoteError> {
         let name = script_name(name)?;
-        let size = u32::try_from(content.len())
+        let size = u32::try_from(size)
             .map_err(|_| protocol("the script is larger than the protocol allows"))?;
         let space = self.call(Command::new("HAVESPACE").string(name).number(size))?;
-        if space.status.verdict == Verdict::No && space.status.has_code("QUOTA") {
-            return Err(refused("HAVESPACE", &space.status));
+        if space.status.verdict == Verdict::Ok {
+            Ok(())
+        } else if space.status.has_code("QUOTA") || space.status.has_code("TRYLATER") {
+            Err(refused("HAVESPACE", &space.status))
+        } else {
+            Err(unsupported(format!(
+                "the server does not answer HAVESPACE: {}",
+                space.status.describe()
+            )))
         }
+    }
+
+    /// Stores a script; the warnings the server gives come back.
+    fn put_bytes(&mut self, name: &str, content: &[u8]) -> Result<Vec<String>, RemoteError> {
+        let name = script_name(name)?;
         let stored = self.call_ok(
             "PUTSCRIPT",
             Command::new("PUTSCRIPT").string(name).literal(content),
         )?;
-        if stored.status.has_code("WARNINGS") {
-            log::warn!(
-                "ManageSieve server warns about script {name:?}: {}",
-                stored.status.text
-            );
-        }
-        Ok(())
+        Ok(warnings(&stored.status))
     }
 
     /// `RENAMESCRIPT` for servers that predate it (RFC 5804 section 2.11):
@@ -130,6 +142,10 @@ impl ManageSieveSession {
             return Err(protocol(format!("a script named {to:?} already exists")));
         }
         let content = script_text(require_ok("GETSCRIPT", download)?)?;
+        match self.space(to, content.len()) {
+            Err(error) if error.kind == RemoteErrorKind::Unsupported => {}
+            space => space?,
+        }
         self.put_bytes(to, &content)?;
         if was_active
             && let Err(error) = self.call_ok("SETACTIVE", Command::new("SETACTIVE").string(to))
@@ -154,19 +170,15 @@ impl SieveSession for ManageSieveSession {
             .map_err(|_| protocol(format!("script {name:?} is not valid UTF-8")))
     }
 
-    fn check(&mut self, content: &str) -> Result<(), RemoteError> {
+    fn check(&mut self, content: &str) -> Result<Vec<String>, RemoteError> {
         if !self.capabilities.rfc5804() {
             return Err(unsupported("the server does not support CHECKSCRIPT"));
         }
         let response = self.call(Command::new("CHECKSCRIPT").literal(content.as_bytes()))?;
         if response.status.verdict == Verdict::Ok {
-            if response.status.has_code("WARNINGS") {
-                log::warn!(
-                    "ManageSieve server warns about a script: {}",
-                    response.status.text
-                );
-            }
-            Ok(())
+            Ok(warnings(&response.status))
+        } else if response.status.has_code("TRYLATER") {
+            Err(refused("CHECKSCRIPT", &response.status))
         } else {
             Err(invalid(format!(
                 "the server refused the script: {}",
@@ -175,7 +187,11 @@ impl SieveSession for ManageSieveSession {
         }
     }
 
-    fn put(&mut self, name: &str, content: &str) -> Result<(), RemoteError> {
+    fn have_space(&mut self, name: &str, size: usize) -> Result<(), RemoteError> {
+        self.space(name, size)
+    }
+
+    fn put(&mut self, name: &str, content: &str) -> Result<Vec<String>, RemoteError> {
         self.put_bytes(name, content.as_bytes())
     }
 
@@ -218,6 +234,15 @@ impl SieveSession for ManageSieveSession {
         Some(link)
     }
 
+    fn unauthenticate(&mut self) -> Result<(), RemoteError> {
+        if !self.capabilities.unauthenticate {
+            return Err(unsupported("the server does not support UNAUTHENTICATE"));
+        }
+        self.call_ok("UNAUTHENTICATE", Command::new("UNAUTHENTICATE"))?;
+        self.signed_out = true;
+        Ok(())
+    }
+
     fn logout(&mut self) {
         if !self.closed {
             // The goodbye is a courtesy: whether it arrives changes nothing.
@@ -237,10 +262,7 @@ impl SieveSession for ManageSieveSession {
 pub(crate) fn read_response(channel: &mut Channel) -> Result<Response, RemoteError> {
     let response = channel.response()?;
     if response.status.verdict == Verdict::Bye {
-        return Err(no_connection(format!(
-            "the server ended the session: {}",
-            response.status.describe()
-        )));
+        return Err(ended(&response.status));
     }
     Ok(response)
 }
@@ -255,8 +277,49 @@ fn require_ok(what: &str, response: Response) -> Result<Response, RemoteError> {
     }
 }
 
+/// What the server's `NO` to `what` means: `TRYLATER` says it cannot take
+/// the request now, `QUOTA` that its room for scripts is used up; anything
+/// else is a refusal of this request.
 fn refused(what: &str, status: &Status) -> RemoteError {
-    protocol(format!("the server refused {what}: {}", status.describe()))
+    let message = format!("the server refused {what}: {}", status.describe());
+    if status.has_code("TRYLATER") {
+        deferred(message)
+    } else if status.has_code("QUOTA") {
+        over_quota(message)
+    } else {
+        protocol(message)
+    }
+}
+
+/// The error for a server that said `BYE`: hanging up, with `TRYLATER` for
+/// a server that cannot take the session now.
+pub(crate) fn ended(status: &Status) -> RemoteError {
+    let message = format!("the server ended the session: {}", status.describe());
+    if status.has_code("TRYLATER") {
+        deferred(message)
+    } else {
+        no_connection(message)
+    }
+}
+
+/// What the server warned about when it took a script (`WARNINGS`), one
+/// entry per line of its message; empty when it did not.
+fn warnings(status: &Status) -> Vec<String> {
+    if !status.has_code("WARNINGS") {
+        return Vec::new();
+    }
+    let lines: Vec<String> = status
+        .text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if lines.is_empty() {
+        vec!["the server warns about the script".to_owned()]
+    } else {
+        lines
+    }
 }
 
 /// Script names are never empty: the empty name means "no script" to

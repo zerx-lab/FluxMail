@@ -18,6 +18,11 @@ struct State {
     capabilities: SieveCapabilities,
     /// What `CHECKSCRIPT` says to every script, when it refuses.
     refusal: Option<String>,
+    /// What `CHECKSCRIPT` and `PUTSCRIPT` warn about.
+    warnings: Vec<String>,
+    /// Whether `HAVESPACE` says the quota is used up.
+    full: bool,
+    spaces: Vec<(String, usize)>,
     calls: Vec<String>,
 }
 
@@ -49,6 +54,21 @@ impl Server {
     /// Makes `CHECKSCRIPT` refuse every script with `message`.
     pub(crate) fn refuse_scripts(&self, message: &str) {
         self.0.lock().unwrap().refusal = Some(message.to_owned());
+    }
+
+    /// Makes the server warn about every script it checks or stores.
+    pub(crate) fn warn_about_scripts(&self, warnings: &[&str]) {
+        self.0.lock().unwrap().warnings = warnings.iter().map(|line| (*line).to_owned()).collect();
+    }
+
+    /// Makes `HAVESPACE` say the quota is used up.
+    pub(crate) fn fill_quota(&self) {
+        self.0.lock().unwrap().full = true;
+    }
+
+    /// What `HAVESPACE` was asked about, in order: script name and size.
+    pub(crate) fn spaces(&self) -> Vec<(String, usize)> {
+        self.0.lock().unwrap().spaces.clone()
     }
 
     pub(crate) fn add(&self, name: &str, active: bool, content: &str) {
@@ -133,7 +153,7 @@ impl SieveSession for Session {
             .ok_or_else(|| RemoteError::new(RemoteErrorKind::Protocol, "no such script"))
     }
 
-    fn check(&mut self, _: &str) -> Result<(), RemoteError> {
+    fn check(&mut self, _: &str) -> Result<Vec<String>, RemoteError> {
         self.note("check".to_owned());
         if self.capabilities.version.is_none() {
             return Err(RemoteError::new(
@@ -141,16 +161,29 @@ impl SieveSession for Session {
                 "the server does not support CHECKSCRIPT",
             ));
         }
-        match self.server.0.lock().unwrap().refusal.clone() {
+        let state = self.server.0.lock().unwrap();
+        match &state.refusal {
             Some(message) => Err(RemoteError::new(
                 RemoteErrorKind::InvalidInput,
                 format!("the server refused the script: {message}"),
             )),
-            None => Ok(()),
+            None => Ok(state.warnings.clone()),
         }
     }
 
-    fn put(&mut self, name: &str, content: &str) -> Result<(), RemoteError> {
+    fn have_space(&mut self, name: &str, size: usize) -> Result<(), RemoteError> {
+        let mut state = self.server.0.lock().unwrap();
+        state.spaces.push((name.to_owned(), size));
+        if state.full {
+            return Err(RemoteError::new(
+                RemoteErrorKind::OverQuota,
+                "the server has no room for the script",
+            ));
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, name: &str, content: &str) -> Result<Vec<String>, RemoteError> {
         self.note(format!("put {name}"));
         let mut state = self.server.0.lock().unwrap();
         let active = state.scripts.get(name).is_some_and(|script| script.active);
@@ -162,7 +195,7 @@ impl SieveSession for Session {
                 content: content.into(),
             },
         );
-        Ok(())
+        Ok(state.warnings.clone())
     }
 
     fn delete(&mut self, name: &str) -> Result<(), RemoteError> {
@@ -195,6 +228,11 @@ impl SieveSession for Session {
         };
         script.name = to.to_owned();
         state.scripts.insert(to.to_owned(), script);
+        Ok(())
+    }
+
+    fn unauthenticate(&mut self) -> Result<(), RemoteError> {
+        self.note("unauthenticate".to_owned());
         Ok(())
     }
 

@@ -761,6 +761,7 @@ impl Round<'_> {
                 storage.publish(Event::MessagesUpserted(stored));
             }
             let news = junk::screen(self.ctx.shared, &mut storage, self.ctx.account, news);
+            self.ctx.signals.note_arrivals(&news);
             storage.publish_new_mail(self.ctx.account, news);
         }
         // The server may have moved a message from another mailbox into this

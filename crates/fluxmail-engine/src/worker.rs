@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use fluxmail_proto::{AccountId, Event, Failure, FailureKind, MailboxId, SyncState};
 
 use crate::driver::{self, Driver, Job, Reply, Request, Scope, Serve};
-use crate::engine::{authorize, outgoing};
+use crate::engine::{authorize, outgoing, rules};
 use crate::idle;
 use crate::shared::{Control, Ctx, Shared, Signals};
 use crate::{AuthError, AuthErrorKind, Error, OutboxPhase, RemoteErrorKind, retry};
@@ -247,6 +247,7 @@ impl Worker<'_> {
         if self.pending.end.is_some() || self.signals.is_stopped() {
             return;
         }
+        self.run_local_rules();
         if full {
             let drain_started = self.shared.clock.now();
             let pending = &mut self.pending;
@@ -325,6 +326,25 @@ impl Worker<'_> {
                 self.shared
                     .set_sync(account, SyncState::Failed(failure), retry_at, self.signals);
             }
+        }
+    }
+
+    /// Applies the account's own rules and automatic reply (see
+    /// [`rules::local`]) to the mail the round found, over the round's
+    /// connection when a message has to be read from the server.
+    fn run_local_rules(&mut self) {
+        let arrivals = self.signals.take_arrivals();
+        if arrivals.is_empty() {
+            return;
+        }
+        let (shared, signals, account) = (self.shared, self.signals, self.ctx.account);
+        let mut source = |id, location| {
+            self.answer(&Request::Source { id, location })
+                .and_then(Reply::source)
+        };
+        match rules::local::arrival::run(shared, signals, account, arrivals, &mut source) {
+            Ok(()) | Err(Error::SyncStopped) => {}
+            Err(error) => log::warn!("account {account}: cannot run its rules: {error}"),
         }
     }
 

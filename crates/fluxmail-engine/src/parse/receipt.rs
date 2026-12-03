@@ -101,7 +101,7 @@ fn return_path_matches(headers: &Headers<'_>, address: &str) -> bool {
 
 /// The address of a `Return-Path` value (`<a@example.com>`, perhaps with a
 /// source route); `None` for the empty path (`<>`).
-fn path_address(value: &str) -> Option<String> {
+pub(super) fn path_address(value: &str) -> Option<String> {
     let inner = value
         .trim()
         .strip_prefix('<')
@@ -147,7 +147,7 @@ fn required_options(headers: &Headers<'_>) -> Vec<String> {
 
 /// Mailing-list headers, bulk or junk precedence, or an `Auto-Submitted`
 /// other than `no`.
-fn unattended(headers: &Headers<'_>) -> bool {
+pub(super) fn unattended(headers: &Headers<'_>) -> bool {
     const LIST: [HeaderName<'static>; 3] = [
         HeaderName::ListId,
         HeaderName::ListUnsubscribe,

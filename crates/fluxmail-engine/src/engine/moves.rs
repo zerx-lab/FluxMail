@@ -8,7 +8,10 @@
 //! leaves a change the server will make anyway rather than one it never
 //! hears of.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+mod copy;
+
+pub(super) use copy::copy_with;
+use std::collections::{BTreeSet, HashSet};
 
 use fluxmail_proto::{AccountId, Event, FlagChange, MailboxId, MailboxRole, MessageId};
 
@@ -21,7 +24,7 @@ use super::place::{
 };
 use super::transfer::import_target;
 use crate::driver::Placement;
-use crate::ops::{self, Copied, Op, Origin};
+use crate::ops::{self, Op, Origin};
 use crate::shared::{Ctx, Locked, Shared};
 use crate::{Error, Storage};
 
@@ -55,49 +58,8 @@ impl Engine {
         self.carry_over(foreign, to, false)?;
         let mut storage = self.shared.lock()?;
         let placed = place(&*storage, own)?;
-        let account = target_account(&*storage, to)?;
-        let copying: Vec<Placed> = placed
-            .into_iter()
-            .filter(|message| message.location.mailbox != to)
-            .collect();
-        if copying.is_empty() {
-            return Ok(());
-        }
-        vet(&*storage, copying.iter(), to, false)?;
-        let placement = placement_of(&*storage, account)?;
-        let origins: HashMap<MessageId, Origin> = copying
-            .iter()
-            .map(|message| (message.id, Origin::of(message.id, &message.location)))
-            .collect();
-        let ids: Vec<MessageId> = copying.iter().map(|message| message.id).collect();
-        let copies = storage.copy_messages(&ids, to, placement == Placement::Pending)?;
-        if placement != Placement::Local {
-            let queued = self.queue_copies(&mut storage, account, to, &copies, &origins);
-            if let Err(error) = queued {
-                // The server never hears of these: forget the copies.
-                let made: Vec<MessageId> = copies.iter().map(|(_, copy)| copy.id).collect();
-                if let Err(undo) = storage.delete_messages(&made) {
-                    log::warn!("cannot take back the copies of a refused copy: {undo}");
-                }
-                return Err(error);
-            }
-        }
-        let unread = copies.iter().filter(|(_, copy)| !copy.flags.seen).count();
-        ops::shift_counts(
-            &mut *storage,
-            to,
-            ops::count(copies.len()),
-            ops::count(unread),
-        )?;
-        let made = copies.into_iter().map(|(_, copy)| copy).collect::<Vec<_>>();
-        if !made.is_empty() {
-            storage.publish(Event::MessagesUpserted(made));
-        }
-        announce_mailboxes(&mut storage, account)?;
-        if placement != Placement::Local {
-            self.shared.push_flags(account);
-        }
-        Ok(())
+        let push = |account| self.shared.push_flags(account);
+        copy_with(&self.shared, &push, &mut storage, placed, to)
     }
 
     /// Sorts `messages` into those of the account of mailbox `to` and those
@@ -129,32 +91,6 @@ impl Engine {
             placed.into_iter().map(|message| message.id).collect()
         };
         Ok((ids(own), ids(foreign)))
-    }
-
-    /// Queues one copy operation per mailbox the originals are in.
-    fn queue_copies(
-        &self,
-        storage: &mut Locked<'_>,
-        account: AccountId,
-        to: MailboxId,
-        copies: &[(MessageId, fluxmail_proto::MessageSummary)],
-        origins: &HashMap<MessageId, Origin>,
-    ) -> Result<(), Error> {
-        let mut groups: BTreeMap<MailboxId, Vec<Copied>> = BTreeMap::new();
-        for (source, copy) in copies {
-            let Some(origin) = origins.get(source) else {
-                continue;
-            };
-            groups
-                .entry(origin.mailbox)
-                .or_default()
-                .push(Copied::new(origin.clone(), copy.id));
-        }
-        let now = self.shared.clock.now();
-        for (_, items) in groups {
-            Op::Copy { items, to }.enqueue(storage, account, now)?;
-        }
-        Ok(())
     }
 
     /// Deletes the messages: those outside Trash move there if it exists,
@@ -284,6 +220,34 @@ pub(super) fn move_with(
     to: MailboxId,
     retag: &FlagChange,
 ) -> Result<(), Error> {
+    relocate(shared, push, storage, placed, to, retag, true)
+}
+
+/// [`move_with`] for messages that were copied just now (and checked with
+/// [`ensure_settled`] before): their queued copies do not hold the move
+/// back, as the server carries out its operations in the order they were
+/// queued, so the copy reads the message before the move takes it away.
+pub(super) fn move_after_copies(
+    shared: &Shared,
+    push: &dyn Fn(AccountId),
+    storage: &mut Locked<'_>,
+    placed: Vec<Placed>,
+    to: MailboxId,
+    retag: &FlagChange,
+) -> Result<(), Error> {
+    relocate(shared, push, storage, placed, to, retag, false)
+}
+
+/// `settled`: refuse messages a queued operation has yet to place.
+fn relocate(
+    shared: &Shared,
+    push: &dyn Fn(AccountId),
+    storage: &mut Locked<'_>,
+    placed: Vec<Placed>,
+    to: MailboxId,
+    retag: &FlagChange,
+    settled: bool,
+) -> Result<(), Error> {
     let account = target_account(&**storage, to)?;
     let moving: Vec<Placed> = placed
         .into_iter()
@@ -294,7 +258,10 @@ pub(super) fn move_with(
     }
     // A move reads the messages, deletes them from where they were and
     // adds them to `to`.
-    vet(&**storage, moving.iter(), to, true)?;
+    vet_rights(&**storage, moving.iter(), to, true)?;
+    if settled {
+        ensure_settled(&**storage, moving.iter())?;
+    }
     let placement = placement_of(&**storage, account)?;
     let rules = (!retag.add_keywords.is_empty() || !retag.remove_keywords.is_empty())
         .then(|| KeywordRules::of(&**storage, account))
@@ -451,19 +418,32 @@ fn vet<'a>(
     if placed.clone().next().is_none() {
         return Ok(());
     }
+    vet_rights(storage, placed.clone(), to, removing)?;
+    ensure_settled(storage, placed)
+}
+
+/// [`vet`] without the check for queued operations.
+fn vet_rights<'a>(
+    storage: &dyn Storage,
+    placed: impl Iterator<Item = &'a Placed> + Clone,
+    to: MailboxId,
+    removing: bool,
+) -> Result<(), Error> {
+    if placed.clone().next().is_none() {
+        return Ok(());
+    }
     let sources = || placed.clone().map(|message| message.location.mailbox);
     ensure_rights(storage, sources(), Needs::Read)?;
     if removing {
         ensure_rights(storage, sources(), Needs::Delete)?;
     }
-    ensure_rights(storage, [to], Needs::Insert)?;
-    ensure_settled(storage, placed)
+    ensure_rights(storage, [to], Needs::Insert)
 }
 
 /// Refuses a structural change to a message that a queued operation has yet
 /// to place on the server: its place is a placeholder until then. One that
 /// is moving to another account waits for its copy likewise.
-fn ensure_settled<'a>(
+pub(super) fn ensure_settled<'a>(
     storage: &dyn Storage,
     placed: impl Iterator<Item = &'a Placed> + Clone,
 ) -> Result<(), Error> {

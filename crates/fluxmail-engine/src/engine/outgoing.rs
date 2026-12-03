@@ -13,11 +13,14 @@ use fluxmail_proto::{
 };
 use mail_parser::html_to_text;
 
+use std::sync::Arc;
+
+use super::dkim::dkim_sign;
 use super::{Engine, keys};
 use crate::compose::{self, Calendar, File, Outgoing, Reply};
 use crate::driver::Request;
 use crate::invites;
-use crate::shared::Locked;
+use crate::shared::{Locked, Shared};
 use crate::{
     Error, NewOutbox, OutboxPhase, RemoteError, RemoteErrorKind, Schedule, SecretSlot, Storage,
     SubmissionFeatures, parse,
@@ -350,70 +353,40 @@ impl Engine {
             draft.protection,
             !sending,
         )?;
-        let queued = self.enqueue(NewOutbox {
-            compose: draft.compose,
-            account: draft.account,
-            kind,
-            phase: match hold {
-                None => OutboxPhase::Ready,
-                Some(Hold::Undo(seconds)) => OutboxPhase::UndoWindow {
-                    until: date.saturating_add(i64::from(seconds)),
+        enqueue(
+            &self.shared,
+            NewOutbox {
+                compose: draft.compose,
+                account: draft.account,
+                kind,
+                phase: match hold {
+                    None => OutboxPhase::Ready,
+                    Some(Hold::Undo(seconds)) => OutboxPhase::UndoWindow {
+                        until: date.saturating_add(i64::from(seconds)),
+                    },
+                    Some(Hold::Until(schedule)) => OutboxPhase::UndoWindow { until: schedule.at },
                 },
-                Some(Hold::Until(schedule)) => OutboxPhase::UndoWindow { until: schedule.at },
+                schedule: match hold {
+                    Some(Hold::Until(schedule)) => Some(schedule),
+                    _ => None,
+                },
+                raw,
+                envelope,
+                subject: outgoing.subject,
+                to: outgoing.to,
+                replaces,
+                reply_of: draft.reply_of,
+                forward_of: draft.forward_of,
+                receipt_for: None,
+                queued_at: date,
             },
-            schedule: match hold {
-                Some(Hold::Until(schedule)) => Some(schedule),
-                _ => None,
-            },
-            raw,
-            envelope,
-            subject: outgoing.subject,
-            to: outgoing.to,
-            replaces,
-            reply_of: draft.reply_of,
-            forward_of: draft.forward_of,
-            receipt_for: None,
-            queued_at: date,
-        });
-        queued?;
+        )?;
         match &prepared {
             Some(prepared) if sending => {
                 self.remember_sent_invitation(draft.account, &prepared.invitation)
             }
             _ => Ok(()),
         }
-    }
-
-    fn enqueue(&self, mut new: NewOutbox) -> Result<(), Error> {
-        let account = new.account;
-        // The message is final here, protection included: sign last.
-        if new.kind == OutboxKind::Send {
-            new.raw = self.dkim_sign(account, &new.envelope.from, new.raw)?;
-            // A message the server has said it will not take is refused now,
-            // not after a round in the outbox.
-            let known = self
-                .shared
-                .submissions
-                .smtp_features(account, self.shared.clock.now());
-            if let Some(limit) = known.and_then(|features| features.max_size) {
-                let size = u64::try_from(new.raw.len()).unwrap_or(u64::MAX);
-                if size > limit {
-                    return Err(Error::TooLarge { size, limit });
-                }
-            }
-        }
-        let mut storage = self.shared.lock()?;
-        configured(&*storage, account)?;
-        check_replacement(&*storage, account, new.replaces)?;
-        if let Some(id) = new.receipt_for
-            && !receipt_pending(&*storage, id)?
-        {
-            return Err(invalid("a read receipt has already been queued or sent"));
-        }
-        storage.enqueue_outbox(new)?;
-        announce_outbox(&storage)?;
-        self.shared.wake(account);
-        Ok(())
     }
 
     pub(super) fn cancel_outgoing(&self, id: OutboxId) -> Result<(), Error> {
@@ -587,22 +560,25 @@ impl Engine {
         };
         let envelope = compose::envelope(&outgoing);
         let raw = compose::build(&outgoing);
-        self.enqueue(NewOutbox {
-            compose: ComposeId(0),
-            account,
-            kind: OutboxKind::Send,
-            phase: OutboxPhase::Ready,
-            raw,
-            envelope,
-            subject: outgoing.subject,
-            to: outgoing.to,
-            replaces: None,
-            reply_of: None,
-            forward_of: None,
-            receipt_for: None,
-            queued_at: date,
-            schedule: None,
-        })
+        enqueue(
+            &self.shared,
+            NewOutbox {
+                compose: ComposeId(0),
+                account,
+                kind: OutboxKind::Send,
+                phase: OutboxPhase::Ready,
+                raw,
+                envelope,
+                subject: outgoing.subject,
+                to: outgoing.to,
+                replaces: None,
+                reply_of: None,
+                forward_of: None,
+                receipt_for: None,
+                queued_at: date,
+                schedule: None,
+            },
+        )
     }
 
     fn received_sender(&self, message: MessageId) -> Result<(AccountId, Correspondent), Error> {
@@ -619,7 +595,7 @@ impl Engine {
 }
 
 /// Gives accounts from databases written before identities a stable default.
-fn ensure_identity(storage: &mut Locked<'_>, account: &Account) -> Result<(), Error> {
+pub(super) fn ensure_identity(storage: &mut Locked<'_>, account: &Account) -> Result<(), Error> {
     if storage.identities(Some(account.id))?.is_empty() {
         storage.insert_identity(
             account.id,
@@ -649,6 +625,41 @@ pub(super) fn receipt_pending(storage: &dyn Storage, id: MessageId) -> Result<bo
             .outbox(Some(location.account))?
             .iter()
             .any(|entry| entry.receipt_for == Some(id)))
+}
+
+/// Puts `new` in the outbox and has the account's worker send it. A message
+/// that goes out ([`OutboxKind::Send`]) is signed with its sender's DKIM key
+/// first, when it has one, and refused when it exceeds the size the account's
+/// SMTP server has announced. Takes the storage lock itself.
+pub(super) fn enqueue(shared: &Arc<Shared>, mut new: NewOutbox) -> Result<(), Error> {
+    let account = new.account;
+    // The message is final here, protection included: sign last.
+    if new.kind == OutboxKind::Send {
+        new.raw = dkim_sign(shared, account, &new.envelope.from, new.raw)?;
+        // A message the server has said it will not take is refused now,
+        // not after a round in the outbox.
+        let known = shared
+            .submissions
+            .smtp_features(account, shared.clock.now());
+        if let Some(limit) = known.and_then(|features| features.max_size) {
+            let size = u64::try_from(new.raw.len()).unwrap_or(u64::MAX);
+            if size > limit {
+                return Err(Error::TooLarge { size, limit });
+            }
+        }
+    }
+    let mut storage = shared.lock()?;
+    configured(&*storage, account)?;
+    check_replacement(&*storage, account, new.replaces)?;
+    if let Some(id) = new.receipt_for
+        && !receipt_pending(&*storage, id)?
+    {
+        return Err(invalid("a read receipt has already been queued or sent"));
+    }
+    storage.enqueue_outbox(new)?;
+    announce_outbox(&storage)?;
+    shared.wake(account);
+    Ok(())
 }
 
 pub(super) fn announce_outbox(storage: &Locked<'_>) -> Result<(), Error> {

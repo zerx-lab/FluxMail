@@ -369,10 +369,7 @@ mod connecting {
     #[test]
     fn auth_refusals_with_codes_are_told_apart() {
         for (reply, kind) in [
-            (
-                "NO (TRYLATER) \"Try again\"\r\n",
-                RemoteErrorKind::Unreachable,
-            ),
+            ("NO (TRYLATER) \"Try again\"\r\n", RemoteErrorKind::Deferred),
             (
                 "NO (ENCRYPT-NEEDED) \"Use TLS\"\r\n",
                 RemoteErrorKind::Protocol,
@@ -444,16 +441,23 @@ mod connecting {
     }
 
     #[test]
-    fn a_bye_greeting_is_unreachable() {
-        let (network, config) = self_signed("localhost");
-        let server = FakeServer::start(
-            Transport::ImplicitTls(config),
-            "BYE (TRYLATER) \"Too many connections\"\r\n",
-            vec![],
-        );
-        let error = connect_error(network, server.port(), Security::Tls, &password());
-        assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{error}");
-        assert!(error.message.contains("Too many connections"), "{error}");
+    fn a_bye_greeting_is_unreachable_and_with_trylater_deferred() {
+        for (greeting, kind) in [
+            ("BYE \"Go away\"\r\n", RemoteErrorKind::Unreachable),
+            (
+                "BYE (TRYLATER) \"Too many connections\"\r\n",
+                RemoteErrorKind::Deferred,
+            ),
+        ] {
+            let (network, config) = self_signed("localhost");
+            let server = FakeServer::start(Transport::ImplicitTls(config), greeting, vec![]);
+            let error = connect_error(network, server.port(), Security::Tls, &password());
+            assert_eq!(error.kind, kind, "{error}");
+            assert!(
+                error.message.contains(greeting.split('"').nth(1).unwrap()),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -952,31 +956,33 @@ mod scripts {
     }
 
     #[test]
-    fn put_asks_for_room_then_sends_the_script_as_a_literal() {
-        let size = SCRIPT.len();
+    fn put_sends_the_script_as_a_literal_and_asks_for_no_room() {
         let (server, mut session) = session(
             &modern(),
-            vec![
-                expect(&format!("HAVESPACE \"work\" {size}"), "OK\r\n"),
-                expect(
-                    &format!("PUTSCRIPT \"work\" {}", client_literal(SCRIPT)),
-                    "OK\r\n",
-                ),
-            ],
+            vec![expect(
+                &format!("PUTSCRIPT \"work\" {}", client_literal(SCRIPT)),
+                "OK\r\n",
+            )],
         );
         session.put("work", SCRIPT).unwrap();
         drop(session);
         assert_eq!(
             after_sign_in(server.finish()),
-            [
-                format!("HAVESPACE \"work\" {size}"),
-                format!("PUTSCRIPT \"work\" {}", client_literal(SCRIPT)),
-            ]
+            [format!("PUTSCRIPT \"work\" {}", client_literal(SCRIPT))]
         );
     }
 
     #[test]
-    fn put_stops_at_a_full_quota() {
+    fn have_space_asks_without_storing() {
+        let (server, mut session) =
+            session(&modern(), vec![expect("HAVESPACE \"work\" 5", "OK\r\n")]);
+        session.have_space("work", 5).unwrap();
+        drop(session);
+        assert_eq!(after_sign_in(server.finish()), ["HAVESPACE \"work\" 5"]);
+    }
+
+    #[test]
+    fn have_space_reports_a_full_quota_as_over_quota() {
         let (server, mut session) = session(
             &modern(),
             vec![expect(
@@ -984,17 +990,16 @@ mod scripts {
                 "NO (QUOTA/MAXSIZE) \"Script too large\"\r\n",
             )],
         );
-        let error = session.put("work", "keep;").unwrap_err();
-        let message = protocol_error(&error);
-        assert!(message.contains("Script too large"), "{error}");
-        assert!(message.contains("QUOTA/MAXSIZE"), "{error}");
+        let error = session.have_space("work", 5).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::OverQuota, "{error}");
+        assert!(error.message.contains("Script too large"), "{error}");
+        assert!(error.message.contains("QUOTA/MAXSIZE"), "{error}");
         drop(session);
-        // No PUTSCRIPT followed.
         assert_eq!(after_sign_in(server.finish()), ["HAVESPACE \"work\" 5"]);
     }
 
     #[test]
-    fn put_goes_on_when_the_server_does_not_know_havespace() {
+    fn a_server_that_does_not_know_havespace_is_unsupported_and_stays_usable() {
         let (server, mut session) = session(
             &modern(),
             vec![
@@ -1002,7 +1007,9 @@ mod scripts {
                 expect("PUTSCRIPT \"work\" {5+}\r\nkeep;", "OK\r\n"),
             ],
         );
-        session.put("work", "keep;").unwrap();
+        let error = session.have_space("work", 5).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Unsupported, "{error}");
+        assert!(session.put("work", "keep;").unwrap().is_empty());
         drop(session);
         server.finish();
     }
@@ -1013,7 +1020,6 @@ mod scripts {
         let (server, mut session) = session(
             &modern(),
             vec![
-                expect("HAVESPACE \"work\" 5", "OK\r\n"),
                 expect(
                     "PUTSCRIPT \"work\" {5+}\r\nbad;;",
                     &format!("NO {}\r\n", literal(message)),
@@ -1030,39 +1036,100 @@ mod scripts {
     }
 
     #[test]
-    fn put_accepts_warnings() {
+    fn put_and_check_return_the_servers_warnings_one_per_line() {
         let (server, mut session) = session(
             &modern(),
             vec![
-                expect("HAVESPACE \"work\" 5", "OK\r\n"),
+                expect(
+                    &format!("CHECKSCRIPT {}", client_literal("keep;")),
+                    &format!(
+                        "OK (WARNINGS) {}\r\n",
+                        literal("line 8: redirect limit is 2\r\n\r\nline 9: unused variable")
+                    ),
+                ),
                 expect(
                     "PUTSCRIPT \"work\" {5+}\r\nkeep;",
                     "OK (WARNINGS) \"line 8: redirect limit is 2\"\r\n",
                 ),
+                expect("PUTSCRIPT \"work\" {5+}\r\nkeep;", "OK (WARNINGS)\r\n"),
+                expect("PUTSCRIPT \"work\" {5+}\r\nkeep;", "OK \"Stored.\"\r\n"),
             ],
         );
-        session.put("work", "keep;").unwrap();
+        assert_eq!(
+            session.check("keep;").unwrap(),
+            ["line 8: redirect limit is 2", "line 9: unused variable"]
+        );
+        assert_eq!(
+            session.put("work", "keep;").unwrap(),
+            ["line 8: redirect limit is 2"]
+        );
+        // A warning code without words still warns.
+        assert_eq!(session.put("work", "keep;").unwrap().len(), 1);
+        assert!(session.put("work", "keep;").unwrap().is_empty());
         drop(session);
         server.finish();
     }
 
     #[test]
-    fn put_refuses_a_quota_of_scripts_after_the_upload() {
+    fn put_reports_a_full_quota_of_scripts_as_over_quota() {
         let (server, mut session) = session(
             &modern(),
             vec![
-                expect("HAVESPACE \"work\" 5", "OK\r\n"),
                 expect(
                     "PUTSCRIPT \"work\" {5+}\r\nkeep;",
                     "NO (QUOTA/MAXSCRIPTS) \"Too many scripts\"\r\n",
                 ),
+                expect("LISTSCRIPTS", "OK\r\n"),
             ],
         );
         let error = session.put("work", "keep;").unwrap_err();
-        assert!(
-            protocol_error(&error).contains("Too many scripts"),
-            "{error}"
+        assert_eq!(error.kind, RemoteErrorKind::OverQuota, "{error}");
+        assert!(error.message.contains("Too many scripts"), "{error}");
+        // A refusal leaves the session usable.
+        assert!(session.list().unwrap().is_empty());
+        drop(session);
+        server.finish();
+    }
+
+    #[test]
+    fn trylater_is_deferred_and_leaves_the_session_usable() {
+        let (server, mut session) = session(
+            &modern(),
+            vec![
+                expect(
+                    "PUTSCRIPT \"work\" {5+}\r\nkeep;",
+                    "NO (TRYLATER) \"Busy\"\r\n",
+                ),
+                expect("CHECKSCRIPT {5+}\r\nkeep;", "NO (TRYLATER) \"Busy\"\r\n"),
+                expect("HAVESPACE \"work\" 5", "NO (TRYLATER) \"Busy\"\r\n"),
+                expect("LISTSCRIPTS", "NO (TRYLATER) \"Busy\"\r\n"),
+                expect("LISTSCRIPTS", "OK\r\n"),
+            ],
         );
+        for error in [
+            session.put("work", "keep;").unwrap_err(),
+            session.check("keep;").unwrap_err(),
+            session.have_space("work", 5).unwrap_err(),
+            session.list().unwrap_err(),
+        ] {
+            assert_eq!(error.kind, RemoteErrorKind::Deferred, "{error}");
+            assert!(error.message.contains("Busy"), "{error}");
+        }
+        assert!(session.list().unwrap().is_empty());
+        drop(session);
+        server.finish();
+    }
+
+    #[test]
+    fn a_bye_with_trylater_is_deferred_and_ends_the_session() {
+        let (server, mut session) = session(
+            &modern(),
+            vec![expect("LISTSCRIPTS", "BYE (TRYLATER) \"Restarting\"\r\n")],
+        );
+        let error = session.list().unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Deferred, "{error}");
+        let error = session.list().unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{error}");
         drop(session);
         server.finish();
     }
@@ -1437,5 +1504,187 @@ mod lifetime {
         assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{error}");
         drop(session);
         assert_eq!(after_sign_in(server.finish()), ["LISTSCRIPTS"]);
+    }
+}
+
+mod referrals {
+    use super::*;
+
+    fn referral_to(url: &str) -> String {
+        format!("BYE (REFERRAL \"{url}\") \"Try Remote.\"\r\n")
+    }
+
+    /// The steps of a server that is reached by `STARTTLS` and then
+    /// answers `AUTHENTICATE` with `answer`.
+    fn upgraded(authenticate: &str, answer: &str) -> Vec<Step> {
+        vec![
+            expect("STARTTLS", "OK \"Begin TLS negotiation now.\"\r\n"),
+            Step::Upgrade,
+            Step::Send(modern()),
+            expect(authenticate, answer),
+        ]
+    }
+
+    #[test]
+    fn a_referral_is_followed_over_starttls() {
+        let (network, config) = self_signed("localhost");
+        let target = FakeServer::bind();
+        let first = FakeServer::start(
+            Transport::ImplicitTls(config.clone()),
+            &modern(),
+            vec![expect(
+                &plain_auth(),
+                &referral_to(&format!("sieve://localhost:{}", target.port())),
+            )],
+        );
+        let mut steps = upgraded(&plain_auth(), "OK\r\n");
+        steps.extend([
+            expect("CAPABILITY", &modern()),
+            expect("LISTSCRIPTS", "\"work\" ACTIVE\r\nOK\r\n"),
+        ]);
+        let second = target.serve(Transport::StartTls(config), &caps("", true, true), steps);
+        let mut session = connect(network, first.port(), Security::Tls, &password()).unwrap();
+        assert_eq!(session.list().unwrap(), [("work".to_owned(), true)]);
+        drop(session);
+        assert_eq!(first.finish(), [plain_auth()]);
+        assert_eq!(
+            second.finish(),
+            [
+                "STARTTLS",
+                plain_auth().as_str(),
+                "CAPABILITY",
+                "LISTSCRIPTS"
+            ]
+            .map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn the_login_name_of_the_url_replaces_the_accounts() {
+        let (network, config) = self_signed("localhost");
+        let target = FakeServer::bind();
+        let first = FakeServer::start(
+            Transport::ImplicitTls(config.clone()),
+            &modern(),
+            vec![expect(
+                &plain_auth(),
+                // The password in the URL is never used.
+                &referral_to(&format!(
+                    "sieve://grace%40example.com:other@localhost:{}",
+                    target.port()
+                )),
+            )],
+        );
+        let renamed = auth("PLAIN", &sasl::plain("", "grace@example.com", "hunter2"));
+        let mut steps = upgraded(&renamed, "OK\r\n");
+        steps.push(expect("CAPABILITY", &modern()));
+        let second = target.serve(Transport::StartTls(config), &caps("", true, true), steps);
+        let session = connect(network, first.port(), Security::Tls, &password()).unwrap();
+        drop(session);
+        first.finish();
+        second.finish();
+    }
+
+    #[test]
+    fn at_most_three_referrals_are_followed() {
+        let (network, config) = self_signed("localhost");
+        let bound: Vec<_> = (0..3).map(|_| FakeServer::bind()).collect();
+        let ports: Vec<u16> = bound.iter().map(|bound| bound.port()).collect();
+        let first = FakeServer::start(
+            Transport::ImplicitTls(config.clone()),
+            &modern(),
+            vec![expect(
+                &plain_auth(),
+                &referral_to(&format!("sieve://localhost:{}", ports[0])),
+            )],
+        );
+        let mut servers = Vec::new();
+        for (index, bound) in bound.into_iter().enumerate() {
+            // The last one refers on, to a server nobody listens on.
+            let next = ports.get(index + 1).copied().unwrap_or(1);
+            servers.push(bound.serve(
+                Transport::StartTls(config.clone()),
+                &caps("", true, true),
+                upgraded(
+                    &plain_auth(),
+                    &referral_to(&format!("sieve://localhost:{next}")),
+                ),
+            ));
+        }
+        let error = connect_error(network, first.port(), Security::Tls, &password());
+        let message = protocol_error(&error);
+        assert!(message.contains("after 3 referrals"), "{error}");
+        first.finish();
+        for server in servers {
+            server.finish();
+        }
+    }
+
+    #[test]
+    fn a_referral_that_is_not_a_sieve_url_is_refused() {
+        let (network, config) = self_signed("localhost");
+        let server = FakeServer::start(
+            Transport::ImplicitTls(config),
+            &modern(),
+            vec![expect(&plain_auth(), &referral_to("imap://elsewhere"))],
+        );
+        let error = connect_error(network, server.port(), Security::Tls, &password());
+        assert!(
+            protocol_error(&error).contains("imap://elsewhere"),
+            "{error}"
+        );
+        server.finish();
+    }
+
+    #[test]
+    fn a_referred_server_that_offers_no_starttls_gets_no_credentials() {
+        let (network, config) = self_signed("localhost");
+        let target = FakeServer::bind();
+        let first = FakeServer::start(
+            Transport::ImplicitTls(config),
+            &modern(),
+            vec![expect(
+                &plain_auth(),
+                &referral_to(&format!("sieve://localhost:{}", target.port())),
+            )],
+        );
+        let second = target.serve(Transport::Plain, &caps("PLAIN", false, true), vec![]);
+        let error = connect_error(network, first.port(), Security::Tls, &password());
+        assert!(protocol_error(&error).contains("STARTTLS"), "{error}");
+        first.finish();
+        assert!(second.finish().is_empty());
+    }
+}
+
+mod signing_out {
+    use super::*;
+
+    #[test]
+    fn unauthenticate_takes_the_sign_in_back_and_blocks_script_commands() {
+        let announced = format!("\"UNAUTHENTICATE\"\r\n{}", modern());
+        let (server, mut session) = session(
+            &announced,
+            vec![
+                expect("UNAUTHENTICATE", "OK\r\n"),
+                expect("LOGOUT", "OK \"Bye\"\r\n"),
+            ],
+        );
+        session.unauthenticate().unwrap();
+        let error = session.list().unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Protocol, "{error}");
+        session.logout();
+        drop(session);
+        assert_eq!(after_sign_in(server.finish()), ["UNAUTHENTICATE", "LOGOUT"]);
+    }
+
+    #[test]
+    fn unauthenticate_needs_the_servers_announcement() {
+        let (server, mut session) = session(&modern(), vec![]);
+        let error = session.unauthenticate().unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Unsupported, "{error}");
+        assert!(error.message.contains("UNAUTHENTICATE"), "{error}");
+        // Nothing was sent, and the session is as it was.
+        drop(session);
+        assert!(after_sign_in(server.finish()).is_empty());
     }
 }

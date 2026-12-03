@@ -1,15 +1,20 @@
 //! A running engine over the scripted IMAP server, for the tests of features
 //! that span the engine, its storage and its worker.
 
+use std::sync::{Arc, Mutex};
+
 use async_channel::Receiver;
 use fluxmail_proto::{
-    AccountId, AccountSync, Command, Event, Mailbox, MailboxId, MailboxRole, MessageId,
+    AccountId, AccountSync, Command, Endpoint, Event, Mailbox, MailboxId, MailboxRole, MessageId,
     MessageScope, MessageSummary, Query, Response, SyncState, ThreadSummary,
 };
 
 use super::Engine;
-use crate::Storage;
 use crate::testing::{Fixture, manual_sync};
+use crate::{
+    Envelope, Interrupt, Login, RemoteError, Services, Storage, Submission, SubmissionFeatures,
+    Submitter,
+};
 
 /// A fixture whose server has an `INBOX` and an `Archive` and offers
 /// `UIDPLUS`. Deliver mail to it, then [`Rig::new`].
@@ -35,6 +40,17 @@ impl Rig {
         Self::launch(fx, account)
     }
 
+    /// [`Rig::new`] for an account whose mail goes to a submission server
+    /// that keeps what it is sent.
+    pub(super) fn sending(fx: Fixture) -> (Self, Sent) {
+        let account = fx.configured_account("ada@example.com").id;
+        let sent = Sent::default();
+        let rig = Self::launch_with(fx, account, |services| {
+            services.submitter = Box::new(sent.clone());
+        });
+        (rig, sent)
+    }
+
     /// Stops the engine and starts another over the same storage and server,
     /// as the host does when it is closed and opened again.
     pub(super) fn restart(self) -> Self {
@@ -51,8 +67,14 @@ impl Rig {
     /// An engine whose workers begin once the test listens: their first
     /// login waits until the subscription exists, so no event is missed.
     fn launch(fx: Fixture, account: AccountId) -> Self {
+        Self::launch_with(fx, account, |_| {})
+    }
+
+    fn launch_with(fx: Fixture, account: AccountId, equip: impl FnOnce(&mut Services)) -> Self {
         let release = fx.server.hold_next_connect();
-        let engine = Engine::new(fx.services(), manual_sync(50));
+        let mut services = fx.services();
+        equip(&mut services);
+        let engine = Engine::new(services, manual_sync(50));
         let events = engine.subscribe();
         release.send(()).unwrap();
         let rig = Self {
@@ -194,4 +216,49 @@ pub(super) fn new_mail(events: &[Event]) -> Vec<MessageId> {
         })
         .flatten()
         .collect()
+}
+
+/// A message a submission server was sent: its envelope and raw text.
+type Submitted = (Envelope, Vec<u8>);
+
+/// A submission server that keeps what it is sent.
+#[derive(Clone, Default)]
+pub(super) struct Sent(Arc<Mutex<Vec<Submitted>>>);
+
+impl Sent {
+    /// What was sent, in order: the envelope and the message's text.
+    pub(super) fn all(&self) -> Vec<(Envelope, String)> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(envelope, raw)| (envelope.clone(), String::from_utf8_lossy(raw).into_owned()))
+            .collect()
+    }
+}
+
+impl Submitter for Sent {
+    fn connect(&self, _: &Endpoint, _: &Login<'_>) -> Result<Box<dyn Submission>, RemoteError> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl Submission for Sent {
+    fn features(&self) -> SubmissionFeatures {
+        SubmissionFeatures::default()
+    }
+
+    fn send(&mut self, envelope: &Envelope, raw: &[u8]) -> Result<(), RemoteError> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((envelope.clone(), raw.to_vec()));
+        Ok(())
+    }
+
+    fn interrupter(&self) -> Option<Arc<dyn Interrupt>> {
+        None
+    }
+
+    fn quit(&mut self) {}
 }

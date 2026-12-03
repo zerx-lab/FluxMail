@@ -8,6 +8,7 @@
 use fluxmail_proto::{AccountId, DkimKeyConfig, DkimKeySource, IdentityId};
 
 use super::{Engine, keys};
+use crate::shared::Shared;
 use crate::{DkimSetup, DkimSigner, Error, SecretSlot};
 
 /// The longest a DNS name may be, in characters.
@@ -86,50 +87,49 @@ impl Engine {
         }
         Ok(())
     }
+}
 
-    /// `raw` with the DKIM signature of the account's identity that sends
-    /// as `from`, when that identity has a key; `raw` itself otherwise. The
-    /// message is final: protection (encryption, a signature) has been
-    /// applied, and nothing changes it before it reaches the server.
-    pub(super) fn dkim_sign(
-        &self,
-        account: AccountId,
-        from: &str,
-        raw: Vec<u8>,
-    ) -> Result<Vec<u8>, Error> {
-        let shared = &self.shared;
-        let serial = shared.key_changes.lock().map_err(|_| Error::Poisoned)?;
-        let setup = {
-            let storage = shared.lock()?;
-            let mut found = None;
-            for identity in storage.identities(Some(account))? {
-                if identity.address.as_str().eq_ignore_ascii_case(from)
-                    && let Some(setup) = storage.dkim_setup(identity.id)?
-                {
-                    found = Some(setup);
-                    break;
-                }
+/// `raw` with the DKIM signature of the account's identity that sends
+/// as `from`, when that identity has a key; `raw` itself otherwise. The
+/// message is final: protection (encryption, a signature) has been
+/// applied, and nothing changes it before it reaches the server.
+pub(super) fn dkim_sign(
+    shared: &Shared,
+    account: AccountId,
+    from: &str,
+    raw: Vec<u8>,
+) -> Result<Vec<u8>, Error> {
+    let serial = shared.key_changes.lock().map_err(|_| Error::Poisoned)?;
+    let setup = {
+        let storage = shared.lock()?;
+        let mut found = None;
+        for identity in storage.identities(Some(account))? {
+            if identity.address.as_str().eq_ignore_ascii_case(from)
+                && let Some(setup) = storage.dkim_setup(identity.id)?
+            {
+                found = Some(setup);
+                break;
             }
-            found
-        };
-        let Some(setup) = setup else {
-            return Ok(raw);
-        };
-        let key = shared
-            .secrets
-            .get(SecretSlot::DkimKey(setup.identity))?
-            .ok_or(Error::DkimKeyMissing(setup.identity))?;
-        drop(serial);
-        Ok(shared.mail_auth.dkim_sign(
-            &raw,
-            &DkimSigner {
-                domain: &setup.domain,
-                selector: &setup.selector,
-                algorithm: setup.algorithm,
-                private_key: &key,
-            },
-        )?)
-    }
+        }
+        found
+    };
+    let Some(setup) = setup else {
+        return Ok(raw);
+    };
+    let key = shared
+        .secrets
+        .get(SecretSlot::DkimKey(setup.identity))?
+        .ok_or(Error::DkimKeyMissing(setup.identity))?;
+    drop(serial);
+    Ok(shared.mail_auth.dkim_sign(
+        &raw,
+        &DkimSigner {
+            domain: &setup.domain,
+            selector: &setup.selector,
+            algorithm: setup.algorithm,
+            private_key: &key,
+        },
+    )?)
 }
 
 fn config(setup: DkimSetup) -> DkimKeyConfig {

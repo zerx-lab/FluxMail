@@ -15,6 +15,9 @@
 //!   inside and the outside; a reply reads back as `html` with the text
 //!   made from it (the inside reply, else the outside one).
 //! - Outlook has no subject line for the reply, so a `subject` is refused.
+//! - Nor does it have a waiting period before a sender is answered again or
+//!   a choice of the address the reply goes out as, so `days` and `identity`
+//!   are refused.
 //! - Who outside the organization is answered (`externalAudience`) has no
 //!   place in [`Vacation`]: the choice already made is kept, and `all` is
 //!   the choice for an account with none.
@@ -158,6 +161,11 @@ pub(crate) fn set_vacation(http: &Http, vacation: &Vacation) -> Result<(), Remot
         .is_some_and(|subject| !subject.trim().is_empty())
     {
         return Err(unsupported("Outlook automatic replies have no subject"));
+    }
+    if vacation.days.is_some() || vacation.identity.is_some() {
+        return Err(unsupported(
+            "Outlook automatic replies have no waiting period and no sending identity of their own",
+        ));
     }
     let mut reply = serde_json::Map::new();
     match (vacation.enabled, vacation.from, vacation.until) {
@@ -376,6 +384,20 @@ mod tests {
                 "a subject",
                 Vacation {
                     subject: Some("Away".to_owned()),
+                    ..away()
+                },
+            ),
+            (
+                "a waiting period",
+                Vacation {
+                    days: Some(3),
+                    ..away()
+                },
+            ),
+            (
+                "a sending identity",
+                Vacation {
+                    identity: Some(fluxmail_proto::IdentityId::new(1)),
                     ..away()
                 },
             ),

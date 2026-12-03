@@ -223,6 +223,7 @@ impl Transaction<'_> {
         if announce {
             let mut storage = ctx.lock()?;
             let news = junk::screen(ctx.shared, &mut storage, ctx.account, news);
+            ctx.signals.note_arrivals(&news);
             storage.publish_new_mail(ctx.account, news);
         }
         Ok(())

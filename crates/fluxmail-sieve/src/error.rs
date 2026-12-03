@@ -27,6 +27,17 @@ pub(crate) fn invalid(message: impl Into<String>) -> RemoteError {
     RemoteError::new(RemoteErrorKind::InvalidInput, message)
 }
 
+/// The server cannot take the request now (`TRYLATER`): the same request
+/// may work later.
+pub(crate) fn deferred(message: impl Into<String>) -> RemoteError {
+    RemoteError::new(RemoteErrorKind::Deferred, message)
+}
+
+/// The server's storage for scripts is full (`QUOTA`).
+pub(crate) fn over_quota(message: impl Into<String>) -> RemoteError {
+    RemoteError::new(RemoteErrorKind::OverQuota, message)
+}
+
 /// The server predates the command.
 pub(crate) fn unsupported(message: impl Into<String>) -> RemoteError {
     RemoteError::new(RemoteErrorKind::Unsupported, message)

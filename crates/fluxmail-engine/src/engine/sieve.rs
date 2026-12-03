@@ -7,6 +7,25 @@ use super::rules::sieve_events;
 use crate::driver::credentials;
 use crate::{Error, Login, RemoteError, RemoteErrorKind, SieveSession};
 
+/// What a change to the account's scripts did on the server.
+pub(super) struct Stored {
+    /// How the last step ended: a script is stored even when the step after
+    /// it, activating it, failed.
+    pub(super) outcome: Result<(), RemoteError>,
+    /// What the server warned about as it took the script.
+    pub(super) warnings: Vec<String>,
+}
+
+impl Stored {
+    /// A step that cannot warn: it ended as `()` says.
+    fn done(_: ()) -> Self {
+        Self {
+            outcome: Ok(()),
+            warnings: Vec::new(),
+        }
+    }
+}
+
 impl Engine {
     pub(super) fn sieve_scripts(&self, account: AccountId) -> Result<Vec<SieveScript>, Error> {
         self.with_sieve(account, list)
@@ -17,14 +36,14 @@ impl Engine {
         account: AccountId,
         script: SieveScript,
     ) -> Result<(), Error> {
-        self.change_sieve(account, |session| {
-            store(session, &script.name, &script.content)?;
-            let activation = if script.active {
+        self.change_sieve(account, &script.name, |session| {
+            let warnings = store(session, &script.name, &script.content)?;
+            let outcome = if script.active {
                 session.activate(Some(&script.name))
             } else {
                 Ok(())
             };
-            Ok(activation)
+            Ok(Stored { outcome, warnings })
         })
     }
 
@@ -33,7 +52,9 @@ impl Engine {
         account: AccountId,
         name: String,
     ) -> Result<(), Error> {
-        self.change_sieve(account, |session| session.delete(&name).map(Ok))
+        self.change_sieve(account, &name, |session| {
+            session.delete(&name).map(Stored::done)
+        })
     }
 
     pub(super) fn rename_sieve_script(
@@ -42,7 +63,9 @@ impl Engine {
         from: String,
         to: String,
     ) -> Result<(), Error> {
-        self.change_sieve(account, |session| session.rename(&from, &to).map(Ok))
+        self.change_sieve(account, &to, |session| {
+            session.rename(&from, &to).map(Stored::done)
+        })
     }
 
     pub(super) fn activate_sieve_script(
@@ -50,24 +73,48 @@ impl Engine {
         account: AccountId,
         name: Option<String>,
     ) -> Result<(), Error> {
-        self.change_sieve(account, |session| session.activate(name.as_deref()).map(Ok))
+        self.change_sieve(account, name.as_deref().unwrap_or_default(), |session| {
+            session.activate(name.as_deref()).map(Stored::done)
+        })
     }
 
     fn change_sieve(
         &self,
         account: AccountId,
-        change: impl FnOnce(&mut dyn SieveSession) -> Result<Result<(), RemoteError>, RemoteError>,
+        script: &str,
+        change: impl FnOnce(&mut dyn SieveSession) -> Result<Stored, RemoteError>,
     ) -> Result<(), Error> {
         let _serial = self.shared.serialize_configure();
-        let (scripts, result) = self.with_sieve(account, |session| {
-            let result = change(session)?;
+        let (scripts, stored) = self.with_sieve(account, |session| {
+            let stored = change(session)?;
             match list(session) {
-                Ok(scripts) => Ok((scripts, result)),
-                Err(error) => Err(result.err().unwrap_or(error)),
+                Ok(scripts) => Ok((scripts, stored)),
+                Err(error) => Err(stored.outcome.err().unwrap_or(error)),
             }
         })?;
         self.announce_scripts(account, scripts)?;
-        Ok(result?)
+        self.announce_warnings(account, script, stored.warnings)?;
+        Ok(stored.outcome?)
+    }
+
+    /// Tells the subscribers what the server warned about in `script`; says
+    /// nothing when it warned about nothing. Call it after
+    /// [`announce_scripts`](Self::announce_scripts), whose events it
+    /// follows.
+    pub(super) fn announce_warnings(
+        &self,
+        account: AccountId,
+        script: &str,
+        warnings: Vec<String>,
+    ) -> Result<(), Error> {
+        if !warnings.is_empty() {
+            self.shared.lock()?.publish(Event::SieveWarnings {
+                account,
+                script: script.to_owned(),
+                warnings,
+            });
+        }
+        Ok(())
     }
 
     /// Announces the account's scripts as they are now, and the rules and
@@ -142,20 +189,32 @@ pub(super) fn list(session: &mut dyn SieveSession) -> Result<Vec<SieveScript>, R
         .collect()
 }
 
-/// Has the server check `content`, then stores it as script `name`. A server
-/// that predates `CHECKSCRIPT` checks it as it stores it. A script the
-/// server refuses is [`RemoteErrorKind::InvalidInput`], with the server's
-/// message, and nothing is stored.
+/// Has the server check `content`, asks it for room, then stores it as
+/// script `name`. A server that predates `CHECKSCRIPT` checks it as it
+/// stores it; one that does not know `HAVESPACE` says so when it stores.
+/// A script the server refuses is [`RemoteErrorKind::InvalidInput`], with
+/// the server's message, and nothing is stored; one it takes but warns
+/// about returns the warnings (those of the check and of the store, each
+/// once).
 pub(super) fn store(
     session: &mut dyn SieveSession,
     name: &str,
     content: &str,
-) -> Result<(), RemoteError> {
-    match session.check(content) {
-        Err(error) if error.kind == RemoteErrorKind::Unsupported => {}
+) -> Result<Vec<String>, RemoteError> {
+    let mut warnings = match session.check(content) {
+        Err(error) if error.kind == RemoteErrorKind::Unsupported => Vec::new(),
         checked => checked?,
+    };
+    match session.have_space(name, content.len()) {
+        Err(error) if error.kind == RemoteErrorKind::Unsupported => {}
+        space => space?,
     }
-    session.put(name, content)
+    for warning in session.put(name, content)? {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+    Ok(warnings)
 }
 
 fn no_sieve() -> Error {
