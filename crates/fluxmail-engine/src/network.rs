@@ -3,19 +3,32 @@
 //! certificates a server presents. The host passes a [`Network`]; tests pass
 //! a fake one.
 
-use fluxmail_proto::{CertificateInfo, CertificatePin, Endpoint, NewProxy, ServerProtocol};
+use std::any::Any;
+
+use fluxmail_proto::{
+    AccountId, CertificateInfo, CertificatePin, Endpoint, NewProxy, NewProxyRoute, ProxyMode,
+    RevocationPolicy, ServerProtocol,
+};
 
 use crate::RemoteError;
 
 /// What connections opened from now on use.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NetworkConfig {
-    /// Where every connection goes through; `None` connects directly.
+    /// Where connections go through when `mode` is [`ProxyMode::Manual`];
+    /// `None` connects directly.
     pub proxy: Option<NewProxy>,
+    pub mode: ProxyMode,
+    /// Destinations that skip every proxy (already checked with
+    /// [`Network::check_bypass`]).
+    pub bypass: Vec<String>,
+    /// The accounts whose connections are routed their own way.
+    pub accounts: Vec<(AccountId, NewProxyRoute)>,
     /// Certificate authorities trusted besides the web's and the system's,
     /// each DER.
     pub authorities: Vec<Vec<u8>>,
     pub pins: Vec<CertificatePin>,
+    pub revocation: RevocationPolicy,
 }
 
 /// A certificate authority a person added.
@@ -46,4 +59,14 @@ pub trait Network: Send + Sync {
         protocol: ServerProtocol,
         endpoint: &Endpoint,
     ) -> Result<Vec<CertificateInfo>, RemoteError>;
+
+    /// Whether every rule is a destination the host can skip a proxy for
+    /// (a host name, a `.domain`, an address or a network); the error says
+    /// which rule is not.
+    fn check_bypass(&self, rules: &[String]) -> Result<(), String>;
+
+    /// Makes the connections the calling thread opens belong to `account`
+    /// until the returned guard is dropped, so that its own proxy applies.
+    /// The guard belongs to the thread.
+    fn enter(&self, account: AccountId) -> Box<dyn Any>;
 }

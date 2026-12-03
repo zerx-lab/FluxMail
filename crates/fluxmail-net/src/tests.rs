@@ -1,12 +1,18 @@
 //! The network layer against loopback servers: who is trusted, what a
 //! refusal says, the proxy, client certificates and channel binding.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::thread::JoinHandle;
 
-use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertificateRevocationListParams, CrlDistributionPoint,
+    IsCa, Issuer, KeyPair, KeyUsagePurpose, RevocationReason, RevokedCertParams, SerialNumber,
+    date_time_ymd,
+};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
@@ -74,15 +80,22 @@ fn serve(
     connections: usize,
     inspect: impl Fn(&ServerConnection) + Send + 'static,
 ) -> (u16, JoinHandle<Vec<Served>>) {
+    let config = Arc::new(config);
+    serve_in_turn(vec![config; connections], inspect)
+}
+
+/// Serves one connection with each configuration, in order, on one port.
+fn serve_in_turn(
+    configs: Vec<Arc<ServerConfig>>,
+    inspect: impl Fn(&ServerConnection) + Send + 'static,
+) -> (u16, JoinHandle<Vec<Served>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let config = Arc::new(config);
     let handle = std::thread::spawn(move || {
         let mut served = Vec::new();
-        for _ in 0..connections {
+        for config in configs {
             let (tcp, _) = listener.accept().unwrap();
-            let mut stream =
-                StreamOwned::new(ServerConnection::new(Arc::clone(&config)).unwrap(), tcp);
+            let mut stream = StreamOwned::new(ServerConnection::new(config).unwrap(), tcp);
             let mut request = [0u8; 4];
             match stream.read_exact(&mut request) {
                 Ok(()) => {
@@ -389,7 +402,7 @@ fn a_proxy_carries_every_connection_and_resolves_the_name_itself() {
     });
     let network = Network::new();
     network.configure(NetworkConfig {
-        proxy: Some(Proxy {
+        proxy: ProxyChoice::Proxy(Proxy {
             kind: ProxyKind::HttpConnect,
             host: "127.0.0.1".to_owned(),
             port: proxy_port,
@@ -418,7 +431,7 @@ fn an_unreachable_proxy_is_named_in_the_error() {
     };
     let network = Network::new();
     network.configure(NetworkConfig {
-        proxy: Some(Proxy {
+        proxy: ProxyChoice::Proxy(Proxy {
             kind: ProxyKind::Socks5,
             host: "127.0.0.1".to_owned(),
             port,
@@ -432,5 +445,633 @@ fn an_unreachable_proxy_is_named_in_the_error() {
     assert!(
         matches!(&error, ConnectError::Proxy { proxy, .. } if proxy == &format!("127.0.0.1:{port}")),
         "{error:?}"
+    );
+}
+
+fn proxy_at(kind: ProxyKind, host: &str, port: u16) -> Proxy {
+    Proxy {
+        kind,
+        host: host.to_owned(),
+        port,
+        credentials: None,
+    }
+}
+
+fn pin_of(host: &str, port: u16, digest: [u8; 32]) -> Pin {
+    Pin {
+        host: host.to_owned(),
+        port,
+        sha256: digest,
+    }
+}
+
+/// Reads one byte at a time until `end` closes the text.
+fn read_until(stream: &mut impl Read, end: &[u8]) -> Vec<u8> {
+    let mut text = Vec::new();
+    let mut byte = [0u8; 1];
+    while !text.ends_with(end) {
+        stream.read_exact(&mut byte).unwrap();
+        text.push(byte[0]);
+    }
+    text
+}
+
+#[test]
+fn socks4a_through_the_network_sends_the_name_and_leaves_the_servers_bytes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let proxy = std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        let mut head = [0u8; 8];
+        tcp.read_exact(&mut head).unwrap();
+        let user = read_until(&mut tcp, b"\0");
+        let host = read_until(&mut tcp, b"\0");
+        tcp.write_all(&[0, 90, 0, 0, 0, 0, 0, 0]).unwrap();
+        tcp.write_all(b"hello").unwrap();
+        (head, user, host)
+    });
+    let network = Network::new();
+    network.configure(NetworkConfig {
+        proxy: ProxyChoice::Proxy(Proxy {
+            credentials: Some(ProxyCredentials {
+                username: "bob".to_owned(),
+                password: "ignored".to_owned(),
+            }),
+            ..proxy_at(ProxyKind::Socks4, "127.0.0.1", proxy_port)
+        }),
+        ..NetworkConfig::default()
+    });
+    let mut tcp = network
+        .connect("imap.example.test", 993, Timeouts::default())
+        .unwrap();
+    let mut greeting = [0u8; 5];
+    tcp.read_exact(&mut greeting).unwrap();
+    assert_eq!(&greeting, b"hello");
+    let (head, user, host) = proxy.join().unwrap();
+    // Version 4, CONNECT, the port, and 0.0.0.1: "the name follows".
+    assert_eq!(head[..2], [4, 1]);
+    assert_eq!(head[2..4], 993u16.to_be_bytes());
+    assert_eq!(head[4..], [0, 0, 0, 1]);
+    assert_eq!(user, b"bob\0");
+    assert_eq!(host, b"imap.example.test\0");
+}
+
+#[test]
+fn an_https_proxy_is_reached_over_pinned_tls_and_then_asked_for_the_tunnel() {
+    let identity = Identity::self_signed(&["proxy.example.test"]);
+    let config = Arc::new(identity.server(both()));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let proxy = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let mut stream = StreamOwned::new(ServerConnection::new(config).unwrap(), tcp);
+        let head = read_until(&mut stream, b"\r\n\r\n");
+        stream
+            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\nhello")
+            .unwrap();
+        stream.flush().unwrap();
+        let mut request = [0u8; 4];
+        stream.read_exact(&mut request).unwrap();
+        stream.write_all(b"pong!").unwrap();
+        stream.flush().unwrap();
+        (String::from_utf8(head).unwrap(), request)
+    });
+    let network = Network::new();
+    network.configure(NetworkConfig {
+        proxy: ProxyChoice::Proxy(proxy_at(ProxyKind::Https, "127.0.0.1", proxy_port)),
+        pins: vec![pin_of("127.0.0.1", proxy_port, sha256(&identity.der))],
+        ..NetworkConfig::default()
+    });
+    let mut tcp = network
+        .connect("imap.example.test", 993, Timeouts::default())
+        .unwrap();
+    let mut greeting = [0u8; 5];
+    tcp.read_exact(&mut greeting).unwrap();
+    assert_eq!(&greeting, b"hello");
+    tcp.write_all(b"ping").unwrap();
+    let mut answer = [0u8; 5];
+    tcp.read_exact(&mut answer).unwrap();
+    assert_eq!(&answer, b"pong!");
+    let (head, request) = proxy.join().unwrap();
+    assert!(
+        head.starts_with("CONNECT imap.example.test:993 HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert_eq!(&request, b"ping");
+}
+
+#[test]
+fn an_https_proxy_with_an_untrusted_certificate_is_refused() {
+    let identity = Identity::self_signed(&["proxy.example.test"]);
+    let (proxy_port, served) = serve(identity.server(both()), 1, |_| {});
+    let network = Network::new();
+    network.configure(NetworkConfig {
+        proxy: ProxyChoice::Proxy(proxy_at(ProxyKind::Https, "127.0.0.1", proxy_port)),
+        ..NetworkConfig::default()
+    });
+    let error = network
+        .connect("imap.example.test", 993, Timeouts::default())
+        .unwrap_err();
+    let ConnectError::Proxy { proxy, reason } = &error else {
+        panic!("not a proxy error: {error:?}");
+    };
+    assert_eq!(proxy, &format!("127.0.0.1:{proxy_port}"));
+    assert!(reason.contains(&hex(&sha256(&identity.der))), "{reason}");
+    assert_eq!(served.join().unwrap(), [Served::Failed]);
+}
+
+#[test]
+fn bypass_rules_keep_matching_hosts_off_the_proxy() {
+    let network = Network::new();
+    network.configure(NetworkConfig {
+        proxy: ProxyChoice::Proxy(proxy_at(ProxyKind::Socks5, "proxy.test", 1080)),
+        bypass: ["mail.example.test", ".corp.test", "10.0.0.0/8", "fd00::/8"]
+            .iter()
+            .map(|rule| Bypass::parse(rule).unwrap())
+            .collect(),
+        ..NetworkConfig::default()
+    });
+    let proxied = |host: &str| network.route(host).unwrap().is_some();
+    assert!(!proxied("mail.example.test"));
+    assert!(!proxied("Mail.Example.Test."));
+    assert!(proxied("imap.example.test"));
+    assert!(!proxied("imap.corp.test"));
+    assert!(proxied("imap.corp.test.example"));
+    assert!(!proxied("10.20.30.40"));
+    assert!(proxied("11.0.0.1"));
+    assert!(!proxied("fd00::7"));
+    assert!(proxied("fe80::7"));
+}
+
+#[test]
+fn a_bypassed_destination_is_dialed_directly_even_when_the_proxy_is_down() {
+    let dead = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let network = Network::new();
+    network.configure(NetworkConfig {
+        proxy: ProxyChoice::Proxy(proxy_at(ProxyKind::Socks5, "127.0.0.1", dead)),
+        bypass: vec![Bypass::parse("127.0.0.0/8").unwrap()],
+        ..NetworkConfig::default()
+    });
+    network
+        .connect("127.0.0.1", port, Timeouts::default())
+        .unwrap();
+    server.accept().unwrap();
+    let error = network
+        .connect("imap.example.test", 993, Timeouts::default())
+        .unwrap_err();
+    assert!(matches!(error, ConnectError::Proxy { .. }), "{error:?}");
+}
+
+#[test]
+fn an_account_scope_has_its_own_proxy_and_others_follow_the_global_one() {
+    let global = proxy_at(ProxyKind::Socks5, "global.test", 1080);
+    let mine = proxy_at(ProxyKind::HttpConnect, "mine.test", 3128);
+    let network = Network::new();
+    network.configure(NetworkConfig {
+        proxy: ProxyChoice::Proxy(global.clone()),
+        scoped: vec![
+            ("work".to_owned(), ProxyChoice::Proxy(mine.clone())),
+            ("lab".to_owned(), ProxyChoice::Direct),
+        ],
+        ..NetworkConfig::default()
+    });
+    assert_eq!(network.route("a.test").unwrap(), Some(global.clone()));
+    {
+        let _scope = network.enter("work");
+        assert_eq!(network.route("a.test").unwrap(), Some(mine));
+    }
+    {
+        let _scope = network.enter("lab");
+        assert_eq!(network.route("a.test").unwrap(), None);
+    }
+    {
+        let _scope = network.enter("unlisted");
+        assert_eq!(network.route("a.test").unwrap(), Some(global.clone()));
+    }
+    assert_eq!(network.route("a.test").unwrap(), Some(global));
+}
+
+#[test]
+fn the_system_choice_follows_the_environment_and_its_exceptions() {
+    let variables = Arc::new(std::sync::Mutex::new(HashMap::<String, String>::new()));
+    let reader = Arc::clone(&variables);
+    let network = Network::new().with_environment(Arc::new(move |name| {
+        reader.lock().unwrap().get(name).cloned()
+    }));
+    network.configure(NetworkConfig {
+        proxy: ProxyChoice::System,
+        ..NetworkConfig::default()
+    });
+    assert_eq!(network.route("a.test").unwrap(), None);
+
+    {
+        let mut set = variables.lock().unwrap();
+        set.insert(
+            "HTTPS_PROXY".to_owned(),
+            "socks4a://127.0.0.1:1081".to_owned(),
+        );
+        set.insert("NO_PROXY".to_owned(), ".corp.test,localhost".to_owned());
+    }
+    assert_eq!(
+        network.route("a.test").unwrap(),
+        Some(proxy_at(ProxyKind::Socks4, "127.0.0.1", 1081))
+    );
+    assert_eq!(network.route("imap.corp.test").unwrap(), None);
+    assert_eq!(network.route("localhost").unwrap(), None);
+
+    // A variable that names an unusable proxy fails instead of going direct.
+    variables
+        .lock()
+        .unwrap()
+        .insert("ALL_PROXY".to_owned(), "ftp://127.0.0.1".to_owned());
+    assert!(matches!(
+        network.route("a.test"),
+        Err(ConnectError::Proxy { .. })
+    ));
+}
+
+#[test]
+fn a_host_keeps_several_pins_and_each_one_is_dropped_on_its_own() {
+    let old = Identity::self_signed(&["localhost"]);
+    let new = Identity::self_signed(&["localhost"]);
+    let (port, served) = serve_in_turn(
+        vec![
+            Arc::new(old.server(both())),
+            Arc::new(new.server(both())),
+            Arc::new(old.server(both())),
+        ],
+        |_| {},
+    );
+    let network = Network::new();
+    network.configure(NetworkConfig {
+        pins: vec![
+            pin_of("localhost", port, sha256(&old.der)),
+            pin_of("localhost", port, sha256(&new.der)),
+        ],
+        ..NetworkConfig::default()
+    });
+    // Rotation: the server moves to the new certificate and both work.
+    ping(&network, "localhost", port, None).unwrap();
+    ping(&network, "localhost", port, None).unwrap();
+    // The old pin goes; the new one stays.
+    network.configure(pin("localhost", port, &new.der));
+    let error = ping(&network, "localhost", port, None).err().unwrap();
+    assert_eq!(refusal(&error).sha256, hex(&sha256(&old.der)));
+    assert_eq!(
+        served.join().unwrap(),
+        [
+            Served::Request(b"ping".to_vec()),
+            Served::Request(b"ping".to_vec()),
+            Served::Failed
+        ]
+    );
+}
+
+#[test]
+fn a_key_pin_survives_a_renewed_certificate_and_refuses_another_key() {
+    let key = KeyPair::generate().unwrap();
+    let first = self_signed_with(&key, 1);
+    let renewed = self_signed_with(&key, 2);
+    let stranger = Identity::self_signed(&["localhost"]);
+    assert_ne!(first.der, renewed.der);
+    let digest = spki_sha256(&first.der).unwrap();
+    assert_eq!(describe(&first.der).unwrap().spki_sha256, hex(&digest));
+    assert_eq!(spki_sha256(&renewed.der), Some(digest));
+    assert_ne!(spki_sha256(&stranger.der), Some(digest));
+
+    let (port, served) = serve_in_turn(
+        vec![
+            Arc::new(first.server(both())),
+            Arc::new(renewed.server(both())),
+            Arc::new(stranger.server(both())),
+        ],
+        |_| {},
+    );
+    let network = Network::new();
+    network.configure(NetworkConfig {
+        key_pins: vec![pin_of("localhost", port, digest)],
+        ..NetworkConfig::default()
+    });
+    ping(&network, "localhost", port, None).unwrap();
+    ping(&network, "localhost", port, None).unwrap();
+    let error = ping(&network, "localhost", port, None).err().unwrap();
+    assert_eq!(refusal(&error).sha256, hex(&sha256(&stranger.der)));
+    assert_eq!(
+        served.join().unwrap(),
+        [
+            Served::Request(b"ping".to_vec()),
+            Served::Request(b"ping".to_vec()),
+            Served::Failed
+        ]
+    );
+}
+
+/// A key's self-signed certificate for `localhost`; the serial tells two
+/// certificates of one key apart.
+fn self_signed_with(key: &KeyPair, serial: u64) -> Identity {
+    let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    params.serial_number = Some(SerialNumber::from(serial));
+    let certificate = params.self_signed(key).unwrap();
+    Identity {
+        der: certificate.der().to_vec(),
+        key_pem: key.serialize_pem(),
+        key_der: key.serialize_der(),
+    }
+}
+
+#[test]
+fn connections_to_an_endpoint_share_one_tls_configuration_and_resume_sessions() {
+    let server = Identity::self_signed(&["localhost"]);
+    let kinds = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&kinds);
+    let (port, served) = serve(server.server(both()), 2, move |connection| {
+        sink.lock().unwrap().push(connection.handshake_kind());
+    });
+    let network = Network::new();
+    network.configure(pin("localhost", port, &server.der));
+
+    let first = network.tls("LocalHost.", port, None).unwrap();
+    let second = network.tls("localhost", port, None).unwrap();
+    assert!(Arc::ptr_eq(&first.0, &second.0));
+    ping(&network, "localhost", port, None).unwrap();
+    ping(&network, "localhost", port, None).unwrap();
+    served.join().unwrap();
+    assert_eq!(
+        *kinds.lock().unwrap(),
+        [
+            Some(rustls::HandshakeKind::Full),
+            Some(rustls::HandshakeKind::Resumed)
+        ]
+    );
+
+    // Another endpoint, the connections that fetch revocation lists, and a
+    // new configuration each get their own.
+    let elsewhere = network
+        .tls("localhost", port.wrapping_add(1), None)
+        .unwrap();
+    assert!(!Arc::ptr_eq(&first.0, &elsewhere.0));
+    let unchecked = network
+        .without_revocation()
+        .tls("localhost", port, None)
+        .unwrap();
+    assert!(!Arc::ptr_eq(&first.0, &unchecked.0));
+    network.configure(pin("localhost", port, &server.der));
+    let renewed = network.tls("localhost", port, None).unwrap();
+    assert!(!Arc::ptr_eq(&first.0, &renewed.0));
+}
+
+/// A CA, a leaf for `localhost` that names `list_url` as its revocation
+/// list, and the CA's list, which revokes the leaf when `revoked`.
+struct Listed {
+    ca: Vec<u8>,
+    leaf: Identity,
+    list: Vec<u8>,
+}
+
+fn listed(list_url: &str, revoked: bool) -> Listed {
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca_params, &ca_key);
+
+    let leaf_key = KeyPair::generate().unwrap();
+    let mut leaf_params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    leaf_params.serial_number = Some(SerialNumber::from(4242u64));
+    leaf_params.crl_distribution_points = vec![CrlDistributionPoint {
+        uris: vec![list_url.to_owned()],
+    }];
+    let leaf = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+
+    let list = CertificateRevocationListParams {
+        this_update: date_time_ymd(2020, 1, 1),
+        next_update: date_time_ymd(4000, 1, 1),
+        crl_number: SerialNumber::from(1u64),
+        issuing_distribution_point: None,
+        revoked_certs: if revoked {
+            vec![RevokedCertParams {
+                serial_number: SerialNumber::from(4242u64),
+                revocation_time: date_time_ymd(2024, 1, 1),
+                reason_code: Some(RevocationReason::KeyCompromise),
+                invalidity_date: None,
+            }]
+        } else {
+            Vec::new()
+        },
+        key_identifier_method: rcgen::KeyIdMethod::Sha256,
+    }
+    .signed_by(&issuer)
+    .unwrap();
+    Listed {
+        ca: ca.der().to_vec(),
+        leaf: Identity {
+            der: leaf.der().to_vec(),
+            key_pem: leaf_key.serialize_pem(),
+            key_der: leaf_key.serialize_der(),
+        },
+        list: list.der().to_vec(),
+    }
+}
+
+/// Answers every HTTP request on `listener` with `body`; counts them.
+fn serve_list(listener: TcpListener, body: Vec<u8>) -> Arc<AtomicUsize> {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    std::thread::spawn(move || {
+        for tcp in listener.incoming() {
+            let Ok(mut tcp) = tcp else { return };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if tcp.read_exact(&mut byte).is_err() {
+                    break;
+                }
+                head.push(byte[0]);
+            }
+            counter.fetch_add(1, Ordering::SeqCst);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/pkix-crl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            drop(tcp.write_all(header.as_bytes()));
+            drop(tcp.write_all(&body));
+        }
+    });
+    hits
+}
+
+/// Trusts `ca` and nothing else added.
+fn trusting(ca: &[u8]) -> Network {
+    let network = Network::new();
+    network.configure(NetworkConfig {
+        authorities: vec![ca.to_vec()],
+        ..NetworkConfig::default()
+    });
+    network
+}
+
+#[test]
+fn a_leaf_revoked_by_its_issuers_list_is_refused_unless_pinned() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let list_port = listener.local_addr().unwrap().port();
+    let fixture = listed(&format!("http://127.0.0.1:{list_port}/ca.crl"), true);
+    let hits = serve_list(listener, fixture.list.clone());
+    let (port, served) = serve(fixture.leaf.server(both()), 2, |_| {});
+    let network = trusting(&fixture.ca);
+
+    let error = ping(&network, "localhost", port, None).err().unwrap();
+    let refused = refusal(&error);
+    assert!(refused.revoked, "{refused}");
+    assert_eq!(refused.sha256, hex(&sha256(&fixture.leaf.der)));
+    assert!(refused.to_string().contains("revoked"), "{refused}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Pinning the certificate is the person's own decision.
+    network.configure(NetworkConfig {
+        authorities: vec![fixture.ca.clone()],
+        ..pin("localhost", port, &fixture.leaf.der)
+    });
+    ping(&network, "localhost", port, None).unwrap();
+    assert_eq!(
+        served.join().unwrap(),
+        [Served::Failed, Served::Request(b"ping".to_vec())]
+    );
+}
+
+#[test]
+fn a_list_that_does_not_name_the_leaf_is_fetched_once_and_kept() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let list_port = listener.local_addr().unwrap().port();
+    let fixture = listed(&format!("http://127.0.0.1:{list_port}/ca.crl"), false);
+    let hits = serve_list(listener, fixture.list.clone());
+    let (port, served) = serve(fixture.leaf.server(both()), 2, |_| {});
+    let network = trusting(&fixture.ca);
+    ping(&network, "localhost", port, None).unwrap();
+    ping(&network, "localhost", port, None).unwrap();
+    served.join().unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn an_unreachable_or_unreadable_list_does_not_block_the_connection() {
+    // Nothing listens at the list's address.
+    let gone = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let fixture = listed(&format!("http://127.0.0.1:{gone}/ca.crl"), true);
+    let (port, served) = serve(fixture.leaf.server(both()), 1, |_| {});
+    ping(&trusting(&fixture.ca), "localhost", port, None).unwrap();
+    served.join().unwrap();
+
+    // The server answers with something that is no list; it is not asked
+    // again for a while.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let list_port = listener.local_addr().unwrap().port();
+    let fixture = listed(&format!("http://127.0.0.1:{list_port}/ca.crl"), true);
+    let hits = serve_list(listener, b"not a revocation list".to_vec());
+    let (port, served) = serve(fixture.leaf.server(both()), 2, |_| {});
+    let network = trusting(&fixture.ca);
+    ping(&network, "localhost", port, None).unwrap();
+    ping(&network, "localhost", port, None).unwrap();
+    served.join().unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn revocation_checking_can_be_switched_off() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let list_port = listener.local_addr().unwrap().port();
+    let fixture = listed(&format!("http://127.0.0.1:{list_port}/ca.crl"), true);
+    let hits = serve_list(listener, fixture.list.clone());
+    let (port, served) = serve(fixture.leaf.server(both()), 1, |_| {});
+    let network = Network::new();
+    network.configure(NetworkConfig {
+        authorities: vec![fixture.ca.clone()],
+        revocation: RevocationPolicy::Off,
+        ..NetworkConfig::default()
+    });
+    ping(&network, "localhost", port, None).unwrap();
+    served.join().unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn only_plain_http_lists_are_fetched_so_no_fetch_needs_a_revocation_check() {
+    let lists = TcpListener::bind("127.0.0.1:0").unwrap();
+    lists.set_nonblocking(true).unwrap();
+    let list_port = lists.local_addr().unwrap().port();
+    let fixture = listed(&format!("https://127.0.0.1:{list_port}/ca.crl"), true);
+    let (port, served) = serve(fixture.leaf.server(both()), 1, |_| {});
+    ping(&trusting(&fixture.ca), "localhost", port, None).unwrap();
+    served.join().unwrap();
+    assert_eq!(
+        lists.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn a_stapled_ocsp_response_that_says_revoked_refuses_the_server() {
+    use crate::ocsp::tests::{Reply, pki, revoked, staple};
+
+    let pki = pki();
+    // The windows are wide so that the test does not depend on the clock.
+    let reply = |forged_by| Reply {
+        status: revoked(1_700_000_000),
+        this_update: 1_700_000_000,
+        next_update: Some(4_000_000_000),
+        signer: &pki.ca,
+        delegated: false,
+        forged_by,
+    };
+    let good = Reply {
+        status: x509_ocsp::CertStatus::good(),
+        ..reply(None)
+    };
+    let with_staple = |ocsp: Vec<u8>| {
+        Arc::new(
+            ServerConfig::builder_with_provider(provider())
+                .with_protocol_versions(both())
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert_with_ocsp(
+                    vec![CertificateDer::from(pki.leaf.der.clone())],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pki.leaf.key_der.clone())),
+                    ocsp,
+                )
+                .unwrap(),
+        )
+    };
+    let (port, served) = serve_in_turn(
+        vec![
+            with_staple(staple(&pki.leaf, &pki.ca, &reply(None))),
+            with_staple(staple(&pki.leaf, &pki.ca, &good)),
+            // Revoked, but not by the issuer: it says nothing.
+            with_staple(staple(&pki.leaf, &pki.ca, &reply(Some(&pki.leaf)))),
+        ],
+        |_| {},
+    );
+    let network = trusting(&pki.ca.der);
+
+    let error = ping(&network, "localhost", port, None).err().unwrap();
+    let refused = refusal(&error);
+    assert!(refused.revoked, "{refused}");
+    assert!(refused.reason.contains("OCSP"), "{refused}");
+    ping(&network, "localhost", port, None).unwrap();
+    ping(&network, "localhost", port, None).unwrap();
+    assert_eq!(
+        served.join().unwrap(),
+        [
+            Served::Failed,
+            Served::Request(b"ping".to_vec()),
+            Served::Request(b"ping".to_vec())
+        ]
     );
 }

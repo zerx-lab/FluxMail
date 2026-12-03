@@ -45,6 +45,8 @@ pub enum Error {
     AuthorityNotFound(String),
     #[error("no certificate is pinned for {host}:{port}")]
     PinNotFound { host: String, port: u16 },
+    #[error("{0}")]
+    InvalidBypass(String),
     #[error("no identity has id {0}")]
     IdentityNotFound(IdentityId),
     #[error("the secret store has no DKIM key for identity {0}; set the key again")]
@@ -185,6 +187,7 @@ impl From<Error> for Failure {
             | Error::InvalidPort
             | Error::InvalidUsername
             | Error::InvalidCertificate(_)
+            | Error::InvalidBypass(_)
             | Error::InvalidFingerprint
             | Error::EmptyPassword
             | Error::InvalidTransfer(_)

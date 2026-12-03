@@ -5,10 +5,11 @@ use crate::{
     EmailAddress, Endpoint, Failure, FlagChange, Identity, IdentityFields, IdentityId, JunkFilter,
     KeyGeneration, KeyId, KeyImport, KeyInfo, Mailbox, MailboxId, MessageAuthentication,
     MessageBody, MessageFormat, MessageId, MessageScope, MessageSource, MessageSummary,
-    NetworkSettings, NewAccount, NewProxy, OAuthProvider, OperationId, OutboxId, OutboxItem,
-    PartId, PendingOperation, Quota, ReceiptPolicy, Report, Rule, RuleSet, Search, SearchResult,
-    SecretKeyExport, SenderLogo, ServerProtocol, ServerSettings, SieveScript,
-    SubmissionCapabilities, SyncState, ThreadId, ThreadSummary, UnsubscribeMethod, Vacation,
+    NetworkSettings, NewAccount, NewProxy, NewProxyRoute, OAuthProvider, OperationId, OutboxId,
+    OutboxItem, PartId, PendingOperation, ProxyMode, Quota, ReceiptPolicy, Report,
+    RevocationPolicy, Rule, RuleSet, Search, SearchResult, SecretKeyExport, SenderLogo,
+    ServerProtocol, ServerSettings, SieveScript, SubmissionCapabilities, SyncState, ThreadId,
+    ThreadSummary, UnsubscribeMethod, Vacation,
 };
 
 /// A read. The engine answers each with exactly one [`Response`] variant:
@@ -274,14 +275,15 @@ pub enum Command {
         sha256: String,
     },
     /// Trusts exactly the certificate with this SHA-256 (hex, any case) for
-    /// `host:port`, replacing an earlier pin there. How a server with a
-    /// self-signed certificate is accepted.
+    /// `host:port`, alongside the pins already there, so that a certificate
+    /// can be replaced without a gap. How a server with a self-signed
+    /// certificate is accepted.
     PinCertificate {
         host: String,
         port: u16,
         sha256: String,
     },
-    /// Removes the pin of `host:port`.
+    /// Removes every pin of `host:port`; [`Command::RemovePin`] removes one.
     UnpinCertificate {
         host: String,
         port: u16,
@@ -569,6 +571,47 @@ pub enum Command {
     SetReceiptPolicy {
         account: AccountId,
         policy: ReceiptPolicy,
+    },
+    /// Chooses where the global proxy comes from: the one set with
+    /// [`Command::SetProxy`] or the environment's. Answers with
+    /// [`Event::NetworkSettingsChanged`].
+    SetProxyMode {
+        mode: ProxyMode,
+    },
+    /// Sets the destinations that skip every proxy: host names
+    /// (`mail.example.com`), domains with their subdomains (`.example.com`)
+    /// and networks (`10.0.0.0/8`). A rule that cannot be read refuses the
+    /// whole list. Answers with [`Event::NetworkSettingsChanged`].
+    SetProxyBypass {
+        rules: Vec<String>,
+    },
+    /// Routes one account's connections its own way, or lets them follow the
+    /// global proxy again with `None`. Answers with
+    /// [`Event::NetworkSettingsChanged`].
+    SetAccountProxy {
+        account: AccountId,
+        route: Option<NewProxyRoute>,
+    },
+    /// Chooses whether servers' certificates are looked up for revocation.
+    /// Answers with [`Event::NetworkSettingsChanged`].
+    SetRevocationPolicy {
+        policy: RevocationPolicy,
+    },
+    /// Trusts the public key of the certificate with this SHA-256 of its
+    /// `SubjectPublicKeyInfo` (hex, any case) for `host:port`, alongside
+    /// the pins already there: a renewed certificate with the same key is
+    /// still accepted.
+    PinPublicKey {
+        host: String,
+        port: u16,
+        sha256: String,
+    },
+    /// Removes the one pin of `host:port` with this SHA-256 (hex, any case;
+    /// certificate or key), leaving the others.
+    RemovePin {
+        host: String,
+        port: u16,
+        sha256: String,
     },
 }
 
@@ -1889,8 +1932,16 @@ mod tests {
             pins: vec![crate::CertificatePin {
                 host: "mail.example.com".to_owned(),
                 port: 993,
+                kind: crate::PinKind::PublicKey,
                 sha256: "CD".repeat(32),
             }],
+            mode: crate::ProxyMode::System,
+            bypass: vec![".example.com".to_owned(), "10.0.0.0/8".to_owned()],
+            accounts: vec![crate::AccountProxy {
+                account: crate::AccountId::new(2),
+                route: crate::ProxyRoute::Direct,
+            }],
+            revocation: crate::RevocationPolicy::Off,
         }
     }
 

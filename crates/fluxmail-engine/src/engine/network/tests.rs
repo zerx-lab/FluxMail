@@ -1,7 +1,7 @@
 use fluxmail_proto::{
     CertificateInfo, CertificatePin, Command, Endpoint, Event, Failure, FailureKind,
-    NetworkSettings, NewProxy, Proxy, ProxyKind, ProxyLogin, Query, Response, Security,
-    ServerProtocol,
+    NetworkSettings, NewProxy, NewProxyRoute, Proxy, ProxyKind, ProxyLogin, ProxyMode, Query,
+    Response, RevocationPolicy, Security, ServerProtocol,
 };
 
 use crate::testing::{Fixture, authority, manual_sync};
@@ -156,6 +156,7 @@ fn stored_settings_reach_the_network_layer_when_the_engine_starts() {
         .put_pin(&CertificatePin {
             host: "mail.example.com".to_owned(),
             port: 993,
+            kind: fluxmail_proto::PinKind::Certificate,
             sha256: digest(SHA),
         })
         .unwrap();
@@ -201,6 +202,7 @@ fn pins_are_normalized_replaced_and_removed() {
         vec![CertificatePin {
             host: "mail.example.com".to_owned(),
             port: 993,
+            kind: fluxmail_proto::PinKind::Certificate,
             sha256: digest(SHA),
         }]
     );
@@ -209,7 +211,8 @@ fn pins_are_normalized_replaced_and_removed() {
         Event::NetworkSettingsChanged(_)
     ));
 
-    // The same server again replaces the pin; another port is another pin.
+    // The same server again adds a pin (rotation); another port is another
+    // server.
     engine
         .execute(Command::PinCertificate {
             host: "mail.example.com".to_owned(),
@@ -224,11 +227,40 @@ fn pins_are_normalized_replaced_and_removed() {
             sha256: digest("ef"),
         })
         .unwrap();
+    engine
+        .execute(Command::PinPublicKey {
+            host: "mail.example.com".to_owned(),
+            port: 993,
+            sha256: digest("12"),
+        })
+        .unwrap();
     let pins = settings(&engine).pins;
-    assert_eq!(pins.len(), 2);
-    assert_eq!(pins.first().unwrap().sha256, digest("CD"));
-    assert_eq!(pins.last().unwrap().host, "::1");
+    assert_eq!(pins.len(), 4);
+    assert_eq!(pins[1].sha256, digest("CD"));
+    assert_eq!(pins[2].host, "::1");
+    assert_eq!(
+        pins.last().unwrap().kind,
+        fluxmail_proto::PinKind::PublicKey
+    );
     assert_eq!(fx.network.applied().unwrap().pins, pins);
+
+    // One pin goes, the rotation keeps the others.
+    engine
+        .execute(Command::RemovePin {
+            host: "MAIL.example.com".to_owned(),
+            port: 993,
+            sha256: digest("cd"),
+        })
+        .unwrap();
+    assert_eq!(settings(&engine).pins.len(), 3);
+    let error = engine
+        .execute(Command::RemovePin {
+            host: "mail.example.com".to_owned(),
+            port: 993,
+            sha256: digest("cd"),
+        })
+        .unwrap_err();
+    assert!(matches!(error, Error::PinNotFound { .. }));
 
     engine
         .execute(Command::UnpinCertificate {
@@ -424,4 +456,139 @@ fn an_untrusted_certificate_is_its_own_failure_and_keeps_the_fingerprint() {
         !RemoteError::new(RemoteErrorKind::UntrustedCertificate, "").is_refusal(),
         "a pin is the remedy, not a different request"
     );
+}
+
+#[test]
+fn mode_bypass_rules_and_revocation_are_kept_applied_and_checked() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    let events = engine.subscribe();
+
+    engine
+        .execute(Command::SetProxyMode {
+            mode: ProxyMode::System,
+        })
+        .unwrap();
+    engine
+        .execute(Command::SetProxyBypass {
+            rules: vec![" .example.com ".to_owned(), "10.0.0.0/8".to_owned()],
+        })
+        .unwrap();
+    engine
+        .execute(Command::SetRevocationPolicy {
+            policy: RevocationPolicy::Off,
+        })
+        .unwrap();
+
+    let kept = settings(&engine);
+    assert_eq!(kept.mode, ProxyMode::System);
+    assert_eq!(kept.bypass, [".example.com", "10.0.0.0/8"]);
+    assert_eq!(kept.revocation, RevocationPolicy::Off);
+    let applied = fx.network.applied().unwrap();
+    assert_eq!(applied.mode, ProxyMode::System);
+    assert_eq!(applied.bypass, kept.bypass);
+    assert_eq!(applied.revocation, RevocationPolicy::Off);
+    for _ in 0..3 {
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::NetworkSettingsChanged(_)
+        ));
+    }
+
+    // A list with one unreadable rule is refused whole.
+    let error = engine
+        .execute(Command::SetProxyBypass {
+            rules: vec!["a.example".to_owned(), "BAD rule".to_owned()],
+        })
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidBypass(_)));
+    assert_eq!(kind(error), FailureKind::InvalidInput);
+    assert_eq!(settings(&engine).bypass, kept.bypass);
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn an_accounts_own_proxy_keeps_its_password_in_the_secret_store_and_goes_with_the_account() {
+    let fx = Fixture::new();
+    let account = fx.configured_account("ada@example.com");
+    let engine = engine(&fx);
+    let slot = SecretSlot::AccountProxyPassword(account.id);
+
+    engine
+        .execute(Command::SetAccountProxy {
+            account: account.id,
+            route: Some(NewProxyRoute::Proxy(proxy(Some(("ada", "hunter2"))))),
+        })
+        .unwrap();
+    let kept = settings(&engine);
+    assert_eq!(kept.accounts.len(), 1);
+    assert_eq!(kept.accounts[0].account, account.id);
+    assert!(!format!("{kept:?}").contains("hunter2"));
+    assert_eq!(fx.secrets.get(slot).unwrap().as_deref(), Some("hunter2"));
+    assert_eq!(
+        fx.network.applied().unwrap().accounts,
+        [(
+            account.id,
+            NewProxyRoute::Proxy(proxy(Some(("ada", "hunter2"))))
+        )]
+    );
+
+    // A route without a login forgets the password; the global proxy is untouched.
+    engine
+        .execute(Command::SetAccountProxy {
+            account: account.id,
+            route: Some(NewProxyRoute::Direct),
+        })
+        .unwrap();
+    assert_eq!(fx.secrets.get(slot).unwrap(), None);
+    assert_eq!(settings(&engine).proxy, None);
+
+    engine
+        .execute(Command::SetAccountProxy {
+            account: account.id,
+            route: Some(NewProxyRoute::Proxy(proxy(Some(("ada", "hunter2"))))),
+        })
+        .unwrap();
+    engine
+        .execute(Command::SetAccountProxy {
+            account: account.id,
+            route: None,
+        })
+        .unwrap();
+    assert!(settings(&engine).accounts.is_empty());
+    assert_eq!(fx.secrets.get(slot).unwrap(), None);
+
+    engine
+        .execute(Command::SetAccountProxy {
+            account: account.id,
+            route: Some(NewProxyRoute::Proxy(proxy(Some(("ada", "hunter2"))))),
+        })
+        .unwrap();
+    engine
+        .execute(Command::RemoveAccount { id: account.id })
+        .unwrap();
+    assert!(settings(&engine).accounts.is_empty());
+    assert_eq!(fx.secrets.get(slot).unwrap(), None);
+
+    let error = engine
+        .execute(Command::SetAccountProxy {
+            account: account.id,
+            route: Some(NewProxyRoute::System),
+        })
+        .unwrap_err();
+    assert_eq!(kind(error), FailureKind::NotFound);
+}
+
+#[test]
+fn an_accounts_sync_thread_works_in_the_accounts_network_scope() {
+    let fx = Fixture::new();
+    let account = fx.configured_account("ada@example.com");
+    let _engine = engine(&fx);
+    for _ in 0..500 {
+        if fx.network.entered().contains(&account.id) {
+            return;
+        }
+        std::thread::park_timeout(std::time::Duration::from_millis(10));
+    }
+    panic!("the sync thread never entered the account's scope");
 }

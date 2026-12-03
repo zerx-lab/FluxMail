@@ -372,12 +372,10 @@ impl Round<'_, '_, '_> {
             return Ok(false);
         };
         ops::within_upload_limit(&raw, self.driver.session.features().max_upload)?;
-        let remote = self.driver.session.append(
-            &target,
-            &raw,
-            summary.flags,
-            Some(summary.date),
-        )?;
+        let remote =
+            self.driver
+                .session
+                .append(&target, &raw, summary.flags, Some(summary.date))?;
         let mut storage = self.ctx.lock()?;
         let relocated = storage.relocate_messages(&[Relocation {
             id,

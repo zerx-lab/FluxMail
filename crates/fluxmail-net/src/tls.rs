@@ -14,6 +14,7 @@ use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, Error, OtherError, SignatureScheme,
 };
 
+use crate::revocation::{Refusal, Revocation};
 use crate::{ConnectError, cert};
 
 /// Why a server's certificate was refused, and which one it was: the
@@ -24,15 +25,26 @@ pub struct UntrustedCertificate {
     pub sha256: String,
     /// What the verifier found wrong.
     pub reason: String,
+    /// Whether the certificate chains to a trusted root and was revoked by
+    /// its issuer: the one refusal that a pin, not a new authority, answers.
+    pub revoked: bool,
 }
 
 impl fmt::Display for UntrustedCertificate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "the server's certificate is not trusted (SHA-256 {}): {}",
-            self.sha256, self.reason
-        )
+        if self.revoked {
+            write!(
+                f,
+                "the server's certificate has been revoked by its issuer (SHA-256 {}): {}",
+                self.sha256, self.reason
+            )
+        } else {
+            write!(
+                f,
+                "the server's certificate is not trusted (SHA-256 {}): {}",
+                self.sha256, self.reason
+            )
+        }
     }
 }
 
@@ -52,14 +64,46 @@ pub fn untrusted_in(error: &Error) -> Option<&UntrustedCertificate> {
     other.downcast_ref::<UntrustedCertificate>()
 }
 
-/// The trust anchors plus the one certificate that may stand in for them.
+fn refusal(digest: &[u8; 32], reason: String, revoked: bool) -> Error {
+    Error::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(
+        UntrustedCertificate {
+            sha256: cert::hex(digest),
+            reason,
+            revoked,
+        },
+    ))))
+}
+
+/// The certificates a person trusts for one `host:port`, however they were
+/// issued.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct PinSet {
+    /// SHA-256 of a leaf certificate's DER encoding.
+    pub(crate) certificates: Vec<[u8; 32]>,
+    /// SHA-256 of a leaf certificate's `SubjectPublicKeyInfo`: the key,
+    /// whatever certificate carries it.
+    pub(crate) keys: Vec<[u8; 32]>,
+}
+
+impl PinSet {
+    fn accepts(&self, leaf: &[u8], digest: &[u8; 32]) -> bool {
+        self.certificates.contains(digest)
+            || (!self.keys.is_empty()
+                && cert::spki_sha256(leaf).is_some_and(|key| self.keys.contains(&key)))
+    }
+}
+
+/// The trust anchors plus the certificates that may stand in for them.
 #[derive(Debug)]
 pub(crate) struct Verifier {
     pub(crate) inner: Arc<WebPkiServerVerifier>,
-    /// SHA-256 of the one leaf certificate the person pinned for this
-    /// `host:port`. It is accepted whatever its chain, name or dates say;
-    /// the handshake signature is still checked against its key.
-    pub(crate) pin: Option<[u8; 32]>,
+    /// The leaf certificates, or keys, the person pinned for this
+    /// `host:port`. One is accepted whatever its chain, name, dates or
+    /// revocation say; the handshake signature is still checked against its
+    /// key.
+    pub(crate) pins: PinSet,
+    /// Revocation checks of a chain that verified; `None` switches them off.
+    pub(crate) revocation: Option<Revocation>,
 }
 
 impl ServerCertVerifier for Verifier {
@@ -72,20 +116,29 @@ impl ServerCertVerifier for Verifier {
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
         let digest = cert::sha256(end_entity.as_ref());
-        if self.pin == Some(digest) {
+        if self.pins.accepts(end_entity.as_ref(), &digest) {
             return Ok(ServerCertVerified::assertion());
         }
         self.inner
             .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
             .map_err(|error| match error {
-                Error::InvalidCertificate(reason) => Error::InvalidCertificate(
-                    CertificateError::Other(OtherError(Arc::new(UntrustedCertificate {
-                        sha256: cert::hex(&digest),
-                        reason: format!("{reason:?}"),
-                    }))),
-                ),
+                Error::InvalidCertificate(reason) => refusal(&digest, format!("{reason:?}"), false),
                 other => other,
-            })
+            })?;
+        if let Some(revocation) = &self.revocation {
+            revocation
+                .check(end_entity, intermediates, server_name, ocsp_response, now)
+                .map_err(|refused| match refused {
+                    Refusal::Revoked(by) => {
+                        refusal(&digest, format!("revoked according to {by}"), true)
+                    }
+                    Refusal::Other(Error::InvalidCertificate(reason)) => {
+                        refusal(&digest, format!("{reason:?}"), false)
+                    }
+                    Refusal::Other(other) => other,
+                })?;
+        }
+        Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -157,6 +210,9 @@ impl ServerCertVerifier for Inspector {
 pub struct ClientIdentity {
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
+    /// SHA-256 of the chain's DER encodings, which names the identity in
+    /// the TLS configurations kept for reuse.
+    id: [u8; 32],
 }
 
 impl ClientIdentity {
@@ -174,7 +230,15 @@ impl ClientIdentity {
         }
         let key = PrivateKeyDer::from_pem_slice(private_key.as_bytes())
             .map_err(|error| ConnectError::Identity(format!("unreadable private key: {error}")))?;
-        Ok(Self { chain, key })
+        Ok(Self {
+            chain,
+            key,
+            id: cert::sha256(certificates),
+        })
+    }
+
+    pub(crate) fn id(&self) -> [u8; 32] {
+        self.id
     }
 }
 
@@ -183,6 +247,7 @@ impl Clone for ClientIdentity {
         Self {
             chain: self.chain.clone(),
             key: self.key.clone_key(),
+            id: self.id,
         }
     }
 }
@@ -197,10 +262,20 @@ impl fmt::Debug for ClientIdentity {
     }
 }
 
-/// A TLS client configuration for one connection: how the server is
-/// verified and which identity the client offers.
+/// A TLS client configuration: how servers are verified and which identity
+/// the client offers. Connections made from clones of it share one TLS
+/// session store, so a later connection to a server can resume an earlier
+/// session instead of starting a full handshake.
 #[derive(Clone)]
 pub struct TlsConfig(pub(crate) Arc<ClientConfig>);
+
+impl TlsConfig {
+    /// Whether `other` is the same configuration, with the same session
+    /// store.
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 impl fmt::Debug for TlsConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

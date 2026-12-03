@@ -195,6 +195,14 @@ impl Engine {
                 self.pin_certificate(&host, port, &sha256)
             }
             Command::UnpinCertificate { host, port } => self.unpin_certificate(&host, port),
+            Command::SetProxyMode { mode } => self.set_proxy_mode(mode),
+            Command::SetProxyBypass { rules } => self.set_proxy_bypass(rules),
+            Command::SetAccountProxy { account, route } => self.set_account_proxy(account, route),
+            Command::SetRevocationPolicy { policy } => self.set_revocation_policy(policy),
+            Command::PinPublicKey { host, port, sha256 } => {
+                self.pin_public_key(&host, port, &sha256)
+            }
+            Command::RemovePin { host, port, sha256 } => self.remove_pin(&host, port, &sha256),
             Command::FetchOlder { mailbox, count } => self.fetch_older(mailbox, count),
             Command::FetchThread { thread } => self.fetch_thread(thread),
             Command::SetFlags { messages, change } => self.set_flags(messages, &change),

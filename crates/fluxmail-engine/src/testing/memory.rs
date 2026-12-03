@@ -7,17 +7,19 @@ use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
 
 use fluxmail_proto::{
-    Account, AccountId, CertificatePin, Correspondent, CryptoScheme, Identity, IdentityFields,
-    IdentityId, KeyId, KeyInfo, Mailbox, MailboxId, MailboxRole, MessageFlags, MessageId,
-    MessageScope, MessageSummary, NewAccount, OutboxId, OutboxItem, OutboxState, PartId, Proxy,
-    ReceiptPolicy, SearchCriteria, SearchScope, ServerSettings, ThreadId, ThreadSummary,
+    Account, AccountId, AccountProxy, CertificatePin, Correspondent, CryptoScheme, Identity,
+    IdentityFields, IdentityId, KeyId, KeyInfo, Mailbox, MailboxId, MailboxRole, MessageFlags,
+    MessageId, MessageScope, MessageSummary, NewAccount, OutboxId, OutboxItem, OutboxState, PartId,
+    Proxy, ProxyRoute, ReceiptPolicy, SearchCriteria, SearchScope, ServerSettings, ThreadId,
+    ThreadSummary,
 };
 
 use super::locked;
 use crate::{
     Authority, AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, JunkModel,
     JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate,
-    MailboxesReplaced, MessageLocation, MessageRef, MessageText, NewKey, NewMessage, NewOutbox,
+    MailboxesReplaced, MessageLocation, MessageRef, MessageText, NetworkOptions, NewKey,
+    NewMessage, NewOutbox,
     ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Storage,
     StorageError, StoredMailbox, StoredNetwork, ThreadLinks, TokenCounts, Uid,
 };
@@ -36,6 +38,8 @@ struct StorageData {
     keys: Vec<HeldKey>,
     peers: Vec<AutocryptPeer>,
     proxy: Option<Proxy>,
+    options: NetworkOptions,
+    account_proxies: Vec<AccountProxy>,
     authorities: Vec<Authority>,
     pins: Vec<CertificatePin>,
     uidls: HashMap<AccountId, HashMap<String, i64>>,
@@ -632,6 +636,7 @@ impl Storage for MemoryStorage {
         data.local_rules.remove(&id);
         data.vacation_replies.retain(|(owner, _), _| *owner != id);
         data.receipt_policies.remove(&id);
+        data.account_proxies.retain(|entry| entry.account != id);
         data.ops.retain(|op| op.account != id);
         let dropped: Vec<KeyId> = data
             .keys
@@ -2632,6 +2637,8 @@ impl Storage for MemoryStorage {
         let data = locked(&self.0);
         Ok(StoredNetwork {
             proxy: data.proxy.clone(),
+            options: data.options.clone(),
+            account_proxies: data.account_proxies.clone(),
             authorities: data.authorities.clone(),
             pins: data.pins.clone(),
         })
@@ -2680,15 +2687,10 @@ impl Storage for MemoryStorage {
         let mut data = locked(&self.0);
         let mut pin = pin.clone();
         pin.sha256 = pin.sha256.to_uppercase();
-        match data
-            .pins
-            .iter_mut()
-            .find(|held| held.host == pin.host && held.port == pin.port)
-        {
-            Some(held) if *held == pin => return Ok(()),
-            Some(held) => *held = pin,
-            None => data.pins.push(pin),
+        if data.pins.contains(&pin) {
+            return Ok(());
         }
+        data.pins.push(pin);
         data.writes += 1;
         Ok(())
     }
@@ -2781,6 +2783,62 @@ impl Storage for MemoryStorage {
         data.receipt_policies.insert(account, policy);
         data.writes += 1;
         Ok(true)
+    }
+
+    fn delete_pin_digest(
+        &mut self,
+        host: &str,
+        port: u16,
+        sha256: &str,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let before = data.pins.len();
+        data.pins.retain(|held| {
+            !(held.host == host && held.port == port && held.sha256.eq_ignore_ascii_case(sha256))
+        });
+        let removed = data.pins.len() != before;
+        if removed {
+            data.writes += 1;
+        }
+        Ok(removed)
+    }
+
+    fn set_network_options(&mut self, options: &NetworkOptions) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        if data.options == *options {
+            return Ok(());
+        }
+        data.options = options.clone();
+        data.writes += 1;
+        Ok(())
+    }
+
+    fn set_account_proxy(
+        &mut self,
+        account: AccountId,
+        route: Option<&ProxyRoute>,
+    ) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        if !data.accounts.iter().any(|held| held.id == account) {
+            return Err(StorageError::backend(io::Error::other(format!(
+                "no account has id {account}"
+            ))));
+        }
+        let before = data.account_proxies.clone();
+        data.account_proxies
+            .retain(|entry| entry.account != account);
+        if let Some(route) = route {
+            data.account_proxies.push(AccountProxy {
+                account,
+                route: route.clone(),
+            });
+            data.account_proxies
+                .sort_by_key(|entry| entry.account.get());
+        }
+        if data.account_proxies != before {
+            data.writes += 1;
+        }
+        Ok(())
     }
 }
 

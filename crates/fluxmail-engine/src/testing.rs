@@ -2,6 +2,7 @@
 //! its trait documents. Cloning one gives another handle to the same state,
 //! so a test keeps a handle while the engine owns another.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -120,6 +121,7 @@ struct NetworkData {
     applied: Vec<NetworkConfig>,
     presented: HashMap<String, Vec<CertificateInfo>>,
     inspected: Vec<(ServerProtocol, Endpoint)>,
+    entered: Vec<AccountId>,
 }
 
 /// The authority [`FakeNetwork::read_authorities`] makes of the line `name`.
@@ -158,6 +160,11 @@ impl FakeNetwork {
     pub(crate) fn inspected(&self) -> Vec<(ServerProtocol, Endpoint)> {
         locked(&self.0).inspected.clone()
     }
+
+    /// The accounts whose scope a thread entered, in order.
+    pub(crate) fn entered(&self) -> Vec<AccountId> {
+        locked(&self.0).entered.clone()
+    }
 }
 
 impl Network for FakeNetwork {
@@ -189,6 +196,18 @@ impl Network for FakeNetwork {
         data.presented.get(&endpoint.host).cloned().ok_or_else(|| {
             RemoteError::new(RemoteErrorKind::Unreachable, "no server answers there")
         })
+    }
+
+    fn check_bypass(&self, rules: &[String]) -> Result<(), String> {
+        match rules.iter().find(|rule| rule.starts_with("BAD")) {
+            Some(rule) => Err(format!("{rule} is not a bypass rule")),
+            None => Ok(()),
+        }
+    }
+
+    fn enter(&self, account: AccountId) -> Box<dyn Any> {
+        locked(&self.0).entered.push(account);
+        Box::new(())
     }
 }
 

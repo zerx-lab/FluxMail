@@ -1,9 +1,12 @@
 //! The network settings of the [`Storage`](fluxmail_engine::Storage) impl:
-//! the proxy, the certificate authorities a person added and the pins. The
-//! proxy's password is not here; the secret store keeps it.
+//! the proxy, how it is chosen, the certificate authorities a person added,
+//! the pins and the accounts that have a proxy of their own. A proxy's
+//! password is not here; the secret store keeps it.
 
-use fluxmail_engine::{Authority, StorageError, StoredNetwork};
-use fluxmail_proto::{CertificateInfo, CertificatePin, Proxy};
+use fluxmail_engine::{Authority, NetworkOptions, StorageError, StoredNetwork};
+use fluxmail_proto::{
+    AccountId, AccountProxy, CertificateInfo, CertificatePin, PinKind, Proxy, ProxyRoute,
+};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
@@ -11,10 +14,31 @@ use sea_orm::{
 
 use crate::convert::{decode, encode};
 use crate::db::backend;
-use crate::entity::{certificate_pin, proxy, trusted_authority};
+use crate::entity::{account_proxy, certificate_pin, network_option, proxy, trusted_authority};
 
 /// The only row of `proxy`.
 const PROXY_ROW: i64 = 1;
+
+/// The only row of `network_options`.
+const OPTIONS_ROW: i64 = 1;
+
+/// How a pin's kind is kept (the column's default is `certificate`).
+fn kind_text(kind: PinKind) -> &'static str {
+    match kind {
+        PinKind::Certificate => "certificate",
+        PinKind::PublicKey => "public_key",
+    }
+}
+
+fn kind_from(text: &str) -> Result<PinKind, StorageError> {
+    match text {
+        "certificate" => Ok(PinKind::Certificate),
+        "public_key" => Ok(PinKind::PublicKey),
+        other => Err(StorageError::backend(std::io::Error::other(format!(
+            "a pin has the unknown kind {other:?}"
+        )))),
+    }
+}
 
 pub(crate) fn read(db: &impl ConnectionTrait) -> Result<StoredNetwork, StorageError> {
     let proxy = proxy::Entity::find_by_id(PROXY_ROW)
@@ -53,14 +77,43 @@ pub(crate) fn read(db: &impl ConnectionTrait) -> Result<StoredNetwork, StorageEr
         .all(db)
         .map_err(backend)?
         .into_iter()
-        .map(|row| CertificatePin {
-            host: row.host,
-            port: row.port,
-            sha256: row.sha256,
+        .map(|row| {
+            Ok(CertificatePin {
+                host: row.host,
+                port: row.port,
+                kind: kind_from(&row.kind)?,
+                sha256: row.sha256,
+            })
         })
-        .collect();
+        .collect::<Result<_, StorageError>>()?;
+    let options = network_option::Entity::find_by_id(OPTIONS_ROW)
+        .one(db)
+        .map_err(backend)?
+        .map(|row| {
+            Ok::<_, StorageError>(NetworkOptions {
+                mode: decode(&row.mode)?,
+                bypass: decode(&row.bypass)?,
+                revocation: decode(&row.revocation)?,
+            })
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let account_proxies = account_proxy::Entity::find()
+        .order_by_asc(account_proxy::Column::AccountId)
+        .all(db)
+        .map_err(backend)?
+        .into_iter()
+        .map(|row| {
+            Ok(AccountProxy {
+                account: AccountId::new(row.account_id),
+                route: decode(&row.route)?,
+            })
+        })
+        .collect::<Result<_, StorageError>>()?;
     Ok(StoredNetwork {
         proxy,
+        options,
+        account_proxies,
         authorities,
         pins,
     })
@@ -143,17 +196,23 @@ pub(crate) fn delete_authority(
 }
 
 pub(crate) fn put_pin(db: &DatabaseConnection, pin: &CertificatePin) -> Result<(), StorageError> {
-    // A server pinned again keeps its row, so its place in the order.
+    // A pin kept already keeps its row, so its place in the order.
     certificate_pin::Entity::insert(certificate_pin::ActiveModel {
         host: Set(pin.host.clone()),
         port: Set(pin.port),
+        kind: Set(kind_text(pin.kind).to_owned()),
         sha256: Set(pin.sha256.to_uppercase()),
         ..Default::default()
     })
     .on_conflict(
-        OnConflict::columns([certificate_pin::Column::Host, certificate_pin::Column::Port])
-            .update_column(certificate_pin::Column::Sha256)
-            .to_owned(),
+        OnConflict::columns([
+            certificate_pin::Column::Host,
+            certificate_pin::Column::Port,
+            certificate_pin::Column::Kind,
+            certificate_pin::Column::Sha256,
+        ])
+        .do_nothing()
+        .to_owned(),
     )
     .exec_without_returning(db)
     .map_err(backend)?;
@@ -171,4 +230,68 @@ pub(crate) fn delete_pin(
         .exec(db)
         .map_err(backend)?;
     Ok(deleted.rows_affected > 0)
+}
+
+pub(crate) fn delete_pin_digest(
+    db: &impl ConnectionTrait,
+    host: &str,
+    port: u16,
+    sha256: &str,
+) -> Result<bool, StorageError> {
+    let deleted = certificate_pin::Entity::delete_many()
+        .filter(certificate_pin::Column::Host.eq(host))
+        .filter(certificate_pin::Column::Port.eq(port))
+        .filter(certificate_pin::Column::Sha256.eq(sha256.to_uppercase()))
+        .exec(db)
+        .map_err(backend)?;
+    Ok(deleted.rows_affected > 0)
+}
+
+pub(crate) fn set_options(
+    db: &DatabaseConnection,
+    options: &NetworkOptions,
+) -> Result<(), StorageError> {
+    network_option::Entity::insert(network_option::ActiveModel {
+        id: Set(OPTIONS_ROW),
+        mode: Set(encode(&options.mode)?),
+        bypass: Set(encode(&options.bypass)?),
+        revocation: Set(encode(&options.revocation)?),
+    })
+    .on_conflict(
+        OnConflict::column(network_option::Column::Id)
+            .update_columns([
+                network_option::Column::Mode,
+                network_option::Column::Bypass,
+                network_option::Column::Revocation,
+            ])
+            .to_owned(),
+    )
+    .exec_without_returning(db)
+    .map_err(backend)?;
+    Ok(())
+}
+
+pub(crate) fn set_account_proxy(
+    db: &DatabaseConnection,
+    account: AccountId,
+    route: Option<&ProxyRoute>,
+) -> Result<(), StorageError> {
+    let Some(route) = route else {
+        account_proxy::Entity::delete_by_id(account.get())
+            .exec(db)
+            .map_err(backend)?;
+        return Ok(());
+    };
+    account_proxy::Entity::insert(account_proxy::ActiveModel {
+        account_id: Set(account.get()),
+        route: Set(encode(route)?),
+    })
+    .on_conflict(
+        OnConflict::column(account_proxy::Column::AccountId)
+            .update_column(account_proxy::Column::Route)
+            .to_owned(),
+    )
+    .exec_without_returning(db)
+    .map_err(backend)?;
+    Ok(())
 }

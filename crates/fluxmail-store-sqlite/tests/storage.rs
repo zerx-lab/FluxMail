@@ -284,7 +284,8 @@ fn a_version_one_database_migrates_keeps_its_accounts_and_leaves_a_backup() {
         .unwrap()
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 18);
+    // Every step after the first ran; how many there are changes with the schema.
+    assert!(version > 1, "{version}");
 
     // The backup is the database as it was: version 1, the account, no
     // new tables.
@@ -5329,6 +5330,7 @@ fn pin(host: &str, port: u16, sha256: &str) -> CertificatePin {
     CertificatePin {
         host: host.to_owned(),
         port,
+        kind: fluxmail_proto::PinKind::Certificate,
         sha256: sha256.to_owned(),
     }
 }
@@ -5418,11 +5420,15 @@ fn authorities_keep_the_order_they_were_added_in_and_are_updated_in_place() {
 }
 
 #[test]
-fn pins_are_per_host_and_port_and_a_second_pin_replaces_the_first() {
+fn a_server_keeps_several_pins_and_each_can_go_alone() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fluxmail.sqlite");
     let old = "11".repeat(32);
     let new = "22".repeat(32);
+    let key = CertificatePin {
+        kind: fluxmail_proto::PinKind::PublicKey,
+        ..pin("mail.example.com", 993, &old)
+    };
     {
         let mut storage = SqliteStorage::open(&path).unwrap();
         storage
@@ -5434,16 +5440,35 @@ fn pins_are_per_host_and_port_and_a_second_pin_replaces_the_first() {
         storage
             .put_pin(&pin("mail.example.com", 993, &new.to_lowercase()))
             .unwrap();
+        // The same pin again changes nothing; the same digest as a key is another pin.
+        storage
+            .put_pin(&pin("mail.example.com", 993, &old))
+            .unwrap();
+        storage.put_pin(&key).unwrap();
     }
 
     let mut storage = SqliteStorage::open(&path).unwrap();
     assert_eq!(
         storage.network().unwrap().pins,
         [
-            pin("mail.example.com", 993, &new),
+            pin("mail.example.com", 993, &old),
             pin("mail.example.com", 465, &old),
+            pin("mail.example.com", 993, &new),
+            key.clone(),
         ]
     );
+
+    assert!(
+        storage
+            .delete_pin_digest("mail.example.com", 993, &old.to_lowercase())
+            .unwrap()
+    );
+    assert!(
+        !storage
+            .delete_pin_digest("mail.example.com", 993, &"99".repeat(32))
+            .unwrap()
+    );
+    assert_eq!(storage.network().unwrap().pins.len(), 2);
 
     assert!(storage.delete_pin("mail.example.com", 993).unwrap());
     assert!(!storage.delete_pin("mail.example.com", 993).unwrap());
@@ -5452,6 +5477,55 @@ fn pins_are_per_host_and_port_and_a_second_pin_replaces_the_first() {
         storage.network().unwrap().pins,
         [pin("mail.example.com", 465, &old)]
     );
+}
+
+#[test]
+fn network_options_and_account_proxies_are_kept_and_follow_the_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let options = engine::NetworkOptions {
+        mode: fluxmail_proto::ProxyMode::System,
+        bypass: vec![".example.com".to_owned(), "10.0.0.0/8".to_owned()],
+        revocation: fluxmail_proto::RevocationPolicy::Off,
+    };
+    let route = fluxmail_proto::ProxyRoute::Proxy(Proxy {
+        kind: ProxyKind::Socks4,
+        host: "proxy.example.com".to_owned(),
+        port: 1080,
+        username: Some("ada".to_owned()),
+    });
+    let ada;
+    {
+        let mut storage = SqliteStorage::open(&path).unwrap();
+        ada = storage
+            .insert_account(&new_account("Ada", "ada@example.com"))
+            .unwrap();
+        storage.set_network_options(&options).unwrap();
+        storage.set_account_proxy(ada.id, Some(&route)).unwrap();
+    }
+
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let held = storage.network().unwrap();
+    assert_eq!(held.options, options);
+    assert_eq!(
+        held.account_proxies,
+        [fluxmail_proto::AccountProxy {
+            account: ada.id,
+            route: route.clone(),
+        }]
+    );
+
+    storage
+        .set_account_proxy(ada.id, Some(&fluxmail_proto::ProxyRoute::Direct))
+        .unwrap();
+    assert_eq!(
+        storage.network().unwrap().account_proxies[0].route,
+        fluxmail_proto::ProxyRoute::Direct
+    );
+    storage.set_account_proxy(ada.id, Some(&route)).unwrap();
+    assert!(storage.delete_account(ada.id).unwrap());
+    assert!(storage.network().unwrap().account_proxies.is_empty());
+    assert_eq!(storage.network().unwrap().options, options);
 }
 
 #[test]

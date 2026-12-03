@@ -11,7 +11,7 @@ use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
 use super::*;
-use crate::{NetworkConfig, Pin, Proxy, ProxyKind, hex, sha256};
+use crate::{NetworkConfig, Pin, Proxy, ProxyChoice, ProxyKind, hex, sha256};
 
 fn builder() -> ureq::config::ConfigBuilder<AgentScope> {
     Agent::config_builder().http_status_as_error(false)
@@ -191,7 +191,7 @@ fn requests_go_through_the_proxy_with_the_name_unresolved() {
     });
     let network = Network::new();
     network.configure(NetworkConfig {
-        proxy: Some(Proxy {
+        proxy: ProxyChoice::Proxy(Proxy {
             kind: ProxyKind::HttpConnect,
             host: "127.0.0.1".to_owned(),
             port: proxy_port,
@@ -257,7 +257,7 @@ fn a_proxy_cannot_be_checked_for_names_but_is_for_addresses() {
     let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
     let network = Network::new();
     network.configure(NetworkConfig {
-        proxy: Some(Proxy {
+        proxy: ProxyChoice::Proxy(Proxy {
             kind: ProxyKind::HttpConnect,
             host: "127.0.0.1".to_owned(),
             port: proxy.local_addr().unwrap().port(),

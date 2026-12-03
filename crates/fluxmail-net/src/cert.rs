@@ -8,7 +8,7 @@ use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use x509_cert::Certificate;
-use x509_cert::der::Decode;
+use x509_cert::der::{Decode, Encode};
 use x509_cert::ext::pkix::SubjectAltName;
 use x509_cert::ext::pkix::name::GeneralName;
 
@@ -28,6 +28,8 @@ pub enum CertificateError {
 pub struct CertificateDetails {
     /// SHA-256 of the DER encoding; uppercase hex.
     pub sha256: String,
+    /// SHA-256 of the DER `SubjectPublicKeyInfo`; uppercase hex.
+    pub spki_sha256: String,
     /// The subject, in RFC 4514 form.
     pub subject: String,
     pub issuer: String,
@@ -44,6 +46,18 @@ pub fn sha256(der: &[u8]) -> [u8; 32] {
     let mut out = [0; 32];
     out.copy_from_slice(digest::digest(&digest::SHA256, der).as_ref());
     out
+}
+
+/// SHA-256 of the DER `SubjectPublicKeyInfo` of the certificate `der`: what
+/// stays the same when a certificate is renewed with the same key.
+pub fn spki_sha256(der: &[u8]) -> Option<[u8; 32]> {
+    let certificate = Certificate::from_der(der).ok()?;
+    let info = certificate
+        .tbs_certificate
+        .subject_public_key_info
+        .to_der()
+        .ok()?;
+    Some(sha256(&info))
 }
 
 /// Uppercase hex without separators.
@@ -111,6 +125,9 @@ pub fn describe(der: &[u8]) -> Result<CertificateDetails, CertificateError> {
     }
     Ok(CertificateDetails {
         sha256: hex(&sha256(der)),
+        spki_sha256: spki_sha256(der)
+            .map(|digest| hex(&digest))
+            .unwrap_or_default(),
         subject: tbs.subject.to_string(),
         issuer: tbs.issuer.to_string(),
         not_before: seconds(&tbs.validity.not_before),

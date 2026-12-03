@@ -135,6 +135,7 @@ pub(crate) fn run(
     stop: &IdleStop,
     listen: Listen,
 ) {
+    let _scope = shared.network.enter(account);
     let ctx = Ctx {
         shared,
         account,

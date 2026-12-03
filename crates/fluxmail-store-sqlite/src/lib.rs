@@ -38,14 +38,16 @@ use std::path::{Path, PathBuf};
 use fluxmail_engine::{
     Authority, AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, JunkModel,
     JunkTraining, LocalRules, MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate,
-    MailboxesReplaced, MessageLocation, MessageRef, MessageText, NewKey, NewMessage, NewOutbox,
+    MailboxesReplaced, MessageLocation, MessageRef, MessageText, NetworkOptions, NewKey,
+    NewMessage, NewOutbox,
     ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Storage,
     StorageError, StoredMailbox, StoredNetwork, ThreadLinks, Uid,
 };
 use fluxmail_proto::{
     Account, AccountId, CertificatePin, CryptoScheme, Failure, FailureKind, Identity,
     IdentityFields, IdentityId, KeyId, KeyInfo, MailboxId, MailboxRole, MessageFlags, MessageId,
-    MessageScope, MessageSummary, NewAccount, OutboxId, OutboxState, PartId, Proxy, ReceiptPolicy,
+    MessageScope, MessageSummary, NewAccount, OutboxId, OutboxState, PartId, Proxy, ProxyRoute,
+    ReceiptPolicy,
     SearchCriteria, SearchScope, ServerSettings, ThreadId, ThreadSummary,
 };
 use rusqlite::Connection;
@@ -968,5 +970,32 @@ impl Storage for SqliteStorage {
     ) -> Result<bool, StorageError> {
         self.worker
             .run(move |db| local_rules::set_policy(db, account, policy))
+    }
+
+    fn delete_pin_digest(
+        &mut self,
+        host: &str,
+        port: u16,
+        sha256: &str,
+    ) -> Result<bool, StorageError> {
+        let (host, sha256) = (host.to_owned(), sha256.to_owned());
+        self.worker
+            .run(move |db| network::delete_pin_digest(db, &host, port, &sha256))
+    }
+
+    fn set_network_options(&mut self, options: &NetworkOptions) -> Result<(), StorageError> {
+        let options = options.clone();
+        self.worker
+            .run(move |db| network::set_options(db, &options))
+    }
+
+    fn set_account_proxy(
+        &mut self,
+        account: AccountId,
+        route: Option<&ProxyRoute>,
+    ) -> Result<(), StorageError> {
+        let route = route.cloned();
+        self.worker
+            .run(move |db| network::set_account_proxy(db, account, route.as_ref()))
     }
 }

@@ -1,9 +1,11 @@
 //! Adapters for services that a test does not exercise. A test must install
 //! an explicit fake before exercising any of these service methods.
 
+use std::any::Any;
+
 use fluxmail_proto::{
-    CertificateInfo, CryptoScheme, DkimKeySource, EmailAddress, Endpoint, MessageAuthentication,
-    OAuthProvider, SenderLogo, ServerProtocol, ServerSettings,
+    AccountId, CertificateInfo, CryptoScheme, DkimKeySource, EmailAddress, Endpoint,
+    MessageAuthentication, OAuthProvider, SenderLogo, ServerProtocol, ServerSettings,
 };
 
 use super::engine::{
@@ -235,5 +237,14 @@ impl Network for UnusedService {
         _endpoint: &Endpoint,
     ) -> Result<Vec<CertificateInfo>, RemoteError> {
         unexpected("Network::server_certificates")
+    }
+
+    fn check_bypass(&self, _rules: &[String]) -> Result<(), String> {
+        unexpected("Network::check_bypass")
+    }
+
+    /// Every account's threads enter their scope; there is none to enter.
+    fn enter(&self, _account: AccountId) -> Box<dyn Any> {
+        Box::new(())
     }
 }

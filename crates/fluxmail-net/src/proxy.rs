@@ -1,10 +1,11 @@
-//! Reaching a server through a SOCKS5 (RFC 1928, with RFC 1929 user name and
-//! password) or HTTP CONNECT proxy. The proxy resolves the server's name
-//! itself, so no lookup of it leaks to the local network.
+//! Reaching a server through a SOCKS4/4a, SOCKS5 (RFC 1928, with RFC 1929
+//! user name and password), HTTP CONNECT or HTTPS (CONNECT inside TLS to
+//! the proxy) proxy. The proxy resolves the server's name itself, so no
+//! lookup of it leaks to the local network.
 
 use std::fmt;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv6Addr, TcpStream};
+use std::net::{IpAddr, Ipv6Addr};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -18,6 +19,12 @@ pub enum ProxyKind {
     Socks5,
     /// An HTTP proxy asked to open a tunnel with `CONNECT`.
     HttpConnect,
+    /// SOCKS version 4, or 4a for a host name (the proxy resolves it). A
+    /// user name is sent as the user id; there is no password.
+    Socks4,
+    /// An HTTP proxy reached over TLS (verified like any server), then
+    /// asked to open a tunnel with `CONNECT`.
+    Https,
 }
 
 /// A user name and password for the proxy.
@@ -47,11 +54,11 @@ pub struct Proxy {
 }
 
 impl Proxy {
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         format!("{}:{}", self.host, self.port)
     }
 
-    fn failed(&self, reason: impl Into<String>) -> ConnectError {
+    pub(crate) fn failed(&self, reason: impl Into<String>) -> ConnectError {
         ConnectError::Proxy {
             proxy: self.label(),
             reason: reason.into(),
@@ -61,16 +68,19 @@ impl Proxy {
 
 /// Asks the proxy, already connected on `tcp`, to open a tunnel to
 /// `host:port`. On success `tcp` carries the server's bytes, starting
-/// with nothing the proxy added.
+/// with nothing the proxy added. An [`Https`](ProxyKind::Https) proxy is
+/// spoken to with `CONNECT` like an HTTP one; `tcp` is then the TLS
+/// session with the proxy.
 pub(crate) fn tunnel(
-    tcp: &mut TcpStream,
+    tcp: &mut (impl Read + Write),
     proxy: &Proxy,
     host: &str,
     port: u16,
 ) -> Result<(), ConnectError> {
     match proxy.kind {
+        ProxyKind::Socks4 => socks4(tcp, proxy, host, port),
         ProxyKind::Socks5 => socks5(tcp, proxy, host, port),
-        ProxyKind::HttpConnect => http_connect(tcp, proxy, host, port),
+        ProxyKind::HttpConnect | ProxyKind::Https => http_connect(tcp, proxy, host, port),
     }
 }
 
@@ -78,7 +88,12 @@ fn io_failure(proxy: &Proxy) -> impl Fn(std::io::Error) -> ConnectError + '_ {
     move |error| proxy.failed(format!("the exchange failed: {error}"))
 }
 
-fn socks5(tcp: &mut TcpStream, proxy: &Proxy, host: &str, port: u16) -> Result<(), ConnectError> {
+fn socks5(
+    tcp: &mut (impl Read + Write),
+    proxy: &Proxy,
+    host: &str,
+    port: u16,
+) -> Result<(), ConnectError> {
     let io = io_failure(proxy);
     let credentials = proxy.credentials.as_ref();
     // Version 5; no authentication, plus user name and password when we have
@@ -188,11 +203,69 @@ fn socks5(tcp: &mut TcpStream, proxy: &Proxy, host: &str, port: u16) -> Result<(
     Ok(())
 }
 
+/// SOCKS4 (and 4a, which sends a name for the proxy to resolve) CONNECT.
+/// The only credential SOCKS4 has is a user id; a password is not sent.
+fn socks4(
+    tcp: &mut (impl Read + Write),
+    proxy: &Proxy,
+    host: &str,
+    port: u16,
+) -> Result<(), ConnectError> {
+    let io = io_failure(proxy);
+    let mut request = vec![4, 1];
+    request.extend_from_slice(&port.to_be_bytes());
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    let name = match literal.parse::<IpAddr>() {
+        Ok(IpAddr::V4(address)) => {
+            request.extend_from_slice(&address.octets());
+            None
+        }
+        Ok(IpAddr::V6(_)) => return Err(proxy.failed("SOCKS4 cannot reach an IPv6 address")),
+        Err(_) => {
+            if host.is_empty() || host.len() > 255 || host.bytes().any(|byte| byte == 0) {
+                return Err(proxy.failed("the server name is empty, over 255 bytes or has a NUL"));
+            }
+            // 0.0.0.x with x non-zero tells a 4a proxy that a name follows.
+            request.extend_from_slice(&[0, 0, 0, 1]);
+            Some(host)
+        }
+    };
+    if let Some(credentials) = &proxy.credentials {
+        if credentials.username.bytes().any(|byte| byte == 0) {
+            return Err(proxy.failed("the proxy user id has a NUL"));
+        }
+        request.extend_from_slice(credentials.username.as_bytes());
+    }
+    request.push(0);
+    if let Some(name) = name {
+        request.extend_from_slice(name.as_bytes());
+        request.push(0);
+    }
+    tcp.write_all(&request).map_err(&io)?;
+
+    let mut reply = [0u8; 8];
+    tcp.read_exact(&mut reply).map_err(&io)?;
+    let [version, status, ..] = reply;
+    if version != 0 {
+        return Err(proxy.failed("the proxy does not speak SOCKS4"));
+    }
+    match status {
+        90 => Ok(()),
+        91 => Err(proxy.failed("the proxy rejected or failed the request")),
+        92 => Err(proxy.failed("the proxy cannot reach the identd of this client")),
+        93 => Err(proxy.failed("the identd of this client disagrees with the user id")),
+        other => Err(proxy.failed(format!("the proxy answered with unknown status {other}"))),
+    }
+}
+
 /// The longest proxy answer read before giving up.
 const MAX_ANSWER: usize = 16 * 1024;
 
 fn http_connect(
-    tcp: &mut TcpStream,
+    tcp: &mut (impl Read + Write),
     proxy: &Proxy,
     host: &str,
     port: u16,
@@ -244,7 +317,7 @@ fn http_connect(
 
 #[cfg(test)]
 mod tests {
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::thread::JoinHandle;
 
     use super::*;
@@ -414,6 +487,66 @@ Proxy-Authorization: Basic Ym9iOnB3\r\n\r\n"
                 .contains("requires a user name and password"),
             "{error}"
         );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn socks4a_sends_the_name_for_the_proxy_to_resolve() {
+        let (port, server) = fake(|mut tcp| {
+            // VN CD DSTPORT DSTIP=0.0.0.1, USERID "bob" NUL, host NUL.
+            let request = read_exact(&mut tcp, 2 + 2 + 4 + 4 + 17 + 1);
+            tcp.write_all(&[0, 90, 0, 0, 0, 0, 0, 0]).unwrap();
+            tcp.write_all(b"220 ready\r\n").unwrap();
+            request
+        });
+        let mut tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let proxy = proxy(ProxyKind::Socks4, port, Some(("bob", "ignored")));
+        tunnel(&mut tcp, &proxy, "imap.example.test", 993).unwrap();
+        let mut greeting = [0u8; 11];
+        tcp.read_exact(&mut greeting).unwrap();
+        assert_eq!(&greeting, b"220 ready\r\n");
+        let mut expected = vec![4, 1];
+        expected.extend_from_slice(&993u16.to_be_bytes());
+        expected.extend_from_slice(&[0, 0, 0, 1]);
+        expected.extend_from_slice(b"bob\0imap.example.test\0");
+        assert_eq!(server.join().unwrap(), expected);
+    }
+
+    #[test]
+    fn socks4_sends_an_ipv4_literal_as_an_address() {
+        let (port, server) = fake(|mut tcp| {
+            let request = read_exact(&mut tcp, 2 + 2 + 4 + 1);
+            tcp.write_all(&[0, 90, 0, 0, 0, 0, 0, 0]).unwrap();
+            request
+        });
+        let mut tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        tunnel(
+            &mut tcp,
+            &proxy(ProxyKind::Socks4, port, None),
+            "192.0.2.9",
+            25,
+        )
+        .unwrap();
+        assert_eq!(server.join().unwrap(), [4, 1, 0, 25, 192, 0, 2, 9, 0]);
+    }
+
+    #[test]
+    fn socks4_refusals_and_ipv6_are_reported() {
+        let (port, server) = fake(|mut tcp| {
+            read_exact(&mut tcp, 2 + 2 + 4 + 1 + 7);
+            tcp.write_all(&[0, 91, 0, 0, 0, 0, 0, 0]).unwrap();
+        });
+        let mut tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let error =
+            tunnel(&mut tcp, &proxy(ProxyKind::Socks4, port, None), "a.test", 1).unwrap_err();
+        assert!(error.to_string().contains("rejected or failed"), "{error}");
+        server.join().unwrap();
+
+        // Nothing is sent for an address SOCKS4 cannot express.
+        let (port, server) = fake(|_tcp| ());
+        let mut tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let error = tunnel(&mut tcp, &proxy(ProxyKind::Socks4, port, None), "::1", 1).unwrap_err();
+        assert!(error.to_string().contains("IPv6"), "{error}");
         server.join().unwrap();
     }
 

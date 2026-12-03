@@ -15,6 +15,9 @@ pub enum SecretSlot {
     DkimKey(IdentityId),
     /// The password of the proxy connections go through.
     ProxyPassword,
+    /// The password of the proxy one account's connections go through, in
+    /// place of the global one.
+    AccountProxyPassword(AccountId),
 }
 
 /// Where the engine keeps secrets, apart from [`Storage`](crate::Storage):

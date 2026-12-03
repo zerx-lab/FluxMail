@@ -196,6 +196,7 @@ impl Engine {
         let spawned = thread::Builder::new()
             .name(format!("fluxmail-authorize-{account}"))
             .spawn(move || {
+                let _scope = shared.upgrade().map(|shared| shared.network.enter(account));
                 let (result, reply) = waiting.run();
                 let result = finish(&shared, account, provider, purpose, &worker_attempt, result);
                 if let Some(reply) = reply {

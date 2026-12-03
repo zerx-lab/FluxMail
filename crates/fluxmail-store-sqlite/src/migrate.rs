@@ -433,6 +433,32 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         account_id INTEGER PRIMARY KEY REFERENCES accounts (id) ON DELETE CASCADE,
         policy TEXT NOT NULL
     ) STRICT;",
+    // A server may have several pins, and a pin is a certificate or a public
+    // key: `certificate_pins` is rebuilt with `kind` and a key over the whole
+    // pin (SQLite cannot drop the old `UNIQUE (host, port)`). Rows keep their
+    // ids, so their order.
+    "CREATE TABLE certificate_pins_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        host TEXT NOT NULL,
+        port INTEGER NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'certificate',
+        sha256 TEXT NOT NULL,
+        UNIQUE (host, port, kind, sha256)
+    ) STRICT;
+    INSERT INTO certificate_pins_new (id, host, port, sha256)
+        SELECT id, host, port, sha256 FROM certificate_pins;
+    DROP TABLE certificate_pins;
+    ALTER TABLE certificate_pins_new RENAME TO certificate_pins;
+    CREATE TABLE network_options (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        mode TEXT NOT NULL,
+        bypass TEXT NOT NULL,
+        revocation TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE account_proxies (
+        account_id INTEGER PRIMARY KEY REFERENCES accounts (id) ON DELETE CASCADE,
+        route TEXT NOT NULL
+    ) STRICT;",
 ];
 
 /// How [`SqliteStorage`](crate::SqliteStorage) brings a database's schema up

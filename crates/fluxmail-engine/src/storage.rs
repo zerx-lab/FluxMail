@@ -3,11 +3,12 @@ use std::error::Error as StdError;
 use std::ops::RangeInclusive;
 
 use fluxmail_proto::{
-    Account, AccountId, CertificatePin, ComposeId, Correspondent, CryptoScheme, DkimAlgorithm,
-    Identity, IdentityFields, IdentityId, KeyId, KeyInfo, KeyOrigin, Mailbox, MailboxId,
-    MailboxRights, MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount,
-    OutboxId, OutboxItem, OutboxKind, OutboxState, PartId, Proxy, ReceiptPolicy, Rule, Scheduled,
-    SearchCriteria, SearchScope, SendUndo, ServerSettings, ThreadId, ThreadSummary, Vacation,
+    Account, AccountId, AccountProxy, CertificatePin, ComposeId, Correspondent, CryptoScheme,
+    DkimAlgorithm, Identity, IdentityFields, IdentityId, KeyId, KeyInfo, KeyOrigin, Mailbox,
+    MailboxId, MailboxRights, MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary,
+    NewAccount, OutboxId, OutboxItem, OutboxKind, OutboxState, PartId, Proxy, ProxyMode,
+    ProxyRoute, ReceiptPolicy, RevocationPolicy, Rule, Scheduled, SearchCriteria, SearchScope,
+    SendUndo, ServerSettings, ThreadId, ThreadSummary, Vacation,
 };
 use serde::{Deserialize, Serialize};
 
@@ -758,8 +759,9 @@ pub trait Storage: Send {
 
     // Network
 
-    /// The proxy, the certificate authorities added and the pins; the
-    /// authorities and the pins in the order added.
+    /// The proxy, the options, the proxies of accounts, the certificate
+    /// authorities added and the pins; the authorities and the pins in the
+    /// order added.
     fn network(&self) -> Result<StoredNetwork, StorageError>;
 
     /// Keeps `proxy`, or no proxy with `None`.
@@ -774,11 +776,13 @@ pub trait Storage: Send {
     /// when there is none.
     fn delete_authority(&mut self, sha256: &str) -> Result<bool, StorageError>;
 
-    /// Keeps a pin, replacing the one of the same host and port. The host is
-    /// kept as given (the engine normalizes it), the fingerprint uppercase.
+    /// Keeps a pin. A server may have several: one with the same host,
+    /// port, kind and fingerprint is already kept and changes nothing. The
+    /// host is kept as given (the engine normalizes it), the fingerprint
+    /// uppercase.
     fn put_pin(&mut self, pin: &CertificatePin) -> Result<(), StorageError>;
 
-    /// Forgets the pin of `host:port`; `Ok(false)` when there is none.
+    /// Forgets every pin of `host:port`; `Ok(false)` when there is none.
     fn delete_pin(&mut self, host: &str, port: u16) -> Result<bool, StorageError>;
 
     // Local rules and receipts
@@ -827,12 +831,45 @@ pub trait Storage: Send {
         account: AccountId,
         policy: ReceiptPolicy,
     ) -> Result<bool, StorageError>;
+
+    /// Forgets the pin of `host:port` with this SHA-256 (uppercase hex),
+    /// whatever its kind; `Ok(false)` when there is none.
+    fn delete_pin_digest(
+        &mut self,
+        host: &str,
+        port: u16,
+        sha256: &str,
+    ) -> Result<bool, StorageError>;
+
+    /// Keeps how the global proxy is chosen, which hosts skip it and
+    /// whether revocation is checked.
+    fn set_network_options(&mut self, options: &NetworkOptions) -> Result<(), StorageError>;
+
+    /// Keeps how `account` is routed, or lets it follow the global proxy
+    /// with `None`. The account must exist.
+    fn set_account_proxy(
+        &mut self,
+        account: AccountId,
+        route: Option<&ProxyRoute>,
+    ) -> Result<(), StorageError>;
+}
+
+/// The network settings that are not a proxy, an authority or a pin.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NetworkOptions {
+    pub mode: ProxyMode,
+    pub bypass: Vec<String>,
+    pub revocation: RevocationPolicy,
 }
 
 /// What [`Storage::network`] reads.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StoredNetwork {
     pub proxy: Option<Proxy>,
+    pub options: NetworkOptions,
+    /// The accounts that are routed their own way, in the order of their
+    /// ids.
+    pub account_proxies: Vec<AccountProxy>,
     pub authorities: Vec<Authority>,
     pub pins: Vec<CertificatePin>,
 }

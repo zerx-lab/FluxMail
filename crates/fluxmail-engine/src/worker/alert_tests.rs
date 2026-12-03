@@ -4,10 +4,10 @@ use std::sync::{Arc, mpsc};
 use fluxmail_proto::Event;
 
 use super::{Pending, Worker};
+use crate::Error;
 use crate::driver::{Between, Driver, Listen, Reply, Request, Scope, Serve};
 use crate::shared::{Ctx, Shared, Signals};
 use crate::testing::{Fixture, manual_sync};
-use crate::Error;
 
 /// A driver whose server says something the person must read during each
 /// call it serves.
@@ -39,10 +39,17 @@ impl Driver for Alerting {
     fn hang_up(&mut self) {}
 }
 
-fn alerts(events: &async_channel::Receiver<Event>, account: fluxmail_proto::AccountId) -> Vec<String> {
+fn alerts(
+    events: &async_channel::Receiver<Event>,
+    account: fluxmail_proto::AccountId,
+) -> Vec<String> {
     let mut found = Vec::new();
     while let Ok(event) = events.try_recv() {
-        if let Event::ServerAlert { account: from, message } = event {
+        if let Event::ServerAlert {
+            account: from,
+            message,
+        } = event
+        {
             assert_eq!(from, account);
             found.push(message);
         }
@@ -68,7 +75,10 @@ fn what_the_server_says_must_be_shown_is_announced_once_and_in_order() {
         signals: &signals,
         inbox: &inbox,
         driver: Some(Box::new(Alerting {
-            alerts: vec!["Mailbox moves tonight".to_owned(), "Password expires".to_owned()],
+            alerts: vec![
+                "Mailbox moves tonight".to_owned(),
+                "Password expires".to_owned(),
+            ],
             next: vec!["Over quota".to_owned()],
         })),
         pending: Pending::default(),

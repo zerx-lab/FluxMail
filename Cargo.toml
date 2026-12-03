@@ -68,6 +68,7 @@ pgp = "0.21"
 rand = "0.8"
 cms = "0.2"
 x509-cert = "0.2"
+x509-ocsp = { version = "0.2", default-features = false }
 der = { version = "0.7", features = ["alloc", "derive", "oid", "pem"] }
 spki = { version = "0.7", features = ["alloc", "pem"] }
 pkcs8 = { version = "0.10", features = ["alloc", "pem", "encryption"] }

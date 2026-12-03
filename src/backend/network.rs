@@ -2,54 +2,86 @@
 //! keeps to [`fluxmail_net::Network`] (which every connector reads when it
 //! connects) and asks it what a server presents.
 
+use std::any::Any;
+
 use fluxmail_engine::{
     Authority, Network as EngineNetwork, NetworkConfig, RemoteError, RemoteErrorKind,
 };
 use fluxmail_net::{
-    self as net, CertificateDetails, ConnectError, Network, Timeouts, Upgrade, describe,
+    self as net, Bypass, CertificateDetails, ConnectError, Network, ProxyChoice, Timeouts, Upgrade,
+    describe,
 };
-use fluxmail_proto::{CertificateInfo, Endpoint, ProxyKind, Security, ServerProtocol};
+use fluxmail_proto::{
+    AccountId, CertificateInfo, Endpoint, NewProxy, NewProxyRoute, PinKind, ProxyKind, ProxyMode,
+    RevocationPolicy, Security, ServerProtocol,
+};
 
 /// The engine's `Services::network` over the one [`Network`] the whole process shares.
 pub(super) struct SharedNetwork(pub(super) Network);
 
 impl EngineNetwork for SharedNetwork {
     fn apply(&self, config: &NetworkConfig) {
-        let proxy = config.proxy.as_ref().map(|proxy| net::Proxy {
-            kind: match proxy.kind {
-                ProxyKind::Socks5 => net::ProxyKind::Socks5,
-                ProxyKind::HttpConnect => net::ProxyKind::HttpConnect,
-            },
-            host: proxy.host.clone(),
-            port: proxy.port,
-            credentials: proxy.login.as_ref().map(|login| net::ProxyCredentials {
-                username: login.username.clone(),
-                password: login.password.clone(),
-            }),
-        });
-        let pins = config
-            .pins
+        let mut pins = Vec::new();
+        let mut key_pins = Vec::new();
+        for pin in &config.pins {
+            let Some(sha256) = net::parse_sha256(&pin.sha256) else {
+                log::warn!(
+                    "the pin of {}:{} is not a SHA-256; ignored",
+                    pin.host,
+                    pin.port
+                );
+                continue;
+            };
+            let held = net::Pin {
+                host: pin.host.clone(),
+                port: pin.port,
+                sha256,
+            };
+            match pin.kind {
+                PinKind::Certificate => pins.push(held),
+                PinKind::PublicKey => key_pins.push(held),
+            }
+        }
+        let bypass = config
+            .bypass
             .iter()
-            .filter_map(|pin| match net::parse_sha256(&pin.sha256) {
-                Some(sha256) => Some(net::Pin {
-                    host: pin.host.clone(),
-                    port: pin.port,
-                    sha256,
-                }),
-                None => {
-                    log::warn!(
-                        "the pin of {}:{} is not a SHA-256; ignored",
-                        pin.host,
-                        pin.port
-                    );
+            .filter_map(|rule| match Bypass::parse(rule) {
+                Ok(rule) => Some(rule),
+                Err(error) => {
+                    log::warn!("a proxy bypass rule is ignored: {error}");
                     None
                 }
             })
             .collect();
+        let proxy = match config.mode {
+            ProxyMode::Manual => config.proxy.as_ref().map_or(ProxyChoice::Direct, |proxy| {
+                ProxyChoice::Proxy(proxy_of(proxy))
+            }),
+            ProxyMode::System => ProxyChoice::System,
+        };
+        let scoped = config
+            .accounts
+            .iter()
+            .map(|(account, route)| {
+                let choice = match route {
+                    NewProxyRoute::Direct => ProxyChoice::Direct,
+                    NewProxyRoute::System => ProxyChoice::System,
+                    NewProxyRoute::Proxy(proxy) => ProxyChoice::Proxy(proxy_of(proxy)),
+                };
+                (account.to_string(), choice)
+            })
+            .collect();
         self.0.configure(net::NetworkConfig {
             proxy,
+            bypass,
+            scoped,
             authorities: config.authorities.clone(),
             pins,
+            key_pins,
+            revocation: match config.revocation {
+                RevocationPolicy::Off => net::RevocationPolicy::Off,
+                RevocationPolicy::SoftFail => net::RevocationPolicy::SoftFail,
+            },
         });
     }
 
@@ -106,6 +138,35 @@ impl EngineNetwork for SharedNetwork {
                     format!("the server presented a certificate that cannot be read: {error}"),
                 )
             })
+    }
+
+    fn check_bypass(&self, rules: &[String]) -> Result<(), String> {
+        rules
+            .iter()
+            .try_for_each(|rule| Bypass::parse(rule).map(drop))
+            .map_err(|error| error.to_string())
+    }
+
+    fn enter(&self, account: AccountId) -> Box<dyn Any> {
+        Box::new(self.0.enter(&account.to_string()))
+    }
+}
+
+/// The network layer's form of a proxy the engine holds.
+fn proxy_of(proxy: &NewProxy) -> net::Proxy {
+    net::Proxy {
+        kind: match proxy.kind {
+            ProxyKind::Socks5 => net::ProxyKind::Socks5,
+            ProxyKind::HttpConnect => net::ProxyKind::HttpConnect,
+            ProxyKind::Socks4 => net::ProxyKind::Socks4,
+            ProxyKind::Https => net::ProxyKind::Https,
+        },
+        host: proxy.host.clone(),
+        port: proxy.port,
+        credentials: proxy.login.as_ref().map(|login| net::ProxyCredentials {
+            username: login.username.clone(),
+            password: login.password.clone(),
+        }),
     }
 }
 
@@ -208,12 +269,14 @@ mod tests {
                 CertificatePin {
                     host: "localhost".to_owned(),
                     port,
+                    kind: PinKind::Certificate,
                     sha256: hex(&sha256(&der)),
                 },
                 // Not a SHA-256: dropped without taking the others down.
                 CertificatePin {
                     host: "other.example".to_owned(),
                     port: 993,
+                    kind: PinKind::Certificate,
                     sha256: "not a digest".to_owned(),
                 },
             ],
@@ -241,7 +304,7 @@ mod tests {
         });
         assert_eq!(
             network.proxy(),
-            Some(net::Proxy {
+            ProxyChoice::Proxy(net::Proxy {
                 kind: net::ProxyKind::Socks5,
                 host: "proxy.example".to_owned(),
                 port: 1080,
@@ -252,7 +315,41 @@ mod tests {
             })
         );
         engine.apply(&NetworkConfig::default());
-        assert_eq!(network.proxy(), None);
+        assert_eq!(network.proxy(), ProxyChoice::Direct);
+    }
+
+    #[test]
+    fn modes_bypass_rules_and_accounts_become_the_networks() {
+        let network = Network::new();
+        let engine = SharedNetwork(network.clone());
+        let account = AccountId::new(7);
+        engine.apply(&NetworkConfig {
+            proxy: Some(NewProxy {
+                kind: ProxyKind::Socks4,
+                host: "proxy.example".to_owned(),
+                port: 1080,
+                login: None,
+            }),
+            bypass: vec![
+                "intranet.example".to_owned(),
+                "10.0.0.0/8".to_owned(),
+                // Unreadable: dropped without taking the others down.
+                "not a rule".to_owned(),
+            ],
+            accounts: vec![(account, NewProxyRoute::Direct)],
+            ..NetworkConfig::default()
+        });
+        let routed = network.route("mail.example").unwrap().unwrap();
+        assert_eq!(routed.kind, net::ProxyKind::Socks4);
+        assert_eq!(network.route("intranet.example").unwrap(), None);
+        assert_eq!(network.route("10.1.2.3").unwrap(), None);
+        {
+            let _scope = engine.enter(account);
+            assert_eq!(network.route("mail.example").unwrap(), None);
+        }
+        assert_eq!(network.route("mail.example").unwrap(), Some(routed));
+        assert!(engine.check_bypass(&["not a rule".to_owned()]).is_err());
+        assert!(engine.check_bypass(&[".example.com".to_owned()]).is_ok());
     }
 
     #[test]

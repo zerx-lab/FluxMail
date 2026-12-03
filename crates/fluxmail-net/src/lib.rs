@@ -1,17 +1,24 @@
 //! Blocking TCP and TLS transport for FluxMail's mail protocols.
 //!
-//! [`Network`] holds what every connection shares (proxy, trusted
-//! authorities, pins) and opens the connections; [`Transport`] is one
+//! [`Network`] holds what every connection shares (proxies and the hosts
+//! that skip them, trusted authorities, pins, revocation checking) and
+//! opens the connections; [`Transport`] is one
 //! connection, plain or encrypted; [`http::agent`] builds HTTP clients on
 //! the same settings.
 
+mod bypass;
 mod cert;
 mod dial;
 mod dns;
 pub mod http;
 mod inspect;
 mod network;
+mod ocsp;
 mod proxy;
+mod relay;
+mod revocation;
+mod scope;
+mod system;
 mod tls;
 
 use std::io::{self, Read, Write};
@@ -23,14 +30,16 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, ProtocolVersion, Stream};
 use thiserror::Error;
 
+pub use bypass::{Bypass, BypassError};
 pub use cert::{
     CertificateDetails, CertificateError, check_anchor, describe, from_pem, hex, parse_sha256,
-    sha256, split_der,
+    sha256, spki_sha256, split_der,
 };
 pub use dial::Allow;
 pub use inspect::Upgrade;
-pub use network::{Network, NetworkConfig, Pin};
+pub use network::{Network, NetworkConfig, Pin, ProxyChoice, RevocationPolicy};
 pub use proxy::{Proxy, ProxyCredentials, ProxyKind};
+pub use scope::Scope;
 pub use tls::{ClientIdentity, TlsConfig, UntrustedCertificate, untrusted, untrusted_in};
 
 /// Failure to open, configure or encrypt a connection.

@@ -152,10 +152,7 @@ fn implicit_tls_signs_in_with_user_and_pass_and_reports_features() {
 #[test]
 fn features_follow_what_the_server_announces_after_sign_in() {
     let (server, session) = session_with(ready("UIDL\r\n"));
-    assert_eq!(
-        session.features(),
-        PopFeatures::default()
-    );
+    assert_eq!(session.features(), PopFeatures::default());
     drop(session);
     server.finish();
 }
@@ -538,10 +535,7 @@ fn a_server_without_capa_gets_user_and_pass_and_a_uidl_probe() {
         talk("UIDL", "+OK\r\n1 abc\r\n.\r\n"),
     ]);
     let (server, session) = session_with(steps);
-    assert_eq!(
-        session.features(),
-        PopFeatures::default()
-    );
+    assert_eq!(session.features(), PopFeatures::default());
     drop(session);
     server.finish();
 }

@@ -81,8 +81,8 @@ pub use mail::{
     SignatureStatus, SyncState, ThreadId, Unsubscribe, UnsubscribeMethod,
 };
 pub use network::{
-    CertificateInfo, CertificatePin, NetworkSettings, NewProxy, Proxy, ProxyKind, ProxyLogin,
-    ServerProtocol,
+    AccountProxy, CertificateInfo, CertificatePin, NetworkSettings, NewProxy, NewProxyRoute,
+    PinKind, Proxy, ProxyKind, ProxyLogin, ProxyMode, ProxyRoute, RevocationPolicy, ServerProtocol,
 };
 pub use operation::{OperationId, OperationKind, PendingOperation};
 pub use protocol::{Command, Event, Query, Response};

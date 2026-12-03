@@ -76,9 +76,9 @@ pub use sieve::{SieveCapabilities, SieveConnector, SieveSession};
 pub use storage::{
     AutocryptPeer, BodyState, DirtyMessage, DkimSetup, HeldKey, Inserted, JunkModel, JunkTraining,
     LocalRules, MailboxAccess, MailboxRecord, MailboxUpdate, MailboxesReplaced, MessageLocation,
-    MessageRef, MessageText, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxCopy,
-    OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Schedule, Storage, StorageError,
-    StoredMailbox, StoredNetwork, ThreadLinks, TokenCounts,
+    MessageRef, MessageText, NetworkOptions, NewKey, NewMessage, NewOutbox, ObjectRef, OpId,
+    OpKind, OutboxCopy, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Schedule,
+    Storage, StorageError, StoredMailbox, StoredNetwork, ThreadLinks, TokenCounts,
 };
 pub use store_remote::{
     BackfillPage, Delta, RemoteFolder, RemoteItem, RemoteReceipt, SearchHits, ServerIdentity,

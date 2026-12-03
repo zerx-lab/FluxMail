@@ -2,14 +2,15 @@
 //! every connection uses, and a look at a server's certificates.
 
 use fluxmail_proto::{
-    CertificateInfo, CertificatePin, Endpoint, Event, NetworkSettings, NewProxy, Proxy, ProxyLogin,
+    AccountId, CertificateInfo, CertificatePin, Endpoint, Event, NetworkSettings, NewProxy,
+    NewProxyRoute, PinKind, Proxy, ProxyLogin, ProxyMode, ProxyRoute, RevocationPolicy,
     ServerProtocol,
 };
 
 use super::Engine;
 use crate::driver::credentials::{check_server, check_username};
 use crate::shared::Shared;
-use crate::{Error, NetworkConfig, SecretSlot, StoredNetwork};
+use crate::{Error, NetworkConfig, NetworkOptions, SecretSlot, StoredNetwork};
 
 impl Engine {
     pub(super) fn network_settings(&self) -> Result<NetworkSettings, Error> {
@@ -32,26 +33,81 @@ impl Engine {
         let shared = &self.shared;
         let stored = proxy.as_ref().map(stored_proxy).transpose()?;
         let _serial = shared.network_changes.lock().map_err(|_| Error::Poisoned)?;
-        // The password goes in first: settings without it would fail every
-        // connection, and a failed change puts the old one back.
-        let slot = SecretSlot::ProxyPassword;
-        let previous = shared.secrets.get(slot)?;
-        match proxy.as_ref().and_then(|proxy| proxy.login.as_ref()) {
-            Some(login) => shared.secrets.set(slot, &login.password)?,
-            None => shared.secrets.delete(slot)?,
+        keep_with_password(
+            shared,
+            SecretSlot::ProxyPassword,
+            proxy.as_ref().and_then(|proxy| proxy.login.as_ref()),
+            || {
+                shared
+                    .lock()
+                    .and_then(|mut storage| Ok(storage.set_proxy(stored.as_ref())?))
+            },
+        )?;
+        apply_and_announce(shared)
+    }
+
+    pub(super) fn set_proxy_mode(&self, mode: ProxyMode) -> Result<(), Error> {
+        self.change_options(|options| options.mode = mode)
+    }
+
+    pub(super) fn set_proxy_bypass(&self, rules: Vec<String>) -> Result<(), Error> {
+        let rules: Vec<String> = rules.iter().map(|rule| rule.trim().to_owned()).collect();
+        self.shared
+            .network
+            .check_bypass(&rules)
+            .map_err(Error::InvalidBypass)?;
+        self.change_options(|options| options.bypass = rules)
+    }
+
+    pub(super) fn set_revocation_policy(&self, policy: RevocationPolicy) -> Result<(), Error> {
+        self.change_options(|options| options.revocation = policy)
+    }
+
+    pub(super) fn set_account_proxy(
+        &self,
+        account: AccountId,
+        route: Option<NewProxyRoute>,
+    ) -> Result<(), Error> {
+        let shared = &self.shared;
+        let stored = match &route {
+            None => None,
+            Some(NewProxyRoute::Direct) => Some(ProxyRoute::Direct),
+            Some(NewProxyRoute::System) => Some(ProxyRoute::System),
+            Some(NewProxyRoute::Proxy(proxy)) => Some(ProxyRoute::Proxy(stored_proxy(proxy)?)),
+        };
+        let login = match &route {
+            Some(NewProxyRoute::Proxy(proxy)) => proxy.login.as_ref(),
+            _ => None,
+        };
+        let _serial = shared.network_changes.lock().map_err(|_| Error::Poisoned)?;
+        if shared.lock()?.account(account)?.is_none() {
+            return Err(Error::AccountNotFound(account));
         }
-        let kept = shared
-            .lock()
-            .and_then(|mut storage| Ok(storage.set_proxy(stored.as_ref())?));
-        if let Err(error) = kept {
-            let restored = match previous {
-                Some(previous) => shared.secrets.set(slot, &previous),
-                None => shared.secrets.delete(slot),
-            };
-            if let Err(restore) = restored {
-                log::warn!("cannot restore the proxy password: {restore}");
+        keep_with_password(
+            shared,
+            SecretSlot::AccountProxyPassword(account),
+            login,
+            || {
+                shared.lock().and_then(|mut storage| {
+                    Ok(storage.set_account_proxy(account, stored.as_ref())?)
+                })
+            },
+        )?;
+        apply_and_announce(shared)
+    }
+
+    /// Changes the options kept besides the proxy and publishes the result.
+    fn change_options(&self, change: impl FnOnce(&mut NetworkOptions)) -> Result<(), Error> {
+        let shared = &self.shared;
+        let _serial = shared.network_changes.lock().map_err(|_| Error::Poisoned)?;
+        {
+            let mut storage = shared.lock()?;
+            let mut options = storage.network()?.options;
+            let before = options.clone();
+            change(&mut options);
+            if options != before {
+                storage.set_network_options(&options)?;
             }
-            return Err(error);
         }
         apply_and_announce(shared)
     }
@@ -88,12 +144,21 @@ impl Engine {
     }
 
     pub(super) fn pin_certificate(&self, host: &str, port: u16, sha256: &str) -> Result<(), Error> {
+        self.pin(host, port, sha256, PinKind::Certificate)
+    }
+
+    pub(super) fn pin_public_key(&self, host: &str, port: u16, sha256: &str) -> Result<(), Error> {
+        self.pin(host, port, sha256, PinKind::PublicKey)
+    }
+
+    fn pin(&self, host: &str, port: u16, sha256: &str, kind: PinKind) -> Result<(), Error> {
         let shared = &self.shared;
         let host = pin_host(host);
         check_server(&host, port)?;
         let pin = CertificatePin {
             host,
             port,
+            kind,
             sha256: fingerprint(sha256)?,
         };
         let _serial = shared.network_changes.lock().map_err(|_| Error::Poisoned)?;
@@ -110,6 +175,44 @@ impl Engine {
         }
         apply_and_announce(shared)
     }
+
+    pub(super) fn remove_pin(&self, host: &str, port: u16, sha256: &str) -> Result<(), Error> {
+        let shared = &self.shared;
+        let host = pin_host(host);
+        let digest = fingerprint(sha256)?;
+        let _serial = shared.network_changes.lock().map_err(|_| Error::Poisoned)?;
+        if !shared.lock()?.delete_pin_digest(&host, port, &digest)? {
+            return Err(Error::PinNotFound { host, port });
+        }
+        apply_and_announce(shared)
+    }
+}
+
+/// Keeps the password of a proxy login in `slot` (or forgets it with no
+/// login), then runs `keep`; a failure puts the old password back. The
+/// password goes in first: settings without it would fail every connection.
+fn keep_with_password(
+    shared: &Shared,
+    slot: SecretSlot,
+    login: Option<&ProxyLogin>,
+    keep: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let previous = shared.secrets.get(slot)?;
+    match login {
+        Some(login) => shared.secrets.set(slot, &login.password)?,
+        None => shared.secrets.delete(slot)?,
+    }
+    if let Err(error) = keep() {
+        let restored = match previous {
+            Some(previous) => shared.secrets.set(slot, &previous),
+            None => shared.secrets.delete(slot),
+        };
+        if let Err(restore) = restored {
+            log::warn!("cannot restore the proxy password: {restore}");
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Hands the stored settings to the network layer, as at start-up: the
@@ -134,13 +237,52 @@ fn apply_and_announce(shared: &Shared) -> Result<(), Error> {
 /// holds [`Shared::network_changes`], or is the engine starting.
 fn apply(shared: &Shared) -> Result<NetworkSettings, Error> {
     let stored = shared.lock()?.network()?;
-    let password = match &stored.proxy {
-        Some(Proxy {
-            username: Some(_), ..
-        }) => shared.secrets.get(SecretSlot::ProxyPassword)?,
-        _ => None,
+    let proxy = match &stored.proxy {
+        Some(proxy) => Some(with_password(proxy, || {
+            shared.secrets.get(SecretSlot::ProxyPassword)
+        })?),
+        None => None,
     };
-    let proxy = stored.proxy.as_ref().map(|proxy| NewProxy {
+    let mut accounts = Vec::with_capacity(stored.account_proxies.len());
+    for entry in &stored.account_proxies {
+        let route = match &entry.route {
+            ProxyRoute::Direct => NewProxyRoute::Direct,
+            ProxyRoute::System => NewProxyRoute::System,
+            ProxyRoute::Proxy(proxy) => NewProxyRoute::Proxy(with_password(proxy, || {
+                shared
+                    .secrets
+                    .get(SecretSlot::AccountProxyPassword(entry.account))
+            })?),
+        };
+        accounts.push((entry.account, route));
+    }
+    shared.network.apply(&NetworkConfig {
+        proxy,
+        mode: stored.options.mode,
+        bypass: stored.options.bypass.clone(),
+        accounts,
+        authorities: stored
+            .authorities
+            .iter()
+            .map(|authority| authority.der.clone())
+            .collect(),
+        pins: stored.pins.clone(),
+        revocation: stored.options.revocation,
+    });
+    Ok(settings(stored))
+}
+
+/// The stored proxy with its login, when it has one and the secret store
+/// has the password (asked only for a proxy that has a login name).
+fn with_password(
+    proxy: &Proxy,
+    password: impl FnOnce() -> Result<Option<String>, crate::SecretsError>,
+) -> Result<NewProxy, Error> {
+    let password = match &proxy.username {
+        Some(_) => password()?,
+        None => None,
+    };
+    Ok(NewProxy {
         kind: proxy.kind,
         host: proxy.host.clone(),
         port: proxy.port,
@@ -151,34 +293,30 @@ fn apply(shared: &Shared) -> Result<NetworkSettings, Error> {
             }),
             (Some(_), None) => {
                 log::warn!(
-                    "the proxy has a login name but its password is not in the secret store"
+                    "the proxy {}:{} has a login name but its password is not in the secret store",
+                    proxy.host,
+                    proxy.port
                 );
                 None
             }
             (None, _) => None,
         },
-    });
-    shared.network.apply(&NetworkConfig {
-        proxy,
-        authorities: stored
-            .authorities
-            .iter()
-            .map(|authority| authority.der.clone())
-            .collect(),
-        pins: stored.pins.clone(),
-    });
-    Ok(settings(stored))
+    })
 }
 
 fn settings(stored: StoredNetwork) -> NetworkSettings {
     NetworkSettings {
         proxy: stored.proxy,
+        mode: stored.options.mode,
+        bypass: stored.options.bypass,
+        accounts: stored.account_proxies,
         authorities: stored
             .authorities
             .into_iter()
             .map(|authority| authority.info)
             .collect(),
         pins: stored.pins,
+        revocation: stored.options.revocation,
     }
 }
 

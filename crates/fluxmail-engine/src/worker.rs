@@ -45,6 +45,9 @@ pub(crate) fn run(
     inbox: &Receiver<Control>,
     signals: &Arc<Signals>,
 ) {
+    // Everything this thread connects to belongs to the account, so that
+    // its own proxy applies.
+    let _scope = shared.network.enter(account);
     let mut worker = Worker {
         ctx: Ctx {
             shared,

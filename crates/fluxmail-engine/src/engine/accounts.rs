@@ -187,6 +187,11 @@ impl Engine {
                 .map(|setup| SecretSlot::DkimKey(setup.identity))
                 .collect();
             let had_outbox = !storage.outbox(Some(id))?.is_empty();
+            let had_proxy = storage
+                .network()?
+                .account_proxies
+                .iter()
+                .any(|entry| entry.account == id);
             if !storage.delete_account(id)? {
                 return Err(Error::AccountNotFound(id));
             }
@@ -205,6 +210,10 @@ impl Engine {
 
             for slot in private.into_iter().chain(signing) {
                 keys::forget_secret(shared, slot);
+            }
+            // Its own proxy's password goes with it; the proxy row went with the account.
+            if had_proxy {
+                keys::forget_secret(shared, SecretSlot::AccountProxyPassword(id));
             }
             // The key changes are done; the provider may now take its time.
             drop(key_changes);
