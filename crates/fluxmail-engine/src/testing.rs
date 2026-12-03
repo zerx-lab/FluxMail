@@ -342,12 +342,16 @@ pub(crate) enum Call {
     Subscribe(String),
     Unsubscribe(String),
     Quota(String),
+    /// A `set_mailbox_color` call on the mailbox.
+    SetColor(String),
     Notify {
         selected: Option<String>,
         others: Vec<String>,
     },
     WaitChanges,
     Idle,
+    /// The mailbox an `idle` call waited on.
+    IdleIn(String),
     Logout,
 }
 
@@ -375,6 +379,9 @@ struct ServerData {
     /// unreachable, new connections work.
     epoch: u64,
     connects: usize,
+    /// The most connections the server takes; the next ones are refused
+    /// like a server at its limit (`[LIMIT]`).
+    connect_limit: Option<usize>,
     interrupts: usize,
     /// The largest message `APPEND` takes, in bytes.
     append_limit: Option<usize>,
@@ -407,6 +414,8 @@ struct FakeMailbox {
     shared: bool,
     /// What the account may do in it, when the server tells (RFC 4314).
     rights: Option<fluxmail_proto::MailboxRights>,
+    /// The annotation (METADATA) that colors it.
+    color: Option<fluxmail_proto::MailboxColor>,
 }
 
 #[derive(Clone)]
@@ -495,6 +504,7 @@ impl FakeMailbox {
             activity: 0,
             shared: false,
             rights: None,
+            color: None,
         }
     }
 
@@ -621,6 +631,7 @@ impl FakeServer {
                 arrivals_after_select: Vec::new(),
                 epoch: 0,
                 connects: 0,
+                connect_limit: None,
                 interrupts: 0,
                 append_limit: None,
                 calls: Vec::new(),
@@ -974,6 +985,25 @@ impl FakeServer {
         self.data().connects
     }
 
+    /// The color the server keeps for a mailbox (METADATA).
+    pub(crate) fn color_of(&self, remote: &str) -> Option<fluxmail_proto::MailboxColor> {
+        self.data()
+            .mailboxes
+            .iter()
+            .find(|mailbox| mailbox.remote == remote)
+            .and_then(|mailbox| mailbox.color.clone())
+    }
+
+    /// Has the server refuse every connection past the first `limit`.
+    pub(crate) fn set_connect_limit(&self, limit: usize) {
+        self.update(|data| data.connect_limit = Some(limit));
+    }
+
+    /// Colors a mailbox on the server, as another client would (METADATA).
+    pub(crate) fn set_color(&self, remote: &str, color: Option<fluxmail_proto::MailboxColor>) {
+        self.with_mailbox(remote, |mailbox, _| mailbox.color = color);
+    }
+
     /// How many sessions were interrupted from outside.
     pub(crate) fn interrupts(&self) -> usize {
         self.data().interrupts
@@ -1093,6 +1123,12 @@ impl Connector for FakeConnector {
         }
         let epoch = self.0.update(|data| {
             data.connects += 1;
+            if data.connect_limit.is_some_and(|limit| data.connects > limit) {
+                return Err(RemoteError::new(
+                    RemoteErrorKind::Unreachable,
+                    "NO [LIMIT] too many simultaneous connections",
+                ));
+            }
             if data.unreachable {
                 return Err(match data.retry_after {
                     Some(wait) => unreachable().with_retry_after(wait),
@@ -1368,6 +1404,7 @@ fn envelope(message: &FakeMessage, features: SessionFeatures) -> RemoteMessage {
             .objectid
             .then(|| message.thread_id.clone())
             .flatten(),
+        saved: None,
     }
 }
 
@@ -1513,6 +1550,10 @@ impl MailSession for FakeSession {
                     subscribed: mailbox.subscribed,
                     shared: mailbox.shared,
                     rights: mailbox.rights,
+                    color: features
+                        .metadata
+                        .then(|| mailbox.color.clone())
+                        .flatten(),
                     status: (features.list_status && mailbox.selectable)
                         .then(|| mailbox.status(features)),
                 })
@@ -2207,6 +2248,28 @@ impl MailSession for FakeSession {
         self.set_subscribed(Call::Unsubscribe(remote.to_owned()), remote, false)
     }
 
+    fn set_mailbox_color(
+        &mut self,
+        remote: &str,
+        color: Option<&fluxmail_proto::MailboxColor>,
+    ) -> Result<(), RemoteError> {
+        self.run(Some(Call::SetColor(remote.to_owned())), |data| {
+            if !data.features.metadata {
+                return Err(RemoteError::new(
+                    RemoteErrorKind::Unsupported,
+                    "NO METADATA is not supported",
+                ));
+            }
+            let mailbox = data
+                .mailboxes
+                .iter_mut()
+                .find(|mailbox| mailbox.remote == remote)
+                .ok_or_else(|| protocol(format!("NO no such mailbox {remote}")))?;
+            mailbox.color = color.cloned();
+            Ok(())
+        })
+    }
+
     fn quota(&mut self, remote: &str) -> Result<Vec<fluxmail_proto::Quota>, RemoteError> {
         self.run(Some(Call::Quota(remote.to_owned())), |data| {
             if !data.features.quota {
@@ -2295,6 +2358,7 @@ impl MailSession for FakeSession {
             if !data.features.idle {
                 return Err(protocol("BAD IDLE is not supported".to_owned()));
             }
+            data.calls.push(Call::IdleIn(remote.clone()));
             activity_of(data, &remote).ok_or_else(|| protocol("no mailbox selected".to_owned()))
         })?;
         let cell = &self.server.0;

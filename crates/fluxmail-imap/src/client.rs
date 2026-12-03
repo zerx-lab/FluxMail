@@ -13,7 +13,7 @@ use fluxmail_engine::{RemoteError, sasl};
 
 use crate::command::{Command, Part};
 use crate::error::{from_io, no_connection, protocol, refusal};
-use crate::response::{self, Completion, Response};
+use crate::response::{self, Completion, Response, Status};
 use crate::transport::Wire;
 
 /// How much is read from the connection at once.
@@ -29,6 +29,12 @@ const MAX_RESERVE: usize = 64 * 1024 * 1024;
 
 /// A literal up to this size is sent in the same write as its command.
 const SMALL_LITERAL: usize = 64 * 1024;
+
+/// How much of an answer's start [`Client::note`] scans for a `BYE` or an
+/// `[ALERT]`: past the tag, the status and the code.
+const NOTED_HEAD: usize = 48;
+
+const ALERT_CODE: &[u8] = b"[ALERT]";
 
 /// The largest literal a server that offers LITERAL- (RFC 7888) takes
 /// without a go-ahead.
@@ -84,6 +90,12 @@ pub(crate) struct Client {
     /// Whether literals up to [`NON_SYNC_LITERAL_MINUS`] bytes may be sent
     /// without waiting for the server's go-ahead (LITERAL-).
     literal_minus: bool,
+    /// The texts of the `[ALERT]` responses (RFC 3501) read since the last
+    /// [`take_alerts`](Self::take_alerts), tagged or not.
+    alerts: Vec<String>,
+    /// What the server said in the last `BYE` it sent: the reason for the
+    /// connection that closes behind it.
+    bye: Option<String>,
 }
 
 impl Client {
@@ -98,6 +110,8 @@ impl Client {
             tag: 0,
             literal_plus: false,
             literal_minus: false,
+            alerts: Vec::new(),
+            bye: None,
         }
     }
 
@@ -468,7 +482,9 @@ impl Client {
                 }
                 None => {
                     self.line_start = 0;
-                    return Ok(std::mem::take(&mut self.current));
+                    let frame = std::mem::take(&mut self.current);
+                    self.note(&frame);
+                    return Ok(frame);
                 }
             }
         }
@@ -520,7 +536,7 @@ impl Client {
             match outcome {
                 Ok(0) => {
                     self.current.truncate(old);
-                    return Err(Fault::Failed(closed()));
+                    return Err(Fault::Failed(self.closed()));
                 }
                 Ok(read) => {
                     self.current.truncate(old + read);
@@ -544,7 +560,7 @@ impl Client {
         match outcome {
             Ok(0) => {
                 self.input.clear();
-                Err(Fault::Failed(closed()))
+                Err(Fault::Failed(self.closed()))
             }
             Ok(read) => {
                 self.input.truncate(read);
@@ -568,10 +584,54 @@ impl Client {
             Fault::Failed(from_io(error))
         }
     }
-}
 
-fn closed() -> RemoteError {
-    no_connection("the server closed the connection")
+    /// The error of a connection the server closed, with the reason of the
+    /// `BYE` it sent first, when it sent one.
+    fn closed(&self) -> RemoteError {
+        match &self.bye {
+            Some(reason) if !reason.is_empty() => {
+                no_connection(format!("the server closed the connection: {reason}"))
+            }
+            _ => no_connection("the server closed the connection"),
+        }
+    }
+
+    /// Keeps what a whole answer says that outlives the command it came
+    /// with: an `[ALERT]`, and the reason of a `BYE`. Only the start of the
+    /// answer is looked at, so a message that comes by costs a short scan.
+    fn note(&mut self, frame: &[u8]) {
+        let head = frame.get(..frame.len().min(NOTED_HEAD)).unwrap_or_default();
+        let bye = head
+            .get(..5)
+            .is_some_and(|start| start.eq_ignore_ascii_case(b"* BYE"));
+        let alert = head
+            .windows(ALERT_CODE.len())
+            .any(|window| window.eq_ignore_ascii_case(ALERT_CODE));
+        if !bye && !alert {
+            return;
+        }
+        let Some(Response::State(completion) | Response::Tagged { completion, .. }) =
+            response::parse(frame)
+        else {
+            return;
+        };
+        if completion.status == Status::Bye {
+            self.bye = Some(completion.text.clone());
+        }
+        let alerting = completion
+            .code
+            .as_ref()
+            .is_some_and(|code| code.named("ALERT"));
+        if alerting && !completion.text.is_empty() {
+            self.alerts.push(completion.text);
+        }
+    }
+
+    /// The texts of the `[ALERT]` responses that came in since the last
+    /// call, in the order received.
+    pub(crate) fn take_alerts(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.alerts)
+    }
 }
 
 fn unreadable() -> RemoteError {

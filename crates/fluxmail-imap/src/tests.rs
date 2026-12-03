@@ -183,12 +183,12 @@ mod logging_in {
                     r#"LOGIN "alice" "s\"e\\cret""#,
                     "<TAG> OK [CAPABILITY IMAP4rev1] Logged in\r\n",
                 ),
-                capability("UIDPLUS"),
             ],
         );
         let credentials = Credentials::new("alice", "s\"e\\cret").unwrap();
         drop(login::open(server.connect(), credentials).unwrap());
-        assert_eq!(server.finish().len(), 3);
+        // The capabilities the login announced stand for a second `CAPABILITY`.
+        assert_eq!(server.finish().len(), 2);
     }
 
     #[test]
@@ -649,6 +649,7 @@ mod mailboxes {
             shared: false,
             rights: None,
             status: None,
+            color: None,
         }
     }
 

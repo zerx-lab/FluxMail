@@ -4,8 +4,8 @@ use std::sync::{
 };
 
 use fluxmail_proto::{
-    Failure, MailboxId, MailboxRights, MessageFlags, OperationId, OperationKind, PartId, Search,
-    SearchCriteria, SearchScope,
+    Failure, MailboxColor, MailboxId, MailboxRights, MessageFlags, OperationId, OperationKind,
+    PartId, Search, SearchCriteria, SearchScope,
 };
 
 use super::{
@@ -1687,4 +1687,106 @@ fn completing_a_conversation_that_is_not_stored_is_refused() {
         .execute(Command::FetchThread { thread: missing })
         .unwrap_err();
     assert_eq!(Failure::from(refused).kind, FailureKind::NotFound);
+}
+
+fn red() -> MailboxColor {
+    MailboxColor {
+        text: "#ffffff".to_owned(),
+        background: "#cc0000".to_owned(),
+    }
+}
+
+#[test]
+fn a_mailbox_color_set_offline_shows_at_once_and_reaches_the_server_after_a_restart() {
+    let fx = Fixture::new();
+    fx.server.offer(|features| features.metadata = true);
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.add_mailbox("Work", None);
+    let (engine, events, account) = synced(&fx, manual_sync(2));
+    let work = mailbox(&engine, &["Work"]).id;
+    pending(&events);
+    fx.server.set_unreachable(true);
+
+    engine
+        .execute(Command::SetMailboxColor {
+            mailbox: work,
+            color: Some(red()),
+        })
+        .unwrap();
+    wait_for(&events, is_failure(FailureKind::Unavailable));
+
+    assert_eq!(mailbox(&engine, &["Work"]).color, Some(red()));
+    let queued = fx.storage.queued_ops(account).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].kind, crate::OpKind::SetMailboxColor);
+    assert_eq!(fx.server.color_of("Work"), None);
+    drop(engine);
+    fx.server.set_unreachable(false);
+
+    let (engine, events) = start(&fx, manual_sync(2));
+    wait_for(&events, is_idle);
+    assert_eq!(fx.server.color_of("Work"), Some(red()));
+    assert!(fx.storage.queued_ops(account).unwrap().is_empty());
+    assert_eq!(mailbox(&engine, &["Work"]).color, Some(red()));
+
+    // Removing the color goes the same way.
+    engine
+        .execute(Command::SetMailboxColor {
+            mailbox: work,
+            color: None,
+        })
+        .unwrap();
+    flush(&engine, &events, account);
+    assert_eq!(fx.server.color_of("Work"), None);
+    assert_eq!(mailbox(&engine, &["Work"]).color, None);
+}
+
+#[test]
+fn the_colors_the_server_keeps_show_in_the_folder_list_unless_a_change_of_them_waits() {
+    let fx = Fixture::new();
+    fx.server.offer(|features| features.metadata = true);
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.add_mailbox("Work", None);
+    fx.server.set_color("Work", Some(red()));
+    let (engine, events, account) = synced(&fx, manual_sync(2));
+    let work = mailbox(&engine, &["Work"]).id;
+    assert_eq!(mailbox(&engine, &["Work"]).color, Some(red()));
+
+    let blue = MailboxColor {
+        text: "#ffffff".to_owned(),
+        background: "#0000cc".to_owned(),
+    };
+    fx.server.set_unreachable(true);
+    engine
+        .execute(Command::SetMailboxColor {
+            mailbox: work,
+            color: Some(blue.clone()),
+        })
+        .unwrap();
+    fx.server.set_unreachable(false);
+    flush(&engine, &events, account);
+    assert_eq!(fx.server.color_of("Work"), Some(blue.clone()));
+    assert_eq!(mailbox(&engine, &["Work"]).color, Some(blue));
+}
+
+#[test]
+fn a_color_the_server_cannot_keep_is_taken_back() {
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.add_mailbox("Work", None);
+    let (engine, events, account) = synced(&fx, manual_sync(2));
+    let work = mailbox(&engine, &["Work"]).id;
+
+    engine
+        .execute(Command::SetMailboxColor {
+            mailbox: work,
+            color: Some(red()),
+        })
+        .unwrap();
+    // The refusal ends the round with a failure; a retry would wait out the
+    // backoff, so the test does not wait for the round to go idle.
+    wait_for(&events, is_failure(FailureKind::Unsupported));
+
+    assert_eq!(mailbox(&engine, &["Work"]).color, None);
+    assert!(fx.storage.queued_ops(account).unwrap().is_empty());
 }

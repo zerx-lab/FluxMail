@@ -113,6 +113,10 @@ pub enum Error {
     InvalidMailboxName,
     #[error("the mailbox color is outside the server's supported palette")]
     InvalidMailboxColor,
+    /// An access list entry that cannot be sent as given: an empty or
+    /// control-character identifier, or rights that are not RFC 4314 letters.
+    #[error("{0}")]
+    InvalidAcl(String),
     #[error("{0:?} is not a valid keyword")]
     InvalidKeyword(String),
     /// A filter rule or automatic reply that cannot be kept as given: a
@@ -201,6 +205,7 @@ impl From<Error> for Failure {
             | Error::InvalidMailboxColor
             | Error::InvalidKeyword(_)
             | Error::InvalidRule(_)
+            | Error::InvalidAcl(_)
             | Error::AccountNotConfigured(_) => FailureKind::InvalidInput,
             Error::PasswordMissing(_) => FailureKind::Unauthenticated,
             Error::NotPermitted { .. } => FailureKind::PermissionDenied,

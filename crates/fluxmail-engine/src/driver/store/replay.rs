@@ -255,6 +255,18 @@ impl Round<'_, '_, '_> {
                     self.driver.session.set_subscribed(&remote, *subscribed)?;
                 }
             }
+            Op::SetColor { mailbox, color, .. } => {
+                if let Some(remote) = self.target(*mailbox)? {
+                    let kept = self
+                        .driver
+                        .session
+                        .set_mailbox_color(&remote, color.as_ref())?;
+                    let mut storage = self.ctx.lock()?;
+                    if storage.set_mailbox_color(*mailbox, kept)? {
+                        announce_mailboxes(&storage, self.ctx.account)?;
+                    }
+                }
+            }
             Op::StoreMarkRead { mailbox, known } => {
                 let Some(remote) = self.target(*mailbox)? else {
                     return Ok(ControlFlow::Continue(()));
@@ -667,6 +679,12 @@ impl Round<'_, '_, '_> {
                 )?;
                 announce_mailboxes(&storage, self.ctx.account)?;
                 self.relist = true;
+            }
+            Op::SetColor { mailbox, was, .. } => {
+                let mut storage = self.ctx.lock()?;
+                if storage.set_mailbox_color(*mailbox, was.clone())? {
+                    announce_mailboxes(&storage, self.ctx.account)?;
+                }
             }
         }
         Ok(ControlFlow::Continue(()))

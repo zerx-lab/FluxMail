@@ -4,16 +4,18 @@
 //! A protocol crate frames the exchange (its own commands, base64 and status
 //! lines) and hands each server challenge to [`Client::respond`]; this module
 //! owns what is inside: `PLAIN` (RFC 4616), `LOGIN`, `CRAM-MD5` (RFC 2195),
-//! `SCRAM-SHA-256` and `SCRAM-SHA-1` (RFC 5802, 7677), each also bound to the
-//! TLS channel as `-PLUS` (RFC 5056, 9266, 5929), `EXTERNAL` (RFC 4422),
-//! `XOAUTH2` and `OAUTHBEARER` (RFC 7628).
+//! `SCRAM-SHA-512`, `SCRAM-SHA-256` and `SCRAM-SHA-1` (RFC 5802, 7677), each
+//! also bound to the TLS channel as `-PLUS` (RFC 5056, 9266, 5929),
+//! `EXTERNAL` (RFC 4422), `XOAUTH2` and `OAUTHBEARER` (RFC 7628). `GSSAPI`
+//! (Kerberos) is not offered: it needs the system's Kerberos libraries,
+//! which the mobile and web builds do not have.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use hmac::{Hmac, Mac};
 use md5::Md5;
 use sha1::Sha1;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 
 use crate::{RemoteError, RemoteErrorKind};
 
@@ -28,6 +30,8 @@ pub struct ChannelBinding {
 /// A mechanism a password can sign in with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mechanism {
+    ScramSha512Plus,
+    ScramSha512,
     ScramSha256Plus,
     ScramSha256,
     ScramSha1Plus,
@@ -41,6 +45,8 @@ impl Mechanism {
     /// The name the protocols use, such as `SCRAM-SHA-256-PLUS`.
     pub const fn name(self) -> &'static str {
         match self {
+            Self::ScramSha512Plus => "SCRAM-SHA-512-PLUS",
+            Self::ScramSha512 => "SCRAM-SHA-512",
             Self::ScramSha256Plus => "SCRAM-SHA-256-PLUS",
             Self::ScramSha256 => "SCRAM-SHA-256",
             Self::ScramSha1Plus => "SCRAM-SHA-1-PLUS",
@@ -65,8 +71,8 @@ pub struct Protection {
 /// The mechanisms for a password, best first, among those `offered` says the
 /// server has.
 ///
-/// Encrypted: SCRAM (SHA-256 before SHA-1, bound to the channel when it can
-/// be) over `PLAIN`, over `LOGIN`, over `CRAM-MD5`, whose MD5 and lack of
+/// Encrypted: SCRAM (SHA-512 before SHA-256 before SHA-1, each bound to the
+/// channel when it can be) over `PLAIN`, over `LOGIN`, over `CRAM-MD5`, whose MD5 and lack of
 /// server proof are the weakest. Plain text: everything that keeps the
 /// password off the wire first (SCRAM, `CRAM-MD5`), then `PLAIN` and `LOGIN`,
 /// which expose it; the person chose an unencrypted connection by hand.
@@ -76,9 +82,12 @@ pub fn password_mechanisms(
 ) -> Vec<Mechanism> {
     use Mechanism::{
         CramMd5, Login, Plain, ScramSha1, ScramSha1Plus, ScramSha256, ScramSha256Plus,
+        ScramSha512, ScramSha512Plus,
     };
     let order: &[Mechanism] = match (protection.encrypted, protection.channel_binding) {
         (true, true) => &[
+            ScramSha512Plus,
+            ScramSha512,
             ScramSha256Plus,
             ScramSha256,
             ScramSha1Plus,
@@ -87,8 +96,22 @@ pub fn password_mechanisms(
             Login,
             CramMd5,
         ],
-        (true, false) => &[ScramSha256, ScramSha1, Plain, Login, CramMd5],
-        (false, _) => &[ScramSha256, ScramSha1, CramMd5, Plain, Login],
+        (true, false) => &[
+            ScramSha512,
+            ScramSha256,
+            ScramSha1,
+            Plain,
+            Login,
+            CramMd5,
+        ],
+        (false, _) => &[
+            ScramSha512,
+            ScramSha256,
+            ScramSha1,
+            CramMd5,
+            Plain,
+            Login,
+        ],
     };
     order
         .iter()
@@ -223,6 +246,16 @@ impl Client {
                 let binding = binding_for(mechanism, binding)?;
                 Kind::Scram(Box::new(Scram::new(
                     ScramHash::Sha256,
+                    username,
+                    password,
+                    binding,
+                    &nonce.take()?,
+                )?))
+            }
+            Mechanism::ScramSha512 | Mechanism::ScramSha512Plus => {
+                let binding = binding_for(mechanism, binding)?;
+                Kind::Scram(Box::new(Scram::new(
+                    ScramHash::Sha512,
                     username,
                     password,
                     binding,
@@ -388,6 +421,7 @@ fn hmac_hex<M: Mac + hmac::digest::KeyInit>(key: &[u8], data: &[u8]) -> Result<S
 enum ScramHash {
     Sha1,
     Sha256,
+    Sha512,
 }
 
 impl ScramHash {
@@ -395,6 +429,7 @@ impl ScramHash {
         match self {
             Self::Sha1 => hmac_bytes::<Hmac<Sha1>>(key, data),
             Self::Sha256 => hmac_bytes::<Hmac<Sha256>>(key, data),
+            Self::Sha512 => hmac_bytes::<Hmac<Sha512>>(key, data),
         }
     }
 
@@ -402,6 +437,7 @@ impl ScramHash {
         match self {
             Self::Sha1 => Sha1::digest(data).to_vec(),
             Self::Sha256 => Sha256::digest(data).to_vec(),
+            Self::Sha512 => Sha512::digest(data).to_vec(),
         }
     }
 
@@ -410,6 +446,7 @@ impl ScramHash {
         match self {
             Self::Sha1 => hi::<Hmac<Sha1>>(password, salt, iterations),
             Self::Sha256 => hi::<Hmac<Sha256>>(password, salt, iterations),
+            Self::Sha512 => hi::<Hmac<Sha512>>(password, salt, iterations),
         }
     }
 
@@ -419,6 +456,7 @@ impl ScramHash {
         match self {
             Self::Sha1 => verify::<Hmac<Sha1>>(key, data, signature),
             Self::Sha256 => verify::<Hmac<Sha256>>(key, data, signature),
+            Self::Sha512 => verify::<Hmac<Sha512>>(key, data, signature),
         }
     }
 }
@@ -775,6 +813,51 @@ mod tests {
         client.finish().unwrap();
     }
 
+    /// The numbers come from an independent PBKDF2/HMAC computation (Python's
+    /// `hashlib`) that reproduces RFC 7677's SHA-256 exchange for the same
+    /// inputs; RFC 7677 has no SHA-512 example.
+    #[test]
+    fn scram_sha_512_matches_an_independent_computation() {
+        let (sent, client) = run(
+            Mechanism::ScramSha512,
+            "user",
+            "pencil",
+            "rOprNGfwEbeRWgbNEkqO",
+            &[
+                "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+                "v=ZQnYEgWQMFmmsM8aQMF0nDDCy/AgCzkwk8CmMZYcMg0vSVlKDanekLtifDSeVGT4+5ZxXnJq199RVG2rR7N7Zw==",
+            ],
+        );
+        assert_eq!(
+            sent,
+            [
+                "n,,n=user,r=rOprNGfwEbeRWgbNEkqO",
+                "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=gMGXRcevScNtxZ6/8lQYpGtnsNAc3mGcmNomv+xnoOMw+3R2xNJdMNnzMlTN8PPC6wdp6dybEmDYXYTxwnYPJQ==",
+                "",
+            ]
+        );
+        client.finish().unwrap();
+    }
+
+    #[test]
+    fn scram_sha_512_refuses_a_signature_of_another_hash() {
+        let mut client = Client::password(
+            Mechanism::ScramSha512,
+            "user",
+            "pencil",
+            None,
+            Nonce::Fixed("rOprNGfwEbeRWgbNEkqO"),
+        )
+        .unwrap();
+        client.respond(b"").unwrap();
+        client
+            .respond(b"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")
+            .unwrap();
+        // The SHA-256 server signature of the same exchange.
+        let sha256 = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+        assert_eq!(client.respond(sha256.as_bytes()), Err(SaslError::Unverified));
+    }
+
     #[test]
     fn scram_refuses_a_server_that_cannot_prove_the_password() {
         let first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
@@ -978,6 +1061,7 @@ mod tests {
                 Mechanism::Login,
                 Mechanism::CramMd5,
                 Mechanism::ScramSha1,
+                Mechanism::ScramSha512,
             ] {
                 let error = Client::password(mechanism, username, password, None, Nonce::Random)
                     .unwrap_err();
@@ -1007,11 +1091,13 @@ mod tests {
         };
         assert_eq!(
             password_mechanisms(all, tls),
-            [ScramSha256, ScramSha1, Plain, Login, CramMd5]
+            [ScramSha512, ScramSha256, ScramSha1, Plain, Login, CramMd5]
         );
         assert_eq!(
             password_mechanisms(all, bound),
             [
+                ScramSha512Plus,
+                ScramSha512,
                 ScramSha256Plus,
                 ScramSha256,
                 ScramSha1Plus,
@@ -1024,8 +1110,22 @@ mod tests {
         // No encryption: no channel to bind to, and the password stays off the wire first.
         assert_eq!(
             password_mechanisms(all, plain),
-            [ScramSha256, ScramSha1, CramMd5, Plain, Login]
+            [ScramSha512, ScramSha256, ScramSha1, CramMd5, Plain, Login]
         );
+        let no_512 = |name: &str| !name.starts_with("SCRAM-SHA-512");
+        assert_eq!(
+            password_mechanisms(no_512, bound),
+            [
+                ScramSha256Plus,
+                ScramSha256,
+                ScramSha1Plus,
+                ScramSha1,
+                Plain,
+                Login,
+                CramMd5
+            ]
+        );
+        assert_eq!(ScramSha512Plus.name(), "SCRAM-SHA-512-PLUS");
         let some = |name: &str| matches!(name, "CRAM-MD5" | "LOGIN" | "SCRAM-SHA-1");
         assert_eq!(password_mechanisms(some, tls), [ScramSha1, Login, CramMd5]);
         assert_eq!(password_mechanisms(|_| false, tls), []);

@@ -8,6 +8,7 @@ use crate::shared::Shared;
 use crate::{EngineOptions, Error, Services};
 
 mod accounts;
+mod acl;
 pub(crate) mod authentication;
 pub(crate) mod authorize;
 pub(crate) mod capabilities;
@@ -150,6 +151,16 @@ impl Engine {
             Query::ReceiptReport { message } => {
                 self.receipt_report(message).map(Response::ReceiptReport)
             }
+            Query::MailboxAcl { account, mailbox } => {
+                self.mailbox_acl(account, mailbox).map(Response::MailboxAcl)
+            }
+            Query::MailboxAclRights {
+                account,
+                mailbox,
+                identifier,
+            } => self
+                .mailbox_acl_rights(account, mailbox, &identifier)
+                .map(Response::MailboxAclRights),
             Query::Rules { account } => self.rules(account).map(Response::Rules),
             Query::Vacation { account } => self.vacation(account).map(Response::Vacation),
             Query::SubmissionCapabilities { account } => self
@@ -279,6 +290,17 @@ impl Engine {
             Command::SetReceiptPolicy { account, policy } => {
                 self.set_receipt_policy(account, policy)
             }
+            Command::SetMailboxAcl {
+                account,
+                mailbox,
+                identifier,
+                rights,
+            } => self.set_mailbox_acl(account, mailbox, &identifier, &rights),
+            Command::DeleteMailboxAcl {
+                account,
+                mailbox,
+                identifier,
+            } => self.delete_mailbox_acl(account, mailbox, &identifier),
         }
     }
 

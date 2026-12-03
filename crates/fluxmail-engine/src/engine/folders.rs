@@ -343,37 +343,41 @@ impl Engine {
         Ok(())
     }
 
+    /// Colors the folder, or removes its color. The change shows at once
+    /// and is queued for the server: IMAP keeps it as a mailbox annotation
+    /// (METADATA, RFC 5464), Gmail as the label's color. A protocol without
+    /// folder colors refuses before anything changes.
     pub(super) fn set_mailbox_color(
         &self,
         id: MailboxId,
         color: Option<&fluxmail_proto::MailboxColor>,
     ) -> Result<(), Error> {
-        let (mailbox, account) = {
-            let storage = self.shared.lock()?;
-            let mailbox = storage.mailbox(id)?.ok_or(Error::MailboxNotFound(id))?;
-            let account = storage
-                .account(mailbox.mailbox.account)?
-                .ok_or(Error::AccountNotFound(mailbox.mailbox.account))?;
-            (mailbox, account)
-        };
-        if account.settings != Some(fluxmail_proto::ServerSettings::Gmail) {
-            return Err(crate::RemoteError::new(
-                crate::RemoteErrorKind::Unsupported,
-                "the account does not support mailbox colors",
-            )
-            .into());
+        // The color goes in an annotation that joins its two parts with a
+        // comma, and in a protocol line: neither may hold one of those.
+        let fit = |part: &str| !part.is_empty() && !part.contains(|c: char| c == ',' || c.is_control());
+        if color.is_some_and(|color| !fit(&color.text) || !fit(&color.background)) {
+            return Err(Error::InvalidMailboxColor);
         }
-        if ops::is_placeholder(&mailbox.remote) {
-            return Err(Error::MailboxUnusable(id));
-        }
-        let mut session = driver::open_gmail(&self.shared, account.id, account.address.as_str())?;
-        let color = session.set_mailbox_color(&mailbox.remote, color);
-        session.close();
-        let color = color?;
         let mut storage = self.shared.lock()?;
-        if storage.set_mailbox_color(id, color)? {
-            announce_mailboxes(&mut storage, account.id)?;
+        let stored = storage.mailbox(id)?.ok_or(Error::MailboxNotFound(id))?;
+        let account = stored.mailbox.account;
+        let settings = account_settings(&*storage, account)?;
+        if let Some(refusal) = driver::lacks(&settings, Capability::MailboxColors) {
+            return Err(refusal);
         }
+        let color = color.cloned();
+        if stored.mailbox.color == color {
+            return Ok(());
+        }
+        Op::SetColor {
+            mailbox: id,
+            color: color.clone(),
+            was: stored.mailbox.color,
+        }
+        .enqueue(&mut storage, account, self.shared.clock.now())?;
+        storage.set_mailbox_color(id, color)?;
+        announce_mailboxes(&mut storage, account)?;
+        self.shared.push_flags(account);
         Ok(())
     }
 

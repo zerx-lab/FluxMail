@@ -37,6 +37,7 @@ macro_rules! id {
 }
 
 mod account;
+mod acl;
 mod address;
 mod auth;
 mod bytes;
@@ -55,6 +56,7 @@ mod settings;
 mod submission;
 
 pub use account::{Account, AccountId, NewAccount};
+pub use acl::{AclEntry, AclRights};
 pub use address::{AddressError, EmailAddress};
 pub use auth::{
     ArcResult, AuthVerdict, DkimAlgorithm, DkimKeyConfig, DkimKeySource, DkimSignatureResult,

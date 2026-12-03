@@ -27,7 +27,12 @@ const MAX_LINES: usize = 16;
 /// the caller must not send credentials in the clear.
 pub(crate) fn negotiate(tcp: TcpStream) -> Result<TcpStream, RemoteError> {
     let mut reader = BufReader::new(&tcp);
-    check_greeting(&read_line(&mut reader)?)?;
+    if check_greeting(&read_line(&mut reader)?)?.preauth {
+        // A claim of being logged in, made in the clear, proves nothing.
+        return Err(protocol(
+            "the server greets with PREAUTH ahead of the TLS handshake",
+        ));
+    }
 
     let mut writer = &tcp;
     writer

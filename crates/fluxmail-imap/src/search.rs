@@ -24,6 +24,9 @@ pub(crate) enum Return {
     /// Every hit, the newest date first (`UID SORT (REVERSE DATE)`,
     /// RFC 5256). The charset RFC 5256 requires is always `UTF-8`.
     ByDate,
+    /// The `n` newest hits by date, cut by the server (`UID SORT RETURN
+    /// (PARTIAL 1:n) (REVERSE DATE)`, RFC 5267 ESORT and CONTEXT=SORT).
+    NewestByDate(u32),
 }
 
 /// A search the session sends, and what to do with its answer that the
@@ -60,6 +63,9 @@ pub(crate) fn command<'a>(
 
     let mut command = match returning {
         Return::ByDate => Command::new("UID SORT").arg("(REVERSE DATE) UTF-8"),
+        Return::NewestByDate(count) => {
+            Command::new("UID SORT").arg(&format!("RETURN (PARTIAL 1:{count}) (REVERSE DATE) UTF-8"))
+        }
         Return::All => {
             let search = Command::new("UID SEARCH");
             if features.esearch {
@@ -75,7 +81,7 @@ pub(crate) fn command<'a>(
             Command::new("UID SEARCH").arg(&format!("RETURN (SAVE PARTIAL -1:-{count})"))
         }
     };
-    if wide && !utf8 && returning != Return::ByDate {
+    if wide && !utf8 && !matches!(returning, Return::ByDate | Return::NewestByDate(_)) {
         command = command.arg("CHARSET UTF-8");
     }
 

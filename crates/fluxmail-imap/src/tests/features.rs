@@ -435,7 +435,7 @@ mod moving {
     fn a_failed_copy_deletes_nothing() {
         let steps = vec![expect(
             "UID COPY 5 \"Archive\"",
-            "<TAG> NO [TRYCREATE] No such mailbox\r\n",
+            "<TAG> NO Copy failed\r\n",
         )];
         after_login(steps, |session| {
             let error = session.move_messages(&[5], "Archive").unwrap_err();
@@ -1542,7 +1542,7 @@ mod appending_together {
                 )
                 .unwrap();
             assert!(appended.stored.is_empty());
-            assert_eq!(appended.failure.unwrap().kind, RemoteErrorKind::Protocol);
+            assert_eq!(appended.failure.unwrap().kind, RemoteErrorKind::OverQuota);
         });
     }
 
@@ -1587,7 +1587,7 @@ mod appending_together {
                 )
                 .unwrap();
             assert_eq!(appended.stored, [Some((42, 300))]);
-            assert_eq!(appended.failure.unwrap().kind, RemoteErrorKind::Protocol);
+            assert_eq!(appended.failure.unwrap().kind, RemoteErrorKind::OverQuota);
         });
     }
 

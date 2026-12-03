@@ -24,6 +24,8 @@ pub enum OperationKind {
     SetSubscribed,
     /// Marks every message of a folder read.
     MarkMailboxRead,
+    /// Sets a folder's color.
+    SetMailboxColor,
 }
 
 /// A change made here that its account's server has not accepted yet. The

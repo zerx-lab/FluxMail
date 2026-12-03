@@ -9,7 +9,7 @@ use fluxmail_net::Transport;
 use crate::client::{Answer, Client};
 use crate::command::Command;
 use crate::error::{no_connection, protocol, refusal, refused_login, rejected};
-use crate::response::{self, Response};
+use crate::response::{self, Code, Response};
 use crate::session::ImapSession;
 use crate::transport::{Link, Wire};
 
@@ -180,6 +180,13 @@ impl Capabilities {
             searchres: self.has("SEARCHRES"),
             sort: self.has("SORT"),
             acl: self.has("ACL"),
+            thread: self.has("THREAD=REFERENCES"),
+            esort: self.has("ESORT"),
+            context_sort: self.has("CONTEXT=SORT"),
+            catenate: self.has("CATENATE"),
+            savedate: self.has("SAVEDATE"),
+            create_special_use: self.has("CREATE-SPECIAL-USE"),
+            metadata: self.has("METADATA"),
         }
     }
 }
@@ -201,6 +208,17 @@ pub(crate) fn capabilities_in(answer: &Answer) -> Capabilities {
     Capabilities::new(names)
 }
 
+/// What a greeting said besides that the server is ready.
+#[derive(Debug)]
+pub(crate) struct Greeting {
+    /// `* PREAUTH`: the connection is logged in already (RFC 3501 section
+    /// 7.1.4), by something outside the protocol such as the TLS client
+    /// certificate or a local socket.
+    pub(crate) preauth: bool,
+    /// The capabilities the greeting announced (`[CAPABILITY ...]`).
+    pub(crate) capabilities: Option<Capabilities>,
+}
+
 /// Reads the greeting of a fresh connection and logs in.
 pub(crate) fn open(
     stream: Transport,
@@ -209,32 +227,55 @@ pub(crate) fn open(
     let (wire, link) = Wire::new(stream)?;
     let mut client = Client::new(wire);
     let greeting = client.read()?;
-    check_greeting(&String::from_utf8_lossy(&greeting))?;
-    authenticate(client, link, credentials)
+    let greeting = check_greeting(&String::from_utf8_lossy(&greeting))?;
+    authenticate(client, link, credentials, greeting)
 }
 
 /// Logs in on a connection whose greeting was already consumed (the
-/// plaintext part of STARTTLS read it).
+/// plaintext part of STARTTLS read it). What that greeting announced is
+/// void: the capabilities are asked again over the encrypted connection.
 pub(crate) fn open_greeted(
     stream: Transport,
     credentials: Credentials<'_>,
 ) -> Result<ImapSession, RemoteError> {
     let (wire, link) = Wire::new(stream)?;
-    authenticate(Client::new(wire), link, credentials)
+    let greeting = Greeting {
+        preauth: false,
+        capabilities: None,
+    };
+    authenticate(Client::new(wire), link, credentials, greeting)
 }
 
-/// Accepts a `* OK` greeting. `* BYE` means the server turns the client
-/// away (too many connections, maintenance): retrying later may work.
-pub(crate) fn check_greeting(greeting: &str) -> Result<(), RemoteError> {
-    let greeting = greeting.trim_end();
-    let mut words = greeting.splitn(3, ' ');
-    match (words.next(), words.next()) {
-        (Some("*"), Some(status)) if status.eq_ignore_ascii_case("OK") => Ok(()),
-        (Some("*"), Some(status)) if status.eq_ignore_ascii_case("BYE") => Err(no_connection(
-            format!("the server turned the client away: {greeting}"),
-        )),
-        _ => Err(protocol(format!("unexpected greeting: {greeting}"))),
+/// Accepts a `* OK` or `* PREAUTH` greeting. `* BYE` means the server
+/// turns the client away (too many connections, maintenance): retrying
+/// later may work.
+pub(crate) fn check_greeting(greeting: &str) -> Result<Greeting, RemoteError> {
+    let line = greeting.trim_end();
+    let mut words = line.splitn(3, ' ');
+    let status = match (words.next(), words.next()) {
+        (Some("*"), Some(status)) => status,
+        _ => return Err(protocol(format!("unexpected greeting: {line}"))),
+    };
+    if status.eq_ignore_ascii_case("BYE") {
+        return Err(no_connection(format!(
+            "the server turned the client away: {line}"
+        )));
     }
+    let preauth = status.eq_ignore_ascii_case("PREAUTH");
+    if !preauth && !status.eq_ignore_ascii_case("OK") {
+        return Err(protocol(format!("unexpected greeting: {line}")));
+    }
+    let capabilities = match response::parse(line.as_bytes()) {
+        Some(Response::State(completion)) => match completion.code {
+            Some(Code::Capability(names)) => Some(Capabilities::new(names)),
+            _ => None,
+        },
+        _ => None,
+    };
+    Ok(Greeting {
+        preauth,
+        capabilities,
+    })
 }
 
 /// What the server accepts, and how the client proves itself with it.
@@ -324,12 +365,31 @@ client certificate is not possible",
     }
 }
 
+/// Logs in, unless the greeting said the connection is logged in already
+/// (`* PREAUTH`), which only an encrypted connection may say: on a clear
+/// one anybody could have put the claim there. The capabilities the
+/// greeting or the login's completion announced stand for a `CAPABILITY`
+/// command; without them the session asks.
 fn authenticate(
     mut client: Client,
     link: Arc<Link>,
     credentials: Credentials<'_>,
+    greeting: Greeting,
 ) -> Result<ImapSession, RemoteError> {
-    let capabilities = capabilities(&mut client)?;
+    if greeting.preauth {
+        if !client.protection().0 {
+            return Err(protocol(
+                "the server greets with PREAUTH on a connection that is not encrypted",
+            ));
+        }
+        let mut session = ImapSession::new(client, link);
+        session.introduce(greeting.capabilities)?;
+        return Ok(session);
+    }
+    let capabilities = match greeting.capabilities {
+        Some(capabilities) => capabilities,
+        None => capabilities(&mut client)?,
+    };
     // After the first command the handshake has run, so the binding exists.
     let (encrypted, binding) = client.protection();
     let mut exchange = None;
@@ -366,8 +426,14 @@ fn authenticate(
         exchange.finish()?;
     }
 
+    // Capabilities may change with the login: the completion's own list
+    // is the current one; with none the session asks again.
+    let announced = match &answer.completion.code {
+        Some(Code::Capability(names)) => Some(Capabilities::new(names.clone())),
+        _ => None,
+    };
     let mut session = ImapSession::new(client, link);
-    session.introduce()?;
+    session.introduce(announced)?;
     Ok(session)
 }
 
@@ -411,13 +477,24 @@ mod tests {
         assert_eq!(busy.kind, RemoteErrorKind::Unreachable);
         assert!(busy.message.contains("Too many connections"));
 
-        for greeting in [
-            "* PREAUTH logged in\r\n",
-            "HTTP/1.1 400 Bad Request\r\n",
-            "",
-        ] {
+        for greeting in ["HTTP/1.1 400 Bad Request\r\n", ""] {
             let error = check_greeting(greeting).unwrap_err();
             assert_eq!(error.kind, RemoteErrorKind::Protocol, "{greeting:?}");
         }
+    }
+
+    #[test]
+    fn greetings_carry_preauth_and_capabilities() {
+        let plain = check_greeting("* OK IMAP4rev1 ready\r\n").unwrap();
+        assert!(!plain.preauth);
+        assert!(plain.capabilities.is_none());
+
+        let preauth = check_greeting("* PREAUTH [CAPABILITY IMAP4rev1 IDLE] logged in\r\n").unwrap();
+        assert!(preauth.preauth);
+        assert!(preauth.capabilities.unwrap().has("IDLE"));
+
+        let announced = check_greeting("* OK [CAPABILITY IMAP4rev1 METADATA] hi\r\n").unwrap();
+        assert!(!announced.preauth);
+        assert!(announced.capabilities.unwrap().has("METADATA"));
     }
 }

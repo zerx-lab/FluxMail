@@ -381,6 +381,7 @@ impl Round<'_> {
         let mut records = Vec::with_capacity(listing.len());
         let mut listed = Vec::with_capacity(listing.len());
         let mut access = Vec::new();
+        let mut colors = Vec::with_capacity(listing.len());
         for (remote, first) in listing.into_iter().zip(firsts) {
             if !first {
                 continue;
@@ -389,6 +390,7 @@ impl Round<'_> {
                 selectable: remote.selectable,
                 status: remote.status,
             });
+            colors.push((remote.remote.clone(), remote.color.clone()));
             if remote.shared || remote.rights.is_some() {
                 access.push(MailboxAccess {
                     remote: remote.remote.clone(),
@@ -411,6 +413,23 @@ impl Round<'_> {
         // Which folders are other users' or shared, and what the account may
         // do in them, as the listing found out.
         self.touched |= storage.set_mailbox_access(account, &access)?;
+        if self.features.metadata {
+            // The annotation is the server's word on a folder's color,
+            // unless a change of it waits in the queue.
+            let pending: Vec<MailboxId> = crate::ops::queued(&mut *storage, account)?
+                .into_iter()
+                .filter_map(|(_, op)| match op {
+                    crate::ops::Op::SetColor { mailbox, .. } => Some(mailbox),
+                    _ => None,
+                })
+                .collect();
+            for (stored, (_, color)) in replaced.stored.iter().zip(&colors) {
+                let id = stored.mailbox.id;
+                if stored.mailbox.color != *color && !pending.contains(&id) {
+                    self.touched |= storage.set_mailbox_color(id, color.clone())?;
+                }
+            }
+        }
         if !replaced.removed.is_empty() {
             storage.publish(Event::MessagesRemoved {
                 ids: replaced.removed,

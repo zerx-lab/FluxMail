@@ -242,6 +242,7 @@ pub(crate) fn describe(entry: &ListEntry, utf8: bool) -> RemoteMailbox {
         shared: false,
         rights: None,
         status: None,
+        color: None,
     }
 }
 

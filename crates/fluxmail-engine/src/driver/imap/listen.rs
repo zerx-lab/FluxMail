@@ -1,9 +1,13 @@
 //! The IMAP listener: one connection of its own that waits for the server
 //! to report news, over NOTIFY (RFC 5465) when the server has it, else over
-//! IDLE (RFC 2177) on the inbox, and asks the account's worker to sync the
-//! mailbox that changed.
+//! IDLE (RFC 2177) on the inbox and, on connections of their own, on a few
+//! more mailboxes worth hearing of, and asks the account's worker to sync
+//! the mailbox that changed. What the server says that the person must see
+//! (`[ALERT]`) goes out as it arrives.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
 
 use fluxmail_proto::{MailboxId, MailboxRole, ServerSettings};
@@ -11,7 +15,8 @@ use fluxmail_proto::{MailboxId, MailboxRole, ServerSettings};
 use crate::driver::credentials;
 use crate::idle::IdleStop;
 use crate::shared::Ctx;
-use crate::{Error, IdleOutcome, Login, MailSession};
+use crate::worker::publish_alerts;
+use crate::{Error, IdleOutcome, Login, MailSession, RemoteError};
 
 /// One connection's worth of listening: from login until it fails or the
 /// listener is stopped. `Ok` also when there is no inbox to listen on yet.
@@ -30,13 +35,17 @@ pub(crate) fn listen(ctx: &Ctx<'_>, stop: &IdleStop) -> Result<(), Error> {
         return Ok(());
     };
     let secret = credentials::resolve(ctx.shared, id, imap.auth, None)?;
-    let mut session = ctx.shared.connector.connect(
-        &imap.incoming,
-        &Login {
-            username: &imap.username,
-            credential: secret.credential(),
-        },
-    )?;
+    let connect = || {
+        ctx.shared.connector.connect(
+            &imap.incoming,
+            &Login {
+                username: &imap.username,
+                credential: secret.credential(),
+            },
+        )
+    };
+    let mut session = connect()?;
+    publish_alerts(ctx, session.take_alerts());
     if !stop.attach(session.interrupter()) {
         session.logout();
         return Ok(());
@@ -44,9 +53,10 @@ pub(crate) fn listen(ctx: &Ctx<'_>, stop: &IdleStop) -> Result<(), Error> {
     let outcome = if session.features().notify {
         notified(ctx, stop, session.as_mut(), &inbox)
     } else {
-        idled(ctx, stop, session.as_mut(), &inbox)
+        idled_on_all(ctx, stop, session.as_mut(), &inbox, &connect)
     };
     stop.detach();
+    publish_alerts(ctx, session.take_alerts());
     session.logout();
     outcome
 }
@@ -69,8 +79,11 @@ fn inbox(ctx: &Ctx<'_>) -> Result<Option<Inbox>, Error> {
         }))
 }
 
+/// Opens a logged-in session, again and again.
+type Connect<'a> = &'a (dyn Fn() -> Result<Box<dyn MailSession>, RemoteError> + Sync);
+
 /// Waits in IDLE on the inbox; the other mailboxes wait for the worker's
-/// rounds.
+/// rounds, or for the listeners of [`idled_on_all`].
 fn idled(
     ctx: &Ctx<'_>,
     stop: &IdleStop,
@@ -82,11 +95,123 @@ fn idled(
     // announced by nobody: have the worker look once more.
     ctx.shared.request_mailbox(ctx.account, inbox.id);
     while !stop.is_stopped() {
-        if session.idle(ctx.shared.options.idle_timeout)? == IdleOutcome::Changed {
+        let outcome = session.idle(ctx.shared.options.idle_timeout);
+        publish_alerts(ctx, session.take_alerts());
+        if outcome? == IdleOutcome::Changed {
             ctx.shared.request_mailbox(ctx.account, inbox.id);
         }
     }
     Ok(())
+}
+
+/// Waits in IDLE on the inbox over `session` and, without NOTIFY, on the
+/// other mailboxes worth hearing of ([`extra_folders`]), each over a
+/// connection of its own on its own thread. A server that refuses one of
+/// those connections (too many of them, `[LIMIT]`) costs only that one:
+/// the mailbox then waits for the worker's rounds, as every mailbox did
+/// before. The extra connections end with the inbox's.
+fn idled_on_all(
+    ctx: &Ctx<'_>,
+    stop: &IdleStop,
+    session: &mut dyn MailSession,
+    inbox: &Inbox,
+    connect: Connect<'_>,
+) -> Result<(), Error> {
+    let extras = extra_folders(ctx, inbox)?;
+    let ends: Vec<Arc<IdleStop>> = extras.iter().map(|_| Arc::new(IdleStop::new())).collect();
+    for end in &ends {
+        if !stop.link(Arc::clone(end)) {
+            return Ok(());
+        }
+    }
+    thread::scope(|scope| {
+        for (folder, end) in extras.iter().zip(&ends) {
+            let spawned = thread::Builder::new()
+                .name(format!("fluxmail-idle-{}-{}", ctx.account, folder.id))
+                .spawn_scoped(scope, move || {
+                    if let Err(error) = idled_extra(ctx, end, folder, connect) {
+                        log::debug!(
+                            "account {}: no longer waiting on {}: {error}",
+                            ctx.account,
+                            folder.remote
+                        );
+                    }
+                });
+            if let Err(error) = spawned {
+                log::warn!(
+                    "account {}: cannot start a listener thread for {}: {error}",
+                    ctx.account,
+                    folder.remote
+                );
+            }
+        }
+        let outcome = idled(ctx, stop, session, inbox);
+        for end in &ends {
+            end.stop();
+        }
+        outcome
+    })
+}
+
+/// One extra connection's worth of waiting on `folder`.
+fn idled_extra(
+    ctx: &Ctx<'_>,
+    stop: &IdleStop,
+    folder: &Inbox,
+    connect: Connect<'_>,
+) -> Result<(), Error> {
+    let mut session = connect()?;
+    publish_alerts(ctx, session.take_alerts());
+    if !stop.attach(session.interrupter()) {
+        session.logout();
+        return Ok(());
+    }
+    let outcome = idled(ctx, stop, session.as_mut(), folder);
+    stop.detach();
+    session.logout();
+    outcome
+}
+
+/// The mailboxes besides the inbox that get a connection of their own, at
+/// most [`idle_connections`](crate::EngineOptions::idle_connections) minus
+/// one: Sent, then Drafts (mail others' clients put there), then the other
+/// mailboxes that hold unread mail, the most unread first. Junk, Trash and
+/// All Mail are left to the worker's rounds.
+fn extra_folders(ctx: &Ctx<'_>, inbox: &Inbox) -> Result<Vec<Inbox>, Error> {
+    let cap = usize::try_from(ctx.shared.options.idle_connections.saturating_sub(1))
+        .unwrap_or(usize::MAX);
+    if cap == 0 {
+        return Ok(Vec::new());
+    }
+    let mut ranked: Vec<_> = ctx
+        .lock()?
+        .mailboxes(Some(ctx.account))?
+        .into_iter()
+        .filter(|stored| {
+            stored.mailbox.selectable
+                && !stored.local
+                && stored.mailbox.id != inbox.id
+                && !crate::ops::is_placeholder(&stored.remote)
+        })
+        .filter_map(|stored| {
+            let rank = match stored.mailbox.role {
+                MailboxRole::Sent => 0,
+                MailboxRole::Drafts => 1,
+                MailboxRole::Archive | MailboxRole::Other if stored.mailbox.unread > 0 => 2,
+                _ => return None,
+            };
+            Some((rank, std::cmp::Reverse(stored.mailbox.unread), stored))
+        })
+        .collect();
+    ranked.sort_by_key(|(rank, unread, stored)| (*rank, *unread, stored.mailbox.id));
+    Ok(ranked
+        .into_iter()
+        .take(cap)
+        .map(|(_, _, stored)| Inbox {
+            id: stored.mailbox.id,
+            remote: stored.remote,
+        })
+        .collect())
 }
 
 /// How long the listener waits for news, after the folder tree changed,
@@ -117,7 +242,9 @@ fn notified(
         } else {
             ctx.shared.options.idle_timeout
         };
-        let news = session.wait_changes(timeout)?;
+        let news = session.wait_changes(timeout);
+        publish_alerts(ctx, session.take_alerts());
+        let news = news?;
         let quiet = news.is_empty();
         if news.folders {
             ctx.shared.request_sync(ctx.account);

@@ -104,7 +104,11 @@ impl Round<'_, '_, '_> {
                 continue;
             };
             let id = stored.mailbox.id;
-            if stored.mailbox.color != folder.color {
+            if stored.mailbox.color != folder.color
+                && !queued.iter().any(
+                    |(_, op)| matches!(op, Op::SetColor { mailbox, .. } if *mailbox == id),
+                )
+            {
                 changed |= storage.set_mailbox_color(id, folder.color.clone())?;
             }
             let optimistic = queued.iter().any(|(_, op)| match op {

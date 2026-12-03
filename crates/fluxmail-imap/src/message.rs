@@ -36,6 +36,9 @@ pub(crate) fn envelope_items(features: SessionFeatures) -> String {
     if features.objectid {
         items.push_str(" EMAILID THREADID");
     }
+    if features.savedate {
+        items.push_str(" SAVEDATE");
+    }
     items.push(')');
     items
 }
@@ -125,6 +128,7 @@ fn envelope(fetch: &Fetch<'_>, utf8: bool) -> Option<RemoteMessage> {
             .map(str::to_owned),
         email_id: fetch.email_id.clone(),
         thread_id: fetch.thread_id.clone(),
+        saved: fetch.saved,
     })
 }
 

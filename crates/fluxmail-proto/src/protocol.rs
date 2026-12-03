@@ -1,13 +1,13 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Account, AccountId, AccountSync, Bytes, CertificateInfo, DkimKeyConfig, DkimKeySource, Draft,
-    EmailAddress, Endpoint, Failure, FlagChange, Identity, IdentityFields, IdentityId, JunkFilter,
-    KeyGeneration, KeyId, KeyImport, KeyInfo, Mailbox, MailboxId, MessageAuthentication,
-    MessageBody, MessageFormat, MessageId, MessageScope, MessageSource, MessageSummary,
-    NetworkSettings, NewAccount, NewProxy, NewProxyRoute, OAuthProvider, OperationId, OutboxId,
-    OutboxItem, PartId, PendingOperation, ProxyMode, Quota, ReceiptPolicy, Report,
-    RevocationPolicy, Rule, RuleSet, Search, SearchResult, SecretKeyExport, SenderLogo,
+    Account, AccountId, AccountSync, AclEntry, AclRights, Bytes, CertificateInfo, DkimKeyConfig,
+    DkimKeySource, Draft, EmailAddress, Endpoint, Failure, FlagChange, Identity, IdentityFields,
+    IdentityId, JunkFilter, KeyGeneration, KeyId, KeyImport, KeyInfo, Mailbox, MailboxId,
+    MessageAuthentication, MessageBody, MessageFormat, MessageId, MessageScope, MessageSource,
+    MessageSummary, NetworkSettings, NewAccount, NewProxy, NewProxyRoute, OAuthProvider,
+    OperationId, OutboxId, OutboxItem, PartId, PendingOperation, ProxyMode, Quota, ReceiptPolicy,
+    Report, RevocationPolicy, Rule, RuleSet, Search, SearchResult, SecretKeyExport, SenderLogo,
     ServerProtocol, ServerSettings, SieveScript, SubmissionCapabilities, SyncState, ThreadId,
     ThreadSummary, UnsubscribeMethod, Vacation,
 };
@@ -147,6 +147,21 @@ pub enum Query {
     SubmissionCapabilities { account: AccountId },
     /// What the account does with read receipts it is asked for.
     ReceiptPolicy { account: AccountId },
+    /// Who may do what in a mailbox of an IMAP account (ACL, RFC 4314), as
+    /// its server lists it. Refused with
+    /// [`FailureKind::Unsupported`](crate::FailureKind) for an account
+    /// whose protocol has no access lists or whose server lacks ACL, and
+    /// with [`FailureKind::PermissionDenied`](crate::FailureKind) when the
+    /// account may not read the list.
+    MailboxAcl { account: AccountId, mailbox: MailboxId },
+    /// What the server lets `identifier` have in a mailbox (`LISTRIGHTS`):
+    /// the rights it always has and the groups of rights that can change.
+    /// Refused like [`Query::MailboxAcl`].
+    MailboxAclRights {
+        account: AccountId,
+        mailbox: MailboxId,
+        identifier: String,
+    },
 }
 
 /// The answer to a [`Query`].
@@ -186,6 +201,8 @@ pub enum Response {
     ReceiptReport(Option<Report>),
     SubmissionCapabilities(SubmissionCapabilities),
     ReceiptPolicy(ReceiptPolicy),
+    MailboxAcl(Vec<AclEntry>),
+    MailboxAclRights(AclRights),
 }
 
 /// A change request. Accepting it returns nothing; its effect arrives as
@@ -612,6 +629,26 @@ pub enum Command {
         host: String,
         port: u16,
         sha256: String,
+    },
+    /// Gives `identifier` the rights `rights` (RFC 4314 letters) in a
+    /// mailbox of an IMAP account, replacing what it had; a leading `+` or
+    /// `-` adds or removes just those rights, a leading `-` on the
+    /// identifier makes the entry a negative one. Needs the server's ACL
+    /// and the right to administer the mailbox; refused like
+    /// [`Query::MailboxAcl`]. The server changes it at once; nothing is
+    /// queued, so the account must be reachable.
+    SetMailboxAcl {
+        account: AccountId,
+        mailbox: MailboxId,
+        identifier: String,
+        rights: String,
+    },
+    /// Removes the entry of `identifier` from a mailbox's access list,
+    /// refused like [`Command::SetMailboxAcl`].
+    DeleteMailboxAcl {
+        account: AccountId,
+        mailbox: MailboxId,
+        identifier: String,
     },
 }
 
@@ -1179,6 +1216,34 @@ mod tests {
         round_trip(&Query::Rules { account });
         round_trip(&Query::Vacation { account });
         round_trip(&Query::Quota { account });
+        round_trip(&Query::MailboxAcl {
+            account,
+            mailbox: MailboxId::new(4),
+        });
+        round_trip(&Query::MailboxAclRights {
+            account,
+            mailbox: MailboxId::new(4),
+            identifier: "bob".to_owned(),
+        });
+        round_trip(&Response::MailboxAcl(vec![AclEntry {
+            identifier: "bob".to_owned(),
+            rights: "lrs".to_owned(),
+        }]));
+        round_trip(&Response::MailboxAclRights(AclRights {
+            required: "lr".to_owned(),
+            optional: vec!["s".to_owned(), "wi".to_owned()],
+        }));
+        round_trip(&Command::SetMailboxAcl {
+            account,
+            mailbox: MailboxId::new(4),
+            identifier: "bob".to_owned(),
+            rights: "+lrs".to_owned(),
+        });
+        round_trip(&Command::DeleteMailboxAcl {
+            account,
+            mailbox: MailboxId::new(4),
+            identifier: "bob".to_owned(),
+        });
         round_trip(&Query::ReceiptReport { message: id });
         round_trip(&Query::SubmissionCapabilities { account });
         round_trip(&Query::ReceiptPolicy { account });

@@ -146,6 +146,7 @@ impl Round<'_> {
                 mailbox,
                 subscribed,
             } => self.replay_subscribe(*mailbox, *subscribed),
+            Op::SetColor { mailbox, color, .. } => self.replay_set_color(*mailbox, color.as_ref()),
         }
     }
 
@@ -275,11 +276,13 @@ impl Round<'_> {
         parent: Option<MailboxId>,
         name: &str,
     ) -> Result<(), Error> {
-        if self.ctx.lock()?.mailbox(mailbox)?.is_none() {
+        let Some(stored) = self.ctx.lock()?.mailbox(mailbox)? else {
             return Ok(());
-        }
+        };
         let (full, _) = self.full_name(parent, name)?;
-        let remote = self.session.create(&full)?;
+        // A folder that stands for Sent, Drafts, ... is marked as such where
+        // the server can (CREATE-SPECIAL-USE).
+        let remote = self.session.create_special(&full, stored.mailbox.role)?;
         // A folder made by the person is one they follow.
         if let Err(error) = self.session.subscribe(&remote) {
             if !error.is_refusal() {
@@ -343,6 +346,22 @@ impl Round<'_> {
             self.session.unsubscribe(&stored.remote)?;
         }
         Ok(())
+    }
+
+    fn replay_set_color(
+        &mut self,
+        mailbox: MailboxId,
+        color: Option<&fluxmail_proto::MailboxColor>,
+    ) -> Result<(), Error> {
+        let Some(stored) = self.ctx.lock()?.mailbox(mailbox)? else {
+            return Ok(());
+        };
+        if ops::is_placeholder(&stored.remote) {
+            return Err(refused(format!(
+                "folder {mailbox} was never made on the server"
+            )));
+        }
+        Ok(self.session.set_mailbox_color(&stored.remote, color)?)
     }
 
     /// The whole name, as the server takes it, of a folder called `name`
@@ -499,6 +518,11 @@ impl Round<'_> {
                     ..MailboxUpdate::default()
                 },
             ),
+            Op::SetColor { mailbox, was, .. } => {
+                self.ctx.lock()?.set_mailbox_color(*mailbox, was.clone())?;
+                self.touched = true;
+                Ok(())
+            }
         }
     }
 

@@ -194,6 +194,15 @@ pub(crate) enum Op {
         mailbox: MailboxId,
         known: Vec<String>,
     },
+    /// Set a mailbox's color, or remove it (`None`); `was` is what to
+    /// restore when the server refuses. IMAP keeps it as a mailbox
+    /// annotation (METADATA), Gmail as the label's color. Kind
+    /// [`OpKind::SetMailboxColor`].
+    SetColor {
+        mailbox: MailboxId,
+        color: Option<fluxmail_proto::MailboxColor>,
+        was: Option<fluxmail_proto::MailboxColor>,
+    },
 }
 
 impl Op {
@@ -209,6 +218,7 @@ impl Op {
             Self::DeleteMailbox { .. } => OpKind::DeleteMailbox,
             Self::Subscribe { .. } => OpKind::Subscribe,
             Self::MarkRead { .. } | Self::StoreMarkRead { .. } => OpKind::MarkRead,
+            Self::SetColor { .. } => OpKind::SetMailboxColor,
         }
     }
 
@@ -265,6 +275,9 @@ impl Op {
             }
             Self::MarkRead { mailbox, .. } | Self::StoreMarkRead { mailbox, .. } => {
                 (OperationKind::MarkMailboxRead, Vec::new(), Some(*mailbox))
+            }
+            Self::SetColor { mailbox, .. } => {
+                (OperationKind::SetMailboxColor, Vec::new(), Some(*mailbox))
             }
         };
         let mailbox = match mailbox {
@@ -341,6 +354,9 @@ impl Op {
                 mailbox: subscribed,
                 ..
             } => *subscribed == mailbox,
+            Self::SetColor {
+                mailbox: colored, ..
+            } => *colored == mailbox,
             Self::Delete { .. }
             | Self::Expunge { .. }
             | Self::StoreExpunge { .. }

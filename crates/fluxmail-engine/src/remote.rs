@@ -5,7 +5,10 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fluxmail_proto::{Endpoint, MailboxRights, MailboxRole, MessageFlags, Quota, SearchCriteria};
+use fluxmail_proto::{
+    AclEntry, AclRights, Endpoint, MailboxColor, MailboxRights, MailboxRole, MessageFlags, Quota,
+    SearchCriteria,
+};
 
 use crate::Login;
 
@@ -294,6 +297,61 @@ pub trait MailSession: Send {
     /// transport cannot be interrupted.
     fn interrupter(&self) -> Option<Arc<dyn Interrupt>>;
 
+    /// Creates the mailbox `name` like [`create`](Self::create) and, where
+    /// the server takes it (CREATE-SPECIAL-USE, RFC 6154), marks it as the
+    /// special-use mailbox of `role` (`\Sent`, `\Drafts`, `\Trash`, `\Junk`,
+    /// `\Archive`) in the same command. A role without such an attribute
+    /// makes a plain mailbox.
+    fn create_special(&mut self, name: &str, _role: MailboxRole) -> Result<String, RemoteError> {
+        self.create(name)
+    }
+
+    /// Sets the color of mailbox `remote` (a server name) as the account's
+    /// own annotation of it (METADATA, RFC 5464), or removes it with
+    /// `None`. Servers without METADATA refuse with
+    /// [`RemoteErrorKind::Unsupported`].
+    fn set_mailbox_color(
+        &mut self,
+        _remote: &str,
+        _color: Option<&MailboxColor>,
+    ) -> Result<(), RemoteError> {
+        Err(RemoteError::new(
+            RemoteErrorKind::Unsupported,
+            "the server does not support mailbox colors",
+        ))
+    }
+
+    /// The access control list of mailbox `remote` (a server name), as the
+    /// server lists it (ACL, RFC 4314). Servers without ACL refuse with
+    /// [`RemoteErrorKind::Unsupported`].
+    fn acl(&mut self, _remote: &str) -> Result<Vec<AclEntry>, RemoteError> {
+        Err(no_acl())
+    }
+
+    /// What the server lets `identifier` have in mailbox `remote`
+    /// (`LISTRIGHTS`). Refused like [`acl`](Self::acl).
+    fn list_rights(&mut self, _remote: &str, _identifier: &str) -> Result<AclRights, RemoteError> {
+        Err(no_acl())
+    }
+
+    /// Gives `identifier` the rights `rights` in mailbox `remote` (`SETACL`;
+    /// a leading `+` or `-` adds or removes just those). Refused like
+    /// [`acl`](Self::acl).
+    fn set_acl(
+        &mut self,
+        _remote: &str,
+        _identifier: &str,
+        _rights: &str,
+    ) -> Result<(), RemoteError> {
+        Err(no_acl())
+    }
+
+    /// Removes the entry of `identifier` from the access list of mailbox
+    /// `remote` (`DELETEACL`). Refused like [`acl`](Self::acl).
+    fn delete_acl(&mut self, _remote: &str, _identifier: &str) -> Result<(), RemoteError> {
+        Err(no_acl())
+    }
+
     /// Takes the texts the server said must be shown to the person (an
     /// `[ALERT]` response code, RFC 3501) since the last call, in the order
     /// received.
@@ -385,6 +443,23 @@ pub struct SessionFeatures {
     /// ACL (RFC 4314): [`RemoteMailbox::rights`] of shared folders are
     /// known.
     pub acl: bool,
+    /// THREAD=REFERENCES (RFC 5256): the server threads a mailbox itself.
+    pub thread: bool,
+    /// ESORT (RFC 5267): `SORT` takes return options.
+    pub esort: bool,
+    /// CONTEXT=SORT (RFC 5267): sorted windows (`PARTIAL`) of a result.
+    pub context_sort: bool,
+    /// CATENATE (RFC 4469): a message is built on the server from parts
+    /// of messages it already holds.
+    pub catenate: bool,
+    /// SAVEDATE (RFC 8514): when a message was saved to its mailbox
+    /// ([`RemoteMessage::saved`]), and searches by it.
+    pub savedate: bool,
+    /// CREATE-SPECIAL-USE (RFC 6154): [`MailSession::create_special`] marks
+    /// the mailbox it makes.
+    pub create_special_use: bool,
+    /// METADATA (RFC 5464): mailbox annotations, which carry the colors.
+    pub metadata: bool,
 }
 
 /// How an [`MailSession::idle`] wait ended.
@@ -421,6 +496,9 @@ pub struct RemoteMailbox {
     /// What the account may do in it (`MYRIGHTS`, RFC 4314), asked of
     /// shared mailboxes when the server offers ACL; `None` when unknown.
     pub rights: Option<MailboxRights>,
+    /// The mailbox's color as the account's own annotation has it
+    /// (METADATA), when the server offers it and the mailbox has one.
+    pub color: Option<MailboxColor>,
 }
 
 /// The namespaces of an account (RFC 2342).
@@ -597,6 +675,16 @@ pub struct RemoteMessage {
     pub email_id: Option<String>,
     /// The object id of its thread (`THREADID`, RFC 8474).
     pub thread_id: Option<String>,
+    /// When the server saved the message to its mailbox (`SAVEDATE`,
+    /// RFC 8514), seconds since the Unix epoch.
+    pub saved: Option<i64>,
+}
+
+fn no_acl() -> RemoteError {
+    RemoteError::new(
+        RemoteErrorKind::Unsupported,
+        "the server does not offer access control lists",
+    )
 }
 
 /// A message to store on the server with [`MailSession::append_many`] or

@@ -328,3 +328,83 @@ fn a_notify_listener_whose_stored_folders_do_not_change_still_hears_of_inbox_mai
         listener.join().unwrap();
     });
 }
+
+#[test]
+fn without_notify_the_listener_also_waits_on_sent_over_a_connection_of_its_own() {
+    let rig = Rig::new();
+    rig.fx.server.add_mailbox("Sent", Some(MailboxRole::Sent));
+    let sent = rig
+        .fx
+        .storage
+        .seed_mailbox(rig.account, "Sent", MailboxRole::Sent, 2);
+    let stop = IdleStop::new();
+
+    thread::scope(|scope| {
+        let listener = scope.spawn(|| run(&rig.shared, rig.account, &rig.signals, &stop, listen));
+
+        let mut asked = [rig.next_request(), rig.next_request()];
+        asked.sort();
+        let mut expected = [rig.inbox, sent];
+        expected.sort();
+        assert_eq!(asked, expected);
+        rig.fx.server.wait_for_calls("both mailboxes to idle", |calls| {
+            calls.contains(&Call::IdleIn("INBOX".to_owned()))
+                && calls.contains(&Call::IdleIn("Sent".to_owned()))
+        });
+        rig.signals.mailbox_started(rig.inbox);
+        rig.signals.mailbox_started(sent);
+
+        rig.fx
+            .server
+            .deliver("Sent", "from another client", crate::testing::unseen());
+        assert_eq!(rig.next_request(), sent);
+
+        stop.stop();
+        listener.join().unwrap();
+    });
+
+    assert_eq!(rig.fx.server.connects(), 2);
+    assert_eq!(
+        rig.fx.server.interrupts(),
+        2,
+        "stopping ends the extra connection too"
+    );
+}
+
+#[test]
+fn a_server_that_limits_connections_keeps_the_inbox_listener_and_drops_the_extra_one() {
+    let rig = Rig::new();
+    rig.fx.server.add_mailbox("Sent", Some(MailboxRole::Sent));
+    rig.fx
+        .storage
+        .seed_mailbox(rig.account, "Sent", MailboxRole::Sent, 2);
+    rig.fx.server.set_connect_limit(1);
+    let stop = IdleStop::new();
+
+    thread::scope(|scope| {
+        let listener = scope.spawn(|| run(&rig.shared, rig.account, &rig.signals, &stop, listen));
+
+        assert_eq!(rig.next_request(), rig.inbox);
+        rig.fx.server.wait_for_connects(2);
+        rig.fx
+            .server
+            .wait_for_calls("the inbox to idle", |calls| {
+                calls.contains(&Call::IdleIn("INBOX".to_owned()))
+            });
+        rig.signals.mailbox_started(rig.inbox);
+        rig.fx
+            .server
+            .deliver("INBOX", "news", crate::testing::unseen());
+        assert_eq!(rig.next_request(), rig.inbox);
+
+        stop.stop();
+        listener.join().unwrap();
+    });
+
+    assert!(
+        !rig.fx
+            .server
+            .calls()
+            .contains(&Call::IdleIn("Sent".to_owned()))
+    );
+}

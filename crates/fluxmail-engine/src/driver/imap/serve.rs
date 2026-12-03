@@ -54,6 +54,22 @@ pub(super) fn answer(
             Err(unsupported("IMAP does not serve this request"))
         }
         Request::Thread { links } => thread(session, ctx, links).map(|()| Reply::Done),
+        Request::Acl { remote } => Ok(Reply::Acl(session.acl(remote)?)),
+        Request::AclRights { remote, identifier } => {
+            Ok(Reply::AclRights(session.list_rights(remote, identifier)?))
+        }
+        Request::SetAcl {
+            remote,
+            identifier,
+            rights,
+        } => session
+            .set_acl(remote, identifier, rights)
+            .map(|()| Reply::Done)
+            .map_err(Error::from),
+        Request::DeleteAcl { remote, identifier } => session
+            .delete_acl(remote, identifier)
+            .map(|()| Reply::Done)
+            .map_err(Error::from),
     }
 }
 

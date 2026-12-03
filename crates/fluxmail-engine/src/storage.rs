@@ -1166,6 +1166,7 @@ pub enum OpKind {
     DeleteMailbox,
     Subscribe,
     MarkRead,
+    SetMailboxColor,
 }
 
 /// A queued operation's identity.

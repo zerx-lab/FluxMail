@@ -28,14 +28,17 @@ struct StopState {
     stopped: bool,
     /// The listener's connection while it has one: stopping interrupts it.
     connection: Option<Arc<dyn Interrupt>>,
+    /// Listeners that end with this one.
+    linked: Vec<Arc<IdleStop>>,
 }
 
 impl IdleStop {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(StopState {
                 stopped: false,
                 connection: None,
+                linked: Vec::new(),
             }),
             stopped: Condvar::new(),
         }
@@ -49,15 +52,29 @@ impl IdleStop {
     /// Ends the listener: interrupts the call it is blocked in and wakes
     /// its pauses. Idempotent.
     pub(crate) fn stop(&self) {
-        let connection = {
+        let (connection, linked) = {
             let mut state = self.state();
             state.stopped = true;
-            state.connection.take()
+            (state.connection.take(), std::mem::take(&mut state.linked))
         };
         self.stopped.notify_all();
         if let Some(connection) = connection {
             connection.interrupt();
         }
+        for other in linked {
+            other.stop();
+        }
+    }
+
+    /// Has stopping this listener stop `other` as well; `false` when it was
+    /// stopped already.
+    pub(crate) fn link(&self, other: Arc<IdleStop>) -> bool {
+        let mut state = self.state();
+        if state.stopped {
+            return false;
+        }
+        state.linked.push(other);
+        true
     }
 
     pub(crate) fn is_stopped(&self) -> bool {

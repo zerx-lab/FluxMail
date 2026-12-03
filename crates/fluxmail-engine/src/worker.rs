@@ -670,7 +670,11 @@ fn connected<'s>(
 /// Announces the texts the server said must be shown, in the order it said
 /// them.
 fn announce_alerts(ctx: &Ctx<'_>, driver: &mut dyn Driver) {
-    let alerts = driver.take_alerts();
+    publish_alerts(ctx, driver.take_alerts());
+}
+
+/// Publishes `alerts` as [`Event::ServerAlert`]s.
+pub(crate) fn publish_alerts(ctx: &Ctx<'_>, alerts: Vec<String>) {
     if alerts.is_empty() {
         return;
     }

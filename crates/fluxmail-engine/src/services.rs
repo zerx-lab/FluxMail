@@ -60,6 +60,12 @@ pub struct EngineOptions {
     /// How long one IDLE wait lasts before it is renewed; servers drop idle
     /// connections after 30 minutes.
     pub idle_timeout: Duration,
+    /// How many IDLE connections an account whose server offers IDLE but
+    /// not NOTIFY keeps at most: one waits on the inbox, the others on
+    /// Sent, Drafts and the other mailboxes that hold unread mail. A server
+    /// that refuses more connections than it allows costs only the extra
+    /// ones. 1 waits on the inbox alone.
+    pub idle_connections: u32,
     /// On servers without CONDSTORE a mailbox whose status did not change is
     /// skipped, which misses flags changed elsewhere other than `\Seen`:
     /// every this many rounds, such mailboxes have their flags compared
@@ -84,6 +90,7 @@ impl Default for EngineOptions {
             fetch_timeout: Duration::from_secs(60),
             idle: true,
             idle_timeout: Duration::from_secs(600),
+            idle_connections: 3,
             flag_check_rounds: 15,
             part_cache_bytes: 256 * 1024 * 1024,
             whole_message_bytes: 512 * 1024,

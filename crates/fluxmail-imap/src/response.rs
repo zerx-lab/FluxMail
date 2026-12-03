@@ -56,16 +56,61 @@ pub(crate) enum Code {
     },
     /// `MODIFIED uids` (RFC 7162): messages a conditional `STORE` skipped.
     Modified(Vec<RangeInclusive<u32>>),
+    /// `PERMANENTFLAGS (...)`: the flags and keywords the selected mailbox
+    /// keeps, with whether it also takes new keywords (`\*`).
+    PermanentFlags {
+        flags: Vec<String>,
+        new_keywords: bool,
+    },
+    /// `INPROGRESS (tag current total)` (RFC 9585): how far a slow command
+    /// has come; each part is `None` for `NIL`.
+    InProgress {
+        tag: Option<String>,
+        current: Option<u32>,
+        total: Option<u32>,
+    },
     /// Any other code, by its name in uppercase.
     Other(String),
 }
 
 impl Code {
+    /// Whether this is the code `name` (in uppercase) that the crate has no
+    /// variant of.
+    pub(crate) fn named(&self, name: &str) -> bool {
+        matches!(self, Self::Other(other) if other == name)
+    }
+
     fn parse(text: &str) -> Self {
         let mut words = text.split_whitespace();
         let name = words.next().unwrap_or_default().to_ascii_uppercase();
         match name.as_str() {
             "CAPABILITY" => Self::Capability(words.map(str::to_ascii_uppercase).collect()),
+            "PERMANENTFLAGS" => {
+                let rest = text.get(name.len()..).unwrap_or_default();
+                let inner = rest.trim().trim_start_matches('(').trim_end_matches(')');
+                let mut flags: Vec<String> = inner.split_whitespace().map(str::to_owned).collect();
+                let before = flags.len();
+                flags.retain(|flag| flag != "\\*");
+                Self::PermanentFlags {
+                    new_keywords: flags.len() != before,
+                    flags,
+                }
+            }
+            "INPROGRESS" => {
+                let rest = text.get(name.len()..).unwrap_or_default();
+                let inner = rest.trim().trim_start_matches('(').trim_end_matches(')');
+                let mut parts = inner.split_whitespace();
+                let tag = parts
+                    .next()
+                    .map(|tag| tag.trim_matches('"'))
+                    .filter(|tag| !tag.eq_ignore_ascii_case("NIL"))
+                    .map(str::to_owned);
+                Self::InProgress {
+                    tag,
+                    current: number(parts.next()),
+                    total: number(parts.next()),
+                }
+            }
             "UIDVALIDITY" => number(words.next()).map_or(Self::Other(name), Self::UidValidity),
             "UIDNEXT" => number(words.next()).map_or(Self::Other(name), Self::UidNext),
             "HIGHESTMODSEQ" => number(words.next()).map_or(Self::Other(name), Self::HighestModSeq),
@@ -154,6 +199,27 @@ pub(crate) enum Response<'a> {
     /// `* MYRIGHTS "Other Users/bob" lrs` (RFC 4314): what the account may
     /// do in the mailbox asked about, as the server's rights letters.
     MyRights(String),
+    /// `* THREAD (2)(3 6 (4 23))` (RFC 5256): each top-level group is one
+    /// conversation; its numbers are uids after `UID THREAD`.
+    Thread(Vec<Vec<u32>>),
+    /// `* ACL "mailbox" identifier rights ...` (RFC 4314): the entries of the
+    /// mailbox's access control list as `(identifier, rights letters)`. The
+    /// answer to a command names the mailbox the command named.
+    Acl {
+        entries: Vec<(String, String)>,
+    },
+    /// `* LISTRIGHTS "mailbox" identifier required optional...` (RFC 4314):
+    /// the rights always granted to the identifier and the groups of
+    /// rights that can be granted only together.
+    ListRights {
+        required: String,
+        optional: Vec<String>,
+    },
+    /// `* METADATA "mailbox" (entry value ...)` (RFC 5464): the entries a
+    /// `GETMETADATA` returned, with `None` for `NIL`.
+    Metadata {
+        entries: Vec<(String, Option<String>)>,
+    },
     /// Something this crate has no use for (`FLAGS`, `ID`, ...).
     Other,
 }
@@ -214,6 +280,9 @@ pub(crate) struct Fetch<'a> {
     pub(crate) uid: Option<u32>,
     pub(crate) flags: Option<Vec<String>>,
     pub(crate) internal_date: Option<i64>,
+    /// `SAVEDATE` (RFC 8514): when the message was saved to its mailbox;
+    /// `None` for `NIL` (the server has no date for it).
+    pub(crate) saved: Option<i64>,
     pub(crate) size: Option<u32>,
     /// `PREVIEW` (RFC 8970); `None` for `NIL`.
     pub(crate) preview: Option<String>,
@@ -294,6 +363,10 @@ fn untagged<'a>(lexer: &mut Lexer<'a>) -> Option<Response<'a>> {
         b"VANISHED" => vanished(lexer),
         b"SORT" => Some(Response::Sort(search_numbers(lexer))),
         b"MYRIGHTS" => my_rights(lexer),
+        b"THREAD" => thread(lexer).map(Response::Thread),
+        b"ACL" => acl(lexer),
+        b"LISTRIGHTS" => list_rights(lexer),
+        b"METADATA" => metadata(lexer),
         _ => Some(Response::Other),
     }
 }
@@ -501,6 +574,83 @@ fn my_rights<'a>(lexer: &mut Lexer<'_>) -> Option<Response<'a>> {
     Some(Response::MyRights(lexer.value()?.string()?))
 }
 
+/// `* THREAD (2)(3 6 (4 23)(44 7 96))`: the numbers of each top-level
+/// group. `None` for an answer whose parentheses do not balance or that
+/// nests deeper than a real conversation does.
+fn thread(lexer: &mut Lexer<'_>) -> Option<Vec<Vec<u32>>> {
+    let mut groups = Vec::new();
+    let mut current = Vec::new();
+    let mut depth = 0_usize;
+    let mut digits: Option<u32> = None;
+    for &byte in lexer.rest() {
+        if byte.is_ascii_digit() {
+            digits = Some(
+                digits
+                    .unwrap_or(0)
+                    .checked_mul(10)?
+                    .checked_add(u32::from(byte.checked_sub(b'0')?))?,
+            );
+            continue;
+        }
+        if let Some(number) = digits.take() {
+            current.push(number);
+        }
+        match byte {
+            b'(' => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return None;
+                }
+            }
+            b')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    groups.push(std::mem::take(&mut current));
+                }
+            }
+            _ => {}
+        }
+    }
+    (depth == 0).then_some(groups)
+}
+
+/// `* ACL INBOX Fred rwipslxetad Chris lrswi`.
+fn acl<'a>(lexer: &mut Lexer<'_>) -> Option<Response<'a>> {
+    lexer.value()?.string()?;
+    let mut entries = Vec::new();
+    while let Some(identifier) = lexer.value() {
+        entries.push((identifier.string()?, lexer.value()?.string()?));
+    }
+    Some(Response::Acl { entries })
+}
+
+/// `* LISTRIGHTS INBOX smith la r swicdkxte`.
+fn list_rights<'a>(lexer: &mut Lexer<'_>) -> Option<Response<'a>> {
+    lexer.value()?.string()?;
+    lexer.value()?.string()?;
+    let required = lexer.value()?.string()?;
+    let mut optional = Vec::new();
+    while let Some(group) = lexer.value() {
+        optional.push(group.string()?);
+    }
+    Some(Response::ListRights { required, optional })
+}
+
+/// `* METADATA "INBOX" (/private/comment "My comment" /private/x NIL)`. A
+/// notification that only names the entries that changed carries none.
+fn metadata<'a>(lexer: &mut Lexer<'_>) -> Option<Response<'a>> {
+    lexer.value()?.string()?;
+    let mut entries = Vec::new();
+    if let Value::List(items) = lexer.value()? {
+        for pair in items.chunks(2) {
+            if let [name, value] = pair {
+                entries.push((name.string()?, value.string()));
+            }
+        }
+    }
+    Some(Response::Metadata { entries })
+}
+
 fn fetch<'a>(lexer: &mut Lexer<'a>) -> Option<Fetch<'a>> {
     lexer.skip_spaces();
     if !lexer.eat(b'(') {
@@ -522,6 +672,12 @@ fn fetch<'a>(lexer: &mut Lexer<'a>) -> Option<Fetch<'a>> {
             }
             b"INTERNALDATE" => {
                 fetch.internal_date = lexer
+                    .value()?
+                    .string()
+                    .and_then(|text| datetime::parse(&text));
+            }
+            b"SAVEDATE" => {
+                fetch.saved = lexer
                     .value()?
                     .string()
                     .and_then(|text| datetime::parse(&text));

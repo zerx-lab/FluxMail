@@ -15,8 +15,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use fluxmail_proto::{
-    AccountId, Event, MailboxId, MessageBody, MessageId, MessageSummary, PartId, Quota,
-    SearchCriteria, SearchSnippet, ServerSettings, Vacation,
+    AccountId, AclEntry, AclRights, Event, MailboxId, MessageBody, MessageId, MessageSummary,
+    PartId, Quota, SearchCriteria, SearchSnippet, ServerSettings, Vacation,
 };
 
 use crate::idle::IdleStop;
@@ -118,6 +118,19 @@ pub(crate) enum Request {
     /// members of one conversation) belong to that are not stored: the
     /// driver downloads and stores them, with their folders.
     Thread { links: Vec<ThreadLinks> },
+    /// The access control list of a mailbox, by its server name.
+    Acl { remote: String },
+    /// What the server lets `identifier` have in a mailbox (`LISTRIGHTS`).
+    AclRights { remote: String, identifier: String },
+    /// Gives `identifier` the rights `rights` in a mailbox (`SETACL`).
+    SetAcl {
+        remote: String,
+        identifier: String,
+        rights: String,
+    },
+    /// Removes the entry of `identifier` from a mailbox's list
+    /// (`DELETEACL`).
+    DeleteAcl { remote: String, identifier: String },
 }
 
 /// The answer to a [`Request`].
@@ -139,6 +152,8 @@ pub(crate) enum Reply {
     Quotas(Vec<Quota>),
     Rules(Vec<ServerRule>),
     Vacation(Vacation),
+    Acl(Vec<AclEntry>),
+    AclRights(AclRights),
 }
 
 impl Reply {
@@ -216,6 +231,22 @@ impl Reply {
     pub(crate) fn vacation(self) -> Result<Vacation, Error> {
         match self {
             Self::Vacation(vacation) => Ok(vacation),
+            other => Err(other.mismatch()),
+        }
+    }
+
+    /// The list this answers a [`Request::Acl`] with.
+    pub(crate) fn acl(self) -> Result<Vec<AclEntry>, Error> {
+        match self {
+            Self::Acl(entries) => Ok(entries),
+            other => Err(other.mismatch()),
+        }
+    }
+
+    /// The rights this answers a [`Request::AclRights`] with.
+    pub(crate) fn acl_rights(self) -> Result<AclRights, Error> {
+        match self {
+            Self::AclRights(rights) => Ok(rights),
             other => Err(other.mismatch()),
         }
     }
@@ -412,6 +443,10 @@ pub(crate) enum Capability {
     Quota,
     /// Subscribing to and unsubscribing from folders.
     Subscriptions,
+    /// Reading and changing the access control list of a mailbox.
+    Acl,
+    /// Coloring a folder (IMAP METADATA, Gmail's label colors).
+    MailboxColors,
 }
 
 /// The refusal for a request that `settings`' protocol can never serve, so
@@ -429,6 +464,17 @@ pub(crate) fn lacks(settings: &ServerSettings, capability: Capability) -> Option
         (ServerSettings::Gmail, Capability::Subscriptions) => {
             "Gmail labels do not support folder subscriptions"
         }
+        (
+            ServerSettings::Pop3(_)
+            | ServerSettings::Jmap(_)
+            | ServerSettings::Graph(_)
+            | ServerSettings::Gmail,
+            Capability::Acl,
+        ) => "this account's server has no access control lists on its mailboxes",
+        (
+            ServerSettings::Pop3(_) | ServerSettings::Jmap(_) | ServerSettings::Graph(_),
+            Capability::MailboxColors,
+        ) => "this account's server has no folder colors",
         _ => return None,
     };
     Some(Error::Remote(RemoteError::new(
@@ -479,7 +525,11 @@ pub(crate) fn stored_reply(
         | Request::SetRules(_)
         | Request::Vacation
         | Request::SetVacation(_)
-        | Request::Thread { .. } => Ok(None),
+        | Request::Thread { .. }
+        | Request::Acl { .. }
+        | Request::AclRights { .. }
+        | Request::SetAcl { .. }
+        | Request::DeleteAcl { .. } => Ok(None),
     }
 }
 

@@ -66,6 +66,12 @@ pub(super) fn answer(
             thread(session, ctx, links)?;
             Ok(Reply::Done)
         }
+        Request::Acl { .. }
+        | Request::AclRights { .. }
+        | Request::SetAcl { .. }
+        | Request::DeleteAcl { .. } => Err(unsupported(
+            "the server has no access control lists on its mailboxes",
+        )),
     }
 }
 

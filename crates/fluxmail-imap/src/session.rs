@@ -11,11 +11,14 @@ use fluxmail_engine::{
     RemoteError, RemoteErrorKind, RemoteMailbox, RemoteMessage, SelectedMailbox, SessionFeatures,
     Uid,
 };
-use fluxmail_proto::{MailboxRights, MessageFlags, Quota, QuotaResource, SearchCriteria};
+use fluxmail_proto::{
+    AclEntry, AclRights, MailboxColor, MailboxRights, MailboxRole, MessageFlags, Quota,
+    QuotaResource, SearchCriteria,
+};
 
 use crate::client::{Answer, Client, IdleStart};
 use crate::command::{self, Command, expand, pairs, top_uids, uid_sets};
-use crate::error::{no_connection, protocol};
+use crate::error::{needs_mailbox, no_connection, protocol};
 use crate::response::{self, Code, Response, Status};
 use crate::search::Return;
 use crate::transport::Link;
@@ -37,6 +40,13 @@ const MAX_IDLE: Duration = Duration::from_secs(29 * 60);
 
 /// Sockets refuse a read timeout of zero.
 const MIN_IDLE: Duration = Duration::from_millis(1);
+
+/// The annotation (METADATA, RFC 5464) that keeps a mailbox's color for
+/// FluxMail: the text color and the background, joined by a comma.
+const COLOR_ENTRY: &str = "/private/vendor/fluxmail/color";
+
+/// The annotation some servers and clients keep a mailbox's background in.
+const PLAIN_COLOR_ENTRY: &str = "/private/color";
 
 /// A session the engine drives. Every method is a few commands; none
 /// retries, and one that returns [`RemoteErrorKind::Unreachable`] means the
@@ -80,6 +90,26 @@ struct Selected {
     /// `SELECT` reported and follows the `EXISTS`, `EXPUNGE` and `VANISHED`
     /// answers that arrive with later commands; `None` when it was lost.
     exists: Option<u32>,
+    /// What the mailbox keeps from one connection to the next
+    /// (`PERMANENTFLAGS`); `None` when the server did not say.
+    permanent: Option<Permanent>,
+}
+
+/// The flags and keywords a mailbox keeps (`PERMANENTFLAGS`).
+struct Permanent {
+    flags: Vec<String>,
+    /// Whether it also keeps keywords it has not seen yet (`\*`).
+    new_keywords: bool,
+}
+
+impl Permanent {
+    fn keeps(&self, keyword: &str) -> bool {
+        self.new_keywords
+            || self
+                .flags
+                .iter()
+                .any(|flag| flag.eq_ignore_ascii_case(keyword))
+    }
 }
 
 impl ImapSession {
@@ -103,9 +133,19 @@ impl ImapSession {
     /// (compression, QRESYNC, UTF8=ACCEPT), then tells the server who the
     /// client is when it asks to know. A server that refuses any of that is
     /// not an error: only a lost connection is.
-    pub(crate) fn introduce(&mut self) -> Result<(), RemoteError> {
-        let answer = self.exec(&Command::new("CAPABILITY"))?;
-        let capabilities = login::capabilities_in(&answer);
+    pub(crate) fn introduce(
+        &mut self,
+        announced: Option<login::Capabilities>,
+    ) -> Result<(), RemoteError> {
+        // What the login completion or the greeting announced stands for
+        // the answer to a `CAPABILITY` that would cost a round trip.
+        let capabilities = match announced {
+            Some(capabilities) => capabilities,
+            None => {
+                let answer = self.exec(&Command::new("CAPABILITY"))?;
+                login::capabilities_in(&answer)
+            }
+        };
         self.features = capabilities.features();
         self.append_limit_per_mailbox = capabilities.has("APPENDLIMIT");
 
@@ -139,7 +179,11 @@ impl ImapSession {
         if capabilities.has("QRESYNC") {
             enable.push("QRESYNC");
         }
-        if capabilities.has("UTF8=ACCEPT") {
+        // A server that takes only UTF-8 (RFC 6855) must be told that the
+        // client does too, or it refuses the names it would otherwise
+        // get in modified UTF-7.
+        let utf8_only = capabilities.has("UTF8=ONLY");
+        if capabilities.has("UTF8=ACCEPT") || utf8_only {
             enable.push("UTF8=ACCEPT");
         }
         if !enable.is_empty() {
@@ -154,6 +198,12 @@ impl ImapSession {
                     }
                 }
             }
+        }
+        if utf8_only && !(self.features.utf8_accept || self.rev2) {
+            return Err(protocol(
+                "the server takes only UTF-8 (UTF8=ONLY) but did not enable UTF8=ACCEPT, \
+so mailbox names cannot be exchanged with it",
+            ));
         }
         if self.rev2 {
             // RFC 9051 appendix E: what IMAP4rev2 folds into the base
@@ -561,6 +611,90 @@ impl ImapSession {
         }
         Ok(Some(contents))
     }
+
+    /// `exec`, and when the server says the mailbox is not there yet (`NO
+    /// [TRYCREATE]`, RFC 3501), creates `remote` and sends `command` once
+    /// more.
+    fn exec_or_create(
+        &mut self,
+        command: &Command<'_>,
+        remote: &str,
+    ) -> Result<Answer, RemoteError> {
+        let answer = self.exchange(command)?;
+        if !needs_mailbox(&answer.completion) {
+            return answer.ok().map_err(|error| self.failed(error));
+        }
+        self.exec(&Command::new("CREATE").mailbox(remote)?)?;
+        self.exec(command)
+    }
+
+    /// What the `PERMANENTFLAGS` code of a `SELECT` answer says.
+    fn permanent_of(answer: &Answer) -> Option<Permanent> {
+        answer
+            .untagged
+            .iter()
+            .find_map(|line| match response::parse(line) {
+                Some(Response::State(completion)) => match completion.code {
+                    Some(Code::PermanentFlags {
+                        flags,
+                        new_keywords,
+                    }) => Some(Permanent {
+                        flags,
+                        new_keywords,
+                    }),
+                    _ => None,
+                },
+                _ => None,
+            })
+    }
+
+    /// The flags of `names` that the selected mailbox can keep: system
+    /// flags always, a keyword only when the mailbox lists it among its
+    /// permanent flags or takes new ones. One it cannot keep is left out,
+    /// so that it does not fail the whole `STORE`.
+    fn storable(&self, names: &[String]) -> Vec<String> {
+        let permanent = self
+            .selected
+            .as_ref()
+            .and_then(|selected| selected.permanent.as_ref());
+        names
+            .iter()
+            .filter(|name| name.starts_with('\\') || permanent.is_none_or(|p| p.keeps(name)))
+            .cloned()
+            .collect()
+    }
+
+    fn require_acl(&self) -> Result<(), RemoteError> {
+        if self.features.acl {
+            Ok(())
+        } else {
+            Err(RemoteError::new(
+                RemoteErrorKind::Unsupported,
+                "the server does not offer ACL",
+            ))
+        }
+    }
+
+    /// The colors the account kept as annotations of its mailboxes
+    /// (METADATA): one `GETMETADATA` for each selectable mailbox, sent
+    /// together. A mailbox the server will not tell keeps no color.
+    fn read_colors(&mut self, mailboxes: &mut [RemoteMailbox]) -> Result<(), RemoteError> {
+        let mut asked = Vec::new();
+        for mailbox in mailboxes.iter_mut().filter(|mailbox| mailbox.selectable) {
+            if let Ok(command) = Command::new("GETMETADATA").mailbox(&mailbox.remote) {
+                let entries = format!("({COLOR_ENTRY} {PLAIN_COLOR_ENTRY})");
+                asked.push((mailbox, command.arg(&entries)));
+            }
+        }
+        let commands: Vec<Command<'_>> = asked.iter().map(|(_, command)| command.clone()).collect();
+        let answers = self.exec_each(&commands)?;
+        for ((mailbox, _), answer) in asked.into_iter().zip(answers) {
+            if answer.completion.status == Status::Ok {
+                mailbox.color = color_of(&answer);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn interrupted() -> RemoteError {
@@ -597,6 +731,9 @@ impl MailSession for ImapSession {
         };
         if self.features.namespace {
             self.mark_shared(&mut mailboxes)?;
+        }
+        if self.features.metadata {
+            self.read_colors(&mut mailboxes)?;
         }
         Ok(mailboxes)
     }
@@ -649,6 +786,7 @@ impl MailSession for ImapSession {
             remote: remote.to_owned(),
             uid_validity: selected.uid_validity,
             exists: Some(selected.exists),
+            permanent: Self::permanent_of(&answer),
         });
         Ok(selected)
     }
@@ -669,6 +807,7 @@ impl MailSession for ImapSession {
             remote: remote.to_owned(),
             uid_validity: selected.uid_validity,
             exists: Some(selected.exists),
+            permanent: Self::permanent_of(&answer),
         });
         let (vanished, changed) = mailbox::parse_resync(&answer);
         Ok(QresyncSelect {
@@ -790,7 +929,29 @@ impl MailSession for ImapSession {
             }
         }
         let answer = self.exec(&command)?;
-        Ok(expand(&Self::ranges_of(&answer)))
+        let found = expand(&Self::ranges_of(&answer));
+        if found.is_empty() || !self.features.thread {
+            return Ok(found);
+        }
+        // The server threads the mailbox itself (RFC 5256, REFERENCES): the
+        // conversations of the messages found hold the members that no
+        // header named, replies that only the subject or an older link
+        // tie to them.
+        let answer = self.exec(&Command::new("UID THREAD REFERENCES UTF-8 ALL"))?;
+        let wanted: HashSet<Uid> = found.iter().copied().collect();
+        let mut members = found;
+        for line in &answer.untagged {
+            if let Some(Response::Thread(groups)) = response::parse(line) {
+                for group in groups {
+                    if group.iter().any(|uid| wanted.contains(uid)) {
+                        members.extend(group);
+                    }
+                }
+            }
+        }
+        members.sort_unstable();
+        members.dedup();
+        Ok(members)
     }
 
     fn search(&mut self, criteria: &SearchCriteria) -> Result<Vec<Uid>, RemoteError> {
@@ -840,6 +1001,14 @@ impl MailSession for ImapSession {
             return Ok(Self::window_of(&answer));
         }
         if cuttable && self.features.sort {
+            if self.features.esort && self.features.context_sort {
+                // The server cuts the window itself (RFC 5267): only the
+                // `count` newest by date come back.
+                let search =
+                    search::command(criteria, self.features, Return::NewestByDate(count))?;
+                let answer = self.exec(&search.command)?;
+                return Ok(Self::window_of(&answer));
+            }
             let search = search::command(criteria, self.features, Return::ByDate)?;
             let answer = self.exec(&search.command)?;
             let mut newest = Self::sorted_uids(&answer);
@@ -969,12 +1138,18 @@ impl MailSession for ImapSession {
     fn store_flags(&mut self, updates: &[FlagUpdate]) -> Result<Vec<Uid>, RemoteError> {
         let mut refused = Vec::new();
         for batch in store::batches(updates)? {
+            // A keyword the mailbox cannot keep is left out instead of
+            // failing the whole `STORE`.
+            let add = self.storable(&batch.add);
+            if add.is_empty() && batch.remove.is_empty() {
+                continue;
+            }
             let unchanged = batch.unchanged_since.filter(|_| self.features.condstore);
             if batch.remove.is_empty() {
                 refused.extend(self.store_operation(
                     &batch.uids,
                     "+FLAGS.SILENT",
-                    &batch.add,
+                    &add,
                     unchanged,
                 )?);
                 continue;
@@ -984,7 +1159,7 @@ impl MailSession for ImapSession {
             // would fail the same way after the clearing changed the message.
             let skipped =
                 self.store_operation(&batch.uids, "-FLAGS.SILENT", &batch.remove, unchanged)?;
-            if !batch.add.is_empty() {
+            if !add.is_empty() {
                 let targets: Vec<Uid> = batch
                     .uids
                     .iter()
@@ -992,7 +1167,7 @@ impl MailSession for ImapSession {
                     .filter(|uid| !skipped.contains(uid))
                     .collect();
                 if !targets.is_empty() {
-                    self.store_operation(&targets, "+FLAGS.SILENT", &batch.add, None)?;
+                    self.store_operation(&targets, "+FLAGS.SILENT", &add, None)?;
                 }
             }
             refused.extend(skipped);
@@ -1029,7 +1204,7 @@ impl MailSession for ImapSession {
         let sets = uid_sets(uids);
         let mut moved = Vec::new();
         for set in &sets {
-            let answer = self.exec(&Command::new(command).arg(set).mailbox(to)?)?;
+            let answer = self.exec_or_create(&Command::new(command).arg(set).mailbox(to)?, to)?;
             moved.extend(Self::copied(&answer));
         }
         if !self.features.uid_move {
@@ -1042,7 +1217,7 @@ impl MailSession for ImapSession {
     fn copy_messages(&mut self, uids: &[Uid], to: &str) -> Result<Vec<(Uid, Uid)>, RemoteError> {
         let mut copied = Vec::new();
         for set in uid_sets(uids) {
-            let answer = self.exec(&Command::new("UID COPY").arg(&set).mailbox(to)?)?;
+            let answer = self.exec_or_create(&Command::new("UID COPY").arg(&set).mailbox(to)?, to)?;
             copied.extend(Self::copied(&answer));
         }
         Ok(copied)
@@ -1072,7 +1247,7 @@ impl MailSession for ImapSession {
         };
         self.check_append_limit(remote, &[message])?;
         let command = self.append_command(Command::new("APPEND").mailbox(remote)?, &[message])?;
-        let answer = self.exec(&command)?;
+        let answer = self.exec_or_create(&command, remote)?;
         Ok(Self::appended(&answer, 1).pop().flatten())
     }
 
@@ -1374,6 +1549,107 @@ impl MailSession for ImapSession {
             drop(self.client.command(&Command::new("LOGOUT")));
         }
     }
+
+    fn take_alerts(&mut self) -> Vec<String> {
+        self.client.take_alerts()
+    }
+
+    fn create_special(&mut self, name: &str, role: MailboxRole) -> Result<String, RemoteError> {
+        let remote = self.server_name(name);
+        let attribute = match role {
+            MailboxRole::Sent => Some("\\Sent"),
+            MailboxRole::Drafts => Some("\\Drafts"),
+            MailboxRole::Trash => Some("\\Trash"),
+            MailboxRole::Junk => Some("\\Junk"),
+            MailboxRole::Archive => Some("\\Archive"),
+            MailboxRole::Inbox | MailboxRole::All | MailboxRole::Other => None,
+        };
+        let mut command = Command::new("CREATE").mailbox(&remote)?;
+        if let Some(attribute) = attribute
+            && self.features.create_special_use
+        {
+            command = command.arg(&format!("(USE ({attribute}))"));
+        }
+        self.exec(&command)?;
+        Ok(remote)
+    }
+
+    fn set_mailbox_color(
+        &mut self,
+        remote: &str,
+        color: Option<&MailboxColor>,
+    ) -> Result<(), RemoteError> {
+        if !self.features.metadata {
+            return Err(RemoteError::new(
+                RemoteErrorKind::Unsupported,
+                "the server does not offer METADATA, so it cannot keep mailbox colors",
+            ));
+        }
+        let command = Command::new("SETMETADATA").mailbox(remote)?;
+        let command = match color {
+            Some(color) => command
+                .arg(&format!("({COLOR_ENTRY}"))
+                .string(format!("{},{}", color.text, color.background), false)?
+                .raw(")"),
+            None => command.arg(&format!("({COLOR_ENTRY} NIL)")),
+        };
+        self.exec(&command).map(drop)
+    }
+
+    fn acl(&mut self, remote: &str) -> Result<Vec<AclEntry>, RemoteError> {
+        self.require_acl()?;
+        let answer = self.exec(&Command::new("GETACL").mailbox(remote)?)?;
+        Ok(answer
+            .untagged
+            .iter()
+            .filter_map(|line| match response::parse(line) {
+                Some(Response::Acl { entries, .. }) => Some(entries),
+                _ => None,
+            })
+            .flatten()
+            .map(|(identifier, rights)| AclEntry { identifier, rights })
+            .collect())
+    }
+
+    fn list_rights(&mut self, remote: &str, identifier: &str) -> Result<AclRights, RemoteError> {
+        self.require_acl()?;
+        let command = Command::new("LISTRIGHTS")
+            .mailbox(remote)?
+            .string(identifier, self.utf8_mailboxes())?;
+        let answer = self.exec(&command)?;
+        answer
+            .untagged
+            .iter()
+            .find_map(|line| match response::parse(line) {
+                Some(Response::ListRights {
+                    required, optional, ..
+                }) => Some(AclRights { required, optional }),
+                _ => None,
+            })
+            .ok_or_else(|| protocol("the server sent no LISTRIGHTS answer"))
+    }
+
+    fn set_acl(
+        &mut self,
+        remote: &str,
+        identifier: &str,
+        rights: &str,
+    ) -> Result<(), RemoteError> {
+        self.require_acl()?;
+        let command = Command::new("SETACL")
+            .mailbox(remote)?
+            .string(identifier, self.utf8_mailboxes())?
+            .string(rights, false)?;
+        self.exec(&command).map(drop)
+    }
+
+    fn delete_acl(&mut self, remote: &str, identifier: &str) -> Result<(), RemoteError> {
+        self.require_acl()?;
+        let command = Command::new("DELETEACL")
+            .mailbox(remote)?
+            .string(identifier, self.utf8_mailboxes())?;
+        self.exec(&command).map(drop)
+    }
 }
 
 impl ImapSession {
@@ -1465,7 +1741,7 @@ impl ImapSession {
     ) -> Result<Answer, RemoteError> {
         self.check_append_limit(remote, messages)?;
         let command = self.append_command(Command::new("APPEND").mailbox(remote)?, messages)?;
-        self.exec(&command)
+        self.exec_or_create(&command, remote)
     }
 
     /// For each of `count` messages an `APPEND` stored, its `(UIDVALIDITY,
@@ -1661,6 +1937,59 @@ impl ImapSession {
         }
         Ok(())
     }
+}
+
+/// The color a `GETMETADATA` answer carries: FluxMail's own entry, else the
+/// plain one.
+fn color_of(answer: &Answer) -> Option<MailboxColor> {
+    let mut own = None;
+    let mut plain = None;
+    for line in &answer.untagged {
+        let Some(Response::Metadata { entries, .. }) = response::parse(line) else {
+            continue;
+        };
+        for (name, value) in entries {
+            let Some(value) = value else { continue };
+            if name.eq_ignore_ascii_case(COLOR_ENTRY) {
+                own = own_color(&value);
+            } else if name.eq_ignore_ascii_case(PLAIN_COLOR_ENTRY) {
+                plain = plain_color(&value);
+            }
+        }
+    }
+    own.or(plain)
+}
+
+/// FluxMail's own value: the text color and the background, joined by a
+/// comma.
+fn own_color(value: &str) -> Option<MailboxColor> {
+    let (text, background) = value.split_once(',')?;
+    (!text.is_empty() && !background.is_empty()).then(|| MailboxColor {
+        text: text.to_owned(),
+        background: background.to_owned(),
+    })
+}
+
+/// A plain `#rrggbb` background; the text color is whichever of black and
+/// white reads on it.
+fn plain_color(value: &str) -> Option<MailboxColor> {
+    let digits = value.strip_prefix('#').filter(|digits| digits.len() == 6)?;
+    let channel = |at: usize| {
+        digits
+            .get(at..at.saturating_add(2))
+            .and_then(|pair| u32::from_str_radix(pair, 16).ok())
+    };
+    let (red, green, blue) = (channel(0)?, channel(2)?, channel(4)?);
+    // Rec. 601 luma, scaled by 1000 to stay in integers.
+    let luma = red
+        .saturating_mul(299)
+        .saturating_add(green.saturating_mul(587))
+        .saturating_add(blue.saturating_mul(114));
+    let ink: u8 = if luma > 140_000 { u8::MIN } else { u8::MAX };
+    Some(MailboxColor {
+        text: format!("#{ink:02x}{ink:02x}{ink:02x}"),
+        background: value.to_owned(),
+    })
 }
 
 /// Whether the server decodes this part's transfer encoding when asked for
