@@ -126,6 +126,12 @@ fn an_invalid_address_shows_why_and_adds_nothing() {
 
     submit(&mut app, "", "grace.example.org");
     app.wait_for("An email address has exactly one @.").unwrap();
+    assert_eq!(
+        app.screen()
+            .count("role:button[Dismiss notification]")
+            .unwrap(),
+        0
+    );
     assert!(app.screen().shows(WELCOME));
     assert_eq!(app.screen().count(INBOX).unwrap(), 0);
 
@@ -201,6 +207,12 @@ fn a_duplicate_address_is_refused_whatever_its_case() {
     submit(&mut app, "Duplicate", "GRACE@example.org");
 
     app.wait_for("That address is already added.").unwrap();
+    assert_eq!(
+        app.screen()
+            .count("role:button[Dismiss notification]")
+            .unwrap(),
+        0
+    );
     assert_eq!(
         app.screen().input_text(DISPLAY_NAME).unwrap(),
         Some("Duplicate")

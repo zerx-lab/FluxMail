@@ -17,7 +17,12 @@ use crate::{
 fn welcome_content(nav: Nav, animate: bool) -> impl IntoElement {
     view()
         .gap_6()
-        .child(ui::hero(Icon::Mail, "welcome.title", "welcome.lead", animate))
+        .child(ui::hero(
+            Icon::Mail,
+            "welcome.title",
+            "welcome.lead",
+            animate,
+        ))
         .child(ui::card(
             choices(move |method| nav.open_add_account(AddStep::Form(method))),
             animate,

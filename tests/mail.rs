@@ -75,7 +75,10 @@ fn bounds(screen: &Screen, selector: &str) -> Bounds<Points> {
 /// Where handle `nth` between the columns is: 0 at the sidebar's edge, 1
 /// between the list and the reader.
 fn handle_x(screen: &Screen, nth: usize) -> f32 {
-    bounds(screen, &format!("{COLUMN_HANDLE} >> nth={nth}")).origin.x.0
+    bounds(screen, &format!("{COLUMN_HANDLE} >> nth={nth}"))
+        .origin
+        .x
+        .0
 }
 
 /// Whether the handles are where `expected` says, to a fraction of a point.
@@ -122,7 +125,7 @@ fn the_first_account_turns_the_welcome_into_the_mail() {
         toggle.origin.y + toggle.size.height + px(7.0)
     );
     assert!(app.screen().selected(INBOX).unwrap());
-    assert!(app.screen().shows("No messages"));
+    app.wait_for("No messages").unwrap();
     assert!(app.screen().shows("No message selected"));
     // The sidebar, the mailbox and the reader side by side; the account in
     // the sidebar and the status bar.
@@ -181,17 +184,26 @@ fn the_sidebar_button_keeps_focus_and_mailbox_selection_when_toggled() {
     let button = app.screen().press_target(HIDE_SIDEBAR).unwrap().unwrap();
     let toggle_bounds = bounds(app.screen(), HIDE_SIDEBAR);
     assert_eq!(
-        app.screen().accessibility_state(HIDE_SIDEBAR).unwrap().expanded,
+        app.screen()
+            .accessibility_state(HIDE_SIDEBAR)
+            .unwrap()
+            .expanded,
         Some(true)
     );
     app.press_key("tab").unwrap();
     app.press_key("enter").unwrap();
 
     app.wait_for(SHOW_SIDEBAR).unwrap();
-    assert_eq!(app.screen().press_target(SHOW_SIDEBAR).unwrap(), Some(button));
+    assert_eq!(
+        app.screen().press_target(SHOW_SIDEBAR).unwrap(),
+        Some(button)
+    );
     assert_eq!(bounds(app.screen(), SHOW_SIDEBAR), toggle_bounds);
     assert_eq!(
-        app.screen().accessibility_state(SHOW_SIDEBAR).unwrap().expanded,
+        app.screen()
+            .accessibility_state(SHOW_SIDEBAR)
+            .unwrap()
+            .expanded,
         Some(false)
     );
     assert!(!app.screen().matches(SENT).unwrap());

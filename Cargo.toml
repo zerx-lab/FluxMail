@@ -144,6 +144,7 @@ fluxmail-proto.workspace = true
 async-channel.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+jiff.workspace = true
 log = "0.4"
 nsh-core = "0.8.0"
 nsh-base = "0.8.0"

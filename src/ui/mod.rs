@@ -15,11 +15,14 @@ mod field;
 mod icon;
 mod kbd;
 mod list;
+mod mail_row;
 mod menu;
 mod motion;
+mod notifications;
 mod page;
 mod palette;
 mod pane;
+pub(crate) mod reader;
 mod slider;
 mod splash;
 mod state;
@@ -42,16 +45,20 @@ pub(crate) use dialog::{ModalPlacement, confirm_destructive, dialog_header, moda
 pub(crate) use field::{caption, inline_error, text_field};
 pub(crate) use icon::Icon;
 pub(crate) use list::{list, list_row};
+pub(crate) use mail_row::{folder_row, message_row};
 pub(crate) use menu::{
     check_menu_item, danger_menu_item, menu, menu_item, menu_separator, menu_trigger,
 };
 pub(crate) use motion::{SLIDE_LG, cross_fade, slide};
+pub(crate) use notifications::notification_layer;
 pub(crate) use page::{page, page_title, reading_column, section};
 pub(crate) use palette::{PaletteItem, palette};
 pub(crate) use pane::{PaneSurface, nav_columns, pane, sidebar_heading, sidebar_item};
 pub(crate) use slider::slider_row;
 pub(crate) use splash::{card, centered_panel, hero, splash};
-pub(crate) use state::{empty_state, error_state, loading_state, note, pane_placeholder};
+pub(crate) use state::{
+    empty_state, error_state, loading_state, note, pane_placeholder, retry_state,
+};
 pub(crate) use switch::switch_row;
 pub(crate) use tabs::{TabItem, TabsVariant, tab_item, tab_list};
 pub(crate) use tokens::DIALOG_WIDTH;

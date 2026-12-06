@@ -3965,6 +3965,7 @@ dependencies = [
  "fluxmail-sieve",
  "fluxmail-smtp",
  "fluxmail-store-sqlite",
+ "jiff",
  "keyring-core",
  "log",
  "nsh-base",

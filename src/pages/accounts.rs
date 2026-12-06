@@ -1,17 +1,17 @@
-//! The settings' accounts section: the accounts added, the way to add
-//! another (the dialog that adds one), and removing one.
+//! The settings' accounts section: add, configure and remove accounts, and
+//! see where each account's synchronization stands.
 //!
 //! It reads the store and sends commands through it; the list changes when
 //! the engine's events arrive, never when a button is pressed.
 
-use fluxmail_proto::Account;
+use fluxmail_proto::{Account, AccountId, FailureKind, SyncState};
 use nsh_core::prelude::*;
 
-use super::account_form::shown;
+use super::server_settings::server_settings_dialog;
 use crate::{
     i18n::tr,
     nav::{AddStep, Nav},
-    store::{Load, Message, Store, describe, use_store},
+    store::{Load, Store, describe, use_store},
     ui::{self, Icon, Variant},
 };
 
@@ -37,34 +37,36 @@ pub(crate) fn accounts_settings(nav: Nav) -> impl IntoElement {
 }
 
 /// Asks whether to remove `account`, and removes it when the person says
-/// so. A refusal goes to `notice`, cleared as the removal starts.
-pub(crate) fn remove_account(store: Store, account: Account, notice: Signal<Option<Message>>) {
-    spawn(async move {
+/// so. A refusal is reported even if the account page has closed.
+pub(crate) fn remove_account(store: Store, account: Account) {
+    store.run_operation(async move {
+        let address = account.address.to_string();
         let confirmed = ui::confirm_destructive(
-            nsh_core::t!("accounts.list.remove_title", address = account.address),
+            nsh_core::t!("accounts.list.remove_title", address = &address),
             "accounts.list.remove_consequence",
             "accounts.list.remove",
         )
         .await;
-        if !confirmed {
-            return;
-        }
-        notice.set(None);
-        if let Err(message) = store.remove_account(account.id).await {
-            notice.set(Some(message));
+        let result = match confirmed {
+            Ok(true) => store.remove_account(account.id).await,
+            Ok(false) => return,
+            Err(error) => Err(error),
+        };
+        if let Err(message) = result {
+            store.report_for("notifications.remove_account", address.into(), message);
         }
     });
 }
 
 /// The added accounts, or what to do when there are none, and the button
-/// that adds one. A failed removal is reported under the list.
+/// that adds one.
 fn account_list(store: Store, nav: Nav) -> impl IntoElement {
-    let notice = signal(None::<Message>);
+    let selected = signal(None::<AccountId>);
     let rows = move || {
         each(
             move || store.accounts(),
             |account: &Account| account.id,
-            move |account, index| account_row(store, notice, account, index),
+            move |account, index| account_row(store, selected, account, index),
         )
     };
     view()
@@ -76,22 +78,29 @@ fn account_list(store: Store, nav: Nav) -> impl IntoElement {
             )
             .otherwise(move || ui::list(rows())),
         )
-        .child(when(
-            move || notice.with(Option::is_some),
-            move || ui::inline_error(shown(notice)),
-        ))
         .child(
             ui::icon_label_button(Variant::Outline, Icon::Plus, tr("accounts.add"))
                 .self_start()
                 .on_press(move || nav.open_add_account(AddStep::Choose)),
         )
+        .child(each(
+            move || {
+                selected
+                    .get()
+                    .and_then(|id| store.server_settings_account(id))
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            },
+            |account: &Account| account.id,
+            move |account, _| server_settings_dialog(store, account, move || selected.set(None)),
+        ))
 }
 
 /// One account. It keeps no state of its own: what it shows follows the
 /// account signal, and removing asks first.
 fn account_row(
     store: Store,
-    notice: Signal<Option<Message>>,
+    selected: Signal<Option<AccountId>>,
     account: ReadSignal<Account>,
     index: ReadSignal<usize>,
 ) -> impl IntoElement {
@@ -100,18 +109,60 @@ fn account_row(
         ui::avatar(move || account.with(|account| account.label().to_owned())),
         move || SharedString::from(account.with(|account| account.label().to_owned())),
         move || {
-            account.with(|account| {
-                (!account.display_name.is_empty())
-                    .then(|| SharedString::from(account.address.to_string()))
-            })
+            Some(SharedString::from(
+                account.with(|account| sync_detail(store, account)),
+            ))
         },
-        ui::button(Variant::Danger, tr("accounts.list.remove"))
-            .accessibility_label(move || {
-                Some(SharedString::from(nsh_core::t!(
-                    "accounts.list.remove_label",
-                    address = account.with(|account| account.address.to_string())
-                )))
-            })
-            .on_press(move || remove_account(store, account.get_untracked(), notice)),
+        view()
+            .max_w(relative(0.6))
+            .flex_row()
+            .flex_wrap()
+            .justify_end()
+            .gap_2()
+            .child(
+                ui::button(Variant::Outline, move || {
+                    if account.with(|account| account.settings.is_some()) {
+                        nsh_core::t!("accounts.server.title")
+                    } else {
+                        nsh_core::t!("accounts.server.setup")
+                    }
+                })
+                .on_press(move || selected.set(Some(account.with_untracked(|account| account.id)))),
+            )
+            .child(
+                ui::button(Variant::Danger, tr("accounts.list.remove"))
+                    .accessibility_label(move || {
+                        Some(SharedString::from(nsh_core::t!(
+                            "accounts.list.remove_label",
+                            address = account.with(|account| account.address.to_string())
+                        )))
+                    })
+                    .on_press(move || remove_account(store, account.get_untracked())),
+            ),
     )
+}
+
+fn sync_detail(store: Store, account: &Account) -> String {
+    let status = if account.settings.is_none() {
+        nsh_core::t!("accounts.sync.setup")
+    } else {
+        match store.account_sync(account.id).map(|sync| sync.state) {
+            Some(SyncState::Syncing) => nsh_core::t!("accounts.sync.running"),
+            Some(SyncState::Idle) => nsh_core::t!("accounts.sync.idle"),
+            Some(SyncState::Failed(failure)) if failure.kind == FailureKind::RateLimited => {
+                nsh_core::t!("accounts.sync.paused")
+            }
+            Some(SyncState::Failed(_)) => nsh_core::t!("accounts.sync.failed"),
+            Some(SyncState::NotConfigured) | None => nsh_core::t!("accounts.sync.pending"),
+        }
+    };
+    if account.display_name.is_empty() {
+        status
+    } else {
+        nsh_core::t!(
+            "accounts.sync.with_address",
+            status = status,
+            address = account.address
+        )
+    }
 }

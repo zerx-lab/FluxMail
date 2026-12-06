@@ -12,7 +12,10 @@ use super::{
     motion::{BASE_MS, RISE_MD, fade_in, pop_in},
     tokens::{GUTTER, HAIRLINE},
 };
-use crate::i18n::tr;
+use crate::{
+    i18n::tr,
+    store::{Message, use_store},
+};
 
 /// Where a dialog's panel sits in the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +44,8 @@ pub(crate) fn modal(
     let scrim_in = motion().entering(fade_in(BASE_MS));
     let panel_in = motion().entering(pop_in(RISE_MD));
     let cancel = Rc::clone(&on_close);
+    let notifications = use_store().notifications();
+    let notice_dialog = notifications.enter_dialog();
     let layer = view()
         .absolute()
         .inset_0()
@@ -82,6 +87,10 @@ pub(crate) fn modal(
         .animation(ModalAnimation::None)
         .on_cancel(move || cancel())
         .child(layer)
+        .child(super::notification_layer(
+            notifications,
+            Some(notice_dialog),
+        ))
 }
 
 /// A dialog's header: its title (tracked; the dialog's heading for screen
@@ -114,19 +123,21 @@ pub(crate) fn dialog_header(
 /// `title` is the translated question that names the object and the decision;
 /// `consequence` is the key of the text that says what it changes; `action`
 /// is the key of the specific result ("Remove"), never "OK". The texts are
-/// read once, as the dialog opens. Resolves to `true` only for that action:
-/// Cancel, Escape and a closed dialog are all `false`.
+/// read once, as the dialog opens. Resolves to `true` only for that action.
+/// Cancel, Escape and a closed dialog return `false`.
+/// A presentation failure is reported to the caller.
 pub(crate) async fn confirm_destructive(
     title: String,
     consequence: &'static str,
     action: &'static str,
-) -> bool {
-    alert_dialog()
+) -> Result<bool, Message> {
+    let result = alert_dialog()
         .title(title)
         .description(nsh_core::t!(consequence))
         .cancel("cancel", nsh_core::t!("common.cancel"))
         .destructive("confirm", nsh_core::t!(action))
         .show()
         .await
-        .is_ok_and(|result| result.action.as_deref() == Some("confirm"))
+        .map_err(|error| Message::Internal(error.to_string()))?;
+    Ok(result.action.as_deref() == Some("confirm"))
 }

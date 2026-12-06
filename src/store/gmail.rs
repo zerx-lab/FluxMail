@@ -1,7 +1,7 @@
 use async_channel::{Receiver, Sender};
 use fluxmail_proto::{
-    AccountId, Command, EmailAddress, Event, GmailSettings, NewAccount, OAuthProvider,
-    ServerSettings,
+    AccountId, Command, EmailAddress, Event, Failure, FailureKind, GmailSettings, NewAccount,
+    OAuthProvider, ServerSettings,
 };
 use nsh_core::prelude::open_url;
 
@@ -66,6 +66,11 @@ impl Store {
             if let Err(failure) = backend.send(Command::RemoveAccount { id }).await {
                 self.first_gmail.set(None);
                 log::warn!("cannot remove failed Gmail setup for account {id}: {failure:?}");
+                self.report_for(
+                    "notifications.remove_account",
+                    address.to_string().into(),
+                    describe(&failure),
+                );
             }
             return Err(message);
         }
@@ -86,7 +91,7 @@ async fn sign_in<F: Future<Output = bool>>(
             provider: provider.clone(),
         })
         .await
-        .map_err(|failure| Message::GoogleSignIn(failure.message))?;
+        .map_err(google_failure)?;
     while let Ok(event) = events.recv().await {
         match event {
             Event::AuthorizationRequested {
@@ -109,19 +114,27 @@ async fn sign_in<F: Future<Output = bool>>(
                         secret: None,
                     })
                     .await
-                    .map_err(|failure| Message::GoogleSignIn(failure.message));
+                    .map_err(google_failure);
             }
             Event::AuthorizationFailed {
                 account: id,
                 failure,
             } if id == account => {
-                return Err(Message::GoogleSignIn(failure.message));
+                return Err(google_failure(failure));
             }
             Event::AccountRemoved { id } if id == account => return Err(Message::NotFound),
             _ => {}
         }
     }
     Err(Message::NotReady)
+}
+
+fn google_failure(failure: Failure) -> Message {
+    if failure.kind == FailureKind::RateLimited {
+        Message::RateLimited
+    } else {
+        Message::GoogleSignIn(failure.message)
+    }
 }
 
 #[cfg(test)]
@@ -133,7 +146,7 @@ mod tests {
         task::{Context, Poll, Waker},
     };
 
-    use fluxmail_proto::{Failure, Query, Response};
+    use fluxmail_proto::{Query, Response};
 
     use crate::backend::BoxFuture;
 

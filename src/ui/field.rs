@@ -4,6 +4,7 @@
 use std::rc::Rc;
 
 use nsh_base::{input, theme};
+use nsh_core::AccessibilityState;
 use nsh_core::prelude::*;
 
 use super::{
@@ -29,6 +30,9 @@ pub(crate) struct TextField {
     placeholder: Option<&'static str>,
     optional: bool,
     email: bool,
+    masked: bool,
+    multiline: bool,
+    disabled: Option<Rc<dyn Fn() -> bool>>,
     on_edit: Option<Rc<dyn Fn()>>,
     on_submit: Option<Rc<dyn Fn()>>,
 }
@@ -41,6 +45,9 @@ pub(crate) fn text_field(label: &'static str, value: Signal<String>) -> TextFiel
         placeholder: None,
         optional: false,
         email: false,
+        masked: false,
+        multiline: false,
+        disabled: None,
         on_edit: None,
         on_submit: None,
     }
@@ -67,6 +74,24 @@ impl TextField {
         self
     }
 
+    /// Hides credential text and disables correction.
+    pub(crate) fn masked(mut self) -> Self {
+        self.masked = true;
+        self
+    }
+
+    /// Allows line breaks in a longer text field.
+    pub(crate) fn multiline(mut self) -> Self {
+        self.multiline = true;
+        self
+    }
+
+    /// Locks editing and exposes the disabled state while busy.
+    pub(crate) fn disabled(mut self, disabled: impl Fn() -> bool + 'static) -> Self {
+        self.disabled = Some(Rc::new(disabled));
+        self
+    }
+
     /// Runs after the user changed the text.
     pub(crate) fn on_edit(mut self, on_edit: impl Fn() + 'static) -> Self {
         self.on_edit = Some(Rc::new(on_edit));
@@ -88,6 +113,9 @@ impl IntoElement for TextField {
             placeholder,
             optional,
             email,
+            masked,
+            multiline,
+            disabled,
             on_edit,
             on_submit,
         } = self;
@@ -108,11 +136,21 @@ impl IntoElement for TextField {
                         .text_color(move || theme().muted_foreground),
                 )
             });
+        let readonly = disabled.clone();
+        let can_edit = disabled.clone();
         let control = input()
             .label(tr(label))
+            .readonly(move || readonly.as_ref().is_some_and(|disabled| disabled()))
+            .accessibility_state(move || AccessibilityState {
+                disabled: disabled.as_ref().is_some_and(|disabled| disabled()),
+                ..AccessibilityState::default()
+            })
             .value(move || value.get())
             .placeholder(move || placeholder.map(|key| nsh_core::t!(key)).unwrap_or_default())
             .on_change(move |next: &str| {
+                if can_edit.as_ref().is_some_and(|disabled| disabled()) {
+                    return;
+                }
                 value.set(next.to_owned());
                 if let Some(on_edit) = &on_edit {
                     on_edit();
@@ -129,6 +167,13 @@ impl IntoElement for TextField {
                     .auto_capitalize(AutoCapitalize::None)
                     .auto_correct(false)
             })
+            .when(masked, |control| {
+                control
+                    .masked(true)
+                    .auto_capitalize(AutoCapitalize::None)
+                    .auto_correct(false)
+            })
+            .when(multiline, |control| control.multiline(true).h_32().py_2())
             .min_h(control_height())
             .px_3()
             .text_sm()

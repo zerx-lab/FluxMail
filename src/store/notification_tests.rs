@@ -1,0 +1,232 @@
+//! Headless regression coverage over the workbench and its real window notifications.
+
+use std::{
+    future::ready,
+    rc::Rc,
+    time::{Duration, SystemTime},
+};
+
+use fluxmail_proto::{GmailSettings, ServerSettings};
+use nsh_core::{
+    element::desktop::window as app_window,
+    platform::{Idiom, Languages, Locale, Os},
+};
+use nsh_engine::{Clock, EngineConfig, Root};
+use nsh_testing::Headless;
+
+use super::*;
+use crate::{backend::Backend, nav::Nav, pages, ui};
+
+const ACCOUNT: AccountId = AccountId::new(1);
+const QUOTA_DETAIL: &str = "The mail server is limiting requests. Wait before trying again.";
+const BATCH_DETAIL: &str = "FluxMail couldn’t finish this right now: invalid Gmail batch response.";
+const DISMISS: &str = "role:button[Dismiss notification]";
+const WINDOW_GONE: Duration = Duration::from_secs(2);
+
+struct ScriptedBackend {
+    events: Receiver<Event>,
+    _sender: Sender<Event>,
+}
+
+impl Backend for ScriptedBackend {
+    fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
+        Box::pin(ready(Ok(match query {
+            Query::Accounts => Response::Accounts(vec![Account {
+                id: ACCOUNT,
+                display_name: "Example".to_owned(),
+                address: EmailAddress::parse("reader@example.org").unwrap(),
+                settings: Some(ServerSettings::Gmail(GmailSettings::default())),
+            }]),
+            Query::Mailboxes => Response::Mailboxes(Vec::new()),
+            Query::SyncStates => Response::SyncStates(vec![AccountSync {
+                account: ACCOUNT,
+                state: SyncState::Syncing,
+                retry_at: None,
+            }]),
+            Query::Outbox => Response::Outbox(Vec::new()),
+            Query::Messages { .. } => Response::Messages(Vec::new()),
+            _ => panic!("unexpected query {query:?}"),
+        })))
+    }
+
+    fn send(&self, command: Command) -> BoxFuture<Result<(), Failure>> {
+        assert!(matches!(command, Command::Sync { .. }));
+        Box::pin(async {
+            timer(Duration::from_millis(300)).await;
+            Err(Failure::new(
+                FailureKind::Unavailable,
+                "the sync request was refused",
+            ))
+        })
+    }
+
+    fn subscribe(&self) -> Receiver<Event> {
+        self.events.clone()
+    }
+}
+
+fn open() -> BoxFuture<Result<SharedBackend, Failure>> {
+    let (sender, events) = async_channel::unbounded();
+    let backend: SharedBackend = Rc::new(ScriptedBackend {
+        events,
+        _sender: sender,
+    });
+    Box::pin(ready(Ok(backend)))
+}
+
+#[component]
+fn Fixture() -> impl IntoElement {
+    let store = Store::start(open);
+    let prefs = Preferences::load();
+    let nav = Nav::new();
+    provide_context(store);
+    provide_context(prefs);
+    ui::appearance::apply(prefs);
+    app_window()
+        .id("main")
+        .content(move || fixture_content(store, nav, prefs))
+}
+
+fn fixture_content(store: Store, nav: Nav, prefs: Preferences) -> impl IntoElement {
+    let rate_count = stored(0_i64);
+    let state = move |state, retry_at| {
+        store.apply(Event::SyncStateChanged(AccountSync {
+            account: ACCOUNT,
+            state,
+            retry_at,
+        }))
+    };
+    let modal = signal(false);
+    view()
+        .flex_1()
+        .child(
+            view().flex_row().children([
+                ui::button(ui::Variant::Outline, "Limit sync").on_press(move || {
+                    let count = rate_count.with(|count| {
+                        *count += 1;
+                        *count
+                    });
+                    state(
+                        SyncState::Failed(Failure::new(
+                            FailureKind::RateLimited,
+                            format!("quota retry {count}"),
+                        )),
+                        Some(count),
+                    );
+                }),
+                ui::button(ui::Variant::Outline, "Fail sync").on_press(move || {
+                    state(
+                        SyncState::Failed(Failure::new(
+                            FailureKind::Unavailable,
+                            "invalid Gmail batch response",
+                        )),
+                        None,
+                    );
+                }),
+                ui::button(ui::Variant::Outline, "Start sync")
+                    .on_press(move || state(SyncState::Syncing, None)),
+                ui::button(ui::Variant::Outline, "Finish sync")
+                    .on_press(move || state(SyncState::Idle, None)),
+                ui::button(ui::Variant::Outline, "Show dialog").on_press(move || modal.set(true)),
+            ]),
+        )
+        .child(when(
+            move || store.load() == Load::Ready,
+            move || pages::workbench(store, nav, prefs),
+        ))
+        .child(when(modal, move || {
+            ui::modal(
+                || "Test dialog".to_owned(),
+                ui::DIALOG_WIDTH,
+                ui::ModalPlacement::Center,
+                move || modal.set(false),
+                ui::dialog_header(|| "Test dialog".to_owned(), move || modal.set(false)),
+            )
+        }))
+        .child(ui::notification_layer(store.notifications(), None))
+}
+
+fn start() -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1200.0), px(800.0)),
+        clock: Clock::manual(SystemTime::UNIX_EPOCH),
+        ..EngineConfig::new(Root::of::<Fixture>().translations(crate::i18n::translations()))
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    Headless::start(config).unwrap()
+}
+
+#[test]
+fn repeated_rate_limit_waits_for_recovery_before_notifying_again() -> Result<(), String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    if app.screen().shows("No messages") {
+        return Err("syncing mailbox appeared empty".into());
+    }
+    app.press("Limit sync")?;
+    app.wait_for(QUOTA_DETAIL)?;
+    app.wait_for("Mail sync is paused")?;
+    if app.screen().shows("quota retry 1") || app.screen().count(DISMISS)? != 1 {
+        return Err("expected one dismissible, localized quota notice".into());
+    }
+    app.press(DISMISS)?;
+    app.wait_for_gone(QUOTA_DETAIL, WINDOW_GONE)?;
+    app.press("Start sync")?;
+    app.press("Limit sync")?;
+    app.wait_for("Mail sync is paused")?;
+    if app.screen().count(DISMISS)? != 0 {
+        return Err("the same quota episode reopened a dismissed notice".into());
+    }
+    app.press("Finish sync")?;
+    app.wait_for("No messages")?;
+    app.press("Limit sync")?;
+    app.wait_for(QUOTA_DETAIL)?;
+    Ok(())
+}
+
+#[test]
+fn a_command_failure_survives_navigation_and_waits_behind_the_previous_error() -> Result<(), String>
+{
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.press("Finish sync")?;
+    app.press("role:button[Sync mail]")?;
+    app.press("Fail sync")?;
+    app.wait_for(BATCH_DETAIL)?;
+    app.press_key("Meta+,")?;
+    app.wait_for("Your accounts")?;
+    app.run_for(Duration::from_millis(400))?;
+    app.press(DISMISS)?;
+    app.wait_for("FluxMail couldn’t finish this right now: the sync request was refused.")?;
+    app.set_viewport(Size::new(px(340.0), px(720.0)))?;
+    app.press(DISMISS)?;
+    app.wait_for_gone(DISMISS, WINDOW_GONE)
+}
+
+#[test]
+fn dialog_exposes_the_same_notice_in_the_current_language() -> Result<(), String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.press("Limit sync")?;
+    app.wait_for(QUOTA_DETAIL)?;
+    app.press("Show dialog")?;
+    app.wait_for("Test dialog")?;
+    if app.screen().count(DISMISS)? != 1 {
+        return Err("expected one dismissible notice in the dialog".into());
+    }
+    app.set_environment("setLocale(zh-Hans-CN)", |environment| {
+        environment.locale = Locale::parse("zh-Hans-CN").unwrap();
+        environment.locale_settings.languages = Languages::parse(["zh-Hans-CN"]).unwrap();
+    })?;
+    app.wait_for("邮件服务器暂时限制请求，请稍后再试。")?;
+    app.press("role:button[关闭通知]")?;
+    app.wait_for_gone("邮件服务器暂时限制请求，请稍后再试。", WINDOW_GONE)?;
+    app.wait_for("Test dialog")?;
+    app.press("role:button[关闭]")?;
+    app.wait_for_gone("Test dialog", WINDOW_GONE)?;
+    if app.screen().count("role:button[关闭通知]")? != 0 {
+        return Err("dismissed dialog notice returned to the workbench".into());
+    }
+    Ok(())
+}

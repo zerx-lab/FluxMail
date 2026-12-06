@@ -6,6 +6,7 @@
 //! follows a change of language.
 
 use fluxmail_proto::{AddressError, Failure, FailureKind};
+use nsh_core::prelude::SharedString;
 
 /// Why a request failed, in what the screen needs to word it.
 #[derive(Debug, Clone, PartialEq)]
@@ -16,6 +17,10 @@ pub(crate) enum Message {
     Address(AddressError),
     Conflict,
     NotFound,
+    MailOperation,
+    Label(&'static str),
+    Server(SharedString),
+    RateLimited,
     /// The account's password is refused by its mail server or missing.
     Unauthenticated,
     /// The server says the account may not do this.
@@ -46,6 +51,10 @@ impl Message {
             Self::Address(AddressError::InvalidDomain) => "errors.address.invalid_domain",
             Self::Conflict => "errors.failure.conflict",
             Self::NotFound => "errors.failure.not_found",
+            Self::MailOperation => "errors.mail.operation",
+            Self::Label(key) => key,
+            Self::Server(_) => "errors.failure.invalid",
+            Self::RateLimited => "errors.failure.rate_limited",
             Self::Unauthenticated => "errors.failure.unauthenticated",
             Self::Denied(_) => "errors.failure.denied",
             Self::OverQuota(_) => "errors.failure.over_quota",
@@ -60,6 +69,7 @@ impl Message {
     /// What the key's `%{detail}` stands for.
     fn detail(&self) -> Option<&str> {
         match self {
+            Self::Server(detail) => Some(detail.as_ref()),
             Self::Invalid(detail)
             | Self::Unavailable(detail)
             | Self::Internal(detail)
@@ -87,6 +97,7 @@ pub(crate) fn failure(failure: &Failure) -> Message {
         FailureKind::Unauthenticated => Message::Unauthenticated,
         FailureKind::PermissionDenied => Message::Denied(failure.message.clone()),
         FailureKind::QuotaExceeded => Message::OverQuota(failure.message.clone()),
+        FailureKind::RateLimited => Message::RateLimited,
         FailureKind::InvalidInput => Message::Invalid(sentence(&failure.message)),
         FailureKind::Unavailable | FailureKind::Unsupported | FailureKind::UntrustedCertificate => {
             Message::Unavailable(failure.message.clone())
@@ -174,6 +185,10 @@ mod tests {
             Message::GoogleBrowser,
             Message::GoogleSignIn(String::new()),
             Message::NotFound,
+            Message::MailOperation,
+            Message::RateLimited,
+            Message::Server("text from the server".into()),
+            Message::Label("accounts.server.changed"),
             Message::Invalid(String::new()),
             Message::Unavailable(String::new()),
             Message::Internal(String::new()),

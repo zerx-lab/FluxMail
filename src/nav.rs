@@ -3,6 +3,7 @@
 //! show where the room is compact, the settings' section, and which of the
 //! window's overlays are open (adding an account, the command palette).
 
+use fluxmail_proto::{MailboxId, MailboxRole};
 use nsh_base::ColumnVisibility;
 use nsh_core::prelude::*;
 
@@ -58,6 +59,16 @@ impl Mailbox {
             Mailbox::Trash => "mailbox.trash.empty",
         }
     }
+
+    pub(crate) fn role(self) -> MailboxRole {
+        match self {
+            Self::Inbox => MailboxRole::Inbox,
+            Self::Drafts => MailboxRole::Drafts,
+            Self::Sent => MailboxRole::Sent,
+            Self::Archive => MailboxRole::Archive,
+            Self::Trash => MailboxRole::Trash,
+        }
+    }
 }
 
 /// A section of the settings.
@@ -104,6 +115,7 @@ impl Tab {
 #[derive(Clone, Copy)]
 pub(crate) struct Nav {
     mailbox: Signal<Mailbox>,
+    folder: Signal<Option<MailboxId>>,
     mail_sidebar_open: Signal<bool>,
     columns: Signal<ColumnVisibility>,
     tabs: Signal<Vec<Tab>>,
@@ -118,6 +130,7 @@ impl Nav {
     pub(crate) fn new() -> Self {
         Self {
             mailbox: signal(Mailbox::default()),
+            folder: signal(None),
             mail_sidebar_open: signal(true),
             columns: signal(ColumnVisibility::All),
             tabs: signal(vec![Tab::Mail]),
@@ -134,16 +147,39 @@ impl Nav {
         self.mailbox.get()
     }
 
+    pub(crate) fn folder(self) -> Option<MailboxId> {
+        self.folder.get()
+    }
+
+    pub(crate) fn select_folder(self, folder: MailboxId) {
+        batch(|| {
+            self.folder.set(Some(folder));
+            self.show_message_list();
+            self.active.set(Tab::Mail);
+        });
+    }
+
     /// Shows `mailbox`, turning the workbench to the mail. Where one column
     /// shows at a time, its list comes forward in place of the sidebar.
     pub(crate) fn select_mailbox(self, mailbox: Mailbox) {
         batch(|| {
+            self.folder.set(None);
             self.mailbox.set(mailbox);
             self.active.set(Tab::Mail);
-            if horizontal_size_class() == SizeClass::Compact {
-                self.columns.set(ColumnVisibility::DoubleColumn);
-            }
+            self.show_message_list();
         });
+    }
+
+    pub(crate) fn show_message_list(self) {
+        if horizontal_size_class() == SizeClass::Compact {
+            self.columns.set(ColumnVisibility::DoubleColumn);
+        }
+    }
+
+    pub(crate) fn show_message(self) {
+        if horizontal_size_class() == SizeClass::Compact {
+            self.columns.set(ColumnVisibility::DetailOnly);
+        }
     }
 
     /// Whether the desktop mail sidebar is expanded (tracked).

@@ -102,6 +102,14 @@ pub(crate) fn loading_state(message: &'static str) -> impl IntoElement {
         .child(body(tr(message)).when(!reduced, |message| message.animate_pulse()))
 }
 
+/// Keeps the recovery action in place after the notification is dismissed.
+pub(crate) fn retry_state(title: &'static str, on_retry: impl Fn() + 'static) -> impl IntoElement {
+    surface()
+        .gap_3()
+        .child(heading(title))
+        .child(button(Variant::Outline, tr("common.retry")).on_press(on_retry))
+}
+
 /// A region that could not load: what happened (`title`, a key; `detail`,
 /// reactive), and the action that may fix it (`action`, a key). The state
 /// fades in, rising a few points, rather than popping in.

@@ -33,9 +33,10 @@ pub(crate) fn list_row(
         .items_center()
         .gap_3()
         .py_3()
-        .style_when(move || index.get() > 0, |s| {
-            s.border_t_1().border_color(move || theme().border)
-        })
+        .style_when(
+            move || index.get() > 0,
+            |s| s.border_t_1().border_color(move || theme().border),
+        )
         .child(leading)
         .child(
             view()

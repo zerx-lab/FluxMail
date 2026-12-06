@@ -14,7 +14,7 @@ use crate::{
 
 /// The text of a refusal that is on screen: read in a closure, it follows a
 /// change of language.
-pub(crate) fn shown(message: Signal<Option<Message>>) -> impl Fn() -> SharedString + 'static {
+fn shown(message: Signal<Option<Message>>) -> impl Fn() -> SharedString + 'static {
     move || {
         SharedString::from(
             message
@@ -52,26 +52,33 @@ pub(crate) fn account_form(
         let (display_name, address_input) = (name.get_untracked(), address.get_untracked());
         let submitted_revision = draft_revision.get();
         let on_added = Rc::clone(&on_added);
-        spawn(async move {
+        let owner = Owner::current();
+        store.run_operation(async move {
             let result = store
                 .add_account(&display_name, &address_input, method)
                 .await;
-            let current = draft_revision.get() == submitted_revision;
+            let current = owner.is_live() && draft_revision.get() == submitted_revision;
             batch(|| {
-                if current {
-                    match &result {
-                        Ok(()) => {
-                            name.set(String::new());
-                            address.set(String::new());
-                        }
-                        Err(message) => error.set(Some(message.clone())),
-                    }
+                if owner.is_live() {
+                    busy.set(false);
                 }
-                busy.set(false);
+                match result {
+                    Ok(()) if current => {
+                        name.set(String::new());
+                        address.set(String::new());
+                        on_added();
+                    }
+                    Ok(()) => {}
+                    Err(
+                        message @ (Message::Address(_) | Message::Invalid(_) | Message::Conflict),
+                    ) => {
+                        if current {
+                            error.set(Some(message));
+                        }
+                    }
+                    Err(message) => store.report("notifications.add_account", message),
+                }
             });
-            if current && result.is_ok() {
-                on_added();
-            }
         });
     });
     let on_submit = |submit: &Rc<dyn Fn()>| {

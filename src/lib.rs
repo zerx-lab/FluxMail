@@ -93,6 +93,7 @@ pub fn App() -> impl IntoElement {
             }))
             // The workbench holds the dialog itself, under its palette.
             .child((!is_desktop()).then(|| pages::add_account_dialog(store, nav)))
+            .child(ui::notification_layer(store.notifications(), None))
     };
     // One declaration everywhere: off the desktops `window()` shows its
     // content in the app's one surface. On the desktops the window draws no

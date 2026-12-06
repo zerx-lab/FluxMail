@@ -7,20 +7,31 @@
 //! every client of one engine converges on what the engine holds.
 
 mod columns;
+mod compose;
 mod gmail;
+mod mail;
 mod message;
+#[cfg(test)]
+mod notification_tests;
+mod notifications;
 mod preferences;
+mod server_settings;
+
+use std::collections::HashMap;
 
 use async_channel::{Receiver, Sender};
 use fluxmail_proto::{
-    Account, AccountId, Command, EmailAddress, Event, Failure, FailureKind, NewAccount, Query,
-    Response,
+    Account, AccountId, AccountSync, Command, EmailAddress, Event, Failure, FailureKind, Mailbox,
+    NewAccount, OperationId, OutboxId, OutboxItem, OutboxKind, OutboxState, PendingOperation,
+    Query, Response, SyncState,
 };
 use nsh_core::prelude::*;
 
 pub(crate) use columns::{ColumnLayout, ColumnWidths};
+pub(crate) use compose::{ComposeSender, next_compose_id};
 pub(crate) use gmail::AddMethod;
 pub(crate) use message::{Message, failure as describe};
+pub(crate) use notifications::Notifications;
 pub(crate) use preferences::{
     Blur, Glass, Language, Palette, Preferences, ThemeMode, use_preferences,
 };
@@ -44,8 +55,17 @@ type Open = fn() -> BoxFuture<Result<SharedBackend, Failure>>;
 #[derive(Clone, Copy)]
 pub(crate) struct Store {
     open: Open,
+    owner: Owner,
+    notifications: Notifications,
+    sync_failures: Stored<HashMap<AccountId, Message>>,
+    outbox_failures: Stored<HashMap<OutboxId, Message>>,
+    pending_failures: Stored<HashMap<AccountId, HashMap<OperationId, SharedString>>>,
     load: Signal<Load>,
     accounts: Signal<Vec<Account>>,
+    mailboxes: Signal<Vec<Mailbox>>,
+    sync: Signal<Vec<AccountSync>>,
+    outbox: Signal<Vec<OutboxItem>>,
+    mail_revision: Signal<u64>,
     backend: Stored<Option<SharedBackend>>,
     /// Retry requests for the task that follows the backend. The task, not
     /// the page that asked, owns the retry: the page goes away as soon as
@@ -72,8 +92,17 @@ impl Store {
         let (gmail_requests, gmail_jobs) = async_channel::bounded(1);
         let store = Self {
             open,
+            owner: Owner::current(),
+            notifications: Notifications::new(),
+            sync_failures: stored(HashMap::new()),
+            outbox_failures: stored(HashMap::new()),
+            pending_failures: stored(HashMap::new()),
             load: signal(Load::Loading),
             accounts: signal(Vec::new()),
+            mailboxes: signal(Vec::new()),
+            sync: signal(Vec::new()),
+            outbox: signal(Vec::new()),
+            mail_revision: signal(0),
             backend: stored(None),
             requests: stored(requests),
             gmail_requests: stored(gmail_requests),
@@ -87,6 +116,35 @@ impl Store {
     /// Where the store stands (tracked where it is read).
     pub(crate) fn load(self) -> Load {
         self.load.get()
+    }
+
+    pub(crate) fn notifications(self) -> Notifications {
+        self.notifications
+    }
+
+    /// A dispatched operation may finish after its page closes. Its error
+    /// still belongs to the window, while local UI updates require a live owner.
+    pub(crate) fn run_operation(self, task: impl Future<Output = ()> + 'static) {
+        self.owner.run(|| {
+            spawn(task);
+        });
+    }
+
+    pub(crate) fn report(self, title: &'static str, message: Message) {
+        self.notifications.push(title, None, message);
+    }
+
+    pub(crate) fn report_for(self, title: &'static str, subject: SharedString, message: Message) {
+        self.notifications.push(title, Some(subject), message);
+    }
+
+    fn account_address(self, id: AccountId) -> Option<SharedString> {
+        self.accounts.with_untracked(|accounts| {
+            accounts
+                .iter()
+                .find(|account| account.id == id)
+                .map(|account| account.address.to_string().into())
+        })
     }
 
     /// The accounts, in the order they were added (tracked where it is read).
@@ -158,12 +216,22 @@ impl Store {
             .map_err(|failure| message::failure(&failure))
     }
 
+    async fn request(self, query: Query) -> Result<Response, Message> {
+        let backend = self.backend.get().ok_or(Message::NotReady)?;
+        backend
+            .request(query)
+            .await
+            .map_err(|failure| describe(&failure))
+    }
+
     /// Follows the backend: one session after another, the next one when the
     /// person asks to retry a failed one. It runs for as long as the store's
     /// owner lives.
     async fn run(self, retries: Receiver<()>) {
         loop {
-            let failure = self.session().await;
+            let Err(failure) = self.session().await else {
+                return;
+            };
             self.backend.replace(None);
             self.load.set(Load::Failed(failure));
             if retries.recv().await.is_err() {
@@ -175,10 +243,10 @@ impl Store {
 
     /// One connection: opens the backend, loads the accounts, then applies
     /// events until the backend stops. Returns why it ended.
-    async fn session(self) -> Failure {
+    async fn session(self) -> Result<(), Failure> {
         let backend = match (self.open)().await {
             Ok(backend) => backend,
-            Err(failure) => return failure,
+            Err(failure) => return Err(failure),
         };
         // Subscribe before the snapshot, so nothing that changes in between
         // is lost. Events the snapshot already contains replay harmlessly:
@@ -187,22 +255,42 @@ impl Store {
         match backend.request(Query::Accounts).await {
             Ok(Response::Accounts(accounts)) => self.accounts.set(accounts),
             Ok(_) => {
-                return Failure::new(
-                    FailureKind::Internal,
-                    "the engine answered the account list with another response",
-                );
+                return unexpected_snapshot("accounts");
             }
-            Err(failure) => return failure,
+            Err(failure) => return Err(failure),
         }
+        let mailboxes = match backend.request(Query::Mailboxes).await? {
+            Response::Mailboxes(mailboxes) => mailboxes,
+            _ => return unexpected_snapshot("mailboxes"),
+        };
+        let sync = match backend.request(Query::SyncStates).await? {
+            Response::SyncStates(sync) => sync,
+            _ => return unexpected_snapshot("sync states"),
+        };
+        let outbox = match backend.request(Query::Outbox).await? {
+            Response::Outbox(outbox) => outbox,
+            _ => return unexpected_snapshot("outbox"),
+        };
+        batch(|| {
+            self.mailboxes.set(mailboxes);
+            self.sync_failures.with(|known| {
+                known.retain(|account, _| sync.iter().any(|state| state.account == *account))
+            });
+            for state in &sync {
+                self.report_sync_failure(state);
+            }
+            self.sync.set(sync);
+            self.update_outbox(outbox);
+        });
         self.backend.replace(Some(backend));
         self.load.set(Load::Ready);
         while let Ok(event) = events.recv().await {
             self.apply(event);
         }
-        Failure::new(
+        Err(Failure::new(
             FailureKind::Unavailable,
             "the mail engine stopped sending events",
-        )
+        ))
     }
 
     fn apply(self, event: Event) {
@@ -236,17 +324,48 @@ impl Store {
                 }
                 self.accounts
                     .update(|accounts| accounts.retain(|known| known.id != id));
+                self.mailboxes
+                    .update(|folders| folders.retain(|folder| folder.account != id));
+                self.sync
+                    .update(|states| states.retain(|sync| sync.account != id));
+                self.sync_failures.with(|known| known.remove(&id));
+                self.pending_failures.with(|known| known.remove(&id));
+                self.mail_changed();
             }),
-            // The store holds no mail state yet: the mail UI consumes these
-            // in the next phase.
-            Event::MailboxesChanged { .. }
-            | Event::MessagesUpserted(_)
-            | Event::MessagesRemoved { .. }
-            | Event::SyncStateChanged(_)
-            | Event::NewMail { .. }
-            | Event::PendingOperationsChanged { .. }
+            Event::MailboxesChanged { account, mailboxes } => batch(|| {
+                self.mailboxes.update(|known| {
+                    known.retain(|folder| folder.account != account);
+                    known.extend(mailboxes);
+                });
+                self.mail_changed();
+            }),
+            Event::MessagesUpserted(_) | Event::MessagesRemoved { .. } => self.mail_changed(),
+            Event::SyncStateChanged(state) => batch(|| {
+                self.report_sync_failure(&state);
+                self.sync.update(|known| {
+                    if let Some(previous) =
+                        known.iter_mut().find(|sync| sync.account == state.account)
+                    {
+                        *previous = state;
+                    } else {
+                        known.push(state);
+                    }
+                });
+            }),
+            Event::OutboxChanged(outbox) => self.update_outbox(outbox),
+            Event::PendingOperationsChanged {
+                account,
+                operations,
+            } => {
+                self.report_pending_failures(account, &operations);
+            }
+            Event::ServerAlert { account, message } => self.notifications.push(
+                "notifications.server",
+                self.account_address(account),
+                Message::Server(message.into()),
+            ),
+            Event::NewMail { .. }
             | Event::IdentitiesChanged { .. }
-            | Event::OutboxChanged(_)
             | Event::MessageSent { .. }
             | Event::OutgoingCanceled { .. }
             | Event::DraftSaved { .. }
@@ -266,7 +385,6 @@ impl Store {
             | Event::VacationChanged { .. }
             | Event::SieveWarnings { .. }
             | Event::ReceiptPolicyChanged { .. }
-            | Event::ServerAlert { .. }
             | Event::RemoteContentRulesChanged(_)
             | Event::SavedSearchesChanged(_)
             | Event::KeyserversChanged(_)
@@ -279,4 +397,96 @@ impl Store {
             | Event::NewMailSettingsChanged(_) => {}
         }
     }
+
+    fn report_sync_failure(self, state: &AccountSync) {
+        match &state.state {
+            SyncState::Failed(failure) => {
+                let message = describe(failure);
+                if self
+                    .sync_failures
+                    .with(|known| known.get(&state.account) != Some(&message))
+                {
+                    self.sync_failures
+                        .with(|known| known.insert(state.account, message.clone()));
+                    let title = if failure.kind == FailureKind::RateLimited {
+                        "notifications.sync_paused"
+                    } else {
+                        "notifications.sync"
+                    };
+                    self.notifications
+                        .push(title, self.account_address(state.account), message);
+                }
+            }
+            SyncState::Idle | SyncState::NotConfigured => {
+                self.sync_failures
+                    .with(|known| known.remove(&state.account));
+            }
+            // A retry does not resolve a failure. Only a successful sync does.
+            SyncState::Syncing => {}
+        }
+    }
+
+    fn update_outbox(self, items: Vec<OutboxItem>) {
+        self.outbox_failures.with(|known| {
+            known.retain(|id, _| items.iter().any(|item| item.id == *id));
+        });
+        for item in &items {
+            if let OutboxState::Failed(failure) = &item.state {
+                let message = describe(failure);
+                if self
+                    .outbox_failures
+                    .with(|known| known.get(&item.id) != Some(&message))
+                {
+                    self.outbox_failures
+                        .with(|known| known.insert(item.id, message.clone()));
+                    let title = match item.kind {
+                        OutboxKind::Send => "compose.outbox.send_failed",
+                        OutboxKind::SaveDraft => "compose.outbox.save_failed",
+                    };
+                    let subject =
+                        (!item.subject.trim().is_empty()).then(|| item.subject.clone().into());
+                    self.notifications.push(title, subject, message);
+                }
+            }
+        }
+        self.outbox.set(items);
+    }
+
+    fn report_pending_failures(self, account: AccountId, operations: &[PendingOperation]) {
+        let previous = self.pending_failures.with(|known| known.remove(&account));
+        let mut failures = HashMap::new();
+        for operation in operations {
+            if let Some(failure) = &operation.failure {
+                let prior = previous.as_ref().and_then(|known| known.get(&operation.id));
+                let message = if let Some(prior) = prior.filter(|prior| prior.as_ref() == failure) {
+                    prior.clone()
+                } else {
+                    let message = SharedString::from(failure.clone());
+                    self.notifications.push(
+                        "notifications.mail_change",
+                        self.account_address(account),
+                        Message::Server(message.clone()),
+                    );
+                    message
+                };
+                failures.insert(operation.id, message);
+            }
+        }
+        if !failures.is_empty() {
+            self.pending_failures
+                .with(|known| known.insert(account, failures));
+        }
+    }
+
+    fn mail_changed(self) {
+        self.mail_revision
+            .update(|revision| *revision = revision.wrapping_add(1));
+    }
+}
+
+fn unexpected_snapshot<T>(name: &str) -> Result<T, Failure> {
+    Err(Failure::new(
+        FailureKind::Internal,
+        format!("the engine answered the {name} snapshot with another response"),
+    ))
 }
