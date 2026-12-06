@@ -8,8 +8,10 @@ mod folders;
 mod http;
 mod message;
 mod push;
+mod quota;
 mod rules;
 mod sync;
+mod sync_cache;
 #[cfg(test)]
 mod tests;
 mod upload;
@@ -26,6 +28,7 @@ use fluxmail_net::Network;
 use fluxmail_proto::{Identity, MessageFlags, Quota, SearchCriteria, Vacation};
 use http::{Http, unsupported};
 use push::{PUBSUB_API, Push};
+use quota::Accounts;
 use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
 
@@ -40,6 +43,7 @@ const MAX_UPLOAD: u64 = 35 * 1024 * 1024;
 pub struct GmailConnector {
     network: Network,
     clock: Arc<dyn Clock>,
+    budgets: Accounts,
 }
 
 impl std::fmt::Debug for GmailConnector {
@@ -58,11 +62,16 @@ impl GmailConnector {
     /// A connector whose sessions read the time from `clock`: when a watch
     /// of Gmail's push is due for renewal is told by it.
     pub fn with_clock(network: Network, clock: Arc<dyn Clock>) -> Self {
-        Self { network, clock }
+        Self {
+            network,
+            clock,
+            budgets: Accounts::default(),
+        }
     }
 
     fn http(&self, login: &Login<'_>) -> Result<Http, RemoteError> {
-        self.http_at(login, "https://gmail.googleapis.com/gmail/v1/users/me")
+        let http = self.http_at(login, "https://gmail.googleapis.com/gmail/v1/users/me")?;
+        Ok(http.with_budget(self.budgets.budget(login.username)))
     }
 
     /// A client for the Google API rooted at `api`, signed in as `login`.
@@ -224,6 +233,7 @@ fn html_signature(text: &str) -> String {
 
 struct Session {
     http: Http,
+    sync_cache: sync_cache::SyncCache,
     /// Where the account's push notifications come from, when it names a
     /// Pub/Sub subscription.
     push: Option<Push>,
@@ -231,7 +241,11 @@ struct Session {
 
 impl Session {
     fn new(http: Http) -> Self {
-        Self { http, push: None }
+        Self {
+            http,
+            sync_cache: sync_cache::SyncCache::default(),
+            push: None,
+        }
     }
 
     fn open(http: Http, username: &str) -> Result<Self, RemoteError> {
@@ -279,8 +293,17 @@ impl StoreSession for Session {
             ..StoreFeatures::default()
         }
     }
+    fn begin_sync_round(&mut self) {
+        self.sync_cache.begin();
+    }
+    fn end_sync_round(&mut self) {
+        self.sync_cache.end();
+    }
+    fn take_sync_error(&mut self) -> Option<RemoteError> {
+        self.sync_cache.take_sync_error()
+    }
     fn folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError> {
-        folders::folders(&self.http)
+        self.http.background(|| folders::folders(&self.http))
     }
     fn changes(
         &mut self,
@@ -288,7 +311,8 @@ impl StoreSession for Session {
         state: Option<&str>,
         limit: u32,
     ) -> Result<Delta, RemoteError> {
-        sync::changes(&self.http, folder, state, limit)
+        self.http
+            .background(|| sync::changes(&self.http, &mut self.sync_cache, folder, state, limit))
     }
     fn checkpoint_has_older(&self, state: Option<&str>) -> Option<bool> {
         Some(state.is_some_and(sync::checkpoint_has_older))
@@ -299,9 +323,12 @@ impl StoreSession for Session {
         boundary: &str,
         count: u32,
     ) -> Result<BackfillPage, RemoteError> {
-        sync::older(&self.http, folder, boundary, count)
+        self.sync_cache.invalidate_messages();
+        self.http
+            .background(|| sync::older(&self.http, &mut self.sync_cache, folder, boundary, count))
     }
     fn thread(&mut self, id: &str) -> Result<Vec<RemoteItem>, RemoteError> {
+        self.sync_cache.invalidate_messages();
         message::thread(&self.http, id)
     }
     fn fetch_raw(&mut self, id: &str) -> Result<Option<Vec<u8>>, RemoteError> {
@@ -314,12 +341,14 @@ impl StoreSession for Session {
         &mut self,
         changes: &[(String, MessageFlags, Vec<String>)],
     ) -> Result<(), RemoteError> {
+        self.sync_cache.invalidate();
         write::set_flags(&self.http, changes)
     }
     fn unread_ids(&mut self, folder: &str, before: i64) -> Result<Vec<String>, RemoteError> {
         sync::unread_ids(&self.http, folder, before)
     }
     fn mark_read(&mut self, ids: &[String]) -> Result<(), RemoteError> {
+        self.sync_cache.invalidate();
         write::mark_read(&self.http, ids)
     }
     fn move_items(
@@ -328,6 +357,7 @@ impl StoreSession for Session {
         from: &str,
         to: &str,
     ) -> Result<Vec<(String, String)>, RemoteError> {
+        self.sync_cache.invalidate();
         write::move_items(&self.http, ids, from, to)
     }
     fn copy_items(
@@ -335,9 +365,11 @@ impl StoreSession for Session {
         ids: &[String],
         to: &str,
     ) -> Result<Vec<(String, String)>, RemoteError> {
+        self.sync_cache.invalidate();
         write::copy_items(&self.http, ids, to)
     }
     fn destroy(&mut self, ids: &[String]) -> Result<(), RemoteError> {
+        self.sync_cache.invalidate();
         write::destroy(&self.http, ids)
     }
     fn create_folder(
@@ -357,6 +389,7 @@ impl StoreSession for Session {
         folders::rename_folder(&self.http, id, parent, name)
     }
     fn delete_folder(&mut self, id: &str) -> Result<(), RemoteError> {
+        self.sync_cache.invalidate();
         folders::delete_folder(&self.http, id)
     }
     fn set_subscribed(&mut self, _id: &str, _subscribed: bool) -> Result<(), RemoteError> {
@@ -371,6 +404,7 @@ impl StoreSession for Session {
         flags: MessageFlags,
         received: Option<i64>,
     ) -> Result<String, RemoteError> {
+        self.sync_cache.invalidate();
         write::append(&self.http, folder, raw, flags, received)
     }
     fn append_replacing(
@@ -381,6 +415,7 @@ impl StoreSession for Session {
         received: Option<i64>,
         replaces: &str,
     ) -> Result<(String, bool), RemoteError> {
+        self.sync_cache.invalidate();
         write::append_replacing(&self.http, folder, raw, flags, received, replaces)
     }
     fn submit(
@@ -389,6 +424,7 @@ impl StoreSession for Session {
         envelope: &Envelope,
         _sent_folder: Option<&str>,
     ) -> Result<(), RemoteError> {
+        self.sync_cache.invalidate();
         write::submit(&self.http, raw, envelope, None).map(|_| ())
     }
     fn submit_replacing(
@@ -398,6 +434,7 @@ impl StoreSession for Session {
         _sent_folder: Option<&str>,
         replaces: &str,
     ) -> Result<bool, RemoteError> {
+        self.sync_cache.invalidate();
         write::submit(&self.http, raw, envelope, Some(replaces))
     }
     fn set_mailbox_color(
@@ -431,14 +468,16 @@ impl StoreSession for Session {
         criteria: &SearchCriteria,
         limit: u32,
     ) -> Result<Vec<RemoteItem>, RemoteError> {
-        sync::search(&self.http, folder, criteria, limit)
+        self.sync_cache.invalidate_messages();
+        self.http
+            .search(|| sync::search(&self.http, &mut self.sync_cache, folder, criteria, limit))
     }
     fn quota(&mut self) -> Result<Vec<Quota>, RemoteError> {
         Err(unsupported("Gmail REST does not expose storage quota"))
     }
     fn wait(&mut self, timeout: Duration) -> Result<IdleOutcome, RemoteError> {
         match &mut self.push {
-            Some(push) => push.wait(&self.http, timeout),
+            Some(push) => self.http.background(|| push.wait(&self.http, timeout)),
             None => Err(unsupported(
                 "Gmail push requires a Google Cloud Pub/Sub subscription",
             )),

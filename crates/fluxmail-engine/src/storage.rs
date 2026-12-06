@@ -344,6 +344,13 @@ pub trait Storage: Send {
         changes: &[(MessageId, Option<bool>)],
     ) -> Result<Vec<MessageSummary>, StorageError>;
 
+    /// Fills unknown attachment flags from server listings, preserving flags
+    /// already known. Returns the ids whose flags changed.
+    fn fill_attachment_flags(
+        &mut self,
+        changes: Vec<(MessageId, bool)>,
+    ) -> Result<Vec<MessageId>, StorageError>;
+
     /// Sets each message's follow-up dates and returns the messages that
     /// exist as stored, in the order given. The dates are the server's:
     /// nothing is marked dirty.
@@ -1417,7 +1424,8 @@ pub struct NewMessage {
     /// wherever the server keeps the message, a move included.
     pub email_id: Option<String>,
     pub size: u32,
-    pub has_attachments: bool,
+    /// `None` when neither the listing nor the body tells whether it has files.
+    pub has_attachments: Option<bool>,
     pub links: ThreadLinks,
     /// The start of the body's text, when it is at hand.
     pub preview: Option<String>,
@@ -1457,6 +1465,8 @@ pub struct MessageRef {
     pub remote_id: Option<String>,
     pub flags: MessageFlags,
     pub keywords: Vec<String>,
+    /// Whether attachments are already known.
+    pub has_attachments: Option<bool>,
     /// Outlook's Focused Inbox classification as stored.
     pub focused: Option<bool>,
     /// The follow-up flag's dates as stored.
@@ -1504,6 +1514,8 @@ pub struct MessageLocation {
     pub flags: MessageFlags,
     /// Its keywords as stored.
     pub keywords: Vec<String>,
+    /// Whether attachments are already known.
+    pub has_attachments: Option<bool>,
 }
 
 /// Where [`Storage::relocate_messages`] puts a message.

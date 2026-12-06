@@ -36,6 +36,7 @@ pub struct SearchCriteria {
     pub before: Option<i64>,
     pub unread: Option<bool>,
     pub flagged: Option<bool>,
+    /// Matches a known attachment flag. An unknown flag matches neither value.
     pub has_attachments: Option<bool>,
     pub keyword: Option<String>,
     /// Saved to its mailbox on or after, seconds since the Unix epoch: the

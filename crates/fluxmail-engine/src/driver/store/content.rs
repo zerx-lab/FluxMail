@@ -255,6 +255,7 @@ fn older(
         return Ok(());
     };
     let page = session.older(&stored.remote, &boundary, count)?;
+    let page_error = session.take_sync_error();
     let has_older = session
         .checkpoint_has_older(page.state.as_deref())
         .unwrap_or_else(|| u32::try_from(page.items.len()).is_ok_and(|received| received >= count));
@@ -269,7 +270,7 @@ fn older(
     if let Some(state) = &page.state {
         storage.set_mailbox_sync_state(mailbox, Some(state))?;
     }
-    Ok(())
+    page_error.map_or(Ok(()), |error| Err(error.into()))
 }
 
 fn search(
@@ -307,7 +308,16 @@ fn search(
         let protected = Protected::of(&*storage, &stored)?;
         let stored_items = store_items(&mut storage, &stored, &protected, hits.items)?;
         announce_upserts(&storage, stored_items.changed);
-        found.extend(storage.summaries(&stored_items.hits)?);
+        found.extend(
+            storage
+                .summaries(&stored_items.hits)?
+                .into_iter()
+                .filter(|item| {
+                    criteria
+                        .has_attachments
+                        .is_none_or(|wanted| item.has_attachments == Some(wanted))
+                }),
+        );
         if !hits.snippets.is_empty() {
             let remote: Vec<String> = hits.snippets.iter().map(|(id, _)| id.clone()).collect();
             let ids: HashMap<String, MessageId> = storage

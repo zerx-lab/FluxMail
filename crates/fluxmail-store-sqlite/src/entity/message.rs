@@ -48,8 +48,8 @@ pub struct Model {
     pub keywords: String,
     #[sea_orm(column_type = "Integer", default_value = 0)]
     pub forwarded: bool,
-    #[sea_orm(column_type = "Integer", default_value = 0)]
-    pub has_attachments: bool,
+    #[sea_orm(column_type = "Integer")]
+    pub has_attachments: Option<bool>,
     /// The string id a JMAP, Graph or POP3 server names the message by;
     /// unique within the mailbox (a partial unique index of the steps).
     #[sea_orm(column_type = "Text")]

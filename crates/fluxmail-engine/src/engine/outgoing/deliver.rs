@@ -1709,7 +1709,7 @@ fn cache(
             date: listing.date.unwrap_or(entry.item.queued_at),
             flags,
             size,
-            has_attachments: text.has_attachments,
+            has_attachments: Some(text.has_attachments),
             links: ThreadLinks {
                 message_id: listing.message_id,
                 in_reply_to: listing.in_reply_to,

@@ -24,7 +24,7 @@ use crate::convert::{
     NoSuchMailbox, SummaryRow, decode, encode, flags, follow_up_of, keywords_text, people_text,
     priority_code, role_text, sensitivity_code,
 };
-use crate::db::{CHUNK, backend, exec, id_values, placeholders, write};
+use crate::db::{CHUNK, backend, column, exec, id_values, placeholders, query, write};
 use crate::entity::{mailbox, message, message_body, message_link};
 use crate::threads::Subject;
 use crate::uids;
@@ -229,6 +229,7 @@ struct RefRow {
     draft: bool,
     forwarded: bool,
     keywords: String,
+    has_attachments: Option<bool>,
     focused: Option<bool>,
     follow_up_due: Option<i64>,
     follow_up_done: Option<i64>,
@@ -250,6 +251,7 @@ impl RefRow {
                 self.forwarded,
             ),
             keywords: decode(&self.keywords)?,
+            has_attachments: self.has_attachments,
             focused: self.focused,
             follow_up: follow_up_of(self.follow_up_due, self.follow_up_done),
             dirty: self.dirty,
@@ -275,6 +277,7 @@ fn ref_select(mailbox: MailboxId) -> Select<message::Entity> {
             Column::Draft,
             Column::Forwarded,
             Column::Keywords,
+            Column::HasAttachments,
             Column::Focused,
             Column::FollowUpDue,
             Column::FollowUpDone,
@@ -933,6 +936,38 @@ pub(crate) fn set_focused(
     })
 }
 
+pub(crate) fn fill_attachment_flags(
+    db: &DatabaseConnection,
+    changes: &[(MessageId, bool)],
+) -> Result<Vec<MessageId>, StorageError> {
+    write(db, |txn| {
+        let mut changed = Vec::new();
+        for has_files in [true, false] {
+            let ids: Vec<_> = changes
+                .iter()
+                .filter_map(|(id, value)| (*value == has_files).then_some(id.get()))
+                .collect();
+            for chunk in ids.chunks(CHUNK) {
+                let mut values = Vec::with_capacity(chunk.len() + 1);
+                values.push(has_files.into());
+                values.extend(chunk.iter().copied().map(Into::into));
+                for row in query(
+                    txn,
+                    &format!(
+                        "UPDATE messages SET has_attachments = ?
+                         WHERE has_attachments IS NULL AND id IN ({}) RETURNING id",
+                        placeholders(chunk.len())
+                    ),
+                    values,
+                )? {
+                    changed.push(MessageId::new(column(&row, "id")?));
+                }
+            }
+        }
+        Ok(changed)
+    })
+}
+
 /// Sets each message's follow-up dates: the server's, so no dirty mark.
 pub(crate) fn set_follow_ups(
     db: &DatabaseConnection,
@@ -1104,6 +1139,7 @@ struct LocationRow {
     draft: bool,
     forwarded: bool,
     keywords: String,
+    has_attachments: Option<bool>,
 }
 
 pub(crate) fn location(
@@ -1124,6 +1160,7 @@ pub(crate) fn location(
             Column::Draft,
             Column::Forwarded,
             Column::Keywords,
+            Column::HasAttachments,
         ])
         .columns([
             mailbox::Column::AccountId,
@@ -1150,6 +1187,7 @@ pub(crate) fn location(
                 row.forwarded,
             ),
             keywords: decode(&row.keywords)?,
+            has_attachments: row.has_attachments,
         })
     })
     .transpose()

@@ -15,7 +15,7 @@ use std::thread;
 use async_channel::{Receiver, Sender};
 use fluxmail_proto::{
     Account, AccountId, AccountSync, Event, Failure, FailureKind, KeyId, MailboxId, MessageId,
-    SyncState,
+    MessageScope, SyncState,
 };
 
 use crate::driver::{Job, Reply, Request};
@@ -29,6 +29,8 @@ use crate::{
 pub(crate) struct Shared {
     storage: Mutex<Box<dyn Storage>>,
     subscribers: Mutex<Vec<Sender<Event>>>,
+    /// The most recently opened local message list. A scheduling hint only.
+    list_scope: Mutex<Option<MessageScope>>,
     pub(crate) secrets: Box<dyn Secrets>,
     pub(crate) connector: Box<dyn Connector>,
     pub(crate) pop3: Box<dyn PopConnector>,
@@ -279,6 +281,7 @@ impl Shared {
         Self {
             storage: Mutex::new(services.storage),
             subscribers: Mutex::new(Vec::new()),
+            list_scope: Mutex::new(None),
             secrets: services.secrets,
             connector: services.connector,
             pop3: services.pop3,
@@ -314,6 +317,20 @@ impl Shared {
             snooze_timer: Mutex::new(None),
             retention_ran: AtomicI64::new(i64::MIN),
         }
+    }
+
+    pub(crate) fn prefer_scope(&self, scope: MessageScope) {
+        *self
+            .list_scope
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(scope);
+    }
+
+    pub(crate) fn preferred_scope(&self) -> Option<MessageScope> {
+        *self
+            .list_scope
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Hands `request` to the account's worker and waits for its answer, at

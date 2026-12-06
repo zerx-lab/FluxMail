@@ -186,7 +186,8 @@ pub struct RemoteItem {
     pub flags: MessageFlags,
     /// The other keywords, as the server names them.
     pub keywords: Vec<String>,
-    pub has_attachments: bool,
+    /// `None` when the listing does not give attachment information.
+    pub has_attachments: Option<bool>,
     /// The start of the text, when the server provides one.
     pub preview: Option<String>,
     /// Outlook's Focused Inbox: `Some(true)` for Focused, `Some(false)` for
@@ -275,6 +276,13 @@ pub trait StoreSession: Send {
         Vec::new()
     }
 
+    /// Opens the scope in which reads can be shared across a sync round's
+    /// folders. Foreground requests may run on this session during the round.
+    fn begin_sync_round(&mut self) {}
+
+    /// Releases the state kept for the current round, including on failure.
+    fn end_sync_round(&mut self) {}
+
     /// Every folder of the account.
     fn folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError>;
 
@@ -286,6 +294,13 @@ pub trait StoreSession: Send {
         state: Option<&str>,
         limit: u32,
     ) -> Result<Delta, RemoteError>;
+
+    /// Takes the failure following a partially successful `changes` or `older`
+    /// page. The engine commits its items and resumable checkpoint before
+    /// surfacing the failure. An entirely failed page returns `Err` directly.
+    fn take_sync_error(&mut self) -> Option<RemoteError> {
+        None
+    }
 
     /// `Some` means backfill uses the mailbox checkpoint. The value says
     /// whether that checkpoint has more results. `None` uses a message ID.

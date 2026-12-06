@@ -45,8 +45,8 @@ use std::sync::Arc;
 
 use fluxmail_proto::{
     AccountId, ComposeId, Correspondent, DraftHeader, EmailAddress, FlagChange, Identity,
-    MailboxId, MailboxRole, MessageId, MessageSummary, OutboxKind, Rule, RuleAction, RuleCondition,
-    Vacation,
+    MailboxId, MailboxRole, MessageBody, MessageId, MessageSummary, OutboxKind, Rule, RuleAction,
+    RuleCondition, Vacation,
 };
 
 use super::matching::Matchers;
@@ -191,7 +191,7 @@ struct Facts<'a> {
     /// The whole message, when it could be read.
     raw: Option<&'a [u8]>,
     header: Option<&'a Arrival>,
-    text: OnceCell<Option<String>>,
+    body: OnceCell<MessageBody>,
     now: i64,
     /// When each id a `Duplicate` condition looks for was last seen.
     seen: &'a BTreeMap<String, i64>,
@@ -199,15 +199,18 @@ struct Facts<'a> {
 }
 
 impl Facts<'_> {
+    fn body(&self) -> Option<&MessageBody> {
+        self.raw
+            .map(|raw| self.body.get_or_init(|| parse::body(self.summary.id, raw)))
+    }
+
     /// The text of the body: that of the whole message, else the start of
     /// it the account kept.
     fn text(&self) -> Option<&str> {
-        self.text
-            .get_or_init(|| match self.raw {
-                Some(raw) => parse::body(self.summary.id, raw).text,
-                None => self.summary.preview.clone(),
-            })
-            .as_deref()
+        match self.body() {
+            Some(body) => body.text.as_deref(),
+            None => self.summary.preview.as_deref(),
+        }
     }
 }
 
@@ -317,8 +320,14 @@ pub(crate) fn run(
         plan,
         now,
     };
+    let needs_source = run.plan.needs_source();
+    let checks_attachments = run
+        .plan
+        .rules
+        .iter()
+        .any(|rule| rule.conditions.contains(&RuleCondition::HasAttachment));
     for summary in &messages {
-        let raw = if run.plan.needs_source() {
+        let raw = if needs_source || (checks_attachments && summary.has_attachments.is_none()) {
             run.raw_of(summary.id, source)
         } else {
             None
@@ -408,7 +417,7 @@ impl Run<'_> {
             summary,
             raw,
             header: header.as_ref(),
-            text: OnceCell::new(),
+            body: OnceCell::new(),
             now: self.now,
             seen: &seen,
             matchers: &self.plan.matchers,
@@ -832,7 +841,11 @@ fn condition_holds(condition: &RuleCondition, facts: &Facts<'_>) -> bool {
             .is_some_and(|header| matchers.holds(value, header.values(name))),
         RuleCondition::LargerThan(size) => u64::from(summary.size) > *size,
         RuleCondition::SmallerThan(size) => u64::from(summary.size) < *size,
-        RuleCondition::HasAttachment => summary.has_attachments,
+        RuleCondition::HasAttachment => summary.has_attachments.unwrap_or_else(|| {
+            facts
+                .body()
+                .is_some_and(|body| parse::has_files(&body.attachments))
+        }),
         RuleCondition::EnvelopeFrom(wanted) => facts
             .header
             .and_then(|header| match &header.return_path {

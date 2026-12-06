@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
-use fluxmail_proto::{Event, MailboxId, MessageId, MessageSummary};
+use fluxmail_proto::{Event, MailboxId, MessageId, MessageScope, MessageSummary};
 
 use super::{Between, Driver, Listen, Placement, Reply, Request, Scope, Serve};
 use crate::ops::{self, Op};
@@ -20,6 +20,8 @@ pub(super) struct StoreDriver {
     session: Box<dyn StoreSession>,
     placement: Placement,
     listen: Option<Listen>,
+    /// Folders still due in a full round interrupted by the server's quota.
+    remaining: Option<HashSet<MailboxId>>,
 }
 
 struct Active<'a>(&'a Signals);
@@ -40,6 +42,7 @@ impl StoreDriver {
             session,
             placement,
             listen,
+            remaining: None,
         }
     }
 }
@@ -66,6 +69,7 @@ impl Driver for StoreDriver {
         ctx.signals
             .set_session_interrupt(self.session.interrupter());
         let _active = Active(ctx.signals);
+        self.session.begin_sync_round();
         let mut round = Round {
             driver: self,
             ctx,
@@ -79,7 +83,11 @@ impl Driver for StoreDriver {
             return Ok(());
         }
         let full = matches!(scope, Scope::Full { .. });
-        if full || round.relist {
+        if round.relist {
+            round.driver.remaining = None;
+        }
+        let discovery = full && round.driver.remaining.is_none();
+        if discovery || round.relist {
             if round.pause() {
                 return Ok(());
             }
@@ -88,7 +96,7 @@ impl Driver for StoreDriver {
                 round.store_folders(folders)?;
             }
         }
-        if full {
+        if discovery {
             if round.pause() {
                 return Ok(());
             }
@@ -101,24 +109,65 @@ impl Driver for StoreDriver {
                 round.sync_server_identities(identities)?;
             }
         }
-        let mailboxes = ctx.lock()?.mailboxes(Some(ctx.account))?;
-        for stored in mailboxes {
+        let pending = full.then(|| round.driver.remaining.take()).flatten();
+        let mut mailboxes = ctx.lock()?.mailboxes(Some(ctx.account))?.into_iter();
+        let mut last_scope = None;
+        loop {
+            let preferred = ctx.shared.preferred_scope();
+            if preferred != last_scope {
+                last_scope = preferred;
+                let remaining = mailboxes.as_mut_slice();
+                if let Some(index) = remaining.iter().position(|stored| match preferred {
+                    Some(MessageScope::Mailbox(id)) => stored.mailbox.id == id,
+                    Some(MessageScope::Role(role)) => stored.mailbox.role == role,
+                    None => false,
+                }) && let Some(prefix) = remaining.get_mut(..=index)
+                {
+                    prefix.rotate_right(1);
+                }
+            }
+            let Some(stored) = mailboxes.next() else {
+                break;
+            };
             let id = stored.mailbox.id;
             let selected = match scope {
-                Scope::Full { .. } => true,
+                Scope::Full { .. } => pending.as_ref().is_none_or(|ids| ids.contains(&id)),
                 Scope::Only(ids) => ids.contains(&id),
             };
-            if (selected || round.repair.contains(&id))
-                && usable(&stored)
-                && round.sync_folder(stored)?.is_break()
-            {
-                return Ok(());
+            if !(selected || round.repair.contains(&id)) || !usable(&stored) {
+                continue;
+            }
+            match round.sync_folder(stored) {
+                Err(Error::Remote(error))
+                    if full
+                        && matches!(
+                            error.kind,
+                            RemoteErrorKind::RateLimited | RemoteErrorKind::Paced
+                        ) =>
+                {
+                    let mut remaining: HashSet<_> = mailboxes
+                        .map(|folder| folder.mailbox.id)
+                        .filter(|id| {
+                            pending.as_ref().is_none_or(|ids| ids.contains(id))
+                                || round.repair.contains(id)
+                        })
+                        .collect();
+                    remaining.insert(id);
+                    round.driver.remaining = Some(remaining);
+                    return Err(error.into());
+                }
+                Ok(ControlFlow::Break(())) => return Ok(()),
+                Ok(ControlFlow::Continue(())) => {}
+                Err(error) => return Err(error),
             }
         }
         if let Some(id) = round.copy_conflict {
             return Err(Error::CopyOutcomeUnknown(id));
         }
-        round.refusal.map_or(Ok(()), |error| Err(error.into()))
+        round
+            .refusal
+            .take()
+            .map_or(Ok(()), |error| Err(error.into()))
     }
 
     fn listener(&self) -> Option<Listen> {
@@ -142,6 +191,12 @@ struct Round<'a, 'ctx, 'between> {
     copy_conflict: Option<MessageId>,
     repair: HashSet<MailboxId>,
     relist: bool,
+}
+
+impl Drop for Round<'_, '_, '_> {
+    fn drop(&mut self) {
+        self.driver.session.end_sync_round();
+    }
 }
 
 impl Round<'_, '_, '_> {

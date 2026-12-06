@@ -50,6 +50,8 @@ pub enum FailureKind {
     /// The engine, its storage, the secret store or a mail server cannot be
     /// reached now; retrying may help.
     Unavailable,
+    /// The mail server's request rate limit was reached; retry later.
+    RateLimited,
     /// The account's server or protocol cannot do this at all; offer
     /// something else rather than a retry.
     Unsupported,
@@ -75,6 +77,7 @@ impl fmt::Display for FailureKind {
             Self::Conflict => "conflict",
             Self::Unauthenticated => "unauthenticated",
             Self::Unavailable => "unavailable",
+            Self::RateLimited => "rate limited",
             Self::Unsupported => "unsupported",
             Self::PermissionDenied => "permission denied",
             Self::QuotaExceeded => "quota exceeded",

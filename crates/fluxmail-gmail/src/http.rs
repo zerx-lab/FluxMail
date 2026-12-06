@@ -1,6 +1,6 @@
 //! Bearer-authenticated requests under Gmail's fixed `users/me` resource.
 
-use std::{sync::Arc, time::Duration};
+use std::{cell::Cell, sync::Arc, time::Duration};
 
 use fluxmail_engine::{Interrupt, RemoteError, RemoteErrorKind, parse_retry_after};
 use fluxmail_net::Network;
@@ -11,6 +11,8 @@ use ureq::{
     Agent, Body,
     http::{Method, Request, Response},
 };
+
+use crate::quota::{self, Budget, Priority};
 
 const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -43,29 +45,45 @@ fn transport(error: ureq::Error) -> RemoteError {
     )
 }
 
-/// The error an unsuccessful HTTP status means. `reason` is the first
-/// reason Google's error body gives. A server worth retrying later (and
-/// rate limits, which Google answers with 403 as well as 429) carries the
-/// wait the answer asked for, when it did.
+/// The error an unsuccessful HTTP status means. Google's older reason
+/// list and newer canonical status both identify quota errors.
 pub(crate) fn failure(status: u16, body: &[u8], retry_after: Option<Duration>) -> RemoteError {
     let error = serde_json::from_slice::<Value>(body).ok();
-    let reason = error
+    let reasons = || {
+        ["/error/errors", "/error/details"]
+            .into_iter()
+            .filter_map(|path| error.as_ref()?.pointer(path)?.as_array())
+            .flatten()
+            .filter_map(|entry| entry.get("reason").and_then(Value::as_str))
+    };
+    let code = error
         .as_ref()
-        .and_then(|v| v.pointer("/error/errors/0/reason"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+        .and_then(|value| value.pointer("/error/status"))
+        .and_then(Value::as_str);
+    let rate_reason = reasons().find(|reason| {
+        matches!(
+            *reason,
+            "rateLimitExceeded"
+                | "userRateLimitExceeded"
+                | "dailyLimitExceeded"
+                | "quotaExceeded"
+                | "RATE_LIMIT_EXCEEDED"
+                | "QUOTA_EXCEEDED"
+        )
+    });
     let kind = match status {
         401 => RemoteErrorKind::Rejected,
-        408 | 429 | 500..=599 => RemoteErrorKind::Unreachable,
-        403 if matches!(
-            reason,
-            "rateLimitExceeded" | "userRateLimitExceeded" | "dailyLimitExceeded"
-        ) =>
-        {
-            RemoteErrorKind::Unreachable
+        429 => RemoteErrorKind::RateLimited,
+        403 if rate_reason.is_some() || code == Some("RESOURCE_EXHAUSTED") => {
+            RemoteErrorKind::RateLimited
         }
+        408 | 500..=599 => RemoteErrorKind::Unreachable,
         _ => RemoteErrorKind::Protocol,
     };
+    let reason = rate_reason
+        .or_else(|| reasons().next())
+        .or(code)
+        .unwrap_or("");
     let message = error
         .as_ref()
         .and_then(|v| v.pointer("/error/message"))
@@ -79,7 +97,14 @@ pub(crate) fn failure(status: u16, body: &[u8], retry_after: Option<Duration>) -
         },
     );
     match retry_after {
-        Some(wait) if kind == RemoteErrorKind::Unreachable => error.with_retry_after(wait),
+        Some(wait)
+            if matches!(
+                kind,
+                RemoteErrorKind::Unreachable | RemoteErrorKind::RateLimited
+            ) =>
+        {
+            error.with_retry_after(wait)
+        }
         _ => error,
     }
 }
@@ -154,6 +179,8 @@ pub(crate) struct Http {
     agent: Agent,
     api: String,
     authorization: String,
+    budget: Option<Arc<Budget>>,
+    priority: Cell<Priority>,
 }
 
 impl Http {
@@ -169,6 +196,43 @@ impl Http {
             agent: fluxmail_net::http::agent(network, None, config),
             api: api.into(),
             authorization: format!("Bearer {token}"),
+            budget: None,
+            priority: Cell::new(Priority::Foreground),
+        }
+    }
+
+    pub(crate) fn with_budget(mut self, budget: Arc<Budget>) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    pub(crate) fn background<T>(&self, run: impl FnOnce() -> T) -> T {
+        self.with_priority(Priority::Background, run)
+    }
+
+    pub(crate) fn search<T>(&self, run: impl FnOnce() -> T) -> T {
+        self.with_priority(Priority::Search, run)
+    }
+
+    fn with_priority<T>(&self, priority: Priority, run: impl FnOnce() -> T) -> T {
+        let old = self.priority.replace(priority);
+        let result = run();
+        self.priority.set(old);
+        result
+    }
+
+    pub(crate) fn observe_error(&self, error: RemoteError) -> RemoteError {
+        if error.kind == RemoteErrorKind::RateLimited
+            && let Some(budget) = &self.budget
+        {
+            return budget.throttle(error);
+        }
+        error
+    }
+
+    pub(crate) fn observe_success(&self) {
+        if let Some(budget) = &self.budget {
+            budget.success();
         }
     }
 
@@ -268,6 +332,53 @@ impl Http {
         self.agent.run(request).map_err(transport)
     }
 
+    /// Gmail charges the individual operations, not the outer batch POST.
+    pub(crate) fn send_batch(
+        &self,
+        method: &Method,
+        paths: &[String],
+        uri: &str,
+        headers: &[(&str, &str)],
+        bytes: &[u8],
+    ) -> Result<Response<Body>, RemoteError> {
+        let cost = paths.iter().map(|path| quota::cost(method, path)).sum();
+        let request = self.build(Method::POST, uri, headers, bytes)?;
+        Self::success(self.run_charged(request, cost, false)?)
+    }
+
+    pub(crate) fn send_upload(
+        &self,
+        method: Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+        bytes: &[u8],
+        cost: u32,
+    ) -> Result<Response<Body>, RemoteError> {
+        let request = self.build(method, uri, headers, bytes)?;
+        self.run_charged(request, cost, true)
+    }
+
+    fn run_charged(
+        &self,
+        request: Request<&[u8]>,
+        cost: u32,
+        observe_success: bool,
+    ) -> Result<Response<Body>, RemoteError> {
+        if let Some(budget) = &self.budget {
+            budget.admit(cost, self.priority.get())?;
+        }
+        let response = self.agent.run(request).map_err(transport)?;
+        if self.budget.is_some() {
+            if matches!(response.status().as_u16(), 403 | 429) {
+                return Self::success(response).map_err(|error| self.observe_error(error));
+            }
+            if observe_success && response.status().is_success() {
+                self.observe_success();
+            }
+        }
+        Ok(response)
+    }
+
     /// Like [`send_bytes`](Self::send_bytes), giving up after `wait`: `None`
     /// when the server had not answered by then. A long poll ends that way.
     pub(crate) fn send_bytes_within(
@@ -324,16 +435,19 @@ impl Http {
         body: Option<&Value>,
     ) -> Result<Response<Body>, RemoteError> {
         let uri = format!("{}{path}", self.api);
+        let cost = quota::cost(&method, path);
         if let Some(body) = body {
             let bytes = serde_json::to_vec(body).map_err(|error| protocol(error.to_string()))?;
-            self.send_bytes(
+            let request = self.build(
                 method,
                 &uri,
                 &[("Content-Type", "application/json")],
                 &bytes,
-            )
+            )?;
+            self.run_charged(request, cost, true)
         } else {
-            self.send_bytes(method, &uri, &[], &[])
+            let request = self.build(method, &uri, &[], &[])?;
+            self.run_charged(request, cost, true)
         }
     }
 

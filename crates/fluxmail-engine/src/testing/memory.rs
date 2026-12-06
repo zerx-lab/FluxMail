@@ -363,6 +363,7 @@ impl StorageData {
                 email_id: message.email_id.clone(),
                 flags: message.summary.flags,
                 keywords: message.summary.keywords.clone(),
+                has_attachments: message.summary.has_attachments,
                 focused: message.summary.focused,
                 follow_up: message.summary.follow_up,
                 dirty: message.dirty,
@@ -1439,6 +1440,26 @@ impl Storage for MemoryStorage {
         Ok(found)
     }
 
+    fn fill_attachment_flags(
+        &mut self,
+        changes: Vec<(MessageId, bool)>,
+    ) -> Result<Vec<MessageId>, StorageError> {
+        let mut data = locked(&self.0);
+        let mut changed = Vec::new();
+        for (id, has_files) in changes {
+            if let Some(message) = data.message_mut(id)
+                && message.summary.has_attachments.is_none()
+            {
+                message.summary.has_attachments = Some(has_files);
+                changed.push(id);
+            }
+        }
+        if !changed.is_empty() {
+            data.writes += 1;
+        }
+        Ok(changed)
+    }
+
     fn set_follow_ups(
         &mut self,
         changes: &[(MessageId, Option<fluxmail_proto::FollowUp>)],
@@ -1540,6 +1561,7 @@ impl Storage for MemoryStorage {
                 remote_id: message.remote_id.clone(),
                 flags: message.summary.flags,
                 keywords: message.summary.keywords.clone(),
+                has_attachments: message.summary.has_attachments,
             }))
     }
 
@@ -1756,12 +1778,12 @@ impl Storage for MemoryStorage {
         let unchanged = message.text.as_deref() == Some(text.text.as_str())
             && message.files.as_ref() == Some(&files)
             && message.summary.preview.as_deref() == Some(text.preview.as_str())
-            && message.summary.has_attachments == text.has_attachments;
+            && message.summary.has_attachments == Some(text.has_attachments);
         if !unchanged {
             message.text = Some(text.text.clone());
             message.files = Some(files);
             message.summary.preview = Some(text.preview.clone());
-            message.summary.has_attachments = text.has_attachments;
+            message.summary.has_attachments = Some(text.has_attachments);
         }
         let summary = message.summary.clone();
         if !unchanged {
@@ -2067,7 +2089,7 @@ impl Storage for MemoryStorage {
                         .is_none_or(|flagged| summary.flags.flagged == flagged)
                     && criteria
                         .has_attachments
-                        .is_none_or(|wanted| summary.has_attachments == wanted)
+                        .is_none_or(|wanted| summary.has_attachments == Some(wanted))
                     && keyword.is_none_or(|keyword| {
                         summary
                             .keywords

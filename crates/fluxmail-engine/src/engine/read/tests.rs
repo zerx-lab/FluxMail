@@ -3,9 +3,9 @@ use fluxmail_proto::{
     SearchCriteria, SearchResult, SearchScope,
 };
 
-use crate::Error;
 use crate::engine::rig::{Rig, server};
 use crate::testing::{Call, seen, unseen};
+use crate::{Error, MessageText, Storage};
 
 fn message(subject: &str, date: &str) -> Vec<u8> {
     format!(
@@ -72,6 +72,36 @@ fn pages(rig: &Rig, first: Search) -> Vec<Vec<String>> {
         }
         assert!(all.len() < 50, "the pages never end: {all:?}");
     }
+}
+
+#[test]
+fn reading_cached_mime_corrects_the_attachment_flag_and_search_index() {
+    let fx = server();
+    fx.server.deliver("INBOX", "Cached MIME", seen());
+    let rig = Rig::new(fx);
+    let id = rig.id_of(rig.mailbox("INBOX").id, "Cached MIME");
+    let mut storage = rig.fx.storage.clone();
+    storage
+        .set_message_text(id, &MessageText::default())
+        .unwrap();
+    storage
+        .set_message_body(
+            id,
+            with_file("Cached MIME", "Report.pdf", "application/pdf"),
+            String::new(),
+        )
+        .unwrap();
+
+    rig.engine.query(Query::MessageBody { id }).unwrap();
+
+    assert_eq!(rig.stored(id).has_attachments, Some(true));
+    let criteria = SearchCriteria {
+        has_attachments: Some(true),
+        attachment_name: Some("Report.pdf".into()),
+        ..SearchCriteria::default()
+    };
+    let result = run(&rig, search(SearchScope::All, criteria, 10)).unwrap();
+    assert_eq!(subjects(&result), ["Cached MIME"]);
 }
 
 #[test]

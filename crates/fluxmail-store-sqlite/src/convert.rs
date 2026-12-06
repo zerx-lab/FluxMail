@@ -269,7 +269,7 @@ pub(crate) struct SummaryRow {
     forwarded: bool,
     keywords: String,
     size: u32,
-    has_attachments: bool,
+    has_attachments: Option<bool>,
     preview: Option<String>,
     snoozed_until: Option<i64>,
     focused: Option<bool>,

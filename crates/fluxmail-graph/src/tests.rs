@@ -424,7 +424,7 @@ fn a_message_is_mapped_to_the_engines_terms() {
         }
     );
     assert_eq!(item.keywords, ["Blue", "Work"]);
-    assert!(item.has_attachments);
+    assert_eq!(item.has_attachments, Some(true));
     assert_eq!(item.preview.as_deref(), Some("preview of Quarterly plan"));
 
     // A folder smaller than the limit is read whole: a probe for the cutoff,

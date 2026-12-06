@@ -154,7 +154,7 @@ fn a_listed_message_carries_everything_the_engine_stores() {
     assert!(item.flags.seen && item.flags.flagged && item.flags.answered);
     assert!(!item.flags.draft && !item.flags.forwarded);
     assert_eq!(item.keywords, ["project-x"]);
-    assert!(item.has_attachments);
+    assert_eq!(item.has_attachments, Some(true));
     assert_eq!(item.preview.as_deref(), Some("Thanks, see attached."));
     // Without a Date header the arrival time stands in.
     assert_eq!(delta.upserted[1].date, 1_700_000_100);

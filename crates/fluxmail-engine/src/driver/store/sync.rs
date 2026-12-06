@@ -181,6 +181,7 @@ impl Round<'_, '_, '_> {
             let Some(delta) = self.accept(response)? else {
                 return Ok(ControlFlow::Continue(()));
             };
+            let page_error = self.driver.session.take_sync_error();
             if delta.more && !delta.reset && state == Some(delta.state.as_str()) {
                 self.refusal.get_or_insert_with(|| {
                     RemoteError::new(
@@ -222,6 +223,14 @@ impl Round<'_, '_, '_> {
             } else {
                 reset
             };
+            // Keep treating an interrupted first listing as old mail after
+            // reconnect, without marking any existing rows stale.
+            let reset = reset.or_else(|| {
+                (baseline && delta.more && page_error.is_some()).then(|| Reset {
+                    state: String::new(),
+                    stale: BTreeSet::new(),
+                })
+            });
             let more = delta.more;
             apply_delta(
                 &mut storage,
@@ -232,6 +241,9 @@ impl Round<'_, '_, '_> {
                 has_older,
                 (!baseline).then_some((self.ctx.shared, self.ctx.signals)),
             )?;
+            if let Some(error) = page_error {
+                return Err(error.into());
+            }
             if !more {
                 return Ok(ControlFlow::Continue(()));
             }
@@ -369,6 +381,7 @@ pub(super) fn store_items(
     let mut statuses = Vec::new();
     let mut keywords = Vec::new();
     let mut focus = Vec::new();
+    let mut attachments = Vec::new();
     let mut follow = Vec::new();
     let mut missing = Vec::new();
     for mut item in items {
@@ -377,6 +390,11 @@ pub(super) fn store_items(
             continue;
         };
         hits.push(entry.id);
+        if entry.has_attachments.is_none()
+            && let Some(has_files) = item.has_attachments
+        {
+            attachments.push((entry.id, has_files));
+        }
         if entry.dirty || protected.busy.contains(&entry.id) {
             continue;
         }
@@ -414,6 +432,9 @@ pub(super) fn store_items(
     }
     if !focus.is_empty() {
         changed.extend(storage.set_focused(&focus)?.into_iter().map(|item| item.id));
+    }
+    if !attachments.is_empty() {
+        changed.extend(storage.fill_attachment_flags(attachments)?);
     }
     if !follow.is_empty() {
         // A reply reminder keeps the follow-up date of its message.

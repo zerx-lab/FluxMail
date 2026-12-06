@@ -75,6 +75,54 @@ fn migrations_produce_the_entity_schema() {
 }
 
 #[test]
+fn nullable_attachment_migration_preserves_legacy_bits_and_message_bodies() {
+    let mut db = Connection::open_in_memory().unwrap();
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| *step == ATTACHMENT_FLAGS_STEP)
+        .unwrap();
+    prepare(&mut db, &MIGRATIONS[..step], None).unwrap();
+    db.execute_batch(
+        "INSERT INTO accounts (id, display_name, address) VALUES (1, 'Ada', 'ada@example.com');
+         INSERT INTO mailboxes (id, account_id, remote, path, role)
+            VALUES (1, 1, 'Inbox', '[\"Inbox\"]', 'inbox');
+         INSERT INTO messages (id, mailbox_id, uid, subject, recipients, date,
+                               seen, flagged, answered, draft, size, has_attachments)
+            VALUES (1, 1, 1, 'Has files', '[]', 1, 0, 0, 0, 0, 8, 1),
+                   (2, 1, 2, 'No files', '[]', 2, 0, 0, 0, 0, 4, 0);
+         INSERT INTO message_bodies (message_id, raw) VALUES (1, X'66696C65');",
+    )
+    .unwrap();
+
+    prepare(&mut db, MIGRATIONS, None).unwrap();
+    db.execute(
+        "INSERT INTO messages (id, mailbox_id, uid, subject, recipients, date,
+                               seen, flagged, answered, draft, size)
+         VALUES (3, 1, 3, 'Metadata only', '[]', 3, 0, 0, 0, 0, 2)",
+        [],
+    )
+    .unwrap();
+    for (id, expected) in [(1, Some(true)), (2, Some(false)), (3, None)] {
+        let stored: Option<bool> = db
+            .query_row(
+                "SELECT has_attachments FROM messages WHERE id = ?",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, expected);
+    }
+    let raw: Vec<u8> = db
+        .query_row(
+            "SELECT raw FROM message_bodies WHERE message_id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(raw.as_slice(), b"file");
+}
+
+#[test]
 fn contact_migration_recovers_details_and_group_members_from_saved_cards() {
     let mut db = Connection::open_in_memory().unwrap();
     let step = MIGRATIONS
@@ -579,7 +627,8 @@ fn step_four_keeps_the_rows_of_a_released_database_and_fills_what_it_adds() {
     for summary in &listed {
         assert_eq!(summary.thread.get(), summary.id.get());
         assert!(summary.cc.is_empty() && summary.keywords.is_empty());
-        assert!(!summary.has_attachments && !summary.flags.forwarded);
+        assert_eq!(summary.has_attachments, Some(false));
+        assert!(!summary.flags.forwarded);
     }
     assert_eq!(listed[1].subject, "Quarterly report");
     assert!(listed[1].flags.seen && listed[1].flags.answered);

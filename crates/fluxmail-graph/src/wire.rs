@@ -277,7 +277,7 @@ impl WireMessage {
             size,
             flags,
             keywords: self.categories,
-            has_attachments: self.has_attachments.unwrap_or(false),
+            has_attachments: self.has_attachments,
             focused: match self.inference_classification.as_deref() {
                 Some("focused") => Some(true),
                 Some("other") => Some(false),
@@ -391,7 +391,7 @@ mod tests {
             }
         );
         assert_eq!(item.keywords, ["Red category"]);
-        assert!(item.has_attachments);
+        assert_eq!(item.has_attachments, Some(true));
         assert_eq!(item.preview.as_deref(), Some("See you"));
     }
 
@@ -412,6 +412,7 @@ mod tests {
         assert_eq!(item.size, 0);
         assert!(item.flags.answered && !item.flags.forwarded);
         assert!(!item.flags.flagged && !item.flags.seen && !item.flags.draft);
+        assert_eq!(item.has_attachments, None);
         assert_eq!(item.preview, None);
     }
 

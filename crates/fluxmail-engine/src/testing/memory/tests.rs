@@ -152,7 +152,7 @@ fn search_combines_scopes_recipients_body_date_and_flags_before_limiting() {
             flagged: true,
             ..MessageFlags::default()
         },
-        has_attachments: true,
+        has_attachments: Some(true),
         ..NewMessage::default()
     };
     let within = store

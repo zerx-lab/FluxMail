@@ -211,6 +211,10 @@ fn describe(error: &RemoteError) -> String {
         RemoteErrorKind::Denied => format!("the mail server denied the account this: {error}"),
         RemoteErrorKind::OverQuota => format!("the mail server's quota is reached: {error}"),
         RemoteErrorKind::Unreachable => format!("the mail server cannot be reached: {error}"),
+        RemoteErrorKind::RateLimited => {
+            format!("the mail server's request rate is limited: {error}")
+        }
+        RemoteErrorKind::Paced => error.message.clone(),
         RemoteErrorKind::Protocol => format!("the mail server failed a request: {error}"),
         RemoteErrorKind::Unsupported => format!("the mail server cannot do this: {error}"),
         RemoteErrorKind::UntrustedCertificate => error.message.clone(),
@@ -309,6 +313,7 @@ impl From<Error> for Failure {
                 RemoteErrorKind::Unsupported => FailureKind::Unsupported,
                 RemoteErrorKind::Denied => FailureKind::PermissionDenied,
                 RemoteErrorKind::OverQuota => FailureKind::QuotaExceeded,
+                RemoteErrorKind::RateLimited | RemoteErrorKind::Paced => FailureKind::RateLimited,
                 RemoteErrorKind::UntrustedCertificate => FailureKind::UntrustedCertificate,
                 RemoteErrorKind::InvalidInput => FailureKind::InvalidInput,
                 RemoteErrorKind::Unreachable

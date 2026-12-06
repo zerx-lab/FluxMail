@@ -772,7 +772,7 @@ impl Round<'_, '_, '_> {
             date: listing.date.unwrap_or(0),
             flags: original_flags(item),
             keywords: item.keywords.clone(),
-            has_attachments: listing.has_attachments,
+            has_attachments: Some(listing.has_attachments),
             size: u32::try_from(raw.len()).unwrap_or(u32::MAX),
             raw: Some(raw),
             links: ThreadLinks {

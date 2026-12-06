@@ -21,7 +21,7 @@ use crate::driver::{self, Driver, Job, Reply, Request, Scope, Serve};
 use crate::engine::{authorize, contacts, outgoing, reminders, rules};
 use crate::idle;
 use crate::shared::{Control, Ctx, Shared, Signals};
-use crate::{AuthError, AuthErrorKind, Error, OutboxPhase, RemoteErrorKind, retry};
+use crate::{AuthError, AuthErrorKind, Error, OutboxPhase, RemoteError, RemoteErrorKind, retry};
 
 type Connection = Option<Box<dyn Driver>>;
 
@@ -66,6 +66,7 @@ pub(crate) fn run(
         failed: false,
         failures: 0,
         next_poll: None,
+        quota_retry: None,
         next_outbox: None,
         listening: false,
         index_due: true,
@@ -89,6 +90,8 @@ struct Worker<'a> {
     /// When the next full round is due; never, while waiting for new
     /// credentials.
     next_poll: Option<Instant>,
+    /// The earliest time a quota-limited round can resume.
+    quota_retry: Option<Instant>,
     /// When the outbox next needs processing or reconciliation.
     next_outbox: Option<Instant>,
     /// A listener was started since the last login with new credentials.
@@ -178,19 +181,34 @@ impl Worker<'_> {
             if self.signals.is_stopped() {
                 break;
             }
-            let rounds = &mut self.rounds;
-            let every = self.ctx.shared.options.flag_check_rounds.max(1);
-            let scope = self.pending.take_scope(self.failed, || {
-                *rounds = rounds.wrapping_add(1);
-                rounds.checked_rem(every) == Some(0)
-            });
-            if let Some(scope) = scope {
-                self.work(&scope);
-                continue;
+            let now = now();
+            let quota_wait = self.quota_retry.is_some_and(|ready| now < ready);
+            if quota_wait {
+                if self.next_outbox.is_some_and(|ready| now >= ready) {
+                    if self.drain_outbox() {
+                        self.serve_deferred();
+                    }
+                    continue;
+                }
+            } else {
+                if self.quota_retry.take().is_some() {
+                    self.pending.sync = true;
+                }
+                let rounds = &mut self.rounds;
+                let every = self.ctx.shared.options.flag_check_rounds.max(1);
+                let scope = self.pending.take_scope(self.failed, || {
+                    *rounds = rounds.wrapping_add(1);
+                    rounds.checked_rem(every) == Some(0)
+                });
+                if let Some(scope) = scope {
+                    self.work(&scope);
+                    continue;
+                }
             }
             let deadline = self.next_poll.into_iter().chain(self.next_outbox).min();
             match wait(self.inbox, deadline) {
-                Wake::Elapsed => self.pending.sync = true,
+                Wake::Elapsed if !quota_wait => self.pending.sync = true,
+                Wake::Elapsed => {}
                 Wake::Request(control) => self.take(control),
                 Wake::Closed => break,
             }
@@ -226,6 +244,7 @@ impl Worker<'_> {
         self.listening = false;
         self.index_due = true;
         self.failures = 0;
+        self.quota_retry = None;
         self.hang_up();
         self.pending.sync = true;
         self.serve_deferred();
@@ -242,6 +261,7 @@ impl Worker<'_> {
         let account = self.ctx.account;
         let full = matches!(scope, Scope::Full { .. });
         let outcome = self.round(scope);
+        let quota_retry = outcome.as_ref().err().and_then(quota_delay).and_then(after);
         // Being told to stop or to log in again cuts a round short: what it
         // found is of no interest any more.
         if self.pending.end.is_some() || self.signals.is_stopped() {
@@ -249,30 +269,8 @@ impl Worker<'_> {
         }
         self.run_local_rules();
         self.end_answered_reminders();
-        if full {
-            let drain_started = self.shared.clock.now();
-            let pending = &mut self.pending;
-            let inbox = self.inbox;
-            match outgoing::drain(&self.ctx, || {
-                while pending.end.is_none() {
-                    let Ok(control) = inbox.try_recv() else { break };
-                    if let Some(job) = pending.note(control) {
-                        pending.requests.push(job);
-                    }
-                }
-                pending.end.is_none() && !self.ctx.signals.is_stopped()
-            }) {
-                Ok(changed) => pending.push |= changed,
-                Err(Error::SyncStopped) => return,
-                Err(error) => log::warn!("account {account}: outbox processing failed: {error}"),
-            }
-            self.next_outbox = match next_outbox_wake(&self.ctx, drain_started) {
-                Ok(deadline) => deadline,
-                Err(error) => {
-                    log::warn!("account {account}: cannot read outbox deadlines: {error}");
-                    None
-                }
-            };
+        if full && !self.drain_outbox() {
+            return;
         }
         if self.pending.end.is_some() || self.signals.is_stopped() {
             return;
@@ -297,15 +295,20 @@ impl Worker<'_> {
                 }
             }
             Err(error) => {
+                // A failed round may stop before consuming the queued flag push.
+                // Changes queued after this attempt must still wake the worker.
+                self.signals.push_started();
+                if matches!(&error, Error::Remote(remote) if remote.kind == RemoteErrorKind::Paced)
+                    && quota_retry.is_some()
+                {
+                    self.next_poll = quota_retry;
+                    self.quota_retry = quota_retry;
+                    return;
+                }
                 log::warn!("sync of account {account} failed: {error}");
-                if matches!(&error, Error::Remote(remote) if !remote.is_refusal()) {
+                if matches!(&error, Error::Remote(remote) if invalidates_connection(remote)) {
                     self.hang_up();
                 }
-                // The request that started the round is spent even when the
-                // round failed before it read the changed flags: a change
-                // from now on must queue a new one, not wait for a request
-                // nobody holds any more.
-                self.signals.push_started();
                 let requested = retry::requested_by(&error);
                 let failure = Failure::from(error);
                 let credentials_needed = failure.kind == FailureKind::Unauthenticated;
@@ -315,20 +318,58 @@ impl Worker<'_> {
                     self.failures = 0;
                     self.next_poll = None;
                 } else {
-                    self.failures = self.failures.saturating_add(1);
-                    let now = self.shared.clock.now();
-                    let seed = retry::seed(account, self.failures, now);
-                    let wait =
-                        retry::delay(&self.ctx.shared.options, self.failures, requested, seed);
-                    self.next_poll = after(wait);
+                    let wall_time = self.shared.clock.now();
+                    let wait = if let Some(deadline) = quota_retry {
+                        self.quota_retry = Some(deadline);
+                        self.next_poll = Some(deadline);
+                        deadline.saturating_duration_since(now())
+                    } else {
+                        self.failures = self.failures.saturating_add(1);
+                        let seed = retry::seed(account, self.failures, wall_time);
+                        let wait =
+                            retry::delay(&self.ctx.shared.options, self.failures, requested, seed);
+                        self.next_poll = after(wait);
+                        wait
+                    };
                     if self.next_poll.is_some() {
-                        retry_at = Some(now.saturating_add(ceil_seconds(wait)));
+                        retry_at = Some(wall_time.saturating_add(ceil_seconds(wait)));
                     }
                 }
                 self.shared
                     .set_sync(account, SyncState::Failed(failure), retry_at, self.signals);
             }
         }
+    }
+
+    fn drain_outbox(&mut self) -> bool {
+        let account = self.ctx.account;
+        let drain_started = self.shared.clock.now();
+        let pending = &mut self.pending;
+        let inbox = self.inbox;
+        match outgoing::drain(&self.ctx, || {
+            while pending.end.is_none() {
+                let Ok(control) = inbox.try_recv() else { break };
+                if let Some(job) = pending.note(control) {
+                    pending.requests.push(job);
+                }
+            }
+            pending.end.is_none() && !self.ctx.signals.is_stopped()
+        }) {
+            Ok(changed) => pending.push |= changed,
+            Err(Error::SyncStopped) => {
+                self.next_outbox = None;
+                return false;
+            }
+            Err(error) => log::warn!("account {account}: outbox processing failed: {error}"),
+        }
+        self.next_outbox = match next_outbox_wake(&self.ctx, drain_started) {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                log::warn!("account {account}: cannot read outbox deadlines: {error}");
+                None
+            }
+        };
+        self.pending.end.is_none() && !self.signals.is_stopped()
     }
 
     /// Applies the account's own rules and automatic reply (see
@@ -506,7 +547,7 @@ impl Worker<'_> {
     fn serve(&mut self, job: Job) {
         let result = self.answer(&job.request);
         if let Err(Error::Remote(remote)) = &result
-            && !remote.is_refusal()
+            && invalidates_connection(remote)
         {
             self.hang_up();
         }
@@ -612,6 +653,28 @@ fn reply(job: Job, result: Result<Reply, Error>) {
 
 fn is_unreachable<T>(result: &Result<T, Error>) -> bool {
     matches!(result, Err(Error::Remote(remote)) if remote.kind == RemoteErrorKind::Unreachable)
+}
+
+fn invalidates_connection(error: &RemoteError) -> bool {
+    !error.is_refusal()
+        && !matches!(
+            error.kind,
+            RemoteErrorKind::Paced | RemoteErrorKind::RateLimited
+        )
+}
+
+fn quota_delay(error: &Error) -> Option<Duration> {
+    let Error::Remote(error) = error else {
+        return None;
+    };
+    if matches!(
+        error.kind,
+        RemoteErrorKind::Paced | RemoteErrorKind::RateLimited
+    ) {
+        error.retry_after
+    } else {
+        None
+    }
 }
 
 fn is_rejected<T>(result: &Result<T, Error>) -> bool {

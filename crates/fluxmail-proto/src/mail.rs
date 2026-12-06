@@ -275,8 +275,9 @@ pub struct MessageSummary {
     pub keywords: Vec<String>,
     /// The message's size on the server, in bytes.
     pub size: u32,
-    /// Whether it carries attachments, as far as its structure tells.
-    pub has_attachments: bool,
+    /// Whether it carries attachments. `None` until a listing or body tells.
+    #[serde(default)]
+    pub has_attachments: Option<bool>,
     /// The start of the body's text, once the body has been fetched.
     pub preview: Option<String>,
     /// Until when the message is [snoozed](crate::Command::Snooze): lists of
@@ -908,7 +909,7 @@ mod tests {
                 .map(|keyword| (*keyword).to_owned())
                 .collect(),
             size: 0,
-            has_attachments: false,
+            has_attachments: Some(false),
             preview: None,
             snoozed_until: None,
             focused: None,

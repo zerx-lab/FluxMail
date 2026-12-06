@@ -91,7 +91,7 @@ pub(crate) fn set_flags(
     changes: &[(String, MessageFlags, Vec<String>)],
 ) -> Result<(), RemoteError> {
     let mut groups = Modifications::new();
-    for chunk in changes.chunks(batch::LIMIT) {
+    for chunk in changes.chunks(batch::READ_LIMIT) {
         let ids: Vec<_> = chunk.iter().map(|(id, _, _)| id.as_str()).collect();
         for ((id, flags, keywords), current) in chunk.iter().zip(labels(http, &ids)?) {
             let Some(current) = current else { continue };
@@ -160,7 +160,7 @@ fn relocate(
     let mut placed = Vec::with_capacity(ids.len());
     let mut actions = Vec::new();
     let mut groups = Modifications::new();
-    for chunk in ids.chunks(batch::LIMIT) {
+    for chunk in ids.chunks(batch::READ_LIMIT) {
         let refs: Vec<_> = chunk.iter().map(String::as_str).collect();
         for (id, current) in chunk.iter().zip(labels(http, &refs)?) {
             let Some(current) = current else { continue };

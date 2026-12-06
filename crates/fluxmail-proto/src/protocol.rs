@@ -1559,6 +1559,24 @@ mod tests {
         assert_eq!(read, mailbox());
     }
 
+    #[test]
+    fn summary_reads_legacy_attachment_bits_and_keeps_unknown_distinct() {
+        let mut json = serde_json::to_value(summary()).unwrap();
+        for has_files in [true, false] {
+            json.as_object_mut().unwrap().insert(
+                "has_attachments".to_owned(),
+                serde_json::Value::Bool(has_files),
+            );
+            let read: MessageSummary = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(read.has_attachments, Some(has_files));
+        }
+        json.as_object_mut().unwrap().remove("has_attachments");
+        let read: MessageSummary = serde_json::from_value(json).unwrap();
+        assert_eq!(read.has_attachments, None);
+        let json = serde_json::to_value(read).unwrap();
+        assert_eq!(json.get("has_attachments"), Some(&serde_json::Value::Null));
+    }
+
     fn rule_set() -> RuleSet {
         RuleSet {
             host: RuleHost::Sieve,
@@ -1678,7 +1696,7 @@ mod tests {
             },
             keywords: vec!["$label1".to_owned()],
             size: 2048,
-            has_attachments: true,
+            has_attachments: Some(true),
             preview: Some("Hello".to_owned()),
             snoozed_until: Some(1_764_633_600),
             focused: Some(true),

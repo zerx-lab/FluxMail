@@ -1,19 +1,21 @@
 use std::mem;
 use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
-use fluxmail_proto::Event;
+use fluxmail_proto::{Event, FailureKind, SyncState};
 
 use super::{Pending, Worker};
-use crate::Error;
 use crate::driver::{Between, Driver, Listen, Reply, Request, Scope, Serve};
 use crate::shared::{Ctx, Shared, Signals};
 use crate::testing::{Fixture, manual_sync};
+use crate::{Error, RemoteError, RemoteErrorKind};
 
 /// A driver whose server says something the person must read during each
 /// call it serves.
 struct Alerting {
     alerts: Vec<String>,
     next: Vec<String>,
+    sync_error: Option<RemoteError>,
 }
 
 impl Serve for Alerting {
@@ -25,7 +27,9 @@ impl Serve for Alerting {
 
 impl Driver for Alerting {
     fn sync(&mut self, _: &Ctx<'_>, _: &Scope, _: &mut Between<'_>) -> Result<(), Error> {
-        Ok(())
+        self.sync_error
+            .take()
+            .map_or(Ok(()), |error| Err(error.into()))
     }
 
     fn listener(&self) -> Option<Listen> {
@@ -80,12 +84,14 @@ fn what_the_server_says_must_be_shown_is_announced_once_and_in_order() {
                 "Password expires".to_owned(),
             ],
             next: vec!["Over quota".to_owned()],
+            sync_error: None,
         })),
         pending: Pending::default(),
         rounds: 0,
         failed: false,
         failures: 0,
         next_poll: None,
+        quota_retry: None,
         next_outbox: None,
         listening: false,
         index_due: false,
@@ -102,4 +108,58 @@ fn what_the_server_says_must_be_shown_is_announced_once_and_in_order() {
 
     worker.answer(&Request::Quota).unwrap();
     assert_eq!(alerts(&events, account), ["Over quota"]);
+}
+
+#[test]
+fn quota_delays_keep_foreground_requests_available_and_only_server_limits_surface() {
+    for kind in [RemoteErrorKind::Paced, RemoteErrorKind::RateLimited] {
+        let fx = Fixture::new();
+        let account = fx.account("user@example.com").id;
+        let shared = Arc::new(Shared::new(fx.services(), manual_sync(10)));
+        let events = shared.subscribe();
+        let signals = Arc::new(Signals::default());
+        let (_send, inbox) = mpsc::channel();
+        let wait = Duration::from_secs(60);
+        let mut worker = Worker {
+            ctx: Ctx {
+                shared: &shared,
+                account,
+                signals: &signals,
+            },
+            shared: &shared,
+            signals: &signals,
+            inbox: &inbox,
+            driver: Some(Box::new(Alerting {
+                alerts: Vec::new(),
+                next: Vec::new(),
+                sync_error: Some(RemoteError::new(kind, "test quota delay").with_retry_after(wait)),
+            })),
+            pending: Pending::default(),
+            rounds: 0,
+            failed: false,
+            failures: 0,
+            next_poll: None,
+            quota_retry: None,
+            next_outbox: None,
+            listening: false,
+            index_due: false,
+        };
+
+        worker.work(&Scope::Only(Vec::new()));
+        assert!(worker.quota_retry.is_some_and(|at| at > super::now()));
+        assert!(matches!(worker.answer(&Request::Quota), Ok(Reply::Done)));
+
+        if kind == RemoteErrorKind::Paced {
+            assert!(events.try_recv().is_err());
+        } else {
+            let Event::SyncStateChanged(sync) = events.try_recv().unwrap() else {
+                panic!("expected sync state change");
+            };
+            let SyncState::Failed(failure) = sync.state else {
+                panic!("expected server rate limit");
+            };
+            assert_eq!(failure.kind, FailureKind::RateLimited);
+            assert!(sync.retry_at.is_some());
+        }
+    }
 }

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use fluxmail_proto::{
-    AccountId, Bytes, MailboxId, MessageBody, MessageId, MessageScope, MessageSource,
+    AccountId, Bytes, Event, MailboxId, MessageBody, MessageId, MessageScope, MessageSource,
     MessageSummary, PartId, Quota, QuotaLimit, RemoteSearch, Report, ReportKind, Search,
     SearchCriteria, SearchCursor, SearchResult, SearchScope, SearchSnippet, ServerSettings,
     ThreadId, ThreadNode, ThreadSummary,
@@ -27,6 +27,9 @@ impl Engine {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        if before.is_none() {
+            self.shared.prefer_scope(scope);
+        }
         let limit = limit.min(Self::MAX_PAGE_SIZE);
         Ok(self.shared.lock()?.messages(scope, before, limit)?)
     }
@@ -41,6 +44,9 @@ impl Engine {
     ) -> Result<Vec<ThreadSummary>, Error> {
         if limit == 0 {
             return Ok(Vec::new());
+        }
+        if before.is_none() {
+            self.shared.prefer_scope(scope);
         }
         let limit = limit.min(Self::MAX_PAGE_SIZE);
         Ok(self.shared.lock()?.threads(scope, before, limit)?)
@@ -80,15 +86,24 @@ impl Engine {
     /// The message's content: from storage when its raw bytes are kept,
     /// else from the server through the account's worker.
     pub(super) fn message_body(&self, id: MessageId) -> Result<MessageBody, Error> {
-        let (account, cached) = {
+        let (location, cached) = {
             let storage = self.shared.lock()?;
             let location = storage
                 .message_location(id)?
                 .ok_or(Error::MessageNotFound(id))?;
-            (location.account, storage.message_body(id)?)
+            (location, storage.message_body(id)?)
         };
+        let account = location.account;
         let mut body = if let Some(raw) = cached {
-            self.received_body(account, &raw, parse::body(id, &raw))?
+            let body = parse::body(id, &raw);
+            if location.has_attachments != Some(parse::has_files(&body.attachments)) {
+                let text = driver::text_of(&body);
+                let mut storage = self.shared.lock()?;
+                if let Some(summary) = storage.set_message_text(id, &text)? {
+                    storage.publish(Event::MessagesUpserted(vec![summary]));
+                }
+            }
+            self.received_body(account, &raw, body)?
         } else {
             let mut body = self
                 .ask_message(id, |id, location| Request::Body { id, location })?

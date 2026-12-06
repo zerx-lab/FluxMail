@@ -296,7 +296,7 @@ pub(crate) fn envelope(remote: &RemoteMessage) -> NewMessage {
         keywords,
         email_id: remote.email_id.clone(),
         size: remote.size,
-        has_attachments: remote.has_attachments,
+        has_attachments: Some(remote.has_attachments),
         // The server's own preview spares downloading the body for it.
         preview: remote
             .preview

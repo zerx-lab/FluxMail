@@ -124,7 +124,7 @@ pub(crate) fn matches(item: &RemoteItem, criteria: &SearchCriteria) -> bool {
             .is_none_or(|flagged| item.flags.flagged == flagged)
         && criteria
             .has_attachments
-            .is_none_or(|wanted| item.has_attachments == wanted)
+            .is_none_or(|wanted| item.has_attachments == Some(wanted))
         && criteria.keyword.as_ref().is_none_or(|keyword| {
             item.keywords
                 .iter()
@@ -231,7 +231,7 @@ mod tests {
                 ..MessageFlags::default()
             },
             keywords: vec!["Red".into()],
-            has_attachments: false,
+            has_attachments: Some(false),
             preview: None,
             focused: None,
             priority: None,

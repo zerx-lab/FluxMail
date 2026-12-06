@@ -4,6 +4,7 @@ use serde_json::Value;
 use ureq::http::{Method, Uri};
 
 use crate::http::{Http, protocol};
+use crate::quota;
 
 const SIMPLE_LIMIT: usize = 5_000_000;
 const CHUNK: usize = 1024 * 1024;
@@ -17,6 +18,7 @@ pub(crate) fn upload<T: DeserializeOwned>(
 ) -> Result<Option<T>, RemoteError> {
     let metadata = metadata.to_string();
     // `path` may carry the method's own query parameters.
+    let cost = quota::cost(&method, path);
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let path = format!("/upload/gmail/v1/users/me{path}");
     let target = |kind: &str| {
@@ -42,7 +44,7 @@ pub(crate) fn upload<T: DeserializeOwned>(
         body.extend_from_slice(head.as_bytes());
         body.extend_from_slice(raw);
         body.extend_from_slice(tail.as_bytes());
-        http.send_bytes(
+        http.send_upload(
             method,
             &http.endpoint(&target("multipart"))?,
             &[(
@@ -50,10 +52,11 @@ pub(crate) fn upload<T: DeserializeOwned>(
                 &format!("multipart/related; boundary={boundary}"),
             )],
             &body,
+            cost,
         )?
     } else {
         let endpoint = http.endpoint(&target("resumable"))?;
-        let response = http.send_bytes(
+        let response = http.send_upload(
             method,
             &endpoint,
             &[
@@ -62,6 +65,7 @@ pub(crate) fn upload<T: DeserializeOwned>(
                 ("X-Upload-Content-Length", &raw.len().to_string()),
             ],
             metadata.as_bytes(),
+            cost,
         )?;
         if response.status().as_u16() == 404 {
             return Ok(None);
@@ -94,7 +98,7 @@ pub(crate) fn upload<T: DeserializeOwned>(
                 .get(offset..end)
                 .ok_or_else(|| protocol("invalid Gmail upload range"))?;
             let range = format!("bytes {offset}-{}/{}", end - 1, raw.len());
-            let send = http.send_bytes(
+            let send = http.send_upload(
                 Method::PUT,
                 &session,
                 &[
@@ -102,6 +106,7 @@ pub(crate) fn upload<T: DeserializeOwned>(
                     ("Content-Range", &range),
                 ],
                 chunk,
+                cost,
             );
             let interrupted = match &send {
                 Ok(response) => {
@@ -112,11 +117,12 @@ pub(crate) fn upload<T: DeserializeOwned>(
             };
             let response = if interrupted && !queried {
                 queried = true;
-                http.send_bytes(
+                http.send_upload(
                     Method::PUT,
                     &session,
                     &[("Content-Range", &format!("bytes */{}", raw.len()))],
                     &[],
+                    cost,
                 )?
             } else {
                 send?

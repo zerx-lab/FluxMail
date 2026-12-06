@@ -1073,6 +1073,10 @@ pub enum RemoteErrorKind {
     /// No connection: DNS, TCP, TLS (certificates included) or a timeout.
     /// Retrying later may help.
     Unreachable,
+    /// The server's request rate limit refused the operation.
+    RateLimited,
+    /// The local request budget held the operation until quota replenishes.
+    Paced,
     /// The server refused the login. Only new credentials help.
     Rejected,
     /// The server answered something unexpected or refused a command.

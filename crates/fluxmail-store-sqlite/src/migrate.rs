@@ -582,6 +582,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     KEY_PUBLISH_STEP,
     MAIL_ORGANIZATION_STEP,
     TRANSFER_STEP,
+    ATTACHMENT_FLAGS_STEP,
 ];
 
 /// Schema step of the transfer slice (backup, export and new mail
@@ -709,6 +710,13 @@ const MAIL_ORGANIZATION_STEP: &str = "CREATE TABLE templates (
         only_read INTEGER NOT NULL DEFAULT 0,
         skip_flagged INTEGER NOT NULL DEFAULT 0
     ) STRICT;";
+
+/// Preserve existing bits while allowing new metadata-only rows to be unknown.
+const ATTACHMENT_FLAGS_STEP: &str =
+    "ALTER TABLE messages RENAME COLUMN has_attachments TO previous_has_attachments;
+    ALTER TABLE messages ADD COLUMN has_attachments INTEGER;
+    UPDATE messages SET has_attachments = previous_has_attachments;
+    ALTER TABLE messages DROP COLUMN previous_has_attachments;";
 
 /// How [`SqliteStorage`](crate::SqliteStorage) brings a database's schema up
 /// to date when it opens it.

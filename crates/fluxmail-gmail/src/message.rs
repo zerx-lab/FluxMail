@@ -14,9 +14,15 @@ use crate::{
     write::KEYWORD_LABELS,
 };
 
+pub(crate) const METADATA_QUERY: &str = concat!(
+    "?format=metadata&metadataHeaders=Message-ID&metadataHeaders=In-Reply-To",
+    "&metadataHeaders=References&metadataHeaders=Subject&metadataHeaders=From",
+    "&metadataHeaders=To&metadataHeaders=Cc",
+);
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Message {
+struct Message {
     id: String,
     thread_id: Option<String>,
     #[serde(default)]
@@ -131,11 +137,6 @@ pub(crate) fn includes_spam_trash(folder: Option<&str>) -> bool {
 }
 
 impl Message {
-    pub(crate) fn belongs_to(&self, folder: &str) -> bool {
-        (includes_spam_trash(Some(folder)) || self.in_all_mail())
-            && (folder == ALL || self.has_label(folder))
-    }
-
     fn in_all_mail(&self) -> bool {
         !self.has_label("SPAM") && !self.has_label("TRASH")
     }
@@ -144,7 +145,7 @@ impl Message {
         self.label_ids.iter().any(|current| current == label)
     }
 
-    pub(crate) fn into_item(self) -> Result<RemoteItem, RemoteError> {
+    fn into_item(self, detailed: bool) -> Result<RemoteItem, RemoteError> {
         let flags = MessageFlags {
             seen: !self.has_label("UNREAD"),
             flagged: self.has_label("STARRED"),
@@ -191,7 +192,11 @@ impl Message {
             size: self.size_estimate,
             flags,
             keywords,
-            has_attachments: self.payload.is_some_and(|part| part.has_files(false)),
+            has_attachments: if detailed {
+                self.payload.map(|part| part.has_files(false))
+            } else {
+                None
+            },
             preview: self.snippet.filter(|value| !value.is_empty()),
             focused: None,
             priority: None,
@@ -206,16 +211,32 @@ fn epoch_millis(internal_date: &str) -> Result<i64, RemoteError> {
         .map_err(|error| protocol(format!("Gmail returned an invalid internal date: {error}")))
 }
 
-pub(crate) fn get_many(http: &Http, ids: &[&str]) -> Result<Vec<Option<Message>>, RemoteError> {
-    let path = |id| format!("/messages/{}?format=full", segment(id));
+pub(crate) fn get_many(
+    http: &Http,
+    ids: &[&str],
+) -> Result<Vec<Result<Option<RemoteItem>, RemoteError>>, RemoteError> {
+    let path = |id| format!("/messages/{}{METADATA_QUERY}", segment(id));
+    let summary = |id: &str, result: Result<Option<Message>, RemoteError>| {
+        result?
+            .map(|message| {
+                if message.id != id {
+                    return Err(protocol("Gmail returned metadata for a different message"));
+                }
+                message.into_item(false)
+            })
+            .transpose()
+    };
     if let [id] = ids {
-        return Ok(vec![http.get_optional(&path(id))?]);
+        return Ok(vec![summary(id, http.get_optional(&path(id)))]);
     }
     let paths: Vec<_> = ids.iter().map(|id| path(id)).collect();
-    crate::batch::request(http, ureq::http::Method::GET, &paths)?
-        .into_iter()
-        .map(crate::batch::Part::optional)
-        .collect()
+    Ok(
+        crate::batch::request(http, ureq::http::Method::GET, &paths)?
+            .into_iter()
+            .zip(ids)
+            .map(|(part, id)| summary(id, part.optional()))
+            .collect(),
+    )
 }
 
 pub(crate) fn fetch_raw(http: &Http, id: &str) -> Result<Option<Vec<u8>>, RemoteError> {
@@ -276,7 +297,13 @@ pub(crate) fn thread(http: &Http, id: &str) -> Result<Vec<RemoteItem>, RemoteErr
     let found: Option<Thread> =
         http.get_optional(&format!("/threads/{}?format=full", segment(id)))?;
     found
-        .map(|found| found.messages.into_iter().map(Message::into_item).collect())
+        .map(|found| {
+            found
+                .messages
+                .into_iter()
+                .map(|message| message.into_item(true))
+                .collect()
+        })
         .unwrap_or_else(|| Ok(Vec::new()))
 }
 
@@ -313,9 +340,9 @@ mod tests {
         });
         let item = serde_json::from_value::<Message>(wire.clone())
             .unwrap()
-            .into_item()
+            .into_item(true)
             .unwrap();
-        assert!(!item.has_attachments);
+        assert_eq!(item.has_attachments, Some(false));
         assert_eq!(item.subject, "Café");
         assert_eq!(item.from.unwrap().address, "ada@example.org");
         assert_eq!(item.references, ["root@example.org", "reply@example.org"]);
@@ -330,9 +357,40 @@ mod tests {
         }));
         let item = serde_json::from_value::<Message>(wire)
             .unwrap()
-            .into_item()
+            .into_item(true)
             .unwrap();
-        assert!(item.has_attachments);
+        assert_eq!(item.has_attachments, Some(true));
+    }
+
+    #[test]
+    fn metadata_decodes_listing_headers_and_leaves_attachments_unknown() {
+        let (http, server) = serve(vec![(
+            "GET",
+            concat!(
+                "/messages/m%2F1?format=metadata&metadataHeaders=Message-ID",
+                "&metadataHeaders=In-Reply-To&metadataHeaders=References&metadataHeaders=Subject",
+                "&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc",
+            ),
+            200,
+            json!({
+                "id":"m/1", "threadId":"thread", "internalDate":"1700000001234",
+                "sizeEstimate":250, "labelIds":["INBOX", "UNREAD"], "snippet":"Short preview",
+                "payload":{"headers":[
+                    {"name":"Subject", "value":"=?UTF-8?Q?Caf=C3=A9?="},
+                    {"name":"Message-ID", "value":"<m@example.org>"},
+                    {"name":"In-Reply-To", "value":"<root@example.org>"}
+                ]}
+            }),
+        )]);
+        let rows = get_many(&http, &["m/1"]).unwrap();
+        let item = rows.first().unwrap().as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(item.subject, "Café");
+        assert_eq!(item.message_id.as_deref(), Some("m@example.org"));
+        assert_eq!(item.in_reply_to, ["root@example.org"]);
+        assert_eq!(item.date, 1_700_000_001);
+        assert_eq!(item.preview.as_deref(), Some("Short preview"));
+        assert_eq!(item.has_attachments, None);
+        server.join().unwrap();
     }
 
     #[test]

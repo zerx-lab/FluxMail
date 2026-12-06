@@ -257,7 +257,7 @@ impl Transaction<'_> {
                 cc: listing.cc,
                 date: listing.date.unwrap_or(0),
                 size: entry.size,
-                has_attachments: text.has_attachments,
+                has_attachments: Some(text.has_attachments),
                 links: ThreadLinks {
                     message_id: listing.message_id,
                     in_reply_to: listing.in_reply_to,

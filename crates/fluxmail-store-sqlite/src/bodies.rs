@@ -105,7 +105,7 @@ pub(crate) fn set_text(
             (lines(&text.attachment_names), lines(&text.attachment_types));
         let held = indexed_text(txn, id)?;
         let unchanged = current.preview.as_deref() == Some(text.preview.as_str())
-            && current.has_attachments == text.has_attachments
+            && current.has_attachments == Some(text.has_attachments)
             && held.is_some_and(|held| {
                 held.body.as_deref() == Some(text.text.as_str())
                     && held.attachments.as_deref() == Some(attachments.as_str())
@@ -117,7 +117,7 @@ pub(crate) fn set_text(
         message::Entity::update_many()
             .set(message::ActiveModel {
                 preview: Set(Some(text.preview.clone())),
-                has_attachments: Set(text.has_attachments),
+                has_attachments: Set(Some(text.has_attachments)),
                 ..Default::default()
             })
             .filter(message::Column::Id.eq(id.get()))

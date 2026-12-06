@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
-use fluxmail_engine::{BackfillPage, Delta, RemoteError, RemoteItem, parse};
+use fluxmail_engine::{BackfillPage, Delta, RemoteError, RemoteErrorKind, RemoteItem, parse};
 use fluxmail_proto::{MessageId, SearchCriteria};
 use serde::{Deserialize, Serialize};
 
@@ -10,10 +10,12 @@ use crate::{
     folders::ALL,
     http::{Http, protocol, segment},
     message,
+    sync_cache::SyncCache,
     write::{KEYWORD_LABELS, UNREAD},
 };
 
 const PAGE_MAX: u32 = 500;
+const FIRST_PAGE: u32 = 25;
 const CHECKPOINT: &str = "gmail:1:";
 
 #[derive(Deserialize, Serialize)]
@@ -61,11 +63,21 @@ impl History {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct HistoryPage {
+pub(crate) struct HistoryPage {
     #[serde(default)]
     history: Vec<History>,
-    history_id: String,
-    next_page_token: Option<String>,
+    pub(crate) history_id: String,
+    pub(crate) next_page_token: Option<String>,
+}
+
+impl HistoryPage {
+    pub(crate) fn affected(self) -> BTreeMap<String, bool> {
+        let mut affected = BTreeMap::new();
+        for record in self.history {
+            record.record(&mut affected);
+        }
+        affected
+    }
 }
 
 #[derive(Deserialize)]
@@ -81,6 +93,8 @@ struct Checkpoint {
     history_id: String,
     history_page: Option<String>,
     older: Option<ListCursor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry: Option<RetryPage>,
 }
 
 impl Checkpoint {
@@ -109,6 +123,13 @@ struct ListCursor {
     pending: VecDeque<MessageRef>,
 }
 
+#[derive(Deserialize, Serialize)]
+struct RetryPage {
+    watermark: String,
+    history: bool,
+    pending: VecDeque<MessageRef>,
+}
+
 pub(crate) fn checkpoint_has_older(state: &str) -> bool {
     #[derive(Deserialize)]
     struct Availability {
@@ -123,71 +144,112 @@ pub(crate) fn checkpoint_has_older(state: &str) -> bool {
 
 pub(crate) fn changes(
     http: &Http,
+    cache: &mut SyncCache,
     folder: &str,
     state: Option<&str>,
     limit: u32,
 ) -> Result<Delta, RemoteError> {
     let Some(state) = state else {
-        return snapshot(http, folder, limit, false);
+        return snapshot(http, cache, folder, limit, false);
     };
     let Some(mut checkpoint) = Checkpoint::decode(state)? else {
-        return snapshot(http, folder, limit, true);
+        return snapshot(http, cache, folder, limit, true);
     };
-    let mut path = format!(
-        "/history?startHistoryId={}&maxResults={}",
-        segment(&checkpoint.history_id),
+    if let Some(retry) = checkpoint.retry.take() {
+        return apply_page(http, cache, folder, checkpoint, retry, Vec::new(), false);
+    }
+    // The label filter can omit messages that left the label. Follow the
+    // account's unfiltered history, then resolve current membership.
+    let Some(page) = cache.history(
+        http,
+        &checkpoint.history_id,
+        checkpoint.history_page.as_deref(),
         limit.clamp(1, PAGE_MAX),
-    );
-    if let Some(token) = &checkpoint.history_page {
-        path.push_str("&pageToken=");
-        path.push_str(&segment(token));
-    }
-    // Gmail's label filter can omit a message after it leaves the label.
-    // Read unfiltered history and resolve surviving IDs to current membership.
-    let Some(page) = http.get_optional::<HistoryPage>(&path)? else {
-        return snapshot(http, folder, limit, true);
+    )?
+    else {
+        return snapshot(http, cache, folder, limit, true);
     };
-    let more = page.next_page_token.is_some();
-    // Keep the starting history ID while paginating. The response's current
-    // history ID is safe to checkpoint only on the last page.
-    checkpoint.history_page = page.next_page_token;
-    if !more {
-        checkpoint.history_id = page.history_id;
+    // The response's current history ID is safe to use only after the last
+    // page. RetryPage retains any IDs we could not resolve on the way there.
+    checkpoint.history_page.clone_from(&page.next_page_token);
+    if checkpoint.history_page.is_none() {
+        checkpoint.history_id.clone_from(&page.history_id);
     }
-    let mut affected = BTreeMap::new();
-    for record in page.history {
-        record.record(&mut affected);
-    }
-    let mut upserted = Vec::new();
     let mut removed = Vec::new();
-    let ids: Vec<_> = affected
-        .iter()
-        .filter_map(|(id, deleted)| (!deleted).then_some(id.as_str()))
-        .collect();
-    let mut messages = VecDeque::new();
-    for chunk in ids.chunks(crate::batch::LIMIT) {
-        messages.extend(message::get_many(http, chunk)?);
-    }
-    for (id, deleted) in affected {
-        if !deleted
-            && let Some(Some(item)) = messages.pop_front()
-            && item.belongs_to(folder)
-        {
-            upserted.push(item.into_item()?);
+    let mut pending = VecDeque::new();
+    for (id, deleted) in &page.affected {
+        if *deleted {
+            removed.push(id.clone());
         } else {
-            removed.push(id);
+            pending.push_back(MessageRef { id: id.clone() });
         }
     }
+    let retry = RetryPage {
+        watermark: page.history_id.clone(),
+        history: true,
+        pending,
+    };
+    apply_page(http, cache, folder, checkpoint, retry, removed, false)
+}
+
+fn apply_page(
+    http: &Http,
+    cache: &mut SyncCache,
+    folder: &str,
+    mut checkpoint: Checkpoint,
+    mut retry: RetryPage,
+    mut removed: Vec<String>,
+    reset: bool,
+) -> Result<Delta, RemoteError> {
+    let mut upserted = Vec::new();
+    let total = retry.pending.len();
+    let history = retry.history;
+    while !retry.pending.is_empty() {
+        let error = load(
+            http,
+            cache,
+            Some(&retry.watermark),
+            &mut retry.pending,
+            crate::batch::READ_LIMIT,
+            |id, item| {
+                if let Some(item) = item.filter(|item| belongs_to(item, folder)) {
+                    upserted.push(item);
+                } else if history {
+                    removed.push(id.to_owned());
+                }
+                Ok(())
+            },
+        );
+        if let Some(error) = error {
+            if retry.pending.len() == total && removed.is_empty() {
+                return Err(error);
+            }
+            cache.defer_sync_error(error);
+            break;
+        }
+    }
+    removed.sort_unstable();
+    checkpoint.retry = (!retry.pending.is_empty()).then_some(retry);
     Ok(Delta {
         upserted,
         removed,
+        more: checkpoint.history_page.is_some() || checkpoint.retry.is_some(),
         state: checkpoint.encode()?,
-        more,
-        reset: false,
+        reset,
     })
 }
 
-fn snapshot(http: &Http, folder: &str, limit: u32, reset: bool) -> Result<Delta, RemoteError> {
+fn belongs_to(item: &RemoteItem, folder: &str) -> bool {
+    item.folders.iter().any(|label| label == folder)
+}
+
+fn snapshot(
+    http: &Http,
+    cache: &mut SyncCache,
+    folder: &str,
+    limit: u32,
+    reset: bool,
+) -> Result<Delta, RemoteError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Profile {
@@ -196,23 +258,33 @@ fn snapshot(http: &Http, folder: &str, limit: u32, reset: bool) -> Result<Delta,
     // Capture a watermark before listing. A message that arrives during the
     // list or metadata reads must still be visible to the next history read.
     let profile: Profile = http.get("/profile?fields=historyId")?;
-    let (upserted, older) = Listing::new(Some(folder)).collect(http, limit, None, |_| Ok(true))?;
+    cache.observe_watermark(&profile.history_id);
+    let page_size = limit.clamp(1, FIRST_PAGE);
+    let listing = Listing::new(Some(folder)).page_size(page_size);
+    let mut cursor = listing.start(http, page_size)?;
+    let wanted = usize::try_from(page_size).unwrap_or(usize::MAX);
+    let pending = if cursor.pending.len() <= wanted {
+        std::mem::take(&mut cursor.pending)
+    } else {
+        cursor.pending.drain(..wanted).collect()
+    };
+    let retry = RetryPage {
+        watermark: profile.history_id.clone(),
+        history: false,
+        pending,
+    };
     let checkpoint = Checkpoint {
         history_id: profile.history_id,
         history_page: None,
-        older,
+        older: cursor.remaining(),
+        retry: None,
     };
-    Ok(Delta {
-        upserted,
-        removed: Vec::new(),
-        state: checkpoint.encode()?,
-        more: false,
-        reset,
-    })
+    apply_page(http, cache, folder, checkpoint, retry, Vec::new(), reset)
 }
 
 pub(crate) fn older(
     http: &Http,
+    cache: &mut SyncCache,
     folder: &str,
     state: &str,
     count: u32,
@@ -220,10 +292,13 @@ pub(crate) fn older(
     let mut checkpoint =
         Checkpoint::decode(state)?.ok_or_else(|| protocol("Gmail backfill needs a checkpoint"))?;
     let items = if let Some(cursor) = checkpoint.older.take() {
-        let (items, next) =
-            Listing::new(Some(folder)).collect(http, count, Some(cursor), |_| Ok(true))?;
-        checkpoint.older = next;
-        items
+        let result =
+            Listing::new(Some(folder)).collect(http, cache, count, Some(cursor), |_| Ok(true))?;
+        checkpoint.older = result.cursor;
+        if let Some(error) = result.error {
+            cache.defer_sync_error(error);
+        }
+        result.items
     } else {
         Vec::new()
     };
@@ -235,6 +310,7 @@ pub(crate) fn older(
 
 pub(crate) fn search(
     http: &Http,
+    cache: &mut SyncCache,
     folder: Option<&str>,
     criteria: &SearchCriteria,
     limit: u32,
@@ -259,37 +335,56 @@ pub(crate) fn search(
     };
     let body = needle(criteria.body.as_deref());
     let query = search_query(criteria);
-    let (items, _) = listing.query(&query).collect(http, limit, None, |item| {
+    let listing = listing.query(&query);
+    let result = listing.collect(http, cache, limit, None, |item| {
         // Recheck criteria whose values can change between list and get.
-        // Dates and files use the values FluxMail presents in the summary.
         if !criteria
             .unread
             .is_none_or(|unread| item.flags.seen != unread)
             || !criteria
                 .flagged
                 .is_none_or(|flagged| item.flags.flagged == flagged)
-            || !criteria
+            || item
                 .has_attachments
-                .is_none_or(|has| item.has_attachments == has)
+                .zip(criteria.has_attachments)
+                .is_some_and(|(actual, wanted)| actual != wanted)
             || !criteria.since.is_none_or(|since| item.date >= since)
             || !criteria.before.is_none_or(|before| item.date < before)
             || !keyword.is_none_or(|keyword| item.keywords.iter().any(|label| label == keyword))
         {
             return Ok(false);
         }
-        let Some(needle) = &body else {
+        let needs_attachments =
+            criteria.has_attachments.is_some() && item.has_attachments.is_none();
+        if body.is_none() && !needs_attachments {
             return Ok(true);
-        };
-        // Gmail's unqualified terms also search headers and attachments.
-        // Check the decoded body for a criterion explicitly scoped to it.
+        }
+        // Gmail's unqualified terms also search headers and attachments. Use
+        // the source for body-only queries and to classify actual MIME files.
         let Some(raw) = message::fetch_raw(http, &item.id)? else {
             return Ok(false);
         };
-        Ok(parse::body(MessageId::new(0), &raw)
-            .text
-            .is_some_and(|text| text.to_lowercase().contains(needle.as_str())))
+        let decoded = parse::body(MessageId::new(0), &raw);
+        if item.has_attachments.is_none() {
+            let has_files = parse::has_files(&decoded.attachments);
+            item.has_attachments = Some(has_files);
+            if criteria
+                .has_attachments
+                .is_some_and(|wanted| wanted != has_files)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(body.as_ref().is_none_or(|needle| {
+            decoded
+                .text
+                .is_some_and(|text| text.to_lowercase().contains(needle.as_str()))
+        }))
     })?;
-    Ok(items)
+    match result.error {
+        Some(error) => Err(error),
+        None => Ok(result.items),
+    }
 }
 
 /// The ids of the unread messages of label `folder` that arrived before
@@ -349,6 +444,65 @@ fn phrase(value: &str) -> Option<String> {
     (!words.is_empty()).then(|| format!("\"{}\"", words.join(" ")))
 }
 
+/// Resolve one batch in order, leaving unresolved IDs at the front.
+fn load(
+    http: &Http,
+    cache: &mut SyncCache,
+    watermark: Option<&str>,
+    pending: &mut VecDeque<MessageRef>,
+    limit: usize,
+    mut apply: impl FnMut(&str, Option<RemoteItem>) -> Result<(), RemoteError>,
+) -> Option<RemoteError> {
+    let count = pending.len().min(limit);
+    let results = {
+        let ids: Vec<_> = pending
+            .iter()
+            .take(count)
+            .map(|entry| entry.id.as_str())
+            .collect();
+        match cache.messages(http, watermark, &ids) {
+            Ok(results) => results,
+            Err(error) => return Some(error),
+        }
+    };
+    let mut failures = VecDeque::new();
+    let mut failure: Option<RemoteError> = None;
+    let priority = |error: &RemoteError| {
+        (
+            error.retry_after,
+            error.kind == RemoteErrorKind::RateLimited,
+        )
+    };
+    for (entry, result) in pending.drain(..count).zip(results) {
+        if let Err(error) = result.and_then(|item| apply(&entry.id, item)) {
+            failures.push_back(entry);
+            if failure
+                .as_ref()
+                .is_none_or(|current| priority(&error) > priority(current))
+            {
+                failure = Some(error);
+            }
+        }
+    }
+    if !failures.is_empty() {
+        failures.append(pending);
+        *pending = failures;
+    }
+    failure
+}
+
+struct Listed {
+    items: Vec<RemoteItem>,
+    cursor: Option<ListCursor>,
+    error: Option<RemoteError>,
+}
+
+impl ListCursor {
+    fn remaining(self) -> Option<Self> {
+        (self.next_page_token.is_some() || !self.pending.is_empty()).then_some(self)
+    }
+}
+
 struct Listing<'a> {
     folder: Option<&'a str>,
     path: String,
@@ -389,6 +543,20 @@ impl<'a> Listing<'a> {
         self
     }
 
+    fn page_size(mut self, count: u32) -> Self {
+        self.path.push_str(&format!("&maxResults={count}"));
+        self
+    }
+
+    fn start(&self, http: &Http, page_size: u32) -> Result<ListCursor, RemoteError> {
+        let page: MessagePage = http.get(&self.path)?;
+        Ok(ListCursor {
+            page_size,
+            next_page_token: page.next_page_token,
+            pending: page.messages.into(),
+        })
+    }
+
     /// Every id the listing names, page after page; no message is fetched.
     fn ids(mut self, http: &Http) -> Result<Vec<String>, RemoteError> {
         self.path.push_str(&format!("&maxResults={PAGE_MAX}"));
@@ -409,64 +577,86 @@ impl<'a> Listing<'a> {
     }
 
     fn collect(
-        mut self,
+        self,
         http: &Http,
+        cache: &mut SyncCache,
         limit: u32,
         cursor: Option<ListCursor>,
-        keep: impl Fn(&RemoteItem) -> Result<bool, RemoteError>,
-    ) -> Result<(Vec<RemoteItem>, Option<ListCursor>), RemoteError> {
+        keep: impl Fn(&mut RemoteItem) -> Result<bool, RemoteError>,
+    ) -> Result<Listed, RemoteError> {
         let mut items = Vec::new();
         if limit == 0 {
-            return Ok((items, cursor));
+            return Ok(Listed {
+                items,
+                cursor,
+                error: None,
+            });
         }
         let wanted = usize::try_from(limit).unwrap_or(usize::MAX);
         let page_size = cursor
             .as_ref()
             .map_or(limit.min(PAGE_MAX), |cursor| cursor.page_size);
-        self.path.push_str(&format!("&maxResults={page_size}"));
-        let mut seen = HashSet::new();
-        let mut cursor = if let Some(cursor) = cursor {
-            cursor
-        } else {
-            let page: MessagePage = http.get(&self.path)?;
-            ListCursor {
-                page_size,
-                next_page_token: page.next_page_token,
-                pending: page.messages.into(),
-            }
+        let listing = self.page_size(page_size);
+        let mut cursor = match cursor {
+            Some(cursor) => cursor,
+            None => listing.start(http, page_size)?,
         };
+        let mut seen = HashSet::new();
+        let mut error = None;
         while items.len() < wanted {
             if cursor.pending.is_empty() {
-                let Some(token) = cursor.next_page_token.take() else {
+                let Some(token) = cursor.next_page_token.as_deref() else {
                     break;
                 };
-                let page: MessagePage =
-                    http.get(&format!("{}&pageToken={}", self.path, segment(&token)))?;
-                cursor.pending = page.messages.into();
-                cursor.next_page_token = page.next_page_token;
-                continue;
-            }
-            let count = (wanted - items.len())
-                .min(crate::batch::LIMIT)
-                .min(cursor.pending.len());
-            let mut ids = Vec::with_capacity(count);
-            for entry in cursor.pending.drain(..count) {
-                if seen.insert(entry.id.clone()) {
-                    ids.push(entry.id);
-                }
-            }
-            let ids: Vec<_> = ids.iter().map(String::as_str).collect();
-            for message in message::get_many(http, &ids)?.into_iter().flatten() {
-                if self.folder.is_none_or(|folder| message.belongs_to(folder)) {
-                    let item = message.into_item()?;
-                    if keep(&item)? {
-                        items.push(item);
+                let response = http.get::<MessagePage>(&format!(
+                    "{}&pageToken={}",
+                    listing.path,
+                    segment(token)
+                ));
+                match response {
+                    Ok(page) => {
+                        cursor.pending = page.messages.into();
+                        cursor.next_page_token = page.next_page_token;
+                    }
+                    Err(failure) => {
+                        error = Some(failure);
+                        break;
                     }
                 }
+                continue;
+            }
+            error = load(
+                http,
+                cache,
+                None,
+                &mut cursor.pending,
+                (wanted - items.len()).min(crate::batch::READ_LIMIT),
+                |id, item| {
+                    if let Some(mut item) = item
+                        && listing
+                            .folder
+                            .is_none_or(|folder| belongs_to(&item, folder))
+                        && !seen.contains(id)
+                        && keep(&mut item)?
+                    {
+                        seen.insert(id.to_owned());
+                        items.push(item);
+                    }
+                    Ok(())
+                },
+            );
+            if error.is_some() {
+                break;
             }
         }
-        let more = cursor.next_page_token.is_some() || !cursor.pending.is_empty();
-        Ok((items, more.then_some(cursor)))
+        match error {
+            Some(failure) if items.is_empty() => Err(failure),
+            error => Ok(Listed {
+                items,
+                cursor: cursor.remaining(),
+                error,
+            }),
+        }
     }
 }
 
@@ -478,24 +668,39 @@ mod tests {
     use crate::tests::{batch_wire, json_wire, serve_wire};
 
     fn serve(steps: Vec<(&str, &str, u16, Value)>) -> (Http, std::thread::JoinHandle<()>) {
-        let mut steps = steps.into_iter().peekable();
+        let mut steps = steps
+            .into_iter()
+            .map(|(method, path, status, reply)| {
+                let path = path.strip_suffix("?format=metadata").map_or_else(
+                    || path.to_owned(),
+                    |base| format!("{base}{}", message::METADATA_QUERY),
+                );
+                (method, path, status, reply)
+            })
+            .peekable();
         let mut wire = Vec::new();
         while let Some((method, path, status, reply)) = steps.next() {
-            let full = |method: &str, path: &str| method == "GET" && path.ends_with("?format=full");
-            if full(method, path)
+            let summary = |method: &str, path: &str| {
+                method == "GET" && path.ends_with(message::METADATA_QUERY)
+            };
+            if summary(method, &path)
                 && steps
                     .peek()
-                    .is_some_and(|(method, path, _, _)| full(method, path))
+                    .is_some_and(|(method, path, _, _)| summary(method, path))
             {
                 let mut parts = vec![(path, status, reply)];
                 while let Some((_, path, status, reply)) =
-                    steps.next_if(|(method, path, _, _)| full(method, path))
+                    steps.next_if(|(method, path, _, _)| summary(method, path))
                 {
                     parts.push((path, status, reply));
                 }
+                let parts: Vec<_> = parts
+                    .iter_mut()
+                    .map(|(path, status, reply)| (path.as_str(), *status, std::mem::take(reply)))
+                    .collect();
                 wire.push(batch_wire("GET", &parts));
             } else {
-                wire.push(json_wire(method, path, status, reply));
+                wire.push(json_wire(method, &path, status, reply));
             }
         }
         serve_wire(wire)
@@ -510,9 +715,165 @@ mod tests {
             history_id: history_id.to_owned(),
             history_page: None,
             older: None,
+            retry: None,
         }
         .encode()
         .unwrap()
+    }
+
+    fn summary_path(id: &str) -> String {
+        format!("/messages/{id}{}", message::METADATA_QUERY)
+    }
+
+    #[test]
+    fn first_page_keeps_successes_and_retries_only_unresolved_ids() {
+        let retry = summary_path("retry");
+        let (http, server) = serve_wire(vec![
+            json_wire(
+                "GET",
+                "/profile?fields=historyId",
+                200,
+                json!({"historyId":"10"}),
+            ),
+            json_wire(
+                "GET",
+                "/messages?includeSpamTrash=false&labelIds=INBOX&maxResults=25",
+                200,
+                json!({
+                    "messages":[{"id":"good"},{"id":"gone"},{"id":"retry"}],
+                    "nextPageToken":"older"
+                }),
+            ),
+            batch_wire(
+                "GET",
+                &[
+                    (&summary_path("good"), 200, metadata("good", &["INBOX"])),
+                    (&summary_path("gone"), 404, json!({})),
+                    (&retry, 503, json!({})),
+                ],
+            ),
+            json_wire("GET", &retry, 200, metadata("retry", &["INBOX"])),
+        ]);
+        let mut cache = SyncCache::default();
+        let first = changes(&http, &mut cache, "INBOX", None, 100).unwrap();
+        assert_eq!(first.upserted.len(), 1);
+        assert_eq!(first.upserted.first().unwrap().id, "good");
+        assert!(first.more);
+        assert!(checkpoint_has_older(&first.state));
+        assert!(cache.take_sync_error().unwrap().message.contains("503"));
+        // The persisted checkpoint works even after the session is gone.
+        let resumed = changes(
+            &http,
+            &mut SyncCache::default(),
+            "INBOX",
+            Some(&first.state),
+            100,
+        )
+        .unwrap();
+        assert_eq!(resumed.upserted.first().unwrap().id, "retry");
+        assert!(!resumed.more);
+        assert!(checkpoint_has_older(&resumed.state));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn history_keeps_successful_changes_and_retries_before_the_next_page() {
+        let b = summary_path("b");
+        let (http, server) = serve_wire(vec![
+            json_wire(
+                "GET",
+                "/history?startHistoryId=10&maxResults=2",
+                200,
+                json!({
+                    "historyId":"20", "nextPageToken":"tail", "history":[{
+                        "messages":[{"id":"a"},{"id":"b"}],
+                        "messagesDeleted":[{"message":{"id":"gone"}}]
+                    }]
+                }),
+            ),
+            batch_wire(
+                "GET",
+                &[
+                    (&summary_path("a"), 200, metadata("a", &["INBOX"])),
+                    (&b, 200, json!({"id":"b","internalDate":"invalid"})),
+                ],
+            ),
+            json_wire("GET", &b, 200, metadata("b", &["INBOX"])),
+            json_wire(
+                "GET",
+                "/history?startHistoryId=10&maxResults=2&pageToken=tail",
+                200,
+                json!({"historyId":"21"}),
+            ),
+        ]);
+        let mut cache = SyncCache::default();
+        let first = changes(&http, &mut cache, "INBOX", Some(&state_for("10")), 2).unwrap();
+        assert_eq!(first.upserted.first().unwrap().id, "a");
+        assert_eq!(first.removed, ["gone"]);
+        assert!(
+            cache
+                .take_sync_error()
+                .unwrap()
+                .message
+                .contains("invalid internal date")
+        );
+        let resumed = changes(&http, &mut cache, "INBOX", Some(&first.state), 2).unwrap();
+        assert_eq!(resumed.upserted.first().unwrap().id, "b");
+        assert!(resumed.removed.is_empty());
+        assert!(resumed.more);
+        let final_page = changes(&http, &mut cache, "INBOX", Some(&resumed.state), 2).unwrap();
+        assert!(!final_page.more);
+        assert_eq!(
+            Checkpoint::decode(&final_page.state)
+                .unwrap()
+                .unwrap()
+                .history_id,
+            "21"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn backfill_keeps_partial_results_and_retries_before_advancing_the_cursor() {
+        let a = summary_path("a");
+        let state = Checkpoint {
+            history_id: "10".to_owned(),
+            history_page: None,
+            older: Some(ListCursor {
+                page_size: 2,
+                next_page_token: Some("tail".to_owned()),
+                pending: VecDeque::new(),
+            }),
+            retry: None,
+        }
+        .encode()
+        .unwrap();
+        let (http, server) = serve_wire(vec![
+            json_wire(
+                "GET",
+                "/messages?includeSpamTrash=false&labelIds=INBOX&maxResults=2&pageToken=tail",
+                200,
+                json!({"messages":[{"id":"a"},{"id":"b"}]}),
+            ),
+            batch_wire(
+                "GET",
+                &[
+                    (&a, 503, json!({})),
+                    (&summary_path("b"), 200, metadata("b", &["INBOX"])),
+                ],
+            ),
+            json_wire("GET", &a, 200, metadata("a", &["INBOX"])),
+        ]);
+        let mut cache = SyncCache::default();
+        let first = older(&http, &mut cache, "INBOX", &state, 2).unwrap();
+        assert_eq!(first.items.first().unwrap().id, "b");
+        assert!(cache.take_sync_error().unwrap().message.contains("503"));
+        let cursor = first.state.unwrap();
+        assert!(checkpoint_has_older(&cursor));
+        let resumed = older(&http, &mut cache, "INBOX", &cursor, 2).unwrap();
+        assert_eq!(resumed.items.first().unwrap().id, "a");
+        assert!(!checkpoint_has_older(&resumed.state.unwrap()));
+        server.join().unwrap();
     }
 
     #[test]
@@ -526,7 +887,7 @@ mod tests {
             ),
             (
                 "GET",
-                "/messages?includeSpamTrash=false&maxResults=2",
+                "/messages?includeSpamTrash=false&maxResults=25",
                 200,
                 json!({
                     "messages":[{"id":"archived"},{"id":"race"}], "nextPageToken":"tail"
@@ -534,19 +895,19 @@ mod tests {
             ),
             (
                 "GET",
-                "/messages/archived?format=full",
+                "/messages/archived?format=metadata",
                 200,
                 metadata("archived", &[]),
             ),
             (
                 "GET",
-                "/messages/race?format=full",
+                "/messages/race?format=metadata",
                 200,
                 metadata("race", &["TRASH"]),
             ),
             (
                 "GET",
-                "/messages?includeSpamTrash=false&maxResults=2&pageToken=tail",
+                "/messages?includeSpamTrash=false&maxResults=25&pageToken=tail",
                 200,
                 json!({
                     "messages":[{"id":"older"}]
@@ -554,7 +915,7 @@ mod tests {
             ),
             (
                 "GET",
-                "/messages/older?format=full",
+                "/messages/older?format=metadata",
                 200,
                 metadata("older", &["INBOX"]),
             ),
@@ -570,22 +931,29 @@ mod tests {
             ),
             (
                 "GET",
-                "/messages/older?format=full",
+                "/messages/older?format=metadata",
                 200,
                 metadata("older", &[]),
             ),
         ]);
-        let initial = changes(&http, ALL, None, 2).unwrap();
-        assert!(!checkpoint_has_older(&initial.state));
+        let mut cache = SyncCache::default();
+        let initial = changes(&http, &mut cache, ALL, None, 200).unwrap();
+        assert!(checkpoint_has_older(&initial.state));
+        assert!(!initial.more);
         assert_eq!(
             initial
                 .upserted
                 .iter()
                 .map(|item| item.id.as_str())
                 .collect::<Vec<_>>(),
-            ["archived", "older"]
+            ["archived"]
         );
-        let delta = changes(&http, ALL, Some(&initial.state), 2).unwrap();
+        assert_eq!(initial.upserted.first().unwrap().has_attachments, None);
+        let older = older(&http, &mut cache, ALL, &initial.state, 1).unwrap();
+        assert_eq!(older.items.first().unwrap().id, "older");
+        let state = older.state.unwrap();
+        assert!(!checkpoint_has_older(&state));
+        let delta = changes(&http, &mut cache, ALL, Some(&state), 2).unwrap();
         assert!(!delta.more);
         assert!(delta.removed.is_empty());
         let item = delta.upserted.first().unwrap();
@@ -612,13 +980,13 @@ mod tests {
             ),
             (
                 "GET",
-                "/messages/archived?format=full",
+                "/messages/archived?format=metadata",
                 200,
                 metadata("archived", &[]),
             ),
             (
                 "GET",
-                "/messages/trashed?format=full",
+                "/messages/trashed?format=metadata",
                 200,
                 metadata("trashed", &["Label_42", "TRASH"]),
             ),
@@ -635,16 +1003,17 @@ mod tests {
             ),
             (
                 "GET",
-                "/messages/new?format=full",
+                "/messages/new?format=metadata",
                 200,
                 metadata("new", &["Label_42", "UNREAD"]),
             ),
-            ("GET", "/messages/vanished?format=full", 404, json!({})),
+            ("GET", "/messages/vanished?format=metadata", 404, json!({})),
         ]);
-        let page = changes(&http, "Label_42", Some(&state_for("10")), 5).unwrap();
+        let mut cache = SyncCache::default();
+        let page = changes(&http, &mut cache, "Label_42", Some(&state_for("10")), 5).unwrap();
         assert!(page.more);
         assert_eq!(page.removed, ["archived", "gone", "trashed"]);
-        let last = changes(&http, "Label_42", Some(&page.state), 5).unwrap();
+        let last = changes(&http, &mut cache, "Label_42", Some(&page.state), 5).unwrap();
         assert!(!last.more);
         assert_eq!(
             Checkpoint::decode(&last.state).unwrap().unwrap().history_id,
@@ -680,7 +1049,14 @@ mod tests {
                 json!({}),
             ),
         ]);
-        let delta = changes(&http, "TRASH", Some(&state_for("10")), 1).unwrap();
+        let delta = changes(
+            &http,
+            &mut SyncCache::default(),
+            "TRASH",
+            Some(&state_for("10")),
+            1,
+        )
+        .unwrap();
         assert!(delta.reset);
         assert!(delta.upserted.is_empty());
         assert!(!checkpoint_has_older(&delta.state));
@@ -708,13 +1084,13 @@ mod tests {
             ),
             (
                 "GET",
-                "/messages/z?format=full",
+                "/messages/z?format=metadata",
                 200,
                 metadata("z", &["INBOX"]),
             ),
             (
                 "GET",
-                "/messages/a?format=full",
+                "/messages/a?format=metadata",
                 200,
                 metadata("a", &["INBOX"]),
             ),
@@ -726,7 +1102,7 @@ mod tests {
             ),
             (
                 "GET",
-                "/messages/d?format=full",
+                "/messages/d?format=metadata",
                 200,
                 metadata("d", &["INBOX"]),
             ),
@@ -738,18 +1114,19 @@ mod tests {
             ),
             (
                 "GET",
-                "/messages/b?format=full",
+                "/messages/b?format=metadata",
                 200,
                 metadata("b", &["INBOX"]),
             ),
         ]);
-        let first = changes(&http, "INBOX", None, 2).unwrap();
-        let second = older(&http, "INBOX", &first.state, 1).unwrap();
+        let mut cache = SyncCache::default();
+        let first = changes(&http, &mut cache, "INBOX", None, 2).unwrap();
+        let second = older(&http, &mut cache, "INBOX", &first.state, 1).unwrap();
         assert_eq!(second.items.first().unwrap().id, "d");
         let state = second.state.unwrap();
         assert!(checkpoint_has_older(&state));
-        let history = changes(&http, "INBOX", Some(&state), 2).unwrap();
-        let third = older(&http, "INBOX", &history.state, 1).unwrap();
+        let history = changes(&http, &mut cache, "INBOX", Some(&state), 2).unwrap();
+        let third = older(&http, &mut cache, "INBOX", &history.state, 1).unwrap();
         assert_eq!(third.items.first().unwrap().id, "b");
         assert!(!checkpoint_has_older(&third.state.unwrap()));
         server.join().unwrap();
@@ -782,14 +1159,14 @@ mod tests {
             ),
             (
                 "GET",
-                "/messages/new?format=full",
+                "/messages/new?format=metadata",
                 200,
                 metadata("new", &["INBOX"]),
             ),
             ("GET", &next, 200, json!({"messages":[{"id":"older"}]})),
             (
                 "GET",
-                "/messages/older?format=full",
+                "/messages/older?format=metadata",
                 200,
                 metadata("older", &["INBOX"]),
             ),
@@ -802,13 +1179,15 @@ mod tests {
                 next_page_token: Some("stale".to_owned()),
                 pending: VecDeque::new(),
             }),
+            retry: None,
         }
         .encode()
         .unwrap();
-        let delta = changes(&http, "INBOX", Some(&previous), 1).unwrap();
+        let mut cache = SyncCache::default();
+        let delta = changes(&http, &mut cache, "INBOX", Some(&previous), 1).unwrap();
         assert!(delta.reset);
         assert_eq!(delta.upserted.first().unwrap().id, "new");
-        let page = older(&http, "INBOX", &delta.state, 1).unwrap();
+        let page = older(&http, &mut cache, "INBOX", &delta.state, 1).unwrap();
         assert_eq!(page.items.first().unwrap().id, "older");
         assert!(!checkpoint_has_older(&page.state.unwrap()));
         server.join().unwrap();
@@ -834,12 +1213,19 @@ mod tests {
             ),
             (
                 "GET",
-                "/messages/new?format=full",
+                "/messages/new?format=metadata",
                 200,
                 metadata("new", &["INBOX"]),
             ),
         ]);
-        let delta = changes(&http, "INBOX", Some("10:history-token"), 1).unwrap();
+        let delta = changes(
+            &http,
+            &mut SyncCache::default(),
+            "INBOX",
+            Some("10:history-token"),
+            1,
+        )
+        .unwrap();
         assert!(delta.reset);
         assert_eq!(delta.upserted.first().unwrap().id, "new");
         assert!(checkpoint_has_older(&delta.state));
@@ -859,20 +1245,21 @@ mod tests {
             ),
             (
                 "GET",
-                "/messages/read?format=full",
+                "/messages/read?format=metadata",
                 200,
                 metadata("read", &["Label_42", "IMPORTANT"]),
             ),
             ("GET", &next, 200, json!({"messages":[{"id":"unread"}]})),
             (
                 "GET",
-                "/messages/unread?format=full",
+                "/messages/unread?format=metadata",
                 200,
                 metadata("unread", &["Label_42", "IMPORTANT", "UNREAD"]),
             ),
         ]);
         let items = search(
             &http,
+            &mut SyncCache::default(),
             Some("Label_42"),
             &SearchCriteria {
                 subject: Some("quarterly".to_owned()),
@@ -884,6 +1271,74 @@ mod tests {
         )
         .unwrap();
         assert_eq!(items.first().unwrap().id, "unread");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn attachment_search_checks_mime_and_keeps_the_classified_result() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        let path = "/messages?includeSpamTrash=false&labelIds=INBOX&maxResults=1";
+        let next = format!("{path}&pageToken=2");
+        let inline = concat!(
+            "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=x\r\n\r\n",
+            "--x\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo\">\r\n",
+            "--x\r\nContent-Type: image/png\r\nContent-ID: <logo>\r\n",
+            "Content-Disposition: inline; filename=logo.png\r\n\r\nimage\r\n--x--\r\n",
+        );
+        let file = concat!(
+            "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n",
+            "--x\r\nContent-Type: text/plain\r\n\r\nreport\r\n",
+            "--x\r\nContent-Type: application/pdf\r\n",
+            "Content-Disposition: attachment; filename=report.pdf\r\n\r\npdf\r\n--x--\r\n",
+        );
+        let (http, server) = serve_wire(vec![
+            json_wire(
+                "GET",
+                path,
+                200,
+                json!({"messages":[{"id":"inline"}],"nextPageToken":"2"}),
+            ),
+            json_wire(
+                "GET",
+                &summary_path("inline"),
+                200,
+                metadata("inline", &["INBOX"]),
+            ),
+            json_wire(
+                "GET",
+                "/messages/inline?format=raw",
+                200,
+                json!({"raw":URL_SAFE_NO_PAD.encode(inline)}),
+            ),
+            json_wire("GET", &next, 200, json!({"messages":[{"id":"file"}]})),
+            json_wire(
+                "GET",
+                &summary_path("file"),
+                200,
+                metadata("file", &["INBOX"]),
+            ),
+            json_wire(
+                "GET",
+                "/messages/file?format=raw",
+                200,
+                json!({"raw":URL_SAFE_NO_PAD.encode(file)}),
+            ),
+        ]);
+        let items = search(
+            &http,
+            &mut SyncCache::default(),
+            Some("INBOX"),
+            &SearchCriteria {
+                has_attachments: Some(true),
+                ..SearchCriteria::default()
+            },
+            1,
+        )
+        .unwrap();
+        let found = items.first().unwrap();
+        assert_eq!(found.id, "file");
+        assert_eq!(found.has_attachments, Some(true));
         server.join().unwrap();
     }
 

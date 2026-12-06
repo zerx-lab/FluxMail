@@ -5,7 +5,10 @@ use std::{
     time::Duration,
 };
 
-use super::{Http, Session};
+use super::{
+    Http, Session,
+    quota::{Accounts, Priority},
+};
 use fluxmail_engine::{
     DsnNotify, DsnRequest, Envelope, RemoteError, RemoteErrorKind, StoreSession as _,
 };
@@ -241,7 +244,7 @@ fn legacy_googlemail_domain_matches_google_profile() {
 fn refused_token_and_google_per_user_rate_limit_have_different_recovery_paths() {
     for (status, reason, expected) in [
         (401, "authError", RemoteErrorKind::Rejected),
-        (403, "userRateLimitExceeded", RemoteErrorKind::Unreachable),
+        (403, "userRateLimitExceeded", RemoteErrorKind::RateLimited),
         (403, "insufficientPermissions", RemoteErrorKind::Protocol),
     ] {
         let (http, server) = serve(vec![(
@@ -267,7 +270,8 @@ fn open_throttled(status: u16, reason: &str, headers: &[(&str, &str)]) -> Remote
         &format!("http://{}", listener.local_addr().unwrap()),
         "test-token",
         false,
-    );
+    )
+    .with_budget(Accounts::default().budget("ada@example.org"));
     let extra: String = headers
         .iter()
         .map(|(name, value)| format!("{name}: {value}\r\n"))
@@ -298,13 +302,13 @@ fn open_throttled(status: u16, reason: &str, headers: &[(&str, &str)]) -> Remote
 
 #[test]
 fn a_throttled_answer_carries_the_wait_it_asked_for() {
-    for (status, reason) in [
-        (429, "rateLimitExceeded"),
-        (403, "userRateLimitExceeded"),
-        (503, "backendError"),
+    for (status, reason, kind) in [
+        (429, "rateLimitExceeded", RemoteErrorKind::RateLimited),
+        (403, "userRateLimitExceeded", RemoteErrorKind::RateLimited),
+        (503, "backendError", RemoteErrorKind::Unreachable),
     ] {
         let error = open_throttled(status, reason, &[("Retry-After", "17")]);
-        assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{status}");
+        assert_eq!(error.kind, kind, "{status}");
         assert_eq!(error.retry_after, Some(Duration::from_secs(17)), "{status}");
     }
 }
@@ -326,18 +330,77 @@ fn a_retry_date_counts_from_the_date_of_the_answer() {
         "rateLimitExceeded",
         &[("Retry-After", "Sun, 06 Nov 1994 08:51:07 GMT")],
     );
-    assert_eq!(undated.retry_after, None);
+    let wait = undated.retry_after.unwrap();
+    assert!((Duration::from_secs(1)..Duration::from_secs(2)).contains(&wait));
 }
 
 #[test]
-fn only_a_throttle_carries_a_wait() {
-    assert_eq!(
-        open_throttled(429, "rateLimitExceeded", &[]).retry_after,
-        None
-    );
+fn a_throttle_without_a_header_uses_jitter_and_a_refusal_carries_no_wait() {
+    let wait = open_throttled(429, "rateLimitExceeded", &[])
+        .retry_after
+        .unwrap();
+    assert!((Duration::from_secs(1)..Duration::from_secs(2)).contains(&wait));
     let refused = open_throttled(403, "insufficientPermissions", &[("Retry-After", "17")]);
     assert_eq!(refused.kind, RemoteErrorKind::Protocol);
     assert_eq!(refused.retry_after, None);
+}
+
+#[test]
+fn another_gmail_connection_shares_the_quota_cooldown_without_resending_writes() {
+    let accounts = Accounts::default();
+    let (http, server) = serve_wire(vec![wire(
+        "POST",
+        "/labels",
+        429,
+        "Content-Type: application/json\r\nRetry-After: 60\r\n",
+        json!({"error":{"status":"RESOURCE_EXHAUSTED"}}).to_string(),
+        |_, _| {},
+    )]);
+    let http = http.with_budget(accounts.budget("Ada@Googlemail.com"));
+    let other = Http::new(&Network::new(), http.api(), "fresh-token", false)
+        .with_budget(accounts.budget("ada@gmail.com"));
+    let error = http
+        .post::<Value>("/labels", &json!({"name":"test"}))
+        .unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::RateLimited);
+    assert_eq!(error.retry_after, Some(Duration::from_secs(60)));
+    server.join().unwrap();
+
+    let error = other.get::<Value>("/profile").unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::RateLimited);
+    assert!(error.retry_after.is_some_and(|wait| !wait.is_zero()));
+
+    let (other, server) = serve(vec![("GET", "/profile", 200, json!({"ok":true}))]);
+    let other = other.with_budget(accounts.budget("other@gmail.com"));
+    assert_eq!(other.get::<Value>("/profile").unwrap(), json!({"ok":true}));
+    server.join().unwrap();
+}
+
+#[test]
+fn each_metadata_part_spends_quota_and_leaves_the_foreground_reserve() {
+    let paths: Vec<_> = (0..25)
+        .map(|id| format!("/messages/{id}?format=metadata"))
+        .collect();
+    let parts: Vec<_> = paths
+        .iter()
+        .map(|path| (path.as_str(), 200, json!({})))
+        .collect();
+    let (http, server) = serve_wire(vec![
+        batch_wire("GET", &parts),
+        json_wire("GET", "/profile", 200, json!({"ok":true})),
+    ]);
+    let budget = Accounts::default().budget("ada@example.org");
+    budget.admit(4_300, Priority::Foreground).unwrap();
+    let http = http.with_budget(budget);
+
+    http.background(|| super::batch::request(&http, ureq::http::Method::GET, &paths))
+        .unwrap();
+    let blocked = http
+        .background(|| http.get::<Value>("/profile"))
+        .unwrap_err();
+    assert_eq!(blocked.kind, RemoteErrorKind::Paced);
+    assert_eq!(http.get::<Value>("/profile").unwrap(), json!({"ok":true}));
+    server.join().unwrap();
 }
 
 #[test]

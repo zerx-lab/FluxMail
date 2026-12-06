@@ -347,7 +347,7 @@ fn prepare(raw: Vec<u8>, flags: MessageFlags, now: i64, pending: bool) -> Prepar
             date: listing.date.unwrap_or(now),
             flags,
             size: u32::try_from(raw.len()).unwrap_or(u32::MAX),
-            has_attachments: text.has_attachments,
+            has_attachments: Some(text.has_attachments),
             links: ThreadLinks {
                 message_id: listing.message_id,
                 in_reply_to: listing.in_reply_to,

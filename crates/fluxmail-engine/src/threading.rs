@@ -420,7 +420,7 @@ mod tests {
                 flags: MessageFlags::default(),
                 keywords: Vec::new(),
                 size: 0,
-                has_attachments: false,
+                has_attachments: Some(false),
                 preview: None,
                 snoozed_until: None,
                 focused: None,

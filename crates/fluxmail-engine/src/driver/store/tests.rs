@@ -28,6 +28,7 @@ pub(crate) enum Action {
     },
     Folders(Vec<RemoteFolder>),
     Delta(&'static str, Option<&'static str>, Delta),
+    PageFailure(RemoteError),
     Older(&'static str, &'static str, Vec<RemoteItem>),
     Backfill(&'static str, &'static str, Vec<RemoteItem>, &'static str),
     Search(&'static str, SearchCriteria, Vec<RemoteItem>),
@@ -232,6 +233,13 @@ impl StoreSession for Script {
         };
         assert_eq!((folder, state), (expected_folder, expected_state));
         Ok(result)
+    }
+
+    fn take_sync_error(&mut self) -> Option<RemoteError> {
+        match self.next_if(|action| matches!(action, Action::PageFailure(_))) {
+            Some(Action::PageFailure(error)) => Some(error),
+            _ => None,
+        }
     }
 
     fn checkpoint_has_older(&self, state: Option<&str>) -> Option<bool> {
@@ -787,7 +795,7 @@ fn item(id: &str, date: i64) -> RemoteItem {
         size: 1,
         flags: MessageFlags::default(),
         keywords: vec![],
-        has_attachments: false,
+        has_attachments: Some(false),
         preview: None,
         focused: None,
         priority: None,
@@ -873,17 +881,17 @@ fn gmail_configuration_syncs_and_keeps_cached_attachments_across_deltas() {
         seen: true,
         ..MessageFlags::default()
     };
-    let mut changed = item("gmail-message", 20);
+    let metadata = || RemoteItem {
+        has_attachments: None,
+        ..item("gmail-message", 20)
+    };
+    let mut changed = metadata();
     changed.flags = flags;
     let script = Script::new([
         login(),
         login(),
         Action::Folders(vec![folder("INBOX", "Inbox", None, 1)]),
-        Action::Delta(
-            "INBOX",
-            None,
-            delta(vec![item("gmail-message", 20)], "100", false, false),
-        ),
+        Action::Delta("INBOX", None, delta(vec![metadata()], "100", false, false)),
         Action::Raw("gmail-message", RAW.to_vec()),
         login(),
         login(),
@@ -925,10 +933,40 @@ fn gmail_configuration_syncs_and_keeps_cached_attachments_across_deltas() {
     let inbox = mailboxes.first().unwrap().mailbox.id;
     let messages = fx.storage.newest_refs(inbox, 1).unwrap();
     let message = messages.first().unwrap().id;
+    let attachment_hits = |wanted| {
+        fx.storage
+            .search(
+                fluxmail_proto::SearchScope::Mailbox(inbox),
+                &SearchCriteria {
+                    has_attachments: Some(wanted),
+                    ..SearchCriteria::default()
+                },
+                None,
+                10,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|summary| summary.id)
+            .collect::<Vec<_>>()
+    };
+    let current_flag = || fx.storage.summaries(&[message]).unwrap()[0].has_attachments;
+    assert_eq!(current_flag(), None);
+    assert!(attachment_hits(true).is_empty());
+    assert!(attachment_hits(false).is_empty());
     let Response::MessageBody(body) = engine.query(Query::MessageBody { id: message }).unwrap()
     else {
         panic!("expected a Gmail message body");
     };
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        matches!(
+            event,
+            Event::MessagesUpserted(summaries) if summaries
+                .iter()
+                .any(|summary| summary.id == message && summary.has_attachments == Some(true))
+        )
+    }));
+    assert_eq!(attachment_hits(true), [message]);
+    assert!(attachment_hits(false).is_empty());
     let part = body.attachments.first().unwrap().part.clone();
     let attachment = Query::Attachment {
         message,
@@ -940,6 +978,7 @@ fn gmail_configuration_syncs_and_keeps_cached_attachments_across_deltas() {
     let updated = fx.storage.message_location(message).unwrap().unwrap();
     assert_eq!(updated.flags, flags);
     assert_eq!(updated.remote_id.as_deref(), Some("gmail-message"));
+    assert_eq!(attachment_hits(true), [message]);
     let Response::Attachment(bytes) = engine.query(attachment).unwrap() else {
         panic!("expected a Gmail attachment");
     };
@@ -1080,6 +1119,90 @@ fn an_imported_message_is_stored_with_its_own_date() {
     ]);
     rig.run(&second, &Scope::Only(vec![inbox])).unwrap();
     second.assert_done();
+}
+
+#[test]
+fn first_page_and_backfill_keep_successful_items_when_a_later_read_fails() {
+    let mut rig = Rig::new(Placement::Direct);
+    let limited = || Action::PageFailure(RemoteError::new(RemoteErrorKind::RateLimited, "quota"));
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 4)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(vec![item("first", 4)], "cursor-first", true, false),
+        ),
+        limited(),
+        Action::Delta(
+            "in",
+            Some("cursor-first"),
+            delta(vec![item("second", 3)], "cursor-old", false, false),
+        ),
+        Action::Backfill("in", "cursor-old", vec![item("third", 2)], "cursor-last"),
+        limited(),
+        Action::Backfill("in", "cursor-last", vec![item("last", 1)], "cursor-done"),
+    ]);
+    assert!(
+        matches!(rig.run(&script, &FULL), Err(Error::Remote(error)) if error.kind == RemoteErrorKind::RateLimited)
+    );
+    let inbox = rig.mailbox("in").mailbox.id;
+    let first = rig.message(inbox, "first");
+    rig.restart();
+    let events = rig.shared.subscribe();
+    rig.run(&script, &Scope::Only(vec![inbox])).unwrap();
+    assert_eq!(rig.message(inbox, "first"), first);
+    assert!(news(&std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>()).is_empty());
+    let older = Request::Older {
+        mailbox: inbox,
+        count: 2,
+    };
+    assert!(
+        matches!(rig.driver(&script).serve(&rig.ctx(), &older), Err(Error::Remote(error)) if error.kind == RemoteErrorKind::RateLimited)
+    );
+    let third = rig.message(inbox, "third");
+    rig.restart();
+    rig.driver(&script).serve(&rig.ctx(), &older).unwrap();
+    assert_eq!(rig.message(inbox, "third"), third);
+    assert!(!rig.mailbox("in").has_older);
+    script.assert_done();
+}
+
+#[test]
+fn foreground_folder_gets_a_page_before_background_folders() {
+    let rig = Rig::new(Placement::Direct);
+    rig.shared
+        .prefer_scope(MessageScope::Role(MailboxRole::Inbox));
+    let script = Script::new([
+        Action::Folders(vec![
+            folder("a", "Archive", None, 1),
+            folder("i", "Inbox", None, 1),
+        ]),
+        Action::Delta(
+            "i",
+            None,
+            delta(vec![item("visible", 2)], "inbox", false, false),
+        ),
+        Action::Delta(
+            "a",
+            None,
+            delta(vec![item("archived", 1)], "archive", false, false),
+        ),
+        Action::PageFailure(RemoteError::new(RemoteErrorKind::Paced, "wait")),
+        Action::Delta(
+            "a",
+            Some("archive"),
+            delta(vec![item("remaining", 0)], "done", false, false),
+        ),
+    ]);
+    let mut driver = rig.driver(&script);
+    let ctx = rig.ctx();
+    assert!(
+        matches!(driver.sync(&ctx, &FULL, &mut |_| ControlFlow::Continue(())), Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Paced)
+    );
+    driver
+        .sync(&ctx, &FULL, &mut |_| ControlFlow::Continue(()))
+        .unwrap();
+    script.assert_done();
 }
 
 #[test]

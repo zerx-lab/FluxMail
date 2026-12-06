@@ -1714,7 +1714,7 @@ fn a_message_keeps_its_cc_keywords_forwarded_flag_attachments_and_thread() {
                     forwarded: true,
                     ..MessageFlags::default()
                 },
-                has_attachments: true,
+                has_attachments: Some(true),
                 preview: Some("Hello".to_owned()),
                 ..message(1, 10)
             }],
@@ -1726,7 +1726,7 @@ fn a_message_keeps_its_cc_keywords_forwarded_flag_attachments_and_thread() {
     assert_eq!(stored.cc, [person("cc@example.com")]);
     assert_eq!(stored.keywords, ["$a", "$b"]);
     assert!(stored.flags.forwarded);
-    assert!(stored.has_attachments);
+    assert_eq!(stored.has_attachments, Some(true));
     assert_eq!(stored.preview.as_deref(), Some("Hello"));
     assert_eq!(stored.thread.get(), stored.id.get());
     let listed = storage
@@ -1736,6 +1736,57 @@ fn a_message_keeps_its_cc_keywords_forwarded_flag_attachments_and_thread() {
     let location = storage.message_location(stored.id).unwrap().unwrap();
     assert_eq!(location.keywords, ["$a", "$b"]);
     assert!(location.flags.forwarded);
+}
+
+#[test]
+fn attachment_search_excludes_unknown_until_confirmed() {
+    let (mut storage, _, inbox) = with_inbox();
+    let rows = storage
+        .insert_messages(
+            inbox,
+            vec![
+                NewMessage {
+                    has_attachments: Some(true),
+                    ..message(1, 10)
+                },
+                NewMessage {
+                    has_attachments: Some(false),
+                    ..message(2, 20)
+                },
+                NewMessage {
+                    has_attachments: None,
+                    ..message(3, 30)
+                },
+            ],
+        )
+        .unwrap()
+        .added;
+    let (attached, plain, unknown) = (rows[0].id, rows[1].id, rows[2].id);
+    let hits = |storage: &SqliteStorage, has_files| {
+        find(
+            storage,
+            SearchScope::All,
+            SearchCriteria {
+                has_attachments: Some(has_files),
+                ..SearchCriteria::default()
+            },
+        )
+    };
+    assert_eq!(hits(&storage, true), [attached]);
+    assert_eq!(hits(&storage, false), [plain]);
+
+    let changed = storage
+        .fill_attachment_flags(vec![(attached, false), (plain, true), (unknown, true)])
+        .unwrap();
+    assert_eq!(changed, [unknown]);
+    assert_eq!(hits(&storage, true), [unknown, attached]);
+    assert_eq!(hits(&storage, false), [plain]);
+
+    storage
+        .set_message_text(unknown, &MessageText::default())
+        .unwrap();
+    assert_eq!(hits(&storage, true), [attached]);
+    assert_eq!(hits(&storage, false), [unknown, plain]);
 }
 
 #[test]
@@ -2927,7 +2978,7 @@ fn a_copy_carries_flags_keywords_thread_body_and_text_but_is_not_dirty() {
     assert_eq!(copy.flags, read());
     assert_eq!(copy.keywords, ["$work"]);
     assert_eq!(copy.thread, original.thread);
-    assert!(copy.has_attachments);
+    assert_eq!(copy.has_attachments, Some(true));
     assert_eq!(
         storage.message_body(copy.id).unwrap().as_deref(),
         Some(&b"raw bytes"[..])
@@ -3090,7 +3141,7 @@ fn bodies_move_from_missing_through_partial_to_complete() {
         .unwrap()
         .unwrap();
     assert_eq!(summary.preview.as_deref(), Some("Dear Ada"));
-    assert!(summary.has_attachments);
+    assert_eq!(summary.has_attachments, Some(true));
     assert_eq!(state(&storage, added[0].id), Some(BodyState::Partial));
     assert_eq!(storage.message_body(added[0].id).unwrap(), None);
     assert!(
@@ -3768,7 +3819,7 @@ fn corpus() -> Corpus {
         .insert_messages(
             inbox,
             vec![NewMessage {
-                has_attachments: true,
+                has_attachments: Some(true),
                 flags: MessageFlags {
                     seen: true,
                     ..MessageFlags::default()

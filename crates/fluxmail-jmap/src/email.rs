@@ -111,7 +111,7 @@ pub(crate) struct EmailDoc {
     #[serde(default)]
     size: Option<u64>,
     #[serde(default)]
-    has_attachment: bool,
+    has_attachment: Option<bool>,
     #[serde(default)]
     preview: Option<String>,
 }
@@ -619,7 +619,7 @@ mod tests {
         assert_eq!(item.size, u32::MAX);
         assert!(item.flags.seen);
         assert_eq!(item.keywords, ["work"]);
-        assert!(item.has_attachments);
+        assert_eq!(item.has_attachments, Some(true));
         assert_eq!(item.preview, None);
     }
 
