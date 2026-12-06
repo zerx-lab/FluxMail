@@ -11,7 +11,7 @@ use nsh_core::{AccessibilityState, prelude::*};
 use super::{
     button::{Variant, button},
     icon::{Icon, IconSize, icon},
-    motion::{BASE_MS, FAST_MS, RISE_SM, fade_in, rise_in},
+    motion::{FAST_MS, RISE_SM, rise_in},
     tokens::PLACEHOLDER_MAX_WIDTH,
 };
 use crate::i18n::tr;
@@ -55,22 +55,25 @@ pub(crate) fn empty_state(title: &'static str, description: &'static str) -> imp
 }
 
 /// What a pane shows while it has nothing to show: a glyph, a title and
-/// what will show up there (both reactive), centered in the pane. It fades
-/// in as it takes another's place (another mailbox's).
+/// what will show up there (both reactive), centered in the pane.
 pub(crate) fn pane_placeholder(
     glyph: Icon,
     title: impl IntoReactive<SharedString>,
     hint: impl IntoReactive<SharedString>,
 ) -> impl IntoElement {
-    let entrance = motion().entering(fade_in(BASE_MS));
     view()
-        .bind_motion(&entrance)
         .flex_1()
         .items_center()
         .justify_center()
         .gap_3()
         .p_6()
-        .child(icon(glyph, IconSize::Lg).text_color(move || theme().muted_foreground))
+        .child(
+            view()
+                .p_3()
+                .rounded_full()
+                .bg(move || theme().secondary)
+                .child(icon(glyph, IconSize::Lg).text_color(move || theme().secondary_foreground)),
+        )
         .child(
             view()
                 .items_center()

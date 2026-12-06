@@ -1,6 +1,114 @@
-//! Confirming a consequential action.
+//! Dialogs: a panel over the window for a short task or a quick choice,
+//! and the platform's alert confirming a consequential action.
 
-use nsh_base::alert_dialog;
+use std::rc::Rc;
+
+use nsh_base::{alert_dialog, dialog, theme};
+use nsh_core::prelude::*;
+
+use super::{
+    button::{ButtonSize, sized_icon_button},
+    icon::Icon,
+    motion::{BASE_MS, RISE_MD, fade_in, pop_in},
+    tokens::{GUTTER, HAIRLINE},
+};
+use crate::i18n::tr;
+
+/// Where a dialog's panel sits in the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModalPlacement {
+    /// Centered: a short form.
+    Center,
+    /// Near the top, under the title bar: the command palette, which grows
+    /// downward as its list does.
+    Top,
+}
+
+/// A panel `width` wide at most over the window, holding `content`, named
+/// `name` (tracked) for screen readers. The window dims behind it; Escape
+/// and a press on the dimmed window run `on_close`, which takes the dialog
+/// out of the view. The scrim fades in while the panel rises and grows
+/// into place (at once with reduced motion); it leaves at once, as the
+/// task it held is done.
+pub(crate) fn modal(
+    name: impl Fn() -> String + 'static,
+    width: Points,
+    placement: ModalPlacement,
+    on_close: impl Fn() + 'static,
+    content: impl IntoElement,
+) -> impl IntoElement {
+    let on_close: Rc<dyn Fn()> = Rc::new(on_close);
+    let scrim_in = motion().entering(fade_in(BASE_MS));
+    let panel_in = motion().entering(pop_in(RISE_MD));
+    let cancel = Rc::clone(&on_close);
+    let layer = view()
+        .absolute()
+        .inset_0()
+        .items_center()
+        .p(GUTTER)
+        .child(
+            view()
+                .absolute()
+                .inset_0()
+                .bind_motion(&scrim_in)
+                .accessibility_elements_hidden(true)
+                .bg(move || {
+                    theme()
+                        .color("scrim")
+                        .unwrap_or_else(|| theme().foreground.opacity(0.4))
+                })
+                .on_press(move || on_close()),
+        )
+        .child(
+            view()
+                .bind_motion(&panel_in)
+                .w_full()
+                .max_w(width)
+                .rounded_xl()
+                .border(HAIRLINE)
+                .border_color(move || theme().border)
+                .bg(move || theme().popover)
+                .text_color(move || theme().popover_foreground)
+                .shadow_xl()
+                .overflow_hidden()
+                .child(content),
+        );
+    let layer = match placement {
+        ModalPlacement::Center => layer.justify_center(),
+        ModalPlacement::Top => layer.justify_start().pt_16(),
+    };
+    dialog()
+        .label(move || SharedString::from(name()))
+        .animation(ModalAnimation::None)
+        .on_cancel(move || cancel())
+        .child(layer)
+}
+
+/// A dialog's header: its title (tracked; the dialog's heading for screen
+/// readers) and the button that closes it.
+pub(crate) fn dialog_header(
+    title: impl Fn() -> String + 'static,
+    on_close: impl Fn() + 'static,
+) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .ps_6()
+        .pe_3()
+        .pt_4()
+        .child(
+            text(title)
+                .flex_1()
+                .truncate()
+                .role(AccessibilityRole::Header)
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child(
+            sized_icon_button(ButtonSize::Sm, Icon::Close, tr("common.close")).on_press(on_close),
+        )
+}
 
 /// Asks whether to go on with a destructive action, in the platform's alert.
 /// `title` is the translated question that names the object and the decision;

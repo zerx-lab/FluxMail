@@ -1,36 +1,45 @@
-//! The window before there is mail to show: the welcome that adds the
-//! first account, and the store's loading and failed states.
+//! Before there is mail to show: the welcome that adds the first account,
+//! and the store's loading and failed states.
 
 use nsh_core::prelude::*;
 
-use super::{
-    account_form::{Commit, account_form},
-    settings::settings_pages,
-};
+use super::{add_account::choices, settings::settings_pages};
 use crate::{
     i18n::tr,
-    nav::{Nav, SettingsTab},
+    nav::{AddStep, Nav, SettingsSection},
     store::{Load, Store, describe},
     ui::{self, Icon, Variant},
 };
 
-/// The welcome: a greeting, the form that adds the first account, and the
-/// way to the settings (the language, the look) before there is one.
-pub(crate) fn welcome(store: Store, nav: Nav) -> impl IntoElement {
-    // Phones and tablets open the settings over the welcome; the desktops
-    // in their own window.
-    let over = (!is_desktop()).then(|| settings_pages(nav).into_element());
+/// The welcome's content: a greeting, the ways to add the first account
+/// (each opens the dialog at its form), and the way to the settings (the
+/// language, the look) before there is one.
+fn welcome_content(nav: Nav, animate: bool) -> impl IntoElement {
+    view()
+        .gap_6()
+        .child(ui::hero(Icon::Mail, "welcome.title", "welcome.lead", animate))
+        .child(ui::card(
+            choices(move |method| nav.open_add_account(AddStep::Form(method))),
+            animate,
+        ))
+        .child(
+            ui::icon_label_button(Variant::Ghost, Icon::Settings, tr("settings.title"))
+                .self_center()
+                .on_press(move || nav.open_settings(SettingsSection::Appearance)),
+        )
+}
+
+/// The welcome as the mail tab's body (desktops).
+pub(crate) fn welcome_panel(nav: Nav) -> impl IntoElement {
+    ui::centered_panel(welcome_content(nav, false))
+}
+
+/// The welcome as the app's screen (phones and tablets), the settings
+/// opening over it.
+pub(crate) fn welcome(nav: Nav) -> impl IntoElement {
     ui::splash(
-        view()
-            .gap_6()
-            .child(ui::hero(Icon::Mail, "welcome.title", "welcome.lead"))
-            .child(ui::card(account_form(store, Commit::Full)))
-            .child(
-                ui::icon_label_button(Variant::Ghost, Icon::Settings, tr("settings.title"))
-                    .self_center()
-                    .on_press(move || nav.open_settings(SettingsTab::Appearance)),
-            ),
-        over,
+        welcome_content(nav, true),
+        Some(settings_pages(nav).into_element()),
     )
 }
 

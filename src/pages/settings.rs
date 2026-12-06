@@ -1,86 +1,100 @@
-//! The settings: the accounts tab and the appearance tab. A window of its
-//! own on the desktops (Escape closes it, as settings windows close), a
-//! page over the sidebar or the welcome on phones and tablets.
+//! The settings: the accounts and the appearance. A tab of the workbench on
+//! the desktops, sections down its sidebar as an editor's settings are; a
+//! page over the sidebar or the welcome on phones and tablets, the sections
+//! as a segmented control.
 
-use nsh_base::theme;
-use nsh_core::{
-    desktop::WindowKind,
-    element::desktop::{OpenChange, window},
-    prelude::*,
-};
+use nsh_core::prelude::*;
 
 use super::{accounts::accounts_settings, appearance::appearance_settings};
 use crate::{
     i18n::tr,
-    nav::{Nav, SettingsTab},
-    ui::{self, Icon, TabsVariant, tab_item},
+    nav::{Nav, SettingsSection},
+    ui::{self, Icon, TabItem, TabsVariant, tab_item},
 };
 
-/// The settings window, open while the settings are (desktops only). It
-/// opens where the person last left it.
-pub(crate) fn settings_window(nav: Nav) -> impl IntoElement {
-    window()
-        .id("settings")
-        .kind(WindowKind::Dialog)
-        .parent("main")
-        .default_size(ui::settings_size())
-        .restore_bounds(true)
-        .attributes(ui::appearance::settings_window_attributes())
-        .open(move || nav.settings().is_some())
-        .on_open_change(move |change: &OpenChange| {
-            if !change.open {
-                nav.close_settings();
-            }
+/// The sections, in their order.
+fn sections() -> Vec<TabItem<SettingsSection>> {
+    SettingsSection::ALL
+        .into_iter()
+        .map(|section| {
+            let glyph = match section {
+                SettingsSection::Accounts => Icon::Account,
+                SettingsSection::Appearance => Icon::Palette,
+            };
+            tab_item(section, glyph, section.label())
         })
-        .content(move || {
-            view()
-                .flex_1()
-                .bg(move || theme().background)
-                .text_color(move || theme().foreground)
-                .child(ui::reading_column(settings_content(nav)))
-        })
+        .collect()
+}
+
+/// The settings' tab (desktops): the sections down its sidebar, the one
+/// shown beside them, titled with its name.
+pub(crate) fn settings_tab(nav: Nav) -> impl IntoElement {
+    ui::nav_columns(
+        view()
+            .px_2()
+            .pb_2()
+            .child(ui::sidebar_heading("settings.title", None))
+            .child(ui::tab_list(
+                TabsVariant::Sidebar,
+                "settings.title",
+                sections(),
+                move || nav.settings_section(),
+                move |section| nav.select_settings_section(section),
+            )),
+        ui::reading_column(section_body(nav, true)),
+    )
 }
 
 /// The settings page over a navigation stack's others while the settings
 /// are open (phones and tablets). The system's back closes them.
 pub(crate) fn settings_pages(nav: Nav) -> impl IntoElement {
     each(
-        move || nav.settings().map(|_| ()).into_iter().collect::<Vec<_>>(),
+        move || {
+            nav.settings_page_open()
+                .then_some(())
+                .into_iter()
+                .collect::<Vec<_>>()
+        },
         |_: &()| (),
         move |_, _| {
             ui::page(tr("settings.title"))
-                .back(move || nav.close_settings())
-                .content(settings_content(nav))
-                .on_dismiss(move || nav.close_settings())
+                .back(move || nav.close_settings_page())
+                .content(
+                    view()
+                        .gap_6()
+                        .child(ui::tab_list(
+                            TabsVariant::Segmented,
+                            "settings.title",
+                            sections(),
+                            move || nav.settings_section(),
+                            move |section| nav.select_settings_section(section),
+                        ))
+                        .child(section_body(nav, false)),
+                )
+                .on_dismiss(move || nav.close_settings_page())
         },
     )
 }
 
-/// The tabs, and the body of the one shown, which fades in as it takes the
-/// other's place.
-fn settings_content(nav: Nav) -> impl IntoElement {
-    let tab = computed(move || nav.settings().unwrap_or_default());
-    view()
-        .gap_6()
-        .child(ui::tab_list(
-            TabsVariant::Segmented,
-            "settings.title",
-            vec![
-                tab_item(SettingsTab::Accounts, Icon::Account, "settings.accounts"),
-                tab_item(
-                    SettingsTab::Appearance,
-                    Icon::Palette,
-                    "settings.appearance",
-                ),
-            ],
-            move || tab.get(),
-            move |next| nav.open_settings(next),
-        ))
-        .child(dynamic(move || {
-            let body = match tab.get() {
-                SettingsTab::Accounts => accounts_settings().into_element(),
-                SettingsTab::Appearance => appearance_settings().into_element(),
+/// The current section. The workbench shows it immediately with a heading;
+/// the standalone settings page fades in the section content.
+fn section_body(nav: Nav, titled: bool) -> impl IntoElement {
+    dynamic(move || {
+        let shown = nav.settings_section();
+        untracked(|| {
+            let body = match shown {
+                SettingsSection::Accounts => accounts_settings(nav).into_element(),
+                SettingsSection::Appearance => appearance_settings().into_element(),
             };
-            ui::cross_fade(body)
-        }))
+            let content = view()
+                .gap_6()
+                .child(titled.then(|| ui::page_title(tr(shown.label()))))
+                .child(body);
+            if titled {
+                content
+            } else {
+                ui::cross_fade(content)
+            }
+        })
+    })
 }

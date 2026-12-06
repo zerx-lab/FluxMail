@@ -3,9 +3,9 @@
 //! the system material behind it, and how opaque the app's glass surfaces
 //! stay over it).
 //!
-//! Glass covers the whole main window: the system's material behind it,
-//! tinted by each surface's own color (the sidebar's, the background's
-//! under content) at the person's opacity.
+//! The system material sits behind the window. Navigation and list surfaces
+//! tint it at the person's opacity. The reader uses solid paper for a stable
+//! contrast behind message text.
 //!
 //! | | transparent window | material ([`Blur`]) |
 //! |---|---|---|
@@ -124,17 +124,6 @@ pub(crate) fn window_glass(prefs: Preferences) -> impl IntoElement {
                 .glass_effect(effect)
         })
     })
-}
-
-/// The settings window's attributes, following the language (its title):
-/// the system's title bar and an opaque window, as settings windows are.
-pub(crate) fn settings_window_attributes() -> impl Fn() -> WindowAttributes + 'static {
-    move || {
-        let mut attributes = WindowAttributes::default();
-        attributes.title = Some(nsh_core::t!("settings.title"));
-        attributes.transparent = Some(false);
-        attributes
-    }
 }
 
 /// The system material of a blur strength.

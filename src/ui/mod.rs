@@ -1,19 +1,24 @@
 //! The app's component layer: tokens and the styled controls every page is
-//! built from, the app's chrome (title bar, window glass, columns) and its
-//! theme. It wraps `nsh_base`'s behavior and `theme()`'s colors; pages never
-//! import controls from `nsh_base` or write a color, radius or font size.
-//! Documented in `DESIGN.md`.
+//! built from, the app's chrome (title bars, window glass, the workbench's
+//! activity and status bars, columns) and its theme. It wraps `nsh_base`'s
+//! behavior and `theme()`'s colors; pages never import controls from
+//! `nsh_base` or write a color, radius or font size. Documented in
+//! `DESIGN.md`.
 
 pub(crate) mod appearance;
+mod avatar;
 mod button;
 mod choice;
 mod columns;
 mod dialog;
 mod field;
 mod icon;
+mod kbd;
 mod list;
+mod menu;
 mod motion;
 mod page;
+mod palette;
 mod pane;
 mod slider;
 mod splash;
@@ -23,20 +28,34 @@ mod tabs;
 pub(crate) mod theme;
 mod titlebar;
 mod tokens;
+mod tooltip;
+mod workbench;
 
-pub(crate) use button::{Variant, button, icon_label_button};
+pub(crate) use avatar::avatar;
+pub(crate) use button::{
+    ButtonSize, Variant, button, icon_label_button, option_button, search_button,
+    sized_icon_button, sized_icon_label_button,
+};
 pub(crate) use choice::{choice, option};
-pub(crate) use columns::columns;
-pub(crate) use dialog::confirm_destructive;
+pub(crate) use columns::{compact_columns, desktop_columns};
+pub(crate) use dialog::{ModalPlacement, confirm_destructive, dialog_header, modal};
 pub(crate) use field::{caption, inline_error, text_field};
 pub(crate) use icon::Icon;
 pub(crate) use list::{list, list_row};
-pub(crate) use motion::{cross_fade, wave_delay_ms};
-pub(crate) use page::{page, reading_column, section};
-pub(crate) use pane::{PaneSurface, pane, sidebar_heading};
+pub(crate) use menu::{
+    check_menu_item, danger_menu_item, menu, menu_item, menu_separator, menu_trigger,
+};
+pub(crate) use motion::{SLIDE_LG, cross_fade, slide};
+pub(crate) use page::{page, page_title, reading_column, section};
+pub(crate) use palette::{PaletteItem, palette};
+pub(crate) use pane::{PaneSurface, nav_columns, pane, sidebar_heading, sidebar_item};
 pub(crate) use slider::slider_row;
-pub(crate) use splash::{card, hero, splash};
+pub(crate) use splash::{card, centered_panel, hero, splash};
 pub(crate) use state::{empty_state, error_state, loading_state, note, pane_placeholder};
 pub(crate) use switch::switch_row;
-pub(crate) use tabs::{TabsVariant, tab_item, tab_list};
-pub(crate) use tokens::settings_size;
+pub(crate) use tabs::{TabItem, TabsVariant, tab_item, tab_list};
+pub(crate) use tokens::DIALOG_WIDTH;
+pub(crate) use workbench::{
+    StripTab, activity, activity_bar, sidebar_toggle, status_bar, tab_strip,
+    titlebar as window_titlebar,
+};

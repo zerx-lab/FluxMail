@@ -8,7 +8,9 @@ use nsh_core::prelude::open_url;
 use super::{Message, Store, describe};
 use crate::backend::Backend;
 
-#[derive(Clone, Copy)]
+/// How an account is added: from its address (servers found from it), or
+/// by signing in with Google.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AddMethod {
     Automatic,
     Gmail,

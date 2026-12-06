@@ -1,14 +1,14 @@
-//! A column of the mail window: one page of the column's navigation stack,
-//! with its surface and its header.
+//! A column of the mail or the settings: one page of the column's
+//! navigation stack off the desktops, with its surface and its header.
 //!
-//! On the desktops the header is the window's title bar over the column:
-//! it moves the window, keeps clear of the system's window buttons where
-//! the column meets them, and carries the column's title. iOS and Android
-//! show the system's header instead, titled the same.
+//! On the desktops the window's title bar belongs to the workbench, so a
+//! column's header is a plain band under it: a content column shows its
+//! title there; a sidebar shows none (its sections say what it holds).
+//! iOS and Android show the system's header instead, titled the same.
 
 use std::rc::Rc;
 
-use nsh_base::{nav_page, nav_stack, theme, title_bar};
+use nsh_base::{nav_page, nav_stack, theme};
 use nsh_core::{
     element::{NavPage, os},
     platform::Os,
@@ -19,7 +19,7 @@ use super::{
     appearance::{content_surface, sidebar_surface},
     button::icon_button,
     icon::Icon,
-    tokens::HAIRLINE,
+    tokens::{HAIRLINE, SETTINGS_NAV_WIDTH, row_height},
 };
 use crate::store::use_preferences;
 
@@ -31,6 +31,10 @@ pub(crate) enum PaneSurface {
     /// What the person reads: the background's color over the window's
     /// glass, a hairline at its leading edge.
     Content,
+    /// The message list shares its desktop dock's material.
+    Mailbox,
+    /// The stable paper surface for a message, independent of the desktop behind it.
+    Reader,
 }
 
 /// The way back to the column before: its button's name (a key), and what
@@ -68,7 +72,7 @@ fn shows_back() -> bool {
 }
 
 impl<T: Fn() -> String + Copy + 'static> Pane<T> {
-    /// A line under the title on the desktops (what the column covers).
+    /// A line under the title (what the column covers).
     pub(crate) fn subtitle(mut self, subtitle: impl Fn() -> String + 'static) -> Self {
         self.subtitle = Some(Rc::new(subtitle));
         self
@@ -87,8 +91,8 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
         self
     }
 
-    /// No title in the desktops' header (the system's header still shows
-    /// it): a column whose content says what it is.
+    /// No header band on the desktops (the system's header still shows
+    /// the title): a column whose content says what it is.
     pub(crate) fn untitled(mut self) -> Self {
         self.titled = false;
         self
@@ -112,40 +116,32 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
             titled,
             over,
         } = self;
-        let prefs = use_preferences();
-        let paint = move |v: View| match surface {
-            PaneSurface::Sidebar => v.bg(move || sidebar_surface(prefs)),
-            PaneSurface::Content => v
-                .bg(move || content_surface(prefs))
-                .border_l(HAIRLINE)
-                .border_color(move || theme().border),
-        };
         let back_button = |(name, on_back): Back| {
             when(shows_back, move || {
                 let on_back = Rc::clone(&on_back);
                 icon_button(Icon::Back, name).on_press(move || on_back())
             })
         };
-        let titles = if titled {
-            header_titles(surface, title, subtitle)
-        } else {
-            view().into_element()
-        };
-        let header = paint(view().flex_row())
-            .border_b(HAIRLINE)
-            .border_color(move || theme().border)
-            .child(
-                title_bar()
-                    .flex_1()
-                    .gap_1()
-                    .px_2()
-                    .child(back.clone().map(back_button))
-                    .child(titles),
-            );
-        let body = paint(view().flex_1().min_h(px(0.0)))
+        let header = (titled && surface != PaneSurface::Sidebar).then(|| {
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .min_h(row_height())
+                .px_2()
+                .py_2()
+                .border_b(HAIRLINE)
+                .border_color(move || theme().border)
+                .child(back.clone().map(back_button))
+                .child(header_titles(title, subtitle))
+        });
+        let body = view()
+            .flex_1()
+            .min_h(px(0.0))
             .child(view().flex_1().min_h(px(0.0)).child(content))
             .child(footer);
-        window_page(header, body, over, move |page| {
+        let column = paint(surface, view().flex_1().min_h(px(0.0)));
+        window_page(column.child(header).child(body), over, move |page| {
             let page = page.title(title);
             match back {
                 // iOS's split view shows the way back itself.
@@ -156,79 +152,154 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
     }
 }
 
-/// A surface of the main window: `header` over `body`. On the desktops a
-/// plain column: NSH puts an opaque backdrop in the window's color under
-/// every navigation page there (macOS and Windows), which would hide the
-/// window's glass. Elsewhere one page of a navigation stack, `page` giving
-/// the system's header its options, with `over` pushed above it.
+/// Paint the pane surface. Desktop mail dividers belong to the dock handles
+/// so each hairline shares its horizontal center with its grip.
+fn paint(surface: PaneSurface, column: View) -> View {
+    let prefs = use_preferences();
+    match surface {
+        PaneSurface::Sidebar if is_desktop() => return column,
+        PaneSurface::Sidebar => return column.bg(move || sidebar_surface(prefs)),
+        PaneSurface::Mailbox if is_desktop() => return column,
+        PaneSurface::Reader if is_desktop() => return column.bg(move || theme().card),
+        PaneSurface::Mailbox | PaneSurface::Content => column.bg(move || content_surface(prefs)),
+        PaneSurface::Reader => column.bg(move || theme().card),
+    }
+    .border_l(HAIRLINE)
+    .border_color(move || theme().border)
+}
+
+/// A surface of the main window: `column`, its header included. On the
+/// desktops a plain column: NSH puts an opaque backdrop in the window's
+/// color under every navigation page there (macOS and Windows), which
+/// would hide the window's glass. Elsewhere one page of a navigation
+/// stack, `page` giving the system's header its options, with `over`
+/// pushed above it.
 pub(super) fn window_page(
-    header: impl IntoElement,
-    body: impl IntoElement,
+    column: impl IntoElement,
     over: Option<AnyElement>,
     page: impl FnOnce(NavPage) -> NavPage,
 ) -> AnyElement {
     if is_desktop() {
-        return view()
-            .flex_1()
-            .min_h(px(0.0))
-            .child(header)
-            .child(body)
-            .into_element();
+        return view().flex_1().min_h(px(0.0)).child(column).into_element();
     }
     nav_stack()
         .flex_1()
-        .child(page(nav_page().header(header).child(body)))
+        .child(page(nav_page().child(column)))
         .child(over)
         .into_element()
 }
 
-/// The title and subtitle of a column's header on the desktops. A sidebar
-/// shows none on macOS, where the window buttons sit in it; elsewhere it
-/// shows the app's name, at the start as each desktop's title does.
+/// The title and subtitle of a content column's header band.
 fn header_titles<T: Fn() -> String + Copy + 'static>(
-    surface: PaneSurface,
     title: T,
     subtitle: Option<Rc<dyn Fn() -> String>>,
-) -> AnyElement {
-    match surface {
-        PaneSurface::Sidebar if os() == Os::MacOs => view().into_element(),
-        PaneSurface::Sidebar => text(crate::i18n::tr("app.name"))
-            .px_2()
-            .truncate()
-            .text_sm()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(move || theme().muted_foreground)
-            .into_element(),
-        PaneSurface::Content => view()
-            .flex_1()
-            .min_w(px(0.0))
-            .px_2()
-            .child(
-                text(title)
-                    .truncate()
-                    .text_base()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(move || theme().foreground),
-            )
-            .child(subtitle.map(|subtitle| {
-                text(move || subtitle())
-                    .truncate()
-                    .text_xs()
-                    .text_color(move || theme().muted_foreground)
-            }))
-            .into_element(),
-    }
+) -> impl IntoElement {
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .px_2()
+        .child(
+            text(title)
+                .truncate()
+                .role(AccessibilityRole::Header)
+                .text_base()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().foreground),
+        )
+        .child(subtitle.map(|subtitle| {
+            text(move || subtitle())
+                .truncate()
+                .text_xs()
+                .text_color(move || theme().muted_foreground)
+        }))
 }
 
 /// The title of a group of a sidebar's places (`title`, a key): small and
-/// quiet, on the places' leading edge, a header for screen readers.
-pub(crate) fn sidebar_heading(title: &'static str) -> impl IntoElement {
-    text(crate::i18n::tr(title))
-        .role(AccessibilityRole::Header)
-        .px_2()
-        .pt_2()
+/// quiet, on the places' leading edge, a header for screen readers. An
+/// `action` (a small button or menu that acts on the group, as adding to
+/// it) sits at its end.
+pub(crate) fn sidebar_heading(title: &'static str, action: Option<AnyElement>) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .ps_2()
+        .pe_1()
+        .pt_3()
         .pb_1()
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(move || theme().muted_foreground)
+        .child(
+            text(crate::i18n::tr(title))
+                .flex_1()
+                .truncate()
+                .role(AccessibilityRole::Header)
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(action)
+}
+
+/// An item of a sidebar that is not a place to go (an account): `leading`
+/// (an avatar), `title` and `detail` (tracked), and `trailing` (its menu).
+/// It draws no hover, as it takes no press of its own.
+pub(crate) fn sidebar_item(
+    leading: impl IntoElement,
+    title: impl Fn() -> String + 'static,
+    detail: impl Fn() -> Option<String> + 'static,
+    trailing: impl IntoElement,
+) -> View {
+    let detail = Rc::new(detail);
+    let has_detail = {
+        let detail = Rc::clone(&detail);
+        move || detail().is_some()
+    };
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .min_h(row_height())
+        .ps_2()
+        .pe_1()
+        .py_1()
+        .child(leading)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    text(title)
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().sidebar_foreground),
+                )
+                .child(when(has_detail, move || {
+                    let detail = Rc::clone(&detail);
+                    text(move || detail().unwrap_or_default())
+                        .truncate()
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground)
+                })),
+        )
+        .child(trailing)
+}
+
+/// Two fixed columns for a tab of the workbench (the settings): `side`, a
+/// sidebar of sections at a fixed width, and `main` taking the rest.
+pub(crate) fn nav_columns(side: impl IntoElement, main: impl IntoElement) -> impl IntoElement {
+    view()
+        .flex_1()
+        .flex_row()
+        .min_h(px(0.0))
+        .bg(move || theme().card)
+        .child(view().w(SETTINGS_NAV_WIDTH).min_h(px(0.0)).child(side))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .border_l(HAIRLINE)
+                .border_color(move || theme().border)
+                .child(main),
+        )
 }

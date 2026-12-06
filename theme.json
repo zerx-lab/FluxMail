@@ -4,14 +4,38 @@
       "radius": "0.625rem"
     },
     "light": {
-      "border": "oklch(0 0 0 / 10%)",
-      "sidebar-border": "oklch(0 0 0 / 10%)",
-      "sidebar-accent": "oklch(0 0 0 / 6%)"
+      "background": "#FCFCFC",
+      "foreground": "#202020",
+      "card": "#FFFFFF",
+      "card-foreground": "#202020",
+      "secondary": "#F4F4F4",
+      "secondary-foreground": "#575757",
+      "muted": "#F6F6F6",
+      "muted-foreground": "#5C5C5C",
+      "border": "#00000012",
+      "sidebar": "#FFFFFF",
+      "sidebar-foreground": "#363636",
+      "sidebar-primary": "#282828",
+      "sidebar-accent": "#0000000D",
+      "sidebar-accent-foreground": "#252525",
+      "sidebar-border": "#00000012"
     },
     "dark": {
-      "border": "oklch(1 0 0 / 14%)",
-      "sidebar-border": "oklch(1 0 0 / 14%)",
-      "sidebar-accent": "oklch(1 0 0 / 12%)"
+      "background": "#1D1D1D",
+      "foreground": "#EEEEEE",
+      "card": "#242424",
+      "card-foreground": "#EEEEEE",
+      "secondary": "#303030",
+      "secondary-foreground": "#CCCCCC",
+      "muted": "#292929",
+      "muted-foreground": "#B7B7B7",
+      "border": "#FFFFFF1C",
+      "sidebar": "#1A1A1A",
+      "sidebar-foreground": "#E2E2E2",
+      "sidebar-primary": "#EEEEEE",
+      "sidebar-accent": "#FFFFFF14",
+      "sidebar-accent-foreground": "#F3F3F3",
+      "sidebar-border": "#FFFFFF1C"
     }
   }
 }

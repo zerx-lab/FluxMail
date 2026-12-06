@@ -1,0 +1,180 @@
+//! Menus: a trigger that opens a list of commands at it, and the rows it
+//! holds. Every menu shares one popup surface and one motion: it grows out
+//! of the side its trigger is on, and leaves the same way.
+
+use nsh_base::{
+    MenuElement, MenuItemElement, MenuSeparatorElement, menu as base_menu,
+    menu_item as base_menu_item, menu_separator as base_menu_separator, theme,
+};
+use nsh_core::{
+    element::{IntoChild, Style, StyleRefinement},
+    prelude::*,
+};
+
+use super::{
+    button::ButtonSize,
+    icon::{Icon, IconSize, icon},
+    motion::{INSTANT_MS, popup_away, popup_motion},
+    tokens::{HAIRLINE, RING_WIDTH, row_height, small_radius},
+};
+
+/// The narrowest a menu's popup is: room for an icon, a label and a gap.
+const MENU_MIN_WIDTH: Points = px(192.0);
+
+/// The popup surface every menu shares: the popover's color, a hairline
+/// edge, the theme's corners and the floating layers' shadow.
+fn surface(style: StyleRefinement) -> StyleRefinement {
+    style
+        .min_w(MENU_MIN_WIDTH)
+        .p_1()
+        .gap(HAIRLINE)
+        .rounded(move || theme().radius)
+        .border(HAIRLINE)
+        .border_color(move || theme().border)
+        .bg(move || theme().popover)
+        .shadow_lg()
+}
+
+/// A menu opening at `trigger` (see [`menu_trigger`]): below it, or above
+/// it where `opens_up` (a trigger at the window's foot). The caller adds
+/// the rows ([`menu_item`], [`check_menu_item`], [`menu_separator`]).
+pub(crate) fn menu(trigger: impl IntoElement, opens_up: bool) -> MenuElement {
+    let reduced = reduce_motion();
+    base_menu()
+        .placement(if opens_up {
+            Placement::Top
+        } else {
+            Placement::Bottom
+        })
+        .align(Align::Start)
+        .offset(px(4.0))
+        .popup_style(move |s: StyleRefinement| popup_motion(surface(s), reduced))
+        .popup_starting_style(move |s: StyleRefinement| popup_away(s, !opens_up))
+        .popup_ending_style(move |s: StyleRefinement| popup_away(s, !opens_up))
+        .trigger(trigger)
+}
+
+/// What opens a menu: a quiet square of `size` showing `glyph`, named
+/// `name` (tracked) for screen readers. It stays washed while its menu is
+/// open.
+pub(crate) fn menu_trigger(
+    size: ButtonSize,
+    glyph: Icon,
+    name: impl Fn() -> String + 'static,
+) -> View {
+    let small = size == ButtonSize::Xs;
+    view()
+        .role(AccessibilityRole::Button)
+        .label(move || SharedString::from(name()))
+        .focusable(true)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .min_h(size.height())
+        .min_w(size.height())
+        .rounded(small_radius)
+        .text_color(move || {
+            if small {
+                theme().muted_foreground
+            } else {
+                theme().foreground
+            }
+        })
+        .hover(|s| {
+            s.bg(move || theme().accent)
+                .text_color(move || theme().foreground)
+        })
+        .active(|s| s.bg(move || theme().accent.opacity(0.7)))
+        .expanded_style(Style::from(
+            StyleRefinement::default()
+                .bg(move || theme().accent)
+                .text_color(move || theme().foreground),
+        ))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .transition_colors()
+        .duration(INSTANT_MS)
+        .child(icon(glyph, size.icon()))
+}
+
+/// The frame every row shares: the row height, the popup's inner corners,
+/// the wash under the pointer and the keyboard's highlight.
+fn row(item: MenuItemElement) -> MenuItemElement {
+    item.flex_row()
+        .items_center()
+        .gap_2()
+        .min_h(row_height())
+        .px_2()
+        .rounded(small_radius)
+        .hover(|s| s.bg(move || theme().accent))
+        .focus(|s| s.bg(move || theme().accent))
+        .active(|s| s.bg(move || theme().accent.opacity(0.7)))
+}
+
+/// A fixed slot at the row's start, so labels keep one edge whether a row
+/// has an icon or not.
+fn slot<M>(content: impl IntoChild<M>) -> View {
+    view()
+        .size(px(16.0))
+        .items_center()
+        .justify_center()
+        .flex_shrink(0.0)
+        .child(content)
+}
+
+fn row_label(label: impl Fn() -> String + 'static) -> Text {
+    text(label).flex_1().truncate().text_sm()
+}
+
+/// A command: `glyph` (when given) and `label` (tracked); `on_select` runs
+/// as the menu closes.
+pub(crate) fn menu_item(
+    glyph: Option<Icon>,
+    label: impl Fn() -> String + 'static,
+    on_select: impl Fn() + 'static,
+) -> MenuItemElement {
+    row(base_menu_item())
+        .on_select(on_select)
+        .text_color(move || theme().popover_foreground)
+        .child(slot(glyph.map(|glyph| icon(glyph, IconSize::Md))))
+        .child(row_label(label))
+}
+
+/// A command that destroys something, in the destructive color. Its result
+/// is confirmed where the command runs.
+pub(crate) fn danger_menu_item(
+    glyph: Option<Icon>,
+    label: impl Fn() -> String + 'static,
+    on_select: impl Fn() + 'static,
+) -> MenuItemElement {
+    row(base_menu_item())
+        .destructive(true)
+        .on_select(on_select)
+        .text_color(move || theme().destructive)
+        .child(slot(glyph.map(|glyph| icon(glyph, IconSize::Md))))
+        .child(row_label(label))
+}
+
+/// One choice of a set, checked while `checked` (tracked) holds: screen
+/// readers hear a radio item, and a check mark fills the row's slot.
+pub(crate) fn check_menu_item(
+    label: impl Fn() -> String + 'static,
+    checked: impl Fn() -> bool + Copy + 'static,
+    on_select: impl Fn() + 'static,
+) -> MenuItemElement {
+    row(base_menu_item())
+        .role(AccessibilityRole::MenuItemRadio)
+        .checked(move || Some(checked()))
+        .on_select(on_select)
+        .text_color(move || theme().popover_foreground)
+        .child(slot(when(checked, || icon(Icon::Check, IconSize::Md))))
+        .child(row_label(label))
+}
+
+/// A hairline between groups of rows.
+pub(crate) fn menu_separator() -> MenuSeparatorElement {
+    base_menu_separator()
+        .h(HAIRLINE)
+        .my_1()
+        .mx_1()
+        .bg(move || theme().border)
+}

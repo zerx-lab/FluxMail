@@ -1,5 +1,6 @@
-//! A window with no columns yet: the welcome before the first account, and
-//! the store's loading and failed states. One centered column over the
+//! A surface with no columns: the welcome before the first account (its
+//! own window off the desktops, the mail tab's body on them), and the
+//! store's loading and failed states. One centered column over the
 //! window's glass, under the app's title bar on the desktops.
 
 use nsh_base::theme;
@@ -21,28 +22,54 @@ use crate::{i18n::tr, store::use_preferences};
 pub(crate) fn splash(content: impl IntoElement, over: Option<AnyElement>) -> AnyElement {
     let prefs = use_preferences();
     window_page(
-        view().bg(move || content_surface(prefs)).child(titlebar()),
-        scroll().flex_1().bg(move || content_surface(prefs)).child(
-            view()
-                .flex_grow(1.0)
-                .items_center()
-                .justify_center()
-                .p(GUTTER)
-                .pb_safe_area_plus(GUTTER)
-                .child(view().w_full().max_w(WELCOME_MAX_WIDTH).child(content)),
-        ),
+        view()
+            .flex_1()
+            .min_h(px(0.0))
+            .bg(move || content_surface(prefs))
+            .child(titlebar())
+            .child(centered(content)),
         over,
         |page| page.title(tr("app.name")),
     )
 }
 
+/// `content` in a column centered in the space there is, scrolling when it
+/// is taller, on the content's surface: the welcome inside a tab.
+pub(crate) fn centered_panel(content: impl IntoElement) -> impl IntoElement {
+    let prefs = use_preferences();
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .bg(move || content_surface(prefs))
+        .child(centered(content))
+}
+
+fn centered(content: impl IntoElement) -> impl IntoElement {
+    scroll().flex_1().child(
+        view()
+            .flex_grow(1.0)
+            .items_center()
+            .justify_center()
+            .p(GUTTER)
+            .pb_safe_area_plus(GUTTER)
+            .child(view().w_full().max_w(WELCOME_MAX_WIDTH).child(content)),
+    )
+}
+
 /// A greeting: the app's glyph on an accent tile, a title (a key, the
 /// page's header for screen readers) and a lead sentence (a key) under it.
-/// It rises in as the page opens.
-pub(crate) fn hero(glyph: Icon, title: &'static str, lead: &'static str) -> impl IntoElement {
-    let entrance = motion().entering(rise_in(RISE_MD, SLOW_MS, wave_delay_ms(0)));
+/// It rises in when `animate` is enabled for the standalone welcome.
+pub(crate) fn hero(
+    glyph: Icon,
+    title: &'static str,
+    lead: &'static str,
+    animate: bool,
+) -> impl IntoElement {
     view()
-        .bind_motion(&entrance)
+        .when(animate, |content| {
+            let entrance = motion().entering(rise_in(RISE_MD, SLOW_MS, wave_delay_ms(0)));
+            content.bind_motion(&entrance)
+        })
         .items_center()
         .gap_4()
         .child(
@@ -76,12 +103,14 @@ pub(crate) fn hero(glyph: Icon, title: &'static str, lead: &'static str) -> impl
 }
 
 /// A raised surface holding one task (a form) on a splash: the card color,
-/// a hairline edge and the containers' softer corners. It rises in a beat
-/// after the greeting.
-pub(crate) fn card(content: impl IntoElement) -> impl IntoElement {
-    let entrance = motion().entering(rise_in(RISE_MD, SLOW_MS, wave_delay_ms(1)));
+/// a hairline edge and the containers' softer corners. When `animate` is
+/// enabled, it rises in a beat after the greeting.
+pub(crate) fn card(content: impl IntoElement, animate: bool) -> impl IntoElement {
     view()
-        .bind_motion(&entrance)
+        .when(animate, |content| {
+            let entrance = motion().entering(rise_in(RISE_MD, SLOW_MS, wave_delay_ms(1)));
+            content.bind_motion(&entrance)
+        })
         .p_6()
         .rounded_xl()
         .border(HAIRLINE)

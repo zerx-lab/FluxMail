@@ -1,13 +1,18 @@
-//! The app's surfaces: the mail window's columns, the welcome before the
-//! first account, the settings and their tabs.
+//! The app's surfaces: the desktops' workbench and its tabs (the mail, the
+//! contacts, the settings), the mail's columns and the welcome elsewhere,
+//! and the dialog that adds an account.
 
 mod account_form;
 mod accounts;
+mod add_account;
 mod appearance;
+mod contacts;
 mod mail;
 mod settings;
 mod welcome;
+mod workbench;
 
+pub(crate) use add_account::add_account_dialog;
 pub(crate) use mail::mail;
-pub(crate) use settings::settings_window;
 pub(crate) use welcome::{status, welcome};
+pub(crate) use workbench::workbench;

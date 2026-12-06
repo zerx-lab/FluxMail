@@ -1,7 +1,7 @@
 //! Motion tokens: how long things take, how they ease, how far they move.
 //! Components take every duration, curve and distance from here.
 
-use nsh_core::prelude::*;
+use nsh_core::{element::StyleRefinement, prelude::*};
 
 /// A hover wash or a color change.
 pub(crate) const INSTANT_MS: f32 = 120.0;
@@ -9,8 +9,8 @@ pub(crate) const INSTANT_MS: f32 = 120.0;
 /// A press, or a small thing appearing.
 pub(crate) const FAST_MS: f32 = 180.0;
 
-/// Content changing in place: a pane's body cross-fading to another
-/// mailbox or tab, one surface of the window giving way to the next.
+/// A window surface or standalone settings section entering, a dialog
+/// scrim fading in, or a step of a flow sliding in.
 pub(crate) const BASE_MS: f32 = 240.0;
 
 /// Content arriving: a list row.
@@ -27,6 +27,15 @@ pub(crate) const RISE_MD: f32 = 8.0;
 
 /// A pressed control's scale.
 pub(crate) const PRESS_SCALE: f32 = 0.97;
+
+/// A pressed icon-only control's scale: a small target presses deeper.
+pub(crate) const PRESS_SCALE_ICON: f32 = 0.95;
+
+/// The scale a popup or dialog grows from as it opens.
+pub(crate) const ENTER_SCALE: f32 = 0.97;
+
+/// How far a step of a flow slides in from the side it comes from.
+pub(crate) const SLIDE_LG: f32 = 16.0;
 
 /// The pause between neighbouring rows of an entering list.
 const WAVE_STEP_MS: f32 = 50.0;
@@ -61,6 +70,58 @@ pub(crate) fn rise_in(distance: f32, duration_ms: f32, delay_ms: f32) -> MotionS
     .values(MotionChannel::TranslateY, [distance, 0.0])
 }
 
+/// Grows in from [`ENTER_SCALE`] while rising `distance` points and fading
+/// in, over [`SLOW_MS`]: a dialog's panel arriving over the window.
+pub(crate) fn pop_in(distance: f32) -> MotionSpec {
+    let [x1, y1, x2, y2] = SOFT_SETTLE;
+    MotionSpec::new(KeyframeTiming::new(SLOW_MS).easing(Easing::Bezier(x1, y1, x2, y2)))
+        .values(MotionChannel::Opacity, [0.0, 1.0])
+        .values(MotionChannel::TranslateY, [distance, 0.0])
+        .values(MotionChannel::Scale, [ENTER_SCALE, 1.0])
+}
+
+/// Slides in from `distance` points along the reading direction (negative:
+/// from the start side) while fading in, over [`BASE_MS`]: the next or
+/// previous step of a flow taking the place of the one before.
+pub(crate) fn slide_in(distance: f32) -> MotionSpec {
+    MotionSpec::new(KeyframeTiming::new(BASE_MS).easing(Easing::EaseOut))
+        .values(MotionChannel::Opacity, [0.0, 1.0])
+        .values(MotionChannel::TranslateX, [distance, 0.0])
+}
+
+/// `content` sliding in from `distance` points (negative: from the start
+/// side) as it takes another's place: a flow's next or previous step.
+pub(crate) fn slide(content: impl IntoElement, distance: f32) -> View {
+    let entrance = motion().entering(slide_in(distance));
+    view().bind_motion(&entrance).child(content)
+}
+
+/// A popup's look as it opens or closes (`popup_starting_style` /
+/// `popup_ending_style`): transparent, a little smaller, and slid
+/// [`RISE_SM`] toward its trigger, which sits `above` it or below it, so
+/// it grows out of the trigger's side.
+pub(crate) fn popup_away(style: StyleRefinement, above: bool) -> StyleRefinement {
+    let style = style
+        .opacity(0.0)
+        .scale(ENTER_SCALE)
+        .translate_y(px(if above { -RISE_SM } else { RISE_SM }));
+    if above {
+        style.origin_top_left()
+    } else {
+        style.origin_bottom_left()
+    }
+}
+
+/// A popup's motion between its looks: opacity and transform easing out
+/// over [`FAST_MS`]; instant with reduced motion (`reduced`, read once
+/// where the popup is made).
+pub(crate) fn popup_motion(style: StyleRefinement, reduced: bool) -> StyleRefinement {
+    if reduced {
+        return style;
+    }
+    style.transition().duration(FAST_MS).ease_out()
+}
+
 /// Fades in over `duration_ms`, easing out: content that takes the place
 /// of other content where it was.
 pub(crate) fn fade_in(duration_ms: f32) -> MotionSpec {
@@ -68,8 +129,8 @@ pub(crate) fn fade_in(duration_ms: f32) -> MotionSpec {
         .values(MotionChannel::Opacity, [0.0, 1.0])
 }
 
-/// `content` fading in over [`BASE_MS`] as it takes another's place (a
-/// tab's body, a surface of the window).
+/// `content` fading in over [`BASE_MS`] when it replaces a window surface
+/// or a section of the standalone settings page.
 pub(crate) fn cross_fade(content: impl IntoElement) -> View {
     let entrance = motion().entering(fade_in(BASE_MS));
     view().bind_motion(&entrance).child(content)

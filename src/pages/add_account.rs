@@ -1,0 +1,99 @@
+//! The dialog that adds an account, over the window: first how (signing
+//! in with Google, or any other address), then the form of that way. Each
+//! step slides in from the side it comes from; Back returns to the choice.
+
+use std::rc::Rc;
+
+use nsh_core::prelude::*;
+
+use super::account_form::account_form;
+use crate::{
+    i18n::tr,
+    nav::{AddStep, Nav},
+    store::{AddMethod, Store},
+    ui::{self, Icon, ModalPlacement},
+};
+
+/// The dialog while it is open (`nav.adding_account()`), at the step it
+/// opened at.
+pub(crate) fn add_account_dialog(store: Store, nav: Nav) -> impl IntoElement {
+    let opened = computed(move || nav.adding_account());
+    dynamic(move || {
+        opened
+            .get()
+            .map(|step| dialog(store, nav, step).into_element())
+    })
+}
+
+fn dialog(store: Store, nav: Nav, opened_at: AddStep) -> impl IntoElement {
+    let step = signal(opened_at);
+    // Which way the step coming in slides from: forward from the end,
+    // back from the start.
+    let forward = stored(true);
+    let close = move || nav.close_add_account();
+    let on_added: Rc<dyn Fn()> = Rc::new(close);
+    let title = move || match step.get() {
+        AddStep::Choose => nsh_core::t!("accounts.add.title"),
+        AddStep::Form(AddMethod::Gmail) => nsh_core::t!("accounts.add.google"),
+        AddStep::Form(AddMethod::Automatic) => nsh_core::t!("accounts.add.other"),
+    };
+    let choose = move |method: AddMethod| {
+        forward.replace(true);
+        step.set(AddStep::Form(method));
+    };
+    let back = move || {
+        forward.replace(false);
+        step.set(AddStep::Choose);
+    };
+    let reduced = reduce_motion();
+    let body = dynamic(move || {
+        let content = match step.get() {
+            AddStep::Choose => choices(choose).into_element(),
+            AddStep::Form(method) => {
+                account_form(store, method, back, Rc::clone(&on_added)).into_element()
+            }
+        };
+        let distance = if forward.get() {
+            ui::SLIDE_LG
+        } else {
+            -ui::SLIDE_LG
+        };
+        if reduced {
+            view().child(content).into_element()
+        } else {
+            ui::slide(content, distance).into_element()
+        }
+    });
+    ui::modal(
+        title,
+        ui::DIALOG_WIDTH,
+        ModalPlacement::Center,
+        close,
+        view()
+            .child(ui::dialog_header(title, close))
+            .child(view().px_6().pt_4().pb_6().child(body)),
+    )
+}
+
+/// The ways to add an account, one button each: the one with a sign-in of
+/// its own first, then any other address.
+pub(crate) fn choices(on_choose: impl Fn(AddMethod) + Copy + 'static) -> impl IntoElement {
+    view()
+        .gap_2()
+        .child(
+            ui::option_button(
+                Icon::SignIn,
+                tr("accounts.add.google"),
+                tr("accounts.add.google_detail"),
+            )
+            .on_press(move || on_choose(AddMethod::Gmail)),
+        )
+        .child(
+            ui::option_button(
+                Icon::AtSign,
+                tr("accounts.add.other"),
+                tr("accounts.add.other_detail"),
+            )
+            .on_press(move || on_choose(AddMethod::Automatic)),
+        )
+}

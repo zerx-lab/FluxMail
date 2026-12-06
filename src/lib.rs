@@ -9,6 +9,7 @@
 //! through; [`nav`] where the person is.
 
 mod backend;
+mod commands;
 mod i18n;
 mod nav;
 mod pages;
@@ -20,7 +21,7 @@ use nsh_core::element::{Root, desktop::window as app_window};
 use nsh_core::prelude::*;
 
 use crate::{
-    nav::{Nav, SettingsTab},
+    nav::Nav,
     store::{Load, Preferences},
 };
 
@@ -45,17 +46,21 @@ pub fn root() -> Root {
 enum Surface {
     /// The store is on its way to its backend, or failed to reach it.
     Status,
-    /// Ready, with no account yet.
+    /// Ready, on the desktops: the workbench, whose mail tab is the
+    /// welcome until there is an account.
+    Workbench,
+    /// Ready, with no account yet (phones and tablets).
     Welcome,
-    /// Ready, with accounts: the mail's columns.
+    /// Ready, with accounts: the mail's columns (phones and tablets).
     Mail,
 }
 
 /// The application's root component: the main window's content on the
 /// desktops, the app's screen off them. It opens the default backend, loads
 /// the person's preferences and puts them on the surface, and gives both to
-/// every page below it. The settings open in a window of their own on the
-/// desktops (Command or Control and comma, as everywhere there).
+/// every page below it. The desktops show the workbench, with the
+/// settings as one of its tabs; elsewhere the welcome or the mail, with
+/// the settings as a page over them.
 #[component]
 pub fn App() -> impl IntoElement {
     let store = store::Store::start(backend::open_default);
@@ -64,15 +69,13 @@ pub fn App() -> impl IntoElement {
     provide_context(prefs);
     ui::appearance::apply(prefs);
     let nav = Nav::new();
-    if is_desktop() {
-        on_key("mod+,", move |_| nav.open_settings(SettingsTab::Accounts));
-    }
     // Changes only when the window turns to another surface, not with
     // every account added or removed.
     let surface = computed(move || match store.load() {
+        Load::Loading | Load::Failed(_) => Surface::Status,
+        Load::Ready if is_desktop() => Surface::Workbench,
         Load::Ready if !store.has_accounts() => Surface::Welcome,
         Load::Ready => Surface::Mail,
-        Load::Loading | Load::Failed(_) => Surface::Status,
     });
     let content = move || {
         view()
@@ -82,12 +85,14 @@ pub fn App() -> impl IntoElement {
             .child(dynamic(move || {
                 let shown = match surface.get() {
                     Surface::Status => pages::status(store).into_element(),
-                    Surface::Welcome => pages::welcome(store, nav).into_element(),
-                    Surface::Mail => pages::mail(nav).into_element(),
+                    Surface::Workbench => pages::workbench(store, nav, prefs).into_element(),
+                    Surface::Welcome => pages::welcome(nav).into_element(),
+                    Surface::Mail => pages::mail(store, nav).into_element(),
                 };
                 ui::cross_fade(shown).flex_1()
             }))
-            .child(is_desktop().then(|| pages::settings_window(nav)))
+            // The workbench holds the dialog itself, under its palette.
+            .child((!is_desktop()).then(|| pages::add_account_dialog(store, nav)))
     };
     // One declaration everywhere: off the desktops `window()` shows its
     // content in the app's one surface. On the desktops the window draws no

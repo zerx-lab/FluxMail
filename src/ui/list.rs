@@ -1,52 +1,42 @@
-//! A list of rows in one bordered surface.
+//! A grouped list with a shared surface and inset dividers.
 
 use std::rc::Rc;
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
-use super::{
-    motion::{RISE_MD, SLOW_MS, rise_in},
-    tokens::HAIRLINE,
-};
-
-/// A surface holding `rows`, one hairline between neighbours. The surface's
-/// own color shows through the gaps, so the dividers follow the theme.
+/// Horizontal insets align the dividers with the row content.
 pub(crate) fn list(rows: impl IntoElement) -> impl IntoElement {
     view()
-        .gap(HAIRLINE)
+        .px_4()
         .rounded(move || theme().radius)
-        .border_1()
-        .border_color(move || theme().border)
-        .bg(move || theme().border)
-        .overflow_hidden()
+        .bg(move || theme().card)
         .child(rows)
 }
 
-/// A row: `title`, an optional `detail` line under it, and `action` at the
-/// end. The row rises in and fades when it is made, `delay_ms` late (see
-/// [`wave_delay_ms`](super::wave_delay_ms)); a row that only gets other data
-/// plays nothing.
+/// A row with an identity glyph, optional detail and a trailing action.
+/// The first row has no divider, including after a preceding row is removed.
 pub(crate) fn list_row(
+    index: ReadSignal<usize>,
+    leading: impl IntoElement,
     title: impl IntoReactive<SharedString>,
     detail: impl Fn() -> Option<SharedString> + 'static,
     action: impl IntoElement,
-    delay_ms: f32,
 ) -> impl IntoElement {
     let detail = Rc::new(detail);
     let has_detail = {
         let detail = Rc::clone(&detail);
         move || detail().is_some()
     };
-    let entrance = motion().entering(rise_in(RISE_MD, SLOW_MS, delay_ms));
     view()
-        .bind_motion(&entrance)
         .flex_row()
         .items_center()
         .gap_3()
-        .px_4()
         .py_3()
-        .bg(move || theme().card)
+        .style_when(move || index.get() > 0, |s| {
+            s.border_t_1().border_color(move || theme().border)
+        })
+        .child(leading)
         .child(
             view()
                 .flex_1()

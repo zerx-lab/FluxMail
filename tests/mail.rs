@@ -2,15 +2,17 @@
 // (clippy.toml) also cover helpers that are not `#[test]` functions.
 #![cfg(test)]
 
-//! The mail window, driven as a user drives it: the welcome gives way to
-//! the columns once an account exists, the sidebar picks the mailbox, and
-//! the settings open in their own window on the desktops and over the
-//! sidebar on a phone. Each test owns a data directory; nothing is shared.
+//! The main window, driven as a user drives it: on the desktops the
+//! workbench (its tabs, activity bar, status bar and command palette),
+//! whose mail tab gives way from the welcome to the columns once an account
+//! exists; the sidebar picks the mailbox; the settings open as a tab on the
+//! desktops and over the sidebar on a phone. Each test owns a data
+//! directory; nothing is shared.
 
 use std::{path::Path, time::Duration};
 
 use nsh_core::{
-    Size, ViewKind,
+    Bounds, Points, Size, ViewKind,
     geometry::point,
     platform::{Idiom, Os},
     prelude::px,
@@ -20,13 +22,20 @@ use nsh_testing::{DragOptions, Headless, Screen};
 use tempfile::tempdir;
 
 const WELCOME: &str = "Welcome to FluxMail";
+const OTHER: &str = "role:button[Other email]";
 const ADDRESS: &str = "label:Email address";
 const ADD: &str = "role:button[Add]";
 const INBOX: &str = "role:tab[Inbox]";
 const SENT: &str = "role:tab[Sent]";
+const MAIL_TAB: &str = "role:tab[Mail] >> nth=0";
 const SETTINGS: &str = "role:button[Settings]";
+const CLOSE_SETTINGS: &str = "role:button[Close Settings]";
+const PALETTE_SEARCH: &str = "text:Type a command";
+const SEARCH: &str = "role:button[Search commands]";
 const GONE: Duration = Duration::from_secs(5);
 const COLUMN_HANDLE: &str = "role:adjustable[Column width]";
+const HIDE_SIDEBAR: &str = "role:button[Hide mailbox sidebar]";
+const SHOW_SIDEBAR: &str = "role:button[Show mailbox sidebar]";
 
 /// The app on a desktop of `os`, its window `width` wide.
 fn desktop(os: Os, width: f32, data_dir: &Path) -> Headless {
@@ -49,19 +58,24 @@ fn phone(data_dir: &Path) -> Headless {
     Headless::start(config).unwrap()
 }
 
-/// Adds the first account from the welcome and waits for the mail window.
+/// Adds the first account from the welcome, through the dialog, and waits
+/// for the mail.
 fn add_first_account(app: &mut Headless) {
     app.wait_for(WELCOME).unwrap();
+    app.press(OTHER).unwrap();
     app.type_text(ADDRESS, "grace@example.org").unwrap();
     app.press(ADD).unwrap();
     app.wait_for(INBOX).unwrap();
 }
 
+fn bounds(screen: &Screen, selector: &str) -> Bounds<Points> {
+    screen.layout(selector).unwrap().unwrap().bounds
+}
+
 /// Where handle `nth` between the columns is: 0 at the sidebar's edge, 1
 /// between the list and the reader.
 fn handle_x(screen: &Screen, nth: usize) -> f32 {
-    let handle = format!("{COLUMN_HANDLE} >> nth={nth}");
-    screen.layout(&handle).unwrap().unwrap().bounds.origin.x.0
+    bounds(screen, &format!("{COLUMN_HANDLE} >> nth={nth}")).origin.x.0
 }
 
 /// Whether the handles are where `expected` says, to a fraction of a point.
@@ -79,18 +93,42 @@ fn holds_no_page(screen: &Screen) -> bool {
 }
 
 #[test]
-fn the_first_account_turns_the_welcome_into_the_mail_window() {
+fn the_first_account_turns_the_welcome_into_the_mail() {
     let dir = tempdir().unwrap();
     let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+    app.wait_for(WELCOME).unwrap();
+    let mail_tab = bounds(app.screen(), MAIL_TAB);
+    assert!(!app.screen().matches(HIDE_SIDEBAR).unwrap());
+    assert!(!app.screen().matches(SHOW_SIDEBAR).unwrap());
 
     add_first_account(&mut app);
 
     app.wait_for_gone(WELCOME, GONE).unwrap();
+    let toggle = bounds(app.screen(), HIDE_SIDEBAR);
+    let search = bounds(app.screen(), SEARCH);
+    assert_eq!(bounds(app.screen(), MAIL_TAB), mail_tab);
+    assert_eq!(toggle.size, Size::new(px(28.0), px(28.0)));
+    assert_eq!(toggle.center().y, mail_tab.center().y);
+    assert_eq!(toggle.center().y, search.center().y);
+    assert_eq!(
+        mail_tab.origin.x - toggle.origin.x - toggle.size.width,
+        px(8.0)
+    );
+    assert!(search.origin.x > mail_tab.origin.x + mail_tab.size.width);
+    // The dock starts under the title bar's 6pt bottom inset and 1pt divider.
+    let divider = bounds(app.screen(), &format!("{COLUMN_HANDLE} >> nth=0"));
+    assert_eq!(
+        divider.origin.y,
+        toggle.origin.y + toggle.size.height + px(7.0)
+    );
     assert!(app.screen().selected(INBOX).unwrap());
     assert!(app.screen().shows("No messages"));
     assert!(app.screen().shows("No message selected"));
-    // The sidebar, the mailbox and the reader side by side.
+    // The sidebar, the mailbox and the reader side by side; the account in
+    // the sidebar and the status bar.
     assert!(app.screen().shows("All accounts"));
+    assert!(app.screen().matches("text:grace@example.org").unwrap());
+    assert!(app.screen().shows("1 account"));
 }
 
 #[test]
@@ -101,8 +139,11 @@ fn the_desktop_window_leaves_its_glass_uncovered() {
     assert!(holds_no_page(app.screen()));
 
     add_first_account(&mut app);
-
     app.wait_for_gone(WELCOME, GONE).unwrap();
+    assert!(holds_no_page(app.screen()));
+
+    app.press_key("Meta+,").unwrap();
+    app.wait_for("role:tab[Accounts]").unwrap();
     assert!(holds_no_page(app.screen()));
 }
 
@@ -117,9 +158,10 @@ fn the_sidebar_picks_the_mailbox_by_press_and_by_arrow() {
     assert!(app.screen().selected(SENT).unwrap());
     assert!(!app.screen().selected(INBOX).unwrap());
 
-    // One Tab stop at the selected mailbox: the arrows move the selection
-    // along the column.
-    app.press_key("tab").unwrap();
+    // Tab passes through the sidebar button and the workbench controls,
+    // then stops at the selected mailbox; arrows move within that group.
+    app.press_keys(&["tab", "tab", "tab", "tab", "tab"])
+        .unwrap();
     app.press_key("down").unwrap();
     app.wait_for("Messages you archive are kept here, out of your inbox.")
         .unwrap();
@@ -127,35 +169,147 @@ fn the_sidebar_picks_the_mailbox_by_press_and_by_arrow() {
 }
 
 #[test]
-fn settings_open_in_their_own_window_and_close_with_it() {
+fn the_sidebar_button_keeps_focus_and_mailbox_selection_when_toggled() {
     let dir = tempdir().unwrap();
     let mut app = desktop(Os::MacOs, 1200.0, dir.path());
     add_first_account(&mut app);
+    app.press(SENT).unwrap();
+    app.wait_for("Messages you send show up here.").unwrap();
+    app.set_environment("reduce motion", |env| env.reduce_motion = true)
+        .unwrap();
 
-    app.press(SETTINGS).unwrap();
+    let button = app.screen().press_target(HIDE_SIDEBAR).unwrap().unwrap();
+    let toggle_bounds = bounds(app.screen(), HIDE_SIDEBAR);
+    assert_eq!(
+        app.screen().accessibility_state(HIDE_SIDEBAR).unwrap().expanded,
+        Some(true)
+    );
+    app.press_key("tab").unwrap();
+    app.press_key("enter").unwrap();
+
+    app.wait_for(SHOW_SIDEBAR).unwrap();
+    assert_eq!(app.screen().press_target(SHOW_SIDEBAR).unwrap(), Some(button));
+    assert_eq!(bounds(app.screen(), SHOW_SIDEBAR), toggle_bounds);
+    assert_eq!(
+        app.screen().accessibility_state(SHOW_SIDEBAR).unwrap().expanded,
+        Some(false)
+    );
+    assert!(!app.screen().matches(SENT).unwrap());
+    assert!(!app.screen().matches("text:grace@example.org").unwrap());
+    assert!(app.screen().shows("Messages you send show up here."));
+
+    app.hover(SHOW_SIDEBAR).unwrap();
+    app.wait_for("text:Show mailbox sidebar").unwrap();
+
+    app.press_key("space").unwrap();
+
+    app.wait_for(HIDE_SIDEBAR).unwrap();
+    assert!(app.screen().selected(SENT).unwrap());
+}
+
+#[test]
+fn the_settings_open_as_a_tab_and_close_with_it() {
+    let dir = tempdir().unwrap();
+    let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+    add_first_account(&mut app);
+    let mail_tab = bounds(app.screen(), MAIL_TAB);
+    let mail_target = app.screen().press_target(MAIL_TAB).unwrap().unwrap();
+
+    app.press_key("Meta+,").unwrap();
     app.wait_for("role:tab[Accounts]").unwrap();
-    assert!(app.window_ids().unwrap().contains(&"settings".to_owned()));
+    assert!(!app.screen().matches(HIDE_SIDEBAR).unwrap());
+    assert!(!app.screen().matches(SHOW_SIDEBAR).unwrap());
+    assert_eq!(bounds(app.screen(), MAIL_TAB), mail_tab);
+    assert_eq!(
+        app.screen().press_target(MAIL_TAB).unwrap(),
+        Some(mail_target)
+    );
     assert!(app.screen().selected("role:tab[Accounts]").unwrap());
     app.wait_for("role:button[Remove grace@example.org]")
         .unwrap();
+    // The activity bar's place and the strip's tab, both selected.
+    assert_eq!(app.screen().count("role:tab[Settings]").unwrap(), 2);
+    assert!(
+        app.screen()
+            .selected("role:tab[Settings] >> nth=0")
+            .unwrap()
+    );
 
     app.press("role:tab[Appearance]").unwrap();
     app.wait_for("Accent color").unwrap();
 
-    app.press_window_close("settings").unwrap();
-    app.wait_for_gone("Accent color", GONE).unwrap();
-    assert!(!app.window_ids().unwrap().contains(&"settings".to_owned()));
+    // Back to the mail keeps the settings open in the strip.
+    app.press(MAIL_TAB).unwrap();
+    app.wait_for(INBOX).unwrap();
+    app.wait_for(HIDE_SIDEBAR).unwrap();
+    app.wait_for(CLOSE_SETTINGS).unwrap();
+
+    app.press(CLOSE_SETTINGS).unwrap();
+    app.wait_for_gone(CLOSE_SETTINGS, GONE).unwrap();
+    assert_eq!(app.screen().count("role:tab[Settings]").unwrap(), 1);
+    assert!(app.screen().matches(INBOX).unwrap());
 }
 
 #[test]
-fn command_comma_opens_the_settings() {
+fn closing_the_tab_shown_shows_the_one_before_it() {
     let dir = tempdir().unwrap();
     let mut app = desktop(Os::MacOs, 1200.0, dir.path());
     add_first_account(&mut app);
 
     app.press_key("Meta+,").unwrap();
-
     app.wait_for("role:tab[Accounts]").unwrap();
+
+    app.press_key("Meta+w").unwrap();
+
+    app.wait_for(INBOX).unwrap();
+    app.wait_for_gone(CLOSE_SETTINGS, GONE).unwrap();
+    // The mail stays: there is no tab to close.
+    app.press_key("Meta+w").unwrap();
+    assert!(app.screen().matches(INBOX).unwrap());
+}
+
+#[test]
+fn the_command_palette_runs_a_command_and_closes() {
+    let dir = tempdir().unwrap();
+    let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+    add_first_account(&mut app);
+
+    app.press(SEARCH).unwrap();
+    app.wait_for(PALETTE_SEARCH).unwrap();
+    // Closing a tab applies only while a closable one shows.
+    assert_eq!(app.screen().count("role:option[Close tab]").unwrap(), 0);
+
+    app.type_text(PALETTE_SEARCH, "cont").unwrap();
+    app.press("role:option[Contacts]").unwrap();
+
+    app.wait_for("No contacts").unwrap();
+    app.wait_for_gone(PALETTE_SEARCH, GONE).unwrap();
+    app.wait_for("role:button[Close Contacts]").unwrap();
+    assert!(!app.screen().matches(HIDE_SIDEBAR).unwrap());
+    assert!(!app.screen().matches(SHOW_SIDEBAR).unwrap());
+
+    // Escape on an empty query closes it without running anything.
+    app.press_key("Meta+k").unwrap();
+    app.wait_for(PALETTE_SEARCH).unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(PALETTE_SEARCH, GONE).unwrap();
+    assert!(app.screen().shows("No contacts"));
+}
+
+#[test]
+fn the_sidebar_adds_an_account_through_the_dialog() {
+    let dir = tempdir().unwrap();
+    let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+    add_first_account(&mut app);
+
+    app.press("role:button[Add account]").unwrap();
+    app.press(OTHER).unwrap();
+    app.type_text(ADDRESS, "ada@example.org").unwrap();
+    app.press(ADD).unwrap();
+
+    app.wait_for("text:ada@example.org").unwrap();
+    app.wait_for_gone(ADDRESS, GONE).unwrap();
+    app.wait_for("2 accounts").unwrap();
 }
 
 #[test]
@@ -185,7 +339,27 @@ fn the_columns_open_again_at_the_widths_they_were_dragged_to() {
         .unwrap();
         app.wait_until("the list wider", GONE, |s| handles_at(s, wider))
             .unwrap();
-        wider
+
+        app.press(HIDE_SIDEBAR).unwrap();
+        app.wait_for(SHOW_SIDEBAR).unwrap();
+        assert_eq!(app.screen().count(COLUMN_HANDLE).unwrap(), 1);
+        assert!(handle_x(app.screen(), 0) < wider.1);
+
+        // The list can still be resized, without overwriting the hidden
+        // sidebar's width.
+        app.drag(
+            &format!("{COLUMN_HANDLE} >> nth=0"),
+            point(px(-40.0), px(0.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        let restored = (wider.0, wider.1 - 40.0);
+        app.press(SHOW_SIDEBAR).unwrap();
+        app.wait_until("the sidebar and list at their saved widths", GONE, |s| {
+            handles_at(s, restored)
+        })
+        .unwrap();
+        restored
     };
 
     let mut app = desktop(Os::MacOs, 1200.0, dir.path());
@@ -201,6 +375,8 @@ fn a_phone_shows_one_column_and_the_way_back() {
     let dir = tempdir().unwrap();
     let mut app = phone(dir.path());
     add_first_account(&mut app);
+    assert!(!app.screen().matches(HIDE_SIDEBAR).unwrap());
+    assert!(!app.screen().matches(SHOW_SIDEBAR).unwrap());
     assert!(!app.screen().shows("No messages"));
 
     app.press(SENT).unwrap();

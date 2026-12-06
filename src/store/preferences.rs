@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 const KEY: &str = "fluxmail.preferences";
 
 /// Light or dark, or the system's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ThemeMode {
     #[default]

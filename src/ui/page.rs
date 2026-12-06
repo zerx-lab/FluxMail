@@ -85,6 +85,16 @@ fn page_header<T: Fn() -> String + Copy + 'static>(
         )
 }
 
+/// The title of a page that has no header band (a settings section in the
+/// workbench): large, the page's header for screen readers.
+pub(crate) fn page_title(title: impl IntoReactive<SharedString>) -> impl IntoElement {
+    text(title)
+        .role(AccessibilityRole::Header)
+        .text_2xl()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(move || theme().foreground)
+}
+
 /// A titled group of a page. The title is a header, so screen readers can
 /// jump between sections.
 pub(crate) fn section(
