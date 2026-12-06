@@ -62,6 +62,11 @@ For Gmail REST, enable the [Gmail API](https://console.cloud.google.com/apis/lib
 in the Google Cloud project that owns the OAuth client. Sign in with the mailbox's primary Google
 address. The client requests the [full mail scope](https://developers.google.com/workspace/gmail/api/auth/scopes)
 for permanent deletion. Gmail synchronizes with the mailbox history during the account's sync rounds.
+The first page requests message headers. Open a message to fetch its contents, or use
+**Download older messages** to extend the local history. Gmail charges each request inside
+a batch separately. A per-user quota error applies to this account in the OAuth client's
+Cloud project. Check the project's effective limits in the
+[Gmail API quota console](https://console.cloud.google.com/apis/api/gmail.googleapis.com/quotas).
 
 Contacts sync with the account's own server when it keeps them and no CardDAV server is configured:
 JMAP Contacts (RFC 9610), Google People for Gmail, and Outlook contacts for Microsoft Graph. Gmail

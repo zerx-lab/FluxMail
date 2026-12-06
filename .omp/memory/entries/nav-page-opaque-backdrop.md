@@ -19,3 +19,4 @@ ttl_days: 90
 
 ## 证据
 2026-12-01 用户截图:玻璃开启但三栏全不透明;源码 `navigation.rs` 模块文档 "Under the app's content each screen has an opaque backdrop in the window's color"。
+NSH 0.8.0 两个平台的 `navigation.rs` 均保留该背景。桌面邮件接入引擎后仍走 `desktop_columns`，`tests/mail.rs` 保留 `holds_no_page` 断言。

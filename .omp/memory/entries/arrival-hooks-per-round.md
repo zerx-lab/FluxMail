@@ -3,7 +3,7 @@ id: arrival-hooks-per-round
 kind: decision
 summary: 新邮件到达类钩子(如回复提醒取消)挂在 worker 每轮同步末按轮扫描,不挂某个驱动的 store_items;定时任务(snooze、回复提醒到期、保留策略)共用 snooze::round 计时线程
 anchors: [crates/fluxmail-engine/src/worker.rs, crates/fluxmail-engine/src/engine/snooze.rs, crates/fluxmail-engine/src/engine/reminders.rs, crates/fluxmail-engine/src/engine/retention.rs]
-verified: 2026-12-03
+verified: 2026-12-06
 ---
 
 ## 结论

@@ -1,9 +1,9 @@
 ---
 id: engine-test-barriers
 kind: gotcha
-summary: PushFlags 通常不发 Idle；发件箱到期会触发完整同步。发件测试等目标条目的结果事件，IMAP 正文请求用暂停点作屏障
+summary: PushFlags 通常不发 Idle；限流等待期间发件箱到期可独立处理。发件测试等目标条目的结果事件，IMAP 正文请求用暂停点作屏障
 anchors: [crates/fluxmail-engine/src/testing.rs, crates/fluxmail-engine/src/worker.rs, crates/fluxmail-engine/src/engine/tests.rs]
-verified: 2026-12-03
+verified: 2026-12-06
 ttl_days: 90
 ---
 
@@ -11,7 +11,7 @@ ttl_days: 90
 - 健康账户的成功 `PushFlags` 轮次只推标志。等 `Store` 调用或发显式 `Sync` 再等 `Idle`。上轮失败时，worker 会把下一次局部请求提升为完整同步。
 - IMAP 在 LIST 前、邮箱之间和推送批次前处理排队请求。正文测试用 `hold_next_list` 暂停，再显式排入 `Request::Body`，避免测试线程调度引起的竞态。
 - 离线首次连接失败后，连续的 `PushFlags` 可能合并。回滚测试等待首个 `Failed`，恢复连接后显式 `Sync`。
-- 发件箱到期与定期轮询都会触发完整同步。发件测试按条目 ID 等 `MessageSent`、`OutgoingCanceled`、`DraftSaved` 或出箱失败状态；单个 `Idle` 不能证明该邮件已处理。
+- 通常发件箱到期会触发完整同步。在配额重试等待期间，worker 会独立处理到期的发件箱，不发 Idle。发件测试按条目 ID 等 `MessageSent`、`OutgoingCanceled`、`DraftSaved` 或出箱失败状态。
 - 导入（`ImportMessages`）会唤起一轮 `PushFlags`，而每轮都会先重放队列。测试不能假定自己发的 `Sync` 才会带走导入，要等结果事件(`Rig::until_failed`)或只断言最终状态。
 - 同一封邮件在 `MarkJunk`(或任何移动)排队后、同步结算前再次移动会报 `Error::MessageBusy`。连续标记同一封的测试在两次之间 `rig.sync()`。
 - 离线时每个排队命令(复制、移动、删除)都会唤起一轮推送并各自报一次 `Failed(Unavailable)`。回滚测试要逐条消费这些失败，否则旧的失败会冒充恢复连接后那一轮的结果。检查队列中间状态的测试要离线进行(在线 worker 可能先把操作发走)，但移动未下载正文的邮件要在线(需先取正文)。

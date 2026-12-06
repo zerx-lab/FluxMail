@@ -18,4 +18,4 @@ ttl_days: 90
 - `nsh_base::command` 的行是 `role:option[标题]`,搜索框按占位符选 `text:<placeholder>`。
 
 ## 证据
-`tests/appearance.rs` 的 `OPACITY`、`window_attributes`;`nsh-base-0.7.2/src/slider.rs:654`。
+`tests/appearance.rs` 的 `OPACITY` 和 `window_attributes`，以及 `tests/mail.rs` 的分栏手柄和返回按钮选择器。NSH 0.8.0 的 `slider.rs` 仍使用 `AccessibilityRole::Adjustable`。

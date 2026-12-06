@@ -16,3 +16,4 @@ ttl_days: 90
 
 ## 证据
 `tests/accounts.rs` 的 `start`、`tests/mail.rs` 的 `phone`;改前默认 iOS 时 `settings_with` 按 `role:button[Settings]` 失败。
+邮件接入引擎后，`src/pages/mail.rs` 的非桌面分支仍调用 `ui::compact_columns`，由 `src/ui/columns.rs` 挂载 `nsh_base::split_view`。
