@@ -98,6 +98,13 @@ pub struct EngineOptions {
     /// its text and structure downloaded and its attachments left on the
     /// server until asked for; a lighter one is downloaded whole.
     pub whole_message_bytes: u32,
+    /// A message lighter than this many bytes has its body downloaded in
+    /// the background after a sync, when its server gives no preview with
+    /// the listing (IMAP without PREVIEW), so that lists can show it. A
+    /// heavier message waits until it is asked for. Never more than
+    /// [`whole_message_bytes`](Self::whole_message_bytes) allows; 0 turns
+    /// the download off.
+    pub prefetch_bytes: u32,
 }
 
 impl Default for EngineOptions {
@@ -114,6 +121,7 @@ impl Default for EngineOptions {
             flag_check_rounds: 15,
             part_cache_bytes: 256 * 1024 * 1024,
             whole_message_bytes: 512 * 1024,
+            prefetch_bytes: 256 * 1024,
         }
     }
 }

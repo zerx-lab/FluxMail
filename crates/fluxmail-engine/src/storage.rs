@@ -472,6 +472,20 @@ pub trait Storage: Send {
     /// it with [`set_message_text`](Storage::set_message_text). May scan.
     fn unindexed_bodies(&self, limit: u32) -> Result<Vec<MessageId>, StorageError>;
 
+    /// Up to `limit` of the mailbox's messages that have no preview, no
+    /// stored body and are not pending, and weigh less than
+    /// `below` bytes, newest first: by `date` descending, then id
+    /// descending. With `before`, only those after that message in this
+    /// order; a `before` that does not exist yields none. The bodies a
+    /// driver downloads ahead of being asked, to give lists their previews.
+    fn unpreviewed(
+        &self,
+        mailbox: MailboxId,
+        before: Option<MessageId>,
+        below: u32,
+        limit: u32,
+    ) -> Result<Vec<MessageId>, StorageError>;
+
     /// The message's cached body structure: bytes only the engine reads.
     fn message_structure(&self, id: MessageId) -> Result<Option<Vec<u8>>, StorageError>;
 

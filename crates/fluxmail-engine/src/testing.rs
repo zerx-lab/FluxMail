@@ -2979,6 +2979,7 @@ pub(crate) fn manual_sync(sync_window: u32) -> EngineOptions {
         sync_window,
         fetch_timeout: Duration::from_secs(30),
         idle: false,
+        prefetch_bytes: 0,
         ..EngineOptions::default()
     }
 }

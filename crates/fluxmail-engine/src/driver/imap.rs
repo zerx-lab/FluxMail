@@ -6,6 +6,8 @@
 //! * [`serve`]: bodies (whole, or text and structure only when the
 //!   attachments are heavy), sources, attachments, older mail, server-side
 //!   search and quotas.
+//! * [`prefetch`]: the bodies of light messages, downloaded ahead of being
+//!   asked for, where the server gives no previews.
 //! * [`listen`]: the listener, over NOTIFY when the server has it, else
 //!   IDLE.
 //! * [`structure`]: `BODYSTRUCTURE` as the engine reads and caches it.
@@ -18,6 +20,7 @@ use crate::shared::{Ctx, Shared};
 use crate::{Error, Login, MailSession};
 
 pub(crate) mod listen;
+mod prefetch;
 mod serve;
 pub(crate) mod structure;
 pub(crate) mod sync;
@@ -100,6 +103,12 @@ impl Driver for ImapDriver {
         between: &mut Between<'_>,
     ) -> Result<(), Error> {
         sync::sync_account(ctx, &mut *self.session, scope, &mut |session| {
+            between(&mut Served(session))
+        })
+    }
+
+    fn prefetch(&mut self, ctx: &Ctx<'_>, between: &mut Between<'_>) -> Result<(), Error> {
+        prefetch::run(ctx, &mut *self.session, &mut |session| {
             between(&mut Served(session))
         })
     }

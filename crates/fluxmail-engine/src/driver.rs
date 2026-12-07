@@ -359,6 +359,19 @@ pub(crate) trait Driver: Serve + Send {
         between: &mut Between<'_>,
     ) -> Result<(), Error>;
 
+    /// Downloads the bodies the server's listing gave no preview of, newest
+    /// first, so that lists show one for each recent message: those of
+    /// stored messages lighter than
+    /// [`EngineOptions::prefetch_bytes`](crate::EngineOptions::prefetch_bytes).
+    /// Each is kept and announced like a body somebody asked for. Calls
+    /// `between` before each download; breaking ends the pass,
+    /// successfully. A pass ends when none is left, and the next one takes
+    /// up what this one left. A driver whose server gives previews, or that
+    /// holds whole messages already, has nothing to do.
+    fn prefetch(&mut self, _ctx: &Ctx<'_>, _between: &mut Between<'_>) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// How the server can tell the account of news without being asked,
     /// when it can.
     fn listener(&self) -> Option<Listen>;

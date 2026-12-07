@@ -1,10 +1,11 @@
 use async_channel::Receiver;
 use fluxmail_proto::{AccountId, Mailbox, MailboxRole, MessageId, MessageSummary};
 
+use super::super::prefetch::{self, BATCH, PASS};
 use super::*;
 use crate::shared::{Shared, Signals};
 use crate::testing::{Call, Fixture, PASSWORD, imap_settings, manual_sync, person, seen, unseen};
-use crate::{Connector, Credential, Login, Storage};
+use crate::{Connector, Credential, EngineOptions, Login, Storage};
 
 /// An account and its server, synced by hand: no worker thread, no timing.
 struct Rig {
@@ -18,9 +19,13 @@ struct Rig {
 
 impl Rig {
     fn new(sync_window: u32) -> Self {
+        Self::with(manual_sync(sync_window))
+    }
+
+    fn with(options: EngineOptions) -> Self {
         let fx = Fixture::new();
         let account = fx.configured_account("ada@example.com").id;
-        let shared = Shared::new(fx.services(), manual_sync(sync_window));
+        let shared = Shared::new(fx.services(), options);
         let session = fx
             .server
             .connector()
@@ -69,6 +74,16 @@ impl Rig {
             signals: &self.signals,
         };
         sync_account(&ctx, self.session.as_mut(), scope, between)
+    }
+
+    /// One pass of downloads ahead of being asked.
+    fn prefetch(&mut self, between: &mut Between<'_>) -> Result<(), Error> {
+        let ctx = Ctx {
+            shared: &self.shared,
+            account: self.account,
+            signals: &self.signals,
+        };
+        prefetch::run(&ctx, self.session.as_mut(), between)
     }
 
     /// What the storage recorded of the mailbox's status.
@@ -1003,4 +1018,220 @@ fn a_round_the_caller_ends_stops_between_mailboxes_and_still_announces() {
         matches!(rig.events().last(), Some(Event::MailboxesChanged { .. })),
         "what was stored is announced"
     );
+}
+
+fn with_prefetch(sync_window: u32) -> Rig {
+    Rig::with(EngineOptions {
+        prefetch_bytes: 1_000,
+        ..manual_sync(sync_window)
+    })
+}
+
+/// The uids the server was asked to hand over whole, in order.
+fn downloaded(rig: &Rig) -> Vec<Uid> {
+    rig.fx
+        .server
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::FetchRaw(uid) => Some(uid),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_prefetch_pass_previews_light_messages_newest_first_and_marks_nothing_seen() {
+    let mut rig = with_prefetch(10);
+    inbox_with(&rig, &["m1", "m2", "m3"]);
+    let heavy = format!("Subject: heavy\r\n\r\n{}", "x".repeat(2_000));
+    rig.fx
+        .server
+        .deliver_raw("INBOX", heavy.as_bytes(), unseen());
+    rig.sync().unwrap();
+    rig.events();
+    assert_eq!(rig.message("INBOX", "m1").preview, None);
+
+    rig.prefetch(&mut |_| ControlFlow::Continue(())).unwrap();
+
+    assert_eq!(
+        downloaded(&rig),
+        [3, 2, 1],
+        "the heavy one stays on the server"
+    );
+    for (uid, subject) in [(1, "m1"), (2, "m2"), (3, "m3")] {
+        let message = rig.message("INBOX", subject);
+        assert_eq!(
+            message.preview.as_deref(),
+            Some(format!("Body of {subject}").as_str())
+        );
+        assert!(!message.flags.seen);
+        assert_eq!(rig.fx.server.flags_of("INBOX", uid), Some(unseen()));
+    }
+    assert_eq!(rig.message("INBOX", "heavy").preview, None);
+    let announced = upserted(&rig.events());
+    assert_eq!(subjects_of(&announced), ["m3", "m2", "m1"]);
+    assert!(announced.iter().all(|message| message.preview.is_some()));
+
+    rig.fx.server.clear_calls();
+    rig.prefetch(&mut |_| ControlFlow::Continue(())).unwrap();
+    assert!(
+        downloaded(&rig).is_empty(),
+        "what was previewed is not downloaded again"
+    );
+}
+
+#[test]
+fn a_prefetch_pass_asks_before_each_download_and_stops_when_told_to() {
+    let mut rig = with_prefetch(10);
+    inbox_with(&rig, &["m1", "m2", "m3"]);
+    rig.sync().unwrap();
+    let mut asked = 0;
+
+    rig.prefetch(&mut |_| {
+        asked += 1;
+        if asked > 2 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .unwrap();
+
+    assert_eq!(asked, 3);
+    assert_eq!(downloaded(&rig), [3, 2]);
+    assert_eq!(rig.message("INBOX", "m1").preview, None);
+
+    rig.prefetch(&mut |_| ControlFlow::Continue(())).unwrap();
+    assert_eq!(
+        downloaded(&rig),
+        [3, 2, 1],
+        "the next pass takes up the rest"
+    );
+}
+
+#[test]
+fn a_prefetch_pass_leaves_a_server_that_gives_previews_alone() {
+    let mut rig = with_prefetch(10);
+    rig.fx.server.offer(|features| features.preview = true);
+    inbox_with(&rig, &["m1"]);
+    rig.sync().unwrap();
+
+    rig.prefetch(&mut |_| ControlFlow::Continue(())).unwrap();
+
+    assert!(downloaded(&rig).is_empty());
+}
+
+#[test]
+fn a_prefetch_pass_is_off_with_a_zero_cap() {
+    let mut rig = Rig::with(EngineOptions {
+        prefetch_bytes: 0,
+        ..manual_sync(10)
+    });
+    inbox_with(&rig, &["m1"]);
+    rig.sync().unwrap();
+
+    rig.prefetch(&mut |_| ControlFlow::Continue(())).unwrap();
+
+    assert!(downloaded(&rig).is_empty());
+}
+
+#[test]
+fn a_prefetch_pass_skips_the_message_gone_or_kept_since_it_was_listed() {
+    let mut rig = with_prefetch(10);
+    inbox_with(&rig, &["m1", "m2", "m3", "m4"]);
+    rig.sync().unwrap();
+    rig.fx.server.expunge("INBOX", 3);
+    let kept = rig.message("INBOX", "m2").id;
+    let mut storage = rig.fx.storage.clone();
+    let mut asked = 0;
+
+    // The newest is m4, then m3 (expunged), m2, m1. A person opens m2
+    // after the pass has listed it, and before it came to it.
+    rig.prefetch(&mut |_| {
+        asked += 1;
+        if asked == 3 {
+            storage
+                .set_message_body(kept, b"Subject: m2\r\n\r\nRead".to_vec(), "Read".to_owned())
+                .unwrap();
+        }
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+
+    assert_eq!(downloaded(&rig), [4, 3, 1]);
+    assert_eq!(
+        rig.message("INBOX", "m4").preview.as_deref(),
+        Some("Body of m4")
+    );
+    assert_eq!(rig.message("INBOX", "m3").preview, None);
+    assert_eq!(rig.message("INBOX", "m2").preview.as_deref(), Some("Read"));
+    assert_eq!(
+        rig.message("INBOX", "m1").preview.as_deref(),
+        Some("Body of m1")
+    );
+}
+
+#[test]
+fn a_prefetch_pass_pages_through_storage_and_is_capped() {
+    let total = PASS + BATCH / 2;
+    let mut rig = with_prefetch(total);
+    rig.fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    for n in 0..total {
+        rig.fx.server.deliver("INBOX", &format!("m{n}"), unseen());
+    }
+    rig.sync().unwrap();
+
+    rig.prefetch(&mut |_| ControlFlow::Continue(())).unwrap();
+    let first = downloaded(&rig);
+    assert_eq!(first.len(), usize::try_from(PASS).unwrap());
+
+    rig.prefetch(&mut |_| ControlFlow::Continue(())).unwrap();
+    let mut all = downloaded(&rig);
+    assert_eq!(all.len(), usize::try_from(total).unwrap(), "{all:?}");
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len(), usize::try_from(total).unwrap(), "none twice");
+    let listed = rig.fx.storage.listing(rig.mailbox("INBOX").id);
+    assert_eq!(listed.len(), usize::try_from(total).unwrap());
+    assert!(listed.iter().all(|message| message.preview.is_some()));
+}
+
+#[test]
+fn a_prefetch_pass_visits_the_inbox_before_other_folders_and_not_the_trash() {
+    let mut rig = with_prefetch(10);
+    rig.fx
+        .server
+        .add_mailbox("Archive", Some(MailboxRole::Archive));
+    rig.fx.server.add_mailbox("Trash", Some(MailboxRole::Trash));
+    rig.fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    rig.fx.server.deliver("Archive", "old", unseen());
+    rig.fx.server.deliver("Trash", "gone", unseen());
+    rig.fx.server.deliver("INBOX", "new", unseen());
+    rig.sync().unwrap();
+    let mut asked = 0;
+
+    rig.prefetch(&mut |_| {
+        asked += 1;
+        if asked > 1 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .unwrap();
+
+    assert_eq!(
+        rig.message("INBOX", "new").preview.as_deref(),
+        Some("Body of new")
+    );
+    assert_eq!(rig.message("Archive", "old").preview, None);
+
+    rig.prefetch(&mut |_| ControlFlow::Continue(())).unwrap();
+
+    assert_eq!(
+        rig.message("Archive", "old").preview.as_deref(),
+        Some("Body of old")
+    );
+    assert_eq!(rig.message("Trash", "gone").preview, None);
 }

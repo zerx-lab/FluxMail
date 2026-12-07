@@ -2,7 +2,7 @@
 //! cached from it.
 
 use fluxmail_engine::{BodyState, MessageText, StorageError};
-use fluxmail_proto::{MessageId, MessageSummary, PartId};
+use fluxmail_proto::{MailboxId, MessageId, MessageSummary, PartId};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, Set,
@@ -10,7 +10,7 @@ use sea_orm::{
 
 use crate::db::{CHUNK, backend, column, exec, id_values, placeholders, query, write};
 use crate::entity::{message, message_body, message_part, message_structure};
-use crate::messages::summaries_of;
+use crate::messages::{cursor_of, summaries_of};
 
 pub(crate) fn body(
     db: &impl ConnectionTrait,
@@ -203,6 +203,38 @@ pub(crate) fn unindexed(
         vec![i64::from(limit).into()],
     )?;
     rows.iter()
+        .map(|row| column::<i64>(row, "id").map(MessageId::new))
+        .collect()
+}
+
+pub(crate) fn unpreviewed(
+    db: &impl ConnectionTrait,
+    mailbox: MailboxId,
+    before: Option<MessageId>,
+    below: u32,
+    limit: u32,
+) -> Result<Vec<MessageId>, StorageError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut sql = String::from(
+        "SELECT m.id AS id FROM messages AS m
+         WHERE m.mailbox_id = ? AND m.pending = 0 AND m.preview IS NULL AND m.size < ?
+           AND NOT EXISTS (SELECT 1 FROM message_bodies AS b WHERE b.message_id = m.id)",
+    );
+    let mut values = vec![mailbox.get().into(), i64::from(below).into()];
+    if let Some(before) = before {
+        let Some((date, id)) = cursor_of(db, before)? else {
+            return Ok(Vec::new());
+        };
+        sql.push_str(" AND (m.date, m.id) < (?, ?)");
+        values.push(date.into());
+        values.push(id.into());
+    }
+    sql.push_str(" ORDER BY m.date DESC, m.id DESC LIMIT ?");
+    values.push(i64::from(limit).into());
+    query(db, &sql, values)?
+        .iter()
         .map(|row| column::<i64>(row, "id").map(MessageId::new))
         .collect()
 }

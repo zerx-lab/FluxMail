@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -1094,6 +1096,75 @@ fn a_server_without_status_size_or_preview_leaves_both_empty() {
     let inbox = mailbox(&engine, &["INBOX"]);
     assert_eq!(inbox.size, None);
     assert_eq!(messages(&engine, inbox.id)[0].preview, None);
+}
+
+#[test]
+fn a_server_without_preview_has_its_light_messages_previewed_without_opening_them() {
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    let first = fx
+        .server
+        .deliver_raw("INBOX", b"Subject: First\r\n\r\nThe first body", unseen());
+    let second =
+        fx.server
+            .deliver_raw("INBOX", b"Subject: Second\r\n\r\nThe second body", unseen());
+    let heavy = format!("Subject: Heavy\r\n\r\n{}", "x".repeat(4_096));
+    fx.server.deliver_raw("INBOX", heavy.as_bytes(), unseen());
+    let (engine, events, _account) = synced(
+        &fx,
+        EngineOptions {
+            prefetch_bytes: 1_024,
+            ..manual_sync(50)
+        },
+    );
+
+    // Nobody asks for a body: the worker reads the light ones by itself and
+    // announces each message again with its preview.
+    let previews = RefCell::new(BTreeMap::new());
+    wait_for(&events, |event| {
+        if let Event::MessagesUpserted(messages) = event {
+            let mut previews = previews.borrow_mut();
+            for message in messages {
+                if let Some(preview) = &message.preview {
+                    previews.insert(message.subject.clone(), preview.clone());
+                }
+            }
+        }
+        previews.borrow().len() == 2
+    });
+
+    assert_eq!(
+        previews.into_inner(),
+        BTreeMap::from([
+            ("First".to_owned(), "The first body".to_owned()),
+            ("Second".to_owned(), "The second body".to_owned()),
+        ])
+    );
+    let inbox = mailbox(&engine, &["INBOX"]);
+    let listed = messages(&engine, inbox.id);
+    assert_eq!(listed.len(), 3);
+    assert!(listed.iter().all(|message| !message.flags.seen));
+    assert_eq!(
+        listed
+            .iter()
+            .find(|message| message.subject == "Heavy")
+            .map(|message| message.preview.clone()),
+        Some(None),
+        "a heavy message waits until it is opened"
+    );
+    assert_eq!(fx.server.flags_of("INBOX", first), Some(unseen()));
+    assert_eq!(fx.server.flags_of("INBOX", second), Some(unseen()));
+    assert_eq!(fx.server.raw_fetches(), 2);
+
+    // Opening a previewed message needs no second download.
+    let opened = listed
+        .iter()
+        .find(|message| message.subject == "First")
+        .unwrap()
+        .id;
+    let body = body_of(&engine, opened).unwrap();
+    assert_eq!(body.text.as_deref().map(str::trim), Some("The first body"));
+    assert_eq!(fx.server.raw_fetches(), 2);
 }
 
 /// A message another client moved between mailboxes of the server: gone

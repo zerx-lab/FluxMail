@@ -3207,6 +3207,83 @@ fn bodies_move_from_missing_through_partial_to_complete() {
 }
 
 #[test]
+fn unpreviewed_lists_light_messages_without_preview_or_body_newest_first_in_pages() {
+    let (mut storage, _, inbox) = with_inbox();
+    let added = storage
+        .insert_messages(
+            inbox,
+            vec![
+                message(1, 10),
+                message(2, 30),
+                message(3, 20),
+                // Heavy: weighs more than the cap.
+                NewMessage {
+                    size: 50_000,
+                    ..message(4, 40)
+                },
+                // The server gave its preview.
+                NewMessage {
+                    preview: Some("From the server".to_owned()),
+                    ..message(5, 50)
+                },
+                // Its body is stored already.
+                NewMessage {
+                    raw: Some(b"Subject: x\r\n\r\nbody".to_vec()),
+                    ..message(6, 60)
+                },
+            ],
+        )
+        .unwrap()
+        .added;
+    let id = |uid: usize| added[uid - 1].id;
+
+    assert_eq!(
+        storage.unpreviewed(inbox, None, 10_000, 10).unwrap(),
+        [id(2), id(3), id(1)]
+    );
+    assert_eq!(
+        storage.unpreviewed(inbox, None, 10_000, 2).unwrap(),
+        [id(2), id(3)]
+    );
+    assert_eq!(
+        storage.unpreviewed(inbox, Some(id(3)), 10_000, 2).unwrap(),
+        [id(1)]
+    );
+    assert!(
+        storage
+            .unpreviewed(inbox, Some(MessageId::new(9_999)), 10_000, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        storage
+            .unpreviewed(inbox, None, 10_000, 0)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        storage.unpreviewed(inbox, None, 51_000, 10).unwrap()[0],
+        id(4),
+        "a higher cap lets the heavy one in"
+    );
+
+    storage
+        .set_message_text(
+            id(2),
+            &MessageText {
+                preview: String::new(),
+                ..MessageText::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        storage.unpreviewed(inbox, None, 10_000, 10).unwrap(),
+        [id(3), id(1)],
+        "a message whose text was read has its preview, empty or not"
+    );
+}
+
+#[test]
 fn parts_and_structures_are_cached_per_message_and_pruned_oldest_first() {
     let (mut storage, _, inbox) = with_inbox();
     let added = storage

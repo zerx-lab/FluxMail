@@ -581,6 +581,17 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| bodies::unindexed(db, limit))
     }
 
+    fn unpreviewed(
+        &self,
+        mailbox: MailboxId,
+        before: Option<MessageId>,
+        below: u32,
+        limit: u32,
+    ) -> Result<Vec<MessageId>, StorageError> {
+        self.worker
+            .run(move |db| bodies::unpreviewed(db, mailbox, before, below, limit))
+    }
+
     fn message_structure(&self, id: MessageId) -> Result<Option<Vec<u8>>, StorageError> {
         self.worker.run(move |db| bodies::structure(db, id))
     }

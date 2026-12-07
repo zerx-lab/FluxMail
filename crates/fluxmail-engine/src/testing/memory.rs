@@ -1836,6 +1836,46 @@ impl Storage for MemoryStorage {
         Ok(found)
     }
 
+    fn unpreviewed(
+        &self,
+        mailbox: MailboxId,
+        before: Option<MessageId>,
+        below: u32,
+        limit: u32,
+    ) -> Result<Vec<MessageId>, StorageError> {
+        let data = locked(&self.0);
+        let cursor = match before {
+            None => None,
+            Some(before) => match data
+                .messages
+                .iter()
+                .find(|message| message.summary.id == before)
+            {
+                Some(anchor) => Some((anchor.summary.date, anchor.summary.id)),
+                None => return Ok(Vec::new()),
+            },
+        };
+        let mut found: Vec<&MessageSummary> = data
+            .messages
+            .iter()
+            .filter(|message| {
+                message.summary.mailbox == mailbox
+                    && !message.pending
+                    && message.summary.preview.is_none()
+                    && message.raw.is_none()
+                    && message.summary.size < below
+            })
+            .map(|message| &message.summary)
+            .filter(|summary| cursor.is_none_or(|key| (summary.date, summary.id) < key))
+            .collect();
+        found.sort_by_key(|summary| std::cmp::Reverse((summary.date, summary.id)));
+        Ok(found
+            .into_iter()
+            .take(usize::try_from(limit).unwrap())
+            .map(|summary| summary.id)
+            .collect())
+    }
+
     fn message_structure(&self, id: MessageId) -> Result<Option<Vec<u8>>, StorageError> {
         Ok(locked(&self.0)
             .location(id)

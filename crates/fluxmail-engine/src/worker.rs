@@ -291,7 +291,11 @@ impl Worker<'_> {
                         .set_state(account, SyncState::Idle, self.signals);
                     self.start_listener();
                     self.index();
+                    self.prefetch();
                     self.sync_contacts();
+                } else if matches!(scope, Scope::Only(mailboxes) if !mailboxes.is_empty()) {
+                    // Mail may have arrived in them.
+                    self.prefetch();
                 }
             }
             Err(error) => {
@@ -540,6 +544,59 @@ impl Worker<'_> {
                 self.index_due = true;
                 return;
             }
+        }
+    }
+
+    /// Downloads the bodies the lists lack a preview of, over the account's
+    /// connection, until none is left or something else needs the worker:
+    /// a request is answered between two downloads, and a round that is
+    /// asked for ends the pass (which the next successful round takes up
+    /// again). Failing to is logged and costs the round nothing.
+    fn prefetch(&mut self) {
+        let Self {
+            ctx,
+            inbox,
+            driver,
+            pending,
+            ..
+        } = self;
+        let Some(live) = driver.as_deref_mut() else {
+            return;
+        };
+        let outcome = live.prefetch(
+            ctx,
+            &mut |serve| match interlude(ctx, inbox, pending, serve) {
+                ControlFlow::Continue(()) if pending.has_work() => ControlFlow::Break(()),
+                flow => flow,
+            },
+        );
+        announce_alerts(ctx, live);
+        match outcome {
+            Ok(()) | Err(Error::SyncStopped) => {}
+            Err(error) => {
+                log::warn!(
+                    "account {}: cannot download bodies ahead: {error}",
+                    self.ctx.account
+                );
+                if let Error::Remote(remote) = &error
+                    && invalidates_connection(remote)
+                {
+                    self.hang_up();
+                }
+            }
+        }
+        // A request that met a rejected token or a lost connection waits for
+        // a connection that works.
+        if self.pending.oauth_request.is_some()
+            && let Err(error) = self.resume_oauth(Ok(()))
+        {
+            log::debug!(
+                "account {}: the connection was renewed after a request: {error}",
+                self.ctx.account
+            );
+        }
+        if self.pending.end.is_none() && !self.signals.is_stopped() {
+            self.serve_deferred();
         }
     }
 

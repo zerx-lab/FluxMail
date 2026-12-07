@@ -100,7 +100,7 @@ fn unsupported(message: impl Into<String>) -> Error {
 }
 
 /// Selects the mailbox only for a UID that still belongs to this message.
-fn enter_message(
+pub(super) fn enter_message(
     session: &mut dyn MailSession,
     ctx: &Ctx<'_>,
     id: MessageId,
@@ -134,7 +134,7 @@ fn body(
     enter_message(session, ctx, id, location)?;
     let limit = u64::from(ctx.shared.options.whole_message_bytes);
     if size_of(ctx, id)? < limit {
-        return whole(session, ctx, id, location).map(|(body, _raw)| body);
+        return whole(session, ctx, id, location);
     }
     let root = structure_of(session, ctx, id, location)?;
     if let Some((media, subtype)) = root.mime_type.split_once('/')
@@ -146,11 +146,11 @@ fn body(
                 .find_map(|(name, value)| (name == "protocol").then_some(value.as_str())),
         )
     {
-        return whole(session, ctx, id, location).map(|(body, _raw)| body);
+        return whole(session, ctx, id, location);
     }
     let wanted = parse::body_sections(&structure::structure(&root, &|_| false));
     if structure::weight(&root, &wanted) < limit {
-        return whole(session, ctx, id, location).map(|(body, _raw)| body);
+        return whole(session, ctx, id, location);
     }
     text_only(session, ctx, id, location, &root, &wanted)
 }
@@ -163,7 +163,9 @@ fn source(
     location: &MessageLocation,
 ) -> Result<Vec<u8>, Error> {
     enter_message(session, ctx, id, location)?;
-    whole(session, ctx, id, location).map(|(_body, raw)| raw)
+    let raw = download(session, id, location)?;
+    keep(ctx, id, raw.clone())?;
+    Ok(raw)
 }
 
 /// What the listing says the message weighs.
@@ -177,27 +179,43 @@ fn size_of(ctx: &Ctx<'_>, id: MessageId) -> Result<u64, Error> {
 
 /// Downloads the whole message of the selected mailbox, keeps it with its
 /// text and announces it.
-fn whole(
+pub(super) fn whole(
     session: &mut dyn MailSession,
     ctx: &Ctx<'_>,
     id: MessageId,
     location: &MessageLocation,
-) -> Result<(MessageBody, Vec<u8>), Error> {
-    let raw = session
+) -> Result<MessageBody, Error> {
+    let raw = download(session, id, location)?;
+    keep(ctx, id, raw)
+}
+
+/// The raw bytes of the message of the selected mailbox, without marking
+/// it seen.
+fn download(
+    session: &mut dyn MailSession,
+    id: MessageId,
+    location: &MessageLocation,
+) -> Result<Vec<u8>, Error> {
+    session
         .fetch_raw(location.uid)?
-        .ok_or(Error::MessageGone(id))?;
+        .ok_or(Error::MessageGone(id))
+}
+
+/// Keeps the message's raw bytes with its text and announces it; returns
+/// what the bytes hold.
+fn keep(ctx: &Ctx<'_>, id: MessageId, raw: Vec<u8>) -> Result<MessageBody, Error> {
     let body = parse::body(id, &raw);
     let text = text_of(&body);
     let mut storage = ctx.lock()?;
     storage
-        .set_message_body(id, raw.clone(), text.preview.clone())?
+        .set_message_body(id, raw, text.preview.clone())?
         .ok_or(Error::MessageGone(id))?;
     // The text and the files the structure really holds replace what the
     // listing guessed.
     if let Some(summary) = storage.set_message_text(id, &text)? {
         storage.publish(Event::MessagesUpserted(vec![summary]));
     }
-    Ok((body, raw))
+    Ok(body)
 }
 
 /// Downloads a heavy message's text parts only, keeps their text and
