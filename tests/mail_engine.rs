@@ -24,7 +24,6 @@ use tempfile::tempdir;
 const INBOX: &str = "role:tab[Inbox]";
 const SENT: &str = "role:tab[Sent]";
 const SEARCH_FIELD: &str = "label:Search mail";
-const SEARCH: &str = "role:button[Search]";
 const CLEAR_SEARCH: &str = "role:button[Clear search]";
 const LOAD_MORE: &str = "role:button[Load more]";
 const NO_SELECTION: &str = "No message selected";
@@ -162,7 +161,7 @@ fn cached_mail_opens_and_selection_clears_on_folder_and_search_changes() -> Resu
 
     // The message in Sent is searchable from the unified Inbox.
     app.type_text(SEARCH_FIELD, "Telescope")?;
-    app.press(SEARCH)?;
+    app.press_key("enter")?;
     app.wait_for(SENT_SUBJECT)?;
     app.wait_for_gone(INBOX_SUBJECT, GONE)?;
     app.wait_for_gone(OTHER_INBOX_SUBJECT, GONE)?;

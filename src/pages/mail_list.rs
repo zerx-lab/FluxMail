@@ -205,6 +205,12 @@ pub(super) fn mailbox(
             account.is_none_or(|id| state.account == id) && state.state == SyncState::Syncing
         })
     });
+    let can_send = move || {
+        store
+            .accounts()
+            .iter()
+            .any(|account| account.settings.is_some())
+    };
     let submit = move || {
         let term = draft.with_untracked(|value| {
             let term = value.trim();
@@ -212,81 +218,47 @@ pub(super) fn mailbox(
         });
         list.set_search(term);
     };
-    let toolbar = view()
-        .px_2()
-        .pt_2()
-        .gap_2()
+    let clear = move || {
+        draft.set(String::new());
+        list.set_search(None);
+    };
+    let clearable =
+        move || draft.with(|value| !value.is_empty()) || list.search.with(Option::is_some);
+    let refreshing = move || syncing.get() || refresh_busy.get();
+    // The header's commands share one capsule, like the reader's toolbar.
+    let actions = ui::reader::toolbar_group()
         .child(
-            view()
-                .flex_row()
-                .gap_1()
-                .child(
-                    ui::button(Variant::Primary, tr("mail.compose"))
-                        .disabled(move || {
-                            !store
-                                .accounts()
-                                .iter()
-                                .any(|account| account.settings.is_some())
-                        })
-                        .on_press(move || compose.set(Some(ComposeRequest::New))),
-                )
-                .child(
-                    ui::button(Variant::Ghost, tr("mail.refresh"))
-                        .busy(move || syncing.get() || refresh_busy.get())
-                        .disabled(move || {
-                            syncing.get()
-                                || refresh_busy.get()
-                                || !store
-                                    .accounts()
-                                    .iter()
-                                    .any(|account| account.settings.is_some())
-                        })
-                        .on_press(move || {
-                            let account = list.folder.with_untracked(|folder| {
-                                folder.as_ref().map(|folder| folder.account)
-                            });
-                            refresh_busy.set(true);
-                            store.run_operation(async move {
-                                if let Err(error) = store.sync_mail(account).await {
-                                    store.report("notifications.sync", error);
-                                }
-                                refresh_busy.try_set(false);
-                            });
-                        }),
-                )
-                .child(
-                    ui::button(Variant::Ghost, tr("mail.outbox"))
-                        .on_press(move || outbox.set(true)),
-                ),
+            ui::header_button(Icon::Refresh, "mail.refresh", refreshing)
+                .disabled(move || refreshing() || !can_send())
+                .on_press(move || {
+                    let account = list
+                        .folder
+                        .with_untracked(|folder| folder.as_ref().map(|folder| folder.account));
+                    refresh_busy.set(true);
+                    store.run_operation(async move {
+                        if let Err(error) = store.sync_mail(account).await {
+                            store.report("notifications.sync", error);
+                        }
+                        refresh_busy.try_set(false);
+                    });
+                }),
         )
         .child(
-            view()
-                .flex_row()
-                .items_end()
-                .gap_1()
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(ui::text_field("mail.search_label", draft).on_submit(submit)),
-                )
-                .child(ui::button(Variant::Outline, tr("mail.search")).on_press(submit))
-                .child(when(
-                    move || list.search.with(Option::is_some),
-                    move || {
-                        ui::sized_icon_button(
-                            ui::ButtonSize::Md,
-                            Icon::Close,
-                            tr("mail.clear_search"),
-                        )
-                        .on_press(move || {
-                            draft.set(String::new());
-                            list.set_search(None);
-                        })
-                    },
-                )),
+            ui::header_button(Icon::Outbox, "mail.outbox", || false)
+                .on_press(move || outbox.set(true)),
         )
-        .child(when(syncing, || ui::loading_state("mail.syncing")));
+        .child(
+            ui::header_button(Icon::Compose, "mail.compose", || false)
+                .disabled(move || !can_send())
+                .on_press(move || compose.set(Some(ComposeRequest::New))),
+        );
+    let search = view().px_4().pb_2().child(ui::search_field(
+        "mail.search_label",
+        draft,
+        clearable,
+        submit,
+        clear,
+    ));
     ui::pane(PaneSurface::Mailbox, move || {
         list.folder.with(|folder| {
             folder.as_ref().map_or_else(
@@ -297,6 +269,7 @@ pub(super) fn mailbox(
     })
     .subtitle(move || match list.source.get() {
         Source::Search(_) => nsh_core::t!("mail.search_scope"),
+        Source::Mailbox(_) if syncing.get() => nsh_core::t!("mail.syncing"),
         Source::Mailbox(_) => list.folder.with(|folder| {
             folder
                 .as_ref()
@@ -312,12 +285,13 @@ pub(super) fn mailbox(
                 )
         }),
     })
+    .actions(actions)
     .back("nav.back", move || nav.show_mailboxes())
     .content(
         view()
             .flex_1()
             .min_h(px(0.0))
-            .child(toolbar)
+            .child(search)
             .child(results(store, nav, list))
             .child(when(
                 move || list.with_page(|page| page.is_some_and(|page| page.more)),
@@ -422,63 +396,86 @@ fn results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
         }))
 }
 
+/// What a row shows of `message`: whom it is from (or to, in sent mail and
+/// drafts across accounts), its date, subject, the start of its text with
+/// whitespace runs folded, and its state.
+fn row_data(nav: Nav, message: &MessageSummary) -> ui::MessageRowData {
+    let address = match nav.mailbox() {
+        Mailbox::Sent | Mailbox::Drafts if nav.folder().is_none() => message.to.first(),
+        _ => message.from.as_ref(),
+    };
+    let correspondent = address.map_or_else(SharedString::default, |address| {
+        SharedString::from(
+            address
+                .name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| address.address.clone()),
+        )
+    });
+    let subject = if message.subject.trim().is_empty() {
+        SharedString::from(nsh_core::t!("mail.no_subject"))
+    } else {
+        SharedString::from(message.subject.clone())
+    };
+    let preview = message
+        .preview
+        .as_deref()
+        .map(|preview| preview.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|preview| !preview.is_empty())
+        .map(SharedString::from);
+    let unread = !message.flags.seen;
+    let starred = message.flags.flagged;
+    let status = match (unread, starred) {
+        (true, true) => nsh_core::t!("mail.unread_starred"),
+        (true, false) => nsh_core::t!("mail.unread"),
+        (false, true) => nsh_core::t!("mail.starred"),
+        (false, false) => String::new(),
+    };
+    ui::MessageRowData {
+        correspondent,
+        date: ui::list_date(message.date),
+        subject,
+        preview,
+        unread,
+        starred,
+        attachment: message.has_attachments == Some(true),
+        status: status.into(),
+    }
+}
+
 fn rows(nav: Nav, list: MailList) -> impl IntoElement {
+    // Whether the row at `index` is the selected message.
+    let selected_at = move |index: usize| {
+        list.selection.get().is_some_and(|id| {
+            list.with_page(|page| {
+                page.and_then(|page| page.rows.get(index))
+                    .is_some_and(|row| row.id == id)
+            })
+        })
+    };
     virtual_list(
         move || list.with_page(|page| page.map_or(0, |page| page.rows.len())),
         move |at| {
             let row = computed(move || list.with_page(|page| page?.rows.get(at.index()).cloned()));
-            ui::message_row(
-                move || {
-                    row.with(|value| match value.as_ref() {
-                        Some(message) if !message.subject.is_empty() => {
-                            SharedString::from(message.subject.clone())
-                        }
-                        _ => SharedString::from(nsh_core::t!("mail.no_subject")),
-                    })
-                },
-                move || {
-                    row.with(|value| {
-                        let message = value.as_ref()?;
-                        let address = match nav.mailbox() {
-                            Mailbox::Sent | Mailbox::Drafts if nav.folder().is_none() => {
-                                message.to.first()
-                            }
-                            _ => message.from.as_ref(),
-                        }?;
-                        Some(SharedString::from(
-                            address
-                                .name
-                                .clone()
-                                .filter(|name| !name.is_empty())
-                                .unwrap_or_else(|| address.address.clone()),
-                        ))
-                    })
-                    .unwrap_or_default()
-                },
-                move || {
-                    row.with(|value| match value.as_ref() {
-                        Some(message) if !message.flags.seen && message.flags.flagged => {
-                            SharedString::from(nsh_core::t!("mail.unread_starred"))
-                        }
-                        Some(message) if !message.flags.seen => {
-                            SharedString::from(nsh_core::t!("mail.unread"))
-                        }
-                        Some(message) if message.flags.flagged => {
-                            SharedString::from(nsh_core::t!("mail.starred"))
-                        }
-                        _ => SharedString::default(),
-                    })
-                },
-                move || {
-                    row.with(|value| {
-                        value
-                            .as_ref()
-                            .is_some_and(|message| list.selection.get() == Some(message.id))
-                    })
-                },
-                move || row.with(|value| value.as_ref().is_some_and(|message| !message.flags.seen)),
-            )
-            .on_press(move || {
+            let data = computed(move || {
+                row.with(|value| {
+                    value
+                        .as_deref()
+                        .map_or_else(ui::MessageRowData::default, |message| {
+                            row_data(nav, message)
+                        })
+                })
+            });
+            let selected = move || selected_at(at.index());
+            let separated = move || {
+                let index = at.index();
+                let next = index.saturating_add(1);
+                list.with_page(|page| page.is_some_and(|page| next < page.rows.len()))
+                    && !selected_at(index)
+                    && !selected_at(next)
+            };
+            ui::message_row(data, selected, separated).on_press(move || {
                 if let Some(id) =
                     row.with_untracked(|value| value.as_ref().map(|message| message.id))
                 {
@@ -488,7 +485,7 @@ fn rows(nav: Nav, list: MailList) -> impl IntoElement {
             })
         },
     )
-    .estimated_item_size(px(56.0))
+    .estimated_item_size(px(92.0))
     .keys(move || {
         list.with_page(|page| {
             page.map_or_else(Vec::new, |page| {

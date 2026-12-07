@@ -33,7 +33,7 @@ pub(crate) fn settings_tab(nav: Nav) -> impl IntoElement {
         view()
             .px_2()
             .pb_2()
-            .child(ui::sidebar_heading("settings.title", None))
+            .child(ui::sidebar_heading(tr("settings.title"), None))
             .child(ui::tab_list(
                 TabsVariant::Sidebar,
                 "settings.title",

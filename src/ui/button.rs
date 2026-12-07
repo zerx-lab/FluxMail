@@ -9,6 +9,7 @@ use super::{
     kbd::kbd,
     motion::{FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, SOFT_SETTLE},
     tokens::{DISABLED_OPACITY, RING_WIDTH, SEARCH_MAX_WIDTH, control_height, small_radius},
+    tooltip::tip,
 };
 use crate::i18n::tr;
 
@@ -140,6 +141,34 @@ pub(crate) fn sized_icon_button(
         .min_w(size.height())
         .accessibility_label(move || Some(SharedString::from(name())))
         .child(glyph(Variant::Ghost, size, glyph_icon))
+}
+
+/// A round command of a column's header (the message list's sync, outbox
+/// and compose): a ghost circle at the chrome's size showing `glyph`, named
+/// by the translation of `name` for screen readers and in a tooltip on the
+/// desktops. Its glyph turns while `spinning` holds (a sync running), and
+/// stays still with reduced motion.
+pub(crate) fn header_button(
+    glyph_icon: Icon,
+    name: &'static str,
+    spinning: impl Fn() -> bool + Copy + 'static,
+) -> ButtonElement {
+    let size = ButtonSize::Sm;
+    let reduced = reduce_motion();
+    styled_with(Variant::Ghost, size, PRESS_SCALE_ICON)
+        .min_w(size.height())
+        .rounded_full()
+        .accessibility_label(move || Some(SharedString::from(nsh_core::t!(name))))
+        .when(is_desktop(), |button| {
+            button.tooltip(tip(tr(name), Placement::Bottom))
+        })
+        .child(
+            when(
+                move || spinning() && !reduced,
+                move || glyph(Variant::Ghost, size, glyph_icon).animate_spin(),
+            )
+            .otherwise(move || glyph(Variant::Ghost, size, glyph_icon)),
+        )
 }
 
 /// What opens the command palette from the title bar: a quiet field-shaped

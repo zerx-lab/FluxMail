@@ -80,6 +80,19 @@ pub(crate) fn pop_in(distance: f32) -> MotionSpec {
         .values(MotionChannel::Scale, [ENTER_SCALE, 1.0])
 }
 
+/// The scale a swapped glyph grows from (a star filling, a read mark
+/// changing).
+const SWAP_SCALE: f32 = 0.6;
+
+/// Grows in from [`SWAP_SCALE`] while fading in, over [`BASE_MS`]: a
+/// toggle's new glyph taking the old one's place.
+pub(crate) fn swap_in() -> MotionSpec {
+    let [x1, y1, x2, y2] = SOFT_SETTLE;
+    MotionSpec::new(KeyframeTiming::new(BASE_MS).easing(Easing::Bezier(x1, y1, x2, y2)))
+        .values(MotionChannel::Opacity, [0.0, 1.0])
+        .values(MotionChannel::Scale, [SWAP_SCALE, 1.0])
+}
+
 /// Slides in from `distance` points along the reading direction (negative:
 /// from the start side) while fading in, over [`BASE_MS`]: the next or
 /// previous step of a flow taking the place of the one before.

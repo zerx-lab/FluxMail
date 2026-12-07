@@ -13,7 +13,7 @@ use crate::{
     i18n::tr,
     nav::Nav,
     store::{Message, Store},
-    ui::{self, Icon, PaneSurface, Variant, reader as styled},
+    ui::{self, Icon, PaneSurface, reader as styled},
 };
 
 pub(super) fn reader(
@@ -122,54 +122,28 @@ fn selected_message(
             pending.set(Some(action));
         }
     };
+    // Opening an unread message reads it, as Mail does; the toolbar's
+    // button marks it unread again.
+    if !seen.get_untracked() && folders.with_untracked(|folders| folders.flags) {
+        store.run_operation(async move {
+            let read = FlagChange {
+                seen: Some(true),
+                ..FlagChange::default()
+            };
+            if let Err(error) = store.set_flags(id, read).await {
+                store.report("notifications.message_action", error);
+            }
+        });
+    }
     let archive = move || folders.with(FolderActions::archive);
     let trash = move || folders.with(|folders| folders.destination(MailboxRole::Trash));
     let actions = ui::menu(styled::actions_trigger(), false)
-        .child(ui::menu_item(None, tr("mail.reader.forward"), move || {
-            compose.set(Some(ComposeRequest::Forward(id)));
-        }))
         .child(
-            ui::menu_item(
-                None,
-                move || {
-                    nsh_core::t!(if starred.get() {
-                        "mail.reader.unstar"
-                    } else {
-                        "mail.reader.star"
-                    })
-                },
-                move || start(Action::Star(!starred.get_untracked())),
-            )
-            .disabled(flag_disabled),
+            ui::menu_item(Some(Icon::MoveTo), tr("mail.reader.move"), move || {
+                moving.set(true)
+            })
+            .disabled(move || busy() || folders.with(|folders| folders.destinations.is_empty())),
         )
-        .child(when(
-            move || folders.with(|folders| !folders.destinations.is_empty()),
-            move || {
-                ui::menu_item(None, tr("mail.reader.move"), move || moving.set(true)).disabled(busy)
-            },
-        ))
-        .child(when(
-            move || archive().is_some(),
-            move || {
-                ui::menu_item(Some(Icon::Archive), tr("mail.reader.archive"), move || {
-                    if let Some(to) = archive() {
-                        start(Action::Move(to));
-                    }
-                })
-                .disabled(busy)
-            },
-        ))
-        .child(when(
-            move || trash().is_some(),
-            move || {
-                ui::menu_item(Some(Icon::Trash), tr("mail.reader.trash"), move || {
-                    if let Some(to) = trash() {
-                        start(Action::Move(to));
-                    }
-                })
-                .disabled(busy)
-            },
-        ))
         .child(when(
             move || folders.with(FolderActions::permanent_delete),
             move || {
@@ -183,30 +157,82 @@ fn selected_message(
                 .disabled(busy)
             },
         ));
+    let respond = styled::toolbar_group()
+        .child(
+            styled::toolbar_button(|| (Icon::Reply, None), tr("mail.reader.reply"))
+                .on_press(move || compose.set(Some(ComposeRequest::Reply(id)))),
+        )
+        .child(
+            styled::toolbar_button(|| (Icon::ForwardMail, None), tr("mail.reader.forward"))
+                .on_press(move || compose.set(Some(ComposeRequest::Forward(id)))),
+        );
+    let file = styled::toolbar_group()
+        .child(
+            styled::toolbar_button(|| (Icon::Archive, None), tr("mail.reader.archive"))
+                .disabled(move || busy() || archive().is_none())
+                .on_press(move || {
+                    if let Some(to) = archive() {
+                        start(Action::Move(to));
+                    }
+                }),
+        )
+        .child(
+            styled::toolbar_button(|| (Icon::Trash, None), tr("mail.reader.trash"))
+                .disabled(move || busy() || trash().is_none())
+                .on_press(move || {
+                    if let Some(to) = trash() {
+                        start(Action::Move(to));
+                    }
+                }),
+        );
+    let mark = styled::toolbar_group()
+        .child(
+            styled::toolbar_button(
+                move || {
+                    let glyph = if seen.get() {
+                        Icon::Mail
+                    } else {
+                        Icon::MailOpen
+                    };
+                    (glyph, None)
+                },
+                move || {
+                    nsh_core::t!(if seen.get() {
+                        "mail.reader.mark_unread"
+                    } else {
+                        "mail.reader.mark_read"
+                    })
+                },
+            )
+            .disabled(flag_disabled)
+            .on_press(move || start(Action::Seen(!seen.get_untracked()))),
+        )
+        .child(
+            styled::toolbar_button(
+                move || {
+                    if starred.get() {
+                        (Icon::StarFilled, Some(ui::star_color()))
+                    } else {
+                        (Icon::Star, None)
+                    }
+                },
+                move || {
+                    nsh_core::t!(if starred.get() {
+                        "mail.reader.unstar"
+                    } else {
+                        "mail.reader.star"
+                    })
+                },
+            )
+            .disabled(flag_disabled)
+            .on_press(move || start(Action::Star(!starred.get_untracked()))),
+        )
+        .child(actions);
 
     view()
         .flex_1()
         .min_h(px(0.0))
-        .child(
-            styled::toolbar()
-                .child(
-                    ui::button(Variant::Ghost, tr("mail.reader.reply")).on_press(move || {
-                        compose.set(Some(ComposeRequest::Reply(id)));
-                    }),
-                )
-                .child(
-                    ui::button(Variant::Ghost, move || {
-                        nsh_core::t!(if seen.get() {
-                            "mail.reader.mark_unread"
-                        } else {
-                            "mail.reader.mark_read"
-                        })
-                    })
-                    .disabled(flag_disabled)
-                    .on_press(move || start(Action::Seen(!seen.get_untracked()))),
-                )
-                .child(actions),
-        )
+        .child(styled::toolbar().child(respond).child(file).child(mark))
         .child(when(busy, || ui::loading_state("mail.reader.moving")))
         .child(styled::message(
             dynamic(move || {
@@ -267,7 +293,10 @@ impl From<MessageBody> for Body {
 #[derive(PartialEq)]
 struct Envelope {
     subject: Option<SharedString>,
-    from: Option<SharedString>,
+    /// The sender's name, else their address.
+    sender: Option<SharedString>,
+    /// The sender's address, where their name is shown above it.
+    address: Option<SharedString>,
     to: Option<SharedString>,
     cc: Option<SharedString>,
     bcc: Option<SharedString>,
@@ -301,14 +330,16 @@ impl Envelope {
             .filter(|reply_to| !reply_to.is_empty())
             .or_else(|| body.map(|body| body.reply_to.as_slice()))
             .unwrap_or_default();
+        let (sender, address) = from.map_or((None, None), sender);
         Self {
             subject: (!subject.trim().is_empty()).then(|| SharedString::from(subject.to_owned())),
-            from: addresses(from),
+            sender,
+            address,
             to: addresses(to.iter()),
             cc: addresses(cc.iter()),
             bcc: body.and_then(|body| addresses(body.bcc.iter())),
             reply_to: addresses(reply_to.iter()),
-            date: styled::message_date(
+            date: ui::message_date(
                 protected
                     .and_then(|headers| headers.date)
                     .unwrap_or(message.date),
@@ -317,22 +348,12 @@ impl Envelope {
     }
 
     fn view(&self) -> AnyElement {
-        let fields = view()
-            .gap_1()
-            .child(styled::envelope_field("mail.reader.from", {
-                let from = self.from.clone();
-                move || {
-                    from.clone()
-                        .unwrap_or_else(|| nsh_core::t!("mail.reader.unknown_sender").into())
-                }
-            }));
-        let fields = fields.children(
+        let fields = view().pt_1().gap_0p5().children(
             [
                 ("mail.reader.to", &self.to),
                 ("mail.reader.cc", &self.cc),
                 ("mail.reader.bcc", &self.bcc),
                 ("mail.reader.reply_to", &self.reply_to),
-                ("mail.reader.date", &self.date),
             ]
             .into_iter()
             .filter_map(|(key, value)| {
@@ -348,9 +369,31 @@ impl Envelope {
                     .clone()
                     .unwrap_or_else(|| nsh_core::t!("mail.no_subject").into())
             },
+            self.sender
+                .clone()
+                .unwrap_or_else(|| nsh_core::t!("mail.reader.unknown_sender").into()),
+            self.address.clone(),
+            self.date.clone(),
             fields,
         )
         .into_element()
+    }
+}
+
+/// How the envelope names its sender: their name with their address under
+/// it, or their address alone where they gave no other name.
+fn sender(from: &Correspondent) -> (Option<SharedString>, Option<SharedString>) {
+    let name = from.name.as_deref().unwrap_or_default().trim();
+    let address = from.address.trim();
+    let address = (!address.is_empty()).then(|| SharedString::from(address.to_owned()));
+    if name.is_empty()
+        || address
+            .as_deref()
+            .is_some_and(|a| name.eq_ignore_ascii_case(a))
+    {
+        (address, None)
+    } else {
+        (Some(SharedString::from(name.to_owned())), address)
     }
 }
 

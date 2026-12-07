@@ -10,6 +10,7 @@ mod avatar;
 mod button;
 mod choice;
 mod columns;
+mod date;
 mod dialog;
 mod field;
 mod icon;
@@ -36,16 +37,17 @@ mod workbench;
 
 pub(crate) use avatar::avatar;
 pub(crate) use button::{
-    ButtonSize, Variant, button, icon_label_button, option_button, search_button,
-    sized_icon_button, sized_icon_label_button,
+    ButtonSize, Variant, button, header_button, icon_label_button, option_button, search_button,
+    sized_icon_label_button,
 };
 pub(crate) use choice::{choice, option};
 pub(crate) use columns::{compact_columns, desktop_columns};
+pub(crate) use date::{list_date, message_date};
 pub(crate) use dialog::{ModalPlacement, confirm_destructive, dialog_header, modal};
-pub(crate) use field::{caption, inline_error, text_field};
+pub(crate) use field::{caption, inline_error, search_field, text_field};
 pub(crate) use icon::Icon;
 pub(crate) use list::{list, list_row};
-pub(crate) use mail_row::{folder_row, message_row};
+pub(crate) use mail_row::{MessageRowData, message_row, star_color};
 pub(crate) use menu::{
     check_menu_item, danger_menu_item, menu, menu_item, menu_separator, menu_trigger,
 };
@@ -53,7 +55,9 @@ pub(crate) use motion::{SLIDE_LG, cross_fade, slide};
 pub(crate) use notifications::notification_layer;
 pub(crate) use page::{page, page_title, reading_column, section};
 pub(crate) use palette::{PaletteItem, palette};
-pub(crate) use pane::{PaneSurface, nav_columns, pane, sidebar_heading, sidebar_item};
+pub(crate) use pane::{
+    PaneSurface, count_badge, nav_columns, pane, sidebar_heading, sidebar_row, unread_value,
+};
 pub(crate) use slider::slider_row;
 pub(crate) use splash::{card, centered_panel, hero, splash};
 pub(crate) use state::{

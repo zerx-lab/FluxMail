@@ -1,0 +1,68 @@
+//! How a message's date reads: short in the list (the time today,
+//! "Yesterday", the day this year, the full date before), long above the
+//! message. Both are in the system's time zone and hour cycle, and their
+//! patterns are translations (`mail.date.*`).
+
+use jiff::{SignedDuration, Timestamp, ZonedDateTime, tz::TimeZone};
+use nsh_core::prelude::*;
+
+/// The system's time zone: the platform's IANA name, else UTC (headless,
+/// or a name the bundled database lacks).
+fn local_zone() -> TimeZone {
+    TimeZone::get(locale_settings().time_zone.as_str()).unwrap_or(TimeZone::UTC)
+}
+
+/// `seconds` since the Unix epoch in the system's time zone.
+fn zoned(seconds: i64, zone: TimeZone) -> Option<ZonedDateTime> {
+    Timestamp::from_second(seconds)
+        .ok()
+        .map(|at| at.to_zoned_datetime(zone))
+}
+
+/// The time of day in the system's hour cycle.
+fn time_of_day(at: &ZonedDateTime) -> String {
+    let pattern = if locale_settings().hour_cycle.twelve_hour() {
+        "%-I:%M %p"
+    } else {
+        "%H:%M"
+    };
+    at.strftime(pattern).to_string()
+}
+
+/// The present, by the app's clock (manual in tests).
+fn now(zone: TimeZone) -> Option<ZonedDateTime> {
+    let seconds = SignedDuration::try_from_secs_f64(nsh_core::time::unix_ms() / 1000.0).ok()?;
+    Timestamp::from_duration(seconds)
+        .ok()
+        .map(|at| at.to_zoned_datetime(zone))
+}
+
+/// A message's date in its list row: the time today, "Yesterday", the
+/// month and day this year, the full date before. Empty where `seconds`
+/// is out of range.
+pub(crate) fn list_date(seconds: i64) -> SharedString {
+    let zone = local_zone();
+    let Some(at) = zoned(seconds, zone.clone()) else {
+        return SharedString::default();
+    };
+    let today = now(zone).map(|now| now.date());
+    let date = at.date();
+    let text = match today {
+        Some(today) if date == today => time_of_day(&at),
+        Some(today) if today.yesterday().is_ok_and(|yesterday| yesterday == date) => {
+            nsh_core::t!("mail.date.yesterday")
+        }
+        Some(today) if date.year() == today.year() && date < today => {
+            at.strftime(&nsh_core::t!("mail.date.day")).to_string()
+        }
+        _ => at.strftime(&nsh_core::t!("mail.date.full")).to_string(),
+    };
+    text.into()
+}
+
+/// A message's date above it: the full date and the time of day.
+pub(crate) fn message_date(seconds: i64) -> Option<SharedString> {
+    let at = zoned(seconds, local_zone())?;
+    let date = at.strftime(&nsh_core::t!("mail.date.full")).to_string();
+    Some(format!("{date} {}", time_of_day(&at)).into())
+}

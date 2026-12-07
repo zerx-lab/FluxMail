@@ -69,6 +69,29 @@ pub(crate) const PALETTE_LIST_HEIGHT: Points = px(360.0);
 /// An account's avatar in a sidebar row.
 pub(crate) const AVATAR_SIZE: Points = px(24.0);
 
+/// The sender's avatar beside a message's envelope.
+pub(crate) const ENVELOPE_AVATAR_SIZE: Points = px(36.0);
+
+/// The dot marking an unread message, in its row's leading slot.
+pub(crate) const UNREAD_DOT: Points = px(8.0);
+
+/// The leading slot of a message row that holds the unread dot; the row's
+/// texts and the hairline between rows start after it.
+pub(crate) const ROW_LEADING_SLOT: Points = px(16.0);
+
+/// The widest a message's text runs in the reading pane before it wraps.
+pub(crate) const READING_MAX_WIDTH: Points = px(720.0);
+
+/// The gap between the floating sidebar panel and the window's paper, and
+/// between the panel's edge and its rows.
+pub(crate) const PANEL_INSET: Points = px(8.0);
+
+/// The padding between a toolbar group's edge and its round buttons.
+pub(crate) const GROUP_INSET: Points = px(2.0);
+
+/// A round button inside a toolbar group.
+pub(crate) const GROUP_BUTTON: Points = px(28.0);
+
 /// A switch's track: its width, its height, and the inset its thumb keeps.
 pub(crate) const SWITCH_WIDTH: Points = px(36.0);
 pub(crate) const SWITCH_HEIGHT: Points = px(20.0);
@@ -103,4 +126,10 @@ pub(crate) fn row_height() -> Points {
 /// radius (tracked), so a theme that squares its corners squares them too.
 pub(crate) fn small_radius() -> Points {
     px(theme().radius.0 / 2.0)
+}
+
+/// The floating sidebar panel's corners: the rows' corners plus the inset
+/// between them, so the two curves stay concentric.
+pub(crate) fn panel_radius() -> Points {
+    px(theme().radius.0 + PANEL_INSET.0)
 }

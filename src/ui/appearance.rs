@@ -99,7 +99,7 @@ pub(crate) fn window_attributes(prefs: Preferences) -> impl Fn() -> WindowAttrib
 
 /// The Liquid Glass of a blur strength on macOS: the material Rex and the
 /// system's own windows use, sharper and deeper than `NSVisualEffectView`.
-fn glass_effect(prefs: Preferences) -> GlassEffect {
+pub(crate) fn glass_effect(prefs: Preferences) -> GlassEffect {
     match active_glass(prefs) {
         Some(glass) if os() == Os::MacOs => match glass.blur {
             Blur::None => GlassEffect::None,
@@ -107,6 +107,18 @@ fn glass_effect(prefs: Preferences) -> GlassEffect {
             Blur::Strong => GlassEffect::Regular,
         },
         _ => GlassEffect::None,
+    }
+}
+
+/// The Liquid Glass behind a toolbar capsule, as the system's own toolbars
+/// have it on macOS (drawn from macOS 26): there at rest, so the pointer
+/// only washes the button under it and nothing pops in. `None` elsewhere,
+/// where the capsule keeps a quiet fill.
+pub(crate) fn toolbar_glass() -> GlassEffect {
+    if os() == Os::MacOs {
+        GlassEffect::Regular
+    } else {
+        GlassEffect::None
     }
 }
 

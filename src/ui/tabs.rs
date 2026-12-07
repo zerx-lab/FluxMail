@@ -12,6 +12,7 @@ use nsh_core::{geometry::Axis, prelude::*};
 use super::{
     icon::{Icon, IconSize, icon},
     motion::settle,
+    pane::{count_badge, unread_value},
     tokens::{RING_WIDTH, control_height},
 };
 use crate::i18n::tr;
@@ -30,11 +31,16 @@ pub(crate) enum TabsVariant {
 /// corners are the list's less it, so the two curves stay concentric.
 const INSET: f32 = 4.0;
 
-/// One item: its value, its glyph, and its label's key.
+/// How many unread messages a place holds (tracked).
+type Badge = Rc<dyn Fn() -> u32>;
+
+/// One item: its value, its glyph, its label's key, and the count at its
+/// end.
 pub(crate) struct TabItem<T> {
     value: T,
     glyph: Icon,
     label: &'static str,
+    badge: Option<Badge>,
 }
 
 pub(crate) fn tab_item<T>(value: T, glyph: Icon, label: &'static str) -> TabItem<T> {
@@ -42,6 +48,16 @@ pub(crate) fn tab_item<T>(value: T, glyph: Icon, label: &'static str) -> TabItem
         value,
         glyph,
         label,
+        badge: None,
+    }
+}
+
+impl<T> TabItem<T> {
+    /// The unread messages of a sidebar's place (tracked), at the row's
+    /// end while there are any; screen readers hear it as the tab's value.
+    pub(crate) fn badge(mut self, count: impl Fn() -> u32 + 'static) -> Self {
+        self.badge = Some(Rc::new(count));
+        self
     }
 }
 
@@ -65,6 +81,7 @@ pub(crate) fn tab_list<T: Copy + PartialEq + 'static>(
                  value,
                  glyph,
                  label,
+                 badge,
              }| {
                 let current = {
                     let selected = Rc::clone(&selected);
@@ -81,7 +98,8 @@ pub(crate) fn tab_list<T: Copy + PartialEq + 'static>(
                 let item = match variant {
                     TabsVariant::Sidebar => item
                         .min_h(control_height())
-                        .px_2()
+                        .ps_2()
+                        .pe_3()
                         .rounded(move || theme().radius)
                         .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.5))),
                     TabsVariant::Segmented => item
@@ -90,11 +108,17 @@ pub(crate) fn tab_list<T: Copy + PartialEq + 'static>(
                         .rounded(move || px((theme().radius.0 - INSET).max(0.0)))
                         .hover(|s| s.bg(move || theme().background.opacity(0.5))),
                 };
+                let item = match &badge {
+                    Some(count) => {
+                        let count = Rc::clone(count);
+                        item.accessibility_value(move || unread_value(count()))
+                    }
+                    None => item,
+                };
                 let glyph_color = {
                     let current = current.clone();
                     move || match variant {
-                        TabsVariant::Sidebar if current() => theme().sidebar_primary,
-                        TabsVariant::Sidebar => theme().muted_foreground,
+                        TabsVariant::Sidebar => theme().sidebar_primary,
                         TabsVariant::Segmented if current() => theme().foreground,
                         TabsVariant::Segmented => theme().muted_foreground,
                     }
@@ -105,6 +129,10 @@ pub(crate) fn tab_list<T: Copy + PartialEq + 'static>(
                     TabsVariant::Segmented if current() => theme().foreground,
                     TabsVariant::Segmented => theme().muted_foreground,
                 };
+                let weight = match variant {
+                    TabsVariant::Sidebar => FontWeight::NORMAL,
+                    TabsVariant::Segmented => FontWeight::MEDIUM,
+                };
                 settle(item, reduced)
                     .child(icon(glyph, IconSize::Md).text_color(glyph_color))
                     .child(
@@ -112,9 +140,10 @@ pub(crate) fn tab_list<T: Copy + PartialEq + 'static>(
                             .flex_1()
                             .truncate()
                             .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(weight)
                             .text_color(label_color),
                     )
+                    .child(badge.map(count_badge))
                     .into_element()
             },
         )
@@ -123,6 +152,7 @@ pub(crate) fn tab_list<T: Copy + PartialEq + 'static>(
     match variant {
         TabsVariant::Sidebar => list
             .orientation(Axis::Vertical)
+            .gap_0p5()
             .indicator_style(|s| {
                 s.left(px(0.0))
                     .right(px(0.0))

@@ -8,7 +8,9 @@ use nsh_core::AccessibilityState;
 use nsh_core::prelude::*;
 
 use super::{
-    motion::{FAST_MS, INSTANT_MS, RISE_SM, rise_in},
+    button::{ButtonSize, sized_icon_button},
+    icon::{Icon, IconSize, icon},
+    motion::{FAST_MS, INSTANT_MS, RISE_SM, fade_in, rise_in},
     tokens::{RING_WIDTH, control_height},
 };
 use crate::i18n::tr;
@@ -187,6 +189,54 @@ impl IntoElement for TextField {
             .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
         view().gap_1().child(caption).child(control).into_element()
     }
+}
+
+/// The search field at the top of a list: no visible label (`label`, a
+/// key, names it for screen readers), a magnifier before the text, and a
+/// clear button at its end while `clearable` holds (text typed or a search
+/// shown). Return runs `on_submit`; the clear button runs `on_clear`.
+pub(crate) fn search_field(
+    label: &'static str,
+    value: Signal<String>,
+    clearable: impl Fn() -> bool + Copy + 'static,
+    on_submit: impl Fn() + 'static,
+    on_clear: impl Fn() + Clone + 'static,
+) -> impl IntoElement {
+    let control = input()
+        .label(tr(label))
+        .flex_1()
+        .min_w(px(0.0))
+        .self_stretch()
+        .value(move || value.get())
+        .placeholder(tr(label))
+        .on_change(move |next: &str| value.set(next.to_owned()))
+        .on_submit(move |_: &str| on_submit())
+        .auto_correct(false)
+        .text_sm()
+        .text_color(move || theme().foreground)
+        .placeholder_color(move || color(theme().muted_foreground));
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .min_h(control_height())
+        .ps_2p5()
+        .pe_1()
+        .rounded(move || theme().radius)
+        .bg(move || theme().foreground.opacity(0.05))
+        .transition_colors()
+        .duration(INSTANT_MS)
+        .focus_within(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .child(icon(Icon::Search, IconSize::Sm).text_color(move || theme().muted_foreground))
+        .child(control)
+        .child(when(clearable, move || {
+            let on_clear = on_clear.clone();
+            let entrance = motion().entering(fade_in(INSTANT_MS));
+            sized_icon_button(ButtonSize::Xs, Icon::Close, tr("mail.clear_search"))
+                .rounded_full()
+                .bind_motion(&entrance)
+                .on_press(on_clear)
+        }))
 }
 
 /// An error message under the control it is about, announced to screen

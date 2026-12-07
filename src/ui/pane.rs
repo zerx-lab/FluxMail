@@ -3,35 +3,43 @@
 //!
 //! On the desktops the window's title bar belongs to the workbench, so a
 //! column's header is a plain band under it: a content column shows its
-//! title there; a sidebar shows none (its sections say what it holds).
-//! iOS and Android show the system's header instead, titled the same.
+//! title there; a sidebar shows none (its sections say what it holds) and
+//! floats as a rounded panel over the window's paper. iOS and Android show
+//! the system's header instead, titled the same.
 
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
-use nsh_base::{nav_page, nav_stack, theme};
+use nsh_base::{ButtonElement, button, nav_page, nav_stack, theme};
 use nsh_core::{
+    AccessibilityValue, GlassEffect,
     element::{NavPage, os},
     platform::Os,
     prelude::*,
 };
 
 use super::{
-    appearance::{content_surface, sidebar_surface},
+    appearance::{content_surface, glass_effect, sidebar_surface},
     button::icon_button,
-    icon::Icon,
-    tokens::{HAIRLINE, SETTINGS_NAV_WIDTH, row_height},
+    icon::{Icon, IconSize, icon},
+    motion::settle,
+    tokens::{
+        GUTTER, HAIRLINE, PANEL_INSET, RING_WIDTH, SETTINGS_NAV_WIDTH, control_height,
+        panel_radius, row_height,
+    },
 };
 use crate::store::use_preferences;
 
 /// What a column holds, which decides its surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PaneSurface {
-    /// Places to go: the sidebar's color over the window's glass.
+    /// Places to go: a floating panel on the desktops, the sidebar's color
+    /// over the window's glass elsewhere.
     Sidebar,
     /// What the person reads: the background's color over the window's
     /// glass, a hairline at its leading edge.
     Content,
-    /// The message list shares its desktop dock's material.
+    /// The message list: the desktop dock's paper, a large title without a
+    /// divider under it.
     Mailbox,
     /// The stable paper surface for a message, independent of the desktop behind it.
     Reader,
@@ -46,6 +54,7 @@ pub(crate) struct Pane<T> {
     surface: PaneSurface,
     title: T,
     subtitle: Option<Rc<dyn Fn() -> String>>,
+    actions: Option<AnyElement>,
     back: Option<Back>,
     footer: Option<AnyElement>,
     titled: bool,
@@ -58,6 +67,7 @@ pub(crate) fn pane<T: Fn() -> String + Copy + 'static>(surface: PaneSurface, tit
         surface,
         title,
         subtitle: None,
+        actions: None,
         back: None,
         footer: None,
         titled: true,
@@ -75,6 +85,12 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
     /// A line under the title (what the column covers).
     pub(crate) fn subtitle(mut self, subtitle: impl Fn() -> String + 'static) -> Self {
         self.subtitle = Some(Rc::new(subtitle));
+        self
+    }
+
+    /// Commands at the header's end, on the title's line.
+    pub(crate) fn actions(mut self, actions: impl IntoElement) -> Self {
+        self.actions = Some(actions.into_element());
         self
     }
 
@@ -111,6 +127,7 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
             surface,
             title,
             subtitle,
+            actions,
             back,
             footer,
             titled,
@@ -123,25 +140,37 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
             })
         };
         let header = (titled && surface != PaneSurface::Sidebar).then(|| {
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .min_h(row_height())
-                .px_2()
-                .py_2()
-                .border_b(HAIRLINE)
-                .border_color(move || theme().border)
-                .child(back.clone().map(back_button))
-                .child(header_titles(title, subtitle))
+            let back = back.clone().map(back_button);
+            match surface {
+                PaneSurface::Mailbox => large_header(title, subtitle, actions, back),
+                _ => view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .min_h(row_height())
+                    .px_2()
+                    .py_2()
+                    .border_b(HAIRLINE)
+                    .border_color(move || theme().border)
+                    .child(back)
+                    .child(header_titles(title, subtitle))
+                    .child(actions),
+            }
         });
         let body = view()
             .flex_1()
             .min_h(px(0.0))
             .child(view().flex_1().min_h(px(0.0)).child(content))
             .child(footer);
-        let column = paint(surface, view().flex_1().min_h(px(0.0)));
-        window_page(column.child(header).child(body), over, move |page| {
+        let column = paint(surface, view().flex_1().min_h(px(0.0)))
+            .child(header)
+            .child(body);
+        let column = if surface == PaneSurface::Sidebar && is_desktop() {
+            floating_panel(column).into_element()
+        } else {
+            column.into_element()
+        };
+        window_page(column, over, move |page| {
             let page = page.title(title);
             match back {
                 // iOS's split view shows the way back itself.
@@ -168,6 +197,37 @@ fn paint(surface: PaneSurface, column: View) -> View {
     .border_color(move || theme().border)
 }
 
+/// The desktop sidebar as a panel floating [`PANEL_INSET`] inside its
+/// column: the sidebar's color (as see-through as the glass) inside a
+/// hairline edge, with Liquid Glass over it where the window's glass is on
+/// (macOS). Its corners are concentric with its rows', which sit the same
+/// inset inside it.
+fn floating_panel(column: View) -> View {
+    let prefs = use_preferences();
+    let effect = computed(move || glass_effect(prefs));
+    view().flex_1().min_h(px(0.0)).p(PANEL_INSET).child(
+        view()
+            .flex_1()
+            .min_h(px(0.0))
+            .rounded(panel_radius)
+            .overflow_hidden()
+            .border(HAIRLINE)
+            .border_color(move || theme().sidebar_border)
+            .bg(move || sidebar_surface(prefs))
+            .child(dynamic(move || {
+                let effect = effect.get();
+                (effect != GlassEffect::None).then(|| {
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .rounded(panel_radius)
+                        .glass_effect(effect)
+                })
+            }))
+            .child(column),
+    )
+}
+
 /// A surface of the main window: `column`, its header included. On the
 /// desktops a plain column: NSH puts an opaque backdrop in the window's
 /// color under every navigation page there (macOS and Windows), which
@@ -187,6 +247,46 @@ pub(super) fn window_page(
         .child(page(nav_page().child(column)))
         .child(over)
         .into_element()
+}
+
+/// The message list's header on the desktops: a large title sharing its
+/// line with the commands at its end, what it covers under it, and no
+/// divider: the list's rows start right below.
+fn large_header<T: Fn() -> String + Copy + 'static>(
+    title: T,
+    subtitle: Option<Rc<dyn Fn() -> String>>,
+    actions: Option<AnyElement>,
+    back: Option<impl IntoElement>,
+) -> View {
+    view()
+        .px(GUTTER)
+        .pt_3()
+        .pb_2()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .min_h(control_height())
+                .child(back)
+                .child(
+                    text(title)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .role(AccessibilityRole::Header)
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(actions),
+        )
+        .child(subtitle.map(|subtitle| {
+            text(move || subtitle())
+                .truncate()
+                .text_xs()
+                .text_color(move || theme().muted_foreground)
+        }))
 }
 
 /// The title and subtitle of a content column's header band.
@@ -214,21 +314,23 @@ fn header_titles<T: Fn() -> String + Copy + 'static>(
         }))
 }
 
-/// The title of a group of a sidebar's places (`title`, a key): small and
+/// The title of a group of a sidebar's places (`title`, tracked): small and
 /// quiet, on the places' leading edge, a header for screen readers. An
-/// `action` (a small button or menu that acts on the group, as adding to
-/// it) sits at its end.
-pub(crate) fn sidebar_heading(title: &'static str, action: Option<AnyElement>) -> impl IntoElement {
+/// `action` (a small button or menu that acts on the group) sits at its end.
+pub(crate) fn sidebar_heading(
+    title: impl Fn() -> String + 'static,
+    action: Option<AnyElement>,
+) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
         .gap_1()
+        .min_h(px(28.0))
         .ps_2()
         .pe_1()
         .pt_3()
-        .pb_1()
         .child(
-            text(crate::i18n::tr(title))
+            text(title)
                 .flex_1()
                 .truncate()
                 .role(AccessibilityRole::Header)
@@ -239,49 +341,72 @@ pub(crate) fn sidebar_heading(title: &'static str, action: Option<AnyElement>) -
         .child(action)
 }
 
-/// An item of a sidebar that is not a place to go (an account): `leading`
-/// (an avatar), `title` and `detail` (tracked), and `trailing` (its menu).
-/// It draws no hover, as it takes no press of its own.
-pub(crate) fn sidebar_item(
-    leading: impl IntoElement,
-    title: impl Fn() -> String + 'static,
-    detail: impl Fn() -> Option<String> + 'static,
-    trailing: impl IntoElement,
-) -> View {
-    let detail = Rc::new(detail);
-    let has_detail = {
-        let detail = Rc::clone(&detail);
-        move || detail().is_some()
-    };
-    view()
+/// A place of a sidebar outside its tab list (an account's folder, adding
+/// an account): the tab list's rows' height, padding, glyph slot and
+/// corners, on the sidebar's selection while `selected` holds.
+pub(crate) fn sidebar_row(
+    glyph: Icon,
+    label: impl IntoReactive<SharedString>,
+    selected: impl Fn() -> bool + Copy + 'static,
+) -> ButtonElement {
+    let reduced = reduce_motion();
+    let row = button()
         .flex_row()
         .items_center()
+        .justify_start()
         .gap_2()
-        .min_h(row_height())
+        .min_h(control_height())
         .ps_2()
-        .pe_1()
-        .py_1()
-        .child(leading)
+        .pe_3()
+        .rounded(move || theme().radius)
+        .selected(selected)
+        .style_when(selected, |s| s.bg(move || theme().sidebar_accent))
+        .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.5)))
+        .active(|s| s.bg(move || theme().sidebar_accent))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
+    settle(row, reduced)
+        .child(icon(glyph, IconSize::Md).text_color(move || theme().sidebar_primary))
         .child(
-            view()
+            text(label)
                 .flex_1()
-                .min_w(px(0.0))
-                .child(
-                    text(title)
-                        .truncate()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().sidebar_foreground),
-                )
-                .child(when(has_detail, move || {
-                    let detail = Rc::clone(&detail);
-                    text(move || detail().unwrap_or_default())
-                        .truncate()
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground)
-                })),
+                .truncate()
+                .text_sm()
+                .text_color(move || {
+                    if selected() {
+                        theme().sidebar_accent_foreground
+                    } else {
+                        theme().sidebar_foreground
+                    }
+                }),
         )
-        .child(trailing)
+}
+
+/// The unread count at a sidebar row's end while there are any, in
+/// tabular figures so neighbouring counts align. Hidden from screen
+/// readers, which hear [`unread_value`] on the row instead.
+pub(crate) fn count_badge(count: Rc<dyn Fn() -> u32>) -> impl IntoElement {
+    let shown = Rc::clone(&count);
+    when(
+        move || shown() > 0,
+        move || {
+            let count = Rc::clone(&count);
+            text(move || SharedString::from(count().to_string()))
+                .flex_shrink(0.0)
+                .text_xs()
+                .tabular_nums()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().muted_foreground)
+                .accessibility_elements_hidden(true)
+        },
+    )
+}
+
+/// A place's unread count as screen readers hear it: none while zero.
+pub(crate) fn unread_value(count: u32) -> Option<AccessibilityValue> {
+    (count > 0).then(|| AccessibilityValue {
+        text: Some(Arc::from(nsh_core::t!("mail.unread_count", count = count))),
+        ..AccessibilityValue::default()
+    })
 }
 
 /// Two fixed columns for a tab of the workbench (the settings): `side`, a

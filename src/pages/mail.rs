@@ -4,7 +4,7 @@
 //! `UISplitViewController` there. Where the window is compact one column
 //! shows at a time.
 
-use fluxmail_proto::{Account, Mailbox as Folder};
+use fluxmail_proto::{Account, Mailbox as Folder, MailboxRole};
 use nsh_core::prelude::*;
 
 use super::{
@@ -66,12 +66,45 @@ pub(super) fn glyph(mailbox: Mailbox) -> Icon {
     }
 }
 
-/// The places: every mailbox, then the accounts. Off the desktops the
-/// settings button is at the foot.
+/// The glyph of an account's folder, after its role.
+fn folder_glyph(role: MailboxRole) -> Icon {
+    match role {
+        MailboxRole::Inbox => Icon::Inbox,
+        MailboxRole::Drafts => Icon::Drafts,
+        MailboxRole::Sent => Icon::Send,
+        MailboxRole::Archive => Icon::Archive,
+        MailboxRole::Trash => Icon::Trash,
+        MailboxRole::Junk => Icon::Junk,
+        MailboxRole::All => Icon::Mail,
+        MailboxRole::Flagged => Icon::Star,
+        _ => Icon::Folder,
+    }
+}
+
+/// The unread messages of every account's folders of `mailbox`'s kind
+/// (tracked). Drafts and sent mail count none: they are the person's own.
+fn unread(store: Store, mailbox: Mailbox) -> u32 {
+    if matches!(mailbox, Mailbox::Drafts | Mailbox::Sent) {
+        return 0;
+    }
+    let role = mailbox.role();
+    store
+        .mailboxes()
+        .iter()
+        .filter(|folder| folder.role == role)
+        .fold(0, |sum, folder| sum.saturating_add(folder.unread))
+}
+
+/// The places: every mailbox, then each account's folders under its name,
+/// then adding an account. Off the desktops the settings button is at the
+/// foot.
 fn sidebar(store: Store, nav: Nav) -> AnyElement {
     let mailboxes = Mailbox::ALL
         .into_iter()
-        .map(|mailbox| tab_item(Some(mailbox), glyph(mailbox), mailbox.label()))
+        .map(|mailbox| {
+            tab_item(Some(mailbox), glyph(mailbox), mailbox.label())
+                .badge(move || unread(store, mailbox))
+        })
         .collect();
     let pane = ui::pane(PaneSurface::Sidebar, tr("mail.mailboxes"));
     let pane = if is_desktop() {
@@ -85,15 +118,11 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
         )
         .over(settings_pages(nav))
     };
-    let add = ui::sized_icon_button(ButtonSize::Sm, Icon::Plus, tr("accounts.add"))
-        .on_press(move || nav.open_add_account(AddStep::Choose))
-        .into_element();
     pane.content(
         scroll().flex_1().child(
             view()
-                .px_2()
-                .pb_2()
-                .child(ui::sidebar_heading("mail.mailboxes", None))
+                .p_2()
+                .child(ui::sidebar_heading(tr("mail.mailboxes"), None))
                 .child(ui::tab_list(
                     TabsVariant::Sidebar,
                     "mail.mailboxes",
@@ -105,24 +134,25 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
                         }
                     },
                 ))
-                .child(ui::sidebar_heading("mail.accounts", Some(add)))
                 .child(each(
                     move || store.accounts(),
                     |account: &Account| account.id,
-                    move |account, _| account_item(store, nav, account),
-                )),
+                    move |account, _| account_section(store, nav, account),
+                ))
+                .child(
+                    view().pt_3().child(
+                        ui::sidebar_row(Icon::Plus, tr("accounts.add"), || false)
+                            .on_press(move || nav.open_add_account(AddStep::Choose)),
+                    ),
+                ),
         ),
     )
 }
 
-/// An account of the sidebar: its avatar, its name and address, and its
-/// menu (its settings, removing it).
-fn account_item(store: Store, nav: Nav, account: ReadSignal<Account>) -> impl IntoElement {
+/// An account of the sidebar: its name as a heading with its menu (its
+/// settings, removing it) at the end, and its folders under it.
+fn account_section(store: Store, nav: Nav, account: ReadSignal<Account>) -> impl IntoElement {
     let label = move || account.with(|account| account.label().to_owned());
-    let detail = move || {
-        account
-            .with(|account| (!account.display_name.is_empty()).then(|| account.address.to_string()))
-    };
     let name = move || {
         nsh_core::t!(
             "accounts.menu",
@@ -140,7 +170,8 @@ fn account_item(store: Store, nav: Nav, account: ReadSignal<Account>) -> impl In
             Some(Icon::Trash),
             tr("accounts.list.remove"),
             move || remove_account(store, account.get_untracked()),
-        ));
+        ))
+        .into_element();
     let folders = move || {
         let id = account.with(|account| account.id);
         let mut folders = store.mailboxes();
@@ -149,16 +180,25 @@ fn account_item(store: Store, nav: Nav, account: ReadSignal<Account>) -> impl In
         folders
     };
     view()
-        .child(ui::sidebar_item(ui::avatar(label), label, detail, actions))
-        .child(view().ps_4().child(each(
+        .child(ui::sidebar_heading(label, Some(actions)))
+        .child(view().gap_0p5().child(each(
             folders,
             |folder: &Folder| folder.id,
-            move |folder, _| {
-                ui::folder_row(
-                    move || folder.with(|folder| folder.path.join(" / ")),
-                    move || nav.folder() == Some(folder.with(|folder| folder.id)),
-                )
-                .on_press(move || nav.select_folder(folder.with_untracked(|folder| folder.id)))
-            },
+            move |folder, _| folder_item(nav, folder),
         )))
+}
+
+/// A folder of an account: its role's glyph, its path, and its unread
+/// count.
+fn folder_item(nav: Nav, folder: ReadSignal<Folder>) -> impl IntoElement {
+    let id = move || folder.with(|folder| folder.id);
+    let unread = move || folder.with(|folder| folder.unread);
+    ui::sidebar_row(
+        folder.with_untracked(|folder| folder_glyph(folder.role)),
+        move || folder.with(|folder| folder.path.join(" / ")),
+        move || nav.folder() == Some(id()),
+    )
+    .accessibility_value(move || ui::unread_value(unread()))
+    .child(ui::count_badge(std::rc::Rc::new(unread)))
+    .on_press(move || nav.select_folder(folder.with_untracked(|folder| folder.id)))
 }

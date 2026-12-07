@@ -10,7 +10,7 @@
 //! compact (a phone), the app saying which shows.
 
 use nsh_base::{
-    ColumnVisibility,
+    ColumnVisibility, ResizeHandleContext,
     dock::{DockAreaLayout, DockLayout, DockNode, DockPanel, DockPlacement, DockRegion},
     dock_area, split_view, theme,
 };
@@ -67,8 +67,16 @@ pub(crate) fn desktop_columns(
         // A column is not a tab: no tab bar shows.
         .tab_bar_style(|s: StyleRefinement| s.hidden())
         // Reserve room for the outer half of the 4pt grip at the sidebar edge.
+        // The floating sidebar is its own boundary: its edge draws no line,
+        // only the grip on hover. The list and the reader share a hairline.
         .dock_class(Some(SharedString::from("overflow-visible mr-0.5")))
-        .handle_class(Some(SharedString::from("bg-border")))
+        .render_handle(move |_: &ResizeHandleContext| {
+            view()
+                .absolute()
+                .inset_0()
+                .bg(move || theme().border)
+                .into_element()
+        })
         .handle_thumb_class(Some(SharedString::from(
             "w-1 h-8 rounded-full bg-muted-foreground opacity-0 group-hover:opacity-60 group-active:opacity-100",
         )))
