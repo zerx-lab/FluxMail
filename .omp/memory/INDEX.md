@@ -23,8 +23,9 @@
 - [pgp-crate-quirks](entries/pgp-crate-quirks.md) · gotcha · pgp 0.21.1:锁定私钥签名只报 invalid input(先查 is_encrypted 返回 PassphraseRequired);v6 有效期在直接密钥签名里;secret::export 忽略 public 参数，吊销/续期后用 Crypto::update_secret 同步
 - [carddav-ntlm-connection](entries/carddav-ntlm-connection.md) · decision · CardDAV 的 HTTP NTLM 每个请求在同一连接上走完三步握手,依赖 agent 每主机只留一条空闲连接加交换锁;服务器在 NTLM 质询里回 Connection: close 即报 Protocol 错误
 - [wks-protocol-facts](entries/wks-protocol-facts.md) · fact · WKS 确认请求外层 multipart/signed,内层 application/vnd.gnupg.wks 部分是 ASCII 装甲的加密消息;keyserver 找到的提供方密钥签名状态为 Unverified,引擎接受 Valid/Unverified 但要求签名指纹等于该密钥
-- [arrival-hooks-per-round](entries/arrival-hooks-per-round.md) · decision · 新邮件到达类钩子(如回复提醒取消)挂在 worker 每轮同步末按轮扫描,不挂某个驱动的 store_items;定时任务(snooze、回复提醒到期、保留策略)共用 snooze::round 计时线程
+- [arrival-hooks-per-round](entries/arrival-hooks-per-round.md) · decision · 新邮件到达类钩子(回复提醒取消、IMAP 正文预取)挂在 worker 每轮同步末按轮运行,不挂某个驱动的 store_items;定时任务(snooze、回复提醒到期、保留策略)共用 snooze::round 计时线程
 - [jscontact-vcard-bridge](entries/jscontact-vcard-bridge.md) · gotcha · JMAP 联系人经 vCard 桥接:VCard::new 只有全名时会猜 N 拆分,回写 JSContact 须区分猜测与真实编辑;ContactCard state 整账户共享,增量要按 addressBookIds 自行过滤
 - [people-api-quirks](entries/people-api-quirks.md) · fact · Google People API:syncToken 约 7 天过期回 400 EXPIRED_SYNC_TOKEN(或 410)须全量重拉且绑定首次 personFields;updateContact etag 冲突是 400 FAILED_PRECONDITION 非 412;contactGroups.list 不带成员需 batchGet+maxMembers;缺 contacts 作用域回 403 ACCESS_TOKEN_SCOPE_INSUFFICIENT
 - [graph-contacts-facts](entries/graph-contacts-facts.md) · fact · Graph 联系人:v1.0 GET contactFolders 不列默认文件夹(用 contactFolders/contacts 或 /me/contacts 的 parentFolderId);delta 只有按文件夹;无 UID 查找(丢应答重试会建出重复卡)、无分组、无删除照片接口
 - [nsh-part-state-styles](entries/nsh-part-state-styles.md) · gotcha · NSH 0.8.0 组件部件样式(item_style 等 TextPartStyle/StyleRefinement)没有 focus:/hover: 变体方法,状态样式只能走 *_class 主题类(如 focus:bg-accent);View::expanded_style 收 Style 值不收闭包
+- [cargo-run-data-dir](entries/cargo-run-data-dir.md) · gotcha · macOS 上 cargo run(直接跑 target/debug 二进制)的数据目录是 ~/Library/Application Support/default,不是 com.example.fluxmail;后者是 nsh run 的

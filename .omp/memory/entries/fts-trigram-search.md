@@ -3,7 +3,7 @@ id: fts-trigram-search
 kind: gotcha
 summary: message_search 是 FTS5 trigram 虚拟表:<3 字符查询走转义 % _ \ 的 LIKE;加列只能重建表(重建删除触发器);文本条件须用 {subject sender recipients body} 列过滤;SeaORM 不认识虚拟表,只能手写迁移
 anchors: [crates/fluxmail-store-sqlite/src/search.rs, crates/fluxmail-store-sqlite/src/migrate.rs]
-verified: 2026-12-03
+verified: 2026-12-07
 ttl_days: 90
 ---
 
