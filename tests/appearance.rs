@@ -198,3 +198,85 @@ fn glass_is_not_offered_where_the_platform_has_none() {
             .shows("Window glass needs macOS or Windows 11.")
     );
 }
+
+#[test]
+fn main_window_restores_bounds_at_launch_without_forcing_default_size() {
+    use nsh_core::{
+        Bounds, Point, Size,
+        desktop::{Display, DisplayId, TitleBarStyle, WindowMode, WindowPlacement, WindowState},
+        prelude::px,
+    };
+
+    let root = nsh_app_fluxmail::test_root();
+    let launch = root
+        .main_window_ref()
+        .expect("root configures main window launch options");
+    assert!(launch.restore_bounds);
+    assert_eq!(launch.default_size, None);
+    assert_eq!(
+        launch.attributes.min_size,
+        Some(Some(Size::new(px(900.0), px(560.0))))
+    );
+    assert_eq!(
+        launch.attributes.title_bar.map(|bar| (bar.style, bar.height)),
+        Some((TitleBarStyle::Hidden, Some(px(38.0))))
+    );
+
+    let dir = tempdir().unwrap();
+    let restored = WindowPlacement::new(
+        WindowMode::Normal,
+        Bounds::new(
+            Point::new(px(180.0), px(90.0)),
+            Size::new(px(1440.0), px(920.0)),
+        ),
+    );
+    let storage_path = dir.path().join("storage.json");
+    let stored = serde_json::json!({
+        "nsh.window:main": serde_json::to_string(&restored).unwrap(),
+    });
+    std::fs::write(&storage_path, serde_json::to_string(&stored).unwrap()).unwrap();
+
+    let display = Display::new(
+        DisplayId(1),
+        Bounds::new(
+            Point::new(px(0.0), px(0.0)),
+            Size::new(px(1920.0), px(1080.0)),
+        ),
+        Bounds::new(
+            Point::new(px(0.0), px(25.0)),
+            Size::new(px(1920.0), px(1055.0)),
+        ),
+        true,
+    );
+    let mut config = EngineConfig::new(root);
+    config.data_dir = Some(dir.path().to_path_buf());
+    assert_eq!(config.main_window_placement(&[display]), Some(restored));
+
+    let mut state = WindowState::default();
+    state.bounds = restored.bounds;
+    state.content_bounds = restored.bounds;
+    state.placement = restored;
+    state.display = Some(DisplayId(1));
+    config.viewport = restored.bounds.size;
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    config.environment.window = restored.bounds.size;
+    config.environment.window_state = Some(state);
+
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for(WELCOME).unwrap();
+    let open = app
+        .screen()
+        .commands()
+        .iter()
+        .find_map(|(_, cmd)| match cmd {
+            Command::Desktop(d) => match d.as_ref() {
+                DesktopCommand::OpenWindow(open) => Some(open),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("main window opened");
+    assert_eq!(open.options.default_size, Some(restored.bounds.size));
+    assert_eq!(open.placement, Some(restored));
+}

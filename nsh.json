@@ -26,5 +26,10 @@
     "webview": { "hosts": [] }
   },
   "theme": "theme.json",
-  "appearance": "system"
+  "appearance": "system",
+  "window": {
+    "restoreBounds": true,
+    "minSize": { "width": 900, "height": 560 },
+    "titleBar": { "style": "hidden", "height": 38 }
+  }
 }

@@ -16,7 +16,7 @@
 use nsh_base::theme;
 use nsh_core::{
     GlassEffect,
-    desktop::{Backdrop, TitleBarOptions, TitleBarStyle, WindowAttributes},
+    desktop::{Backdrop, MainWindowOptions, TitleBarOptions, TitleBarStyle, WindowAttributes},
     element::{os, set_color_scheme, set_tokens},
     platform::Os,
     prelude::*,
@@ -74,6 +74,22 @@ pub(crate) fn content_surface(prefs: Preferences) -> AdaptiveColor {
     theme().background.opacity(surface_opacity(prefs))
 }
 
+/// The main window's static launch options (`nsh.json` `"window"`): restore
+/// its saved placement before the engine mounts so the host window and the
+/// first frame start at the restored size rather than jumping from the
+/// initial fallback size. `default_size` stays `None` so `OpenWindow` takes
+/// the restored host content size instead of overriding it back to a fixed
+/// default.
+pub(crate) fn main_window_options() -> MainWindowOptions {
+    let mut attributes = WindowAttributes::default();
+    attributes.min_size = Some(Some(main_min_size()));
+    attributes.title_bar = Some(main_title_bar());
+    let mut options = MainWindowOptions::default();
+    options.restore_bounds = true;
+    options.attributes = attributes;
+    options
+}
+
 /// The main window's attributes, following the language (its title) and
 /// the glass: the app's own title bar, the least size its columns work at,
 /// and a transparent window while the glass is on, over the system's
@@ -81,13 +97,10 @@ pub(crate) fn content_surface(prefs: Preferences) -> AdaptiveColor {
 pub(crate) fn window_attributes(prefs: Preferences) -> impl Fn() -> WindowAttributes + 'static {
     move || {
         let glass = active_glass(prefs);
-        let mut title_bar = TitleBarOptions::default();
-        title_bar.style = TitleBarStyle::Hidden;
-        title_bar.height = Some(TITLE_BAR_HEIGHT);
         let mut attributes = WindowAttributes::default();
         attributes.min_size = Some(Some(main_min_size()));
         attributes.title = Some(nsh_core::t!("app.name"));
-        attributes.title_bar = Some(title_bar);
+        attributes.title_bar = Some(main_title_bar());
         attributes.transparent = Some(glass.is_some());
         attributes.backdrop = Some(match glass {
             Some(glass) if os() != Os::MacOs => backdrop(glass.blur),
@@ -95,6 +108,13 @@ pub(crate) fn window_attributes(prefs: Preferences) -> impl Fn() -> WindowAttrib
         });
         attributes
     }
+}
+
+fn main_title_bar() -> TitleBarOptions {
+    let mut title_bar = TitleBarOptions::default();
+    title_bar.style = TitleBarStyle::Hidden;
+    title_bar.height = Some(TITLE_BAR_HEIGHT);
+    title_bar
 }
 
 /// The Liquid Glass of a blur strength on macOS: the material Rex and the

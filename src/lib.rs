@@ -51,6 +51,7 @@ pub fn test_root() -> Root {
 fn configure_root(root: Root) -> Root {
     root.tokens(ui::theme::app_theme(store::Palette::default()).into_tokens())
         .translations(i18n::translations())
+        .main_window(ui::appearance::main_window_options())
 }
 
 /// What the main window shows.
