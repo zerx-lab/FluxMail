@@ -6,8 +6,8 @@ use ureq::http::Method;
 
 use crate::http::{Http, failure, protocol};
 
-pub(crate) const LIMIT: usize = 100;
-pub(crate) const READ_LIMIT: usize = 25;
+pub(crate) const LIMIT: usize = 25;
+pub(crate) const READ_LIMIT: usize = 10;
 const BOUNDARY: &str = "fluxmail_gmail_batch";
 
 pub(crate) struct Part {
@@ -275,7 +275,7 @@ fn observe(http: &Http, parts: &mut [Part]) {
         http.observe_success();
         return;
     };
-    let wait = http.observe_error(error).retry_after;
+    let wait = http.observe_batch_error(error, parts.len()).retry_after;
     for part in parts {
         if let Err(error) = &mut part.body
             && error.kind == RemoteErrorKind::RateLimited
@@ -511,10 +511,10 @@ mod tests {
 
     #[test]
     fn bounds_read_batches_and_keeps_larger_write_batches() {
-        let reads: Vec<_> = (0..26)
+        let reads: Vec<_> = (0..=READ_LIMIT)
             .map(|index| format!("/messages/m{index}?format=full"))
             .collect();
-        let writes: Vec<_> = (0..26)
+        let writes: Vec<_> = (0..=READ_LIMIT)
             .map(|index| format!("/messages/m{index}/trash"))
             .collect();
         let parts: Vec<_> = writes
@@ -529,6 +529,38 @@ mod tests {
         for part in request(&http, Method::POST, &writes).unwrap() {
             part.success().unwrap();
         }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rate_limited_batch_halves_adaptive_batch_limit() {
+        let paths: Vec<_> = (0..READ_LIMIT)
+            .map(|index| format!("/messages/m{index}?format=metadata"))
+            .collect();
+        let mut parts: Vec<_> = paths
+            .iter()
+            .map(|path| (path.as_str(), 200, json!({})))
+            .collect();
+        if let Some(last) = parts.last_mut() {
+            last.1 = 429;
+            last.2 = json!({
+                "error": {
+                    "code": 429,
+                    "message": "Too many concurrent requests for user.",
+                    "errors": [{"reason": "rateLimitExceeded"}]
+                }
+            });
+        }
+        let (http, server) = serve_wire(vec![batch_wire("GET", &parts)]);
+        let http = http.with_budget(Arc::new(Budget::default()));
+        assert_eq!(http.batch_limit(), READ_LIMIT);
+
+        let response = request(&http, Method::GET, &paths).unwrap();
+        assert_eq!(
+            response.last().unwrap().body.as_ref().err().unwrap().kind,
+            RemoteErrorKind::RateLimited
+        );
+        assert_eq!(http.batch_limit(), (READ_LIMIT / 2).max(1));
         server.join().unwrap();
     }
 }

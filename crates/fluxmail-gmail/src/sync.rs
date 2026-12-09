@@ -210,7 +210,7 @@ fn apply_page(
             cache,
             Some(&retry.watermark),
             &mut retry.pending,
-            crate::batch::READ_LIMIT,
+            http.batch_limit(),
             |id, item| {
                 if let Some(item) = item.filter(|item| belongs_to(item, folder)) {
                     upserted.push(item);
@@ -630,7 +630,7 @@ impl<'a> Listing<'a> {
                 cache,
                 None,
                 &mut cursor.pending,
-                (wanted - items.len()).min(crate::batch::READ_LIMIT),
+                (wanted - items.len()).min(http.batch_limit()),
                 |id, item| {
                     if let Some(mut item) = item
                         && listing

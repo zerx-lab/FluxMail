@@ -378,7 +378,7 @@ fn another_gmail_connection_shares_the_quota_cooldown_without_resending_writes()
 
 #[test]
 fn each_metadata_part_spends_quota_and_leaves_the_foreground_reserve() {
-    let paths: Vec<_> = (0..25)
+    let paths: Vec<_> = (0..crate::batch::READ_LIMIT)
         .map(|id| format!("/messages/{id}?format=metadata"))
         .collect();
     let parts: Vec<_> = paths
@@ -390,7 +390,12 @@ fn each_metadata_part_spends_quota_and_leaves_the_foreground_reserve() {
         json_wire("GET", "/profile", 200, json!({"ok":true})),
     ]);
     let budget = Accounts::default().budget("ada@example.org");
-    budget.admit(4_300, Priority::Foreground).unwrap();
+    budget
+        .admit(
+            4_800 - u32::try_from(crate::batch::READ_LIMIT).unwrap() * 20,
+            Priority::Foreground,
+        )
+        .unwrap();
     let http = http.with_budget(budget);
 
     http.background(|| super::batch::request(&http, ureq::http::Method::GET, &paths))

@@ -221,6 +221,21 @@ impl Http {
         result
     }
 
+    pub(crate) fn batch_limit(&self) -> usize {
+        self.budget
+            .as_ref()
+            .map_or(crate::batch::READ_LIMIT, |budget| budget.batch_limit())
+    }
+
+    pub(crate) fn observe_batch_error(&self, error: RemoteError, attempted: usize) -> RemoteError {
+        if error.kind == RemoteErrorKind::RateLimited
+            && let Some(budget) = &self.budget
+        {
+            return budget.throttle_batch(error, attempted);
+        }
+        error
+    }
+
     pub(crate) fn observe_error(&self, error: RemoteError) -> RemoteError {
         if error.kind == RemoteErrorKind::RateLimited
             && let Some(budget) = &self.budget
@@ -343,7 +358,13 @@ impl Http {
     ) -> Result<Response<Body>, RemoteError> {
         let cost = paths.iter().map(|path| quota::cost(method, path)).sum();
         let request = self.build(Method::POST, uri, headers, bytes)?;
-        Self::success(self.run_charged(request, cost, false)?)
+        Self::success(self.run_charged(request, cost, false).inspect_err(|error| {
+            if error.kind == RemoteErrorKind::RateLimited
+                && let Some(budget) = &self.budget
+            {
+                budget.shrink_batch(paths.len());
+            }
+        })?)
     }
 
     pub(crate) fn send_upload(

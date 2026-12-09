@@ -91,7 +91,11 @@ pub(crate) fn set_flags(
     changes: &[(String, MessageFlags, Vec<String>)],
 ) -> Result<(), RemoteError> {
     let mut groups = Modifications::new();
-    for chunk in changes.chunks(batch::READ_LIMIT) {
+    let mut rest = changes;
+    while !rest.is_empty() {
+        let size = http.batch_limit().min(rest.len());
+        let (chunk, tail) = rest.split_at(size);
+        rest = tail;
         let ids: Vec<_> = chunk.iter().map(|(id, _, _)| id.as_str()).collect();
         for ((id, flags, keywords), current) in chunk.iter().zip(labels(http, &ids)?) {
             let Some(current) = current else { continue };
@@ -160,7 +164,11 @@ fn relocate(
     let mut placed = Vec::with_capacity(ids.len());
     let mut actions = Vec::new();
     let mut groups = Modifications::new();
-    for chunk in ids.chunks(batch::READ_LIMIT) {
+    let mut rest = ids;
+    while !rest.is_empty() {
+        let size = http.batch_limit().min(rest.len());
+        let (chunk, tail) = rest.split_at(size);
+        rest = tail;
         let refs: Vec<_> = chunk.iter().map(String::as_str).collect();
         for (id, current) in chunk.iter().zip(labels(http, &refs)?) {
             let Some(current) = current else { continue };
@@ -213,7 +221,11 @@ fn relocate(
         }
     }
     let mut gone = std::collections::HashSet::new();
-    for chunk in actions.chunks(batch::LIMIT) {
+    let mut rest = actions.as_slice();
+    while !rest.is_empty() {
+        let size = http.batch_limit().min(rest.len());
+        let (chunk, tail) = rest.split_at(size);
+        rest = tail;
         let paths: Vec<_> = chunk.iter().map(|(_, path)| path.clone()).collect();
         for ((id, _), part) in chunk
             .iter()

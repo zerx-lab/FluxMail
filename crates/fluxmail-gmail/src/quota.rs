@@ -18,6 +18,7 @@ const BACKGROUND_LIMIT: u32 = 4_800;
 const BACKGROUND_BURST: u32 = 2_000;
 const BACKGROUND_UNIT: Duration = Duration::from_micros(12_500);
 const MAX_SERVER_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+const BATCH_GROW_AFTER: u32 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Priority {
@@ -60,6 +61,14 @@ impl Budget {
         lock(&self.state).admit(now(), cost, priority)
     }
 
+    pub(crate) fn batch_limit(&self) -> usize {
+        lock(&self.state).batch_limit
+    }
+
+    pub(crate) fn shrink_batch(&self, attempted: usize) {
+        lock(&self.state).shrink_batch(attempted);
+    }
+
     pub(crate) fn throttle(&self, error: RemoteError) -> RemoteError {
         let mut state = lock(&self.state);
         let now = now();
@@ -67,6 +76,15 @@ impl Budget {
         let wait = state.throttle(now, error.retry_after, jitter);
         error.with_retry_after(wait)
     }
+    pub(crate) fn throttle_batch(&self, error: RemoteError, attempted: usize) -> RemoteError {
+        let mut state = lock(&self.state);
+        let now = now();
+        let jitter = self.jitter.hash_one((now, state.failures));
+        let wait = state.throttle(now, error.retry_after, jitter);
+        state.shrink_batch(attempted);
+        error.with_retry_after(wait)
+    }
+
 
     pub(crate) fn success(&self) {
         lock(&self.state).success(now());
@@ -80,6 +98,8 @@ struct State {
     available: Duration,
     failures: u32,
     blocked_until: Option<Instant>,
+    batch_limit: usize,
+    batch_successes: u32,
 }
 
 impl State {
@@ -91,6 +111,8 @@ impl State {
             available: BACKGROUND_UNIT * BACKGROUND_BURST,
             failures: 0,
             blocked_until: None,
+            batch_limit: crate::batch::READ_LIMIT,
+            batch_successes: 0,
         }
     }
 
@@ -171,10 +193,26 @@ impl State {
         wait
     }
 
+    fn shrink_batch(&mut self, attempted: usize) {
+        let base = self.batch_limit.min(attempted.max(1));
+        self.batch_limit = (base / 2).max(1);
+        self.batch_successes = 0;
+    }
+
     fn success(&mut self, now: Instant) {
-        if self.blocked_until.is_some() && self.cooldown(now).is_none() {
+        if self.cooldown(now).is_some() {
+            return;
+        }
+        if self.blocked_until.is_some() {
             self.failures = 0;
             self.blocked_until = None;
+        }
+        if self.batch_limit < crate::batch::READ_LIMIT {
+            self.batch_successes = self.batch_successes.saturating_add(1);
+            if self.batch_successes >= BATCH_GROW_AFTER {
+                self.batch_limit = (self.batch_limit + 1).min(crate::batch::READ_LIMIT);
+                self.batch_successes = 0;
+            }
         }
     }
 }
@@ -282,6 +320,40 @@ mod tests {
         assert_eq!(state.throttle(next, Some(requested), 150), requested);
         state.success(next + requested);
         assert_eq!(state.throttle(next + requested, None, 150), first);
+    }
+
+    #[test]
+    fn batch_limit_halves_on_throttle_and_recovers_after_sustained_successes() {
+        let at = now();
+        let mut state = State::new(at);
+        assert_eq!(state.batch_limit, crate::batch::READ_LIMIT);
+
+        let wait = state.throttle(at, None, 0);
+        state.shrink_batch(crate::batch::READ_LIMIT);
+        assert_eq!(state.batch_limit, (crate::batch::READ_LIMIT / 2).max(1));
+
+        // Successes during cooldown do not grow the batch limit.
+        for _ in 0..BATCH_GROW_AFTER {
+            state.success(at);
+        }
+        assert_eq!(state.batch_limit, (crate::batch::READ_LIMIT / 2).max(1));
+
+        // Repeated throttling shrinks all the way down to single requests.
+        let mut current = state.batch_limit;
+        while current > 1 {
+            state.shrink_batch(current);
+            current = (current / 2).max(1);
+            assert_eq!(state.batch_limit, current);
+        }
+        state.shrink_batch(1);
+        assert_eq!(state.batch_limit, 1);
+
+        // After cooldown expires, sustained successes grow the limit by one at a time.
+        let after_cooldown = at + wait;
+        for _ in 0..BATCH_GROW_AFTER {
+            state.success(after_cooldown);
+        }
+        assert_eq!(state.batch_limit, 2);
     }
 
     #[test]
