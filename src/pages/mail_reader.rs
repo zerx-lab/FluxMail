@@ -11,7 +11,7 @@ use fluxmail_proto::{
     MessageId, MessageSummary, PartId, ProtectedHeaders, RemoteContentRule,
 };
 use nsh_core::{
-    element::{blocking, open_path, open_url, pick_paths, pick_save_path, set_clipboard},
+    element::{blocking, open_path, open_url, pick_paths, pick_save_path, set_clipboard_text},
     file_dialog::{OpenDialog, SaveDialog},
     prelude::*,
     web_resource::{WebResource, WebResourceRequest},
@@ -525,7 +525,7 @@ fn selected_message(
 
 fn copy_to_clipboard(text: String, done: CopyDone) {
     spawn(async move {
-        let result = set_clipboard(text).await;
+        let result = set_clipboard_text(text).await;
         done(CopyState::from_clipboard_write(result));
     });
 }

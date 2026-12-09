@@ -566,7 +566,7 @@ fn rows(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
                 .with(|rows| rows.get(index).is_some_and(|row| row.id == id))
         })
     };
-    virtual_list(
+    nsh_core::element::list(
         move || list.visible.with(Vec::len),
         move |at| {
             let row = computed(move || list.visible.with(|rows| rows.get(at.index()).cloned()));

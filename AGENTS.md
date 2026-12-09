@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-FluxMail:全平台邮件客户端(PC: macOS/Windows/Linux;Android;Web),基于 NSH 0.8.0(Native Shell,Rust 模式)。
+FluxMail:全平台邮件客户端(PC: macOS/Windows/Linux;Android;Web),基于 NSH 0.9.0(Native Shell,Rust 模式)。
 核心目标:**邮件引擎与 UI 解耦**。UI 只说协议(`fluxmail-proto` 的 Query/Command/Event),不认识引擎实现与传输。
 
 判断功能是否已经落地,查 `fluxmail-proto`、对应引擎实现和页面调用者。界面设计见 `DESIGN.md`。
@@ -83,7 +83,7 @@ cargo fmt
 - **颜色只用主题 token**,禁止裸 hex/rgba;动效 token 与主题放一起。设计系统与每屏动效清单见 `DESIGN.md`。
 - **界面文字只走 `tr("key")`**(`src/i18n.rs`),禁止字面量;新键同时加进 `locales/en.json` 与 `locales/zh.json`(`i18n.rs` 的测试要求两份键一致)。
 - 页面只组合 `src/ui/` 中的控件;新外观先在 `ui` 加 variant。语义组件(Button、Menu、Dialog、Select、Sheet)不要用 `view()` 重造。
-- 邮件列表等可增长集合用 `virtual_list`;行内不建 signal,行状态按 id 存在数据里。
+- 邮件列表等可增长集合用 `nsh_core::element::list`;行内不建 signal,行状态按 id 存在数据里。
 - 立即需要的决定用 prop(`disabled`、`close_on_escape`),不用返回 bool 的回调。
 - 平台差异:`main.rs` 用 `#[cfg(target_os = …)]` 选 `nsh_platform_*`;平台专属 UI 用 `nsh/mobile`、`nsh/desktop` 能力边界。
 - 错误:引擎 `Error` 枚举 → `Failure { kind, message }` 跨传输;UI 把 `Failure` 转为可展示状态。
@@ -95,7 +95,7 @@ cargo fmt
 ## Important Files
 
 - `nsh.json`:`"rust": "."` + `"root": "App"`;`id` 仍为占位 `com.example.fluxmail`。
-- `Cargo.toml`:workspace 根 + app crate;`[workspace.dependencies]` 统一版本;**`nsh-*` 版本必须与本机 `nsh` CLI 版本一致**(当前 0.8.0)。引擎与 SQLite 依赖只在 `cfg(not(target_arch = "wasm32"))`。
+- `Cargo.toml`:workspace 根 + app crate;`[workspace.dependencies]` 统一版本;**`nsh-*` 版本必须与本机 `nsh` CLI 版本一致**(当前 0.9.0)。引擎与 SQLite 依赖只在 `cfg(not(target_arch = "wasm32"))`。
 - `src/lib.rs`:`#[native_module("fluxmail/native")]` 注册 `App`。
 - `App.test.tsx`:从 TS 驱动 Rust 根的 headless 冒烟测试。
 
