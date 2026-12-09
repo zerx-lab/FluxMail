@@ -51,6 +51,39 @@ pub(crate) struct PreparedHtml {
     pub referenced_parts: HashSet<String>,
 }
 
+/// Category of a remote or hidden resource blocked from loading automatically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockedResourceKind {
+    TrackingPixel,
+    RemoteImage,
+    RemoteBackground,
+    RemoteStylesheet,
+    CssResource,
+}
+
+impl BlockedResourceKind {
+    pub(crate) fn label_key(self) -> &'static str {
+        match self {
+            Self::TrackingPixel => "mail.reader.inspector_kind_tracker",
+            Self::RemoteImage => "mail.reader.inspector_kind_image",
+            Self::RemoteBackground => "mail.reader.inspector_kind_background",
+            Self::RemoteStylesheet => "mail.reader.inspector_kind_stylesheet",
+            Self::CssResource => "mail.reader.inspector_kind_css",
+        }
+    }
+}
+
+/// One blocked remote resource or stripped tracking pixel discovered statically
+/// in the raw HTML source, without making any network request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BlockedResource {
+    pub kind: BlockedResourceKind,
+    pub url: String,
+    pub host: Option<String>,
+    pub snippet: String,
+    pub reason: Option<String>,
+}
+
 /// Specific risk signals found on a link inside an email.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LinkWarning {
@@ -751,6 +784,305 @@ fn find_attr_in_lower(lower_tag: &str, name: &str) -> Option<usize> {
     None
 }
 
+const MAX_SNIPPET_CHARS: usize = 320;
+
+/// Statically scans raw HTML for remote resources and hidden tracking pixels
+/// that FluxMail blocks or strips. Runs completely offline on plain text so
+/// inspecting it never leaks IP addresses, read status, or DNS queries.
+pub(crate) fn inspect_blocked_content(raw_html: &str) -> Vec<BlockedResource> {
+    let mut items = Vec::new();
+    let mut rest = raw_html;
+
+    while let Some(lt) = rest.find('<') {
+        let after_lt = rest.get(lt + 1..).unwrap_or_default();
+        if after_lt.starts_with("!--") {
+            if let Some(end_comment) = after_lt.find("-->") {
+                rest = after_lt.get(end_comment + 3..).unwrap_or_default();
+                continue;
+            }
+            break;
+        }
+        let Some(gt) = after_lt.find('>') else {
+            break;
+        };
+        let tag = rest.get(lt..=lt + 1 + gt).unwrap_or_default();
+        let inner = after_lt.get(..gt).unwrap_or_default().trim();
+        let tag_name = inner
+            .split(|c: char| c.is_ascii_whitespace() || c == '/')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        if tag_name == "style" {
+            let after_open = after_lt.get(gt + 1..).unwrap_or_default();
+            if let Some(close_pos) = find_ascii_case_insensitive(after_open, "</style") {
+                let css = after_open.get(..close_pos).unwrap_or_default();
+                collect_css_remote_resources(css, &mut items);
+                let after_close = after_open.get(close_pos..).unwrap_or_default();
+                if let Some(close_gt) = after_close.find('>') {
+                    rest = after_close.get(close_gt + 1..).unwrap_or_default();
+                    continue;
+                }
+                break;
+            }
+        } else if tag_name == "img" {
+            if let Some(src) = extract_attr_value_preserve_case(tag, "src") {
+                let src_trimmed = src.trim();
+                let tracker_reason = tracking_pixel_reason(tag);
+                let remote = is_remote_resource_url(src_trimmed);
+                if let Some(reason) = tracker_reason {
+                    let combined_reason = match (reason, is_cleartext_http(src_trimmed)) {
+                        (r, true) => format!("{r} · HTTP"),
+                        (r, false) => r,
+                    };
+                    items.push(BlockedResource {
+                        kind: BlockedResourceKind::TrackingPixel,
+                        url: src_trimmed.to_owned(),
+                        host: extract_remote_host(src_trimmed),
+                        snippet: truncate_snippet(tag),
+                        reason: Some(combined_reason),
+                    });
+                } else if remote {
+                    items.push(BlockedResource {
+                        kind: BlockedResourceKind::RemoteImage,
+                        url: src_trimmed.to_owned(),
+                        host: extract_remote_host(src_trimmed),
+                        snippet: truncate_snippet(tag),
+                        reason: is_cleartext_http(src_trimmed).then(|| "HTTP".to_owned()),
+                    });
+                }
+            }
+        } else if tag_name == "link" {
+            let lower = tag.to_ascii_lowercase();
+            let rel = extract_attr_value(&lower, "rel").unwrap_or_default();
+            let is_resource_link = rel.contains("stylesheet")
+                || rel.contains("preload")
+                || rel.contains("icon")
+                || rel.contains("preconnect")
+                || rel.contains("dns-prefetch");
+            if is_resource_link
+                && let Some(href) = extract_attr_value_preserve_case(tag, "href")
+            {
+                let href_trimmed = href.trim();
+                if is_remote_resource_url(href_trimmed) {
+                    items.push(BlockedResource {
+                        kind: BlockedResourceKind::RemoteStylesheet,
+                        url: href_trimmed.to_owned(),
+                        host: extract_remote_host(href_trimmed),
+                        snippet: truncate_snippet(tag),
+                        reason: is_cleartext_http(href_trimmed).then(|| "HTTP".to_owned()),
+                    });
+                }
+            }
+        }
+
+        if !tag_name.is_empty() && !tag_name.starts_with('/') {
+            if let Some(bg) = extract_attr_value_preserve_case(tag, "background") {
+                let bg_trimmed = bg.trim();
+                if is_remote_resource_url(bg_trimmed) {
+                    items.push(BlockedResource {
+                        kind: BlockedResourceKind::RemoteBackground,
+                        url: bg_trimmed.to_owned(),
+                        host: extract_remote_host(bg_trimmed),
+                        snippet: truncate_snippet(tag),
+                        reason: is_cleartext_http(bg_trimmed).then(|| "HTTP".to_owned()),
+                    });
+                }
+            }
+            if let Some(style_val) = extract_attr_value_preserve_case(tag, "style") {
+                collect_inline_style_urls(&style_val, &mut items);
+            }
+        }
+
+        rest = after_lt.get(gt + 1..).unwrap_or_default();
+    }
+
+    items
+}
+
+/// Truncates raw HTML source for safe plain-text inspection at
+/// [`MAX_TEXT_PREVIEW_BYTES`], returning the display string and an optional
+/// formatted byte-limit notice.
+pub(crate) fn truncate_source_preview(raw_html: &str) -> (String, Option<String>) {
+    if raw_html.len() <= MAX_TEXT_PREVIEW_BYTES {
+        return (raw_html.to_owned(), None);
+    }
+    let mut end = MAX_TEXT_PREVIEW_BYTES;
+    while end > 0 && !raw_html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = raw_html.get(..end).unwrap_or_default().to_owned();
+    let limit = format_file_size(u64::try_from(MAX_TEXT_PREVIEW_BYTES).unwrap_or(u64::MAX));
+    (slice, Some(limit))
+}
+
+fn extract_attr_value_preserve_case(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let pos = find_attr_in_lower(&lower, name)?;
+    let after_name = tag.get(pos + name.len()..)?;
+    let after_ws = after_name.trim_start();
+    let after_eq = after_ws.strip_prefix('=')?;
+    let val_start = after_eq.trim_start();
+    if let Some(quote) = val_start.chars().next().filter(|&c| c == '"' || c == '\'') {
+        let inner = val_start.get(1..)?;
+        let end = inner.find(quote).unwrap_or(inner.len());
+        return inner.get(..end).map(ToOwned::to_owned);
+    }
+    let end = val_start
+        .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+        .unwrap_or(val_start.len());
+    val_start.get(..end).map(ToOwned::to_owned)
+}
+
+fn tracking_pixel_reason(tag: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let width = extract_attr_value(&lower, "width").and_then(|v| parse_px_dim(&v));
+    let height = extract_attr_value(&lower, "height").and_then(|v| parse_px_dim(&v));
+    if let (Some(w), Some(h)) = (width, height)
+        && w <= 1
+        && h <= 1
+    {
+        return Some(format!("{w}×{h} px"));
+    }
+    if let Some(style) = extract_attr_value(&lower, "style") {
+        let compact: String = style.chars().filter(|ch| !ch.is_whitespace()).collect();
+        if compact.contains("display:none") {
+            return Some("display:none".to_owned());
+        }
+        if compact.contains("visibility:hidden") {
+            return Some("visibility:hidden".to_owned());
+        }
+        if compact.contains("opacity:0;") || compact.ends_with("opacity:0") {
+            return Some("opacity:0".to_owned());
+        }
+    }
+    None
+}
+
+fn is_remote_resource_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    strip_prefix_ignore_ascii_case(trimmed, "https://").is_some()
+        || strip_prefix_ignore_ascii_case(trimmed, "http://").is_some()
+        || trimmed.starts_with("//")
+}
+
+fn is_cleartext_http(url: &str) -> bool {
+    strip_prefix_ignore_ascii_case(url.trim(), "http://").is_some()
+}
+
+fn extract_remote_host(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.starts_with("//") {
+        let with_scheme = format!("https:{trimmed}");
+        parse_http_authority(&with_scheme).map(|a| a.host)
+    } else {
+        parse_http_authority(trimmed).map(|a| a.host)
+    }
+}
+
+fn truncate_snippet(raw: &str) -> String {
+    let compact = raw.trim();
+    if compact.chars().count() <= MAX_SNIPPET_CHARS {
+        return compact.to_owned();
+    }
+    let mut out: String = compact.chars().take(MAX_SNIPPET_CHARS).collect();
+    out.push('…');
+    out
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
+    haystack.to_ascii_lowercase().find(needle_lower)
+}
+
+fn collect_inline_style_urls(style_val: &str, items: &mut Vec<BlockedResource>) {
+    let mut offset = 0usize;
+    let lower = style_val.to_ascii_lowercase();
+    while let Some(rel) = lower.get(offset..).and_then(|s| s.find("url(")) {
+        let abs = offset + rel;
+        let after = style_val.get(abs + 4..).unwrap_or_default();
+        let Some(close) = after.find(')') else {
+            break;
+        };
+        let raw_inner = after.get(..close).unwrap_or_default().trim();
+        let url = raw_inner.trim_matches(|c| c == '"' || c == '\'').trim();
+        if is_remote_resource_url(url) {
+            let snippet = style_val.get(abs..=abs + 4 + close).unwrap_or(url);
+            items.push(BlockedResource {
+                kind: BlockedResourceKind::CssResource,
+                url: url.to_owned(),
+                host: extract_remote_host(url),
+                snippet: truncate_snippet(&format!("style=\"…{snippet}…\"")),
+                reason: is_cleartext_http(url).then(|| "HTTP".to_owned()),
+            });
+        }
+        offset = abs + 4 + close + 1;
+    }
+}
+
+fn collect_css_remote_resources(css: &str, items: &mut Vec<BlockedResource>) {
+    let lower = css.to_ascii_lowercase();
+    let mut offset = 0usize;
+    while let Some(rel) = lower.get(offset..).and_then(|s| s.find("@import")) {
+        let abs = offset + rel;
+        let after = css.get(abs..).unwrap_or_default();
+        let end = after.find([';', '\n']).unwrap_or(after.len());
+        let rule = after.get(..end).unwrap_or_default().trim();
+        if let Some(url) = extract_css_import_url(rule)
+            && is_remote_resource_url(&url)
+        {
+            items.push(BlockedResource {
+                kind: BlockedResourceKind::RemoteStylesheet,
+                host: extract_remote_host(&url),
+                reason: is_cleartext_http(&url).then(|| "HTTP".to_owned()),
+                url,
+                snippet: truncate_snippet(rule),
+            });
+        }
+        offset = abs + end.max(7);
+    }
+
+    let mut url_offset = 0usize;
+    while let Some(rel) = lower.get(url_offset..).and_then(|s| s.find("url(")) {
+        let abs = url_offset + rel;
+        let after = css.get(abs + 4..).unwrap_or_default();
+        let Some(close) = after.find(')') else {
+            break;
+        };
+        let raw_inner = after.get(..close).unwrap_or_default().trim();
+        let url = raw_inner.trim_matches(|c| c == '"' || c == '\'').trim();
+        if is_remote_resource_url(url)
+            && !items
+                .iter()
+                .any(|existing| existing.kind == BlockedResourceKind::RemoteStylesheet && existing.url == url)
+        {
+            let snippet = css.get(abs..=abs + 4 + close).unwrap_or(url);
+            items.push(BlockedResource {
+                kind: BlockedResourceKind::CssResource,
+                url: url.to_owned(),
+                host: extract_remote_host(url),
+                snippet: truncate_snippet(snippet),
+                reason: is_cleartext_http(url).then(|| "HTTP".to_owned()),
+            });
+        }
+        url_offset = abs + 4 + close + 1;
+    }
+}
+
+fn extract_css_import_url(rule: &str) -> Option<String> {
+    let lower = rule.to_ascii_lowercase();
+    if let Some(pos) = lower.find("url(") {
+        let after = rule.get(pos + 4..)?;
+        let close = after.find(')')?;
+        let inner = after.get(..close)?.trim();
+        return Some(inner.trim_matches(|c| c == '"' || c == '\'').trim().to_owned());
+    }
+    let after_kw = rule.get(7..)?.trim_start();
+    let quote = after_kw.chars().next().filter(|&c| c == '"' || c == '\'')?;
+    let inner = after_kw.get(1..)?;
+    let end = inner.find(quote)?;
+    Some(inner.get(..end)?.trim().to_owned())
+}
+
 /// Decodes a `fluxmail-cid://part/<encoded>` URL back to its MIME `PartId`.
 pub(crate) fn decode_cid_request_part(url: &str) -> Option<String> {
     let prefix = format!("{CID_SCHEME}://part/");
@@ -1127,5 +1459,59 @@ mod tests {
             parse_bridge_message(r#"{"type":"hover","href":null}"#),
             Some(BridgeMessage::Hover(None))
         );
+    }
+
+    #[test]
+    fn inspect_blocked_content_extracts_trackers_images_and_css_without_network() {
+        let raw = r#"
+            <html>
+            <head>
+                <link rel="stylesheet" href="https://cdn.example.com/mail.css">
+                <style>
+                    @import url("https://fonts.example.org/sans.css");
+                    .hero { background: url(http://img.example.net/bg.png); }
+                </style>
+            </head>
+            <body background="https://bg.example.com/tile.jpg">
+                <img src="cid:inline-logo" width="120" height="40">
+                <img src="data:image/png;base64,AAA=" width="10" height="10">
+                <img src="https://cdn.agenfora.com/HeroBanner.PNG?v=2" width="600">
+                <img src="https://track.agenfora.com/open?Token=AbC123" width="1" height="1">
+                <img src="http://pixel.example.org/p.gif" style="display: none">
+                <div style="background-image: url('https://assets.example.com/card.webp')">Hi</div>
+            </body>
+            </html>
+        "#;
+        let items = inspect_blocked_content(raw);
+        assert_eq!(items.len(), 8);
+
+        assert_eq!(items[0].kind, BlockedResourceKind::RemoteStylesheet);
+        assert_eq!(items[0].url, "https://cdn.example.com/mail.css");
+        assert_eq!(items[0].host.as_deref(), Some("cdn.example.com"));
+
+        assert_eq!(items[1].kind, BlockedResourceKind::RemoteStylesheet);
+        assert_eq!(items[1].url, "https://fonts.example.org/sans.css");
+
+        assert_eq!(items[2].kind, BlockedResourceKind::CssResource);
+        assert_eq!(items[2].url, "http://img.example.net/bg.png");
+        assert_eq!(items[2].reason.as_deref(), Some("HTTP"));
+
+        assert_eq!(items[3].kind, BlockedResourceKind::RemoteBackground);
+        assert_eq!(items[3].url, "https://bg.example.com/tile.jpg");
+
+        assert_eq!(items[4].kind, BlockedResourceKind::RemoteImage);
+        assert_eq!(items[4].url, "https://cdn.agenfora.com/HeroBanner.PNG?v=2");
+        assert_eq!(items[4].host.as_deref(), Some("cdn.agenfora.com"));
+
+        assert_eq!(items[5].kind, BlockedResourceKind::TrackingPixel);
+        assert_eq!(items[5].url, "https://track.agenfora.com/open?Token=AbC123");
+        assert_eq!(items[5].reason.as_deref(), Some("1×1 px"));
+
+        assert_eq!(items[6].kind, BlockedResourceKind::TrackingPixel);
+        assert_eq!(items[6].reason.as_deref(), Some("display:none · HTTP"));
+
+        assert_eq!(items[7].kind, BlockedResourceKind::CssResource);
+        assert_eq!(items[7].url, "https://assets.example.com/card.webp");
+        assert_eq!(items[7].host.as_deref(), Some("assets.example.com"));
     }
 }

@@ -96,6 +96,24 @@ pub(crate) fn button(variant: Variant, text: impl IntoReactive<SharedString>) ->
     button.child(label(variant, ButtonSize::Md, text))
 }
 
+/// A button of `size` labelled `text`.
+pub(crate) fn sized_button(
+    variant: Variant,
+    size: ButtonSize,
+    text: impl IntoReactive<SharedString>,
+) -> ButtonElement {
+    let button = styled(variant, size);
+    let button = match (variant, size) {
+        (Variant::Ghost, ButtonSize::Xs) => button.px_1p5(),
+        (_, ButtonSize::Xs) => button.px_2(),
+        (Variant::Ghost, ButtonSize::Sm) => button.px_2(),
+        (_, ButtonSize::Sm) => button.px_2p5(),
+        (Variant::Ghost, ButtonSize::Md) => button.px_3(),
+        (_, ButtonSize::Md) => button.px_4(),
+    };
+    button.child(label(variant, size, text))
+}
+
 /// A button with `glyph` before its label.
 pub(crate) fn icon_label_button(
     variant: Variant,

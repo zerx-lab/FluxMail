@@ -21,10 +21,11 @@ use super::compose::ComposeRequest;
 use crate::{
     i18n::tr,
     mail_security::{
-        BridgeMessage, LinkDecision, LinkWarning, MAX_TEXT_PREVIEW_BYTES, attachment_kind,
-        build_safe_html_document, clean_invisible_text, decode_cid_request_part, format_file_size,
-        inspect_link, is_dangerous_attachment, is_previewable_image, is_previewable_text,
-        parse_bridge_message, sanitize_filename, visible_attachments,
+        BridgeMessage, LinkDecision, LinkWarning, MAX_TEXT_PREVIEW_BYTES, PreparedHtml,
+        attachment_kind, build_safe_html_document, clean_invisible_text, decode_cid_request_part,
+        format_file_size, inspect_blocked_content, inspect_link, is_dangerous_attachment,
+        is_previewable_image, is_previewable_text, parse_bridge_message, sanitize_filename,
+        truncate_source_preview, visible_attachments,
     },
     nav::Nav,
     store::{Message, Store},
@@ -89,6 +90,22 @@ fn selected_message(
     let downloading = signal(HashSet::<String>::new());
     let saving_all = signal(false);
     let preview = signal(None::<AttachmentPreviewState>);
+    let inspecting_blocked = signal(false);
+    let prepared_html = computed(move || {
+        let once_html = once_remote_html.get();
+        let colors = styled::reader_theme();
+        body.with(|body| {
+            let body_data = body?;
+            let allow_remote_https = body_data.remote_allowed || once_html.is_some();
+            let active_html = once_html.as_deref().or(body_data.safe_html.as_deref())?;
+            Some(build_safe_html_document(
+                active_html,
+                &body_data.attachments,
+                allow_remote_https,
+                colors,
+            ))
+        })
+    });
     let part_cache: Stored<HashMap<String, Vec<u8>>> = stored(HashMap::new());
 
     let (cid_tx, cid_rx) = async_channel::unbounded::<WebResourceRequest>();
@@ -372,28 +389,39 @@ fn selected_message(
                 })
             }),
             dynamic(move || {
-                message_content(
-                    ReaderContentCtx {
-                        store,
-                        id,
-                        body,
-                        compose,
-                        is_phishing,
-                        sender_address,
-                        plain_mode,
-                        web_unavailable,
-                        web_height,
-                        once_remote_html,
-                        loading_remote,
-                        hovered_link,
-                        pending_link,
-                        downloading,
-                        saving_all,
-                        preview,
-                        part_cache,
-                        cid_tx: cid_tx.clone(),
-                    },
+                message_notices(
+                    store,
+                    id,
+                    body,
+                    prepared_html,
+                    is_phishing,
+                    sender_address,
+                    plain_mode,
+                    web_unavailable,
+                    once_remote_html,
+                    loading_remote,
+                    inspecting_blocked,
                 )
+            }),
+            dynamic(move || {
+                message_content(ReaderContentCtx {
+                    store,
+                    id,
+                    body,
+                    prepared_html,
+                    compose,
+                    is_phishing,
+                    plain_mode,
+                    web_unavailable,
+                    web_height,
+                    hovered_link,
+                    pending_link,
+                    downloading,
+                    saving_all,
+                    preview,
+                    part_cache,
+                    cid_tx: cid_tx.clone(),
+                })
             }),
         ))
         .child(styled::link_hover_bar(hovered_link))
@@ -462,6 +490,37 @@ fn selected_message(
                 .into_element()
             })
         }))
+        .child(dynamic(move || {
+            if !inspecting_blocked.get() {
+                return None;
+            }
+            let raw_html = body.with(|body| {
+                body.and_then(|b| b.raw_html.clone().or_else(|| b.safe_html.clone()))
+            })?;
+            let items = inspect_blocked_content(&raw_html);
+            let (preview_source, truncated) = truncate_source_preview(&raw_html);
+            let full_source_for_copy = raw_html;
+            Some(
+                styled::blocked_content_dialog(
+                    items,
+                    SharedString::from(preview_source),
+                    truncated,
+                    move |url| {
+                        spawn(async move {
+                            let _ = set_clipboard(url).await;
+                        });
+                    },
+                    move || {
+                        let text = full_source_for_copy.clone();
+                        spawn(async move {
+                            let _ = set_clipboard(text).await;
+                        });
+                    },
+                    move || inspecting_blocked.set(false),
+                )
+                .into_element(),
+            )
+        }))
         .into_element()
 }
 
@@ -475,14 +534,12 @@ struct ReaderContentCtx {
     store: Store,
     id: MessageId,
     body: Resource<Body, Message>,
+    prepared_html: Memo<Option<PreparedHtml>>,
     compose: Signal<Option<ComposeRequest>>,
     is_phishing: Memo<bool>,
-    sender_address: Memo<Option<String>>,
     plain_mode: Signal<bool>,
     web_unavailable: Signal<bool>,
     web_height: Signal<f32>,
-    once_remote_html: Signal<Option<String>>,
-    loading_remote: Signal<bool>,
     hovered_link: Signal<Option<SharedString>>,
     pending_link: Signal<Option<(SharedString, Vec<LinkWarning>)>>,
     downloading: Signal<HashSet<String>>,
@@ -490,6 +547,110 @@ struct ReaderContentCtx {
     preview: Signal<Option<AttachmentPreviewState>>,
     part_cache: Stored<HashMap<String, Vec<u8>>>,
     cid_tx: async_channel::Sender<WebResourceRequest>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "header notices combine body/security memos with privacy banner interaction signals"
+)]
+fn message_notices(
+    store: Store,
+    id: MessageId,
+    body: Resource<Body, Message>,
+    prepared_html: Memo<Option<PreparedHtml>>,
+    is_phishing: Memo<bool>,
+    sender_address: Memo<Option<String>>,
+    plain_mode: Signal<bool>,
+    web_unavailable: Signal<bool>,
+    once_remote_html: Signal<Option<String>>,
+    loading_remote: Signal<bool>,
+    inspecting_blocked: Signal<bool>,
+) -> Option<AnyElement> {
+    let mut notices = Vec::<AnyElement>::new();
+
+    if is_phishing.get() {
+        notices.push(styled::phishing_banner().into_element());
+    }
+
+    let body_meta = body.with(|b| {
+        b.map(|data| {
+            (
+                data.safe_html.is_some(),
+                data.raw_html.is_some() || data.safe_html.is_some(),
+                data.remote_allowed,
+                data.blocked_remote,
+            )
+        })
+    });
+    if let Some((has_safe_html, can_inspect, remote_allowed, blocked_remote)) = body_meta {
+        let show_plain = plain_mode.get() || web_unavailable.get() || !has_safe_html;
+        let allow_remote_https = remote_allowed || once_remote_html.with(Option::is_some);
+        let trackers_blocked = prepared_html.with(|p| p.as_ref().map_or(0, |p| p.trackers_blocked));
+        let effective_blocked = if allow_remote_https {
+            0
+        } else {
+            blocked_remote
+        };
+
+        if !show_plain && (effective_blocked > 0 || trackers_blocked > 0) {
+            let sender = sender_address.get();
+            let can_allow = sender.is_some();
+            let sender_for_allow = sender;
+            notices.push(
+                styled::remote_content_banner(
+                    effective_blocked,
+                    trackers_blocked,
+                    move || loading_remote.get(),
+                    can_allow,
+                    can_inspect,
+                    move || inspecting_blocked.set(true),
+                    move || {
+                        if loading_remote.get_untracked() {
+                            return;
+                        }
+                        loading_remote.set(true);
+                        let owner = Owner::current();
+                        spawn(async move {
+                            match store.remote_html(id).await {
+                                Ok(Some(html)) => {
+                                    if owner.is_live() {
+                                        once_remote_html.set(Some(html));
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(error) => store.report("notifications.message_action", error),
+                            }
+                            loading_remote.try_set(false);
+                        });
+                    },
+                    move || {
+                        let Some(address) = sender_for_allow.clone() else {
+                            return;
+                        };
+                        if loading_remote.get_untracked() {
+                            return;
+                        }
+                        loading_remote.set(true);
+                        spawn(async move {
+                            if let Err(error) = store
+                                .allow_remote_content(RemoteContentRule::Sender(address))
+                                .await
+                            {
+                                store.report("notifications.message_action", error);
+                            }
+                            loading_remote.try_set(false);
+                        });
+                    },
+                )
+                .into_element(),
+            );
+        }
+    }
+
+    if notices.is_empty() {
+        return None;
+    }
+    Some(view().gap_2p5().children(notices).into_element())
 }
 
 fn message_content(ctx: ReaderContentCtx) -> AnyElement {
@@ -505,28 +666,11 @@ fn message_content(ctx: ReaderContentCtx) -> AnyElement {
     };
 
     let show_plain = ctx.plain_mode.get() || ctx.web_unavailable.get() || body_data.safe_html.is_none();
-    let once_html = ctx.once_remote_html.get();
-    let allow_remote_https = body_data.remote_allowed || once_html.is_some();
-    let active_html = once_html.as_deref().or(body_data.safe_html.as_deref());
-
-    let prepared = active_html.map(|html| {
-        build_safe_html_document(
-            html,
-            &body_data.attachments,
-            allow_remote_https,
-            styled::reader_theme(),
-        )
-    });
-    let trackers_blocked = prepared.as_ref().map_or(0, |p| p.trackers_blocked);
+    let prepared = ctx.prepared_html.get();
     let referenced_parts = prepared
         .as_ref()
         .map(|p| p.referenced_parts.clone())
         .unwrap_or_default();
-    let effective_blocked = if allow_remote_https {
-        0
-    } else {
-        body_data.blocked_remote
-    };
 
     let visible: Vec<Attachment> = visible_attachments(
         &body_data.attachments,
@@ -538,63 +682,6 @@ fn message_content(ctx: ReaderContentCtx) -> AnyElement {
     .collect();
 
     let mut column = view().gap_4();
-
-    if ctx.is_phishing.get() {
-        column = column.child(styled::phishing_banner());
-    }
-
-    if !show_plain && (effective_blocked > 0 || trackers_blocked > 0) {
-        let store = ctx.store;
-        let id = ctx.id;
-        let once_remote_html = ctx.once_remote_html;
-        let loading_remote = ctx.loading_remote;
-        let sender = ctx.sender_address.get();
-        let can_allow = sender.is_some();
-        let sender_for_allow = sender.clone();
-        column = column.child(styled::remote_content_banner(
-            effective_blocked,
-            trackers_blocked,
-            move || loading_remote.get(),
-            can_allow,
-            move || {
-                if loading_remote.get_untracked() {
-                    return;
-                }
-                loading_remote.set(true);
-                let owner = Owner::current();
-                spawn(async move {
-                    match store.remote_html(id).await {
-                        Ok(Some(html)) => {
-                            if owner.is_live() {
-                                once_remote_html.set(Some(html));
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(error) => store.report("notifications.message_action", error),
-                    }
-                    loading_remote.try_set(false);
-                });
-            },
-            move || {
-                let Some(address) = sender_for_allow.clone() else {
-                    return;
-                };
-                if loading_remote.get_untracked() {
-                    return;
-                }
-                loading_remote.set(true);
-                spawn(async move {
-                    if let Err(error) = store
-                        .allow_remote_content(RemoteContentRule::Sender(address))
-                        .await
-                    {
-                        store.report("notifications.message_action", error);
-                    }
-                    loading_remote.try_set(false);
-                });
-            },
-        ));
-    }
 
     if !visible.is_empty() {
         let total_bytes: u64 = visible.iter().map(|att| att.size).fold(0u64, u64::saturating_add);
@@ -961,6 +1048,7 @@ fn unique_path(dir: &Path, file_name: &str) -> PathBuf {
 #[derive(Clone)]
 struct Body {
     text: Option<SharedString>,
+    raw_html: Option<String>,
     safe_html: Option<String>,
     blocked_remote: u32,
     remote_allowed: bool,
@@ -979,6 +1067,7 @@ impl From<MessageBody> for Body {
                 .map(|text| clean_invisible_text(&text))
                 .filter(|text| !text.trim().is_empty())
                 .map(SharedString::from),
+            raw_html: body.html.filter(|html| !html.trim().is_empty()),
             safe_html: body.safe_html.filter(|html| !html.trim().is_empty()),
             blocked_remote: body.blocked_remote,
             remote_allowed: body.remote_allowed,

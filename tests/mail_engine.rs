@@ -282,15 +282,25 @@ fn html_message_blocks_remote_content_shows_phishing_banner_and_toggles_plain_te
     app.wait_for(
         "This message is marked as phishing. Avoid clicking links or opening attachments.",
     )?;
-    app.wait_for("Blocked 2 remote items to protect your privacy")?;
+    app.wait_for("Blocked 2 remote items")?;
+    app.press("role:button[Inspect source]")?;
+    app.wait_for("Blocked Content & Raw HTML Inspector")?;
+    app.wait_for("text:https://cdn.example.org/banner.png")?;
+    app.wait_for("text:http://leak.example.org/p.gif")?;
+    app.press("Raw HTML source")?;
+    app.wait_for(
+        "<html><body><p>HTML body</p><img src=\"https://cdn.example.org/banner.png\"><img src=\"http://leak.example.org/p.gif\"></body></html>",
+    )?;
+    app.press("role:button[Close] >> nth=1")?;
+    app.wait_for_gone("Blocked Content & Raw HTML Inspector", GONE)?;
     app.press("role:button[Message actions]")?;
     app.press("View as plain text")?;
     app.wait_for(PLAIN_BODY)?;
     app.press("role:button[Message actions]")?;
     app.press("View formatted HTML")?;
-    app.wait_for("Blocked 2 remote items to protect your privacy")?;
-    app.press("role:button[Always allow sender]")?;
-    app.wait_for_gone("Blocked 2 remote items to protect your privacy", GONE)
+    app.wait_for("Blocked 2 remote items")?;
+    app.press("role:button[Always allow]")?;
+    app.wait_for_gone("Blocked 2 remote items", GONE)
 }
 
 #[test]
