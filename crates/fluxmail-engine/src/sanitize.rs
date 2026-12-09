@@ -667,7 +667,11 @@ mod tests {
         );
         assert!(!out.html.contains("insecure.example"), "{}", out.html);
         assert!(!out.html.contains("proto-rel.example"), "{}", out.html);
-        assert!(out.html.contains("https://safe.example/c.png"), "{}", out.html);
+        assert!(
+            out.html.contains("https://safe.example/c.png"),
+            "{}",
+            out.html
+        );
         assert!(out.html.contains("color:green"), "{}", out.html);
         assert!(!out.html.contains('\u{202E}'));
         assert!(!out.html.contains('\u{E0041}'));

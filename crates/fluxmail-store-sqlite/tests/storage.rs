@@ -2179,6 +2179,33 @@ fn an_accounts_display_name_changes_without_touching_its_identities() {
 }
 
 #[test]
+fn an_accounts_sync_interval_override_is_stored_and_cleared() {
+    let (mut storage, account, _inbox) = with_inbox();
+    assert_eq!(account.sync_interval_secs, None);
+
+    let updated = storage
+        .set_account_sync_interval(account.id, Some(300))
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.sync_interval_secs, Some(300));
+    assert_eq!(storage.account(account.id).unwrap().unwrap(), updated);
+
+    let cleared = storage
+        .set_account_sync_interval(account.id, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cleared.sync_interval_secs, None);
+    assert_eq!(storage.account(account.id).unwrap().unwrap(), cleared);
+
+    assert!(
+        storage
+            .set_account_sync_interval(AccountId::new(99), Some(60))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn mailbox_state_strings_and_the_older_marker_are_kept_and_forgotten() {
     let (mut storage, _account, inbox) = with_inbox();
 

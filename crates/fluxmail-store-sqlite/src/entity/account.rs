@@ -18,6 +18,9 @@ pub struct Model {
     /// The account's `Autocrypt` header says `prefer-encrypt=mutual`.
     #[sea_orm(column_type = "Integer", default_value = 0)]
     pub autocrypt_prefer_encrypt: bool,
+    /// Optional per-account sync interval override, in seconds.
+    #[sea_orm(column_type = "Integer", nullable)]
+    pub sync_interval_secs: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

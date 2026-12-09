@@ -36,9 +36,18 @@ pub struct Account {
     /// Where the account's mail lives; `None` until it is configured with
     /// [`Command::ConfigureAccount`](crate::Command::ConfigureAccount).
     pub settings: Option<ServerSettings>,
+    /// Optional per-account sync interval override, in seconds; `None` uses
+    /// the engine default.
+    #[serde(default)]
+    pub sync_interval_secs: Option<u32>,
 }
 
 impl Account {
+    /// The shortest custom per-account sync interval the engine accepts.
+    pub const MIN_SYNC_INTERVAL_SECS: u32 = 15;
+    /// The longest custom per-account sync interval the engine accepts.
+    pub const MAX_SYNC_INTERVAL_SECS: u32 = 86_400;
+
     /// What the UI calls the account: its display name, else its address.
     pub fn label(&self) -> &str {
         if self.display_name.is_empty() {
@@ -84,6 +93,7 @@ mod tests {
             display_name: String::new(),
             address,
             settings: None,
+            sync_interval_secs: None,
         };
         assert_eq!(account.label(), "ada@example.com");
         account.display_name = "Ada".to_owned();

@@ -36,6 +36,7 @@ impl Backend for ScriptedBackend {
                 display_name: "Example".to_owned(),
                 address: EmailAddress::parse("reader@example.org").unwrap(),
                 settings: Some(ServerSettings::Gmail(GmailSettings::default())),
+                sync_interval_secs: None,
             }]),
             Query::Mailboxes => Response::Mailboxes(Vec::new()),
             Query::SyncStates => Response::SyncStates(vec![AccountSync {

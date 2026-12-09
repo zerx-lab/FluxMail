@@ -208,6 +208,17 @@ impl Store {
         self.send(Command::RemoveAccount { id }).await
     }
 
+    /// Asks the engine to update one account's sync interval override; `None`
+    /// restores the engine default.
+    pub(crate) async fn set_account_sync_interval(
+        self,
+        id: AccountId,
+        interval_secs: Option<u32>,
+    ) -> Result<(), Message> {
+        self.send(Command::SetAccountSyncInterval { id, interval_secs })
+            .await
+    }
+
     async fn send(self, command: Command) -> Result<(), Message> {
         let Some(backend) = self.backend.get() else {
             return Err(Message::NotReady);

@@ -132,7 +132,7 @@ Liquid Glass(`NSGlassEffectView`,随模糊强度取 clear / regular),其余情�
 | `text_field(label_key, value)` | 可见标签在上,受控输入;`.optional()`、`.placeholder(key)`、`.email()`(邮箱键盘、不自动大写 / 纠正)、`.on_edit()`、`.on_submit()`。输入框的无障碍名称就是标签 |
 | `caption(text)` | 一组控件的可见标签(与 `text_field` 的标签同款) |
 | `inline_error(message)` | 控件下方的错误句,`role=Alert`,上浮 4pt 淡入 |
-| `list` / `list_row` | 账户共用一个无外框的圆角表面。头像与侧栏一致，名称和地址靠左，移除按钮靠右。只有相邻两行之间绘制内缩分隔线。 |
+| `list` / `list_row` / `list_status` | 账户共用一个圆角卡片表面；每行分为顶部身份区（服务商图标、名称/地址靠左，同步状态靠右）与底部整宽操作栏（同步频率与服务器设置靠左，移除按钮靠右）；相邻两行之间绘制内缩分隔线。 |
 | `empty_state` / `loading_state` / `loading_banner` / `error_state` / `note` | 空、居中加载(`busy`,柔底圆盘 + 旋转弧 + 柔和扩散光圈)、行内紧凑加载条、失败(标题 `Alert`、说明、恢复按钮);`note` 说明某功能为何不提供 |
 | 错误通知 | 应用窗口和当前对话框共用通知队列。桌面右下角，手机在键盘与安全区上方。一次显示一条，按到达顺序查看；关闭按钮可用键盘操作，通知由屏幕阅读器播报，不主动移动焦点。 |
 | `confirm_destructive(title, consequence, action)` | 平台 AlertDialog:取消 + 破坏性动作;只有该动作返回 `true` |

@@ -431,6 +431,12 @@ pub enum Command {
         id: AccountId,
         display_name: String,
     },
+    /// Sets a custom sync interval (in seconds) for one account, or restores
+    /// the engine default when `None`. Answered with [`Event::AccountUpdated`].
+    SetAccountSyncInterval {
+        id: AccountId,
+        interval_secs: Option<u32>,
+    },
     /// Gives up a queued change that failed (its server keeps refusing it
     /// or the engine cannot send it): the account's worker drops it and
     /// puts back what the change did here, as it does for a change the
@@ -1653,6 +1659,7 @@ mod tests {
             display_name: "Ada".to_owned(),
             address: address(),
             settings: Some(settings()),
+            sync_interval_secs: Some(30),
         }
     }
 
@@ -2512,6 +2519,14 @@ mod tests {
             Command::UpdateAccount {
                 id: account,
                 display_name: "Ada L.".to_owned(),
+            },
+            Command::SetAccountSyncInterval {
+                id: account,
+                interval_secs: Some(30),
+            },
+            Command::SetAccountSyncInterval {
+                id: account,
+                interval_secs: None,
             },
             Command::DiscardOperation {
                 id: OperationId::new(12),

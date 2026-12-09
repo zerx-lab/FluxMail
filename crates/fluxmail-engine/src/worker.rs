@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use fluxmail_proto::{AccountId, Event, Failure, FailureKind, MailboxId, SyncState};
+use fluxmail_proto::{AccountId, Event, Failure, FailureKind, MailboxId, MailboxRole, SyncState};
 
 use crate::driver::{self, Driver, Job, Reply, Request, Scope, Serve};
 use crate::engine::{authorize, contacts, outgoing, reminders, rules};
@@ -67,6 +67,7 @@ pub(crate) fn run(
         failures: 0,
         transient_limits: 0,
         next_poll: None,
+        next_inbox_poll: None,
         quota_retry: None,
         next_outbox: None,
         listening: false,
@@ -93,6 +94,8 @@ struct Worker<'a> {
     /// When the next full round is due; never, while waiting for new
     /// credentials.
     next_poll: Option<Instant>,
+    /// When the next lightweight inbox-only check is due between full rounds.
+    next_inbox_poll: Option<Instant>,
     /// The earliest time a quota-limited round can resume.
     quota_retry: Option<Instant>,
     /// When the outbox next needs processing or reconciliation.
@@ -112,6 +115,7 @@ struct Pending {
     /// mailboxes to bypass `STATUS` short-circuiting.
     force_check: bool,
     push: bool,
+    reschedule: bool,
     mailboxes: Vec<MailboxId>,
     /// Requests a lost connection left unanswered.
     requests: Vec<Job>,
@@ -143,6 +147,7 @@ impl Pending {
                     self.mailboxes.push(mailbox);
                 }
             }
+            Control::Reschedule => self.reschedule = true,
             Control::Reconnect => {
                 self.end.get_or_insert(End::Reconnect);
             }
@@ -215,9 +220,21 @@ impl Worker<'_> {
                     continue;
                 }
             }
-            let deadline = self.next_poll.into_iter().chain(self.next_outbox).min();
+            if mem::take(&mut self.pending.reschedule)
+                && !self.failed
+                && self.quota_retry.is_none()
+                && self.next_poll.is_some()
+            {
+                self.schedule_polls();
+            }
+            let deadline = self
+                .next_poll
+                .into_iter()
+                .chain(self.next_inbox_poll)
+                .chain(self.next_outbox)
+                .min();
             match wait(self.inbox, deadline) {
-                Wake::Elapsed if !quota_wait => self.pending.sync = true,
+                Wake::Elapsed if !quota_wait => self.on_elapsed(),
                 Wake::Elapsed => {}
                 Wake::Request(control) => self.take(control),
                 Wake::Closed => break,
@@ -234,6 +251,59 @@ impl Worker<'_> {
         if let Some(job) = self.pending.note(control) {
             self.serve(job);
         }
+    }
+
+    /// Handles a wake deadline: triggers a full round when `next_poll` or
+    /// `next_outbox` is due, else queues a lightweight inbox-only check.
+    fn on_elapsed(&mut self) {
+        let current = now();
+        let full_due = self.next_poll.is_some_and(|due| current >= due)
+            || self.next_outbox.is_some_and(|due| current >= due);
+        if full_due {
+            self.pending.sync = true;
+            return;
+        }
+        if self.next_inbox_poll.is_some_and(|due| current >= due) {
+            self.next_inbox_poll = self.schedule_next_inbox_poll();
+            if let Some(inbox) = inbox_id(&self.ctx)
+                && !self.pending.mailboxes.contains(&inbox)
+            {
+                self.pending.mailboxes.push(inbox);
+            }
+        }
+    }
+
+    /// Computes `next_poll` and `next_inbox_poll` from the account's sync
+    /// interval override (when set) and the engine defaults.
+    fn schedule_polls(&mut self) {
+        let (full_wait, inbox_wait) = self.poll_cadence();
+        self.next_poll = after(full_wait);
+        self.next_inbox_poll = self
+            .next_poll
+            .and_then(|next_full| inbox_wait.and_then(after).filter(|next| *next < next_full));
+    }
+
+    /// Schedules the next inbox-only check when it falls strictly before the
+    /// next full round.
+    fn schedule_next_inbox_poll(&self) -> Option<Instant> {
+        let next_full = self.next_poll?;
+        let (_, inbox_wait) = self.poll_cadence();
+        let next = after(inbox_wait?)?;
+        (next < next_full).then_some(next)
+    }
+
+    fn poll_cadence(&self) -> (Duration, Option<Duration>) {
+        let min_poll = self
+            .driver
+            .as_ref()
+            .and_then(|driver| driver.min_poll_interval());
+        let custom = account_sync_interval(&self.ctx);
+        poll_cadence(
+            self.ctx.shared.options.poll_interval,
+            self.ctx.shared.options.inbox_poll_interval,
+            custom,
+            min_poll,
+        )
     }
 
     /// Takes in whatever else is waiting, so a burst of requests makes one
@@ -256,6 +326,7 @@ impl Worker<'_> {
         self.failures = 0;
         self.transient_limits = 0;
         self.quota_retry = None;
+        self.next_inbox_poll = None;
         self.hang_up();
         self.pending.sync = true;
         self.serve_deferred();
@@ -294,12 +365,7 @@ impl Worker<'_> {
                 self.failures = 0;
                 self.transient_limits = 0;
                 if full {
-                    self.next_poll = after(poll_wait(
-                        self.ctx.shared.options.poll_interval,
-                        self.driver
-                            .as_ref()
-                            .and_then(|driver| driver.min_poll_interval()),
-                    ));
+                    self.schedule_polls();
                     self.shared
                         .set_state(account, SyncState::Idle, self.signals);
                     self.start_listener();
@@ -315,6 +381,7 @@ impl Worker<'_> {
                 // A failed round may stop before consuming the queued flag push.
                 // Changes queued after this attempt must still wake the worker.
                 self.signals.push_started();
+                self.next_inbox_poll = None;
                 let transient_limit = matches!(
                     &error,
                     Error::Remote(remote) if remote.kind == RemoteErrorKind::RateLimited
@@ -794,6 +861,59 @@ fn wait(inbox: &Receiver<Control>, deadline: Option<Instant>) -> Wake {
     }
 }
 
+fn inbox_id(ctx: &Ctx<'_>) -> Option<MailboxId> {
+    match ctx
+        .lock()
+        .and_then(|storage| storage.mailboxes(Some(ctx.account)).map_err(Error::from))
+    {
+        Ok(mailboxes) => mailboxes
+            .into_iter()
+            .find(|stored| stored.mailbox.role == MailboxRole::Inbox)
+            .map(|stored| stored.mailbox.id),
+        Err(error) => {
+            log::warn!(
+                "account {}: cannot find inbox for poll: {error}",
+                ctx.account
+            );
+            None
+        }
+    }
+}
+
+fn account_sync_interval(ctx: &Ctx<'_>) -> Option<Duration> {
+    match ctx
+        .lock()
+        .and_then(|storage| storage.account(ctx.account).map_err(Error::from))
+    {
+        Ok(Some(account)) => account
+            .sync_interval_secs
+            .map(|secs| Duration::from_secs(u64::from(secs))),
+        Ok(None) => None,
+        Err(error) => {
+            log::warn!(
+                "account {}: cannot read sync interval override: {error}",
+                ctx.account
+            );
+            None
+        }
+    }
+}
+
+fn poll_cadence(
+    default_full: Duration,
+    default_inbox: Duration,
+    custom: Option<Duration>,
+    min_poll: Option<Duration>,
+) -> (Duration, Option<Duration>) {
+    let (full, inbox) = match custom {
+        Some(chosen) => (default_full.max(chosen), chosen),
+        None => (default_full, default_inbox),
+    };
+    let full_wait = poll_wait(full, min_poll);
+    let inbox_wait = poll_wait(inbox, min_poll);
+    (full_wait, (inbox_wait < full_wait).then_some(inbox_wait))
+}
+
 fn next_outbox_wake(ctx: &Ctx<'_>, drain_started: i64) -> Result<Option<Instant>, Error> {
     let entries = ctx.lock()?.outbox(Some(ctx.account))?;
     let phases = entries.into_iter().map(|entry| entry.phase);
@@ -967,5 +1087,58 @@ mod deadline_tests {
                 Some(Duration::from_secs(30))
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cadence_tests {
+    use super::*;
+
+    #[test]
+    fn default_cadence_uses_engine_full_and_inbox_intervals() {
+        let (full, inbox) = poll_cadence(
+            Duration::from_secs(120),
+            Duration::from_secs(60),
+            None,
+            None,
+        );
+        assert_eq!(full, Duration::from_secs(120));
+        assert_eq!(inbox, Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn custom_interval_shorter_than_full_poll_drives_inbox_poll() {
+        let (full, inbox) = poll_cadence(
+            Duration::from_secs(120),
+            Duration::from_secs(60),
+            Some(Duration::from_secs(30)),
+            None,
+        );
+        assert_eq!(full, Duration::from_secs(120));
+        assert_eq!(inbox, Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn custom_interval_longer_than_full_poll_stretches_full_poll_without_extra_inbox_poll() {
+        let (full, inbox) = poll_cadence(
+            Duration::from_secs(120),
+            Duration::from_secs(60),
+            Some(Duration::from_secs(300)),
+            None,
+        );
+        assert_eq!(full, Duration::from_secs(300));
+        assert_eq!(inbox, None);
+    }
+
+    #[test]
+    fn driver_minimum_poll_interval_clamps_custom_override() {
+        let (full, inbox) = poll_cadence(
+            Duration::from_secs(120),
+            Duration::from_secs(60),
+            Some(Duration::from_secs(30)),
+            Some(Duration::from_secs(180)),
+        );
+        assert_eq!(full, Duration::from_secs(180));
+        assert_eq!(inbox, None);
     }
 }

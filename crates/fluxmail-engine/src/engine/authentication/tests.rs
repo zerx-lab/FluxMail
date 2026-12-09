@@ -247,6 +247,7 @@ fn account_with(settings: fluxmail_proto::ServerSettings) -> fluxmail_proto::Acc
         display_name: String::new(),
         address: fluxmail_proto::EmailAddress::parse("ada@example.com").unwrap(),
         settings: Some(settings),
+        sync_interval_secs: None,
     }
 }
 

@@ -583,6 +583,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     MAIL_ORGANIZATION_STEP,
     TRANSFER_STEP,
     ATTACHMENT_FLAGS_STEP,
+    ACCOUNT_SYNC_INTERVAL_STEP,
 ];
 
 /// Schema step of the transfer slice (backup, export and new mail
@@ -717,6 +718,10 @@ const ATTACHMENT_FLAGS_STEP: &str =
     ALTER TABLE messages ADD COLUMN has_attachments INTEGER;
     UPDATE messages SET has_attachments = previous_has_attachments;
     ALTER TABLE messages DROP COLUMN previous_has_attachments;";
+
+/// Optional per-account sync interval override (in seconds).
+const ACCOUNT_SYNC_INTERVAL_STEP: &str =
+    "ALTER TABLE accounts ADD COLUMN sync_interval_secs INTEGER;";
 
 /// How [`SqliteStorage`](crate::SqliteStorage) brings a database's schema up
 /// to date when it opens it.

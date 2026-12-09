@@ -403,6 +403,10 @@ struct ServerData {
     /// One-shot stale `(exists, uid_next)` returned by the next `SELECT` of a
     /// mailbox, simulating a server whose `SELECT` snapshot lags `STATUS`.
     stale_selects: Vec<(String, u32, Option<Uid>)>,
+    /// One-shot stale [`MailboxStatus`] returned by the next `STATUS` of a
+    /// mailbox, simulating a server whose `STATUS` snapshot lags behind real
+    /// mailbox changes.
+    stale_statuses: Vec<(String, MailboxStatus)>,
     /// Mailboxes whose next `UID FETCH from:*` answers empty even when newer
     /// messages exist.
     empty_fetch_from: Vec<String>,
@@ -667,6 +671,7 @@ impl FakeServer {
                 refusing: Vec::new(),
                 arrivals_after_select: Vec::new(),
                 stale_selects: Vec::new(),
+                stale_statuses: Vec::new(),
                 empty_fetch_from: Vec::new(),
                 epoch: 0,
                 connects: 0,
@@ -858,7 +863,16 @@ impl FakeServer {
     /// `uid_next` while `STATUS` keeps reporting the current mailbox state.
     pub(crate) fn lag_next_select(&self, remote: &str, exists: u32, uid_next: Option<Uid>) {
         self.update(|data| {
-            data.stale_selects.push((remote.to_owned(), exists, uid_next));
+            data.stale_selects
+                .push((remote.to_owned(), exists, uid_next));
+        });
+    }
+
+    /// Makes the next `STATUS` of `remote` return `status` instead of the
+    /// current mailbox state.
+    pub(crate) fn lag_next_status(&self, remote: &str, status: MailboxStatus) {
+        self.update(|data| {
+            data.stale_statuses.push((remote.to_owned(), status));
         });
     }
 
@@ -1691,6 +1705,13 @@ impl MailSession for FakeSession {
                 .ok_or_else(|| protocol(format!("NO no such mailbox {remote}")))?;
             if !mailbox.selectable {
                 return Err(protocol(format!("NO cannot STATUS {remote}")));
+            }
+            if let Some(at) = data
+                .stale_statuses
+                .iter()
+                .position(|(name, _)| name == remote)
+            {
+                return Ok(data.stale_statuses.remove(at).1);
             }
             Ok(mailbox.status(features))
         })
@@ -3025,6 +3046,7 @@ impl Fixture {
 pub(crate) fn manual_sync(sync_window: u32) -> EngineOptions {
     EngineOptions {
         poll_interval: Duration::from_secs(3600),
+        inbox_poll_interval: Duration::from_secs(3600),
         sync_window,
         fetch_timeout: Duration::from_secs(30),
         idle: false,

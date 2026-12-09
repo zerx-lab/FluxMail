@@ -101,6 +101,15 @@ pub trait Storage: Send {
         display_name: &str,
     ) -> Result<Option<Account>, StorageError>;
 
+    /// Sets an optional per-account sync interval override (in seconds), or
+    /// clears it when `None`. Returns the updated account, or `Ok(None)` when
+    /// there is no account with `id`.
+    fn set_account_sync_interval(
+        &mut self,
+        id: AccountId,
+        interval_secs: Option<u32>,
+    ) -> Result<Option<Account>, StorageError>;
+
     // Mailboxes
 
     /// The mailboxes of `account`, or of every account when `None`: by

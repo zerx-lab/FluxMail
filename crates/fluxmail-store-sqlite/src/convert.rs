@@ -132,11 +132,17 @@ pub(crate) fn address(text: &str) -> Result<EmailAddress, StorageError> {
 
 pub(crate) fn account(row: account::Model) -> Result<Account, StorageError> {
     let settings = row.settings.as_deref().map(decode).transpose()?;
+    let sync_interval_secs = row
+        .sync_interval_secs
+        .map(u32::try_from)
+        .transpose()
+        .map_err(StorageError::backend)?;
     Ok(Account {
         id: AccountId::new(row.id),
         display_name: row.display_name,
         address: address(&row.address)?,
         settings,
+        sync_interval_secs,
     })
 }
 

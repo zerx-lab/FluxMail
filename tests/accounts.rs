@@ -305,3 +305,32 @@ fn the_dialog_follows_the_language_while_an_error_shows() {
     assert!(!app.screen().shows("An email address has exactly one @."));
     assert!(!app.screen().shows(WELCOME));
 }
+
+#[test]
+fn each_account_has_its_own_persisted_sync_interval_in_settings() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    settings_with(&mut app, "Ada", "ada@example.com");
+    open_settings_form(&mut app);
+    submit(&mut app, "Bob", "bob@example.com");
+    app.wait_for(&remove_button("bob@example.com")).unwrap();
+
+    app.press("role:button[Sync interval for ada@example.com]")
+        .unwrap();
+    app.press("role:menuitemradio[Every 30 seconds]").unwrap();
+    app.wait_for("Every 30 seconds").unwrap();
+
+    app.press("role:button[Sync interval for bob@example.com]")
+        .unwrap();
+    app.press("role:menuitemradio[Every 5 minutes]").unwrap();
+    app.wait_for("Every 5 minutes").unwrap();
+
+    drop(app);
+
+    let mut reopened = start(dir.path());
+    reopened.wait_for(INBOX).unwrap();
+    reopened.press("role:button[Settings]").unwrap();
+    reopened.wait_for(ACCOUNTS_TAB).unwrap();
+    reopened.wait_for("Every 30 seconds").unwrap();
+    reopened.wait_for("Every 5 minutes").unwrap();
+}

@@ -58,6 +58,68 @@ pub(crate) fn remove_account(store: Store, account: Account) {
     });
 }
 
+const SYNC_INTERVAL_PRESETS: [Option<u32>; 8] = [
+    None,
+    Some(30),
+    Some(60),
+    Some(120),
+    Some(300),
+    Some(600),
+    Some(900),
+    Some(1_800),
+];
+
+fn set_sync_interval(store: Store, account: Account, interval_secs: Option<u32>) {
+    if account.sync_interval_secs == interval_secs {
+        return;
+    }
+    store.run_operation(async move {
+        let address = account.address.to_string();
+        if let Err(message) = store
+            .set_account_sync_interval(account.id, interval_secs)
+            .await
+        {
+            store.report_for("notifications.sync_interval", address.into(), message);
+        }
+    });
+}
+
+fn sync_interval_label(interval_secs: Option<u32>) -> String {
+    match interval_secs {
+        None => nsh_core::t!("accounts.sync_interval.default"),
+        Some(30) => nsh_core::t!("accounts.sync_interval.30s"),
+        Some(60) => nsh_core::t!("accounts.sync_interval.1m"),
+        Some(120) => nsh_core::t!("accounts.sync_interval.2m"),
+        Some(300) => nsh_core::t!("accounts.sync_interval.5m"),
+        Some(600) => nsh_core::t!("accounts.sync_interval.10m"),
+        Some(900) => nsh_core::t!("accounts.sync_interval.15m"),
+        Some(1_800) => nsh_core::t!("accounts.sync_interval.30m"),
+        Some(secs) if secs % 60 == 0 => {
+            nsh_core::t!("accounts.sync_interval.custom_minutes", minutes = secs / 60)
+        }
+        Some(secs) => nsh_core::t!("accounts.sync_interval.custom_seconds", seconds = secs),
+    }
+}
+
+fn sync_interval_picker(store: Store, account: ReadSignal<Account>) -> impl IntoElement {
+    let trigger = ui::menu_button(
+        move || sync_interval_label(account.with(|account| account.sync_interval_secs)),
+        move || {
+            nsh_core::t!(
+                "accounts.sync_interval.label",
+                address = account.with(|account| account.address.to_string())
+            )
+        },
+    );
+    ui::menu(trigger, false).children(SYNC_INTERVAL_PRESETS.into_iter().map(move |choice| {
+        ui::check_menu_item(
+            move || sync_interval_label(choice),
+            move || account.with(|account| account.sync_interval_secs == choice),
+            move || set_sync_interval(store, account.get_untracked(), choice),
+        )
+    }))
+}
+
 /// The added accounts, or what to do when there are none, and the button
 /// that adds one.
 fn account_list(store: Store, nav: Nav) -> impl IntoElement {
@@ -112,25 +174,40 @@ fn account_row(
         ),
         move || SharedString::from(account.with(|account| account.label().to_owned())),
         move || {
-            Some(SharedString::from(
-                account.with(|account| sync_detail(store, account)),
-            ))
+            account.with(|account| {
+                (!account.display_name.is_empty())
+                    .then(|| SharedString::from(account.address.to_string()))
+            })
         },
+        ui::list_status(
+            move || SharedString::from(account.with(|account| sync_status(store, account))),
+            move || account.with(|account| sync_failed(store, account)),
+        ),
         view()
-            .max_w(relative(0.6))
             .flex_row()
             .flex_wrap()
-            .justify_end()
+            .items_center()
+            .justify_between()
             .gap_2()
             .child(
-                ui::button(Variant::Outline, move || {
-                    if account.with(|account| account.settings.is_some()) {
-                        nsh_core::t!("accounts.server.title")
-                    } else {
-                        nsh_core::t!("accounts.server.setup")
-                    }
-                })
-                .on_press(move || selected.set(Some(account.with_untracked(|account| account.id)))),
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(sync_interval_picker(store, account))
+                    .child(
+                        ui::button(Variant::Outline, move || {
+                            if account.with(|account| account.settings.is_some()) {
+                                nsh_core::t!("accounts.server.title")
+                            } else {
+                                nsh_core::t!("accounts.server.setup")
+                            }
+                        })
+                        .on_press(move || {
+                            selected.set(Some(account.with_untracked(|account| account.id)))
+                        }),
+                    ),
             )
             .child(
                 ui::button(Variant::Danger, tr("accounts.list.remove"))
@@ -145,27 +222,25 @@ fn account_row(
     )
 }
 
-fn sync_detail(store: Store, account: &Account) -> String {
-    let status = if account.settings.is_none() {
-        nsh_core::t!("accounts.sync.setup")
-    } else {
-        match store.account_sync(account.id).map(|sync| sync.state) {
-            Some(SyncState::Syncing) => nsh_core::t!("accounts.sync.running"),
-            Some(SyncState::Idle) => nsh_core::t!("accounts.sync.idle"),
-            Some(SyncState::Failed(failure)) if failure.kind == FailureKind::RateLimited => {
-                nsh_core::t!("accounts.sync.paused")
-            }
-            Some(SyncState::Failed(_)) => nsh_core::t!("accounts.sync.failed"),
-            Some(SyncState::NotConfigured) | None => nsh_core::t!("accounts.sync.pending"),
-        }
-    };
-    if account.display_name.is_empty() {
-        status
-    } else {
-        nsh_core::t!(
-            "accounts.sync.with_address",
-            status = status,
-            address = account.address
-        )
+fn sync_status(store: Store, account: &Account) -> String {
+    if account.settings.is_none() {
+        return nsh_core::t!("accounts.sync.setup");
     }
+    match store.account_sync(account.id).map(|sync| sync.state) {
+        Some(SyncState::Syncing) => nsh_core::t!("accounts.sync.running"),
+        Some(SyncState::Idle) => nsh_core::t!("accounts.sync.idle"),
+        Some(SyncState::Failed(failure)) if failure.kind == FailureKind::RateLimited => {
+            nsh_core::t!("accounts.sync.paused")
+        }
+        Some(SyncState::Failed(_)) => nsh_core::t!("accounts.sync.failed"),
+        Some(SyncState::NotConfigured) | None => nsh_core::t!("accounts.sync.pending"),
+    }
+}
+
+fn sync_failed(store: Store, account: &Account) -> bool {
+    account.settings.is_some()
+        && matches!(
+            store.account_sync(account.id).map(|sync| sync.state),
+            Some(SyncState::Failed(failure)) if failure.kind != FailureKind::RateLimited
+        )
 }

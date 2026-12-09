@@ -25,6 +25,12 @@ pub enum Error {
     DisplayNameTooLong,
     #[error("the display name contains control characters")]
     DisplayNameControlCharacters,
+    #[error(
+        "the sync interval must be between {min} and {max} seconds",
+        min = fluxmail_proto::Account::MIN_SYNC_INTERVAL_SECS,
+        max = fluxmail_proto::Account::MAX_SYNC_INTERVAL_SECS
+    )]
+    InvalidSyncInterval,
     #[error("a server host is empty or contains whitespace or control characters")]
     InvalidHost,
     #[error("a server port is 0")]
@@ -259,6 +265,7 @@ impl From<Error> for Failure {
             Error::MessageBusy(_) | Error::MailboxBusy(_) => FailureKind::Conflict,
             Error::DisplayNameTooLong
             | Error::DisplayNameControlCharacters
+            | Error::InvalidSyncInterval
             | Error::InvalidHost
             | Error::InvalidPort
             | Error::InvalidPubSub(_)

@@ -61,6 +61,10 @@ pub struct Services {
 pub struct EngineOptions {
     /// The pause between an account's syncs.
     pub poll_interval: Duration,
+    /// The pause between lightweight inbox-only checks between full syncs.
+    /// Disabled when greater than or equal to [`poll_interval`](Self::poll_interval)
+    /// or the server's minimum poll interval.
+    pub inbox_poll_interval: Duration,
     /// The wait after an account's first failed sync (or failed listener
     /// connection) before the retry. Each further failure in a row doubles
     /// it, up to [`retry_cap`](Self::retry_cap), and a success resets it.
@@ -111,6 +115,7 @@ impl Default for EngineOptions {
     fn default() -> Self {
         Self {
             poll_interval: Duration::from_secs(120),
+            inbox_poll_interval: Duration::from_secs(60),
             retry_base: Duration::from_secs(30),
             retry_cap: Duration::from_secs(30 * 60),
             sync_window: 200,

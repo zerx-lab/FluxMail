@@ -47,6 +47,7 @@ pub(crate) fn insert(db: &impl ConnectionTrait, new: &NewAccount) -> Result<Acco
         display_name: row.display_name,
         address: new.address.clone(),
         settings: None,
+        sync_interval_secs: None,
     })
 }
 
@@ -136,6 +137,25 @@ pub(crate) fn set_display_name(
     account::Entity::update_many()
         .set(account::ActiveModel {
             display_name: Set(display_name.to_owned()),
+            ..Default::default()
+        })
+        .filter(account::Column::Id.eq(id.get()))
+        .exec_with_returning(db)
+        .map_err(backend)?
+        .into_iter()
+        .next()
+        .map(convert::account)
+        .transpose()
+}
+
+pub(crate) fn set_sync_interval(
+    db: &impl ConnectionTrait,
+    id: AccountId,
+    interval_secs: Option<u32>,
+) -> Result<Option<Account>, StorageError> {
+    account::Entity::update_many()
+        .set(account::ActiveModel {
+            sync_interval_secs: Set(interval_secs.map(i64::from)),
             ..Default::default()
         })
         .filter(account::Column::Id.eq(id.get()))

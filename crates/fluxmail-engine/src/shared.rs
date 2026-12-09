@@ -94,6 +94,8 @@ pub(crate) enum Control {
     /// Do what [`PushFlags`](Self::PushFlags) does, then sync this one
     /// mailbox, without listing the folders.
     SyncMailbox(MailboxId),
+    /// Recompute the poll timers from the account's updated sync interval.
+    Reschedule,
     /// The account's settings or password changed: log in again, then sync.
     Reconnect,
     /// Ask the server for something and answer with it (see [`Request`]).
@@ -515,6 +517,14 @@ impl Shared {
     /// if it has a worker.
     pub(crate) fn request_sync(&self, account: AccountId) -> bool {
         self.workers().get(&account).is_some_and(Worker::wake)
+    }
+
+    /// Has the account's worker refresh its poll timers from the stored
+    /// account settings, if it has a worker.
+    pub(crate) fn reschedule_account(&self, account: AccountId) -> bool {
+        self.workers()
+            .get(&account)
+            .is_some_and(|worker| worker.send(Control::Reschedule))
     }
 
     /// Has the account's worker log in again with what is now stored, or

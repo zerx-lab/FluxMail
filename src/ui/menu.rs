@@ -96,6 +96,38 @@ pub(crate) fn menu_trigger(
         .child(icon(glyph, size.icon()))
 }
 
+/// An outline button trigger for a menu, showing a tracked `label` and a
+/// trailing chevron, named `name` for screen readers.
+pub(crate) fn menu_button(
+    label: impl Fn() -> String + 'static,
+    name: impl Fn() -> String + 'static,
+) -> View {
+    view()
+        .role(AccessibilityRole::Button)
+        .label(move || SharedString::from(name()))
+        .focusable(true)
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .min_h(ButtonSize::Md.height())
+        .px_3()
+        .rounded(move || theme().radius)
+        .border(HAIRLINE)
+        .border_color(move || theme().border)
+        .bg(move || theme().card)
+        .text_color(move || theme().foreground)
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.bg(move || theme().accent.opacity(0.7)))
+        .expanded_style(Style::from(
+            StyleRefinement::default().bg(move || theme().accent),
+        ))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .transition_colors()
+        .duration(INSTANT_MS)
+        .child(text(label).text_sm().font_weight(FontWeight::MEDIUM))
+        .child(icon(Icon::ChevronDown, IconSize::Sm))
+}
+
 /// The frame every row shares: the row height, the popup's inner corners,
 /// the wash under the pointer and the keyboard's highlight.
 fn row(item: MenuItemElement) -> MenuItemElement {

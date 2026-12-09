@@ -215,6 +215,15 @@ impl Storage for SqliteStorage {
             .run(move |db| accounts::set_display_name(db, id, &display_name))
     }
 
+    fn set_account_sync_interval(
+        &mut self,
+        id: AccountId,
+        interval_secs: Option<u32>,
+    ) -> Result<Option<Account>, StorageError> {
+        self.worker
+            .run(move |db| accounts::set_sync_interval(db, id, interval_secs))
+    }
+
     // Mailboxes
 
     fn mailboxes(&self, account: Option<AccountId>) -> Result<Vec<StoredMailbox>, StorageError> {

@@ -528,6 +528,7 @@ impl StorageData {
             display_name: account.display_name.clone(),
             address: account.address.clone(),
             settings: None,
+            sync_interval_secs: None,
         };
         self.accounts.push(stored.clone());
         self.writes += 1;
@@ -755,6 +756,24 @@ impl Storage for MemoryStorage {
         };
         if account.display_name != display_name {
             display_name.clone_into(&mut account.display_name);
+            let updated = account.clone();
+            data.writes += 1;
+            return Ok(Some(updated));
+        }
+        Ok(Some(account.clone()))
+    }
+
+    fn set_account_sync_interval(
+        &mut self,
+        id: AccountId,
+        interval_secs: Option<u32>,
+    ) -> Result<Option<Account>, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(account) = data.accounts.iter_mut().find(|account| account.id == id) else {
+            return Ok(None);
+        };
+        if account.sync_interval_secs != interval_secs {
+            account.sync_interval_secs = interval_secs;
             let updated = account.clone();
             data.writes += 1;
             return Ok(Some(updated));

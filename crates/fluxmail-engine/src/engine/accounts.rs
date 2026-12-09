@@ -66,6 +66,39 @@ impl Engine {
         Ok(())
     }
 
+    /// Sets a custom sync interval (in seconds) for `id`, or restores the
+    /// engine default when `None`.
+    pub(super) fn set_account_sync_interval(
+        &self,
+        id: AccountId,
+        interval_secs: Option<u32>,
+    ) -> Result<(), Error> {
+        if let Some(secs) = interval_secs
+            && !(fluxmail_proto::Account::MIN_SYNC_INTERVAL_SECS
+                ..=fluxmail_proto::Account::MAX_SYNC_INTERVAL_SECS)
+                .contains(&secs)
+        {
+            return Err(Error::InvalidSyncInterval);
+        }
+        let changed = {
+            let mut storage = self.shared.lock()?;
+            let current = storage.account(id)?.ok_or(Error::AccountNotFound(id))?;
+            if current.sync_interval_secs == interval_secs {
+                false
+            } else {
+                let updated = storage
+                    .set_account_sync_interval(id, interval_secs)?
+                    .ok_or(Error::AccountNotFound(id))?;
+                storage.publish(Event::AccountUpdated(updated));
+                true
+            }
+        };
+        if changed {
+            self.shared.reschedule_account(id);
+        }
+        Ok(())
+    }
+
     pub(super) fn configure_account(
         &self,
         id: AccountId,

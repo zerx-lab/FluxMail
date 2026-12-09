@@ -46,10 +46,10 @@ pub(crate) use date::{list_date, message_date};
 pub(crate) use dialog::{ModalPlacement, confirm_destructive, dialog_header, modal};
 pub(crate) use field::{caption, inline_error, search_field, text_field};
 pub(crate) use icon::Icon;
-pub(crate) use list::{list, list_row};
+pub(crate) use list::{list, list_row, list_status};
 pub(crate) use mail_row::{MessageRowData, message_row, star_color};
 pub(crate) use menu::{
-    check_menu_item, danger_menu_item, menu, menu_item, menu_separator, menu_trigger,
+    check_menu_item, danger_menu_item, menu, menu_button, menu_item, menu_separator, menu_trigger,
 };
 pub(crate) use motion::{SLIDE_LG, cross_fade, slide};
 pub(crate) use notifications::notification_layer;

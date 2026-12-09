@@ -278,6 +278,9 @@ impl Engine {
             } => self.configure_account(id, &settings, secret.as_deref()),
             Command::RemoveAccount { id } => self.remove_account(id),
             Command::UpdateAccount { id, display_name } => self.update_account(id, &display_name),
+            Command::SetAccountSyncInterval { id, interval_secs } => {
+                self.set_account_sync_interval(id, interval_secs)
+            }
             Command::DiscardOperation { id } => self.discard_operation(id),
             Command::Authorize { account, provider } => self.authorize(account, provider),
             Command::CompleteAuthorization {

@@ -858,6 +858,51 @@ fn a_worker_syncs_again_when_the_poll_interval_passes() {
 }
 
 #[test]
+fn a_worker_polls_only_the_inbox_between_full_polls() {
+    let fx = Fixture::new();
+    fx.configured_account("ada@example.com");
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.add_mailbox("Receipts", None);
+    let options = EngineOptions {
+        poll_interval: Duration::from_secs(60),
+        inbox_poll_interval: Duration::from_millis(10),
+        ..manual_sync(50)
+    };
+    let (engine, events) = start(&fx, options);
+    wait_for(&events, is_idle);
+    fx.server.clear_calls();
+
+    fx.server.deliver("INBOX", "inbox-arrival", unseen());
+    fx.server.deliver("Receipts", "receipt-arrival", unseen());
+    wait_for(
+        &events,
+        |event| matches!(event, Event::MessagesUpserted(messages) if messages.iter().any(|m| m.subject == "inbox-arrival")),
+    );
+
+    assert_eq!(inbox_messages(&engine, 10).len(), 1);
+    assert!(
+        !fx.server
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::List)),
+        "inbox poll should not run a full LIST: {:?}",
+        fx.server.calls()
+    );
+    let receipts = mailboxes(&engine)
+        .into_iter()
+        .find(|mailbox| mailbox.name() == "Receipts")
+        .unwrap();
+    let response = engine
+        .query(Query::Messages {
+            scope: MessageScope::Mailbox(receipts.id),
+            before: None,
+            limit: 10,
+        })
+        .unwrap();
+    assert!(matches!(response, Response::Messages(messages) if messages.is_empty()));
+}
+
+#[test]
 fn sync_states_cover_every_account() {
     let fx = Fixture::new();
     fx.account("plain@example.com");
@@ -1646,6 +1691,71 @@ fn no_listener_starts_unless_it_is_wanted_and_the_server_offers_idle() {
             "wanted {wanted}, offered {offered}"
         );
     }
+}
+
+#[test]
+fn set_account_sync_interval_validates_bounds_persists_and_emits_update() {
+    let fx = Fixture::new();
+    let id = fx.configured_account("ada@example.com").id;
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    let (engine, events) = start(&fx, manual_sync(50));
+    wait_for(&events, is_idle);
+
+    for invalid in [
+        0,
+        Account::MIN_SYNC_INTERVAL_SECS - 1,
+        Account::MAX_SYNC_INTERVAL_SECS + 1,
+    ] {
+        let error = engine
+            .execute(Command::SetAccountSyncInterval {
+                id,
+                interval_secs: Some(invalid),
+            })
+            .unwrap_err();
+        assert_eq!(Failure::from(error).kind, FailureKind::InvalidInput);
+    }
+
+    let missing = engine
+        .execute(Command::SetAccountSyncInterval {
+            id: AccountId::new(999),
+            interval_secs: Some(60),
+        })
+        .unwrap_err();
+    assert_eq!(Failure::from(missing).kind, FailureKind::NotFound);
+
+    engine
+        .execute(Command::SetAccountSyncInterval {
+            id,
+            interval_secs: Some(30),
+        })
+        .unwrap();
+    let seen = wait_for(&events, |event| {
+        matches!(
+            event,
+            Event::AccountUpdated(account) if account.id == id && account.sync_interval_secs == Some(30)
+        )
+    });
+    assert!(seen.iter().any(|event| matches!(
+        event,
+        Event::AccountUpdated(account) if account.id == id && account.sync_interval_secs == Some(30)
+    )));
+
+    engine
+        .execute(Command::SetAccountSyncInterval {
+            id,
+            interval_secs: None,
+        })
+        .unwrap();
+    let seen = wait_for(&events, |event| {
+        matches!(
+            event,
+            Event::AccountUpdated(account) if account.id == id && account.sync_interval_secs.is_none()
+        )
+    });
+    assert!(seen.iter().any(|event| matches!(
+        event,
+        Event::AccountUpdated(account) if account.id == id && account.sync_interval_secs.is_none()
+    )));
 }
 
 mod imap;
