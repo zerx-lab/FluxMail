@@ -33,7 +33,7 @@ fn desktop(data_dir: &Path) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(1200.0), px(800.0)),
         clock: Clock::manual(SystemTime::UNIX_EPOCH),
-        ..EngineConfig::new(nsh_app_fluxmail::root())
+        ..EngineConfig::new(nsh_app_fluxmail::test_root())
     };
     config.data_dir = Some(data_dir.to_owned());
     config.environment.os = Os::MacOs;

@@ -32,12 +32,23 @@ fn native(registry: &mut Registry) {
     registry.register::<App>();
 }
 
-/// The root as this crate mounts it (`cargo run`, the Rust tests): [`App`]
+/// The root as this crate mounts it (`cargo run`, `nsh run`): [`App`]
 /// with the theme and translations `nsh run`'s generated root compiles in
 /// from `nsh.json` `"theme"` and `locales/`.
 pub fn root() -> Root {
-    Root::of::<App>()
-        .tokens(ui::theme::app_theme(store::Palette::default()).into_tokens())
+    configure_root(Root::of::<App>())
+}
+
+/// The root for integration tests (`tests/*.rs`): identical to [`root`],
+/// except secrets stay in an in-memory store instead of the system keychain.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn test_root() -> Root {
+    configure_root(Root::of::<TestApp>())
+}
+
+fn configure_root(root: Root) -> Root {
+    root.tokens(ui::theme::app_theme(store::Palette::default()).into_tokens())
         .translations(i18n::translations())
 }
 
@@ -63,7 +74,19 @@ enum Surface {
 /// the settings as a page over them.
 #[component]
 pub fn App() -> impl IntoElement {
-    let store = store::Store::start(backend::open_default);
+    app_shell(backend::open_default)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[component]
+fn TestApp() -> impl IntoElement {
+    app_shell(backend::open_ephemeral)
+}
+
+fn app_shell(
+    open: fn() -> backend::BoxFuture<Result<backend::SharedBackend, fluxmail_proto::Failure>>,
+) -> impl IntoElement {
+    let store = store::Store::start(open);
     provide_context(store);
     let prefs = Preferences::load();
     provide_context(prefs);

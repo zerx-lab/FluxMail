@@ -31,7 +31,7 @@ const GONE: Duration = Duration::from_secs(5);
 /// The app on an Android phone. iOS's split view is the system's own
 /// (`UISplitViewController`), which headless does not lay out.
 fn start(data_dir: &Path) -> Headless {
-    let mut config = EngineConfig::new(nsh_app_fluxmail::root());
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
     config.data_dir = Some(data_dir.to_owned());
     config.environment.os = Os::Android;
     Headless::start(config).unwrap()

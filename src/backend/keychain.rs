@@ -33,6 +33,12 @@ impl Keychain {
         Self::new(open_system_store)
     }
 
+    /// An in-memory store for integration tests, keeping them off the
+    /// machine's system keychain.
+    pub(crate) fn memory() -> Self {
+        Self::new(open_memory_store)
+    }
+
     fn new(open: OpenStore) -> Self {
         Self {
             open,
@@ -94,6 +100,10 @@ impl Secrets for Keychain {
             Err(error) => Err(SecretsError::new(error)),
         }
     }
+}
+
+fn open_memory_store() -> keyring_core::Result<Arc<CredentialStore>> {
+    Ok(keyring_core::mock::Store::new()?)
 }
 
 #[cfg(target_os = "macos")]

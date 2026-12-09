@@ -26,7 +26,7 @@ const OPACITY: &str = "role:adjustable[Background opacity]";
 const GONE: Duration = Duration::from_secs(5);
 
 fn config(data_dir: &Path) -> EngineConfig {
-    let mut config = EngineConfig::new(nsh_app_fluxmail::root());
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
     config.data_dir = Some(data_dir.to_owned());
     config
 }

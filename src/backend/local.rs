@@ -38,6 +38,16 @@ const DATABASE_FILE: &str = "fluxmail.sqlite";
 /// without a data directory fails with [`FailureKind::Unavailable`] rather
 /// than keeping mail nowhere.
 pub(crate) fn open_default() -> BoxFuture<Result<SharedBackend, Failure>> {
+    open_with(Keychain::system)
+}
+
+/// Opens the backend with an in-memory credential store so integration tests
+/// never touch the machine's system keychain.
+pub(crate) fn open_ephemeral() -> BoxFuture<Result<SharedBackend, Failure>> {
+    open_with(Keychain::memory)
+}
+
+fn open_with(secrets: fn() -> Keychain) -> BoxFuture<Result<SharedBackend, Failure>> {
     let path = data_dir().map(|dir| dir.join(DATABASE_FILE));
     Box::pin(async move {
         let path = path.ok_or_else(|| {
@@ -46,7 +56,7 @@ pub(crate) fn open_default() -> BoxFuture<Result<SharedBackend, Failure>> {
                 "this device has no data directory for FluxMail",
             )
         })?;
-        let backend = LocalBackend::open(path).await?;
+        let backend = LocalBackend::open(path, secrets()).await?;
         Ok(Rc::new(backend) as SharedBackend)
     })
 }
@@ -58,7 +68,7 @@ struct LocalBackend {
 }
 
 impl LocalBackend {
-    async fn open(path: PathBuf) -> Result<Self, Failure> {
+    async fn open(path: PathBuf, secrets: Keychain) -> Result<Self, Failure> {
         let engine = run_blocking(move || {
             let storage = SqliteStorage::open(&path).map_err(Failure::from)?;
             // One network for the whole process: the engine updates it from
@@ -69,7 +79,7 @@ impl LocalBackend {
             Ok(Engine::new(
                 Services {
                     storage: Box::new(storage),
-                    secrets: Box::new(Keychain::system()),
+                    secrets: Box::new(secrets),
                     connector: Box::new(ImapConnector::new(network.clone())),
                     pop3: Box::new(Pop3Connector::new(network.clone())),
                     jmap: Box::new(JmapConnector::new(network.clone())),

@@ -32,7 +32,7 @@ mod oauth;
 mod unsubscribe;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use local::open_default;
+pub(crate) use local::{open_default, open_ephemeral};
 
 #[cfg(target_arch = "wasm32")]
 compile_error!(

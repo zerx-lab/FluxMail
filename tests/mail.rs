@@ -41,7 +41,7 @@ const SHOW_SIDEBAR: &str = "role:button[Show mailbox sidebar]";
 fn desktop(os: Os, width: f32, data_dir: &Path) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(width), px(800.0)),
-        ..EngineConfig::new(nsh_app_fluxmail::root())
+        ..EngineConfig::new(nsh_app_fluxmail::test_root())
     };
     config.data_dir = Some(data_dir.to_owned());
     config.environment.os = os;
@@ -52,7 +52,7 @@ fn desktop(os: Os, width: f32, data_dir: &Path) -> Headless {
 /// The app on an Android phone, where one column shows at a time and the
 /// app shows the way back.
 fn phone(data_dir: &Path) -> Headless {
-    let mut config = EngineConfig::new(nsh_app_fluxmail::root());
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
     config.data_dir = Some(data_dir.to_owned());
     config.environment.os = Os::Android;
     Headless::start(config).unwrap()
