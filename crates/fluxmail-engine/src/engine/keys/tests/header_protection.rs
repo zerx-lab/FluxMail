@@ -161,6 +161,7 @@ fn mail<'a>() -> Outgoing<'a> {
 /// headers say.
 fn receive(fx: &Fixture, account: AccountId, raw: Vec<u8>) -> MessageId {
     let listing = parse::listing(&raw);
+    let has_files = parse::has_files(&parse::body(MessageId::new(0), &raw).attachments);
     let mut storage = fx.storage.clone();
     let mailbox = storage
         .create_local_mailbox(account, vec!["Inbox".to_owned()], MailboxRole::Inbox)
@@ -172,6 +173,7 @@ fn receive(fx: &Fixture, account: AccountId, raw: Vec<u8>) -> MessageId {
                 subject: listing.subject,
                 from: listing.from,
                 raw: Some(raw),
+                has_attachments: Some(has_files),
                 ..NewMessage::default()
             }],
         )
