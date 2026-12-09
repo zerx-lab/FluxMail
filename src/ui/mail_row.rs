@@ -6,9 +6,10 @@ use nsh_base::{ButtonElement, button, theme};
 use nsh_core::{AccessibilityValue, prelude::*};
 
 use super::{
+    avatar::list_avatar,
     icon::{Icon, IconSize, icon},
     motion::settle,
-    tokens::{HAIRLINE, RING_WIDTH, ROW_LEADING_SLOT, UNREAD_DOT},
+    tokens::{HAIRLINE, RING_WIDTH, SELECTION_BAR_WIDTH},
 };
 
 /// What a message row shows, made by the page from the message.
@@ -21,6 +22,8 @@ pub(crate) struct MessageRowData {
     pub(crate) subject: SharedString,
     /// The start of its text, once its body has been fetched.
     pub(crate) preview: Option<SharedString>,
+    /// The account label shown beneath the preview in unified mailboxes.
+    pub(crate) account: Option<SharedString>,
     pub(crate) unread: bool,
     pub(crate) starred: bool,
     pub(crate) attachment: bool,
@@ -28,7 +31,6 @@ pub(crate) struct MessageRowData {
     /// see neither the dot nor the star.
     pub(crate) status: SharedString,
 }
-
 /// The color of a star, the theme's `star` where it sets one.
 pub(crate) fn star_color() -> AdaptiveColor {
     theme().color("star").unwrap_or(theme().primary)
@@ -46,13 +48,14 @@ pub(crate) fn message_row(
     let reduced = reduce_motion();
     let unread = move || data.with(|data| data.unread);
     let row = button()
+        .relative()
         .flex_row()
         .items_start()
         .justify_start()
-        .mx_2()
-        .pe_3()
-        .py_2()
-        .rounded(move || theme().radius)
+        .gap_3()
+        .ps_3p5()
+        .pe_3p5()
+        .py_3()
         .selected(selected)
         .accessibility_value(move || {
             data.with(|data| {
@@ -62,38 +65,36 @@ pub(crate) fn message_row(
                 })
             })
         })
-        .style_when(selected, |s| s.bg(move || theme().selection()))
+        .style_when(selected, |s| s.bg(move || theme().primary.opacity(0.08)))
         // A selected row keeps its selection under the pointer.
         .hover(move |s| {
             s.bg(move || {
                 if selected() {
-                    theme().selection()
+                    theme().primary.opacity(0.11)
                 } else {
-                    theme().foreground.opacity(0.04)
+                    theme().foreground.opacity(0.03)
                 }
             })
         })
-        .active(|s| s.bg(move || theme().foreground.opacity(0.08)))
+        .active(|s| s.bg(move || theme().foreground.opacity(0.06)))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
-    let dot = settle(
+    let accent_bar = settle(
         view()
-            .size(UNREAD_DOT)
-            .rounded_full()
+            .absolute()
+            .top(px(0.0))
+            .bottom(px(0.0))
+            .left(px(0.0))
+            .w(SELECTION_BAR_WIDTH)
             .bg(move || theme().primary)
-            .opacity(move || if unread() { 1.0_f32 } else { 0.0 })
-            .scale(move || if unread() { 1.0_f32 } else { 0.5 }),
+            .opacity(move || if selected() { 1.0_f32 } else { 0.0 }),
         reduced,
     );
     settle(row, reduced)
-        .child(
-            view()
-                .w(ROW_LEADING_SLOT)
-                .h(px(20.0))
-                .flex_shrink(0.0)
-                .items_center()
-                .justify_center()
-                .child(dot),
-        )
+        .child(accent_bar)
+        .child(view().pt_0p5().child(list_avatar(
+            move || data.with(|data| data.correspondent.to_string()),
+            unread,
+        )))
         .child(
             view()
                 .flex_1()
@@ -110,7 +111,8 @@ pub(crate) fn message_row(
                                 .min_w(px(0.0))
                                 .truncate()
                                 .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::MEDIUM)
+                                .style_when(unread, |s| s.font_weight(FontWeight::SEMIBOLD))
                                 .text_color(move || theme().foreground),
                         )
                         .child(
@@ -133,7 +135,7 @@ pub(crate) fn message_row(
                                 .truncate()
                                 .text_sm()
                                 .font_weight(FontWeight::NORMAL)
-                                .style_when(unread, |s| s.font_weight(FontWeight::MEDIUM))
+                                .style_when(unread, |s| s.font_weight(FontWeight::SEMIBOLD))
                                 .text_color(move || theme().foreground),
                         )
                         .child(when(
@@ -153,8 +155,17 @@ pub(crate) fn message_row(
                     move || {
                         text(move || data.with(|data| data.preview.clone().unwrap_or_default()))
                             .number_of_lines(2u32)
-                            .text_sm()
+                            .text_xs()
                             .text_color(move || theme().muted_foreground)
+                    },
+                ))
+                .child(when(
+                    move || data.with(|data| data.account.is_some()),
+                    move || {
+                        text(move || data.with(|data| data.account.clone().unwrap_or_default()))
+                            .truncate()
+                            .text_xs()
+                            .text_color(move || theme().muted_foreground.opacity(0.8))
                     },
                 )),
         )
@@ -162,8 +173,8 @@ pub(crate) fn message_row(
             view()
                 .absolute()
                 .bottom(px(0.0))
-                .left(ROW_LEADING_SLOT)
-                .right(px(12.0))
+                .left(px(14.0))
+                .right(px(14.0))
                 .h(HAIRLINE)
                 .bg(move || theme().border)
                 .opacity(move || if separated() { 1.0_f32 } else { 0.0 }),

@@ -17,31 +17,40 @@ use crate::{
 const DIALOG_WIDTH: Points = px(560.0);
 
 /// The entry points for a new composition.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum ComposeRequest {
     New,
-    Reply(MessageId),
+    Reply(MessageId, Option<SharedString>),
     Forward(MessageId),
 }
 
 impl ComposeRequest {
-    fn title(self) -> &'static str {
+    fn title(&self) -> &'static str {
         match self {
             Self::New => "compose.new",
-            Self::Reply(_) => "compose.reply",
+            Self::Reply(_, _) => "compose.reply",
             Self::Forward(_) => "compose.forward",
         }
     }
 
+    fn initial_body(&self) -> Option<SharedString> {
+        match self {
+            Self::Reply(_, body) => body.clone(),
+            Self::New | Self::Forward(_) => None,
+        }
+    }
+
     async fn prepare(self, store: Store, compose: ComposeId) -> Result<Prepared, Message> {
+        let initial_body = self.initial_body();
         let (message, kind) = match self {
             Self::New => {
                 return Ok(Prepared {
                     senders: store.compose_senders().await?,
                     quote: None,
+                    initial_body: None,
                 });
             }
-            Self::Reply(message) => (message, QuoteKind::Reply),
+            Self::Reply(message, _) => (message, QuoteKind::Reply),
             Self::Forward(message) => (message, QuoteKind::ForwardInline),
         };
         let (quote, sender) = store
@@ -67,6 +76,7 @@ impl ComposeRequest {
         Ok(Prepared {
             senders: vec![sender],
             quote: Some(Rc::new(quote)),
+            initial_body,
         })
     }
 }
@@ -75,8 +85,8 @@ impl ComposeRequest {
 struct Prepared {
     senders: Vec<ComposeSender>,
     quote: Option<Rc<Draft>>,
+    initial_body: Option<SharedString>,
 }
-
 /// Mounts a composer for the request until it is cleared.
 pub(crate) fn compose_dialog(
     store: Store,
@@ -97,11 +107,13 @@ fn composer(
     let compose = next_compose_id();
     let prepared = signal(None::<Result<Prepared, Message>>);
     let revision = signal(0_u32);
+    let prepare_request = request.clone();
     effect(move || {
         revision.get();
         prepared.set(None);
+        let prepare_request = prepare_request.clone();
         spawn(async move {
-            let result = request.prepare(store, compose).await;
+            let result = prepare_request.prepare(store, compose).await;
             if let Err(error) = &result {
                 store.report("compose.load_failed", error.clone());
             }
@@ -210,17 +222,24 @@ struct Fields {
 }
 
 impl Fields {
-    fn new(sender: ComposeSender, quote: Option<&Draft>) -> Self {
+    fn new(
+        sender: ComposeSender,
+        quote: Option<&Draft>,
+        initial_body: Option<&SharedString>,
+    ) -> Self {
         Self {
             sender: signal(sender),
             to: signal(quote.map(|draft| addresses(&draft.to)).unwrap_or_default()),
             cc: signal(quote.map(|draft| addresses(&draft.cc)).unwrap_or_default()),
             bcc: signal(quote.map(|draft| addresses(&draft.bcc)).unwrap_or_default()),
             subject: signal(quote.map(|draft| draft.subject.clone()).unwrap_or_default()),
-            body: signal(String::new()),
+            body: signal(
+                initial_body
+                    .map(|body| body.to_string())
+                    .unwrap_or_default(),
+            ),
         }
     }
-
     fn prepare(
         self,
         compose: ComposeId,
@@ -276,7 +295,11 @@ fn draft_form(
     let Some(default) = prepared.senders.first() else {
         return ui::empty_state("compose.no_sender", "compose.no_sender_hint").into_element();
     };
-    let fields = Fields::new(default.clone(), prepared.quote.as_deref());
+    let fields = Fields::new(
+        default.clone(),
+        prepared.quote.as_deref(),
+        prepared.initial_body.as_ref(),
+    );
     let issue = signal(None::<Issue>);
     let pending = signal(None::<Action>);
     let edit = move || {

@@ -27,22 +27,18 @@ pub(crate) const HAIRLINE: Points = px(1.0);
 
 /// The app's title bar's height on the desktops: the system's window
 /// buttons are centered in it, and the workbench's tabs sit in it.
-pub(crate) const TITLE_BAR_HEIGHT: Points = px(40.0);
+pub(crate) const TITLE_BAR_HEIGHT: Points = px(44.0);
 
 /// The workbench's activity bar: its width, and the square of each place.
 pub(crate) const ACTIVITY_BAR_WIDTH: Points = px(48.0);
-pub(crate) const ACTIVITY_ITEM: Points = px(36.0);
-
-/// The workbench's status bar's height: one line of small text.
-pub(crate) const STATUS_BAR_HEIGHT: Points = px(24.0);
-
+pub(crate) const ACTIVITY_ITEM: Points = px(34.0);
 /// A tab of the title bar's strip: its height, and the widest its label
 /// runs before it truncates.
 pub(crate) const TAB_HEIGHT: Points = px(28.0);
 pub(crate) const TAB_MAX_WIDTH: Points = px(200.0);
 
 /// The widest the title bar's search button grows.
-pub(crate) const SEARCH_MAX_WIDTH: Points = px(320.0);
+pub(crate) const SEARCH_MAX_WIDTH: Points = px(240.0);
 
 /// The main window's least content size: the activity bar, the sidebar and
 /// the mailbox's list at their starting widths, and a reading pane beside
@@ -53,8 +49,8 @@ pub(crate) fn main_min_size() -> Size<Points> {
 
 /// The mail's sidebar and message list as they first open, before the
 /// person drags them wider or narrower.
-pub(crate) const SIDEBAR_WIDTH: Points = px(260.0);
-pub(crate) const LIST_WIDTH: Points = px(340.0);
+pub(crate) const SIDEBAR_WIDTH: Points = px(236.0);
+pub(crate) const LIST_WIDTH: Points = px(336.0);
 
 /// The settings' column of sections.
 pub(crate) const SETTINGS_NAV_WIDTH: Points = px(220.0);
@@ -69,23 +65,26 @@ pub(crate) const PALETTE_LIST_HEIGHT: Points = px(360.0);
 /// An account's avatar in a sidebar row.
 pub(crate) const AVATAR_SIZE: Points = px(24.0);
 
+/// A sender's avatar in a message list row.
+pub(crate) const LIST_AVATAR_SIZE: Points = px(34.0);
+
 /// The sender's avatar beside a message's envelope.
-pub(crate) const ENVELOPE_AVATAR_SIZE: Points = px(36.0);
+pub(crate) const ENVELOPE_AVATAR_SIZE: Points = px(40.0);
 
-/// The dot marking an unread message, in its row's leading slot.
-pub(crate) const UNREAD_DOT: Points = px(8.0);
+/// The dot marking an unread message, overlaid on the row's avatar.
+pub(crate) const UNREAD_DOT: Points = px(9.0);
 
-/// The leading slot of a message row that holds the unread dot; the row's
-/// texts and the hairline between rows start after it.
-pub(crate) const ROW_LEADING_SLOT: Points = px(16.0);
+/// The accent bar on the leading edge of a selected message row.
+pub(crate) const SELECTION_BAR_WIDTH: Points = px(3.0);
 
 /// The widest a message's text runs in the reading pane before it wraps.
-pub(crate) const READING_MAX_WIDTH: Points = px(720.0);
+pub(crate) const READING_MAX_WIDTH: Points = px(740.0);
 
-/// The gap between the floating sidebar panel and the window's paper, and
-/// between the panel's edge and its rows.
-pub(crate) const PANEL_INSET: Points = px(8.0);
+/// The outer gap around floating desktop content cards (list and reader).
+pub(crate) const CARD_INSET: Points = px(8.0);
 
+/// The corner radius of floating desktop content cards.
+pub(crate) const CARD_RADIUS: Points = px(14.0);
 /// The padding between a toolbar group's edge and its round buttons.
 pub(crate) const GROUP_INSET: Points = px(2.0);
 
@@ -128,8 +127,5 @@ pub(crate) fn small_radius() -> Points {
     px(theme().radius.0 / 2.0)
 }
 
-/// The floating sidebar panel's corners: the rows' corners plus the inset
-/// between them, so the two curves stay concentric.
-pub(crate) fn panel_radius() -> Points {
-    px(theme().radius.0 + PANEL_INSET.0)
-}
+/// The pill button's corners: full capsule.
+pub(crate) const PILL_HEIGHT: Points = px(36.0);

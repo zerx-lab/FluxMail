@@ -275,5 +275,16 @@
   "notifications.discard_confirmation": "无法确认是否丢弃邮件",
   "notifications.outbox_action": "无法更新发件箱",
   "tabs.close": "关闭%{name}",
-  "common.close": "关闭"
+  "common.close": "关闭",
+  "mail.new_message": "写邮件",
+  "mail.accounts_bar": "账户",
+  "mail.filter.label": "筛选邮件",
+  "mail.filter.all": "全部",
+  "mail.filter.unread": "未读",
+  "mail.filter.starred": "星标",
+  "mail.reader.quick_reply": "快速回复…",
+  "mail.reader.send_reply": "打开回复",
+  "sidebar.accounts": "账户",
+  "appearance.mode.toggle_light": "切换到浅色模式",
+  "appearance.mode.toggle_dark": "切换到深色模式"
 }

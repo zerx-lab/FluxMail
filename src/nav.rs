@@ -3,7 +3,7 @@
 //! show where the room is compact, the settings' section, and which of the
 //! window's overlays are open (adding an account, the command palette).
 
-use fluxmail_proto::{MailboxId, MailboxRole};
+use fluxmail_proto::{AccountId, MailboxId, MailboxRole};
 use nsh_base::ColumnVisibility;
 use nsh_core::prelude::*;
 
@@ -116,6 +116,7 @@ impl Tab {
 pub(crate) struct Nav {
     mailbox: Signal<Mailbox>,
     folder: Signal<Option<MailboxId>>,
+    account_filter: Signal<Option<AccountId>>,
     mail_sidebar_open: Signal<bool>,
     columns: Signal<ColumnVisibility>,
     tabs: Signal<Vec<Tab>>,
@@ -131,6 +132,7 @@ impl Nav {
         Self {
             mailbox: signal(Mailbox::default()),
             folder: signal(None),
+            account_filter: signal(None),
             mail_sidebar_open: signal(true),
             columns: signal(ColumnVisibility::All),
             tabs: signal(vec![Tab::Mail]),
@@ -151,6 +153,23 @@ impl Nav {
         self.folder.get()
     }
 
+    /// The account currently selected in the top account switcher or activity
+    /// rail (`None` means all accounts).
+    pub(crate) fn account_filter(self) -> Option<AccountId> {
+        self.account_filter.get()
+    }
+
+    /// Filters unified mailboxes to `account` (or clears the filter when `None`)
+    /// and focuses the mail tab.
+    pub(crate) fn select_account_filter(self, account: Option<AccountId>) {
+        batch(|| {
+            self.folder.set(None);
+            self.account_filter.set(account);
+            self.active.set(Tab::Mail);
+            self.show_message_list();
+        });
+    }
+
     pub(crate) fn select_folder(self, folder: MailboxId) {
         batch(|| {
             self.folder.set(Some(folder));
@@ -158,7 +177,6 @@ impl Nav {
             self.active.set(Tab::Mail);
         });
     }
-
     /// Shows `mailbox`, turning the workbench to the mail. Where one column
     /// shows at a time, its list comes forward in place of the sidebar.
     pub(crate) fn select_mailbox(self, mailbox: Mailbox) {

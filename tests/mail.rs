@@ -118,20 +118,19 @@ fn the_first_account_turns_the_welcome_into_the_mail() {
         px(8.0)
     );
     assert!(search.origin.x > mail_tab.origin.x + mail_tab.size.width);
-    // The dock starts under the title bar's 6pt bottom inset and 1pt divider.
+    // The dock starts immediately under the 44pt borderless title bar.
     let divider = bounds(app.screen(), &format!("{COLUMN_HANDLE} >> nth=0"));
-    assert_eq!(
-        divider.origin.y,
-        toggle.origin.y + toggle.size.height + px(7.0)
-    );
+    assert_eq!(divider.origin.y, px(44.0));
     assert!(app.screen().selected(INBOX).unwrap());
     app.wait_for("No messages").unwrap();
     assert!(app.screen().shows("No message selected"));
-    // The sidebar, the mailbox and the reader side by side; the account in
-    // the sidebar and the status bar.
+    // The sidebar, the mailbox (with filter bar) and the reader side by side;
+    // the account in the top switcher and the sidebar.
     assert!(app.screen().shows("All accounts"));
+    assert!(app.screen().shows("New Message"));
+    assert!(app.screen().shows("Unread"));
+    assert!(app.screen().shows("Starred"));
     assert!(app.screen().matches("text:grace@example.org").unwrap());
-    assert!(app.screen().shows("1 account"));
 }
 
 #[test]
@@ -161,10 +160,12 @@ fn the_sidebar_picks_the_mailbox_by_press_and_by_arrow() {
     assert!(app.screen().selected(SENT).unwrap());
     assert!(!app.screen().selected(INBOX).unwrap());
 
-    // Tab passes through the sidebar button and the workbench controls,
+    // Tab passes through the title bar, activity rail, and New Message button,
     // then stops at the selected mailbox; arrows move within that group.
-    app.press_keys(&["tab", "tab", "tab", "tab", "tab"])
-        .unwrap();
+    app.press_keys(&[
+        "tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab",
+    ])
+    .unwrap();
     app.press_key("down").unwrap();
     app.wait_for("Messages you archive are kept here, out of your inbox.")
         .unwrap();
@@ -207,7 +208,7 @@ fn the_sidebar_button_keeps_focus_and_mailbox_selection_when_toggled() {
         Some(false)
     );
     assert!(!app.screen().matches(SENT).unwrap());
-    assert!(!app.screen().matches("text:grace@example.org").unwrap());
+    assert!(!app.screen().matches("role:button[Add account]").unwrap());
     assert!(app.screen().shows("Messages you send show up here."));
 
     app.hover(SHOW_SIDEBAR).unwrap();
@@ -321,7 +322,7 @@ fn the_sidebar_adds_an_account_through_the_dialog() {
 
     app.wait_for("text:ada@example.org").unwrap();
     app.wait_for_gone(ADDRESS, GONE).unwrap();
-    app.wait_for("2 accounts").unwrap();
+    assert!(app.screen().matches("text:grace@example.org").unwrap());
 }
 
 #[test]

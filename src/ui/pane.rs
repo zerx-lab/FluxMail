@@ -11,24 +11,23 @@ use std::{rc::Rc, sync::Arc};
 
 use nsh_base::{ButtonElement, button, nav_page, nav_stack, theme};
 use nsh_core::{
-    AccessibilityValue, GlassEffect,
+    AccessibilityValue,
     element::{NavPage, os},
     platform::Os,
     prelude::*,
 };
 
 use super::{
-    appearance::{content_surface, glass_effect, sidebar_surface},
+    appearance::{content_surface, sidebar_surface},
     button::icon_button,
     icon::{Icon, IconSize, icon},
     motion::settle,
     tokens::{
-        GUTTER, HAIRLINE, PANEL_INSET, RING_WIDTH, SETTINGS_NAV_WIDTH, control_height,
-        panel_radius, row_height,
+        CARD_INSET, CARD_RADIUS, GUTTER, HAIRLINE, RING_WIDTH, SETTINGS_NAV_WIDTH, control_height,
+        row_height,
     },
 };
 use crate::store::use_preferences;
-
 /// What a column holds, which decides its surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PaneSurface {
@@ -165,11 +164,12 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
         let column = paint(surface, view().flex_1().min_h(px(0.0)))
             .child(header)
             .child(body);
-        let column = if surface == PaneSurface::Sidebar && is_desktop() {
-            floating_panel(column).into_element()
-        } else {
-            column.into_element()
-        };
+        let column =
+            if is_desktop() && matches!(surface, PaneSurface::Mailbox | PaneSurface::Reader) {
+                floating_card(surface, column).into_element()
+            } else {
+                column.into_element()
+            };
         window_page(column, over, move |page| {
             let page = page.title(title);
             match back {
@@ -181,15 +181,14 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
     }
 }
 
-/// Paint the pane surface. Desktop mail dividers belong to the dock handles
-/// so each hairline shares its horizontal center with its grip.
+/// Paint the pane surface. On desktop, Mailbox and Reader are wrapped by
+/// [`floating_card`], while Sidebar sits directly on the dock canvas.
 fn paint(surface: PaneSurface, column: View) -> View {
     let prefs = use_preferences();
     match surface {
         PaneSurface::Sidebar if is_desktop() => return column,
         PaneSurface::Sidebar => return column.bg(move || sidebar_surface(prefs)),
-        PaneSurface::Mailbox if is_desktop() => return column,
-        PaneSurface::Reader if is_desktop() => return column.bg(move || theme().card),
+        PaneSurface::Mailbox | PaneSurface::Reader if is_desktop() => return column,
         PaneSurface::Mailbox | PaneSurface::Content => column.bg(move || content_surface(prefs)),
         PaneSurface::Reader => column.bg(move || theme().card),
     }
@@ -197,33 +196,25 @@ fn paint(surface: PaneSurface, column: View) -> View {
     .border_color(move || theme().border)
 }
 
-/// The desktop sidebar as a panel floating [`PANEL_INSET`] inside its
-/// column: the sidebar's color (as see-through as the glass) inside a
-/// hairline edge, with Liquid Glass over it where the window's glass is on
-/// (macOS). Its corners are concentric with its rows', which sit the same
-/// inset inside it.
-fn floating_panel(column: View) -> View {
-    let prefs = use_preferences();
-    let effect = computed(move || glass_effect(prefs));
-    view().flex_1().min_h(px(0.0)).p(PANEL_INSET).child(
+/// Wraps a desktop mail column (list or reader) in a floating rounded card
+/// over the window's sidebar/glass canvas.
+fn floating_card(surface: PaneSurface, column: View) -> View {
+    let container = view().flex_1().min_h(px(0.0)).pb(CARD_INSET).pt(px(2.0));
+    let container = match surface {
+        PaneSurface::Mailbox => container.ps(px(2.0)).pe(px(4.0)),
+        PaneSurface::Reader => container.ps(px(4.0)).pe(CARD_INSET),
+        _ => container.px(px(4.0)),
+    };
+    container.child(
         view()
             .flex_1()
             .min_h(px(0.0))
-            .rounded(panel_radius)
+            .rounded(CARD_RADIUS)
             .overflow_hidden()
+            .bg(move || theme().card)
             .border(HAIRLINE)
-            .border_color(move || theme().sidebar_border)
-            .bg(move || sidebar_surface(prefs))
-            .child(dynamic(move || {
-                let effect = effect.get();
-                (effect != GlassEffect::None).then(|| {
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .rounded(panel_radius)
-                        .glass_effect(effect)
-                })
-            }))
+            .border_color(move || theme().border)
+            .shadow_xs()
             .child(column),
     )
 }
@@ -325,12 +316,12 @@ pub(crate) fn sidebar_heading(
         .flex_row()
         .items_center()
         .gap_1()
-        .min_h(px(28.0))
-        .ps_2()
+        .min_h(px(26.0))
+        .ps_2p5()
         .pe_1()
         .pt_3()
         .child(
-            text(title)
+            text(move || title().to_uppercase())
                 .flex_1()
                 .truncate()
                 .role(AccessibilityRole::Header)
@@ -427,4 +418,16 @@ pub(crate) fn nav_columns(side: impl IntoElement, main: impl IntoElement) -> imp
                 .border_color(move || theme().border)
                 .child(main),
         )
+}
+
+/// A muted disclosure chevron (down when expanded, right when collapsed).
+pub(crate) fn disclosure_chevron(open: impl Fn() -> bool + 'static) -> impl IntoElement {
+    dynamic(move || {
+        let glyph = if open() {
+            Icon::ChevronDown
+        } else {
+            Icon::ChevronRight
+        };
+        icon(glyph, IconSize::Sm).text_color(move || theme().muted_foreground)
+    })
 }

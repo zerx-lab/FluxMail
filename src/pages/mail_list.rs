@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use fluxmail_proto::{
-    FailureKind, Mailbox as Folder, MessageId, MessageScope, MessageSummary, SyncState,
+    AccountId, FailureKind, Mailbox as Folder, MessageId, MessageScope, MessageSummary, SyncState,
 };
 use nsh_core::prelude::*;
 
@@ -16,6 +16,14 @@ use crate::{
 };
 
 const PAGE_SIZE: u32 = 50;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Filter {
+    #[default]
+    All,
+    Unread,
+    Starred,
+}
 
 #[derive(Clone, PartialEq)]
 enum Source {
@@ -35,9 +43,11 @@ pub(super) struct MailList {
     draft: Signal<String>,
     source: Memo<Source>,
     search: Signal<Option<SharedString>>,
+    filter: Signal<Filter>,
     limit: Signal<u32>,
     selection: Signal<Option<MessageId>>,
     page: Resource<Rc<Page>, Message>,
+    visible: Memo<Vec<Rc<MessageSummary>>>,
 }
 
 impl MailList {
@@ -48,6 +58,7 @@ impl MailList {
         });
         let search = signal(None::<SharedString>);
         let draft = signal(String::new());
+        let filter = signal(Filter::All);
         let source = computed(move || match search.get() {
             Some(term) => Source::Search(term),
             None => Source::Mailbox(folder.with(|folder| {
@@ -59,13 +70,14 @@ impl MailList {
         });
         let limit = signal(PAGE_SIZE);
         let selection = signal(None);
-        // Switching folders must not retain selection, search or page depth.
-        let location = computed(move || (nav.folder(), nav.mailbox()));
+        // Switching folders or account filters must not retain selection, search or page depth.
+        let location = computed(move || (nav.folder(), nav.mailbox(), nav.account_filter()));
         effect(move || {
             let _location = location.get();
             batch(|| {
                 draft.set(String::new());
                 search.set(None);
+                filter.set(Filter::All);
                 selection.set(None);
                 limit.set(PAGE_SIZE);
             });
@@ -108,14 +120,41 @@ impl MailList {
                 Ok(page)
             },
         );
+        let visible = computed(move || {
+            let account_filter = nav.account_filter();
+            let current_filter = filter.get();
+            source.with(|src| {
+                page.with(|page| {
+                    let Some(page) = page.map(Rc::as_ref).filter(|page| &page.source == src) else {
+                        return Vec::new();
+                    };
+                    page.rows
+                        .iter()
+                        .filter(|row| {
+                            let account_ok = nav.folder().is_some()
+                                || account_filter.is_none_or(|id| row.account == id);
+                            let filter_ok = match current_filter {
+                                Filter::All => true,
+                                Filter::Unread => !row.flags.seen,
+                                Filter::Starred => row.flags.flagged,
+                            };
+                            account_ok && filter_ok
+                        })
+                        .cloned()
+                        .collect()
+                })
+            })
+        });
         Self {
             folder,
             draft,
             source,
             search,
+            filter,
             limit,
             selection,
             page,
+            visible,
         }
     }
 
@@ -137,7 +176,8 @@ impl MailList {
     pub(super) fn selected(self) -> Memo<Option<Rc<MessageSummary>>> {
         computed(move || {
             let id = self.selection.get()?;
-            self.with_page(|page| page?.rows.iter().find(|row| row.id == id).cloned())
+            self.visible
+                .with(|rows| rows.iter().find(|row| row.id == id).cloned())
         })
     }
 }
@@ -252,6 +292,7 @@ pub(super) fn mailbox(
                 .disabled(move || !can_send())
                 .on_press(move || compose.set(Some(ComposeRequest::New))),
         );
+    let filter_bar = filter_pills(list, nav);
     let search = view().px_4().pb_2().child(ui::search_field(
         "mail.search_label",
         draft,
@@ -271,13 +312,16 @@ pub(super) fn mailbox(
         Source::Search(_) => nsh_core::t!("mail.search_scope"),
         Source::Mailbox(_) if syncing.get() => nsh_core::t!("mail.syncing"),
         Source::Mailbox(_) => list.folder.with(|folder| {
-            folder
+            let target_account: Option<AccountId> = folder
                 .as_ref()
-                .and_then(|folder| {
+                .map(|folder| folder.account)
+                .or_else(|| nav.account_filter());
+            target_account
+                .and_then(|id| {
                     store
                         .accounts()
                         .into_iter()
-                        .find(|account| account.id == folder.account)
+                        .find(|account| account.id == id)
                 })
                 .map_or_else(
                     || nsh_core::t!("mail.all_accounts"),
@@ -291,6 +335,7 @@ pub(super) fn mailbox(
         view()
             .flex_1()
             .min_h(px(0.0))
+            .child(filter_bar)
             .child(search)
             .child(results(store, nav, list))
             .child(when(
@@ -345,11 +390,57 @@ pub(super) fn mailbox(
     )
 }
 
+fn filter_pills(list: MailList, nav: Nav) -> impl IntoElement {
+    let counts = computed(move || {
+        let account_filter = nav.account_filter();
+        list.with_page(|page| {
+            let Some(page) = page else {
+                return (0_u32, 0_u32);
+            };
+            let mut unread = 0_u32;
+            let mut starred = 0_u32;
+            for row in &page.rows {
+                if nav.folder().is_none() && account_filter.is_some_and(|id| row.account != id) {
+                    continue;
+                }
+                if !row.flags.seen {
+                    unread = unread.saturating_add(1);
+                }
+                if row.flags.flagged {
+                    starred = starred.saturating_add(1);
+                }
+            }
+            (unread, starred)
+        })
+    });
+    let items = vec![
+        ui::FilterTab {
+            value: Filter::All,
+            label: "mail.filter.all",
+            count: None,
+        },
+        ui::FilterTab {
+            value: Filter::Unread,
+            label: "mail.filter.unread",
+            count: Some(Rc::new(move || counts.get().0)),
+        },
+        ui::FilterTab {
+            value: Filter::Starred,
+            label: "mail.filter.starred",
+            count: Some(Rc::new(move || counts.get().1)),
+        },
+    ];
+    view().px_4().pb_2().child(ui::filter_bar(
+        items,
+        move || list.filter.get(),
+        move |kind| list.filter.set(kind),
+    ))
+}
+
 fn results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
-    let populated =
-        computed(move || list.with_page(|page| page.is_some_and(|page| !page.rows.is_empty())));
+    let populated = computed(move || list.visible.with(|rows| !rows.is_empty()));
     view().flex_1().min_h(px(0.0))
-        .child(when(populated, move || rows(nav, list)).otherwise(move || {
+        .child(when(populated, move || rows(store, nav, list)).otherwise(move || {
             dynamic(move || {
                 if list.page.loading() {
                     return view().pt_4().child(ui::loading_state("mail.loading")).into_element();
@@ -399,7 +490,7 @@ fn results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
 /// What a row shows of `message`: whom it is from (or to, in sent mail and
 /// drafts across accounts), its date, subject, the start of its text with
 /// whitespace runs folded, and its state.
-fn row_data(nav: Nav, message: &MessageSummary) -> ui::MessageRowData {
+fn row_data(store: Store, nav: Nav, message: &MessageSummary) -> ui::MessageRowData {
     let address = match nav.mailbox() {
         Mailbox::Sent | Mailbox::Drafts if nav.folder().is_none() => message.to.first(),
         _ => message.from.as_ref(),
@@ -424,6 +515,15 @@ fn row_data(nav: Nav, message: &MessageSummary) -> ui::MessageRowData {
         .map(|preview| preview.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|preview| !preview.is_empty())
         .map(SharedString::from);
+    let account = (nav.folder().is_none() && nav.account_filter().is_none())
+        .then(|| {
+            store
+                .accounts()
+                .into_iter()
+                .find(|account| account.id == message.account)
+                .map(|account| SharedString::from(account.label().to_owned()))
+        })
+        .flatten();
     let unread = !message.flags.seen;
     let starred = message.flags.flagged;
     let status = match (unread, starred) {
@@ -437,6 +537,7 @@ fn row_data(nav: Nav, message: &MessageSummary) -> ui::MessageRowData {
         date: ui::list_date(message.date),
         subject,
         preview,
+        account,
         unread,
         starred,
         attachment: message.has_attachments == Some(true),
@@ -444,26 +545,24 @@ fn row_data(nav: Nav, message: &MessageSummary) -> ui::MessageRowData {
     }
 }
 
-fn rows(nav: Nav, list: MailList) -> impl IntoElement {
+fn rows(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
     // Whether the row at `index` is the selected message.
     let selected_at = move |index: usize| {
         list.selection.get().is_some_and(|id| {
-            list.with_page(|page| {
-                page.and_then(|page| page.rows.get(index))
-                    .is_some_and(|row| row.id == id)
-            })
+            list.visible
+                .with(|rows| rows.get(index).is_some_and(|row| row.id == id))
         })
     };
     virtual_list(
-        move || list.with_page(|page| page.map_or(0, |page| page.rows.len())),
+        move || list.visible.with(Vec::len),
         move |at| {
-            let row = computed(move || list.with_page(|page| page?.rows.get(at.index()).cloned()));
+            let row = computed(move || list.visible.with(|rows| rows.get(at.index()).cloned()));
             let data = computed(move || {
                 row.with(|value| {
                     value
                         .as_deref()
                         .map_or_else(ui::MessageRowData::default, |message| {
-                            row_data(nav, message)
+                            row_data(store, nav, message)
                         })
                 })
             });
@@ -471,7 +570,7 @@ fn rows(nav: Nav, list: MailList) -> impl IntoElement {
             let separated = move || {
                 let index = at.index();
                 let next = index.saturating_add(1);
-                list.with_page(|page| page.is_some_and(|page| next < page.rows.len()))
+                list.visible.with(|rows| next < rows.len())
                     && !selected_at(index)
                     && !selected_at(next)
             };
@@ -485,13 +584,10 @@ fn rows(nav: Nav, list: MailList) -> impl IntoElement {
             })
         },
     )
-    .estimated_item_size(px(92.0))
+    .estimated_item_size(px(104.0))
     .keys(move || {
-        list.with_page(|page| {
-            page.map_or_else(Vec::new, |page| {
-                page.rows.iter().map(|row| row.id.get()).collect()
-            })
-        })
+        list.visible
+            .with(|rows| rows.iter().map(|row| row.id.get()).collect::<Vec<_>>())
     })
     .flex_1()
 }

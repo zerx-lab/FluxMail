@@ -12,14 +12,16 @@
 use nsh_base::{
     ColumnVisibility, ResizeHandleContext,
     dock::{DockAreaLayout, DockLayout, DockNode, DockPanel, DockPlacement, DockRegion},
-    dock_area, split_view, theme,
+    dock_area, split_view,
 };
 use nsh_core::{element::StyleRefinement, prelude::*};
 
-use super::motion::settle;
-use super::tokens::{LIST_WIDTH, SIDEBAR_WIDTH};
-use crate::store::{ColumnLayout, ColumnWidths};
-
+use super::{
+    appearance::sidebar_surface,
+    motion::settle,
+    tokens::{LIST_WIDTH, SIDEBAR_WIDTH},
+};
+use crate::store::{ColumnLayout, ColumnWidths, use_preferences};
 /// The dock area's panel keys of the columns.
 const SIDEBAR: &str = "sidebar";
 const LIST: &str = "list";
@@ -52,31 +54,24 @@ pub(crate) fn desktop_columns(
     list: impl Fn() -> AnyElement + 'static,
     detail: impl Fn() -> AnyElement + 'static,
 ) -> AnyElement {
+    let prefs = use_preferences();
     let base = desktop_layout();
     let shown = computed(move || at_widths(&base, layout.widths(), sidebar_open()));
     let reduced = reduce_motion();
-    // Keep solid paper beneath all three columns throughout sidebar transitions.
+    // The sidebar and floating content cards sit on the window's sidebar surface.
     dock_area()
         .flex_1()
         .min_h(px(0.0))
-        .bg(move || theme().card)
+        .bg(move || sidebar_surface(prefs))
         .layout(move || Some(shown.get()))
         .compact(false)
         // Nothing is dragged between the columns or closed by dragging.
         .locked(true)
         // A column is not a tab: no tab bar shows.
         .tab_bar_style(|s: StyleRefinement| s.hidden())
-        // Reserve room for the outer half of the 4pt grip at the sidebar edge.
-        // The floating sidebar is its own boundary: its edge draws no line,
-        // only the grip on hover. The list and the reader share a hairline.
-        .dock_class(Some(SharedString::from("overflow-visible mr-0.5")))
-        .render_handle(move |_: &ResizeHandleContext| {
-            view()
-                .absolute()
-                .inset_0()
-                .bg(move || theme().border)
-                .into_element()
-        })
+        .dock_class(Some(SharedString::from("overflow-visible")))
+        // Floating cards carry their own borders; handles stay invisible until hovered.
+        .render_handle(move |_: &ResizeHandleContext| view().absolute().inset_0().into_element())
         .handle_thumb_class(Some(SharedString::from(
             "w-1 h-8 rounded-full bg-muted-foreground opacity-0 group-hover:opacity-60 group-active:opacity-100",
         )))

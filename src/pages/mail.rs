@@ -9,7 +9,7 @@ use nsh_core::prelude::*;
 
 use super::{
     accounts::remove_account,
-    compose::{compose_dialog, outbox_dialog},
+    compose::{ComposeRequest, compose_dialog, outbox_dialog},
     mail_list::{MailList, mailbox},
     mail_reader::reader,
     settings::settings_pages,
@@ -24,17 +24,27 @@ use crate::{
     },
 };
 
-/// The columns.
 pub(crate) fn mail(store: Store, nav: Nav) -> impl IntoElement {
     let list = MailList::new(store, nav);
     let selected = list.selected();
     let compose = signal(None);
     let outbox = signal(false);
+    if is_desktop() {
+        on_key("mod+n", move |_| {
+            let can_send = store
+                .accounts()
+                .iter()
+                .any(|account| account.settings.is_some());
+            if can_send {
+                compose.set(Some(ComposeRequest::New));
+            }
+        });
+    }
     let columns = if is_desktop() {
         ui::desktop_columns(
             ColumnLayout::load(),
             move || nav.mail_sidebar_open(),
-            move || sidebar(store, nav),
+            move || sidebar(store, nav, compose, outbox),
             move || mailbox(store, nav, list, compose, outbox),
             move || reader(store, nav, selected, compose),
         )
@@ -42,7 +52,7 @@ pub(crate) fn mail(store: Store, nav: Nav) -> impl IntoElement {
         ui::compact_columns(
             move || nav.columns(),
             move |next| nav.set_columns(next),
-            sidebar(store, nav),
+            sidebar(store, nav, compose, outbox),
             mailbox(store, nav, list, compose, outbox),
             reader(store, nav, selected, compose),
         )
@@ -83,27 +93,40 @@ fn folder_glyph(role: MailboxRole) -> Icon {
 
 /// The unread messages of every account's folders of `mailbox`'s kind
 /// (tracked). Drafts and sent mail count none: they are the person's own.
-fn unread(store: Store, mailbox: Mailbox) -> u32 {
+fn unread(store: Store, nav: Nav, mailbox: Mailbox) -> u32 {
     if matches!(mailbox, Mailbox::Drafts | Mailbox::Sent) {
         return 0;
     }
     let role = mailbox.role();
+    let account_filter = nav.account_filter();
     store
         .mailboxes()
         .iter()
-        .filter(|folder| folder.role == role)
+        .filter(|folder| {
+            folder.role == role && account_filter.is_none_or(|id| folder.account == id)
+        })
         .fold(0, |sum, folder| sum.saturating_add(folder.unread))
 }
 
-/// The places: every mailbox, then each account's folders under its name,
-/// then adding an account. Off the desktops the settings button is at the
-/// foot.
-fn sidebar(store: Store, nav: Nav) -> AnyElement {
+/// The places: New Message CTA, every mailbox, then each account's folders
+/// under its collapsible header, then adding an account.
+fn sidebar(
+    store: Store,
+    nav: Nav,
+    compose: Signal<Option<ComposeRequest>>,
+    outbox: Signal<bool>,
+) -> AnyElement {
+    let can_send = move || {
+        store
+            .accounts()
+            .iter()
+            .any(|account| account.settings.is_some())
+    };
     let mailboxes = Mailbox::ALL
         .into_iter()
         .map(|mailbox| {
             tab_item(Some(mailbox), glyph(mailbox), mailbox.label())
-                .badge(move || unread(store, mailbox))
+                .badge(move || unread(store, nav, mailbox))
         })
         .collect();
     let pane = ui::pane(PaneSurface::Sidebar, tr("mail.mailboxes"));
@@ -118,10 +141,31 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
         )
         .over(settings_pages(nav))
     };
+    let compose_bar = is_desktop().then(|| {
+        view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .pt_1()
+            .pb_2()
+            .child(
+                ui::primary_pill_button(tr("mail.new_message"), Some("mod+n"))
+                    .disabled(move || !can_send())
+                    .on_press(move || compose.set(Some(ComposeRequest::New))),
+            )
+            .child(
+                ui::header_button(Icon::Outbox, "mail.outbox", || false)
+                    .size(px(36.0))
+                    .on_press(move || outbox.set(true)),
+            )
+    });
     pane.content(
         scroll().flex_1().child(
             view()
-                .p_2()
+                .px_2()
+                .pb_3()
+                .child(compose_bar)
                 .child(ui::sidebar_heading(tr("mail.mailboxes"), None))
                 .child(ui::tab_list(
                     TabsVariant::Sidebar,
@@ -134,13 +178,14 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
                         }
                     },
                 ))
+                .child(ui::sidebar_heading(tr("sidebar.accounts"), None))
                 .child(each(
                     move || store.accounts(),
                     |account: &Account| account.id,
                     move |account, _| account_section(store, nav, account),
                 ))
                 .child(
-                    view().pt_3().child(
+                    view().pt_2().child(
                         ui::sidebar_row(Icon::Plus, tr("accounts.add"), || false)
                             .on_press(move || nav.open_add_account(AddStep::Choose)),
                     ),
@@ -149,9 +194,10 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
     )
 }
 
-/// An account of the sidebar: its name as a heading with its menu (its
-/// settings, removing it) at the end, and its folders under it.
+/// An account of the sidebar: its collapsible row with unread count and
+/// menu (settings, remove), and its folders nested under it.
 fn account_section(store: Store, nav: Nav, account: ReadSignal<Account>) -> impl IntoElement {
+    let expanded = signal(true);
     let label = move || account.with(|account| account.label().to_owned());
     let name = move || {
         nsh_core::t!(
@@ -179,13 +225,41 @@ fn account_section(store: Store, nav: Nav, account: ReadSignal<Account>) -> impl
         folders.sort_unstable_by(|a, b| a.path.cmp(&b.path).then(a.id.cmp(&b.id)));
         folders
     };
+    let account_unread = move || {
+        let id = account.with(|account| account.id);
+        store
+            .mailboxes()
+            .iter()
+            .filter(|folder| folder.account == id && folder.role == MailboxRole::Inbox)
+            .fold(0_u32, |sum, folder| sum.saturating_add(folder.unread))
+    };
     view()
-        .child(ui::sidebar_heading(label, Some(actions)))
-        .child(view().gap_0p5().child(each(
-            folders,
-            |folder: &Folder| folder.id,
-            move |folder, _| folder_item(nav, folder),
-        )))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .child(
+                    ui::sidebar_row(Icon::Mail, label, move || {
+                        nav.folder().is_none()
+                            && nav.account_filter() == Some(account.with(|account| account.id))
+                    })
+                    .flex_1()
+                    .child(ui::count_badge(std::rc::Rc::new(account_unread)))
+                    .child(ui::disclosure_chevron(move || expanded.get()))
+                    .on_press(move || expanded.update(|open| *open = !*open)),
+                )
+                .child(actions),
+        )
+        .child(when(
+            move || expanded.get(),
+            move || {
+                view().ps_3().gap_0p5().child(each(
+                    folders,
+                    |folder: &Folder| folder.id,
+                    move |folder, _| folder_item(nav, folder),
+                ))
+            },
+        ))
 }
 
 /// A folder of an account: its role's glyph, its path, and its unread

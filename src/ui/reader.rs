@@ -1,10 +1,9 @@
 //! The reading pane: its toolbar of round buttons in capsule groups, the
 //! message's envelope, and its plain text in a centered reading column.
 
-use nsh_base::{ButtonElement, button, theme};
-use nsh_core::{GlassEffect, LineHeight, prelude::*};
+use nsh_base::{ButtonElement, button, input, theme};
+use nsh_core::{LineHeight, prelude::*};
 
-use super::appearance::toolbar_glass;
 use super::{
     avatar::sender_avatar,
     button::ButtonSize,
@@ -19,43 +18,44 @@ use super::{
 };
 use crate::i18n::tr;
 
-/// The band of commands above the message, at the pane's trailing edge.
-/// It stays put while the message scrolls under it.
-pub(crate) fn toolbar() -> View {
+/// The band of commands at the top of the reading card, separated from the
+/// scrolling message by a crisp hairline. Leading groups sit on the left,
+/// trailing actions on the right.
+pub(crate) fn toolbar(leading: impl IntoElement, trailing: impl IntoElement) -> View {
     view()
         .flex_row()
         .flex_wrap()
         .items_center()
-        .justify_end()
+        .justify_between()
         .gap_2()
         .px(GUTTER)
-        .pt_3()
-        .pb_2()
+        .py_2p5()
+        .border_b(HAIRLINE)
+        .border_color(move || theme().border)
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(leading),
+        )
+        .child(view().flex_row().items_center().gap_2().child(trailing))
 }
 
-/// A capsule holding related round buttons, its corners concentric with
-/// theirs: Liquid Glass on macOS ([`toolbar_glass`]), a quiet fill
-/// elsewhere.
+/// A capsule holding related round buttons, with a crisp hairline border
+/// and subtle elevation.
 pub(crate) fn toolbar_group() -> View {
-    let glass = toolbar_glass();
     view()
         .flex_row()
         .items_center()
         .gap_0p5()
         .p(GROUP_INSET)
         .rounded_full()
-        .when(glass == GlassEffect::None, |group| {
-            group.bg(move || theme().foreground.opacity(0.05))
-        })
-        .when(glass != GlassEffect::None, |group| {
-            group.child(
-                view()
-                    .absolute()
-                    .inset_0()
-                    .rounded_full()
-                    .glass_effect(glass),
-            )
-        })
+        .bg(move || theme().card)
+        .border(HAIRLINE)
+        .border_color(move || theme().border)
+        .shadow_xs()
 }
 
 /// A round button of a toolbar group showing `glyph` (tracked: a toggle's
@@ -120,7 +120,7 @@ pub(crate) fn message(envelope: impl IntoElement, body: impl IntoElement) -> imp
             .self_center()
             .gap_5()
             .px_8()
-            .pt_2()
+            .pt_6()
             .pb_safe_area_plus(px(32.0))
             .bind_motion(&entrance)
             .child(envelope)
@@ -145,7 +145,7 @@ pub(crate) fn envelope(
         .child(
             text(subject)
                 .text_2xl()
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::BOLD)
                 .role(AccessibilityRole::Header)
                 .selectable(true)
                 .text_color(move || theme().card_foreground),
@@ -160,21 +160,46 @@ pub(crate) fn envelope(
                     view()
                         .flex_1()
                         .min_w(px(0.0))
-                        .gap_0p5()
+                        .gap_1()
                         .child(
                             view()
                                 .flex_row()
                                 .items_center()
-                                .gap_3()
+                                .gap_2()
                                 .child(
-                                    text(sender)
+                                    view()
                                         .flex_1()
                                         .min_w(px(0.0))
-                                        .truncate()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .selectable(true)
-                                        .text_color(move || theme().card_foreground),
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            text(sender)
+                                                .truncate()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .selectable(true)
+                                                .text_color(move || theme().card_foreground),
+                                        )
+                                        .child(address.map(|address| {
+                                            view()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .bg(move || {
+                                                    theme().color("pill").unwrap_or(theme().muted)
+                                                })
+                                                .child(
+                                                    text(address)
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .selectable(true)
+                                                        .text_color(move || {
+                                                            theme().muted_foreground
+                                                        }),
+                                                )
+                                        })),
                                 )
                                 .child(date.map(|date| {
                                     text(date)
@@ -184,13 +209,6 @@ pub(crate) fn envelope(
                                         .text_color(move || theme().muted_foreground)
                                 })),
                         )
-                        .child(address.map(|address| {
-                            text(address)
-                                .truncate()
-                                .text_xs()
-                                .selectable(true)
-                                .text_color(move || theme().muted_foreground)
-                        }))
                         .child(fields),
                 ),
         )
@@ -225,4 +243,66 @@ pub(crate) fn plain_text(value: SharedString) -> impl IntoElement {
         .line_height(LineHeight::Multiple(1.6))
         .selectable(true)
         .text_color(move || theme().card_foreground)
+}
+
+/// Floating pill reply input pinned to the bottom of the reading card.
+pub(crate) fn quick_reply_bar(
+    draft: Signal<String>,
+    on_submit: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    let reduced = reduce_motion();
+    let [x1, y1, x2, y2] = SOFT_SETTLE;
+    let submit_btn = button()
+        .size(px(32.0))
+        .flex_shrink(0.0)
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(move || theme().foreground)
+        .hover(|s| s.bg(move || theme().foreground.opacity(0.85)))
+        .active(|s| s.bg(move || theme().foreground.opacity(0.75)))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .accessibility_label(move || {
+            Some(SharedString::from(nsh_core::t!("mail.reader.send_reply")))
+        })
+        .when(!reduced, |btn| {
+            btn.transition()
+                .duration(FAST_MS)
+                .ease_bezier(x1, y1, x2, y2)
+                .active(|s| s.scale(PRESS_SCALE_ICON))
+        })
+        .on_press(on_submit)
+        .child(icon(Icon::ArrowRight, IconSize::Md).text_color(move || theme().background));
+    view().px(GUTTER).pb_3().pt_2().child(
+        view()
+            .w_full()
+            .max_w(READING_MAX_WIDTH)
+            .self_center()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .ps_4()
+            .pe_1p5()
+            .py_1p5()
+            .rounded_full()
+            .bg(move || theme().card)
+            .border(HAIRLINE)
+            .border_color(move || theme().border)
+            .shadow_sm()
+            .child(icon(Icon::Reply, IconSize::Sm).text_color(move || theme().muted_foreground))
+            .child(
+                input()
+                    .label(tr("mail.reader.quick_reply"))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .value(move || draft.get())
+                    .placeholder(tr("mail.reader.quick_reply"))
+                    .on_change(move |next: &str| draft.set(next.to_owned()))
+                    .on_submit(move |_: &str| on_submit())
+                    .text_sm()
+                    .text_color(move || theme().foreground)
+                    .placeholder_color(move || color(theme().muted_foreground)),
+            )
+            .child(submit_btn),
+    )
 }

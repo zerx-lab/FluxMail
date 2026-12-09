@@ -160,7 +160,7 @@ fn selected_message(
     let respond = styled::toolbar_group()
         .child(
             styled::toolbar_button(|| (Icon::Reply, None), tr("mail.reader.reply"))
-                .on_press(move || compose.set(Some(ComposeRequest::Reply(id)))),
+                .on_press(move || compose.set(Some(ComposeRequest::Reply(id, None)))),
         )
         .child(
             styled::toolbar_button(|| (Icon::ForwardMail, None), tr("mail.reader.forward"))
@@ -226,13 +226,31 @@ fn selected_message(
             )
             .disabled(flag_disabled)
             .on_press(move || start(Action::Star(!starred.get_untracked()))),
-        )
-        .child(actions);
+        );
+    let trailing = styled::toolbar_group().child(actions);
+    let quick_draft = signal(String::new());
+    let send_quick = move || {
+        let text = quick_draft.with_untracked(|value| {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| SharedString::from(trimmed.to_owned()))
+        });
+        quick_draft.set(String::new());
+        compose.set(Some(ComposeRequest::Reply(id, text)));
+    };
 
     view()
         .flex_1()
         .min_h(px(0.0))
-        .child(styled::toolbar().child(respond).child(file).child(mark))
+        .child(styled::toolbar(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(respond)
+                .child(file)
+                .child(mark),
+            trailing,
+        ))
         .child(when(busy, || ui::loading_state("mail.reader.moving")))
         .child(styled::message(
             dynamic(move || {
@@ -244,6 +262,7 @@ fn selected_message(
             }),
             dynamic(move || message_content(body)),
         ))
+        .child(styled::quick_reply_bar(quick_draft, send_quick))
         .child(when(moving, move || {
             folder_picker(
                 folders,

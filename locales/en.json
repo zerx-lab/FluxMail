@@ -275,5 +275,16 @@
   "notifications.discard_confirmation": "Couldn’t confirm discarding the message",
   "notifications.outbox_action": "Couldn’t update the outbox",
   "tabs.close": "Close %{name}",
-  "common.close": "Close"
+  "common.close": "Close",
+  "mail.new_message": "New Message",
+  "mail.accounts_bar": "Accounts",
+  "mail.filter.label": "Filter messages",
+  "mail.filter.all": "All",
+  "mail.filter.unread": "Unread",
+  "mail.filter.starred": "Starred",
+  "mail.reader.quick_reply": "Quick reply…",
+  "mail.reader.send_reply": "Open reply",
+  "sidebar.accounts": "Accounts",
+  "appearance.mode.toggle_light": "Switch to light mode",
+  "appearance.mode.toggle_dark": "Switch to dark mode"
 }

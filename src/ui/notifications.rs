@@ -7,7 +7,7 @@ use super::{
     button::{ButtonSize, sized_icon_button},
     icon::Icon,
     motion::{FAST_MS, RISE_SM, rise_in},
-    tokens::{GUTTER, HAIRLINE, STATUS_BAR_HEIGHT},
+    tokens::{GUTTER, HAIRLINE},
 };
 use crate::{i18n::tr, store::Notifications};
 
@@ -36,12 +36,7 @@ pub(crate) fn notification_layer(
             overlay()
                 .bottom(move || {
                     let inset = safe_area().bottom.0.max(keyboard_height().0);
-                    let status_bar = if desktop && dialog.is_none() {
-                        STATUS_BAR_HEIGHT
-                    } else {
-                        px(0.0)
-                    };
-                    px(inset) + GUTTER + status_bar
+                    px(inset) + GUTTER
                 })
                 .right(move || {
                     let safe = safe_area();

@@ -1,10 +1,11 @@
-//! The main window on the desktops, after VS Code's workbench: the title
-//! bar holds the mailbox sidebar toggle, the strip of open tabs and the
-//! search that opens the command palette. The activity bar down the start
-//! edge goes to mail, contacts and settings. The active tab fills the rest.
-//! The status bar along the foot shows the accounts and switches the theme.
-//! The command palette and add-account dialog open over all of it.
+//! The main window on the desktops: the borderless title bar holds the
+//! mailbox sidebar toggle, the open tabs, the account switcher strip and the
+//! pill search button. The slim activity rail down the start edge holds
+//! mail/contacts navigation, quick account badges with unread counts, a
+//! light/dark theme toggle pill, appearance shortcut and settings. The active
+//! tab fills the rest.
 
+use fluxmail_proto::{Account, AccountId, MailboxRole};
 use nsh_core::prelude::*;
 
 use super::{
@@ -15,13 +16,9 @@ use crate::{
     commands::{Command, Context},
     i18n::tr,
     nav::{Nav, SettingsSection, Tab},
-    store::{Preferences, Store, ThemeMode},
-    ui::{
-        self, ButtonSize, Icon, PaletteItem, StripTab, Variant, activity, check_menu_item,
-        menu_trigger,
-    },
+    store::{Preferences, Store},
+    ui::{self, AccountChip, ButtonSize, Icon, PaletteItem, StripTab, Variant, activity},
 };
-
 /// The workbench. It binds every command's shortcut while it shows.
 pub(crate) fn workbench(store: Store, nav: Nav, prefs: Preferences) -> impl IntoElement {
     let cx = Context { nav, prefs };
@@ -34,6 +31,54 @@ pub(crate) fn workbench(store: Store, nav: Nav, prefs: Preferences) -> impl Into
             });
         }
     }
+    let account_chips = move || {
+        let mailboxes = store.mailboxes();
+        store
+            .accounts()
+            .into_iter()
+            .map(|account| account_chip(&account, &mailboxes))
+            .collect::<Vec<_>>()
+    };
+    let rail_accounts = when(
+        move || store.has_accounts(),
+        move || {
+            view().mt_2().pt_2().gap_1().items_center().child(each(
+                account_chips,
+                |chip: &AccountChip<AccountId>| chip.value,
+                move |chip, _| {
+                    let id = chip.with_untracked(|chip| chip.value);
+                    ui::account_rail_item(
+                        chip,
+                        move || nav.active() == Tab::Mail && nav.account_filter() == Some(id),
+                        move || nav.select_account_filter(Some(id)),
+                    )
+                },
+            ))
+        },
+    );
+    let rail_tools = view()
+        .items_center()
+        .gap_1p5()
+        .pb_1()
+        .child(ui::theme_toggle_pill(
+            move || prefs.theme_mode(),
+            move |mode| prefs.set_theme_mode(mode),
+        ))
+        .child(
+            ui::sized_icon_label_button(
+                Variant::Ghost,
+                ButtonSize::Sm,
+                Icon::Palette,
+                SharedString::default,
+            )
+            .size(px(34.0))
+            .px_0()
+            .gap_0()
+            .accessibility_label(move || {
+                Some(SharedString::from(nsh_core::t!("settings.appearance")))
+            })
+            .on_press(move || nav.open_settings(SettingsSection::Appearance)),
+        );
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -47,13 +92,28 @@ pub(crate) fn workbench(store: Store, nav: Nav, prefs: Preferences) -> impl Into
                     )
                 },
             ),
-            ui::tab_strip(
-                "workbench.tabs",
-                move || nav.tabs().into_iter().map(strip_tab).collect(),
-                move || nav.active(),
-                move |tab| nav.activate(tab),
-                move |tab| nav.close(tab),
-            ),
+            view()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(ui::tab_strip(
+                    "workbench.tabs",
+                    move || nav.tabs().into_iter().map(strip_tab).collect(),
+                    move || nav.active(),
+                    move |tab| nav.activate(tab),
+                    move |tab| nav.close(tab),
+                ))
+                .child(when(
+                    move || nav.active() == Tab::Mail && store.has_accounts(),
+                    move || {
+                        ui::account_switcher(
+                            "mail.all_accounts",
+                            account_chips,
+                            move || nav.account_filter(),
+                            move |account| nav.select_account_filter(account),
+                        )
+                    },
+                )),
             ui::search_button(tr("command.search"), "mod+k").on_press(move || nav.open_palette()),
         ))
         .child(
@@ -67,17 +127,40 @@ pub(crate) fn workbench(store: Store, nav: Nav, prefs: Preferences) -> impl Into
                         activity(Tab::Mail, Icon::Mail, "workbench.mail"),
                         activity(Tab::Contacts, Icon::Contacts, "contacts.title"),
                     ],
+                    rail_accounts,
+                    rail_tools,
                     vec![activity(Tab::Settings, Icon::Settings, "settings.title")],
                     move || nav.active(),
                     move |tab| nav.activate(tab),
                 ))
                 .child(view().flex_1().min_w(px(0.0)).child(body(store, nav))),
         )
-        .child(status_bar(store, nav, prefs))
         .child(add_account_dialog(store, nav))
         .child(when(move || nav.palette_open(), move || palette(cx)))
 }
 
+fn account_chip(
+    account: &Account,
+    mailboxes: &[fluxmail_proto::Mailbox],
+) -> AccountChip<AccountId> {
+    let label = account.label();
+    let initial = label
+        .chars()
+        .find(|ch| !ch.is_whitespace())
+        .map(|ch| ch.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_owned());
+    let unread = mailboxes
+        .iter()
+        .filter(|folder| folder.account == account.id && folder.role == MailboxRole::Inbox)
+        .fold(0_u32, |sum, folder| sum.saturating_add(folder.unread));
+    AccountChip {
+        value: account.id,
+        label: SharedString::from(label.to_owned()),
+        initial: SharedString::from(initial),
+        color_key: SharedString::from(account.address.to_string()),
+        unread,
+    }
+}
 /// How a tab shows in the strip.
 fn strip_tab(tab: Tab) -> StripTab<Tab> {
     let (glyph, label) = match tab {
@@ -118,47 +201,6 @@ fn body(store: Store, nav: Nav) -> impl IntoElement {
             Shown::Settings => settings_tab(nav).into_element(),
         })
     })
-}
-
-/// The status bar: the accounts at its start (a press opens their
-/// settings), the theme's menu at its end.
-fn status_bar(store: Store, nav: Nav, prefs: Preferences) -> impl IntoElement {
-    let accounts = move || match store.accounts().len() {
-        0 => nsh_core::t!("status.accounts.none"),
-        1 => nsh_core::t!("status.accounts.one"),
-        count => nsh_core::t!("status.accounts.many", count = count),
-    };
-    let theme_glyph = move |mode: ThemeMode| match mode {
-        ThemeMode::System => Icon::Monitor,
-        ThemeMode::Light => Icon::Sun,
-        ThemeMode::Dark => Icon::Moon,
-    };
-    let theme_menu = dynamic(move || {
-        let glyph = theme_glyph(prefs.theme_mode());
-        ui::menu(
-            menu_trigger(ButtonSize::Xs, glyph, tr("appearance.theme.title")),
-            true,
-        )
-        .children(
-            [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark]
-                .into_iter()
-                .map(|mode| {
-                    check_menu_item(
-                        tr(Command::Theme(mode).title()),
-                        move || prefs.theme_mode() == mode,
-                        move || prefs.set_theme_mode(mode),
-                    )
-                    .into_element()
-                })
-                .collect::<Vec<_>>(),
-        )
-        .into_element()
-    });
-    ui::status_bar(
-        ui::sized_icon_label_button(Variant::Subtle, ButtonSize::Xs, Icon::Account, accounts)
-            .on_press(move || nav.open_settings(SettingsSection::Accounts)),
-        theme_menu,
-    )
 }
 
 /// The command palette over the window: every command that applies now,

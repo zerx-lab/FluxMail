@@ -110,18 +110,6 @@ pub(crate) fn glass_effect(prefs: Preferences) -> GlassEffect {
     }
 }
 
-/// The Liquid Glass behind a toolbar capsule, as the system's own toolbars
-/// have it on macOS (drawn from macOS 26): there at rest, so the pointer
-/// only washes the button under it and nothing pops in. `None` elsewhere,
-/// where the capsule keeps a quiet fill.
-pub(crate) fn toolbar_glass() -> GlassEffect {
-    if os() == Os::MacOs {
-        GlassEffect::Regular
-    } else {
-        GlassEffect::None
-    }
-}
-
 /// The main window's glass on macOS, filling the window under its content
 /// (`id:window-glass`); nothing elsewhere or while the glass is off.
 pub(crate) fn window_glass(prefs: Preferences) -> impl IntoElement {

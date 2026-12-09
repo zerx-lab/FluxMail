@@ -8,7 +8,9 @@ use super::{
     icon::{Icon, IconSize, icon},
     kbd::kbd,
     motion::{FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, SOFT_SETTLE},
-    tokens::{DISABLED_OPACITY, RING_WIDTH, SEARCH_MAX_WIDTH, control_height, small_radius},
+    tokens::{
+        DISABLED_OPACITY, PILL_HEIGHT, RING_WIDTH, SEARCH_MAX_WIDTH, control_height, small_radius,
+    },
     tooltip::tip,
 };
 use crate::i18n::tr;
@@ -26,9 +28,6 @@ pub(crate) enum Variant {
     /// A quiet action in a header, a toolbar or a sidebar: no boundary
     /// until hovered.
     Ghost,
-    /// Ghost, with muted content: an item of the status bar, which shows
-    /// state more than it invites a press.
-    Subtle,
 }
 
 /// How large a button draws: its height, padding, text, icon and corners
@@ -65,7 +64,6 @@ fn content_color(variant: Variant) -> AdaptiveColor {
     match variant {
         Variant::Primary => theme().primary_foreground,
         Variant::Outline | Variant::Ghost => theme().foreground,
-        Variant::Subtle => theme().muted_foreground,
         Variant::Danger => theme().destructive,
     }
 }
@@ -171,7 +169,40 @@ pub(crate) fn header_button(
         )
 }
 
-/// What opens the command palette from the title bar: a quiet field-shaped
+/// Prominent full-pill primary CTA (e.g. "New Message ⌘N" at the top of the sidebar).
+pub(crate) fn primary_pill_button(
+    label_text: impl Fn() -> String + Copy + 'static,
+    keys: Option<&'static str>,
+) -> ButtonElement {
+    styled(Variant::Primary, ButtonSize::Md)
+        .flex_1()
+        .min_h(PILL_HEIGHT)
+        .px_4()
+        .gap_2()
+        .rounded_full()
+        .child(
+            text(label_text)
+                .truncate()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().primary_foreground),
+        )
+        .child(keys.map(|keys| {
+            view()
+                .px_1p5()
+                .py_0p5()
+                .rounded_full()
+                .bg(move || theme().primary_foreground.opacity(0.18))
+                .child(
+                    text(key_label(keys))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().primary_foreground),
+                )
+        }))
+}
+
+/// What opens the command palette from the title bar: a quiet pill-shaped
 /// button with a search glyph, `label` (tracked) and the shortcut `keys`
 /// (`keymap` notation) at its end.
 pub(crate) fn search_button(
@@ -183,8 +214,10 @@ pub(crate) fn search_button(
         .w_full()
         .max_w(SEARCH_MAX_WIDTH)
         .gap_2()
-        .px_2()
-        .bg(move || theme().background.opacity(0.6))
+        .px_3()
+        .rounded_full()
+        .bg(move || theme().card.opacity(0.75))
+        .border_color(move || theme().border)
         .child(icon(Icon::Search, IconSize::Sm).text_color(move || theme().muted_foreground))
         .child(
             text(label_text)
@@ -274,7 +307,7 @@ fn styled_with(variant: Variant, size: ButtonSize, press_scale: f32) -> ButtonEl
             .bg(move || theme().destructive.opacity(0.1))
             .hover(|s| s.bg(move || theme().destructive.opacity(0.2)))
             .active(|s| s.bg(move || theme().destructive.opacity(0.4))),
-        Variant::Ghost | Variant::Subtle => button
+        Variant::Ghost => button
             .hover(|s| s.bg(move || theme().accent))
             .active(|s| s.bg(move || theme().accent.opacity(0.7))),
     };

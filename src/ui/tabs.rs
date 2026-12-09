@@ -6,7 +6,7 @@
 
 use std::rc::Rc;
 
-use nsh_base::{tab, tabs, theme};
+use nsh_base::{button, tab, tabs, theme};
 use nsh_core::{geometry::Axis, prelude::*};
 
 use super::{
@@ -177,4 +177,81 @@ pub(crate) fn tab_list<T: Copy + PartialEq + 'static>(
             })
             .children(items),
     }
+}
+
+/// One compact filter option inside [`filter_bar`].
+pub(crate) struct FilterTab<T> {
+    pub(crate) value: T,
+    pub(crate) label: &'static str,
+    pub(crate) count: Option<Rc<dyn Fn() -> u32>>,
+}
+
+/// A compact segmented pill bar (e.g. All / Unread / Starred) above a list.
+pub(crate) fn filter_bar<T: Copy + PartialEq + 'static>(
+    items: Vec<FilterTab<T>>,
+    selected: impl Fn() -> T + Copy + 'static,
+    on_select: impl Fn(T) + Copy + 'static,
+) -> impl IntoElement {
+    let pills: Vec<AnyElement> = items
+        .into_iter()
+        .map(
+            |FilterTab {
+                 value,
+                 label,
+                 count,
+             }| {
+                let active = move || selected() == value;
+                button()
+                    .flex_1()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .min_h(px(26.0))
+                    .px_2()
+                    .rounded(px(7.0))
+                    .selected(active)
+                    .style_when(active, |s| s.bg(move || theme().card).shadow_xs())
+                    .hover(|s| s.bg(move || theme().card.opacity(0.6)))
+                    .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+                    .on_press(move || on_select(value))
+                    .child(
+                        text(tr(label))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .style_when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
+                            .text_color(move || {
+                                if active() {
+                                    theme().foreground
+                                } else {
+                                    theme().muted_foreground
+                                }
+                            }),
+                    )
+                    .child(count.map(|count| {
+                        let shown = Rc::clone(&count);
+                        when(
+                            move || shown() > 0,
+                            move || {
+                                let count = Rc::clone(&count);
+                                text(move || SharedString::from(count().to_string()))
+                                    .text_xs()
+                                    .tabular_nums()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || theme().primary)
+                            },
+                        )
+                    }))
+                    .into_element()
+            },
+        )
+        .collect();
+    view()
+        .flex_row()
+        .items_center()
+        .gap_0p5()
+        .p(px(2.0))
+        .rounded(px(9.0))
+        .bg(move || theme().muted)
+        .children(pills)
 }
