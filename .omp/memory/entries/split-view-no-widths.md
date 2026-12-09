@@ -3,7 +3,7 @@ id: split-view-no-widths
 kind: gotcha
 summary: NSH 0.8.0 的 split_view 无列宽 prop；桌面用受控 dock_area 恢复列宽，用 window().restore_bounds(true) 恢复窗口位置
 anchors: [src/ui/columns.rs, src/store/columns.rs, src/lib.rs]
-verified: 2026-12-07
+verified: 2026-12-09
 ttl_days: 90
 ---
 
