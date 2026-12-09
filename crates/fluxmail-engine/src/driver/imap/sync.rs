@@ -237,7 +237,10 @@ impl Round<'_> {
             let Some(stored) = self.ctx.lock()?.mailbox(id)? else {
                 continue;
             };
-            let synced = self.sync_mailbox(&stored, None, false);
+            // Targeted mailbox syncs are triggered by IDLE/NOTIFY or delivery
+            // hints that the mailbox changed: on non-CONDSTORE servers, do not
+            // let a stale or flag-blind `STATUS` short-circuit the check.
+            let synced = self.sync_mailbox(&stored, None, true);
             self.tolerate(synced)?;
         }
         Ok(())
@@ -543,9 +546,8 @@ impl Round<'_> {
                 || before.is_some_and(|before| selected.exists > before.exists));
         // A mailbox read from its start has older messages exactly when it
         // holds more than were fetched; later syncs add newer messages only.
-        let has_older = (known.is_empty() && !missing_arrivals).then(|| {
-            u64::from(selected.exists) > u64::try_from(arrived.len()).unwrap_or(u64::MAX)
-        });
+        let has_older = (known.is_empty() && !missing_arrivals)
+            .then(|| u64::from(selected.exists) > u64::try_from(arrived.len()).unwrap_or(u64::MAX));
         for item in &arrived {
             crate::engine::keys::received_headers(self.ctx.shared, self.ctx.account, &item.header)?;
         }
@@ -572,6 +574,12 @@ impl Round<'_> {
                 (Some(reported), Some(fetched)) => Some(reported.max(fetched)),
                 (reported, fetched) => reported.or(fetched),
             };
+            let uncounted_unseen = status.uid_next.map_or(0, |next| {
+                arrived
+                    .iter()
+                    .filter(|message| message.uid >= next && !message.flags.seen)
+                    .count()
+            });
             Some(MailboxStatus {
                 // The status asked before the select may be seconds old, and
                 // what changed since is in what was just fetched: record what
@@ -585,7 +593,9 @@ impl Round<'_> {
                 exists: selected
                     .exists
                     .saturating_add(u32::try_from(late).unwrap_or(u32::MAX)),
-                unseen: status.unseen,
+                unseen: status
+                    .unseen
+                    .saturating_add(u32::try_from(uncounted_unseen).unwrap_or(u32::MAX)),
                 highest_mod_seq: selected.highest_mod_seq.or(status.highest_mod_seq),
                 size: status.size,
             })

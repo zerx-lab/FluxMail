@@ -1276,7 +1276,9 @@ fn an_empty_fetch_after_growth_defers_status_and_retries_next_round() {
     assert_eq!(rig.status_of("INBOX"), before);
 
     // Case 2: SELECT also lags STATUS, and UID FETCH returns empty.
-    rig.fx.server.lag_next_select("INBOX", before.exists, before.uid_next);
+    rig.fx
+        .server
+        .lag_next_select("INBOX", before.exists, before.uid_next);
     rig.fx.server.hide_next_fetch_from("INBOX");
     rig.sync().unwrap();
 
@@ -1341,4 +1343,37 @@ fn marking_an_existing_message_unread_without_arrivals_records_unseen() {
     assert_eq!(rig.subjects("INBOX"), ["old"]);
     assert_eq!(rig.mailbox("INBOX").unread, 1);
     assert!(!rig.message("INBOX", "old").flags.seen);
+}
+
+#[test]
+fn a_mailbox_round_without_condstore_fetches_arrivals_even_when_status_lags() {
+    let mut rig = Rig::new(10);
+    rig.fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    rig.fx.server.deliver("INBOX", "old", seen());
+    rig.sync().unwrap();
+    let before = rig.status_of("INBOX");
+
+    rig.fx.server.deliver("INBOX", "new", unseen());
+    // IDLE woke the worker for INBOX, while the server's STATUS still returns
+    // the pre-arrival snapshot.
+    rig.fx.server.lag_next_status("INBOX", before);
+    rig.sync_only(&["INBOX"]).unwrap();
+
+    assert_eq!(rig.subjects("INBOX"), ["new", "old"]);
+    assert_eq!(rig.mailbox("INBOX").unread, 1);
+}
+
+#[test]
+fn a_mailbox_round_without_condstore_picks_up_non_seen_flag_changes() {
+    let mut rig = Rig::new(10);
+    rig.fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    let uid = rig.fx.server.deliver("INBOX", "old", seen());
+    rig.sync().unwrap();
+
+    let mut flagged = seen();
+    flagged.flagged = true;
+    rig.fx.server.set_flags("INBOX", uid, flagged);
+    rig.sync_only(&["INBOX"]).unwrap();
+
+    assert!(rig.message("INBOX", "old").flags.flagged);
 }
