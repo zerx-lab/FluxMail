@@ -1,23 +1,37 @@
 //! The reading pane: its toolbar of round buttons in capsule groups, the
 //! message's envelope, and its plain text in a centered reading column.
 
+use std::rc::Rc;
+
+use base64::Engine as _;
 use nsh_base::{ButtonElement, button, input, theme};
-use nsh_core::{LineHeight, prelude::*};
+use nsh_core::{
+    LineHeight,
+    element::{ImageSrc, image, web_view_html},
+    prelude::*,
+    web_resource::WebResourceRequest,
+};
 
 use super::{
     avatar::sender_avatar,
-    button::ButtonSize,
+    button::{ButtonSize, Variant, button as styled_button, sized_icon_label_button},
+    dialog::{ModalPlacement, dialog_header, modal},
     icon::{Icon, IconSize, icon},
     menu::menu_trigger,
-    motion::{FAST_MS, PRESS_SCALE_ICON, RISE_SM, SOFT_SETTLE, rise_in, swap_in},
+    motion::{FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, RISE_SM, SOFT_SETTLE, rise_in, swap_in},
+    state::{loading_state, retry_state},
     tokens::{
-        DISABLED_OPACITY, GROUP_BUTTON, GROUP_INSET, GUTTER, HAIRLINE, READING_MAX_WIDTH,
-        RING_WIDTH,
+        DIALOG_WIDTH, DISABLED_OPACITY, GROUP_BUTTON, GROUP_INSET, GUTTER, HAIRLINE,
+        READING_MAX_WIDTH, RING_WIDTH, small_radius,
     },
     tooltip::tip,
 };
-use crate::i18n::tr;
-
+use crate::{
+    i18n::tr,
+    mail_security::{
+        AttachmentKind, CID_SCHEME, LinkWarning, READER_BRIDGE_JS, ReaderTheme, format_file_size,
+    },
+};
 /// The band of commands at the top of the reading card, separated from the
 /// scrolling message by a crisp hairline. Leading groups sit on the left,
 /// trailing actions on the right.
@@ -304,5 +318,714 @@ pub(crate) fn quick_reply_bar(
                     .placeholder_color(move || color(theme().muted_foreground)),
             )
             .child(submit_btn),
+    )
+}
+
+/// Resolves the current theme colors for the sandboxed HTML email shell.
+pub(crate) fn reader_theme() -> ReaderTheme {
+    let current = theme();
+    let background = color(current.card);
+    ReaderTheme {
+        background,
+        foreground: color(current.card_foreground),
+        muted_foreground: color(current.muted_foreground),
+        border: color(current.border),
+        link: color(current.primary),
+        quote_bg: color(current.muted),
+        dark: background.l < 0.5,
+    }
+}
+
+/// High-visibility warning banner shown when a message is flagged `$Phishing`.
+pub(crate) fn phishing_banner() -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_start()
+        .gap_3()
+        .px_3p5()
+        .py_3()
+        .rounded(small_radius)
+        .bg(move || theme().destructive.opacity(0.08))
+        .border(HAIRLINE)
+        .border_color(move || theme().destructive.opacity(0.28))
+        .child(
+            icon(Icon::ShieldAlert, IconSize::Md)
+                .mt_0p5()
+                .text_color(move || theme().destructive),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap_0p5()
+                .child(
+                    text(tr("mail.reader.phishing_title"))
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().destructive),
+                )
+                .child(
+                    text(tr("mail.reader.phishing_hint"))
+                        .text_xs()
+                        .line_height(LineHeight::Multiple(1.45))
+                        .text_color(move || theme().card_foreground),
+                ),
+        )
+}
+
+/// Privacy banner informing the user that remote content (or hidden trackers)
+/// was blocked, with actions to load remote HTTPS images once or allow the sender.
+pub(crate) fn remote_content_banner(
+    blocked: u32,
+    trackers: u32,
+    loading: impl Fn() -> bool + Copy + 'static,
+    can_allow_sender: bool,
+    on_load_once: impl Fn() + 'static,
+    on_always_allow: impl Fn() + 'static,
+) -> impl IntoElement {
+    let message = move || {
+        if blocked == 1 {
+            nsh_core::t!("mail.reader.remote_blocked_one")
+        } else if blocked > 1 {
+            nsh_core::t!("mail.reader.remote_blocked_many", count = blocked)
+        } else {
+            nsh_core::t!("mail.reader.trackers_blocked", count = trackers)
+        }
+    };
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2p5()
+        .px_3p5()
+        .py_2p5()
+        .rounded(small_radius)
+        .bg(move || theme().muted.opacity(0.65))
+        .border(HAIRLINE)
+        .border_color(move || theme().border)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(180.0))
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(icon(Icon::ShieldCheck, IconSize::Md).text_color(move || theme().primary))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap_0p5()
+                        .child(
+                            text(message)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || theme().card_foreground),
+                        )
+                        .child((blocked > 0 && trackers > 0).then(move || {
+                            text(move || {
+                                nsh_core::t!("mail.reader.trackers_blocked", count = trackers)
+                            })
+                            .text_xs()
+                            .text_color(move || theme().muted_foreground)
+                        })),
+                ),
+        )
+        .child((blocked > 0).then(move || {
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    styled_button(
+                        Variant::Outline,
+                        move || {
+                            if loading() {
+                                nsh_core::t!("mail.reader.loading_remote")
+                            } else {
+                                nsh_core::t!("mail.reader.load_remote_once")
+                            }
+                        },
+                    )
+                    .disabled(loading)
+                    .on_press(on_load_once),
+                )
+                .child(can_allow_sender.then(move || {
+                    styled_button(Variant::Ghost, tr("mail.reader.always_allow_sender"))
+                        .disabled(loading)
+                        .on_press(on_always_allow)
+                }))
+        }))
+}
+
+/// Data needed to render one attachment card.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct AttachmentCardData {
+    pub name: SharedString,
+    pub size_text: SharedString,
+    pub kind: AttachmentKind,
+    pub dangerous: bool,
+}
+
+/// The attachment strip above the message body: count + total size, optional
+/// "Save all" button, and a responsive wrap grid of attachment cards.
+pub(crate) fn attachments_section(
+    count: usize,
+    total_bytes: u64,
+    saving_all: impl Fn() -> bool + Copy + 'static,
+    on_save_all: impl Fn() + 'static,
+    cards: impl IntoElement,
+) -> impl IntoElement {
+    let size_label = format_file_size(total_bytes);
+    let heading = move || {
+        if count == 1 {
+            nsh_core::t!("mail.reader.attachments_one", size = size_label.as_str())
+        } else {
+            nsh_core::t!(
+                "mail.reader.attachments_many",
+                count = count,
+                size = size_label.as_str()
+            )
+        }
+    };
+    view()
+        .gap_2p5()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            icon(Icon::Paperclip, IconSize::Sm)
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child(
+                            text(heading)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .tabular_nums()
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child((count >= 2).then(move || {
+                    sized_icon_label_button(
+                        Variant::Ghost,
+                        ButtonSize::Sm,
+                        Icon::Download,
+                        tr("mail.reader.attachment_save_all"),
+                    )
+                    .disabled(saving_all)
+                    .on_press(on_save_all)
+                })),
+        )
+        .child(view().flex_row().flex_wrap().gap_2().child(cards))
+}
+
+/// One tactile attachment card: clicking the card previews the file; the
+/// trailing download icon saves it directly via the system save dialog.
+pub(crate) fn attachment_card(
+    data: AttachmentCardData,
+    downloading: impl Fn() -> bool + 'static,
+    on_preview: impl Fn() + 'static,
+    on_download: impl Fn() + 'static,
+) -> impl IntoElement {
+    let reduced = reduce_motion();
+    let [x1, y1, x2, y2] = SOFT_SETTLE;
+    let (glyph, tint_kind) = match data.kind {
+        AttachmentKind::Pdf => (Icon::FileText, 0u8),
+        AttachmentKind::Image => (Icon::Image, 1u8),
+        AttachmentKind::Archive => (Icon::FileArchive, 2u8),
+        AttachmentKind::Text => (Icon::Code, 3u8),
+        AttachmentKind::Other => (Icon::File, 4u8),
+    };
+    let tint = move || {
+        let t = theme();
+        match tint_kind {
+            0 => t.destructive,
+            1 => t.primary,
+            2 => t.color("star").unwrap_or(t.primary),
+            3 => t.color("avatar-3").unwrap_or(t.primary),
+            _ => t.muted_foreground,
+        }
+    };
+    let preview_name = data.name.clone();
+    let download_name = data.name.clone();
+    let download_tip_name = data.name.clone();
+    let dangerous = data.dangerous;
+
+    let preview_area = button()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap_2p5()
+        .ps_2p5()
+        .pe_1p5()
+        .py_2()
+        .rounded_l(small_radius)
+        .hover(|s| s.bg(move || theme().accent.opacity(0.6)))
+        .active(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .accessibility_label(move || {
+            Some(SharedString::from(nsh_core::t!(
+                "mail.reader.attachment_preview",
+                name = preview_name.as_ref()
+            )))
+        })
+        .when(!reduced, |btn| {
+            btn.transition()
+                .duration(FAST_MS)
+                .ease_bezier(x1, y1, x2, y2)
+                .active(|s| s.scale(PRESS_SCALE))
+        })
+        .on_press(on_preview)
+        .child(
+            view()
+                .size(px(32.0))
+                .flex_shrink(0.0)
+                .items_center()
+                .justify_center()
+                .rounded(small_radius)
+                .bg(move || tint().opacity(0.12))
+                .child(icon(glyph, IconSize::Md).text_color(tint)),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap_0p5()
+                .child(
+                    text(data.name)
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().card_foreground),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            text(data.size_text)
+                                .text_xs()
+                                .tabular_nums()
+                                .text_color(move || theme().muted_foreground),
+                        )
+                        .child(dangerous.then(|| {
+                            view()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(move || theme().destructive.opacity(0.12))
+                                .child(
+                                    text(tr("mail.reader.attachment_caution"))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().destructive),
+                                )
+                        })),
+                ),
+        );
+
+    let download_btn = tip(
+        move || {
+            nsh_core::t!(
+                "mail.reader.attachment_download",
+                name = download_tip_name.as_ref()
+            )
+        },
+        Placement::Top,
+    )
+    .child(
+        button()
+            .size(px(30.0))
+            .me_1p5()
+            .flex_shrink(0.0)
+            .items_center()
+            .justify_center()
+            .rounded(small_radius)
+            .hover(|s| s.bg(move || theme().accent))
+            .active(|s| s.bg(move || theme().accent.opacity(0.85)))
+            .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+            .disabled(downloading)
+            .disabled_style(|s| s.opacity(DISABLED_OPACITY))
+            .accessibility_label(move || {
+                Some(SharedString::from(nsh_core::t!(
+                    "mail.reader.attachment_download",
+                    name = download_name.as_ref()
+                )))
+            })
+            .when(!reduced, |btn| {
+                btn.transition()
+                    .duration(FAST_MS)
+                    .ease_bezier(x1, y1, x2, y2)
+                    .active(|s| s.scale(PRESS_SCALE_ICON))
+            })
+            .on_press(on_download)
+            .child(
+                icon(Icon::Download, IconSize::Sm).text_color(move || theme().muted_foreground),
+            ),
+    );
+
+    view()
+        .flex_row()
+        .items_center()
+        .min_w(px(210.0))
+        .max_w(px(290.0))
+        .rounded(small_radius)
+        .bg(move || theme().muted.opacity(0.45))
+        .border(HAIRLINE)
+        .border_color(move || theme().border)
+        .child(preview_area)
+        .child(download_btn)
+}
+
+/// Sandboxed HTML email view: strict CSP, ephemeral incognito session, zero
+/// remote navigation, custom `fluxmail-cid://` scheme for inline parts, and
+/// auto-sizing height synchronized with the parent scroll container.
+pub(crate) fn html_body(
+    html_doc: impl Fn() -> String + 'static,
+    height: Signal<f32>,
+    on_message: impl Fn(&str) + 'static,
+    on_unavailable: impl Fn(&str) + 'static,
+    cid_handler: impl Fn(WebResourceRequest) + Send + Sync + 'static,
+) -> impl IntoElement {
+    web_view_html(html_doc, None)
+        .w_full()
+        .h(move || px(height.get()))
+        .incognito(true)
+        .scrollable(false)
+        .allow_navigation::<&str>([])
+        .injected_java_script(READER_BRIDGE_JS)
+        .url_scheme(CID_SCHEME, cid_handler)
+        .on_message(on_message)
+        .on_unavailable(on_unavailable)
+}
+
+/// Subtle floating URL preview pill shown while hovering a link in the reader.
+pub(crate) fn link_hover_bar(hovered: Signal<Option<SharedString>>) -> impl IntoElement {
+    dynamic(move || {
+        hovered.get().map(|url| {
+            view()
+                .px(GUTTER)
+                .pb_1()
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(READING_MAX_WIDTH)
+                        .self_center()
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            view()
+                                .max_w(px(640.0))
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .px_2p5()
+                                .py_1()
+                                .rounded(small_radius)
+                                .bg(move || theme().popover)
+                                .border(HAIRLINE)
+                                .border_color(move || theme().border)
+                                .shadow_sm()
+                                .child(
+                                    icon(Icon::ExternalLink, IconSize::Sm)
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .child(
+                                    text(url)
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(move || theme().popover_foreground),
+                                ),
+                        ),
+                )
+                .into_element()
+        })
+    })
+}
+
+/// Modal confirming whether to open a suspicious or cleartext HTTP link.
+pub(crate) fn link_confirm_dialog(
+    url: SharedString,
+    warnings: Vec<LinkWarning>,
+    on_copy: impl Fn() + 'static,
+    on_open: impl Fn() + 'static,
+    on_close: impl Fn() + 'static,
+) -> impl IntoElement {
+    let on_close: Rc<dyn Fn()> = Rc::new(on_close);
+    let header_close = Rc::clone(&on_close);
+    let cancel_close = Rc::clone(&on_close);
+    let modal_close = Rc::clone(&on_close);
+    let content = view()
+        .p(GUTTER)
+        .gap_4()
+        .child(dialog_header(
+            tr("mail.reader.link_warning_title"),
+            move || header_close(),
+        ))
+        .child(
+            view()
+                .gap_2()
+                .children(warnings.into_iter().map(|warning| {
+                    view()
+                        .flex_row()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            icon(Icon::ShieldAlert, IconSize::Sm)
+                                .mt_0p5()
+                                .text_color(move || theme().destructive),
+                        )
+                        .child(
+                            text(tr(warning.key()))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_sm()
+                                .text_color(move || theme().popover_foreground),
+                        )
+                })),
+        )
+        .child(
+            view()
+                .gap_1()
+                .child(
+                    text(tr("mail.reader.link_destination"))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    view()
+                        .px_3()
+                        .py_2()
+                        .rounded(small_radius)
+                        .bg(move || theme().muted)
+                        .border(HAIRLINE)
+                        .border_color(move || theme().border)
+                        .child(
+                            text(url)
+                                .text_xs()
+                                .selectable(true)
+                                .text_color(move || theme().popover_foreground),
+                        ),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    sized_icon_label_button(
+                        Variant::Ghost,
+                        ButtonSize::Md,
+                        Icon::Copy,
+                        tr("mail.reader.link_copy"),
+                    )
+                    .on_press(on_copy),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            styled_button(Variant::Outline, tr("common.cancel"))
+                                .on_press(move || cancel_close()),
+                        )
+                        .child(
+                            styled_button(Variant::Danger, tr("mail.reader.link_open_anyway"))
+                                .on_press(on_open),
+                        ),
+                ),
+        );
+    modal(
+        tr("mail.reader.link_warning_title"),
+        DIALOG_WIDTH,
+        ModalPlacement::Center,
+        move || modal_close(),
+        content,
+    )
+}
+
+/// Content displayed inside [`attachment_preview_dialog`].
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum PreviewContent {
+    Loading,
+    Failed,
+    Image { bytes: Vec<u8>, mime: String },
+    Text { text: SharedString, truncated: Option<String> },
+    Unsupported { mime: SharedString },
+}
+
+/// Modal previewing an attachment (image, text/code, or file details) with
+/// direct Save As and Open in Default App actions.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "preview dialog combines file metadata, reactive preview state, and three action callbacks"
+)]
+pub(crate) fn attachment_preview_dialog(
+    name: SharedString,
+    size_text: SharedString,
+    dangerous: bool,
+    content: impl Fn() -> PreviewContent + Copy + 'static,
+    on_retry: impl Fn() + 'static,
+    on_save: impl Fn() + 'static,
+    on_open: impl Fn() + 'static,
+    on_close: impl Fn() + 'static,
+) -> impl IntoElement {
+    let on_close: Rc<dyn Fn()> = Rc::new(on_close);
+    let on_retry: Rc<dyn Fn()> = Rc::new(on_retry);
+    let header_close = Rc::clone(&on_close);
+    let modal_close = Rc::clone(&on_close);
+    let modal_name = name.clone();
+    let header_name = name.clone();
+
+    let stage = dynamic(move || match content() {
+        PreviewContent::Loading => loading_state("mail.reader.attachment_downloading").into_element(),
+        PreviewContent::Failed => {
+            let retry = Rc::clone(&on_retry);
+            retry_state("mail.reader.attachment_failed", move || retry()).into_element()
+        }
+        PreviewContent::Image { bytes, mime } => {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let src = ImageSrc::from(format!("data:{mime};base64,{encoded}"));
+            view()
+                .w_full()
+                .min_h(px(240.0))
+                .max_h(px(500.0))
+                .p_3()
+                .items_center()
+                .justify_center()
+                .rounded(small_radius)
+                .bg(move || theme().muted.opacity(0.5))
+                .child(image(src).w_full().max_h(px(476.0)).object_fit(ResizeMode::Contain))
+                .into_element()
+        }
+        PreviewContent::Text { text: body, truncated } => view()
+            .gap_2()
+            .child(
+                scroll()
+                    .w_full()
+                    .max_h(px(460.0))
+                    .rounded(small_radius)
+                    .bg(move || theme().muted.opacity(0.55))
+                    .border(HAIRLINE)
+                    .border_color(move || theme().border)
+                    .child(
+                        view().p_3p5().child(
+                            text(body)
+                                .text_xs()
+                                .line_height(LineHeight::Multiple(1.55))
+                                .selectable(true)
+                                .text_color(move || theme().popover_foreground),
+                        ),
+                    ),
+            )
+            .child(truncated.map(|limit| {
+                text(move || nsh_core::t!("mail.reader.attachment_truncated", size = limit.as_str()))
+                    .text_xs()
+                    .text_color(move || theme().muted_foreground)
+            }))
+            .into_element(),
+        PreviewContent::Unsupported { mime } => view()
+            .w_full()
+            .py_10()
+            .px_4()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .rounded(small_radius)
+            .bg(move || theme().muted.opacity(0.45))
+            .child(icon(Icon::File, IconSize::Lg).text_color(move || theme().muted_foreground))
+            .child(
+                text(tr("mail.reader.attachment_no_preview"))
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().popover_foreground),
+            )
+            .child(
+                text(mime)
+                    .text_xs()
+                    .text_color(move || theme().muted_foreground),
+            )
+            .into_element(),
+    });
+
+    let panel = view()
+        .p(GUTTER)
+        .gap_3p5()
+        .child(dialog_header(
+            move || format!("{header_name} · {size_text}"),
+            move || header_close(),
+        ))
+        .child(dangerous.then(|| {
+            view()
+                .flex_row()
+                .items_start()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(small_radius)
+                .bg(move || theme().destructive.opacity(0.08))
+                .border(HAIRLINE)
+                .border_color(move || theme().destructive.opacity(0.28))
+                .child(
+                    icon(Icon::ShieldAlert, IconSize::Sm)
+                        .mt_0p5()
+                        .text_color(move || theme().destructive),
+                )
+                .child(
+                    text(tr("mail.reader.attachment_caution_hint"))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_xs()
+                        .text_color(move || theme().popover_foreground),
+                )
+        }))
+        .child(stage)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .child(
+                    sized_icon_label_button(
+                        Variant::Outline,
+                        ButtonSize::Md,
+                        Icon::ExternalLink,
+                        tr("mail.reader.attachment_open"),
+                    )
+                    .on_press(on_open),
+                )
+                .child(
+                    sized_icon_label_button(
+                        Variant::Primary,
+                        ButtonSize::Md,
+                        Icon::Download,
+                        tr("mail.reader.attachment_save_as"),
+                    )
+                    .on_press(on_save),
+                ),
+        );
+
+    modal(
+        move || modal_name.to_string(),
+        px(760.0),
+        ModalPlacement::Center,
+        move || modal_close(),
+        panel,
     )
 }

@@ -20,7 +20,7 @@ fn main() -> impl std::process::Termination {
                     r#"{"id":"com.example.fluxmail","name":"FluxMail","version":"1.0.0","build":1,"development":true}"#,
                 )
                 .capabilities_json(
-                    r#"{"application":true,"openUrl":{"schemes":["https"]},"windows":{"max":2}}"#,
+                    r#"{"application":true,"clipboard":true,"picker":true,"openUrl":{"schemes":["https","http"]},"webview":{"hosts":[]},"windows":{"max":2}}"#,
                 ),
         ),
         platform::AppOptions {

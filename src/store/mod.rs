@@ -66,6 +66,7 @@ pub(crate) struct Store {
     sync: Signal<Vec<AccountSync>>,
     outbox: Signal<Vec<OutboxItem>>,
     mail_revision: Signal<u64>,
+    remote_rules_revision: Signal<u64>,
     backend: Stored<Option<SharedBackend>>,
     /// Retry requests for the task that follows the backend. The task, not
     /// the page that asked, owns the retry: the page goes away as soon as
@@ -103,6 +104,7 @@ impl Store {
             sync: signal(Vec::new()),
             outbox: signal(Vec::new()),
             mail_revision: signal(0),
+            remote_rules_revision: signal(0),
             backend: stored(None),
             requests: stored(requests),
             gmail_requests: stored(gmail_requests),
@@ -385,11 +387,14 @@ impl Store {
             | Event::VacationChanged { .. }
             | Event::SieveWarnings { .. }
             | Event::ReceiptPolicyChanged { .. }
-            | Event::RemoteContentRulesChanged(_)
             | Event::SavedSearchesChanged(_)
             | Event::KeyserversChanged(_)
-            | Event::KeyPublicationsChanged(_)
-            | Event::TemplatesChanged(_)
+            | Event::KeyPublicationsChanged(_) => {}
+            Event::RemoteContentRulesChanged(_) => {
+                self.remote_rules_revision
+                    .update(|rev| *rev = rev.wrapping_add(1));
+            }
+            Event::TemplatesChanged(_)
             | Event::ReplyRemindersChanged(_)
             | Event::FollowUpNeeded { .. }
             | Event::RetentionChanged(_)

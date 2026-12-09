@@ -98,7 +98,7 @@ pub(crate) fn clean(html: &str, remote: Remote) -> Clean {
         .attribute_filter(move |element, name, value| {
             attribute(element, name, value, remote, &seen)
         });
-    let safe = builder.clean(html).to_string();
+    let safe = strip_dangerous_invisible(&builder.clean(html).to_string());
     let mut blocked = counter.load(Ordering::Relaxed);
     if remote == Remote::Block {
         blocked = blocked.saturating_add(remote_style_sheets(html));
@@ -138,12 +138,35 @@ fn bare_address(address: &str) -> String {
     address.trim().to_owned()
 }
 
+/// Removes invisible control characters used for payload smuggling or visual
+/// spoofing (Unicode Tags U+E0000..=U+E007F and bidi override/isolate controls
+/// U+202A..=U+202E, U+2066..=U+2069).
+fn strip_dangerous_invisible(input: &str) -> String {
+    if !input.chars().any(is_dangerous_invisible) {
+        return input.to_owned();
+    }
+    input
+        .chars()
+        .filter(|&ch| !is_dangerous_invisible(ch))
+        .collect()
+}
+
+fn is_dangerous_invisible(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
 /// What a URL in HTML or CSS points at.
 enum Target {
     /// Part of the message: a `cid:` reference or a small embedded image.
     Inline,
-    /// A server out there.
-    Remote,
+    /// A remote HTTPS server.
+    RemoteHttps,
+    /// An unencrypted HTTP or protocol-relative remote URL; never loaded even
+    /// when the sender is allowed, so cleartext HTTP never leaks traffic.
+    RemoteInsecure,
     /// Anything else: relative, unknown schemes, scripts.
     Other,
 }
@@ -169,8 +192,11 @@ fn target(url: &str) -> Target {
             Target::Other
         };
     }
-    if head("http:") || head("https:") || head("//") {
-        return Target::Remote;
+    if head("https:") {
+        return Target::RemoteHttps;
+    }
+    if head("http:") || head("//") {
+        return Target::RemoteInsecure;
     }
     Target::Other
 }
@@ -187,12 +213,20 @@ fn attribute<'u>(
     match (element, name) {
         ("img", "src") => match target(value) {
             Target::Inline => Some(Cow::Borrowed(value)),
-            Target::Remote => match remote {
+            Target::RemoteHttps => match remote {
                 Remote::Allow => Some(Cow::Borrowed(value)),
                 Remote::Block => {
                     blocked.fetch_add(1, Ordering::Relaxed);
                     Some(Cow::Borrowed(PLACEHOLDER))
                 }
+                Remote::Strip => None,
+            },
+            Target::RemoteInsecure => match remote {
+                Remote::Block => {
+                    blocked.fetch_add(1, Ordering::Relaxed);
+                    Some(Cow::Borrowed(PLACEHOLDER))
+                }
+                Remote::Allow => Some(Cow::Borrowed(PLACEHOLDER)),
                 Remote::Strip => None,
             },
             Target::Other => None,
@@ -213,7 +247,7 @@ fn attribute<'u>(
         }
         (_, "background") => match target(value) {
             Target::Inline => Some(Cow::Borrowed(value)),
-            Target::Remote => match remote {
+            Target::RemoteHttps => match remote {
                 Remote::Allow => Some(Cow::Borrowed(value)),
                 Remote::Block => {
                     blocked.fetch_add(1, Ordering::Relaxed);
@@ -221,6 +255,12 @@ fn attribute<'u>(
                 }
                 Remote::Strip => None,
             },
+            Target::RemoteInsecure => {
+                if remote == Remote::Block {
+                    blocked.fetch_add(1, Ordering::Relaxed);
+                }
+                None
+            }
             Target::Other => None,
         },
         (_, "style") => style(value, remote, blocked),
@@ -286,6 +326,7 @@ fn keep_declaration(declaration: &str, remote: Remote, blocked: &AtomicU32) -> b
     }
     let mut rest = lower.as_str();
     let mut any_remote = false;
+    let mut any_insecure = false;
     while let Some(at) = rest.find("url(") {
         let after = rest.get(at + "url(".len()..).unwrap_or_default();
         let after = after.trim_start();
@@ -300,7 +341,11 @@ fn keep_declaration(declaration: &str, remote: Remote, blocked: &AtomicU32) -> b
         };
         match target(url) {
             Target::Inline => {}
-            Target::Remote => any_remote = true,
+            Target::RemoteHttps => any_remote = true,
+            Target::RemoteInsecure => {
+                any_remote = true;
+                any_insecure = true;
+            }
             Target::Other => return false,
         }
         rest = after;
@@ -309,7 +354,7 @@ fn keep_declaration(declaration: &str, remote: Remote, blocked: &AtomicU32) -> b
         return true;
     }
     match remote {
-        Remote::Allow => true,
+        Remote::Allow => !any_insecure,
         Remote::Block => {
             blocked.fetch_add(1, Ordering::Relaxed);
             false
@@ -382,7 +427,7 @@ fn remote_references(sheet: &str) -> u32 {
             rest = rest.get(at + marker.len()..).unwrap_or_default();
             let url =
                 rest.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '"' || ch == '\'');
-            if matches!(target(url), Target::Remote) {
+            if matches!(target(url), Target::RemoteHttps | Target::RemoteInsecure) {
                 count = count.saturating_add(1);
             }
         }
@@ -608,5 +653,23 @@ mod tests {
         assert!(!allows(&rules, "a@evilnews.example"));
         assert!(!allows(&rules, "a@example"));
         assert!(!allows(&rules, "no address"));
+    }
+
+    #[test]
+    fn allowed_remote_content_still_blocks_cleartext_http_and_strips_hidden_controls() {
+        let out = clean(
+            "<p>Hello\u{202E}gpj.exe\u{E0041}</p>\
+             <img src=\"http://insecure.example/a.png\">\
+             <img src=\"//proto-rel.example/b.png\">\
+             <img src=\"https://safe.example/c.png\">\
+             <p style=\"background:url(http://insecure.example/bg.png);color:green\">ok</p>",
+            Remote::Allow,
+        );
+        assert!(!out.html.contains("insecure.example"), "{}", out.html);
+        assert!(!out.html.contains("proto-rel.example"), "{}", out.html);
+        assert!(out.html.contains("https://safe.example/c.png"), "{}", out.html);
+        assert!(out.html.contains("color:green"), "{}", out.html);
+        assert!(!out.html.contains('\u{202E}'));
+        assert!(!out.html.contains('\u{E0041}'));
     }
 }

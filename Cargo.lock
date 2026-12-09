@@ -3947,6 +3947,7 @@ dependencies = [
  "android-native-keyring-store",
  "apple-native-keyring-store",
  "async-channel",
+ "base64 0.22.1",
  "env_logger",
  "fluxmail-autoconfig",
  "fluxmail-carddav",

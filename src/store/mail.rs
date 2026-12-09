@@ -2,7 +2,8 @@
 
 use fluxmail_proto::{
     AccountId, AccountSync, Command, FlagChange, Mailbox, MailboxId, MessageBody, MessageId,
-    MessageScope, MessageSummary, OutboxItem, Query, Response, Search, SearchCriteria, SearchScope,
+    MessageScope, MessageSummary, OutboxItem, PartId, Query, RemoteContentRule, Response, Search,
+    SearchCriteria, SearchScope,
 };
 
 use super::{Message, Store};
@@ -34,6 +35,11 @@ impl Store {
     /// Changes when the engine invalidates a mail query (tracked where read).
     pub(crate) fn mail_revision(self) -> u64 {
         self.mail_revision.get()
+    }
+
+    /// Changes when remote content allow rules change (tracked where read).
+    pub(crate) fn remote_rules_revision(self) -> u64 {
+        self.remote_rules_revision.get()
     }
 
     /// A page of stored messages, newest first. Pass the previous page's
@@ -95,6 +101,49 @@ impl Store {
             Response::MessageBody(body) => Ok(body),
             _ => Err(Message::MailOperation),
         }
+    }
+
+    /// Reads sanitized HTML with remote HTTPS images allowed for one view.
+    pub(crate) async fn remote_html(self, id: MessageId) -> Result<Option<String>, Message> {
+        match self
+            .request(Query::RemoteHtml { id })
+            .await
+            .map_err(mail_failure)?
+        {
+            Response::RemoteHtml(html) => Ok(html),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    /// Downloads one MIME part (an attachment or inline `cid:` image).
+    pub(crate) async fn attachment(
+        self,
+        message: MessageId,
+        part: PartId,
+    ) -> Result<Vec<u8>, Message> {
+        match self
+            .request(Query::Attachment {
+                message,
+                part,
+                range: None,
+            })
+            .await
+            .map_err(mail_failure)?
+        {
+            Response::Attachment(bytes) => Ok(bytes.0),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    /// Permanently allows remote HTTPS content for a sender or domain.
+    pub(crate) async fn allow_remote_content(self, rule: RemoteContentRule) -> Result<(), Message> {
+        self.send_mail(Command::AllowRemoteContent { rule }).await
+    }
+
+    /// Reports a message as phishing (moves to junk with `$Phishing`).
+    pub(crate) async fn report_phishing(self, id: MessageId) -> Result<(), Message> {
+        self.send_mail(Command::ReportPhishing { messages: vec![id] })
+            .await
     }
 
     /// Schedules a sync for one account or for every configured account.

@@ -85,6 +85,9 @@ pub enum Query {
     },
     /// A message's content, fetched from the server the first time.
     MessageBody { id: MessageId },
+    /// A message's sanitized HTML with remote HTTPS resources allowed for this
+    /// single view, without adding the sender to the allow list.
+    RemoteHtml { id: MessageId },
     /// A message's raw source, fetched from the server the first time.
     MessageSource { id: MessageId },
     /// How a message authenticates: its DKIM signatures, ARC chain, what
@@ -345,6 +348,7 @@ pub enum Response {
     UnsubscribeMethod(UnsubscribeMethod),
     ExportMessages(Bytes),
     MessageBody(MessageBody),
+    RemoteHtml(Option<String>),
     MessageSource(MessageSource),
     MessageAuthentication(MessageAuthentication),
     SenderLogo(Option<SenderLogo>),
@@ -1968,6 +1972,7 @@ mod tests {
             format: MessageFormat::Mbox,
         });
         round_trip(&Query::MessageBody { id });
+        round_trip(&Query::RemoteHtml { id });
         round_trip(&Query::MessageSource { id });
         round_trip(&Query::MessageAuthentication { id });
         round_trip(&Query::SenderLogo { message: id });

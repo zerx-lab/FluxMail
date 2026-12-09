@@ -19,8 +19,11 @@
   },
   "capabilities": {
     "application": true,
+    "clipboard": true,
+    "picker": true,
     "windows": { "max": 2 },
-    "openUrl": { "schemes": ["https"] }
+    "openUrl": { "schemes": ["https", "http"] },
+    "webview": { "hosts": [] }
   },
   "theme": "theme.json",
   "appearance": "system"

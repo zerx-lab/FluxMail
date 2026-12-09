@@ -1,21 +1,38 @@
 //! The selected message, its body request and the actions that act on it.
 
-use std::rc::Rc;
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use fluxmail_proto::{
-    AccountId, Correspondent, FlagChange, Mailbox, MailboxId, MailboxRole, MessageBody, MessageId,
-    MessageSummary, ProtectedHeaders,
+    AccountId, Attachment, Correspondent, FlagChange, Mailbox, MailboxId, MailboxRole, MessageBody,
+    MessageId, MessageSummary, PartId, ProtectedHeaders, RemoteContentRule,
 };
-use nsh_core::prelude::*;
+use nsh_core::{
+    element::{blocking, open_path, open_url, pick_paths, pick_save_path, set_clipboard},
+    file_dialog::{OpenDialog, SaveDialog},
+    prelude::*,
+    web_resource::{WebResource, WebResourceRequest},
+};
 
 use super::compose::ComposeRequest;
 use crate::{
     i18n::tr,
+    mail_security::{
+        BridgeMessage, LinkDecision, LinkWarning, MAX_TEXT_PREVIEW_BYTES, attachment_kind,
+        build_safe_html_document, clean_invisible_text, decode_cid_request_part, format_file_size,
+        inspect_link, is_dangerous_attachment, is_previewable_image, is_previewable_text,
+        parse_bridge_message, sanitize_filename, visible_attachments,
+    },
     nav::Nav,
     store::{Message, Store},
-    ui::{self, Icon, PaneSurface, reader as styled},
+    ui::{
+        self, Icon, PaneSurface,
+        reader::{self as styled, AttachmentCardData, PreviewContent},
+    },
 };
-
 pub(super) fn reader(
     store: Store,
     nav: Nav,
@@ -47,8 +64,8 @@ fn selected_message(
     compose: Signal<Option<ComposeRequest>>,
 ) -> AnyElement {
     let body = resource(
-        move || Some(id),
-        move |id, _| async move {
+        move || Some((id, store.remote_rules_revision())),
+        move |(id, _), _| async move {
             let result = store.body(id).await.and_then(|body| {
                 if body.id == id {
                     Ok(Body::from(body))
@@ -62,6 +79,57 @@ fn selected_message(
             result
         },
     );
+    let plain_mode = signal(false);
+    let web_unavailable = signal(false);
+    let web_height = signal(260.0_f32);
+    let once_remote_html = signal(None::<String>);
+    let loading_remote = signal(false);
+    let hovered_link = signal(None::<SharedString>);
+    let pending_link = signal(None::<(SharedString, Vec<LinkWarning>)>);
+    let downloading = signal(HashSet::<String>::new());
+    let saving_all = signal(false);
+    let preview = signal(None::<AttachmentPreviewState>);
+    let part_cache: Stored<HashMap<String, Vec<u8>>> = stored(HashMap::new());
+
+    let (cid_tx, cid_rx) = async_channel::unbounded::<WebResourceRequest>();
+    spawn(async move {
+        while let Ok(request) = cid_rx.recv().await {
+            if request.is_cancelled() {
+                continue;
+            }
+            let Some(part_key) = decode_cid_request_part(request.url()) else {
+                request.fail();
+                continue;
+            };
+            let mime = untracked(|| {
+                body.with(|body| {
+                    body.and_then(|body| {
+                        body.attachments
+                            .iter()
+                            .find(|att| att.part.0 == part_key)
+                            .map(|att| att.mime_type.clone())
+                    })
+                })
+            })
+            .unwrap_or_else(|| "application/octet-stream".to_owned());
+            let cached = part_cache.with(|cache| cache.get(&part_key).cloned());
+            let bytes = match cached {
+                Some(bytes) => Ok(bytes),
+                None => store.attachment(id, PartId(part_key.clone())).await.inspect(|b| {
+                    part_cache.with(|cache| {
+                        cache.insert(part_key, b.clone());
+                    });
+                }),
+            };
+            if request.is_cancelled() {
+                continue;
+            }
+            match bytes {
+                Ok(bytes) => request.respond(WebResource::new(mime, bytes)),
+                Err(_) => request.fail(),
+            }
+        }
+    });
     let envelope = computed(move || {
         body.with(|body| {
             selected.with(|message| message.as_ref().map(|message| Envelope::new(message, body)))
@@ -76,6 +144,28 @@ fn selected_message(
                 .as_ref()
                 .is_some_and(|message| message.flags.flagged)
         })
+    });
+    let is_phishing = computed(move || {
+        selected.with(|message| message.as_ref().is_some_and(|message| message.phishing()))
+    });
+    let sender_address = computed(move || {
+        body.with(|body| {
+            let protected_from = body
+                .and_then(|b| b.protected.as_deref())
+                .and_then(|h| h.from.as_ref())
+                .map(|c| c.address.clone());
+            protected_from.or_else(|| {
+                selected.with(|message| {
+                    message
+                        .as_ref()
+                        .and_then(|m| m.from.as_ref())
+                        .map(|c| c.address.clone())
+                })
+            })
+        })
+    });
+    let has_html = computed(move || {
+        body.with(|body| body.is_some_and(|body| body.safe_html.is_some()))
     });
     let location = computed(move || {
         selected.with(|message| {
@@ -138,6 +228,27 @@ fn selected_message(
     let archive = move || folders.with(FolderActions::archive);
     let trash = move || folders.with(|folders| folders.destination(MailboxRole::Trash));
     let actions = ui::menu(styled::actions_trigger(), false)
+        .child(when(has_html, move || {
+            ui::menu_item(
+                Some(Icon::Code),
+                move || {
+                    if plain_mode.get() {
+                        nsh_core::t!("mail.reader.view_html")
+                    } else {
+                        nsh_core::t!("mail.reader.view_plain")
+                    }
+                },
+                move || plain_mode.update(|mode| *mode = !*mode),
+            )
+        }))
+        .child(
+            ui::menu_item(
+                Some(Icon::ShieldAlert),
+                tr("mail.reader.report_phishing"),
+                move || start(Action::ReportPhishing),
+            )
+            .disabled(move || busy() || is_phishing.get()),
+        )
         .child(
             ui::menu_item(Some(Icon::MoveTo), tr("mail.reader.move"), move || {
                 moving.set(true)
@@ -260,8 +371,32 @@ fn selected_message(
                         .map_or_else(|| view().into_element(), Envelope::view)
                 })
             }),
-            dynamic(move || message_content(body)),
+            dynamic(move || {
+                message_content(
+                    ReaderContentCtx {
+                        store,
+                        id,
+                        body,
+                        compose,
+                        is_phishing,
+                        sender_address,
+                        plain_mode,
+                        web_unavailable,
+                        web_height,
+                        once_remote_html,
+                        loading_remote,
+                        hovered_link,
+                        pending_link,
+                        downloading,
+                        saving_all,
+                        preview,
+                        part_cache,
+                        cid_tx: cid_tx.clone(),
+                    },
+                )
+            }),
         ))
+        .child(styled::link_hover_bar(hovered_link))
         .child(styled::quick_reply_bar(quick_draft, send_quick))
         .child(when(moving, move || {
             folder_picker(
@@ -270,24 +405,566 @@ fn selected_message(
                 move || moving.set(false),
             )
         }))
+        .child(dynamic(move || {
+            pending_link.get().map(|(url, warnings)| {
+                let copy_url = url.clone();
+                let open_target = url.clone();
+                styled::link_confirm_dialog(
+                    url,
+                    warnings,
+                    move || {
+                        let text = copy_url.to_string();
+                        spawn(async move {
+                            let _ = set_clipboard(text).await;
+                        });
+                        pending_link.set(None);
+                    },
+                    move || {
+                        let target = open_target.to_string();
+                        pending_link.set(None);
+                        spawn(async move {
+                            if !open_url(target).await {
+                                store.report("notifications.open_link", Message::MailOperation);
+                            }
+                        });
+                    },
+                    move || pending_link.set(None),
+                )
+                .into_element()
+            })
+        }))
+        .child(dynamic(move || {
+            preview.get().map(|state| {
+                let attachment = state.attachment.clone();
+                let safe = sanitize_filename(
+                    attachment.name.as_deref(),
+                    &nsh_core::t!("mail.reader.attachment_unnamed"),
+                );
+                let save_att = attachment.clone();
+                let open_att = attachment.clone();
+                let retry_att = attachment.clone();
+                let dangerous = is_dangerous_attachment(&attachment);
+                let size_text = SharedString::from(format_file_size(attachment.size));
+                styled::attachment_preview_dialog(
+                    SharedString::from(safe.name),
+                    size_text,
+                    dangerous,
+                    move || {
+                        preview
+                            .with(|current| current.as_ref().map(|s| s.content.clone()))
+                            .unwrap_or(PreviewContent::Loading)
+                    },
+                    move || open_preview(store, id, retry_att.clone(), preview, part_cache),
+                    move || save_single_attachment(store, id, save_att.clone(), downloading, part_cache),
+                    move || open_attachment_external(store, id, open_att.clone(), downloading, part_cache),
+                    move || preview.set(None),
+                )
+                .into_element()
+            })
+        }))
         .into_element()
 }
 
-fn message_content(body: Resource<Body, Message>) -> AnyElement {
-    if body.loading() {
-        return ui::loading_state("mail.reader.loading").into_element();
-    }
-    if body.with_error(|error| error.is_some()) {
-        return ui::retry_state("mail.reader.failed", move || body.refetch()).into_element();
-    }
-    body.with(|body| match body.and_then(|body| body.text.as_ref()) {
-        Some(text) => styled::plain_text(text.clone()).into_element(),
-        None => ui::note(tr("mail.reader.empty_body")).into_element(),
-    })
+#[derive(Clone, PartialEq, Eq)]
+struct AttachmentPreviewState {
+    attachment: Attachment,
+    content: PreviewContent,
 }
 
+struct ReaderContentCtx {
+    store: Store,
+    id: MessageId,
+    body: Resource<Body, Message>,
+    compose: Signal<Option<ComposeRequest>>,
+    is_phishing: Memo<bool>,
+    sender_address: Memo<Option<String>>,
+    plain_mode: Signal<bool>,
+    web_unavailable: Signal<bool>,
+    web_height: Signal<f32>,
+    once_remote_html: Signal<Option<String>>,
+    loading_remote: Signal<bool>,
+    hovered_link: Signal<Option<SharedString>>,
+    pending_link: Signal<Option<(SharedString, Vec<LinkWarning>)>>,
+    downloading: Signal<HashSet<String>>,
+    saving_all: Signal<bool>,
+    preview: Signal<Option<AttachmentPreviewState>>,
+    part_cache: Stored<HashMap<String, Vec<u8>>>,
+    cid_tx: async_channel::Sender<WebResourceRequest>,
+}
+
+fn message_content(ctx: ReaderContentCtx) -> AnyElement {
+    if ctx.body.loading() {
+        return ui::loading_state("mail.reader.loading").into_element();
+    }
+    if ctx.body.with_error(|error| error.is_some()) {
+        let body = ctx.body;
+        return ui::retry_state("mail.reader.failed", move || body.refetch()).into_element();
+    }
+    let Some(body_data) = ctx.body.with(|body| body.cloned()) else {
+        return ui::note(tr("mail.reader.empty_body")).into_element();
+    };
+
+    let show_plain = ctx.plain_mode.get() || ctx.web_unavailable.get() || body_data.safe_html.is_none();
+    let once_html = ctx.once_remote_html.get();
+    let allow_remote_https = body_data.remote_allowed || once_html.is_some();
+    let active_html = once_html.as_deref().or(body_data.safe_html.as_deref());
+
+    let prepared = active_html.map(|html| {
+        build_safe_html_document(
+            html,
+            &body_data.attachments,
+            allow_remote_https,
+            styled::reader_theme(),
+        )
+    });
+    let trackers_blocked = prepared.as_ref().map_or(0, |p| p.trackers_blocked);
+    let referenced_parts = prepared
+        .as_ref()
+        .map(|p| p.referenced_parts.clone())
+        .unwrap_or_default();
+    let effective_blocked = if allow_remote_https {
+        0
+    } else {
+        body_data.blocked_remote
+    };
+
+    let visible: Vec<Attachment> = visible_attachments(
+        &body_data.attachments,
+        &referenced_parts,
+        show_plain,
+    )
+    .into_iter()
+    .cloned()
+    .collect();
+
+    let mut column = view().gap_4();
+
+    if ctx.is_phishing.get() {
+        column = column.child(styled::phishing_banner());
+    }
+
+    if !show_plain && (effective_blocked > 0 || trackers_blocked > 0) {
+        let store = ctx.store;
+        let id = ctx.id;
+        let once_remote_html = ctx.once_remote_html;
+        let loading_remote = ctx.loading_remote;
+        let sender = ctx.sender_address.get();
+        let can_allow = sender.is_some();
+        let sender_for_allow = sender.clone();
+        column = column.child(styled::remote_content_banner(
+            effective_blocked,
+            trackers_blocked,
+            move || loading_remote.get(),
+            can_allow,
+            move || {
+                if loading_remote.get_untracked() {
+                    return;
+                }
+                loading_remote.set(true);
+                let owner = Owner::current();
+                spawn(async move {
+                    match store.remote_html(id).await {
+                        Ok(Some(html)) => {
+                            if owner.is_live() {
+                                once_remote_html.set(Some(html));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => store.report("notifications.message_action", error),
+                    }
+                    loading_remote.try_set(false);
+                });
+            },
+            move || {
+                let Some(address) = sender_for_allow.clone() else {
+                    return;
+                };
+                if loading_remote.get_untracked() {
+                    return;
+                }
+                loading_remote.set(true);
+                spawn(async move {
+                    if let Err(error) = store
+                        .allow_remote_content(RemoteContentRule::Sender(address))
+                        .await
+                    {
+                        store.report("notifications.message_action", error);
+                    }
+                    loading_remote.try_set(false);
+                });
+            },
+        ));
+    }
+
+    if !visible.is_empty() {
+        let total_bytes: u64 = visible.iter().map(|att| att.size).fold(0u64, u64::saturating_add);
+        let all_attachments = visible.clone();
+        let store = ctx.store;
+        let id = ctx.id;
+        let saving_all = ctx.saving_all;
+        let part_cache = ctx.part_cache;
+        let downloading = ctx.downloading;
+        let preview = ctx.preview;
+        let cards = view().flex_row().flex_wrap().gap_2().children(visible.into_iter().map(
+            move |att| {
+                let unnamed = nsh_core::t!("mail.reader.attachment_unnamed");
+                let safe = sanitize_filename(att.name.as_deref(), &unnamed);
+                let card_data = AttachmentCardData {
+                    name: SharedString::from(safe.name),
+                    size_text: SharedString::from(format_file_size(att.size)),
+                    kind: attachment_kind(&att),
+                    dangerous: is_dangerous_attachment(&att),
+                };
+                let part_key = att.part.0.clone();
+                let preview_att = att.clone();
+                let download_att = att;
+                styled::attachment_card(
+                    card_data,
+                    move || downloading.with(|set| set.contains(&part_key)),
+                    move || open_preview(store, id, preview_att.clone(), preview, part_cache),
+                    move || {
+                        save_single_attachment(store, id, download_att.clone(), downloading, part_cache)
+                    },
+                )
+            },
+        ));
+        column = column.child(styled::attachments_section(
+            all_attachments.len(),
+            total_bytes,
+            move || saving_all.get(),
+            move || save_all_attachments(store, id, all_attachments.clone(), saving_all, part_cache),
+            cards,
+        ));
+    }
+
+    if !show_plain
+        && let Some(prepared) = prepared
+    {
+        let document = prepared.document;
+        let web_height = ctx.web_height;
+        let hovered_link = ctx.hovered_link;
+        let pending_link = ctx.pending_link;
+        let compose = ctx.compose;
+        let is_phishing = ctx.is_phishing;
+        let store = ctx.store;
+        let web_unavailable = ctx.web_unavailable;
+        let cid_tx = ctx.cid_tx;
+        column = column.child(styled::html_body(
+            move || document.clone(),
+            web_height,
+            move |raw: &str| {
+                let Some(message) = parse_bridge_message(raw) else {
+                    return;
+                };
+                match message {
+                    BridgeMessage::Height(height) => web_height.set(height),
+                    BridgeMessage::Hover(href) => hovered_link.set(href.map(SharedString::from)),
+                    BridgeMessage::Link { href, text } => {
+                        handle_link_click(
+                            &href,
+                            &text,
+                            is_phishing.get_untracked(),
+                            store,
+                            compose,
+                            pending_link,
+                        );
+                    }
+                }
+            },
+            move |_: &str| web_unavailable.set(true),
+            move |request| {
+                if let Err(err) = cid_tx.try_send(request) {
+                    err.into_inner().fail();
+                }
+            },
+        ));
+    } else if let Some(text) = body_data.text {
+        column = column.child(styled::plain_text(text));
+    } else {
+        column = column.child(ui::note(tr("mail.reader.empty_body")));
+    }
+
+    column.into_element()
+}
+
+fn handle_link_click(
+    href: &str,
+    display_text: &str,
+    is_phishing: bool,
+    store: Store,
+    compose: Signal<Option<ComposeRequest>>,
+    pending_link: Signal<Option<(SharedString, Vec<LinkWarning>)>>,
+) {
+    match inspect_link(href, display_text, is_phishing) {
+        LinkDecision::Mailto(_) => compose.set(Some(ComposeRequest::New)),
+        LinkDecision::Open(url) => {
+            spawn(async move {
+                if !open_url(url).await {
+                    store.report("notifications.open_link", Message::MailOperation);
+                }
+            });
+        }
+        LinkDecision::Confirm { url, warnings } => {
+            pending_link.set(Some((SharedString::from(url), warnings)));
+        }
+        LinkDecision::Blocked => {
+            store.report(
+                "notifications.open_link",
+                Message::Label("mail.reader.link_blocked"),
+            );
+        }
+    }
+}
+
+async fn fetch_part_cached(
+    store: Store,
+    message: MessageId,
+    part: PartId,
+    cache: Stored<HashMap<String, Vec<u8>>>,
+) -> Result<Vec<u8>, Message> {
+    if let Some(bytes) = cache.with(|map| map.get(&part.0).cloned()) {
+        return Ok(bytes);
+    }
+    let key = part.0.clone();
+    let bytes = store.attachment(message, part).await?;
+    cache.with(|map| {
+        map.insert(key, bytes.clone());
+    });
+    Ok(bytes)
+}
+
+fn open_preview(
+    store: Store,
+    message: MessageId,
+    attachment: Attachment,
+    preview: Signal<Option<AttachmentPreviewState>>,
+    cache: Stored<HashMap<String, Vec<u8>>>,
+) {
+    let can_image = is_previewable_image(&attachment);
+    let can_text = is_previewable_text(&attachment);
+    if !can_image && !can_text {
+        let mime = SharedString::from(attachment.mime_type.clone());
+        preview.set(Some(AttachmentPreviewState {
+            attachment,
+            content: PreviewContent::Unsupported { mime },
+        }));
+        return;
+    }
+    preview.set(Some(AttachmentPreviewState {
+        attachment: attachment.clone(),
+        content: PreviewContent::Loading,
+    }));
+    let owner = Owner::current();
+    spawn(async move {
+        let result = fetch_part_cached(store, message, attachment.part.clone(), cache).await;
+        if !owner.is_live() {
+            return;
+        }
+        let content = match result {
+            Ok(bytes) if can_image => PreviewContent::Image {
+                bytes,
+                mime: attachment.mime_type.clone(),
+            },
+            Ok(bytes) => {
+                let truncated = (bytes.len() > MAX_TEXT_PREVIEW_BYTES).then(|| {
+                    format_file_size(u64::try_from(MAX_TEXT_PREVIEW_BYTES).unwrap_or(u64::MAX))
+                });
+                let slice = bytes
+                    .get(..MAX_TEXT_PREVIEW_BYTES)
+                    .unwrap_or(bytes.as_slice());
+                let decoded = clean_invisible_text(&String::from_utf8_lossy(slice));
+                PreviewContent::Text {
+                    text: SharedString::from(decoded),
+                    truncated,
+                }
+            }
+            Err(error) => {
+                store.report("notifications.attachment", error);
+                PreviewContent::Failed
+            }
+        };
+        preview.update(|current| {
+            if let Some(state) = current
+                && state.attachment.part == attachment.part
+            {
+                state.content = content;
+            }
+        });
+    });
+}
+
+fn save_single_attachment(
+    store: Store,
+    message: MessageId,
+    attachment: Attachment,
+    downloading: Signal<HashSet<String>>,
+    cache: Stored<HashMap<String, Vec<u8>>>,
+) {
+    let part_key = attachment.part.0.clone();
+    if downloading.with_untracked(|set| set.contains(&part_key)) {
+        return;
+    }
+    let unnamed = nsh_core::t!("mail.reader.attachment_unnamed");
+    let safe = sanitize_filename(attachment.name.as_deref(), &unnamed);
+    downloading.update(|set| {
+        set.insert(part_key.clone());
+    });
+    let owner = Owner::current();
+    spawn(async move {
+        let picked = pick_save_path(SaveDialog::new().file_name(&safe.name)).await;
+        match picked {
+            Ok(Some(dest)) => match fetch_part_cached(store, message, attachment.part, cache).await {
+                Ok(bytes) => {
+                    let write_res = blocking(move || std::fs::write(&dest, &bytes)).await;
+                    if let Err(err) = write_res.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string())) {
+                        store.report("notifications.attachment", Message::Unavailable(err));
+                    }
+                }
+                Err(error) => store.report("notifications.attachment", error),
+            },
+            Ok(None) => {}
+            Err(error) => store.report("notifications.attachment", Message::Unavailable(error)),
+        }
+        if owner.is_live() {
+            downloading.update(|set| {
+                set.remove(&part_key);
+            });
+        }
+    });
+}
+
+fn save_all_attachments(
+    store: Store,
+    message: MessageId,
+    attachments: Vec<Attachment>,
+    saving_all: Signal<bool>,
+    cache: Stored<HashMap<String, Vec<u8>>>,
+) {
+    if saving_all.get_untracked() || attachments.is_empty() {
+        return;
+    }
+    saving_all.set(true);
+    spawn(async move {
+        let picked = pick_paths(OpenDialog::folders()).await;
+        match picked {
+            Ok(Some(dirs)) => {
+                if let Some(dir) = dirs.into_iter().next() {
+                    let unnamed = nsh_core::t!("mail.reader.attachment_unnamed");
+                    for att in attachments {
+                        let safe = sanitize_filename(att.name.as_deref(), &unnamed);
+                        match fetch_part_cached(store, message, att.part, cache).await {
+                            Ok(bytes) => {
+                                let target_dir = dir.clone();
+                                let file_name = safe.name;
+                                let write_res = blocking(move || {
+                                    let dest = unique_path(&target_dir, &file_name);
+                                    std::fs::write(dest, bytes)
+                                })
+                                .await;
+                                if let Err(err) = write_res
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|r| r.map_err(|e| e.to_string()))
+                                {
+                                    store.report("notifications.attachment", Message::Unavailable(err));
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                store.report("notifications.attachment", error);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => store.report("notifications.attachment", Message::Unavailable(error)),
+        }
+        saving_all.try_set(false);
+    });
+}
+
+fn open_attachment_external(
+    store: Store,
+    message: MessageId,
+    attachment: Attachment,
+    downloading: Signal<HashSet<String>>,
+    cache: Stored<HashMap<String, Vec<u8>>>,
+) {
+    let part_key = attachment.part.0.clone();
+    if downloading.with_untracked(|set| set.contains(&part_key)) {
+        return;
+    }
+    let unnamed = nsh_core::t!("mail.reader.attachment_unnamed");
+    let safe = sanitize_filename(attachment.name.as_deref(), &unnamed);
+    downloading.update(|set| {
+        set.insert(part_key.clone());
+    });
+    let owner = Owner::current();
+    spawn(async move {
+        match fetch_part_cached(store, message, attachment.part, cache).await {
+            Ok(bytes) => {
+                let file_name = safe.name;
+                let written = blocking(move || -> Result<PathBuf, String> {
+                    let dir = std::env::temp_dir()
+                        .join("fluxmail-attachments")
+                        .join(format!("msg-{}", message.get()));
+                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    let path = dir.join(file_name);
+                    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+                    Ok(path)
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+                match written {
+                    Ok(path) => {
+                        if let Err(err) = open_path(path).await {
+                            store.report("notifications.attachment", Message::Unavailable(err));
+                        }
+                    }
+                    Err(err) => store.report("notifications.attachment", Message::Unavailable(err)),
+                }
+            }
+            Err(error) => store.report("notifications.attachment", error),
+        }
+        if owner.is_live() {
+            downloading.update(|set| {
+                set.remove(&part_key);
+            });
+        }
+    });
+}
+
+fn unique_path(dir: &Path, file_name: &str) -> PathBuf {
+    let candidate = dir.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let (stem, ext) = match file_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (file_name, None),
+    };
+    for index in 1u32..=999 {
+        let numbered = match ext {
+            Some(ext) => format!("{stem} ({index}).{ext}"),
+            None => format!("{stem} ({index})"),
+        };
+        let next = dir.join(numbered);
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
+}
+
+#[derive(Clone)]
 struct Body {
     text: Option<SharedString>,
+    safe_html: Option<String>,
+    blocked_remote: u32,
+    remote_allowed: bool,
+    attachments: Vec<Attachment>,
     cc: Vec<Correspondent>,
     bcc: Vec<Correspondent>,
     reply_to: Vec<Correspondent>,
@@ -299,8 +976,13 @@ impl From<MessageBody> for Body {
         Self {
             text: body
                 .text
+                .map(|text| clean_invisible_text(&text))
                 .filter(|text| !text.trim().is_empty())
                 .map(SharedString::from),
+            safe_html: body.safe_html.filter(|html| !html.trim().is_empty()),
+            blocked_remote: body.blocked_remote,
+            remote_allowed: body.remote_allowed,
+            attachments: body.attachments,
             cc: body.cc,
             bcc: body.bcc,
             reply_to: body.reply_to,
@@ -542,6 +1224,7 @@ enum Action {
     Star(bool),
     Move(MailboxId),
     Delete,
+    ReportPhishing,
 }
 
 impl Action {
@@ -550,6 +1233,7 @@ impl Action {
             Self::Seen(_) | Self::Star(_) => folders.flags,
             Self::Move(to) => folders.destinations.iter().any(|folder| folder.id == to),
             Self::Delete => folders.permanent_delete(),
+            Self::ReportPhishing => true,
         }
     }
 }
@@ -606,6 +1290,10 @@ async fn apply(
                 return Err(Message::MailOperation);
             }
             store.delete_message(id, true).await?;
+            Ok(true)
+        }
+        Action::ReportPhishing => {
+            store.report_phishing(id).await?;
             Ok(true)
         }
     }

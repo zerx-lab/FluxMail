@@ -11,6 +11,7 @@
 mod backend;
 mod commands;
 mod i18n;
+mod mail_security;
 mod nav;
 mod pages;
 mod store;

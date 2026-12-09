@@ -238,3 +238,107 @@ fn clicking_an_unread_message_under_unread_filter_keeps_it_open_after_marking_re
     app.wait_for(SECOND_BODY)?;
     app.wait_for_gone(FIRST_SUBJECT, GONE)
 }
+
+#[test]
+fn html_message_blocks_remote_content_shows_phishing_banner_and_toggles_plain_text()
+-> Result<(), String> {
+    const SUBJECT: &str = "Urgent account notice";
+    const PLAIN_BODY: &str = "Plain text fallback body.";
+
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let ada = account(&mut storage, "Ada", "ada@example.org");
+        let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
+        let raw = format!(
+            "From: Security <security@example.org>\r\n\
+             To: Ada <ada@example.org>\r\n\
+             Subject: {SUBJECT}\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: multipart/alternative; boundary=\"alt-bound\"\r\n\r\n\
+             --alt-bound\r\n\
+             Content-Type: text/plain; charset=utf-8\r\n\r\n\
+             {PLAIN_BODY}\r\n\
+             --alt-bound\r\n\
+             Content-Type: text/html; charset=utf-8\r\n\r\n\
+             <html><body><p>HTML body</p><img src=\"https://cdn.example.org/banner.png\"><img src=\"http://leak.example.org/p.gif\"></body></html>\r\n\
+             --alt-bound--\r\n"
+        );
+        let mut msg = NewMessage {
+            from: Some(Correspondent {
+                name: Some("Security".to_owned()),
+                address: "security@example.org".to_owned(),
+            }),
+            raw: Some(raw.into_bytes()),
+            ..summary(10, SUBJECT)
+        };
+        msg.keywords.push("$Phishing".to_owned());
+        storage.insert_messages(inbox, vec![msg]).unwrap();
+    }
+
+    let mut app = desktop(dir.path());
+    app.wait_for(SUBJECT)?;
+    app.press(SUBJECT)?;
+    app.wait_for(
+        "This message is marked as phishing. Avoid clicking links or opening attachments.",
+    )?;
+    app.wait_for("Blocked 2 remote items to protect your privacy")?;
+    app.press("role:button[Message actions]")?;
+    app.press("View as plain text")?;
+    app.wait_for(PLAIN_BODY)?;
+    app.press("role:button[Message actions]")?;
+    app.press("View formatted HTML")?;
+    app.wait_for("Blocked 2 remote items to protect your privacy")?;
+    app.press("role:button[Always allow sender]")?;
+    app.wait_for_gone("Blocked 2 remote items to protect your privacy", GONE)
+}
+
+#[test]
+fn attachments_render_caution_badge_and_preview_text_attachment() -> Result<(), String> {
+    const SUBJECT: &str = "Attached calibration notes";
+
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let ada = account(&mut storage, "Ada", "ada@example.org");
+        let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
+        let raw = format!(
+            "From: Observatory <observatory@example.org>\r\n\
+             To: Ada <ada@example.org>\r\n\
+             Subject: {SUBJECT}\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"mix-bound\"\r\n\r\n\
+             --mix-bound\r\n\
+             Content-Type: text/plain; charset=utf-8\r\n\r\n\
+             See the attached files.\r\n\
+             --mix-bound\r\n\
+             Content-Type: text/plain; name=\"notes.txt\"\r\n\
+             Content-Disposition: attachment; filename=\"notes.txt\"\r\n\r\n\
+             Calibration readings: 42.5\r\n\
+             --mix-bound\r\n\
+             Content-Type: application/octet-stream; name=\"installer.exe\"\r\n\
+             Content-Disposition: attachment; filename=\"installer.exe\"\r\n\r\n\
+             MZbinary\r\n\
+             --mix-bound--\r\n"
+        );
+        let msg = NewMessage {
+            from: Some(Correspondent {
+                name: Some("Observatory".to_owned()),
+                address: "observatory@example.org".to_owned(),
+            }),
+            raw: Some(raw.into_bytes()),
+            ..summary(11, SUBJECT)
+        };
+        storage.insert_messages(inbox, vec![msg]).unwrap();
+    }
+
+    let mut app = desktop(dir.path());
+    app.wait_for(SUBJECT)?;
+    app.press(SUBJECT)?;
+    app.wait_for("2 attachments · 34 B")?;
+    app.wait_for("notes.txt")?;
+    app.wait_for("installer.exe")?;
+    app.wait_for("Caution")?;
+    app.press("role:button[Preview notes.txt]")?;
+    app.wait_for("Calibration readings: 42.5")
+}

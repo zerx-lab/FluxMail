@@ -151,6 +151,7 @@ Liquid Glass(`NSGlassEffectView`,随模糊强度取 clear / regular),其余情�
 | `header_button(icon, name, spinning)` | 列页头的圆形 Ghost 图标按钮(28pt):同步、发件箱、写邮件,同放在一个 `toolbar_group` 胶囊里;桌面带提示;`spinning` 时图标旋转(减少动效时不转) |
 | `toolbar_group()` / `toolbar_button(glyph, name)` / `actions_trigger()` | 阅读栏工具栏(靠行尾):胶囊形按钮组(2pt 内缩),macOS 上胶囊常驻 Liquid Glass(`toolbar_glass`,与系统工具栏一致,静止时就在，悬停不弹出玻璃),其他平台为 `foreground` × 5% 底;组内 28pt 圆形图标按钮与组同心，悬停只做 `foreground` × 8% 洗色并随按钮过渡淡入;按钮带提示与无障碍名称，切换类按钮(星标、读状态)换图标时缩放淡入。分组：回复 / 转发;归档 / 废纸篓(不可用时禁用);读状态 / 星标 / 更多(移动、彻底删除)。打开未读邮件即标为已读，读状态按钮可再标回未读 |
 | `envelope(subject, sender, address, date, fields)` / `message(envelope, body)` | 阅读栏:主题 `text_2xl` 半粗在上;36pt 头像 + 发件人名(半粗)/ 地址 + 收件人等字段(`text_xs`),日期在行尾;正文 `text_base`、1.6 倍行高,栏宽最大 `READING_MAX_WIDTH` 720pt 居中,左右 32pt |
+| `phishing_banner()` / `remote_content_banner(..)` / `attachments_section(..)` / `attachment_card(..)` / `html_body(..)` / `link_hover_bar(..)` / `link_confirm_dialog(..)` / `attachment_preview_dialog(..)` | 阅读栏内容安全与附件区:钓鱼警告横幅(`destructive` 淡底)、远程内容拦截横幅(`muted` 底 + 仅本次显示 / 始终允许发件人)、附件卡片网格(按类型着色图标 + 清洗后文件名 + 等宽大小 + 风险标签 + 预览与下载动作)、沙盒 HTML WebView(严格 CSP `script-src 'none'` + 仅 HTTPS 远程图 + `fluxmail-cid://` 内联图 + 自动高度 + 链接拦截)、悬停链接预览胶囊、可疑链接二次确认框及应用内图片/文本附件预览框 |
 | `splash(content, over)` / `centered_panel(content)` / `hero(icon, title, lead)` / `card(content)` | 没有分栏时的整窗(标题栏 + 居中栏;桌面普通列,其他平台导航栈的一页,`over` 叠在其上);工作台标签里的同款居中栏;顶部应用字形与问候;带边框阴影的卡片 |
 | `pane_placeholder(icon, title, hint)` | 空栏的字形、标题和说明居中，切页时立即可读 |
 | `icon(icon, size)` / `icon_button(icon, name)` / `icon_label_button(variant, icon, text)` | Lucide 线性图标(ISC),`currentColor` 随文字色(实心星标为填充版);四档 `Sm` 14 / `Md` 16 / `Nav` 20 / `Lg` 28pt;图标对屏幕阅读器隐藏,名称在所属控件上 |
@@ -247,6 +248,7 @@ Liquid Glass(`NSGlassEffectView`,随模糊强度取 clear / regular),其余情�
 | 阅读栏打开另一封邮件 | 信头与正文上浮 `RISE_SM` 并淡入，`FAST_MS`;同一封邮件的旗标更新不重新入场 | 直接出现 |
 | 工具栏按钮悬停、按下 | 洗色 `INSTANT_MS`;按下缩放 `PRESS_SCALE_ICON`,`SOFT_SETTLE` | 无缩放，颜色直接切换 |
 | 星标、读状态切换 | 新图标从 0.6 缩放并淡入(`BASE_MS`、`SOFT_SETTLE`),星标填充为 `star` 色 | 图标直接替换 |
+| 附件卡片悬停、按下与预览/确认弹窗 | 卡片洗色与按压缩放 `PRESS_SCALE`(`FAST_MS`、`SOFT_SETTLE`)，下载图标按压缩放 `PRESS_SCALE_ICON`;预览框与链接确认框复用对话框入场(`BASE_MS` 遮罩 + `SLOW_MS` 面板上浮缩放) | 无缩放，弹窗直接出现 |
 | 搜索框聚焦、清除按钮出现 | 焦点环过渡 `INSTANT_MS`;清除按钮淡入 `INSTANT_MS` | 直接出现 |
 | 正文、服务器发现、同步与提交 | 等待时显示进度或忙碌状态，结果或恢复入口就地更新；运行错误进入窗口通知，字段校验在表单内上浮淡入 | 无脉冲或位移 |
 | 阅读与写信 | 紧凑窗口使用平台分栏转场，写信与服务器配置复用窗口对话框的入场和焦点处理 | 分栏由平台处理，对话框直接出现 |

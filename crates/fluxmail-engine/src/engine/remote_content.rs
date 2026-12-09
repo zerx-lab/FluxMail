@@ -67,6 +67,16 @@ impl Engine {
         body.remote_allowed = allowed;
         Ok(())
     }
+
+    /// Sanitizes the message's HTML with remote HTTPS resources kept for a
+    /// single view, without changing the persistent allow list.
+    pub(super) fn remote_html(&self, message: MessageId) -> Result<Option<String>, Error> {
+        let body = self.message_body(message)?;
+        Ok(body
+            .html
+            .as_deref()
+            .map(|html| sanitize::clean(html, Remote::Allow).html))
+    }
 }
 
 /// The rule as storage keeps it: in lowercase, with an address or a domain
