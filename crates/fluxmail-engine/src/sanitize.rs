@@ -6,9 +6,9 @@
 //!
 //! What stays is what a mail reader needs: text, tables, lists, images that
 //! are part of the message (`cid:` and small `data:` images), links
-//! (`http`, `https`, `mailto`, `tel`) and the inline styles that only change
-//! how text and boxes look. `<style>` blocks go: a style sheet cannot be
-//! made safe by filtering its declarations one by one.
+//! (`http`, `https`, `mailto`, `tel`), inline styles, and sanitized `<style>`
+//! blocks scoped under `#fluxmail-root` (with `@import`, `@font-face`,
+//! remote `url()`, and unsafe properties removed).
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use ammonia::Builder;
 use fluxmail_proto::RemoteContentRule;
+
+mod css;
 
 /// An image of one transparent pixel: what a blocked image becomes, so the
 /// page keeps its layout and loads nothing.
@@ -86,7 +88,7 @@ pub(crate) fn clean(html: &str, remote: Remote) -> Clean {
                 "background",
             ],
         )
-        .add_generic_attributes(["style", "dir"])
+        .add_generic_attributes(["style", "dir", "class", "id"])
         .url_schemes(HashSet::from([
             "http", "https", "mailto", "tel", "cid", "data",
         ]))
@@ -98,10 +100,21 @@ pub(crate) fn clean(html: &str, remote: Remote) -> Clean {
         .attribute_filter(move |element, name, value| {
             attribute(element, name, value, remote, &seen)
         });
-    let safe = strip_dangerous_invisible(&builder.clean(html).to_string());
+    let sanitized_css = if remote == Remote::Strip {
+        String::new()
+    } else {
+        css::extract_and_sanitize_styles(html, remote, &counter)
+    };
+    let cleaned_body = builder.clean(html).to_string();
+    let combined = if sanitized_css.is_empty() {
+        cleaned_body
+    } else {
+        format!("<style>{sanitized_css}</style>{cleaned_body}")
+    };
+    let safe = strip_dangerous_invisible(&combined);
     let mut blocked = counter.load(Ordering::Relaxed);
     if remote == Remote::Block {
-        blocked = blocked.saturating_add(remote_style_sheets(html));
+        blocked = blocked.saturating_add(remote_link_stylesheets(html));
     }
     Clean {
         html: safe,
@@ -264,6 +277,13 @@ fn attribute<'u>(
             Target::Other => None,
         },
         (_, "style") => style(value, remote, blocked),
+        (_, "id") => {
+            let trimmed = value.trim();
+            let collides = trimmed
+                .get(.."fluxmail-".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("fluxmail-"));
+            (!trimmed.is_empty() && !collides).then_some(Cow::Borrowed(value))
+        }
         _ => Some(Cow::Borrowed(value)),
     }
 }
@@ -390,10 +410,10 @@ fn declarations(style: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// How many style sheets on remote servers the HTML asks for: `<link
-/// rel="stylesheet">` and `@import` or `url()` in `<style>` blocks. They are
-/// removed whatever the count says; the count is what a prompt shows.
-fn remote_style_sheets(html: &str) -> u32 {
+/// How many `<link rel="stylesheet">` tags on remote servers the HTML asks
+/// for. They are removed whatever the count says; the count is what a prompt
+/// shows. (`<style>` blocks are counted during CSS sanitization.)
+fn remote_link_stylesheets(html: &str) -> u32 {
     let lower = html.to_ascii_lowercase();
     let mut count = 0u32;
     let mut rest = lower.as_str();
@@ -405,14 +425,6 @@ fn remote_style_sheets(html: &str) -> u32 {
             count = count.saturating_add(1);
         }
         rest = rest.get(at + "<link".len()..).unwrap_or_default();
-    }
-    let mut rest = lower.as_str();
-    while let Some(at) = rest.find("<style") {
-        let block = rest.get(at..).unwrap_or_default();
-        let end = block.find("</style").unwrap_or(block.len());
-        let block = block.get(..end).unwrap_or_default();
-        count = count.saturating_add(remote_references(block));
-        rest = rest.get(at + end.max("<style".len())..).unwrap_or_default();
     }
     count
 }
@@ -439,6 +451,9 @@ fn remote_references(sheet: &str) -> u32 {
 /// and boxes look, nothing that positions content over the rest of the page
 /// or reaches outside the message.
 const STYLE_PROPERTIES: &[&str] = &[
+    "align-content",
+    "align-items",
+    "align-self",
     "background",
     "background-color",
     "background-image",
@@ -448,6 +463,8 @@ const STYLE_PROPERTIES: &[&str] = &[
     "border",
     "border-bottom",
     "border-bottom-color",
+    "border-bottom-left-radius",
+    "border-bottom-right-radius",
     "border-bottom-style",
     "border-bottom-width",
     "border-collapse",
@@ -465,14 +482,25 @@ const STYLE_PROPERTIES: &[&str] = &[
     "border-style",
     "border-top",
     "border-top-color",
+    "border-top-left-radius",
+    "border-top-right-radius",
     "border-top-style",
     "border-top-width",
     "border-width",
+    "box-shadow",
     "box-sizing",
     "clear",
     "color",
+    "column-gap",
     "direction",
     "display",
+    "flex",
+    "flex-basis",
+    "flex-direction",
+    "flex-flow",
+    "flex-grow",
+    "flex-shrink",
+    "flex-wrap",
     "float",
     "font",
     "font-family",
@@ -480,10 +508,15 @@ const STYLE_PROPERTIES: &[&str] = &[
     "font-style",
     "font-variant",
     "font-weight",
+    "gap",
     "height",
+    "justify-content",
+    "justify-items",
+    "justify-self",
     "letter-spacing",
     "line-height",
     "list-style",
+    "list-style-position",
     "list-style-type",
     "margin",
     "margin-bottom",
@@ -494,17 +527,33 @@ const STYLE_PROPERTIES: &[&str] = &[
     "max-width",
     "min-height",
     "min-width",
+    "object-fit",
+    "object-position",
     "opacity",
+    "order",
+    "outline",
+    "outline-color",
+    "outline-offset",
+    "outline-style",
+    "outline-width",
+    "overflow",
     "overflow-wrap",
+    "overflow-x",
+    "overflow-y",
     "padding",
     "padding-bottom",
     "padding-left",
     "padding-right",
     "padding-top",
+    "row-gap",
     "table-layout",
     "text-align",
     "text-decoration",
+    "text-decoration-color",
+    "text-decoration-line",
+    "text-decoration-style",
     "text-indent",
+    "text-overflow",
     "text-transform",
     "vertical-align",
     "visibility",
@@ -594,16 +643,102 @@ mod tests {
     }
 
     #[test]
-    fn style_sheets_are_removed_and_the_remote_ones_counted() {
+    fn style_sheets_keep_safe_scoped_rules_and_block_remote_ones() {
         let out = block(
             r#"<link rel="stylesheet" href="https://t.example/a.css">
 <style>@import url(https://t.example/b.css); @import "https://t.example/c.css"; p { background: url(https://t.example/d.png) }</style>
-<style>p { color: red }</style><p>Body</p>"#,
+<style>p { color: red; position: fixed }</style><p class="msg">Body</p>"#,
         );
         assert_eq!(out.blocked, 4);
         assert!(!out.html.contains("t.example"));
-        assert!(!out.html.contains("color: red"));
+        assert!(!out.html.contains("position"));
+        assert!(
+            out.html
+                .contains("<style>#fluxmail-root p{color:red}</style>")
+        );
+        assert!(out.html.contains(r#"class="msg""#));
         assert!(out.html.contains("Body"));
+    }
+
+    #[test]
+    fn scoped_styles_handle_root_rewrites_media_queries_and_security_boundaries() {
+        let out = clean(
+            r#"<style>
+                /* comment */
+                * { margin: 0; list-style: none; }
+                body, html { height: 100%; overflow: hidden; background: #f2f2f2; font-size: 12px; }
+                .badge span:nth-of-type(1) { color: #d93026; border-radius: 13px; }
+                @media screen and (max-width: 600px) {
+                    .card { display: flex; gap: 8px; }
+                }
+                .evil { background: url(https://tracker.example/x.png); content: "</style><script>alert(1)</script>"; }
+            </style>
+            <!-- <style>.commented { color: green; }</style> -->
+            <style media="print">.print-only { display: block; }</style>
+            <div id="fluxmail-root" class="card"><span id="ok-id">Hi</span></div>"#,
+            Remote::Allow,
+        );
+        assert!(
+            out.html
+                .contains("#fluxmail-root *{margin:0;list-style:none}")
+        );
+        assert!(
+            out.html
+                .contains("#fluxmail-root{background:#f2f2f2;font-size:12px}")
+        );
+        assert!(!out.html.contains("height:100%"));
+        assert!(!out.html.contains("overflow:hidden"));
+        assert!(out.html.contains(
+            "#fluxmail-root .badge span:nth-of-type(1){color:#d93026;border-radius:13px}"
+        ));
+        assert!(out.html.contains(
+            "@media screen and (max-width: 600px){#fluxmail-root .card{display:flex;gap:8px}}"
+        ));
+        assert!(!out.html.contains("tracker.example"));
+        assert!(!out.html.contains("<script>"));
+        assert!(!out.html.contains("commented"));
+        assert!(!out.html.contains("print-only"));
+        assert!(!out.html.contains(r#"id="fluxmail-root""#));
+        assert!(out.html.contains(r#"id="ok-id""#));
+    }
+
+    #[test]
+    fn stripped_mode_omits_style_blocks() {
+        let out = clean(
+            r#"<style>p { color: red }</style><p style="overflow:hidden;display:flex;gap:4px">Hi</p>"#,
+            Remote::Strip,
+        );
+        assert!(!out.html.contains("<style>"));
+        assert!(out.html.contains("overflow:hidden"));
+        assert!(out.html.contains("gap:4px"));
+    }
+
+    #[test]
+    fn nested_style_and_cdo_comments_preserve_card_and_list_layout() {
+        let out = clean(
+            r#"<div style="overflow: hidden; height: 24px;">Nav</div>
+            <div id="mc_message_body"><!DOCTYPE html><html><head><style>
+            <!--
+            * { margin: 0; padding: 0; list-style: none; }
+            .handle-btn { display: inline-block; background-color: #0070cc; color: #ffffff; text-decoration: none; }
+            .detail-mark-item2 { display: inline-block; border-radius: 13px; background-color: rgba(217, 48, 38, 0.08) !important; }
+            -->
+            </style></head><body>
+            <a class="handle-btn" href="https://example.com/">Go</a>
+            <ul><li class="detail-mark-item2"><span>1</span></li></ul>
+            </body></html></div>"#,
+            Remote::Block,
+        );
+        assert_eq!(out.blocked, 0);
+        assert!(out.html.contains("overflow:hidden"));
+        assert!(
+            out.html
+                .contains("#fluxmail-root *{margin:0;padding:0;list-style:none}")
+        );
+        assert!(out.html.contains("#fluxmail-root .handle-btn{display:inline-block;background-color:#0070cc;color:#ffffff;text-decoration:none}"));
+        assert!(out.html.contains("#fluxmail-root .detail-mark-item2{display:inline-block;border-radius:13px;background-color:rgba(217, 48, 38, 0.08) !important}"));
+        assert!(out.html.contains(r#"class="handle-btn""#));
+        assert!(out.html.contains(r#"class="detail-mark-item2""#));
     }
 
     #[test]

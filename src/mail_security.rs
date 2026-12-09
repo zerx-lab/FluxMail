@@ -204,10 +204,40 @@ pub(crate) const READER_BRIDGE_JS: &str = r#"(function () {
     } catch (_) {}
   }
   var lastHeight = 0;
+  var lastAvailWidth = 0;
+  var fitting = false;
+  function fitWidth() {
+    if (fitting) return;
+    var root = document.getElementById('fluxmail-root');
+    if (!root) return;
+    var avail = document.documentElement.clientWidth;
+    if (!avail || avail <= 0) return;
+    fitting = true;
+    try {
+      root.style.zoom = '';
+      root.style.width = '';
+      root.style.maxWidth = '';
+      var natural = root.scrollWidth;
+      if (natural > avail + 2) {
+        var scale = Math.max(0.45, avail / natural);
+        root.style.maxWidth = 'none';
+        root.style.width = natural + 'px';
+        root.style.zoom = String(scale);
+      }
+      lastAvailWidth = avail;
+    } finally {
+      fitting = false;
+    }
+  }
   function reportHeight() {
     var root = document.getElementById('fluxmail-root') || document.body;
     if (!root) return;
-    var h = Math.ceil(Math.max(root.scrollHeight, document.documentElement.scrollHeight));
+    var avail = document.documentElement.clientWidth;
+    if (avail > 0 && Math.abs(avail - lastAvailWidth) >= 2) {
+      fitWidth();
+    }
+    var rootH = root.getBoundingClientRect ? root.getBoundingClientRect().height : root.scrollHeight;
+    var h = Math.ceil(Math.max(rootH, document.documentElement.scrollHeight));
     if (h > 0 && Math.abs(h - lastHeight) >= 2) {
       lastHeight = h;
       post({ type: 'height', height: h });
@@ -251,13 +281,18 @@ pub(crate) const READER_BRIDGE_JS: &str = r#"(function () {
     ro.observe(document.documentElement);
     if (document.body) ro.observe(document.body);
   }
-  window.addEventListener('load', reportHeight);
+  function syncLayout() {
+    fitWidth();
+    reportHeight();
+  }
+  window.addEventListener('load', syncLayout);
+  window.addEventListener('resize', syncLayout);
   Array.prototype.forEach.call(document.images || [], function (img) {
-    img.addEventListener('load', reportHeight);
-    img.addEventListener('error', reportHeight);
+    img.addEventListener('load', syncLayout);
+    img.addEventListener('error', syncLayout);
   });
-  reportHeight();
-  setTimeout(reportHeight, 120);
+  syncLayout();
+  setTimeout(syncLayout, 120);
 })();"#;
 
 /// Parses a JSON payload emitted by [`READER_BRIDGE_JS`].
@@ -597,7 +632,6 @@ img {{
 }}
 table {{
   max-width: 100%;
-  border-collapse: collapse;
 }}
 blockquote {{
   margin: 12px 0;
