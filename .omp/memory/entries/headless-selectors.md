@@ -3,7 +3,7 @@ id: headless-selectors
 kind: gotcha
 summary: Headless 选择器:滑杆角色是 adjustable;nav_page 页头动作在应用页头与系统页头各一份需 nth=0;Screen::shows 只认文字、选择器用 matches;窗口属性要按窗口节点合并 OpenWindow 与 SetAttributes 命令
 anchors: [tests/appearance.rs, tests/mail.rs, src/ui/switch.rs]
-verified: 2026-12-06
+verified: 2026-12-09
 ttl_days: 90
 ---
 
