@@ -1,31 +1,40 @@
 //! The mail window's columns: the sidebar, the message list and the
 //! reading pane, each one of the app's navigation stacks.
 //!
-//! On the desktops they are a dock area: the sidebar its left dock, the
-//! list and the reading pane splitting the rest. The person drags the
+//! On the desktops the sidebar lives in a persistent clipped shell whose width
+//! animates cleanly in both directions (`ElementRef::animate_layout`), beside a
+//! dock area holding the message list and reading pane. The person drags the
 //! sidebar and list to the widths they want; the app keeps those ([`ColumnLayout`]).
 //!
 //! Elsewhere they are `nsh_base`'s split view: iOS's
 //! `UISplitViewController`, and one column at a time where the room is
 //! compact (a phone), the app saying which shows.
 
+use std::time::Duration;
+
 use nsh_base::{
-    ColumnVisibility, ResizeHandleContext,
-    dock::{DockAreaLayout, DockLayout, DockNode, DockPanel, DockPlacement, DockRegion},
-    dock_area, split_view,
+    ColumnVisibility, HandleEdge, PANEL_MIN_SIZE, ResizeHandleContext,
+    dock::{DockAreaLayout, DockLayout, DockNode, DockPanel},
+    dock_area, resize_handle, split_view,
 };
-use nsh_core::{element::StyleRefinement, prelude::*};
+use nsh_core::{
+    element::{LayoutCurve, LayoutTransition, StyleRefinement},
+    geometry::Axis,
+    prelude::*,
+};
 
 use super::{
     appearance::content_surface,
-    motion::settle,
+    motion::{BASE_MS, settle},
     tokens::{LIST_WIDTH, SIDEBAR_WIDTH},
 };
 use crate::store::{ColumnLayout, ColumnWidths, use_preferences};
-/// The dock area's panel keys of the columns.
-const SIDEBAR: &str = "sidebar";
+/// The dock area's panel keys of the center columns.
 const LIST: &str = "list";
 const DETAIL: &str = "detail";
+/// Class for column resize handle grips: hidden until hovered or dragged.
+const HANDLE_THUMB_CLASS: &str =
+    "w-1 h-8 rounded-full bg-muted-foreground opacity-0 group-hover:opacity-60 group-active:opacity-100";
 
 /// Platform split view on mobile: the platform owns how the columns
 /// present themselves, and the page follows its visibility changes.
@@ -46,7 +55,7 @@ pub(crate) fn compact_columns(
         .into_element()
 }
 
-/// Desktop columns with saved widths and controlled sidebar visibility.
+/// Desktop columns with saved widths and symmetric sidebar reveal animation.
 pub(crate) fn desktop_columns(
     layout: ColumnLayout,
     sidebar_open: impl Fn() -> bool + Copy + 'static,
@@ -56,13 +65,89 @@ pub(crate) fn desktop_columns(
 ) -> AnyElement {
     let prefs = use_preferences();
     let base = desktop_layout();
-    let shown = computed(move || at_widths(&base, layout.widths(), sidebar_open()));
+    let shown = computed(move || at_list_width(&base, layout.widths().list));
     let reduced = reduce_motion();
-    // Columns sit directly on the crisp content surface with hairline borders.
-    dock_area()
-        .flex_1()
+    let area_width = signal(Points::ZERO);
+    let drag = signal(None::<(Points, Points)>);
+    let sidebar_ref = element_ref();
+    let mounted = follow_sidebar_open(sidebar_open, sidebar_ref);
+
+    let expanded_width = move || {
+        let raw = match drag.get() {
+            Some((_, raw)) => raw,
+            None => layout.widths().sidebar.map_or(SIDEBAR_WIDTH, px),
+        };
+        clamp_sidebar_width(raw, area_width.get())
+    };
+
+    let sidebar_handle = move || {
+        resize_handle()
+            .axis(Axis::Horizontal)
+            .edge(HandleEdge::Trailing)
+            .thumb_class(Some(SharedString::from(HANDLE_THUMB_CLASS)))
+            .thumb_style(move |s: StyleRefinement| settle(s, reduced))
+            .accessibility_label(move || {
+                Some(SharedString::from(nsh_core::t!("mail.column_width")))
+            })
+            .on_drag_start(move || {
+                let from = untracked(expanded_width);
+                drag.set(Some((from, from)));
+            })
+            .on_drag_move(move |offset: &Points| {
+                drag.update(|state| {
+                    if let Some((from, raw)) = state {
+                        *raw = *from + *offset;
+                    }
+                });
+            })
+            .on_drag_end(move |offset: &Points| {
+                let Some((from, _)) = drag.get_untracked() else {
+                    return;
+                };
+                drag.set(None);
+                let width = clamp_sidebar_width(from + *offset, area_width.get_untracked());
+                let previous = untracked(|| layout.widths());
+                layout.set_widths(ColumnWidths {
+                    sidebar: Some(width.0),
+                    list: previous.list,
+                });
+            })
+            .child(view().w(px(1.0)))
+    };
+
+    let sidebar_shell = view()
+        .element_ref(&sidebar_ref)
+        .relative()
+        .flex_grow(0.0)
+        .min_w(px(0.0))
         .min_h(px(0.0))
-        .bg(move || content_surface(prefs))
+        .overflow_hidden()
+        .accessibility_elements_hidden(move || !sidebar_open())
+        .style_with(move |s| {
+            if sidebar_open() {
+                s.flex_shrink(1.0).w(expanded_width())
+            } else {
+                s.flex_shrink(0.0)
+                    .w(px(0.0))
+                    .pointer_events(PointerEvents::None)
+            }
+        })
+        .child(when(
+            move || mounted.get(),
+            move || {
+                view()
+                    .w(expanded_width)
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(sidebar())
+            },
+        ))
+        .child(when(sidebar_open, sidebar_handle));
+
+    let center_dock = dock_area()
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
         .layout(move || Some(shown.get()))
         .compact(false)
         // Nothing is dragged between the columns or closed by dragging.
@@ -72,67 +157,104 @@ pub(crate) fn desktop_columns(
         .dock_class(Some(SharedString::from("overflow-visible")))
         // Floating cards carry their own borders; handles stay invisible until hovered.
         .render_handle(move |_: &ResizeHandleContext| view().absolute().inset_0().into_element())
-        .handle_thumb_class(Some(SharedString::from(
-            "w-1 h-8 rounded-full bg-muted-foreground opacity-0 group-hover:opacity-60 group-active:opacity-100",
-        )))
+        .handle_thumb_class(Some(SharedString::from(HANDLE_THUMB_CLASS)))
         .handle_thumb_style(move |s: StyleRefinement| settle(s, reduced))
         .handle_accessibility_label(move || {
             Some(SharedString::from(nsh_core::t!("mail.column_width")))
         })
         .render_panel(move |panel: &DockPanel| match panel.id.as_str() {
-            SIDEBAR => sidebar(),
             LIST => list(),
             _ => detail(),
         })
         .on_layout_change(move |next: &DockAreaLayout| {
-            layout.set_widths(widths_of(next, layout.widths()))
-        })
+            let previous = untracked(|| layout.widths());
+            layout.set_widths(ColumnWidths {
+                sidebar: previous.sidebar,
+                list: list_size(&next.center).map(|width| width.0),
+            });
+        });
+
+    // Columns sit directly on the crisp content surface with hairline borders.
+    view()
+        .flex_1()
+        .flex_row()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .bg(move || content_surface(prefs))
+        .on_layout(move |bounds: &Bounds<Points>| area_width.set(bounds.size.width))
+        .child(sidebar_shell)
+        .child(center_dock)
         .into_element()
 }
 
-/// The desktop layout at the default widths. Its ids are assigned once so
-/// surviving columns keep their state as widths and visibility change.
+/// Keeps the sidebar mounted while its closing width reveal animates, and
+/// scopes the native layout animation to `sidebar_ref` on every open/close.
+fn follow_sidebar_open(
+    sidebar_open: impl Fn() -> bool + Copy + 'static,
+    sidebar_ref: ElementRef,
+) -> Signal<bool> {
+    let initial = untracked(sidebar_open);
+    let mounted = signal(initial);
+    let was_open = stored(initial);
+    let generation = stored(0u64);
+    effect(move || {
+        let open = sidebar_open();
+        untracked(|| {
+            if was_open.replace(open) == open {
+                return;
+            }
+            let current = generation.get().wrapping_add(1);
+            generation.replace(current);
+            let animated = !reduce_motion();
+            if animated {
+                sidebar_ref.animate_layout(LayoutTransition::new(
+                    LayoutCurve::EaseInEaseOut,
+                    BASE_MS,
+                ));
+            }
+            if open || !animated {
+                mounted.set(open);
+                return;
+            }
+            set_timeout(Duration::from_secs_f32(BASE_MS / 1000.0), move || {
+                if generation.get() == current {
+                    mounted.set(false);
+                }
+            });
+        });
+    });
+    mounted
+}
+
+/// Clamps the sidebar width to `PANEL_MIN_SIZE` and leaves at least
+/// `PANEL_MIN_SIZE` for the center panes.
+fn clamp_sidebar_width(raw: Points, area_width: Points) -> Points {
+    let min = PANEL_MIN_SIZE;
+    let max = if area_width > Points::ZERO {
+        (area_width - PANEL_MIN_SIZE).max(min)
+    } else {
+        raw.max(min)
+    };
+    raw.clamp(min, max)
+}
+
+/// The desktop center layout at the default widths. Its ids are assigned once
+/// so surviving columns keep their state as widths change.
 fn desktop_layout() -> DockAreaLayout {
     let center = DockLayout::h_split()
         .child(DockLayout::tabs().panel(LIST), Some(LIST_WIDTH))
         .child(DockLayout::tabs().panel(DETAIL), None);
-    let mut sidebar = DockRegion::new(DockLayout::tabs().panel(SIDEBAR));
-    sidebar.size = Some(SIDEBAR_WIDTH);
-    sidebar.collapsible = Some(false);
-    DockAreaLayout::new(center)
-        .with_dock(DockPlacement::Left, sidebar)
-        .normalized()
+    DockAreaLayout::new(center).normalized()
 }
 
-/// `base` at the saved widths. An absent sidebar leaves its space to the
-/// other panes and removes its controls from navigation.
-fn at_widths(base: &DockAreaLayout, widths: ColumnWidths, sidebar_open: bool) -> DockAreaLayout {
+/// `base` with the saved list width applied.
+fn at_list_width(base: &DockAreaLayout, list_width: Option<f32>) -> DockAreaLayout {
     let mut layout = base.clone();
-    if !sidebar_open {
-        layout.left = None;
-    } else if let (Some(sidebar), Some(width)) = (layout.left.as_mut(), widths.sidebar) {
-        sidebar.size = Some(px(width));
-    }
-    if let (Some(size), Some(width)) = (list_size_mut(&mut layout.center), widths.list) {
+    if let (Some(size), Some(width)) = (list_size_mut(&mut layout.center), list_width) {
         *size = Some(px(width));
     }
     layout
 }
-
-/// The reported widths. Dragging the list while the sidebar is hidden
-/// leaves the sidebar's expanded width alone.
-fn widths_of(layout: &DockAreaLayout, previous: ColumnWidths) -> ColumnWidths {
-    ColumnWidths {
-        sidebar: layout
-            .left
-            .as_ref()
-            .and_then(|sidebar| sidebar.size)
-            .map(|width| width.0)
-            .or(previous.sidebar),
-        list: list_size(&layout.center).map(|width| width.0),
-    }
-}
-
 /// Whether `node` is the list's tab group.
 fn holds_list(node: &DockNode) -> bool {
     matches!(node, DockNode::Tabs { panels, .. } if panels.iter().any(|panel| panel.as_str() == LIST))

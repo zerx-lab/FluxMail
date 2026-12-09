@@ -429,3 +429,59 @@ fn the_titlebar_task_bell_opens_the_task_panel() {
     app.press("role:button[Tasks & notifications]").unwrap();
     app.wait_for("No active tasks").unwrap();
 }
+
+#[test]
+fn the_sidebar_animates_frames_both_when_collapsing_and_expanding() {
+    use std::sync::{Arc, Mutex};
+    use nsh_core::MountItem;
+
+    let dir = tempdir().unwrap();
+    let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+    add_first_account(&mut app);
+
+    type FrameBatch = Vec<(bool, f32, f32)>;
+    let recorded_batches: Arc<Mutex<Vec<FrameBatch>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&recorded_batches);
+    app.observe(move |_step, batch| {
+        let mut current = false;
+        let mut frames = Vec::new();
+        for item in &batch.items {
+            match item {
+                MountItem::LayoutAnimation(anim) => {
+                    current = anim.update.is_some();
+                }
+                MountItem::Frame { frame, .. } => {
+                    frames.push((current, frame.origin.x.0, frame.size.width.0));
+                }
+                _ => {}
+            }
+        }
+        if !frames.is_empty() {
+            recorded.lock().unwrap().push(frames);
+        }
+    });
+
+    app.press(HIDE_SIDEBAR).unwrap();
+    app.wait_for(SHOW_SIDEBAR).unwrap();
+    let collapse = std::mem::take(&mut *recorded_batches.lock().unwrap());
+    assert!(
+        collapse
+            .iter()
+            .any(|frames| frames.iter().any(|&(anim, x, w)| anim && x == 0.0 && w == 0.0)),
+        "expected collapse to animate sidebar shell to width 0"
+    );
+
+    // Wait for the close timeout to unmount the sidebar, then expand again.
+    app.wait_for_gone(INBOX, GONE).unwrap();
+    recorded_batches.lock().unwrap().clear();
+
+    app.press(SHOW_SIDEBAR).unwrap();
+    app.wait_for(HIDE_SIDEBAR).unwrap();
+    let expand = std::mem::take(&mut *recorded_batches.lock().unwrap());
+    assert!(
+        expand
+            .iter()
+            .any(|frames| frames.iter().any(|&(anim, x, w)| anim && x == 0.0 && w > 200.0)),
+        "expected expand to animate sidebar shell back to its expanded width"
+    );
+}

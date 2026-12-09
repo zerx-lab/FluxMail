@@ -7,7 +7,7 @@ use std::hash::Hash;
 
 use nsh_base::{button, tab, tabs, theme, title_bar};
 use nsh_core::{
-    element::{LayoutAnimation, LayoutCurve, LayoutTransition, Style, StyleRefinement, animate_layout},
+    element::{Style, StyleRefinement},
     geometry::Axis,
     prelude::*,
 };
@@ -16,7 +16,7 @@ use super::{
     appearance::sidebar_surface,
     button::{ButtonSize, sized_icon_button},
     icon::{Icon, IconSize, icon},
-    motion::{BASE_MS, FAST_MS, INSTANT_MS, SOFT_SETTLE, fade_in, settle},
+    motion::{FAST_MS, INSTANT_MS, fade_in, settle},
     tokens::{
         ACTIVITY_BAR_WIDTH, ACTIVITY_ITEM, HAIRLINE, RING_WIDTH, TAB_HEIGHT, TAB_MAX_WIDTH,
         TITLE_BAR_HEIGHT,
@@ -91,15 +91,7 @@ pub(crate) fn sidebar_toggle(
     sized_icon_button(ButtonSize::Sm, Icon::PanelLeft, label)
         .expanded(move || Some(open()))
         .tooltip(tip(label, Placement::Bottom))
-        .on_press(move || {
-            if !reduce_motion() {
-                animate_layout(LayoutAnimation::all(LayoutTransition::new(
-                    LayoutCurve::Bezier(SOFT_SETTLE),
-                    BASE_MS,
-                )));
-            }
-            toggle();
-        })
+        .on_press(toggle)
 }
 
 /// A tab of the strip: its value, glyph, fallback label key, optional dynamic
