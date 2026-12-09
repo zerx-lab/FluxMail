@@ -90,6 +90,7 @@ fn what_the_server_says_must_be_shown_is_announced_once_and_in_order() {
         rounds: 0,
         failed: false,
         failures: 0,
+        transient_limits: 0,
         next_poll: None,
         quota_retry: None,
         next_outbox: None,
@@ -138,6 +139,7 @@ fn quota_delays_keep_foreground_requests_available_and_only_server_limits_surfac
             rounds: 0,
             failed: false,
             failures: 0,
+            transient_limits: 0,
             next_poll: None,
             quota_retry: None,
             next_outbox: None,
@@ -162,4 +164,85 @@ fn quota_delays_keep_foreground_requests_available_and_only_server_limits_surfac
             assert!(sync.retry_at.is_some());
         }
     }
+}
+
+#[test]
+fn brief_server_rate_limits_retry_silently_before_surfacing() {
+    struct RepeatingLimit {
+        remaining: u32,
+        wait: Duration,
+    }
+    impl Serve for RepeatingLimit {
+        fn serve(&mut self, _: &Ctx<'_>, _: &Request) -> Result<Reply, Error> {
+            Ok(Reply::Done)
+        }
+    }
+    impl Driver for RepeatingLimit {
+        fn sync(&mut self, _: &Ctx<'_>, _: &Scope, _: &mut Between<'_>) -> Result<(), Error> {
+            if let Some(left) = self.remaining.checked_sub(1) {
+                self.remaining = left;
+                return Err(RemoteError::new(
+                    RemoteErrorKind::RateLimited,
+                    "too many concurrent requests",
+                )
+                .with_retry_after(self.wait)
+                .into());
+            }
+            Ok(())
+        }
+        fn listener(&self) -> Option<Listen> {
+            None
+        }
+        fn hang_up(&mut self) {}
+    }
+
+    let fx = Fixture::new();
+    let account = fx.account("user@example.com").id;
+    let shared = Arc::new(Shared::new(fx.services(), manual_sync(10)));
+    let events = shared.subscribe();
+    let signals = Arc::new(Signals::default());
+    let (_send, inbox) = mpsc::channel();
+    let mut worker = Worker {
+        ctx: Ctx {
+            shared: &shared,
+            account,
+            signals: &signals,
+        },
+        shared: &shared,
+        signals: &signals,
+        inbox: &inbox,
+        driver: Some(Box::new(RepeatingLimit {
+            remaining: super::SILENT_RATE_LIMIT_ATTEMPTS + 1,
+            wait: Duration::from_secs(2),
+        })),
+        pending: Pending::default(),
+        rounds: 0,
+        failed: false,
+        failures: 0,
+        transient_limits: 0,
+        next_poll: None,
+        quota_retry: None,
+        next_outbox: None,
+        listening: false,
+        index_due: false,
+    };
+
+    for _ in 0..super::SILENT_RATE_LIMIT_ATTEMPTS {
+        worker.work(&Scope::Only(Vec::new()));
+        assert!(worker.quota_retry.is_some());
+        assert!(events.try_recv().is_err());
+    }
+
+    worker.work(&Scope::Only(Vec::new()));
+    let Event::SyncStateChanged(sync) = events.try_recv().unwrap() else {
+        panic!("expected sync failure after repeated rate limits");
+    };
+    let SyncState::Failed(failure) = sync.state else {
+        panic!("expected rate limited failure");
+    };
+    assert_eq!(failure.kind, FailureKind::RateLimited);
+
+    // Once a round succeeds, the transient allowance resets.
+    worker.work(&Scope::Only(Vec::new()));
+    assert_eq!(worker.transient_limits, 0);
 }

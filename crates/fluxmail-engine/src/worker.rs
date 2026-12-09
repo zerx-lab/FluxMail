@@ -65,6 +65,7 @@ pub(crate) fn run(
         rounds: 0,
         failed: false,
         failures: 0,
+        transient_limits: 0,
         next_poll: None,
         quota_retry: None,
         next_outbox: None,
@@ -87,6 +88,8 @@ struct Worker<'a> {
     failed: bool,
     /// Rounds that failed in a row, for the wait before the next retry.
     failures: u32,
+    /// Consecutive short server rate-limit waits retried without surfacing a failure.
+    transient_limits: u32,
     /// When the next full round is due; never, while waiting for new
     /// credentials.
     next_poll: Option<Instant>,
@@ -244,6 +247,7 @@ impl Worker<'_> {
         self.listening = false;
         self.index_due = true;
         self.failures = 0;
+        self.transient_limits = 0;
         self.quota_retry = None;
         self.hang_up();
         self.pending.sync = true;
@@ -261,7 +265,8 @@ impl Worker<'_> {
         let account = self.ctx.account;
         let full = matches!(scope, Scope::Full { .. });
         let outcome = self.round(scope);
-        let quota_retry = outcome.as_ref().err().and_then(quota_delay).and_then(after);
+        let quota_wait = outcome.as_ref().err().and_then(quota_delay);
+        let quota_retry = quota_wait.and_then(after);
         // Being told to stop or to log in again cuts a round short: what it
         // found is of no interest any more.
         if self.pending.end.is_some() || self.signals.is_stopped() {
@@ -280,6 +285,7 @@ impl Worker<'_> {
             Ok(()) => {
                 self.failed = false;
                 self.failures = 0;
+                self.transient_limits = 0;
                 if full {
                     self.next_poll = after(poll_wait(
                         self.ctx.shared.options.poll_interval,
@@ -302,9 +308,25 @@ impl Worker<'_> {
                 // A failed round may stop before consuming the queued flag push.
                 // Changes queued after this attempt must still wake the worker.
                 self.signals.push_started();
-                if matches!(&error, Error::Remote(remote) if remote.kind == RemoteErrorKind::Paced)
+                let transient_limit = matches!(
+                    &error,
+                    Error::Remote(remote) if remote.kind == RemoteErrorKind::RateLimited
+                ) && quota_wait.is_some_and(|wait| wait <= SILENT_RATE_LIMIT_MAX_WAIT)
+                    && self.transient_limits < SILENT_RATE_LIMIT_ATTEMPTS;
+                if (matches!(&error, Error::Remote(remote) if remote.kind == RemoteErrorKind::Paced)
+                    || transient_limit)
                     && quota_retry.is_some()
                 {
+                    if transient_limit {
+                        self.transient_limits = self.transient_limits.saturating_add(1);
+                        if let Some(wait) = quota_wait {
+                            log::info!(
+                                "sync of account {account} rate-limited transiently ({}/{}), retrying in {wait:?}: {error}",
+                                self.transient_limits,
+                                SILENT_RATE_LIMIT_ATTEMPTS,
+                            );
+                        }
+                    }
                     self.next_poll = quota_retry;
                     self.quota_retry = quota_retry;
                     return;
@@ -733,6 +755,11 @@ fn quota_delay(error: &Error) -> Option<Duration> {
         None
     }
 }
+
+/// Short server rate-limit waits (such as a momentary per-user concurrency
+/// spike) are retried silently before surfacing a sync failure to the user.
+const SILENT_RATE_LIMIT_MAX_WAIT: Duration = Duration::from_secs(15);
+const SILENT_RATE_LIMIT_ATTEMPTS: u32 = 2;
 
 fn is_rejected<T>(result: &Result<T, Error>) -> bool {
     matches!(result, Err(Error::Remote(remote)) if remote.kind == RemoteErrorKind::Rejected)

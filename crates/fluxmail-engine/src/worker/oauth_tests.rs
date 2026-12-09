@@ -134,6 +134,7 @@ fn a_rejected_live_oauth_read_evicts_the_cached_token_and_reconnects_once() {
         rounds: 0,
         failed: false,
         failures: 0,
+        transient_limits: 0,
         next_poll: None,
         quota_retry: None,
         next_outbox: None,
