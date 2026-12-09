@@ -994,6 +994,39 @@ mod mailboxes {
     }
 
     #[test]
+    fn status_on_selected_mailbox_keeps_newer_status_exists_when_noop_is_silent() {
+        let seen = after_login(
+            vec![
+                expect(
+                    "SELECT \"INBOX\"",
+                    &crlf(&[
+                        "* 4 EXISTS",
+                        "* OK [UIDVALIDITY 3857529045] ok",
+                        "* OK [UIDNEXT 105] ok",
+                        "<TAG> OK [READ-WRITE] Select completed",
+                    ]),
+                ),
+                expect("NOOP", &crlf(&["<TAG> OK Noop completed"])),
+                expect(
+                    &format!("STATUS \"INBOX\" {STATUS_ITEMS}"),
+                    &crlf(&[
+                        "* STATUS INBOX (MESSAGES 5 UIDNEXT 105 UIDVALIDITY 3857529045 UNSEEN 3)",
+                        "<TAG> OK Status completed",
+                    ]),
+                ),
+            ],
+            |session| {
+                session.select("INBOX").unwrap();
+                assert_eq!(
+                    session.status("INBOX").unwrap(),
+                    status(3_857_529_045, Some(105), 5, 3, None)
+                );
+            },
+        );
+        assert_eq!(seen.len(), 4 + 3);
+    }
+
+    #[test]
     fn an_incomplete_or_refused_status_is_a_protocol_error_that_keeps_the_session() {
         after_login(
             vec![

@@ -49,15 +49,29 @@ impl Rig {
     }
 
     fn sync(&mut self) -> Result<(), Error> {
-        self.run(&Scope::Full { flag_check: false })
+        self.run(&Scope::Full {
+            flag_check: false,
+            force_fetch: false,
+        })
     }
 
     /// A round that also compares the flags of mailboxes whose status did
     /// not change.
     fn sync_checking_flags(&mut self) -> Result<(), Error> {
-        self.run(&Scope::Full { flag_check: true })
+        self.run(&Scope::Full {
+            flag_check: true,
+            force_fetch: false,
+        })
     }
 
+    /// A manual refresh round: forces flag and arrival checks even if status
+    /// and select counters lag behind.
+    fn sync_forced(&mut self) -> Result<(), Error> {
+        self.run(&Scope::Full {
+            flag_check: true,
+            force_fetch: true,
+        })
+    }
     fn sync_only(&mut self, mailboxes: &[&str]) -> Result<(), Error> {
         let ids = mailboxes.iter().map(|name| self.mailbox(name).id).collect();
         self.run(&Scope::Only(ids))
@@ -1001,15 +1015,21 @@ fn a_round_the_caller_ends_stops_between_mailboxes_and_still_announces() {
     rig.fx.server.deliver("Receipts", "r1", unseen());
     let mut pauses = 0;
 
-    let outcome = rig.run_between(&Scope::Full { flag_check: false }, &mut |_| {
-        pauses += 1;
-        // Before the listing, the inbox and the folder.
-        if pauses > 2 {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    });
+    let outcome = rig.run_between(
+        &Scope::Full {
+            flag_check: false,
+            force_fetch: false,
+        },
+        &mut |_| {
+            pauses += 1;
+            // Before the listing, the inbox and the folder.
+            if pauses > 2 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        },
+    );
 
     outcome.unwrap();
     assert_eq!(rig.subjects("INBOX"), ["m1"]);
@@ -1376,4 +1396,25 @@ fn a_mailbox_round_without_condstore_picks_up_non_seen_flag_changes() {
     rig.sync_only(&["INBOX"]).unwrap();
 
     assert!(rig.message("INBOX", "old").flags.flagged);
+}
+
+#[test]
+fn manual_refresh_fetches_new_arrivals_even_when_status_and_select_counters_lag() {
+    let mut rig = Rig::new(10);
+    rig.fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    rig.fx.server.deliver("INBOX", "old", seen());
+    rig.sync().unwrap();
+    let before = rig.status_of("INBOX");
+
+    rig.fx.server.deliver("INBOX", "new", unseen());
+    // Both STATUS and SELECT lag with the pre-arrival exists/uid_next/unseen
+    // (e.g. QQ Mail XMIMAP4Server lagging UIDNEXT + stale snapshot).
+    rig.fx.server.lag_next_status("INBOX", before);
+    rig.fx
+        .server
+        .lag_next_select("INBOX", before.exists, before.uid_next);
+    rig.sync_forced().unwrap();
+
+    assert_eq!(rig.subjects("INBOX"), ["new", "old"]);
+    assert_eq!(rig.mailbox("INBOX").unread, 1);
 }

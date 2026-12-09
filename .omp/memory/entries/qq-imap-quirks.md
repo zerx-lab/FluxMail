@@ -14,7 +14,7 @@ ttl_days: 60
 
 ## 如何应用
 - 不能指望 QQ 邮箱靠标准 IMAP `IDLE` 实现秒级实时收信，只能依赖轮询周期（默认 `poll_interval = 120s`）或用户刷新。
-- 改动 `fetch_arrived` 时不可假设 `selected.uid_next` 总是严格大于最新邮件 UID，必须保留 `exists` 增长判断。
-
+- 无 `UNSELECT` 时 `status()` 发 `NOOP` 后若 `NOOP` 未推送 `EXISTS`，不得用旧 `selected.exists` 覆盖 `STATUS` 返回的更大 `exists`。
+- 改动 `fetch_arrived` 时不可假设 `selected.uid_next` 总是严格大于最新邮件 UID：保留 `exists` 增长判断，且手动刷新（`Scope::Full { force_fetch: true }`）与定向同步（`Scope::Only`）无条件执行 `UID FETCH (newest.uid + 1):*`。
 ## 证据
 2026-12-09 对 `imap.qq.com:993` 的直连协议实测（含开/关 `COMPRESS=DEFLATE` 两组对比）。

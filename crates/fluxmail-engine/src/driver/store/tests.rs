@@ -761,7 +761,10 @@ impl Rig {
     }
 }
 
-const FULL: Scope = Scope::Full { flag_check: false };
+const FULL: Scope = Scope::Full {
+    flag_check: false,
+    force_fetch: false,
+};
 const RAW: &[u8] = b"Subject: test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nhello\r\n--x\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=one.bin\r\nContent-Transfer-Encoding: base64\r\n\r\nAQID\r\n--x--\r\n";
 
 fn folder(id: &str, name: &str, parent: Option<&str>, total: u32) -> RemoteFolder {

@@ -914,11 +914,9 @@ impl MailSession for ImapSession {
         let mut status = mailbox::parse_status(&answer)?;
         if selected_same
             && let Some(exists) = self.selected.as_ref().and_then(|selected| selected.exists)
-            && exists != status.exists
+            && exists > status.exists
         {
-            if exists > status.exists {
-                status.uid_next = None;
-            }
+            status.uid_next = None;
             status.exists = exists;
         }
         Ok(status)

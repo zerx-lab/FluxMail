@@ -182,7 +182,10 @@ impl Round<'_> {
         self.replay()?;
         self.push_flags()?;
         match scope {
-            Scope::Full { flag_check } => self.sync_all(*flag_check),
+            Scope::Full {
+                flag_check,
+                force_fetch,
+            } => self.sync_all(*flag_check, *force_fetch),
             Scope::Only(mailboxes) => self.sync_some(mailboxes),
         }
     }
@@ -210,7 +213,7 @@ impl Round<'_> {
         }
     }
 
-    fn sync_all(&mut self, flag_check: bool) -> Result<(), Error> {
+    fn sync_all(&mut self, flag_check: bool, force_fetch: bool) -> Result<(), Error> {
         if self.pause() {
             return Ok(());
         }
@@ -223,7 +226,7 @@ impl Round<'_> {
             if self.pause() {
                 break;
             }
-            let synced = self.sync_mailbox(stored, listed.status, flag_check);
+            let synced = self.sync_mailbox(stored, listed.status, flag_check, force_fetch);
             self.tolerate(synced)?;
         }
         Ok(())
@@ -240,7 +243,7 @@ impl Round<'_> {
             // Targeted mailbox syncs are triggered by IDLE/NOTIFY or delivery
             // hints that the mailbox changed: on non-CONDSTORE servers, do not
             // let a stale or flag-blind `STATUS` short-circuit the check.
-            let synced = self.sync_mailbox(&stored, None, true);
+            let synced = self.sync_mailbox(&stored, None, true, true);
             self.tolerate(synced)?;
         }
         Ok(())
@@ -454,15 +457,16 @@ impl Round<'_> {
         stored: &StoredMailbox,
         listed: Option<MailboxStatus>,
         flag_check: bool,
+        force_fetch: bool,
     ) -> Result<(), Error> {
         let status = match listed {
             Some(status) => status,
             None => self.session.status(&stored.remote)?,
         };
-        if self.unchanged(stored, &status, flag_check) {
+        if !force_fetch && self.unchanged(stored, &status, flag_check) {
             return Ok(());
         }
-        self.sync_changes(stored, &status)
+        self.sync_changes(stored, &status, force_fetch)
     }
 
     /// Whether the server's `status` says the mailbox is as it was when the
@@ -501,6 +505,7 @@ impl Round<'_> {
         &mut self,
         stored: &StoredMailbox,
         status: &MailboxStatus,
+        force_fetch: bool,
     ) -> Result<(), Error> {
         let (selected, resync) = self.select(stored)?;
         let (known, before) = self.known(stored, &selected)?;
@@ -515,7 +520,7 @@ impl Round<'_> {
                 .or_else(|| known.last().and_then(|newest| newest.uid.checked_add(1)))
         })
         .flatten();
-        let arrived = self.fetch_arrived(&known, before, status, &selected)?;
+        let arrived = self.fetch_arrived(&known, before, status, &selected, force_fetch)?;
         // The selection's count has the messages that were there when it
         // answered; those that came after it, `late`, it lacks.
         let counted = arrived
@@ -701,6 +706,7 @@ impl Round<'_> {
         before: Option<MailboxStatus>,
         status: &MailboxStatus,
         selected: &SelectedMailbox,
+        force_fetch: bool,
     ) -> Result<Vec<RemoteMessage>, Error> {
         let arrived = match known.last() {
             None if selected.exists == 0 => Vec::new(),
@@ -709,13 +715,15 @@ impl Round<'_> {
                 .fetch_newest(self.ctx.shared.options.sync_window)?,
             Some(newest) => match newest.uid.checked_add(1) {
                 Some(from)
-                    if selected.uid_next.is_none_or(|next| next > from)
-                        || status.uid_next.is_some_and(|next| next > from)
-                        || before.is_some_and(|before| {
-                            selected.exists > before.exists
-                                || status.exists > before.exists
-                                || status.unseen > before.unseen
-                        }) =>
+                    if selected.exists > 0
+                        && (force_fetch
+                            || selected.uid_next.is_none_or(|next| next > from)
+                            || status.uid_next.is_some_and(|next| next > from)
+                            || before.is_some_and(|before| {
+                                selected.exists > before.exists
+                                    || status.exists > before.exists
+                                    || status.unseen > before.unseen
+                            })) =>
                 {
                     self.session.fetch_from(from)?
                 }

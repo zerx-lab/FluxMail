@@ -42,6 +42,10 @@ pub(crate) enum Scope {
         /// Compare the flags of mailboxes whose status did not change too,
         /// on servers where a status cannot tell that a flag changed.
         flag_check: bool,
+        /// Ask the server for arrivals beyond the newest stored UID even when
+        /// `STATUS` and `SELECT` counters did not advance (for manual refresh
+        /// against servers like QQ Mail whose `UIDNEXT` can lag).
+        force_fetch: bool,
     },
     /// Push, then sync only these mailboxes (none: only push), leaving the
     /// mailbox list alone.

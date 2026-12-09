@@ -99,13 +99,23 @@ fn what_the_server_says_must_be_shown_is_announced_once_and_in_order() {
         index_due: false,
     };
 
-    worker.attempt(&Scope::Full { flag_check: false }).unwrap();
+    worker
+        .attempt(&Scope::Full {
+            flag_check: false,
+            force_fetch: false,
+        })
+        .unwrap();
     assert_eq!(
         alerts(&events, account),
         ["Mailbox moves tonight", "Password expires"]
     );
 
-    worker.attempt(&Scope::Full { flag_check: false }).unwrap();
+    worker
+        .attempt(&Scope::Full {
+            flag_check: false,
+            force_fetch: false,
+        })
+        .unwrap();
     assert!(alerts(&events, account).is_empty());
 
     worker.answer(&Request::Quota).unwrap();

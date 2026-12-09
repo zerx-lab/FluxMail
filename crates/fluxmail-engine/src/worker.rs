@@ -175,6 +175,7 @@ impl Pending {
             self.mailboxes.clear();
             return Some(Scope::Full {
                 flag_check: forced || flag_check(),
+                force_fetch: forced,
             });
         }
         if partial {

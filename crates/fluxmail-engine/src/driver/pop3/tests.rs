@@ -298,7 +298,10 @@ impl Rig {
                 account: self.account,
                 signals: &self.signals,
             },
-            &Scope::Full { flag_check: false },
+            &Scope::Full {
+                flag_check: false,
+                force_fetch: false,
+            },
             &mut |_| ControlFlow::Continue(()),
         )
     }
@@ -475,20 +478,27 @@ fn stopping_after_dele_interrupts_and_aborts_without_quit() {
         signals: &rig.signals,
     };
     rig.driver
-        .sync(&ctx, &Scope::Full { flag_check: false }, &mut |_| {
-            if rig
-                .fake
-                .0
-                .lock()
-                .unwrap()
-                .calls
-                .contains(&Call::Dele(vec![1]))
-            {
-                rig.signals.stop();
-                return ControlFlow::Break(());
-            }
-            ControlFlow::Continue(())
-        })
+        .sync(
+            &ctx,
+            &Scope::Full {
+                flag_check: false,
+                force_fetch: false,
+            },
+            &mut |_| {
+                if rig
+                    .fake
+                    .0
+                    .lock()
+                    .unwrap()
+                    .calls
+                    .contains(&Call::Dele(vec![1]))
+                {
+                    rig.signals.stop();
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            },
+        )
         .unwrap();
     assert_eq!(rig.fake.remaining(), ["a"]);
     assert_eq!(rig.downloaded().len(), 1);
