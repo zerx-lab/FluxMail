@@ -23,6 +23,7 @@ mod notifications;
 mod page;
 mod palette;
 mod pane;
+mod provider;
 pub(crate) mod reader;
 mod slider;
 mod splash;
@@ -35,7 +36,6 @@ mod tokens;
 mod tooltip;
 mod workbench;
 
-pub(crate) use avatar::avatar;
 pub(crate) use button::{
     ButtonSize, Variant, button, header_button, icon_label_button, option_button,
     primary_pill_button, search_button, sized_icon_label_button,
@@ -57,8 +57,9 @@ pub(crate) use page::{page, page_title, reading_column, section};
 pub(crate) use palette::{PaletteItem, palette};
 pub(crate) use pane::{
     PaneSurface, count_badge, disclosure_chevron, nav_columns, pane, sidebar_heading, sidebar_row,
-    unread_value,
+    sidebar_row_with_leading, unread_value,
 };
+pub(crate) use provider::provider_badge;
 pub(crate) use slider::slider_row;
 pub(crate) use splash::{card, centered_panel, hero, splash};
 pub(crate) use state::{
@@ -68,6 +69,6 @@ pub(crate) use switch::switch_row;
 pub(crate) use tabs::{FilterTab, TabItem, TabsVariant, filter_bar, tab_item, tab_list};
 pub(crate) use tokens::DIALOG_WIDTH;
 pub(crate) use workbench::{
-    AccountChip, StripTab, account_rail_item, account_switcher, activity, activity_bar,
-    sidebar_toggle, tab_strip, theme_toggle_pill, titlebar as window_titlebar,
+    StripTab, activity, activity_bar, sidebar_toggle, tab_strip, theme_toggle_pill,
+    titlebar as window_titlebar,
 };

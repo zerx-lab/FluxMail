@@ -22,10 +22,7 @@ use super::{
     button::icon_button,
     icon::{Icon, IconSize, icon},
     motion::settle,
-    tokens::{
-        CARD_INSET, CARD_RADIUS, GUTTER, HAIRLINE, RING_WIDTH, SETTINGS_NAV_WIDTH, control_height,
-        row_height,
-    },
+    tokens::{GUTTER, HAIRLINE, RING_WIDTH, SETTINGS_NAV_WIDTH, control_height, row_height},
 };
 use crate::store::use_preferences;
 /// What a column holds, which decides its surface.
@@ -163,13 +160,8 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
             .child(footer);
         let column = paint(surface, view().flex_1().min_h(px(0.0)))
             .child(header)
-            .child(body);
-        let column =
-            if is_desktop() && matches!(surface, PaneSurface::Mailbox | PaneSurface::Reader) {
-                floating_card(surface, column).into_element()
-            } else {
-                column.into_element()
-            };
+            .child(body)
+            .into_element();
         window_page(column, over, move |page| {
             let page = page.title(title);
             match back {
@@ -181,42 +173,20 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
     }
 }
 
-/// Paint the pane surface. On desktop, Mailbox and Reader are wrapped by
-/// [`floating_card`], while Sidebar sits directly on the dock canvas.
+/// Paint the pane surface. On desktop, the sidebar uses the quiet sidebar tint
+/// while Mailbox and Reader sit on pure white `card` separated by hairlines.
 fn paint(surface: PaneSurface, column: View) -> View {
     let prefs = use_preferences();
     match surface {
-        PaneSurface::Sidebar if is_desktop() => return column,
         PaneSurface::Sidebar => return column.bg(move || sidebar_surface(prefs)),
-        PaneSurface::Mailbox | PaneSurface::Reader if is_desktop() => return column,
+        PaneSurface::Mailbox | PaneSurface::Reader if is_desktop() => {
+            column.bg(move || theme().card)
+        }
         PaneSurface::Mailbox | PaneSurface::Content => column.bg(move || content_surface(prefs)),
         PaneSurface::Reader => column.bg(move || theme().card),
     }
     .border_l(HAIRLINE)
     .border_color(move || theme().border)
-}
-
-/// Wraps a desktop mail column (list or reader) in a floating rounded card
-/// over the window's sidebar/glass canvas.
-fn floating_card(surface: PaneSurface, column: View) -> View {
-    let container = view().flex_1().min_h(px(0.0)).pb(CARD_INSET).pt(px(2.0));
-    let container = match surface {
-        PaneSurface::Mailbox => container.ps(px(2.0)).pe(px(4.0)),
-        PaneSurface::Reader => container.ps(px(4.0)).pe(CARD_INSET),
-        _ => container.px(px(4.0)),
-    };
-    container.child(
-        view()
-            .flex_1()
-            .min_h(px(0.0))
-            .rounded(CARD_RADIUS)
-            .overflow_hidden()
-            .bg(move || theme().card)
-            .border(HAIRLINE)
-            .border_color(move || theme().border)
-            .shadow_xs()
-            .child(column),
-    )
 }
 
 /// A surface of the main window: `column`, its header included. On the
@@ -251,8 +221,8 @@ fn large_header<T: Fn() -> String + Copy + 'static>(
 ) -> View {
     view()
         .px(GUTTER)
-        .pt_3()
-        .pb_2()
+        .pt_2p5()
+        .pb_1p5()
         .child(
             view()
                 .flex_row()
@@ -266,7 +236,7 @@ fn large_header<T: Fn() -> String + Copy + 'static>(
                         .min_w(px(0.0))
                         .truncate()
                         .role(AccessibilityRole::Header)
-                        .text_lg()
+                        .text_base()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().foreground),
                 )
@@ -340,6 +310,19 @@ pub(crate) fn sidebar_row(
     label: impl IntoReactive<SharedString>,
     selected: impl Fn() -> bool + Copy + 'static,
 ) -> ButtonElement {
+    sidebar_row_with_leading(
+        icon(glyph, IconSize::Sm).text_color(move || theme().sidebar_primary),
+        label,
+        selected,
+    )
+}
+
+/// A sidebar row with a custom leading element (such as an email provider badge).
+pub(crate) fn sidebar_row_with_leading(
+    leading: impl IntoElement,
+    label: impl IntoReactive<SharedString>,
+    selected: impl Fn() -> bool + Copy + 'static,
+) -> ButtonElement {
     let reduced = reduce_motion();
     let row = button()
         .flex_row()
@@ -348,15 +331,15 @@ pub(crate) fn sidebar_row(
         .gap_2()
         .min_h(control_height())
         .ps_2()
-        .pe_3()
+        .pe_2p5()
         .rounded(move || theme().radius)
         .selected(selected)
         .style_when(selected, |s| s.bg(move || theme().sidebar_accent))
-        .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.5)))
+        .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6)))
         .active(|s| s.bg(move || theme().sidebar_accent))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
     settle(row, reduced)
-        .child(icon(glyph, IconSize::Md).text_color(move || theme().sidebar_primary))
+        .child(leading)
         .child(
             text(label)
                 .flex_1()

@@ -106,7 +106,10 @@ fn account_row(
 ) -> impl IntoElement {
     ui::list_row(
         index,
-        ui::avatar(move || account.with(|account| account.label().to_owned())),
+        ui::provider_badge(
+            move || account.with(|account| account.address.to_string()),
+            px(24.0),
+        ),
         move || SharedString::from(account.with(|account| account.label().to_owned())),
         move || {
             Some(SharedString::from(

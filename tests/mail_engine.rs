@@ -200,3 +200,41 @@ fn load_more_keeps_newest_mail_and_reaches_the_oldest_cached_row() -> Result<(),
     app.scroll("Dispatch 51", px(5000.0))?;
     app.wait_for("Dispatch 01")
 }
+
+#[test]
+fn clicking_an_unread_message_under_unread_filter_keeps_it_open_after_marking_read()
+-> Result<(), String> {
+    const FIRST_SUBJECT: &str = "Unread report";
+    const FIRST_BODY: &str = "Quarterly metrics are attached.";
+    const SECOND_SUBJECT: &str = "Another unread note";
+    const SECOND_BODY: &str = "Second message body.";
+
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let ada = account(&mut storage, "Ada", "ada@example.org");
+        let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
+        let mut first = cached_message(1, FIRST_SUBJECT, FIRST_BODY);
+        first.flags.seen = false;
+        let mut second = cached_message(2, SECOND_SUBJECT, SECOND_BODY);
+        second.flags.seen = false;
+        storage.insert_messages(inbox, vec![first, second]).unwrap();
+    }
+
+    let mut app = desktop(dir.path());
+    app.wait_for(FIRST_SUBJECT)?;
+    app.press("role:button[Unread 2]")?;
+    app.wait_for(FIRST_SUBJECT)?;
+
+    // Clicking an unread message opens it and auto-marks it read; it must stay
+    // open in the reader and remain visible in the list until selection moves.
+    app.press(FIRST_SUBJECT)?;
+    app.wait_for(FIRST_BODY)?;
+    app.wait_for("role:button[Mark as unread]")?;
+    app.wait_for(FIRST_BODY)?;
+    app.wait_for(FIRST_SUBJECT)?;
+    // Selecting the other unread message lets the read one leave the Unread list.
+    app.press(SECOND_SUBJECT)?;
+    app.wait_for(SECOND_BODY)?;
+    app.wait_for_gone(FIRST_SUBJECT, GONE)
+}

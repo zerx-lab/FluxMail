@@ -36,9 +36,9 @@ pub(crate) enum Variant {
 pub(crate) enum ButtonSize {
     /// 20pt: inside a tab or a status bar (desktops).
     Xs,
-    /// 28pt: the window's chrome, a sidebar section's header (desktops).
+    /// 26pt: the window's chrome, a sidebar section's header (desktops).
     Sm,
-    /// The control height: 32pt with a pointer, 44pt where fingers press.
+    /// The control height: 28pt with a pointer, 44pt where fingers press.
     Md,
 }
 
@@ -46,15 +46,15 @@ impl ButtonSize {
     pub(super) fn height(self) -> Points {
         match self {
             ButtonSize::Xs => px(20.0),
-            ButtonSize::Sm => px(28.0),
+            ButtonSize::Sm => px(26.0),
             ButtonSize::Md => control_height(),
         }
     }
 
     pub(super) fn icon(self) -> IconSize {
         match self {
-            ButtonSize::Xs => IconSize::Sm,
-            ButtonSize::Sm | ButtonSize::Md => IconSize::Md,
+            ButtonSize::Xs | ButtonSize::Sm => IconSize::Sm,
+            ButtonSize::Md => IconSize::Md,
         }
     }
 }
@@ -74,8 +74,8 @@ fn label(variant: Variant, size: ButtonSize, label: impl IntoReactive<SharedStri
         .font_weight(FontWeight::MEDIUM)
         .text_color(move || content_color(variant));
     match size {
-        ButtonSize::Xs => label.text_xs(),
-        ButtonSize::Sm | ButtonSize::Md => label.text_sm(),
+        ButtonSize::Xs | ButtonSize::Sm => label.text_xs(),
+        ButtonSize::Md => label.text_sm(),
     }
 }
 
@@ -169,7 +169,7 @@ pub(crate) fn header_button(
         )
 }
 
-/// Prominent full-pill primary CTA (e.g. "New Message ⌘N" at the top of the sidebar).
+/// Compact primary compose CTA (e.g. "New Message ⌘N" at the top of the sidebar).
 pub(crate) fn primary_pill_button(
     label_text: impl Fn() -> String + Copy + 'static,
     keys: Option<&'static str>,
@@ -177,32 +177,33 @@ pub(crate) fn primary_pill_button(
     styled(Variant::Primary, ButtonSize::Md)
         .flex_1()
         .min_h(PILL_HEIGHT)
-        .px_4()
-        .gap_2()
-        .rounded_full()
+        .px_3()
+        .gap_1p5()
+        .rounded(move || theme().radius)
+        .child(icon(Icon::Compose, IconSize::Sm).text_color(move || theme().primary_foreground))
         .child(
             text(label_text)
                 .truncate()
-                .text_sm()
+                .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || theme().primary_foreground),
         )
         .child(keys.map(|keys| {
             view()
                 .px_1p5()
-                .py_0p5()
-                .rounded_full()
-                .bg(move || theme().primary_foreground.opacity(0.18))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(move || theme().primary_foreground.opacity(0.16))
                 .child(
                     text(key_label(keys))
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().primary_foreground),
+                        .text_color(move || theme().primary_foreground.opacity(0.9)),
                 )
         }))
 }
 
-/// What opens the command palette from the title bar: a quiet pill-shaped
+/// What opens the command palette from the title bar: a quiet compact
 /// button with a search glyph, `label` (tracked) and the shortcut `keys`
 /// (`keymap` notation) at its end.
 pub(crate) fn search_button(
@@ -213,17 +214,17 @@ pub(crate) fn search_button(
         .accessibility_label(move || Some(SharedString::from(label_text())))
         .w_full()
         .max_w(SEARCH_MAX_WIDTH)
-        .gap_2()
-        .px_3()
-        .rounded_full()
-        .bg(move || theme().card.opacity(0.75))
+        .gap_1p5()
+        .px_2p5()
+        .rounded(move || theme().radius)
+        .bg(move || theme().muted.opacity(0.75))
         .border_color(move || theme().border)
         .child(icon(Icon::Search, IconSize::Sm).text_color(move || theme().muted_foreground))
         .child(
             text(label_text)
                 .flex_1()
                 .truncate()
-                .text_sm()
+                .text_xs()
                 .text_color(move || theme().muted_foreground),
         )
         .child(kbd(keys))

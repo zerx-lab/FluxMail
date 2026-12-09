@@ -8,7 +8,7 @@ use nsh_core::prelude::*;
 
 use super::{
     motion::settle,
-    tokens::{AVATAR_SIZE, ENVELOPE_AVATAR_SIZE, LIST_AVATAR_SIZE, UNREAD_DOT},
+    tokens::{ENVELOPE_AVATAR_SIZE, LIST_AVATAR_SIZE, UNREAD_DOT},
 };
 
 const AVATAR_TOKENS: [&str; 6] = [
@@ -29,13 +29,6 @@ fn avatar_foreground() -> AdaptiveColor {
     theme()
         .color("avatar-foreground")
         .unwrap_or(theme().primary_foreground)
-}
-
-/// The avatar of `name` (tracked) at a row's size: the first letters of
-/// its first two words, or its first character in scripts without spaces.
-/// Decorative: the row beside it names who it is.
-pub(crate) fn avatar(name: impl Fn() -> String + 'static) -> AvatarElement {
-    sized(name, AVATAR_SIZE)
 }
 
 /// A message row's avatar with an optional unread dot overlaid at its top-left corner.

@@ -519,7 +519,7 @@ fn folder_picker(
                     .iter()
                     .map(|folder| ui::PaletteItem {
                         id: folder.id.get().to_string(),
-                        label: folder.path.join(" / "),
+                        label: crate::nav::folder_display_name(folder),
                         group: String::new(),
                         shortcut: None,
                         checked: false,

@@ -17,7 +17,7 @@ use nsh_base::{
 use nsh_core::{element::StyleRefinement, prelude::*};
 
 use super::{
-    appearance::sidebar_surface,
+    appearance::content_surface,
     motion::settle,
     tokens::{LIST_WIDTH, SIDEBAR_WIDTH},
 };
@@ -58,11 +58,11 @@ pub(crate) fn desktop_columns(
     let base = desktop_layout();
     let shown = computed(move || at_widths(&base, layout.widths(), sidebar_open()));
     let reduced = reduce_motion();
-    // The sidebar and floating content cards sit on the window's sidebar surface.
+    // Columns sit directly on the crisp content surface with hairline borders.
     dock_area()
         .flex_1()
         .min_h(px(0.0))
-        .bg(move || sidebar_surface(prefs))
+        .bg(move || content_surface(prefs))
         .layout(move || Some(shown.get()))
         .compact(false)
         // Nothing is dragged between the columns or closed by dragging.

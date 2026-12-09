@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="sohu-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffd53d"/>
+      <stop offset="100%" stop-color="#ffb000"/>
+    </linearGradient>
+    <linearGradient id="sohu-bolt" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#e63200"/>
+      <stop offset="100%" stop-color="#ff8c1a"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#sohu-bg)"/>
+  <rect x="8" y="16" width="48" height="32" rx="4.5" fill="#fffdf2"/>
+  <path fill="none" stroke="#f0cf70" stroke-width="2.2" d="M10 18l22 16 22-16"/>
+  <path fill="url(#sohu-bolt)" d="M52 8 21 30h16L12 56l19-21H17z"/>
+  <path fill="#2b1208" d="M12 56l11-10-4.5-4.5z"/>
+</svg>

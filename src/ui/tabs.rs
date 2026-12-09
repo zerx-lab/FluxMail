@@ -99,9 +99,9 @@ pub(crate) fn tab_list<T: Copy + PartialEq + 'static>(
                     TabsVariant::Sidebar => item
                         .min_h(control_height())
                         .ps_2()
-                        .pe_3()
+                        .pe_2p5()
                         .rounded(move || theme().radius)
-                        .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.5))),
+                        .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6))),
                     TabsVariant::Segmented => item
                         .min_h(px(control_height().0 - 2.0 * INSET))
                         .px_3()
@@ -134,7 +134,7 @@ pub(crate) fn tab_list<T: Copy + PartialEq + 'static>(
                     TabsVariant::Segmented => FontWeight::MEDIUM,
                 };
                 settle(item, reduced)
-                    .child(icon(glyph, IconSize::Md).text_color(glyph_color))
+                    .child(icon(glyph, IconSize::Sm).text_color(glyph_color))
                     .child(
                         text(tr(label))
                             .flex_1()
@@ -207,9 +207,9 @@ pub(crate) fn filter_bar<T: Copy + PartialEq + 'static>(
                     .items_center()
                     .justify_center()
                     .gap_1()
-                    .min_h(px(26.0))
+                    .min_h(px(23.0))
                     .px_2()
-                    .rounded(px(7.0))
+                    .rounded(px(6.0))
                     .selected(active)
                     .style_when(active, |s| s.bg(move || theme().card).shadow_xs())
                     .hover(|s| s.bg(move || theme().card.opacity(0.6)))
@@ -251,7 +251,7 @@ pub(crate) fn filter_bar<T: Copy + PartialEq + 'static>(
         .items_center()
         .gap_0p5()
         .p(px(2.0))
-        .rounded(px(9.0))
+        .rounded(px(8.0))
         .bg(move || theme().muted)
         .children(pills)
 }

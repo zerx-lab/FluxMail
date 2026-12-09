@@ -3,7 +3,7 @@
 //! show where the room is compact, the settings' section, and which of the
 //! window's overlays are open (adding an account, the command palette).
 
-use fluxmail_proto::{AccountId, MailboxId, MailboxRole};
+use fluxmail_proto::{MailboxId, MailboxRole};
 use nsh_base::ColumnVisibility;
 use nsh_core::prelude::*;
 
@@ -71,6 +71,77 @@ impl Mailbox {
     }
 }
 
+/// Localized display name for an account folder.
+///
+/// Maps well-known [`MailboxRole`]s (and common standard English folder names
+/// when the server left the role as [`MailboxRole::Other`]) to the active UI
+/// locale; custom user folders keep their original path.
+pub(crate) fn folder_display_name(folder: &fluxmail_proto::Mailbox) -> String {
+    if let Some(key) = role_locale_key(folder.role) {
+        return nsh_core::t!(key);
+    }
+    if folder.path.len() == 1
+        && let Some(leaf) = folder.path.first()
+        && let Some(key) = standard_name_locale_key(leaf)
+    {
+        return nsh_core::t!(key);
+    }
+    folder.path.join(" / ")
+}
+
+/// Sort rank for an account's folders in the sidebar: well-known folders first
+/// in standard order, followed by custom folders alphabetically.
+pub(crate) fn folder_sort_rank(folder: &fluxmail_proto::Mailbox) -> u8 {
+    match folder.role {
+        MailboxRole::Inbox => 0,
+        MailboxRole::Drafts => 1,
+        MailboxRole::Sent => 2,
+        MailboxRole::Archive => 3,
+        MailboxRole::All => 4,
+        MailboxRole::Important => 5,
+        MailboxRole::Flagged => 6,
+        MailboxRole::Snoozed => 7,
+        MailboxRole::Scheduled => 8,
+        MailboxRole::Memos => 9,
+        MailboxRole::Junk => 10,
+        MailboxRole::Trash => 11,
+        MailboxRole::Other => 12,
+    }
+}
+
+fn role_locale_key(role: MailboxRole) -> Option<&'static str> {
+    match role {
+        MailboxRole::Inbox => Some("mailbox.inbox"),
+        MailboxRole::Drafts => Some("mailbox.drafts"),
+        MailboxRole::Sent => Some("mailbox.sent"),
+        MailboxRole::Archive => Some("mailbox.archive"),
+        MailboxRole::Junk => Some("mailbox.junk"),
+        MailboxRole::Trash => Some("mailbox.trash"),
+        MailboxRole::All => Some("mailbox.all"),
+        MailboxRole::Important => Some("mailbox.important"),
+        MailboxRole::Flagged => Some("mailbox.flagged"),
+        MailboxRole::Snoozed => Some("mailbox.snoozed"),
+        MailboxRole::Scheduled => Some("mailbox.scheduled"),
+        MailboxRole::Memos => Some("mailbox.memos"),
+        MailboxRole::Other => None,
+    }
+}
+
+fn standard_name_locale_key(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "inbox" => Some("mailbox.inbox"),
+        "draft" | "drafts" => Some("mailbox.drafts"),
+        "sent" | "sent messages" | "sent items" | "sent mail" => Some("mailbox.sent"),
+        "archive" | "archives" => Some("mailbox.archive"),
+        "junk" | "junk e-mail" | "junk mail" | "spam" | "bulk mail" => Some("mailbox.junk"),
+        "trash" | "deleted" | "deleted messages" | "deleted items" | "bin" => Some("mailbox.trash"),
+        "all mail" | "all" => Some("mailbox.all"),
+        "important" => Some("mailbox.important"),
+        "starred" | "flagged" => Some("mailbox.flagged"),
+        _ => None,
+    }
+}
+
 /// A section of the settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub(crate) enum SettingsSection {
@@ -116,7 +187,6 @@ impl Tab {
 pub(crate) struct Nav {
     mailbox: Signal<Mailbox>,
     folder: Signal<Option<MailboxId>>,
-    account_filter: Signal<Option<AccountId>>,
     mail_sidebar_open: Signal<bool>,
     columns: Signal<ColumnVisibility>,
     tabs: Signal<Vec<Tab>>,
@@ -132,7 +202,6 @@ impl Nav {
         Self {
             mailbox: signal(Mailbox::default()),
             folder: signal(None),
-            account_filter: signal(None),
             mail_sidebar_open: signal(true),
             columns: signal(ColumnVisibility::All),
             tabs: signal(vec![Tab::Mail]),
@@ -151,23 +220,6 @@ impl Nav {
 
     pub(crate) fn folder(self) -> Option<MailboxId> {
         self.folder.get()
-    }
-
-    /// The account currently selected in the top account switcher or activity
-    /// rail (`None` means all accounts).
-    pub(crate) fn account_filter(self) -> Option<AccountId> {
-        self.account_filter.get()
-    }
-
-    /// Filters unified mailboxes to `account` (or clears the filter when `None`)
-    /// and focuses the mail tab.
-    pub(crate) fn select_account_filter(self, account: Option<AccountId>) {
-        batch(|| {
-            self.folder.set(None);
-            self.account_filter.set(account);
-            self.active.set(Tab::Mail);
-            self.show_message_list();
-        });
     }
 
     pub(crate) fn select_folder(self, folder: MailboxId) {
@@ -357,5 +409,41 @@ mod tests {
         for section in SettingsSection::ALL {
             assert!(english.contains_key(section.label()), "{section:?}");
         }
+    }
+
+    #[test]
+    fn folder_display_name_maps_roles_and_standard_names() {
+        let english: std::collections::HashMap<String, String> =
+            serde_json::from_str(include_str!("../locales/en.json")).unwrap();
+        for role in [
+            MailboxRole::Inbox,
+            MailboxRole::Drafts,
+            MailboxRole::Sent,
+            MailboxRole::Archive,
+            MailboxRole::Junk,
+            MailboxRole::Trash,
+            MailboxRole::All,
+            MailboxRole::Important,
+            MailboxRole::Flagged,
+            MailboxRole::Snoozed,
+            MailboxRole::Scheduled,
+            MailboxRole::Memos,
+        ] {
+            let key = role_locale_key(role).expect("role should map to locale key");
+            assert!(english.contains_key(key), "missing key {key}");
+        }
+        assert_eq!(standard_name_locale_key("INBOX"), Some("mailbox.inbox"));
+        assert_eq!(standard_name_locale_key("All Mail"), Some("mailbox.all"));
+        assert_eq!(
+            standard_name_locale_key("Deleted Messages"),
+            Some("mailbox.trash")
+        );
+        assert_eq!(
+            standard_name_locale_key("Sent Messages"),
+            Some("mailbox.sent")
+        );
+        assert_eq!(standard_name_locale_key("SPAM"), Some("mailbox.junk"));
+        assert_eq!(standard_name_locale_key("DRAFT"), Some("mailbox.drafts"));
+        assert_eq!(standard_name_locale_key("Work"), None);
     }
 }

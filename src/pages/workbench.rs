@@ -1,11 +1,9 @@
 //! The main window on the desktops: the borderless title bar holds the
-//! mailbox sidebar toggle, the open tabs, the account switcher strip and the
-//! pill search button. The slim activity rail down the start edge holds
-//! mail/contacts navigation, quick account badges with unread counts, a
-//! light/dark theme toggle pill, appearance shortcut and settings. The active
-//! tab fills the rest.
+//! mailbox sidebar toggle, the open workspace tabs, and the compact command
+//! search button. The slim activity rail down the start edge holds
+//! mail/contacts navigation, a light/dark theme toggle pill, appearance
+//! shortcut and settings. The active tab fills the rest.
 
-use fluxmail_proto::{Account, AccountId, MailboxRole};
 use nsh_core::prelude::*;
 
 use super::{
@@ -17,7 +15,7 @@ use crate::{
     i18n::tr,
     nav::{Nav, SettingsSection, Tab},
     store::{Preferences, Store},
-    ui::{self, AccountChip, ButtonSize, Icon, PaletteItem, StripTab, Variant, activity},
+    ui::{self, ButtonSize, Icon, PaletteItem, StripTab, Variant, activity},
 };
 /// The workbench. It binds every command's shortcut while it shows.
 pub(crate) fn workbench(store: Store, nav: Nav, prefs: Preferences) -> impl IntoElement {
@@ -31,31 +29,6 @@ pub(crate) fn workbench(store: Store, nav: Nav, prefs: Preferences) -> impl Into
             });
         }
     }
-    let account_chips = move || {
-        let mailboxes = store.mailboxes();
-        store
-            .accounts()
-            .into_iter()
-            .map(|account| account_chip(&account, &mailboxes))
-            .collect::<Vec<_>>()
-    };
-    let rail_accounts = when(
-        move || store.has_accounts(),
-        move || {
-            view().mt_2().pt_2().gap_1().items_center().child(each(
-                account_chips,
-                |chip: &AccountChip<AccountId>| chip.value,
-                move |chip, _| {
-                    let id = chip.with_untracked(|chip| chip.value);
-                    ui::account_rail_item(
-                        chip,
-                        move || nav.active() == Tab::Mail && nav.account_filter() == Some(id),
-                        move || nav.select_account_filter(Some(id)),
-                    )
-                },
-            ))
-        },
-    );
     let rail_tools = view()
         .items_center()
         .gap_1p5()
@@ -71,7 +44,7 @@ pub(crate) fn workbench(store: Store, nav: Nav, prefs: Preferences) -> impl Into
                 Icon::Palette,
                 SharedString::default,
             )
-            .size(px(34.0))
+            .size(px(30.0))
             .px_0()
             .gap_0()
             .accessibility_label(move || {
@@ -92,28 +65,13 @@ pub(crate) fn workbench(store: Store, nav: Nav, prefs: Preferences) -> impl Into
                     )
                 },
             ),
-            view()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .child(ui::tab_strip(
-                    "workbench.tabs",
-                    move || nav.tabs().into_iter().map(strip_tab).collect(),
-                    move || nav.active(),
-                    move |tab| nav.activate(tab),
-                    move |tab| nav.close(tab),
-                ))
-                .child(when(
-                    move || nav.active() == Tab::Mail && store.has_accounts(),
-                    move || {
-                        ui::account_switcher(
-                            "mail.all_accounts",
-                            account_chips,
-                            move || nav.account_filter(),
-                            move |account| nav.select_account_filter(account),
-                        )
-                    },
-                )),
+            ui::tab_strip(
+                "workbench.tabs",
+                move || nav.tabs().into_iter().map(strip_tab).collect(),
+                move || nav.active(),
+                move |tab| nav.activate(tab),
+                move |tab| nav.close(tab),
+            ),
             ui::search_button(tr("command.search"), "mod+k").on_press(move || nav.open_palette()),
         ))
         .child(
@@ -127,7 +85,6 @@ pub(crate) fn workbench(store: Store, nav: Nav, prefs: Preferences) -> impl Into
                         activity(Tab::Mail, Icon::Mail, "workbench.mail"),
                         activity(Tab::Contacts, Icon::Contacts, "contacts.title"),
                     ],
-                    rail_accounts,
                     rail_tools,
                     vec![activity(Tab::Settings, Icon::Settings, "settings.title")],
                     move || nav.active(),
@@ -137,29 +94,6 @@ pub(crate) fn workbench(store: Store, nav: Nav, prefs: Preferences) -> impl Into
         )
         .child(add_account_dialog(store, nav))
         .child(when(move || nav.palette_open(), move || palette(cx)))
-}
-
-fn account_chip(
-    account: &Account,
-    mailboxes: &[fluxmail_proto::Mailbox],
-) -> AccountChip<AccountId> {
-    let label = account.label();
-    let initial = label
-        .chars()
-        .find(|ch| !ch.is_whitespace())
-        .map(|ch| ch.to_uppercase().to_string())
-        .unwrap_or_else(|| "?".to_owned());
-    let unread = mailboxes
-        .iter()
-        .filter(|folder| folder.account == account.id && folder.role == MailboxRole::Inbox)
-        .fold(0_u32, |sum, folder| sum.saturating_add(folder.unread));
-    AccountChip {
-        value: account.id,
-        label: SharedString::from(label.to_owned()),
-        initial: SharedString::from(initial),
-        color_key: SharedString::from(account.address.to_string()),
-        unread,
-    }
 }
 /// How a tab shows in the strip.
 fn strip_tab(tab: Tab) -> StripTab<Tab> {

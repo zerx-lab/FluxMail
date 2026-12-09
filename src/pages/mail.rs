@@ -93,18 +93,15 @@ fn folder_glyph(role: MailboxRole) -> Icon {
 
 /// The unread messages of every account's folders of `mailbox`'s kind
 /// (tracked). Drafts and sent mail count none: they are the person's own.
-fn unread(store: Store, nav: Nav, mailbox: Mailbox) -> u32 {
+fn unread(store: Store, mailbox: Mailbox) -> u32 {
     if matches!(mailbox, Mailbox::Drafts | Mailbox::Sent) {
         return 0;
     }
     let role = mailbox.role();
-    let account_filter = nav.account_filter();
     store
         .mailboxes()
         .iter()
-        .filter(|folder| {
-            folder.role == role && account_filter.is_none_or(|id| folder.account == id)
-        })
+        .filter(|folder| folder.role == role)
         .fold(0, |sum, folder| sum.saturating_add(folder.unread))
 }
 
@@ -126,7 +123,7 @@ fn sidebar(
         .into_iter()
         .map(|mailbox| {
             tab_item(Some(mailbox), glyph(mailbox), mailbox.label())
-                .badge(move || unread(store, nav, mailbox))
+                .badge(move || unread(store, mailbox))
         })
         .collect();
     let pane = ui::pane(PaneSurface::Sidebar, tr("mail.mailboxes"));
@@ -156,7 +153,7 @@ fn sidebar(
             )
             .child(
                 ui::header_button(Icon::Outbox, "mail.outbox", || false)
-                    .size(px(36.0))
+                    .size(px(30.0))
                     .on_press(move || outbox.set(true)),
             )
     });
@@ -222,7 +219,12 @@ fn account_section(store: Store, nav: Nav, account: ReadSignal<Account>) -> impl
         let id = account.with(|account| account.id);
         let mut folders = store.mailboxes();
         folders.retain(|folder| folder.account == id && folder.selectable);
-        folders.sort_unstable_by(|a, b| a.path.cmp(&b.path).then(a.id.cmp(&b.id)));
+        folders.sort_unstable_by(|a, b| {
+            crate::nav::folder_sort_rank(a)
+                .cmp(&crate::nav::folder_sort_rank(b))
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         folders
     };
     let account_unread = move || {
@@ -239,10 +241,14 @@ fn account_section(store: Store, nav: Nav, account: ReadSignal<Account>) -> impl
                 .flex_row()
                 .items_center()
                 .child(
-                    ui::sidebar_row(Icon::Mail, label, move || {
-                        nav.folder().is_none()
-                            && nav.account_filter() == Some(account.with(|account| account.id))
-                    })
+                    ui::sidebar_row_with_leading(
+                        ui::provider_badge(
+                            move || account.with(|account| account.address.to_string()),
+                            px(16.0),
+                        ),
+                        label,
+                        || false,
+                    )
                     .flex_1()
                     .child(ui::count_badge(std::rc::Rc::new(account_unread)))
                     .child(ui::disclosure_chevron(move || expanded.get()))
@@ -269,7 +275,7 @@ fn folder_item(nav: Nav, folder: ReadSignal<Folder>) -> impl IntoElement {
     let unread = move || folder.with(|folder| folder.unread);
     ui::sidebar_row(
         folder.with_untracked(|folder| folder_glyph(folder.role)),
-        move || folder.with(|folder| folder.path.join(" / ")),
+        move || folder.with(crate::nav::folder_display_name),
         move || nav.folder() == Some(id()),
     )
     .accessibility_value(move || ui::unread_value(unread()))

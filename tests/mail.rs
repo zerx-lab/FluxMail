@@ -110,7 +110,7 @@ fn the_first_account_turns_the_welcome_into_the_mail() {
     let toggle = bounds(app.screen(), HIDE_SIDEBAR);
     let search = bounds(app.screen(), SEARCH);
     assert_eq!(bounds(app.screen(), MAIL_TAB), mail_tab);
-    assert_eq!(toggle.size, Size::new(px(28.0), px(28.0)));
+    assert_eq!(toggle.size, Size::new(px(26.0), px(26.0)));
     assert_eq!(toggle.center().y, mail_tab.center().y);
     assert_eq!(toggle.center().y, search.center().y);
     assert_eq!(
@@ -118,14 +118,14 @@ fn the_first_account_turns_the_welcome_into_the_mail() {
         px(8.0)
     );
     assert!(search.origin.x > mail_tab.origin.x + mail_tab.size.width);
-    // The dock starts immediately under the 44pt borderless title bar.
+    // The dock starts immediately under the 38pt borderless title bar.
     let divider = bounds(app.screen(), &format!("{COLUMN_HANDLE} >> nth=0"));
-    assert_eq!(divider.origin.y, px(44.0));
+    assert_eq!(divider.origin.y, px(38.0));
     assert!(app.screen().selected(INBOX).unwrap());
     app.wait_for("No messages").unwrap();
     assert!(app.screen().shows("No message selected"));
     // The sidebar, the mailbox (with filter bar) and the reader side by side;
-    // the account in the top switcher and the sidebar.
+    // the account appears in the sidebar.
     assert!(app.screen().shows("All accounts"));
     assert!(app.screen().shows("New Message"));
     assert!(app.screen().shows("Unread"));
@@ -163,7 +163,7 @@ fn the_sidebar_picks_the_mailbox_by_press_and_by_arrow() {
     // Tab passes through the title bar, activity rail, and New Message button,
     // then stops at the selected mailbox; arrows move within that group.
     app.press_keys(&[
-        "tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab",
+        "tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab",
     ])
     .unwrap();
     app.press_key("down").unwrap();
