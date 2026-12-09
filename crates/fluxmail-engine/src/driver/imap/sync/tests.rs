@@ -1235,3 +1235,110 @@ fn a_prefetch_pass_visits_the_inbox_before_other_folders_and_not_the_trash() {
     );
     assert_eq!(rig.message("Trash", "gone").preview, None);
 }
+
+#[test]
+fn a_lagging_select_uid_next_still_fetches_new_arrivals() {
+    let mut rig = Rig::new(10);
+    rig.fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    rig.fx.server.deliver("INBOX", "old", seen());
+    rig.sync().unwrap();
+    assert_eq!(rig.mailbox("INBOX").unread, 0);
+
+    rig.fx.server.deliver("INBOX", "new", unseen());
+    // STATUS sees the new arrival (exists=2, uid_next=3, unseen=1), while
+    // SELECT lags behind with the previous exists=1, uid_next=2.
+    rig.fx.server.lag_next_select("INBOX", 1, Some(2));
+    rig.sync().unwrap();
+
+    assert_eq!(rig.subjects("INBOX"), ["new", "old"]);
+    assert_eq!(rig.mailbox("INBOX").unread, 1);
+    let status = rig.status_of("INBOX");
+    assert_eq!(status.exists, 2);
+    assert_eq!(status.uid_next, Some(3));
+    assert_eq!(status.unseen, 1);
+}
+
+#[test]
+fn an_empty_fetch_after_growth_defers_status_and_retries_next_round() {
+    let mut rig = Rig::new(10);
+    rig.fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    rig.fx.server.deliver("INBOX", "old", seen());
+    rig.sync().unwrap();
+    let before = rig.status_of("INBOX");
+
+    // Case 1: SELECT agrees with STATUS (exists grew), but UID FETCH returns empty.
+    rig.fx.server.deliver("INBOX", "new", unseen());
+    rig.fx.server.hide_next_fetch_from("INBOX");
+    rig.sync().unwrap();
+
+    assert_eq!(rig.subjects("INBOX"), ["old"]);
+    assert_eq!(rig.mailbox("INBOX").unread, 0);
+    assert_eq!(rig.status_of("INBOX"), before);
+
+    // Case 2: SELECT also lags STATUS, and UID FETCH returns empty.
+    rig.fx.server.lag_next_select("INBOX", before.exists, before.uid_next);
+    rig.fx.server.hide_next_fetch_from("INBOX");
+    rig.sync().unwrap();
+
+    assert_eq!(rig.subjects("INBOX"), ["old"]);
+    assert_eq!(rig.mailbox("INBOX").unread, 0);
+    assert_eq!(rig.status_of("INBOX"), before);
+
+    // Next round retries automatically and fetches the arrival.
+    rig.sync().unwrap();
+    assert_eq!(rig.subjects("INBOX"), ["new", "old"]);
+    assert_eq!(rig.mailbox("INBOX").unread, 1);
+}
+
+#[test]
+fn an_expunged_arrival_still_advances_uid_next() {
+    let mut rig = Rig::new(10);
+    rig.fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    rig.fx.server.deliver("INBOX", "old", seen());
+    rig.sync().unwrap();
+    let before = rig.status_of("INBOX");
+
+    let gone = rig.fx.server.deliver("INBOX", "transient", unseen());
+    rig.fx.server.expunge("INBOX", gone);
+    rig.sync().unwrap();
+
+    assert_eq!(rig.subjects("INBOX"), ["old"]);
+    assert_eq!(rig.mailbox("INBOX").unread, 0);
+    let after = rig.status_of("INBOX");
+    assert_eq!(after.exists, before.exists);
+    assert_eq!(after.uid_next, Some(gone + 1));
+
+    // Recorded status matches STATUS now, so the next round does not SELECT.
+    let selects_before = rig
+        .fx
+        .server
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, Call::Select(_)))
+        .count();
+    rig.sync().unwrap();
+    let selects_after = rig
+        .fx
+        .server
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, Call::Select(_)))
+        .count();
+    assert_eq!(selects_after, selects_before);
+}
+
+#[test]
+fn marking_an_existing_message_unread_without_arrivals_records_unseen() {
+    let mut rig = Rig::new(10);
+    rig.fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    let uid = rig.fx.server.deliver("INBOX", "old", seen());
+    rig.sync().unwrap();
+    assert_eq!(rig.mailbox("INBOX").unread, 0);
+
+    rig.fx.server.set_flags("INBOX", uid, unseen());
+    rig.sync().unwrap();
+
+    assert_eq!(rig.subjects("INBOX"), ["old"]);
+    assert_eq!(rig.mailbox("INBOX").unread, 1);
+    assert!(!rig.message("INBOX", "old").flags.seen);
+}

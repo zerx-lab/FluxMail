@@ -512,7 +512,7 @@ impl Round<'_> {
                 .or_else(|| known.last().and_then(|newest| newest.uid.checked_add(1)))
         })
         .flatten();
-        let arrived = self.fetch_arrived(&known, &selected)?;
+        let arrived = self.fetch_arrived(&known, before, status, &selected)?;
         // The selection's count has the messages that were there when it
         // answered; those that came after it, `late`, it lacks.
         let counted = arrived
@@ -532,37 +532,69 @@ impl Round<'_> {
             }),
             None => self.fetch_window(&known, before, &selected, counted)?,
         };
+        let select_lagged = status.exists > selected.exists
+            || matches!(
+                (status.uid_next, selected.uid_next),
+                (Some(listed), Some(chosen)) if listed > chosen
+            );
+        let missing_arrivals = arrived.is_empty()
+            && (select_lagged
+                || (known.is_empty() && selected.exists > 0)
+                || before.is_some_and(|before| selected.exists > before.exists));
         // A mailbox read from its start has older messages exactly when it
         // holds more than were fetched; later syncs add newer messages only.
-        let has_older = known
-            .is_empty()
-            .then(|| u64::from(selected.exists) > u64::try_from(arrived.len()).unwrap_or(u64::MAX));
+        let has_older = (known.is_empty() && !missing_arrivals).then(|| {
+            u64::from(selected.exists) > u64::try_from(arrived.len()).unwrap_or(u64::MAX)
+        });
         for item in &arrived {
             crate::engine::keys::received_headers(self.ctx.shared, self.ctx.account, &item.header)?;
         }
         let messages: Vec<NewMessage> = arrived.iter().map(parse::envelope).collect();
-        let recorded = MailboxStatus {
-            // The status asked before the select may be seconds old, and
-            // what changed since is in what was just fetched: record what
-            // the selection reported, so that the next round compares
-            // against the state this one synced to. (A change after the
-            // select still differs from it, and syncs next round.)
-            uid_validity: selected.uid_validity,
-            uid_next: selected.uid_next.or(status.uid_next),
-            // The late arrivals are stored now: counting them keeps the
-            // next round's expunge check honest about what is stored.
-            exists: selected
-                .exists
-                .saturating_add(u32::try_from(late).unwrap_or(u32::MAX)),
-            unseen: status.unseen,
-            highest_mod_seq: selected.highest_mod_seq.or(status.highest_mod_seq),
-            size: status.size,
+        let recorded = if missing_arrivals {
+            log::warn!(
+                "account {}: mailbox {:?} reported new messages (status exists={}, uid_next={:?}, unseen={}; select exists={}, uid_next={:?}) but fetch returned none; deferring status update",
+                self.ctx.account,
+                stored.remote,
+                status.exists,
+                status.uid_next,
+                status.unseen,
+                selected.exists,
+                selected.uid_next,
+            );
+            None
+        } else {
+            let arrived_next = arrived
+                .iter()
+                .map(|message| message.uid)
+                .max()
+                .and_then(|newest| newest.checked_add(1));
+            let uid_next = match (selected.uid_next.or(status.uid_next), arrived_next) {
+                (Some(reported), Some(fetched)) => Some(reported.max(fetched)),
+                (reported, fetched) => reported.or(fetched),
+            };
+            Some(MailboxStatus {
+                // The status asked before the select may be seconds old, and
+                // what changed since is in what was just fetched: record what
+                // the selection reported, so that the next round compares
+                // against the state this one synced to. (A change after the
+                // select still differs from it, and syncs next round.)
+                uid_validity: selected.uid_validity,
+                uid_next,
+                // The late arrivals are stored now: counting them keeps the
+                // next round's expunge check honest about what is stored.
+                exists: selected
+                    .exists
+                    .saturating_add(u32::try_from(late).unwrap_or(u32::MAX)),
+                unseen: status.unseen,
+                highest_mod_seq: selected.highest_mod_seq.or(status.highest_mod_seq),
+                size: status.size,
+            })
         };
         self.apply(
             stored.mailbox.id,
             messages,
             window,
-            &recorded,
+            recorded.as_ref(),
             has_older,
             Arrivals {
                 new_from,
@@ -656,6 +688,8 @@ impl Round<'_> {
     fn fetch_arrived(
         &mut self,
         known: &[MessageRef],
+        before: Option<MailboxStatus>,
+        status: &MailboxStatus,
         selected: &SelectedMailbox,
     ) -> Result<Vec<RemoteMessage>, Error> {
         let arrived = match known.last() {
@@ -664,7 +698,15 @@ impl Round<'_> {
                 .session
                 .fetch_newest(self.ctx.shared.options.sync_window)?,
             Some(newest) => match newest.uid.checked_add(1) {
-                Some(from) if selected.uid_next.is_none_or(|next| next > from) => {
+                Some(from)
+                    if selected.uid_next.is_none_or(|next| next > from)
+                        || status.uid_next.is_some_and(|next| next > from)
+                        || before.is_some_and(|before| {
+                            selected.exists > before.exists
+                                || status.exists > before.exists
+                                || status.unseen > before.unseen
+                        }) =>
+                {
                     self.session.fetch_from(from)?
                 }
                 _ => Vec::new(),
@@ -736,7 +778,7 @@ impl Round<'_> {
         mailbox: MailboxId,
         arrived: Vec<NewMessage>,
         window: Option<Window>,
-        recorded: &MailboxStatus,
+        recorded: Option<&MailboxStatus>,
         has_older: Option<bool>,
         news: Arrivals,
     ) -> Result<(), Error> {
@@ -831,7 +873,9 @@ impl Round<'_> {
         if let Some(has_older) = has_older {
             storage.set_mailbox_has_older(mailbox, has_older)?;
         }
-        self.touched |= storage.set_mailbox_status(mailbox, recorded)?;
+        if let Some(recorded) = recorded {
+            self.touched |= storage.set_mailbox_status(mailbox, recorded)?;
+        }
         Ok(())
     }
 

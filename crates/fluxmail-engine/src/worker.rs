@@ -108,6 +108,9 @@ struct Worker<'a> {
 #[derive(Default)]
 struct Pending {
     sync: bool,
+    /// An explicit sync request (e.g. user refresh) asks non-CONDSTORE
+    /// mailboxes to bypass `STATUS` short-circuiting.
+    force_check: bool,
     push: bool,
     mailboxes: Vec<MailboxId>,
     /// Requests a lost connection left unanswered.
@@ -130,7 +133,10 @@ impl Pending {
     /// Notes what `control` asks; a request comes back, to be answered.
     fn note(&mut self, control: Control) -> Option<Job> {
         match control {
-            Control::Sync => self.sync = true,
+            Control::Sync => {
+                self.sync = true;
+                self.force_check = true;
+            }
             Control::PushFlags => self.push = true,
             Control::SyncMailbox(mailbox) => {
                 if !self.mailboxes.contains(&mailbox) {
@@ -158,11 +164,12 @@ impl Pending {
     fn take_scope(&mut self, failed: bool, flag_check: impl FnOnce() -> bool) -> Option<Scope> {
         let partial = self.push || !self.mailboxes.is_empty();
         if self.sync || (failed && partial) {
+            let forced = mem::take(&mut self.force_check);
             self.sync = false;
             self.push = false;
             self.mailboxes.clear();
             return Some(Scope::Full {
-                flag_check: flag_check(),
+                flag_check: forced || flag_check(),
             });
         }
         if partial {

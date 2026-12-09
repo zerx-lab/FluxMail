@@ -891,11 +891,37 @@ impl MailSession for ImapSession {
     }
 
     fn status(&mut self, remote: &str) -> Result<MailboxStatus, RemoteError> {
+        let selected_same = self
+            .selected
+            .as_ref()
+            .is_some_and(|selected| mailbox::key(&selected.remote) == mailbox::key(remote));
+        if selected_same {
+            // RFC 3501 section 6.3.10: STATUS SHOULD NOT be used to check for
+            // new messages in the selected mailbox. Leave it when UNSELECT is
+            // available; otherwise poll it with NOOP first so servers that
+            // hold a session snapshot refresh their view.
+            if self.features.unselect {
+                self.exec(&Command::new("UNSELECT"))?;
+                self.selected = None;
+            } else {
+                self.exec(&Command::new("NOOP"))?;
+            }
+        }
         let command = Command::new("STATUS")
             .mailbox(remote)?
             .arg(&mailbox::status_items(self.features));
         let answer = self.exec(&command)?;
-        mailbox::parse_status(&answer)
+        let mut status = mailbox::parse_status(&answer)?;
+        if selected_same
+            && let Some(exists) = self.selected.as_ref().and_then(|selected| selected.exists)
+            && exists != status.exists
+        {
+            if exists > status.exists {
+                status.uid_next = None;
+            }
+            status.exists = exists;
+        }
+        Ok(status)
     }
 
     fn select(&mut self, remote: &str) -> Result<SelectedMailbox, RemoteError> {

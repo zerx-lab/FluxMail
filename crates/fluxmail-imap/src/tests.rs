@@ -927,6 +927,73 @@ mod mailboxes {
     }
 
     #[test]
+    fn status_on_selected_mailbox_unselects_when_supported() {
+        let seen = after_login_with(
+            "UNSELECT",
+            vec![
+                expect(
+                    "SELECT \"INBOX\"",
+                    &crlf(&[
+                        "* 4 EXISTS",
+                        "* OK [UIDVALIDITY 3857529045] ok",
+                        "* OK [UIDNEXT 105] ok",
+                        "<TAG> OK [READ-WRITE] Select completed",
+                    ]),
+                ),
+                expect("UNSELECT", "<TAG> OK Unselect completed\r\n"),
+                expect(
+                    &format!("STATUS \"INBOX\" {STATUS_ITEMS}"),
+                    &crlf(&[
+                        "* STATUS INBOX (MESSAGES 5 UIDNEXT 106 UIDVALIDITY 3857529045 UNSEEN 3)",
+                        "<TAG> OK Status completed",
+                    ]),
+                ),
+            ],
+            |session| {
+                session.select("INBOX").unwrap();
+                assert_eq!(
+                    session.status("INBOX").unwrap(),
+                    status(3_857_529_045, Some(106), 5, 3, None)
+                );
+            },
+        );
+        assert_eq!(seen.len(), 4 + 3);
+    }
+
+    #[test]
+    fn status_on_selected_mailbox_noops_and_uses_exists_when_status_lags() {
+        let seen = after_login(
+            vec![
+                expect(
+                    "SELECT \"INBOX\"",
+                    &crlf(&[
+                        "* 4 EXISTS",
+                        "* OK [UIDVALIDITY 3857529045] ok",
+                        "* OK [UIDNEXT 105] ok",
+                        "<TAG> OK [READ-WRITE] Select completed",
+                    ]),
+                ),
+                expect("NOOP", &crlf(&["* 5 EXISTS", "<TAG> OK Noop completed"])),
+                expect(
+                    &format!("STATUS \"INBOX\" {STATUS_ITEMS}"),
+                    &crlf(&[
+                        "* STATUS INBOX (MESSAGES 4 UIDNEXT 105 UIDVALIDITY 3857529045 UNSEEN 2)",
+                        "<TAG> OK Status completed",
+                    ]),
+                ),
+            ],
+            |session| {
+                session.select("INBOX").unwrap();
+                assert_eq!(
+                    session.status("INBOX").unwrap(),
+                    status(3_857_529_045, None, 5, 2, None)
+                );
+            },
+        );
+        assert_eq!(seen.len(), 4 + 3);
+    }
+
+    #[test]
     fn an_incomplete_or_refused_status_is_a_protocol_error_that_keeps_the_session() {
         after_login(
             vec![

@@ -400,6 +400,12 @@ struct ServerData {
     /// ones arriving between a session's `SELECT` and its `FETCH`: the
     /// mailbox, the subject and the flags.
     arrivals_after_select: Vec<(String, String, MessageFlags)>,
+    /// One-shot stale `(exists, uid_next)` returned by the next `SELECT` of a
+    /// mailbox, simulating a server whose `SELECT` snapshot lags `STATUS`.
+    stale_selects: Vec<(String, u32, Option<Uid>)>,
+    /// Mailboxes whose next `UID FETCH from:*` answers empty even when newer
+    /// messages exist.
+    empty_fetch_from: Vec<String>,
     /// Sessions that began in an earlier epoch are lost: their calls fail as
     /// unreachable, new connections work.
     epoch: u64,
@@ -660,6 +666,8 @@ impl FakeServer {
                 break_after_list: false,
                 refusing: Vec::new(),
                 arrivals_after_select: Vec::new(),
+                stale_selects: Vec::new(),
+                empty_fetch_from: Vec::new(),
                 epoch: 0,
                 connects: 0,
                 connect_limit: None,
@@ -843,6 +851,21 @@ impl FakeServer {
         self.update(|data| {
             data.arrivals_after_select
                 .push((remote.to_owned(), subject.to_owned(), flags));
+        });
+    }
+
+    /// Makes the next `SELECT` of `remote` report a stale `exists` and
+    /// `uid_next` while `STATUS` keeps reporting the current mailbox state.
+    pub(crate) fn lag_next_select(&self, remote: &str, exists: u32, uid_next: Option<Uid>) {
+        self.update(|data| {
+            data.stale_selects.push((remote.to_owned(), exists, uid_next));
+        });
+    }
+
+    /// Makes the next `UID FETCH from:*` on `remote` return no messages.
+    pub(crate) fn hide_next_fetch_from(&self, remote: &str) {
+        self.update(|data| {
+            data.empty_fetch_from.push(remote.to_owned());
         });
     }
 
@@ -1382,15 +1405,27 @@ impl FakeSession {
             .iter()
             .position(|(arriving, ..)| arriving == remote)
             .map(|at| data.arrivals_after_select.remove(at));
+        let stale = data
+            .stale_selects
+            .iter()
+            .position(|(lagging, ..)| lagging == remote)
+            .map(|at| data.stale_selects.remove(at));
         let mailbox = data
             .mailboxes
             .iter_mut()
             .find(|mailbox| mailbox.remote == remote)
             .ok_or_else(|| protocol(format!("NO no such mailbox {remote}")))?;
+        let (exists, uid_next) = match stale {
+            Some((_, exists, uid_next)) => (exists, uid_next),
+            None => (
+                u32::try_from(mailbox.messages.len()).unwrap(),
+                Some(mailbox.next_uid),
+            ),
+        };
         let selected = SelectedMailbox {
             uid_validity: mailbox.uid_validity,
-            exists: u32::try_from(mailbox.messages.len()).unwrap(),
-            uid_next: Some(mailbox.next_uid),
+            exists,
+            uid_next,
             highest_mod_seq: condstore.then_some(mailbox.mod_seq),
         };
         if let Some((_, subject, flags)) = arrival {
@@ -1749,7 +1784,21 @@ impl MailSession for FakeSession {
     }
 
     fn fetch_from(&mut self, from: Uid) -> Result<Vec<RemoteMessage>, RemoteError> {
+        let hidden = self.run(None, |data| {
+            let Some(selected) = self.selected.as_deref() else {
+                return Ok(false);
+            };
+            Ok(data
+                .empty_fetch_from
+                .iter()
+                .position(|remote| remote == selected)
+                .map(|at| data.empty_fetch_from.remove(at))
+                .is_some())
+        })?;
         self.on_selected(Call::FetchFrom(from), |mailbox, features| {
+            if hidden {
+                return Ok(Vec::new());
+            }
             Ok(mailbox
                 .messages
                 .iter()
