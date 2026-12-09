@@ -545,20 +545,20 @@ mod tests {
                 }),
             )
             .child(
-                copy_button(ButtonSize::Xs, || "Copy slow".to_owned(), move || {
-                    feedback.state(2)
-                })
+                copy_button(
+                    ButtonSize::Xs,
+                    || "Copy slow".to_owned(),
+                    move || feedback.state(2),
+                )
                 .on_press(move || {
                     *save_deferred.borrow_mut() = Some(feedback.begin(2));
                 }),
             )
-            .child(
-                button(Variant::Outline, "Finish slow").on_press(move || {
-                    if let Some(done) = finish_deferred.borrow_mut().take() {
-                        done(CopyState::Failed);
-                    }
-                }),
-            )
+            .child(button(Variant::Outline, "Finish slow").on_press(move || {
+                if let Some(done) = finish_deferred.borrow_mut().take() {
+                    done(CopyState::Failed);
+                }
+            }))
     }
 
     fn start_fixture() -> Headless {
