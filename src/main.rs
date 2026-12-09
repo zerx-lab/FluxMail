@@ -13,7 +13,16 @@ use nsh_platform_windows as platform;
 fn main() -> impl std::process::Termination {
     env_logger::init();
     platform::run_app(
-        platform::AppSource::Rust(nsh_app_fluxmail::root()),
+        platform::AppSource::Rust(
+            nsh_app_fluxmail::root()
+                .app_id("com.example.fluxmail")
+                .app_info_json(
+                    r#"{"id":"com.example.fluxmail","name":"FluxMail","version":"1.0.0","build":1,"development":true}"#,
+                )
+                .capabilities_json(
+                    r#"{"application":true,"openUrl":{"schemes":["https"]},"windows":{"max":2}}"#,
+                ),
+        ),
         platform::AppOptions {
             title: "FluxMail".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
