@@ -69,12 +69,12 @@ pub(crate) fn modal(
                 .bind_motion(&panel_in)
                 .w_full()
                 .max_w(width)
-                .rounded_xl()
+                .rounded_lg()
                 .border(HAIRLINE)
                 .border_color(move || theme().border)
                 .bg(move || theme().popover)
                 .text_color(move || theme().popover_foreground)
-                .shadow_xl()
+                .shadow_lg()
                 .overflow_hidden()
                 .child(content),
         );
@@ -103,20 +103,38 @@ pub(crate) fn dialog_header(
         .flex_row()
         .items_center()
         .gap_2()
-        .ps_6()
+        .ps_5()
         .pe_3()
-        .pt_4()
+        .py_3()
+        .border_b(HAIRLINE)
+        .border_color(move || theme().border)
         .child(
             text(title)
                 .flex_1()
                 .truncate()
                 .role(AccessibilityRole::Header)
-                .text_lg()
+                .text_base()
                 .font_weight(FontWeight::SEMIBOLD),
         )
         .child(
             sized_icon_button(ButtonSize::Sm, Icon::Close, tr("common.close")).on_press(on_close),
         )
+}
+
+/// Standard action footer bar at the bottom of a dialog: hairline top border,
+/// subtle surface separation, and aligned horizontal padding.
+pub(super) fn dialog_footer(content: impl IntoElement) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_5()
+        .py_3()
+        .bg(move || theme().muted.opacity(0.32))
+        .border_t(HAIRLINE)
+        .border_color(move || theme().border)
+        .child(content)
 }
 
 /// Asks whether to go on with a destructive action, in the platform's alert.

@@ -113,7 +113,7 @@ Liquid Glass(`NSGlassEffectView`,随模糊强度取 clear / regular),其余情�
 | 行波 | 每项晚 50ms | 移动端欢迎页的问候与添加方式依次出现 |
 
 减少动效:`Motion::play / entering` 在系统要求减少动效时直接落到终点;按钮的过渡与按压缩放、菜单的开合过渡、
-加载文字的脉冲、添加账户的步骤滑入在创建时读取 `reduce_motion()`,开启时不挂载。
+加载旋转弧与柔和外环脉冲、添加账户的步骤滑入在创建时读取 `reduce_motion()`,开启时不挂载。
 
 ## 4. 控件(`src/ui/`)
 
@@ -133,7 +133,7 @@ Liquid Glass(`NSGlassEffectView`,随模糊强度取 clear / regular),其余情�
 | `caption(text)` | 一组控件的可见标签(与 `text_field` 的标签同款) |
 | `inline_error(message)` | 控件下方的错误句,`role=Alert`,上浮 4pt 淡入 |
 | `list` / `list_row` | 账户共用一个无外框的圆角表面。头像与侧栏一致，名称和地址靠左，移除按钮靠右。只有相邻两行之间绘制内缩分隔线。 |
-| `empty_state` / `loading_state` / `error_state` / `note` | 空、加载(`busy`,文字脉冲)、失败(标题 `Alert`、说明、恢复按钮);`note` 说明某功能为何不提供 |
+| `empty_state` / `loading_state` / `loading_banner` / `error_state` / `note` | 空、居中加载(`busy`,柔底圆盘 + 旋转弧 + 柔和扩散光圈)、行内紧凑加载条、失败(标题 `Alert`、说明、恢复按钮);`note` 说明某功能为何不提供 |
 | 错误通知 | 应用窗口和当前对话框共用通知队列。桌面右下角，手机在键盘与安全区上方。一次显示一条，按到达顺序查看；关闭按钮可用键盘操作，通知由屏幕阅读器播报，不主动移动焦点。 |
 | `confirm_destructive(title, consequence, action)` | 平台 AlertDialog:取消 + 破坏性动作;只有该动作返回 `true` |
 | `choice(label_key, options, selected, on_select)` / `option(value, key).swatch(color)` | 分段单选:`radio_group`,一个 Tab 停靠点,方向键移动并选中;选中项为 `background` 底 + 阴影,可带色块。`.disabled()` 整组禁用 |
@@ -265,7 +265,7 @@ Liquid Glass(`NSGlassEffectView`,随模糊强度取 clear / regular),其余情�
 | 删除确认框 | 平台 AlertDialog,系统自带动效,应用不加 | 由系统处理 |
 | 列表增减引起的布局变化 | 无 `LayoutAnimation`:事件来自引擎,到达时刻与用户操作不同步,无法保证动画只作用于这一次更新 | — |
 | 拖动 / 滑动 | 桌面分隔线保持发丝线宽。进入拖拽区时，中央短圆角握柄在 `FAST_MS` 内淡入，拖动时加深，移出时淡出。列宽直接跟随指针，重开时恢复。iOS 侧边栏滑入由系统处理。 | 握柄即时显隐 |
-| 加载 | 文字脉冲(`animate_pulse`),状态到达即替换 | 不脉冲 |
+| 加载 | 上浮 `RISE_SM` 淡入(`FAST_MS`);柔底圆盘内 `Icon::Loader` 按 `SPINNER_MS`(850ms) 律动旋转,外圈 `PULSE_RING_MS`(1600ms) 柔和扩散呼吸,状态到达即替换 | 静止圆环,不旋转不扩散 |
 | 持续 / 实时 | 无 | — |
 
 ## 6. 窗口外壳:标题栏、主题、语言、玻璃

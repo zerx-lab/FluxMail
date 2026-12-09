@@ -456,7 +456,7 @@ fn results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
         .child(when(populated, move || rows(store, nav, list)).otherwise(move || {
             dynamic(move || {
                 if list.page.loading() {
-                    return view().pt_4().child(ui::loading_state("mail.loading")).into_element();
+                    return ui::loading_state("mail.loading").into_element();
                 }
                 if list.page.with_error(|error| error.is_some()) {
                     return ui::retry_state("mail.list_failed", move || list.page.refetch()).into_element();
@@ -472,7 +472,7 @@ fn results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
                 let state = if scoped().any(|sync| matches!(&sync.state, SyncState::Failed(failure) if failure.kind == FailureKind::RateLimited)) {
                     Some(("mail.sync_paused", "mail.sync_paused_hint"))
                 } else if scoped().any(|sync| sync.state == SyncState::Syncing) {
-                    return view().pt_4().child(ui::loading_state("mail.fetching")).into_element();
+                    return ui::loading_state("mail.fetching").into_element();
                 } else if scoped().any(|sync| matches!(sync.state, SyncState::Failed(_))) {
                     Some(("mail.sync_incomplete", "mail.sync_incomplete_hint"))
                 } else {

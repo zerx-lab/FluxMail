@@ -13,7 +13,7 @@ use super::{
     icon::{Icon, IconSize, icon},
     motion::settle,
     pane::{count_badge, unread_value},
-    tokens::{RING_WIDTH, control_height},
+    tokens::{HAIRLINE, RING_WIDTH, control_height},
 };
 use crate::i18n::tr;
 
@@ -29,7 +29,7 @@ pub(crate) enum TabsVariant {
 
 /// The padding between a segmented list's edge and its items: the items'
 /// corners are the list's less it, so the two curves stay concentric.
-const INSET: f32 = 4.0;
+const INSET: f32 = 2.0;
 
 /// How many unread messages a place holds (tracked).
 type Badge = Rc<dyn Fn() -> u32>;
@@ -104,9 +104,9 @@ pub(crate) fn tab_list<T: Copy + PartialEq + 'static>(
                         .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6))),
                     TabsVariant::Segmented => item
                         .min_h(px(control_height().0 - 2.0 * INSET))
-                        .px_3()
+                        .px_2p5()
                         .rounded(move || px((theme().radius.0 - INSET).max(0.0)))
-                        .hover(|s| s.bg(move || theme().background.opacity(0.5))),
+                        .hover(|s| s.bg(move || theme().card.opacity(0.5))),
                 };
                 let item = match &badge {
                     Some(count) => {
@@ -133,16 +133,18 @@ pub(crate) fn tab_list<T: Copy + PartialEq + 'static>(
                     TabsVariant::Sidebar => FontWeight::NORMAL,
                     TabsVariant::Segmented => FontWeight::MEDIUM,
                 };
+                let label_text = text(tr(label))
+                    .flex_1()
+                    .truncate()
+                    .font_weight(weight)
+                    .text_color(label_color);
+                let label_text = match variant {
+                    TabsVariant::Sidebar => label_text.text_sm(),
+                    TabsVariant::Segmented => label_text.text_xs(),
+                };
                 settle(item, reduced)
                     .child(icon(glyph, IconSize::Sm).text_color(glyph_color))
-                    .child(
-                        text(tr(label))
-                            .flex_1()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(weight)
-                            .text_color(label_color),
-                    )
+                    .child(label_text)
                     .child(badge.map(count_badge))
                     .into_element()
             },
@@ -164,16 +166,20 @@ pub(crate) fn tab_list<T: Copy + PartialEq + 'static>(
             .orientation(Axis::Horizontal)
             .flex_row()
             .self_center()
-            .gap_1()
+            .gap_0p5()
             .p(px(INSET))
             .rounded(move || theme().radius)
-            .bg(move || theme().muted)
+            .bg(move || theme().muted.opacity(0.85))
+            .border(HAIRLINE)
+            .border_color(move || theme().border.opacity(0.6))
             .indicator_style(|s| {
                 s.top(px(INSET))
                     .bottom(px(INSET))
                     .rounded(move || px((theme().radius.0 - INSET).max(0.0)))
-                    .bg(move || theme().background)
-                    .shadow_sm()
+                    .bg(move || theme().card)
+                    .border(HAIRLINE)
+                    .border_color(move || theme().border.opacity(0.5))
+                    .shadow_xs()
             })
             .children(items),
     }
@@ -207,12 +213,17 @@ pub(crate) fn filter_bar<T: Copy + PartialEq + 'static>(
                     .items_center()
                     .justify_center()
                     .gap_1()
-                    .min_h(px(23.0))
+                    .min_h(px(22.0))
                     .px_2()
-                    .rounded(px(6.0))
+                    .rounded(move || px((theme().radius.0 - 2.0).max(0.0)))
                     .selected(active)
-                    .style_when(active, |s| s.bg(move || theme().card).shadow_xs())
-                    .hover(|s| s.bg(move || theme().card.opacity(0.6)))
+                    .style_when(active, |s| {
+                        s.bg(move || theme().card)
+                            .border(HAIRLINE)
+                            .border_color(move || theme().border.opacity(0.5))
+                            .shadow_xs()
+                    })
+                    .hover(|s| s.bg(move || theme().card.opacity(0.5)))
                     .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
                     .on_press(move || on_select(value))
                     .child(
@@ -237,8 +248,8 @@ pub(crate) fn filter_bar<T: Copy + PartialEq + 'static>(
                                 text(move || SharedString::from(count().to_string()))
                                     .text_xs()
                                     .tabular_nums()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || theme().primary)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || theme().muted_foreground)
                             },
                         )
                     }))
@@ -251,7 +262,9 @@ pub(crate) fn filter_bar<T: Copy + PartialEq + 'static>(
         .items_center()
         .gap_0p5()
         .p(px(2.0))
-        .rounded(px(8.0))
-        .bg(move || theme().muted)
+        .rounded(move || theme().radius)
+        .bg(move || theme().muted.opacity(0.85))
+        .border(HAIRLINE)
+        .border_color(move || theme().border.opacity(0.6))
         .children(pills)
 }

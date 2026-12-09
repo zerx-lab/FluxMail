@@ -1,6 +1,8 @@
 //! The app's button: `nsh_base`'s behavior with one look per variant and
 //! one frame per size, with a label, an icon and a label, or an icon alone.
 
+use std::time::Duration;
+
 use nsh_base::{ButtonElement, button as base_button, theme};
 use nsh_core::prelude::*;
 
@@ -9,7 +11,8 @@ use super::{
     kbd::kbd,
     motion::{FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, SOFT_SETTLE},
     tokens::{
-        DISABLED_OPACITY, PILL_HEIGHT, RING_WIDTH, SEARCH_MAX_WIDTH, control_height, small_radius,
+        DISABLED_OPACITY, HAIRLINE, PILL_HEIGHT, RING_WIDTH, SEARCH_MAX_WIDTH, control_height,
+        small_radius,
     },
     tooltip::tip,
 };
@@ -140,6 +143,152 @@ pub(crate) fn sized_icon_label_button(
         .child(label(variant, size, text))
 }
 
+/// How long a copy button keeps its success/failure state before resetting.
+pub(crate) const COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(2);
+
+/// Transient result of one clipboard write attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopyState {
+    Idle,
+    Copied,
+    Failed,
+}
+
+impl CopyState {
+    /// Maps an NSH clipboard write answer into user-facing copy feedback.
+    pub(crate) fn from_clipboard_write(result: ClipboardWrite) -> Self {
+        match result {
+            ClipboardWrite::Written | ClipboardWrite::Requested => Self::Copied,
+            ClipboardWrite::Failed => Self::Failed,
+        }
+    }
+}
+
+/// Completion callback invoked once an asynchronous clipboard write finishes.
+pub(crate) type CopyDone = Box<dyn FnOnce(CopyState)>;
+
+/// Coordinates transient copied/failed feedback across one or more copy
+/// buttons in a surface without per-row signals or stale timer races.
+pub(crate) struct CopyFeedback<T: Copy + PartialEq + 'static> {
+    active: Signal<Option<(T, CopyState, u64)>>,
+    generation: Stored<u64>,
+}
+
+impl<T: Copy + PartialEq + 'static> Clone for CopyFeedback<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: Copy + PartialEq + 'static> Copy for CopyFeedback<T> {}
+
+impl<T: Copy + PartialEq + 'static> CopyFeedback<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            active: signal(None),
+            generation: stored(0),
+        }
+    }
+
+    /// Current feedback state for `target` (`Idle` when another target or
+    /// nothing is active).
+    pub(crate) fn state(self, target: T) -> CopyState {
+        match self.active.get() {
+            Some((active_target, state, _)) if active_target == target => state,
+            _ => CopyState::Idle,
+        }
+    }
+
+    /// Reserves a generation for `target` and returns a completion callback
+    /// that displays the outcome and clears it after [`COPY_FEEDBACK_DURATION`].
+    pub(crate) fn begin(self, target: T) -> CopyDone {
+        let active = self.active;
+        let generation = self.generation;
+        let token = generation
+            .try_with(|current| {
+                *current = current.wrapping_add(1);
+                *current
+            })
+            .unwrap_or(0);
+        Box::new(move |outcome| {
+            let is_latest = generation
+                .try_with(|current| *current == token)
+                .unwrap_or(false);
+            if !is_latest {
+                return;
+            }
+            if !active.try_set(Some((target, outcome, token))) {
+                return;
+            }
+            spawn(async move {
+                timer(COPY_FEEDBACK_DURATION).await;
+                let still_same = active
+                    .try_get()
+                    .flatten()
+                    .is_some_and(|(_, _, current)| current == token);
+                if still_same {
+                    let _ = active.try_set(None);
+                }
+            });
+        })
+    }
+}
+
+fn success_color() -> AdaptiveColor {
+    theme().color("success").unwrap_or(theme().primary)
+}
+
+/// A ghost copy button that switches its icon, label and tint for `Copied` /
+/// `Failed` feedback while preserving its resting size and layout.
+pub(crate) fn copy_button(
+    size: ButtonSize,
+    idle_label: impl Fn() -> String + Copy + 'static,
+    state: impl Fn() -> CopyState + Copy + 'static,
+) -> ButtonElement {
+    let button = styled(Variant::Ghost, size);
+    let button = match size {
+        ButtonSize::Xs => button.gap_1().px_2(),
+        ButtonSize::Sm | ButtonSize::Md => button.gap_2().px_3(),
+    };
+    let text_el = text(move || match state() {
+        CopyState::Idle => idle_label(),
+        CopyState::Copied => nsh_core::t!("common.copied"),
+        CopyState::Failed => nsh_core::t!("common.copy_failed"),
+    })
+    .truncate()
+    .font_weight(FontWeight::MEDIUM)
+    .text_color(move || match state() {
+        CopyState::Idle => theme().foreground,
+        CopyState::Copied => success_color(),
+        CopyState::Failed => theme().destructive,
+    });
+    let text_el = match size {
+        ButtonSize::Xs | ButtonSize::Sm => text_el.text_xs(),
+        ButtonSize::Md => text_el.text_sm(),
+    };
+    button
+        .style_when(
+            move || state() == CopyState::Copied,
+            |s| s.bg(move || success_color().opacity(0.10)),
+        )
+        .style_when(
+            move || state() == CopyState::Failed,
+            |s| s.bg(move || theme().destructive.opacity(0.10)),
+        )
+        .child(dynamic(move || match state() {
+            CopyState::Idle => icon(Icon::Copy, size.icon())
+                .text_color(move || theme().foreground)
+                .into_element(),
+            CopyState::Copied => icon(Icon::Check, size.icon())
+                .text_color(success_color)
+                .into_element(),
+            CopyState::Failed => icon(Icon::CircleAlert, size.icon())
+                .text_color(move || theme().destructive)
+                .into_element(),
+        }))
+        .child(text_el)
+}
+
 /// A square ghost button showing `glyph` alone, named by the translation
 /// of `name` for screen readers (and tests).
 pub(crate) fn icon_button(glyph_icon: Icon, name: &'static str) -> ButtonElement {
@@ -228,15 +377,16 @@ pub(crate) fn search_button(
     label_text: impl Fn() -> String + Copy + 'static,
     keys: &'static str,
 ) -> ButtonElement {
-    styled(Variant::Outline, ButtonSize::Sm)
+    styled(Variant::Ghost, ButtonSize::Sm)
         .accessibility_label(move || Some(SharedString::from(label_text())))
         .w_full()
         .max_w(SEARCH_MAX_WIDTH)
         .gap_1p5()
         .px_2p5()
         .rounded(move || theme().radius)
-        .bg(move || theme().muted.opacity(0.75))
-        .border_color(move || theme().border)
+        .bg(move || theme().muted.opacity(0.65))
+        .border(HAIRLINE)
+        .border_color(move || theme().border.opacity(0.6))
         .child(icon(Icon::Search, IconSize::Sm).text_color(move || theme().muted_foreground))
         .child(
             text(label_text)
@@ -261,18 +411,9 @@ pub(crate) fn option_button(
         .self_stretch()
         .justify_start()
         .gap_3()
-        .px_3()
-        .py_3()
-        .child(
-            view()
-                .size(control_height())
-                .flex_shrink(0.0)
-                .items_center()
-                .justify_center()
-                .rounded(small_radius)
-                .bg(move || theme().muted)
-                .child(icon(glyph_icon, IconSize::Md).text_color(move || theme().foreground)),
-        )
+        .px_3p5()
+        .py_2p5()
+        .child(icon(glyph_icon, IconSize::Md).text_color(move || theme().foreground))
         .child(
             view()
                 .flex_1()
@@ -290,7 +431,7 @@ pub(crate) fn option_button(
                         .text_color(move || theme().muted_foreground),
                 ),
         )
-        .child(icon(Icon::Forward, IconSize::Md).text_color(move || theme().muted_foreground))
+        .child(icon(Icon::Forward, IconSize::Sm).text_color(move || theme().muted_foreground))
 }
 
 /// The frame every button shares: its height, corners, focus ring,
@@ -318,8 +459,10 @@ fn styled_with(variant: Variant, size: ButtonSize, press_scale: f32) -> ButtonEl
             .hover(|s| s.bg(move || theme().primary.opacity(0.9)))
             .active(|s| s.bg(move || theme().primary.opacity(0.8))),
         Variant::Outline => button
-            .border_1()
-            .border_color(move || theme().input)
+            .bg(move || theme().card)
+            .border(HAIRLINE)
+            .border_color(move || theme().border)
+            .shadow_xs()
             .hover(|s| s.bg(move || theme().accent))
             .active(|s| s.bg(move || theme().accent.opacity(0.7))),
         Variant::Danger => button
@@ -338,4 +481,126 @@ fn styled_with(variant: Variant, size: ButtonSize, press_scale: f32) -> ButtonEl
             .ease_bezier(x1, y1, x2, y2)
             .active(|s| s.scale(press_scale))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc, time::SystemTime};
+
+    use nsh_core::{
+        element::desktop::window as app_window,
+        platform::{Idiom, Os},
+    };
+    use nsh_engine::{Clock, EngineConfig, Root};
+    use nsh_testing::Headless;
+
+    use super::*;
+
+    #[test]
+    fn maps_clipboard_write_results_to_copy_state() {
+        assert_eq!(
+            CopyState::from_clipboard_write(ClipboardWrite::Written),
+            CopyState::Copied
+        );
+        assert_eq!(
+            CopyState::from_clipboard_write(ClipboardWrite::Requested),
+            CopyState::Copied
+        );
+        assert_eq!(
+            CopyState::from_clipboard_write(ClipboardWrite::Failed),
+            CopyState::Failed
+        );
+    }
+
+    #[component]
+    fn CopyFixture() -> impl IntoElement {
+        app_window().id("main").content(copy_fixture_content)
+    }
+
+    fn copy_fixture_content() -> impl IntoElement {
+        let feedback = CopyFeedback::<u8>::new();
+        let deferred: Rc<RefCell<Option<CopyDone>>> = Rc::new(RefCell::new(None));
+        let save_deferred = Rc::clone(&deferred);
+        let finish_deferred = Rc::clone(&deferred);
+
+        view()
+            .gap_2()
+            .p_4()
+            .child(
+                copy_button(ButtonSize::Xs, tr("mail.reader.link_copy"), move || {
+                    feedback.state(0)
+                })
+                .on_press(move || {
+                    feedback.begin(0)(CopyState::Copied);
+                }),
+            )
+            .child(
+                copy_button(
+                    ButtonSize::Sm,
+                    tr("mail.reader.inspector_copy_source"),
+                    move || feedback.state(1),
+                )
+                .on_press(move || {
+                    feedback.begin(1)(CopyState::Failed);
+                }),
+            )
+            .child(
+                copy_button(ButtonSize::Xs, || "Copy slow".to_owned(), move || {
+                    feedback.state(2)
+                })
+                .on_press(move || {
+                    *save_deferred.borrow_mut() = Some(feedback.begin(2));
+                }),
+            )
+            .child(
+                button(Variant::Outline, "Finish slow").on_press(move || {
+                    if let Some(done) = finish_deferred.borrow_mut().take() {
+                        done(CopyState::Failed);
+                    }
+                }),
+            )
+    }
+
+    fn start_fixture() -> Headless {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(600.0), px(400.0)),
+            clock: Clock::manual(SystemTime::UNIX_EPOCH),
+            ..EngineConfig::new(Root::of::<CopyFixture>().translations(crate::i18n::translations()))
+        };
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        Headless::start(config).unwrap()
+    }
+
+    #[test]
+    fn copy_button_shows_success_failure_resets_and_ignores_stale_results() {
+        let mut app = start_fixture();
+        app.wait_for("Copy link").unwrap();
+        app.wait_for("Copy raw HTML").unwrap();
+
+        // Clicking the first button transitions only that button to Copied.
+        app.press("role:button[Copy link]").unwrap();
+        app.wait_for("Copied").unwrap();
+        assert!(app.screen().shows("Copy raw HTML"));
+
+        // Clicking the second button clears the first and shows Copy failed.
+        app.press("role:button[Copy raw HTML]").unwrap();
+        app.wait_for("Copy failed").unwrap();
+        assert!(app.screen().shows("Copy link"));
+        assert!(!app.screen().shows("Copied"));
+
+        // Advancing past the feedback window resets back to the idle label.
+        app.fast_forward(COPY_FEEDBACK_DURATION + Duration::from_millis(50))
+            .unwrap();
+        app.wait_for("Copy raw HTML").unwrap();
+        assert!(!app.screen().shows("Copy failed"));
+
+        // A stale completion from an earlier copy must not overwrite a newer one.
+        app.press("role:button[Copy slow]").unwrap();
+        app.press("role:button[Copy link]").unwrap();
+        app.wait_for("Copied").unwrap();
+        app.press("role:button[Finish slow]").unwrap();
+        assert!(app.screen().shows("Copied"));
+        assert!(!app.screen().shows("Copy failed"));
+    }
 }

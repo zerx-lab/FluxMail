@@ -11,7 +11,7 @@ use super::{
     button::{ButtonSize, sized_icon_button},
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, INSTANT_MS, RISE_SM, fade_in, rise_in},
-    tokens::{RING_WIDTH, control_height},
+    tokens::{HAIRLINE, RING_WIDTH, control_height},
 };
 use crate::i18n::tr;
 
@@ -223,12 +223,16 @@ pub(crate) fn search_field(
         .ps_2p5()
         .pe_1()
         .rounded(move || theme().radius)
-        .bg(move || theme().muted.opacity(0.75))
-        .border(px(1.0))
-        .border_color(move || theme().border)
+        .bg(move || theme().muted.opacity(0.6))
+        .border(HAIRLINE)
+        .border_color(move || theme().border.opacity(0.55))
         .transition_colors()
         .duration(INSTANT_MS)
-        .focus_within(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .focus_within(|s| {
+            s.bg(move || theme().card)
+                .ring(RING_WIDTH)
+                .ring_color(move || theme().ring)
+        })
         .child(icon(Icon::Search, IconSize::Sm).text_color(move || theme().muted_foreground))
         .child(control)
         .child(when(clearable, move || {

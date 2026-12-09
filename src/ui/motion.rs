@@ -37,6 +37,15 @@ pub(crate) const ENTER_SCALE: f32 = 0.97;
 /// How far a step of a flow slides in from the side it comes from.
 pub(crate) const SLIDE_LG: f32 = 16.0;
 
+/// One turn of the loading arc.
+pub(crate) const SPINNER_MS: f32 = 850.0;
+
+/// Subtle cadence for the loading arc so it breathes instead of grinding linearly.
+const SPINNER_EASE: [f32; 4] = [0.45, 0.05, 0.55, 0.95];
+
+/// One breath of the ambient halo behind the centered loading badge.
+pub(crate) const PULSE_RING_MS: f32 = 1600.0;
+
 /// The pause between neighbouring rows of an entering list.
 const WAVE_STEP_MS: f32 = 50.0;
 
@@ -153,4 +162,23 @@ pub(crate) fn cross_fade(content: impl IntoElement) -> View {
 pub(crate) fn wave_delay_ms(index: usize) -> f32 {
     let step = u16::try_from(index).map_or(WAVE_ROWS, |index| index.min(WAVE_ROWS));
     f32::from(step) * WAVE_STEP_MS
+}
+
+/// Smooth continuous rotation for the loading arc.
+pub(crate) fn spinner_animation() -> KeyframeAnimation {
+    KeyframeAnimation::new(Keyframes::Spin)
+        .duration(SPINNER_MS)
+        .easing(SPINNER_EASE)
+}
+
+/// Soft expanding halo that radiates once per [`PULSE_RING_MS`] behind the
+/// centered loading badge.
+pub(crate) fn pulse_ring() -> MotionSpec {
+    MotionSpec::new(
+        KeyframeTiming::new(PULSE_RING_MS)
+            .easing(Easing::EaseOut)
+            .infinite(),
+    )
+    .values(MotionChannel::Scale, [0.94, 1.28])
+    .values(MotionChannel::Opacity, [0.55, 0.0])
 }

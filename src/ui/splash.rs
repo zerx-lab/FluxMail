@@ -111,11 +111,10 @@ pub(crate) fn card(content: impl IntoElement, animate: bool) -> impl IntoElement
             let entrance = motion().entering(rise_in(RISE_MD, SLOW_MS, wave_delay_ms(1)));
             content.bind_motion(&entrance)
         })
-        .p_6()
-        .rounded_xl()
+        .p_5()
+        .rounded_lg()
         .border(HAIRLINE)
         .border_color(move || theme().border)
         .bg(move || theme().card)
-        .shadow_sm()
         .child(content)
 }

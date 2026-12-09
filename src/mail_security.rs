@@ -45,16 +45,24 @@ pub(crate) struct ReaderTheme {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PreparedHtml {
     pub document: String,
-    /// Number of 1×1 or CSS-hidden tracking pixels removed during preparation.
+    /// Number of remote 0×0 / 1×1 tracking pixels stripped during preparation.
     pub trackers_blocked: u32,
+    /// Number of CSS-hidden remote images (`display:none`, `visibility:hidden`,
+    /// `opacity:0`) stripped during preparation because `<style>` blocks are
+    /// removed and keeping them would only leak a request for an invisible image.
+    pub hidden_images_blocked: u32,
     /// `part_id`s that were referenced by `cid:` in the HTML body.
     pub referenced_parts: HashSet<String>,
 }
 
-/// Category of a remote or hidden resource blocked from loading automatically.
+/// Category of a remote resource discovered statically in raw HTML.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BlockedResourceKind {
+    /// Remote `<img>` with dimensions ≤ 1×1 px.
     TrackingPixel,
+    /// Remote `<img>` hidden via inline CSS (`display:none`, `visibility:hidden`,
+    /// `opacity:0`), e.g. dark-mode alternates or responsive fallbacks.
+    HiddenRemoteImage,
     RemoteImage,
     RemoteBackground,
     RemoteStylesheet,
@@ -65,6 +73,7 @@ impl BlockedResourceKind {
     pub(crate) fn label_key(self) -> &'static str {
         match self {
             Self::TrackingPixel => "mail.reader.inspector_kind_tracker",
+            Self::HiddenRemoteImage => "mail.reader.inspector_kind_hidden_image",
             Self::RemoteImage => "mail.reader.inspector_kind_image",
             Self::RemoteBackground => "mail.reader.inspector_kind_background",
             Self::RemoteStylesheet => "mail.reader.inspector_kind_stylesheet",
@@ -73,15 +82,45 @@ impl BlockedResourceKind {
     }
 }
 
-/// One blocked remote resource or stripped tracking pixel discovered statically
-/// in the raw HTML source, without making any network request.
+/// Whether a remote resource will actually trigger a network request if the
+/// user allows remote content ("Load once" / "Always allow").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteResourcePolicy {
+    /// Permitted by the engine sanitizer and WebView CSP when remote content is
+    /// allowed; the WebView will send an HTTPS request for this URL.
+    LoadsWhenAllowed,
+    /// Permanently stripped or blocked by the sanitizer or CSP (e.g. tracking
+    /// pixels, CSS-hidden images, `<link>`/`<style>` resources, cleartext HTTP,
+    /// or protocol-relative URLs); never triggers a network request even when
+    /// remote content is allowed.
+    AlwaysBlocked,
+}
+
+/// One remote resource discovered statically in raw HTML without making any
+/// network request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BlockedResource {
     pub kind: BlockedResourceKind,
+    pub policy: RemoteResourcePolicy,
     pub url: String,
     pub host: Option<String>,
     pub snippet: String,
     pub reason: Option<String>,
+}
+
+impl BlockedResource {
+    /// Ordering key for the inspector list: highest privacy/network risk first.
+    /// 0: suspected tracking pixels, 1: resources that will send HTTPS requests
+    /// when allowed, 2: CSS-hidden remote images (always stripped), 3: other
+    /// permanently blocked resources (insecure HTTP, `<link>`/`<style>`, etc.).
+    fn risk_rank(&self) -> u8 {
+        match (self.kind, self.policy) {
+            (BlockedResourceKind::TrackingPixel, _) => 0,
+            (_, RemoteResourcePolicy::LoadsWhenAllowed) => 1,
+            (BlockedResourceKind::HiddenRemoteImage, _) => 2,
+            _ => 3,
+        }
+    }
 }
 
 /// Specific risk signals found on a link inside an email.
@@ -497,10 +536,9 @@ pub(crate) fn build_safe_html_document(
         })
         .collect();
 
-    let (processed_body, trackers_blocked, referenced_parts) =
+    let (processed_body, trackers_blocked, hidden_images_blocked, referenced_parts) =
         rewrite_html_images(safe_html, &cid_map);
     let processed_body = clean_invisible_text(&processed_body);
-
     let img_src = if allow_remote_https {
         format!("https: {CID_SCHEME}: data:")
     } else {
@@ -595,21 +633,26 @@ hr {{
     PreparedHtml {
         document,
         trackers_blocked,
+        hidden_images_blocked,
         referenced_parts,
     }
 }
 
 /// Scans `<img>` tags in sanitized HTML:
-/// - Strips 1×1 / 0×0 and CSS-hidden (`display:none`, `visibility:hidden`,
-///   `opacity:0`) tracking pixels and counts them.
+/// - Strips remote 0×0 / 1×1 tracking pixels and CSS-hidden remote images
+///   (`display:none`, `visibility:hidden`, `opacity:0`) so even when remote
+///   HTTPS is allowed they never trigger invisible network requests.
+/// - Never strips local `cid:` or `data:` images (e.g. inline spacer GIFs or
+///   sanitizer placeholders).
 /// - Rewrites `cid:` sources to `fluxmail-cid://part/<encoded_part_id>` and
 ///   records which attachment parts are inline-referenced.
 fn rewrite_html_images(
     html: &str,
     cid_map: &HashMap<String, String>,
-) -> (String, u32, HashSet<String>) {
+) -> (String, u32, u32, HashSet<String>) {
     let mut out = String::with_capacity(html.len());
     let mut trackers = 0u32;
+    let mut hidden_images = 0u32;
     let mut referenced = HashSet::new();
     let mut rest = html;
 
@@ -620,19 +663,31 @@ fn rewrite_html_images(
         let from_img = rest.get(pos..).unwrap_or_default();
         let Some(end_rel) = from_img.find('>') else {
             out.push_str(from_img);
-            return (out, trackers, referenced);
+            return (out, trackers, hidden_images, referenced);
         };
         let tag = from_img.get(..=end_rel).unwrap_or_default();
-        if is_tracking_pixel_tag(tag) {
-            trackers = trackers.saturating_add(1);
-        } else {
-            let rewritten = rewrite_cid_in_img_tag(tag, cid_map, &mut referenced);
-            out.push_str(&rewritten);
+        match classify_suppressed_remote_img(tag) {
+            Some(SuppressedImg::TrackingPixel(_)) => {
+                trackers = trackers.saturating_add(1);
+            }
+            Some(SuppressedImg::HiddenRemoteImage(_)) => {
+                hidden_images = hidden_images.saturating_add(1);
+            }
+            None => {
+                let rewritten = rewrite_cid_in_img_tag(tag, cid_map, &mut referenced);
+                out.push_str(&rewritten);
+            }
         }
         rest = from_img.get(end_rel + 1..).unwrap_or_default();
     }
     out.push_str(rest);
-    (out, trackers, referenced)
+    (out, trackers, hidden_images, referenced)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SuppressedImg {
+    TrackingPixel(String),
+    HiddenRemoteImage(String),
 }
 
 fn find_img_tag_start(haystack: &str) -> Option<usize> {
@@ -654,31 +709,134 @@ fn find_img_tag_start(haystack: &str) -> Option<usize> {
     None
 }
 
-fn is_tracking_pixel_tag(tag: &str) -> bool {
-    let lower = tag.to_ascii_lowercase();
-    let width = extract_attr_value(&lower, "width").and_then(|v| parse_px_dim(&v));
-    let height = extract_attr_value(&lower, "height").and_then(|v| parse_px_dim(&v));
-    if matches!((width, height), (Some(w), Some(h)) if w <= 1 && h <= 1) {
-        return true;
+/// Classifies a remote `<img>` tag that must be stripped even when remote HTTPS
+/// content is allowed. Returns `None` for local (`cid:`, `data:`) or visible
+/// non-pixel remote images.
+fn classify_suppressed_remote_img(tag: &str) -> Option<SuppressedImg> {
+    let src = extract_attr_value_preserve_case(tag, "src")?;
+    if !is_remote_resource_url(src.trim()) {
+        return None;
     }
+    classify_suppressed_img_features(tag)
+}
+
+fn classify_suppressed_img_features(tag: &str) -> Option<SuppressedImg> {
+    let lower = tag.to_ascii_lowercase();
+    let mut width = extract_attr_value(&lower, "width").and_then(|v| parse_px_dim(&v));
+    let mut height = extract_attr_value(&lower, "height").and_then(|v| parse_px_dim(&v));
+    let mut hidden_reason: Option<&'static str> = None;
+
     if let Some(style) = extract_attr_value(&lower, "style") {
-        let compact: String = style.chars().filter(|ch| !ch.is_whitespace()).collect();
-        if compact.contains("display:none")
-            || compact.contains("visibility:hidden")
-            || compact.contains("opacity:0;")
-            || compact.ends_with("opacity:0")
-        {
-            return true;
+        for (prop, val) in parse_css_declarations(&style) {
+            match prop {
+                "width" => {
+                    if let Some(px_val) = parse_px_dim(val) {
+                        width = Some(px_val);
+                    }
+                }
+                "height" => {
+                    if let Some(px_val) = parse_px_dim(val) {
+                        height = Some(px_val);
+                    }
+                }
+                "display" if val == "none" && hidden_reason.is_none() => {
+                    hidden_reason = Some("display:none");
+                }
+                "visibility"
+                    if (val == "hidden" || val == "collapse") && hidden_reason.is_none() =>
+                {
+                    hidden_reason = Some("visibility:hidden");
+                }
+                "opacity" if is_zero_opacity(val) && hidden_reason.is_none() => {
+                    hidden_reason = Some("opacity:0");
+                }
+                _ => {}
+            }
         }
     }
-    false
+
+    if let (Some(w), Some(h)) = (width, height)
+        && w <= 1
+        && h <= 1
+    {
+        return Some(SuppressedImg::TrackingPixel(format!("{w}×{h} px")));
+    }
+    hidden_reason.map(|reason| SuppressedImg::HiddenRemoteImage(reason.to_owned()))
+}
+
+/// Splits an inline `style` attribute into `(property, value)` pairs, ignoring
+/// semicolons inside quotes or parentheses and stripping `!important`.
+fn parse_css_declarations(style: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0u32;
+    let mut quote: Option<char> = None;
+    for (at, ch) in style.char_indices() {
+        match (quote, ch) {
+            (Some(open), _) if ch == open => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, '(') => depth = depth.saturating_add(1),
+            (None, ')') => depth = depth.saturating_sub(1),
+            (None, ';') if depth == 0 => {
+                if let Some(decl) = style.get(start..at).and_then(parse_css_declaration) {
+                    out.push(decl);
+                }
+                start = at.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    if let Some(decl) = style.get(start..).and_then(parse_css_declaration) {
+        out.push(decl);
+    }
+    out
+}
+
+fn parse_css_declaration(piece: &str) -> Option<(&str, &str)> {
+    let (name, raw_val) = piece.trim().split_once(':')?;
+    let prop = name.trim();
+    let val = strip_css_important(raw_val.trim());
+    (!prop.is_empty() && !val.is_empty()).then_some((prop, val))
+}
+
+fn strip_css_important(val: &str) -> &str {
+    let trimmed = val.trim();
+    let Some(pos) = trimmed.rfind('!') else {
+        return trimmed;
+    };
+    let after = trimmed.get(pos + 1..).unwrap_or_default().trim();
+    if after.eq_ignore_ascii_case("important") {
+        trimmed.get(..pos).unwrap_or_default().trim_end()
+    } else {
+        trimmed
+    }
+}
+
+fn is_zero_opacity(val: &str) -> bool {
+    let cleaned = val.trim().trim_end_matches('%').trim();
+    cleaned
+        .parse::<f32>()
+        .is_ok_and(|n| n.is_finite() && n <= 0.0)
 }
 
 fn parse_px_dim(raw: &str) -> Option<u32> {
-    let trimmed = raw.trim().trim_end_matches("px").trim();
-    trimmed.parse::<u32>().ok()
+    let trimmed = raw.trim();
+    let numeric = trimmed.strip_suffix("px").unwrap_or(trimmed).trim();
+    if let Ok(int_val) = numeric.parse::<u32>() {
+        return Some(int_val);
+    }
+    let float_val = numeric.parse::<f32>().ok()?;
+    if !float_val.is_finite() || float_val < 0.0 || float_val > 100_000.0 {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "float_val is finite and bounded in 0.0..=100_000.0"
+    )]
+    Some(float_val.ceil() as u32)
 }
-
 fn extract_attr_value(lower_tag: &str, name: &str) -> Option<String> {
     let mut rest = lower_tag;
     while let Some(pos) = rest.find(name) {
@@ -828,28 +986,45 @@ pub(crate) fn inspect_blocked_content(raw_html: &str) -> Vec<BlockedResource> {
         } else if tag_name == "img" {
             if let Some(src) = extract_attr_value_preserve_case(tag, "src") {
                 let src_trimmed = src.trim();
-                let tracker_reason = tracking_pixel_reason(tag);
-                let remote = is_remote_resource_url(src_trimmed);
-                if let Some(reason) = tracker_reason {
-                    let combined_reason = match (reason, is_cleartext_http(src_trimmed)) {
-                        (r, true) => format!("{r} · HTTP"),
-                        (r, false) => r,
-                    };
-                    items.push(BlockedResource {
-                        kind: BlockedResourceKind::TrackingPixel,
-                        url: src_trimmed.to_owned(),
-                        host: extract_remote_host(src_trimmed),
-                        snippet: truncate_snippet(tag),
-                        reason: Some(combined_reason),
-                    });
-                } else if remote {
-                    items.push(BlockedResource {
-                        kind: BlockedResourceKind::RemoteImage,
-                        url: src_trimmed.to_owned(),
-                        host: extract_remote_host(src_trimmed),
-                        snippet: truncate_snippet(tag),
-                        reason: is_cleartext_http(src_trimmed).then(|| "HTTP".to_owned()),
-                    });
+                if is_remote_resource_url(src_trimmed) {
+                    let insecure_reason = insecure_remote_reason(src_trimmed);
+                    match classify_suppressed_img_features(tag) {
+                        Some(SuppressedImg::TrackingPixel(reason)) => {
+                            items.push(BlockedResource {
+                                kind: BlockedResourceKind::TrackingPixel,
+                                policy: RemoteResourcePolicy::AlwaysBlocked,
+                                url: src_trimmed.to_owned(),
+                                host: extract_remote_host(src_trimmed),
+                                snippet: truncate_snippet(tag),
+                                reason: Some(combine_reason(&reason, insecure_reason)),
+                            });
+                        }
+                        Some(SuppressedImg::HiddenRemoteImage(reason)) => {
+                            items.push(BlockedResource {
+                                kind: BlockedResourceKind::HiddenRemoteImage,
+                                policy: RemoteResourcePolicy::AlwaysBlocked,
+                                url: src_trimmed.to_owned(),
+                                host: extract_remote_host(src_trimmed),
+                                snippet: truncate_snippet(tag),
+                                reason: Some(combine_reason(&reason, insecure_reason)),
+                            });
+                        }
+                        None => {
+                            let policy = if is_https_resource_url(src_trimmed) {
+                                RemoteResourcePolicy::LoadsWhenAllowed
+                            } else {
+                                RemoteResourcePolicy::AlwaysBlocked
+                            };
+                            items.push(BlockedResource {
+                                kind: BlockedResourceKind::RemoteImage,
+                                policy,
+                                url: src_trimmed.to_owned(),
+                                host: extract_remote_host(src_trimmed),
+                                snippet: truncate_snippet(tag),
+                                reason: insecure_reason.map(ToOwned::to_owned),
+                            });
+                        }
+                    }
                 }
             }
         } else if tag_name == "link" {
@@ -867,10 +1042,11 @@ pub(crate) fn inspect_blocked_content(raw_html: &str) -> Vec<BlockedResource> {
                 if is_remote_resource_url(href_trimmed) {
                     items.push(BlockedResource {
                         kind: BlockedResourceKind::RemoteStylesheet,
+                        policy: RemoteResourcePolicy::AlwaysBlocked,
                         url: href_trimmed.to_owned(),
                         host: extract_remote_host(href_trimmed),
                         snippet: truncate_snippet(tag),
-                        reason: is_cleartext_http(href_trimmed).then(|| "HTTP".to_owned()),
+                        reason: insecure_remote_reason(href_trimmed).map(ToOwned::to_owned),
                     });
                 }
             }
@@ -880,12 +1056,21 @@ pub(crate) fn inspect_blocked_content(raw_html: &str) -> Vec<BlockedResource> {
             if let Some(bg) = extract_attr_value_preserve_case(tag, "background") {
                 let bg_trimmed = bg.trim();
                 if is_remote_resource_url(bg_trimmed) {
+                    // Engine sanitizer only allows `background` on table cells/rows/tables
+                    // and only loads HTTPS URLs when remote content is allowed.
+                    let kept_tag = matches!(tag_name.as_str(), "table" | "tr" | "td" | "th");
+                    let policy = if kept_tag && is_https_resource_url(bg_trimmed) {
+                        RemoteResourcePolicy::LoadsWhenAllowed
+                    } else {
+                        RemoteResourcePolicy::AlwaysBlocked
+                    };
                     items.push(BlockedResource {
                         kind: BlockedResourceKind::RemoteBackground,
+                        policy,
                         url: bg_trimmed.to_owned(),
                         host: extract_remote_host(bg_trimmed),
                         snippet: truncate_snippet(tag),
-                        reason: is_cleartext_http(bg_trimmed).then(|| "HTTP".to_owned()),
+                        reason: insecure_remote_reason(bg_trimmed).map(ToOwned::to_owned),
                     });
                 }
             }
@@ -896,7 +1081,7 @@ pub(crate) fn inspect_blocked_content(raw_html: &str) -> Vec<BlockedResource> {
 
         rest = after_lt.get(gt + 1..).unwrap_or_default();
     }
-
+    items.sort_by_key(BlockedResource::risk_rank);
     items
 }
 
@@ -914,6 +1099,28 @@ pub(crate) fn truncate_source_preview(raw_html: &str) -> (String, Option<String>
     let slice = raw_html.get(..end).unwrap_or_default().to_owned();
     let limit = format_file_size(u64::try_from(MAX_TEXT_PREVIEW_BYTES).unwrap_or(u64::MAX));
     (slice, Some(limit))
+}
+
+/// Counts remote 0×0 / 1×1 tracking pixels in raw HTML without parsing CSS or
+/// allocating resource entries.
+pub(crate) fn count_raw_tracking_pixels(raw_html: &str) -> u32 {
+    let mut count = 0u32;
+    let mut rest = raw_html;
+    while let Some(pos) = find_img_tag_start(rest) {
+        let from_img = rest.get(pos..).unwrap_or_default();
+        let Some(end_rel) = from_img.find('>') else {
+            break;
+        };
+        let tag = from_img.get(..=end_rel).unwrap_or_default();
+        if matches!(
+            classify_suppressed_remote_img(tag),
+            Some(SuppressedImg::TrackingPixel(_))
+        ) {
+            count = count.saturating_add(1);
+        }
+        rest = from_img.get(end_rel + 1..).unwrap_or_default();
+    }
+    count
 }
 
 fn extract_attr_value_preserve_case(tag: &str, name: &str) -> Option<String> {
@@ -934,29 +1141,8 @@ fn extract_attr_value_preserve_case(tag: &str, name: &str) -> Option<String> {
     val_start.get(..end).map(ToOwned::to_owned)
 }
 
-fn tracking_pixel_reason(tag: &str) -> Option<String> {
-    let lower = tag.to_ascii_lowercase();
-    let width = extract_attr_value(&lower, "width").and_then(|v| parse_px_dim(&v));
-    let height = extract_attr_value(&lower, "height").and_then(|v| parse_px_dim(&v));
-    if let (Some(w), Some(h)) = (width, height)
-        && w <= 1
-        && h <= 1
-    {
-        return Some(format!("{w}×{h} px"));
-    }
-    if let Some(style) = extract_attr_value(&lower, "style") {
-        let compact: String = style.chars().filter(|ch| !ch.is_whitespace()).collect();
-        if compact.contains("display:none") {
-            return Some("display:none".to_owned());
-        }
-        if compact.contains("visibility:hidden") {
-            return Some("visibility:hidden".to_owned());
-        }
-        if compact.contains("opacity:0;") || compact.ends_with("opacity:0") {
-            return Some("opacity:0".to_owned());
-        }
-    }
-    None
+fn is_https_resource_url(url: &str) -> bool {
+    strip_prefix_ignore_ascii_case(url.trim(), "https://").is_some()
 }
 
 fn is_remote_resource_url(url: &str) -> bool {
@@ -966,8 +1152,22 @@ fn is_remote_resource_url(url: &str) -> bool {
         || trimmed.starts_with("//")
 }
 
-fn is_cleartext_http(url: &str) -> bool {
-    strip_prefix_ignore_ascii_case(url.trim(), "http://").is_some()
+fn insecure_remote_reason(url: &str) -> Option<&'static str> {
+    let trimmed = url.trim();
+    if strip_prefix_ignore_ascii_case(trimmed, "http://").is_some() {
+        Some("HTTP")
+    } else if trimmed.starts_with("//") {
+        Some("//")
+    } else {
+        None
+    }
+}
+
+fn combine_reason(base: &str, extra: Option<&str>) -> String {
+    match extra {
+        Some(e) => format!("{base} · {e}"),
+        None => base.to_owned(),
+    }
 }
 
 fn extract_remote_host(url: &str) -> Option<String> {
@@ -994,28 +1194,59 @@ fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usi
     haystack.to_ascii_lowercase().find(needle_lower)
 }
 
+const INLINE_STYLE_URL_PROPS: &[&str] = &["background", "background-image", "list-style"];
+const DISALLOWED_CSS_FUNCTIONS: &[&str] = &[
+    "image-set(",
+    "-webkit-image-set(",
+    "image(",
+    "src(",
+    "cross-fade(",
+    "element(",
+    "paint(",
+    "expression(",
+];
+
 fn collect_inline_style_urls(style_val: &str, items: &mut Vec<BlockedResource>) {
-    let mut offset = 0usize;
-    let lower = style_val.to_ascii_lowercase();
-    while let Some(rel) = lower.get(offset..).and_then(|s| s.find("url(")) {
-        let abs = offset + rel;
-        let after = style_val.get(abs + 4..).unwrap_or_default();
-        let Some(close) = after.find(')') else {
-            break;
-        };
-        let raw_inner = after.get(..close).unwrap_or_default().trim();
-        let url = raw_inner.trim_matches(|c| c == '"' || c == '\'').trim();
-        if is_remote_resource_url(url) {
-            let snippet = style_val.get(abs..=abs + 4 + close).unwrap_or(url);
-            items.push(BlockedResource {
-                kind: BlockedResourceKind::CssResource,
-                url: url.to_owned(),
-                host: extract_remote_host(url),
-                snippet: truncate_snippet(&format!("style=\"…{snippet}…\"")),
-                reason: is_cleartext_http(url).then(|| "HTTP".to_owned()),
-            });
+    for (raw_prop, raw_val) in parse_css_declarations(style_val) {
+        let prop_lower = raw_prop.to_ascii_lowercase();
+        let val_lower = raw_val.to_ascii_lowercase();
+        let prop_allowed = INLINE_STYLE_URL_PROPS.contains(&prop_lower.as_str());
+        let decl_blocked_by_sanitizer = raw_val.contains('\\')
+            || val_lower.contains("javascript:")
+            || DISALLOWED_CSS_FUNCTIONS
+                .iter()
+                .any(|f| val_lower.contains(f));
+
+        let mut offset = 0usize;
+        while let Some(rel) = val_lower.get(offset..).and_then(|s| s.find("url(")) {
+            let abs = offset + rel;
+            let after = raw_val.get(abs + 4..).unwrap_or_default();
+            let Some(close) = after.find(')') else {
+                break;
+            };
+            let raw_inner = after.get(..close).unwrap_or_default().trim();
+            let url = raw_inner.trim_matches(|c| c == '"' || c == '\'').trim();
+            if is_remote_resource_url(url) {
+                let snippet = raw_val.get(abs..=abs + 4 + close).unwrap_or(url);
+                let policy = if prop_allowed
+                    && !decl_blocked_by_sanitizer
+                    && is_https_resource_url(url)
+                {
+                    RemoteResourcePolicy::LoadsWhenAllowed
+                } else {
+                    RemoteResourcePolicy::AlwaysBlocked
+                };
+                items.push(BlockedResource {
+                    kind: BlockedResourceKind::CssResource,
+                    policy,
+                    url: url.to_owned(),
+                    host: extract_remote_host(url),
+                    snippet: truncate_snippet(&format!("style=\"…{snippet}…\"")),
+                    reason: insecure_remote_reason(url).map(ToOwned::to_owned),
+                });
+            }
+            offset = abs + 4 + close + 1;
         }
-        offset = abs + 4 + close + 1;
     }
 }
 
@@ -1030,10 +1261,14 @@ fn collect_css_remote_resources(css: &str, items: &mut Vec<BlockedResource>) {
         if let Some(url) = extract_css_import_url(rule)
             && is_remote_resource_url(&url)
         {
+            let reason = insecure_remote_reason(&url)
+                .map(|r| format!("<style> · {r}"))
+                .or_else(|| Some("<style>".to_owned()));
             items.push(BlockedResource {
                 kind: BlockedResourceKind::RemoteStylesheet,
+                policy: RemoteResourcePolicy::AlwaysBlocked,
                 host: extract_remote_host(&url),
-                reason: is_cleartext_http(&url).then(|| "HTTP".to_owned()),
+                reason,
                 url,
                 snippet: truncate_snippet(rule),
             });
@@ -1051,17 +1286,21 @@ fn collect_css_remote_resources(css: &str, items: &mut Vec<BlockedResource>) {
         let raw_inner = after.get(..close).unwrap_or_default().trim();
         let url = raw_inner.trim_matches(|c| c == '"' || c == '\'').trim();
         if is_remote_resource_url(url)
-            && !items
-                .iter()
-                .any(|existing| existing.kind == BlockedResourceKind::RemoteStylesheet && existing.url == url)
+            && !items.iter().any(|existing| {
+                existing.kind == BlockedResourceKind::RemoteStylesheet && existing.url == url
+            })
         {
             let snippet = css.get(abs..=abs + 4 + close).unwrap_or(url);
+            let reason = insecure_remote_reason(url)
+                .map(|r| format!("<style> · {r}"))
+                .or_else(|| Some("<style>".to_owned()));
             items.push(BlockedResource {
                 kind: BlockedResourceKind::CssResource,
+                policy: RemoteResourcePolicy::AlwaysBlocked,
                 url: url.to_owned(),
                 host: extract_remote_host(url),
                 snippet: truncate_snippet(snippet),
-                reason: is_cleartext_http(url).then(|| "HTTP".to_owned()),
+                reason,
             });
         }
         url_offset = abs + 4 + close + 1;
@@ -1393,24 +1632,35 @@ mod tests {
         }];
         let html = r#"<p>Hi\u{200B} there</p>
             <img src="cid:logo@flux.example" alt="logo">
+            <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" width="1" height="1">
             <img src="https://track.example/open.gif" width="1" height="1">
-            <img src="https://track.example/h.png" style="display: none">"#
+            <img src="https://track.example/style-pixel.gif" style="width: 1px; height: 1px !important">
+            <img src="https://cdn.example/dark-logo.png" width="90" height="16" style="display: none; max-height: 0">
+            <img src="https://cdn.example/visible.png" width="200" height="40">"#
             .replace(r"\u{200B}", "\u{200B}");
 
         let blocked = build_safe_html_document(&html, &attachments, false, test_theme());
         assert_eq!(blocked.trackers_blocked, 2);
+        assert_eq!(blocked.hidden_images_blocked, 1);
         assert!(blocked.referenced_parts.contains("1.2"));
         assert!(blocked.document.contains("img-src fluxmail-cid: data:;"));
         assert!(blocked.document.contains("script-src 'none';"));
         assert!(blocked.document.contains("fluxmail-cid://part/1.2"));
+        assert!(blocked.document.contains("data:image/gif;base64,"));
         assert!(!blocked.document.contains("track.example"));
+        assert!(!blocked.document.contains("dark-logo.png"));
+        assert!(blocked.document.contains("visible.png"));
         assert!(!blocked.document.contains('\u{200B}'));
 
         let allowed = build_safe_html_document(&html, &attachments, true, test_theme());
+        assert_eq!(allowed.trackers_blocked, 2);
+        assert_eq!(allowed.hidden_images_blocked, 1);
         assert!(allowed.document.contains("img-src https: fluxmail-cid: data:;"));
         assert!(!allowed.document.contains("img-src http:"));
+        assert!(!allowed.document.contains("track.example"));
+        assert!(!allowed.document.contains("dark-logo.png"));
+        assert!(allowed.document.contains("visible.png"));
     }
-
     #[test]
     fn cid_request_round_trips_encoded_part_ids() {
         let encoded = encode_url_segment("1.2/foo bar");
@@ -1473,45 +1723,71 @@ mod tests {
                 </style>
             </head>
             <body background="https://bg.example.com/tile.jpg">
-                <img src="cid:inline-logo" width="120" height="40">
-                <img src="data:image/png;base64,AAA=" width="10" height="10">
+                <table background="https://bg.example.com/cell.jpg"><tr><td>
+                <img src="cid:inline-logo" width="1" height="1">
+                <img src="data:image/png;base64,AAA=" style="display:none">
                 <img src="https://cdn.agenfora.com/HeroBanner.PNG?v=2" width="600">
                 <img src="https://track.agenfora.com/open?Token=AbC123" width="1" height="1">
-                <img src="http://pixel.example.org/p.gif" style="display: none">
+                <img alt="ChatGPT" class="email-wordmark-dark" src="https://persistent.oaistatic.com/wordmark-white.png" width="90" height="16" style="display:none;max-height:0;overflow:hidden;">
+                <img src="http://pixel.example.org/p.gif" width="100" height="40">
                 <div style="background-image: url('https://assets.example.com/card.webp')">Hi</div>
+                </td></tr></table>
             </body>
             </html>
         "#;
         let items = inspect_blocked_content(raw);
-        assert_eq!(items.len(), 8);
+        assert_eq!(items.len(), 10);
 
-        assert_eq!(items[0].kind, BlockedResourceKind::RemoteStylesheet);
-        assert_eq!(items[0].url, "https://cdn.example.com/mail.css");
-        assert_eq!(items[0].host.as_deref(), Some("cdn.example.com"));
+        // Rank 0: suspected tracking pixels first
+        assert_eq!(items[0].kind, BlockedResourceKind::TrackingPixel);
+        assert_eq!(items[0].policy, RemoteResourcePolicy::AlwaysBlocked);
+        assert_eq!(items[0].url, "https://track.agenfora.com/open?Token=AbC123");
+        assert_eq!(items[0].reason.as_deref(), Some("1×1 px"));
 
-        assert_eq!(items[1].kind, BlockedResourceKind::RemoteStylesheet);
-        assert_eq!(items[1].url, "https://fonts.example.org/sans.css");
+        // Rank 1: resources that will actually send HTTPS requests when allowed
+        assert_eq!(items[1].kind, BlockedResourceKind::RemoteBackground);
+        assert_eq!(items[1].policy, RemoteResourcePolicy::LoadsWhenAllowed);
+        assert_eq!(items[1].url, "https://bg.example.com/cell.jpg");
 
-        assert_eq!(items[2].kind, BlockedResourceKind::CssResource);
-        assert_eq!(items[2].url, "http://img.example.net/bg.png");
-        assert_eq!(items[2].reason.as_deref(), Some("HTTP"));
+        assert_eq!(items[2].kind, BlockedResourceKind::RemoteImage);
+        assert_eq!(items[2].policy, RemoteResourcePolicy::LoadsWhenAllowed);
+        assert_eq!(items[2].url, "https://cdn.agenfora.com/HeroBanner.PNG?v=2");
+        assert_eq!(items[2].host.as_deref(), Some("cdn.agenfora.com"));
 
-        assert_eq!(items[3].kind, BlockedResourceKind::RemoteBackground);
-        assert_eq!(items[3].url, "https://bg.example.com/tile.jpg");
+        assert_eq!(items[3].kind, BlockedResourceKind::CssResource);
+        assert_eq!(items[3].policy, RemoteResourcePolicy::LoadsWhenAllowed);
+        assert_eq!(items[3].url, "https://assets.example.com/card.webp");
+        assert_eq!(items[3].host.as_deref(), Some("assets.example.com"));
 
-        assert_eq!(items[4].kind, BlockedResourceKind::RemoteImage);
-        assert_eq!(items[4].url, "https://cdn.agenfora.com/HeroBanner.PNG?v=2");
-        assert_eq!(items[4].host.as_deref(), Some("cdn.agenfora.com"));
+        // Rank 2: CSS-hidden remote images (always stripped)
+        assert_eq!(items[4].kind, BlockedResourceKind::HiddenRemoteImage);
+        assert_eq!(items[4].policy, RemoteResourcePolicy::AlwaysBlocked);
+        assert_eq!(items[4].reason.as_deref(), Some("display:none"));
 
-        assert_eq!(items[5].kind, BlockedResourceKind::TrackingPixel);
-        assert_eq!(items[5].url, "https://track.agenfora.com/open?Token=AbC123");
-        assert_eq!(items[5].reason.as_deref(), Some("1×1 px"));
+        // Rank 3: other permanently blocked resources in source order
+        assert_eq!(items[5].kind, BlockedResourceKind::RemoteStylesheet);
+        assert_eq!(items[5].policy, RemoteResourcePolicy::AlwaysBlocked);
+        assert_eq!(items[5].url, "https://cdn.example.com/mail.css");
+        assert_eq!(items[5].host.as_deref(), Some("cdn.example.com"));
 
-        assert_eq!(items[6].kind, BlockedResourceKind::TrackingPixel);
-        assert_eq!(items[6].reason.as_deref(), Some("display:none · HTTP"));
+        assert_eq!(items[6].kind, BlockedResourceKind::RemoteStylesheet);
+        assert_eq!(items[6].policy, RemoteResourcePolicy::AlwaysBlocked);
+        assert_eq!(items[6].url, "https://fonts.example.org/sans.css");
+        assert_eq!(items[6].reason.as_deref(), Some("<style>"));
 
         assert_eq!(items[7].kind, BlockedResourceKind::CssResource);
-        assert_eq!(items[7].url, "https://assets.example.com/card.webp");
-        assert_eq!(items[7].host.as_deref(), Some("assets.example.com"));
+        assert_eq!(items[7].policy, RemoteResourcePolicy::AlwaysBlocked);
+        assert_eq!(items[7].url, "http://img.example.net/bg.png");
+        assert_eq!(items[7].reason.as_deref(), Some("<style> · HTTP"));
+
+        assert_eq!(items[8].kind, BlockedResourceKind::RemoteBackground);
+        assert_eq!(items[8].policy, RemoteResourcePolicy::AlwaysBlocked);
+        assert_eq!(items[8].url, "https://bg.example.com/tile.jpg");
+
+        assert_eq!(items[9].kind, BlockedResourceKind::RemoteImage);
+        assert_eq!(items[9].policy, RemoteResourcePolicy::AlwaysBlocked);
+        assert_eq!(items[9].reason.as_deref(), Some("HTTP"));
+
+        assert_eq!(count_raw_tracking_pixels(raw), 1);
     }
 }

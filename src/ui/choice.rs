@@ -9,13 +9,13 @@ use nsh_core::prelude::*;
 
 use super::{
     motion::settle,
-    tokens::{DISABLED_OPACITY, RING_WIDTH, SWATCH_SIZE, control_height},
+    tokens::{DISABLED_OPACITY, HAIRLINE, RING_WIDTH, SWATCH_SIZE, control_height},
 };
 use crate::i18n::tr;
 
 /// The padding between the group's edge and its options: the options'
 /// corners are the group's, less it, so the two curves stay concentric.
-const INSET: f32 = 4.0;
+const INSET: f32 = 2.0;
 
 /// One option: its value, its label's key, and a swatch of its color where
 /// the option is one.
@@ -105,12 +105,17 @@ impl<T: Copy + PartialEq + 'static> IntoElement for Choice<T> {
                 .on_change(move |_: &bool| on_select(value))
                 .flex_row()
                 .items_center()
-                .gap_2()
+                .gap_1p5()
                 .min_h(px(control_height().0 - 2.0 * INSET))
-                .px_3()
+                .px_2p5()
                 .rounded(move || px((theme().radius.0 - INSET).max(0.0)))
-                .hover(|s| s.bg(move || theme().background.opacity(0.5)))
-                .checked_style(|s| s.bg(move || theme().background).shadow_sm())
+                .hover(|s| s.bg(move || theme().card.opacity(0.5)))
+                .checked_style(|s| {
+                    s.bg(move || theme().card)
+                        .border(HAIRLINE)
+                        .border_color(move || theme().border.opacity(0.5))
+                        .shadow_xs()
+                })
                 .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
             settle(item, reduced)
                 .child(swatch.map(|color| {
@@ -122,7 +127,7 @@ impl<T: Copy + PartialEq + 'static> IntoElement for Choice<T> {
                 }))
                 .child(
                     text(tr(label))
-                        .text_sm()
+                        .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || {
                             if picked() {
@@ -138,10 +143,12 @@ impl<T: Copy + PartialEq + 'static> IntoElement for Choice<T> {
             .flex_row()
             .flex_wrap()
             .self_start()
-            .gap_1()
+            .gap_0p5()
             .p(px(INSET))
             .rounded(move || theme().radius)
-            .bg(move || theme().muted)
+            .bg(move || theme().muted.opacity(0.85))
+            .border(HAIRLINE)
+            .border_color(move || theme().border.opacity(0.6))
             .opacity(move || {
                 if disabled_for_group() {
                     DISABLED_OPACITY

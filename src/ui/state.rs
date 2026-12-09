@@ -11,20 +11,14 @@ use nsh_core::{AccessibilityState, prelude::*};
 use super::{
     button::{Variant, button},
     icon::{Icon, IconSize, icon},
-    motion::{FAST_MS, RISE_SM, rise_in},
-    tokens::PLACEHOLDER_MAX_WIDTH,
+    motion::{FAST_MS, RISE_SM, pulse_ring, rise_in, spinner_animation},
+    tokens::{HAIRLINE, PLACEHOLDER_MAX_WIDTH},
 };
 use crate::i18n::tr;
 
 /// The bordered, centered surface the states share.
 fn surface() -> View {
-    view()
-        .items_center()
-        .gap_1()
-        .p_6()
-        .rounded(move || theme().radius)
-        .border_1()
-        .border_color(move || theme().border)
+    view().items_center().gap_1().py_6().px_4()
 }
 
 fn heading(title: &'static str) -> Text {
@@ -67,13 +61,7 @@ pub(crate) fn pane_placeholder(
         .justify_center()
         .gap_3()
         .p_6()
-        .child(
-            view()
-                .p_3()
-                .rounded_full()
-                .bg(move || theme().secondary)
-                .child(icon(glyph, IconSize::Lg).text_color(move || theme().secondary_foreground)),
-        )
+        .child(icon(glyph, IconSize::Lg).text_color(move || theme().muted_foreground.opacity(0.75)))
         .child(
             view()
                 .items_center()
@@ -89,17 +77,93 @@ pub(crate) fn pane_placeholder(
         )
 }
 
-/// A region whose content is on its way (`message` is a key). The text
-/// pulses while it waits (not at all with reduced motion); screen readers
-/// hear it as busy.
+/// A region whose content is on its way (`message` is a key). Centered both
+/// vertically and horizontally in its container with a refined rotating arc
+/// and soft pulsing halo (still under reduced motion); screen readers hear it
+/// as busy.
 pub(crate) fn loading_state(message: &'static str) -> impl IntoElement {
     let reduced = reduce_motion();
+    let entrance = motion().entering(rise_in(RISE_SM, FAST_MS, 0.0));
+    let indicator = view()
+        .relative()
+        .size(px(44.0))
+        .items_center()
+        .justify_center()
+        .accessibility_elements_hidden(true)
+        .when(!reduced, |container| {
+            let halo = motion().entering(pulse_ring());
+            container.child(
+                view()
+                    .absolute()
+                    .inset(px(2.0))
+                    .rounded_full()
+                    .border(HAIRLINE)
+                    .border_color(move || theme().primary.opacity(0.32))
+                    .bind_motion(&halo),
+            )
+        })
+        .child(
+            view()
+                .size(px(40.0))
+                .rounded_full()
+                .items_center()
+                .justify_center()
+                .bg(move || theme().muted.opacity(0.55))
+                .border(HAIRLINE)
+                .border_color(move || theme().border.opacity(0.75))
+                .shadow_xs()
+                .child(
+                    icon(Icon::Loader, IconSize::Nav)
+                        .text_color(move || theme().primary)
+                        .when(!reduced, |glyph| glyph.animation(spinner_animation())),
+                ),
+        );
+
     view()
+        .flex_grow(1.0)
+        .w_full()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .py_8()
+        .px_4()
+        .bind_motion(&entrance)
         .accessibility_state(|| AccessibilityState {
             busy: true,
             ..AccessibilityState::default()
         })
-        .child(body(tr(message)).when(!reduced, |message| message.animate_pulse()))
+        .child(indicator)
+        .child(
+            text(tr(message))
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_center()
+                .text_color(move || theme().muted_foreground),
+        )
+}
+
+/// Compact inline loading strip for regions that keep showing their content
+/// below (for example while moving or archiving a message).
+pub(crate) fn loading_banner(message: &'static str) -> impl IntoElement {
+    let reduced = reduce_motion();
+    view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .py_2()
+        .px_4()
+        .accessibility_state(|| AccessibilityState {
+            busy: true,
+            ..AccessibilityState::default()
+        })
+        .child(
+            icon(Icon::Loader, IconSize::Sm)
+                .text_color(move || theme().primary)
+                .when(!reduced, |glyph| glyph.animation(spinner_animation())),
+        )
+        .child(body(tr(message)))
 }
 
 /// Keeps the recovery action in place after the notification is dismissed.

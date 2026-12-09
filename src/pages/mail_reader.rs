@@ -22,15 +22,16 @@ use crate::{
     i18n::tr,
     mail_security::{
         BridgeMessage, LinkDecision, LinkWarning, MAX_TEXT_PREVIEW_BYTES, PreparedHtml,
-        attachment_kind, build_safe_html_document, clean_invisible_text, decode_cid_request_part,
-        format_file_size, inspect_blocked_content, inspect_link, is_dangerous_attachment,
-        is_previewable_image, is_previewable_text, parse_bridge_message, sanitize_filename,
-        truncate_source_preview, visible_attachments,
+        attachment_kind, build_safe_html_document, clean_invisible_text,
+        count_raw_tracking_pixels, decode_cid_request_part, format_file_size,
+        inspect_blocked_content, inspect_link, is_dangerous_attachment, is_previewable_image,
+        is_previewable_text, parse_bridge_message, sanitize_filename, truncate_source_preview,
+        visible_attachments,
     },
     nav::Nav,
     store::{Message, Store},
     ui::{
-        self, Icon, PaneSurface,
+        self, CopyDone, CopyState, Icon, PaneSurface,
         reader::{self as styled, AttachmentCardData, PreviewContent},
     },
 };
@@ -379,7 +380,7 @@ fn selected_message(
                 .child(mark),
             trailing,
         ))
-        .child(when(busy, || ui::loading_state("mail.reader.moving")))
+        .child(when(busy, || ui::loading_banner("mail.reader.moving")))
         .child(styled::message(
             dynamic(move || {
                 envelope.with(|envelope| {
@@ -440,13 +441,7 @@ fn selected_message(
                 styled::link_confirm_dialog(
                     url,
                     warnings,
-                    move || {
-                        let text = copy_url.to_string();
-                        spawn(async move {
-                            let _ = set_clipboard(text).await;
-                        });
-                        pending_link.set(None);
-                    },
+                    move |done| copy_to_clipboard(copy_url.to_string(), done),
                     move || {
                         let target = open_target.to_string();
                         pending_link.set(None);
@@ -494,34 +489,38 @@ fn selected_message(
             if !inspecting_blocked.get() {
                 return None;
             }
-            let raw_html = body.with(|body| {
-                body.and_then(|b| b.raw_html.clone().or_else(|| b.safe_html.clone()))
+            let (raw_html, remote_allowed) = body.with(|body| {
+                body.and_then(|b| {
+                    let html = b.raw_html.clone().or_else(|| b.safe_html.clone())?;
+                    Some((html, b.remote_allowed))
+                })
             })?;
+            let allow_remote_https =
+                remote_allowed || once_remote_html.with(Option::is_some);
             let items = inspect_blocked_content(&raw_html);
             let (preview_source, truncated) = truncate_source_preview(&raw_html);
             let full_source_for_copy = raw_html;
             Some(
                 styled::blocked_content_dialog(
                     items,
+                    allow_remote_https,
                     SharedString::from(preview_source),
                     truncated,
-                    move |url| {
-                        spawn(async move {
-                            let _ = set_clipboard(url).await;
-                        });
-                    },
-                    move || {
-                        let text = full_source_for_copy.clone();
-                        spawn(async move {
-                            let _ = set_clipboard(text).await;
-                        });
-                    },
+                    copy_to_clipboard,
+                    move |done| copy_to_clipboard(full_source_for_copy.clone(), done),
                     move || inspecting_blocked.set(false),
                 )
                 .into_element(),
             )
         }))
         .into_element()
+}
+
+fn copy_to_clipboard(text: String, done: CopyDone) {
+    spawn(async move {
+        let result = set_clipboard(text).await;
+        done(CopyState::from_clipboard_write(result));
+    });
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -579,27 +578,34 @@ fn message_notices(
                 data.raw_html.is_some() || data.safe_html.is_some(),
                 data.remote_allowed,
                 data.blocked_remote,
+                data.raw_html.as_deref().map(count_raw_tracking_pixels).unwrap_or(0),
             )
         })
     });
-    if let Some((has_safe_html, can_inspect, remote_allowed, blocked_remote)) = body_meta {
+    if let Some((has_safe_html, can_inspect, remote_allowed, blocked_remote, raw_trackers)) =
+        body_meta
+    {
         let show_plain = plain_mode.get() || web_unavailable.get() || !has_safe_html;
         let allow_remote_https = remote_allowed || once_remote_html.with(Option::is_some);
-        let trackers_blocked = prepared_html.with(|p| p.as_ref().map_or(0, |p| p.trackers_blocked));
-        let effective_blocked = if allow_remote_https {
-            0
+        let (stripped_trackers, hidden_images) = prepared_html.with(|p| {
+            p.as_ref()
+                .map_or((0, 0), |p| (p.trackers_blocked, p.hidden_images_blocked))
+        });
+        let (effective_blocked, trackers_shown, hidden_shown) = if allow_remote_https {
+            (0, stripped_trackers, hidden_images)
         } else {
-            blocked_remote
+            (blocked_remote, raw_trackers, 0)
         };
 
-        if !show_plain && (effective_blocked > 0 || trackers_blocked > 0) {
+        if !show_plain && (effective_blocked > 0 || trackers_shown > 0 || hidden_shown > 0) {
             let sender = sender_address.get();
             let can_allow = sender.is_some();
             let sender_for_allow = sender;
             notices.push(
                 styled::remote_content_banner(
                     effective_blocked,
-                    trackers_blocked,
+                    trackers_shown,
+                    hidden_shown,
                     move || loading_remote.get(),
                     can_allow,
                     can_inspect,

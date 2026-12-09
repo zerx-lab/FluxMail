@@ -4,12 +4,16 @@ use std::rc::Rc;
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
+use super::tokens::HAIRLINE;
+
 
 /// Horizontal insets align the dividers with the row content.
 pub(crate) fn list(rows: impl IntoElement) -> impl IntoElement {
     view()
         .px_4()
         .rounded(move || theme().radius)
+        .border(HAIRLINE)
+        .border_color(move || theme().border)
         .bg(move || theme().card)
         .child(rows)
 }
