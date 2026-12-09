@@ -3,7 +3,7 @@ id: imap-wire-gotchas
 kind: gotcha
 summary: fluxmail-imap 是自写协议层(不再用 imap crate);COMPRESS 启用时 OK 之后已缓冲字节须交给解压层;非 ASCII 的 LOGIN 凭据必须用 literal;STORE 先清后设,UNCHANGEDSINCE 拒绝见 [MODIFIED];UNKNOWN-CTE 后整段回退不得再用 BINARY;SAVE PARTIAL 不能带 COUNT;OBJECTID 下复制与移动同 EMAILID
 anchors: [crates/fluxmail-imap/src/client.rs, crates/fluxmail-imap/src/deflate.rs, crates/fluxmail-imap/src/login.rs, crates/fluxmail-imap/src/session.rs, crates/fluxmail-imap/src/search.rs]
-verified: 2026-12-03
+verified: 2026-12-09
 ttl_days: 90
 ---
 

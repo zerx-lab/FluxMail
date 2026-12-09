@@ -3,7 +3,7 @@ id: nsh-part-state-styles
 kind: gotcha
 summary: NSH 0.8.0 组件部件样式(item_style 等 TextPartStyle/StyleRefinement)没有 focus:/hover: 变体方法,状态样式只能走 *_class 主题类(如 focus:bg-accent);View::expanded_style 收 Style 值不收闭包
 anchors: [src/ui/palette.rs, src/ui/menu.rs]
-verified: 2026-12-06
+verified: 2026-12-09
 ---
 
 ## 结论
