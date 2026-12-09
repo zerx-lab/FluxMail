@@ -130,10 +130,12 @@ fn workbench_view() -> impl IntoElement {
                 },
             ),
             view()
+                .flex_1()
                 .flex_row()
                 .items_center()
                 .gap_1()
                 .min_w(px(0.0))
+                .overflow_hidden()
                 .child(extensions.render_slot(SlotId::TitlebarStart))
                 .child(ui::tab_strip(
                     "workbench.tabs",

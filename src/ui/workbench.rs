@@ -145,23 +145,32 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
                 .flex_row()
                 .items_center()
                 .gap_1p5()
+                .w_full()
+                .min_w(px(0.0))
                 .min_h(TAB_HEIGHT)
                 .max_w(TAB_MAX_WIDTH)
+                .overflow_hidden()
                 .ps_2p5()
                 .rounded(px(7.0))
                 .hover(|s| s.bg(move || theme().secondary.opacity(0.7)))
                 .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
                 .transition_colors()
                 .duration(INSTANT_MS)
-                .child(icon(glyph, IconSize::Sm).text_color(move || {
-                    if current() {
-                        theme().primary
-                    } else {
-                        theme().muted_foreground
-                    }
-                }))
+                .child(
+                    icon(glyph, IconSize::Sm)
+                        .flex_shrink(0.0)
+                        .text_color(move || {
+                            if current() {
+                                theme().primary
+                            } else {
+                                theme().muted_foreground
+                            }
+                        }),
+                )
                 .child(
                     text(display)
+                        .flex_1()
+                        .min_w(px(0.0))
                         .truncate()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
@@ -173,8 +182,15 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
                             }
                         }),
                 );
-            let tab = if closable { tab.pe_6() } else { tab.pe_3() };
+            let tab = if closable { tab.pe_7() } else { tab.pe_3() };
             view()
+                .relative()
+                .min_w(if closable { px(72.0) } else { px(0.0) })
+                .max_w(TAB_MAX_WIDTH)
+                .flex_shrink(if closable { 1.0 } else { 0.0 })
+                .overflow_hidden()
+                .rounded(px(7.0))
+                .tooltip(tip(move || display().to_string(), Placement::Bottom))
                 .bind_motion(&entrance)
                 .child(settle(tab, reduced))
                 .child(closable.then(|| {
@@ -198,6 +214,8 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
         .accessibility_label(move || Some(SharedString::from(nsh_core::t!(name))))
         .flex_row()
         .items_center()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .gap_1()
         .indicator_style(|s: StyleRefinement| {
             s.top(px(0.0))

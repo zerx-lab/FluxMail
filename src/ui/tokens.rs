@@ -35,7 +35,7 @@ pub(crate) const ACTIVITY_ITEM: Points = px(30.0);
 /// A tab of the title bar's strip: its height, and the widest its label
 /// runs before it truncates.
 pub(crate) const TAB_HEIGHT: Points = px(24.0);
-pub(crate) const TAB_MAX_WIDTH: Points = px(180.0);
+pub(crate) const TAB_MAX_WIDTH: Points = px(208.0);
 
 /// The widest the title bar's search button grows.
 pub(crate) const SEARCH_MAX_WIDTH: Points = px(200.0);
