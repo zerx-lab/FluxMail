@@ -9,7 +9,7 @@ ttl_days: 90
 
 ## 结论
 - `split_view` 非 iOS 内部是 dock area,固定 320/320 起始宽度,无设宽 prop;0.8.0 的 `layout` 事件只报各栏尺寸,app 仍设不了列宽。
-- 桌面在同一份归一化 `dock_area` 布局上调整列宽和左侧停靠区。收起侧栏时保留上次展开的宽度。窗口最小宽度为 900pt。
+- 桌面用独立持久裁剪壳(`ElementRef::animate_layout` + `resize_handle`)承载侧边栏以实现收起/展开双向宽度缓动，列表与阅读栏用受控 `dock_area` 恢复列宽；收起侧栏时保留上次展开的宽度。窗口最小宽度为 900pt。
 - 窗口大小/位置/模式:`window().restore_bounds(true)`,NSH 存在 storage 键 `nsh.window:<id>`。
 
 ## 如何应用
