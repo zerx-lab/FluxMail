@@ -358,13 +358,16 @@ impl Http {
     ) -> Result<Response<Body>, RemoteError> {
         let cost = paths.iter().map(|path| quota::cost(method, path)).sum();
         let request = self.build(Method::POST, uri, headers, bytes)?;
-        Self::success(self.run_charged(request, cost, false).inspect_err(|error| {
-            if error.kind == RemoteErrorKind::RateLimited
-                && let Some(budget) = &self.budget
-            {
-                budget.shrink_batch(paths.len());
-            }
-        })?)
+        Self::success(
+            self.run_charged(request, cost, false)
+                .inspect_err(|error| {
+                    if error.kind == RemoteErrorKind::RateLimited
+                        && let Some(budget) = &self.budget
+                    {
+                        budget.shrink_batch(paths.len());
+                    }
+                })?,
+        )
     }
 
     pub(crate) fn send_upload(

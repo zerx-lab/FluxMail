@@ -85,7 +85,6 @@ impl Budget {
         error.with_retry_after(wait)
     }
 
-
     pub(crate) fn success(&self) {
         lock(&self.state).success(now());
     }

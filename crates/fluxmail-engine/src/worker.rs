@@ -311,7 +311,8 @@ impl Worker<'_> {
                 let transient_limit = matches!(
                     &error,
                     Error::Remote(remote) if remote.kind == RemoteErrorKind::RateLimited
-                ) && quota_wait.is_some_and(|wait| wait <= SILENT_RATE_LIMIT_MAX_WAIT)
+                ) && quota_wait
+                    .is_some_and(|wait| wait <= SILENT_RATE_LIMIT_MAX_WAIT)
                     && self.transient_limits < SILENT_RATE_LIMIT_ATTEMPTS;
                 if (matches!(&error, Error::Remote(remote) if remote.kind == RemoteErrorKind::Paced)
                     || transient_limit)
