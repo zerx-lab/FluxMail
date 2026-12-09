@@ -455,27 +455,29 @@ pub(crate) fn remote_content_banner(
                             .text_color(move || theme().destructive),
                         )
                 }))
-                .child((blocked == 0 && trackers > 0 && hidden_images > 0).then(move || {
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            text("·")
+                .child(
+                    (blocked == 0 && trackers > 0 && hidden_images > 0).then(move || {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                text("·")
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                            .child(
+                                text(move || {
+                                    nsh_core::t!(
+                                        "mail.reader.hidden_images_blocked",
+                                        count = hidden_images
+                                    )
+                                })
                                 .text_xs()
                                 .text_color(move || theme().muted_foreground),
-                        )
-                        .child(
-                            text(move || {
-                                nsh_core::t!(
-                                    "mail.reader.hidden_images_blocked",
-                                    count = hidden_images
-                                )
-                            })
-                            .text_xs()
-                            .text_color(move || theme().muted_foreground),
-                        )
-                })),
+                            )
+                    }),
+                ),
         )
         .child(
             view()
@@ -505,17 +507,13 @@ pub(crate) fn remote_content_banner(
                         .items_center()
                         .gap_1()
                         .child(
-                            sized_button(
-                                Variant::Outline,
-                                ButtonSize::Sm,
-                                move || {
-                                    if loading() {
-                                        nsh_core::t!("mail.reader.loading_remote")
-                                    } else {
-                                        nsh_core::t!("mail.reader.load_remote_once")
-                                    }
-                                },
-                            )
+                            sized_button(Variant::Outline, ButtonSize::Sm, move || {
+                                if loading() {
+                                    nsh_core::t!("mail.reader.loading_remote")
+                                } else {
+                                    nsh_core::t!("mail.reader.load_remote_once")
+                                }
+                            })
                             .disabled(loading)
                             .on_press(on_load_once),
                         )
@@ -747,9 +745,7 @@ pub(crate) fn attachment_card(
                     .active(|s| s.scale(PRESS_SCALE_ICON))
             })
             .on_press(on_download)
-            .child(
-                icon(Icon::Download, IconSize::Sm).text_color(move || theme().muted_foreground),
-            ),
+            .child(icon(Icon::Download, IconSize::Sm).text_color(move || theme().muted_foreground)),
     );
 
     view()
@@ -855,28 +851,24 @@ pub(crate) fn link_confirm_dialog(
                 .px_5()
                 .py_4()
                 .gap_3p5()
-                .child(
+                .child(view().gap_2().children(warnings.into_iter().map(|warning| {
                     view()
+                        .flex_row()
+                        .items_start()
                         .gap_2()
-                        .children(warnings.into_iter().map(|warning| {
-                            view()
-                                .flex_row()
-                                .items_start()
-                                .gap_2()
-                                .child(
-                                    icon(Icon::ShieldAlert, IconSize::Sm)
-                                        .mt_0p5()
-                                        .text_color(move || theme().destructive),
-                                )
-                                .child(
-                                    text(tr(warning.key()))
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .text_sm()
-                                        .text_color(move || theme().popover_foreground),
-                                )
-                        })),
-                )
+                        .child(
+                            icon(Icon::ShieldAlert, IconSize::Sm)
+                                .mt_0p5()
+                                .text_color(move || theme().destructive),
+                        )
+                        .child(
+                            text(tr(warning.key()))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_sm()
+                                .text_color(move || theme().popover_foreground),
+                        )
+                })))
                 .child(
                     view()
                         .gap_1()
@@ -947,9 +939,17 @@ pub(crate) fn link_confirm_dialog(
 pub(crate) enum PreviewContent {
     Loading,
     Failed,
-    Image { bytes: Vec<u8>, mime: String },
-    Text { text: SharedString, truncated: Option<String> },
-    Unsupported { mime: SharedString },
+    Image {
+        bytes: Vec<u8>,
+        mime: String,
+    },
+    Text {
+        text: SharedString,
+        truncated: Option<String>,
+    },
+    Unsupported {
+        mime: SharedString,
+    },
 }
 
 /// Modal previewing an attachment (image, text/code, or file details) with
@@ -976,7 +976,9 @@ pub(crate) fn attachment_preview_dialog(
     let header_name = name.clone();
 
     let stage = dynamic(move || match content() {
-        PreviewContent::Loading => loading_state("mail.reader.attachment_downloading").into_element(),
+        PreviewContent::Loading => {
+            loading_state("mail.reader.attachment_downloading").into_element()
+        }
         PreviewContent::Failed => {
             let retry = Rc::clone(&on_retry);
             retry_state("mail.reader.attachment_failed", move || retry()).into_element()
@@ -993,10 +995,18 @@ pub(crate) fn attachment_preview_dialog(
                 .justify_center()
                 .rounded(small_radius)
                 .bg(move || theme().muted.opacity(0.5))
-                .child(image(src).w_full().max_h(px(476.0)).object_fit(ResizeMode::Contain))
+                .child(
+                    image(src)
+                        .w_full()
+                        .max_h(px(476.0))
+                        .object_fit(ResizeMode::Contain),
+                )
                 .into_element()
         }
-        PreviewContent::Text { text: body, truncated } => view()
+        PreviewContent::Text {
+            text: body,
+            truncated,
+        } => view()
             .gap_2()
             .child(
                 scroll()
@@ -1015,9 +1025,11 @@ pub(crate) fn attachment_preview_dialog(
                     ),
             )
             .child(truncated.map(|limit| {
-                text(move || nsh_core::t!("mail.reader.attachment_truncated", size = limit.as_str()))
-                    .text_xs()
-                    .text_color(move || theme().muted_foreground)
+                text(move || {
+                    nsh_core::t!("mail.reader.attachment_truncated", size = limit.as_str())
+                })
+                .text_xs()
+                .text_color(move || theme().muted_foreground)
             }))
             .into_element(),
         PreviewContent::Unsupported { mime } => view()
@@ -1292,18 +1304,14 @@ pub(crate) fn blocked_content_dialog(
                             .flex_wrap()
                             .items_center()
                             .gap_1()
-                            .child(
-                                text(tr(policy_key))
-                                    .text_xs()
-                                    .text_color(move || match policy {
-                                        RemoteResourcePolicy::AlwaysBlocked => {
-                                            theme().muted_foreground
-                                        }
-                                        RemoteResourcePolicy::LoadsWhenAllowed => {
-                                            theme().popover_foreground.opacity(0.75)
-                                        }
-                                    }),
-                            )
+                            .child(text(tr(policy_key)).text_xs().text_color(
+                                move || match policy {
+                                    RemoteResourcePolicy::AlwaysBlocked => theme().muted_foreground,
+                                    RemoteResourcePolicy::LoadsWhenAllowed => {
+                                        theme().popover_foreground.opacity(0.75)
+                                    }
+                                },
+                            ))
                             .child(reason.map(|reason| {
                                 text(format!("· {reason}"))
                                     .text_xs()
@@ -1474,7 +1482,11 @@ mod tests {
         app.wait_for("Loading message…").unwrap();
         let screen = app.screen();
         let header = screen.layout("text:Subject line").unwrap().unwrap().bounds;
-        let loading = screen.layout("text:Loading message…").unwrap().unwrap().bounds;
+        let loading = screen
+            .layout("text:Loading message…")
+            .unwrap()
+            .unwrap()
+            .bounds;
 
         let loading_center_x = loading.origin.x.0 + loading.size.width.0 / 2.0;
         assert!(

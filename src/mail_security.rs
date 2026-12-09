@@ -695,9 +695,15 @@ fn find_img_tag_start(haystack: &str) -> Option<usize> {
     let mut idx = 0;
     while idx + 4 <= bytes.len() {
         if bytes.get(idx) == Some(&b'<')
-            && bytes.get(idx + 1).is_some_and(|b| b.eq_ignore_ascii_case(&b'i'))
-            && bytes.get(idx + 2).is_some_and(|b| b.eq_ignore_ascii_case(&b'm'))
-            && bytes.get(idx + 3).is_some_and(|b| b.eq_ignore_ascii_case(&b'g'))
+            && bytes
+                .get(idx + 1)
+                .is_some_and(|b| b.eq_ignore_ascii_case(&b'i'))
+            && bytes
+                .get(idx + 2)
+                .is_some_and(|b| b.eq_ignore_ascii_case(&b'm'))
+            && bytes
+                .get(idx + 3)
+                .is_some_and(|b| b.eq_ignore_ascii_case(&b'g'))
             && bytes
                 .get(idx + 4)
                 .is_none_or(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>')
@@ -1035,9 +1041,7 @@ pub(crate) fn inspect_blocked_content(raw_html: &str) -> Vec<BlockedResource> {
                 || rel.contains("icon")
                 || rel.contains("preconnect")
                 || rel.contains("dns-prefetch");
-            if is_resource_link
-                && let Some(href) = extract_attr_value_preserve_case(tag, "href")
-            {
+            if is_resource_link && let Some(href) = extract_attr_value_preserve_case(tag, "href") {
                 let href_trimmed = href.trim();
                 if is_remote_resource_url(href_trimmed) {
                     items.push(BlockedResource {
@@ -1228,14 +1232,12 @@ fn collect_inline_style_urls(style_val: &str, items: &mut Vec<BlockedResource>) 
             let url = raw_inner.trim_matches(|c| c == '"' || c == '\'').trim();
             if is_remote_resource_url(url) {
                 let snippet = raw_val.get(abs..=abs + 4 + close).unwrap_or(url);
-                let policy = if prop_allowed
-                    && !decl_blocked_by_sanitizer
-                    && is_https_resource_url(url)
-                {
-                    RemoteResourcePolicy::LoadsWhenAllowed
-                } else {
-                    RemoteResourcePolicy::AlwaysBlocked
-                };
+                let policy =
+                    if prop_allowed && !decl_blocked_by_sanitizer && is_https_resource_url(url) {
+                        RemoteResourcePolicy::LoadsWhenAllowed
+                    } else {
+                        RemoteResourcePolicy::AlwaysBlocked
+                    };
                 items.push(BlockedResource {
                     kind: BlockedResourceKind::CssResource,
                     policy,
@@ -1313,7 +1315,12 @@ fn extract_css_import_url(rule: &str) -> Option<String> {
         let after = rule.get(pos + 4..)?;
         let close = after.find(')')?;
         let inner = after.get(..close)?.trim();
-        return Some(inner.trim_matches(|c| c == '"' || c == '\'').trim().to_owned());
+        return Some(
+            inner
+                .trim_matches(|c| c == '"' || c == '\'')
+                .trim()
+                .to_owned(),
+        );
     }
     let after_kw = rule.get(7..)?.trim_start();
     let quote = after_kw.chars().next().filter(|&c| c == '"' || c == '\'')?;
@@ -1418,9 +1425,7 @@ pub(crate) fn visible_attachments<'a>(
 ) -> Vec<&'a Attachment> {
     attachments
         .iter()
-        .filter(|att| {
-            !att.inline || plain_mode || !referenced_parts.contains(&att.part.0)
-        })
+        .filter(|att| !att.inline || plain_mode || !referenced_parts.contains(&att.part.0))
         .collect()
 }
 
@@ -1570,12 +1575,42 @@ mod tests {
 
     fn test_theme() -> ReaderTheme {
         ReaderTheme {
-            background: Hsla { h: 0.0, s: 0.0, l: 1.0, a: 1.0 },
-            foreground: Hsla { h: 0.0, s: 0.0, l: 0.1, a: 1.0 },
-            muted_foreground: Hsla { h: 0.0, s: 0.0, l: 0.45, a: 1.0 },
-            border: Hsla { h: 0.0, s: 0.0, l: 0.9, a: 1.0 },
-            link: Hsla { h: 0.6, s: 0.8, l: 0.5, a: 1.0 },
-            quote_bg: Hsla { h: 0.0, s: 0.0, l: 0.96, a: 1.0 },
+            background: Hsla {
+                h: 0.0,
+                s: 0.0,
+                l: 1.0,
+                a: 1.0,
+            },
+            foreground: Hsla {
+                h: 0.0,
+                s: 0.0,
+                l: 0.1,
+                a: 1.0,
+            },
+            muted_foreground: Hsla {
+                h: 0.0,
+                s: 0.0,
+                l: 0.45,
+                a: 1.0,
+            },
+            border: Hsla {
+                h: 0.0,
+                s: 0.0,
+                l: 0.9,
+                a: 1.0,
+            },
+            link: Hsla {
+                h: 0.6,
+                s: 0.8,
+                l: 0.5,
+                a: 1.0,
+            },
+            quote_bg: Hsla {
+                h: 0.0,
+                s: 0.0,
+                l: 0.96,
+                a: 1.0,
+            },
             dark: false,
         }
     }
@@ -1583,7 +1618,11 @@ mod tests {
     #[test]
     fn link_inspector_catches_phishing_http_punycode_userinfo_and_ip() {
         assert_eq!(
-            inspect_link("https://github.com/zerx-lab/FluxMail", "View results", false),
+            inspect_link(
+                "https://github.com/zerx-lab/FluxMail",
+                "View results",
+                false
+            ),
             LinkDecision::Open("https://github.com/zerx-lab/FluxMail".to_owned())
         );
         assert_eq!(
@@ -1655,7 +1694,11 @@ mod tests {
         let allowed = build_safe_html_document(&html, &attachments, true, test_theme());
         assert_eq!(allowed.trackers_blocked, 2);
         assert_eq!(allowed.hidden_images_blocked, 1);
-        assert!(allowed.document.contains("img-src https: fluxmail-cid: data:;"));
+        assert!(
+            allowed
+                .document
+                .contains("img-src https: fluxmail-cid: data:;")
+        );
         assert!(!allowed.document.contains("img-src http:"));
         assert!(!allowed.document.contains("track.example"));
         assert!(!allowed.document.contains("dark-logo.png"));
@@ -1665,7 +1708,10 @@ mod tests {
     fn cid_request_round_trips_encoded_part_ids() {
         let encoded = encode_url_segment("1.2/foo bar");
         let url = format!("{CID_SCHEME}://part/{encoded}");
-        assert_eq!(decode_cid_request_part(&url).as_deref(), Some("1.2/foo bar"));
+        assert_eq!(
+            decode_cid_request_part(&url).as_deref(),
+            Some("1.2/foo bar")
+        );
     }
 
     #[test]

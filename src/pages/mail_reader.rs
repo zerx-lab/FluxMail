@@ -22,11 +22,10 @@ use crate::{
     i18n::tr,
     mail_security::{
         BridgeMessage, LinkDecision, LinkWarning, MAX_TEXT_PREVIEW_BYTES, PreparedHtml,
-        attachment_kind, build_safe_html_document, clean_invisible_text,
-        count_raw_tracking_pixels, decode_cid_request_part, format_file_size,
-        inspect_blocked_content, inspect_link, is_dangerous_attachment, is_previewable_image,
-        is_previewable_text, parse_bridge_message, sanitize_filename, truncate_source_preview,
-        visible_attachments,
+        attachment_kind, build_safe_html_document, clean_invisible_text, count_raw_tracking_pixels,
+        decode_cid_request_part, format_file_size, inspect_blocked_content, inspect_link,
+        is_dangerous_attachment, is_previewable_image, is_previewable_text, parse_bridge_message,
+        sanitize_filename, truncate_source_preview, visible_attachments,
     },
     nav::Nav,
     store::{Message, Store},
@@ -133,11 +132,14 @@ fn selected_message(
             let cached = part_cache.with(|cache| cache.get(&part_key).cloned());
             let bytes = match cached {
                 Some(bytes) => Ok(bytes),
-                None => store.attachment(id, PartId(part_key.clone())).await.inspect(|b| {
-                    part_cache.with(|cache| {
-                        cache.insert(part_key, b.clone());
-                    });
-                }),
+                None => store
+                    .attachment(id, PartId(part_key.clone()))
+                    .await
+                    .inspect(|b| {
+                        part_cache.with(|cache| {
+                            cache.insert(part_key, b.clone());
+                        });
+                    }),
             };
             if request.is_cancelled() {
                 continue;
@@ -182,9 +184,8 @@ fn selected_message(
             })
         })
     });
-    let has_html = computed(move || {
-        body.with(|body| body.is_some_and(|body| body.safe_html.is_some()))
-    });
+    let has_html =
+        computed(move || body.with(|body| body.is_some_and(|body| body.safe_html.is_some())));
     let location = computed(move || {
         selected.with(|message| {
             message
@@ -478,8 +479,18 @@ fn selected_message(
                             .unwrap_or(PreviewContent::Loading)
                     },
                     move || open_preview(store, id, retry_att.clone(), preview, part_cache),
-                    move || save_single_attachment(store, id, save_att.clone(), downloading, part_cache),
-                    move || open_attachment_external(store, id, open_att.clone(), downloading, part_cache),
+                    move || {
+                        save_single_attachment(store, id, save_att.clone(), downloading, part_cache)
+                    },
+                    move || {
+                        open_attachment_external(
+                            store,
+                            id,
+                            open_att.clone(),
+                            downloading,
+                            part_cache,
+                        )
+                    },
                     move || preview.set(None),
                 )
                 .into_element()
@@ -495,8 +506,7 @@ fn selected_message(
                     Some((html, b.remote_allowed))
                 })
             })?;
-            let allow_remote_https =
-                remote_allowed || once_remote_html.with(Option::is_some);
+            let allow_remote_https = remote_allowed || once_remote_html.with(Option::is_some);
             let items = inspect_blocked_content(&raw_html);
             let (preview_source, truncated) = truncate_source_preview(&raw_html);
             let full_source_for_copy = raw_html;
@@ -578,7 +588,10 @@ fn message_notices(
                 data.raw_html.is_some() || data.safe_html.is_some(),
                 data.remote_allowed,
                 data.blocked_remote,
-                data.raw_html.as_deref().map(count_raw_tracking_pixels).unwrap_or(0),
+                data.raw_html
+                    .as_deref()
+                    .map(count_raw_tracking_pixels)
+                    .unwrap_or(0),
             )
         })
     });
@@ -671,26 +684,27 @@ fn message_content(ctx: ReaderContentCtx) -> AnyElement {
         return ui::note(tr("mail.reader.empty_body")).into_element();
     };
 
-    let show_plain = ctx.plain_mode.get() || ctx.web_unavailable.get() || body_data.safe_html.is_none();
+    let show_plain =
+        ctx.plain_mode.get() || ctx.web_unavailable.get() || body_data.safe_html.is_none();
     let prepared = ctx.prepared_html.get();
     let referenced_parts = prepared
         .as_ref()
         .map(|p| p.referenced_parts.clone())
         .unwrap_or_default();
 
-    let visible: Vec<Attachment> = visible_attachments(
-        &body_data.attachments,
-        &referenced_parts,
-        show_plain,
-    )
-    .into_iter()
-    .cloned()
-    .collect();
+    let visible: Vec<Attachment> =
+        visible_attachments(&body_data.attachments, &referenced_parts, show_plain)
+            .into_iter()
+            .cloned()
+            .collect();
 
     let mut column = view().gap_4();
 
     if !visible.is_empty() {
-        let total_bytes: u64 = visible.iter().map(|att| att.size).fold(0u64, u64::saturating_add);
+        let total_bytes: u64 = visible
+            .iter()
+            .map(|att| att.size)
+            .fold(0u64, u64::saturating_add);
         let all_attachments = visible.clone();
         let store = ctx.store;
         let id = ctx.id;
@@ -698,8 +712,11 @@ fn message_content(ctx: ReaderContentCtx) -> AnyElement {
         let part_cache = ctx.part_cache;
         let downloading = ctx.downloading;
         let preview = ctx.preview;
-        let cards = view().flex_row().flex_wrap().gap_2().children(visible.into_iter().map(
-            move |att| {
+        let cards = view()
+            .flex_row()
+            .flex_wrap()
+            .gap_2()
+            .children(visible.into_iter().map(move |att| {
                 let unnamed = nsh_core::t!("mail.reader.attachment_unnamed");
                 let safe = sanitize_filename(att.name.as_deref(), &unnamed);
                 let card_data = AttachmentCardData {
@@ -716,23 +733,28 @@ fn message_content(ctx: ReaderContentCtx) -> AnyElement {
                     move || downloading.with(|set| set.contains(&part_key)),
                     move || open_preview(store, id, preview_att.clone(), preview, part_cache),
                     move || {
-                        save_single_attachment(store, id, download_att.clone(), downloading, part_cache)
+                        save_single_attachment(
+                            store,
+                            id,
+                            download_att.clone(),
+                            downloading,
+                            part_cache,
+                        )
                     },
                 )
-            },
-        ));
+            }));
         column = column.child(styled::attachments_section(
             all_attachments.len(),
             total_bytes,
             move || saving_all.get(),
-            move || save_all_attachments(store, id, all_attachments.clone(), saving_all, part_cache),
+            move || {
+                save_all_attachments(store, id, all_attachments.clone(), saving_all, part_cache)
+            },
             cards,
         ));
     }
 
-    if !show_plain
-        && let Some(prepared) = prepared
-    {
+    if !show_plain && let Some(prepared) = prepared {
         let document = prepared.document;
         let web_height = ctx.web_height;
         let hovered_link = ctx.hovered_link;
@@ -906,10 +928,14 @@ fn save_single_attachment(
     spawn(async move {
         let picked = pick_save_path(SaveDialog::new().file_name(&safe.name)).await;
         match picked {
-            Ok(Some(dest)) => match fetch_part_cached(store, message, attachment.part, cache).await {
+            Ok(Some(dest)) => match fetch_part_cached(store, message, attachment.part, cache).await
+            {
                 Ok(bytes) => {
                     let write_res = blocking(move || std::fs::write(&dest, &bytes)).await;
-                    if let Err(err) = write_res.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string())) {
+                    if let Err(err) = write_res
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()))
+                    {
                         store.report("notifications.attachment", Message::Unavailable(err));
                     }
                 }
@@ -958,7 +984,10 @@ fn save_all_attachments(
                                     .map_err(|e| e.to_string())
                                     .and_then(|r| r.map_err(|e| e.to_string()))
                                 {
-                                    store.report("notifications.attachment", Message::Unavailable(err));
+                                    store.report(
+                                        "notifications.attachment",
+                                        Message::Unavailable(err),
+                                    );
                                     break;
                                 }
                             }
