@@ -7,10 +7,9 @@ use fluxmail_proto::{
 };
 use nsh_core::prelude::*;
 
-use super::compose::ComposeRequest;
 use crate::{
     i18n::tr,
-    nav::{Mailbox, Nav, SettingsSection},
+    nav::{ComposeRequest, Mailbox, Nav, SettingsSection},
     store::{Message, Store},
     ui::{self, Icon, PaneSurface, Variant},
 };
@@ -251,7 +250,6 @@ pub(super) fn mailbox(
     store: Store,
     nav: Nav,
     list: MailList,
-    compose: Signal<Option<ComposeRequest>>,
     outbox: Signal<bool>,
 ) -> AnyElement {
     let draft = list.draft;
@@ -303,14 +301,14 @@ pub(super) fn mailbox(
                     });
                 }),
         )
-        .child(
+        .child((!is_desktop()).then(|| {
             ui::header_button(Icon::Outbox, "mail.outbox", || false)
-                .on_press(move || outbox.set(true)),
-        )
+                .on_press(move || outbox.set(true))
+        }))
         .child(
             ui::header_button(Icon::Compose, "mail.compose", || false)
                 .disabled(move || !can_send())
-                .on_press(move || compose.set(Some(ComposeRequest::New))),
+                .on_press(move || nav.open_compose(ComposeRequest::New)),
         );
     let filter_bar = filter_pills(list);
     let search = view().px_4().pb_2().child(ui::search_field(

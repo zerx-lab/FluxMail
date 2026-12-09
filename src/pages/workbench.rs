@@ -7,13 +7,18 @@
 use nsh_core::prelude::*;
 
 use super::{
-    add_account::add_account_dialog, contacts::contacts, mail::mail, settings::settings_tab,
+    add_account::add_account_dialog,
+    compose::{ComposeTabCache, compose_tab},
+    contacts::contacts,
+    mail::mail,
+    settings::settings_tab,
+    tasks::task_bell,
     welcome::welcome_panel,
 };
 use crate::{
     commands::{Command, Context},
     i18n::tr,
-    nav::{Nav, SettingsSection, Tab},
+    nav::{ComposeRequest, Nav, SettingsSection, Tab},
     store::{Preferences, Store},
     ui::{self, ButtonSize, Icon, PaletteItem, StripTab, Variant, activity},
 };
@@ -29,6 +34,15 @@ pub(crate) fn workbench(store: Store, nav: Nav, prefs: Preferences) -> impl Into
             });
         }
     }
+    on_key("mod+n", move |_| {
+        let can_send = store
+            .accounts()
+            .iter()
+            .any(|account| account.settings.is_some());
+        if can_send {
+            nav.open_compose(ComposeRequest::New);
+        }
+    });
     let rail_tools = view()
         .items_center()
         .gap_1p5()
@@ -67,12 +81,20 @@ pub(crate) fn workbench(store: Store, nav: Nav, prefs: Preferences) -> impl Into
             ),
             ui::tab_strip(
                 "workbench.tabs",
-                move || nav.tabs().into_iter().map(strip_tab).collect(),
+                move || nav.tabs().into_iter().map(|tab| strip_tab(nav, tab)).collect(),
                 move || nav.active(),
                 move |tab| nav.activate(tab),
                 move |tab| nav.close(tab),
             ),
-            ui::search_button(tr("command.search"), "mod+k").on_press(move || nav.open_palette()),
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    ui::search_button(tr("command.search"), "mod+k")
+                        .on_press(move || nav.open_palette()),
+                )
+                .child(task_bell(store)),
         ))
         .child(
             view()
@@ -96,17 +118,42 @@ pub(crate) fn workbench(store: Store, nav: Nav, prefs: Preferences) -> impl Into
         .child(when(move || nav.palette_open(), move || palette(cx)))
 }
 /// How a tab shows in the strip.
-fn strip_tab(tab: Tab) -> StripTab<Tab> {
-    let (glyph, label) = match tab {
-        Tab::Mail => (Icon::Mail, "workbench.mail"),
-        Tab::Contacts => (Icon::Contacts, "contacts.title"),
-        Tab::Settings => (Icon::Settings, "settings.title"),
-    };
-    StripTab {
-        value: tab,
-        glyph,
-        label,
-        closable: tab.closable(),
+fn strip_tab(nav: Nav, tab: Tab) -> StripTab<Tab> {
+    match tab {
+        Tab::Mail => StripTab {
+            value: tab,
+            glyph: Icon::Mail,
+            label: "workbench.mail",
+            title: None,
+            closable: tab.closable(),
+        },
+        Tab::Contacts => StripTab {
+            value: tab,
+            glyph: Icon::Contacts,
+            label: "contacts.title",
+            title: None,
+            closable: tab.closable(),
+        },
+        Tab::Settings => StripTab {
+            value: tab,
+            glyph: Icon::Settings,
+            label: "settings.title",
+            title: None,
+            closable: tab.closable(),
+        },
+        Tab::Compose(id) => {
+            let (label, title) = nav
+                .compose_meta(id)
+                .map(|meta| (meta.request.fallback_title_key(), meta.title))
+                .unwrap_or(("compose.new", None));
+            StripTab {
+                value: tab,
+                glyph: Icon::Compose,
+                label,
+                title,
+                closable: tab.closable(),
+            }
+        }
     }
 }
 
@@ -119,24 +166,27 @@ fn body(store: Store, nav: Nav) -> impl IntoElement {
         Mail,
         Contacts,
         Settings,
+        Compose(u64),
     }
+    let cache = ComposeTabCache::new();
     let shown = computed(move || match nav.active() {
         Tab::Mail if store.has_accounts() => Shown::Mail,
         Tab::Mail => Shown::Welcome,
         Tab::Contacts => Shown::Contacts,
         Tab::Settings => Shown::Settings,
+        Tab::Compose(id) => Shown::Compose(id),
     });
     dynamic(move || {
         let active = shown.get();
-        untracked(|| match active {
+        untracked(move || match active {
             Shown::Welcome => welcome_panel(nav).into_element(),
             Shown::Mail => mail(store, nav).into_element(),
-            Shown::Contacts => contacts().into_element(),
+            Shown::Contacts => contacts(store, nav).into_element(),
             Shown::Settings => settings_tab(nav).into_element(),
+            Shown::Compose(id) => compose_tab(store, nav, id, cache).into_element(),
         })
     })
 }
-
 /// The command palette over the window: every command that applies now,
 /// in the language shown.
 fn palette(cx: Context) -> impl IntoElement {

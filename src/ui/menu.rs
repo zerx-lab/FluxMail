@@ -3,8 +3,9 @@
 //! of the side its trigger is on, and leaves the same way.
 
 use nsh_base::{
-    MenuElement, MenuItemElement, MenuSeparatorElement, menu as base_menu,
-    menu_item as base_menu_item, menu_separator as base_menu_separator, theme,
+    MenuElement, MenuItemElement, MenuSeparatorElement, PopoverElement, menu as base_menu,
+    menu_item as base_menu_item, menu_separator as base_menu_separator, popover as base_popover,
+    theme,
 };
 use nsh_core::{
     element::{IntoChild, Style, StyleRefinement},
@@ -52,6 +53,86 @@ pub(crate) fn menu(trigger: impl IntoElement, opens_up: bool) -> MenuElement {
         .popup_starting_style(move |s: StyleRefinement| popup_away(s, !opens_up))
         .popup_ending_style(move |s: StyleRefinement| popup_away(s, !opens_up))
         .trigger(trigger)
+}
+
+/// A floating popover anchored to `trigger`, sharing the menu popup surface
+/// and grow-from-trigger motion.
+pub(crate) fn popover(
+    trigger: impl IntoElement,
+    align: Align,
+    width: Points,
+    content: impl IntoElement + 'static,
+) -> PopoverElement {
+    let reduced = reduce_motion();
+    base_popover()
+        .placement(Placement::Bottom)
+        .align(align)
+        .offset(px(6.0))
+        .popup_style(move |s: StyleRefinement| {
+            popup_motion(
+                s.w(width)
+                    .rounded(move || theme().radius)
+                    .border(HAIRLINE)
+                    .border_color(move || theme().border)
+                    .bg(move || theme().popover)
+                    .shadow_lg(),
+                reduced,
+            )
+        })
+        .popup_starting_style(move |s: StyleRefinement| popup_away(s, true))
+        .popup_ending_style(move |s: StyleRefinement| popup_away(s, true))
+        .trigger(trigger)
+        .child(content)
+}
+
+/// Full-width clickable dropdown trigger for form fields such as the compose sender.
+pub(crate) fn dropdown_field_trigger(
+    label: impl Fn() -> SharedString + 'static,
+    name: impl Fn() -> String + 'static,
+    interactive: impl Fn() -> bool + Copy + 'static,
+) -> View {
+    view()
+        .role(AccessibilityRole::Button)
+        .label(move || SharedString::from(name()))
+        .focusable(true)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .min_h(px(28.0))
+        .px_2()
+        .rounded(small_radius)
+        .bg(move || theme().background.opacity(0.0))
+        .text_color(move || theme().foreground)
+        .hover(|s| {
+            if interactive() {
+                s.bg(move || theme().secondary.opacity(0.7))
+            } else {
+                s
+            }
+        })
+        .active(|s| {
+            if interactive() {
+                s.bg(move || theme().secondary)
+            } else {
+                s
+            }
+        })
+        .expanded_style(Style::from(
+            StyleRefinement::default().bg(move || theme().secondary),
+        ))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .transition_colors()
+        .duration(INSTANT_MS)
+        .child(
+            text(label)
+                .truncate()
+                .text_sm()
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            icon(Icon::ChevronDown, IconSize::Sm).text_color(move || theme().muted_foreground),
+        )
 }
 
 /// What opens a menu: a quiet square of `size` showing `glyph`, named

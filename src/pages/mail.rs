@@ -9,14 +9,15 @@ use nsh_core::prelude::*;
 
 use super::{
     accounts::remove_account,
-    compose::{ComposeRequest, compose_dialog, outbox_dialog},
+    compose::mobile_compose_dialog,
     mail_list::{MailList, mailbox},
     mail_reader::reader,
     settings::settings_pages,
+    tasks::outbox_dialog,
 };
 use crate::{
     i18n::tr,
-    nav::{AddStep, Mailbox, Nav, SettingsSection},
+    nav::{AddStep, ComposeRequest, Mailbox, Nav, SettingsSection},
     store::{ColumnLayout, Store},
     ui::{
         self, ButtonSize, Icon, PaneSurface, TabsVariant, Variant, danger_menu_item, menu_item,
@@ -27,41 +28,29 @@ use crate::{
 pub(crate) fn mail(store: Store, nav: Nav) -> impl IntoElement {
     let list = MailList::new(store, nav);
     let selected = list.selected();
-    let compose = signal(None);
     let outbox = signal(false);
-    if is_desktop() {
-        on_key("mod+n", move |_| {
-            let can_send = store
-                .accounts()
-                .iter()
-                .any(|account| account.settings.is_some());
-            if can_send {
-                compose.set(Some(ComposeRequest::New));
-            }
-        });
-    }
     let columns = if is_desktop() {
         ui::desktop_columns(
             ColumnLayout::load(),
             move || nav.mail_sidebar_open(),
-            move || sidebar(store, nav, compose, outbox),
-            move || mailbox(store, nav, list, compose, outbox),
-            move || reader(store, nav, selected, compose),
+            move || sidebar(store, nav),
+            move || mailbox(store, nav, list, outbox),
+            move || reader(store, nav, selected),
         )
     } else {
         ui::compact_columns(
             move || nav.columns(),
             move |next| nav.set_columns(next),
-            sidebar(store, nav, compose, outbox),
-            mailbox(store, nav, list, compose, outbox),
-            reader(store, nav, selected, compose),
+            sidebar(store, nav),
+            mailbox(store, nav, list, outbox),
+            reader(store, nav, selected),
         )
     };
     view()
         .flex_1()
         .min_h(px(0.0))
         .child(columns)
-        .child(compose_dialog(store, compose))
+        .child(mobile_compose_dialog(store, nav.mobile_compose()))
         .child(outbox_dialog(store, outbox))
 }
 
@@ -107,12 +96,7 @@ fn unread(store: Store, mailbox: Mailbox) -> u32 {
 
 /// The places: New Message CTA, every mailbox, then each account's folders
 /// under its collapsible header, then adding an account.
-fn sidebar(
-    store: Store,
-    nav: Nav,
-    compose: Signal<Option<ComposeRequest>>,
-    outbox: Signal<bool>,
-) -> AnyElement {
+fn sidebar(store: Store, nav: Nav) -> AnyElement {
     let can_send = move || {
         store
             .accounts()
@@ -149,12 +133,7 @@ fn sidebar(
             .child(
                 ui::primary_pill_button(tr("mail.new_message"), Some("mod+n"))
                     .disabled(move || !can_send())
-                    .on_press(move || compose.set(Some(ComposeRequest::New))),
-            )
-            .child(
-                ui::header_button(Icon::Outbox, "mail.outbox", || false)
-                    .size(px(30.0))
-                    .on_press(move || outbox.set(true)),
+                    .on_press(move || nav.open_compose(ComposeRequest::New)),
             )
     });
     pane.content(

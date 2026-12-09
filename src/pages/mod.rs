@@ -12,6 +12,7 @@ mod mail;
 mod mail_list;
 mod mail_reader;
 mod server_settings;
+mod tasks;
 mod settings;
 mod welcome;
 mod workbench;

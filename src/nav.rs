@@ -3,12 +3,43 @@
 //! show where the room is compact, the settings' section, and which of the
 //! window's overlays are open (adding an account, the command palette).
 
-use fluxmail_proto::{MailboxId, MailboxRole};
+use std::collections::HashMap;
+
+use fluxmail_proto::{MailboxId, MailboxRole, MessageId};
 use nsh_base::ColumnVisibility;
 use nsh_core::prelude::*;
 
-use crate::store::AddMethod;
+use crate::store::{AddMethod, next_compose_id};
 
+/// The entry points for a new composition tab or modal.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum ComposeRequest {
+    New,
+    NewTo(String),
+    Reply(MessageId, Option<SharedString>),
+    Forward(MessageId),
+}
+
+impl ComposeRequest {
+    pub(crate) fn fallback_title_key(&self) -> &'static str {
+        match self {
+            Self::New | Self::NewTo(_) => "compose.new",
+            Self::Reply(_, _) => "compose.reply",
+            Self::Forward(_) => "compose.forward",
+        }
+    }
+}
+
+/// Lightweight metadata kept for an open desktop compose tab.
+/// Stored as plain values inside [`Nav`]'s root-owned signal so switching tabs
+/// never leaves disposed child signals behind.
+#[derive(Clone, PartialEq)]
+pub(crate) struct ComposeTabMeta {
+    pub(crate) request: ComposeRequest,
+    pub(crate) title: Option<SharedString>,
+    pub(crate) dirty: bool,
+    pub(crate) busy: bool,
+}
 /// Where the dialog that adds an account opens: at the choice of how, or
 /// at the form of a way already chosen (the welcome's choices).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +203,7 @@ pub(crate) enum Tab {
     Mail,
     Contacts,
     Settings,
+    Compose(u64),
 }
 
 impl Tab {
@@ -195,6 +227,9 @@ pub(crate) struct Nav {
     settings_page: Signal<bool>,
     add_account: Signal<Option<AddStep>>,
     palette: Signal<bool>,
+    compose_tabs: Signal<HashMap<u64, ComposeTabMeta>>,
+    mobile_compose: Signal<Option<ComposeRequest>>,
+    confirming_close: Stored<bool>,
 }
 
 impl Nav {
@@ -210,9 +245,11 @@ impl Nav {
             settings_page: signal(false),
             add_account: signal(None),
             palette: signal(false),
+            compose_tabs: signal(HashMap::new()),
+            mobile_compose: signal(None),
+            confirming_close: stored(false),
         }
     }
-
     /// The mailbox shown (tracked).
     pub(crate) fn mailbox(self) -> Mailbox {
         self.mailbox.get()
@@ -299,12 +336,54 @@ impl Nav {
         });
     }
 
-    /// Closes `tab` (never the mail). Closing the one shown shows its
-    /// neighbour before it, as editors' tab strips do.
+    /// Closes `tab` (never the mail). Closing a dirty compose tab asks for
+    /// confirmation first; closing any other tab switches to its neighbour.
     pub(crate) fn close(self, tab: Tab) {
         if !tab.closable() {
             return;
         }
+        if let Tab::Compose(id) = tab {
+            let (busy, dirty) = self.compose_tabs.with_untracked(|map| {
+                map.get(&id)
+                    .map(|meta| (meta.busy, meta.dirty))
+                    .unwrap_or((false, false))
+            });
+            if busy || self.confirming_close.get() {
+                return;
+            }
+            if dirty {
+                self.confirming_close.replace(true);
+                spawn(async move {
+                    let discard = crate::ui::confirm_destructive(
+                        nsh_core::t!("compose.discard_title"),
+                        "compose.discard_hint",
+                        "compose.discard",
+                    )
+                    .await;
+                    self.confirming_close.replace(false);
+                    if let Ok(true) = discard {
+                        self.force_close_compose(id);
+                    }
+                });
+                return;
+            }
+            self.force_close_compose(id);
+            return;
+        }
+        self.remove_tab(tab);
+    }
+
+    /// Immediately closes a compose tab without prompting (e.g. after send).
+    pub(crate) fn force_close_compose(self, id: u64) {
+        batch(|| {
+            self.compose_tabs.update(|map| {
+                map.remove(&id);
+            });
+            self.remove_tab(Tab::Compose(id));
+        });
+    }
+
+    fn remove_tab(self, tab: Tab) {
         batch(|| {
             let Some(index) = self
                 .tabs
@@ -326,6 +405,66 @@ impl Nav {
         });
     }
 
+    /// Opens a compose session: as an independent workbench tab on desktop,
+    /// or as a modal sheet on mobile/compact targets.
+    pub(crate) fn open_compose(self, request: ComposeRequest) {
+        if !is_desktop() {
+            self.mobile_compose.set(Some(request));
+            return;
+        }
+        let id = next_compose_id().0;
+        let meta = ComposeTabMeta {
+            request,
+            title: None,
+            dirty: false,
+            busy: false,
+        };
+        batch(|| {
+            self.compose_tabs.update(|map| {
+                map.insert(id, meta);
+            });
+            let tab = Tab::Compose(id);
+            self.tabs.update(|tabs| tabs.push(tab));
+            self.active.set(tab);
+        });
+    }
+
+    /// Looks up the metadata for an open desktop compose tab (tracked).
+    pub(crate) fn compose_meta(self, id: u64) -> Option<ComposeTabMeta> {
+        self.compose_tabs.with(|map| map.get(&id).cloned())
+    }
+
+    /// Updates the displayed tab title for an open desktop compose tab.
+    pub(crate) fn set_compose_title(self, id: u64, title: Option<SharedString>) {
+        self.compose_tabs.update(|map| {
+            if let Some(meta) = map.get_mut(&id) {
+                meta.title = title;
+            }
+        });
+    }
+
+    /// Updates the dirty flag for an open desktop compose tab.
+    pub(crate) fn set_compose_dirty(self, id: u64, dirty: bool) {
+        self.compose_tabs.update(|map| {
+            if let Some(meta) = map.get_mut(&id) {
+                meta.dirty = dirty;
+            }
+        });
+    }
+
+    /// Updates the busy flag for an open desktop compose tab.
+    pub(crate) fn set_compose_busy(self, id: u64, busy: bool) {
+        self.compose_tabs.update(|map| {
+            if let Some(meta) = map.get_mut(&id) {
+                meta.busy = busy;
+            }
+        });
+    }
+
+    /// Signal holding the active mobile compose request, if any.
+    pub(crate) fn mobile_compose(self) -> Signal<Option<ComposeRequest>> {
+        self.mobile_compose
+    }
     /// The settings' section (tracked).
     pub(crate) fn settings_section(self) -> SettingsSection {
         self.section.get()

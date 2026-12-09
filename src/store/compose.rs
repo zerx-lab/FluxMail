@@ -81,6 +81,9 @@ impl Store {
 
     /// Queues a send or a draft save. Acceptance means the work is in the outbox.
     pub(crate) async fn queue_composition(self, draft: Draft, send: bool) -> Result<(), Message> {
+        self.remember_recipients(&draft.to);
+        self.remember_recipients(&draft.cc);
+        self.remember_recipients(&draft.bcc);
         self.send(if send {
             Command::SendMessage {
                 draft,

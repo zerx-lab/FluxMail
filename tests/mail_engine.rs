@@ -9,7 +9,8 @@ use std::{
 
 use fluxmail_engine::{MailboxRecord, NewMessage, Storage};
 use fluxmail_proto::{
-    AccountId, Correspondent, EmailAddress, MailboxId, MailboxRole, MessageFlags, NewAccount,
+    AccountId, Correspondent, EmailAddress, GmailSettings, MailboxId, MailboxRole, MessageFlags,
+    NewAccount, ServerSettings,
 };
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::{
@@ -351,4 +352,51 @@ fn attachments_render_caution_badge_and_preview_text_attachment() -> Result<(), 
     app.wait_for("Caution")?;
     app.press("role:button[Preview notes.txt]")?;
     app.wait_for("Calibration readings: 42.5")
+}
+
+#[test]
+fn desktop_compose_tab_renders_switches_and_closes_without_disposed_signal_panic()
+-> Result<(), String> {
+    const SUBJECT: &str = "Quarterly review";
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let ada = account(&mut storage, "Ada", "ada@example.org");
+        storage
+            .set_account_settings(ada, &ServerSettings::Gmail(GmailSettings::default()))
+            .unwrap();
+        let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
+        storage
+            .insert_messages(inbox, vec![cached_message(1, SUBJECT, "Please share updates.")])
+            .unwrap();
+    }
+
+    let mut app = desktop(dir.path());
+    app.wait_for(SUBJECT)?;
+    app.press(SUBJECT)?;
+    app.wait_for("Please share updates.")?;
+
+    app.press("role:button[Reply…]")?;
+    app.wait_for("Send")?;
+    app.wait_for("Save draft")?;
+    app.wait_for("Attach")?;
+    app.wait_for("Rich Text")?;
+    app.wait_for("Markdown")?;
+    app.wait_for("Normal priority")?;
+    app.wait_for("ada@example.org")?;
+
+    // Switch to Markdown mode and verify split preview toggle renders.
+    app.press("Markdown")?;
+    app.wait_for("Hide preview")?;
+    app.press("Rich Text")?;
+
+    // Switch away to Mail and back to the compose tab: snapshot restore must not panic.
+    app.press("role:tab[Mail] >> nth=0")?;
+    app.wait_for("Please share updates.")?;
+    app.press("role:tab[Re: Quarterly review]")?;
+    app.wait_for("Send")?;
+    app.wait_for("ada@example.org")?;
+
+    app.press("role:button[Close Re: Quarterly review]")?;
+    app.wait_for_gone("role:tab[Re: Quarterly review]", GONE)
 }

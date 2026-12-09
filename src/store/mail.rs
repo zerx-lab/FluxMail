@@ -59,7 +59,17 @@ impl Store {
             .await
             .map_err(mail_failure)?
         {
-            Response::Messages(messages) => Ok(messages),
+            Response::Messages(messages) => {
+                let mut people = Vec::new();
+                for msg in &messages {
+                    if let Some(from) = &msg.from {
+                        people.push(from.clone());
+                    }
+                    people.extend(msg.to.iter().cloned());
+                }
+                self.remember_recipients(&people);
+                Ok(messages)
+            }
             _ => Err(Message::MailOperation),
         }
     }

@@ -7,7 +7,7 @@ use std::hash::Hash;
 
 use nsh_base::{button, tab, tabs, theme, title_bar};
 use nsh_core::{
-    element::{LayoutAnimation, LayoutCurve, LayoutTransition, StyleRefinement, animate_layout},
+    element::{LayoutAnimation, LayoutCurve, LayoutTransition, Style, StyleRefinement, animate_layout},
     geometry::Axis,
     prelude::*,
 };
@@ -16,10 +16,10 @@ use super::{
     appearance::sidebar_surface,
     button::{ButtonSize, sized_icon_button},
     icon::{Icon, IconSize, icon},
-    motion::{BASE_MS, FAST_MS, SOFT_SETTLE, fade_in, settle},
+    motion::{BASE_MS, FAST_MS, INSTANT_MS, SOFT_SETTLE, fade_in, settle},
     tokens::{
-        ACTIVITY_BAR_WIDTH, ACTIVITY_ITEM, HAIRLINE, RING_WIDTH, SEARCH_MAX_WIDTH, TAB_HEIGHT,
-        TAB_MAX_WIDTH, TITLE_BAR_HEIGHT, small_radius,
+        ACTIVITY_BAR_WIDTH, ACTIVITY_ITEM, HAIRLINE, RING_WIDTH, TAB_HEIGHT, TAB_MAX_WIDTH,
+        TITLE_BAR_HEIGHT,
     },
     tooltip::tip,
 };
@@ -37,10 +37,9 @@ pub(crate) fn titlebar(
     start: impl IntoElement,
     end: impl IntoElement,
 ) -> impl IntoElement {
-    let prefs = use_preferences();
     view()
         .min_h(TITLE_BAR_HEIGHT)
-        .bg(move || sidebar_surface(prefs))
+        .bg(move || theme().background)
         .border_b(HAIRLINE)
         .border_color(move || theme().border)
         .child(
@@ -65,11 +64,11 @@ pub(crate) fn titlebar(
                 )
                 .child(
                     view()
-                        .flex_1()
-                        .max_w(SEARCH_MAX_WIDTH)
+                        .flex_shrink(0.0)
                         .flex_row()
                         .items_center()
                         .justify_end()
+                        .gap_2()
                         .pe_3()
                         .child(end),
                 ),
@@ -103,13 +102,14 @@ pub(crate) fn sidebar_toggle(
         })
 }
 
-/// A tab of the strip: its value, glyph, label (a key) and whether the
-/// person can close it.
+/// A tab of the strip: its value, glyph, fallback label key, optional dynamic
+/// title (e.g. a compose tab's subject), and whether the person can close it.
 #[derive(Clone, PartialEq)]
 pub(crate) struct StripTab<T> {
     pub(crate) value: T,
     pub(crate) glyph: Icon,
     pub(crate) label: &'static str,
+    pub(crate) title: Option<SharedString>,
     pub(crate) closable: bool,
 }
 
@@ -135,8 +135,17 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
                 glyph,
                 label,
                 closable,
+                ..
             } = item.get_untracked();
             let current = move || selected() == value;
+            let display = move || {
+                item.with(|tab| {
+                    tab.title
+                        .clone()
+                        .filter(|text| !text.trim().is_empty())
+                        .unwrap_or_else(|| SharedString::from(nsh_core::t!(label)))
+                })
+            };
             let entrance = motion().entering(fade_in(FAST_MS));
             let tab = tab()
                 .selected(current)
@@ -147,18 +156,20 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
                 .min_h(TAB_HEIGHT)
                 .max_w(TAB_MAX_WIDTH)
                 .ps_2p5()
-                .rounded(small_radius)
-                .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6)))
+                .rounded(px(7.0))
+                .hover(|s| s.bg(move || theme().secondary.opacity(0.7)))
                 .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+                .transition_colors()
+                .duration(INSTANT_MS)
                 .child(icon(glyph, IconSize::Sm).text_color(move || {
                     if current() {
-                        theme().foreground
+                        theme().primary
                     } else {
                         theme().muted_foreground
                     }
                 }))
                 .child(
-                    text(tr(label))
+                    text(display)
                         .truncate()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
@@ -170,7 +181,7 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
                             }
                         }),
                 );
-            let tab = if closable { tab.pe_6() } else { tab.pe_2p5() };
+            let tab = if closable { tab.pe_6() } else { tab.pe_3() };
             view()
                 .bind_motion(&entrance)
                 .child(settle(tab, reduced))
@@ -183,7 +194,7 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
                         .justify_center()
                         .child(
                             sized_icon_button(ButtonSize::Xs, Icon::Close, move || {
-                                nsh_core::t!("tabs.close", name = nsh_core::t!(label))
+                                nsh_core::t!("tabs.close", name = display())
                             })
                             .on_press(move || on_close(value)),
                         )
@@ -199,13 +210,82 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
         .indicator_style(|s: StyleRefinement| {
             s.top(px(0.0))
                 .bottom(px(0.0))
-                .rounded(small_radius)
-                .bg(move || theme().card)
+                .rounded(px(7.0))
+                .bg(move || theme().secondary)
                 .border(HAIRLINE)
                 .border_color(move || theme().border)
-                .shadow_xs()
         })
         .child(strip)
+}
+
+/// Title-bar bell trigger that opens the background task / outbox queue popover.
+pub(crate) fn notification_bell_trigger(
+    active_count: impl Fn() -> usize + Copy + 'static,
+    has_failed: impl Fn() -> bool + Copy + 'static,
+    label: impl Fn() -> String + Copy + 'static,
+) -> View {
+    view()
+        .role(AccessibilityRole::Button)
+        .label(move || SharedString::from(label()))
+        .focusable(true)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .min_w(ButtonSize::Sm.height())
+        .min_h(ButtonSize::Sm.height())
+        .px_1p5()
+        .rounded(px(7.0))
+        .hover(|s| s.bg(move || theme().secondary))
+        .active(|s| s.bg(move || theme().secondary.opacity(0.75)))
+        .expanded_style(Style::from(
+            StyleRefinement::default().bg(move || theme().secondary),
+        ))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .transition_colors()
+        .duration(INSTANT_MS)
+        .tooltip(tip(label, Placement::Bottom))
+        .child(icon(Icon::Bell, IconSize::Sm).text_color(move || {
+            if has_failed() {
+                theme().destructive
+            } else if active_count() > 0 {
+                theme().primary
+            } else {
+                theme().foreground.opacity(0.75)
+            }
+        }))
+        .child(when(
+            move || active_count() > 0 || has_failed(),
+            move || {
+                view()
+                    .min_w(px(16.0))
+                    .h(px(16.0))
+                    .px_1()
+                    .rounded_full()
+                    .items_center()
+                    .justify_center()
+                    .bg(move || {
+                        if has_failed() {
+                            theme().destructive
+                        } else {
+                            theme().primary
+                        }
+                    })
+                    .child(
+                        text(move || {
+                            let count = active_count();
+                            if count > 99 {
+                                SharedString::from("99+")
+                            } else {
+                                SharedString::from(count.to_string())
+                            }
+                        })
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().primary_foreground),
+                    )
+            },
+        ))
 }
 
 /// A place of the activity bar: its value, glyph and name (a key).

@@ -33,7 +33,6 @@ pub(crate) struct TextField {
     optional: bool,
     email: bool,
     masked: bool,
-    multiline: bool,
     disabled: Option<Rc<dyn Fn() -> bool>>,
     on_edit: Option<Rc<dyn Fn()>>,
     on_submit: Option<Rc<dyn Fn()>>,
@@ -48,7 +47,6 @@ pub(crate) fn text_field(label: &'static str, value: Signal<String>) -> TextFiel
         optional: false,
         email: false,
         masked: false,
-        multiline: false,
         disabled: None,
         on_edit: None,
         on_submit: None,
@@ -82,11 +80,6 @@ impl TextField {
         self
     }
 
-    /// Allows line breaks in a longer text field.
-    pub(crate) fn multiline(mut self) -> Self {
-        self.multiline = true;
-        self
-    }
 
     /// Locks editing and exposes the disabled state while busy.
     pub(crate) fn disabled(mut self, disabled: impl Fn() -> bool + 'static) -> Self {
@@ -116,7 +109,6 @@ impl IntoElement for TextField {
             optional,
             email,
             masked,
-            multiline,
             disabled,
             on_edit,
             on_submit,
@@ -175,7 +167,6 @@ impl IntoElement for TextField {
                     .auto_capitalize(AutoCapitalize::None)
                     .auto_correct(false)
             })
-            .when(multiline, |control| control.multiline(true).h_32().py_2())
             .min_h(control_height())
             .px_3()
             .text_sm()

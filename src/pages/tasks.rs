@@ -1,0 +1,433 @@
+//! Task & outbox center: title-bar bell popover on desktop and modal dialog on
+//! compact screens, showing live outgoing queue items plus recent completed tasks.
+
+use fluxmail_proto::{OutboxId, OutboxItem, OutboxKind, OutboxState};
+use nsh_core::prelude::*;
+
+use crate::{
+    i18n::tr,
+    store::{Message, Store, TaskOutcome, TaskRecord},
+    ui::{self, ButtonSize, Icon, ModalPlacement, Variant},
+};
+
+const POPOVER_WIDTH: Points = px(360.0);
+const DIALOG_WIDTH: Points = px(520.0);
+
+/// Title-bar notification bell button with popover listing active & recent tasks.
+pub(crate) fn task_bell(store: Store) -> impl IntoElement {
+    let trigger = ui::notification_bell_trigger(
+        move || store.active_task_count(),
+        move || store.has_failed_tasks(),
+        tr("tasks.bell"),
+    );
+    ui::popover(trigger, Align::End, POPOVER_WIDTH, task_panel(store))
+}
+
+/// Modal outbox/task dialog used on compact/mobile layouts.
+pub(crate) fn outbox_dialog(store: Store, open: Signal<bool>) -> impl IntoElement {
+    when(open, move || {
+        let title = tr("tasks.title");
+        let close = move || open.set(false);
+        ui::modal(
+            title,
+            DIALOG_WIDTH,
+            ModalPlacement::Center,
+            close,
+            view()
+                .child(ui::dialog_header(title, close))
+                .child(task_panel(store)),
+        )
+    })
+}
+
+fn task_panel(store: Store) -> impl IntoElement {
+    let items = computed(move || store.outbox());
+    let recent = computed(move || store.recent_tasks());
+    let pending = signal(None::<OutboxRequest>);
+
+    effect(move || {
+        let Some(request) = pending.get() else { return };
+        store.run_operation(async move {
+            let subject = request.subject.clone();
+            if let Err(error) = request.run(store).await {
+                store.report_for("notifications.outbox_action", subject, error);
+            }
+            pending.try_set(None);
+        });
+    });
+
+    view()
+        .max_h(px(440.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px_3p5()
+                .py_2p5()
+                .border_b(px(1.0))
+                .border_color(move || nsh_base::theme().border)
+                .child(
+                    text(tr("tasks.title"))
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || nsh_base::theme().foreground),
+                )
+                .child(when(
+                    move || recent.with(|list| !list.is_empty()),
+                    move || {
+                        ui::sized_button(
+                            Variant::Ghost,
+                            ButtonSize::Xs,
+                            tr("tasks.clear_completed"),
+                        )
+                        .on_press(move || store.clear_recent_tasks())
+                    },
+                )),
+        )
+        .child(
+            scroll().max_h(px(380.0)).child(
+                view().p_2().gap_2().child(
+                    when(
+                        move || items.with(Vec::is_empty) && recent.with(Vec::is_empty),
+                        || {
+                            view()
+                                .py_6()
+                                .px_4()
+                                .child(ui::empty_state("tasks.empty", "tasks.empty_hint"))
+                        },
+                    )
+                    .otherwise(move || {
+                        view()
+                            .gap_2()
+                            .child(when(
+                                move || items.with(|list| !list.is_empty()),
+                                move || {
+                                    view()
+                                        .gap_1()
+                                        .child(
+                                            text(tr("tasks.active"))
+                                                .px_2()
+                                                .pt_1()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || {
+                                                    nsh_base::theme().muted_foreground
+                                                }),
+                                        )
+                                        .child(each(
+                                            move || items.get(),
+                                            |item: &OutboxItem| item.id,
+                                            move |item, _| active_task_row(item, pending),
+                                        ))
+                                },
+                            ))
+                            .child(when(
+                                move || recent.with(|list| !list.is_empty()),
+                                move || {
+                                    view()
+                                        .gap_1()
+                                        .child(
+                                            text(tr("tasks.recent"))
+                                                .px_2()
+                                                .pt_1()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || {
+                                                    nsh_base::theme().muted_foreground
+                                                }),
+                                        )
+                                        .child(each(
+                                            move || recent.get(),
+                                            |record: &TaskRecord| record.id,
+                                            move |record, _| recent_task_row(record),
+                                        ))
+                                },
+                            ))
+                    }),
+                ),
+            ),
+        )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutboxAction {
+    Retry,
+    Cancel,
+}
+
+#[derive(Clone, PartialEq)]
+struct OutboxRequest {
+    id: OutboxId,
+    action: OutboxAction,
+    subject: SharedString,
+}
+
+impl OutboxRequest {
+    async fn run(self, store: Store) -> Result<(), Message> {
+        match self.action {
+            OutboxAction::Retry => store.retry_outgoing(self.id).await,
+            OutboxAction::Cancel => {
+                let confirmed = ui::confirm_destructive(
+                    nsh_core::t!("compose.outbox.cancel_title", subject = self.subject),
+                    "compose.outbox.cancel_hint",
+                    "compose.outbox.cancel_confirm",
+                )
+                .await?;
+                if confirmed {
+                    store.cancel_outgoing(self.id).await
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+impl OutboxAction {
+    fn available(self, item: &OutboxItem) -> bool {
+        match self {
+            Self::Retry => matches!(item.state, OutboxState::Failed(_)),
+            Self::Cancel => {
+                if let Some(scheduled) = item.scheduled {
+                    return scheduled.cancelable && !scheduled.cancellation_requested;
+                }
+                if let Some(undo) = item.undo {
+                    return !undo.cancellation_requested;
+                }
+                !matches!(item.state, OutboxState::Working)
+            }
+        }
+    }
+}
+
+fn active_task_row(
+    item: ReadSignal<OutboxItem>,
+    pending: Signal<Option<OutboxRequest>>,
+) -> impl IntoElement {
+    let title = move || item.with(|it| task_subject(&it.subject));
+    let status = move || item.with(outbox_status);
+    let failed = move || item.with(|it| matches!(it.state, OutboxState::Failed(_)));
+    let recipients_text = move || {
+        item.with(|it| {
+            it.to
+                .iter()
+                .map(|p| p.address.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+    };
+    let available = move |action: OutboxAction| item.with(|it| action.available(it));
+    let run = move |action: OutboxAction| {
+        if pending.get_untracked().is_some() {
+            return;
+        }
+        let req = item.with_untracked(|it| {
+            action.available(it).then(|| OutboxRequest {
+                id: it.id,
+                action,
+                subject: task_subject(&it.subject),
+            })
+        });
+        if let Some(req) = req {
+            pending.set(Some(req));
+        }
+    };
+
+    view()
+        .gap_1()
+        .p_2p5()
+        .rounded(px(8.0))
+        .bg(move || nsh_base::theme().secondary.opacity(0.55))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text(title)
+                        .flex_1()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || nsh_base::theme().foreground),
+                )
+                .child(
+                    text(status)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if failed() {
+                                nsh_base::theme().destructive
+                            } else {
+                                nsh_base::theme().primary
+                            }
+                        }),
+                ),
+        )
+        .child(when(
+            move || item.with(|it| !it.to.is_empty()),
+            move || {
+                text(move || {
+                    nsh_core::t!("compose.outbox.recipient", address = recipients_text())
+                })
+                .truncate()
+                .text_xs()
+                .text_color(move || nsh_base::theme().muted_foreground)
+            },
+        ))
+        .child(when(
+            move || available(OutboxAction::Retry) || available(OutboxAction::Cancel),
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .pt_1()
+                    .child(when(
+                        move || available(OutboxAction::Retry),
+                        move || {
+                            ui::sized_button(Variant::Outline, ButtonSize::Xs, tr("common.retry"))
+                                .disabled(move || pending.with(Option::is_some))
+                                .on_press(move || run(OutboxAction::Retry))
+                        },
+                    ))
+                    .child(when(
+                        move || available(OutboxAction::Cancel),
+                        move || {
+                            ui::sized_button(
+                                Variant::Ghost,
+                                ButtonSize::Xs,
+                                tr("compose.outbox.cancel"),
+                            )
+                            .disabled(move || pending.with(Option::is_some))
+                            .on_press(move || run(OutboxAction::Cancel))
+                        },
+                    ))
+            },
+        ))
+}
+
+fn recent_task_row(record: ReadSignal<TaskRecord>) -> impl IntoElement {
+    let title = move || record.with(|r| task_subject(&r.subject));
+    let status = move || {
+        record.with(|r| match r.outcome {
+            TaskOutcome::Sent => nsh_core::t!("tasks.outcome.sent"),
+            TaskOutcome::DraftSaved => nsh_core::t!("tasks.outcome.draft_saved"),
+            TaskOutcome::Canceled => nsh_core::t!("tasks.outcome.canceled"),
+        })
+    };
+    let glyph = move || {
+        record.with(|r| match r.outcome {
+            TaskOutcome::Sent | TaskOutcome::DraftSaved => Icon::CheckCircle,
+            TaskOutcome::Canceled => Icon::Clock,
+        })
+    };
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_2p5()
+        .py_2()
+        .rounded(px(8.0))
+        .child(
+            ui::sized_icon_label_button(
+                Variant::Ghost,
+                ButtonSize::Xs,
+                glyph(),
+                SharedString::default,
+            )
+            .size(px(18.0))
+            .px_0()
+            .gap_0()
+            .disabled(|| true),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap_0p5()
+                .child(
+                    text(title)
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || nsh_base::theme().foreground),
+                )
+                .child(when(
+                    move || record.with(|r| !r.recipients.is_empty()),
+                    move || {
+                        text(move || record.with(|r| r.recipients.clone()))
+                            .truncate()
+                            .text_xs()
+                            .text_color(move || nsh_base::theme().muted_foreground)
+                    },
+                )),
+        )
+        .child(
+            text(status)
+                .text_xs()
+                .text_color(move || nsh_base::theme().muted_foreground),
+        )
+}
+
+fn task_subject(subject: &str) -> SharedString {
+    if subject.trim().is_empty() {
+        nsh_core::t!("compose.outbox.no_subject").into()
+    } else {
+        SharedString::from(subject.to_owned())
+    }
+}
+
+fn outbox_status(item: &OutboxItem) -> String {
+    let key = if item
+        .scheduled
+        .is_some_and(|held| held.cancellation_requested)
+        || item.undo.is_some_and(|held| held.cancellation_requested)
+    {
+        "compose.outbox.canceling"
+    } else if item.scheduled.is_some() && !matches!(item.state, OutboxState::Failed(_)) {
+        "compose.outbox.scheduled"
+    } else {
+        match (item.kind, &item.state) {
+            (OutboxKind::Send, OutboxState::Queued) => "compose.outbox.send_queued",
+            (OutboxKind::Send, OutboxState::Working) => "compose.outbox.sending",
+            (OutboxKind::Send, OutboxState::Failed(_)) => "compose.outbox.send_failed",
+            (OutboxKind::SaveDraft, OutboxState::Queued) => "compose.outbox.save_queued",
+            (OutboxKind::SaveDraft, OutboxState::Working) => "compose.outbox.saving",
+            (OutboxKind::SaveDraft, OutboxState::Failed(_)) => "compose.outbox.save_failed",
+        }
+    };
+    nsh_core::t!(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use fluxmail_proto::{AccountId, ComposeId, Scheduled};
+
+    use super::*;
+
+    #[test]
+    fn a_server_hold_already_canceling_cannot_be_canceled_again() {
+        let item = OutboxItem {
+            id: OutboxId::new(1),
+            compose: ComposeId(1),
+            account: AccountId::new(1),
+            kind: OutboxKind::Send,
+            subject: String::new(),
+            to: Vec::new(),
+            queued_at: 0,
+            state: OutboxState::Queued,
+            undo: None,
+            scheduled: Some(Scheduled {
+                at: 60,
+                on_server: true,
+                cancelable: true,
+                cancellation_requested: true,
+            }),
+        };
+        assert!(!OutboxAction::Cancel.available(&item));
+        assert!(!OutboxAction::Retry.available(&item));
+    }
+}

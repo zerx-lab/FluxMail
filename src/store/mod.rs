@@ -8,6 +8,7 @@
 
 mod columns;
 mod compose;
+mod contacts;
 mod gmail;
 mod mail;
 mod message;
@@ -16,7 +17,6 @@ mod notification_tests;
 mod notifications;
 mod preferences;
 mod server_settings;
-
 use std::collections::HashMap;
 
 use async_channel::{Receiver, Sender};
@@ -27,8 +27,11 @@ use fluxmail_proto::{
 };
 use nsh_core::prelude::*;
 
+use crate::backend::{BoxFuture, SharedBackend};
+
 pub(crate) use columns::{ColumnLayout, ColumnWidths};
 pub(crate) use compose::{ComposeSender, next_compose_id};
+pub(crate) use contacts::ContactSuggestion;
 pub(crate) use gmail::AddMethod;
 pub(crate) use message::{Message, failure as describe};
 pub(crate) use notifications::Notifications;
@@ -36,7 +39,22 @@ pub(crate) use preferences::{
     Blur, Glass, Language, Palette, Preferences, ThemeMode, use_preferences,
 };
 
-use crate::backend::{BoxFuture, SharedBackend};
+/// Final outcome of a completed background send/draft task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskOutcome {
+    Sent,
+    DraftSaved,
+    Canceled,
+}
+
+/// A recently completed task shown in the title-bar task popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskRecord {
+    pub(crate) id: u64,
+    pub(crate) subject: SharedString,
+    pub(crate) recipients: SharedString,
+    pub(crate) outcome: TaskOutcome,
+}
 
 /// How far the store got in reaching its backend.
 #[derive(Debug, Clone, PartialEq)]
@@ -65,7 +83,12 @@ pub(crate) struct Store {
     mailboxes: Signal<Vec<Mailbox>>,
     sync: Signal<Vec<AccountSync>>,
     outbox: Signal<Vec<OutboxItem>>,
+    known_outbox: Stored<HashMap<OutboxId, (SharedString, SharedString)>>,
+    recent_tasks: Signal<Vec<TaskRecord>>,
+    next_task_id: Stored<u64>,
     mail_revision: Signal<u64>,
+    contacts_revision: Signal<u64>,
+    remembered_contacts: Stored<Vec<ContactSuggestion>>,
     remote_rules_revision: Signal<u64>,
     backend: Stored<Option<SharedBackend>>,
     /// Retry requests for the task that follows the backend. The task, not
@@ -103,7 +126,12 @@ impl Store {
             mailboxes: signal(Vec::new()),
             sync: signal(Vec::new()),
             outbox: signal(Vec::new()),
+            known_outbox: stored(HashMap::new()),
+            recent_tasks: signal(Vec::new()),
+            next_task_id: stored(1),
             mail_revision: signal(0),
+            contacts_revision: signal(0),
+            remembered_contacts: stored(Vec::new()),
             remote_rules_revision: signal(0),
             backend: stored(None),
             requests: stored(requests),
@@ -122,6 +150,61 @@ impl Store {
 
     pub(crate) fn notifications(self) -> Notifications {
         self.notifications
+    }
+
+    /// Recently completed background tasks (tracked).
+    pub(crate) fn recent_tasks(self) -> Vec<TaskRecord> {
+        self.recent_tasks.get()
+    }
+
+    /// Clears the completed task history list.
+    pub(crate) fn clear_recent_tasks(self) {
+        self.recent_tasks.set(Vec::new());
+    }
+
+    /// Number of currently queued/working/failed tasks in the outbox (tracked).
+    pub(crate) fn active_task_count(self) -> usize {
+        self.outbox.with(Vec::len)
+    }
+
+    /// Whether any task in the outbox has failed (tracked).
+    pub(crate) fn has_failed_tasks(self) -> bool {
+        self.outbox.with(|items| {
+            items
+                .iter()
+                .any(|item| matches!(item.state, OutboxState::Failed(_)))
+        })
+    }
+
+    /// Incremented whenever the engine's contacts change (tracked).
+    pub(crate) fn contacts_revision(self) -> u64 {
+        self.contacts_revision.get()
+    }
+
+    fn record_task_outcome(self, id: OutboxId, outcome: TaskOutcome) {
+        let (subject, recipients) = self
+            .known_outbox
+            .with(|known| known.remove(&id))
+            .unwrap_or_else(|| (SharedString::default(), SharedString::default()));
+        let record_id = self.next_task_id.with(|next| {
+            let current = *next;
+            *next = next.wrapping_add(1);
+            current
+        });
+        self.recent_tasks.update(|tasks| {
+            tasks.insert(
+                0,
+                TaskRecord {
+                    id: record_id,
+                    subject,
+                    recipients,
+                    outcome,
+                },
+            );
+            if tasks.len() > 20 {
+                tasks.truncate(20);
+            }
+        });
     }
 
     /// A dispatched operation may finish after its page closes. Its error
@@ -377,15 +460,20 @@ impl Store {
                 self.account_address(account),
                 Message::Server(message.into()),
             ),
+            Event::MessageSent { id, .. } => self.record_task_outcome(id, TaskOutcome::Sent),
+            Event::DraftSaved { id, .. } => self.record_task_outcome(id, TaskOutcome::DraftSaved),
+            Event::OutgoingCanceled { id, .. } => {
+                self.record_task_outcome(id, TaskOutcome::Canceled);
+            }
+            Event::ContactsChanged => {
+                self.contacts_revision
+                    .update(|rev| *rev = rev.wrapping_add(1));
+            }
             Event::NewMail { .. }
             | Event::IdentitiesChanged { .. }
-            | Event::MessageSent { .. }
-            | Event::OutgoingCanceled { .. }
-            | Event::DraftSaved { .. }
             | Event::KeysChanged(_)
             | Event::SmimeTrustChanged(_)
             | Event::DirectoriesChanged(_)
-            | Event::ContactsChanged
             | Event::CardDavChanged { .. }
             | Event::NetworkSettingsChanged(_)
             | Event::AuthorizationRequested { .. }
@@ -443,6 +531,23 @@ impl Store {
     }
 
     fn update_outbox(self, items: Vec<OutboxItem>) {
+        self.known_outbox.with(|known| {
+            for item in &items {
+                let recipients: String = item
+                    .to
+                    .iter()
+                    .map(|person| person.address.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                known.insert(
+                    item.id,
+                    (
+                        SharedString::from(item.subject.clone()),
+                        SharedString::from(recipients),
+                    ),
+                );
+            }
+        });
         self.outbox_failures.with(|known| {
             known.retain(|id, _| items.iter().any(|item| item.id == *id));
         });

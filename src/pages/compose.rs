@@ -1,84 +1,47 @@
-//! Window dialogs for writing mail and following its progress in the outbox.
+//! Independent compose tab (desktop) and modal (compact) supporting rich text,
+//! Markdown with live split preview, file attachments, full-row sender picker,
+//! and recipient chips with contact memory & live autocomplete.
 
-use std::{rc::Rc, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
 
 use fluxmail_proto::{
-    AccountId, ComposeId, Correspondent, Draft, EmailAddress, MessageId, OutboxId, OutboxItem,
-    OutboxKind, OutboxState, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
+    AccountId, AttachmentContent, Bytes, ComposeId, Correspondent, Draft, EmailAddress,
+    NewAttachment, Priority, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
 };
-use nsh_core::prelude::*;
+use nsh_core::{
+    element::{blocking, pick_paths},
+    file_dialog::OpenDialog,
+    prelude::*,
+};
 
 use crate::{
     i18n::tr,
-    store::{ComposeSender, Message, Store, next_compose_id},
-    ui::{self, ButtonSize, Icon, ModalPlacement, Variant},
+    mail_security::format_file_size,
+    nav::{ComposeRequest, Nav},
+    store::{ComposeSender, ContactSuggestion, Message, Store, next_compose_id},
+    ui::{
+        self, ButtonSize, FilterTab, Icon, ModalPlacement, RichDocSession, Variant,
+        escape_plain_html, markdown_to_html_and_text,
+    },
 };
 
-const DIALOG_WIDTH: Points = px(560.0);
-
-/// The entry points for a new composition.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) enum ComposeRequest {
-    New,
-    Reply(MessageId, Option<SharedString>),
-    Forward(MessageId),
+const MOBILE_DIALOG_WIDTH: Points = px(560.0);
+const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+/// Editor mode for the compose body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorMode {
+    RichText,
+    Markdown,
 }
 
-impl ComposeRequest {
-    fn title(&self) -> &'static str {
-        match self {
-            Self::New => "compose.new",
-            Self::Reply(_, _) => "compose.reply",
-            Self::Forward(_) => "compose.forward",
-        }
-    }
-
-    fn initial_body(&self) -> Option<SharedString> {
-        match self {
-            Self::Reply(_, body) => body.clone(),
-            Self::New | Self::Forward(_) => None,
-        }
-    }
-
-    async fn prepare(self, store: Store, compose: ComposeId) -> Result<Prepared, Message> {
-        let initial_body = self.initial_body();
-        let (message, kind) = match self {
-            Self::New => {
-                return Ok(Prepared {
-                    senders: store.compose_senders().await?,
-                    quote: None,
-                    initial_body: None,
-                });
-            }
-            Self::Reply(message, _) => (message, QuoteKind::Reply),
-            Self::Forward(message) => (message, QuoteKind::ForwardInline),
-        };
-        let (quote, sender) = store
-            .prepare_quote(QuoteRequest {
-                message,
-                kind,
-                compose,
-                identity: None,
-                style: QuoteStyle {
-                    attribution: nsh_core::t!("compose.quote.attribution"),
-                    forward_banner: nsh_core::t!("compose.quote.banner"),
-                    labels: QuoteLabels {
-                        from: nsh_core::t!("compose.from"),
-                        date: nsh_core::t!("compose.quote.date"),
-                        subject: nsh_core::t!("compose.subject"),
-                        to: nsh_core::t!("compose.to"),
-                        cc: nsh_core::t!("compose.cc"),
-                    },
-                    utc_offset_minutes: 0,
-                },
-            })
-            .await?;
-        Ok(Prepared {
-            senders: vec![sender],
-            quote: Some(Rc::new(quote)),
-            initial_body,
-        })
-    }
+/// An attachment added by the user from disk or inherited from a forwarded message.
+#[derive(Clone, PartialEq)]
+struct AttachedFile {
+    id: u64,
+    name: SharedString,
+    size: u64,
+    removable: bool,
+    attachment: NewAttachment,
 }
 
 #[derive(Clone, PartialEq)]
@@ -86,93 +49,344 @@ struct Prepared {
     senders: Vec<ComposeSender>,
     quote: Option<Rc<Draft>>,
     initial_body: Option<SharedString>,
+    initial_to: Vec<Correspondent>,
 }
-/// Mounts a composer for the request until it is cleared.
-pub(crate) fn compose_dialog(
+
+/// Pure-data snapshot persisted across tab switches so no NSH signals ever
+/// outlive their reactive owner.
+#[derive(Clone)]
+struct ComposeSnapshot {
+    prepared: Prepared,
+    sender: ComposeSender,
+    to_chips: Vec<Correspondent>,
+    to_input: String,
+    cc_chips: Vec<Correspondent>,
+    cc_input: String,
+    bcc_chips: Vec<Correspondent>,
+    bcc_input: String,
+    show_cc: bool,
+    show_bcc: bool,
+    subject: String,
+    editor_mode: EditorMode,
+    md_preview: bool,
+    markdown: String,
+    rich_doc: RichDocSession,
+    attachments: Vec<AttachedFile>,
+    next_attachment_id: u64,
+    priority: Option<Priority>,
+    request_receipt: bool,
+    dirty: bool,
+}
+
+/// Persistent pure-data cache for open compose tabs so switching tabs preserves
+/// all work without holding disposed signals.
+#[derive(Clone, Copy)]
+pub(crate) struct ComposeTabCache {
+    snapshots: Stored<HashMap<u64, ComposeSnapshot>>,
+}
+
+impl ComposeTabCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            snapshots: stored(HashMap::new()),
+        }
+    }
+
+    fn get(&self, id: u64) -> Option<ComposeSnapshot> {
+        self.snapshots.with(|map| map.get(&id).cloned())
+    }
+
+    fn save(&self, id: u64, snapshot: ComposeSnapshot) {
+        self.snapshots.with(|map| {
+            map.insert(id, snapshot);
+        });
+    }
+
+    fn remove(&self, id: u64) {
+        self.snapshots.with(|map| {
+            map.remove(&id);
+        });
+    }
+}
+
+#[derive(Clone)]
+struct ComposeSession {
+    compose: ComposeId,
+    prepared: Signal<Option<Result<Prepared, Message>>>,
+    restored: Stored<Option<ComposeSnapshot>>,
+    active_fields: Stored<Option<ComposeFields>>,
+    revision: Signal<u32>,
+    busy: Signal<bool>,
+    dirty: Signal<bool>,
+    title: Signal<Option<SharedString>>,
+    pending: Signal<Option<Action>>,
+    issue: Signal<Option<Issue>>,
+    saved_notice: Signal<bool>,
+    editor_mode: Signal<EditorMode>,
+    md_preview: Signal<bool>,
+    selection_rev: Signal<u64>,
+    request: ComposeRequest,
+}
+
+impl ComposeSession {
+    fn start(
+        store: Store,
+        compose: ComposeId,
+        request: ComposeRequest,
+        snapshot: Option<ComposeSnapshot>,
+    ) -> Self {
+        let (prepared_init, editor_mode_init, md_preview_init, dirty_init, title_init) =
+            match &snapshot {
+                Some(snap) => {
+                    let trimmed = snap.subject.trim();
+                    let title = (!trimmed.is_empty()).then(|| SharedString::from(trimmed.to_owned()));
+                    (
+                        Some(Ok(snap.prepared.clone())),
+                        snap.editor_mode,
+                        snap.md_preview,
+                        snap.dirty,
+                        title,
+                    )
+                }
+                None => (None, EditorMode::RichText, true, false, None),
+            };
+        let needs_load = snapshot.is_none();
+        let session = Self {
+            compose,
+            prepared: signal(prepared_init),
+            restored: stored(snapshot),
+            active_fields: stored(None),
+            revision: signal(0),
+            busy: signal(false),
+            dirty: signal(dirty_init),
+            title: signal(title_init),
+            pending: signal(None),
+            issue: signal(None),
+            saved_notice: signal(false),
+            editor_mode: signal(editor_mode_init),
+            md_preview: signal(md_preview_init),
+            selection_rev: signal(0),
+            request,
+        };
+        if needs_load {
+            session.load(store);
+        }
+        session
+    }
+
+    fn load(&self, store: Store) {
+        let req = self.request.clone();
+        let compose = self.compose;
+        let prepared = self.prepared;
+        let title = self.title;
+        prepared.set(None);
+        store.run_operation(async move {
+            let result = prepare_request(req, store, compose).await;
+            match &result {
+                Ok(data) => {
+                    if let Some(subject) = data
+                        .quote
+                        .as_deref()
+                        .map(|draft| draft.subject.trim())
+                        .filter(|subject| !subject.is_empty())
+                    {
+                        title.try_set(Some(SharedString::from(subject.to_owned())));
+                    }
+                }
+                Err(error) => {
+                    store.report("compose.load_failed", error.clone());
+                }
+            }
+            prepared.try_set(Some(result));
+        });
+    }
+
+    fn capture_snapshot(&self) -> Option<ComposeSnapshot> {
+        untracked(|| {
+            let prepared = match self.prepared.try_get().flatten() {
+                Some(Ok(data)) => data,
+                _ => return None,
+            };
+            let fields = self
+                .active_fields
+                .try_with(|slot| slot.clone())
+                .flatten()?;
+            Some(ComposeSnapshot {
+                prepared,
+                sender: fields.sender.try_get()?,
+                to_chips: fields.to_chips.try_get()?,
+                to_input: fields.to_input.try_get()?,
+                cc_chips: fields.cc_chips.try_get()?,
+                cc_input: fields.cc_input.try_get()?,
+                bcc_chips: fields.bcc_chips.try_get()?,
+                bcc_input: fields.bcc_input.try_get()?,
+                show_cc: fields.show_cc.try_get()?,
+                show_bcc: fields.show_bcc.try_get()?,
+                subject: fields.subject.try_get()?,
+                editor_mode: self.editor_mode.try_get()?,
+                md_preview: self.md_preview.try_get()?,
+                markdown: fields.markdown.try_get()?,
+                rich_doc: fields.rich_doc.clone(),
+                attachments: fields.attachments.try_get()?,
+                next_attachment_id: fields
+                    .next_attachment_id
+                    .try_with(|n| *n)
+                    .unwrap_or(1),
+                priority: fields.priority.try_get()?,
+                request_receipt: fields.request_receipt.try_get()?,
+                dirty: self.dirty.try_get().unwrap_or(false),
+            })
+        })
+    }
+}
+
+/// Renders an open desktop compose tab inside the workbench body.
+pub(crate) fn compose_tab(
+    store: Store,
+    nav: Nav,
+    id: u64,
+    cache: ComposeTabCache,
+) -> impl IntoElement {
+    let Some(meta) = nav.compose_meta(id) else {
+        return ui::empty_state("compose.loading", "compose.load_failed").into_element();
+    };
+    let snapshot = cache.get(id);
+    let session = ComposeSession::start(store, ComposeId(id), meta.request, snapshot);
+    let title_sig = session.title;
+    let dirty_sig = session.dirty;
+    let busy_sig = session.busy;
+    effect(move || {
+        nav.set_compose_title(id, title_sig.get());
+    });
+    effect(move || {
+        nav.set_compose_dirty(id, dirty_sig.get());
+    });
+    effect(move || {
+        nav.set_compose_busy(id, busy_sig.get());
+    });
+    let session_for_cleanup = session.clone();
+    cleanup(move || {
+        if untracked(|| nav.compose_meta(id)).is_some()
+            && let Some(snap) = session_for_cleanup.capture_snapshot()
+        {
+            cache.save(id, snap);
+        }
+    });
+    let on_sent = move || {
+        cache.remove(id);
+        nav.force_close_compose(id);
+    };
+    compose_surface(store, session, on_sent).into_element()
+}
+/// Mobile / compact modal composer (auto-closes on send with no queued modal).
+pub(crate) fn mobile_compose_dialog(
     store: Store,
     request: Signal<Option<ComposeRequest>>,
 ) -> impl IntoElement {
     dynamic(move || {
-        request
-            .get()
-            .map(|shown| untracked(|| composer(store, shown, move || request.set(None))))
+        request.get().map(|shown| {
+            untracked(|| {
+                let id = next_compose_id();
+                let session = ComposeSession::start(store, id, shown.clone(), None);
+                let dirty = session.dirty;
+                let busy = session.busy;
+                let dismiss = move || request.set(None);
+                let close = move || {
+                    if busy.get_untracked() {
+                        return;
+                    }
+                    if !dirty.get_untracked() {
+                        dismiss();
+                        return;
+                    }
+                    spawn(async move {
+                        if let Ok(true) = ui::confirm_destructive(
+                            nsh_core::t!("compose.discard_title"),
+                            "compose.discard_hint",
+                            "compose.discard",
+                        )
+                        .await
+                        {
+                            dismiss();
+                        }
+                    });
+                };
+                let title = tr(shown.fallback_title_key());
+                ui::modal(
+                    title,
+                    MOBILE_DIALOG_WIDTH,
+                    ModalPlacement::Center,
+                    close,
+                    view()
+                        .max_h(move || px((window().height.0 - 80.0).max(320.0)))
+                        .child(ui::dialog_header(title, close))
+                        .child(compose_surface(store, session, dismiss)),
+                )
+            })
+        })
     })
 }
 
-fn composer(
-    store: Store,
+async fn prepare_request(
     request: ComposeRequest,
-    dismiss: impl Fn() + Copy + 'static,
-) -> impl IntoElement {
-    let compose = next_compose_id();
-    let prepared = signal(None::<Result<Prepared, Message>>);
-    let revision = signal(0_u32);
-    let prepare_request = request.clone();
-    effect(move || {
-        revision.get();
-        prepared.set(None);
-        let prepare_request = prepare_request.clone();
-        spawn(async move {
-            let result = prepare_request.prepare(store, compose).await;
-            if let Err(error) = &result {
-                store.report("compose.load_failed", error.clone());
-            }
-            prepared.set(Some(result));
-        });
-    });
-    let busy = signal(false);
-    let dirty = signal(false);
-    let confirming = stored(false);
-    let queued = signal(None::<Action>);
-    let close = move || {
-        if busy.get_untracked() || confirming.get() {
-            return;
+    store: Store,
+    compose: ComposeId,
+) -> Result<Prepared, Message> {
+    let (message, kind, initial_body) = match request {
+        ComposeRequest::New => {
+            return Ok(Prepared {
+                senders: store.compose_senders().await?,
+                quote: None,
+                initial_body: None,
+                initial_to: Vec::new(),
+            });
         }
-        if !dirty.get_untracked() || queued.get_untracked().is_some() {
-            dismiss();
-            return;
+        ComposeRequest::NewTo(address) => {
+            let initial_to = parse_recipient_tokens(&address, &[], "compose.to")
+                .unwrap_or_default();
+            return Ok(Prepared {
+                senders: store.compose_senders().await?,
+                quote: None,
+                initial_body: None,
+                initial_to,
+            });
         }
-        confirming.replace(true);
-        spawn(async move {
-            let discard = ui::confirm_destructive(
-                nsh_core::t!("compose.discard_title"),
-                "compose.discard_hint",
-                "compose.discard",
-            )
-            .await;
-            confirming.replace(false);
-            match discard {
-                Ok(true) => dismiss(),
-                Ok(false) => {}
-                Err(error) => store.report("notifications.discard_confirmation", error),
-            }
-        });
+        ComposeRequest::Reply(message, body) => (message, QuoteKind::Reply, body),
+        ComposeRequest::Forward(message) => (message, QuoteKind::ForwardInline, None),
     };
-    let title = tr(request.title());
-    let body = dynamic(move || {
-        if let Some(action) = queued.get() {
-            return queued_state(action, dismiss).into_element();
-        }
-        match prepared.get() {
-            None => ui::loading_state("compose.loading").into_element(),
-            Some(Err(_)) => ui::retry_state("compose.load_failed", move || {
-                revision.update(|revision| *revision = revision.wrapping_add(1));
-            })
-            .into_element(),
-            Some(Ok(prepared)) => untracked(|| {
-                draft_form(store, compose, prepared, busy, dirty, queued).into_element()
-            }),
-        }
-    });
-    ui::modal(
-        title,
-        DIALOG_WIDTH,
-        ModalPlacement::Center,
-        close,
-        view()
-            .child(ui::dialog_header(title, close))
-            .child(view().px_6().pt_4().pb_6().child(body)),
-    )
+    let (quote, sender) = store
+        .prepare_quote(QuoteRequest {
+            message,
+            kind,
+            compose,
+            identity: None,
+            style: QuoteStyle {
+                attribution: nsh_core::t!("compose.quote.attribution"),
+                forward_banner: nsh_core::t!("compose.quote.banner"),
+                labels: QuoteLabels {
+                    from: nsh_core::t!("compose.from"),
+                    date: nsh_core::t!("compose.quote.date"),
+                    subject: nsh_core::t!("compose.subject"),
+                    to: nsh_core::t!("compose.to"),
+                    cc: nsh_core::t!("compose.cc"),
+                },
+                utc_offset_minutes: 0,
+            },
+        })
+        .await?;
+    let mut senders = store.compose_senders().await.unwrap_or_default();
+    if !senders.iter().any(|s| s.identity == sender.identity) {
+        senders.insert(0, sender.clone());
+    } else if let Some(pos) = senders.iter().position(|s| s.identity == sender.identity) {
+        let chosen = senders.remove(pos);
+        senders.insert(0, chosen);
+    }
+    Ok(Prepared {
+        senders,
+        quote: Some(Rc::new(quote)),
+        initial_body,
+        initial_to: Vec::new(),
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -181,22 +395,12 @@ enum Action {
     Send,
 }
 
-fn queued_state(action: Action, close: impl Fn() + 'static) -> impl IntoElement {
-    let (title, hint) = match action {
-        Action::Save => ("compose.draft_queued", "compose.draft_queued_hint"),
-        Action::Send => ("compose.send_queued", "compose.send_queued_hint"),
-    };
-    view().gap_4().child(ui::empty_state(title, hint)).child(
-        ui::button(Variant::Primary, tr("common.close"))
-            .self_end()
-            .on_press(close),
-    )
-}
-
-#[derive(Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Issue {
     NoRecipient,
     InvalidAddress(&'static str),
+    AttachmentTooLarge(SharedString),
+    AttachmentReadFailed(SharedString),
 }
 
 impl Issue {
@@ -206,122 +410,304 @@ impl Issue {
             Self::InvalidAddress(field) => {
                 nsh_core::t!("compose.recipient_invalid", field = nsh_core::t!(*field))
             }
+            Self::AttachmentTooLarge(name) => {
+                nsh_core::t!("compose.attachment_too_large", name = name)
+            }
+            Self::AttachmentReadFailed(name) => {
+                nsh_core::t!("compose.attachment_read_failed", name = name)
+            }
         }
         .into()
     }
 }
 
-#[derive(Clone, Copy)]
-struct Fields {
+#[derive(Clone)]
+struct ComposeFields {
     sender: Signal<ComposeSender>,
-    to: Signal<String>,
-    cc: Signal<String>,
-    bcc: Signal<String>,
+    to_chips: Signal<Vec<Correspondent>>,
+    to_input: Signal<String>,
+    cc_chips: Signal<Vec<Correspondent>>,
+    cc_input: Signal<String>,
+    bcc_chips: Signal<Vec<Correspondent>>,
+    bcc_input: Signal<String>,
+    show_cc: Signal<bool>,
+    show_bcc: Signal<bool>,
     subject: Signal<String>,
-    body: Signal<String>,
+    rich_doc: RichDocSession,
+    markdown: Signal<String>,
+    attachments: Signal<Vec<AttachedFile>>,
+    next_attachment_id: Stored<u64>,
+    priority: Signal<Option<Priority>>,
+    request_receipt: Signal<bool>,
 }
 
-impl Fields {
+impl PartialEq for ComposeFields {
+    fn eq(&self, other: &Self) -> bool {
+        self.rich_doc == other.rich_doc
+    }
+}
+
+impl ComposeFields {
     fn new(
         sender: ComposeSender,
         quote: Option<&Draft>,
         initial_body: Option<&SharedString>,
+        initial_to: &[Correspondent],
     ) -> Self {
+        let to_list = quote
+            .map(|draft| draft.to.clone())
+            .filter(|list| !list.is_empty())
+            .unwrap_or_else(|| initial_to.to_vec());
+        let cc_list = quote.map(|draft| draft.cc.clone()).unwrap_or_default();
+        let bcc_list = quote.map(|draft| draft.bcc.clone()).unwrap_or_default();
+        let show_cc = !cc_list.is_empty();
+        let show_bcc = !bcc_list.is_empty();
+        let initial_text = initial_body.map(SharedString::as_str);
+        let rich_doc = RichDocSession::new(initial_text);
+        let md_text = initial_text.unwrap_or_default().to_owned();
+        let mut next_id = 1_u64;
+        let attachments = quote
+            .map(|draft| {
+                draft
+                    .attachments
+                    .iter()
+                    .map(|att| {
+                        let id = next_id;
+                        next_id = next_id.wrapping_add(1);
+                        let size = match &att.content {
+                            AttachmentContent::Bytes(bytes) => {
+                                u64::try_from(bytes.0.len()).unwrap_or(u64::MAX)
+                            }
+                            AttachmentContent::Part { .. } | AttachmentContent::Message(_) => 0,
+                        };
+                        AttachedFile {
+                            id,
+                            name: SharedString::from(att.name.clone()),
+                            size,
+                            removable: false,
+                            attachment: att.clone(),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
         Self {
             sender: signal(sender),
-            to: signal(quote.map(|draft| addresses(&draft.to)).unwrap_or_default()),
-            cc: signal(quote.map(|draft| addresses(&draft.cc)).unwrap_or_default()),
-            bcc: signal(quote.map(|draft| addresses(&draft.bcc)).unwrap_or_default()),
+            to_chips: signal(to_list),
+            to_input: signal(String::new()),
+            cc_chips: signal(cc_list),
+            cc_input: signal(String::new()),
+            bcc_chips: signal(bcc_list),
+            bcc_input: signal(String::new()),
+            show_cc: signal(show_cc),
+            show_bcc: signal(show_bcc),
             subject: signal(quote.map(|draft| draft.subject.clone()).unwrap_or_default()),
-            body: signal(
-                initial_body
-                    .map(|body| body.to_string())
-                    .unwrap_or_default(),
-            ),
+            rich_doc,
+            markdown: signal(md_text),
+            attachments: signal(attachments),
+            next_attachment_id: stored(next_id),
+            priority: signal(None),
+            request_receipt: signal(false),
         }
     }
-    fn prepare(
-        self,
+
+    fn from_snapshot(snap: &ComposeSnapshot) -> Self {
+        Self {
+            sender: signal(snap.sender.clone()),
+            to_chips: signal(snap.to_chips.clone()),
+            to_input: signal(snap.to_input.clone()),
+            cc_chips: signal(snap.cc_chips.clone()),
+            cc_input: signal(snap.cc_input.clone()),
+            bcc_chips: signal(snap.bcc_chips.clone()),
+            bcc_input: signal(snap.bcc_input.clone()),
+            show_cc: signal(snap.show_cc),
+            show_bcc: signal(snap.show_bcc),
+            subject: signal(snap.subject.clone()),
+            rich_doc: snap.rich_doc.clone(),
+            markdown: signal(snap.markdown.clone()),
+            attachments: signal(snap.attachments.clone()),
+            next_attachment_id: stored(snap.next_attachment_id),
+            priority: signal(snap.priority),
+            request_receipt: signal(snap.request_receipt),
+        }
+    }
+    fn build_draft(
+        &self,
         compose: ComposeId,
         quote: Option<&Draft>,
+        mode: EditorMode,
         action: Action,
     ) -> Result<Draft, Issue> {
-        let parse = |input: Signal<String>, original: &[Correspondent], field| {
-            input.with_untracked(|input| recipients(input, original, field))
-        };
-        let to = parse(
-            self.to,
-            quote.map_or(&[], |draft| draft.to.as_slice()),
+        let to = collect_field_recipients(
+            self.to_chips,
+            self.to_input,
+            quote.map_or(&[], |d| d.to.as_slice()),
             "compose.to",
         )?;
-        let cc = parse(
-            self.cc,
-            quote.map_or(&[], |draft| draft.cc.as_slice()),
+        let cc = collect_field_recipients(
+            self.cc_chips,
+            self.cc_input,
+            quote.map_or(&[], |d| d.cc.as_slice()),
             "compose.cc",
         )?;
-        let bcc = parse(
-            self.bcc,
-            quote.map_or(&[], |draft| draft.bcc.as_slice()),
+        let bcc = collect_field_recipients(
+            self.bcc_chips,
+            self.bcc_input,
+            quote.map_or(&[], |d| d.bcc.as_slice()),
             "compose.bcc",
         )?;
+
         if action == Action::Send && to.is_empty() && cc.is_empty() && bcc.is_empty() {
             return Err(Issue::NoRecipient);
         }
-        let mut draft = quote.cloned().unwrap_or_else(|| {
-            self.sender.with_untracked(|sender| {
-                let mut draft = new_draft(compose, sender.account);
-                draft.identity = Some(sender.identity);
-                draft
-            })
-        });
+
+        let sender = self.sender.get_untracked();
+        let mut draft = quote.cloned().unwrap_or_else(|| new_draft(compose, sender.account));
+        draft.account = sender.account;
+        draft.identity = Some(sender.identity);
         draft.to = to;
         draft.cc = cc;
         draft.bcc = bcc;
         draft.subject = self.subject.get_untracked();
-        self.body
-            .with_untracked(|body| prepend_body(&mut draft, body));
+        draft.priority = self.priority.get_untracked();
+        draft.request_receipt = self.request_receipt.get_untracked();
+        draft.attachments = self
+            .attachments
+            .with_untracked(|files| files.iter().map(|f| f.attachment.clone()).collect());
+
+        let (entered_html, entered_text) = match mode {
+            EditorMode::RichText => {
+                if self.rich_doc.is_empty() {
+                    (String::new(), String::new())
+                } else {
+                    (self.rich_doc.to_html(), self.rich_doc.to_plain_text())
+                }
+            }
+            EditorMode::Markdown => {
+                let md = self.markdown.get_untracked();
+                if md.trim().is_empty() {
+                    (String::new(), String::new())
+                } else {
+                    markdown_to_html_and_text(&md)
+                }
+            }
+        };
+
+        apply_body_to_draft(&mut draft, &entered_text, &entered_html);
         Ok(draft)
     }
 }
 
-fn draft_form(
+fn compose_surface(
     store: Store,
-    compose: ComposeId,
-    prepared: Prepared,
-    busy: Signal<bool>,
-    dirty: Signal<bool>,
-    queued: Signal<Option<Action>>,
+    session: ComposeSession,
+    on_sent: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
-    let Some(default) = prepared.senders.first() else {
-        return ui::empty_state("compose.no_sender", "compose.no_sender_hint").into_element();
-    };
-    let fields = Fields::new(
-        default.clone(),
-        prepared.quote.as_deref(),
-        prepared.initial_body.as_ref(),
-    );
-    let issue = signal(None::<Issue>);
-    let pending = signal(None::<Action>);
-    let edit = move || {
+    dynamic(move || {
+        session.revision.get();
+        match session.prepared.get() {
+            None => view()
+                .flex_1()
+                .bg(move || nsh_base::theme().background)
+                .items_center()
+                .justify_center()
+                .child(ui::loading_state("compose.loading"))
+                .into_element(),
+            Some(Err(_)) => {
+                let retry_session = session.clone();
+                view()
+                    .flex_1()
+                    .bg(move || nsh_base::theme().background)
+                    .items_center()
+                    .justify_center()
+                    .child(ui::retry_state("compose.load_failed", move || {
+                        retry_session.load(store);
+                    }))
+                    .into_element()
+            }
+            Some(Ok(prepared)) => {
+                let s = session.clone();
+                untracked(move || {
+                    let restored = s.restored.with(Option::take);
+                    let created = if let Some(snap) = restored {
+                        Some(ComposeFields::from_snapshot(&snap))
+                    } else {
+                        prepared.senders.first().map(|default_sender| {
+                            ComposeFields::new(
+                                default_sender.clone(),
+                                prepared.quote.as_deref(),
+                                prepared.initial_body.as_ref(),
+                                &prepared.initial_to,
+                            )
+                        })
+                    };
+                    match created {
+                        Some(fields) => {
+                            s.active_fields.with(|slot| *slot = Some(fields.clone()));
+                            compose_editor_body(store, s, prepared, fields, on_sent).into_element()
+                        }
+                        None => view()
+                            .flex_1()
+                            .bg(move || nsh_base::theme().background)
+                            .items_center()
+                            .justify_center()
+                            .child(ui::empty_state("compose.no_sender", "compose.no_sender_hint"))
+                            .into_element(),
+                    }
+                })
+            }
+        }
+    })
+}
+
+fn compose_editor_body(
+    store: Store,
+    session: ComposeSession,
+    prepared: Prepared,
+    fields: ComposeFields,
+    on_sent: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    let busy = session.busy;
+    let dirty = session.dirty;
+    let pending = session.pending;
+    let issue = session.issue;
+    let saved_notice = session.saved_notice;
+    let editor_mode = session.editor_mode;
+    let md_preview = session.md_preview;
+    let selection_rev = session.selection_rev;
+    let tab_title = session.title;
+    let compose = session.compose;
+    let quote = prepared.quote.clone();
+
+    let mark_dirty = move || {
         dirty.set(true);
+        saved_notice.set(false);
         issue.set(None);
     };
-    let sender = sender_field(fields.sender, prepared.senders, busy, edit);
-    let quote = prepared.quote;
-    let original = quote.as_ref().map(Rc::clone);
-    let submit = move |action| {
+
+    let fields_for_submit = fields.clone();
+    let quote_for_submit = quote.clone();
+    let submit = move |action: Action| {
         if busy.get_untracked() {
             return;
         }
-        let draft = match fields.prepare(compose, quote.as_deref(), action) {
+        let mode = editor_mode.get_untracked();
+        let draft = match fields_for_submit.build_draft(
+            compose,
+            quote_for_submit.as_deref(),
+            mode,
+            action,
+        ) {
             Ok(draft) => draft,
-            Err(error) => {
-                issue.set(Some(error));
+            Err(err) => {
+                issue.set(Some(err));
                 return;
             }
         };
         batch(|| {
             issue.set(None);
+            saved_notice.set(false);
             busy.set(true);
             pending.set(Some(action));
         });
@@ -331,9 +717,16 @@ fn draft_form(
                 pending.try_set(None);
                 busy.try_set(false);
                 match result {
-                    Ok(()) => {
-                        queued.try_set(Some(action));
-                    }
+                    Ok(()) => match action {
+                        Action::Send => {
+                            dirty.try_set(false);
+                            on_sent();
+                        }
+                        Action::Save => {
+                            dirty.try_set(false);
+                            saved_notice.try_set(true);
+                        }
+                    },
                     Err(error) => {
                         let title = match action {
                             Action::Save => "notifications.save_draft",
@@ -345,153 +738,685 @@ fn draft_form(
             });
         });
     };
-    let save = submit.clone();
-    view()
-        .gap_3()
-        .child(
-            scroll()
-                .max_h(move || px((window().height.0 - 180.0).clamp(96.0, 540.0)))
-                .keyboard_taps(KeyboardTaps::Handled)
-                .child(
-                    view()
-                        .gap_3()
-                        .p_1()
-                        .child(sender)
-                        .child(
-                            ui::text_field("compose.to", fields.to)
-                                .email()
-                                .disabled(move || busy.get())
-                                .on_edit(edit),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .gap_3()
-                                .child(
-                                    view().flex_1().min_w(px(0.0)).child(
-                                        ui::text_field("compose.cc", fields.cc)
-                                            .optional()
-                                            .email()
-                                            .disabled(move || busy.get())
-                                            .on_edit(edit),
-                                    ),
-                                )
-                                .child(
-                                    view().flex_1().min_w(px(0.0)).child(
-                                        ui::text_field("compose.bcc", fields.bcc)
-                                            .optional()
-                                            .email()
-                                            .disabled(move || busy.get())
-                                            .on_edit(edit),
-                                    ),
-                                ),
-                        )
-                        .child(ui::note(tr("compose.recipient_hint")))
-                        .child(
-                            ui::text_field("compose.subject", fields.subject)
-                                .disabled(move || busy.get())
-                                .on_edit(edit),
-                        )
-                        .child(
-                            ui::text_field("compose.body", fields.body)
-                                .multiline()
-                                .disabled(move || busy.get())
-                                .on_edit(edit),
-                        )
-                        .child(original.map(quote_details)),
-                ),
-        )
-        .child(when(
-            move || issue.with(Option::is_some),
-            move || {
-                ui::inline_error(move || {
-                    issue.with(|error| error.as_ref().map(Issue::text).unwrap_or_default())
-                })
-            },
-        ))
+
+    let save_action = submit.clone();
+    let send_action = submit;
+
+    let fields_for_attach = fields.clone();
+    let attach_files = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        let attachments_sig = fields_for_attach.attachments;
+        let next_id_store = fields_for_attach.next_attachment_id;
+        spawn(async move {
+            let dialog = OpenDialog::files()
+                .multiple(true)
+                .title(nsh_core::t!("compose.attach").to_string());
+            let Ok(Some(paths)) = pick_paths(dialog).await else {
+                return;
+            };
+            for path in paths {
+                add_attachment_from_path(
+                    path,
+                    attachments_sig,
+                    next_id_store,
+                    issue,
+                    dirty,
+                    saved_notice,
+                )
+                .await;
+            }
+        });
+    };
+
+    let rich_for_mode = stored(fields.rich_doc.clone());
+    let md_for_mode = fields.markdown;
+    let switch_mode = move |next: EditorMode| {
+        let current = editor_mode.get_untracked();
+        if current == next {
+            return;
+        }
+        match (current, next) {
+            (EditorMode::RichText, EditorMode::Markdown) => {
+                let md = rich_for_mode.with(|rich| rich.to_markdown());
+                md_for_mode.set(md);
+            }
+            (EditorMode::Markdown, EditorMode::RichText) => {
+                let md = md_for_mode.get_untracked();
+                rich_for_mode.with(|rich| rich.load_markdown(&md));
+                selection_rev.update(|r| *r = r.wrapping_add(1));
+            }
+            _ => {}
+        }
+        editor_mode.set(next);
+    };
+
+    let priority_sig = fields.priority;
+    let receipt_sig = fields.request_receipt;
+    let priority_label = move || match priority_sig.get() {
+        Some(Priority::High) => nsh_core::t!("compose.priority.high"),
+        Some(Priority::Low) => nsh_core::t!("compose.priority.low"),
+        None => nsh_core::t!("compose.priority.normal"),
+    };
+
+    let top_toolbar = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_5()
+        .py_2p5()
+        .border_b(px(1.0))
+        .border_color(move || nsh_base::theme().border)
+        .bg(move || nsh_base::theme().background)
         .child(
             view()
                 .flex_row()
-                .flex_wrap()
-                .justify_end()
+                .items_center()
                 .gap_2()
                 .child(
-                    ui::button(Variant::Outline, tr("compose.save"))
-                        .busy(move || pending.get() == Some(Action::Save))
-                        .disabled(busy)
-                        .on_press(move || save(Action::Save)),
+                    ui::sized_icon_label_button(
+                        Variant::Primary,
+                        ButtonSize::Sm,
+                        Icon::Send,
+                        tr("compose.send"),
+                    )
+                    .busy(move || pending.get() == Some(Action::Send))
+                    .disabled(busy)
+                    .on_press(move || send_action(Action::Send)),
                 )
                 .child(
-                    ui::icon_label_button(Variant::Primary, Icon::Send, tr("compose.send"))
-                        .busy(move || pending.get() == Some(Action::Send))
-                        .disabled(busy)
-                        .on_press(move || submit(Action::Send)),
-                ),
+                    ui::sized_icon_label_button(
+                        Variant::Outline,
+                        ButtonSize::Sm,
+                        Icon::Drafts,
+                        tr("compose.save"),
+                    )
+                    .busy(move || pending.get() == Some(Action::Save))
+                    .disabled(busy)
+                    .on_press(move || save_action(Action::Save)),
+                )
+                .child(
+                    ui::sized_icon_label_button(
+                        Variant::Ghost,
+                        ButtonSize::Sm,
+                        Icon::Paperclip,
+                        tr("compose.add_attachment"),
+                    )
+                    .disabled(busy)
+                    .on_press(attach_files),
+                )
+                .child(when(saved_notice, || {
+                    text(tr("compose.draft_saved_inline"))
+                        .text_xs()
+                        .text_color(move || nsh_base::theme().muted_foreground)
+                })),
         )
-        .into_element()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(ui::filter_bar(
+                    vec![
+                        FilterTab {
+                            value: EditorMode::RichText,
+                            label: "compose.mode.rich_text",
+                            count: None,
+                        },
+                        FilterTab {
+                            value: EditorMode::Markdown,
+                            label: "compose.mode.markdown",
+                            count: None,
+                        },
+                    ],
+                    move || editor_mode.get(),
+                    switch_mode,
+                ))
+                .child(when(
+                    move || editor_mode.get() == EditorMode::Markdown,
+                    move || {
+                        ui::sized_icon_label_button(
+                            Variant::Ghost,
+                            ButtonSize::Sm,
+                            Icon::Eye,
+                            move || {
+                                if md_preview.get() {
+                                    nsh_core::t!("compose.markdown.hide_preview")
+                                } else {
+                                    nsh_core::t!("compose.markdown.show_preview")
+                                }
+                            },
+                        )
+                        .on_press(move || md_preview.update(|open| *open = !*open))
+                    },
+                ))
+                .child(
+                    ui::menu(
+                        ui::menu_button(priority_label, tr("compose.priority")),
+                        false,
+                    )
+                    .child(ui::check_menu_item(
+                        tr("compose.priority.normal"),
+                        move || priority_sig.get().is_none(),
+                        move || {
+                            priority_sig.set(None);
+                            mark_dirty();
+                        },
+                    ))
+                    .child(ui::check_menu_item(
+                        tr("compose.priority.high"),
+                        move || priority_sig.get() == Some(Priority::High),
+                        move || {
+                            priority_sig.set(Some(Priority::High));
+                            mark_dirty();
+                        },
+                    ))
+                    .child(ui::check_menu_item(
+                        tr("compose.priority.low"),
+                        move || priority_sig.get() == Some(Priority::Low),
+                        move || {
+                            priority_sig.set(Some(Priority::Low));
+                            mark_dirty();
+                        },
+                    ))
+                    .child(ui::menu_separator())
+                    .child(ui::check_menu_item(
+                        tr("compose.request_receipt"),
+                        move || receipt_sig.get(),
+                        move || {
+                            receipt_sig.update(|v| *v = !*v);
+                            mark_dirty();
+                        },
+                    )),
+                ),
+        );
+
+    let sender_row = sender_header_row(fields.sender, prepared.senders, busy, mark_dirty);
+
+    let show_cc = fields.show_cc;
+    let show_bcc = fields.show_bcc;
+    let cc_bcc_toggles = view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(when(
+            move || !show_cc.get(),
+            move || {
+                ui::sized_button(Variant::Ghost, ButtonSize::Xs, tr("compose.cc"))
+                    .on_press(move || show_cc.set(true))
+            },
+        ))
+        .child(when(
+            move || !show_bcc.get(),
+            move || {
+                ui::sized_button(Variant::Ghost, ButtonSize::Xs, tr("compose.bcc"))
+                    .on_press(move || show_bcc.set(true))
+            },
+        ))
+        .into_element();
+
+    let to_row = recipient_header_row(
+        store,
+        "compose.to",
+        fields.to_chips,
+        fields.to_input,
+        busy,
+        mark_dirty,
+        Some(cc_bcc_toggles),
+    );
+    let cc_row = when(show_cc, move || {
+        recipient_header_row(
+            store,
+            "compose.cc",
+            fields.cc_chips,
+            fields.cc_input,
+            busy,
+            mark_dirty,
+            None,
+        )
+    });
+    let bcc_row = when(show_bcc, move || {
+        recipient_header_row(
+            store,
+            "compose.bcc",
+            fields.bcc_chips,
+            fields.bcc_input,
+            busy,
+            mark_dirty,
+            None,
+        )
+    });
+
+    let subject_sig = fields.subject;
+    let subject_row = ui::compose_header_row(
+        tr("compose.subject"),
+        ui::inline_header_input(
+            subject_sig,
+            "compose.subject",
+            "compose.subject_placeholder",
+            move || busy.get(),
+            move |next| {
+                subject_sig.set(next.clone());
+                let trimmed = next.trim();
+                tab_title.set((!trimmed.is_empty()).then(|| SharedString::from(trimmed.to_owned())));
+                mark_dirty();
+            },
+            || {},
+        ),
+        None,
+    );
+
+    let attachments_sig = fields.attachments;
+    let attachment_bar = when(
+        move || attachments_sig.with(|list| !list.is_empty()),
+        move || {
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .px_5()
+                .py_2()
+                .border_b(px(1.0))
+                .border_color(move || nsh_base::theme().border)
+                .bg(move || nsh_base::theme().sidebar.opacity(0.6))
+                .child(each(
+                    move || attachments_sig.get(),
+                    |file: &AttachedFile| file.id,
+                    move |file, _| {
+                        let f = file.get_untracked();
+                        let file_id = f.id;
+                        let size_str = if f.size > 0 {
+                            SharedString::from(format_file_size(f.size))
+                        } else {
+                            SharedString::from(nsh_core::t!("compose.attachment_quoted"))
+                        };
+                        ui::attachment_chip(
+                            f.name,
+                            size_str,
+                            f.removable,
+                            move || busy.get(),
+                            move || {
+                                attachments_sig.update(|list| list.retain(|it| it.id != file_id));
+                                mark_dirty();
+                            },
+                        )
+                    },
+                ))
+        },
+    );
+
+    let rich_doc_for_bar = fields.rich_doc.clone();
+    let rich_doc_for_view = fields.rich_doc.clone();
+    let md_sig = fields.markdown;
+    let editor_area = dynamic(move || match editor_mode.get() {
+        EditorMode::RichText => {
+            let doc_bar = rich_doc_for_bar.clone();
+            let doc_view = rich_doc_for_view.clone();
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(ui::format_toolbar(doc_bar, selection_rev, move || busy.get()))
+                .child(
+                    view().flex_1().min_h(px(0.0)).child(ui::rich_text_editor(
+                        doc_view,
+                        tr("compose.body_placeholder"),
+                        move || !busy.get(),
+                        mark_dirty,
+                        move || selection_rev.update(|r| *r = r.wrapping_add(1)),
+                    )),
+                )
+                .into_element()
+        }
+        EditorMode::Markdown => view()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex_row()
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .child(ui::markdown_source_editor(
+                        md_sig,
+                        tr("compose.markdown.placeholder"),
+                        move || busy.get(),
+                        mark_dirty,
+                    )),
+            )
+            .child(when(md_preview, move || {
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .border_l(px(1.0))
+                    .border_color(move || nsh_base::theme().border)
+                    .bg(move || nsh_base::theme().sidebar.opacity(0.4))
+                    .child(ui::markdown_preview(move || md_sig.get()))
+            }))
+            .into_element(),
+    });
+
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .bg(move || nsh_base::theme().background)
+        .child(top_toolbar)
+        .child(when(
+            move || issue.with(Option::is_some),
+            move || {
+                view().px_5().pt_2().child(ui::inline_error(move || {
+                    issue.with(|err| err.as_ref().map(Issue::text).unwrap_or_default())
+                }))
+            },
+        ))
+        .child(sender_row)
+        .child(to_row)
+        .child(cc_row)
+        .child(bcc_row)
+        .child(subject_row)
+        .child(attachment_bar)
+        .child(editor_area)
+        .child(quote.map(quote_collapsible))
 }
 
-fn sender_field(
+/// Full-row clickable dropdown for choosing the sender account/identity.
+fn sender_header_row(
     selected: Signal<ComposeSender>,
     senders: Vec<ComposeSender>,
     busy: Signal<bool>,
     edit: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let address = move || selected.with(|sender| sender.address.clone());
-    let picker = (senders.len() > 1).then(|| {
-        when(
-            move || !busy.get(),
+    let trigger = ui::dropdown_field_trigger(
+        address,
+        tr("compose.choose_sender"),
+        move || !busy.get(),
+    );
+    let control = ui::menu(trigger, false).children(senders.into_iter().map(|sender| {
+        let identity = sender.identity;
+        let addr = sender.address.clone();
+        ui::check_menu_item(
+            move || addr.to_string(),
+            move || selected.with(|current| current.identity == identity),
             move || {
-                ui::menu(
-                    ui::menu_trigger(ButtonSize::Md, Icon::More, tr("compose.choose_sender")),
-                    false,
-                )
-                .children(senders.iter().map(|sender| {
-                    let sender = sender.clone();
-                    let account = sender.account;
-                    let address = sender.address.clone();
-                    ui::check_menu_item(
-                        move || address.to_string(),
-                        move || selected.with(|sender| sender.account == account),
-                        move || {
-                            if !busy.get_untracked()
-                                && selected.with_untracked(|current| current.account != account)
-                            {
-                                selected.set(sender.clone());
-                                edit();
-                            }
-                        },
-                    )
-                }))
+                if !busy.get_untracked()
+                    && selected.with_untracked(|current| current.identity != identity)
+                {
+                    selected.set(sender.clone());
+                    edit();
+                }
             },
         )
-    });
-    view().gap_1().child(ui::caption(tr("compose.from"))).child(
-        view()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .child(text(address).selectable(true).min_w(px(0.0)))
-            .child(picker),
-    )
+    }));
+
+    ui::compose_header_row(tr("compose.from"), control, None)
 }
 
-fn quote_details(quote: Rc<Draft>) -> impl IntoElement {
-    let show = signal(false);
-    let attachments = (!quote.attachments.is_empty()).then(|| {
-        let names = quote
-            .attachments
-            .iter()
-            .map(|file| file.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        ui::note(move || nsh_core::t!("compose.included_attachments", names = names))
-    });
+/// Recipient input row with chips, delimiter auto-commit, and live contact autocomplete.
+fn recipient_header_row(
+    store: Store,
+    label_key: &'static str,
+    chips: Signal<Vec<Correspondent>>,
+    input_sig: Signal<String>,
+    busy: Signal<bool>,
+    edit: impl Fn() + Copy + 'static,
+    trailing: Option<AnyElement>,
+) -> impl IntoElement {
+    let suggestions = signal(Vec::<ContactSuggestion>::new());
+    let query_seq = stored(0_u64);
+
+    let refresh_suggestions = move |raw: String| {
+        let trimmed = raw.trim().to_owned();
+        if trimmed.is_empty() {
+            suggestions.set(Vec::new());
+            return;
+        }
+        let seq = query_seq.with(|n| {
+            *n = n.wrapping_add(1);
+            *n
+        });
+        spawn(async move {
+            let found = store.suggest_contacts(trimmed, 8).await;
+            if query_seq.get() != seq {
+                return;
+            }
+            let filtered: Vec<ContactSuggestion> = chips.with_untracked(|existing| {
+                found
+                    .into_iter()
+                    .filter(|cand| {
+                        !existing
+                            .iter()
+                            .any(|e| e.address.eq_ignore_ascii_case(&cand.address))
+                    })
+                    .collect()
+            });
+            suggestions.try_set(filtered);
+        });
+    };
+
+    let commit_token = move |raw: &str| {
+        if let Ok(parsed) = parse_recipient_tokens(raw, &[], label_key)
+            && !parsed.is_empty()
+        {
+            chips.update(|list| {
+                for person in parsed {
+                    if !list
+                        .iter()
+                        .any(|e| e.address.eq_ignore_ascii_case(&person.address))
+                    {
+                        list.push(person);
+                    }
+                }
+            });
+            input_sig.set(String::new());
+            suggestions.set(Vec::new());
+            edit();
+        }
+    };
+
+    let on_change = move |next: String| {
+        if next.contains([',', ';', '，', '；', '\n']) {
+            let mut parts = next.split([',', ';', '，', '；', '\n']).collect::<Vec<_>>();
+            let tail = parts.pop().unwrap_or_default().to_owned();
+            let head = parts.join(",");
+            commit_token(&head);
+            input_sig.set(tail.clone());
+            refresh_suggestions(tail);
+            edit();
+        } else {
+            input_sig.set(next.clone());
+            refresh_suggestions(next);
+            edit();
+        }
+    };
+
+    let on_submit = move || {
+        if let Some(first) = suggestions.with_untracked(|list| list.first().cloned()) {
+            add_suggestion(chips, input_sig, suggestions, first, edit);
+            return;
+        }
+        let raw = input_sig.get_untracked();
+        commit_token(&raw);
+    };
+
+    let chip_and_input = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_1p5()
+        .child(each(
+            move || chips.get(),
+            |person: &Correspondent| person.address.to_lowercase(),
+            move |person, _| {
+                let p = person.get_untracked();
+                let addr = p.address.clone();
+                let label = match p.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                    Some(name) => SharedString::from(format!("{name} <{}>", p.address)),
+                    None => SharedString::from(p.address.clone()),
+                };
+                ui::recipient_chip(label, move || busy.get(), move || {
+                    chips.update(|list| {
+                        list.retain(|item| !item.address.eq_ignore_ascii_case(&addr));
+                    });
+                    edit();
+                })
+            },
+        ))
+        .child(ui::inline_header_input(
+            input_sig,
+            label_key,
+            "compose.recipient_placeholder",
+            move || busy.get(),
+            on_change,
+            on_submit,
+        ));
+
     view()
+        .child(ui::compose_header_row(
+            tr(label_key),
+            chip_and_input,
+            trailing,
+        ))
+        .child(when(
+            move || suggestions.with(|list| !list.is_empty()),
+            move || {
+                view()
+                    .mx_5()
+                    .my_1()
+                    .p_1()
+                    .rounded(px(8.0))
+                    .border(px(1.0))
+                    .border_color(move || nsh_base::theme().border)
+                    .bg(move || nsh_base::theme().popover)
+                    .shadow_md()
+                    .child(each(
+                        move || suggestions.get(),
+                        |s: &ContactSuggestion| s.address.to_lowercase(),
+                        move |item, _| {
+                            let cand = item.get_untracked();
+                            let title = cand
+                                .name
+                                .clone()
+                                .filter(|n| !n.is_empty())
+                                .unwrap_or_else(|| cand.address.clone());
+                            let subtitle = cand.address.clone();
+                            let has_name = cand.name.as_deref().is_some_and(|n| !n.is_empty());
+                            let pick_cand = cand.clone();
+                            ui::sized_button(
+                                Variant::Ghost,
+                                ButtonSize::Sm,
+                                SharedString::from(if has_name {
+                                    format!("{title}  <{subtitle}>")
+                                } else {
+                                    subtitle
+                                }),
+                            )
+                            .justify_start()
+                            .w_full()
+                            .on_press(move || {
+                                add_suggestion(
+                                    chips,
+                                    input_sig,
+                                    suggestions,
+                                    pick_cand.clone(),
+                                    edit,
+                                );
+                            })
+                        },
+                    ))
+            },
+        ))
+}
+
+fn add_suggestion(
+    chips: Signal<Vec<Correspondent>>,
+    input_sig: Signal<String>,
+    suggestions: Signal<Vec<ContactSuggestion>>,
+    suggestion: ContactSuggestion,
+    edit: impl Fn() + Copy,
+) {
+    chips.update(|list| {
+        if !list
+            .iter()
+            .any(|e| e.address.eq_ignore_ascii_case(&suggestion.address))
+        {
+            list.push(Correspondent {
+                name: suggestion.name.clone(),
+                address: suggestion.address.clone(),
+            });
+        }
+    });
+    input_sig.set(String::new());
+    suggestions.set(Vec::new());
+    edit();
+}
+
+async fn add_attachment_from_path(
+    path: PathBuf,
+    attachments: Signal<Vec<AttachedFile>>,
+    next_id: Stored<u64>,
+    issue: Signal<Option<Issue>>,
+    dirty: Signal<bool>,
+    saved_notice: Signal<bool>,
+) {
+    let name: SharedString = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("attachment")
+        .to_owned()
+        .into();
+    let read_path = path.clone();
+    let bytes = match blocking(move || std::fs::read(&read_path)).await {
+        Ok(Ok(data)) => data,
+        Ok(Err(_)) | Err(_) => {
+            issue.try_set(Some(Issue::AttachmentReadFailed(name)));
+            return;
+        }
+    };
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        issue.try_set(Some(Issue::AttachmentTooLarge(name)));
+        return;
+    }
+    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let id = next_id.with(|n| {
+        let current = *n;
+        *n = n.wrapping_add(1);
+        current
+    });
+    let file = AttachedFile {
+        id,
+        name: name.clone(),
+        size,
+        removable: true,
+        attachment: NewAttachment {
+            name: name.to_string(),
+            mime_type: String::new(),
+            content_id: None,
+            content: AttachmentContent::Bytes(Bytes(bytes)),
+        },
+    };
+    batch(|| {
+        attachments.update(|list| list.push(file));
+        dirty.try_set(true);
+        saved_notice.try_set(false);
+        issue.try_set(None);
+    });
+}
+
+fn quote_collapsible(quote: Rc<Draft>) -> impl IntoElement {
+    let show = signal(false);
+    view()
+        .px_5()
+        .py_2()
+        .border_t(px(1.0))
+        .border_color(move || nsh_base::theme().border)
         .gap_2()
-        .child(attachments)
         .child(
-            ui::button(Variant::Ghost, move || {
+            ui::sized_button(Variant::Ghost, ButtonSize::Xs, move || {
                 if show.get() {
                     nsh_core::t!("compose.hide_quote")
                 } else {
@@ -507,7 +1432,9 @@ fn quote_details(quote: Rc<Draft>) -> impl IntoElement {
                 .as_deref()
                 .unwrap_or_default()
                 .trim_start_matches('\n');
-            ui::note(SharedString::from(Arc::<str>::from(preview)))
+            scroll()
+                .max_h(px(160.0))
+                .child(ui::note(SharedString::from(Arc::<str>::from(preview))))
         }))
 }
 
@@ -538,15 +1465,26 @@ fn new_draft(compose: ComposeId, account: AccountId) -> Draft {
     }
 }
 
-fn addresses(people: &[Correspondent]) -> String {
-    people
-        .iter()
-        .map(|person| person.address.as_str())
-        .collect::<Vec<_>>()
-        .join(", ")
+fn collect_field_recipients(
+    chips: Signal<Vec<Correspondent>>,
+    input: Signal<String>,
+    original: &[Correspondent],
+    field: &'static str,
+) -> Result<Vec<Correspondent>, Issue> {
+    let mut out = chips.get_untracked();
+    let pending = input.with_untracked(|raw| parse_recipient_tokens(raw, original, field))?;
+    for person in pending {
+        if !out
+            .iter()
+            .any(|e| e.address.eq_ignore_ascii_case(&person.address))
+        {
+            out.push(person);
+        }
+    }
+    Ok(out)
 }
 
-fn recipients(
+fn parse_recipient_tokens(
     input: &str,
     original: &[Correspondent],
     field: &'static str,
@@ -554,11 +1492,12 @@ fn recipients(
     input
         .split([',', ';', '，', '；', '\n', '\r'])
         .map(str::trim)
-        .filter(|address| !address.is_empty())
-        .map(|address| {
-            let parsed = EmailAddress::parse(address).map_err(|_| Issue::InvalidAddress(field))?;
-            // The protocol address parser also serves account setup; submission takes dot-atoms.
-            let valid_local = address.split_once('@').is_some_and(|(local, _)| {
+        .filter(|token| !token.is_empty())
+        .map(|token| {
+            let (explicit_name, addr_str) = split_display_address(token);
+            let parsed =
+                EmailAddress::parse(addr_str).map_err(|_| Issue::InvalidAddress(field))?;
+            let valid_local = addr_str.split_once('@').is_some_and(|(local, _)| {
                 local.split('.').all(|atom| {
                     !atom.is_empty()
                         && atom.chars().all(|ch| {
@@ -571,10 +1510,12 @@ fn recipients(
             if !valid_local {
                 return Err(Issue::InvalidAddress(field));
             }
-            let name = original
-                .iter()
-                .find(|person| person.address.trim().eq_ignore_ascii_case(address))
-                .and_then(|person| person.name.clone());
+            let name = explicit_name.or_else(|| {
+                original
+                    .iter()
+                    .find(|person| person.address.trim().eq_ignore_ascii_case(addr_str))
+                    .and_then(|person| person.name.clone())
+            });
             Ok(Correspondent {
                 name,
                 address: parsed.into(),
@@ -583,10 +1524,23 @@ fn recipients(
         .collect()
 }
 
-/// The editable field is the new text above an intact quote. Preserve the HTML rendition,
-/// inline Content-IDs, signatures and attachment references supplied by the engine.
-fn prepend_body(draft: &mut Draft, entered: &str) {
-    if entered.is_empty() {
+fn split_display_address(token: &str) -> (Option<String>, &str) {
+    if let (Some(open), Some(close)) = (token.find('<'), token.rfind('>'))
+        && open < close
+    {
+        let name = token.get(..open).map(str::trim).unwrap_or_default();
+        let addr = token.get(open + 1..close).map(str::trim).unwrap_or_default();
+        let cleaned_name = name.trim_matches('"').trim();
+        return (
+            (!cleaned_name.is_empty()).then(|| cleaned_name.to_owned()),
+            addr,
+        );
+    }
+    (None, token)
+}
+
+fn apply_body_to_draft(draft: &mut Draft, entered_text: &str, entered_html: &str) {
+    if entered_text.is_empty() && entered_html.is_empty() {
         return;
     }
     draft.text = Some(match draft.text.take() {
@@ -596,290 +1550,57 @@ fn prepend_body(draft: &mut Draft, entered: &str) {
             } else {
                 "\n\n"
             };
-            format!("{entered}{gap}{quote}")
+            format!("{entered_text}{gap}{quote}")
         }
-        _ => entered.to_owned(),
+        _ => entered_text.to_owned(),
     });
-    if let Some(quote) = draft.html.take() {
-        let mut html = String::with_capacity(entered.len() + quote.len() + 56);
-        html.push_str("<div style=\"white-space: pre-wrap\">");
-        for ch in entered.chars() {
-            match ch {
-                '&' => html.push_str("&amp;"),
-                '<' => html.push_str("&lt;"),
-                '>' => html.push_str("&gt;"),
-                '\n' => html.push_str("<br>"),
-                '\r' => {}
-                _ => html.push(ch),
-            }
-        }
-        html.push_str("</div>");
-        html.push_str(&quote);
-        draft.html = Some(html);
-    }
-}
 
-/// Mounts a window dialog for the engine's current outbox.
-pub(crate) fn outbox_dialog(store: Store, open: Signal<bool>) -> impl IntoElement {
-    when(open, move || {
-        let title = tr("compose.outbox.title");
-        let items = computed(move || store.outbox());
-        let pending = signal(None::<OutboxRequest>);
-        let close = move || {
-            if pending.with_untracked(Option::is_none) {
-                open.set(false);
-            }
-        };
-        effect(move || {
-            let Some(request) = pending.get() else { return };
-            store.run_operation(async move {
-                let subject = request.subject.clone();
-                if let Err(error) = request.run(store).await {
-                    store.report_for("notifications.outbox_action", subject, error);
-                }
-                pending.try_set(None);
-            });
-        });
-        ui::modal(
-            title,
-            DIALOG_WIDTH,
-            ModalPlacement::Center,
-            close,
-            view().child(ui::dialog_header(title, close)).child(
-                view().gap_3().px_6().pt_4().pb_6().child(
-                    when(
-                        move || items.with(Vec::is_empty),
-                        || ui::empty_state("compose.outbox.empty", "compose.outbox.empty_hint"),
-                    )
-                    .otherwise(move || {
-                        virtual_list(
-                            move || items.with(Vec::len),
-                            move |at| {
-                                let item = computed(move || {
-                                    items.with(|items| items.get(at.index()).cloned())
-                                });
-                                outbox_row(item, pending)
-                            },
-                        )
-                        .keys(move || {
-                            items.with(|items| items.iter().map(|item| item.id).collect::<Vec<_>>())
-                        })
-                        .estimated_item_size(px(112.0))
-                        .h(move || px((window().height.0 - 180.0).clamp(96.0, 400.0)))
-                    }),
-                ),
-            ),
-        )
-    })
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OutboxAction {
-    Retry,
-    Cancel,
-}
-
-#[derive(Clone, PartialEq)]
-struct OutboxRequest {
-    id: OutboxId,
-    action: OutboxAction,
-    subject: SharedString,
-}
-
-impl OutboxRequest {
-    async fn run(self, store: Store) -> Result<(), Message> {
-        match self.action {
-            OutboxAction::Retry => store.retry_outgoing(self.id).await,
-            OutboxAction::Cancel => {
-                let confirmed = ui::confirm_destructive(
-                    nsh_core::t!("compose.outbox.cancel_title", subject = self.subject),
-                    "compose.outbox.cancel_hint",
-                    "compose.outbox.cancel_confirm",
-                )
-                .await?;
-                if confirmed {
-                    store.cancel_outgoing(self.id).await
-                } else {
-                    Ok(())
-                }
-            }
-        }
-    }
-}
-
-impl OutboxAction {
-    fn available(self, item: &OutboxItem) -> bool {
-        match self {
-            Self::Retry => matches!(item.state, OutboxState::Failed(_)),
-            Self::Cancel => {
-                if let Some(scheduled) = item.scheduled {
-                    return scheduled.cancelable && !scheduled.cancellation_requested;
-                }
-                if let Some(undo) = item.undo {
-                    return !undo.cancellation_requested;
-                }
-                !matches!(item.state, OutboxState::Working)
-            }
-        }
-    }
-}
-
-fn outbox_row(
-    item: Memo<Option<OutboxItem>>,
-    pending: Signal<Option<OutboxRequest>>,
-) -> impl IntoElement {
-    let title = move || {
-        item.with(|item| {
-            item.as_ref()
-                .map(|item| outbox_subject(&item.subject))
-                .unwrap_or_default()
-        })
-    };
-    let status = move || item.with(|item| item.as_ref().map(outbox_status).unwrap_or_default());
-    let available = move |action: OutboxAction| {
-        item.with(|item| item.as_ref().is_some_and(|item| action.available(item)))
-    };
-    let run = move |action: OutboxAction| {
-        if pending.get_untracked().is_some() {
-            return;
-        }
-        let request = item.with_untracked(|item| {
-            item.as_ref()
-                .filter(|item| action.available(item))
-                .map(|item| OutboxRequest {
-                    id: item.id,
-                    action,
-                    subject: outbox_subject(&item.subject),
-                })
-        });
-        if let Some(request) = request {
-            pending.set(Some(request));
-        }
-    };
-    view()
-        .gap_1()
-        .p_2()
-        .child(ui::caption(title))
-        .child(ui::note(status))
-        .child(when(
-            move || item.with(|item| item.as_ref().is_some_and(|item| !item.to.is_empty())),
-            move || {
-                ui::note(move || {
-                    item.with(|item| {
-                        item.as_ref()
-                            .map(|item| {
-                                nsh_core::t!(
-                                    "compose.outbox.recipient",
-                                    address = addresses(&item.to)
-                                )
-                            })
-                            .unwrap_or_default()
-                    })
-                })
-            },
-        ))
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .gap_1()
-                .child(when(
-                    move || available(OutboxAction::Retry),
-                    move || {
-                        let busy =
-                            move || outbox_action_pending(item, pending, OutboxAction::Retry);
-                        ui::button(Variant::Outline, tr("common.retry"))
-                            .busy(busy)
-                            .disabled(move || pending.with(Option::is_some))
-                            .on_press(move || run(OutboxAction::Retry))
-                    },
-                ))
-                .child(when(
-                    move || available(OutboxAction::Cancel),
-                    move || {
-                        let busy =
-                            move || outbox_action_pending(item, pending, OutboxAction::Cancel);
-                        ui::button(Variant::Ghost, tr("compose.outbox.cancel"))
-                            .busy(busy)
-                            .disabled(move || pending.with(Option::is_some))
-                            .on_press(move || run(OutboxAction::Cancel))
-                    },
-                )),
-        )
-}
-
-fn outbox_action_pending(
-    item: Memo<Option<OutboxItem>>,
-    pending: Signal<Option<OutboxRequest>>,
-    action: OutboxAction,
-) -> bool {
-    pending.with(|request| {
-        request.as_ref().is_some_and(|request| {
-            request.action == action
-                && item.with(|item| item.as_ref().is_some_and(|item| item.id == request.id))
-        })
-    })
-}
-
-fn outbox_subject(subject: &str) -> SharedString {
-    if subject.trim().is_empty() {
-        nsh_core::t!("compose.outbox.no_subject").into()
+    let body_html = if entered_html.is_empty() {
+        escape_plain_html(entered_text)
     } else {
-        Arc::<str>::from(subject).into()
-    }
-}
-
-fn outbox_status(item: &OutboxItem) -> String {
-    let key = if item
-        .scheduled
-        .is_some_and(|held| held.cancellation_requested)
-        || item.undo.is_some_and(|held| held.cancellation_requested)
-    {
-        "compose.outbox.canceling"
-    } else if item.scheduled.is_some() && !matches!(item.state, OutboxState::Failed(_)) {
-        "compose.outbox.scheduled"
-    } else {
-        match (item.kind, &item.state) {
-            (OutboxKind::Send, OutboxState::Queued) => "compose.outbox.send_queued",
-            (OutboxKind::Send, OutboxState::Working) => "compose.outbox.sending",
-            (OutboxKind::Send, OutboxState::Failed(_)) => "compose.outbox.send_failed",
-            (OutboxKind::SaveDraft, OutboxState::Queued) => "compose.outbox.save_queued",
-            (OutboxKind::SaveDraft, OutboxState::Working) => "compose.outbox.saving",
-            (OutboxKind::SaveDraft, OutboxState::Failed(_)) => "compose.outbox.save_failed",
-        }
+        entered_html.to_owned()
     };
-    nsh_core::t!(key)
+    draft.html = Some(match draft.html.take() {
+        Some(quote) if !quote.is_empty() => format!("<div>{body_html}</div>{quote}"),
+        _ => body_html,
+    });
 }
 
 #[cfg(test)]
 mod tests {
-    use fluxmail_proto::{AttachmentContent, NewAttachment, PartId, Scheduled};
+    use fluxmail_proto::{MessageId, PartId};
 
     use super::*;
 
     #[test]
-    fn replies_keep_recipient_names_when_the_address_field_is_edited() {
+    fn parses_plain_and_named_recipients() {
         let original = [Correspondent {
             name: Some("Doe, Ada".to_owned()),
             address: "ada@example.com".to_owned(),
         }];
-        let parsed = recipients(
-            "ada@EXAMPLE.COM； lin@example.org\n",
+        let parsed = parse_recipient_tokens(
+            "ada@EXAMPLE.COM； Grace Hopper <grace@example.org>\n",
             &original,
             "compose.to",
         );
-        assert!(matches!(&parsed, Ok(recipients) if recipients == &[
-            original.first().unwrap().clone(),
-            Correspondent { name: None, address: "lin@example.org".to_owned() },
-        ]));
+        assert_eq!(
+            parsed,
+            Ok(vec![
+                original[0].clone(),
+                Correspondent {
+                    name: Some("Grace Hopper".to_owned()),
+                    address: "grace@example.org".to_owned(),
+                },
+            ])
+        );
         assert!(matches!(
-            recipients("a..b@example.org", &[], "compose.bcc"),
+            parse_recipient_tokens("a..b@example.org", &[], "compose.bcc"),
             Err(Issue::InvalidAddress("compose.bcc"))
         ));
     }
 
     #[test]
-    fn typed_reply_is_escaped_in_html_and_keeps_original_inline_parts() {
+    fn rich_html_prepends_above_quoted_html_preserving_inline_attachments() {
         let mut draft = new_draft(ComposeId(1), AccountId::new(1));
         draft.text = Some("\n\n> Original text".to_owned());
         draft.html = Some("<blockquote><img src=\"cid:original\"></blockquote>".to_owned());
@@ -895,41 +1616,18 @@ mod tests {
             },
         });
         let files = draft.attachments.clone();
-        prepend_body(&mut draft, "A < B & C\nHello");
+        apply_body_to_draft(&mut draft, "Hello bold", "<p>Hello <strong>bold</strong></p>");
         assert_eq!(
             draft.text.as_deref(),
-            Some("A < B & C\nHello\n\n> Original text")
+            Some("Hello bold\n\n> Original text")
         );
         assert_eq!(
             draft.html.as_deref(),
             Some(
-                "<div style=\"white-space: pre-wrap\">A &lt; B &amp; C<br>Hello</div><blockquote><img src=\"cid:original\"></blockquote>"
+                "<div><p>Hello <strong>bold</strong></p></div><blockquote><img src=\"cid:original\"></blockquote>"
             )
         );
         assert_eq!(draft.attachments, files);
         assert_eq!(draft.reply_of, Some(original));
-    }
-
-    #[test]
-    fn a_server_hold_already_canceling_cannot_be_canceled_again() {
-        let item = OutboxItem {
-            id: OutboxId::new(1),
-            compose: ComposeId(1),
-            account: AccountId::new(1),
-            kind: OutboxKind::Send,
-            subject: String::new(),
-            to: Vec::new(),
-            queued_at: 0,
-            state: OutboxState::Queued,
-            undo: None,
-            scheduled: Some(Scheduled {
-                at: 60,
-                on_server: true,
-                cancelable: true,
-                cancellation_requested: true,
-            }),
-        };
-        assert!(!OutboxAction::Cancel.available(&item));
-        assert!(!OutboxAction::Retry.available(&item));
     }
 }

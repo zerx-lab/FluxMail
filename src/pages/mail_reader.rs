@@ -17,7 +17,6 @@ use nsh_core::{
     web_resource::{WebResource, WebResourceRequest},
 };
 
-use super::compose::ComposeRequest;
 use crate::{
     i18n::tr,
     mail_security::{
@@ -27,7 +26,7 @@ use crate::{
         is_dangerous_attachment, is_previewable_image, is_previewable_text, parse_bridge_message,
         sanitize_filename, truncate_source_preview, visible_attachments,
     },
-    nav::Nav,
+    nav::{ComposeRequest, Nav},
     store::{Message, Store},
     ui::{
         self, CopyDone, CopyState, Icon, PaneSurface,
@@ -38,7 +37,6 @@ pub(super) fn reader(
     store: Store,
     nav: Nav,
     selected: Memo<Option<Rc<MessageSummary>>>,
-    compose: Signal<Option<ComposeRequest>>,
 ) -> AnyElement {
     // Flag updates and list refreshes can replace the summary for the same ID.
     // Only a different ID may dispose the body request and reset its scroll.
@@ -47,7 +45,7 @@ pub(super) fn reader(
         .untitled()
         .back("nav.back", move || nav.show_message_list())
         .content(dynamic(move || match id.get() {
-            Some(id) => untracked(|| selected_message(store, nav, selected, id, compose)),
+            Some(id) => untracked(|| selected_message(store, nav, selected, id)),
             None => ui::pane_placeholder(
                 Icon::MailOpen,
                 tr("mail.no_selection"),
@@ -62,7 +60,6 @@ fn selected_message(
     nav: Nav,
     selected: Memo<Option<Rc<MessageSummary>>>,
     id: MessageId,
-    compose: Signal<Option<ComposeRequest>>,
 ) -> AnyElement {
     let body = resource(
         move || Some((id, store.remote_rules_revision())),
@@ -290,11 +287,11 @@ fn selected_message(
     let respond = styled::toolbar_group()
         .child(
             styled::toolbar_button(|| (Icon::Reply, None), tr("mail.reader.reply"))
-                .on_press(move || compose.set(Some(ComposeRequest::Reply(id, None)))),
+                .on_press(move || nav.open_compose(ComposeRequest::Reply(id, None))),
         )
         .child(
             styled::toolbar_button(|| (Icon::ForwardMail, None), tr("mail.reader.forward"))
-                .on_press(move || compose.set(Some(ComposeRequest::Forward(id)))),
+                .on_press(move || nav.open_compose(ComposeRequest::Forward(id))),
         );
     let file = styled::toolbar_group()
         .child(
@@ -365,7 +362,7 @@ fn selected_message(
             (!trimmed.is_empty()).then(|| SharedString::from(trimmed.to_owned()))
         });
         quick_draft.set(String::new());
-        compose.set(Some(ComposeRequest::Reply(id, text)));
+        nav.open_compose(ComposeRequest::Reply(id, text));
     };
 
     view()
@@ -411,7 +408,7 @@ fn selected_message(
                     id,
                     body,
                     prepared_html,
-                    compose,
+                    nav,
                     is_phishing,
                     plain_mode,
                     web_unavailable,
@@ -544,7 +541,7 @@ struct ReaderContentCtx {
     id: MessageId,
     body: Resource<Body, Message>,
     prepared_html: Memo<Option<PreparedHtml>>,
-    compose: Signal<Option<ComposeRequest>>,
+    nav: Nav,
     is_phishing: Memo<bool>,
     plain_mode: Signal<bool>,
     web_unavailable: Signal<bool>,
@@ -759,7 +756,7 @@ fn message_content(ctx: ReaderContentCtx) -> AnyElement {
         let web_height = ctx.web_height;
         let hovered_link = ctx.hovered_link;
         let pending_link = ctx.pending_link;
-        let compose = ctx.compose;
+        let nav = ctx.nav;
         let is_phishing = ctx.is_phishing;
         let store = ctx.store;
         let web_unavailable = ctx.web_unavailable;
@@ -780,7 +777,7 @@ fn message_content(ctx: ReaderContentCtx) -> AnyElement {
                             &text,
                             is_phishing.get_untracked(),
                             store,
-                            compose,
+                            nav,
                             pending_link,
                         );
                     }
@@ -807,11 +804,11 @@ fn handle_link_click(
     display_text: &str,
     is_phishing: bool,
     store: Store,
-    compose: Signal<Option<ComposeRequest>>,
+    nav: Nav,
     pending_link: Signal<Option<(SharedString, Vec<LinkWarning>)>>,
 ) {
     match inspect_link(href, display_text, is_phishing) {
-        LinkDecision::Mailto(_) => compose.set(Some(ComposeRequest::New)),
+        LinkDecision::Mailto(addr) => nav.open_compose(ComposeRequest::NewTo(addr)),
         LinkDecision::Open(url) => {
             spawn(async move {
                 if !open_url(url).await {

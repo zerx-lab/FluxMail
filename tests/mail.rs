@@ -295,7 +295,7 @@ fn the_command_palette_runs_a_command_and_closes() {
     app.type_text(PALETTE_SEARCH, "cont").unwrap();
     app.press("role:option[Contacts]").unwrap();
 
-    app.wait_for("No contacts").unwrap();
+    app.wait_for("No contacts yet").unwrap();
     app.wait_for_gone(PALETTE_SEARCH, GONE).unwrap();
     app.wait_for("role:button[Close Contacts]").unwrap();
     assert!(!app.screen().matches(HIDE_SIDEBAR).unwrap());
@@ -306,7 +306,7 @@ fn the_command_palette_runs_a_command_and_closes() {
     app.wait_for(PALETTE_SEARCH).unwrap();
     app.press_key("escape").unwrap();
     app.wait_for_gone(PALETTE_SEARCH, GONE).unwrap();
-    assert!(app.screen().shows("No contacts"));
+    assert!(app.screen().shows("No contacts yet"));
 }
 
 #[test]
@@ -418,4 +418,14 @@ fn a_phone_opens_the_settings_over_the_sidebar() {
     app.back().unwrap();
     app.wait_for_gone("role:tab[Accounts]", GONE).unwrap();
     app.wait_for(INBOX).unwrap();
+}
+
+#[test]
+fn the_titlebar_task_bell_opens_the_task_panel() {
+    let dir = tempdir().unwrap();
+    let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+    add_first_account(&mut app);
+
+    app.press("role:button[Tasks & notifications]").unwrap();
+    app.wait_for("No active tasks").unwrap();
 }
