@@ -5,8 +5,9 @@ use fluxmail_proto::{OutboxId, OutboxItem, OutboxKind, OutboxState};
 use nsh_core::prelude::*;
 
 use crate::{
+    extensions::{SurfaceId, ensure_extensions},
     i18n::tr,
-    store::{Message, Store, TaskOutcome, TaskRecord},
+    store::{Message, Store, TaskOutcome, TaskRecord, use_store},
     ui::{self, ButtonSize, Icon, ModalPlacement, Variant},
 };
 
@@ -14,17 +15,26 @@ const POPOVER_WIDTH: Points = px(360.0);
 const DIALOG_WIDTH: Points = px(520.0);
 
 /// Title-bar notification bell button with popover listing active & recent tasks.
-pub(crate) fn task_bell(store: Store) -> impl IntoElement {
+pub(crate) fn task_bell() -> impl IntoElement {
+    let store = use_store();
+    let extensions = ensure_extensions();
     let trigger = ui::notification_bell_trigger(
         move || store.active_task_count(),
         move || store.has_failed_tasks(),
         tr("tasks.bell"),
     );
-    ui::popover(trigger, Align::End, POPOVER_WIDTH, task_panel(store))
+    ui::popover(
+        trigger,
+        Align::End,
+        POPOVER_WIDTH,
+        extensions.render_surface(SurfaceId::TASKS, move || task_panel(store)),
+    )
 }
 
 /// Modal outbox/task dialog used on compact/mobile layouts.
-pub(crate) fn outbox_dialog(store: Store, open: Signal<bool>) -> impl IntoElement {
+pub(crate) fn outbox_dialog(open: Signal<bool>) -> impl IntoElement {
+    let store = use_store();
+    let extensions = ensure_extensions();
     when(open, move || {
         let title = tr("tasks.title");
         let close = move || open.set(false);
@@ -35,7 +45,7 @@ pub(crate) fn outbox_dialog(store: Store, open: Signal<bool>) -> impl IntoElemen
             close,
             view()
                 .child(ui::dialog_header(title, close))
-                .child(task_panel(store)),
+                .child(extensions.render_surface(SurfaceId::TASKS, move || task_panel(store))),
         )
     })
 }
@@ -269,12 +279,10 @@ fn active_task_row(
         .child(when(
             move || item.with(|it| !it.to.is_empty()),
             move || {
-                text(move || {
-                    nsh_core::t!("compose.outbox.recipient", address = recipients_text())
-                })
-                .truncate()
-                .text_xs()
-                .text_color(move || nsh_base::theme().muted_foreground)
+                text(move || nsh_core::t!("compose.outbox.recipient", address = recipients_text()))
+                    .truncate()
+                    .text_xs()
+                    .text_color(move || nsh_base::theme().muted_foreground)
             },
         ))
         .child(when(

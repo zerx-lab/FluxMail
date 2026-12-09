@@ -33,8 +33,7 @@ use crate::store::{ColumnLayout, ColumnWidths, use_preferences};
 const LIST: &str = "list";
 const DETAIL: &str = "detail";
 /// Class for column resize handle grips: hidden until hovered or dragged.
-const HANDLE_THUMB_CLASS: &str =
-    "w-1 h-8 rounded-full bg-muted-foreground opacity-0 group-hover:opacity-60 group-active:opacity-100";
+const HANDLE_THUMB_CLASS: &str = "w-1 h-8 rounded-full bg-muted-foreground opacity-0 group-hover:opacity-60 group-active:opacity-100";
 
 /// Platform split view on mobile: the platform owns how the columns
 /// present themselves, and the page follows its visibility changes.
@@ -207,10 +206,8 @@ fn follow_sidebar_open(
             generation.replace(current);
             let animated = !reduce_motion();
             if animated {
-                sidebar_ref.animate_layout(LayoutTransition::new(
-                    LayoutCurve::EaseInEaseOut,
-                    BASE_MS,
-                ));
+                sidebar_ref
+                    .animate_layout(LayoutTransition::new(LayoutCurve::EaseInEaseOut, BASE_MS));
             }
             if open || !animated {
                 mounted.set(open);

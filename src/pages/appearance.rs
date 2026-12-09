@@ -4,14 +4,21 @@
 use nsh_core::prelude::*;
 
 use crate::{
+    extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
     store::{Blur, Glass, Language, Palette, Preferences, ThemeMode, use_preferences},
     ui::{self, appearance::glass_available, option, theme::app_theme},
 };
 
+/// Standalone hot-swappable appearance settings surface.
+pub(crate) fn appearance_settings_surface() -> impl IntoElement {
+    ensure_extensions().render_surface(SurfaceId::SETTINGS_APPEARANCE, appearance_settings_view)
+}
+
 /// The tab's body.
-pub(crate) fn appearance_settings() -> impl IntoElement {
+fn appearance_settings_view() -> impl IntoElement {
     let prefs = use_preferences();
+    let extensions = ensure_extensions();
     view()
         .gap_6()
         .child(ui::section(tr("appearance.theme.title"), theme_mode(prefs)))
@@ -21,6 +28,7 @@ pub(crate) fn appearance_settings() -> impl IntoElement {
             language(prefs),
         ))
         .child(ui::section(tr("appearance.window.title"), window(prefs)))
+        .child(extensions.render_slot(SlotId::SettingsAppearanceAfter))
 }
 
 fn theme_mode(prefs: Preferences) -> impl IntoElement {

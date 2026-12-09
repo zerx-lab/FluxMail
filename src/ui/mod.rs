@@ -5,6 +5,44 @@
 //! `nsh_base` or write a color, radius or font size. Documented in
 //! `DESIGN.md`.
 
+use nsh_core::prelude::SharedString;
+
+/// Localized key or dynamic runtime text shown by extensible UI chrome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiLabel {
+    /// Key looked up reactively in `locales/*.json`.
+    Key(&'static str),
+    /// Pre-localized or dynamic label supplied by an extension or user data.
+    Text(SharedString),
+}
+
+impl UiLabel {
+    pub fn resolve(&self) -> SharedString {
+        match self {
+            Self::Key(key) => SharedString::from(nsh_core::t!(*key)),
+            Self::Text(text) => text.clone(),
+        }
+    }
+}
+
+impl From<&'static str> for UiLabel {
+    fn from(key: &'static str) -> Self {
+        Self::Key(key)
+    }
+}
+
+impl From<SharedString> for UiLabel {
+    fn from(text: SharedString) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<String> for UiLabel {
+    fn from(text: String) -> Self {
+        Self::Text(SharedString::from(text))
+    }
+}
+
 pub(crate) mod appearance;
 mod avatar;
 mod button;
@@ -42,16 +80,16 @@ pub(crate) use button::{
     option_button, primary_pill_button, search_button, sized_button, sized_icon_label_button,
 };
 pub(crate) use choice::{choice, option};
+pub(crate) use columns::{compact_columns, desktop_columns};
 pub(crate) use composer::{
     RichDocSession, attachment_chip, compose_header_row, escape_plain_html, format_toolbar,
     inline_header_input, markdown_preview, markdown_source_editor, markdown_to_html_and_text,
     recipient_chip, rich_text_editor,
 };
-pub(crate) use columns::{compact_columns, desktop_columns};
 pub(crate) use date::{list_date, message_date};
 pub(crate) use dialog::{ModalPlacement, confirm_destructive, dialog_header, modal};
 pub(crate) use field::{caption, inline_error, search_field, text_field};
-pub(crate) use icon::Icon;
+pub use icon::Icon;
 pub(crate) use list::{list, list_row, list_status};
 pub(crate) use mail_row::{MessageRowData, message_row, star_color};
 pub(crate) use menu::{
@@ -76,6 +114,6 @@ pub(crate) use switch::switch_row;
 pub(crate) use tabs::{FilterTab, TabItem, TabsVariant, filter_bar, tab_item, tab_list};
 pub(crate) use tokens::DIALOG_WIDTH;
 pub(crate) use workbench::{
-    StripTab, activity, activity_bar, notification_bell_trigger, sidebar_toggle, tab_strip,
-    theme_toggle_pill, titlebar as window_titlebar,
+    Activity, StripTab, activity, activity_bar, notification_bell_trigger, sidebar_toggle,
+    tab_strip, theme_toggle_pill, titlebar as window_titlebar,
 };

@@ -367,7 +367,10 @@ fn desktop_compose_tab_renders_switches_and_closes_without_disposed_signal_panic
             .unwrap();
         let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
         storage
-            .insert_messages(inbox, vec![cached_message(1, SUBJECT, "Please share updates.")])
+            .insert_messages(
+                inbox,
+                vec![cached_message(1, SUBJECT, "Please share updates.")],
+            )
             .unwrap();
     }
 

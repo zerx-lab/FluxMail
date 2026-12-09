@@ -38,16 +38,6 @@ const DATABASE_FILE: &str = "fluxmail.sqlite";
 /// without a data directory fails with [`FailureKind::Unavailable`] rather
 /// than keeping mail nowhere.
 pub(crate) fn open_default() -> BoxFuture<Result<SharedBackend, Failure>> {
-    open_with(Keychain::system)
-}
-
-/// Opens the backend with an in-memory credential store so integration tests
-/// never touch the machine's system keychain.
-pub(crate) fn open_ephemeral() -> BoxFuture<Result<SharedBackend, Failure>> {
-    open_with(Keychain::memory)
-}
-
-fn open_with(secrets: fn() -> Keychain) -> BoxFuture<Result<SharedBackend, Failure>> {
     let path = data_dir().map(|dir| dir.join(DATABASE_FILE));
     Box::pin(async move {
         let path = path.ok_or_else(|| {
@@ -56,7 +46,18 @@ fn open_with(secrets: fn() -> Keychain) -> BoxFuture<Result<SharedBackend, Failu
                 "this device has no data directory for FluxMail",
             )
         })?;
-        let backend = LocalBackend::open(path, secrets()).await?;
+        let backend = LocalBackend::open(Some(path), Keychain::system()).await?;
+        Ok(Rc::new(backend) as SharedBackend)
+    })
+}
+
+/// Opens the backend with an in-memory credential store so integration tests
+/// never touch the machine's system keychain. Falls back to in-memory SQLite
+/// when no `data_dir` is configured (such as TSX headless runs).
+pub(crate) fn open_ephemeral() -> BoxFuture<Result<SharedBackend, Failure>> {
+    let path = data_dir().map(|dir| dir.join(DATABASE_FILE));
+    Box::pin(async move {
+        let backend = LocalBackend::open(path, Keychain::memory()).await?;
         Ok(Rc::new(backend) as SharedBackend)
     })
 }
@@ -68,9 +69,13 @@ struct LocalBackend {
 }
 
 impl LocalBackend {
-    async fn open(path: PathBuf, secrets: Keychain) -> Result<Self, Failure> {
+    async fn open(path: Option<PathBuf>, secrets: Keychain) -> Result<Self, Failure> {
         let engine = run_blocking(move || {
-            let storage = SqliteStorage::open(&path).map_err(Failure::from)?;
+            let storage = match path {
+                Some(path) => SqliteStorage::open(&path),
+                None => SqliteStorage::open_in_memory(),
+            }
+            .map_err(Failure::from)?;
             // One network for the whole process: the engine updates it from
             // the settings it keeps, and every connector and HTTP client
             // reads it when it connects.

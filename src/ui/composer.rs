@@ -179,9 +179,12 @@ impl RichDocSession {
                     true
                 })
             }),
-            FormatAction::ClearFormat => Some(nsh_base::rich_editor::commands::chain_commands(
-                vec![tiptap::unset_all_marks(), tiptap::clear_nodes()],
-            )),
+            FormatAction::ClearFormat => {
+                Some(nsh_base::rich_editor::commands::chain_commands(vec![
+                    tiptap::unset_all_marks(),
+                    tiptap::clear_nodes(),
+                ]))
+            }
         };
         if let Some(cmd) = cmd {
             self.session.run(&cmd);
@@ -312,7 +315,10 @@ pub(crate) fn rich_text_editor(
     nodes.insert("bulletList".into(), "pl-5 mb-2".into());
     nodes.insert("orderedList".into(), "pl-5 mb-2".into());
     nodes.insert("listItem".into(), "mb-0.5".into());
-    nodes.insert("horizontalRule".into(), "border-t border-border my-3".into());
+    nodes.insert(
+        "horizontalRule".into(),
+        "border-t border-border my-3".into(),
+    );
 
     let mut marks = BTreeMap::new();
     marks.insert("bold".into(), "font-bold".into());
@@ -647,7 +653,10 @@ mod tests {
     fn markdown_converts_to_html_and_plain_text() {
         let (html, text) = markdown_to_html_and_text("# Hello\n\nThis is **bold** and *italic*.");
         assert!(html.contains("<h1>Hello</h1>"), "unexpected html: {html}");
-        assert!(html.contains("<strong>bold</strong>"), "unexpected html: {html}");
+        assert!(
+            html.contains("<strong>bold</strong>"),
+            "unexpected html: {html}"
+        );
         assert!(html.contains("<em>italic</em>"), "unexpected html: {html}");
         assert!(text.contains("Hello"), "unexpected text: {text}");
         assert!(text.contains("bold"), "unexpected text: {text}");

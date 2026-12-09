@@ -9,7 +9,11 @@ use fluxmail_proto::{MailboxId, MailboxRole, MessageId};
 use nsh_base::ColumnVisibility;
 use nsh_core::prelude::*;
 
-use crate::store::{AddMethod, next_compose_id};
+use crate::{
+    extensions::{ExtensionId, Extensions},
+    store::{AddMethod, next_compose_id},
+    ui::{Icon, UiLabel},
+};
 
 /// The entry points for a new composition tab or modal.
 #[derive(Clone, PartialEq, Eq)]
@@ -100,6 +104,40 @@ impl Mailbox {
             Self::Trash => MailboxRole::Trash,
         }
     }
+
+    /// Stable identifier used in slot contexts and TSX navigation helpers.
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Inbox => "inbox",
+            Self::Drafts => "drafts",
+            Self::Sent => "sent",
+            Self::Archive => "archive",
+            Self::Trash => "trash",
+        }
+    }
+
+    /// Parses a mailbox key (`"inbox"`, `"drafts"`, `"sent"`, `"archive"`, `"trash"`).
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "inbox" => Some(Self::Inbox),
+            "drafts" | "draft" => Some(Self::Drafts),
+            "sent" => Some(Self::Sent),
+            "archive" => Some(Self::Archive),
+            "trash" => Some(Self::Trash),
+            _ => None,
+        }
+    }
+
+    /// Icon shown for `self` in sidebars and empty-state placeholders.
+    pub(crate) fn glyph(self) -> Icon {
+        match self {
+            Self::Inbox => Icon::Inbox,
+            Self::Drafts => Icon::Drafts,
+            Self::Sent => Icon::Send,
+            Self::Archive => Icon::Archive,
+            Self::Trash => Icon::Trash,
+        }
+    }
 }
 
 /// Localized display name for an account folder.
@@ -179,18 +217,32 @@ pub(crate) enum SettingsSection {
     #[default]
     Accounts,
     Appearance,
+    /// Dynamically registered settings panel (`<SettingsExtension />` or Rust).
+    Extension(ExtensionId),
 }
 
 impl SettingsSection {
-    /// The settings' order.
+    /// Built-in sections, in their default order.
     pub(crate) const ALL: [SettingsSection; 2] =
         [SettingsSection::Accounts, SettingsSection::Appearance];
 
-    /// The locale key of its name.
-    pub(crate) fn label(self) -> &'static str {
+    /// Locale key for built-in sections (`None` for dynamic extension sections).
+    pub(crate) fn builtin_label(self) -> Option<&'static str> {
         match self {
-            SettingsSection::Accounts => "settings.accounts",
-            SettingsSection::Appearance => "settings.appearance",
+            SettingsSection::Accounts => Some("settings.accounts"),
+            SettingsSection::Appearance => Some("settings.appearance"),
+            SettingsSection::Extension(_) => None,
+        }
+    }
+
+    /// Resolves the display label for built-in or dynamic sections.
+    pub(crate) fn title(self, extensions: Extensions) -> UiLabel {
+        match self {
+            SettingsSection::Accounts => UiLabel::Key("settings.accounts"),
+            SettingsSection::Appearance => UiLabel::Key("settings.appearance"),
+            SettingsSection::Extension(id) => extensions
+                .settings_section(id)
+                .map_or_else(|| UiLabel::Text(id.as_str()), |sec| sec.label),
         }
     }
 }
@@ -204,15 +256,20 @@ pub(crate) enum Tab {
     Contacts,
     Settings,
     Compose(u64),
+    /// Dynamically registered workspace tab (`<WorkspaceExtension />` or Rust).
+    Extension(ExtensionId),
 }
 
 impl Tab {
-    /// Whether the person can close it: every tab but the mail.
-    pub(crate) fn closable(self) -> bool {
-        self != Tab::Mail
+    /// Whether the person can close `self` given the registered workspaces.
+    pub(crate) fn closable_with(self, extensions: Extensions) -> bool {
+        match self {
+            Tab::Mail => false,
+            Tab::Extension(id) => extensions.workspace_closable(id),
+            Tab::Contacts | Tab::Settings | Tab::Compose(_) => true,
+        }
     }
 }
-
 /// A `Copy` handle to where the person is: the root makes it and hands it
 /// to the surfaces that read or change it.
 #[derive(Clone, Copy)]
@@ -225,11 +282,24 @@ pub(crate) struct Nav {
     active: Signal<Tab>,
     section: Signal<SettingsSection>,
     settings_page: Signal<bool>,
+    extension_page: Signal<Option<ExtensionId>>,
     add_account: Signal<Option<AddStep>>,
     palette: Signal<bool>,
     compose_tabs: Signal<HashMap<u64, ComposeTabMeta>>,
     mobile_compose: Signal<Option<ComposeRequest>>,
     confirming_close: Stored<bool>,
+}
+
+/// Returns the ambient [`Nav`] or creates and provides one when a standalone
+/// UI module is mounted outside the full shell.
+pub(crate) fn ensure_nav() -> Nav {
+    if let Some(existing) = use_context::<Nav>().or_else(crate::bridge::active_nav) {
+        existing
+    } else {
+        let created = Nav::new();
+        provide_context(created);
+        created
+    }
 }
 
 impl Nav {
@@ -243,6 +313,7 @@ impl Nav {
             active: signal(Tab::Mail),
             section: signal(SettingsSection::default()),
             settings_page: signal(false),
+            extension_page: signal(None),
             add_account: signal(None),
             palette: signal(false),
             compose_tabs: signal(HashMap::new()),
@@ -263,6 +334,7 @@ impl Nav {
         batch(|| {
             self.folder.set(Some(folder));
             self.show_message_list();
+            self.extension_page.set(None);
             self.active.set(Tab::Mail);
         });
     }
@@ -272,6 +344,7 @@ impl Nav {
         batch(|| {
             self.folder.set(None);
             self.mailbox.set(mailbox);
+            self.extension_page.set(None);
             self.active.set(Tab::Mail);
             self.show_message_list();
         });
@@ -333,13 +406,24 @@ impl Nav {
                 self.tabs.update(|tabs| tabs.push(tab));
             }
             self.active.set(tab);
+            if !is_desktop()
+                && let Tab::Extension(id) = tab
+            {
+                self.extension_page.set(Some(id));
+            }
         });
     }
 
     /// Closes `tab` (never the mail). Closing a dirty compose tab asks for
     /// confirmation first; closing any other tab switches to its neighbour.
     pub(crate) fn close(self, tab: Tab) {
-        if !tab.closable() {
+        if tab == Tab::Mail {
+            return;
+        }
+        if let Tab::Extension(id) = tab
+            && let Some(ext) = use_context::<Extensions>()
+            && !ext.workspace_closable(id)
+        {
             return;
         }
         if let Tab::Compose(id) = tab {
@@ -483,6 +567,7 @@ impl Nav {
             if is_desktop() {
                 self.activate(Tab::Settings);
             } else {
+                self.extension_page.set(None);
                 self.settings_page.set(true);
             }
         });
@@ -497,6 +582,16 @@ impl Nav {
     /// Closes the settings' page (phones and tablets).
     pub(crate) fn close_settings_page(self) {
         self.settings_page.set(false);
+    }
+
+    /// Active dynamic workspace overlay on phones and tablets (tracked).
+    pub(crate) fn extension_page(self) -> Option<ExtensionId> {
+        self.extension_page.get()
+    }
+
+    /// Closes the dynamic workspace overlay on phones and tablets.
+    pub(crate) fn close_extension_page(self) {
+        self.extension_page.set(None);
     }
 
     /// Where the dialog that adds an account opened, while it is open
@@ -546,7 +641,10 @@ mod tests {
             assert!(english.contains_key(mailbox.empty_hint()), "{mailbox:?}");
         }
         for section in SettingsSection::ALL {
-            assert!(english.contains_key(section.label()), "{section:?}");
+            assert!(
+                english.contains_key(section.builtin_label().unwrap()),
+                "{section:?}"
+            );
         }
     }
 

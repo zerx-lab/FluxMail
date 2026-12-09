@@ -7,7 +7,7 @@ use base64::Engine as _;
 use nsh_base::{ButtonElement, button, input, theme};
 use nsh_core::{
     LineHeight,
-    element::{ImageSrc, image, web_view_html},
+    element::{ImageSrc, Style, StyleRefinement, image, web_view_html},
     prelude::*,
     web_resource::WebResourceRequest,
 };
@@ -20,7 +20,6 @@ use super::{
     },
     dialog::{ModalPlacement, dialog_footer, dialog_header, modal},
     icon::{Icon, IconSize, icon},
-    menu::menu_trigger,
     motion::{FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, RISE_SM, SOFT_SETTLE, rise_in, swap_in},
     state::{loading_state, retry_state},
     tabs::{TabsVariant, tab_item, tab_list},
@@ -116,15 +115,37 @@ pub(crate) fn toolbar_button(
         }))
 }
 
-/// The round trigger of the message's other actions, at a toolbar
-/// group's size.
+/// The round trigger of the message's other actions, matching [`toolbar_button`]
+/// inside a capsule group.
 pub(crate) fn actions_trigger() -> View {
     let name = tr("mail.reader.actions");
-    menu_trigger(ButtonSize::Sm, Icon::More, name)
+    let [x1, y1, x2, y2] = SOFT_SETTLE;
+    let reduced = reduce_motion();
+    view()
+        .role(AccessibilityRole::Button)
+        .label(move || SharedString::from(name()))
+        .focusable(true)
+        .items_center()
+        .justify_center()
+        .size(GROUP_BUTTON)
         .rounded_full()
+        .hover(|s| s.bg(move || theme().foreground.opacity(0.08)))
+        .active(|s| s.bg(move || theme().foreground.opacity(0.12)))
+        .expanded_style(Style::from(
+            StyleRefinement::default().bg(move || theme().foreground.opacity(0.12)),
+        ))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .when(!reduced, |trigger| {
+            trigger
+                .transition()
+                .duration(FAST_MS)
+                .ease_bezier(x1, y1, x2, y2)
+                .active(|s| s.scale(PRESS_SCALE_ICON))
+        })
         .when(is_desktop(), |trigger| {
             trigger.tooltip(tip(name, Placement::Bottom))
         })
+        .child(icon(Icon::More, IconSize::Md).text_color(move || theme().foreground))
 }
 
 /// One scroll owner holds the envelope, header-level security notices, hairline
@@ -151,6 +172,29 @@ pub(crate) fn message(
             .child(view().h(HAIRLINE).bg(move || theme().border))
             .child(view().flex_grow(1.0).child(body)),
     )
+}
+
+/// Wraps the message body with a single continuous loading overlay covering
+/// both body fetch and initial HTML WebView layout so the spinner never jumps
+/// or replays between the two phases.
+pub(crate) fn body_slot(
+    loading: impl Fn() -> bool + Copy + 'static,
+    content: impl IntoElement,
+) -> impl IntoElement {
+    view()
+        .relative()
+        .flex_grow(1.0)
+        .w_full()
+        .child(content)
+        .child(when(loading, || {
+            view()
+                .absolute()
+                .inset_0()
+                .bg(move || theme().card)
+                .items_center()
+                .justify_center()
+                .child(loading_state("mail.reader.loading"))
+        }))
 }
 
 /// The envelope: the subject large on top, then the sender's avatar, name
@@ -710,43 +754,43 @@ pub(crate) fn attachment_card(
                 ),
         );
 
-    let download_btn = tip(
-        move || {
-            nsh_core::t!(
+    let download_btn = button()
+        .size(px(30.0))
+        .me_1p5()
+        .flex_shrink(0.0)
+        .items_center()
+        .justify_center()
+        .rounded(small_radius)
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.bg(move || theme().accent.opacity(0.85)))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .disabled(downloading)
+        .disabled_style(|s| s.opacity(DISABLED_OPACITY))
+        .accessibility_label(move || {
+            Some(SharedString::from(nsh_core::t!(
                 "mail.reader.attachment_download",
-                name = download_tip_name.as_ref()
-            )
-        },
-        Placement::Top,
-    )
-    .child(
-        button()
-            .size(px(30.0))
-            .me_1p5()
-            .flex_shrink(0.0)
-            .items_center()
-            .justify_center()
-            .rounded(small_radius)
-            .hover(|s| s.bg(move || theme().accent))
-            .active(|s| s.bg(move || theme().accent.opacity(0.85)))
-            .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
-            .disabled(downloading)
-            .disabled_style(|s| s.opacity(DISABLED_OPACITY))
-            .accessibility_label(move || {
-                Some(SharedString::from(nsh_core::t!(
-                    "mail.reader.attachment_download",
-                    name = download_name.as_ref()
-                )))
-            })
-            .when(!reduced, |btn| {
-                btn.transition()
-                    .duration(FAST_MS)
-                    .ease_bezier(x1, y1, x2, y2)
-                    .active(|s| s.scale(PRESS_SCALE_ICON))
-            })
-            .on_press(on_download)
-            .child(icon(Icon::Download, IconSize::Sm).text_color(move || theme().muted_foreground)),
-    );
+                name = download_name.as_ref()
+            )))
+        })
+        .when(!reduced, |btn| {
+            btn.transition()
+                .duration(FAST_MS)
+                .ease_bezier(x1, y1, x2, y2)
+                .active(|s| s.scale(PRESS_SCALE_ICON))
+        })
+        .when(is_desktop(), |btn| {
+            btn.tooltip(tip(
+                move || {
+                    nsh_core::t!(
+                        "mail.reader.attachment_download",
+                        name = download_tip_name.as_ref()
+                    )
+                },
+                Placement::Top,
+            ))
+        })
+        .on_press(on_download)
+        .child(icon(Icon::Download, IconSize::Sm).text_color(move || theme().muted_foreground));
 
     view()
         .flex_row()
@@ -768,18 +812,24 @@ pub(crate) fn attachment_card(
 pub(crate) fn html_body(
     html_doc: impl Fn() -> String + 'static,
     height: Signal<f32>,
+    ready: Signal<bool>,
     on_message: impl Fn(&str) + 'static,
     on_unavailable: impl Fn(&str) + 'static,
     cid_handler: impl Fn(WebResourceRequest) + Send + Sync + 'static,
 ) -> impl IntoElement {
+    let reduced = reduce_motion();
     web_view_html(html_doc, None)
         .w_full()
         .h(move || px(height.get()))
+        .opacity(move || if ready.get() { 1.0_f32 } else { 0.0_f32 })
+        .when(!reduced, |wv| wv.transition().duration(FAST_MS).ease_out())
         .incognito(true)
         .scrollable(false)
         .allow_navigation::<&str>([])
         .injected_java_script(READER_BRIDGE_JS)
         .url_scheme(CID_SCHEME, cid_handler)
+        .on_load_start(move |_: &WebNavigation| ready.set(false))
+        .on_load(move |_: &WebNavigation| ready.set(true))
         .on_message(on_message)
         .on_unavailable(on_unavailable)
 }
@@ -1129,7 +1179,7 @@ pub(crate) fn attachment_preview_dialog(
 }
 
 /// Active tab inside [`blocked_content_dialog`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum BlockedInspectorTab {
     Items,
     Source,
@@ -1168,19 +1218,21 @@ pub(crate) fn blocked_content_dialog(
     let tabs = tab_list(
         TabsVariant::Segmented,
         "mail.reader.inspector_title",
-        vec![
-            tab_item(
-                BlockedInspectorTab::Items,
-                Icon::ShieldAlert,
-                "mail.reader.inspector_tab_items",
-            )
-            .badge(move || item_count),
-            tab_item(
-                BlockedInspectorTab::Source,
-                Icon::Code,
-                "mail.reader.inspector_tab_source",
-            ),
-        ],
+        move || {
+            vec![
+                tab_item(
+                    BlockedInspectorTab::Items,
+                    Icon::ShieldAlert,
+                    "mail.reader.inspector_tab_items",
+                )
+                .badge(move || item_count),
+                tab_item(
+                    BlockedInspectorTab::Source,
+                    Icon::Code,
+                    "mail.reader.inspector_tab_source",
+                ),
+            ]
+        },
         move || active_tab.get(),
         move |tab| active_tab.set(tab),
     );

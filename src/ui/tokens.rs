@@ -118,5 +118,11 @@ pub(crate) fn small_radius() -> Points {
     px(theme().radius.0 / 2.0)
 }
 
+/// The corners of compact floating tooltips: three-quarters of the theme's
+/// radius (6pt at the default 8pt radius, floored at 4pt).
+pub(crate) fn tooltip_radius() -> Points {
+    px((theme().radius.0 * 0.75).max(4.0))
+}
+
 /// The primary compose button's height in the sidebar.
 pub(crate) const PILL_HEIGHT: Points = px(30.0);

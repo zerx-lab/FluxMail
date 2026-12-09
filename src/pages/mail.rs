@@ -8,61 +8,65 @@ use fluxmail_proto::{Account, Mailbox as Folder, MailboxRole};
 use nsh_core::prelude::*;
 
 use super::{
-    accounts::remove_account,
     compose::mobile_compose_dialog,
-    mail_list::{MailList, mailbox},
-    mail_reader::reader,
-    settings::settings_pages,
+    confirm_remove_account,
+    mail_list::{ensure_mail_workspace, mail_list_surface, provide_mail_workspace},
+    mail_reader::mail_reader_surface,
+    settings::mobile_over_pages,
     tasks::outbox_dialog,
 };
 use crate::{
+    extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
-    nav::{AddStep, ComposeRequest, Mailbox, Nav, SettingsSection},
-    store::{ColumnLayout, Store},
+    nav::{AddStep, ComposeRequest, Mailbox, Nav, SettingsSection, ensure_nav},
+    store::{ColumnLayout, Store, use_store},
     ui::{
         self, ButtonSize, Icon, PaneSurface, TabsVariant, Variant, danger_menu_item, menu_item,
         menu_trigger, tab_item,
     },
 };
 
-pub(crate) fn mail(store: Store, nav: Nav) -> impl IntoElement {
-    let list = MailList::new(store, nav);
-    let selected = list.selected();
-    let outbox = signal(false);
+/// Standalone hot-swappable 3-column mail workspace surface.
+pub(crate) fn mail_surface() -> impl IntoElement {
+    ensure_extensions().render_surface(SurfaceId::MAIL, mail_view)
+}
+
+/// Standalone hot-swappable mail sidebar surface.
+pub(crate) fn mail_sidebar_surface() -> AnyElement {
+    let store = use_store();
+    let nav = ensure_nav();
+    let _ws = ensure_mail_workspace();
+    ensure_extensions()
+        .render_surface(SurfaceId::MAIL_SIDEBAR, move || sidebar(store, nav))
+        .into_element()
+}
+
+fn mail_view() -> impl IntoElement {
+    let nav = ensure_nav();
+    let ws = provide_mail_workspace();
     let columns = if is_desktop() {
         ui::desktop_columns(
             ColumnLayout::load(),
             move || nav.mail_sidebar_open(),
-            move || sidebar(store, nav),
-            move || mailbox(store, nav, list, outbox),
-            move || reader(store, nav, selected),
+            mail_sidebar_surface,
+            mail_list_surface,
+            mail_reader_surface,
         )
     } else {
         ui::compact_columns(
             move || nav.columns(),
             move |next| nav.set_columns(next),
-            sidebar(store, nav),
-            mailbox(store, nav, list, outbox),
-            reader(store, nav, selected),
+            mail_sidebar_surface(),
+            mail_list_surface(),
+            mail_reader_surface(),
         )
     };
     view()
         .flex_1()
         .min_h(px(0.0))
         .child(columns)
-        .child(mobile_compose_dialog(store, nav.mobile_compose()))
-        .child(outbox_dialog(store, outbox))
-}
-
-/// The glyph of a mailbox, in the sidebar and in its empty list.
-pub(super) fn glyph(mailbox: Mailbox) -> Icon {
-    match mailbox {
-        Mailbox::Inbox => Icon::Inbox,
-        Mailbox::Drafts => Icon::Drafts,
-        Mailbox::Sent => Icon::Send,
-        Mailbox::Archive => Icon::Archive,
-        Mailbox::Trash => Icon::Trash,
-    }
+        .child(mobile_compose_dialog(nav.mobile_compose()))
+        .child(outbox_dialog(ws.outbox))
 }
 
 /// The glyph of an account's folder, after its role.
@@ -97,16 +101,17 @@ fn unread(store: Store, mailbox: Mailbox) -> u32 {
 /// The places: New Message CTA, every mailbox, then each account's folders
 /// under its collapsible header, then adding an account.
 fn sidebar(store: Store, nav: Nav) -> AnyElement {
+    let extensions = ensure_extensions();
     let can_send = move || {
         store
             .accounts()
             .iter()
             .any(|account| account.settings.is_some())
     };
-    let mailboxes = Mailbox::ALL
+    let mailboxes: Vec<_> = Mailbox::ALL
         .into_iter()
         .map(|mailbox| {
-            tab_item(Some(mailbox), glyph(mailbox), mailbox.label())
+            tab_item(Some(mailbox), mailbox.glyph(), mailbox.label())
                 .badge(move || unread(store, mailbox))
         })
         .collect();
@@ -120,7 +125,7 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
                 .m_2()
                 .on_press(move || nav.open_settings(SettingsSection::Accounts)),
         )
-        .over(settings_pages(nav))
+        .over(mobile_over_pages())
     };
     let compose_bar = is_desktop().then(|| {
         view()
@@ -142,11 +147,12 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
                 .px_2()
                 .pb_3()
                 .child(compose_bar)
+                .child(extensions.render_slot(SlotId::SidebarTop))
                 .child(ui::sidebar_heading(tr("mail.mailboxes"), None))
                 .child(ui::tab_list(
                     TabsVariant::Sidebar,
                     "mail.mailboxes",
-                    mailboxes,
+                    move || mailboxes.clone(),
                     move || nav.folder().is_none().then(|| nav.mailbox()),
                     move |mailbox| {
                         if let Some(mailbox) = mailbox {
@@ -165,7 +171,8 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
                         ui::sidebar_row(Icon::Plus, tr("accounts.add"), || false)
                             .on_press(move || nav.open_add_account(AddStep::Choose)),
                     ),
-                ),
+                )
+                .child(extensions.render_slot(SlotId::SidebarBottom)),
         ),
     )
 }
@@ -191,7 +198,7 @@ fn account_section(store: Store, nav: Nav, account: ReadSignal<Account>) -> impl
         .child(danger_menu_item(
             Some(Icon::Trash),
             tr("accounts.list.remove"),
-            move || remove_account(store, account.get_untracked()),
+            move || confirm_remove_account(store, account.get_untracked()),
         ))
         .into_element();
     let folders = move || {

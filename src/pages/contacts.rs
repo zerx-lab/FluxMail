@@ -5,18 +5,30 @@ use fluxmail_proto::Contact;
 use nsh_core::prelude::*;
 
 use crate::{
+    extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
-    nav::{ComposeRequest, Nav},
-    store::Store,
+    nav::{ComposeRequest, Nav, ensure_nav},
+    store::{Load, use_store},
     ui::{self, ButtonSize, Icon, PaneSurface, Variant},
 };
 
+/// Standalone hot-swappable contacts surface.
+pub(crate) fn contacts_surface() -> impl IntoElement {
+    ensure_extensions().render_surface(SurfaceId::CONTACTS, contacts_view)
+}
+
 /// The contacts tab body.
-pub(crate) fn contacts(store: Store, nav: Nav) -> impl IntoElement {
+fn contacts_view() -> impl IntoElement {
+    let store = use_store();
+    let nav = ensure_nav();
+    let extensions = ensure_extensions();
     let query = signal(String::new());
     let submitted = signal(String::new());
     let list = resource(
-        move || Some((submitted.get(), store.contacts_revision())),
+        move || {
+            matches!(store.load(), Load::Ready)
+                .then(|| (submitted.get(), store.contacts_revision()))
+        },
         move |(term, _), _| async move { store.list_contacts(term, 200).await },
     );
 
@@ -52,18 +64,23 @@ pub(crate) fn contacts(store: Store, nav: Nav) -> impl IntoElement {
             .into_element(),
             Some(items) => scroll()
                 .flex_1()
-                .child(
-                    view().px_4().pb_6().gap_1p5().child(each(
-                        move || items.clone(),
-                        |contact: &Contact| contact.id,
-                        move |contact, _| contact_row(contact, nav),
-                    )),
-                )
+                .child(view().px_4().pb_6().gap_1p5().child(each(
+                    move || items.clone(),
+                    |contact: &Contact| contact.id,
+                    move |contact, _| contact_row(contact, nav),
+                )))
                 .into_element(),
         }
     });
 
     ui::pane(PaneSurface::Content, tr("contacts.title"))
+        .actions(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(extensions.render_slot(SlotId::ContactsHeader)),
+        )
         .content(view().flex_1().min_h(px(0.0)).child(search).child(body))
 }
 

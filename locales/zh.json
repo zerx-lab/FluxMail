@@ -428,5 +428,7 @@
   "compose.priority.low": "低优先级",
   "compose.priority.normal": "普通优先级",
   "compose.request_receipt": "请求已读回执",
-  "tasks.clear_completed": "清空"
+  "tasks.clear_completed": "清空",
+  "command.group.extensions": "扩展",
+  "extensions.crashed": "扩展组件运行异常"
 }

@@ -428,5 +428,7 @@
   "compose.priority.low": "Low priority",
   "compose.priority.normal": "Normal priority",
   "compose.request_receipt": "Request read receipt",
-  "tasks.clear_completed": "Clear"
+  "tasks.clear_completed": "Clear",
+  "command.group.extensions": "Extensions",
+  "extensions.crashed": "Extension stopped working"
 }

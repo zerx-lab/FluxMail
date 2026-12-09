@@ -3,9 +3,13 @@
 //! optional shortcut, and what it does; the palette and the shortcuts both
 //! read them from here, so a new command is one more entry.
 
+use nsh_core::prelude::SharedString;
+
 use crate::{
+    extensions::{ExtensionId, Extensions},
     nav::{AddStep, Mailbox, Nav, SettingsSection, Tab},
     store::{Preferences, ThemeMode},
+    ui::UiLabel,
 };
 
 /// A command of the app.
@@ -15,6 +19,8 @@ pub(crate) enum Command {
     GoTo(Mailbox),
     /// Opens the contacts' tab.
     Contacts,
+    /// Opens a dynamically registered workspace tab/overlay.
+    GoToExtension(ExtensionId),
     /// Opens the dialog that adds an account.
     AddAccount,
     /// Opens the settings at a section.
@@ -25,6 +31,8 @@ pub(crate) enum Command {
     CloseTab,
     /// Opens the command palette.
     Palette,
+    /// Invokes a dynamically registered extension command.
+    Extension(ExtensionId),
 }
 
 /// A group of the palette, in its order.
@@ -35,9 +43,20 @@ pub(crate) enum Group {
     Settings,
     Theme,
     View,
+    Extensions,
 }
 
 impl Group {
+    #[cfg(test)]
+    pub(crate) const ALL: [Group; 6] = [
+        Group::GoTo,
+        Group::Accounts,
+        Group::Settings,
+        Group::Theme,
+        Group::View,
+        Group::Extensions,
+    ];
+
     /// The locale key of its heading.
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -46,6 +65,7 @@ impl Group {
             Group::Settings => "command.group.settings",
             Group::Theme => "command.group.theme",
             Group::View => "command.group.view",
+            Group::Extensions => "command.group.extensions",
         }
     }
 }
@@ -55,10 +75,11 @@ impl Group {
 pub(crate) struct Context {
     pub(crate) nav: Nav,
     pub(crate) prefs: Preferences,
+    pub(crate) extensions: Extensions,
 }
 
 impl Command {
-    /// Every command, in the palette's order.
+    /// Built-in commands, in the palette's order.
     pub(crate) fn all() -> Vec<Command> {
         let mut all: Vec<Command> = Mailbox::ALL.into_iter().map(Command::GoTo).collect();
         all.push(Command::Contacts);
@@ -69,35 +90,96 @@ impl Command {
         all
     }
 
-    /// The locale key of its title. The group's heading says what kind of
-    /// command it is, so the title names just its object.
-    pub(crate) fn title(self) -> &'static str {
+    /// Built-in commands merged with dynamically registered workspaces,
+    /// settings sections, and extension commands in group order.
+    pub(crate) fn all_with(extensions: Extensions) -> Vec<Command> {
+        let dynamic_cmds = extensions.commands();
+        let push_custom = |out: &mut Vec<Command>, group: Group| {
+            for cmd in &dynamic_cmds {
+                if cmd.group == group {
+                    out.push(Command::Extension(cmd.id));
+                }
+            }
+        };
+        let mut all: Vec<Command> = Mailbox::ALL.into_iter().map(Command::GoTo).collect();
+        all.push(Command::Contacts);
+        for ws in extensions.workspaces() {
+            all.push(Command::GoToExtension(ws.id));
+        }
+        push_custom(&mut all, Group::GoTo);
+
+        all.push(Command::AddAccount);
+        push_custom(&mut all, Group::Accounts);
+
+        all.extend(SettingsSection::ALL.map(Command::Settings));
+        for sec in extensions.settings_sections() {
+            all.push(Command::Settings(SettingsSection::Extension(sec.id)));
+        }
+        push_custom(&mut all, Group::Settings);
+
+        all.extend([ThemeMode::System, ThemeMode::Light, ThemeMode::Dark].map(Command::Theme));
+        push_custom(&mut all, Group::Theme);
+
+        all.push(Command::CloseTab);
+        push_custom(&mut all, Group::View);
+
+        push_custom(&mut all, Group::Extensions);
+        all
+    }
+
+    /// Built-in locale key for static commands (`None` for dynamic extension entries).
+    #[cfg(test)]
+    pub(crate) fn builtin_title_key(self) -> Option<&'static str> {
         match self {
-            Command::GoTo(mailbox) => mailbox.label(),
-            Command::Contacts => "contacts.title",
-            Command::AddAccount => "accounts.add",
-            Command::Settings(section) => section.label(),
-            Command::Theme(ThemeMode::System) => "appearance.mode.system",
-            Command::Theme(ThemeMode::Light) => "appearance.mode.light",
-            Command::Theme(ThemeMode::Dark) => "appearance.mode.dark",
-            Command::CloseTab => "command.close_tab",
-            Command::Palette => "command.palette",
+            Command::GoTo(mailbox) => Some(mailbox.label()),
+            Command::Contacts => Some("contacts.title"),
+            Command::AddAccount => Some("accounts.add"),
+            Command::Settings(section) => section.builtin_label(),
+            Command::Theme(ThemeMode::System) => Some("appearance.mode.system"),
+            Command::Theme(ThemeMode::Light) => Some("appearance.mode.light"),
+            Command::Theme(ThemeMode::Dark) => Some("appearance.mode.dark"),
+            Command::CloseTab => Some("command.close_tab"),
+            Command::Palette => Some("command.palette"),
+            Command::GoToExtension(_) | Command::Extension(_) => None,
         }
     }
 
-    pub(crate) fn group(self) -> Group {
+    /// Resolves the display label for both built-in and dynamic commands.
+    pub(crate) fn title_label(self, extensions: Extensions) -> UiLabel {
         match self {
-            Command::GoTo(_) | Command::Contacts => Group::GoTo,
+            Command::GoTo(mailbox) => UiLabel::Key(mailbox.label()),
+            Command::Contacts => UiLabel::Key("contacts.title"),
+            Command::GoToExtension(id) => extensions
+                .workspace(id)
+                .map_or_else(|| UiLabel::Text(id.as_str()), |ws| ws.label),
+            Command::AddAccount => UiLabel::Key("accounts.add"),
+            Command::Settings(section) => section.title(extensions),
+            Command::Theme(ThemeMode::System) => UiLabel::Key("appearance.mode.system"),
+            Command::Theme(ThemeMode::Light) => UiLabel::Key("appearance.mode.light"),
+            Command::Theme(ThemeMode::Dark) => UiLabel::Key("appearance.mode.dark"),
+            Command::CloseTab => UiLabel::Key("command.close_tab"),
+            Command::Palette => UiLabel::Key("command.palette"),
+            Command::Extension(id) => extensions
+                .command_untracked(id)
+                .map_or_else(|| UiLabel::Text(id.as_str()), |cmd| cmd.title),
+        }
+    }
+
+    pub(crate) fn group(self, extensions: Extensions) -> Group {
+        match self {
+            Command::GoTo(_) | Command::Contacts | Command::GoToExtension(_) => Group::GoTo,
             Command::AddAccount => Group::Accounts,
             Command::Settings(_) => Group::Settings,
             Command::Theme(_) => Group::Theme,
             Command::CloseTab | Command::Palette => Group::View,
+            Command::Extension(id) => extensions
+                .command_untracked(id)
+                .map_or(Group::Extensions, |cmd| cmd.group),
         }
     }
 
-    /// Its key chord (`keymap` notation: `mod` is Command on macOS, Control
-    /// elsewhere), on the desktops.
-    pub(crate) fn shortcut(self) -> Option<&'static str> {
+    /// Built-in static key chord (`keymap` notation), on the desktops.
+    pub(crate) fn builtin_shortcut(self) -> Option<&'static str> {
         match self {
             Command::Settings(SettingsSection::Accounts) => Some("mod+,"),
             Command::CloseTab => Some("mod+w"),
@@ -106,10 +188,27 @@ impl Command {
         }
     }
 
+    /// Key chord including dynamically registered command shortcuts.
+    pub(crate) fn shortcut(self, extensions: Extensions) -> Option<SharedString> {
+        if let Some(chord) = self.builtin_shortcut() {
+            return Some(SharedString::from(chord));
+        }
+        if let Command::Extension(id) = self {
+            return extensions
+                .command_untracked(id)
+                .and_then(|cmd| cmd.shortcut);
+        }
+        None
+    }
+
     /// Whether it does something now: closing needs a closable tab shown.
     pub(crate) fn available(self, cx: Context) -> bool {
         match self {
-            Command::CloseTab => cx.nav.active().closable(),
+            Command::CloseTab => cx.nav.active().closable_with(cx.extensions),
+            Command::Extension(id) => cx
+                .extensions
+                .command_untracked(id)
+                .is_some_and(|cmd| (cmd.available)()),
             _ => true,
         }
     }
@@ -118,20 +217,35 @@ impl Command {
     pub(crate) fn checked(self, cx: Context) -> bool {
         match self {
             Command::Theme(mode) => cx.prefs.theme_mode() == mode,
+            Command::Extension(id) => cx
+                .extensions
+                .command_untracked(id)
+                .and_then(|cmd| (cmd.checked)())
+                .unwrap_or(false),
             _ => false,
         }
     }
 
     pub(crate) fn run(self, cx: Context) {
-        let Context { nav, prefs } = cx;
+        let Context {
+            nav,
+            prefs,
+            extensions,
+        } = cx;
         match self {
             Command::GoTo(mailbox) => nav.select_mailbox(mailbox),
             Command::Contacts => nav.activate(Tab::Contacts),
+            Command::GoToExtension(id) => nav.activate(Tab::Extension(id)),
             Command::AddAccount => nav.open_add_account(AddStep::Choose),
             Command::Settings(section) => nav.open_settings(section),
             Command::Theme(mode) => prefs.set_theme_mode(mode),
             Command::CloseTab => nav.close(nav.active()),
             Command::Palette => nav.open_palette(),
+            Command::Extension(id) => {
+                if let Some(cmd) = extensions.command_untracked(id) {
+                    (cmd.action)();
+                }
+            }
         }
     }
 }
@@ -146,9 +260,14 @@ mod tests {
     fn every_command_and_group_text_is_translated() {
         let english: HashMap<String, String> =
             serde_json::from_str(include_str!("../locales/en.json")).unwrap();
+        for group in Group::ALL {
+            assert!(english.contains_key(group.label()), "{group:?}");
+        }
         for command in Command::all().into_iter().chain([Command::Palette]) {
-            assert!(english.contains_key(command.title()), "{command:?}");
-            assert!(english.contains_key(command.group().label()), "{command:?}");
+            assert!(
+                english.contains_key(command.builtin_title_key().unwrap()),
+                "{command:?}"
+            );
         }
     }
 
@@ -157,7 +276,7 @@ mod tests {
     fn no_two_commands_share_a_shortcut() {
         let mut seen = HashSet::new();
         for command in Command::all().into_iter().chain([Command::Palette]) {
-            if let Some(chord) = command.shortcut() {
+            if let Some(chord) = command.builtin_shortcut() {
                 assert!(seen.insert(chord), "{chord} twice");
             }
         }
@@ -166,7 +285,17 @@ mod tests {
     /// The palette lists its commands group by group, as its headings say.
     #[test]
     fn the_palette_order_keeps_each_group_together() {
-        let groups: Vec<Group> = Command::all().into_iter().map(Command::group).collect();
+        let groups: Vec<Group> = Command::all()
+            .into_iter()
+            .map(|cmd| match cmd {
+                Command::GoTo(_) | Command::Contacts | Command::GoToExtension(_) => Group::GoTo,
+                Command::AddAccount => Group::Accounts,
+                Command::Settings(_) => Group::Settings,
+                Command::Theme(_) => Group::Theme,
+                Command::CloseTab | Command::Palette => Group::View,
+                Command::Extension(_) => Group::Extensions,
+            })
+            .collect();
         let mut sorted = groups.clone();
         sorted.sort();
         assert_eq!(groups, sorted);

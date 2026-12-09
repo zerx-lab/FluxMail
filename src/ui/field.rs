@@ -80,7 +80,6 @@ impl TextField {
         self
     }
 
-
     /// Locks editing and exposes the disabled state while busy.
     pub(crate) fn disabled(mut self, disabled: impl Fn() -> bool + 'static) -> Self {
         self.disabled = Some(Rc::new(disabled));

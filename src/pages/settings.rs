@@ -5,30 +5,47 @@
 
 use nsh_core::prelude::*;
 
-use super::{accounts::accounts_settings, appearance::appearance_settings};
+use super::{accounts::accounts_settings_surface, appearance::appearance_settings_surface};
 use crate::{
+    extensions::{ExtensionId, Extensions, SurfaceId, ensure_extensions},
     i18n::tr,
-    nav::{Nav, SettingsSection},
+    nav::{Nav, SettingsSection, ensure_nav},
     ui::{self, Icon, TabItem, TabsVariant, tab_item},
 };
 
-/// The sections, in their order.
-fn sections() -> Vec<TabItem<SettingsSection>> {
-    SettingsSection::ALL
+/// All built-in and dynamically registered settings sections.
+fn sections(extensions: Extensions) -> Vec<TabItem<SettingsSection>> {
+    let mut list: Vec<TabItem<SettingsSection>> = SettingsSection::ALL
         .into_iter()
         .map(|section| {
             let glyph = match section {
                 SettingsSection::Accounts => Icon::Account,
-                SettingsSection::Appearance => Icon::Palette,
+                SettingsSection::Appearance | SettingsSection::Extension(_) => Icon::Palette,
             };
-            tab_item(section, glyph, section.label())
+            let key = section.builtin_label().unwrap_or("settings.accounts");
+            tab_item(section, glyph, ui::UiLabel::Key(key))
         })
-        .collect()
+        .collect();
+    for ext in extensions.settings_sections() {
+        list.push(tab_item(
+            SettingsSection::Extension(ext.id),
+            ext.icon,
+            ext.label,
+        ));
+    }
+    list
+}
+
+/// Standalone hot-swappable settings tab surface (desktops).
+pub(crate) fn settings_tab_surface() -> impl IntoElement {
+    ensure_extensions().render_surface(SurfaceId::SETTINGS, settings_tab_view)
 }
 
 /// The settings' tab (desktops): the sections down its sidebar, the one
 /// shown beside them, titled with its name.
-pub(crate) fn settings_tab(nav: Nav) -> impl IntoElement {
+fn settings_tab_view() -> impl IntoElement {
+    let nav = ensure_nav();
+    let extensions = ensure_extensions();
     ui::nav_columns(
         view()
             .px_2()
@@ -37,27 +54,39 @@ pub(crate) fn settings_tab(nav: Nav) -> impl IntoElement {
             .child(ui::tab_list(
                 TabsVariant::Sidebar,
                 "settings.title",
-                sections(),
+                move || sections(extensions),
                 move || nav.settings_section(),
                 move |section| nav.select_settings_section(section),
             )),
-        ui::reading_column(section_body(nav, true)),
+        ui::reading_column(section_body(nav, extensions, true)),
     )
 }
 
-/// The settings page over a navigation stack's others while the settings
-/// are open (phones and tablets). The system's back closes them.
-pub(crate) fn settings_pages(nav: Nav) -> impl IntoElement {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum MobileOver {
+    Settings,
+    Extension(ExtensionId),
+}
+
+/// Overlay pages pushed onto the mobile/tablet navigation stack (settings and
+/// extension workspace places).
+pub(crate) fn mobile_over_pages() -> impl IntoElement {
+    let nav = ensure_nav();
+    let extensions = ensure_extensions();
     each(
         move || {
-            nav.settings_page_open()
-                .then_some(())
-                .into_iter()
-                .collect::<Vec<_>>()
+            let mut stack = Vec::new();
+            if nav.settings_page_open() {
+                stack.push(MobileOver::Settings);
+            }
+            if let Some(ext) = nav.extension_page() {
+                stack.push(MobileOver::Extension(ext));
+            }
+            stack
         },
-        |_: &()| (),
-        move |_, _| {
-            ui::page(tr("settings.title"))
+        |item: &MobileOver| *item,
+        move |item, _| match item.get_untracked() {
+            MobileOver::Settings => ui::page(tr("settings.title"))
                 .back(move || nav.close_settings_page())
                 .content(
                     view()
@@ -65,35 +94,67 @@ pub(crate) fn settings_pages(nav: Nav) -> impl IntoElement {
                         .child(ui::tab_list(
                             TabsVariant::Segmented,
                             "settings.title",
-                            sections(),
+                            move || sections(extensions),
                             move || nav.settings_section(),
                             move |section| nav.select_settings_section(section),
                         ))
-                        .child(section_body(nav, false)),
+                        .child(section_body(nav, extensions, false)),
                 )
-                .on_dismiss(move || nav.close_settings_page())
+                .on_dismiss(move || nav.close_settings_page()),
+            MobileOver::Extension(id) => ui::page(move || {
+                extensions.workspace(id).map_or_else(
+                    || id.as_str().to_string(),
+                    |w| w.label.resolve().to_string(),
+                )
+            })
+            .back(move || nav.close_extension_page())
+            .content(
+                extensions
+                    .render_workspace(id)
+                    .unwrap_or_else(|| view().into_element()),
+            )
+            .on_dismiss(move || nav.close_extension_page()),
         },
     )
 }
 
 /// The current section. The workbench shows it immediately with a heading;
 /// the standalone settings page fades in the section content.
-fn section_body(nav: Nav, titled: bool) -> impl IntoElement {
+fn section_body(nav: Nav, extensions: Extensions, titled: bool) -> impl IntoElement {
     dynamic(move || {
         let shown = nav.settings_section();
+        if let SettingsSection::Extension(id) = shown
+            && extensions.settings_section(id).is_none()
+        {
+            nav.select_settings_section(SettingsSection::Accounts);
+            return accounts_settings_surface().into_element();
+        }
         untracked(|| {
-            let body = match shown {
-                SettingsSection::Accounts => accounts_settings(nav).into_element(),
-                SettingsSection::Appearance => appearance_settings().into_element(),
+            let (heading, body) = match shown {
+                SettingsSection::Accounts => (
+                    SharedString::from(nsh_core::t!("settings.accounts")),
+                    accounts_settings_surface().into_element(),
+                ),
+                SettingsSection::Appearance => (
+                    SharedString::from(nsh_core::t!("settings.appearance")),
+                    appearance_settings_surface().into_element(),
+                ),
+                SettingsSection::Extension(id) => {
+                    let title = extensions
+                        .settings_section(id)
+                        .map_or_else(|| id.as_str(), |s| s.label.resolve());
+                    let rendered = extensions.render_settings_section(id);
+                    (title, rendered)
+                }
             };
             let content = view()
                 .gap_6()
-                .child(titled.then(|| ui::page_title(tr(shown.label()))))
+                .child(titled.then(|| ui::page_title(heading)))
                 .child(body);
             if titled {
-                content
+                content.into_element()
             } else {
-                ui::cross_fade(content)
+                ui::cross_fade(content).into_element()
             }
         })
     })

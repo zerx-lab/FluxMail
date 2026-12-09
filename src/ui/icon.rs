@@ -6,8 +6,8 @@
 use nsh_core::{element::ImageSrc, prelude::*};
 
 /// An icon of the family.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Icon {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum Icon {
     Inbox,
     Drafts,
     Send,
@@ -266,9 +266,7 @@ fn paths(icon: Icon) -> &'static str {
         Icon::CheckCircle => {
             r#"<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><path d="m9 11 3 3L22 4"/>"#
         }
-        Icon::Clock => {
-            r#"<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>"#
-        }
+        Icon::Clock => r#"<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>"#,
     }
 }
 

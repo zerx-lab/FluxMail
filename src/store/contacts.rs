@@ -90,7 +90,10 @@ impl Store {
         let mut results: Vec<ContactSuggestion> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
 
-        if let Ok(contacts) = self.list_contacts(query.clone(), limit.saturating_mul(2)).await {
+        if let Ok(contacts) = self
+            .list_contacts(query.clone(), limit.saturating_mul(2))
+            .await
+        {
             for contact in contacts {
                 let display_name = (!contact.fields.name.trim().is_empty())
                     .then(|| contact.fields.name.trim().to_owned());

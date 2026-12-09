@@ -4,12 +4,13 @@
 //! each item is a tab named by its label. One selection background slides
 //! to the current item natively (a spring; at once with reduced motion).
 
-use std::rc::Rc;
+use std::{hash::Hash, rc::Rc};
 
 use nsh_base::{button, tab, tabs, theme};
 use nsh_core::{geometry::Axis, prelude::*};
 
 use super::{
+    UiLabel,
     icon::{Icon, IconSize, icon},
     motion::settle,
     pane::{count_badge, unread_value},
@@ -31,23 +32,32 @@ pub(crate) enum TabsVariant {
 /// corners are the list's less it, so the two curves stay concentric.
 const INSET: f32 = 2.0;
 
-/// How many unread messages a place holds (tracked).
-type Badge = Rc<dyn Fn() -> u32>;
+/// Reactive unread count callback with pointer equality so `TabItem` works in `each`.
+#[derive(Clone)]
+pub(crate) struct BadgeFn(Rc<dyn Fn() -> u32>);
 
-/// One item: its value, its glyph, its label's key, and the count at its
-/// end.
+impl PartialEq for BadgeFn {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for BadgeFn {}
+
+/// One item: its value, its glyph, its label, and the optional count at its end.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct TabItem<T> {
     value: T,
     glyph: Icon,
-    label: &'static str,
-    badge: Option<Badge>,
+    label: UiLabel,
+    badge: Option<BadgeFn>,
 }
 
-pub(crate) fn tab_item<T>(value: T, glyph: Icon, label: &'static str) -> TabItem<T> {
+pub(crate) fn tab_item<T>(value: T, glyph: Icon, label: impl Into<UiLabel>) -> TabItem<T> {
     TabItem {
         value,
         glyph,
-        label,
+        label: label.into(),
         badge: None,
     }
 }
@@ -56,7 +66,7 @@ impl<T> TabItem<T> {
     /// The unread messages of a sidebar's place (tracked), at the row's
     /// end while there are any; screen readers hear it as the tab's value.
     pub(crate) fn badge(mut self, count: impl Fn() -> u32 + 'static) -> Self {
-        self.badge = Some(Rc::new(count));
+        self.badge = Some(BadgeFn(Rc::new(count)));
         self
     }
 }
@@ -64,92 +74,92 @@ impl<T> TabItem<T> {
 /// A list of `items` named by the translation of `label` for screen
 /// readers. The caller owns the value: `selected` reads it, `on_select` sets
 /// the one the person moved to.
-pub(crate) fn tab_list<T: Copy + PartialEq + 'static>(
+pub(crate) fn tab_list<T: Copy + Eq + Hash + 'static>(
     variant: TabsVariant,
     label: &'static str,
-    items: Vec<TabItem<T>>,
+    items: impl IntoReactive<Vec<TabItem<T>>>,
     selected: impl Fn() -> T + 'static,
     on_select: impl Fn(T) + 'static,
 ) -> impl IntoElement {
     let selected: Rc<dyn Fn() -> T> = Rc::new(selected);
     let on_select: Rc<dyn Fn(T)> = Rc::new(on_select);
     let reduced = reduce_motion();
-    let items: Vec<AnyElement> = items
-        .into_iter()
-        .map(
-            |TabItem {
-                 value,
-                 glyph,
-                 label,
-                 badge,
-             }| {
-                let current = {
-                    let selected = Rc::clone(&selected);
-                    move || selected() == value
-                };
-                let on_select = Rc::clone(&on_select);
-                let item = tab()
-                    .selected(current.clone())
-                    .on_press(move |_: &()| on_select(value))
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
-                let item = match variant {
-                    TabsVariant::Sidebar => item
-                        .min_h(control_height())
-                        .ps_2()
-                        .pe_2p5()
-                        .rounded(move || theme().radius)
-                        .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6))),
-                    TabsVariant::Segmented => item
-                        .min_h(px(control_height().0 - 2.0 * INSET))
-                        .px_2p5()
-                        .rounded(move || px((theme().radius.0 - INSET).max(0.0)))
-                        .hover(|s| s.bg(move || theme().card.opacity(0.5))),
-                };
-                let item = match &badge {
-                    Some(count) => {
-                        let count = Rc::clone(count);
-                        item.accessibility_value(move || unread_value(count()))
-                    }
-                    None => item,
-                };
-                let glyph_color = {
-                    let current = current.clone();
-                    move || match variant {
-                        TabsVariant::Sidebar => theme().sidebar_primary,
-                        TabsVariant::Segmented if current() => theme().foreground,
-                        TabsVariant::Segmented => theme().muted_foreground,
-                    }
-                };
-                let label_color = move || match variant {
-                    TabsVariant::Sidebar if current() => theme().sidebar_accent_foreground,
-                    TabsVariant::Sidebar => theme().sidebar_foreground,
+    let rows = each(
+        items,
+        |item: &TabItem<T>| item.value,
+        move |entry, _| {
+            let TabItem {
+                value,
+                glyph,
+                badge,
+                ..
+            } = entry.get_untracked();
+            let current = {
+                let selected = Rc::clone(&selected);
+                move || selected() == value
+            };
+            let on_select = Rc::clone(&on_select);
+            let item = tab()
+                .selected(current.clone())
+                .on_press(move |_: &()| on_select(value))
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
+            let item = match variant {
+                TabsVariant::Sidebar => item
+                    .min_h(control_height())
+                    .ps_2()
+                    .pe_2p5()
+                    .rounded(move || theme().radius)
+                    .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6))),
+                TabsVariant::Segmented => item
+                    .min_h(px(control_height().0 - 2.0 * INSET))
+                    .px_2p5()
+                    .rounded(move || px((theme().radius.0 - INSET).max(0.0)))
+                    .hover(|s| s.bg(move || theme().card.opacity(0.5))),
+            };
+            let item = match &badge {
+                Some(BadgeFn(count)) => {
+                    let count = Rc::clone(count);
+                    item.accessibility_value(move || unread_value(count()))
+                }
+                None => item,
+            };
+            let glyph_color = {
+                let current = current.clone();
+                move || match variant {
+                    TabsVariant::Sidebar => theme().sidebar_primary,
                     TabsVariant::Segmented if current() => theme().foreground,
                     TabsVariant::Segmented => theme().muted_foreground,
-                };
-                let weight = match variant {
-                    TabsVariant::Sidebar => FontWeight::NORMAL,
-                    TabsVariant::Segmented => FontWeight::MEDIUM,
-                };
-                let label_text = text(tr(label))
-                    .flex_1()
-                    .truncate()
-                    .font_weight(weight)
-                    .text_color(label_color);
-                let label_text = match variant {
-                    TabsVariant::Sidebar => label_text.text_sm(),
-                    TabsVariant::Segmented => label_text.text_xs(),
-                };
-                settle(item, reduced)
-                    .child(icon(glyph, IconSize::Sm).text_color(glyph_color))
-                    .child(label_text)
-                    .child(badge.map(count_badge))
-                    .into_element()
-            },
-        )
-        .collect();
+                }
+            };
+            let label_color = move || match variant {
+                TabsVariant::Sidebar if current() => theme().sidebar_accent_foreground,
+                TabsVariant::Sidebar => theme().sidebar_foreground,
+                TabsVariant::Segmented if current() => theme().foreground,
+                TabsVariant::Segmented => theme().muted_foreground,
+            };
+            let weight = match variant {
+                TabsVariant::Sidebar => FontWeight::NORMAL,
+                TabsVariant::Segmented => FontWeight::MEDIUM,
+            };
+            let label_text = text(move || entry.with(|tab| tab.label.resolve()))
+                .flex_1()
+                .truncate()
+                .font_weight(weight)
+                .text_color(label_color);
+            let label_text = match variant {
+                TabsVariant::Sidebar => label_text.text_sm(),
+                TabsVariant::Segmented => label_text.text_xs(),
+            };
+            settle(item, reduced)
+                .child(icon(glyph, IconSize::Sm).text_color(glyph_color))
+                .child(label_text)
+                .child(badge.map(|BadgeFn(count)| count_badge(count)))
+                .into_element()
+        },
+    );
     let list = tabs().accessibility_label(move || Some(SharedString::from(nsh_core::t!(label))));
     match variant {
         TabsVariant::Sidebar => list
@@ -161,7 +171,7 @@ pub(crate) fn tab_list<T: Copy + PartialEq + 'static>(
                     .rounded(move || theme().radius)
                     .bg(move || theme().sidebar_accent)
             })
-            .children(items),
+            .child(rows),
         TabsVariant::Segmented => list
             .orientation(Axis::Horizontal)
             .flex_row()
@@ -181,7 +191,7 @@ pub(crate) fn tab_list<T: Copy + PartialEq + 'static>(
                     .border_color(move || theme().border.opacity(0.5))
                     .shadow_xs()
             })
-            .children(items),
+            .child(rows),
     }
 }
 

@@ -17,7 +17,9 @@ use nsh_core::{
     web_resource::{WebResource, WebResourceRequest},
 };
 
+use super::mail_list::ensure_mail_workspace;
 use crate::{
+    extensions::{MessageContext, SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
     mail_security::{
         BridgeMessage, LinkDecision, LinkWarning, MAX_TEXT_PREVIEW_BYTES, PreparedHtml,
@@ -26,18 +28,27 @@ use crate::{
         is_dangerous_attachment, is_previewable_image, is_previewable_text, parse_bridge_message,
         sanitize_filename, truncate_source_preview, visible_attachments,
     },
-    nav::{ComposeRequest, Nav},
-    store::{Message, Store},
+    nav::{ComposeRequest, Nav, ensure_nav},
+    store::{Message, Store, use_store},
     ui::{
         self, CopyDone, CopyState, Icon, PaneSurface,
         reader::{self as styled, AttachmentCardData, PreviewContent},
     },
 };
-pub(super) fn reader(
-    store: Store,
-    nav: Nav,
-    selected: Memo<Option<Rc<MessageSummary>>>,
-) -> AnyElement {
+
+/// Standalone hot-swappable message reader column surface.
+pub(crate) fn mail_reader_surface() -> AnyElement {
+    let store = use_store();
+    let nav = ensure_nav();
+    let ws = ensure_mail_workspace();
+    ensure_extensions()
+        .render_surface(SurfaceId::MAIL_READER, move || {
+            reader(store, nav, ws.selected)
+        })
+        .into_element()
+}
+
+fn reader(store: Store, nav: Nav, selected: Memo<Option<Rc<MessageSummary>>>) -> AnyElement {
     // Flag updates and list refreshes can replace the summary for the same ID.
     // Only a different ID may dispose the body request and reset its scroll.
     let id = computed(move || selected.with(|message| message.as_ref().map(|message| message.id)));
@@ -80,6 +91,7 @@ fn selected_message(
     let plain_mode = signal(false);
     let web_unavailable = signal(false);
     let web_height = signal(260.0_f32);
+    let web_ready = signal(false);
     let once_remote_html = signal(None::<String>);
     let loading_remote = signal(false);
     let hovered_link = signal(None::<SharedString>);
@@ -102,6 +114,17 @@ fn selected_message(
                 colors,
             ))
         })
+    });
+    let body_loading = computed(move || {
+        if body.loading() {
+            return true;
+        }
+        if body.with_error(|error| error.is_some()) {
+            return false;
+        }
+        let expects_html =
+            !plain_mode.get() && !web_unavailable.get() && prepared_html.with(Option::is_some);
+        expects_html && !web_ready.get()
     });
     let part_cache: Stored<HashMap<String, Vec<u8>>> = stored(HashMap::new());
 
@@ -354,7 +377,35 @@ fn selected_message(
             .disabled(flag_disabled)
             .on_press(move || start(Action::Star(!starred.get_untracked()))),
         );
-    let trailing = styled::toolbar_group().child(actions);
+    let extensions = ensure_extensions();
+    let message_ctx = move || {
+        selected.with(|msg| match msg {
+            Some(m) => MessageContext {
+                id: m.id.get(),
+                account_id: m.account.get(),
+                mailbox_id: m.mailbox.get(),
+                subject: SharedString::from(m.subject.clone()),
+                from: m
+                    .from
+                    .as_ref()
+                    .map(|c| SharedString::from(c.address.clone())),
+                seen: m.flags.seen,
+                flagged: m.flags.flagged,
+            },
+            None => MessageContext {
+                id: id.get(),
+                account_id: 0,
+                mailbox_id: 0,
+                subject: SharedString::default(),
+                from: None,
+                seen: true,
+                flagged: false,
+            },
+        })
+    };
+    let trailing = styled::toolbar_group()
+        .child(extensions.render_slot_with(SlotId::ReaderActions, message_ctx))
+        .child(actions);
     let quick_draft = signal(String::new());
     let send_quick = move || {
         let text = quick_draft.with_untracked(|value| {
@@ -387,42 +438,49 @@ fn selected_message(
                         .map_or_else(|| view().into_element(), Envelope::view)
                 })
             }),
-            dynamic(move || {
-                message_notices(
-                    store,
-                    id,
-                    body,
-                    prepared_html,
-                    is_phishing,
-                    sender_address,
-                    plain_mode,
-                    web_unavailable,
-                    once_remote_html,
-                    loading_remote,
-                    inspecting_blocked,
-                )
-            }),
-            dynamic(move || {
-                message_content(ReaderContentCtx {
-                    store,
-                    id,
-                    body,
-                    prepared_html,
-                    nav,
-                    is_phishing,
-                    plain_mode,
-                    web_unavailable,
-                    web_height,
-                    hovered_link,
-                    pending_link,
-                    downloading,
-                    saving_all,
-                    preview,
-                    part_cache,
-                    cid_tx: cid_tx.clone(),
-                })
-            }),
+            view()
+                .child(extensions.render_slot_with(SlotId::ReaderHeader, message_ctx))
+                .child(dynamic(move || {
+                    message_notices(
+                        store,
+                        id,
+                        body,
+                        prepared_html,
+                        is_phishing,
+                        sender_address,
+                        plain_mode,
+                        web_unavailable,
+                        once_remote_html,
+                        loading_remote,
+                        inspecting_blocked,
+                    )
+                })),
+            styled::body_slot(
+                move || body_loading.get(),
+                dynamic(move || {
+                    message_content(ReaderContentCtx {
+                        store,
+                        id,
+                        body,
+                        prepared_html,
+                        nav,
+                        is_phishing,
+                        plain_mode,
+                        web_unavailable,
+                        web_height,
+                        web_ready,
+                        hovered_link,
+                        pending_link,
+                        downloading,
+                        saving_all,
+                        preview,
+                        part_cache,
+                        cid_tx: cid_tx.clone(),
+                    })
+                }),
+            ),
         ))
+        .child(extensions.render_slot_with(SlotId::ReaderFooter, message_ctx))
         .child(styled::link_hover_bar(hovered_link))
         .child(styled::quick_reply_bar(quick_draft, send_quick))
         .child(when(moving, move || {
@@ -546,6 +604,7 @@ struct ReaderContentCtx {
     plain_mode: Signal<bool>,
     web_unavailable: Signal<bool>,
     web_height: Signal<f32>,
+    web_ready: Signal<bool>,
     hovered_link: Signal<Option<SharedString>>,
     pending_link: Signal<Option<(SharedString, Vec<LinkWarning>)>>,
     downloading: Signal<HashSet<String>>,
@@ -671,7 +730,7 @@ fn message_notices(
 
 fn message_content(ctx: ReaderContentCtx) -> AnyElement {
     if ctx.body.loading() {
-        return ui::loading_state("mail.reader.loading").into_element();
+        return view().into_element();
     }
     if ctx.body.with_error(|error| error.is_some()) {
         let body = ctx.body;
@@ -754,6 +813,7 @@ fn message_content(ctx: ReaderContentCtx) -> AnyElement {
     if !show_plain && let Some(prepared) = prepared {
         let document = prepared.document;
         let web_height = ctx.web_height;
+        let web_ready = ctx.web_ready;
         let hovered_link = ctx.hovered_link;
         let pending_link = ctx.pending_link;
         let nav = ctx.nav;
@@ -764,12 +824,16 @@ fn message_content(ctx: ReaderContentCtx) -> AnyElement {
         column = column.child(styled::html_body(
             move || document.clone(),
             web_height,
+            web_ready,
             move |raw: &str| {
                 let Some(message) = parse_bridge_message(raw) else {
                     return;
                 };
                 match message {
-                    BridgeMessage::Height(height) => web_height.set(height),
+                    BridgeMessage::Height(height) => {
+                        web_height.set(height);
+                        web_ready.set(true);
+                    }
                     BridgeMessage::Hover(href) => hovered_link.set(href.map(SharedString::from)),
                     BridgeMessage::Link { href, text } => {
                         handle_link_click(

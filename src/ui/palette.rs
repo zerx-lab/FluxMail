@@ -23,7 +23,7 @@ pub(crate) struct PaletteItem {
     /// The heading of its group; neighbours of one group form a section.
     pub(crate) group: String,
     /// Its chord in `keymap` notation, shown as the platform writes it.
-    pub(crate) shortcut: Option<&'static str>,
+    pub(crate) shortcut: Option<SharedString>,
     /// A choice of a set that holds now (the theme in use).
     pub(crate) checked: bool,
 }

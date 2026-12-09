@@ -36,9 +36,11 @@ Engine::subscribe() ─▶ async_channel<Event> ─▶ store 在 nsh `spawn` 中
 |`crates/fluxmail-mailauth`|DKIM 验证与签名、SPF(RFC 7208)、DMARC、ARC、BIMI 与 Authentication-Results 信任判定|DNS 经注入的解析器;只信任接收方自己的 Authentication-Results|
 |`crates/fluxmail-ldap`|最小 LDAPv3 客户端(BER、简单 bind 与 SASL EXTERNAL、分页 search、RFC 4515 过滤模板、引用追随),供 S/MIME 证书目录与地址查询|实现引擎的 `DirectoryConnector`;明文连接拒绝发送密码与客户端证书;引用只对同主机携带凭据,异主机仅匿名目录追随,最多 3 跳|
 |`src/backend/`|`Backend` trait(非 Send 的 boxed future + 事件 receiver);`local.rs` 仅原生,组装 `Services`;`keychain.rs` 是 `Secrets` 的系统钥匙串实现(各平台 keyring-core 存储)|唯一认识引擎实现的 app 层|
-|`src/store/`|跨页共享状态唯一所有者;事件是修改列表的唯一路径(命令不做乐观更新)|只经 `Backend`|
-|`src/ui/`|主题/动效 token、styled 控件|只用 `nsh_base` 行为 + `theme()`|
-|`src/pages/`|屏幕|只用 `src/ui/` 控件,只经 store|
+|`src/store/`|跨页共享状态唯一所有者;事件是修改列表的唯一路径(命令不做乐观更新);提供原始协议桥(`query_raw`/`send_raw`/`subscribe_events`)|只经 `Backend`|
+|`src/extensions.rs`|模块化 UI 注册表:命名插槽(`SlotId`)、整面热替换(`SurfaceId`)、动态工作区标签页、动态设置分区、动态命令面板项与 `catch_error` 故障隔离|纯响应式注册表,不耦合具体页面实现|
+|`src/ui/`|主题/动效 token、styled 控件与可扩展标签(`UiLabel`)|只用 `nsh_base` 行为 + `theme()`|
+|`src/pages/`|零横向耦合的独立 UI 功能模块:统一从 ambient context 读取 `Store`/`Nav`/`Preferences`/`Extensions`,邮件三栏经 `MailWorkspace` 协作,每个表面接入 `SurfaceId` 热替换与 `SlotId` 插槽|只用 `src/ui/` 控件,只经 store/context,禁止兄弟页面互调内部实现|
+|`src/bridge.rs`|`#[native_module("fluxmail/native")]` 导出:独立可组合 UI 模块(`AppProvider`、`MailModule`、`MailListModule`、`MailReaderModule` 等)、声明式热插拔组件(`ExtensionSlot`、`SurfaceOverride`、`WorkspacePlace`、`SettingsSectionExt`、`CommandExt`)与协议桥(`FluxMailStore`、`FluxMailNav`、`FluxMailPrefs`、`ExtensionHost`)|支撑纯 Rust 零 VM 运行、TSX 120ms HMR 与签名 `.nshpkg` 动态 UI 热更新|
 
 扩展点(新增时按此落位,不预建空壳):
 

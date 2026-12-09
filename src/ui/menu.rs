@@ -130,9 +130,7 @@ pub(crate) fn dropdown_field_trigger(
                 .text_sm()
                 .text_color(move || theme().foreground),
         )
-        .child(
-            icon(Icon::ChevronDown, IconSize::Sm).text_color(move || theme().muted_foreground),
-        )
+        .child(icon(Icon::ChevronDown, IconSize::Sm).text_color(move || theme().muted_foreground))
 }
 
 /// What opens a menu: a quiet square of `size` showing `glyph`, named

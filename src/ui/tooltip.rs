@@ -7,12 +7,12 @@ use nsh_core::prelude::*;
 
 use super::{
     motion::{INSTANT_MS, RISE_SM},
-    tokens::{HAIRLINE, small_radius},
+    tokens::tooltip_radius,
 };
 
 /// A tooltip saying `label` (tracked), on the side `placement` of its
-/// control. It shares the popups' surface at a small size, and fades in
-/// sliding a few points away from its control.
+/// control. Uses shadcn's high-contrast inverted surface (`foreground` on
+/// `background`) at a compact size, fading in from its control.
 pub(crate) fn tip(label: impl Fn() -> String + 'static, placement: Placement) -> TooltipElement {
     let reduced = reduce_motion();
     let (dx, dy) = match placement {
@@ -29,19 +29,18 @@ pub(crate) fn tip(label: impl Fn() -> String + 'static, placement: Placement) ->
         .offset(px(6.0))
         .starting_style(away)
         .ending_style(away)
-        .px_2()
+        .px_2p5()
         .py_1()
-        .rounded(small_radius)
-        .border(HAIRLINE)
-        .border_color(move || theme().border)
-        .bg(move || theme().popover)
-        .shadow_md()
+        .rounded(tooltip_radius)
+        .bg(move || theme().foreground)
+        .shadow_sm()
         .when(!reduced, |tip| {
             tip.transition().duration(INSTANT_MS).ease_out()
         })
         .child(
             text(label)
                 .text_xs()
-                .text_color(move || theme().popover_foreground),
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || theme().background),
         )
 }

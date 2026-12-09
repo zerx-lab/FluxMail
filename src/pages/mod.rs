@@ -1,6 +1,15 @@
-//! The app's surfaces: the desktops' workbench and its tabs (the mail, the
-//! contacts, the settings), the mail's columns and the welcome elsewhere,
-//! and the dialog that adds an account.
+//! Modular UI surfaces: each surface reads shared state from ambient context
+//! (`Store`, `Nav`, `Preferences`, `Extensions`), honours hot-swappable
+//! [`SurfaceId`](crate::extensions::SurfaceId) overrides, and exposes named
+//! [`SlotId`](crate::extensions::SlotId) injection points.
+//!
+//! Sibling feature modules never import one another's internals: cross-surface
+//! mail selection is mediated through [`MailWorkspace`] in context, and shared
+//! store operations live here.
+
+use fluxmail_proto::Account;
+
+use crate::{store::Store, ui};
 
 mod account_form;
 mod accounts;
@@ -12,12 +21,42 @@ mod mail;
 mod mail_list;
 mod mail_reader;
 mod server_settings;
-mod tasks;
 mod settings;
+mod tasks;
 mod welcome;
 mod workbench;
 
+pub(crate) use accounts::accounts_settings_surface;
 pub(crate) use add_account::add_account_dialog;
-pub(crate) use mail::mail;
-pub(crate) use welcome::{status, welcome};
-pub(crate) use workbench::workbench;
+pub(crate) use appearance::appearance_settings_surface;
+pub(crate) use compose::compose_standalone;
+pub(crate) use contacts::contacts_surface;
+pub(crate) use mail::{mail_sidebar_surface, mail_surface};
+pub(crate) use mail_list::mail_list_surface;
+pub(crate) use mail_reader::mail_reader_surface;
+pub(crate) use settings::settings_tab_surface;
+pub(crate) use tasks::task_bell;
+pub(crate) use welcome::{status_surface, welcome_panel_surface, welcome_surface};
+pub(crate) use workbench::workbench_surface;
+
+/// Asks whether to remove `account`, and removes it when confirmed. Shared by
+/// independent account-displaying modules without coupling them.
+pub(crate) fn confirm_remove_account(store: Store, account: Account) {
+    store.run_operation(async move {
+        let address = account.address.to_string();
+        let confirmed = ui::confirm_destructive(
+            nsh_core::t!("accounts.list.remove_title", address = &address),
+            "accounts.list.remove_consequence",
+            "accounts.list.remove",
+        )
+        .await;
+        let result = match confirmed {
+            Ok(true) => store.remove_account(account.id).await,
+            Ok(false) => return,
+            Err(error) => Err(error),
+        };
+        if let Err(message) = result {
+            store.report_for("notifications.remove_account", address.into(), message);
+        }
+    });
+}

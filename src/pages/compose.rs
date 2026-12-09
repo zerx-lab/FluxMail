@@ -15,10 +15,11 @@ use nsh_core::{
 };
 
 use crate::{
+    extensions::{ComposeContext, SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
     mail_security::format_file_size,
-    nav::{ComposeRequest, Nav},
-    store::{ComposeSender, ContactSuggestion, Message, Store, next_compose_id},
+    nav::{ComposeRequest, ensure_nav},
+    store::{ComposeSender, ContactSuggestion, Message, Store, next_compose_id, use_store},
     ui::{
         self, ButtonSize, FilterTab, Icon, ModalPlacement, RichDocSession, Variant,
         escape_plain_html, markdown_to_html_and_text,
@@ -27,13 +28,13 @@ use crate::{
 
 const MOBILE_DIALOG_WIDTH: Points = px(560.0);
 const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
-/// Editor mode for the compose body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum EditorMode {
+    #[default]
     RichText,
     Markdown,
 }
-
 /// An attachment added by the user from disk or inherited from a forwarded message.
 #[derive(Clone, PartialEq)]
 struct AttachedFile {
@@ -139,7 +140,8 @@ impl ComposeSession {
             match &snapshot {
                 Some(snap) => {
                     let trimmed = snap.subject.trim();
-                    let title = (!trimmed.is_empty()).then(|| SharedString::from(trimmed.to_owned()));
+                    let title =
+                        (!trimmed.is_empty()).then(|| SharedString::from(trimmed.to_owned()));
                     (
                         Some(Ok(snap.prepared.clone())),
                         snap.editor_mode,
@@ -207,10 +209,7 @@ impl ComposeSession {
                 Some(Ok(data)) => data,
                 _ => return None,
             };
-            let fields = self
-                .active_fields
-                .try_with(|slot| slot.clone())
-                .flatten()?;
+            let fields = self.active_fields.try_with(|slot| slot.clone()).flatten()?;
             Some(ComposeSnapshot {
                 prepared,
                 sender: fields.sender.try_get()?,
@@ -228,10 +227,7 @@ impl ComposeSession {
                 markdown: fields.markdown.try_get()?,
                 rich_doc: fields.rich_doc.clone(),
                 attachments: fields.attachments.try_get()?,
-                next_attachment_id: fields
-                    .next_attachment_id
-                    .try_with(|n| *n)
-                    .unwrap_or(1),
+                next_attachment_id: fields.next_attachment_id.try_with(|n| *n).unwrap_or(1),
                 priority: fields.priority.try_get()?,
                 request_receipt: fields.request_receipt.try_get()?,
                 dirty: self.dirty.try_get().unwrap_or(false),
@@ -241,12 +237,9 @@ impl ComposeSession {
 }
 
 /// Renders an open desktop compose tab inside the workbench body.
-pub(crate) fn compose_tab(
-    store: Store,
-    nav: Nav,
-    id: u64,
-    cache: ComposeTabCache,
-) -> impl IntoElement {
+pub(crate) fn compose_tab(id: u64, cache: ComposeTabCache) -> impl IntoElement {
+    let store = use_store();
+    let nav = ensure_nav();
     let Some(meta) = nav.compose_meta(id) else {
         return ui::empty_state("compose.loading", "compose.load_failed").into_element();
     };
@@ -279,10 +272,20 @@ pub(crate) fn compose_tab(
     compose_surface(store, session, on_sent).into_element()
 }
 /// Mobile / compact modal composer (auto-closes on send with no queued modal).
-pub(crate) fn mobile_compose_dialog(
-    store: Store,
-    request: Signal<Option<ComposeRequest>>,
+/// Standalone composer surface (for custom layouts or isolated previews).
+pub(crate) fn compose_standalone(
+    request: ComposeRequest,
+    on_sent: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
+    let store = use_store();
+    let id = next_compose_id();
+    let session = ComposeSession::start(store, id, request, None);
+    compose_surface(store, session, on_sent)
+}
+
+/// Mobile / compact modal composer (auto-closes on send with no queued modal).
+pub(crate) fn mobile_compose_dialog(request: Signal<Option<ComposeRequest>>) -> impl IntoElement {
+    let store = use_store();
     dynamic(move || {
         request.get().map(|shown| {
             untracked(|| {
@@ -342,8 +345,8 @@ async fn prepare_request(
             });
         }
         ComposeRequest::NewTo(address) => {
-            let initial_to = parse_recipient_tokens(&address, &[], "compose.to")
-                .unwrap_or_default();
+            let initial_to =
+                parse_recipient_tokens(&address, &[], "compose.to").unwrap_or_default();
             return Ok(Prepared {
                 senders: store.compose_senders().await?,
                 quote: None,
@@ -563,7 +566,9 @@ impl ComposeFields {
         }
 
         let sender = self.sender.get_untracked();
-        let mut draft = quote.cloned().unwrap_or_else(|| new_draft(compose, sender.account));
+        let mut draft = quote
+            .cloned()
+            .unwrap_or_else(|| new_draft(compose, sender.account));
         draft.account = sender.account;
         draft.identity = Some(sender.identity);
         draft.to = to;
@@ -604,61 +609,77 @@ fn compose_surface(
     session: ComposeSession,
     on_sent: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
-    dynamic(move || {
-        session.revision.get();
-        match session.prepared.get() {
-            None => view()
-                .flex_1()
-                .bg(move || nsh_base::theme().background)
-                .items_center()
-                .justify_center()
-                .child(ui::loading_state("compose.loading"))
-                .into_element(),
-            Some(Err(_)) => {
-                let retry_session = session.clone();
-                view()
-                    .flex_1()
-                    .bg(move || nsh_base::theme().background)
-                    .items_center()
-                    .justify_center()
-                    .child(ui::retry_state("compose.load_failed", move || {
-                        retry_session.load(store);
-                    }))
-                    .into_element()
-            }
-            Some(Ok(prepared)) => {
-                let s = session.clone();
-                untracked(move || {
-                    let restored = s.restored.with(Option::take);
-                    let created = if let Some(snap) = restored {
-                        Some(ComposeFields::from_snapshot(&snap))
-                    } else {
-                        prepared.senders.first().map(|default_sender| {
-                            ComposeFields::new(
-                                default_sender.clone(),
-                                prepared.quote.as_deref(),
-                                prepared.initial_body.as_ref(),
-                                &prepared.initial_to,
-                            )
-                        })
-                    };
-                    match created {
-                        Some(fields) => {
-                            s.active_fields.with(|slot| *slot = Some(fields.clone()));
-                            compose_editor_body(store, s, prepared, fields, on_sent).into_element()
-                        }
-                        None => view()
+    let extensions = ensure_extensions();
+    let compose_id = session.compose.0;
+    extensions.render_surface_with(
+        SurfaceId::COMPOSE,
+        move || ComposeContext {
+            compose_id,
+            account_id: None,
+        },
+        move || {
+            let session = session.clone();
+            dynamic(move || {
+                session.revision.get();
+                match session.prepared.get() {
+                    None => view()
+                        .flex_1()
+                        .bg(move || nsh_base::theme().background)
+                        .items_center()
+                        .justify_center()
+                        .child(ui::loading_state("compose.loading"))
+                        .into_element(),
+                    Some(Err(_)) => {
+                        let retry_session = session.clone();
+                        view()
                             .flex_1()
                             .bg(move || nsh_base::theme().background)
                             .items_center()
                             .justify_center()
-                            .child(ui::empty_state("compose.no_sender", "compose.no_sender_hint"))
-                            .into_element(),
+                            .child(ui::retry_state("compose.load_failed", move || {
+                                retry_session.load(store);
+                            }))
+                            .into_element()
                     }
-                })
-            }
-        }
-    })
+                    Some(Ok(prepared)) => {
+                        let s = session.clone();
+                        untracked(move || {
+                            let restored = s.restored.with(Option::take);
+                            let created = if let Some(snap) = restored {
+                                Some(ComposeFields::from_snapshot(&snap))
+                            } else {
+                                prepared.senders.first().map(|default_sender| {
+                                    ComposeFields::new(
+                                        default_sender.clone(),
+                                        prepared.quote.as_deref(),
+                                        prepared.initial_body.as_ref(),
+                                        &prepared.initial_to,
+                                    )
+                                })
+                            };
+                            match created {
+                                Some(fields) => {
+                                    s.active_fields.with(|slot| *slot = Some(fields.clone()));
+                                    compose_editor_body(store, s, prepared, fields, on_sent)
+                                        .into_element()
+                                }
+                                None => view()
+                                    .flex_1()
+                                    .bg(move || nsh_base::theme().background)
+                                    .items_center()
+                                    .justify_center()
+                                    .child(ui::empty_state(
+                                        "compose.no_sender",
+                                        "compose.no_sender_hint",
+                                    ))
+                                    .into_element(),
+                            }
+                        })
+                    }
+                }
+            })
+        },
+    )
 }
 
 fn compose_editor_body(
@@ -668,6 +689,12 @@ fn compose_editor_body(
     fields: ComposeFields,
     on_sent: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
+    let extensions = ensure_extensions();
+    let sender_for_ctx = fields.sender;
+    let compose_ctx = move || ComposeContext {
+        compose_id: session.compose.0,
+        account_id: Some(sender_for_ctx.with(|s| s.account.get())),
+    };
     let busy = session.busy;
     let dirty = session.dirty;
     let pending = session.pending;
@@ -693,18 +720,15 @@ fn compose_editor_body(
             return;
         }
         let mode = editor_mode.get_untracked();
-        let draft = match fields_for_submit.build_draft(
-            compose,
-            quote_for_submit.as_deref(),
-            mode,
-            action,
-        ) {
-            Ok(draft) => draft,
-            Err(err) => {
-                issue.set(Some(err));
-                return;
-            }
-        };
+        let draft =
+            match fields_for_submit.build_draft(compose, quote_for_submit.as_deref(), mode, action)
+            {
+                Ok(draft) => draft,
+                Err(err) => {
+                    issue.set(Some(err));
+                    return;
+                }
+            };
         batch(|| {
             issue.set(None);
             saved_notice.set(false);
@@ -859,6 +883,7 @@ fn compose_editor_body(
                 .flex_row()
                 .items_center()
                 .gap_2()
+                .child(extensions.render_slot_with(SlotId::ComposeToolbar, compose_ctx))
                 .child(ui::filter_bar(
                     vec![
                         FilterTab {
@@ -1001,7 +1026,8 @@ fn compose_editor_body(
             move |next| {
                 subject_sig.set(next.clone());
                 let trimmed = next.trim();
-                tab_title.set((!trimmed.is_empty()).then(|| SharedString::from(trimmed.to_owned())));
+                tab_title
+                    .set((!trimmed.is_empty()).then(|| SharedString::from(trimmed.to_owned())));
                 mark_dirty();
             },
             || {},
@@ -1052,53 +1078,50 @@ fn compose_editor_body(
     let rich_doc_for_bar = fields.rich_doc.clone();
     let rich_doc_for_view = fields.rich_doc.clone();
     let md_sig = fields.markdown;
-    let editor_area = dynamic(move || match editor_mode.get() {
-        EditorMode::RichText => {
-            let doc_bar = rich_doc_for_bar.clone();
-            let doc_view = rich_doc_for_view.clone();
-            view()
-                .flex_1()
-                .min_h(px(0.0))
-                .child(ui::format_toolbar(doc_bar, selection_rev, move || busy.get()))
-                .child(
-                    view().flex_1().min_h(px(0.0)).child(ui::rich_text_editor(
+    let editor_area =
+        dynamic(move || match editor_mode.get() {
+            EditorMode::RichText => {
+                let doc_bar = rich_doc_for_bar.clone();
+                let doc_view = rich_doc_for_view.clone();
+                view()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(ui::format_toolbar(doc_bar, selection_rev, move || {
+                        busy.get()
+                    }))
+                    .child(view().flex_1().min_h(px(0.0)).child(ui::rich_text_editor(
                         doc_view,
                         tr("compose.body_placeholder"),
                         move || !busy.get(),
                         mark_dirty,
                         move || selection_rev.update(|r| *r = r.wrapping_add(1)),
-                    )),
-                )
-                .into_element()
-        }
-        EditorMode::Markdown => view()
-            .flex_1()
-            .min_h(px(0.0))
-            .flex_row()
-            .child(
-                view()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .min_h(px(0.0))
-                    .child(ui::markdown_source_editor(
+                    )))
+                    .into_element()
+            }
+            EditorMode::Markdown => view()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex_row()
+                .child(view().flex_1().min_w(px(0.0)).min_h(px(0.0)).child(
+                    ui::markdown_source_editor(
                         md_sig,
                         tr("compose.markdown.placeholder"),
                         move || busy.get(),
                         mark_dirty,
-                    )),
-            )
-            .child(when(md_preview, move || {
-                view()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .min_h(px(0.0))
-                    .border_l(px(1.0))
-                    .border_color(move || nsh_base::theme().border)
-                    .bg(move || nsh_base::theme().sidebar.opacity(0.4))
-                    .child(ui::markdown_preview(move || md_sig.get()))
-            }))
-            .into_element(),
-    });
+                    ),
+                ))
+                .child(when(md_preview, move || {
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .border_l(px(1.0))
+                        .border_color(move || nsh_base::theme().border)
+                        .bg(move || nsh_base::theme().sidebar.opacity(0.4))
+                        .child(ui::markdown_preview(move || md_sig.get()))
+                }))
+                .into_element(),
+        });
 
     view()
         .flex_1()
@@ -1121,6 +1144,7 @@ fn compose_editor_body(
         .child(attachment_bar)
         .child(editor_area)
         .child(quote.map(quote_collapsible))
+        .child(extensions.render_slot_with(SlotId::ComposeFooter, compose_ctx))
 }
 
 /// Full-row clickable dropdown for choosing the sender account/identity.
@@ -1131,11 +1155,8 @@ fn sender_header_row(
     edit: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let address = move || selected.with(|sender| sender.address.clone());
-    let trigger = ui::dropdown_field_trigger(
-        address,
-        tr("compose.choose_sender"),
-        move || !busy.get(),
-    );
+    let trigger =
+        ui::dropdown_field_trigger(address, tr("compose.choose_sender"), move || !busy.get());
     let control = ui::menu(trigger, false).children(senders.into_iter().map(|sender| {
         let identity = sender.identity;
         let addr = sender.address.clone();
@@ -1258,12 +1279,16 @@ fn recipient_header_row(
                     Some(name) => SharedString::from(format!("{name} <{}>", p.address)),
                     None => SharedString::from(p.address.clone()),
                 };
-                ui::recipient_chip(label, move || busy.get(), move || {
-                    chips.update(|list| {
-                        list.retain(|item| !item.address.eq_ignore_ascii_case(&addr));
-                    });
-                    edit();
-                })
+                ui::recipient_chip(
+                    label,
+                    move || busy.get(),
+                    move || {
+                        chips.update(|list| {
+                            list.retain(|item| !item.address.eq_ignore_ascii_case(&addr));
+                        });
+                        edit();
+                    },
+                )
             },
         ))
         .child(ui::inline_header_input(
@@ -1495,8 +1520,7 @@ fn parse_recipient_tokens(
         .filter(|token| !token.is_empty())
         .map(|token| {
             let (explicit_name, addr_str) = split_display_address(token);
-            let parsed =
-                EmailAddress::parse(addr_str).map_err(|_| Issue::InvalidAddress(field))?;
+            let parsed = EmailAddress::parse(addr_str).map_err(|_| Issue::InvalidAddress(field))?;
             let valid_local = addr_str.split_once('@').is_some_and(|(local, _)| {
                 local.split('.').all(|atom| {
                     !atom.is_empty()
@@ -1529,7 +1553,10 @@ fn split_display_address(token: &str) -> (Option<String>, &str) {
         && open < close
     {
         let name = token.get(..open).map(str::trim).unwrap_or_default();
-        let addr = token.get(open + 1..close).map(str::trim).unwrap_or_default();
+        let addr = token
+            .get(open + 1..close)
+            .map(str::trim)
+            .unwrap_or_default();
         let cleaned_name = name.trim_matches('"').trim();
         return (
             (!cleaned_name.is_empty()).then(|| cleaned_name.to_owned()),
@@ -1616,11 +1643,12 @@ mod tests {
             },
         });
         let files = draft.attachments.clone();
-        apply_body_to_draft(&mut draft, "Hello bold", "<p>Hello <strong>bold</strong></p>");
-        assert_eq!(
-            draft.text.as_deref(),
-            Some("Hello bold\n\n> Original text")
+        apply_body_to_draft(
+            &mut draft,
+            "Hello bold",
+            "<p>Hello <strong>bold</strong></p>",
         );
+        assert_eq!(draft.text.as_deref(), Some("Hello bold\n\n> Original text"));
         assert_eq!(
             draft.html.as_deref(),
             Some(

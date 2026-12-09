@@ -75,14 +75,11 @@ pub(crate) fn list_status(
     label: impl IntoReactive<SharedString>,
     destructive: impl Fn() -> bool + 'static,
 ) -> impl IntoElement {
-    text(label)
-        .flex_shrink_0()
-        .text_xs()
-        .text_color(move || {
-            if destructive() {
-                theme().destructive
-            } else {
-                theme().muted_foreground
-            }
-        })
+    text(label).flex_shrink_0().text_xs().text_color(move || {
+        if destructive() {
+            theme().destructive
+        } else {
+            theme().muted_foreground
+        }
+    })
 }

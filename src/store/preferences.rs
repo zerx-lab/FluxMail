@@ -113,13 +113,17 @@ pub(crate) struct Preferences {
     glass: Signal<Glass>,
 }
 
-/// The preferences the root provided.
-#[expect(
-    clippy::expect_used,
-    reason = "the root component provides the preferences before it builds any page"
-)]
+/// Returns the ambient [`Preferences`], or loads and provides them when a
+/// standalone UI module is mounted outside the default app shell.
 pub(crate) fn use_preferences() -> Preferences {
-    use_context::<Preferences>().expect("the root component provides the Preferences")
+    if let Some(existing) = use_context::<Preferences>().or_else(crate::bridge::active_preferences)
+    {
+        existing
+    } else {
+        let loaded = Preferences::load();
+        provide_context(loaded);
+        loaded
+    }
 }
 
 impl Preferences {

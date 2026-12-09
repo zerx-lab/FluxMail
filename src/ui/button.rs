@@ -302,7 +302,7 @@ pub(crate) fn sized_icon_button(
     glyph_icon: Icon,
     name: impl Fn() -> String + 'static,
 ) -> ButtonElement {
-    styled_with(Variant::Ghost, size, PRESS_SCALE_ICON)
+    styled_with(Variant::Ghost, size, PRESS_SCALE_ICON, false)
         .min_w(size.height())
         .accessibility_label(move || Some(SharedString::from(name())))
         .child(glyph(Variant::Ghost, size, glyph_icon))
@@ -320,9 +320,8 @@ pub(crate) fn header_button(
 ) -> ButtonElement {
     let size = ButtonSize::Sm;
     let reduced = reduce_motion();
-    styled_with(Variant::Ghost, size, PRESS_SCALE_ICON)
+    styled_with(Variant::Ghost, size, PRESS_SCALE_ICON, true)
         .min_w(size.height())
-        .rounded_full()
         .accessibility_label(move || Some(SharedString::from(nsh_core::t!(name))))
         .when(is_desktop(), |button| {
             button.tooltip(tip(tr(name), Placement::Bottom))
@@ -437,10 +436,10 @@ pub(crate) fn option_button(
 /// The frame every button shares: its height, corners, focus ring,
 /// disabled look, the variant's colors and the press.
 fn styled(variant: Variant, size: ButtonSize) -> ButtonElement {
-    styled_with(variant, size, PRESS_SCALE)
+    styled_with(variant, size, PRESS_SCALE, false)
 }
 
-fn styled_with(variant: Variant, size: ButtonSize, press_scale: f32) -> ButtonElement {
+fn styled_with(variant: Variant, size: ButtonSize, press_scale: f32, full_round: bool) -> ButtonElement {
     let [x1, y1, x2, y2] = SOFT_SETTLE;
     let button = base_button()
         .flex_row()
@@ -449,9 +448,15 @@ fn styled_with(variant: Variant, size: ButtonSize, press_scale: f32) -> ButtonEl
         .min_h(size.height())
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
         .disabled_style(|s| s.opacity(DISABLED_OPACITY));
-    let button = match size {
-        ButtonSize::Md => button.rounded(move || theme().radius),
-        ButtonSize::Xs | ButtonSize::Sm => button.rounded(small_radius),
+    let button = if full_round {
+        // Keep circular buttons static-only: a reactive `.rounded(fn)` binding
+        // evaluates after static entries and would overwrite `.rounded_full()`.
+        button.rounded_full()
+    } else {
+        match size {
+            ButtonSize::Md => button.rounded(move || theme().radius),
+            ButtonSize::Xs | ButtonSize::Sm => button.rounded(small_radius),
+        }
     };
     let button = match variant {
         Variant::Primary => button

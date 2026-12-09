@@ -3,11 +3,12 @@
 
 use nsh_core::prelude::*;
 
-use super::{add_account::choices, settings::settings_pages};
+use super::{add_account::choices, settings::mobile_over_pages};
 use crate::{
+    extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
-    nav::{AddStep, Nav, SettingsSection},
-    store::{Load, Store, describe},
+    nav::{AddStep, Nav, SettingsSection, ensure_nav},
+    store::{Load, describe, use_store},
     ui::{self, Icon, Variant},
 };
 
@@ -15,6 +16,7 @@ use crate::{
 /// (each opens the dialog at its form), and the way to the settings (the
 /// language, the look) before there is one.
 fn welcome_content(nav: Nav, animate: bool) -> impl IntoElement {
+    let extensions = ensure_extensions();
     view()
         .gap_6()
         .child(ui::hero(
@@ -27,6 +29,7 @@ fn welcome_content(nav: Nav, animate: bool) -> impl IntoElement {
             choices(move |method| nav.open_add_account(AddStep::Form(method))),
             animate,
         ))
+        .child(extensions.render_slot(SlotId::WelcomeActions))
         .child(
             ui::icon_label_button(Variant::Ghost, Icon::Settings, tr("settings.title"))
                 .self_center()
@@ -34,36 +37,45 @@ fn welcome_content(nav: Nav, animate: bool) -> impl IntoElement {
         )
 }
 
-/// The welcome as the mail tab's body (desktops).
-pub(crate) fn welcome_panel(nav: Nav) -> impl IntoElement {
-    ui::centered_panel(welcome_content(nav, false))
+/// The welcome as the mail tab's body (desktops), hot-swappable via `SurfaceId::WELCOME`.
+pub(crate) fn welcome_panel_surface() -> impl IntoElement {
+    let nav = ensure_nav();
+    ensure_extensions().render_surface(SurfaceId::WELCOME, move || {
+        ui::centered_panel(welcome_content(nav, false))
+    })
 }
 
 /// The welcome as the app's screen (phones and tablets), the settings
 /// opening over it.
-pub(crate) fn welcome(nav: Nav) -> impl IntoElement {
-    ui::splash(
-        welcome_content(nav, true),
-        Some(settings_pages(nav).into_element()),
-    )
+pub(crate) fn welcome_surface() -> impl IntoElement {
+    let nav = ensure_nav();
+    ensure_extensions().render_surface(SurfaceId::WELCOME, move || {
+        ui::splash(
+            welcome_content(nav, true),
+            Some(mobile_over_pages().into_element()),
+        )
+    })
 }
 
 /// The store on its way to its backend, or failed to reach it.
-pub(crate) fn status(store: Store) -> impl IntoElement {
-    ui::splash(
-        dynamic(move || match store.load() {
-            Load::Failed(failure) => {
-                let message = describe(&failure);
-                ui::error_state(
-                    "accounts.failed",
-                    move || message.text(),
-                    "common.retry",
-                    move || store.retry(),
-                )
-                .into_element()
-            }
-            Load::Loading | Load::Ready => ui::loading_state("accounts.loading").into_element(),
-        }),
-        None,
-    )
+pub(crate) fn status_surface() -> impl IntoElement {
+    let store = use_store();
+    ensure_extensions().render_surface(SurfaceId::STATUS, move || {
+        ui::splash(
+            dynamic(move || match store.load() {
+                Load::Failed(failure) => {
+                    let message = describe(&failure);
+                    ui::error_state(
+                        "accounts.failed",
+                        move || message.text(),
+                        "common.retry",
+                        move || store.retry(),
+                    )
+                    .into_element()
+                }
+                Load::Loading | Load::Ready => ui::loading_state("accounts.loading").into_element(),
+            }),
+            None,
+        )
+    })
 }

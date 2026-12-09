@@ -8,9 +8,10 @@ use fluxmail_proto::{
 use nsh_core::prelude::*;
 
 use crate::{
+    extensions::{MailboxContext, SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
-    nav::{ComposeRequest, Mailbox, Nav, SettingsSection},
-    store::{Message, Store},
+    nav::{ComposeRequest, Mailbox, Nav, SettingsSection, ensure_nav},
+    store::{Load, Message, Store, use_store},
     ui::{self, Icon, PaneSurface, Variant},
 };
 
@@ -59,6 +60,56 @@ pub(super) struct MailList {
     visible: Memo<Vec<Rc<MessageSummary>>>,
 }
 
+/// Shared reactive coordination handle for the 3-column mail workspace
+/// (`MailSidebarModule`, `MailListModule`, `MailReaderModule`).
+///
+/// Provided automatically by `mail_surface`, or lazily created on demand when
+/// any mail sub-module is mounted standalone in a custom layout.
+#[derive(Clone, Copy)]
+pub(crate) struct MailWorkspace {
+    pub(crate) list: MailList,
+    pub(crate) selected: Memo<Option<Rc<MessageSummary>>>,
+    pub(crate) outbox: Signal<bool>,
+}
+
+/// Creates and provides a fresh [`MailWorkspace`] in the current component scope.
+pub(crate) fn provide_mail_workspace() -> MailWorkspace {
+    let store = use_store();
+    let nav = ensure_nav();
+    let list = MailList::new(store, nav);
+    let selected = list.selected();
+    let outbox = signal(false);
+    let ws = MailWorkspace {
+        list,
+        selected,
+        outbox,
+    };
+    provide_context(ws);
+    ws
+}
+
+/// Returns the ambient [`MailWorkspace`], creating and providing one if a
+/// sub-module was mounted standalone outside `mail_surface`.
+pub(crate) fn ensure_mail_workspace() -> MailWorkspace {
+    if let Some(ws) = use_context::<MailWorkspace>() {
+        ws
+    } else {
+        provide_mail_workspace()
+    }
+}
+
+/// Standalone hot-swappable mail list column surface.
+pub(crate) fn mail_list_surface() -> AnyElement {
+    let store = use_store();
+    let nav = ensure_nav();
+    let ws = ensure_mail_workspace();
+    ensure_extensions()
+        .render_surface(SurfaceId::MAIL_LIST, move || {
+            mailbox(store, nav, ws.list, ws.outbox)
+        })
+        .into_element()
+}
+
 impl MailList {
     pub(super) fn new(store: Store, nav: Nav) -> Self {
         let folder = computed(move || {
@@ -94,7 +145,10 @@ impl MailList {
         let cached = stored(None::<(u64, Rc<Page>)>);
         let failed = stored(None::<(Source, Message)>);
         let page = resource(
-            move || Some((source.get(), store.mail_revision(), limit.get())),
+            move || {
+                matches!(store.load(), Load::Ready)
+                    .then(|| (source.get(), store.mail_revision(), limit.get()))
+            },
             move |(source, revision, limit), info| async move {
                 let previous = cached.with(|cached| {
                     cached
@@ -246,12 +300,8 @@ async fn load(
     Ok(Page { source, rows, more })
 }
 
-pub(super) fn mailbox(
-    store: Store,
-    nav: Nav,
-    list: MailList,
-    outbox: Signal<bool>,
-) -> AnyElement {
+pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<bool>) -> AnyElement {
+    let extensions = ensure_extensions();
     let draft = list.draft;
     let backfill_busy = signal(false);
     let refresh_busy = signal(false);
@@ -309,6 +359,13 @@ pub(super) fn mailbox(
             ui::header_button(Icon::Compose, "mail.compose", || false)
                 .disabled(move || !can_send())
                 .on_press(move || nav.open_compose(ComposeRequest::New)),
+        )
+        .child(
+            extensions.render_slot_with(SlotId::MailboxActions, move || MailboxContext {
+                mailbox: SharedString::from(nav.mailbox().key()),
+                folder_id: nav.folder().map(fluxmail_proto::MailboxId::get),
+                account_id: list.folder.with(|f| f.as_ref().map(|m| m.account.get())),
+            }),
         );
     let filter_bar = filter_pills(list);
     let search = view().px_4().pb_2().child(ui::search_field(
@@ -352,6 +409,13 @@ pub(super) fn mailbox(
             .min_h(px(0.0))
             .child(filter_bar)
             .child(search)
+            .child(
+                extensions.render_slot_with(SlotId::MailboxBanner, move || MailboxContext {
+                    mailbox: SharedString::from(nav.mailbox().key()),
+                    folder_id: nav.folder().map(fluxmail_proto::MailboxId::get),
+                    account_id: list.folder.with(|f| f.as_ref().map(|m| m.account.get())),
+                }),
+            )
             .child(results(store, nav, list))
             .child(when(
                 move || list.with_page(|page| page.is_some_and(|page| page.more)),
@@ -477,13 +541,13 @@ fn results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
                     None
                 };
                 if let Some((title, hint)) = state {
-                    return ui::pane_placeholder(super::mail::glyph(mailbox), tr(title), tr(hint)).into_element();
+                    return ui::pane_placeholder(mailbox.glyph(), tr(title), tr(hint)).into_element();
                 }
                 let concrete = matches!(source, Source::Mailbox(MessageScope::Mailbox(_)));
                 let hint = if concrete { "mail.folder_empty" } else { mailbox.empty_hint() };
                 let needs_setup = store.accounts().iter().all(|account| account.settings.is_none());
                 view().flex_1()
-                    .child(ui::pane_placeholder(super::mail::glyph(mailbox), tr("mail.empty"), tr(hint)))
+                    .child(ui::pane_placeholder(mailbox.glyph(), tr("mail.empty"), tr(hint)))
                     .child(needs_setup.then(|| {
                         ui::button(Variant::Outline, tr("mail.configure"))
                             .m_2()

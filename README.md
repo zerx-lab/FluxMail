@@ -146,23 +146,41 @@ caption buttons, GTK's window controls), and the bar keeps its content clear of 
 
 The person's choices are saved on the device in NSH storage (`fluxmail.preferences`), not in the mail engine.
 
-## Adding a TSX entry
+## Modular UI, dynamic extensions and `.nshpkg` hot updates
 
-TSX screens can use the Rust components and modules, with hot reloading for the TSX. The crate's set,
-`#[native_module("fluxmail/native")]` in `src/lib.rs`, already exports `App`. Add an `App.tsx`:
+Every UI screen and column is a low-coupled, context-driven module registered in `#[native_module("fluxmail/native")]`
+(`src/extensions.rs`, `src/bridge.rs`). Default builds (`cargo run`, `nsh run`, `nsh package`) mount the Rust `App`
+directly with zero JS VM overhead, while TSX entries and signed `.nshpkg` over-the-air bundles (`nsh/updater`) can
+dynamically inject UI, add tabs/commands/settings, hot-swap any surface, or compose custom shells without rebuilding
+the native engine:
+
+- **Standalone composable modules**: `AppProvider`, `WorkbenchModule`, `MailModule`, `MailSidebarModule`,
+  `MailListModule`, `MailReaderModule`, `ContactsModule`, `SettingsModule`, `AccountsSettingsModule`,
+  `AppearanceSettingsModule`, `WelcomeModule`, `ComposeModule`, `TaskBellModule`, `AddAccountDialogModule`.
+- **Declarative hot-swap & slot injection**: `ExtensionSlot` (`titlebarStart`, `titlebarEnd`, `activityRailTools`,
+  `sidebarTop`, `sidebarBottom`, `mailboxBanner`, `mailboxActions`, `readerHeader`, `readerActions`, `composeToolbar`,
+  `composeFooter`, `contactsHeader`, `settingsAccountsAfter`, `settingsAppearanceAfter`, `welcomeActions`,
+  `workbenchOverlay`), `SurfaceOverride` (`workbench`, `mail`, `mail.sidebar`, `mail.list`, `mail.reader`, `contacts`,
+  `compose`, `settings`, `settings.accounts`, `settings.appearance`, `welcome`, `tasks`, `addAccount`),
+  `WorkspacePlace`, `SettingsSectionExt`, and `CommandExt`. Each contribution isolates panics/exceptions via
+  `catch_error` and cleans up automatically on unmount or HMR.
+- **Protocol host modules**: `FluxMailStore` (`query`, `command`, `accounts`, `mailboxes`, `syncStates`, `outbox`,
+  `onEvent`), `FluxMailNav`, `FluxMailPrefs`, and `ExtensionHost` (`apiVersion` = `1`).
 
 ```tsx
-import { mount } from "nsh";
-import { App } from "fluxmail/native";
+import { mount, Text } from "nsh";
+import { App, ExtensionSlot, WorkspacePlace } from "fluxmail/native";
 
-mount(App);
+mount(() => (
+  <App>
+    <ExtensionSlot slot="titlebarEnd" id="acme.status" render={() => <Text>Synced</Text>} />
+    <WorkspacePlace id="acme.automations" label="Automations" render={() => <Text>Rules</Text>} />
+  </App>
+));
 ```
 
-then run it with `nsh run App.tsx` (`tsconfig.json` is there for it and the test): a named TSX entry
-runs on QuickJS, while `nsh run` alone keeps running the Rust root. The first `nsh build App.tsx` writes the TypeScript
-declarations of `fluxmail/native` into `.nsh/types`. Register more with `registry.register::<…>()` (components),
-`registry.module::<…>()` and `registry.class::<…>()`.
-
+Run a TSX entry with `nsh dev App.tsx` (~120 ms TSX hot reload) or `nsh run App.tsx`; `nsh check` regenerates
+`.nsh/types/fluxmail/native.d.ts` and type-checks all TSX against the Rust signatures.
 NSH-generated files stay in `.nsh/`: runner sources in `.nsh/rust/` and default packages in `.nsh/out/`.
 Cargo keeps its normal `target/` directory and respects your existing `CARGO_TARGET_DIR`.
 

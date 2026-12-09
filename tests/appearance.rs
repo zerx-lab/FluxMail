@@ -218,7 +218,10 @@ fn main_window_restores_bounds_at_launch_without_forcing_default_size() {
         Some(Some(Size::new(px(900.0), px(560.0))))
     );
     assert_eq!(
-        launch.attributes.title_bar.map(|bar| (bar.style, bar.height)),
+        launch
+            .attributes
+            .title_bar
+            .map(|bar| (bar.style, bar.height)),
         Some((TitleBarStyle::Hidden, Some(px(38.0))))
     );
 

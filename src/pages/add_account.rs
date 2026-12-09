@@ -8,20 +8,26 @@ use nsh_core::prelude::*;
 
 use super::account_form::account_form;
 use crate::{
+    extensions::{SurfaceId, ensure_extensions},
     i18n::tr,
-    nav::{AddStep, Nav},
-    store::{AddMethod, Store},
+    nav::{AddStep, Nav, ensure_nav},
+    store::{AddMethod, Store, use_store},
     ui::{self, Icon, ModalPlacement},
 };
 
 /// The dialog while it is open (`nav.adding_account()`), at the step it
 /// opened at.
-pub(crate) fn add_account_dialog(store: Store, nav: Nav) -> impl IntoElement {
+pub(crate) fn add_account_dialog() -> impl IntoElement {
+    let store = use_store();
+    let nav = ensure_nav();
+    let extensions = ensure_extensions();
     let opened = computed(move || nav.adding_account());
     dynamic(move || {
-        opened
-            .get()
-            .map(|step| dialog(store, nav, step).into_element())
+        opened.get().map(|step| {
+            extensions
+                .render_surface(SurfaceId::ADD_ACCOUNT, move || dialog(store, nav, step))
+                .into_element()
+        })
     })
 }
 

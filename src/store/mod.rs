@@ -17,7 +17,7 @@ mod notification_tests;
 mod notifications;
 mod preferences;
 mod server_settings;
-use std::collections::HashMap;
+use std::{collections::HashMap, rc::Rc};
 
 use async_channel::{Receiver, Sender};
 use fluxmail_proto::{
@@ -70,6 +70,8 @@ type Open = fn() -> BoxFuture<Result<SharedBackend, Failure>>;
 
 /// A `Copy` handle to the app's state. [`provide_context`] it once, at the
 /// root; pages take it with [`use_store`].
+type EventListener = Rc<dyn Fn(&Event)>;
+
 #[derive(Clone, Copy)]
 pub(crate) struct Store {
     open: Open,
@@ -97,6 +99,8 @@ pub(crate) struct Store {
     requests: Stored<Sender<()>>,
     gmail_requests: Stored<Sender<gmail::Request>>,
     first_gmail: Signal<Option<EmailAddress>>,
+    next_listener_id: Stored<u64>,
+    event_listeners: Stored<Vec<(u64, EventListener)>>,
 }
 
 /// The store the root provided.
@@ -105,7 +109,14 @@ pub(crate) struct Store {
     reason = "the root component provides the store before it builds any page"
 )]
 pub(crate) fn use_store() -> Store {
-    use_context::<Store>().expect("the root component provides the Store")
+    use_context::<Store>()
+        .or_else(crate::bridge::active_store)
+        .expect("the root component provides the Store")
+}
+
+/// Optional handle to the ambient [`Store`], when called outside guaranteed page mounts.
+pub(crate) fn try_use_store() -> Option<Store> {
+    use_context::<Store>().or_else(crate::bridge::active_store)
 }
 
 impl Store {
@@ -137,6 +148,8 @@ impl Store {
             requests: stored(requests),
             gmail_requests: stored(gmail_requests),
             first_gmail: signal(None),
+            next_listener_id: stored(1),
+            event_listeners: stored(Vec::new()),
         };
         spawn(store.run(retries));
         spawn(store.run_gmail(gmail_jobs));
@@ -320,6 +333,52 @@ impl Store {
             .map_err(|failure| describe(&failure))
     }
 
+    /// Executes an arbitrary [`Query`] over the active backend for dynamic UI
+    /// modules and hot-updated TSX extensions.
+    pub(crate) async fn query_raw(self, query: Query) -> Result<Response, Failure> {
+        let backend = self.backend.get().ok_or_else(|| {
+            Failure::new(
+                FailureKind::Unavailable,
+                "the mail engine is not connected yet",
+            )
+        })?;
+        backend.request(query).await
+    }
+
+    /// Sends an arbitrary [`Command`] over the active backend for dynamic UI
+    /// modules and hot-updated TSX extensions.
+    pub(crate) async fn send_raw(self, command: Command) -> Result<(), Failure> {
+        let backend = self.backend.get().ok_or_else(|| {
+            Failure::new(
+                FailureKind::Unavailable,
+                "the mail engine is not connected yet",
+            )
+        })?;
+        backend.send(command).await
+    }
+
+    /// Subscribes `listener` to every engine [`Event`] applied by this store.
+    pub(crate) fn subscribe_events(self, listener: impl Fn(&Event) + 'static) -> u64 {
+        let id = self.next_listener_id.with(|next| {
+            let current = *next;
+            *next = next.wrapping_add(1);
+            current
+        });
+        self.event_listeners
+            .with(|listeners| listeners.push((id, Rc::new(listener))));
+        id
+    }
+
+    /// Removes a listener registered with [`Self::subscribe_events`].
+    pub(crate) fn unsubscribe_event(self, id: u64) {
+        if let Some(()) = self
+            .event_listeners
+            .try_with(|listeners| listeners.retain(|(entry_id, _)| *entry_id != id))
+        {
+            let _ = id;
+        }
+    }
+
     /// Follows the backend: one session after another, the next one when the
     /// person asks to retry a failed one. It runs for as long as the store's
     /// owner lives.
@@ -390,6 +449,15 @@ impl Store {
     }
 
     fn apply(self, event: Event) {
+        let callbacks = self.event_listeners.with(|listeners| {
+            listeners
+                .iter()
+                .map(|(_, cb)| Rc::clone(cb))
+                .collect::<Vec<_>>()
+        });
+        for callback in &callbacks {
+            callback(&event);
+        }
         match event {
             // An update replaces the account like a re-announced add does; an
             // update for an account this store never saw adds it.

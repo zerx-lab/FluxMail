@@ -1,0 +1,768 @@
+//! Public modular UI composition & hot-update bridge (`fluxmail/native`).
+//!
+//! Exposes:
+//! 1. [`AppProvider`] — mounts the core protocol store, preferences, navigation,
+//!    and extension registry for custom shells or standalone module trees.
+//! 2. Standalone low-coupled UI surface modules (`WorkbenchModule`, `MailModule`,
+//!    `MailSidebarModule`, `MailListModule`, `MailReaderModule`, `ContactsModule`,
+//!    `SettingsModule`, `AccountsSettingsModule`, `AppearanceSettingsModule`,
+//!    `WelcomeModule`, `ComposeModule`, `TaskBellModule`, `AddAccountDialogModule`).
+//! 3. Declarative hot-swappable extension components (`ExtensionSlot`,
+//!    `SurfaceOverride`, `WorkspacePlace`, `SettingsSectionExt`, `CommandExt`)
+//!    whose registrations automatically clean up or hot-swap on unmount / HMR.
+//! 4. Typed host modules (`FluxMailStore`, `FluxMailNav`, `FluxMailPrefs`,
+//!    `ExtensionHost`) for TSX / `.nshpkg` dynamic bundles to query/command the
+//!    mail engine over `fluxmail_proto` JSON without coupling to engine internals.
+
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+use fluxmail_proto::{
+    Command as ProtoCommand, Event as ProtoEvent, MailboxId, Query as ProtoQuery,
+};
+use nsh_base::theme;
+use nsh_core::{JsonValue, prelude::*};
+
+use crate::{
+    backend,
+    extensions::{
+        ActivityPlacement, CommandRegistration, ExtensionId, ExtensionToken, Extensions,
+        SettingsSectionRegistration, SlotContext, SlotId, SurfaceId, WorkspaceRegistration,
+        ensure_extensions,
+    },
+    nav::{AddStep, ComposeRequest, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
+    pages,
+    store::{Language, Preferences, Store, ThemeMode, describe, try_use_store},
+    ui::{self, Icon},
+};
+
+type JsEventListenerList = Rc<RefCell<Vec<(u64, Callback<JsonValue>)>>>;
+
+#[derive(Clone)]
+struct ActiveApp {
+    store: Store,
+    nav: Nav,
+    prefs: Preferences,
+    extensions: Extensions,
+    next_js_listener: Rc<Cell<u64>>,
+    js_listeners: JsEventListenerList,
+}
+
+thread_local! {
+    static NEXT_ACTIVE_APP_ID: Cell<u64> = const { Cell::new(1) };
+    static ACTIVE_APPS: RefCell<Vec<(u64, ActiveApp)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Registers `(store, nav, prefs, extensions)` as the active host on this engine
+/// thread for the lifetime of the current reactive owner, forwarding live
+/// protocol events to any attached TSX listeners.
+pub(crate) fn bind_active_app(store: Store, nav: Nav, prefs: Preferences, extensions: Extensions) {
+    let app_id = NEXT_ACTIVE_APP_ID.with(|cell| {
+        let id = cell.get();
+        cell.set(id.saturating_add(1));
+        id
+    });
+    let js_listeners: JsEventListenerList = Rc::new(RefCell::new(Vec::new()));
+    let forward_target = Rc::clone(&js_listeners);
+    let sub_id = store.subscribe_events(move |event: &ProtoEvent| {
+        let listeners = forward_target.borrow();
+        if listeners.is_empty() {
+            return;
+        }
+        let Ok(payload) = serde_json::to_value(event) else {
+            return;
+        };
+        let callbacks: Vec<Callback<JsonValue>> =
+            listeners.iter().map(|(_, cb)| cb.clone()).collect();
+        drop(listeners);
+        for cb in callbacks {
+            cb.post(payload.clone());
+        }
+    });
+    let active = ActiveApp {
+        store,
+        nav,
+        prefs,
+        extensions,
+        next_js_listener: Rc::new(Cell::new(1)),
+        js_listeners,
+    };
+    ACTIVE_APPS.with(|stack| stack.borrow_mut().push((app_id, active)));
+    cleanup(move || {
+        store.unsubscribe_event(sub_id);
+        ACTIVE_APPS.with(|stack| {
+            stack.borrow_mut().retain(|(id, _)| *id != app_id);
+        });
+    });
+}
+
+fn with_active_app<R>(f: impl FnOnce(&ActiveApp) -> R) -> Result<R, String> {
+    ACTIVE_APPS.with(|stack| {
+        let borrowed = stack.borrow();
+        let (_, app) = borrowed
+            .last()
+            .ok_or_else(|| "no active FluxMail AppProvider on this engine thread".to_owned())?;
+        let cloned = app.clone();
+        drop(borrowed);
+        Ok(f(&cloned))
+    })
+}
+
+pub(crate) fn active_store() -> Option<Store> {
+    with_active_app(|app| app.store).ok()
+}
+
+pub(crate) fn active_nav() -> Option<Nav> {
+    with_active_app(|app| app.nav).ok()
+}
+
+pub(crate) fn active_preferences() -> Option<Preferences> {
+    with_active_app(|app| app.prefs).ok()
+}
+
+pub(crate) fn active_extensions() -> Option<Extensions> {
+    with_active_app(|app| app.extensions).ok()
+}
+
+// ============================================================================
+// 1. Root Provider & Standalone Composable UI Modules
+// ============================================================================
+
+/// Props for [`AppProvider`].
+#[derive(Debug, Clone, PartialEq, Props)]
+pub struct AppProviderProps {
+    /// Uses an ephemeral in-memory secret store instead of the OS keychain
+    /// (for previews, sandboxes, and headless tests).
+    #[prop(default = false)]
+    pub ephemeral: Prop<bool>,
+    /// Renders the toast/banner notification layer above children.
+    #[prop(default = true)]
+    pub notifications: Prop<bool>,
+    /// Custom UI layout or modules mounted inside the FluxMail context.
+    pub children: Prop<Children>,
+}
+
+/// Provides `Store`, `Preferences`, `Nav`, and `Extensions` to a custom Rust or
+/// TSX component tree so any standalone UI module or extension can be composed
+/// freely without mounting the default [`crate::App`] shell.
+#[component]
+pub fn AppProvider(props: AppProviderProps) -> impl IntoElement {
+    let ephemeral = props.ephemeral.get_untracked();
+    let show_notifications = props.notifications;
+    let store = if let Some(existing) = try_use_store() {
+        existing
+    } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        let open = if ephemeral {
+            backend::open_ephemeral
+        } else {
+            backend::open_default
+        };
+        #[cfg(target_arch = "wasm32")]
+        let open = {
+            let _ = ephemeral;
+            backend::open_default
+        };
+        let created = Store::start(open);
+        provide_context(created);
+        created
+    };
+    let prefs = if let Some(existing) = use_context::<Preferences>() {
+        existing
+    } else {
+        let loaded = Preferences::load();
+        provide_context(loaded);
+        ui::appearance::apply(loaded);
+        loaded
+    };
+    let nav = ensure_nav();
+    let extensions = ensure_extensions();
+    bind_active_app(store, nav, prefs, extensions);
+
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .text_color(move || theme().foreground)
+        .child(ui::appearance::window_glass(prefs))
+        .child(props.children.get_untracked())
+        .child(when(
+            move || show_notifications.get(),
+            move || ui::notification_layer(store.notifications(), None),
+        ))
+}
+
+/// Standalone desktop workbench module (titlebar, activity rail, tab strip,
+/// command palette, and active tab surface).
+#[component]
+pub fn WorkbenchModule() -> impl IntoElement {
+    pages::workbench_surface()
+}
+
+/// Standalone 3-column adaptive mail workspace module (sidebar + list + reader).
+#[component]
+pub fn MailModule() -> impl IntoElement {
+    pages::mail_surface()
+}
+
+/// Standalone mailbox & account folder tree sidebar module.
+#[component]
+pub fn MailSidebarModule() -> impl IntoElement {
+    pages::mail_sidebar_surface()
+}
+
+/// Standalone message list, filter bar, and search column module.
+#[component]
+pub fn MailListModule() -> impl IntoElement {
+    pages::mail_list_surface()
+}
+
+/// Standalone message reader, attachment preview, and security inspection module.
+#[component]
+pub fn MailReaderModule() -> impl IntoElement {
+    pages::mail_reader_surface()
+}
+
+/// Standalone contacts directory and live search module.
+#[component]
+pub fn ContactsModule() -> impl IntoElement {
+    pages::contacts_surface()
+}
+
+/// Standalone multi-section settings module.
+#[component]
+pub fn SettingsModule() -> impl IntoElement {
+    pages::settings_tab_surface()
+}
+
+/// Standalone accounts management settings module.
+#[component]
+pub fn AccountsSettingsModule() -> impl IntoElement {
+    pages::accounts_settings_surface()
+}
+
+/// Standalone theme, palette, language, and window glass settings module.
+#[component]
+pub fn AppearanceSettingsModule() -> impl IntoElement {
+    pages::appearance_settings_surface()
+}
+
+/// Standalone onboarding welcome module.
+#[component]
+pub fn WelcomeModule() -> impl IntoElement {
+    pages::welcome_panel_surface()
+}
+
+/// Props for [`ComposeModule`].
+#[derive(Debug, Clone, PartialEq, Props)]
+pub struct ComposeModuleProps {
+    /// Optional initial recipient address (`"ada@example.com"`).
+    pub to: Prop<Option<SharedString>>,
+}
+
+/// Events emitted by [`ComposeModule`].
+#[derive(Debug, Clone, PartialEq, Event)]
+pub enum ComposeModuleEvent {
+    /// Emitted when the draft has been queued for delivery.
+    Sent,
+}
+
+/// Standalone rich-text / Markdown message composer module.
+#[component]
+pub fn ComposeModule(
+    props: ComposeModuleProps,
+    scope: Scope<ComposeModuleEvent>,
+) -> impl IntoElement {
+    let request = match props.to.get_untracked() {
+        Some(addr) if !addr.trim().is_empty() => ComposeRequest::NewTo(addr.to_string()),
+        _ => ComposeRequest::New,
+    };
+    pages::compose_standalone(request, move || {
+        scope.emit(ComposeModuleEvent::Sent);
+    })
+}
+
+/// Standalone outgoing task & sync bell popover trigger module.
+#[component]
+pub fn TaskBellModule() -> impl IntoElement {
+    pages::task_bell()
+}
+
+/// Standalone Add Account dialog module.
+#[component]
+pub fn AddAccountDialogModule() -> impl IntoElement {
+    pages::add_account_dialog()
+}
+
+// ============================================================================
+// 2. Declarative Hot-Swappable Extension Components (TSX + Rust)
+// ============================================================================
+
+/// Props for [`ExtensionSlot`].
+#[derive(Clone, PartialEq, Props)]
+pub struct ExtensionSlotProps {
+    /// Target UI slot where `render` will be injected.
+    pub slot: Prop<SlotId>,
+    /// Stable extension contribution identifier (for hot-reload replacement).
+    pub id: Prop<SharedString>,
+    /// Ascending sort order within the slot (`0` by default).
+    #[prop(default = 0)]
+    pub order: Prop<i32>,
+    /// Render callback invoked at the target slot with live [`SlotContext`].
+    pub render: Prop<Option<Renderer<SlotContext>>>,
+}
+
+/// Declaratively injects UI into a named [`SlotId`] for as long as this
+/// component remains mounted. Hot-reloading or unmounting automatically updates
+/// or removes the injected UI without touching the host module.
+#[component]
+pub fn ExtensionSlot(props: ExtensionSlotProps) -> impl IntoElement {
+    let extensions = ensure_extensions();
+    let token_slot: Rc<RefCell<Option<ExtensionToken>>> = Rc::new(RefCell::new(None));
+    let slot_for_effect = Rc::clone(&token_slot);
+    effect(move || {
+        let slot = props.slot.get();
+        let id = ExtensionId::new(props.id.get().as_ref());
+        let order = props.order.get();
+        let next = props
+            .render
+            .get()
+            .map(|renderer| extensions.register_slot_renderer(slot, id, order, renderer));
+        *slot_for_effect.borrow_mut() = next;
+    });
+    cleanup(move || {
+        token_slot.borrow_mut().take();
+    });
+    view()
+}
+
+/// Props for [`SurfaceOverride`].
+#[derive(Clone, PartialEq, Props)]
+pub struct SurfaceOverrideProps {
+    /// Target surface (`"welcome"`, `"mailReader"`, `"contacts"`, `"compose"`,
+    /// `"workbench"`, `"mailList"`, `"mailSidebar"`, `"settings"`, etc.).
+    pub surface: Prop<SurfaceId>,
+    /// Stable override identifier.
+    pub id: Prop<SharedString>,
+    /// Higher priority wins when multiple overrides target the same surface.
+    #[prop(default = 0)]
+    pub priority: Prop<i32>,
+    /// Render callback replacing the target surface with live [`SlotContext`].
+    pub render: Prop<Option<Renderer<SlotContext>>>,
+}
+
+/// Declaratively hot-swaps any built-in surface while mounted. Unmounting
+/// immediately restores the underlying built-in surface with all ambient
+/// `Store` and `MailWorkspace` state intact.
+#[component]
+pub fn SurfaceOverride(props: SurfaceOverrideProps) -> impl IntoElement {
+    let extensions = ensure_extensions();
+    let token_slot: Rc<RefCell<Option<ExtensionToken>>> = Rc::new(RefCell::new(None));
+    let slot_for_effect = Rc::clone(&token_slot);
+    effect(move || {
+        let surface = props.surface.get();
+        let id = ExtensionId::new(props.id.get().as_ref());
+        let priority = props.priority.get();
+        let next = props
+            .render
+            .get()
+            .map(|renderer| extensions.override_surface_renderer(surface, id, priority, renderer));
+        *slot_for_effect.borrow_mut() = next;
+    });
+    cleanup(move || {
+        token_slot.borrow_mut().take();
+    });
+    view()
+}
+
+/// Props for [`WorkspacePlace`].
+#[derive(Clone, PartialEq, Props)]
+pub struct WorkspacePlaceProps {
+    /// Stable workspace place identifier (used by tabs and navigation).
+    pub id: Prop<SharedString>,
+    /// Human-readable tab and activity-rail label.
+    pub label: Prop<SharedString>,
+    /// Icon displayed in the activity rail and tab strip.
+    #[prop(default = Icon::Star)]
+    pub icon: Prop<Icon>,
+    /// Whether the icon sits in the top navigation group or above Settings.
+    #[prop(default = ActivityPlacement::Top)]
+    pub placement: Prop<ActivityPlacement>,
+    /// Ascending sort order among extension workspaces.
+    #[prop(default = 0)]
+    pub order: Prop<i32>,
+    /// Whether the workspace tab has a close button in the tab strip.
+    #[prop(default = true)]
+    pub closable: Prop<bool>,
+    /// Optional keyboard shortcut chord (`"mod+4"`, `"mod+shift+a"`).
+    pub shortcut: Prop<Option<SharedString>>,
+    /// Render callback producing the workspace body when active.
+    pub render: Prop<Option<Renderer<SlotContext>>>,
+}
+
+/// Declaratively registers a full workspace place in the desktop activity rail,
+/// tab strip, mobile navigation stack, and `Cmd+K` command palette.
+#[component]
+pub fn WorkspacePlace(props: WorkspacePlaceProps) -> impl IntoElement {
+    let extensions = ensure_extensions();
+    let nav = ensure_nav();
+    let token_slot: Rc<RefCell<Option<ExtensionToken>>> = Rc::new(RefCell::new(None));
+    let slot_for_effect = Rc::clone(&token_slot);
+    effect(move || {
+        let id = ExtensionId::new(props.id.get().as_ref());
+        let label = props.label.get();
+        let icon = props.icon.get();
+        let placement = props.placement.get();
+        let order = props.order.get();
+        let closable = props.closable.get();
+        let shortcut = props.shortcut.get();
+        let next = props.render.get().map(|renderer| {
+            let mut reg = WorkspaceRegistration::with_renderer(id, label, icon, renderer)
+                .placement(placement)
+                .order(order)
+                .closable(closable);
+            if let Some(chord) = &shortcut {
+                reg = reg.shortcut(chord.clone());
+            }
+            extensions.register_workspace(reg)
+        });
+        *slot_for_effect.borrow_mut() = next;
+    });
+    if let Some(chord) = props.shortcut.get_untracked() {
+        let id_sig = props.id;
+        on_key(chord.as_ref(), move |_| {
+            let id = ExtensionId::new(id_sig.get_untracked().as_ref());
+            nav.activate(Tab::Extension(id));
+        });
+    }
+    cleanup(move || {
+        token_slot.borrow_mut().take();
+    });
+    view()
+}
+
+/// Props for [`SettingsSectionExt`].
+#[derive(Clone, PartialEq, Props)]
+pub struct SettingsSectionExtProps {
+    /// Stable settings section identifier.
+    pub id: Prop<SharedString>,
+    /// Section title shown in the settings sidebar/segmented control and header.
+    pub label: Prop<SharedString>,
+    /// Icon shown beside the section label.
+    #[prop(default = Icon::Settings)]
+    pub icon: Prop<Icon>,
+    /// Ascending sort order after built-in sections.
+    #[prop(default = 0)]
+    pub order: Prop<i32>,
+    /// Render callback producing the settings section body.
+    pub render: Prop<Option<Renderer<SlotContext>>>,
+}
+
+/// Declaratively registers an additional section in Settings (desktop sidebar,
+/// mobile segmented control, and `Cmd+K` command palette).
+#[component]
+pub fn SettingsSectionExt(props: SettingsSectionExtProps) -> impl IntoElement {
+    let extensions = ensure_extensions();
+    let token_slot: Rc<RefCell<Option<ExtensionToken>>> = Rc::new(RefCell::new(None));
+    let slot_for_effect = Rc::clone(&token_slot);
+    effect(move || {
+        let id = ExtensionId::new(props.id.get().as_ref());
+        let label = props.label.get();
+        let icon = props.icon.get();
+        let order = props.order.get();
+        let next = props.render.get().map(|renderer| {
+            let reg =
+                SettingsSectionRegistration::with_renderer(id, label, icon, renderer).order(order);
+            extensions.register_settings_section(reg)
+        });
+        *slot_for_effect.borrow_mut() = next;
+    });
+    cleanup(move || {
+        token_slot.borrow_mut().take();
+    });
+    view()
+}
+
+/// Props for [`CommandExt`].
+#[derive(Debug, Clone, PartialEq, Props)]
+pub struct CommandExtProps {
+    /// Stable command identifier.
+    pub id: Prop<SharedString>,
+    /// Command title shown in the `Cmd+K` command palette.
+    pub title: Prop<SharedString>,
+    /// Optional keyboard shortcut chord (`"mod+shift+m"`).
+    pub shortcut: Prop<Option<SharedString>>,
+    /// Whether the command is currently available.
+    #[prop(default = true)]
+    pub enabled: Prop<bool>,
+    /// Optional check state displayed in the command palette.
+    pub checked: Prop<Option<bool>>,
+}
+
+/// Events emitted by [`CommandExt`].
+#[derive(Debug, Clone, PartialEq, Event)]
+pub enum CommandExtEvent {
+    /// Emitted when the user triggers the command from the palette or shortcut.
+    Run,
+}
+
+/// Declaratively contributes a command to the `Cmd+K` Command Palette (and
+/// optional keyboard shortcut) while mounted.
+#[component]
+pub fn CommandExt(props: CommandExtProps, scope: Scope<CommandExtEvent>) -> impl IntoElement {
+    let extensions = ensure_extensions();
+    let token_slot: Rc<RefCell<Option<ExtensionToken>>> = Rc::new(RefCell::new(None));
+    let slot_for_effect = Rc::clone(&token_slot);
+    let enabled_sig = props.enabled;
+    let checked_sig = props.checked;
+    effect(move || {
+        let id = ExtensionId::new(props.id.get().as_ref());
+        let title = props.title.get();
+        let shortcut = props.shortcut.get();
+        let mut reg = CommandRegistration::new(id, title, move || {
+            scope.emit(CommandExtEvent::Run);
+        })
+        .available_when(move || enabled_sig.get())
+        .checked_when(move || checked_sig.get());
+        if let Some(chord) = &shortcut {
+            reg = reg.shortcut(chord.clone());
+        }
+        let next = extensions.register_command(reg);
+        *slot_for_effect.borrow_mut() = Some(next);
+    });
+    if let Some(chord) = props.shortcut.get_untracked() {
+        on_key(chord.as_ref(), move |_| {
+            if enabled_sig.get_untracked() {
+                scope.emit(CommandExtEvent::Run);
+            }
+        });
+    }
+    cleanup(move || {
+        token_slot.borrow_mut().take();
+    });
+    view()
+}
+
+// ============================================================================
+// 3. Typed Imperative Protocol & Host Modules (`#[module]`)
+// ============================================================================
+
+/// Protocol-level mail store bridge for TSX extensions and hot-updated `.nshpkg`
+/// bundles. Speaks `fluxmail_proto` (`Query`, `Response`, `Command`, `Event`) as
+/// JSON values so new protocol capabilities work without recompiling native glue.
+#[module]
+pub struct FluxMailStore;
+
+#[module]
+impl FluxMailStore {
+    /// Executes any `fluxmail_proto::Query` serialized as JSON and resolves with
+    /// the corresponding `fluxmail_proto::Response` JSON object.
+    pub async fn query(query: JsonValue) -> Result<JsonValue, String> {
+        let parsed: ProtoQuery =
+            serde_json::from_value(query).map_err(|err| format!("invalid Query JSON: {err}"))?;
+        let store = with_active_app(|app| app.store)?;
+        let response = store
+            .query_raw(parsed)
+            .await
+            .map_err(|failure| describe(&failure).text().to_string())?;
+        serde_json::to_value(&response)
+            .map_err(|err| format!("failed to serialize Response: {err}"))
+    }
+
+    /// Executes any `fluxmail_proto::Command` serialized as JSON.
+    pub async fn command(command: JsonValue) -> Result<(), String> {
+        let parsed: ProtoCommand = serde_json::from_value(command)
+            .map_err(|err| format!("invalid Command JSON: {err}"))?;
+        let store = with_active_app(|app| app.store)?;
+        store
+            .send_raw(parsed)
+            .await
+            .map_err(|failure| describe(&failure).text().to_string())
+    }
+
+    /// Returns the current list of configured `Account` records as JSON.
+    pub async fn accounts() -> Result<JsonValue, String> {
+        let accounts = with_active_app(|app| app.store.accounts())?;
+        serde_json::to_value(&accounts).map_err(|err| err.to_string())
+    }
+
+    /// Returns the current list of `Mailbox` folders across accounts as JSON.
+    pub async fn mailboxes() -> Result<JsonValue, String> {
+        let mailboxes = with_active_app(|app| app.store.mailboxes())?;
+        serde_json::to_value(&mailboxes).map_err(|err| err.to_string())
+    }
+
+    /// Returns the current per-account `AccountSync` states as JSON.
+    pub async fn sync_states() -> Result<JsonValue, String> {
+        let states = with_active_app(|app| app.store.sync_states())?;
+        serde_json::to_value(&states).map_err(|err| err.to_string())
+    }
+
+    /// Returns the current outgoing `OutboxItem` queue as JSON.
+    pub async fn outbox() -> Result<JsonValue, String> {
+        let outbox = with_active_app(|app| app.store.outbox())?;
+        serde_json::to_value(&outbox).map_err(|err| err.to_string())
+    }
+
+    /// Subscribes to live `fluxmail_proto::Event` broadcasts as JSON objects.
+    /// Returns a disposer function (`() => void`) that unsubscribes on call or
+    /// automatically when the owning TSX scope cleans up.
+    pub fn on_event(#[args(event)] listener: Callback<JsonValue>) -> Result<Stop, String> {
+        with_active_app(|app| {
+            let id = app.next_js_listener.get();
+            app.next_js_listener.set(id.saturating_add(1));
+            app.js_listeners.borrow_mut().push((id, listener));
+            let list = Rc::clone(&app.js_listeners);
+            Stop::new(move || {
+                list.borrow_mut().retain(|(entry_id, _)| *entry_id != id);
+            })
+        })
+    }
+}
+
+/// Navigation controller exposed to TSX extensions and custom layouts.
+#[module]
+pub struct FluxMailNav;
+
+#[module]
+impl FluxMailNav {
+    /// Switches to the mail workspace and selects a unified mailbox
+    /// (`"inbox"`, `"drafts"`, `"sent"`, `"archive"`, `"trash"`).
+    pub async fn select_mailbox(mailbox: SharedString) -> Result<(), String> {
+        let parsed = Mailbox::from_key(mailbox.as_ref())
+            .ok_or_else(|| format!("unknown mailbox '{}'", mailbox.as_ref()))?;
+        with_active_app(|app| app.nav.select_mailbox(parsed))
+    }
+
+    /// Switches to the mail workspace and selects a concrete folder by ID.
+    pub async fn select_folder(folder_id: i64) -> Result<(), String> {
+        if folder_id <= 0 {
+            return Err(format!("folder_id must be positive, got {folder_id}"));
+        }
+        with_active_app(|app| app.nav.select_folder(MailboxId::new(folder_id)))
+    }
+
+    /// Opens a new message composer tab (desktop) or modal (mobile), optionally
+    /// pre-filling the `To` address.
+    pub async fn open_compose(to: Option<SharedString>) -> Result<(), String> {
+        let req = match to {
+            Some(addr) if !addr.trim().is_empty() => ComposeRequest::NewTo(addr.to_string()),
+            _ => ComposeRequest::New,
+        };
+        with_active_app(|app| app.nav.open_compose(req))
+    }
+
+    /// Opens Settings at `"accounts"`, `"appearance"`, or a registered custom
+    /// settings section ID.
+    pub async fn open_settings(section: Option<SharedString>) -> Result<(), String> {
+        let target = match section.as_deref().map(str::trim) {
+            None | Some("") | Some("accounts") => SettingsSection::Accounts,
+            Some("appearance") => SettingsSection::Appearance,
+            Some(ext) => SettingsSection::Extension(ExtensionId::new(ext)),
+        };
+        with_active_app(|app| app.nav.open_settings(target))
+    }
+
+    /// Activates a registered custom workspace place by extension ID.
+    pub async fn activate_workspace(id: SharedString) -> Result<(), String> {
+        let ext_id = ExtensionId::new(id.as_ref());
+        with_active_app(|app| app.nav.activate(Tab::Extension(ext_id)))
+    }
+
+    /// Opens the Add Account dialog.
+    pub async fn open_add_account() -> Result<(), String> {
+        with_active_app(|app| app.nav.open_add_account(AddStep::Choose))
+    }
+
+    /// Opens the `Cmd+K` Command Palette.
+    pub async fn open_palette() -> Result<(), String> {
+        with_active_app(|app| app.nav.open_palette())
+    }
+}
+
+/// Appearance & language preferences controller exposed to TSX extensions.
+#[module]
+pub struct FluxMailPrefs;
+
+#[module]
+impl FluxMailPrefs {
+    /// Updates the theme mode (`"system"`, `"light"`, or `"dark"`).
+    pub async fn set_theme_mode(mode: SharedString) -> Result<(), String> {
+        let parsed = match mode.trim().to_ascii_lowercase().as_str() {
+            "system" => ThemeMode::System,
+            "light" => ThemeMode::Light,
+            "dark" => ThemeMode::Dark,
+            other => return Err(format!("unknown theme mode '{other}'")),
+        };
+        with_active_app(|app| app.prefs.set_theme_mode(parsed))
+    }
+
+    /// Updates the UI language (`"system"`, `"en"`, or `"zh"`).
+    pub async fn set_language(language: SharedString) -> Result<(), String> {
+        let parsed = match language.trim().to_ascii_lowercase().as_str() {
+            "system" => Language::System,
+            "en" | "english" => Language::English,
+            "zh" | "zh-cn" | "chinese" => Language::SimplifiedChinese,
+            other => return Err(format!("unknown language '{other}'")),
+        };
+        with_active_app(|app| app.prefs.set_language(parsed))
+    }
+}
+
+/// Runtime introspection host for active UI extensions, surfaces, workspaces,
+/// settings sections, and commands.
+#[module]
+pub struct ExtensionHost;
+
+#[module]
+impl ExtensionHost {
+    /// Host extension API version for `.nshpkg` hot-update compatibility checks.
+    pub fn api_version() -> u32 {
+        1
+    }
+
+    /// Lists actively overridden surface keys.
+    pub async fn overridden_surfaces() -> Result<Vec<SharedString>, String> {
+        with_active_app(|app| {
+            app.extensions
+                .overridden_surfaces()
+                .into_iter()
+                .map(|s| SharedString::from(s.key()))
+                .collect()
+        })
+    }
+
+    /// Lists registered workspace place extension IDs in display order.
+    pub async fn list_workspaces() -> Result<Vec<SharedString>, String> {
+        with_active_app(|app| {
+            app.extensions
+                .workspaces()
+                .into_iter()
+                .map(|ws| ws.id.as_str())
+                .collect()
+        })
+    }
+
+    /// Lists registered settings section extension IDs in display order.
+    pub async fn list_settings_sections() -> Result<Vec<SharedString>, String> {
+        with_active_app(|app| {
+            app.extensions
+                .settings_sections()
+                .into_iter()
+                .map(|s| s.id.as_str())
+                .collect()
+        })
+    }
+
+    /// Lists registered command extension IDs in display order.
+    pub async fn list_commands() -> Result<Vec<SharedString>, String> {
+        with_active_app(|app| {
+            app.extensions
+                .commands()
+                .into_iter()
+                .map(|c| c.id.as_str())
+                .collect()
+        })
+    }
+}

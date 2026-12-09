@@ -9,25 +9,42 @@ use nsh_core::prelude::*;
 use super::{
     add_account::add_account_dialog,
     compose::{ComposeTabCache, compose_tab},
-    contacts::contacts,
-    mail::mail,
-    settings::settings_tab,
+    contacts::contacts_surface,
+    mail::mail_surface,
+    settings::settings_tab_surface,
     tasks::task_bell,
-    welcome::welcome_panel,
+    welcome::welcome_panel_surface,
 };
 use crate::{
     commands::{Command, Context},
+    extensions::{
+        ActivityPlacement, ExtensionId, Extensions, SlotId, SurfaceId, ensure_extensions,
+    },
     i18n::tr,
-    nav::{ComposeRequest, Nav, SettingsSection, Tab},
-    store::{Preferences, Store},
-    ui::{self, ButtonSize, Icon, PaletteItem, StripTab, Variant, activity},
+    nav::{ComposeRequest, Nav, SettingsSection, Tab, ensure_nav},
+    store::{Store, use_preferences, use_store},
+    ui::{self, Activity, ButtonSize, Icon, PaletteItem, StripTab, UiLabel, Variant, activity},
 };
+
+/// Standalone hot-swappable desktop workbench surface.
+pub(crate) fn workbench_surface() -> impl IntoElement {
+    ensure_extensions().render_surface(SurfaceId::WORKBENCH, workbench_view)
+}
+
 /// The workbench. It binds every command's shortcut while it shows.
-pub(crate) fn workbench(store: Store, nav: Nav, prefs: Preferences) -> impl IntoElement {
-    let cx = Context { nav, prefs };
+fn workbench_view() -> impl IntoElement {
+    let store = use_store();
+    let nav = ensure_nav();
+    let prefs = use_preferences();
+    let extensions = ensure_extensions();
+    let cx = Context {
+        nav,
+        prefs,
+        extensions,
+    };
     for command in Command::all().into_iter().chain([Command::Palette]) {
-        if let Some(chord) = command.shortcut() {
-            on_key(chord, move |_| {
+        if let Some(chord) = command.shortcut(extensions) {
+            on_key(&chord, move |_| {
                 if command.available(cx) {
                     command.run(cx);
                 }
@@ -47,6 +64,7 @@ pub(crate) fn workbench(store: Store, nav: Nav, prefs: Preferences) -> impl Into
         .items_center()
         .gap_1p5()
         .pb_1()
+        .child(extensions.render_slot(SlotId::ActivityRailTools))
         .child(ui::theme_toggle_pill(
             move || prefs.theme_mode(),
             move |mode| prefs.set_theme_mode(mode),
@@ -66,6 +84,38 @@ pub(crate) fn workbench(store: Store, nav: Nav, prefs: Preferences) -> impl Into
             })
             .on_press(move || nav.open_settings(SettingsSection::Appearance)),
         );
+    let top_activities = move || {
+        let mut list = vec![
+            activity(Tab::Mail, Icon::Mail, "workbench.mail"),
+            activity(Tab::Contacts, Icon::Contacts, "contacts.title"),
+        ];
+        for ws in extensions.workspaces() {
+            if ws.placement == ActivityPlacement::Top {
+                list.push(activity(Tab::Extension(ws.id), ws.icon, ws.label));
+            }
+        }
+        list
+    };
+    let bottom_activities = move || {
+        let mut list: Vec<Activity<Tab>> = extensions
+            .workspaces()
+            .into_iter()
+            .filter(|ws| ws.placement == ActivityPlacement::Bottom)
+            .map(|ws| activity(Tab::Extension(ws.id), ws.icon, ws.label))
+            .collect();
+        list.push(activity(Tab::Settings, Icon::Settings, "settings.title"));
+        list
+    };
+    effect(move || {
+        let open = nav.tabs();
+        for tab in open {
+            if let Tab::Extension(id) = tab
+                && extensions.workspace(id).is_none()
+            {
+                nav.close(tab);
+            }
+        }
+    });
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -79,22 +129,34 @@ pub(crate) fn workbench(store: Store, nav: Nav, prefs: Preferences) -> impl Into
                     )
                 },
             ),
-            ui::tab_strip(
-                "workbench.tabs",
-                move || nav.tabs().into_iter().map(|tab| strip_tab(nav, tab)).collect(),
-                move || nav.active(),
-                move |tab| nav.activate(tab),
-                move |tab| nav.close(tab),
-            ),
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .min_w(px(0.0))
+                .child(extensions.render_slot(SlotId::TitlebarStart))
+                .child(ui::tab_strip(
+                    "workbench.tabs",
+                    move || {
+                        nav.tabs()
+                            .into_iter()
+                            .filter_map(|tab| strip_tab(nav, extensions, tab))
+                            .collect()
+                    },
+                    move || nav.active(),
+                    move |tab| nav.activate(tab),
+                    move |tab| nav.close(tab),
+                )),
             view()
                 .flex_row()
                 .items_center()
                 .gap_2()
+                .child(extensions.render_slot(SlotId::TitlebarEnd))
                 .child(
                     ui::search_button(tr("command.search"), "mod+k")
                         .on_press(move || nav.open_palette()),
                 )
-                .child(task_bell(store)),
+                .child(task_bell()),
         ))
         .child(
             view()
@@ -103,70 +165,85 @@ pub(crate) fn workbench(store: Store, nav: Nav, prefs: Preferences) -> impl Into
                 .min_h(px(0.0))
                 .child(ui::activity_bar(
                     "workbench.places",
-                    vec![
-                        activity(Tab::Mail, Icon::Mail, "workbench.mail"),
-                        activity(Tab::Contacts, Icon::Contacts, "contacts.title"),
-                    ],
+                    top_activities,
                     rail_tools,
-                    vec![activity(Tab::Settings, Icon::Settings, "settings.title")],
+                    bottom_activities,
                     move || nav.active(),
                     move |tab| nav.activate(tab),
                 ))
-                .child(view().flex_1().min_w(px(0.0)).child(body(store, nav))),
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(body(store, nav, extensions)),
+                ),
         )
-        .child(add_account_dialog(store, nav))
+        .child(extensions.render_slot(SlotId::WorkbenchOverlay))
+        .child(add_account_dialog())
         .child(when(move || nav.palette_open(), move || palette(cx)))
 }
+
 /// How a tab shows in the strip.
-fn strip_tab(nav: Nav, tab: Tab) -> StripTab<Tab> {
+fn strip_tab(nav: Nav, extensions: Extensions, tab: Tab) -> Option<StripTab<Tab>> {
     match tab {
-        Tab::Mail => StripTab {
+        Tab::Mail => Some(StripTab {
             value: tab,
             glyph: Icon::Mail,
-            label: "workbench.mail",
+            label: UiLabel::Key("workbench.mail"),
             title: None,
-            closable: tab.closable(),
-        },
-        Tab::Contacts => StripTab {
+            closable: tab.closable_with(extensions),
+        }),
+        Tab::Contacts => Some(StripTab {
             value: tab,
             glyph: Icon::Contacts,
-            label: "contacts.title",
+            label: UiLabel::Key("contacts.title"),
             title: None,
-            closable: tab.closable(),
-        },
-        Tab::Settings => StripTab {
+            closable: tab.closable_with(extensions),
+        }),
+        Tab::Settings => Some(StripTab {
             value: tab,
             glyph: Icon::Settings,
-            label: "settings.title",
+            label: UiLabel::Key("settings.title"),
             title: None,
-            closable: tab.closable(),
-        },
+            closable: tab.closable_with(extensions),
+        }),
         Tab::Compose(id) => {
             let (label, title) = nav
                 .compose_meta(id)
                 .map(|meta| (meta.request.fallback_title_key(), meta.title))
                 .unwrap_or(("compose.new", None));
-            StripTab {
+            Some(StripTab {
                 value: tab,
                 glyph: Icon::Compose,
-                label,
+                label: UiLabel::Key(label),
                 title,
-                closable: tab.closable(),
-            }
+                closable: tab.closable_with(extensions),
+            })
+        }
+        Tab::Extension(id) => {
+            let ws = extensions.workspace(id)?;
+            Some(StripTab {
+                value: tab,
+                glyph: ws.icon,
+                label: ws.label,
+                title: None,
+                closable: ws.closable,
+            })
         }
     }
 }
 
 /// The active tab's body. The mail shows the welcome until there is an account.
 /// Replace the body in place so pane tints never fade toward the window glass.
-fn body(store: Store, nav: Nav) -> impl IntoElement {
-    #[derive(Clone, Copy, PartialEq)]
+fn body(store: Store, nav: Nav, extensions: Extensions) -> impl IntoElement {
+    #[derive(Clone, Copy, PartialEq, Eq)]
     enum Shown {
         Welcome,
         Mail,
         Contacts,
         Settings,
         Compose(u64),
+        Extension(ExtensionId),
     }
     let cache = ComposeTabCache::new();
     let shown = computed(move || match nav.active() {
@@ -175,44 +252,50 @@ fn body(store: Store, nav: Nav) -> impl IntoElement {
         Tab::Contacts => Shown::Contacts,
         Tab::Settings => Shown::Settings,
         Tab::Compose(id) => Shown::Compose(id),
+        Tab::Extension(id) => Shown::Extension(id),
     });
     dynamic(move || {
         let active = shown.get();
         untracked(move || match active {
-            Shown::Welcome => welcome_panel(nav).into_element(),
-            Shown::Mail => mail(store, nav).into_element(),
-            Shown::Contacts => contacts(store, nav).into_element(),
-            Shown::Settings => settings_tab(nav).into_element(),
-            Shown::Compose(id) => compose_tab(store, nav, id, cache).into_element(),
+            Shown::Welcome => welcome_panel_surface().into_element(),
+            Shown::Mail => mail_surface().into_element(),
+            Shown::Contacts => contacts_surface().into_element(),
+            Shown::Settings => settings_tab_surface().into_element(),
+            Shown::Compose(id) => compose_tab(id, cache).into_element(),
+            Shown::Extension(id) => extensions
+                .render_workspace(id)
+                .unwrap_or_else(|| welcome_panel_surface().into_element()),
         })
     })
 }
-/// The command palette over the window: every command that applies now,
-/// in the language shown.
+
+/// The command palette over the window: every built-in and dynamically
+/// registered command that applies now, in the language shown.
 fn palette(cx: Context) -> impl IntoElement {
     ui::palette(
         tr("command.palette"),
         tr("command.placeholder"),
         tr("command.empty"),
         move || {
-            Command::all()
+            Command::all_with(cx.extensions)
                 .into_iter()
                 .enumerate()
                 .filter(|(_, command)| command.available(cx))
                 .map(|(index, command)| PaletteItem {
                     id: index.to_string(),
-                    label: nsh_core::t!(command.title()),
-                    group: nsh_core::t!(command.group().label()),
-                    shortcut: command.shortcut(),
+                    label: command.title_label(cx.extensions).resolve().to_string(),
+                    group: nsh_core::t!(command.group(cx.extensions).label()),
+                    shortcut: command.shortcut(cx.extensions),
                     checked: command.checked(cx),
                 })
                 .collect()
         },
         move |id| {
+            let all = Command::all_with(cx.extensions);
             let command = id
                 .parse::<usize>()
                 .ok()
-                .and_then(|index| Command::all().get(index).copied());
+                .and_then(|index| all.get(index).copied());
             if let Some(command) = command {
                 command.run(cx);
             }

@@ -7,17 +7,25 @@
 use fluxmail_proto::{Account, AccountId, FailureKind, SyncState};
 use nsh_core::prelude::*;
 
-use super::server_settings::server_settings_dialog;
+use super::{confirm_remove_account, server_settings::server_settings_dialog};
 use crate::{
+    extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
-    nav::{AddStep, Nav},
+    nav::{AddStep, Nav, ensure_nav},
     store::{Load, Store, describe, use_store},
     ui::{self, Icon, Variant},
 };
 
+/// Standalone hot-swappable accounts settings surface.
+pub(crate) fn accounts_settings_surface() -> impl IntoElement {
+    ensure_extensions().render_surface(SurfaceId::SETTINGS_ACCOUNTS, accounts_settings_view)
+}
+
 /// The section's body. It follows the store: loading, failed, or ready.
-pub(crate) fn accounts_settings(nav: Nav) -> impl IntoElement {
+fn accounts_settings_view() -> impl IntoElement {
     let store = use_store();
+    let nav = ensure_nav();
+    let extensions = ensure_extensions();
     dynamic(move || match store.load() {
         Load::Loading => ui::loading_state("accounts.loading").into_element(),
         Load::Failed(failure) => {
@@ -30,32 +38,15 @@ pub(crate) fn accounts_settings(nav: Nav) -> impl IntoElement {
             )
             .into_element()
         }
-        Load::Ready => {
-            ui::section(tr("accounts.list.title"), account_list(store, nav)).into_element()
-        }
+        Load::Ready => view()
+            .gap_6()
+            .child(ui::section(
+                tr("accounts.list.title"),
+                account_list(store, nav),
+            ))
+            .child(extensions.render_slot(SlotId::SettingsAccountsAfter))
+            .into_element(),
     })
-}
-
-/// Asks whether to remove `account`, and removes it when the person says
-/// so. A refusal is reported even if the account page has closed.
-pub(crate) fn remove_account(store: Store, account: Account) {
-    store.run_operation(async move {
-        let address = account.address.to_string();
-        let confirmed = ui::confirm_destructive(
-            nsh_core::t!("accounts.list.remove_title", address = &address),
-            "accounts.list.remove_consequence",
-            "accounts.list.remove",
-        )
-        .await;
-        let result = match confirmed {
-            Ok(true) => store.remove_account(account.id).await,
-            Ok(false) => return,
-            Err(error) => Err(error),
-        };
-        if let Err(message) = result {
-            store.report_for("notifications.remove_account", address.into(), message);
-        }
-    });
 }
 
 const SYNC_INTERVAL_PRESETS: [Option<u32>; 8] = [
@@ -217,7 +208,7 @@ fn account_row(
                             address = account.with(|account| account.address.to_string())
                         )))
                     })
-                    .on_press(move || remove_account(store, account.get_untracked())),
+                    .on_press(move || confirm_remove_account(store, account.get_untracked())),
             ),
     )
 }

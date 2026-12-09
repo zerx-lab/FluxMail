@@ -82,13 +82,15 @@ fn Fixture() -> impl IntoElement {
     let nav = Nav::new();
     provide_context(store);
     provide_context(prefs);
+    provide_context(nav);
+    provide_context(crate::extensions::Extensions::new());
     ui::appearance::apply(prefs);
     app_window()
         .id("main")
-        .content(move || fixture_content(store, nav, prefs))
+        .content(move || fixture_content(store))
 }
 
-fn fixture_content(store: Store, nav: Nav, prefs: Preferences) -> impl IntoElement {
+fn fixture_content(store: Store) -> impl IntoElement {
     let rate_count = stored(0_i64);
     let state = move |state, retry_at| {
         store.apply(Event::SyncStateChanged(AccountSync {
@@ -133,7 +135,7 @@ fn fixture_content(store: Store, nav: Nav, prefs: Preferences) -> impl IntoEleme
         )
         .child(when(
             move || store.load() == Load::Ready,
-            move || pages::workbench(store, nav, prefs),
+            pages::workbench_surface,
         ))
         .child(when(modal, move || {
             ui::modal(

@@ -13,6 +13,7 @@ use nsh_core::{
 };
 
 use super::{
+    UiLabel,
     appearance::sidebar_surface,
     button::{ButtonSize, sized_icon_button},
     icon::{Icon, IconSize, icon},
@@ -100,7 +101,7 @@ pub(crate) fn sidebar_toggle(
 pub(crate) struct StripTab<T> {
     pub(crate) value: T,
     pub(crate) glyph: Icon,
-    pub(crate) label: &'static str,
+    pub(crate) label: UiLabel,
     pub(crate) title: Option<SharedString>,
     pub(crate) closable: bool,
 }
@@ -125,7 +126,6 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
             let StripTab {
                 value,
                 glyph,
-                label,
                 closable,
                 ..
             } = item.get_untracked();
@@ -135,7 +135,7 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
                     tab.title
                         .clone()
                         .filter(|text| !text.trim().is_empty())
-                        .unwrap_or_else(|| SharedString::from(nsh_core::t!(label)))
+                        .unwrap_or_else(|| tab.label.resolve())
                 })
             };
             let entrance = motion().entering(fade_in(FAST_MS));
@@ -280,18 +280,19 @@ pub(crate) fn notification_bell_trigger(
         ))
 }
 
-/// A place of the activity bar: its value, glyph and name (a key).
+/// A place of the activity bar: its value, glyph and localized/dynamic label.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Activity<T> {
     value: T,
     glyph: Icon,
-    label: &'static str,
+    label: UiLabel,
 }
 
-pub(crate) fn activity<T>(value: T, glyph: Icon, label: &'static str) -> Activity<T> {
+pub(crate) fn activity<T>(value: T, glyph: Icon, label: impl Into<UiLabel>) -> Activity<T> {
     Activity {
         value,
         glyph,
-        label,
+        label: label.into(),
     }
 }
 
@@ -368,28 +369,27 @@ pub(crate) fn theme_toggle_pill(
 
 /// The activity bar: `top` places from the window's top, `tools` utility
 /// controls above `bottom` places at its foot.
-pub(crate) fn activity_bar<T: Copy + PartialEq + 'static>(
+pub(crate) fn activity_bar<T: Copy + Eq + Hash + 'static>(
     name: &'static str,
-    top: Vec<Activity<T>>,
+    top: impl IntoReactive<Vec<Activity<T>>>,
     tools: impl IntoElement,
-    bottom: Vec<Activity<T>>,
+    bottom: impl IntoReactive<Vec<Activity<T>>>,
     selected: impl Fn() -> T + Copy + 'static,
     on_select: impl Fn(T) + Copy + 'static,
 ) -> impl IntoElement {
     let prefs = use_preferences();
     let reduced = reduce_motion();
-    let place = move |Activity {
-                          value,
-                          glyph,
-                          label,
-                      }: Activity<T>| {
+    let make_row = move |entry: ReadSignal<Activity<T>>| {
+        let Activity { value, glyph, .. } = entry.get_untracked();
         let current = move || selected() == value;
+        let label_for_a11y = move || Some(entry.with(|a| a.label.resolve()));
+        let label_for_tip = move || entry.with(|a| a.label.resolve().to_string());
         settle(
             tab()
                 .selected(current)
                 .on_press(move |_: &()| on_select(value))
-                .accessibility_label(move || Some(SharedString::from(nsh_core::t!(label))))
-                .tooltip(tip(tr(label), Placement::Right))
+                .accessibility_label(label_for_a11y)
+                .tooltip(tip(label_for_tip, Placement::Right))
                 .size(ACTIVITY_ITEM)
                 .items_center()
                 .justify_center()
@@ -429,9 +429,17 @@ pub(crate) fn activity_bar<T: Copy + PartialEq + 'static>(
                         .rounded(move || theme().radius)
                         .bg(move || theme().sidebar_accent)
                 })
-                .children(top.into_iter().map(place).collect::<Vec<_>>())
+                .child(each(
+                    top,
+                    |item: &Activity<T>| item.value,
+                    move |entry, _| make_row(entry),
+                ))
                 .child(view().flex_1())
                 .child(tools)
-                .children(bottom.into_iter().map(place).collect::<Vec<_>>()),
+                .child(each(
+                    bottom,
+                    |item: &Activity<T>| item.value,
+                    move |entry, _| make_row(entry),
+                )),
         )
 }

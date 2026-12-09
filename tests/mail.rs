@@ -432,8 +432,8 @@ fn the_titlebar_task_bell_opens_the_task_panel() {
 
 #[test]
 fn the_sidebar_animates_frames_both_when_collapsing_and_expanding() {
-    use std::sync::{Arc, Mutex};
     use nsh_core::MountItem;
+    use std::sync::{Arc, Mutex};
 
     let dir = tempdir().unwrap();
     let mut app = desktop(Os::MacOs, 1200.0, dir.path());
@@ -465,9 +465,9 @@ fn the_sidebar_animates_frames_both_when_collapsing_and_expanding() {
     app.wait_for(SHOW_SIDEBAR).unwrap();
     let collapse = std::mem::take(&mut *recorded_batches.lock().unwrap());
     assert!(
-        collapse
+        collapse.iter().any(|frames| frames
             .iter()
-            .any(|frames| frames.iter().any(|&(anim, x, w)| anim && x == 0.0 && w == 0.0)),
+            .any(|&(anim, x, w)| anim && x == 0.0 && w == 0.0)),
         "expected collapse to animate sidebar shell to width 0"
     );
 
@@ -479,9 +479,9 @@ fn the_sidebar_animates_frames_both_when_collapsing_and_expanding() {
     app.wait_for(HIDE_SIDEBAR).unwrap();
     let expand = std::mem::take(&mut *recorded_batches.lock().unwrap());
     assert!(
-        expand
+        expand.iter().any(|frames| frames
             .iter()
-            .any(|frames| frames.iter().any(|&(anim, x, w)| anim && x == 0.0 && w > 200.0)),
+            .any(|&(anim, x, w)| anim && x == 0.0 && w > 200.0)),
         "expected expand to animate sidebar shell back to its expanded width"
     );
 }
