@@ -2193,6 +2193,7 @@ mod tests {
                 size: 10,
                 content_id: None,
                 inline: false,
+                location: crate::AttachmentLocation::Remote,
             }],
             security: Some(MessageSecurity {
                 scheme: CryptoScheme::OpenPgp,

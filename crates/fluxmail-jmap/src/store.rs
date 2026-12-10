@@ -10,8 +10,8 @@ use fluxmail_engine::{
     StoreSession, SubmissionStatus,
 };
 use fluxmail_proto::{
-    AclEntry, AclRights, Identity, IdentityFields, JmapAccount, MailboxRole, MessageFlags, Quota,
-    SearchCriteria, SharingPrincipal, Vacation,
+    AclEntry, AclRights, Identity, IdentityFields, JmapAccount, MailboxRole, MessageBody,
+    MessageFlags, MessageId, Quota, SearchCriteria, SharingPrincipal, Vacation,
 };
 
 use crate::client::JmapSession;
@@ -64,6 +64,14 @@ impl StoreSession for JmapSession {
 
     fn fetch_raw(&mut self, id: &str) -> Result<Option<Vec<u8>>, RemoteError> {
         self.fetch_raw(id)
+    }
+
+    fn fetch_body(
+        &mut self,
+        id: &str,
+        message: MessageId,
+    ) -> Result<Option<MessageBody>, RemoteError> {
+        self.fetch_body(id, message)
     }
 
     /// A JMAP part id is a blob id; the blob needs no message to name it.

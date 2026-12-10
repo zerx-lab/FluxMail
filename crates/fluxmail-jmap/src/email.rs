@@ -1,10 +1,13 @@
 //! Emails and mailboxes as JMAP spells them, and their translation to the
 //! engine's values.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use fluxmail_engine::{RemoteFolder, RemoteItem, ServerIdentity};
-use fluxmail_proto::{Correspondent, EmailAddress, MailboxRights, MailboxRole, MessageFlags};
+use fluxmail_engine::{RemoteFolder, RemoteItem, ServerIdentity, parse};
+use fluxmail_proto::{
+    Attachment, AttachmentLocation, Correspondent, EmailAddress, MailboxRights, MailboxRole,
+    MessageBody, MessageFlags, MessageId, PartId,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -30,6 +33,30 @@ pub(crate) const LIST_PROPERTIES: [&str; 17] = [
     "size",
     "hasAttachment",
     "preview",
+];
+
+/// What `Email/get` fetches for a structured body without downloading
+/// attachments.
+pub(crate) const BODY_PROPERTIES: [&str; 19] = [
+    "bodyStructure",
+    "textBody",
+    "htmlBody",
+    "attachments",
+    "bodyValues",
+    "cc",
+    "bcc",
+    "replyTo",
+    "header:Disposition-Notification-To:asAddresses",
+    "header:List-Id",
+    "header:List-Post",
+    "header:List-Archive",
+    "header:List-Unsubscribe",
+    "header:List-Unsubscribe-Post",
+    "header:Importance",
+    "header:X-Priority",
+    "header:Priority",
+    "header:X-MSMail-Priority",
+    "header:Sensitivity",
 ];
 
 /// What `Mailbox/get` fetches.
@@ -156,6 +183,303 @@ impl EmailDoc {
             priority: None,
             follow_up: None,
         }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BodyPartDoc {
+    #[serde(default)]
+    part_id: Option<String>,
+    #[serde(default)]
+    blob_id: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, rename = "type")]
+    mime_type: Option<String>,
+    #[serde(default)]
+    disposition: Option<String>,
+    #[serde(default)]
+    cid: Option<String>,
+    #[serde(default)]
+    sub_parts: Option<Vec<Self>>,
+}
+
+impl BodyPartDoc {
+    fn has_protected(&self) -> bool {
+        self.mime_type
+            .as_deref()
+            .is_some_and(parse::is_protected_mime_type)
+            || self
+                .sub_parts
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(Self::has_protected)
+    }
+
+    fn normalized_cid(&self) -> Option<String> {
+        self.cid
+            .as_deref()
+            .map(|cid| cid.trim().trim_matches(['<', '>']).trim())
+            .filter(|cid| !cid.is_empty())
+            .map(str::to_owned)
+    }
+
+    fn to_attachment(&self, blob_id: String, cid_refs: &[String]) -> Attachment {
+        let content_id = self.normalized_cid();
+        let is_inline_disp = self
+            .disposition
+            .as_deref()
+            .is_some_and(|disp| disp.eq_ignore_ascii_case("inline"));
+        let inline = content_id.as_deref().is_some_and(|cid| {
+            is_inline_disp
+                || cid_refs
+                    .iter()
+                    .any(|reference| reference.eq_ignore_ascii_case(cid))
+        });
+        let mime_type = self
+            .mime_type
+            .as_deref()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "application/octet-stream".to_owned());
+        Attachment {
+            part: PartId(blob_id),
+            name: self
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned),
+            mime_type,
+            size: self.size.unwrap_or(0),
+            content_id,
+            inline,
+            location: AttachmentLocation::Remote,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BodyValueDoc {
+    #[serde(default)]
+    value: String,
+    #[serde(default)]
+    is_encoding_problem: bool,
+    #[serde(default)]
+    is_truncated: bool,
+}
+
+/// An `Email` as `Email/get` returns it for [`BODY_PROPERTIES`].
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EmailBodyDoc {
+    pub(crate) id: String,
+    #[serde(default)]
+    body_structure: Option<BodyPartDoc>,
+    #[serde(default, deserialize_with = "nullable")]
+    text_body: Vec<BodyPartDoc>,
+    #[serde(default, deserialize_with = "nullable")]
+    html_body: Vec<BodyPartDoc>,
+    #[serde(default, deserialize_with = "nullable")]
+    attachments: Vec<BodyPartDoc>,
+    #[serde(default, deserialize_with = "nullable")]
+    body_values: BTreeMap<String, BodyValueDoc>,
+    #[serde(default)]
+    cc: Option<Vec<AddressDoc>>,
+    #[serde(default)]
+    bcc: Option<Vec<AddressDoc>>,
+    #[serde(default)]
+    reply_to: Option<Vec<AddressDoc>>,
+    #[serde(rename = "header:Disposition-Notification-To:asAddresses", default)]
+    receipt_to: Option<Vec<AddressDoc>>,
+    #[serde(rename = "header:List-Id", default)]
+    list_id: Option<String>,
+    #[serde(rename = "header:List-Post", default)]
+    list_post: Option<String>,
+    #[serde(rename = "header:List-Archive", default)]
+    list_archive: Option<String>,
+    #[serde(rename = "header:List-Unsubscribe", default)]
+    list_unsubscribe: Option<String>,
+    #[serde(rename = "header:List-Unsubscribe-Post", default)]
+    list_unsubscribe_post: Option<String>,
+    #[serde(rename = "header:Importance", default)]
+    importance: Option<String>,
+    #[serde(rename = "header:X-Priority", default)]
+    x_priority: Option<String>,
+    #[serde(rename = "header:Priority", default)]
+    priority: Option<String>,
+    #[serde(rename = "header:X-MSMail-Priority", default)]
+    msmail_priority: Option<String>,
+    #[serde(rename = "header:Sensitivity", default)]
+    sensitivity: Option<String>,
+}
+
+impl EmailBodyDoc {
+    pub(crate) fn into_body(self, message: MessageId) -> Option<MessageBody> {
+        let structure = self.body_structure.as_ref()?;
+        if structure.has_protected()
+            || self.text_body.iter().any(BodyPartDoc::has_protected)
+            || self.html_body.iter().any(BodyPartDoc::has_protected)
+            || self.attachments.iter().any(BodyPartDoc::has_protected)
+        {
+            return None;
+        }
+        if self
+            .body_values
+            .values()
+            .any(|value| value.is_truncated || value.is_encoding_problem)
+        {
+            return None;
+        }
+        let mut body_part_ids = HashSet::new();
+        let mut html_parts = Vec::with_capacity(self.html_body.len());
+        for part in &self.html_body {
+            if let Some(id) = &part.part_id {
+                body_part_ids.insert(id.as_str());
+            }
+            let value = part
+                .part_id
+                .as_deref()
+                .and_then(|id| self.body_values.get(id));
+            match value {
+                Some(doc) => html_parts.push(doc.value.as_str()),
+                None if part.size == Some(0) => {}
+                None => return None,
+            }
+        }
+        let mut text_parts = Vec::with_capacity(self.text_body.len());
+        for part in &self.text_body {
+            if let Some(id) = &part.part_id {
+                body_part_ids.insert(id.as_str());
+            }
+            let value = part
+                .part_id
+                .as_deref()
+                .and_then(|id| self.body_values.get(id));
+            match value {
+                Some(doc) => {
+                    let is_html = part
+                        .mime_type
+                        .as_deref()
+                        .is_some_and(|mime| mime.eq_ignore_ascii_case("text/html"));
+                    if is_html {
+                        text_parts.push(parse::html_to_text(&doc.value));
+                    } else {
+                        text_parts.push(doc.value.clone());
+                    }
+                }
+                None if part.size == Some(0) => {}
+                None => return None,
+            }
+        }
+        let html = parse::join(html_parts.into_iter());
+        let mut text = parse::join(text_parts.into_iter());
+        if text.is_none()
+            && let Some(html_str) = html.as_deref()
+        {
+            let converted = parse::html_to_text(html_str);
+            if !converted.trim().is_empty() {
+                text = Some(converted);
+            }
+        }
+        let cid_refs = html
+            .as_deref()
+            .map(parse::cid_references)
+            .unwrap_or_default();
+        let mut attachments = Vec::with_capacity(self.attachments.len());
+        let mut seen_blobs = HashSet::new();
+        for part in &self.attachments {
+            let blob_id = part.blob_id.as_deref().filter(|id| !id.is_empty())?;
+            seen_blobs.insert(blob_id.to_owned());
+            attachments.push(part.to_attachment(blob_id.to_owned(), &cid_refs));
+        }
+        collect_inline_parts(
+            structure,
+            &body_part_ids,
+            &cid_refs,
+            &mut seen_blobs,
+            &mut attachments,
+        );
+        if self.text_body.is_empty() && self.html_body.is_empty() && attachments.is_empty() {
+            return None;
+        }
+        let header_pairs = [
+            ("List-Id", self.list_id.as_deref()),
+            ("List-Post", self.list_post.as_deref()),
+            ("List-Archive", self.list_archive.as_deref()),
+            ("List-Unsubscribe", self.list_unsubscribe.as_deref()),
+            (
+                "List-Unsubscribe-Post",
+                self.list_unsubscribe_post.as_deref(),
+            ),
+            ("Importance", self.importance.as_deref()),
+            ("X-Priority", self.x_priority.as_deref()),
+            ("Priority", self.priority.as_deref()),
+            ("X-MSMail-Priority", self.msmail_priority.as_deref()),
+            ("Sensitivity", self.sensitivity.as_deref()),
+        ];
+        let header_bytes = parse::header_block(
+            header_pairs
+                .into_iter()
+                .filter_map(|(name, value)| value.map(|value| (name, value))),
+        );
+        let fields = parse::header_fields(&header_bytes);
+        Some(MessageBody {
+            cc: correspondents(self.cc),
+            bcc: correspondents(self.bcc),
+            reply_to: correspondents(self.reply_to),
+            text,
+            html,
+            attachments,
+            receipt_to: correspondents(self.receipt_to).into_iter().next(),
+            unsubscribe: fields.unsubscribe,
+            priority: fields.priority,
+            sensitivity: fields.sensitivity,
+            list: fields.list.map(Box::new),
+            ..parse::empty_body(message)
+        })
+    }
+}
+
+fn collect_inline_parts(
+    part: &BodyPartDoc,
+    body_part_ids: &HashSet<&str>,
+    cid_refs: &[String],
+    seen_blobs: &mut HashSet<String>,
+    out: &mut Vec<Attachment>,
+) {
+    if let Some(sub_parts) = &part.sub_parts {
+        for child in sub_parts {
+            collect_inline_parts(child, body_part_ids, cid_refs, seen_blobs, out);
+        }
+        return;
+    }
+    if part
+        .part_id
+        .as_deref()
+        .is_some_and(|id| body_part_ids.contains(id))
+    {
+        return;
+    }
+    let Some(blob_id) = part.blob_id.as_deref().filter(|id| !id.is_empty()) else {
+        return;
+    };
+    if let Some(cid) = part.normalized_cid()
+        && (part
+            .disposition
+            .as_deref()
+            .is_some_and(|disp| disp.eq_ignore_ascii_case("inline"))
+            || cid_refs
+                .iter()
+                .any(|reference| reference.eq_ignore_ascii_case(&cid)))
+        && seen_blobs.insert(blob_id.to_owned())
+    {
+        out.push(part.to_attachment(blob_id.to_owned(), cid_refs));
     }
 }
 

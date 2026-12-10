@@ -50,6 +50,7 @@ pub(crate) struct Shared {
     pub(crate) directory: Box<dyn crate::DirectoryConnector>,
     pub(crate) addressbook: Box<dyn crate::AddressBookConnector>,
     pub(crate) files: Box<dyn crate::Files>,
+    pub(crate) translator: Box<dyn crate::Translator>,
     /// Held while an account's address books sync, so that the account's
     /// worker and an explicit request never sync them at the same time.
     pub(crate) contact_sync: Mutex<()>,
@@ -310,6 +311,7 @@ impl Shared {
             directory: services.directory,
             addressbook: services.addressbook,
             files: services.files,
+            translator: services.translator,
             contact_sync: Mutex::new(()),
             options,
             states: Mutex::new(HashMap::new()),

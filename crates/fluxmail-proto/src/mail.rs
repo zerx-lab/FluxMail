@@ -509,6 +509,10 @@ pub struct Attachment {
     /// Shown within the body rather than as a file (`Content-Disposition:
     /// inline` with a content id).
     pub inline: bool,
+    /// Where this attachment's bytes currently reside (remote server, local raw
+    /// message, or local part cache).
+    #[serde(default)]
+    pub location: crate::AttachmentLocation,
 }
 
 /// How a received message was protected.

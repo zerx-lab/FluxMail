@@ -41,6 +41,9 @@ pub(crate) enum Action {
     ),
     Thread(&'static str, Result<Vec<RemoteItem>, RemoteError>),
     Raw(&'static str, Vec<u8>),
+    Body(&'static str, Box<fluxmail_proto::MessageBody>),
+    Part(&'static str, &'static str, Vec<u8>),
+    PartRange(&'static str, &'static str, u64, u64, Vec<u8>),
     Flags(Vec<(String, MessageFlags, Vec<String>)>),
     Move(
         &'static str,
@@ -283,12 +286,57 @@ impl StoreSession for Script {
 
     #[expect(
         clippy::panic_in_result_fn,
-        reason = "Unexpected attachment fetches fail the test"
+        reason = "Assert the scripted structured body fetch"
     )]
-    fn fetch_part(&mut self, _id: &str, _part: &str) -> Result<Option<Vec<u8>>, RemoteError> {
-        panic!("unexpected server attachment request")
+    fn fetch_body(
+        &mut self,
+        id: &str,
+        message: fluxmail_proto::MessageId,
+    ) -> Result<Option<fluxmail_proto::MessageBody>, RemoteError> {
+        match self.next_if(|action| matches!(action, Action::Body(_, _))) {
+            Some(Action::Body(expected, mut body)) => {
+                assert_eq!(id, expected);
+                body.id = message;
+                Ok(Some(*body))
+            }
+            _ => Ok(None),
+        }
     }
 
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Unexpected attachment fetches fail the test"
+    )]
+    fn fetch_part(&mut self, id: &str, part: &str) -> Result<Option<Vec<u8>>, RemoteError> {
+        let Some(Action::Part(expected_id, expected_part, bytes)) = self.next() else {
+            panic!("unexpected server attachment request")
+        };
+        assert_eq!((id, part), (expected_id, expected_part));
+        Ok(Some(bytes))
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Unexpected attachment range fetches fail the test"
+    )]
+    fn fetch_part_range(
+        &mut self,
+        id: &str,
+        part: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<Option<Vec<u8>>, RemoteError> {
+        let Some(Action::PartRange(expected_id, expected_part, exp_off, exp_len, bytes)) =
+            self.next()
+        else {
+            panic!("unexpected server attachment range request")
+        };
+        assert_eq!(
+            (id, part, offset, length),
+            (expected_id, expected_part, exp_off, exp_len)
+        );
+        Ok(Some(bytes))
+    }
     #[expect(
         clippy::panic_in_result_fn,
         reason = "Assert the scripted flag changes"
@@ -2776,5 +2824,117 @@ fn a_gmail_account_refuses_focused_and_keyword_colors_without_asking_its_server(
             .all(|error| kind(error) == FailureKind::Unsupported)
     );
     assert_eq!(script.connects(), connects, "nothing asked the server");
+    script.assert_done();
+}
+
+#[test]
+fn large_store_message_uses_lazy_fetch_body_and_transitions_remote_to_cached() {
+    let mut large = item("big-mail", 100);
+    large.size = 2 * 1024 * 1024;
+    large.has_attachments = Some(true);
+    let lazy_body = fluxmail_proto::MessageBody {
+        id: fluxmail_proto::MessageId::new(0),
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        reply_to: Vec::new(),
+        text: Some("See attached PDF.".to_owned()),
+        html: None,
+        attachments: vec![fluxmail_proto::Attachment {
+            part: PartId("blob-pdf-1".to_owned()),
+            name: Some("report.pdf".to_owned()),
+            mime_type: "application/pdf".to_owned(),
+            size: 1_800_000,
+            content_id: None,
+            inline: false,
+            location: fluxmail_proto::AttachmentLocation::Remote,
+        }],
+        security: None,
+        receipt_to: None,
+        unsubscribe: None,
+        report: None,
+        invitation: None,
+        protected_headers: None,
+        safe_html: None,
+        blocked_remote: 0,
+        remote_allowed: false,
+        priority: None,
+        sensitivity: None,
+        list: None,
+    };
+
+    let mut script = Script::new([
+        Action::Folders(vec![folder("INBOX", "Inbox", None, 1)]),
+        Action::Delta("INBOX", None, delta(vec![large], "s1", false, false)),
+        Action::Body("big-mail", Box::new(lazy_body.clone())),
+        Action::PartRange("big-mail", "blob-pdf-1", 0, 4, b"%PDF".to_vec()),
+        Action::Part("big-mail", "blob-pdf-1", b"%PDF-1.7 full content".to_vec()),
+        Action::Body("big-mail", Box::new(lazy_body)),
+    ]);
+    script.features.part_ranges = true;
+
+    let (fx, engine, _events, account) = started(
+        ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
+        &script,
+    );
+    let message = remote_message(&fx, remote_mailbox(&fx, account, "INBOX"), "big-mail").unwrap();
+
+    // 1. Opening the large message fetches structured body only (never fetch_raw).
+    let Response::MessageBody(body1) = engine.query(Query::MessageBody { id: message }).unwrap()
+    else {
+        panic!("expected MessageBody");
+    };
+    assert_eq!(body1.attachments.len(), 1);
+    assert_eq!(
+        body1.attachments[0].location,
+        fluxmail_proto::AttachmentLocation::Remote
+    );
+    assert!(fx.storage.message_body(message).unwrap().is_none());
+
+    // 2. Range fetch hits fetch_part_range without pulling the full blob.
+    let Response::Attachment(head) = engine
+        .query(Query::Attachment {
+            message,
+            part: PartId("blob-pdf-1".to_owned()),
+            range: Some((0, 4)),
+        })
+        .unwrap()
+    else {
+        panic!("expected Attachment range");
+    };
+    assert_eq!(head.0, b"%PDF");
+
+    // 3. Full part fetch pulls the attachment on demand and caches it in message_parts.
+    let Response::Attachment(full) = engine
+        .query(Query::Attachment {
+            message,
+            part: PartId("blob-pdf-1".to_owned()),
+            range: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected Attachment full");
+    };
+    assert_eq!(full.0, b"%PDF-1.7 full content");
+
+    // 4. Subsequent MessageBody reflects Cached location, and re-reading Attachment hits local cache.
+    let Response::MessageBody(body2) = engine.query(Query::MessageBody { id: message }).unwrap()
+    else {
+        panic!("expected MessageBody");
+    };
+    assert_eq!(
+        body2.attachments[0].location,
+        fluxmail_proto::AttachmentLocation::Cached
+    );
+    let Response::Attachment(cached) = engine
+        .query(Query::Attachment {
+            message,
+            part: PartId("blob-pdf-1".to_owned()),
+            range: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected cached Attachment");
+    };
+    assert_eq!(cached.0, b"%PDF-1.7 full content");
     script.assert_done();
 }

@@ -1597,6 +1597,7 @@ fn engine_over_sqlite_applies_commands_and_publishes_events() {
             directory: Box::new(UnusedService),
             addressbook: Box::new(UnusedService),
             files: Box::new(UnusedService),
+            translator: Box::new(UnusedService),
         },
         EngineOptions::default(),
     );

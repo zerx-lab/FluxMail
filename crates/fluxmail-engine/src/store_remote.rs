@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fluxmail_proto::{
-    AclEntry, AclRights, Correspondent, IdentityFields, JmapAccount, MailboxRole, MessageFlags,
-    Quota, Rule, SearchCriteria, SharingPrincipal, Vacation,
+    AclEntry, AclRights, Correspondent, IdentityFields, JmapAccount, MailboxRole, MessageBody,
+    MessageFlags, MessageId, Quota, Rule, SearchCriteria, SharingPrincipal, Vacation,
 };
 
 use crate::{
@@ -330,6 +330,17 @@ pub trait StoreSession: Send {
 
     /// The raw RFC 5322 bytes of a message; `None` when it is gone.
     fn fetch_raw(&mut self, id: &str) -> Result<Option<Vec<u8>>, RemoteError>;
+
+    /// A message's structured body without downloading its attachments, when
+    /// the server offers one; `None` lets the driver fall back to
+    /// [`fetch_raw`](Self::fetch_raw).
+    fn fetch_body(
+        &mut self,
+        _id: &str,
+        _message: MessageId,
+    ) -> Result<Option<MessageBody>, RemoteError> {
+        Ok(None)
+    }
 
     /// Decodes an attachment by its server-issued identifier, such as a JMAP
     /// blob id, Graph attachment id or Gmail attachment id. `None` when the

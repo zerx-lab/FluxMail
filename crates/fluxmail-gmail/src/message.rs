@@ -5,7 +5,9 @@ use base64::{
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
 };
 use fluxmail_engine::{RemoteError, RemoteItem, parse};
-use fluxmail_proto::MessageFlags;
+use fluxmail_proto::{
+    Attachment, AttachmentLocation, MessageBody, MessageFlags, MessageId, PartId,
+};
 use serde::Deserialize;
 
 use crate::{
@@ -44,7 +46,20 @@ struct MimePart {
     #[serde(default)]
     headers: Vec<Header>,
     #[serde(default)]
+    body: PartBody,
+    #[serde(default)]
     parts: Vec<Self>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartBody {
+    #[serde(default)]
+    attachment_id: Option<String>,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    data: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -63,18 +78,18 @@ impl MimePart {
         })
     }
 
+    fn header_block(&self) -> Vec<u8> {
+        parse::header_block(
+            self.headers
+                .iter()
+                .map(|header| (header.name.as_str(), header.value.as_str())),
+        )
+    }
+
     fn listing(&self) -> parse::Listing {
         // Feed Gmail's wire headers into the same RFC 5322 and RFC 2047
         // parser used to read the raw source and other stores' listings.
-        let mut block = Vec::new();
-        for header in &self.headers {
-            block.extend_from_slice(header.name.as_bytes());
-            block.extend_from_slice(b": ");
-            block.extend_from_slice(header.value.as_bytes());
-            block.extend_from_slice(b"\r\n");
-        }
-        block.extend_from_slice(b"\r\n");
-        parse::listing(&block)
+        parse::listing(&self.header_block())
     }
 
     fn has_files(&self, related: bool) -> bool {
@@ -247,6 +262,225 @@ pub(crate) fn fetch_raw(http: &Http, id: &str) -> Result<Option<Vec<u8>>, Remote
     http.get_optional::<Raw>(&format!("/messages/{}?format=raw", segment(id)))?
         .map(|response| decode(&response.raw))
         .transpose()
+}
+
+struct RawAttachment {
+    part_id: String,
+    name: Option<String>,
+    mime_type: String,
+    size: u64,
+    content_id: Option<String>,
+    inline_disposition: bool,
+}
+
+#[derive(Default)]
+struct CollectedBody {
+    text_parts: Vec<String>,
+    html_parts: Vec<String>,
+    attachments: Vec<RawAttachment>,
+    fallback_to_raw: bool,
+}
+
+fn header_param<'a>(value: &'a str, wanted: &str) -> Option<&'a str> {
+    value.split(';').skip(1).find_map(|param| {
+        let (key, val) = param.split_once('=')?;
+        key.trim()
+            .eq_ignore_ascii_case(wanted)
+            .then(|| val.trim().trim_matches('"').trim())
+    })
+}
+
+fn collect_parts(part: &MimePart, out: &mut CollectedBody) -> Result<(), RemoteError> {
+    let mime = part.mime_type.trim();
+    if parse::is_protected_mime_type(mime) {
+        out.fallback_to_raw = true;
+        return Ok(());
+    }
+    if mime
+        .split('/')
+        .next()
+        .is_some_and(|media| media.eq_ignore_ascii_case("multipart"))
+    {
+        for child in &part.parts {
+            collect_parts(child, out)?;
+            if out.fallback_to_raw {
+                return Ok(());
+            }
+        }
+        return Ok(());
+    }
+    if mime.eq_ignore_ascii_case("message/rfc822") {
+        if let Some(attachment_id) = part
+            .body
+            .attachment_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+        {
+            let disposition = part
+                .header("Content-Disposition")
+                .and_then(|value| value.split(';').next())
+                .unwrap_or_default()
+                .trim();
+            out.attachments.push(RawAttachment {
+                part_id: attachment_id.to_owned(),
+                name: (!part.filename.trim().is_empty()).then(|| part.filename.trim().to_owned()),
+                mime_type: "message/rfc822".to_owned(),
+                size: part.body.size,
+                content_id: part
+                    .header("Content-ID")
+                    .map(|id| id.trim().trim_matches(['<', '>']).trim())
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned),
+                inline_disposition: disposition.eq_ignore_ascii_case("inline"),
+            });
+        } else {
+            out.fallback_to_raw = true;
+        }
+        return Ok(());
+    }
+    if (mime.eq_ignore_ascii_case("text/calendar") || mime.eq_ignore_ascii_case("application/ics"))
+        && part.body.attachment_id.is_none()
+    {
+        out.fallback_to_raw = true;
+        return Ok(());
+    }
+    let disposition = part
+        .header("Content-Disposition")
+        .and_then(|value| value.split(';').next())
+        .unwrap_or_default()
+        .trim();
+    let is_attachment_disp = disposition.eq_ignore_ascii_case("attachment");
+    let is_inline_disp = disposition.eq_ignore_ascii_case("inline");
+    let is_text_or_html =
+        mime.eq_ignore_ascii_case("text/plain") || mime.eq_ignore_ascii_case("text/html");
+    if is_text_or_html && !is_attachment_disp && part.filename.trim().is_empty() {
+        if part.body.attachment_id.is_some() || (part.body.data.is_none() && part.body.size > 0) {
+            out.fallback_to_raw = true;
+            return Ok(());
+        }
+        if let Some(data) = &part.body.data {
+            let raw_bytes = decode(data)?;
+            let charset = part
+                .header("Content-Type")
+                .and_then(|value| header_param(value, "charset"));
+            let decoded = parse::decode_charset(charset, &raw_bytes);
+            if mime.eq_ignore_ascii_case("text/plain") {
+                out.text_parts.push(decoded);
+            } else {
+                out.html_parts.push(decoded);
+            }
+        }
+        return Ok(());
+    }
+    let Some(attachment_id) = part
+        .body
+        .attachment_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+    else {
+        out.fallback_to_raw = true;
+        return Ok(());
+    };
+    let normalized_mime = if mime.is_empty() {
+        "application/octet-stream".to_owned()
+    } else {
+        mime.to_ascii_lowercase()
+    };
+    out.attachments.push(RawAttachment {
+        part_id: attachment_id.to_owned(),
+        name: (!part.filename.trim().is_empty()).then(|| part.filename.trim().to_owned()),
+        mime_type: normalized_mime,
+        size: part.body.size,
+        content_id: part
+            .header("Content-ID")
+            .map(|id| id.trim().trim_matches(['<', '>']).trim())
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned),
+        inline_disposition: is_inline_disp,
+    });
+    Ok(())
+}
+
+pub(crate) fn fetch_body(
+    http: &Http,
+    id: &str,
+    message_id: MessageId,
+) -> Result<Option<MessageBody>, RemoteError> {
+    let Some(msg): Option<Message> =
+        http.get_optional(&format!("/messages/{}?format=full", segment(id)))?
+    else {
+        return Ok(None);
+    };
+    if msg.id != id {
+        return Err(protocol("Gmail returned body for a different message"));
+    }
+    let Some(payload) = msg.payload else {
+        return Ok(None);
+    };
+    let mut collected = CollectedBody::default();
+    collect_parts(&payload, &mut collected)?;
+    if collected.fallback_to_raw {
+        return Ok(None);
+    }
+    if collected.attachments.is_empty() && msg.size_estimate < 512 * 1024 {
+        return Ok(None);
+    }
+    if collected.text_parts.is_empty()
+        && collected.html_parts.is_empty()
+        && collected.attachments.is_empty()
+    {
+        return Ok(None);
+    }
+    let html = parse::join(collected.html_parts.iter().map(String::as_str));
+    let mut text = parse::join(collected.text_parts.iter().map(String::as_str));
+    if text.is_none()
+        && let Some(html_str) = html.as_deref()
+    {
+        let converted = parse::html_to_text(html_str);
+        if !converted.trim().is_empty() {
+            text = Some(converted);
+        }
+    }
+    let cid_refs = html
+        .as_deref()
+        .map(parse::cid_references)
+        .unwrap_or_default();
+    let attachments = collected
+        .attachments
+        .into_iter()
+        .map(|att| {
+            let inline = att.content_id.as_deref().is_some_and(|cid| {
+                att.inline_disposition
+                    || cid_refs
+                        .iter()
+                        .any(|reference| reference.eq_ignore_ascii_case(cid))
+            });
+            Attachment {
+                part: PartId(att.part_id),
+                name: att.name,
+                mime_type: att.mime_type,
+                size: att.size,
+                content_id: att.content_id,
+                inline,
+                location: AttachmentLocation::Remote,
+            }
+        })
+        .collect();
+    let fields = parse::header_fields(&payload.header_block());
+    Ok(Some(MessageBody {
+        cc: fields.cc,
+        bcc: fields.bcc,
+        reply_to: fields.reply_to,
+        text,
+        html,
+        attachments,
+        receipt_to: fields.receipt_to,
+        unsubscribe: fields.unsubscribe,
+        priority: fields.priority,
+        sensitivity: fields.sensitivity,
+        list: fields.list.map(Box::new),
+        ..parse::empty_body(message_id)
+    }))
 }
 
 pub(crate) fn fetch_part(

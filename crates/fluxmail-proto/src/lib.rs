@@ -39,6 +39,7 @@ macro_rules! id {
 mod account;
 mod acl;
 mod address;
+mod attachment_security;
 mod auth;
 mod autocrypt;
 mod bytes;
@@ -67,6 +68,10 @@ mod trust;
 pub use account::{Account, AccountId, JmapAccount, NewAccount};
 pub use acl::{AclEntry, AclRights, PrincipalKind, SharingPrincipal};
 pub use address::{AddressError, EmailAddress};
+pub use attachment_security::{
+    AttachmentAction, AttachmentFinding, AttachmentLocation, AttachmentRiskLevel,
+    AttachmentSecurityReport, AttachmentThreatKind,
+};
 pub use auth::{
     ArcResult, AuthVerdict, DkimAlgorithm, DkimKeyConfig, DkimKeySource, DkimSignatureResult,
     DmarcAlignment, DmarcPolicy, DmarcPsd, DmarcResult, MarkCertificate, MessageAuthentication,

@@ -1,8 +1,11 @@
 //! Graph's JSON as far as FluxMail reads it, and what it becomes in the
 //! engine's terms.
 
-use fluxmail_engine::{RemoteError, RemoteItem};
-use fluxmail_proto::{Correspondent, FollowUp, MessageFlags, Priority};
+use fluxmail_engine::{RemoteError, RemoteItem, parse};
+use fluxmail_proto::{
+    Attachment, AttachmentLocation, Correspondent, FollowUp, MessageBody, MessageFlags, MessageId,
+    PartId, Priority,
+};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -76,6 +79,20 @@ pub(crate) fn message_options() -> String {
         "$select={}&$expand={}",
         value(MESSAGE_SELECT),
         value(EXPAND)
+    )
+}
+
+const BODY_SELECT: &str =
+    "id,ccRecipients,bccRecipients,replyTo,body,hasAttachments,importance,internetMessageHeaders";
+
+pub(crate) fn body_options() -> String {
+    format!("$select={}", value(BODY_SELECT))
+}
+
+pub(crate) fn attachments_options() -> String {
+    format!(
+        "$select={}",
+        value("id,name,contentType,size,isInline,contentId")
     )
 }
 
@@ -316,6 +333,203 @@ fn message_ids(text: &str) -> Vec<String> {
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WireMessageBody {
+    #[serde(default)]
+    pub(crate) id: String,
+    #[serde(default, deserialize_with = "or_default")]
+    cc_recipients: Vec<Recipient>,
+    #[serde(default, deserialize_with = "or_default")]
+    bcc_recipients: Vec<Recipient>,
+    #[serde(default, deserialize_with = "or_default")]
+    reply_to: Vec<Recipient>,
+    body: Option<ItemBody>,
+    pub(crate) has_attachments: Option<bool>,
+    importance: Option<String>,
+    #[serde(default, deserialize_with = "or_default")]
+    internet_message_headers: Vec<MessageHeader>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemBody {
+    content_type: Option<String>,
+    content: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MessageHeader {
+    name: Option<String>,
+    value: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WireAttachment {
+    #[serde(rename = "@odata.type")]
+    odata_type: Option<String>,
+    id: Option<String>,
+    name: Option<String>,
+    content_type: Option<String>,
+    size: Option<i64>,
+    is_inline: Option<bool>,
+    content_id: Option<String>,
+}
+
+impl WireAttachment {
+    pub(crate) fn is_unsupported_or_protected(&self) -> bool {
+        if let Some(kind) = self.odata_type.as_deref()
+            && !kind.eq_ignore_ascii_case("#microsoft.graph.fileAttachment")
+        {
+            return true;
+        }
+        if self.id.as_deref().is_none_or(str::is_empty) {
+            return true;
+        }
+        if self
+            .content_type
+            .as_deref()
+            .is_some_and(parse::is_protected_mime_type)
+        {
+            return true;
+        }
+        self.name.as_deref().is_some_and(|name| {
+            let trimmed = name.trim();
+            trimmed.eq_ignore_ascii_case("smime.p7m") || trimmed.eq_ignore_ascii_case("smime.p7s")
+        })
+    }
+}
+
+impl WireMessageBody {
+    pub(crate) fn has_protected_header(&self) -> bool {
+        self.internet_message_headers.iter().any(|header| {
+            header
+                .name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case("Content-Type"))
+                && header
+                    .value
+                    .as_deref()
+                    .is_some_and(parse::is_protected_mime_type)
+        })
+    }
+
+    pub(crate) fn into_body(
+        self,
+        message: MessageId,
+        attachments: Vec<WireAttachment>,
+    ) -> Option<MessageBody> {
+        if self.has_protected_header()
+            || attachments
+                .iter()
+                .any(WireAttachment::is_unsupported_or_protected)
+        {
+            return None;
+        }
+        let item_body = self.body?;
+        let content = item_body.content.unwrap_or_default();
+        let (text, html) = if item_body
+            .content_type
+            .as_deref()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("html"))
+        {
+            let html = (!content.trim().is_empty()).then_some(content);
+            let text = html
+                .as_deref()
+                .map(parse::html_to_text)
+                .filter(|converted| !converted.trim().is_empty());
+            (text, html)
+        } else {
+            let text = (!content.trim().is_empty()).then_some(content);
+            (text, None)
+        };
+        let cid_refs = html
+            .as_deref()
+            .map(parse::cid_references)
+            .unwrap_or_default();
+        let mapped_attachments = attachments
+            .into_iter()
+            .map(|att| {
+                let id = att.id?;
+                let content_id = att
+                    .content_id
+                    .as_deref()
+                    .map(|cid| cid.trim().trim_matches(['<', '>']).trim())
+                    .filter(|cid| !cid.is_empty())
+                    .map(str::to_owned);
+                let inline = content_id.as_deref().is_some_and(|cid| {
+                    att.is_inline.unwrap_or(false)
+                        || cid_refs
+                            .iter()
+                            .any(|reference| reference.eq_ignore_ascii_case(cid))
+                });
+                let mime_type = att
+                    .content_type
+                    .as_deref()
+                    .map(|kind| kind.trim().to_ascii_lowercase())
+                    .filter(|kind| !kind.is_empty())
+                    .unwrap_or_else(|| "application/octet-stream".to_owned());
+                Some(Attachment {
+                    part: PartId(id),
+                    name: att
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned),
+                    mime_type,
+                    size: u64::try_from(att.size.unwrap_or(0).max(0)).unwrap_or(u64::MAX),
+                    content_id,
+                    inline,
+                    location: AttachmentLocation::Remote,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let header_bytes = parse::header_block(
+            self.internet_message_headers
+                .iter()
+                .filter_map(|header| Some((header.name.as_deref()?, header.value.as_deref()?))),
+        );
+        let fields = parse::header_fields(&header_bytes);
+        let cc = if self.cc_recipients.is_empty() {
+            fields.cc
+        } else {
+            correspondents(self.cc_recipients)
+        };
+        let bcc = if self.bcc_recipients.is_empty() {
+            fields.bcc
+        } else {
+            correspondents(self.bcc_recipients)
+        };
+        let reply_to = if self.reply_to.is_empty() {
+            fields.reply_to
+        } else {
+            correspondents(self.reply_to)
+        };
+        let priority = match self.importance.as_deref() {
+            Some(value) if value.eq_ignore_ascii_case("high") => Some(Priority::High),
+            Some(value) if value.eq_ignore_ascii_case("low") => Some(Priority::Low),
+            Some(value) if value.eq_ignore_ascii_case("normal") => None,
+            _ => fields.priority,
+        };
+        Some(MessageBody {
+            cc,
+            bcc,
+            reply_to,
+            text,
+            html,
+            attachments: mapped_attachments,
+            receipt_to: fields.receipt_to,
+            unsubscribe: fields.unsubscribe,
+            priority,
+            sensitivity: fields.sensitivity,
+            list: fields.list.map(Box::new),
+            ..parse::empty_body(message)
+        })
+    }
 }
 
 #[cfg(test)]

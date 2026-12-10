@@ -11,7 +11,7 @@
 
 use fluxmail_proto::{MailboxId, MailboxRole, MessageId};
 
-use super::serve::{enter_message, whole};
+use super::serve::prefetch_body;
 use super::sync::Between;
 use crate::shared::Ctx;
 use crate::{BodyState, Error, MailSession};
@@ -50,13 +50,13 @@ pub(super) fn run(
         let mut before = None;
         loop {
             let limit = BATCH.min(budget);
-            let found = ctx.lock()?.unpreviewed(mailbox, before, below, limit)?;
+            let found = ctx.lock()?.unpreviewed(mailbox, before, u32::MAX, limit)?;
             for &id in &found {
                 if between(&mut *session).is_break() {
                     return Ok(());
                 }
                 budget = budget.saturating_sub(1);
-                match download(session, ctx, id) {
+                match download(session, ctx, id, below) {
                     Ok(()) | Err(Error::MessageGone(_)) => {}
                     Err(Error::Remote(refused)) if refused.is_refusal() => log::warn!(
                         "account {}: the server refused the body of message {id}: {refused}",
@@ -94,7 +94,12 @@ fn mailboxes(ctx: &Ctx<'_>) -> Result<Vec<MailboxId>, Error> {
 
 /// Downloads the message's body, unless it was kept or deleted since it was
 /// listed.
-fn download(session: &mut dyn MailSession, ctx: &Ctx<'_>, id: MessageId) -> Result<(), Error> {
+fn download(
+    session: &mut dyn MailSession,
+    ctx: &Ctx<'_>,
+    id: MessageId,
+    max_bytes: u32,
+) -> Result<(), Error> {
     let location = {
         let storage = ctx.lock()?;
         if storage.body_state(id)? != Some(BodyState::Missing) {
@@ -105,6 +110,5 @@ fn download(session: &mut dyn MailSession, ctx: &Ctx<'_>, id: MessageId) -> Resu
     let Some(location) = location else {
         return Ok(());
     };
-    enter_message(session, ctx, id, &location)?;
-    whole(session, ctx, id, &location).map(|_body| ())
+    prefetch_body(session, ctx, id, &location, max_bytes)
 }

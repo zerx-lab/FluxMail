@@ -6,6 +6,7 @@ use std::any::Any;
 use fluxmail_proto::{
     AccountId, CertificateInfo, CryptoScheme, Directory, DkimKeySource, EmailAddress, Endpoint,
     MessageAuthentication, OAuthProvider, SenderLogo, ServerProtocol, ServerSettings,
+    TranslationRequest, TranslationResult,
 };
 
 use super::engine::{
@@ -61,6 +62,12 @@ impl Files for UnusedService {
 
     fn read(&self, _path: &str) -> Result<Vec<u8>, FileError> {
         unexpected("Files::read")
+    }
+}
+
+impl super::engine::Translator for UnusedService {
+    fn translate(&self, _request: &TranslationRequest) -> Result<TranslationResult, RemoteError> {
+        unexpected("Translator::translate")
     }
 }
 

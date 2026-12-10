@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 
 use fluxmail_proto::{
-    AccountId, Bytes, Event, MailboxId, MessageBody, MessageId, MessageScope, MessageSource,
-    MessageSummary, PartId, Quota, QuotaLimit, RemoteSearch, Report, ReportKind, Search,
-    SearchCriteria, SearchCursor, SearchResult, SearchScope, SearchSnippet, ServerSettings,
+    AccountId, AttachmentLocation, Bytes, Event, MailboxId, MessageBody, MessageId, MessageScope,
+    MessageSource, MessageSummary, PartId, Quota, QuotaLimit, RemoteSearch, Report, ReportKind,
+    Search, SearchCriteria, SearchCursor, SearchResult, SearchScope, SearchSnippet, ServerSettings,
     ThreadId, ThreadNode, ThreadSummary,
 };
 
@@ -14,7 +14,7 @@ use crate::driver::{self, Capability, Reply, Request};
 use crate::ops;
 use crate::parse;
 use crate::threading;
-use crate::{Error, MessageLocation, cut};
+use crate::{BodyState, Error, MessageLocation, cut};
 
 impl Engine {
     /// Up to `limit` messages of `scope`, newest first, after `before`.
@@ -143,6 +143,19 @@ impl Engine {
         }
         self.track_invitation(account, &mut body)?;
         self.protect_html(id, &mut body)?;
+        if !body.attachments.is_empty() {
+            let storage = self.shared.lock()?;
+            let has_raw = storage.body_state(id)? == Some(BodyState::Complete);
+            for attachment in &mut body.attachments {
+                attachment.location = if storage.message_part(id, &attachment.part)?.is_some() {
+                    AttachmentLocation::Cached
+                } else if has_raw {
+                    AttachmentLocation::LocalMessage
+                } else {
+                    AttachmentLocation::Remote
+                };
+            }
+        }
         Ok(body)
     }
 
@@ -197,11 +210,8 @@ impl Engine {
                 None => whole,
             }));
         }
-        let data = match range {
-            None => self
-                .ask_message(message, |id, location| Request::Part { id, location, part })?
-                .part()?,
-            Some((offset, length)) => self
+        if let Some((offset, length)) = range {
+            let data = self
                 .ask_message(message, |id, location| Request::PartRange {
                     id,
                     location,
@@ -209,8 +219,26 @@ impl Engine {
                     offset,
                     length,
                 })?
-                .range(offset, length)?,
-        };
+                .range(offset, length)?;
+            return Ok(Bytes(data));
+        }
+        let data = self
+            .ask_message(message, |id, location| Request::Part {
+                id,
+                location,
+                part: part.clone(),
+            })?
+            .part()?;
+        let mut storage = self.shared.lock()?;
+        if storage.message_part(message, &part)?.is_none()
+            && storage.body_state(message)? == Some(BodyState::Complete)
+            && storage
+                .message_body(message)?
+                .is_some_and(|raw| raw.len() >= 1024 * 1024)
+        {
+            storage.set_message_part(message, &part, data.clone())?;
+            storage.prune_parts(self.shared.options.part_cache_bytes)?;
+        }
         Ok(Bytes(data))
     }
 

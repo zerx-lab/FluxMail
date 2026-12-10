@@ -16,13 +16,16 @@
 //! filter.
 
 use fluxmail_engine::{Delta, RemoteError, RemoteItem};
-use fluxmail_proto::SearchCriteria;
+use fluxmail_proto::{MessageBody, MessageId, SearchCriteria};
 
 use crate::http::{Reply, protocol, segment, value};
 use crate::search::{self, Plan};
 use crate::session::GraphSession;
 use crate::stamp;
-use crate::wire::{Id, Page, WireMessage, message_options};
+use crate::wire::{
+    Id, Page, WireAttachment, WireMessage, WireMessageBody, attachments_options, body_options,
+    message_options,
+};
 
 /// Messages per page of a listing: full items are large, and Graph answers
 /// pages of hundreds of them with a gateway timeout.
@@ -287,6 +290,58 @@ impl GraphSession {
             return Ok(None);
         }
         Ok(Some(reply.ok()?.body))
+    }
+
+    pub(crate) fn fetch_body(
+        &self,
+        id: &str,
+        message: MessageId,
+    ) -> Result<Option<MessageBody>, RemoteError> {
+        let reply = self.http.get(
+            &self
+                .http
+                .under(&format!("/messages/{}?{}", segment(id), body_options())),
+            None,
+        )?;
+        if reply.status == 404 {
+            return Ok(None);
+        }
+        let wire = reply.ok()?.json::<WireMessageBody>()?;
+        if !wire.id.is_empty() && wire.id != id {
+            return Err(protocol("Graph returned body for a different message"));
+        }
+        if wire.has_protected_header() {
+            return Ok(None);
+        }
+        let mut attachments = Vec::new();
+        if wire.has_attachments == Some(true) {
+            let mut att_reply = self.http.get(
+                &self.http.under(&format!(
+                    "/messages/{}/attachments?{}",
+                    segment(id),
+                    attachments_options()
+                )),
+                None,
+            )?;
+            loop {
+                if att_reply.status == 404 {
+                    return Ok(None);
+                }
+                let Page { value, next, .. } = att_reply.ok()?.json::<Page<WireAttachment>>()?;
+                if value
+                    .iter()
+                    .any(WireAttachment::is_unsupported_or_protected)
+                {
+                    return Ok(None);
+                }
+                attachments.extend(value);
+                match next {
+                    Some(link) => att_reply = self.http.follow(&link, None)?,
+                    None => break,
+                }
+            }
+        }
+        Ok(wire.into_body(message, attachments))
     }
 
     pub(crate) fn fetch_part(&self, id: &str, part: &str) -> Result<Option<Vec<u8>>, RemoteError> {

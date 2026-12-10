@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use fluxmail_engine::{Delta, RemoteError, RemoteItem};
-use fluxmail_proto::{Quota, QuotaResource, SearchCriteria};
+use fluxmail_proto::{MessageBody, MessageId, Quota, QuotaResource, SearchCriteria};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -12,7 +12,7 @@ use crate::api::{
     Batch, CallError, GetResult, QueryChangesResult, QueryResult, protocol, unsupported,
 };
 use crate::client::JmapSession;
-use crate::email::{EmailDoc, LIST_PROPERTIES, QuotaDoc};
+use crate::email::{BODY_PROPERTIES, EmailBodyDoc, EmailDoc, LIST_PROPERTIES, QuotaDoc};
 use crate::email::{format_utc, parse_date};
 use crate::filter::{email_filter, outside, sort};
 use crate::session::expand;
@@ -487,6 +487,33 @@ impl JmapSession {
         }
     }
 
+    /// Structured message body without downloading attachment blobs.
+    pub(crate) fn fetch_body(
+        &mut self,
+        id: &str,
+        message: MessageId,
+    ) -> Result<Option<MessageBody>, RemoteError> {
+        let account = self.account();
+        let mut batch = Batch::new();
+        let get = batch.call(
+            "Email/get",
+            &account,
+            json!({
+                "ids": [id],
+                "properties": BODY_PROPERTIES,
+                "fetchTextBodyValues": true,
+                "fetchHTMLBodyValues": true,
+                "maxBodyValueBytes": 2_097_152,
+            }),
+        );
+        let reply = self.run(&batch)?;
+        let got: GetResult<EmailBodyDoc> = reply.require(&get)?;
+        Ok(got
+            .list
+            .into_iter()
+            .find(|doc| doc.id == id)
+            .and_then(|doc| doc.into_body(message)))
+    }
     /// The decoded content of the part held by blob `part`.
     pub(crate) fn download_part(&mut self, part: &str) -> Result<Option<Vec<u8>>, RemoteError> {
         self.download(part, "attachment", "application/octet-stream")

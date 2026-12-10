@@ -15,13 +15,13 @@
 use std::{borrow::Cow, sync::LazyLock};
 
 use fluxmail_proto::{
-    Attachment, Correspondent, Invitation, MessageBody, MessageId, PartId, Priority, Report,
-    ReportedAuthentication, Sensitivity, Unsubscribe,
+    Attachment, AttachmentLocation, Correspondent, Invitation, ListInfo, MessageBody, MessageId,
+    PartId, Priority, Report, ReportedAuthentication, Sensitivity, Unsubscribe,
 };
 use http::{Uri, uri::Scheme};
 use mail_parser::{
     AddressList, Charset, DateTime, HeaderForm, HeaderName, Headers, Message, MessageParser,
-    MessagePart, MessageRef, PartKind, PartRole, html_to_text,
+    MessagePart, MessageRef, PartKind, PartRole,
 };
 use percent_encoding::percent_decode_str;
 
@@ -137,6 +137,71 @@ pub fn listing(block: &[u8]) -> Listing {
     }
 }
 
+/// Header-derived metadata fields of a [`MessageBody`] parsed from an RFC 5322
+/// header block.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeaderFields {
+    pub cc: Vec<Correspondent>,
+    pub bcc: Vec<Correspondent>,
+    pub reply_to: Vec<Correspondent>,
+    pub receipt_to: Option<Correspondent>,
+    pub unsubscribe: Option<Unsubscribe>,
+    pub priority: Option<Priority>,
+    pub sensitivity: Option<Sensitivity>,
+    pub list: Option<ListInfo>,
+}
+
+/// Reads the body metadata fields from an RFC 5322 header block.
+pub fn header_fields(block: &[u8]) -> HeaderFields {
+    let Some(head) = PARSER.parse_headers(block) else {
+        return HeaderFields::default();
+    };
+    let headers = head.headers();
+    HeaderFields {
+        cc: head.all_cc().flat_map(correspondents).collect(),
+        bcc: head.all_bcc().flat_map(correspondents).collect(),
+        reply_to: head
+            .reply_to()
+            .into_iter()
+            .flat_map(correspondents)
+            .collect(),
+        receipt_to: receipt_to(&headers),
+        unsubscribe: unsubscribe(&headers),
+        priority: fields::priority(&headers),
+        sensitivity: fields::sensitivity(&headers),
+        list: fields::list(&headers),
+    }
+}
+
+/// Encodes `(name, value)` pairs as an RFC 5322 header block, unfolding line
+/// breaks inside each value.
+pub fn header_block<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<u8> {
+    let mut block = Vec::new();
+    for (name, value) in headers {
+        for byte in name.bytes() {
+            if !matches!(byte, b'\r' | b'\n' | b':') {
+                block.push(byte);
+            }
+        }
+        block.extend_from_slice(b": ");
+        for byte in value.bytes() {
+            block.push(if matches!(byte, b'\r' | b'\n') {
+                b' '
+            } else {
+                byte
+            });
+        }
+        block.extend_from_slice(b"\r\n");
+    }
+    block.extend_from_slice(b"\r\n");
+    block
+}
+
+/// Converts HTML to plain text the same way [`body`] does for HTML-only mail.
+pub fn html_to_text(html: &str) -> String {
+    mail_parser::html_to_text(html)
+}
+
 /// The decoded `Subject`, trimmed. A subject written in ISO-2022-KR or
 /// HZ-GB-2312, which `mail-parser` cannot read, is decoded here.
 fn subject_of(message: &Message<'_>, headers: &Headers<'_>) -> String {
@@ -211,6 +276,24 @@ pub(crate) fn protected_type(media: &str, subtype: &str, protocol: Option<&str>)
     media.eq_ignore_ascii_case("application")
         && (subtype.eq_ignore_ascii_case("pkcs7-mime")
             || subtype.eq_ignore_ascii_case("x-pkcs7-mime"))
+}
+
+/// Whether a MIME type names a signed or encrypted wrapper or cryptographic
+/// artifact that needs full RFC 5322 parsing.
+pub fn is_protected_mime_type(mime_type: &str) -> bool {
+    let base = mime_type.split(';').next().unwrap_or_default().trim();
+    [
+        "multipart/signed",
+        "multipart/encrypted",
+        "application/pkcs7-mime",
+        "application/x-pkcs7-mime",
+        "application/pgp-encrypted",
+        "application/pgp-signature",
+        "application/pkcs7-signature",
+        "application/x-pkcs7-signature",
+    ]
+    .into_iter()
+    .any(|known| base.eq_ignore_ascii_case(known))
 }
 
 /// Whether a message may hold inline OpenPGP: a complete armored block in
@@ -569,6 +652,7 @@ pub fn body_from_structure<'a>(
         if fetched(&attachment.part.0).is_some() {
             continue;
         }
+        attachment.location = AttachmentLocation::Remote;
         if let Some(part) = structure.find(&attachment.part.0) {
             attachment.size = part.decoded_size();
         }
@@ -699,6 +783,7 @@ fn assemble(
             size: u64::try_from(file.data.len()).unwrap_or(u64::MAX),
             content_id: None,
             inline: false,
+            location: fluxmail_proto::AttachmentLocation::LocalMessage,
         }));
     }
     let report = report::read(content).map(Box::new);
@@ -741,7 +826,7 @@ fn assemble(
     }
 }
 
-fn empty_body(id: MessageId) -> MessageBody {
+pub fn empty_body(id: MessageId) -> MessageBody {
     MessageBody {
         id,
         cc: Vec::new(),
@@ -814,11 +899,8 @@ fn flowed_text<'m>(part: &MessagePart<'m>, text: Cow<'m, str>) -> Cow<'m, str> {
 }
 
 /// `bytes` as text in the charset `part` declares.
-fn text_in_charset(part: &MessagePart<'_>, bytes: &[u8]) -> String {
-    let label = part
-        .content_type()
-        .and_then(|content_type| content_type.attribute("charset"));
-    if let Some(label) = label {
+pub fn decode_charset(charset: Option<&str>, bytes: &[u8]) -> String {
+    if let Some(label) = charset {
         if let Some(text) = charsets::decode(label, bytes) {
             return text;
         }
@@ -827,6 +909,13 @@ fn text_in_charset(part: &MessagePart<'_>, bytes: &[u8]) -> String {
         }
     }
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn text_in_charset(part: &MessagePart<'_>, bytes: &[u8]) -> String {
+    let label = part
+        .content_type()
+        .and_then(|content_type| content_type.attribute("charset"));
+    decode_charset(label, bytes)
 }
 
 /// The text of a text or HTML part. `mail-parser` reads every charset but
@@ -907,6 +996,7 @@ fn attachments(
                 size: u64::try_from(file.data.len()).unwrap_or(u64::MAX),
                 content_id: file.content_id.clone(),
                 inline: file.content_id.as_deref().is_some_and(is_referenced),
+                location: fluxmail_proto::AttachmentLocation::LocalMessage,
             })
             .collect::<Vec<_>>();
         let content_id = part.content_id().filter(|id| !id.is_empty());
@@ -926,6 +1016,7 @@ fn attachments(
             size: u64::try_from(part.decoded_len()).unwrap_or(u64::MAX),
             content_id: content_id.map(str::to_owned),
             inline,
+            location: fluxmail_proto::AttachmentLocation::LocalMessage,
         });
         attachments.extend(contained);
     }
@@ -988,7 +1079,7 @@ fn number<'m>(
 }
 
 /// The `cid:` references in `html`, percent-decoded.
-fn cid_references(html: &str) -> Vec<String> {
+pub fn cid_references(html: &str) -> Vec<String> {
     let bytes = html.as_bytes();
     let mut found = Vec::new();
     for (start, window) in bytes.windows(4).enumerate() {
@@ -1383,7 +1474,7 @@ fn correspondents(list: AddressList<'_>) -> impl Iterator<Item = Correspondent> 
 }
 
 /// The non-empty texts, one blank line apart; `None` when there are none.
-fn join<S: AsRef<str>>(texts: impl Iterator<Item = S>) -> Option<String> {
+pub fn join<S: AsRef<str>>(texts: impl Iterator<Item = S>) -> Option<String> {
     let mut joined = String::new();
     for text in texts {
         let text = text.as_ref();
@@ -2132,6 +2223,7 @@ mod tests {
                 size: 9,
                 content_id: None,
                 inline: false,
+                location: fluxmail_proto::AttachmentLocation::LocalMessage,
             }]
         );
     }
@@ -2514,6 +2606,18 @@ mod tests {
                 .size
                 .abs_diff(partial.attachments[1].size)
                 <= 20
+        );
+        assert!(
+            whole
+                .attachments
+                .iter()
+                .all(|att| att.location == AttachmentLocation::LocalMessage)
+        );
+        assert!(
+            partial
+                .attachments
+                .iter()
+                .all(|att| att.location == AttachmentLocation::Remote)
         );
     }
 

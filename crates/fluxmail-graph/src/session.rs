@@ -7,7 +7,9 @@ use fluxmail_engine::{
     BackfillPage, Delta, Envelope, IdleOutcome, Interrupt, RemoteError, RemoteFolder, RemoteItem,
     ServerIdentity, ServerRule, StoreFeatures, StoreSession, SubmissionStatus,
 };
-use fluxmail_proto::{KeywordColor, KeywordHue, MessageFlags, Quota, SearchCriteria, Vacation};
+use fluxmail_proto::{
+    KeywordColor, KeywordHue, MessageBody, MessageFlags, MessageId, Quota, SearchCriteria, Vacation,
+};
 
 use crate::folders::{FolderTree, WellKnown};
 use crate::http::{Http, unsupported};
@@ -86,6 +88,14 @@ impl StoreSession for GraphSession {
 
     fn fetch_raw(&mut self, id: &str) -> Result<Option<Vec<u8>>, RemoteError> {
         GraphSession::fetch_raw(self, id)
+    }
+
+    fn fetch_body(
+        &mut self,
+        id: &str,
+        message: MessageId,
+    ) -> Result<Option<MessageBody>, RemoteError> {
+        GraphSession::fetch_body(self, id, message)
     }
 
     fn fetch_part(&mut self, id: &str, part: &str) -> Result<Option<Vec<u8>>, RemoteError> {

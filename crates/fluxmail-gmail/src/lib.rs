@@ -25,7 +25,9 @@ use fluxmail_engine::{
     StoreFeatures, StoreSession, SystemClock,
 };
 use fluxmail_net::Network;
-use fluxmail_proto::{Identity, MessageFlags, Quota, SearchCriteria, Vacation};
+use fluxmail_proto::{
+    Identity, MessageBody, MessageFlags, MessageId, Quota, SearchCriteria, Vacation,
+};
 use http::{Http, unsupported};
 use push::{PUBSUB_API, Push};
 use quota::Accounts;
@@ -333,6 +335,13 @@ impl StoreSession for Session {
     }
     fn fetch_raw(&mut self, id: &str) -> Result<Option<Vec<u8>>, RemoteError> {
         message::fetch_raw(&self.http, id)
+    }
+    fn fetch_body(
+        &mut self,
+        id: &str,
+        message: MessageId,
+    ) -> Result<Option<MessageBody>, RemoteError> {
+        message::fetch_body(&self.http, id, message)
     }
     fn fetch_part(&mut self, id: &str, part: &str) -> Result<Option<Vec<u8>>, RemoteError> {
         message::fetch_part(&self.http, id, part)

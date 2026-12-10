@@ -155,6 +155,46 @@ fn body(
     text_only(session, ctx, id, location, &root, &wanted)
 }
 
+/// Downloads a message's content for background prefetching within `max_bytes`.
+/// Light messages are fetched whole; larger multipart messages fetch only their
+/// text sections (skipping attachments) when those sections fit within
+/// `max_bytes`. Oversized single-part or protected messages are skipped.
+pub(super) fn prefetch_body(
+    session: &mut dyn MailSession,
+    ctx: &Ctx<'_>,
+    id: MessageId,
+    location: &MessageLocation,
+    max_bytes: u32,
+) -> Result<(), Error> {
+    enter_message(session, ctx, id, location)?;
+    let limit = u64::from(max_bytes);
+    if size_of(ctx, id)? < limit {
+        whole(session, ctx, id, location)?;
+        return Ok(());
+    }
+    let root = structure_of(session, ctx, id, location)?;
+    if root.parts.is_empty() {
+        return Ok(());
+    }
+    if let Some((media, subtype)) = root.mime_type.split_once('/')
+        && parse::protected_type(
+            media,
+            subtype,
+            root.params
+                .iter()
+                .find_map(|(name, value)| (name == "protocol").then_some(value.as_str())),
+        )
+    {
+        return Ok(());
+    }
+    let wanted = parse::body_sections(&structure::structure(&root, &|_| false));
+    if wanted.is_empty() || structure::weight(&root, &wanted) >= limit {
+        return Ok(());
+    }
+    text_only(session, ctx, id, location, &root, &wanted)?;
+    Ok(())
+}
+
 /// The message's raw bytes, kept as its body.
 fn source(
     session: &mut dyn MailSession,
