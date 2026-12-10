@@ -54,6 +54,10 @@ mail-parser = { version = "1", features = ["full_encoding"] }
 mail-builder = { version = "2", default-features = false }
 # fluxmail-engine: HTML sanitizing of message bodies (pure Rust, html5ever based, builds for every target).
 ammonia = "4"
+csv = "1"
+encoding_rs = "0.8"
+tar = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 md-5 = "0.10"
 # fluxmail-engine: the NT hash of NTLMv2 (MD4), pure Rust on the same digest generation as md-5.
 md4 = "0.10"
@@ -148,6 +152,15 @@ serde.workspace = true
 serde_json.workspace = true
 jiff.workspace = true
 whatlang = "0.18"
+sha2.workspace = true
+roxmltree.workspace = true
+ammonia.workspace = true
+flate2.workspace = true
+csv.workspace = true
+encoding_rs.workspace = true
+tar.workspace = true
+zip.workspace = true
+mail-parser.workspace = true
 log = "0.4"
 nsh-core = "0.9.0"
 nsh-base = "0.9.0"

@@ -3,11 +3,10 @@
 
 use std::rc::Rc;
 
-use base64::Engine as _;
 use nsh_base::{ButtonElement, button, input, theme};
 use nsh_core::{
     LineHeight,
-    element::{ImageSrc, Style, StyleRefinement, image, web_view_html},
+    element::{Style, StyleRefinement, web_view_html},
     prelude::*,
     web_resource::WebResourceRequest,
 };
@@ -20,8 +19,12 @@ use super::{
     },
     dialog::{ModalPlacement, dialog_footer, dialog_header, modal},
     icon::{Icon, IconSize, icon},
-    motion::{FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, RISE_SM, SOFT_SETTLE, rise_in, swap_in},
-    state::{loading_state, retry_state},
+    menu::{check_menu_item, trailing_menu},
+    motion::{
+        FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, RISE_SM, SOFT_SETTLE, rise_in, spinner_animation,
+        swap_in,
+    },
+    state::loading_state,
     tabs::{TabsVariant, tab_item, tab_list},
     tokens::{
         DIALOG_WIDTH, DISABLED_OPACITY, GROUP_BUTTON, GROUP_INSET, GUTTER, HAIRLINE,
@@ -111,7 +114,10 @@ pub(crate) fn toolbar_button(
             let entrance = motion().entering(swap_in());
             view().bind_motion(&entrance).child(
                 icon(glyph, IconSize::Md)
-                    .text_color(move || tint.unwrap_or_else(|| theme().foreground)),
+                    .text_color(move || tint.unwrap_or_else(|| theme().foreground))
+                    .when(!reduced && glyph == Icon::Loader, |glyph| {
+                        glyph.animation(spinner_animation())
+                    }),
             )
         }))
 }
@@ -594,12 +600,186 @@ pub(crate) fn remote_content_banner(
         )
 }
 
+/// Pill-styled action button shown below the message header only when the
+/// loaded message's language differs from the user's configured target
+/// language.
+pub(crate) fn translate_action_bar(on_translate: impl Fn() + 'static) -> impl IntoElement {
+    let entrance = motion().entering(rise_in(RISE_SM, FAST_MS, 0.0));
+    view()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .bind_motion(&entrance)
+        .child(
+            button()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .h(px(30.0))
+                .px_3()
+                .rounded_full()
+                .bg(move || theme().card)
+                .border_1()
+                .border_color(move || theme().border)
+                .hover(|s| s.bg(move || theme().accent.opacity(0.6)))
+                .active(|s| s.bg(move || theme().accent))
+                .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+                .on_press(on_translate)
+                .child(
+                    icon(Icon::Languages, IconSize::Sm).text_color(move || theme().card_foreground),
+                )
+                .child(
+                    text(tr("mail.reader.translate"))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().card_foreground),
+                ),
+        )
+}
+
+/// Compact bar shown above the message body while translating or displaying a
+/// translation. Lets the reader toggle between original and translated text,
+/// switch target language on the fly, or dismiss the translation.
+pub(crate) fn translation_banner(
+    loading: bool,
+    showing_translated: bool,
+    summary: SharedString,
+    current_target_code: String,
+    on_toggle: impl Fn() + 'static,
+    on_select_target: impl Fn(crate::store::TranslationTarget) + Copy + 'static,
+    on_dismiss: impl Fn() + 'static,
+) -> impl IntoElement {
+    let reduced = reduce_motion();
+    let entrance = motion().entering(rise_in(RISE_SM, FAST_MS, 0.0));
+    let lang_trigger = view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .rounded(small_radius)
+        .hover(|s| s.bg(move || theme().accent.opacity(0.6)))
+        .active(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .role(AccessibilityRole::Button)
+        .label(move || SharedString::from(nsh_core::t!("mail.reader.change_language")))
+        .focusable(true)
+        .child(
+            text(crate::store::TranslationTarget::display_name(
+                &current_target_code,
+            ))
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || theme().card_foreground),
+        )
+        .child(icon(Icon::ChevronDown, IconSize::Sm).text_color(move || theme().muted_foreground));
+
+    let mut lang_menu = trailing_menu(lang_trigger);
+    for target in crate::store::TranslationTarget::EXPLICIT {
+        let target_code = target.resolved_code();
+        let is_current = current_target_code.eq_ignore_ascii_case(&target_code);
+        lang_menu = lang_menu.child(check_menu_item(
+            tr(target.label_key()),
+            move || is_current,
+            move || on_select_target(target),
+        ));
+    }
+
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_3()
+        .py_1p5()
+        .rounded(small_radius)
+        .bg(move || theme().muted.opacity(0.5))
+        .bind_motion(&entrance)
+        .accessibility_state(move || AccessibilityState {
+            busy: loading,
+            ..AccessibilityState::default()
+        })
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(180.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    icon(
+                        if loading {
+                            Icon::Loader
+                        } else {
+                            Icon::Languages
+                        },
+                        IconSize::Sm,
+                    )
+                    .text_color(move || theme().primary)
+                    .when(!reduced && loading, |glyph| {
+                        glyph.animation(spinner_animation())
+                    }),
+                )
+                .child(
+                    text(summary)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().card_foreground),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .items_center()
+                .gap_1()
+                .child((!loading).then(move || {
+                    sized_button(
+                        Variant::Outline,
+                        ButtonSize::Sm,
+                        tr(if showing_translated {
+                            "mail.reader.show_original"
+                        } else {
+                            "mail.reader.show_translation"
+                        }),
+                    )
+                    .on_press(on_toggle)
+                }))
+                .child((!loading).then_some(lang_menu))
+                .child(
+                    button()
+                        .size(px(24.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(small_radius)
+                        .hover(|s| s.bg(move || theme().accent.opacity(0.6)))
+                        .active(|s| s.bg(move || theme().accent))
+                        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+                        .accessibility_label(move || {
+                            Some(SharedString::from(nsh_core::t!(
+                                "mail.reader.dismiss_translation"
+                            )))
+                        })
+                        .on_press(on_dismiss)
+                        .child(
+                            icon(Icon::Close, IconSize::Sm)
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                ),
+        )
+}
+
 /// Data needed to render one attachment card.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct AttachmentCardData {
     pub name: SharedString,
     pub size_text: SharedString,
     pub kind: AttachmentKind,
+    pub location: fluxmail_proto::AttachmentLocation,
     pub dangerous: bool,
 }
 
@@ -677,7 +857,13 @@ pub(crate) fn attachment_card(
     let (glyph, tint_kind) = match data.kind {
         AttachmentKind::Pdf => (Icon::FileText, 0u8),
         AttachmentKind::Image => (Icon::Image, 1u8),
+        AttachmentKind::Video => (Icon::Film, 1u8),
+        AttachmentKind::Audio => (Icon::Music, 3u8),
+        AttachmentKind::Spreadsheet => (Icon::Table, 5u8),
+        AttachmentKind::Document => (Icon::FileText, 1u8),
         AttachmentKind::Archive => (Icon::FileArchive, 2u8),
+        AttachmentKind::Email => (Icon::Mail, 1u8),
+        AttachmentKind::Calendar => (Icon::Calendar, 5u8),
         AttachmentKind::Text => (Icon::Code, 3u8),
         AttachmentKind::Other => (Icon::File, 4u8),
     };
@@ -688,6 +874,7 @@ pub(crate) fn attachment_card(
             1 => t.primary,
             2 => t.color("star").unwrap_or(t.primary),
             3 => t.color("avatar-3").unwrap_or(t.primary),
+            5 => t.color("avatar-2").unwrap_or(t.primary),
             _ => t.muted_foreground,
         }
     };
@@ -695,7 +882,7 @@ pub(crate) fn attachment_card(
     let download_name = data.name.clone();
     let download_tip_name = data.name.clone();
     let dangerous = data.dangerous;
-
+    let is_remote = !data.location.is_local();
     let preview_area = button()
         .flex_1()
         .min_w(px(0.0))
@@ -755,6 +942,12 @@ pub(crate) fn attachment_card(
                                 .tabular_nums()
                                 .text_color(move || theme().muted_foreground),
                         )
+                        .child(is_remote.then(|| {
+                            view().flex_row().items_center().gap_1().child(
+                                icon(Icon::Cloud, IconSize::Sm)
+                                    .text_color(move || theme().muted_foreground),
+                            )
+                        }))
                         .child(dangerous.then(|| {
                             view()
                                 .flex_row()
@@ -1014,200 +1207,9 @@ pub(crate) fn link_confirm_dialog(
     )
 }
 
-/// Content displayed inside [`attachment_preview_dialog`].
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) enum PreviewContent {
-    Loading,
-    Failed,
-    Image {
-        bytes: Vec<u8>,
-        mime: String,
-    },
-    Text {
-        text: SharedString,
-        truncated: Option<String>,
-    },
-    Unsupported {
-        mime: SharedString,
-    },
-}
-
-/// Modal previewing an attachment (image, text/code, or file details) with
-/// direct Save As and Open in Default App actions.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "preview dialog combines file metadata, reactive preview state, and three action callbacks"
-)]
-pub(crate) fn attachment_preview_dialog(
-    name: SharedString,
-    size_text: SharedString,
-    dangerous: bool,
-    content: impl Fn() -> PreviewContent + Copy + 'static,
-    on_retry: impl Fn() + 'static,
-    on_save: impl Fn() + 'static,
-    on_open: impl Fn() + 'static,
-    on_close: impl Fn() + 'static,
-) -> impl IntoElement {
-    let on_close: Rc<dyn Fn()> = Rc::new(on_close);
-    let on_retry: Rc<dyn Fn()> = Rc::new(on_retry);
-    let header_close = Rc::clone(&on_close);
-    let modal_close = Rc::clone(&on_close);
-    let modal_name = name.clone();
-    let header_name = name.clone();
-
-    let stage = dynamic(move || match content() {
-        PreviewContent::Loading => {
-            loading_state("mail.reader.attachment_downloading").into_element()
-        }
-        PreviewContent::Failed => {
-            let retry = Rc::clone(&on_retry);
-            retry_state("mail.reader.attachment_failed", move || retry()).into_element()
-        }
-        PreviewContent::Image { bytes, mime } => {
-            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            let src = ImageSrc::from(format!("data:{mime};base64,{encoded}"));
-            view()
-                .w_full()
-                .min_h(px(240.0))
-                .max_h(px(500.0))
-                .p_3()
-                .items_center()
-                .justify_center()
-                .rounded(small_radius)
-                .bg(move || theme().muted.opacity(0.5))
-                .child(
-                    image(src)
-                        .w_full()
-                        .max_h(px(476.0))
-                        .object_fit(ResizeMode::Contain),
-                )
-                .into_element()
-        }
-        PreviewContent::Text {
-            text: body,
-            truncated,
-        } => view()
-            .gap_2()
-            .child(
-                scroll()
-                    .w_full()
-                    .max_h(px(460.0))
-                    .rounded(small_radius)
-                    .bg(move || theme().muted.opacity(0.45))
-                    .child(
-                        view().p_3p5().child(
-                            text(body)
-                                .text_xs()
-                                .line_height(LineHeight::Multiple(1.55))
-                                .selectable(true)
-                                .text_color(move || theme().popover_foreground),
-                        ),
-                    ),
-            )
-            .child(truncated.map(|limit| {
-                text(move || {
-                    nsh_core::t!("mail.reader.attachment_truncated", size = limit.as_str())
-                })
-                .text_xs()
-                .text_color(move || theme().muted_foreground)
-            }))
-            .into_element(),
-        PreviewContent::Unsupported { mime } => view()
-            .w_full()
-            .py_10()
-            .px_4()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .rounded(small_radius)
-            .bg(move || theme().muted.opacity(0.45))
-            .child(icon(Icon::File, IconSize::Lg).text_color(move || theme().muted_foreground))
-            .child(
-                text(tr("mail.reader.attachment_no_preview"))
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().popover_foreground),
-            )
-            .child(
-                text(mime)
-                    .text_xs()
-                    .text_color(move || theme().muted_foreground),
-            )
-            .into_element(),
-    });
-
-    let panel = view()
-        .child(dialog_header(
-            move || format!("{header_name} · {size_text}"),
-            move || header_close(),
-        ))
-        .child(
-            view()
-                .px_5()
-                .py_4()
-                .gap_3()
-                .child(dangerous.then(|| {
-                    view()
-                        .flex_row()
-                        .items_start()
-                        .gap_2()
-                        .ps_3()
-                        .pe_3()
-                        .py_2()
-                        .rounded(small_radius)
-                        .bg(move || theme().destructive.opacity(0.06))
-                        .border_l(px(3.0))
-                        .border_color(move || theme().destructive)
-                        .child(
-                            icon(Icon::ShieldAlert, IconSize::Sm)
-                                .mt_0p5()
-                                .text_color(move || theme().destructive),
-                        )
-                        .child(
-                            text(tr("mail.reader.attachment_caution_hint"))
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_xs()
-                                .text_color(move || theme().popover_foreground),
-                        )
-                }))
-                .child(stage),
-        )
-        .child(dialog_footer(
-            view()
-                .flex_1()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap_2()
-                .child(
-                    sized_icon_label_button(
-                        Variant::Outline,
-                        ButtonSize::Sm,
-                        Icon::ExternalLink,
-                        tr("mail.reader.attachment_open"),
-                    )
-                    .on_press(on_open),
-                )
-                .child(
-                    sized_icon_label_button(
-                        Variant::Primary,
-                        ButtonSize::Sm,
-                        Icon::Download,
-                        tr("mail.reader.attachment_save_as"),
-                    )
-                    .on_press(on_save),
-                ),
-        ));
-    modal(
-        move || modal_name.to_string(),
-        px(760.0),
-        ModalPlacement::Center,
-        move || modal_close(),
-        panel,
-    )
-}
-
+pub(crate) use super::attachment_viewer::{
+    AttachmentPreviewSnapshot as PreviewSnapshot, PreviewStage, attachment_preview_modal,
+};
 /// Active tab inside [`blocked_content_dialog`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum BlockedInspectorTab {

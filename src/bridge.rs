@@ -16,6 +16,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     rc::Rc,
 };
 
@@ -28,13 +29,14 @@ use nsh_core::{JsonValue, prelude::*};
 use crate::{
     backend,
     extensions::{
-        ActivityPlacement, CommandRegistration, ExtensionId, ExtensionToken, Extensions,
-        SettingsSectionRegistration, SlotContext, SlotId, SurfaceId, WorkspaceRegistration,
-        ensure_extensions,
+        ActivityPlacement, AttachmentInspectionInput, AttachmentSecurityInspectorRegistration,
+        CommandRegistration, ExtensionId, ExtensionToken, Extensions, SettingsSectionRegistration,
+        SlotContext, SlotId, SurfaceId, TranslationOutcome, TranslationPayload,
+        TranslatorRegistration, WorkspaceRegistration, ensure_extensions,
     },
     nav::{AddStep, ComposeRequest, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
     pages,
-    store::{Language, Preferences, Store, ThemeMode, describe, try_use_store},
+    store::{Language, Preferences, Store, ThemeMode, TranslationTarget, describe, try_use_store},
     ui::{self, Icon},
 };
 
@@ -53,8 +55,15 @@ struct ActiveApp {
 thread_local! {
     static NEXT_ACTIVE_APP_ID: Cell<u64> = const { Cell::new(1) };
     static ACTIVE_APPS: RefCell<Vec<(u64, ActiveApp)>> = const { RefCell::new(Vec::new()) };
+    static NEXT_TRANSLATION_REQUEST_ID: Cell<u64> = const { Cell::new(1) };
+    static PENDING_TRANSLATIONS: RefCell<
+        HashMap<u64, async_channel::Sender<Result<TranslationOutcome, String>>>,
+    > = RefCell::new(HashMap::new());
+    static NEXT_SECURITY_REQUEST_ID: Cell<u64> = const { Cell::new(1) };
+    static PENDING_SECURITY_INSPECTIONS: RefCell<
+        HashMap<u64, async_channel::Sender<Result<fluxmail_proto::AttachmentSecurityReport, String>>>,
+    > = RefCell::new(HashMap::new());
 }
-
 /// Registers `(store, nav, prefs, extensions)` as the active host on this engine
 /// thread for the lifetime of the current reactive owner, forwarding live
 /// protocol events to any attached TSX listeners.
@@ -254,6 +263,18 @@ pub fn AccountsSettingsModule() -> impl IntoElement {
 #[component]
 pub fn AppearanceSettingsModule() -> impl IntoElement {
     pages::appearance_settings_surface()
+}
+
+/// Standalone macOS incoming mail notifications settings module.
+#[component]
+pub fn NotificationsSettingsModule() -> impl IntoElement {
+    pages::notifications_settings_surface()
+}
+
+/// Standalone translation provider and target language settings module.
+#[component]
+pub fn TranslationSettingsModule() -> impl IntoElement {
+    pages::translation_settings_surface()
 }
 
 /// Standalone onboarding welcome module.
@@ -552,10 +573,173 @@ pub fn CommandExt(props: CommandExtProps, scope: Scope<CommandExtEvent>) -> impl
     view()
 }
 
-/// Standalone macOS incoming mail notifications settings module.
+/// Props for [`TranslatorProviderExt`].
+#[derive(Debug, Clone, PartialEq, Props)]
+pub struct TranslatorProviderExtProps {
+    /// Stable provider identifier (for example `"deepl"`, `"openai"`, or
+    /// `"google_free"` to hot-override the built-in free Google endpoint).
+    pub id: Prop<SharedString>,
+    /// Display label shown in Settings and the reader translation banner.
+    pub label: Prop<SharedString>,
+    /// Ascending sort order in the provider selector.
+    #[prop(default = 0)]
+    pub order: Prop<i32>,
+}
+
+/// Events emitted by [`TranslatorProviderExt`].
+#[derive(Debug, Clone, PartialEq, Event)]
+pub enum TranslatorProviderExtEvent {
+    /// Emitted when the reader asks this provider to translate a batch of
+    /// segments. The payload is `{ requestId, provider, source, target, texts }`.
+    /// Finish the request by calling `ExtensionHost.resolveTranslation(requestId, result)`
+    /// or `ExtensionHost.rejectTranslation(requestId, message)`.
+    #[args(request)]
+    Translate(JsonValue),
+}
+
+/// Declaratively registers a runtime translation provider from TSX / `.nshpkg`
+/// so new translation backends (or fixes to existing ones) can ship via silent
+/// over-the-air updates without rebuilding the native binary.
 #[component]
-pub fn NotificationsSettingsModule() -> impl IntoElement {
-    pages::notifications_settings_surface()
+pub fn TranslatorProviderExt(
+    props: TranslatorProviderExtProps,
+    scope: Scope<TranslatorProviderExtEvent>,
+) -> impl IntoElement {
+    let extensions = ensure_extensions();
+    let token_slot: Rc<RefCell<Option<ExtensionToken>>> = Rc::new(RefCell::new(None));
+    let slot_for_effect = Rc::clone(&token_slot);
+    effect(move || {
+        let id_str = props.id.get();
+        let id = ExtensionId::new(id_str.as_ref());
+        let label = props.label.get();
+        let order = props.order.get();
+        let provider_key = id_str.to_string();
+        let reg = TranslatorRegistration::new(id, label, move |payload: TranslationPayload| {
+            let provider = provider_key.clone();
+            async move {
+                let request_id = NEXT_TRANSLATION_REQUEST_ID.with(|cell| {
+                    let current = cell.get();
+                    cell.set(current.saturating_add(1));
+                    current
+                });
+                let (tx, rx) = async_channel::bounded(1);
+                PENDING_TRANSLATIONS.with(|map| {
+                    map.borrow_mut().insert(request_id, tx);
+                });
+                let event_payload = serde_json::json!({
+                    "requestId": request_id,
+                    "provider": provider,
+                    "source": payload.source,
+                    "target": payload.target,
+                    "texts": payload.texts,
+                });
+                scope.emit(TranslatorProviderExtEvent::Translate(event_payload));
+                let result = rx
+                    .recv()
+                    .await
+                    .unwrap_or_else(|_| Err("translation provider did not respond".to_owned()));
+                PENDING_TRANSLATIONS.with(|map| {
+                    map.borrow_mut().remove(&request_id);
+                });
+                result
+            }
+        })
+        .order(order);
+        let next = extensions.register_translator(reg);
+        *slot_for_effect.borrow_mut() = Some(next);
+    });
+    cleanup(move || {
+        token_slot.borrow_mut().take();
+    });
+    view()
+}
+
+/// Props for [`AttachmentSecurityInspectorExt`].
+#[derive(Debug, Clone, PartialEq, Props)]
+pub struct AttachmentSecurityInspectorExtProps {
+    /// Stable inspector identifier (e.g. `"clamav"`, `"yara"`, `"corp_dlp"`).
+    pub id: Prop<SharedString>,
+    /// Human-readable inspector label shown in security findings.
+    pub label: Prop<SharedString>,
+    /// Ascending execution order.
+    #[prop(default = 0)]
+    pub order: Prop<i32>,
+}
+
+/// Events emitted by [`AttachmentSecurityInspectorExt`].
+#[derive(Debug, Clone, PartialEq, Event)]
+pub enum AttachmentSecurityInspectorExtEvent {
+    /// Emitted when FluxMail inspects an attachment before preview, save,
+    /// external open, or forwarding. Finish by calling
+    /// `ExtensionHost.resolveSecurityInspection(requestId, reportJson)`.
+    #[args(request)]
+    Inspect(JsonValue),
+}
+
+/// Declaratively registers a runtime attachment security inspector from TSX /
+/// `.nshpkg` (antivirus, YARA, stego scanner, or enterprise DLP/CDR service).
+#[component]
+pub fn AttachmentSecurityInspectorExt(
+    props: AttachmentSecurityInspectorExtProps,
+    scope: Scope<AttachmentSecurityInspectorExtEvent>,
+) -> impl IntoElement {
+    let extensions = ensure_extensions();
+    let token_slot: Rc<RefCell<Option<ExtensionToken>>> = Rc::new(RefCell::new(None));
+    let slot_for_effect = Rc::clone(&token_slot);
+    effect(move || {
+        let id_str = props.id.get();
+        let id = ExtensionId::new(id_str.as_ref());
+        let label = props.label.get();
+        let order = props.order.get();
+        let inspector_key = id_str.to_string();
+        let reg = AttachmentSecurityInspectorRegistration::new(
+            id,
+            label,
+            move |input: AttachmentInspectionInput| {
+                let inspector = inspector_key.clone();
+                async move {
+                    let request_id = NEXT_SECURITY_REQUEST_ID.with(|cell| {
+                        let current = cell.get();
+                        cell.set(current.saturating_add(1));
+                        current
+                    });
+                    let (tx, rx) = async_channel::bounded(1);
+                    PENDING_SECURITY_INSPECTIONS.with(|map| {
+                        map.borrow_mut().insert(request_id, tx);
+                    });
+                    let event_payload = serde_json::json!({
+                        "requestId": request_id,
+                        "inspector": inspector,
+                        "messageId": input.message_id,
+                        "part": input.part.as_ref(),
+                        "name": input.name.as_deref(),
+                        "declaredMime": input.declared_mime.as_ref(),
+                        "detectedMime": input.detected_mime.as_deref(),
+                        "sha256": input.sha256.as_deref(),
+                        "size": input.size,
+                        "isPartial": input.is_partial,
+                        "action": input.action,
+                    });
+                    scope.emit(AttachmentSecurityInspectorExtEvent::Inspect(event_payload));
+                    let result = rx
+                        .recv()
+                        .await
+                        .unwrap_or_else(|_| Err("security inspector did not respond".to_owned()));
+                    PENDING_SECURITY_INSPECTIONS.with(|map| {
+                        map.borrow_mut().remove(&request_id);
+                    });
+                    result
+                }
+            },
+        )
+        .order(order);
+        let next = extensions.register_security_inspector(reg);
+        *slot_for_effect.borrow_mut() = Some(next);
+    });
+    cleanup(move || {
+        token_slot.borrow_mut().take();
+    });
+    view()
 }
 
 // ============================================================================
@@ -674,6 +858,7 @@ impl FluxMailNav {
             None | Some("") | Some("accounts") => SettingsSection::Accounts,
             Some("appearance") => SettingsSection::Appearance,
             Some("notifications") => SettingsSection::Notifications,
+            Some("translation") => SettingsSection::Translation,
             Some(ext) => SettingsSection::Extension(ExtensionId::new(ext)),
         };
         with_active_app(|app| app.nav.open_settings(target))
@@ -722,6 +907,28 @@ impl FluxMailPrefs {
             other => return Err(format!("unknown language '{other}'")),
         };
         with_active_app(|app| app.prefs.set_language(parsed))
+    }
+
+    /// Returns the active translation provider ID (default `"google_free"`).
+    pub async fn translation_provider() -> Result<SharedString, String> {
+        with_active_app(|app| SharedString::from(app.prefs.translation().provider))
+    }
+
+    /// Sets the active translation provider ID (`"google_free"` or an extension ID).
+    pub async fn set_translation_provider(provider: SharedString) -> Result<(), String> {
+        with_active_app(|app| app.prefs.set_translation_provider(provider.to_string()))
+    }
+
+    /// Returns the active default translation target language tag (`"auto"`, `"zh-CN"`, `"en"`, …).
+    pub async fn translation_target() -> Result<SharedString, String> {
+        with_active_app(|app| SharedString::from(app.prefs.translation().target.tag()))
+    }
+
+    /// Updates the default translation target language (`"auto"`, `"zh-CN"`, `"en"`, …).
+    pub async fn set_translation_target(target: SharedString) -> Result<(), String> {
+        let parsed = TranslationTarget::from_tag(target.as_ref())
+            .ok_or_else(|| format!("unknown translation target '{}'", target.as_ref()))?;
+        with_active_app(|app| app.prefs.set_translation_target(parsed))
     }
 }
 
@@ -779,5 +986,104 @@ impl ExtensionHost {
                 .map(|c| c.id.as_str())
                 .collect()
         })
+    }
+
+    /// Lists registered dynamic translation provider IDs in display order.
+    pub async fn list_translators() -> Result<Vec<SharedString>, String> {
+        with_active_app(|app| {
+            app.extensions
+                .translators()
+                .into_iter()
+                .map(|t| t.id.as_str())
+                .collect()
+        })
+    }
+
+    /// Lists registered attachment security inspector IDs in execution order.
+    pub async fn list_security_inspectors() -> Result<Vec<SharedString>, String> {
+        with_active_app(|app| {
+            app.extensions
+                .security_inspectors()
+                .into_iter()
+                .map(|i| i.id.as_str())
+                .collect()
+        })
+    }
+
+    /// Lists registered custom attachment viewer IDs in priority order.
+    pub async fn list_attachment_viewers() -> Result<Vec<SharedString>, String> {
+        with_active_app(|app| {
+            app.extensions
+                .attachment_viewers()
+                .into_iter()
+                .map(|v| v.id.as_str())
+                .collect()
+        })
+    }
+
+    /// Completes an in-flight [`AttachmentSecurityInspectorExt`] scan with a
+    /// serialized `AttachmentSecurityReport` JSON object.
+    pub async fn resolve_security_inspection(
+        request_id: u64,
+        report: JsonValue,
+    ) -> Result<(), String> {
+        let parsed: fluxmail_proto::AttachmentSecurityReport = serde_json::from_value(report)
+            .map_err(|err| format!("invalid AttachmentSecurityReport JSON: {err}"))?;
+        let sender = PENDING_SECURITY_INSPECTIONS.with(|map| map.borrow_mut().remove(&request_id));
+        if let Some(tx) = sender {
+            tx.try_send(Ok(parsed)).ok();
+        }
+        Ok(())
+    }
+
+    /// Fails an in-flight [`AttachmentSecurityInspectorExt`] scan.
+    pub async fn reject_security_inspection(
+        request_id: u64,
+        message: SharedString,
+    ) -> Result<(), String> {
+        let sender = PENDING_SECURITY_INSPECTIONS.with(|map| map.borrow_mut().remove(&request_id));
+        if let Some(tx) = sender {
+            tx.try_send(Err(message.to_string())).ok();
+        }
+        Ok(())
+    }
+
+    /// Completes an in-flight [`TranslatorProviderExt`] request with `{ detectedSource?, translations }`.
+    pub async fn resolve_translation(request_id: u64, result: JsonValue) -> Result<(), String> {
+        let detected_source = result
+            .get("detectedSource")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let translations = result
+            .get("translations")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| "result.translations must be an array of strings".to_owned())?
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "each entry in result.translations must be a string".to_owned())
+            })
+            .collect::<Result<Vec<String>, String>>()?;
+        let sender = PENDING_TRANSLATIONS.with(|map| map.borrow_mut().remove(&request_id));
+        if let Some(tx) = sender {
+            tx.try_send(Ok(TranslationOutcome {
+                detected_source,
+                translations,
+            }))
+            .ok();
+        }
+        Ok(())
+    }
+
+    /// Fails an in-flight [`TranslatorProviderExt`] request with a user-visible message.
+    pub async fn reject_translation(request_id: u64, message: SharedString) -> Result<(), String> {
+        let sender = PENDING_TRANSLATIONS.with(|map| map.borrow_mut().remove(&request_id));
+        if let Some(tx) = sender {
+            tx.try_send(Err(message.to_string())).ok();
+        }
+        Ok(())
     }
 }

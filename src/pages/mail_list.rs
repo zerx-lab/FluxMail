@@ -56,6 +56,7 @@ pub(super) struct MailList {
     filter: Signal<Filter>,
     limit: Signal<u32>,
     selection: Signal<Option<MessageId>>,
+    auto_selected: Signal<bool>,
     page: Resource<Rc<Page>, Message>,
     visible: Memo<Vec<Rc<MessageSummary>>>,
 }
@@ -69,6 +70,7 @@ pub(super) struct MailList {
 pub(crate) struct MailWorkspace {
     pub(crate) list: MailList,
     pub(crate) selected: Memo<Option<Rc<MessageSummary>>>,
+    pub(crate) auto_selected: Signal<bool>,
     pub(crate) outbox: Signal<bool>,
 }
 
@@ -82,6 +84,7 @@ pub(crate) fn provide_mail_workspace() -> MailWorkspace {
     let ws = MailWorkspace {
         list,
         selected,
+        auto_selected: list.auto_selected,
         outbox,
     };
     provide_context(ws);
@@ -130,6 +133,7 @@ impl MailList {
         });
         let limit = signal(PAGE_SIZE);
         let selection = signal(None);
+        let auto_selected = signal(false);
         // Switching folders must not retain selection, search or page depth.
         let location = computed(move || (nav.folder(), nav.mailbox()));
         effect(move || {
@@ -139,6 +143,7 @@ impl MailList {
                 search.set(None);
                 filter.set(Filter::All);
                 selection.set(None);
+                auto_selected.set(false);
                 limit.set(PAGE_SIZE);
             });
         });
@@ -199,6 +204,22 @@ impl MailList {
                 })
             })
         });
+        // Auto-select the first loaded message on desktop so the reader pane
+        // shows content immediately without requiring an extra click. Mark it
+        // as auto-selected so unread mail is not silently marked read until
+        // the user explicitly selects it.
+        effect(move || {
+            if !is_desktop() || selection.get().is_some() {
+                return;
+            }
+            let first = visible.with(|rows| rows.first().map(|row| row.id));
+            if let Some(id) = first {
+                batch(|| {
+                    auto_selected.set(true);
+                    selection.set(Some(id));
+                });
+            }
+        });
         // Select a specific message when requested by a macOS notification or
         // Dynamic Island click once its mailbox rows are loaded.
         effect(move || {
@@ -207,9 +228,36 @@ impl MailList {
             };
             let found = visible.with(|rows| rows.iter().any(|row| row.id == target));
             if found {
-                selection.set(Some(target));
-                nav.clear_pending_message();
+                batch(|| {
+                    auto_selected.set(false);
+                    selection.set(Some(target));
+                    nav.clear_pending_message();
+                });
             }
+        });
+        // Warm the in-memory body cache for the top rows and immediate neighbors
+        // of the selected message via a single background queue.
+        effect(move || {
+            let selected_id = selection.get();
+            let targets: Vec<MessageId> = visible.with(|rows| {
+                let mut ids = Vec::new();
+                for row in rows.iter().take(3) {
+                    ids.push(row.id);
+                }
+                if let Some(id) = selected_id
+                    && let Some(idx) = rows.iter().position(|row| row.id == id)
+                {
+                    let start = idx.saturating_sub(1);
+                    let end = idx.saturating_add(3).min(rows.len());
+                    for row in rows.get(start..end).into_iter().flatten() {
+                        if !ids.contains(&row.id) {
+                            ids.push(row.id);
+                        }
+                    }
+                }
+                ids
+            });
+            store.prefetch_bodies(targets);
         });
         Self {
             folder,
@@ -219,6 +267,7 @@ impl MailList {
             filter,
             limit,
             selection,
+            auto_selected,
             page,
             visible,
         }
@@ -675,7 +724,10 @@ fn rows(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
                 if let Some(id) =
                     row.with_untracked(|value| value.as_ref().map(|message| message.id))
                 {
-                    list.selection.set(Some(id));
+                    batch(|| {
+                        list.auto_selected.set(false);
+                        list.selection.set(Some(id));
+                    });
                     nav.show_message();
                 }
             })

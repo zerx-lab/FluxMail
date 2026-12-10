@@ -98,6 +98,20 @@ impl Store {
         .await
     }
 
+    /// Queues a send held for `seconds` so it can be canceled with
+    /// [`Self::cancel_outgoing`].
+    pub(crate) async fn send_with_undo(self, draft: Draft, seconds: u32) -> Result<(), Message> {
+        self.remember_recipients(&draft.to);
+        self.remember_recipients(&draft.cc);
+        self.remember_recipients(&draft.bcc);
+        self.send(Command::SendWithUndo {
+            draft,
+            replaces: None,
+            seconds,
+        })
+        .await
+    }
+
     pub(crate) async fn retry_outgoing(self, id: OutboxId) -> Result<(), Message> {
         self.send(Command::RetryOutgoing { id }).await
     }

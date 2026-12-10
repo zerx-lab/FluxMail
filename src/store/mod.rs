@@ -18,13 +18,16 @@ mod notification_tests;
 mod notifications;
 mod preferences;
 mod server_settings;
-use std::{collections::HashMap, rc::Rc};
+use std::{
+    collections::{HashMap, VecDeque},
+    rc::Rc,
+};
 
 use async_channel::{Receiver, Sender};
 use fluxmail_proto::{
     Account, AccountId, AccountSync, Command, EmailAddress, Event, Failure, FailureKind, Mailbox,
-    NewAccount, OperationId, OutboxId, OutboxItem, OutboxKind, OutboxState, PendingOperation,
-    Query, Response, SyncState,
+    MessageBody, MessageId, NewAccount, OperationId, OutboxId, OutboxItem, OutboxKind, OutboxState,
+    PendingOperation, Query, Response, SyncState,
 };
 use nsh_core::prelude::*;
 
@@ -77,6 +80,56 @@ type Open = fn() -> BoxFuture<Result<SharedBackend, Failure>>;
 /// root; pages take it with [`use_store`].
 type EventListener = Rc<dyn Fn(&Event)>;
 
+const BODY_CACHE_CAPACITY: usize = 64;
+
+#[derive(Default)]
+struct BodyCache {
+    entries: HashMap<MessageId, (u64, Rc<MessageBody>)>,
+    order: VecDeque<MessageId>,
+    prefetch_queue: VecDeque<MessageId>,
+    prefetch_active: bool,
+}
+
+impl BodyCache {
+    fn get(&mut self, id: MessageId, revision: u64) -> Option<Rc<MessageBody>> {
+        let body = self
+            .entries
+            .get(&id)
+            .filter(|(rev, _)| *rev == revision)
+            .map(|(_, body)| Rc::clone(body))?;
+        if let Some(pos) = self.order.iter().position(|known| *known == id) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(id);
+        Some(body)
+    }
+
+    fn insert(&mut self, id: MessageId, revision: u64, body: Rc<MessageBody>) {
+        if let Some(pos) = self.order.iter().position(|known| *known == id) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(id);
+        self.entries.insert(id, (revision, body));
+        while self.order.len() > BODY_CACHE_CAPACITY {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            }
+        }
+    }
+
+    fn remove(&mut self, id: MessageId) {
+        self.entries.remove(&id);
+        if let Some(pos) = self.order.iter().position(|known| *known == id) {
+            self.order.remove(pos);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Store {
     open: Open,
@@ -97,6 +150,7 @@ pub(crate) struct Store {
     contacts_revision: Signal<u64>,
     remembered_contacts: Stored<Vec<ContactSuggestion>>,
     remote_rules_revision: Signal<u64>,
+    body_cache: Stored<BodyCache>,
     backend: Stored<Option<SharedBackend>>,
     /// Retry requests for the task that follows the backend. The task, not
     /// the page that asked, owns the retry: the page goes away as soon as
@@ -149,6 +203,7 @@ impl Store {
             contacts_revision: signal(0),
             remembered_contacts: stored(Vec::new()),
             remote_rules_revision: signal(0),
+            body_cache: stored(BodyCache::default()),
             backend: stored(None),
             requests: stored(requests),
             gmail_requests: stored(gmail_requests),
@@ -508,7 +563,15 @@ impl Store {
                 });
                 self.mail_changed();
             }),
-            Event::MessagesUpserted(_) | Event::MessagesRemoved { .. } => self.mail_changed(),
+            Event::MessagesUpserted(_) => self.mail_changed(),
+            Event::MessagesRemoved { ids, .. } => {
+                self.body_cache.with(|cache| {
+                    for id in ids {
+                        cache.remove(id);
+                    }
+                });
+                self.mail_changed();
+            }
             Event::SyncStateChanged(state) => batch(|| {
                 self.report_sync_failure(&state);
                 self.sync.update(|known| {
@@ -563,6 +626,7 @@ impl Store {
             | Event::KeyserversChanged(_)
             | Event::KeyPublicationsChanged(_) => {}
             Event::RemoteContentRulesChanged(_) => {
+                self.body_cache.with(BodyCache::clear);
                 self.remote_rules_revision
                     .update(|rev| *rev = rev.wrapping_add(1));
             }

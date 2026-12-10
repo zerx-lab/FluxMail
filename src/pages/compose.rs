@@ -409,6 +409,7 @@ enum Issue {
     InvalidAddress(&'static str),
     AttachmentTooLarge(SharedString),
     AttachmentReadFailed(SharedString),
+    AttachmentBlocked,
 }
 
 impl Issue {
@@ -424,6 +425,7 @@ impl Issue {
             Self::AttachmentReadFailed(name) => {
                 nsh_core::t!("compose.attachment_read_failed", name = name)
             }
+            Self::AttachmentBlocked => nsh_core::t!("compose.attachment_send_blocked"),
         }
         .into()
     }
@@ -746,7 +748,18 @@ fn compose_editor_body(
             busy.set(true);
             pending.set(Some(action));
         });
+        let extensions_for_send = extensions;
         store.run_operation(async move {
+            if action == Action::Send
+                && check_outgoing_attachments_blocked(&draft, extensions_for_send).await
+            {
+                batch(|| {
+                    pending.try_set(None);
+                    busy.try_set(false);
+                    issue.try_set(Some(Issue::AttachmentBlocked));
+                });
+                return;
+            }
             let result = store.queue_composition(draft, action == Action::Send).await;
             batch(|| {
                 pending.try_set(None);
@@ -1083,6 +1096,66 @@ fn compose_editor_body(
         },
     );
 
+    let risky_attachment_ids = computed(move || {
+        attachments_sig.with(|list| {
+            list.iter()
+                .filter(|f| is_outgoing_attachment_risky(&f.attachment))
+                .map(|f| f.id)
+                .collect::<Vec<_>>()
+        })
+    });
+    let attachment_security_bar = when(
+        move || risky_attachment_ids.with(|ids| !ids.is_empty()),
+        move || {
+            let count = risky_attachment_ids.with(Vec::len);
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_5()
+                .py_2()
+                .border_b(px(1.0))
+                .border_color(move || nsh_base::theme().destructive.opacity(0.35))
+                .bg(move || nsh_base::theme().destructive.opacity(0.07))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            ui::icon(Icon::ShieldAlert, ui::IconSize::Sm)
+                                .text_color(move || nsh_base::theme().destructive),
+                        )
+                        .child(
+                            text(move || {
+                                nsh_core::t!("compose.attachment_security_warning", count = count)
+                            })
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_xs()
+                            .text_color(move || nsh_base::theme().popover_foreground),
+                        ),
+                )
+                .child(
+                    ui::sized_button(
+                        Variant::Danger,
+                        ButtonSize::Xs,
+                        tr("compose.attachment_strip_risky"),
+                    )
+                    .on_press(move || {
+                        let drop_ids = risky_attachment_ids.get_untracked();
+                        attachments_sig.update(|list| {
+                            list.retain(|f| !drop_ids.contains(&f.id));
+                        });
+                        mark_dirty();
+                    }),
+                )
+        },
+    );
+
     let rich_doc_for_bar = fields.rich_doc.clone();
     let rich_doc_for_view = fields.rich_doc.clone();
     let md_sig = fields.markdown;
@@ -1166,6 +1239,7 @@ fn compose_editor_body(
         .child(issue_row(true))
         .child(subject_row)
         .child(attachment_bar)
+        .child(attachment_security_bar)
         .child(issue_row(false))
         .child(editor_area)
         .child(quote.map(quote_collapsible))
@@ -1542,6 +1616,67 @@ async fn add_attachment_from_path(
         saved_notice.try_set(false);
         issue.try_set(None);
     });
+}
+
+fn outgoing_attachment_report(att: &NewAttachment) -> fluxmail_proto::AttachmentSecurityReport {
+    let pseudo = fluxmail_proto::Attachment {
+        part: fluxmail_proto::PartId(String::new()),
+        name: Some(att.name.clone()),
+        mime_type: att.mime_type.clone(),
+        size: match &att.content {
+            AttachmentContent::Bytes(b) => u64::try_from(b.0.len()).unwrap_or(u64::MAX),
+            AttachmentContent::Part { .. } | AttachmentContent::Message(_) => 0,
+        },
+        content_id: att.content_id.clone(),
+        inline: att.content_id.is_some(),
+        location: fluxmail_proto::AttachmentLocation::LocalMessage,
+    };
+    match &att.content {
+        AttachmentContent::Bytes(b) => {
+            crate::attachment_security::inspect_attachment_bytes(&pseudo, &b.0, false)
+        }
+        AttachmentContent::Part { .. } | AttachmentContent::Message(_) => {
+            crate::attachment_security::inspect_attachment_metadata(&pseudo)
+        }
+    }
+}
+
+fn is_outgoing_attachment_risky(att: &NewAttachment) -> bool {
+    let report = outgoing_attachment_report(att);
+    crate::attachment_security::evaluate_action(&report, fluxmail_proto::AttachmentAction::Forward)
+        != crate::attachment_security::PolicyDecision::Allow
+}
+
+async fn check_outgoing_attachments_blocked(
+    draft: &Draft,
+    extensions: crate::extensions::Extensions,
+) -> bool {
+    for att in &draft.attachments {
+        let mut report = outgoing_attachment_report(att);
+        if let AttachmentContent::Bytes(bytes) = &att.content {
+            let input = crate::extensions::AttachmentInspectionInput {
+                message_id: 0,
+                part: SharedString::default(),
+                name: Some(SharedString::from(att.name.clone())),
+                declared_mime: SharedString::from(att.mime_type.clone()),
+                detected_mime: report.detected_mime.clone().map(SharedString::from),
+                sha256: report.sha256.clone().map(SharedString::from),
+                size: u64::try_from(bytes.0.len()).unwrap_or(u64::MAX),
+                is_partial: false,
+                bytes: Rc::from(bytes.0.as_slice()),
+                action: fluxmail_proto::AttachmentAction::Forward,
+            };
+            report = extensions.run_security_inspectors(input, report).await;
+        }
+        if crate::attachment_security::evaluate_action(
+            &report,
+            fluxmail_proto::AttachmentAction::Forward,
+        ) == crate::attachment_security::PolicyDecision::Deny
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn quote_collapsible(quote: Rc<Draft>) -> impl IntoElement {

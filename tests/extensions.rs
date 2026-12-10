@@ -15,10 +15,16 @@ use std::{
     time::Duration,
 };
 
+use fluxmail_proto::{
+    AttachmentAction, AttachmentFinding, AttachmentRiskLevel, AttachmentSecurityReport,
+    AttachmentThreatKind,
+};
 use nsh_app_fluxmail::{
-    ActivityPlacement, CommandRegistration, ExtensionId, ExtensionToken, Extensions, Icon,
-    SettingsSectionRegistration, SlotId, SurfaceId, WorkspaceRegistration, app_provider,
-    configure_root, contacts_module, test_root_with_extensions, welcome_module,
+    ActivityPlacement, AttachmentInspectionInput, AttachmentSecurityInspectorRegistration,
+    AttachmentViewerContext, AttachmentViewerRegistration, CommandRegistration, ExtensionId,
+    ExtensionToken, Extensions, Icon, SettingsSectionRegistration, SlotId, SurfaceId,
+    WorkspaceRegistration, app_provider, configure_root, contacts_module,
+    test_root_with_extensions, welcome_module,
 };
 use nsh_base::{button, theme};
 use nsh_core::{
@@ -274,4 +280,108 @@ fn standalone_modules_compose_cleanly_without_default_workbench_shell() {
     app.wait_for("Welcome to FluxMail").unwrap();
     app.press("Switch Standalone Module").unwrap();
     app.wait_for("No contacts yet").unwrap();
+}
+
+#[test]
+fn attachment_security_inspector_and_custom_viewer_extensions_hot_register_and_block() {
+    let dir = tempdir().unwrap();
+
+    let mut app = desktop_with(dir.path(), move |ext| {
+        let verdict = signal(SharedString::from("pending"));
+        ext.register_security_inspector(AttachmentSecurityInspectorRegistration::new(
+            ExtensionId::new("ext.av.clamav"),
+            "ClamAV Scanner",
+            |input: AttachmentInspectionInput| async move {
+                let mut report = AttachmentSecurityReport::default();
+                if input.bytes.windows(5).any(|w| w == b"EICAR") {
+                    report.push(AttachmentFinding {
+                        kind: AttachmentThreatKind::MalwareDetected,
+                        level: AttachmentRiskLevel::Blocked,
+                        detector: "ext.av.clamav".to_owned(),
+                        summary: "Blocked EICAR test signature".to_owned(),
+                        detail: None,
+                    });
+                }
+                Ok(report)
+            },
+        ))
+        .leak();
+
+        ext.register_attachment_viewer(
+            AttachmentViewerRegistration::new(
+                ExtensionId::new("ext.viewer.cad"),
+                "CAD Viewer",
+                |ctx: &AttachmentViewerContext| ctx.name.ends_with(".cad"),
+                |ctx: &AttachmentViewerContext| {
+                    let label = format!("CAD Preview: {}", ctx.name);
+                    view().child(text(label))
+                },
+            )
+            .priority(10),
+        )
+        .leak();
+
+        let verdict_sig = verdict;
+        let ext_slot = ext;
+        ext.register_slot(
+            SlotId::WelcomeActions,
+            ExtensionId::new("ext.attachment.probe"),
+            0,
+            move || {
+                let ctx = AttachmentViewerContext {
+                    message_id: 1,
+                    part: SharedString::from("2"),
+                    name: SharedString::from("blueprint.cad"),
+                    mime_type: SharedString::from("application/octet-stream"),
+                    detected_mime: None,
+                    size: 10,
+                    bytes: Rc::from(b"EICAR-TEST".as_slice()),
+                };
+                let rendered_viewer = ext_slot.render_attachment_viewer(&ctx);
+                view()
+                    .child(rendered_viewer)
+                    .child(text(move || verdict_sig.get()))
+                    .child(
+                        button()
+                            .child(text("Run Security Probe"))
+                            .on_press(move || {
+                                spawn(async move {
+                                    let input = AttachmentInspectionInput {
+                                        message_id: 1,
+                                        part: SharedString::from("2"),
+                                        name: Some(SharedString::from("blueprint.cad")),
+                                        declared_mime: SharedString::from(
+                                            "application/octet-stream",
+                                        ),
+                                        detected_mime: None,
+                                        sha256: None,
+                                        size: 10,
+                                        is_partial: false,
+                                        bytes: Rc::from(b"EICAR-TEST".as_slice()),
+                                        action: AttachmentAction::Forward,
+                                    };
+                                    let report = ext_slot
+                                        .run_security_inspectors(
+                                            input,
+                                            AttachmentSecurityReport::default(),
+                                        )
+                                        .await;
+                                    let label =
+                                        if report.block_forward && report.block_external_open {
+                                            "Verdict: BLOCKED"
+                                        } else {
+                                            "Verdict: ALLOWED"
+                                        };
+                                    verdict_sig.set(SharedString::from(label));
+                                });
+                            }),
+                    )
+            },
+        )
+        .leak();
+    });
+
+    app.wait_for("CAD Preview: blueprint.cad").unwrap();
+    app.press("Run Security Probe").unwrap();
+    app.wait_for("Verdict: BLOCKED").unwrap();
 }

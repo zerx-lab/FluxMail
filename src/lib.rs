@@ -9,11 +9,14 @@
 //! (tokens, theme, chrome and styled controls), [`pages`] (independent
 //! context-driven feature modules), and [`bridge`] (`#[native_module]` exports).
 
+mod attachment_preview;
+mod attachment_security;
 mod backend;
 pub mod bridge;
 mod commands;
 pub mod extensions;
 mod i18n;
+mod mail_html_translate;
 mod mail_security;
 mod nav;
 mod pages;
@@ -30,22 +33,30 @@ use nsh_core::prelude::*;
 pub use crate::{
     bridge::{
         AccountsSettingsModule, AddAccountDialogModule, AppProvider, AppProviderProps,
-        AppearanceSettingsModule, CommandExt, CommandExtEvent, CommandExtProps, ComposeModule,
-        ComposeModuleEvent, ComposeModuleProps, ContactsModule, ExtensionHost, ExtensionSlot,
-        ExtensionSlotProps, FluxMailNav, FluxMailPrefs, FluxMailStore, MailListModule, MailModule,
-        MailReaderModule, MailSidebarModule, NotificationsSettingsModule, SettingsModule, SettingsSectionExt,
+        AppearanceSettingsModule, AttachmentSecurityInspectorExt,
+        AttachmentSecurityInspectorExtEvent, AttachmentSecurityInspectorExtProps, CommandExt,
+        CommandExtEvent, CommandExtProps, ComposeModule, ComposeModuleEvent, ComposeModuleProps,
+        ContactsModule, ExtensionHost, ExtensionSlot, ExtensionSlotProps, FluxMailNav,
+        FluxMailPrefs, FluxMailStore, MailListModule, MailModule, MailReaderModule,
+        MailSidebarModule, NotificationsSettingsModule, SettingsModule, SettingsSectionExt,
         SettingsSectionExtProps, SurfaceOverride, SurfaceOverrideProps, TaskBellModule,
-        WelcomeModule, WorkbenchModule, WorkspacePlace, WorkspacePlaceProps,
-        accounts_settings_module, add_account_dialog_module, app_provider,
-        appearance_settings_module, command_ext, compose_module, contacts_module, extension_slot,
-        mail_list_module, mail_module, mail_reader_module, mail_sidebar_module, notifications_settings_module, settings_module,
-        settings_section_ext, surface_override, task_bell_module, welcome_module, workbench_module,
-        workspace_place,
+        TranslationSettingsModule, TranslatorProviderExt, TranslatorProviderExtEvent,
+        TranslatorProviderExtProps, WelcomeModule, WorkbenchModule, WorkspacePlace,
+        WorkspacePlaceProps, accounts_settings_module, add_account_dialog_module, app_provider,
+        appearance_settings_module, attachment_security_inspector_ext, command_ext, compose_module,
+        contacts_module, extension_slot, mail_list_module, mail_module, mail_reader_module,
+        mail_sidebar_module, notifications_settings_module, settings_module, settings_section_ext,
+        surface_override, task_bell_module, translation_settings_module, translator_provider_ext,
+        welcome_module, workbench_module, workspace_place,
     },
     extensions::{
-        ActivityPlacement, CommandRegistration, ComposeContext, ExtensionId, ExtensionToken,
-        Extensions, MailboxContext, MessageContext, SettingsSectionRegistration, SlotContext,
-        SlotId, SurfaceId, WorkspaceRegistration, use_extensions,
+        ActivityPlacement, AttachmentInspectionFuture, AttachmentInspectionInput,
+        AttachmentSecurityInspectorRegistration, AttachmentViewerContext,
+        AttachmentViewerRegistration, BUILTIN_GOOGLE_FREE_PROVIDER, CommandRegistration,
+        ComposeContext, ExtensionId, ExtensionToken, Extensions, MailboxContext, MessageContext,
+        SettingsSectionRegistration, SlotContext, SlotId, SurfaceId, TranslationFuture,
+        TranslationOutcome, TranslationPayload, TranslatorRegistration, WorkspaceRegistration,
+        use_extensions,
     },
     ui::{Icon, UiLabel},
 };
@@ -72,7 +83,7 @@ fn native(registry: &mut Registry) {
         .register::<AccountsSettingsModule>()
         .register::<AppearanceSettingsModule>()
         .register::<NotificationsSettingsModule>()
-        .register::<WelcomeModule>()
+        .register::<TranslationSettingsModule>()
         .register::<ComposeModule>()
         .register::<TaskBellModule>()
         .register::<AddAccountDialogModule>()
@@ -81,6 +92,8 @@ fn native(registry: &mut Registry) {
         .register::<WorkspacePlace>()
         .register::<SettingsSectionExt>()
         .register::<CommandExt>()
+        .register::<TranslatorProviderExt>()
+        .register::<AttachmentSecurityInspectorExt>()
         .module::<FluxMailStore>()
         .module::<FluxMailNav>()
         .module::<FluxMailPrefs>()
@@ -129,7 +142,6 @@ pub fn configure_root(root: Root) -> Root {
         .capabilities_json(CAPABILITIES_JSON)
         .main_window(ui::appearance::main_window_options())
 }
-
 /// What the main window shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Surface {

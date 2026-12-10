@@ -1,10 +1,13 @@
 //! Mail reads and commands exposed to the workbench.
 
+use std::rc::Rc;
+
 use fluxmail_proto::{
     AccountId, AccountSync, Command, FlagChange, Mailbox, MailboxId, MessageBody, MessageId,
     MessageScope, MessageSummary, OutboxItem, PartId, Query, RemoteContentRule, Response, Search,
     SearchCriteria, SearchScope, TranslationRequest, TranslationResult,
 };
+use nsh_core::prelude::spawn;
 
 use super::{Message, Store};
 
@@ -101,16 +104,75 @@ impl Store {
         }
     }
 
-    /// Reads a message body, fetching it from the server if needed.
-    pub(crate) async fn body(self, id: MessageId) -> Result<MessageBody, Message> {
+    /// Returns a cached message body synchronously if it is already in memory
+    /// for the current remote content rules revision.
+    pub(crate) fn cached_body(self, id: MessageId) -> Option<Rc<MessageBody>> {
+        let revision = self.remote_rules_revision.get_untracked();
+        self.body_cache.with(|cache| cache.get(id, revision))
+    }
+
+    /// Reads a message body, returning the in-memory cached copy if fresh,
+    /// otherwise fetching it from the engine and caching the result.
+    pub(crate) async fn body(self, id: MessageId) -> Result<Rc<MessageBody>, Message> {
+        let revision = self.remote_rules_revision.get_untracked();
+        if let Some(cached) = self.body_cache.with(|cache| cache.get(id, revision)) {
+            return Ok(cached);
+        }
         match self
             .request(Query::MessageBody { id })
             .await
             .map_err(mail_failure)?
         {
-            Response::MessageBody(body) => Ok(body),
+            Response::MessageBody(body) => {
+                let body = Rc::new(body);
+                if body.id == id {
+                    let current_revision = self.remote_rules_revision.get_untracked();
+                    self.body_cache
+                        .with(|cache| cache.insert(id, current_revision, Rc::clone(&body)));
+                }
+                Ok(body)
+            }
             _ => Err(Message::MailOperation),
         }
+    }
+
+    /// Queues message IDs to warm in the in-memory body cache using a single
+    /// background worker so prefetching never contends with interactive loads.
+    pub(crate) fn prefetch_bodies(self, ids: Vec<MessageId>) {
+        let revision = self.remote_rules_revision.get_untracked();
+        let start_worker = self.body_cache.with(|cache| {
+            cache.prefetch_queue.clear();
+            for id in ids {
+                if cache.get(id, revision).is_none() && !cache.prefetch_queue.contains(&id) {
+                    cache.prefetch_queue.push_back(id);
+                }
+            }
+            if cache.prefetch_active || cache.prefetch_queue.is_empty() {
+                false
+            } else {
+                cache.prefetch_active = true;
+                true
+            }
+        });
+        if !start_worker {
+            return;
+        }
+        spawn(async move {
+            loop {
+                let next = self
+                    .body_cache
+                    .with(|cache| cache.prefetch_queue.pop_front());
+                let Some(id) = next else {
+                    self.body_cache.with(|cache| {
+                        cache.prefetch_active = false;
+                    });
+                    break;
+                };
+                if self.body(id).await.is_err() {
+                    log::debug!("prefetch body {id} skipped");
+                }
+            }
+        });
     }
 
     /// Reads sanitized HTML with remote HTTPS images allowed for one view.
@@ -151,6 +213,28 @@ impl Store {
                 message,
                 part,
                 range: None,
+            })
+            .await
+            .map_err(mail_failure)?
+        {
+            Response::Attachment(bytes) => Ok(bytes.0),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    /// Downloads a byte range `(offset, length)` of one MIME part on demand.
+    pub(crate) async fn attachment_range(
+        self,
+        message: MessageId,
+        part: PartId,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, Message> {
+        match self
+            .request(Query::Attachment {
+                message,
+                part,
+                range: Some((offset, length)),
             })
             .await
             .map_err(mail_failure)?

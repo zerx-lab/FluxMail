@@ -10,6 +10,8 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
+    future::Future,
+    pin::Pin,
     rc::Rc,
     sync::{
         LazyLock, Mutex,
@@ -23,6 +25,11 @@ use crate::{
     commands::Group,
     ui::{self, Icon, UiLabel},
 };
+
+/// Stable provider identifier for the built-in free Google Translate engine.
+/// A `.nshpkg` extension may also register a provider with this same ID to
+/// hot-override the built-in implementation without rebuilding the binary.
+pub const BUILTIN_GOOGLE_FREE_PROVIDER: &str = "google_free";
 
 /// Compact `Copy` identifier for an interned extension, workspace, section, or
 /// command name, allowing `Tab` and `SettingsSection` to stay `Copy + Eq + Hash`.
@@ -113,6 +120,12 @@ pub enum SlotId {
     SettingsAppearanceAfter,
     /// Additional sections below the Notifications settings controls (macOS).
     SettingsNotificationsAfter,
+    /// Additional sections below the Translation settings controls.
+    SettingsTranslationAfter,
+    /// Extra toolbar actions inside the attachment preview modal header/footer.
+    AttachmentPreviewActions,
+    /// Security banner slot inside the attachment preview modal for AV/DLP plugins.
+    AttachmentSecurityBanner,
 }
 
 impl SlotId {
@@ -137,6 +150,9 @@ impl SlotId {
             Self::SettingsAccountsAfter => "settingsAccountsAfter",
             Self::SettingsAppearanceAfter => "settingsAppearanceAfter",
             Self::SettingsNotificationsAfter => "settingsNotificationsAfter",
+            Self::SettingsTranslationAfter => "settingsTranslationAfter",
+            Self::AttachmentPreviewActions => "attachmentPreviewActions",
+            Self::AttachmentSecurityBanner => "attachmentSecurityBanner",
         }
     }
 }
@@ -173,7 +189,8 @@ pub enum SurfaceId {
     SettingsAppearance,
     /// macOS incoming mail notification & Dynamic Island settings section.
     SettingsNotifications,
-    /// Outbox & background sync task panel.
+    /// Translation provider and default target language settings section.
+    SettingsTranslation,
     Tasks,
     /// Add-account wizard dialog surface.
     AddAccount,
@@ -193,9 +210,9 @@ impl SurfaceId {
     pub const SETTINGS_ACCOUNTS: Self = Self::SettingsAccounts;
     pub const SETTINGS_APPEARANCE: Self = Self::SettingsAppearance;
     pub const SETTINGS_NOTIFICATIONS: Self = Self::SettingsNotifications;
+    pub const SETTINGS_TRANSLATION: Self = Self::SettingsTranslation;
     pub const TASKS: Self = Self::Tasks;
     pub const ADD_ACCOUNT: Self = Self::AddAccount;
-
     /// Stable wire/key name for this surface.
     pub const fn key(self) -> &'static str {
         match self {
@@ -212,6 +229,7 @@ impl SurfaceId {
             Self::SettingsAccounts => "settingsAccounts",
             Self::SettingsAppearance => "settingsAppearance",
             Self::SettingsNotifications => "settingsNotifications",
+            Self::SettingsTranslation => "settingsTranslation",
             Self::Tasks => "tasks",
             Self::AddAccount => "addAccount",
         }
@@ -626,6 +644,207 @@ impl CommandRegistration {
     }
 }
 
+/// Input passed to a dynamically registered translation provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranslationPayload {
+    pub source: Option<String>,
+    pub target: String,
+    pub texts: Vec<String>,
+}
+
+/// Output returned by a dynamically registered translation provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranslationOutcome {
+    pub detected_source: Option<String>,
+    pub translations: Vec<String>,
+}
+
+/// Boxed async future returned by a dynamic translation provider handler.
+pub type TranslationFuture = Pin<Box<dyn Future<Output = Result<TranslationOutcome, String>>>>;
+
+/// Builder / descriptor for a dynamically registered translation provider
+/// (for example DeepL, OpenAI, or an updated Google endpoint shipped in `.nshpkg`).
+#[derive(Clone)]
+pub struct TranslatorRegistration {
+    pub(crate) reg_id: u64,
+    pub id: ExtensionId,
+    pub label: UiLabel,
+    pub order: i32,
+    pub(crate) handler: Rc<dyn Fn(TranslationPayload) -> TranslationFuture>,
+}
+
+impl PartialEq for TranslatorRegistration {
+    fn eq(&self, other: &Self) -> bool {
+        self.reg_id == other.reg_id
+            && self.id == other.id
+            && self.label == other.label
+            && self.order == other.order
+    }
+}
+
+impl TranslatorRegistration {
+    /// Creates a dynamic translation provider that handles translation requests
+    /// asynchronously (allowing `.nshpkg` bundles to add or override providers).
+    pub fn new<F>(
+        id: ExtensionId,
+        label: impl Into<SharedString>,
+        handler: impl Fn(TranslationPayload) -> F + 'static,
+    ) -> Self
+    where
+        F: Future<Output = Result<TranslationOutcome, String>> + 'static,
+    {
+        Self {
+            reg_id: 0,
+            id,
+            label: UiLabel::Text(label.into()),
+            order: 0,
+            handler: Rc::new(move |payload| Box::pin(handler(payload))),
+        }
+    }
+
+    #[must_use]
+    pub fn order(mut self, order: i32) -> Self {
+        self.order = order;
+        self
+    }
+
+    /// Executes this provider on `payload`.
+    pub fn translate(&self, payload: TranslationPayload) -> TranslationFuture {
+        (self.handler)(payload)
+    }
+}
+
+/// Input supplied to pluggable attachment security inspectors (antivirus, YARA,
+/// statistical steganography detectors, macro/DLP scanners, CDR engines).
+#[derive(Clone)]
+pub struct AttachmentInspectionInput {
+    pub message_id: i64,
+    pub part: SharedString,
+    pub name: Option<SharedString>,
+    pub declared_mime: SharedString,
+    pub detected_mime: Option<SharedString>,
+    pub sha256: Option<SharedString>,
+    pub size: u64,
+    pub is_partial: bool,
+    pub bytes: Rc<[u8]>,
+    pub action: fluxmail_proto::AttachmentAction,
+}
+
+/// Async future returned by a registered attachment security inspector.
+pub type AttachmentInspectionFuture =
+    Pin<Box<dyn Future<Output = Result<fluxmail_proto::AttachmentSecurityReport, String>>>>;
+
+/// Builder / descriptor for a pluggable attachment security inspector.
+/// Multiple inspectors run in ascending `(order, reg_id)` order and their
+/// findings & policy blocks merge into the final [`fluxmail_proto::AttachmentSecurityReport`].
+#[derive(Clone)]
+pub struct AttachmentSecurityInspectorRegistration {
+    pub(crate) reg_id: u64,
+    pub id: ExtensionId,
+    pub label: UiLabel,
+    pub order: i32,
+    pub(crate) handler: Rc<dyn Fn(AttachmentInspectionInput) -> AttachmentInspectionFuture>,
+}
+
+impl PartialEq for AttachmentSecurityInspectorRegistration {
+    fn eq(&self, other: &Self) -> bool {
+        self.reg_id == other.reg_id
+            && self.id == other.id
+            && self.label == other.label
+            && self.order == other.order
+    }
+}
+
+impl AttachmentSecurityInspectorRegistration {
+    /// Creates a pluggable security inspector (e.g. ClamAV, YARA, stego scanner,
+    /// or enterprise DLP/CDR hook).
+    pub fn new<F>(
+        id: ExtensionId,
+        label: impl Into<SharedString>,
+        handler: impl Fn(AttachmentInspectionInput) -> F + 'static,
+    ) -> Self
+    where
+        F: Future<Output = Result<fluxmail_proto::AttachmentSecurityReport, String>> + 'static,
+    {
+        Self {
+            reg_id: 0,
+            id,
+            label: UiLabel::Text(label.into()),
+            order: 0,
+            handler: Rc::new(move |input| Box::pin(handler(input))),
+        }
+    }
+
+    #[must_use]
+    pub fn order(mut self, order: i32) -> Self {
+        self.order = order;
+        self
+    }
+
+    /// Executes this security inspector on `input`.
+    pub fn inspect(&self, input: AttachmentInspectionInput) -> AttachmentInspectionFuture {
+        (self.handler)(input)
+    }
+}
+
+/// Context passed to custom pluggable attachment viewers.
+#[derive(Clone)]
+pub struct AttachmentViewerContext {
+    pub message_id: i64,
+    pub part: SharedString,
+    pub name: SharedString,
+    pub mime_type: SharedString,
+    pub detected_mime: Option<SharedString>,
+    pub size: u64,
+    pub bytes: Rc<[u8]>,
+}
+
+/// Builder / descriptor for a hot-swappable custom attachment viewer
+/// (e.g. PDFium/Hayro plugin, CAD, 3D GLTF, DICOM, or proprietary document viewer).
+#[derive(Clone)]
+pub struct AttachmentViewerRegistration {
+    pub(crate) reg_id: u64,
+    pub id: ExtensionId,
+    pub label: UiLabel,
+    pub priority: i32,
+    pub(crate) matcher: Rc<dyn Fn(&AttachmentViewerContext) -> bool>,
+    pub(crate) render: Rc<dyn Fn(&AttachmentViewerContext) -> AnyElement>,
+}
+
+impl PartialEq for AttachmentViewerRegistration {
+    fn eq(&self, other: &Self) -> bool {
+        self.reg_id == other.reg_id
+            && self.id == other.id
+            && self.label == other.label
+            && self.priority == other.priority
+    }
+}
+
+impl AttachmentViewerRegistration {
+    /// Creates a custom attachment viewer matching attachments with `matcher`.
+    pub fn new<E: IntoElement>(
+        id: ExtensionId,
+        label: impl Into<SharedString>,
+        matcher: impl Fn(&AttachmentViewerContext) -> bool + 'static,
+        render: impl Fn(&AttachmentViewerContext) -> E + 'static,
+    ) -> Self {
+        Self {
+            reg_id: 0,
+            id,
+            label: UiLabel::Text(label.into()),
+            priority: 0,
+            matcher: Rc::new(matcher),
+            render: Rc::new(move |ctx| render(ctx).into_element()),
+        }
+    }
+
+    #[must_use]
+    pub fn priority(mut self, priority: i32) -> Self {
+        self.priority = priority;
+        self
+    }
+}
+
 /// RAII handle returned when registering a UI extension. Dropping the token
 /// automatically unregisters that exact registration (`reg_id`) and restores
 /// any overridden surface; if the same [`ExtensionId`] was already hot-replaced
@@ -675,6 +894,9 @@ struct RegistryTable {
     workspaces: Vec<WorkspaceRegistration>,
     settings: Vec<SettingsSectionRegistration>,
     commands: Vec<CommandRegistration>,
+    translators: Vec<TranslatorRegistration>,
+    security_inspectors: Vec<AttachmentSecurityInspectorRegistration>,
+    attachment_viewers: Vec<AttachmentViewerRegistration>,
     notify_tx: async_channel::Sender<()>,
 }
 
@@ -736,6 +958,9 @@ impl Extensions {
                     workspaces: Vec::new(),
                     settings: Vec::new(),
                     commands: Vec::new(),
+                    translators: Vec::new(),
+                    security_inspectors: Vec::new(),
+                    attachment_viewers: Vec::new(),
                     notify_tx,
                 },
             );
@@ -805,12 +1030,27 @@ impl Extensions {
             removed |= table.workspaces.len() != before_ws;
 
             let before_sec = table.settings.len();
+            let before_tr = table.translators.len();
+            table.translators.retain(|entry| entry.reg_id != reg_id);
+            removed |= table.translators.len() != before_tr;
             table.settings.retain(|entry| entry.reg_id != reg_id);
             removed |= table.settings.len() != before_sec;
 
             let before_cmd = table.commands.len();
             table.commands.retain(|entry| entry.reg_id != reg_id);
             removed |= table.commands.len() != before_cmd;
+
+            let before_sec_insp = table.security_inspectors.len();
+            table
+                .security_inspectors
+                .retain(|entry| entry.reg_id != reg_id);
+            removed |= table.security_inspectors.len() != before_sec_insp;
+
+            let before_viewers = table.attachment_viewers.len();
+            table
+                .attachment_viewers
+                .retain(|entry| entry.reg_id != reg_id);
+            removed |= table.attachment_viewers.len() != before_viewers;
 
             if removed {
                 table.notify_tx.try_send(()).ok();
@@ -968,6 +1208,81 @@ impl Extensions {
                 table
                     .commands
                     .sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.reg_id.cmp(&b.reg_id)));
+                reg_id
+            })
+            .unwrap_or(0);
+        self.bump();
+        ExtensionToken::new(self, reg_id)
+    }
+
+    /// Registers a dynamic translation provider. Re-registering the same `id`
+    /// (including [`BUILTIN_GOOGLE_FREE_PROVIDER`]) hot-replaces it in place.
+    pub fn register_translator(self, mut reg: TranslatorRegistration) -> ExtensionToken {
+        let reg_id = self
+            .with_table_mut(|table| {
+                let reg_id = table.next_reg_id;
+                table.next_reg_id = reg_id.wrapping_add(1);
+                reg.reg_id = reg_id;
+                let id = reg.id;
+                table.translators.retain(|existing| existing.id != id);
+                table.translators.push(reg);
+                table
+                    .translators
+                    .sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.reg_id.cmp(&b.reg_id)));
+                reg_id
+            })
+            .unwrap_or(0);
+        self.bump();
+        ExtensionToken::new(self, reg_id)
+    }
+
+    /// Registers an async attachment security inspector. Re-registering the same
+    /// `id` hot-replaces the prior inspector in place.
+    pub fn register_security_inspector(
+        self,
+        mut reg: AttachmentSecurityInspectorRegistration,
+    ) -> ExtensionToken {
+        let reg_id = self
+            .with_table_mut(|table| {
+                let reg_id = table.next_reg_id;
+                table.next_reg_id = reg_id.wrapping_add(1);
+                reg.reg_id = reg_id;
+                let id = reg.id;
+                table
+                    .security_inspectors
+                    .retain(|existing| existing.id != id);
+                table.security_inspectors.push(reg);
+                table
+                    .security_inspectors
+                    .sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.reg_id.cmp(&b.reg_id)));
+                reg_id
+            })
+            .unwrap_or(0);
+        self.bump();
+        ExtensionToken::new(self, reg_id)
+    }
+
+    /// Registers a custom attachment preview viewer. Higher `priority` (and newer
+    /// registration on ties) wins when multiple viewers match the same attachment.
+    pub fn register_attachment_viewer(
+        self,
+        mut reg: AttachmentViewerRegistration,
+    ) -> ExtensionToken {
+        let reg_id = self
+            .with_table_mut(|table| {
+                let reg_id = table.next_reg_id;
+                table.next_reg_id = reg_id.wrapping_add(1);
+                reg.reg_id = reg_id;
+                let id = reg.id;
+                table
+                    .attachment_viewers
+                    .retain(|existing| existing.id != id);
+                table.attachment_viewers.push(reg);
+                table.attachment_viewers.sort_by(|a, b| {
+                    b.priority
+                        .cmp(&a.priority)
+                        .then_with(|| b.reg_id.cmp(&a.reg_id))
+                });
                 reg_id
             })
             .unwrap_or(0);
@@ -1155,10 +1470,81 @@ impl Extensions {
             .unwrap_or_default()
     }
 
+    /// Tracked list of registered dynamic translation providers.
+    pub fn translators(self) -> Vec<TranslatorRegistration> {
+        let _ = self.revision.get();
+        self.with_table(|table| table.translators.clone())
+            .unwrap_or_default()
+    }
+
+    /// Looks up a registered dynamic translation provider by its string ID.
+    pub fn translator(self, id: &str) -> Option<TranslatorRegistration> {
+        let _ = self.revision.get();
+        let ext_id = ExtensionId::new(id);
+        self.with_table(|table| table.translators.iter().find(|t| t.id == ext_id).cloned())
+            .flatten()
+    }
+
     /// Looks up a registered dynamic command (untracked).
     pub fn command_untracked(self, id: ExtensionId) -> Option<CommandRegistration> {
         self.with_table(|table| table.commands.iter().find(|c| c.id == id).cloned())
             .flatten()
+    }
+
+    /// Tracked list of registered attachment security inspectors.
+    pub fn security_inspectors(self) -> Vec<AttachmentSecurityInspectorRegistration> {
+        let _ = self.revision.get();
+        self.with_table(|table| table.security_inspectors.clone())
+            .unwrap_or_default()
+    }
+
+    /// Runs every registered external security inspector over `input` and merges
+    /// their findings and policy blocks into `report`.
+    pub async fn run_security_inspectors(
+        self,
+        input: AttachmentInspectionInput,
+        mut report: fluxmail_proto::AttachmentSecurityReport,
+    ) -> fluxmail_proto::AttachmentSecurityReport {
+        let inspectors = self
+            .with_table(|table| table.security_inspectors.clone())
+            .unwrap_or_default();
+        for inspector in inspectors {
+            match inspector.inspect(input.clone()).await {
+                Ok(extra) => report.merge(extra),
+                Err(err) => {
+                    log::warn!(
+                        "attachment security inspector '{}' failed: {err}",
+                        inspector.id.as_str()
+                    );
+                }
+            }
+        }
+        report
+    }
+
+    /// Tracked list of registered custom attachment viewers.
+    pub fn attachment_viewers(self) -> Vec<AttachmentViewerRegistration> {
+        let _ = self.revision.get();
+        self.with_table(|table| table.attachment_viewers.clone())
+            .unwrap_or_default()
+    }
+
+    /// Renders the highest-priority custom attachment viewer matching `ctx`,
+    /// isolated inside [`catch_error`], or `None` when built-in renderers should run.
+    pub fn render_attachment_viewer(self, ctx: &AttachmentViewerContext) -> Option<AnyElement> {
+        let viewer = self
+            .with_table(|table| {
+                table
+                    .attachment_viewers
+                    .iter()
+                    .find(|v| (v.matcher)(ctx))
+                    .cloned()
+            })
+            .flatten()?;
+        let name = viewer.id.as_str();
+        let ctx_owned = ctx.clone();
+        let render = Rc::clone(&viewer.render);
+        Some(isolated(&name, move || (render)(&ctx_owned)))
     }
 }
 
