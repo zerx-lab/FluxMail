@@ -91,13 +91,187 @@ impl Default for Glass {
     }
 }
 
-/// How incoming mail alerts are presented on macOS.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// The target language used when translating messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TranslationTarget {
+    /// Follows the active interface language (`zh-CN` in Chinese UI, `en` in English UI).
+    #[default]
+    Auto,
+    ZhCn,
+    ZhTw,
+    En,
+    Ja,
+    Ko,
+    Fr,
+    De,
+    Es,
+    Ru,
+    Pt,
+    Ar,
+}
+
+impl TranslationTarget {
+    pub(crate) const ALL: [Self; 12] = [
+        Self::Auto,
+        Self::ZhCn,
+        Self::ZhTw,
+        Self::En,
+        Self::Ja,
+        Self::Ko,
+        Self::Fr,
+        Self::De,
+        Self::Es,
+        Self::Ru,
+        Self::Pt,
+        Self::Ar,
+    ];
+
+    /// Explicit languages for quick re-translation pickers (excluding `Auto`).
+    pub(crate) const EXPLICIT: [Self; 11] = [
+        Self::ZhCn,
+        Self::ZhTw,
+        Self::En,
+        Self::Ja,
+        Self::Ko,
+        Self::Fr,
+        Self::De,
+        Self::Es,
+        Self::Ru,
+        Self::Pt,
+        Self::Ar,
+    ];
+
+    pub(crate) fn label_key(self) -> &'static str {
+        match self {
+            Self::Auto => "translation.lang.auto",
+            Self::ZhCn => "translation.lang.zh_cn",
+            Self::ZhTw => "translation.lang.zh_tw",
+            Self::En => "translation.lang.en",
+            Self::Ja => "translation.lang.ja",
+            Self::Ko => "translation.lang.ko",
+            Self::Fr => "translation.lang.fr",
+            Self::De => "translation.lang.de",
+            Self::Es => "translation.lang.es",
+            Self::Ru => "translation.lang.ru",
+            Self::Pt => "translation.lang.pt",
+            Self::Ar => "translation.lang.ar",
+        }
+    }
+
+    /// Resolves this preference to a concrete BCP-47 language tag for the provider.
+    pub(crate) fn resolved_code(self) -> String {
+        match self {
+            Self::Auto => nsh_core::t!("translation.auto_target_code"),
+            Self::ZhCn => "zh-CN".to_owned(),
+            Self::ZhTw => "zh-TW".to_owned(),
+            Self::En => "en".to_owned(),
+            Self::Ja => "ja".to_owned(),
+            Self::Ko => "ko".to_owned(),
+            Self::Fr => "fr".to_owned(),
+            Self::De => "de".to_owned(),
+            Self::Es => "es".to_owned(),
+            Self::Ru => "ru".to_owned(),
+            Self::Pt => "pt".to_owned(),
+            Self::Ar => "ar".to_owned(),
+        }
+    }
+
+    /// Returns the localized display name for a language tag when known.
+    pub(crate) fn display_name(code: &str) -> String {
+        let normalized = code.trim().to_ascii_lowercase();
+        let key = match normalized.as_str() {
+            "zh" | "zh-cn" | "zh-hans" => Some("translation.lang.zh_cn"),
+            "zh-tw" | "zh-hk" | "zh-hant" => Some("translation.lang.zh_tw"),
+            "en" | "en-us" | "en-gb" => Some("translation.lang.en"),
+            "ja" => Some("translation.lang.ja"),
+            "ko" => Some("translation.lang.ko"),
+            "fr" => Some("translation.lang.fr"),
+            "de" => Some("translation.lang.de"),
+            "es" => Some("translation.lang.es"),
+            "ru" => Some("translation.lang.ru"),
+            "pt" | "pt-br" | "pt-pt" => Some("translation.lang.pt"),
+            "ar" => Some("translation.lang.ar"),
+            _ => None,
+        };
+        match key {
+            Some(k) => nsh_core::t!(k),
+            None => code.to_owned(),
+        }
+    }
+
+    /// Parses a BCP-47 tag or `"auto"` into a preset target language.
+    pub(crate) fn from_tag(tag: &str) -> Option<Self> {
+        match tag.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "zh" | "zh-cn" | "zh-hans" => Some(Self::ZhCn),
+            "zh-tw" | "zh-hk" | "zh-hant" => Some(Self::ZhTw),
+            "en" | "en-us" | "en-gb" => Some(Self::En),
+            "ja" => Some(Self::Ja),
+            "ko" => Some(Self::Ko),
+            "fr" => Some(Self::Fr),
+            "de" => Some(Self::De),
+            "es" => Some(Self::Es),
+            "ru" => Some(Self::Ru),
+            "pt" | "pt-br" | "pt-pt" => Some(Self::Pt),
+            "ar" => Some(Self::Ar),
+            _ => None,
+        }
+    }
+
+    /// Stable identifier serialized for preferences and TSX bridge calls.
+    pub(crate) fn tag(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::ZhCn => "zh-CN",
+            Self::ZhTw => "zh-TW",
+            Self::En => "en",
+            Self::Ja => "ja",
+            Self::Ko => "ko",
+            Self::Fr => "fr",
+            Self::De => "de",
+            Self::Es => "es",
+            Self::Ru => "ru",
+            Self::Pt => "pt",
+            Self::Ar => "ar",
+        }
+    }
+}
+
+fn default_translation_provider() -> String {
+    crate::extensions::BUILTIN_GOOGLE_FREE_PROVIDER.to_owned()
+}
+
+/// The device's translation settings: which provider ID to call (built-in
+/// `"google_free"` or a dynamically registered `.nshpkg` extension provider)
+/// and the default target language.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct TranslationPreferences {
+    #[serde(default = "default_translation_provider")]
+    pub(crate) provider: String,
+    pub(crate) target: TranslationTarget,
+}
+
+impl Default for TranslationPreferences {
+    fn default() -> Self {
+        Self {
+            provider: default_translation_provider(),
+            target: TranslationTarget::default(),
+        }
+    }
+}
+
+/// How newly arrived mail notifies the user on macOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) enum MailNotificationMode {
+    /// macOS Notification Center banners only.
     System,
+    /// Floating notch Dynamic Island only.
     #[default]
     DynamicIsland,
+    /// Both macOS system notifications and the Dynamic Island.
     Both,
 }
 
@@ -113,13 +287,14 @@ impl MailNotificationMode {
 
 /// What is saved: every preference, each its default when the saved JSON
 /// leaves it out (one saved by an older version).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct Saved {
     theme_mode: ThemeMode,
     palette: Palette,
     language: Language,
     glass: Glass,
+    translation: TranslationPreferences,
     mail_notification: MailNotificationMode,
 }
 
@@ -132,6 +307,7 @@ pub(crate) struct Preferences {
     palette: Signal<Palette>,
     language: Signal<Language>,
     glass: Signal<Glass>,
+    translation: Signal<TranslationPreferences>,
     mail_notification: Signal<MailNotificationMode>,
 }
 
@@ -164,6 +340,7 @@ impl Preferences {
             palette: signal(saved.palette),
             language: signal(saved.language),
             glass: signal(saved.glass.clamped()),
+            translation: signal(saved.translation),
             mail_notification: signal(saved.mail_notification),
         }
     }
@@ -182,6 +359,10 @@ impl Preferences {
 
     pub(crate) fn glass(self) -> Glass {
         self.glass.get()
+    }
+
+    pub(crate) fn translation(self) -> TranslationPreferences {
+        self.translation.get()
     }
 
     pub(crate) fn mail_notification(self) -> MailNotificationMode {
@@ -230,6 +411,33 @@ impl Preferences {
         );
     }
 
+    pub(crate) fn set_translation_provider(self, provider: impl Into<String>) {
+        let next = provider.into();
+        let trimmed = next.trim();
+        let provider = if trimmed.is_empty() {
+            default_translation_provider()
+        } else {
+            trimmed.to_owned()
+        };
+        self.change(
+            self.translation,
+            TranslationPreferences {
+                provider,
+                ..self.translation.get_untracked()
+            },
+        );
+    }
+
+    pub(crate) fn set_translation_target(self, target: TranslationTarget) {
+        self.change(
+            self.translation,
+            TranslationPreferences {
+                target,
+                ..self.translation.get_untracked()
+            },
+        );
+    }
+
     pub(crate) fn set_mail_notification(self, mode: MailNotificationMode) {
         self.change(self.mail_notification, mode);
     }
@@ -249,6 +457,7 @@ impl Preferences {
             palette: self.palette.get_untracked(),
             language: self.language.get_untracked(),
             glass: self.glass.get_untracked(),
+            translation: self.translation.get_untracked(),
             mail_notification: self.mail_notification.get_untracked(),
         };
         match serde_json::to_string(&saved) {

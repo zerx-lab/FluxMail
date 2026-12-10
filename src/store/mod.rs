@@ -40,7 +40,8 @@ pub(crate) use mail_alerts::{
 pub(crate) use message::{Message, failure as describe};
 pub(crate) use notifications::Notifications;
 pub(crate) use preferences::{
-    Blur, Glass, Language, MailNotificationMode, Palette, Preferences, ThemeMode, use_preferences,
+    Blur, Glass, Language, MailNotificationMode, Palette, Preferences, ThemeMode,
+    TranslationTarget, use_preferences,
 };
 
 /// Final outcome of a completed background send/draft task.

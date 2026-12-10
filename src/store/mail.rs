@@ -3,7 +3,7 @@
 use fluxmail_proto::{
     AccountId, AccountSync, Command, FlagChange, Mailbox, MailboxId, MessageBody, MessageId,
     MessageScope, MessageSummary, OutboxItem, PartId, Query, RemoteContentRule, Response, Search,
-    SearchCriteria, SearchScope,
+    SearchCriteria, SearchScope, TranslationRequest, TranslationResult,
 };
 
 use super::{Message, Store};
@@ -121,6 +121,21 @@ impl Store {
             .map_err(mail_failure)?
         {
             Response::RemoteHtml(html) => Ok(html),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    /// Translates text segments through the engine's translation service.
+    pub(crate) async fn translate(
+        self,
+        request: TranslationRequest,
+    ) -> Result<TranslationResult, Message> {
+        match self
+            .request(Query::Translate(request))
+            .await
+            .map_err(mail_failure)?
+        {
+            Response::Translate(result) => Ok(result),
             _ => Err(Message::MailOperation),
         }
     }

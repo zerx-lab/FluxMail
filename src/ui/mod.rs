@@ -81,7 +81,7 @@ pub(crate) use button::{
     ButtonSize, CopyDone, CopyState, OptionMark, Variant, button, header_button, icon_label_button,
     option_button, primary_pill_button, search_button, sized_button, sized_icon_label_button,
 };
-pub(crate) use choice::{choice, option};
+pub(crate) use choice::{choice, option, option_label};
 pub(crate) use columns::{compact_columns, desktop_columns};
 pub(crate) use composer::{
     RichDocSession, attachment_chip, compose_header_row, escape_plain_html, format_toolbar,

@@ -7,7 +7,7 @@ use nsh_core::prelude::*;
 
 use super::{
     accounts::accounts_settings_surface, appearance::appearance_settings_surface,
-    notifications::notifications_settings_surface,
+    notifications::notifications_settings_surface, translation::translation_settings_surface,
 };
 use crate::{
     extensions::{ExtensionId, Extensions, SurfaceId, ensure_extensions},
@@ -26,6 +26,7 @@ fn sections(extensions: Extensions) -> Vec<TabItem<SettingsSection>> {
                 SettingsSection::Accounts => Icon::Account,
                 SettingsSection::Appearance | SettingsSection::Extension(_) => Icon::Palette,
                 SettingsSection::Notifications => Icon::Bell,
+                SettingsSection::Translation => Icon::Languages,
             };
             let key = section.builtin_label().unwrap_or("settings.accounts");
             tab_item(section, glyph, ui::UiLabel::Key(key))
@@ -151,6 +152,10 @@ fn section_body(nav: Nav, extensions: Extensions, titled: bool) -> impl IntoElem
                 SettingsSection::Notifications => (
                     SharedString::from(nsh_core::t!("settings.notifications")),
                     notifications_settings_surface().into_element(),
+                ),
+                SettingsSection::Translation => (
+                    SharedString::from(nsh_core::t!("settings.translation")),
+                    translation_settings_surface().into_element(),
                 ),
                 SettingsSection::Extension(id) => {
                     let title = extensions

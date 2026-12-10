@@ -218,16 +218,18 @@ pub(crate) enum SettingsSection {
     Accounts,
     Appearance,
     Notifications,
+    Translation,
     /// Dynamically registered settings panel (`<SettingsExtension />` or Rust).
     Extension(ExtensionId),
 }
 
 impl SettingsSection {
     /// Built-in sections, in their default order.
-    pub(crate) const ALL: [SettingsSection; 3] = [
+    pub(crate) const ALL: [SettingsSection; 4] = [
         SettingsSection::Accounts,
         SettingsSection::Appearance,
         SettingsSection::Notifications,
+        SettingsSection::Translation,
     ];
 
     /// Whether `self` should be presented on the active platform.
@@ -244,6 +246,7 @@ impl SettingsSection {
             SettingsSection::Accounts => Some("settings.accounts"),
             SettingsSection::Appearance => Some("settings.appearance"),
             SettingsSection::Notifications => Some("settings.notifications"),
+            SettingsSection::Translation => Some("settings.translation"),
             SettingsSection::Extension(_) => None,
         }
     }
@@ -254,6 +257,7 @@ impl SettingsSection {
             SettingsSection::Accounts => UiLabel::Key("settings.accounts"),
             SettingsSection::Appearance => UiLabel::Key("settings.appearance"),
             SettingsSection::Notifications => UiLabel::Key("settings.notifications"),
+            SettingsSection::Translation => UiLabel::Key("settings.translation"),
             SettingsSection::Extension(id) => extensions
                 .settings_section(id)
                 .map_or_else(|| UiLabel::Text(id.as_str()), |sec| sec.label),

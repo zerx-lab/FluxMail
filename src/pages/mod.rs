@@ -24,6 +24,7 @@ mod notifications;
 mod server_settings;
 mod settings;
 mod tasks;
+mod translation;
 mod welcome;
 mod workbench;
 
@@ -38,6 +39,7 @@ pub(crate) use mail_reader::mail_reader_surface;
 pub(crate) use notifications::notifications_settings_surface;
 pub(crate) use settings::settings_tab_surface;
 pub(crate) use tasks::task_bell;
+pub(crate) use translation::translation_settings_surface;
 pub(crate) use welcome::{status_surface, welcome_panel_surface, welcome_surface};
 pub(crate) use workbench::workbench_surface;
 

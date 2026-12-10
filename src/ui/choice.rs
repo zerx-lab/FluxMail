@@ -8,10 +8,10 @@ use nsh_base::{radio, radio_group, theme};
 use nsh_core::prelude::*;
 
 use super::{
+    UiLabel,
     motion::settle,
     tokens::{DISABLED_OPACITY, HAIRLINE, RING_WIDTH, SWATCH_SIZE, control_height, touch_slop},
 };
-use crate::i18n::tr;
 
 /// The padding between the group's edge and its options: the options'
 /// corners are the group's, less it, so the two curves stay concentric.
@@ -21,12 +21,17 @@ const INSET: f32 = 2.0;
 /// the option is one.
 pub(crate) struct ChoiceOption<T> {
     value: T,
-    label: &'static str,
+    label: UiLabel,
     swatch: Option<AdaptiveColor>,
 }
 
 /// An option labelled by the translation of `label`.
 pub(crate) fn option<T>(value: T, label: &'static str) -> ChoiceOption<T> {
+    option_label(value, UiLabel::Key(label))
+}
+
+/// An option labelled by either a locale key or runtime extension text.
+pub(crate) fn option_label<T>(value: T, label: UiLabel) -> ChoiceOption<T> {
     ChoiceOption {
         value,
         label,
@@ -127,7 +132,7 @@ impl<T: Copy + PartialEq + 'static> IntoElement for Choice<T> {
                         .bg(color)
                 }))
                 .child(
-                    text(tr(label))
+                    text(move || label.resolve())
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || {

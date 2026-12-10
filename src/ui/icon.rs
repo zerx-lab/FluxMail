@@ -75,6 +75,7 @@ pub enum Icon {
     Eye,
     CheckCircle,
     Clock,
+    Languages,
 }
 
 /// How large an icon draws.
@@ -269,6 +270,9 @@ fn paths(icon: Icon) -> &'static str {
             r#"<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><path d="m9 11 3 3L22 4"/>"#
         }
         Icon::Clock => r#"<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>"#,
+        Icon::Languages => {
+            r#"<path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/>"#
+        }
     }
 }
 
