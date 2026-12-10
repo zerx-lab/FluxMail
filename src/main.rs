@@ -19,9 +19,7 @@ fn main() -> impl std::process::Termination {
                 .app_info_json(
                     r#"{"id":"com.example.fluxmail","name":"FluxMail","version":"1.0.0","build":1,"development":true}"#,
                 )
-                .capabilities_json(
-                    r#"{"application":true,"clipboard":true,"picker":true,"openUrl":{"schemes":["https","http"]},"webview":{"hosts":[]},"windows":{"max":2}}"#,
-                ),
+                .capabilities_json(nsh_app_fluxmail::CAPABILITIES_JSON),
         ),
         platform::AppOptions {
             title: "FluxMail".to_owned(),

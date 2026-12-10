@@ -20,8 +20,10 @@
   "capabilities": {
     "application": true,
     "clipboard": true,
+    "audio": true,
+    "notifications": true,
     "picker": true,
-    "windows": { "max": 2 },
+    "windows": { "max": 3, "overlay": true },
     "openUrl": { "schemes": ["https", "http"] },
     "webview": { "hosts": [] }
   },

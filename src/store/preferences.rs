@@ -91,6 +91,26 @@ impl Default for Glass {
     }
 }
 
+/// How incoming mail alerts are presented on macOS.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MailNotificationMode {
+    System,
+    #[default]
+    DynamicIsland,
+    Both,
+}
+
+impl MailNotificationMode {
+    pub(crate) fn uses_system(self) -> bool {
+        matches!(self, Self::System | Self::Both)
+    }
+
+    pub(crate) fn uses_dynamic_island(self) -> bool {
+        matches!(self, Self::DynamicIsland | Self::Both)
+    }
+}
+
 /// What is saved: every preference, each its default when the saved JSON
 /// leaves it out (one saved by an older version).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -100,6 +120,7 @@ struct Saved {
     palette: Palette,
     language: Language,
     glass: Glass,
+    mail_notification: MailNotificationMode,
 }
 
 /// A `Copy` handle to the preferences. [`provide_context`] it once, at the
@@ -111,6 +132,7 @@ pub(crate) struct Preferences {
     palette: Signal<Palette>,
     language: Signal<Language>,
     glass: Signal<Glass>,
+    mail_notification: Signal<MailNotificationMode>,
 }
 
 /// Returns the ambient [`Preferences`], or loads and provides them when a
@@ -142,6 +164,7 @@ impl Preferences {
             palette: signal(saved.palette),
             language: signal(saved.language),
             glass: signal(saved.glass.clamped()),
+            mail_notification: signal(saved.mail_notification),
         }
     }
 
@@ -159,6 +182,10 @@ impl Preferences {
 
     pub(crate) fn glass(self) -> Glass {
         self.glass.get()
+    }
+
+    pub(crate) fn mail_notification(self) -> MailNotificationMode {
+        self.mail_notification.get()
     }
 
     pub(crate) fn set_theme_mode(self, mode: ThemeMode) {
@@ -203,6 +230,10 @@ impl Preferences {
         );
     }
 
+    pub(crate) fn set_mail_notification(self, mode: MailNotificationMode) {
+        self.change(self.mail_notification, mode);
+    }
+
     /// Sets `value` and saves, unless it is what the signal holds.
     fn change<T: PartialEq + 'static>(self, signal: Signal<T>, value: T) {
         if signal.with_untracked(|current| *current == value) {
@@ -218,6 +249,7 @@ impl Preferences {
             palette: self.palette.get_untracked(),
             language: self.language.get_untracked(),
             glass: self.glass.get_untracked(),
+            mail_notification: self.mail_notification.get_untracked(),
         };
         match serde_json::to_string(&saved) {
             Ok(json) => {
@@ -240,6 +272,27 @@ mod tests {
         assert_eq!(saved.language, Language::SimplifiedChinese);
         assert_eq!(saved.glass, Glass::default());
         assert_eq!(saved.theme_mode, ThemeMode::System);
+        assert_eq!(saved.mail_notification, MailNotificationMode::DynamicIsland);
+    }
+
+    #[test]
+    fn mail_notification_mode_routing_and_serde_roundtrip() {
+        assert!(MailNotificationMode::System.uses_system());
+        assert!(!MailNotificationMode::System.uses_dynamic_island());
+        assert!(!MailNotificationMode::DynamicIsland.uses_system());
+        assert!(MailNotificationMode::DynamicIsland.uses_dynamic_island());
+        assert!(MailNotificationMode::Both.uses_system());
+        assert!(MailNotificationMode::Both.uses_dynamic_island());
+
+        for mode in [
+            MailNotificationMode::System,
+            MailNotificationMode::DynamicIsland,
+            MailNotificationMode::Both,
+        ] {
+            let json = serde_json::to_string(&mode).unwrap();
+            let decoded: MailNotificationMode = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, mode);
+        }
     }
 
     #[test]

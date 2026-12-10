@@ -111,6 +111,8 @@ pub enum SlotId {
     SettingsAccountsAfter,
     /// Additional sections below the Appearance settings controls.
     SettingsAppearanceAfter,
+    /// Additional sections below the Notifications settings controls (macOS).
+    SettingsNotificationsAfter,
 }
 
 impl SlotId {
@@ -134,6 +136,7 @@ impl SlotId {
             Self::ContactsHeader => "contactsHeader",
             Self::SettingsAccountsAfter => "settingsAccountsAfter",
             Self::SettingsAppearanceAfter => "settingsAppearanceAfter",
+            Self::SettingsNotificationsAfter => "settingsNotificationsAfter",
         }
     }
 }
@@ -168,6 +171,8 @@ pub enum SurfaceId {
     SettingsAccounts,
     /// Theme, palette, language, and window glass settings section.
     SettingsAppearance,
+    /// macOS incoming mail notification & Dynamic Island settings section.
+    SettingsNotifications,
     /// Outbox & background sync task panel.
     Tasks,
     /// Add-account wizard dialog surface.
@@ -187,6 +192,7 @@ impl SurfaceId {
     pub const SETTINGS: Self = Self::Settings;
     pub const SETTINGS_ACCOUNTS: Self = Self::SettingsAccounts;
     pub const SETTINGS_APPEARANCE: Self = Self::SettingsAppearance;
+    pub const SETTINGS_NOTIFICATIONS: Self = Self::SettingsNotifications;
     pub const TASKS: Self = Self::Tasks;
     pub const ADD_ACCOUNT: Self = Self::AddAccount;
 
@@ -205,6 +211,7 @@ impl SurfaceId {
             Self::Settings => "settings",
             Self::SettingsAccounts => "settingsAccounts",
             Self::SettingsAppearance => "settingsAppearance",
+            Self::SettingsNotifications => "settingsNotifications",
             Self::Tasks => "tasks",
             Self::AddAccount => "addAccount",
         }

@@ -199,6 +199,18 @@ impl MailList {
                 })
             })
         });
+        // Select a specific message when requested by a macOS notification or
+        // Dynamic Island click once its mailbox rows are loaded.
+        effect(move || {
+            let Some(target) = nav.pending_message() else {
+                return;
+            };
+            let found = visible.with(|rows| rows.iter().any(|row| row.id == target));
+            if found {
+                selection.set(Some(target));
+                nav.clear_pending_message();
+            }
+        });
         Self {
             folder,
             draft,

@@ -29,7 +29,21 @@
       "avatar-5": "#0891B2",
       "avatar-6": "#E11D48",
       "pill": "#F4F5F7",
-      "scrim": "#00000052"
+      "scrim": "#00000052",
+      "island": "#000000",
+      "island-foreground": "#F5F5F7",
+      "island-muted-foreground": "#A1A1AA",
+      "island-subtle-foreground": "#71717A",
+      "island-field": "#1C1C1E",
+      "island-field-border": "#FFFFFF1A",
+      "island-send-idle": "#3A3A3C",
+      "island-send-idle-foreground": "#8E8E93",
+      "island-send-ready": "#FFFFFF",
+      "island-send-ready-foreground": "#000000",
+      "island-progress": "#0891B2",
+      "island-progress-foreground": "#FFFFFF",
+      "island-sent": "#10B981",
+      "island-sent-foreground": "#FFFFFF"
     },
     "dark": {
       "background": "#141416",
@@ -57,7 +71,21 @@
       "avatar-5": "#0891B2",
       "avatar-6": "#E11D48",
       "pill": "#27272A",
-      "scrim": "#00000099"
+      "scrim": "#00000099",
+      "island": "#000000",
+      "island-foreground": "#F5F5F7",
+      "island-muted-foreground": "#A1A1AA",
+      "island-subtle-foreground": "#71717A",
+      "island-field": "#1C1C1E",
+      "island-field-border": "#FFFFFF1A",
+      "island-send-idle": "#3A3A3C",
+      "island-send-idle-foreground": "#8E8E93",
+      "island-send-ready": "#FFFFFF",
+      "island-send-ready-foreground": "#000000",
+      "island-progress": "#0891B2",
+      "island-progress-foreground": "#FFFFFF",
+      "island-sent": "#10B981",
+      "island-sent-foreground": "#FFFFFF"
     }
   }
 }

@@ -5,7 +5,10 @@
 
 use nsh_core::prelude::*;
 
-use super::{accounts::accounts_settings_surface, appearance::appearance_settings_surface};
+use super::{
+    accounts::accounts_settings_surface, appearance::appearance_settings_surface,
+    notifications::notifications_settings_surface,
+};
 use crate::{
     extensions::{ExtensionId, Extensions, SurfaceId, ensure_extensions},
     i18n::tr,
@@ -17,10 +20,12 @@ use crate::{
 fn sections(extensions: Extensions) -> Vec<TabItem<SettingsSection>> {
     let mut list: Vec<TabItem<SettingsSection>> = SettingsSection::ALL
         .into_iter()
+        .filter(|section| section.is_available())
         .map(|section| {
             let glyph = match section {
                 SettingsSection::Accounts => Icon::Account,
                 SettingsSection::Appearance | SettingsSection::Extension(_) => Icon::Palette,
+                SettingsSection::Notifications => Icon::Bell,
             };
             let key = section.builtin_label().unwrap_or("settings.accounts");
             tab_item(section, glyph, ui::UiLabel::Key(key))
@@ -123,6 +128,10 @@ pub(crate) fn mobile_over_pages() -> impl IntoElement {
 fn section_body(nav: Nav, extensions: Extensions, titled: bool) -> impl IntoElement {
     dynamic(move || {
         let shown = nav.settings_section();
+        if !shown.is_available() {
+            nav.select_settings_section(SettingsSection::Accounts);
+            return accounts_settings_surface().into_element();
+        }
         if let SettingsSection::Extension(id) = shown
             && extensions.settings_section(id).is_none()
         {
@@ -138,6 +147,10 @@ fn section_body(nav: Nav, extensions: Extensions, titled: bool) -> impl IntoElem
                 SettingsSection::Appearance => (
                     SharedString::from(nsh_core::t!("settings.appearance")),
                     appearance_settings_surface().into_element(),
+                ),
+                SettingsSection::Notifications => (
+                    SharedString::from(nsh_core::t!("settings.notifications")),
+                    notifications_settings_surface().into_element(),
                 ),
                 SettingsSection::Extension(id) => {
                     let title = extensions

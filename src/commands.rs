@@ -205,6 +205,7 @@ impl Command {
     pub(crate) fn available(self, cx: Context) -> bool {
         match self {
             Command::CloseTab => cx.nav.active().closable_with(cx.extensions),
+            Command::Settings(section) => section.is_available(),
             Command::Extension(id) => cx
                 .extensions
                 .command_untracked(id)

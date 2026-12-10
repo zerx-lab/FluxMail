@@ -217,20 +217,33 @@ pub(crate) enum SettingsSection {
     #[default]
     Accounts,
     Appearance,
+    Notifications,
     /// Dynamically registered settings panel (`<SettingsExtension />` or Rust).
     Extension(ExtensionId),
 }
 
 impl SettingsSection {
     /// Built-in sections, in their default order.
-    pub(crate) const ALL: [SettingsSection; 2] =
-        [SettingsSection::Accounts, SettingsSection::Appearance];
+    pub(crate) const ALL: [SettingsSection; 3] = [
+        SettingsSection::Accounts,
+        SettingsSection::Appearance,
+        SettingsSection::Notifications,
+    ];
+
+    /// Whether `self` should be presented on the active platform.
+    pub(crate) fn is_available(self) -> bool {
+        match self {
+            SettingsSection::Notifications => crate::store::macos_mail_alerts_supported(),
+            _ => true,
+        }
+    }
 
     /// Locale key for built-in sections (`None` for dynamic extension sections).
     pub(crate) fn builtin_label(self) -> Option<&'static str> {
         match self {
             SettingsSection::Accounts => Some("settings.accounts"),
             SettingsSection::Appearance => Some("settings.appearance"),
+            SettingsSection::Notifications => Some("settings.notifications"),
             SettingsSection::Extension(_) => None,
         }
     }
@@ -240,6 +253,7 @@ impl SettingsSection {
         match self {
             SettingsSection::Accounts => UiLabel::Key("settings.accounts"),
             SettingsSection::Appearance => UiLabel::Key("settings.appearance"),
+            SettingsSection::Notifications => UiLabel::Key("settings.notifications"),
             SettingsSection::Extension(id) => extensions
                 .settings_section(id)
                 .map_or_else(|| UiLabel::Text(id.as_str()), |sec| sec.label),
@@ -287,6 +301,7 @@ pub(crate) struct Nav {
     palette: Signal<bool>,
     compose_tabs: Signal<HashMap<u64, ComposeTabMeta>>,
     mobile_compose: Signal<Option<ComposeRequest>>,
+    pending_message: Signal<Option<MessageId>>,
     confirming_close: Stored<bool>,
 }
 
@@ -318,6 +333,7 @@ impl Nav {
             palette: signal(false),
             compose_tabs: signal(HashMap::new()),
             mobile_compose: signal(None),
+            pending_message: signal(None),
             confirming_close: stored(false),
         }
     }
@@ -348,6 +364,34 @@ impl Nav {
             self.active.set(Tab::Mail);
             self.show_message_list();
         });
+    }
+
+    /// Navigates to `message` (switching to `mailbox` if known, else Inbox) and
+    /// schedules it for selection in the mail list.
+    pub(crate) fn open_message(self, mailbox: Option<MailboxId>, message: MessageId) {
+        batch(|| {
+            match mailbox {
+                Some(folder) => self.folder.set(Some(folder)),
+                None => {
+                    self.folder.set(None);
+                    self.mailbox.set(Mailbox::Inbox);
+                }
+            }
+            self.extension_page.set(None);
+            self.active.set(Tab::Mail);
+            self.show_message();
+            self.pending_message.set(Some(message));
+        });
+    }
+
+    /// Target message requested by a notification or external jump (tracked).
+    pub(crate) fn pending_message(self) -> Option<MessageId> {
+        self.pending_message.get()
+    }
+
+    /// Clears the pending target message once the mail list has selected it.
+    pub(crate) fn clear_pending_message(self) {
+        self.pending_message.set(None);
     }
 
     pub(crate) fn show_message_list(self) {

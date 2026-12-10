@@ -51,6 +51,7 @@ mod columns;
 pub(crate) mod composer;
 mod date;
 mod dialog;
+mod dynamic_island;
 mod field;
 mod icon;
 mod kbd;
@@ -91,6 +92,7 @@ pub(crate) use date::{list_date, message_date};
 pub(crate) use dialog::{
     ModalPlacement, confirm_destructive, dialog_body, dialog_footer, dialog_header, modal,
 };
+pub(crate) use dynamic_island::macos_dynamic_island_window;
 pub(crate) use field::{caption, field_row, inline_error, search_field, text_field};
 pub use icon::Icon;
 pub(crate) use icon::{IconSize, icon};

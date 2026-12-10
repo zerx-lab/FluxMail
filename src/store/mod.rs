@@ -11,6 +11,7 @@ mod compose;
 mod contacts;
 mod gmail;
 mod mail;
+mod mail_alerts;
 mod message;
 #[cfg(test)]
 mod notification_tests;
@@ -33,10 +34,13 @@ pub(crate) use columns::{ColumnLayout, ColumnWidths};
 pub(crate) use compose::{ComposeSender, next_compose_id};
 pub(crate) use contacts::ContactSuggestion;
 pub(crate) use gmail::AddMethod;
+pub(crate) use mail_alerts::{
+    IncomingMailAlert, IslandPhase, MailAlerts, macos_mail_alerts_supported, try_use_mail_alerts,
+};
 pub(crate) use message::{Message, failure as describe};
 pub(crate) use notifications::Notifications;
 pub(crate) use preferences::{
-    Blur, Glass, Language, Palette, Preferences, ThemeMode, use_preferences,
+    Blur, Glass, Language, MailNotificationMode, Palette, Preferences, ThemeMode, use_preferences,
 };
 
 /// Final outcome of a completed background send/draft task.

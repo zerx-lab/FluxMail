@@ -325,6 +325,24 @@ Windows 11 标题按钮与 GTK 窗口控件按桌面设置的位置),`nsh_base::
 | 禁用(玻璃关) | 不透明度到 `DISABLED_OPACITY`,无过渡 | — |
 | 分区切换 / 设置打开 | 分区选中底色弹簧滑动。桌面内容立即显示。手机 / 平板打开设置时使用平台转场，切换分区时内容淡入 | 分区内容和选中底色直接到位，系统转场由平台处理 |
 
+
+## 7.5 macOS 灵动岛与新邮件通知
+
+仅在 macOS 桌面端生效（非 macOS 平台不在设置中显示通知分区，也不挂载灵动岛浮层窗口）。
+
+- **设置分区（通知）**：单选组选择收到新邮件时的通知方式——**系统通知**（`System`）、**灵动岛通知**（`DynamicIsland`，默认）或**全部都要**（`Both`）；提供系统通知权限状态/授权入口与灵动岛一键预览按钮。
+- **灵动岛窗口**：独立 `WindowKind::Overlay` 透明无边框浮层（`WindowLevel::AboveDock`、`Workspaces::All`、`WindowPointerEvents::BoxNone`、`activate: false`、`focusable: true`），锚定在主屏刘海中央（`Display::cutouts`）或屏幕顶部中央，顶部两侧带内凹圆弧耳与刘海融为一体，不抢占前台应用焦点。
+- **交互状态**：紧凑到达（头像 + 发件人 + 主题/摘要 + 时间）→ 悬停/点击展开快速回复输入框与圆形向上发送按钮 → 提交后经 `Command::SendWithUndo` 进入可撤销进度条（`Sending to …` + `Undo`）→ 撤销还原草稿，或完成后转为绿色 `✓ Sent!` 胶囊并收回刘海；点击头部打开主窗口并定位到该邮件。
+
+### 动效清单
+
+| 变化 | 工具与令牌 | 减少动效 |
+|---|---|---|
+| 灵动岛弹出 / 收回刘海 | `AnimatedValue` 弹簧（`stiffness: 320, damping: 28, mass: 0.9`）驱动 `origin_top` 下的 `scale`（0.86 ↔ 1.0）、`translate_y`（-26pt ↔ 0pt）与 `opacity`（0 ↔ 1） | 直接显隐，无缩放与位移 |
+| 紧凑 ↔ 展开快速回复 ↔ 发送中 ↔ 已发送 | `ElementRef::animate_layout` 原生弹簧布局过渡（`stiffness: 340, damping: 30`）；底部胶囊淡入 `FAST_MS` | 直接切换尺寸与内容 |
+| 发送倒计时进度条 | `AnimatedValue::timing` 线性扫过 `scaleX`（0 → 1，`origin_left`），时长与撤销窗口一致 | 仍线性显示剩余进度 |
+| 发送按钮状态与按压 | 空输入态与就绪态底色过渡 `FAST_MS`、`SOFT_SETTLE`；按压缩放 `PRESS_SCALE_ICON` | 颜色直接切换，无缩放 |
+| 撤销按钮悬停 / 按下 | 颜色过渡 `INSTANT_MS`；按压缩放 `PRESS_SCALE` | 颜色直接切换，无缩放 |
 ## 8. 测试
 
 - `src/store/message.rs`:错误句子与每条 `Message` 在两种语言都有文字的单元测试。

@@ -21,7 +21,10 @@ mod store;
 mod ui;
 
 use nsh_base::theme;
-use nsh_core::element::{Root, desktop::window as app_window};
+use nsh_core::element::{
+    Root,
+    desktop::{current_window, window as app_window},
+};
 use nsh_core::prelude::*;
 
 pub use crate::{
@@ -30,12 +33,12 @@ pub use crate::{
         AppearanceSettingsModule, CommandExt, CommandExtEvent, CommandExtProps, ComposeModule,
         ComposeModuleEvent, ComposeModuleProps, ContactsModule, ExtensionHost, ExtensionSlot,
         ExtensionSlotProps, FluxMailNav, FluxMailPrefs, FluxMailStore, MailListModule, MailModule,
-        MailReaderModule, MailSidebarModule, SettingsModule, SettingsSectionExt,
+        MailReaderModule, MailSidebarModule, NotificationsSettingsModule, SettingsModule, SettingsSectionExt,
         SettingsSectionExtProps, SurfaceOverride, SurfaceOverrideProps, TaskBellModule,
         WelcomeModule, WorkbenchModule, WorkspacePlace, WorkspacePlaceProps,
         accounts_settings_module, add_account_dialog_module, app_provider,
         appearance_settings_module, command_ext, compose_module, contacts_module, extension_slot,
-        mail_list_module, mail_module, mail_reader_module, mail_sidebar_module, settings_module,
+        mail_list_module, mail_module, mail_reader_module, mail_sidebar_module, notifications_settings_module, settings_module,
         settings_section_ext, surface_override, task_bell_module, welcome_module, workbench_module,
         workspace_place,
     },
@@ -48,7 +51,7 @@ pub use crate::{
 };
 use crate::{
     nav::Nav,
-    store::{Load, Preferences},
+    store::{Load, MailAlerts, Preferences},
 };
 
 /// The app's modular UI set (`nsh.json` `"rust"`): every standalone surface
@@ -68,6 +71,7 @@ fn native(registry: &mut Registry) {
         .register::<SettingsModule>()
         .register::<AccountsSettingsModule>()
         .register::<AppearanceSettingsModule>()
+        .register::<NotificationsSettingsModule>()
         .register::<WelcomeModule>()
         .register::<ComposeModule>()
         .register::<TaskBellModule>()
@@ -114,10 +118,15 @@ pub fn test_root_with_extensions(setup: impl FnOnce(Extensions) + Send + 'static
     }))
 }
 
-/// Configures any custom [`Root`] with FluxMail's theme tokens, translations, and main window defaults.
+/// Capabilities declared by FluxMail (kept in sync with `nsh.json`).
+pub const CAPABILITIES_JSON: &str = r#"{"application":true,"clipboard":true,"notifications":true,"picker":true,"openUrl":{"schemes":["https","http"]},"webview":{"hosts":[]},"windows":{"max":3,"overlay":true}}"#;
+
+/// Configures any custom [`Root`] with FluxMail's theme tokens, translations,
+/// capabilities, and main window defaults.
 pub fn configure_root(root: Root) -> Root {
     root.tokens(ui::theme::app_theme(store::Palette::default()).into_tokens())
         .translations(i18n::translations())
+        .capabilities_json(CAPABILITIES_JSON)
         .main_window(ui::appearance::main_window_options())
 }
 
@@ -218,6 +227,8 @@ fn app_shell(
     if let Some(setup) = setup_extensions {
         setup(extensions);
     }
+    let alerts = MailAlerts::start(store, prefs, nav);
+    provide_context(alerts);
     bridge::bind_active_app(store, nav, prefs, extensions);
 
     let surface = computed(move || match store.load() {
@@ -228,6 +239,7 @@ fn app_shell(
     });
     let ext_nodes = extension_children.filter(|c| !c.is_empty());
     let content = move || {
+        alerts.bind_main_window(current_window());
         view()
             .flex_1()
             .text_color(move || theme().foreground)
@@ -244,6 +256,7 @@ fn app_shell(
             }))
             .child((!is_desktop()).then(pages::add_account_dialog))
             .child(ui::notification_layer(store.notifications(), None))
+            .child(ui::macos_dynamic_island_window(alerts))
     };
     app_window()
         .id("main")

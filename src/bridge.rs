@@ -179,6 +179,13 @@ pub fn AppProvider(props: AppProviderProps) -> impl IntoElement {
     };
     let nav = ensure_nav();
     let extensions = ensure_extensions();
+    let alerts = if let Some(existing) = crate::store::try_use_mail_alerts() {
+        existing
+    } else {
+        let started = crate::store::MailAlerts::start(store, prefs, nav);
+        provide_context(started);
+        started
+    };
     bind_active_app(store, nav, prefs, extensions);
 
     view()
@@ -191,6 +198,7 @@ pub fn AppProvider(props: AppProviderProps) -> impl IntoElement {
             move || show_notifications.get(),
             move || ui::notification_layer(store.notifications(), None),
         ))
+        .child(ui::macos_dynamic_island_window(alerts))
 }
 
 /// Standalone desktop workbench module (titlebar, activity rail, tab strip,
@@ -544,6 +552,12 @@ pub fn CommandExt(props: CommandExtProps, scope: Scope<CommandExtEvent>) -> impl
     view()
 }
 
+/// Standalone macOS incoming mail notifications settings module.
+#[component]
+pub fn NotificationsSettingsModule() -> impl IntoElement {
+    pages::notifications_settings_surface()
+}
+
 // ============================================================================
 // 3. Typed Imperative Protocol & Host Modules (`#[module]`)
 // ============================================================================
@@ -659,6 +673,7 @@ impl FluxMailNav {
         let target = match section.as_deref().map(str::trim) {
             None | Some("") | Some("accounts") => SettingsSection::Accounts,
             Some("appearance") => SettingsSection::Appearance,
+            Some("notifications") => SettingsSection::Notifications,
             Some(ext) => SettingsSection::Extension(ExtensionId::new(ext)),
         };
         with_active_app(|app| app.nav.open_settings(target))
