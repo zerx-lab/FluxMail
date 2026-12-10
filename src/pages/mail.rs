@@ -98,7 +98,7 @@ fn unread(store: Store, mailbox: Mailbox) -> u32 {
         .fold(0, |sum, folder| sum.saturating_add(folder.unread))
 }
 
-/// The places: New Message CTA, every mailbox, then each account's folders
+/// The places: New message CTA, every mailbox, then each account's folders
 /// under its collapsible header, then adding an account.
 fn sidebar(store: Store, nav: Nav) -> AnyElement {
     let extensions = ensure_extensions();
@@ -188,7 +188,7 @@ fn account_section(store: Store, nav: Nav, account: ReadSignal<Account>) -> impl
             address = account.with(|account| account.address.to_string())
         )
     };
-    let actions = ui::menu(menu_trigger(ButtonSize::Xs, Icon::More, name), false)
+    let actions = ui::trailing_menu(menu_trigger(ButtonSize::Xs, Icon::More, name))
         .child(menu_item(
             Some(Icon::Settings),
             tr("accounts.settings"),

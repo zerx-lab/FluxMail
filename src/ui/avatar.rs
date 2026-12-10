@@ -59,6 +59,11 @@ pub(crate) fn list_avatar(
         .child(dot)
 }
 
+/// A person's avatar in a row of people (a contact), a message row's size.
+pub(crate) fn person_avatar(name: impl Fn() -> String + 'static) -> AvatarElement {
+    sized(name, LIST_AVATAR_SIZE)
+}
+
 /// The avatar of a message's sender beside its envelope, larger than a
 /// row's.
 pub(crate) fn sender_avatar(name: impl Fn() -> String + 'static) -> AvatarElement {

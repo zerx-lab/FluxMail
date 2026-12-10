@@ -592,6 +592,7 @@ pub(crate) fn build_safe_html_document(
     let link = hsla_css(colors.link);
     let quote_bg = hsla_css(colors.quote_bg);
     let scheme = if colors.dark { "dark" } else { "light" };
+    let blocked = fluxmail_proto::BLOCKED_IMAGE_SRC;
 
     let document = format!(
         r#"<!doctype html>
@@ -628,7 +629,16 @@ a {{
 }}
 img {{
   max-width: 100%;
+}}
+/* A blocked image is one transparent pixel stretched to the size its message
+   gave it. Given a height, it keeps that box, which the layout may count on.
+   Given none, it would be as tall as it is wide, a hole in the message: it
+   takes no room instead. Every other image scales with its width. */
+img:not([src="{blocked}"]) {{
   height: auto;
+}}
+img[src="{blocked}"]:not([height]) {{
+  display: none;
 }}
 table {{
   max-width: 100%;

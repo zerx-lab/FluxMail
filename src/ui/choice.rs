@@ -9,7 +9,7 @@ use nsh_core::prelude::*;
 
 use super::{
     motion::settle,
-    tokens::{DISABLED_OPACITY, HAIRLINE, RING_WIDTH, SWATCH_SIZE, control_height},
+    tokens::{DISABLED_OPACITY, HAIRLINE, RING_WIDTH, SWATCH_SIZE, control_height, touch_slop},
 };
 use crate::i18n::tr;
 
@@ -107,6 +107,7 @@ impl<T: Copy + PartialEq + 'static> IntoElement for Choice<T> {
                 .items_center()
                 .gap_1p5()
                 .min_h(px(control_height().0 - 2.0 * INSET))
+                .hit_slop(touch_slop(px(control_height().0 - 2.0 * INSET)))
                 .px_2p5()
                 .rounded(move || px((theme().radius.0 - INSET).max(0.0)))
                 .hover(|s| s.bg(move || theme().card.opacity(0.5)))

@@ -266,7 +266,10 @@ fn selected_message(
     }
     let archive = move || folders.with(FolderActions::archive);
     let trash = move || folders.with(|folders| folders.destination(MailboxRole::Trash));
-    let actions = ui::menu(styled::actions_trigger(), false)
+    let menu_open = signal(false);
+    let actions = ui::trailing_menu(styled::actions_trigger(move || menu_open.get()))
+        .on_open(move || menu_open.set(true))
+        .on_close(move || menu_open.set(false))
         .child(when(has_html, move || {
             ui::menu_item(
                 Some(Icon::Code),
@@ -415,6 +418,7 @@ fn selected_message(
         quick_draft.set(String::new());
         nav.open_compose(ComposeRequest::Reply(id, text));
     };
+    let keep_notices_clear = store.notifications().pin_bottom_bar();
 
     view()
         .flex_1()
@@ -482,7 +486,15 @@ fn selected_message(
         ))
         .child(extensions.render_slot_with(SlotId::ReaderFooter, message_ctx))
         .child(styled::link_hover_bar(hovered_link))
-        .child(styled::quick_reply_bar(quick_draft, send_quick))
+        // The reply field sits on the pane's bottom edge, where notices
+        // appear: they keep above it.
+        .child(
+            view()
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    keep_notices_clear(bounds.size.height.0);
+                })
+                .child(styled::quick_reply_bar(quick_draft, send_quick)),
+        )
         .child(when(moving, move || {
             folder_picker(
                 folders,
@@ -768,37 +780,27 @@ fn message_content(ctx: ReaderContentCtx) -> AnyElement {
         let part_cache = ctx.part_cache;
         let downloading = ctx.downloading;
         let preview = ctx.preview;
-        let cards = view()
-            .flex_row()
-            .flex_wrap()
-            .gap_2()
-            .children(visible.into_iter().map(move |att| {
-                let unnamed = nsh_core::t!("mail.reader.attachment_unnamed");
-                let safe = sanitize_filename(att.name.as_deref(), &unnamed);
-                let card_data = AttachmentCardData {
-                    name: SharedString::from(safe.name),
-                    size_text: SharedString::from(format_file_size(att.size)),
-                    kind: attachment_kind(&att),
-                    dangerous: is_dangerous_attachment(&att),
-                };
-                let part_key = att.part.0.clone();
-                let preview_att = att.clone();
-                let download_att = att;
-                styled::attachment_card(
-                    card_data,
-                    move || downloading.with(|set| set.contains(&part_key)),
-                    move || open_preview(store, id, preview_att.clone(), preview, part_cache),
-                    move || {
-                        save_single_attachment(
-                            store,
-                            id,
-                            download_att.clone(),
-                            downloading,
-                            part_cache,
-                        )
-                    },
-                )
-            }));
+        let cards = visible.into_iter().map(move |att| {
+            let unnamed = nsh_core::t!("mail.reader.attachment_unnamed");
+            let safe = sanitize_filename(att.name.as_deref(), &unnamed);
+            let card_data = AttachmentCardData {
+                name: SharedString::from(safe.name),
+                size_text: SharedString::from(format_file_size(att.size)),
+                kind: attachment_kind(&att),
+                dangerous: is_dangerous_attachment(&att),
+            };
+            let part_key = att.part.0.clone();
+            let preview_att = att.clone();
+            let download_att = att;
+            styled::attachment_card(
+                card_data,
+                move || downloading.with(|set| set.contains(&part_key)),
+                move || open_preview(store, id, preview_att.clone(), preview, part_cache),
+                move || {
+                    save_single_attachment(store, id, download_att.clone(), downloading, part_cache)
+                },
+            )
+        });
         column = column.child(styled::attachments_section(
             all_attachments.len(),
             total_bytes,
@@ -1234,7 +1236,7 @@ impl Envelope {
     }
 
     fn view(&self) -> AnyElement {
-        let fields = view().pt_1().gap_0p5().children(
+        let fields = styled::envelope_fields(
             [
                 ("mail.reader.to", &self.to),
                 ("mail.reader.cc", &self.cc),
@@ -1242,11 +1244,7 @@ impl Envelope {
                 ("mail.reader.reply_to", &self.reply_to),
             ]
             .into_iter()
-            .filter_map(|(key, value)| {
-                value
-                    .clone()
-                    .map(|value| styled::envelope_field(key, value))
-            }),
+            .filter_map(|(key, value)| value.clone().map(|value| (key, value))),
         );
         let subject = self.subject.clone();
         styled::envelope(
@@ -1334,7 +1332,13 @@ impl FolderActions {
                     && folder.selectable
                     && folder.rights.is_none_or(|rights| rights.insert)
             });
-            mailboxes.sort_unstable_by(|a, b| a.path.cmp(&b.path).then(a.id.cmp(&b.id)));
+            // The sidebar's order: the well-known folders, then the others by name.
+            mailboxes.sort_unstable_by(|a, b| {
+                crate::nav::folder_sort_rank(a)
+                    .cmp(&crate::nav::folder_sort_rank(b))
+                    .then_with(|| a.path.cmp(&b.path))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
         } else {
             mailboxes.clear();
         }

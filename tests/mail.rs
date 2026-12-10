@@ -127,7 +127,7 @@ fn the_first_account_turns_the_welcome_into_the_mail() {
     // The sidebar, the mailbox (with filter bar) and the reader side by side;
     // the account appears in the sidebar.
     assert!(app.screen().shows("All accounts"));
-    assert!(app.screen().shows("New Message"));
+    assert!(app.screen().shows("New message"));
     assert!(app.screen().shows("Unread"));
     assert!(app.screen().shows("Starred"));
     assert!(app.screen().matches("text:grace@example.org").unwrap());
@@ -160,7 +160,7 @@ fn the_sidebar_picks_the_mailbox_by_press_and_by_arrow() {
     assert!(app.screen().selected(SENT).unwrap());
     assert!(!app.screen().selected(INBOX).unwrap());
 
-    // Tab passes through the title bar, activity rail, and New Message button,
+    // Tab passes through the title bar, activity rail, and New message button,
     // then stops at the selected mailbox; arrows move within that group.
     app.press_keys(&[
         "tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab", "tab",

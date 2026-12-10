@@ -1,7 +1,7 @@
 //! The window's dismissible error notification, also shown inside native dialogs.
 
 use nsh_base::{SwipeDirection, theme, toast};
-use nsh_core::{platform::Os, prelude::*};
+use nsh_core::prelude::*;
 
 use super::{
     button::{ButtonSize, sized_icon_button},
@@ -23,11 +23,6 @@ pub(crate) fn notification_layer(
         let id = notice.id;
         let dismiss = move || notifications.dismiss(id);
         let desktop = is_desktop();
-        let mobile_target = if os() == Os::Android {
-            px(48.0)
-        } else {
-            px(44.0)
-        };
         let entrance = motion().entering(rise_in(RISE_SM, FAST_MS, 0.0));
         let spoken = notice.clone();
         let title = tr(notice.title);
@@ -36,7 +31,15 @@ pub(crate) fn notification_layer(
             overlay()
                 .bottom(move || {
                     let inset = safe_area().bottom.0.max(keyboard_height().0);
-                    px(inset) + GUTTER
+                    // Over a bar pinned to the window's bottom edge, whose
+                    // own padding is the gap; a dialog's notice is over the
+                    // dialog, not the window's bars.
+                    let bar = if dialog.is_none() {
+                        notifications.bottom_bar_height()
+                    } else {
+                        0.0
+                    };
+                    px(inset) + if bar > 0.0 { px(bar) } else { GUTTER }
                 })
                 .right(move || {
                     let safe = safe_area();
@@ -55,7 +58,10 @@ pub(crate) fn notification_layer(
                             .clamp(0.0, MAX_WIDTH.0),
                     )
                 })
-                .on_cancel(dismiss)
+                // No `on_cancel`: an overlay that hears Escape takes it
+                // ahead of everything under it, and the notice never has
+                // the focus. Escape stays with what the person is in (the
+                // palette, a dialog, a search field).
                 .child(
                     view().bind_motion(&entrance).child(
                         toast()
@@ -115,7 +121,6 @@ pub(crate) fn notification_layer(
                                     Icon::Close,
                                     tr("notifications.dismiss"),
                                 )
-                                .when(!desktop, |button| button.size(mobile_target))
                                 .on_press(dismiss),
                             ),
                     ),

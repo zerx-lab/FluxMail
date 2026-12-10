@@ -25,7 +25,7 @@ use super::{
     tabs::{TabsVariant, tab_item, tab_list},
     tokens::{
         DIALOG_WIDTH, DISABLED_OPACITY, GROUP_BUTTON, GROUP_INSET, GUTTER, HAIRLINE,
-        READING_MAX_WIDTH, RING_WIDTH, small_radius,
+        READING_MAX_WIDTH, RING_WIDTH, small_radius, strip_button, touch_slop, touch_slop_across,
     },
     tooltip::tip,
 };
@@ -88,7 +88,8 @@ pub(crate) fn toolbar_button(
     button()
         .items_center()
         .justify_center()
-        .size(GROUP_BUTTON)
+        .size(strip_button(GROUP_BUTTON))
+        .hit_slop(touch_slop_across(strip_button(GROUP_BUTTON)))
         .rounded_full()
         .accessibility_label(move || Some(SharedString::from(name())))
         .hover(|s| s.bg(move || theme().foreground.opacity(0.08)))
@@ -117,7 +118,7 @@ pub(crate) fn toolbar_button(
 
 /// The round trigger of the message's other actions, matching [`toolbar_button`]
 /// inside a capsule group.
-pub(crate) fn actions_trigger() -> View {
+pub(crate) fn actions_trigger(menu_open: impl Fn() -> bool + 'static) -> View {
     let name = tr("mail.reader.actions");
     let [x1, y1, x2, y2] = SOFT_SETTLE;
     let reduced = reduce_motion();
@@ -127,7 +128,8 @@ pub(crate) fn actions_trigger() -> View {
         .focusable(true)
         .items_center()
         .justify_center()
-        .size(GROUP_BUTTON)
+        .size(strip_button(GROUP_BUTTON))
+        .hit_slop(touch_slop_across(strip_button(GROUP_BUTTON)))
         .rounded_full()
         .hover(|s| s.bg(move || theme().foreground.opacity(0.08)))
         .active(|s| s.bg(move || theme().foreground.opacity(0.12)))
@@ -143,7 +145,8 @@ pub(crate) fn actions_trigger() -> View {
                 .active(|s| s.scale(PRESS_SCALE_ICON))
         })
         .when(is_desktop(), |trigger| {
-            trigger.tooltip(tip(name, Placement::Bottom))
+            // The menu opens where the tooltip shows: one at a time.
+            trigger.tooltip(tip(name, Placement::Bottom).disabled(menu_open))
         })
         .child(icon(Icon::More, IconSize::Md).text_color(move || theme().foreground))
 }
@@ -230,20 +233,27 @@ pub(crate) fn envelope(
                         .min_w(px(0.0))
                         .gap_1()
                         .child(
+                            // One line while it fits: who it is from grows, so
+                            // the date ends the line. Else the date goes under
+                            // them, and the address under the name when those
+                            // two do not fit either; each is cut before it runs
+                            // past the column.
                             view()
                                 .flex_row()
+                                .flex_wrap()
                                 .items_center()
-                                .gap_2()
+                                .gap_x_2()
                                 .child(
                                     view()
-                                        .flex_1()
-                                        .min_w(px(0.0))
+                                        .flex_grow(1.0)
+                                        .flex_shrink(1.0)
                                         .flex_row()
                                         .flex_wrap()
                                         .items_center()
-                                        .gap_2()
+                                        .gap_x_2()
                                         .child(
                                             text(sender)
+                                                .flex_shrink(1.0)
                                                 .truncate()
                                                 .text_sm()
                                                 .font_weight(FontWeight::SEMIBOLD)
@@ -252,6 +262,7 @@ pub(crate) fn envelope(
                                         )
                                         .child(address.map(|address| {
                                             text(address)
+                                                .flex_shrink(1.0)
                                                 .truncate()
                                                 .text_xs()
                                                 .selectable(true)
@@ -260,7 +271,8 @@ pub(crate) fn envelope(
                                 )
                                 .child(date.map(|date| {
                                     text(date)
-                                        .flex_shrink(0.0)
+                                        .flex_shrink(1.0)
+                                        .truncate()
                                         .text_xs()
                                         .tabular_nums()
                                         .text_color(move || theme().muted_foreground)
@@ -271,25 +283,31 @@ pub(crate) fn envelope(
         )
 }
 
-/// A line of the envelope: what it is (`name`, a key) and who.
-pub(crate) fn envelope_field(name: &'static str, value: SharedString) -> impl IntoElement {
+/// The lines of the envelope under the sender, each what it is (a key) and
+/// who. The names share one column, as wide as the longest of them, so the
+/// values start on one edge in every language.
+pub(crate) fn envelope_fields(
+    fields: impl IntoIterator<Item = (&'static str, SharedString)>,
+) -> impl IntoElement {
     view()
-        .flex_row()
-        .gap_1p5()
-        .child(
-            text(tr(name))
-                .flex_shrink(0.0)
-                .text_xs()
-                .text_color(move || theme().muted_foreground),
-        )
-        .child(
-            text(value)
-                .flex_1()
-                .min_w(px(0.0))
-                .text_xs()
-                .selectable(true)
-                .text_color(move || theme().card_foreground),
-        )
+        .pt_1()
+        .grid()
+        .grid_template_columns(SharedString::from("auto minmax(0px, 1fr)"))
+        .gap_x_1p5()
+        .gap_y_0p5()
+        .children(fields.into_iter().flat_map(|(name, value)| {
+            [
+                text(tr(name))
+                    .text_xs()
+                    .text_color(move || theme().muted_foreground)
+                    .into_element(),
+                text(value)
+                    .text_xs()
+                    .selectable(true)
+                    .text_color(move || theme().card_foreground)
+                    .into_element(),
+            ]
+        }))
 }
 
 /// MIME text is passed straight to the native text element, with no markup or
@@ -302,6 +320,16 @@ pub(crate) fn plain_text(value: SharedString) -> impl IntoElement {
         .text_color(move || theme().card_foreground)
 }
 
+/// The reply bar's send button, with a pointer.
+const QUICK_REPLY_BUTTON: Points = px(26.0);
+
+/// The download button at the end of an attachment's card.
+const ATTACHMENT_ACTION: Points = px(30.0);
+
+/// An attachment's card: every card of a message is this wide, so they
+/// line up as a grid however long their names run.
+const ATTACHMENT_CARD_WIDTH: Points = px(248.0);
+
 /// Compact native reply input pinned to the bottom of the reading pane.
 pub(crate) fn quick_reply_bar(
     draft: Signal<String>,
@@ -310,7 +338,8 @@ pub(crate) fn quick_reply_bar(
     let reduced = reduce_motion();
     let [x1, y1, x2, y2] = SOFT_SETTLE;
     let submit_btn = button()
-        .size(px(26.0))
+        .size(strip_button(QUICK_REPLY_BUTTON))
+        .hit_slop(touch_slop(strip_button(QUICK_REPLY_BUTTON)))
         .flex_shrink(0.0)
         .items_center()
         .justify_center()
@@ -356,6 +385,7 @@ pub(crate) fn quick_reply_bar(
                     .label(tr("mail.reader.quick_reply"))
                     .flex_1()
                     .min_w(px(0.0))
+                    .self_stretch()
                     .value(move || draft.get())
                     .placeholder(tr("mail.reader.quick_reply"))
                     .on_change(move |next: &str| draft.set(next.to_owned()))
@@ -523,10 +553,13 @@ pub(crate) fn remote_content_banner(
                     }),
                 ),
         )
+        // Each command wraps on its own, so none runs past a narrow pane.
         .child(
             view()
                 .flex_row()
                 .flex_wrap()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .items_center()
                 .gap_1()
                 .child(can_inspect.then(move || {
@@ -538,38 +571,25 @@ pub(crate) fn remote_content_banner(
                     )
                     .on_press(on_inspect)
                 }))
-                .child((can_inspect && blocked > 0).then(|| {
-                    view()
-                        .w(HAIRLINE)
-                        .h(px(14.0))
-                        .mx_0p5()
-                        .bg(move || theme().border)
-                }))
                 .child((blocked > 0).then(move || {
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            sized_button(Variant::Outline, ButtonSize::Sm, move || {
-                                if loading() {
-                                    nsh_core::t!("mail.reader.loading_remote")
-                                } else {
-                                    nsh_core::t!("mail.reader.load_remote_once")
-                                }
-                            })
-                            .disabled(loading)
-                            .on_press(on_load_once),
-                        )
-                        .child(can_allow_sender.then(move || {
-                            sized_button(
-                                Variant::Ghost,
-                                ButtonSize::Sm,
-                                tr("mail.reader.always_allow_sender"),
-                            )
-                            .disabled(loading)
-                            .on_press(on_always_allow)
-                        }))
+                    sized_button(Variant::Outline, ButtonSize::Sm, move || {
+                        if loading() {
+                            nsh_core::t!("mail.reader.loading_remote")
+                        } else {
+                            nsh_core::t!("mail.reader.load_remote_once")
+                        }
+                    })
+                    .disabled(loading)
+                    .on_press(on_load_once)
+                }))
+                .child((blocked > 0 && can_allow_sender).then(move || {
+                    sized_button(
+                        Variant::Ghost,
+                        ButtonSize::Sm,
+                        tr("mail.reader.always_allow_sender"),
+                    )
+                    .disabled(loading)
+                    .on_press(on_always_allow)
                 })),
         )
 }
@@ -584,13 +604,14 @@ pub(crate) struct AttachmentCardData {
 }
 
 /// The attachment strip above the message body: count + total size, optional
-/// "Save all" button, and a responsive wrap grid of attachment cards.
+/// "Save all" button, and the attachments' `cards` in rows that wrap at the
+/// reading column's edge.
 pub(crate) fn attachments_section(
     count: usize,
     total_bytes: u64,
     saving_all: impl Fn() -> bool + Copy + 'static,
     on_save_all: impl Fn() + 'static,
-    cards: impl IntoElement,
+    cards: impl IntoIterator<Item = impl IntoElement>,
 ) -> impl IntoElement {
     let size_label = format_file_size(total_bytes);
     let heading = move || {
@@ -640,7 +661,7 @@ pub(crate) fn attachments_section(
                     .on_press(on_save_all)
                 })),
         )
-        .child(view().flex_row().flex_wrap().gap_2().child(cards))
+        .child(view().flex_row().flex_wrap().gap_2().children(cards))
 }
 
 /// One tactile attachment card: clicking the card previews the file; the
@@ -755,7 +776,8 @@ pub(crate) fn attachment_card(
         );
 
     let download_btn = button()
-        .size(px(30.0))
+        .size(ATTACHMENT_ACTION)
+        .hit_slop(touch_slop(ATTACHMENT_ACTION))
         .me_1p5()
         .flex_shrink(0.0)
         .items_center()
@@ -795,8 +817,16 @@ pub(crate) fn attachment_card(
     view()
         .flex_row()
         .items_center()
-        .min_w(px(210.0))
-        .max_w(px(290.0))
+        .w(ATTACHMENT_CARD_WIDTH)
+        // Where one column shows at a time a card is alone on its line,
+        // and takes it.
+        .flex_grow(move || {
+            if !is_desktop() && horizontal_size_class() == SizeClass::Compact {
+                1.0_f32
+            } else {
+                0.0
+            }
+        })
         .rounded(move || theme().radius)
         .bg(move || theme().card)
         .border(HAIRLINE)

@@ -10,7 +10,7 @@ use super::{
     appearance::content_surface,
     icon::{Icon, IconSize, icon},
     motion::{RISE_MD, SLOW_MS, rise_in, wave_delay_ms},
-    pane::window_page,
+    pane::{system_header, window_page},
     titlebar::titlebar,
     tokens::{GUTTER, HAIRLINE, HERO_TILE, WELCOME_MAX_WIDTH},
 };
@@ -29,7 +29,7 @@ pub(crate) fn splash(content: impl IntoElement, over: Option<AnyElement>) -> Any
             .child(titlebar())
             .child(centered(content)),
         over,
-        |page| page.title(tr("app.name")),
+        move |page| system_header(page.title(tr("app.name")), move || content_surface(prefs)),
     )
 }
 
@@ -96,6 +96,7 @@ pub(crate) fn hero(
                 .child(
                     text(tr(lead))
                         .text_center()
+                        .text_pretty()
                         .text_sm()
                         .text_color(move || theme().muted_foreground),
                 ),

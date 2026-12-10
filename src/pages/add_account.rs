@@ -12,7 +12,7 @@ use crate::{
     i18n::tr,
     nav::{AddStep, Nav, ensure_nav},
     store::{AddMethod, Store, use_store},
-    ui::{self, Icon, ModalPlacement},
+    ui::{self, EmailProvider, Icon, ModalPlacement, OptionMark},
 };
 
 /// The dialog while it is open (`nav.adding_account()`), at the step it
@@ -77,7 +77,7 @@ fn dialog(store: Store, nav: Nav, opened_at: AddStep) -> impl IntoElement {
         close,
         view()
             .child(ui::dialog_header(title, close))
-            .child(view().px_6().pt_4().pb_6().child(body)),
+            .child(ui::dialog_body().child(body)),
     )
 }
 
@@ -88,7 +88,7 @@ pub(crate) fn choices(on_choose: impl Fn(AddMethod) + Copy + 'static) -> impl In
         .gap_2()
         .child(
             ui::option_button(
-                Icon::SignIn,
+                OptionMark::Provider(EmailProvider::Gmail),
                 tr("accounts.add.google"),
                 tr("accounts.add.google_detail"),
             )
@@ -96,7 +96,7 @@ pub(crate) fn choices(on_choose: impl Fn(AddMethod) + Copy + 'static) -> impl In
         )
         .child(
             ui::option_button(
-                Icon::AtSign,
+                OptionMark::Glyph(Icon::AtSign),
                 tr("accounts.add.other"),
                 tr("accounts.add.other_detail"),
             )

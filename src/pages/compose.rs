@@ -11,6 +11,7 @@ use fluxmail_proto::{
 use nsh_core::{
     element::{blocking, pick_paths},
     file_dialog::OpenDialog,
+    keymap::When,
     prelude::*,
 };
 
@@ -240,8 +241,9 @@ impl ComposeSession {
 pub(crate) fn compose_tab(id: u64, cache: ComposeTabCache) -> impl IntoElement {
     let store = use_store();
     let nav = ensure_nav();
+    // A tab on its way out has no meta left, and nothing to show.
     let Some(meta) = nav.compose_meta(id) else {
-        return ui::empty_state("compose.loading", "compose.load_failed").into_element();
+        return view().into_element();
     };
     let snapshot = cache.get(id);
     let session = ComposeSession::start(store, ComposeId(id), meta.request, snapshot);
@@ -271,7 +273,7 @@ pub(crate) fn compose_tab(id: u64, cache: ComposeTabCache) -> impl IntoElement {
     };
     compose_surface(store, session, on_sent).into_element()
 }
-/// Mobile / compact modal composer (auto-closes on send with no queued modal).
+
 /// Standalone composer surface (for custom layouts or isolated previews).
 pub(crate) fn compose_standalone(
     request: ComposeRequest,
@@ -283,7 +285,8 @@ pub(crate) fn compose_standalone(
     compose_surface(store, session, on_sent)
 }
 
-/// Mobile / compact modal composer (auto-closes on send with no queued modal).
+/// The composer off the desktops, which closes itself once the message is
+/// sent: a phone gives it the whole screen, a wider window a dialog.
 pub(crate) fn mobile_compose_dialog(request: Signal<Option<ComposeRequest>>) -> impl IntoElement {
     let store = use_store();
     dynamic(move || {
@@ -315,16 +318,18 @@ pub(crate) fn mobile_compose_dialog(request: Signal<Option<ComposeRequest>>) -> 
                     });
                 };
                 let title = tr(shown.fallback_title_key());
-                ui::modal(
-                    title,
-                    MOBILE_DIALOG_WIDTH,
-                    ModalPlacement::Center,
-                    close,
-                    view()
-                        .max_h(move || px((window().height.0 - 80.0).max(320.0)))
-                        .child(ui::dialog_header(title, close))
-                        .child(compose_surface(store, session, dismiss)),
-                )
+                let body = view()
+                    .child(ui::dialog_header(title, close))
+                    .child(compose_surface(store, session, dismiss));
+                let (placement, body) = if horizontal_size_class() == SizeClass::Compact {
+                    (ModalPlacement::Fill, body.flex_1().min_h(px(0.0)))
+                } else {
+                    (
+                        ModalPlacement::Center,
+                        body.max_h(move || px((window().height.0 - 80.0).max(320.0))),
+                    )
+                };
+                ui::modal(title, MOBILE_DIALOG_WIDTH, placement, close, body)
             })
         })
     })
@@ -421,6 +426,12 @@ impl Issue {
             }
         }
         .into()
+    }
+
+    /// Whether it is about who the message goes to (and so shows under the
+    /// recipient rows) rather than about what is attached.
+    fn about_recipients(&self) -> bool {
+        matches!(self, Self::NoRecipient | Self::InvalidAddress(_))
     }
 }
 
@@ -919,43 +930,40 @@ fn compose_editor_body(
                     },
                 ))
                 .child(
-                    ui::menu(
-                        ui::menu_button(priority_label, tr("compose.priority")),
-                        false,
-                    )
-                    .child(ui::check_menu_item(
-                        tr("compose.priority.normal"),
-                        move || priority_sig.get().is_none(),
-                        move || {
-                            priority_sig.set(None);
-                            mark_dirty();
-                        },
-                    ))
-                    .child(ui::check_menu_item(
-                        tr("compose.priority.high"),
-                        move || priority_sig.get() == Some(Priority::High),
-                        move || {
-                            priority_sig.set(Some(Priority::High));
-                            mark_dirty();
-                        },
-                    ))
-                    .child(ui::check_menu_item(
-                        tr("compose.priority.low"),
-                        move || priority_sig.get() == Some(Priority::Low),
-                        move || {
-                            priority_sig.set(Some(Priority::Low));
-                            mark_dirty();
-                        },
-                    ))
-                    .child(ui::menu_separator())
-                    .child(ui::check_menu_item(
-                        tr("compose.request_receipt"),
-                        move || receipt_sig.get(),
-                        move || {
-                            receipt_sig.update(|v| *v = !*v);
-                            mark_dirty();
-                        },
-                    )),
+                    ui::trailing_menu(ui::menu_button(priority_label, tr("compose.priority")))
+                        .child(ui::check_menu_item(
+                            tr("compose.priority.normal"),
+                            move || priority_sig.get().is_none(),
+                            move || {
+                                priority_sig.set(None);
+                                mark_dirty();
+                            },
+                        ))
+                        .child(ui::check_menu_item(
+                            tr("compose.priority.high"),
+                            move || priority_sig.get() == Some(Priority::High),
+                            move || {
+                                priority_sig.set(Some(Priority::High));
+                                mark_dirty();
+                            },
+                        ))
+                        .child(ui::check_menu_item(
+                            tr("compose.priority.low"),
+                            move || priority_sig.get() == Some(Priority::Low),
+                            move || {
+                                priority_sig.set(Some(Priority::Low));
+                                mark_dirty();
+                            },
+                        ))
+                        .child(ui::menu_separator())
+                        .child(ui::check_menu_item(
+                            tr("compose.request_receipt"),
+                            move || receipt_sig.get(),
+                            move || {
+                                receipt_sig.update(|v| *v = !*v);
+                                mark_dirty();
+                            },
+                        )),
                 ),
         );
 
@@ -1021,7 +1029,7 @@ fn compose_editor_body(
         ui::inline_header_input(
             subject_sig,
             "compose.subject",
-            "compose.subject_placeholder",
+            None,
             move || busy.get(),
             move |next| {
                 subject_sig.set(next.clone());
@@ -1123,25 +1131,42 @@ fn compose_editor_body(
                 .into_element(),
         });
 
+    // What is wrong shows under what it is about: a recipient problem under
+    // the recipient rows, an attachment problem under the attachments.
+    let issue_row = move |recipients: bool| {
+        when(
+            move || {
+                issue.with(|current| {
+                    current
+                        .as_ref()
+                        .is_some_and(|issue| issue.about_recipients() == recipients)
+                })
+            },
+            move || {
+                ui::compose_header_row(
+                    SharedString::default(),
+                    ui::inline_error(move || {
+                        issue.with(|err| err.as_ref().map(Issue::text).unwrap_or_default())
+                    }),
+                    None,
+                )
+            },
+        )
+    };
+
     view()
         .flex_1()
         .min_h(px(0.0))
         .bg(move || nsh_base::theme().background)
         .child(top_toolbar)
-        .child(when(
-            move || issue.with(Option::is_some),
-            move || {
-                view().px_5().pt_2().child(ui::inline_error(move || {
-                    issue.with(|err| err.as_ref().map(Issue::text).unwrap_or_default())
-                }))
-            },
-        ))
         .child(sender_row)
         .child(to_row)
         .child(cc_row)
         .child(bcc_row)
+        .child(issue_row(true))
         .child(subject_row)
         .child(attachment_bar)
+        .child(issue_row(false))
         .child(editor_area)
         .child(quote.map(quote_collapsible))
         .child(extensions.render_slot_with(SlotId::ComposeFooter, compose_ctx))
@@ -1188,12 +1213,20 @@ fn recipient_header_row(
     trailing: Option<AnyElement>,
 ) -> impl IntoElement {
     let suggestions = signal(Vec::<ContactSuggestion>::new());
+    let selected_idx = signal(0_usize);
+    let focused = signal(false);
+    let input_ref = element_ref();
     let query_seq = stored(0_u64);
+
+    let clear_suggestions = move || {
+        suggestions.set(Vec::new());
+        selected_idx.set(0);
+    };
 
     let refresh_suggestions = move |raw: String| {
         let trimmed = raw.trim().to_owned();
         if trimmed.is_empty() {
-            suggestions.set(Vec::new());
+            clear_suggestions();
             return;
         }
         let seq = query_seq.with(|n| {
@@ -1216,8 +1249,70 @@ fn recipient_header_row(
                     .collect()
             });
             suggestions.try_set(filtered);
+            selected_idx.try_set(0);
         });
     };
+
+    effect(move || {
+        if !focused.get() || suggestions.with(Vec::is_empty) {
+            return;
+        }
+        let opts = KeyOptions {
+            when: When::Always,
+            repeat: true,
+            for_focus: true,
+            ..Default::default()
+        };
+        let step = move |delta: isize| {
+            let len = suggestions.with_untracked(Vec::len);
+            if len == 0 {
+                return;
+            }
+            selected_idx.update(|idx| {
+                let cur = (*idx).min(len - 1);
+                *idx = if delta >= 0 {
+                    (cur + 1) % len
+                } else if cur == 0 {
+                    len - 1
+                } else {
+                    cur - 1
+                };
+            });
+        };
+        for key in ["down", "ctrl+n"] {
+            on_key_with(key, opts, move |_| step(1));
+        }
+        for key in ["up", "ctrl+p"] {
+            on_key_with(key, opts, move |_| step(-1));
+        }
+    });
+
+    effect(move || {
+        if !focused.get()
+            || busy.get()
+            || !input_sig.with(String::is_empty)
+            || chips.with(Vec::is_empty)
+        {
+            return;
+        }
+        let opts = KeyOptions {
+            when: When::Always,
+            repeat: true,
+            for_focus: true,
+            ..Default::default()
+        };
+        on_key_with("backspace", opts, move |_| {
+            let mut removed = false;
+            chips.update(|list| {
+                if list.pop().is_some() {
+                    removed = true;
+                }
+            });
+            if removed {
+                edit();
+            }
+        });
+    });
 
     let commit_token = move |raw: &str| {
         if let Ok(parsed) = parse_recipient_tokens(raw, &[], label_key)
@@ -1234,7 +1329,7 @@ fn recipient_header_row(
                 }
             });
             input_sig.set(String::new());
-            suggestions.set(Vec::new());
+            clear_suggestions();
             edit();
         }
     };
@@ -1256,14 +1351,26 @@ fn recipient_header_row(
     };
 
     let on_submit = move || {
-        if let Some(first) = suggestions.with_untracked(|list| list.first().cloned()) {
-            add_suggestion(chips, input_sig, suggestions, first, edit);
+        let picked = suggestions.with_untracked(|list| {
+            let idx = selected_idx.get_untracked();
+            list.get(idx).or_else(|| list.first()).cloned()
+        });
+        if let Some(suggestion) = picked {
+            add_suggestion(
+                chips,
+                input_sig,
+                suggestions,
+                selected_idx,
+                input_ref,
+                suggestion,
+                edit,
+            );
             return;
         }
         let raw = input_sig.get_untracked();
         commit_token(&raw);
+        input_ref.focus();
     };
-
     let chip_and_input = view()
         .flex_row()
         .flex_wrap()
@@ -1275,12 +1382,20 @@ fn recipient_header_row(
             move |person, _| {
                 let p = person.get_untracked();
                 let addr = p.address.clone();
-                let label = match p.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-                    Some(name) => SharedString::from(format!("{name} <{}>", p.address)),
-                    None => SharedString::from(p.address.clone()),
+                let name = p.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+                let (label, detail) = match name {
+                    Some(name) => (
+                        SharedString::from(name.to_owned()),
+                        SharedString::from(format!("{name} <{}>", p.address)),
+                    ),
+                    None => {
+                        let address = SharedString::from(p.address.clone());
+                        (address.clone(), address)
+                    }
                 };
                 ui::recipient_chip(
                     label,
+                    detail,
                     move || busy.get(),
                     move || {
                         chips.update(|list| {
@@ -1291,14 +1406,19 @@ fn recipient_header_row(
                 )
             },
         ))
-        .child(ui::inline_header_input(
-            input_sig,
-            label_key,
-            "compose.recipient_placeholder",
-            move || busy.get(),
-            on_change,
-            on_submit,
-        ));
+        .child(
+            ui::inline_header_input(
+                input_sig,
+                label_key,
+                Some("compose.recipient_placeholder"),
+                move || busy.get(),
+                on_change,
+                on_submit,
+            )
+            .element_ref(&input_ref)
+            .on_focus(move || focused.set(true))
+            .on_blur(move || focused.set(false)),
+        );
 
     view()
         .child(ui::compose_header_row(
@@ -1306,54 +1426,42 @@ fn recipient_header_row(
             chip_and_input,
             trailing,
         ))
-        .child(when(
+        .child(ui::recipient_suggestions_popover(
+            input_ref,
             move || suggestions.with(|list| !list.is_empty()),
-            move || {
-                view()
-                    .mx_5()
-                    .my_1()
-                    .p_1()
-                    .rounded(px(8.0))
-                    .border(px(1.0))
-                    .border_color(move || nsh_base::theme().border)
-                    .bg(move || nsh_base::theme().popover)
-                    .shadow_md()
-                    .child(each(
-                        move || suggestions.get(),
-                        |s: &ContactSuggestion| s.address.to_lowercase(),
-                        move |item, _| {
-                            let cand = item.get_untracked();
-                            let title = cand
-                                .name
-                                .clone()
-                                .filter(|n| !n.is_empty())
-                                .unwrap_or_else(|| cand.address.clone());
-                            let subtitle = cand.address.clone();
-                            let has_name = cand.name.as_deref().is_some_and(|n| !n.is_empty());
-                            let pick_cand = cand.clone();
-                            ui::sized_button(
-                                Variant::Ghost,
-                                ButtonSize::Sm,
-                                SharedString::from(if has_name {
-                                    format!("{title}  <{subtitle}>")
-                                } else {
-                                    subtitle
-                                }),
-                            )
-                            .justify_start()
-                            .w_full()
-                            .on_press(move || {
-                                add_suggestion(
-                                    chips,
-                                    input_sig,
-                                    suggestions,
-                                    pick_cand.clone(),
-                                    edit,
-                                );
-                            })
+            clear_suggestions,
+            each(
+                move || suggestions.get(),
+                |s: &ContactSuggestion| s.address.to_lowercase(),
+                move |item, idx| {
+                    let cand = item.get_untracked();
+                    let name = cand
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                        .map(|n| SharedString::from(n.to_owned()));
+                    let address = SharedString::from(cand.address.clone());
+                    let pick_cand = cand.clone();
+                    ui::recipient_suggestion_option(
+                        name,
+                        address,
+                        move || selected_idx.get() == idx.get(),
+                        move || selected_idx.set(idx.get_untracked()),
+                        move || {
+                            add_suggestion(
+                                chips,
+                                input_sig,
+                                suggestions,
+                                selected_idx,
+                                input_ref,
+                                pick_cand.clone(),
+                                edit,
+                            );
                         },
-                    ))
-            },
+                    )
+                },
+            ),
         ))
 }
 
@@ -1361,6 +1469,8 @@ fn add_suggestion(
     chips: Signal<Vec<Correspondent>>,
     input_sig: Signal<String>,
     suggestions: Signal<Vec<ContactSuggestion>>,
+    selected_idx: Signal<usize>,
+    input_ref: ElementRef,
     suggestion: ContactSuggestion,
     edit: impl Fn() + Copy,
 ) {
@@ -1377,6 +1487,8 @@ fn add_suggestion(
     });
     input_sig.set(String::new());
     suggestions.set(Vec::new());
+    selected_idx.set(0);
+    input_ref.focus();
     edit();
 }
 

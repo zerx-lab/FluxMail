@@ -283,22 +283,14 @@ pub(super) fn server_settings_dialog(
     let saved = original.settings.as_ref().and_then(editable);
     let supported = original.settings.is_none() || saved.is_some();
     let body = if !supported {
-        view()
-            .px_6()
-            .pt_4()
-            .pb_6()
+        ui::dialog_body()
             .gap_3()
             .child(ui::note(original.address.to_string()))
             .child(ui::note(tr("accounts.server.unsupported")))
             .into_element()
     } else {
         let fields = Fields::new(&original, saved.as_ref());
-        scroll()
-            .flex_1()
-            .min_h(px(0.0))
-            .keyboard_taps(KeyboardTaps::Handled)
-            .child(server_form(store, account, original, fields, work, close))
-            .into_element()
+        server_form(store, account, original, fields, work, close).into_element()
     };
     ui::modal(
         title,
@@ -432,11 +424,8 @@ fn server_form(
     } else {
         "accounts.server.shared_password"
     };
-    view()
+    let form = ui::dialog_body()
         .gap_4()
-        .px_6()
-        .pt_4()
-        .pb_6()
         .child(ui::note(address.to_string()))
         .child((!configured).then(|| {
             ui::button(Variant::Outline, tr("accounts.server.find"))
@@ -483,25 +472,41 @@ fn server_form(
                         .on_submit(on_submit),
                 )
                 .child(ui::note(tr(password_hint))),
-        ))
-        .child(when(is_error, move || ui::inline_error(message)))
+        ));
+    // The fields scroll; the error and the actions stay in reach under them.
+    view()
+        .flex_1()
+        .min_h(px(0.0))
         .child(
-            view()
-                .flex_row()
-                .justify_end()
-                .gap_2()
-                .child(
-                    ui::button(Variant::Ghost, tr("common.cancel"))
-                        .disabled(move || work.get() == Work::Saving)
-                        .on_press(close),
-                )
-                .child(
-                    ui::button(Variant::Primary, tr("accounts.server.save"))
-                        .busy(move || work.get() == Work::Saving)
-                        .disabled(busy)
-                        .on_press(move || save()),
-                ),
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .keyboard_taps(KeyboardTaps::Handled)
+                .child(form),
         )
+        .child(ui::dialog_footer(
+            view()
+                .flex_1()
+                .gap_2()
+                .child(when(is_error, move || ui::inline_error(message)))
+                .child(
+                    view()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            ui::button(Variant::Ghost, tr("common.cancel"))
+                                .disabled(move || work.get() == Work::Saving)
+                                .on_press(close),
+                        )
+                        .child(
+                            ui::button(Variant::Primary, tr("accounts.server.save"))
+                                .busy(move || work.get() == Work::Saving)
+                                .disabled(busy)
+                                .on_press(move || save()),
+                        ),
+                ),
+        ))
 }
 
 #[derive(Clone, Copy)]
@@ -531,16 +536,14 @@ fn endpoint_fields(
     };
     view()
         .gap_3()
-        .child(
+        .child(ui::field_row(
             ui::text_field(host, fields.host)
                 .disabled(busy)
                 .on_edit(edited),
-        )
-        .child(
             ui::text_field(port, fields.port)
                 .disabled(busy)
                 .on_edit(edited),
-        )
+        ))
         .child(
             view()
                 .gap_1()

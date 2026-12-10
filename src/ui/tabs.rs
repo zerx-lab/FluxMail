@@ -14,7 +14,7 @@ use super::{
     icon::{Icon, IconSize, icon},
     motion::settle,
     pane::{count_badge, unread_value},
-    tokens::{HAIRLINE, RING_WIDTH, control_height},
+    tokens::{HAIRLINE, RING_WIDTH, control_height, touch_slop},
 };
 use crate::i18n::tr;
 
@@ -115,6 +115,7 @@ pub(crate) fn tab_list<T: Copy + Eq + Hash + 'static>(
                     .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6))),
                 TabsVariant::Segmented => item
                     .min_h(px(control_height().0 - 2.0 * INSET))
+                    .hit_slop(touch_slop(px(control_height().0 - 2.0 * INSET)))
                     .px_2p5()
                     .rounded(move || px((theme().radius.0 - INSET).max(0.0)))
                     .hover(|s| s.bg(move || theme().card.opacity(0.5))),
@@ -202,6 +203,16 @@ pub(crate) struct FilterTab<T> {
     pub(crate) count: Option<Rc<dyn Fn() -> u32>>,
 }
 
+/// A filter pill's height: compact with a pointer; where fingers press, the
+/// control height less the bar's padding, so the bar is one control tall.
+fn pill_height() -> Points {
+    if is_desktop() {
+        px(22.0)
+    } else {
+        px(control_height().0 - 2.0 * INSET)
+    }
+}
+
 /// A compact segmented pill bar (e.g. All / Unread / Starred) above a list.
 pub(crate) fn filter_bar<T: Copy + PartialEq + 'static>(
     items: Vec<FilterTab<T>>,
@@ -223,7 +234,8 @@ pub(crate) fn filter_bar<T: Copy + PartialEq + 'static>(
                     .items_center()
                     .justify_center()
                     .gap_1()
-                    .min_h(px(22.0))
+                    .min_h(pill_height())
+                    .hit_slop(touch_slop(pill_height()))
                     .px_2()
                     .rounded(move || px((theme().radius.0 - 2.0).max(0.0)))
                     .selected(active)

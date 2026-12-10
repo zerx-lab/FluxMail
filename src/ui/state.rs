@@ -32,6 +32,7 @@ fn body(message: impl IntoReactive<SharedString>) -> Text {
     text(message)
         .text_sm()
         .text_center()
+        .text_pretty()
         .text_color(move || theme().muted_foreground)
 }
 
@@ -174,9 +175,9 @@ pub(crate) fn retry_state(title: &'static str, on_retry: impl Fn() + 'static) ->
         .child(button(Variant::Outline, tr("common.retry")).on_press(on_retry))
 }
 
-/// A region that could not load: what happened (`title`, a key; `detail`,
-/// reactive), and the action that may fix it (`action`, a key). The state
-/// fades in, rising a few points, rather than popping in.
+/// A region that could not load: a warning glyph, what happened (`title`,
+/// a key; `detail`, reactive), and the action that may fix it (`action`, a
+/// key). The state fades in, rising a few points, rather than popping in.
 pub(crate) fn error_state(
     title: &'static str,
     detail: impl IntoReactive<SharedString>,
@@ -187,6 +188,10 @@ pub(crate) fn error_state(
     surface()
         .bind_motion(&entrance)
         .gap_3()
+        .child(
+            icon(Icon::CircleAlert, IconSize::Lg)
+                .text_color(move || theme().destructive.opacity(0.9)),
+        )
         .child(
             view()
                 .items_center()

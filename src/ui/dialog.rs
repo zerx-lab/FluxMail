@@ -25,6 +25,17 @@ pub(crate) enum ModalPlacement {
     /// Near the top, under the title bar: the command palette, which grows
     /// downward as its list does.
     Top,
+    /// Filling the window, inside its safe area and above the keyboard: a
+    /// task that takes a phone's whole screen (writing a message). The
+    /// panel's `width` does not apply.
+    Fill,
+}
+
+/// What dims the window behind a dialog or a sheet.
+pub(super) fn scrim() -> AdaptiveColor {
+    theme()
+        .color("scrim")
+        .unwrap_or_else(|| theme().foreground.opacity(0.4))
 }
 
 /// A panel `width` wide at most over the window, holding `content`, named
@@ -46,41 +57,44 @@ pub(crate) fn modal(
     let cancel = Rc::clone(&on_close);
     let notifications = use_store().notifications();
     let notice_dialog = notifications.enter_dialog();
+    let scrim = view()
+        .absolute()
+        .inset_0()
+        .bind_motion(&scrim_in)
+        .accessibility_elements_hidden(true)
+        .bg(scrim)
+        .on_press(move || on_close());
+    let panel = view()
+        .bind_motion(&panel_in)
+        .w_full()
+        .bg(move || theme().popover)
+        .text_color(move || theme().popover_foreground)
+        .overflow_hidden()
+        .child(content);
+    let panel = if placement == ModalPlacement::Fill {
+        panel
+            .flex_1()
+            .min_h(px(0.0))
+            .pt(move || safe_area().top)
+            .pb(move || px(safe_area().bottom.0.max(keyboard_height().0)))
+    } else {
+        panel
+            .max_w(width)
+            .rounded_lg()
+            .border(HAIRLINE)
+            .border_color(move || theme().border)
+            .shadow_lg()
+    };
     let layer = view()
         .absolute()
         .inset_0()
         .items_center()
-        .p(GUTTER)
-        .child(
-            view()
-                .absolute()
-                .inset_0()
-                .bind_motion(&scrim_in)
-                .accessibility_elements_hidden(true)
-                .bg(move || {
-                    theme()
-                        .color("scrim")
-                        .unwrap_or_else(|| theme().foreground.opacity(0.4))
-                })
-                .on_press(move || on_close()),
-        )
-        .child(
-            view()
-                .bind_motion(&panel_in)
-                .w_full()
-                .max_w(width)
-                .rounded_lg()
-                .border(HAIRLINE)
-                .border_color(move || theme().border)
-                .bg(move || theme().popover)
-                .text_color(move || theme().popover_foreground)
-                .shadow_lg()
-                .overflow_hidden()
-                .child(content),
-        );
+        .child(scrim)
+        .child(panel);
     let layer = match placement {
-        ModalPlacement::Center => layer.justify_center(),
-        ModalPlacement::Top => layer.justify_start().pt_16(),
+        ModalPlacement::Center => layer.p(GUTTER).justify_center(),
+        ModalPlacement::Top => layer.p(GUTTER).justify_start().pt_16(),
+        ModalPlacement::Fill => layer,
     };
     dialog()
         .label(move || SharedString::from(name()))
@@ -121,9 +135,16 @@ pub(crate) fn dialog_header(
         )
 }
 
-/// Standard action footer bar at the bottom of a dialog: hairline top border,
-/// subtle surface separation, and aligned horizontal padding.
-pub(super) fn dialog_footer(content: impl IntoElement) -> View {
+/// A dialog's content under its header: the caller's rows, starting on the
+/// header title's edge and ending on the footer's.
+pub(crate) fn dialog_body() -> View {
+    view().px_5().pt_4().pb_5()
+}
+
+/// The band at the bottom of a dialog that holds what stays in reach while
+/// its body scrolls (a form's error, its actions): a hairline over it, a
+/// faint tint, the header's horizontal padding.
+pub(crate) fn dialog_footer(content: impl IntoElement) -> View {
     view()
         .flex_row()
         .items_center()

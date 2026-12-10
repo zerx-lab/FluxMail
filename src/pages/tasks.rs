@@ -18,10 +18,12 @@ const DIALOG_WIDTH: Points = px(520.0);
 pub(crate) fn task_bell() -> impl IntoElement {
     let store = use_store();
     let extensions = ensure_extensions();
+    let open = signal(false);
     let trigger = ui::notification_bell_trigger(
         move || store.active_task_count(),
         move || store.has_failed_tasks(),
         tr("tasks.bell"),
+        move || open.get(),
     );
     ui::popover(
         trigger,
@@ -29,6 +31,8 @@ pub(crate) fn task_bell() -> impl IntoElement {
         POPOVER_WIDTH,
         extensions.render_surface(SurfaceId::TASKS, move || task_panel(store)),
     )
+    .on_open(move || open.set(true))
+    .on_close(move || open.set(false))
 }
 
 /// Modal outbox/task dialog used on compact/mobile layouts.
@@ -340,16 +344,8 @@ fn recent_task_row(record: ReadSignal<TaskRecord>) -> impl IntoElement {
         .py_2()
         .rounded(px(8.0))
         .child(
-            ui::sized_icon_label_button(
-                Variant::Ghost,
-                ButtonSize::Xs,
-                glyph(),
-                SharedString::default,
-            )
-            .size(px(18.0))
-            .px_0()
-            .gap_0()
-            .disabled(|| true),
+            ui::icon(glyph(), ui::IconSize::Sm)
+                .text_color(move || nsh_base::theme().muted_foreground),
         )
         .child(
             view()

@@ -24,7 +24,7 @@ use super::{
     motion::settle,
     tokens::{GUTTER, HAIRLINE, RING_WIDTH, SETTINGS_NAV_WIDTH, control_height, row_height},
 };
-use crate::store::use_preferences;
+use crate::store::{Preferences, use_preferences};
 /// What a column holds, which decides its surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PaneSurface {
@@ -72,9 +72,10 @@ pub(crate) fn pane<T: Fn() -> String + Copy + 'static>(surface: PaneSurface, tit
 }
 
 /// Whether one column shows at a time and the app shows the way back: a
-/// compact window outside iOS, whose split view goes back itself.
+/// compact window off the desktops (whose columns all stay, however
+/// narrow the window) and outside iOS, whose split view goes back itself.
 fn shows_back() -> bool {
-    horizontal_size_class() == SizeClass::Compact && os() != Os::Ios
+    !is_desktop() && horizontal_size_class() == SizeClass::Compact && os() != Os::Ios
 }
 
 impl<T: Fn() -> String + Copy + 'static> Pane<T> {
@@ -135,24 +136,29 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
                 icon_button(Icon::Back, name).on_press(move || on_back())
             })
         };
-        let header = (titled && surface != PaneSurface::Sidebar).then(|| {
-            let back = back.clone().map(back_button);
-            match surface {
-                PaneSurface::Mailbox => large_header(title, subtitle, actions, back),
-                _ => view()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .min_h(row_height())
-                    .px_2()
-                    .py_2()
-                    .border_b(HAIRLINE)
-                    .border_color(move || theme().border)
-                    .child(back)
-                    .child(header_titles(title, subtitle))
-                    .child(actions),
-            }
-        });
+        // Off the desktops the page's own header shows the title and the
+        // way back: the column's band keeps only what that header lacks,
+        // and is left out with nothing to hold.
+        let desktop = is_desktop();
+        let header = (titled && surface != PaneSurface::Sidebar)
+            .then(|| match surface {
+                PaneSurface::Mailbox => Some(large_header(title, subtitle, actions)),
+                _ if !desktop && subtitle.is_none() && actions.is_none() => None,
+                _ => Some(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .min_h(row_height())
+                        .px_2()
+                        .py_2()
+                        .border_b(HAIRLINE)
+                        .border_color(move || theme().border)
+                        .child(header_titles(desktop.then_some(title), subtitle))
+                        .child(actions),
+                ),
+            })
+            .flatten();
         let body = view()
             .flex_1()
             .min_h(px(0.0))
@@ -162,8 +168,9 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
             .child(header)
             .child(body)
             .into_element();
+        let prefs = use_preferences();
         window_page(column, over, move |page| {
-            let page = page.title(title);
+            let page = system_header(page.title(title), move || surface_color(surface, prefs));
             match back {
                 // iOS's split view shows the way back itself.
                 Some(back) if os() != Os::Ios => page.header_left(back_button(back)),
@@ -173,20 +180,43 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
     }
 }
 
-/// Paint the pane surface. On desktop, the sidebar uses the quiet sidebar tint
-/// while Mailbox and Reader sit on pure white `card` separated by hairlines.
+/// What a column sits on. On the desktops the sidebar uses the quiet
+/// sidebar tint while Mailbox and Reader sit on pure white `card`.
+fn surface_color(surface: PaneSurface, prefs: Preferences) -> AdaptiveColor {
+    match surface {
+        PaneSurface::Sidebar => sidebar_surface(prefs),
+        PaneSurface::Mailbox | PaneSurface::Reader if is_desktop() => theme().card,
+        PaneSurface::Mailbox | PaneSurface::Content => content_surface(prefs),
+        PaneSurface::Reader => theme().card,
+    }
+}
+
+/// Paints the pane's surface, with a hairline between it and the column
+/// before it; the sidebar, the first column, has none.
 fn paint(surface: PaneSurface, column: View) -> View {
     let prefs = use_preferences();
-    match surface {
-        PaneSurface::Sidebar => return column.bg(move || sidebar_surface(prefs)),
-        PaneSurface::Mailbox | PaneSurface::Reader if is_desktop() => {
-            column.bg(move || theme().card)
-        }
-        PaneSurface::Mailbox | PaneSurface::Content => column.bg(move || content_surface(prefs)),
-        PaneSurface::Reader => column.bg(move || theme().card),
+    let column = column.bg(move || surface_color(surface, prefs));
+    if surface == PaneSurface::Sidebar {
+        return column;
     }
-    .border_l(HAIRLINE)
-    .border_color(move || theme().border)
+    column
+        .border_l(HAIRLINE)
+        .border_color(move || theme().border)
+}
+
+/// The system's header of `page` (iOS and Android) in the app's colors:
+/// `surface` (tracked), what the page under it sits on, so the two read as
+/// one sheet, with the theme's foreground for its title and buttons.
+pub(super) fn system_header(
+    page: NavPage,
+    surface: impl Fn() -> AdaptiveColor + 'static,
+) -> NavPage {
+    page.header_style_with(move |style| {
+        style
+            .bg(surface())
+            .text_color(theme().foreground)
+            .tint_color(theme().foreground)
+    })
 }
 
 /// A surface of the main window: `column`, its header included. On the
@@ -210,15 +240,44 @@ pub(super) fn window_page(
         .into_element()
 }
 
-/// The message list's header on the desktops: a large title sharing its
+/// The message list's header. On the desktops a large title sharing its
 /// line with the commands at its end, what it covers under it, and no
-/// divider: the list's rows start right below.
+/// divider: the list's rows start right below. Elsewhere the page's own
+/// header holds the title, so the line says what the list covers, beside
+/// the commands.
 fn large_header<T: Fn() -> String + Copy + 'static>(
     title: T,
     subtitle: Option<Rc<dyn Fn() -> String>>,
     actions: Option<AnyElement>,
-    back: Option<impl IntoElement>,
 ) -> View {
+    let covers = |subtitle: Rc<dyn Fn() -> String>| {
+        text(move || subtitle())
+            .truncate()
+            .text_color(move || theme().muted_foreground)
+    };
+    let (lead, under) = if is_desktop() {
+        (
+            text(title)
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .role(AccessibilityRole::Header)
+                .text_base()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().foreground)
+                .into_element(),
+            subtitle.map(|subtitle| covers(subtitle).text_xs()),
+        )
+    } else {
+        (
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(subtitle.map(|subtitle| covers(subtitle).text_sm()))
+                .into_element(),
+            None,
+        )
+    };
     view()
         .px(GUTTER)
         .pt_2p5()
@@ -229,19 +288,30 @@ fn large_header<T: Fn() -> String + Copy + 'static>(
                 .items_center()
                 .gap_2()
                 .min_h(control_height())
-                .child(back)
-                .child(
-                    text(title)
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .role(AccessibilityRole::Header)
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || theme().foreground),
-                )
+                .child(lead)
                 .child(actions),
         )
+        .child(under)
+}
+
+/// The title (where the band shows one) and subtitle of a content
+/// column's header band.
+fn header_titles<T: Fn() -> String + Copy + 'static>(
+    title: Option<T>,
+    subtitle: Option<Rc<dyn Fn() -> String>>,
+) -> impl IntoElement {
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .px_2()
+        .child(title.map(|title| {
+            text(title)
+                .truncate()
+                .role(AccessibilityRole::Header)
+                .text_base()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().foreground)
+        }))
         .child(subtitle.map(|subtitle| {
             text(move || subtitle())
                 .truncate()
@@ -250,29 +320,15 @@ fn large_header<T: Fn() -> String + Copy + 'static>(
         }))
 }
 
-/// The title and subtitle of a content column's header band.
-fn header_titles<T: Fn() -> String + Copy + 'static>(
-    title: T,
-    subtitle: Option<Rc<dyn Fn() -> String>>,
-) -> impl IntoElement {
+/// A band at a column's foot, a hairline over it, holding one centered
+/// command that reaches past what the column shows (loading more of a list).
+pub(crate) fn foot_bar(command: impl IntoElement) -> View {
     view()
-        .flex_1()
-        .min_w(px(0.0))
-        .px_2()
-        .child(
-            text(title)
-                .truncate()
-                .role(AccessibilityRole::Header)
-                .text_base()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().foreground),
-        )
-        .child(subtitle.map(|subtitle| {
-            text(move || subtitle())
-                .truncate()
-                .text_xs()
-                .text_color(move || theme().muted_foreground)
-        }))
+        .items_center()
+        .py_1p5()
+        .border_t(HAIRLINE)
+        .border_color(move || theme().border)
+        .child(command)
 }
 
 /// The title of a group of a sidebar's places (`title`, tracked): small and

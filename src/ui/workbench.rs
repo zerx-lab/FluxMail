@@ -20,7 +20,7 @@ use super::{
     motion::{FAST_MS, INSTANT_MS, fade_in, settle},
     tokens::{
         ACTIVITY_BAR_WIDTH, ACTIVITY_ITEM, HAIRLINE, RING_WIDTH, TAB_HEIGHT, TAB_MAX_WIDTH,
-        TITLE_BAR_HEIGHT,
+        TAB_MIN_WIDTH, TITLE_BAR_HEIGHT,
     },
     tooltip::tip,
 };
@@ -28,6 +28,11 @@ use crate::{
     i18n::tr,
     store::{ThemeMode, use_preferences},
 };
+
+/// How readily a tab with a fixed label gives up width beside one titled
+/// by its content (which shrinks at 1): too little to move it a pixel
+/// while a titled tab still can, and its whole share once none can.
+const LABEL_TAB_SHRINK: f32 = 0.001;
 
 /// The window's title bar. Reserve a slot for the mailbox sidebar toggle
 /// after the system's window buttons so switching pages leaves the tabs
@@ -183,14 +188,41 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
                         }),
                 );
             let tab = if closable { tab.pe_7() } else { tab.pe_3() };
+            // Whether the tab is titled by what it holds (a draft's
+            // subject) rather than by its fixed label.
+            let titled = move || {
+                item.with(|tab| {
+                    tab.title
+                        .as_ref()
+                        .is_some_and(|text| !text.trim().is_empty())
+                })
+            };
+            // Where the strip runs out of room, the titled tabs give way
+            // first; a fixed label is short, and any cut costs it most of
+            // its word. Those follow only once the titled ones are at
+            // their least.
+            let shrink = move || {
+                if !closable {
+                    0.0
+                } else if titled() {
+                    1.0
+                } else {
+                    LABEL_TAB_SHRINK
+                }
+            };
             view()
                 .relative()
-                .min_w(if closable { px(72.0) } else { px(0.0) })
+                .min_w(if closable { TAB_MIN_WIDTH } else { px(0.0) })
                 .max_w(TAB_MAX_WIDTH)
-                .flex_shrink(if closable { 1.0 } else { 0.0 })
+                .flex_shrink(shrink)
                 .overflow_hidden()
                 .rounded(px(7.0))
-                .tooltip(tip(move || display().to_string(), Placement::Bottom))
+                // A title can be cut, and its tooltip reads it out whole;
+                // a fixed label always shows whole, so it has none.
+                .tooltip(
+                    tip(move || display().to_string(), Placement::Bottom)
+                        .disabled(move || !titled()),
+                )
                 .bind_motion(&entrance)
                 .child(settle(tab, reduced))
                 .child(closable.then(|| {
@@ -215,6 +247,9 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
         .flex_row()
         .items_center()
         .min_w(px(0.0))
+        // Views do not shrink unless told to: without this the strip keeps
+        // its tabs' full widths and its end is cut instead.
+        .flex_shrink(1.0)
         .overflow_hidden()
         .gap_1()
         .indicator_style(|s: StyleRefinement| {
@@ -228,11 +263,14 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
         .child(strip)
 }
 
-/// Title-bar bell trigger that opens the background task / outbox queue popover.
+/// Title-bar bell trigger that opens the background task / outbox queue
+/// popover. Its tooltip stays away while `popup_open` (tracked): the
+/// popover opens where the tooltip shows.
 pub(crate) fn notification_bell_trigger(
     active_count: impl Fn() -> usize + Copy + 'static,
     has_failed: impl Fn() -> bool + Copy + 'static,
     label: impl Fn() -> String + Copy + 'static,
+    popup_open: impl Fn() -> bool + 'static,
 ) -> View {
     view()
         .role(AccessibilityRole::Button)
@@ -244,6 +282,7 @@ pub(crate) fn notification_bell_trigger(
         .gap_1()
         .min_w(ButtonSize::Sm.height())
         .min_h(ButtonSize::Sm.height())
+        .flex_shrink(0.0)
         .px_1p5()
         .rounded(px(7.0))
         .hover(|s| s.bg(move || theme().secondary))
@@ -254,7 +293,7 @@ pub(crate) fn notification_bell_trigger(
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
         .transition_colors()
         .duration(INSTANT_MS)
-        .tooltip(tip(label, Placement::Bottom))
+        .tooltip(tip(label, Placement::Bottom).disabled(popup_open))
         .child(icon(Icon::Bell, IconSize::Sm).text_color(move || {
             if has_failed() {
                 theme().destructive

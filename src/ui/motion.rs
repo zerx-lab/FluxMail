@@ -121,16 +121,18 @@ pub(crate) fn slide(content: impl IntoElement, distance: f32) -> View {
 /// A popup's look as it opens or closes (`popup_starting_style` /
 /// `popup_ending_style`): transparent, a little smaller, and slid
 /// [`RISE_SM`] toward its trigger, which sits `above` it or below it, so
-/// it grows out of the trigger's side.
-pub(crate) fn popup_away(style: StyleRefinement, above: bool) -> StyleRefinement {
+/// it grows out of the trigger's side, from the corner `align` puts on
+/// the trigger.
+pub(crate) fn popup_away(style: StyleRefinement, above: bool, align: Align) -> StyleRefinement {
     let style = style
         .opacity(0.0)
         .scale(ENTER_SCALE)
         .translate_y(px(if above { -RISE_SM } else { RISE_SM }));
-    if above {
-        style.origin_top_left()
-    } else {
-        style.origin_bottom_left()
+    match (above, align == Align::End) {
+        (true, false) => style.origin_top_left(),
+        (true, true) => style.origin_top_right(),
+        (false, false) => style.origin_bottom_left(),
+        (false, true) => style.origin_bottom_right(),
     }
 }
 

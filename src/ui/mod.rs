@@ -75,8 +75,9 @@ mod tokens;
 mod tooltip;
 mod workbench;
 
+pub(crate) use avatar::person_avatar;
 pub(crate) use button::{
-    ButtonSize, CopyDone, CopyState, Variant, button, header_button, icon_label_button,
+    ButtonSize, CopyDone, CopyState, OptionMark, Variant, button, header_button, icon_label_button,
     option_button, primary_pill_button, search_button, sized_button, sized_icon_label_button,
 };
 pub(crate) use choice::{choice, option};
@@ -84,27 +85,30 @@ pub(crate) use columns::{compact_columns, desktop_columns};
 pub(crate) use composer::{
     RichDocSession, attachment_chip, compose_header_row, escape_plain_html, format_toolbar,
     inline_header_input, markdown_preview, markdown_source_editor, markdown_to_html_and_text,
-    recipient_chip, rich_text_editor,
+    recipient_chip, recipient_suggestion_option, recipient_suggestions_popover, rich_text_editor,
 };
 pub(crate) use date::{list_date, message_date};
-pub(crate) use dialog::{ModalPlacement, confirm_destructive, dialog_header, modal};
-pub(crate) use field::{caption, inline_error, search_field, text_field};
+pub(crate) use dialog::{
+    ModalPlacement, confirm_destructive, dialog_body, dialog_footer, dialog_header, modal,
+};
+pub(crate) use field::{caption, field_row, inline_error, search_field, text_field};
 pub use icon::Icon;
-pub(crate) use list::{list, list_row, list_status};
+pub(crate) use icon::{IconSize, icon};
+pub(crate) use list::{list, list_line, list_row, list_status};
 pub(crate) use mail_row::{MessageRowData, message_row, star_color};
 pub(crate) use menu::{
     check_menu_item, danger_menu_item, dropdown_field_trigger, menu, menu_button, menu_item,
-    menu_separator, menu_trigger, popover,
+    menu_separator, menu_trigger, popover, trailing_menu,
 };
 pub(crate) use motion::{SLIDE_LG, cross_fade, slide};
 pub(crate) use notifications::notification_layer;
-pub(crate) use page::{page, page_title, reading_column, section};
+pub(crate) use page::{centered_column, page, page_title, reading_column, section};
 pub(crate) use palette::{PaletteItem, palette};
 pub(crate) use pane::{
-    PaneSurface, count_badge, disclosure_chevron, nav_columns, pane, sidebar_heading, sidebar_row,
-    sidebar_row_with_leading, unread_value,
+    PaneSurface, count_badge, disclosure_chevron, foot_bar, nav_columns, pane, sidebar_heading,
+    sidebar_row, sidebar_row_with_leading, unread_value,
 };
-pub(crate) use provider::provider_badge;
+pub(crate) use provider::{EmailProvider, provider_badge};
 pub(crate) use slider::slider_row;
 pub(crate) use splash::{card, centered_panel, hero, splash};
 pub(crate) use state::{

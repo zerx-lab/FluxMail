@@ -10,9 +10,10 @@ use super::{
     icon::{Icon, IconSize, icon},
     kbd::kbd,
     motion::{FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, SOFT_SETTLE},
+    provider::{EmailProvider, provider_mark},
     tokens::{
-        DISABLED_OPACITY, HAIRLINE, PILL_HEIGHT, RING_WIDTH, SEARCH_MAX_WIDTH, control_height,
-        small_radius,
+        DISABLED_OPACITY, HAIRLINE, OPTION_MARK, OPTION_TILE, PILL_HEIGHT, RING_WIDTH,
+        SEARCH_WIDTH, control_height, small_radius, touch_slop,
     },
     tooltip::tip,
 };
@@ -37,26 +38,39 @@ pub(crate) enum Variant {
 /// change together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ButtonSize {
-    /// 20pt: inside a tab or a status bar (desktops).
+    /// 20pt with a pointer: inside a tab or a status bar.
     Xs,
-    /// 26pt: the window's chrome, a sidebar section's header (desktops).
+    /// 26pt with a pointer: the window's chrome, a sidebar section's header.
     Sm,
-    /// The control height: 28pt with a pointer, 44pt where fingers press.
+    /// The control height: 28pt with a pointer, the touch target where
+    /// fingers press.
     Md,
+    /// 20pt on every platform: inside a chip, which a taller button would
+    /// stretch. Where fingers press, its presses reach the touch target.
+    Inset,
 }
 
 impl ButtonSize {
-    pub(super) fn height(self) -> Points {
+    /// The size that draws. The compact sizes are a pointer's: where
+    /// fingers press, a button is the control height.
+    fn drawn(self) -> Self {
         match self {
-            ButtonSize::Xs => px(20.0),
+            ButtonSize::Xs | ButtonSize::Sm if !is_desktop() => ButtonSize::Md,
+            size => size,
+        }
+    }
+
+    pub(super) fn height(self) -> Points {
+        match self.drawn() {
+            ButtonSize::Xs | ButtonSize::Inset => px(20.0),
             ButtonSize::Sm => px(26.0),
             ButtonSize::Md => control_height(),
         }
     }
 
     pub(super) fn icon(self) -> IconSize {
-        match self {
-            ButtonSize::Xs | ButtonSize::Sm => IconSize::Sm,
+        match self.drawn() {
+            ButtonSize::Xs | ButtonSize::Sm | ButtonSize::Inset => IconSize::Sm,
             ButtonSize::Md => IconSize::Md,
         }
     }
@@ -76,8 +90,8 @@ fn label(variant: Variant, size: ButtonSize, label: impl IntoReactive<SharedStri
         .truncate()
         .font_weight(FontWeight::MEDIUM)
         .text_color(move || content_color(variant));
-    match size {
-        ButtonSize::Xs | ButtonSize::Sm => label.text_xs(),
+    match size.drawn() {
+        ButtonSize::Xs | ButtonSize::Sm | ButtonSize::Inset => label.text_xs(),
         ButtonSize::Md => label.text_sm(),
     }
 }
@@ -106,9 +120,9 @@ pub(crate) fn sized_button(
     text: impl IntoReactive<SharedString>,
 ) -> ButtonElement {
     let button = styled(variant, size);
-    let button = match (variant, size) {
-        (Variant::Ghost, ButtonSize::Xs) => button.px_1p5(),
-        (_, ButtonSize::Xs) => button.px_2(),
+    let button = match (variant, size.drawn()) {
+        (Variant::Ghost, ButtonSize::Xs | ButtonSize::Inset) => button.px_1p5(),
+        (_, ButtonSize::Xs | ButtonSize::Inset) => button.px_2(),
         (Variant::Ghost, ButtonSize::Sm) => button.px_2(),
         (_, ButtonSize::Sm) => button.px_2p5(),
         (Variant::Ghost, ButtonSize::Md) => button.px_3(),
@@ -134,8 +148,8 @@ pub(crate) fn sized_icon_label_button(
     text: impl IntoReactive<SharedString>,
 ) -> ButtonElement {
     let button = styled(variant, size);
-    let button = match size {
-        ButtonSize::Xs => button.gap_1().px_2(),
+    let button = match size.drawn() {
+        ButtonSize::Xs | ButtonSize::Inset => button.gap_1().px_2(),
         ButtonSize::Sm | ButtonSize::Md => button.gap_2().px_3(),
     };
     button
@@ -246,8 +260,8 @@ pub(crate) fn copy_button(
     state: impl Fn() -> CopyState + Copy + 'static,
 ) -> ButtonElement {
     let button = styled(Variant::Ghost, size);
-    let button = match size {
-        ButtonSize::Xs => button.gap_1().px_2(),
+    let button = match size.drawn() {
+        ButtonSize::Xs | ButtonSize::Inset => button.gap_1().px_2(),
         ButtonSize::Sm | ButtonSize::Md => button.gap_2().px_3(),
     };
     let text_el = text(move || match state() {
@@ -262,8 +276,8 @@ pub(crate) fn copy_button(
         CopyState::Copied => success_color(),
         CopyState::Failed => theme().destructive,
     });
-    let text_el = match size {
-        ButtonSize::Xs | ButtonSize::Sm => text_el.text_xs(),
+    let text_el = match size.drawn() {
+        ButtonSize::Xs | ButtonSize::Sm | ButtonSize::Inset => text_el.text_xs(),
         ButtonSize::Md => text_el.text_sm(),
     };
     button
@@ -303,7 +317,6 @@ pub(crate) fn sized_icon_button(
     name: impl Fn() -> String + 'static,
 ) -> ButtonElement {
     styled_with(Variant::Ghost, size, PRESS_SCALE_ICON, false)
-        .min_w(size.height())
         .accessibility_label(move || Some(SharedString::from(name())))
         .child(glyph(Variant::Ghost, size, glyph_icon))
 }
@@ -321,7 +334,6 @@ pub(crate) fn header_button(
     let size = ButtonSize::Sm;
     let reduced = reduce_motion();
     styled_with(Variant::Ghost, size, PRESS_SCALE_ICON, true)
-        .min_w(size.height())
         .accessibility_label(move || Some(SharedString::from(nsh_core::t!(name))))
         .when(is_desktop(), |button| {
             button.tooltip(tip(tr(name), Placement::Bottom))
@@ -335,14 +347,14 @@ pub(crate) fn header_button(
         )
 }
 
-/// Compact primary compose CTA (e.g. "New Message ⌘N" at the top of the sidebar).
+/// Compact primary compose CTA (e.g. "New message ⌘N" at the top of the sidebar).
 pub(crate) fn primary_pill_button(
     label_text: impl Fn() -> String + Copy + 'static,
     keys: Option<&'static str>,
 ) -> ButtonElement {
     styled(Variant::Primary, ButtonSize::Md)
         .flex_1()
-        .min_h(PILL_HEIGHT)
+        .min_h(px(PILL_HEIGHT.0.max(control_height().0)))
         .px_3()
         .gap_1p5()
         .rounded(move || theme().radius)
@@ -371,15 +383,17 @@ pub(crate) fn primary_pill_button(
 
 /// What opens the command palette from the title bar: a quiet compact
 /// button with a search glyph, `label` (tracked) and the shortcut `keys`
-/// (`keymap` notation) at its end.
+/// (`keymap` notation) at its end. It keeps its width beside its
+/// neighbours, and narrows before it pushes one out of the bar.
 pub(crate) fn search_button(
     label_text: impl Fn() -> String + Copy + 'static,
     keys: &'static str,
 ) -> ButtonElement {
     styled(Variant::Ghost, ButtonSize::Sm)
         .accessibility_label(move || Some(SharedString::from(label_text())))
-        .w_full()
-        .max_w(SEARCH_MAX_WIDTH)
+        .w(SEARCH_WIDTH)
+        .min_w(px(0.0))
+        .flex_shrink(1.0)
         .gap_1p5()
         .px_2p5()
         .rounded(move || theme().radius)
@@ -397,22 +411,51 @@ pub(crate) fn search_button(
         .child(kbd(keys))
 }
 
-/// One way of a choice that leads to the next step: `glyph` on a tile,
+/// What an option's tile shows: one of the app's glyphs, or a mail
+/// provider's own mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OptionMark {
+    Glyph(Icon),
+    Provider(EmailProvider),
+}
+
+/// One way of a choice that leads to the next step: `mark` on a tile,
 /// `title` (named by it for screen readers) and `detail` under it, and an
 /// arrow at the end saying it goes on. As wide as its column.
 pub(crate) fn option_button(
-    glyph_icon: Icon,
+    mark: OptionMark,
     title: impl Fn() -> String + Copy + 'static,
     detail: impl Fn() -> String + 'static,
 ) -> ButtonElement {
+    let glyph = |glyph_icon| {
+        icon(glyph_icon, IconSize::Md)
+            .text_color(move || theme().foreground)
+            .into_element()
+    };
+    let mark = match mark {
+        OptionMark::Glyph(glyph_icon) => glyph(glyph_icon),
+        OptionMark::Provider(provider) => {
+            provider_mark(provider, OPTION_MARK).unwrap_or_else(|| glyph(Icon::AtSign))
+        }
+    };
     styled(Variant::Outline, ButtonSize::Md)
         .accessibility_label(move || Some(SharedString::from(title())))
         .self_stretch()
         .justify_start()
         .gap_3()
-        .px_3p5()
+        .ps_2p5()
+        .pe_3()
         .py_2p5()
-        .child(icon(glyph_icon, IconSize::Md).text_color(move || theme().foreground))
+        .child(
+            view()
+                .size(OPTION_TILE)
+                .flex_shrink(0.0)
+                .items_center()
+                .justify_center()
+                .rounded(small_radius)
+                .bg(move || theme().muted)
+                .child(mark),
+        )
         .child(
             view()
                 .flex_1()
@@ -439,23 +482,36 @@ fn styled(variant: Variant, size: ButtonSize) -> ButtonElement {
     styled_with(variant, size, PRESS_SCALE, false)
 }
 
-fn styled_with(variant: Variant, size: ButtonSize, press_scale: f32, full_round: bool) -> ButtonElement {
+fn styled_with(
+    variant: Variant,
+    size: ButtonSize,
+    press_scale: f32,
+    full_round: bool,
+) -> ButtonElement {
     let [x1, y1, x2, y2] = SOFT_SETTLE;
+    // Never narrower than tall: a short label (`Cc`) keeps a square's worth
+    // of target, and an icon alone is a square.
     let button = base_button()
         .flex_row()
         .items_center()
         .justify_center()
         .min_h(size.height())
+        .min_w(size.height())
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
         .disabled_style(|s| s.opacity(DISABLED_OPACITY));
+    let button = if size == ButtonSize::Inset {
+        button.hit_slop(touch_slop(size.height()))
+    } else {
+        button
+    };
     let button = if full_round {
         // Keep circular buttons static-only: a reactive `.rounded(fn)` binding
         // evaluates after static entries and would overwrite `.rounded_full()`.
         button.rounded_full()
     } else {
-        match size {
+        match size.drawn() {
             ButtonSize::Md => button.rounded(move || theme().radius),
-            ButtonSize::Xs | ButtonSize::Sm => button.rounded(small_radius),
+            ButtonSize::Xs | ButtonSize::Sm | ButtonSize::Inset => button.rounded(small_radius),
         }
     };
     let button = match variant {

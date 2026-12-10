@@ -12,7 +12,7 @@ use crate::{
     i18n::tr,
     nav::{ComposeRequest, Mailbox, Nav, SettingsSection, ensure_nav},
     store::{Load, Message, Store, use_store},
-    ui::{self, Icon, PaneSurface, Variant},
+    ui::{self, ButtonSize, Icon, PaneSurface, Variant},
 };
 
 const PAGE_SIZE: u32 = 50;
@@ -227,6 +227,16 @@ impl MailList {
         });
     }
 
+    /// Shows the next page of what the list holds, unless one is on its
+    /// way or nothing is left.
+    fn load_more(self) {
+        let more = self.with_page(|page| page.is_some_and(|page| page.more));
+        if more && !self.page.loading() {
+            self.limit
+                .update(|limit| *limit = limit.saturating_add(PAGE_SIZE));
+        }
+    }
+
     fn set_filter(self, kind: Filter) {
         if self.filter.get_untracked() == kind {
             return;
@@ -420,13 +430,11 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
             .child(when(
                 move || list.with_page(|page| page.is_some_and(|page| page.more)),
                 move || {
-                    ui::button(Variant::Ghost, tr("mail.load_more"))
-                        .disabled(move || list.page.loading())
-                        .on_press(move || {
-                            list.limit
-                                .update(|limit| *limit = limit.saturating_add(PAGE_SIZE))
-                        })
-                        .self_center()
+                    ui::foot_bar(
+                        ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("mail.load_more"))
+                            .disabled(move || list.page.loading())
+                            .on_press(move || list.load_more()),
+                    )
                 },
             ))
             .child(when(
@@ -445,25 +453,25 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                     })
                 },
                 move || {
-                    ui::button(Variant::Ghost, tr("mail.fetch_older"))
-                        .busy(backfill_busy)
-                        .disabled(move || backfill_busy.get() || list.page.loading())
-                        .on_press(move || {
-                            let Some(id) = list
-                                .folder
-                                .with_untracked(|folder| folder.as_ref().map(|folder| folder.id))
-                            else {
-                                return;
-                            };
-                            backfill_busy.set(true);
-                            store.run_operation(async move {
-                                if let Err(error) = store.fetch_older(id, PAGE_SIZE).await {
-                                    store.report("notifications.fetch_older", error);
-                                }
-                                backfill_busy.try_set(false);
-                            });
-                        })
-                        .self_center()
+                    ui::foot_bar(
+                        ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("mail.fetch_older"))
+                            .busy(backfill_busy)
+                            .disabled(move || backfill_busy.get() || list.page.loading())
+                            .on_press(move || {
+                                let Some(id) = list.folder.with_untracked(|folder| {
+                                    folder.as_ref().map(|folder| folder.id)
+                                }) else {
+                                    return;
+                                };
+                                backfill_busy.set(true);
+                                store.run_operation(async move {
+                                    if let Err(error) = store.fetch_older(id, PAGE_SIZE).await {
+                                        store.report("notifications.fetch_older", error);
+                                    }
+                                    backfill_busy.try_set(false);
+                                });
+                            }),
+                    )
                 },
             )),
     )
@@ -665,6 +673,14 @@ fn rows(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
     .keys(move || {
         list.visible
             .with(|rows| rows.iter().map(|row| row.id.get()).collect::<Vec<_>>())
+    })
+    // Reaching the end of the whole mailbox's rows shows the next ones. A
+    // filter that hides most rows keeps to the command under the list:
+    // its few rows always sit at the end, and would walk the whole cache.
+    .on_load_more(move || {
+        if list.filter.get_untracked() == Filter::All {
+            list.load_more();
+        }
     })
     .flex_1()
 }

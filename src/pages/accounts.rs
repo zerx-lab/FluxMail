@@ -174,14 +174,17 @@ fn account_row(
             move || SharedString::from(account.with(|account| sync_status(store, account))),
             move || account.with(|account| sync_failed(store, account)),
         ),
+        // The remove button keeps the row's end, also where it wraps onto
+        // a line of its own under the other two.
         view()
             .flex_row()
             .flex_wrap()
             .items_center()
-            .justify_between()
+            .justify_end()
             .gap_2()
             .child(
                 view()
+                    .flex_grow(1.0)
                     .flex_row()
                     .flex_wrap()
                     .items_center()

@@ -8,6 +8,7 @@ use nsh_core::{element::NavPage, prelude::*};
 
 use super::{
     button::{Variant, button},
+    pane::system_header,
     tokens::{CONTENT_MAX_WIDTH, GUTTER},
 };
 use crate::i18n::tr;
@@ -37,10 +38,16 @@ impl<T: Fn() -> String + Copy + 'static> Page<T> {
     /// The page with `content` in a reading column.
     pub(crate) fn content(self, content: impl IntoElement) -> NavPage {
         let Self { title, back } = self;
-        nav_page()
-            .title(title)
-            .header(page_header(title, back))
-            .child(reading_column(content))
+        let page = nav_page().title(title).header(page_header(title, back));
+        // The system's own page color differs from the theme's (black under
+        // iOS's dark appearance): the page paints the header's.
+        system_header(page, || theme().background).child(
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .bg(move || theme().background)
+                .child(reading_column(content)),
+        )
     }
 }
 
@@ -57,6 +64,18 @@ pub(crate) fn reading_column(content: impl IntoElement) -> impl IntoElement {
             .pb_safe_area_plus(GUTTER)
             .child(content),
     )
+}
+
+/// `content` in a column centered in the space there is, as wide as
+/// reading stays comfortable: a band of a page whose bands do not scroll
+/// together (a search field over the list it searches).
+pub(crate) fn centered_column(content: impl IntoElement) -> View {
+    view()
+        .w_full()
+        .max_w(CONTENT_MAX_WIDTH)
+        .self_center()
+        .px(GUTTER)
+        .child(content)
 }
 
 fn page_header<T: Fn() -> String + Copy + 'static>(

@@ -28,7 +28,8 @@
       "avatar-4": "#D97706",
       "avatar-5": "#0891B2",
       "avatar-6": "#E11D48",
-      "pill": "#F4F5F7"
+      "pill": "#F4F5F7",
+      "scrim": "#00000052"
     },
     "dark": {
       "background": "#141416",
@@ -55,7 +56,8 @@
       "avatar-4": "#D97706",
       "avatar-5": "#0891B2",
       "avatar-6": "#E11D48",
-      "pill": "#27272A"
+      "pill": "#27272A",
+      "scrim": "#00000099"
     }
   }
 }

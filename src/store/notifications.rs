@@ -20,6 +20,7 @@ pub(crate) struct Notifications {
     visible: Signal<Option<Rc<Notice>>>,
     next_id: Stored<u64>,
     dialogs: Signal<Vec<u64>>,
+    bottom_bars: Signal<Vec<(u64, f32)>>,
 }
 
 impl Notifications {
@@ -29,6 +30,7 @@ impl Notifications {
             visible: signal(None),
             next_id: stored(0),
             dialogs: signal(Vec::new()),
+            bottom_bars: signal(Vec::new()),
         }
     }
 
@@ -89,5 +91,40 @@ impl Notifications {
             }
         });
         id
+    }
+
+    /// A notice stays until it is acknowledged, so it must not rest on a
+    /// control. A bar pinned to the window's bottom edge (the reader's reply
+    /// field) says so here for as long as its scope lives, and reports its
+    /// height through the returned function as layout gives it one.
+    pub(crate) fn pin_bottom_bar(self) -> impl Fn(f32) + Copy + 'static {
+        let id = self.next_id();
+        self.bottom_bars.update(|bars| bars.push((id, 0.0)));
+        cleanup(move || {
+            if let Some(mut bars) = self.bottom_bars.try_get() {
+                bars.retain(|(bar, _)| *bar != id);
+                self.bottom_bars.try_set(bars);
+            }
+        });
+        move |height| {
+            let moved = self.bottom_bars.with_untracked(|bars| {
+                bars.iter()
+                    .any(|(bar, known)| *bar == id && (known - height).abs() > f32::EPSILON)
+            });
+            if moved {
+                self.bottom_bars.update(|bars| {
+                    if let Some((_, known)) = bars.iter_mut().find(|(bar, _)| *bar == id) {
+                        *known = height;
+                    }
+                });
+            }
+        }
+    }
+
+    /// How much of the window's bottom edge the pinned bars take (tracked):
+    /// zero without one.
+    pub(crate) fn bottom_bar_height(self) -> f32 {
+        self.bottom_bars
+            .with(|bars| bars.iter().map(|(_, height)| *height).fold(0.0, f32::max))
     }
 }

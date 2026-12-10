@@ -99,6 +99,17 @@ fn fallback_initial(address: &str) -> SharedString {
     SharedString::from(ch)
 }
 
+/// `provider`'s own mark at `size`, where it has one.
+pub(crate) fn provider_mark(provider: EmailProvider, size: Points) -> Option<AnyElement> {
+    provider.brand_svg().map(|markup| {
+        svg(ImageSrc::svg_markup(markup))
+            .size(size)
+            .flex_shrink(0.0)
+            .accessibility_elements_hidden(true)
+            .into_element()
+    })
+}
+
 /// Renders the official provider brand logo for `address` at `size`, falling
 /// back to a rounded initial badge for custom domains.
 pub(crate) fn provider_badge(

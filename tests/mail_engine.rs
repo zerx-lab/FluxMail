@@ -285,7 +285,7 @@ fn html_message_blocks_remote_content_shows_phishing_banner_and_toggles_plain_te
     )?;
     app.wait_for("Blocked 2 remote items")?;
     app.press("role:button[Inspect source]")?;
-    app.wait_for("Blocked Content & Raw HTML Inspector")?;
+    app.wait_for("Blocked content and raw HTML")?;
     app.wait_for("text:https://cdn.example.org/banner.png")?;
     app.wait_for("text:http://leak.example.org/p.gif")?;
     app.press("Raw HTML source")?;
@@ -293,7 +293,7 @@ fn html_message_blocks_remote_content_shows_phishing_banner_and_toggles_plain_te
         "<html><body><p>HTML body</p><img src=\"https://cdn.example.org/banner.png\"><img src=\"http://leak.example.org/p.gif\"></body></html>",
     )?;
     app.press("role:button[Close] >> nth=1")?;
-    app.wait_for_gone("Blocked Content & Raw HTML Inspector", GONE)?;
+    app.wait_for_gone("Blocked content and raw HTML", GONE)?;
     app.press("role:button[Message actions]")?;
     app.press("View as plain text")?;
     app.wait_for(PLAIN_BODY)?;
@@ -383,7 +383,7 @@ fn desktop_compose_tab_renders_switches_and_closes_without_disposed_signal_panic
     app.wait_for("Send")?;
     app.wait_for("Save draft")?;
     app.wait_for("Attach")?;
-    app.wait_for("Rich Text")?;
+    app.wait_for("Rich text")?;
     app.wait_for("Markdown")?;
     app.wait_for("Normal priority")?;
     app.wait_for("ada@example.org")?;
@@ -391,7 +391,7 @@ fn desktop_compose_tab_renders_switches_and_closes_without_disposed_signal_panic
     // Switch to Markdown mode and verify split preview toggle renders.
     app.press("Markdown")?;
     app.wait_for("Hide preview")?;
-    app.press("Rich Text")?;
+    app.press("Rich text")?;
 
     // Switch away to Mail and back to the compose tab: snapshot restore must not panic.
     app.press("role:tab[Mail] >> nth=0")?;

@@ -9,37 +9,69 @@ use nsh_base::{
 };
 use nsh_core::{
     element::{IntoChild, Style, StyleRefinement},
+    platform::Idiom,
     prelude::*,
 };
 
 use super::{
     button::ButtonSize,
+    dialog::scrim,
     icon::{Icon, IconSize, icon},
     motion::{INSTANT_MS, popup_away, popup_motion},
-    tokens::{HAIRLINE, RING_WIDTH, row_height, small_radius},
+    tokens::{HAIRLINE, RING_WIDTH, control_height, row_height, small_radius},
 };
 
 /// The narrowest a menu's popup is: room for an icon, a label and a gap.
 const MENU_MIN_WIDTH: Points = px(192.0);
 
-/// The popup surface every menu shares: the popover's color, a hairline
-/// edge, the theme's corners and the floating layers' shadow.
+/// Whether a menu is a sheet docked to the screen's bottom edge rather than
+/// a popup at its trigger, as `nsh_base` presents it: on phones, and on a
+/// tablet while its window is compact in width.
+fn docked() -> bool {
+    !is_desktop() && !(idiom() == Idiom::Pad && horizontal_size_class() == SizeClass::Regular)
+}
+
+/// The surface every menu shares: the popover's color, a hairline edge and
+/// the floating layers' shadow. A popup takes the theme's corners; a sheet
+/// rounds its top only and keeps its rows clear of the home indicator.
 fn surface(style: StyleRefinement) -> StyleRefinement {
-    style
-        .min_w(MENU_MIN_WIDTH)
-        .p_1()
+    let style = style
         .gap(HAIRLINE)
-        .rounded(move || theme().radius)
-        .border(HAIRLINE)
         .border_color(move || theme().border)
         .bg(move || theme().popover)
-        .shadow_lg()
+        .shadow_lg();
+    if docked() {
+        style
+            .px_2()
+            .pt_2()
+            .pb_safe_area_plus(px(8.0))
+            .rounded_t(move || px(theme().radius.0 * 2.0))
+            .border_t(HAIRLINE)
+    } else {
+        style
+            .min_w(MENU_MIN_WIDTH)
+            .p_1()
+            .rounded(move || theme().radius)
+            .border(HAIRLINE)
+    }
 }
 
 /// A menu opening at `trigger` (see [`menu_trigger`]): below it, or above
-/// it where `opens_up` (a trigger at the window's foot). The caller adds
-/// the rows ([`menu_item`], [`check_menu_item`], [`menu_separator`]).
+/// it where `opens_up` (a trigger at the window's foot), its leading edge
+/// on the trigger's. The caller adds the rows ([`menu_item`],
+/// [`check_menu_item`], [`menu_separator`]).
 pub(crate) fn menu(trigger: impl IntoElement, opens_up: bool) -> MenuElement {
+    anchored(trigger, opens_up, Align::Start)
+}
+
+/// A menu opening below `trigger` with its trailing edge on the trigger's:
+/// the menu of a trigger at a column's trailing edge, which stays over the
+/// column instead of running past it.
+pub(crate) fn trailing_menu(trigger: impl IntoElement) -> MenuElement {
+    anchored(trigger, false, Align::End)
+}
+
+fn anchored(trigger: impl IntoElement, opens_up: bool, align: Align) -> MenuElement {
     let reduced = reduce_motion();
     base_menu()
         .placement(if opens_up {
@@ -47,11 +79,12 @@ pub(crate) fn menu(trigger: impl IntoElement, opens_up: bool) -> MenuElement {
         } else {
             Placement::Bottom
         })
-        .align(Align::Start)
+        .align(align)
         .offset(px(4.0))
         .popup_style(move |s: StyleRefinement| popup_motion(surface(s), reduced))
-        .popup_starting_style(move |s: StyleRefinement| popup_away(s, !opens_up))
-        .popup_ending_style(move |s: StyleRefinement| popup_away(s, !opens_up))
+        .backdrop_style(|s: StyleRefinement| s.bg(scrim))
+        .popup_starting_style(move |s: StyleRefinement| popup_away(s, !opens_up, align))
+        .popup_ending_style(move |s: StyleRefinement| popup_away(s, !opens_up, align))
         .trigger(trigger)
 }
 
@@ -67,7 +100,9 @@ pub(crate) fn popover(
     base_popover()
         .placement(Placement::Bottom)
         .align(align)
-        .offset(px(6.0))
+        // Clear of the bar its trigger sits in: flush with the bar's
+        // hairline, the panel would read as a part of the bar.
+        .offset(px(10.0))
         .popup_style(move |s: StyleRefinement| {
             popup_motion(
                 s.w(width)
@@ -79,13 +114,18 @@ pub(crate) fn popover(
                 reduced,
             )
         })
-        .popup_starting_style(move |s: StyleRefinement| popup_away(s, true))
-        .popup_ending_style(move |s: StyleRefinement| popup_away(s, true))
+        .popup_starting_style(move |s: StyleRefinement| popup_away(s, true, align))
+        .popup_ending_style(move |s: StyleRefinement| popup_away(s, true, align))
         .trigger(trigger)
         .child(content)
 }
 
-/// Full-width clickable dropdown trigger for form fields such as the compose sender.
+/// How far a field trigger's hover wash reaches past its text on each side.
+const FIELD_TRIGGER_INSET: Points = px(8.0);
+
+/// Full-width clickable dropdown trigger for form fields such as the compose
+/// sender. Its text starts where the fields around it start: the wash it
+/// takes under the pointer reaches [`FIELD_TRIGGER_INSET`] past it.
 pub(crate) fn dropdown_field_trigger(
     label: impl Fn() -> SharedString + 'static,
     name: impl Fn() -> String + 'static,
@@ -99,8 +139,9 @@ pub(crate) fn dropdown_field_trigger(
         .items_center()
         .justify_between()
         .gap_2()
-        .min_h(px(28.0))
-        .px_2()
+        .min_h(control_height())
+        .px(FIELD_TRIGGER_INSET)
+        .mx(px(-FIELD_TRIGGER_INSET.0))
         .rounded(small_radius)
         .bg(move || theme().background.opacity(0.0))
         .text_color(move || theme().foreground)

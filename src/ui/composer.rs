@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use nsh_base::{
-    button, input,
+    button, input, popover as base_popover,
     rich_editor::{
         commands::{helpers, tiptap},
         extensions::{history, starter},
@@ -19,14 +19,20 @@ use nsh_base::{
     },
     text_view, theme,
 };
-use nsh_core::prelude::*;
+use nsh_core::{
+    element::{Input, StyleRefinement},
+    prelude::*,
+};
 use serde_json::Value;
 
 use super::{
     button::{ButtonSize, sized_icon_button},
     icon::{Icon, IconSize, icon},
-    motion::INSTANT_MS,
-    tokens::{HAIRLINE, RING_WIDTH, small_radius},
+    motion::{INSTANT_MS, popup_away, popup_motion},
+    tokens::{
+        HAIRLINE, RING_WIDTH, control_height, row_height, small_radius, strip_button,
+        touch_slop_across,
+    },
     tooltip::tip,
 };
 use crate::i18n::tr;
@@ -391,6 +397,9 @@ pub(crate) fn markdown_source_editor(
         })
 }
 
+/// A square of the format bar, with a pointer.
+const FORMAT_BUTTON: Points = px(26.0);
+
 /// Formatting toolbar for the rich-text compose mode.
 pub(crate) fn format_toolbar(
     doc: RichDocSession,
@@ -398,25 +407,41 @@ pub(crate) fn format_toolbar(
     disabled: impl Fn() -> bool + Copy + 'static,
 ) -> impl IntoElement {
     let item = |action: FormatAction, glyph: Icon, label_key: &'static str| {
-        let doc_bg = doc.clone();
-        let doc_fg = doc.clone();
+        let doc_state = doc.clone();
         let doc_apply = doc.clone();
         let label = tr(label_key);
+        // Whether the format holds where the selection is. Every selection
+        // change bumps `selection_rev`, which is what makes this rerun.
+        let active = computed(move || {
+            selection_rev.get();
+            doc_state.is_active(action)
+        });
         button()
             .flex_row()
             .items_center()
             .justify_center()
-            .size(px(26.0))
+            .size(strip_button(FORMAT_BUTTON))
+            .hit_slop(touch_slop_across(strip_button(FORMAT_BUTTON)))
             .rounded(small_radius)
+            .selected(move || active.get())
+            // A format that is on keeps a tint of the accent, under the
+            // pointer too: a hover wash alone would read as one more hover.
             .bg(move || {
-                selection_rev.get();
-                if doc_bg.is_active(action) {
-                    theme().secondary
+                if active.get() {
+                    theme().primary.opacity(0.12)
                 } else {
                     theme().background.opacity(0.0)
                 }
             })
-            .hover(|s| s.bg(move || theme().secondary))
+            .hover(move |s| {
+                s.bg(move || {
+                    if active.get() {
+                        theme().primary.opacity(0.16)
+                    } else {
+                        theme().secondary
+                    }
+                })
+            })
             .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
             .transition_colors()
             .duration(INSTANT_MS)
@@ -428,8 +453,7 @@ pub(crate) fn format_toolbar(
                 selection_rev.update(|r| *r = r.wrapping_add(1));
             })
             .child(icon(glyph, IconSize::Sm).text_color(move || {
-                selection_rev.get();
-                if doc_fg.is_active(action) {
+                if active.get() {
                     theme().primary
                 } else {
                     theme().foreground.opacity(0.75)
@@ -445,16 +469,16 @@ pub(crate) fn format_toolbar(
             .bg(move || theme().border)
     };
 
-    view()
+    let band = view()
+        .border_b(HAIRLINE)
+        .border_color(move || theme().border)
+        .bg(move || theme().sidebar);
+    let row = view()
         .flex_row()
-        .flex_wrap()
         .items_center()
         .gap_0p5()
         .px_4()
         .py_1p5()
-        .border_b(HAIRLINE)
-        .border_color(move || theme().border)
-        .bg(move || theme().sidebar)
         .child(item(FormatAction::Undo, Icon::Undo, "compose.format.undo"))
         .child(item(FormatAction::Redo, Icon::Redo, "compose.format.redo"))
         .child(sep())
@@ -504,7 +528,7 @@ pub(crate) fn format_toolbar(
         .child(item(
             FormatAction::Blockquote,
             Icon::Quote,
-            "compose.format.quote",
+            "compose.format.blockquote",
         ))
         .child(item(
             FormatAction::HorizontalRule,
@@ -516,12 +540,27 @@ pub(crate) fn format_toolbar(
             FormatAction::ClearFormat,
             Icon::Eraser,
             "compose.format.clear",
-        ))
+        ));
+    if is_desktop() {
+        band.child(row.flex_wrap())
+    } else {
+        // One line that scrolls sideways where fingers press: a second line
+        // of formats would take the height the message needs.
+        band.child(scroll().horizontal().child(row))
+    }
 }
 
-/// Compact recipient chip inside the To / Cc / Bcc field.
+/// The widest a recipient chip runs (label, gap, padding, and remove button),
+/// so a long name or address never bloats the chip while short chips hug their
+/// text.
+const CHIP_MAX_WIDTH: Points = px(260.0);
+
+/// Compact recipient chip inside the To / Cc / Bcc field: `label` (the
+/// person's name, or the address of one without a name), cut where it runs
+/// long, with `detail` (the name and the address in full) in its tooltip.
 pub(crate) fn recipient_chip(
     label: SharedString,
+    detail: SharedString,
     disabled: impl Fn() -> bool + Copy + 'static,
     on_remove: impl Fn() + 'static,
 ) -> impl IntoElement {
@@ -530,6 +569,8 @@ pub(crate) fn recipient_chip(
         .flex_row()
         .items_center()
         .gap_1()
+        .max_w(CHIP_MAX_WIDTH)
+        .flex_shrink(1.0)
         .ps_2()
         .pe_1()
         .py_0p5()
@@ -537,19 +578,155 @@ pub(crate) fn recipient_chip(
         .bg(move || theme().secondary)
         .border(HAIRLINE)
         .border_color(move || theme().border)
+        .tooltip(tip(move || detail.to_string(), Placement::Bottom))
         .child(
             text(label)
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .truncate()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || theme().foreground),
         )
         .child(
-            sized_icon_button(ButtonSize::Xs, Icon::Close, move || {
+            sized_icon_button(ButtonSize::Inset, Icon::Close, move || {
                 nsh_core::t!("compose.remove_recipient", name = remove_name)
             })
+            .flex_shrink(0.0)
             .disabled(disabled)
             .on_press(on_remove),
         )
+}
+
+/// Bounds of the floating recipient autocomplete popover anchored to the input.
+const SUGGESTION_MIN_WIDTH: Points = px(260.0);
+const SUGGESTION_MAX_WIDTH: Points = px(360.0);
+
+/// Floating autocomplete popover anchored to a recipient input (`anchor`),
+/// sharing the app's popover surface and grow-from-trigger motion.
+pub(crate) fn recipient_suggestions_popover(
+    anchor: ElementRef,
+    open: impl Fn() -> bool + 'static,
+    on_dismiss: impl Fn() + 'static,
+    content: impl IntoElement + 'static,
+) -> impl IntoElement {
+    let reduced = reduce_motion();
+    base_popover()
+        .anchor(anchor)
+        .open(open)
+        .placement(Placement::Bottom)
+        .align(Align::Start)
+        .offset(px(4.0))
+        .margin(px(8.0))
+        .close_on_escape(true)
+        .close_on_press_outside(true)
+        .on_cancel(on_dismiss)
+        .popup_style(move |s: StyleRefinement| {
+            popup_motion(
+                s.min_w(SUGGESTION_MIN_WIDTH)
+                    .max_w(SUGGESTION_MAX_WIDTH)
+                    .p_1()
+                    .gap(HAIRLINE)
+                    .rounded(move || theme().radius)
+                    .border(HAIRLINE)
+                    .border_color(move || theme().border)
+                    .bg(move || theme().popover)
+                    .shadow_lg(),
+                reduced,
+            )
+        })
+        .popup_starting_style(move |s: StyleRefinement| popup_away(s, true, Align::Start))
+        .popup_ending_style(move |s: StyleRefinement| popup_away(s, true, Align::Start))
+        .child(
+            view()
+                .role(AccessibilityRole::Listbox)
+                .gap(HAIRLINE)
+                .child(content),
+        )
+}
+
+/// One selectable row inside [`recipient_suggestions_popover`].
+pub(crate) fn recipient_suggestion_option(
+    name: Option<SharedString>,
+    address: SharedString,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_hover: impl Fn() + 'static,
+    on_pick: impl Fn() + 'static,
+) -> impl IntoElement {
+    let accessible_name: SharedString = match &name {
+        Some(display) => SharedString::from(format!("{display} <{address}>")),
+        None => address.clone(),
+    };
+    let content = match name {
+        Some(display) => view()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .flex_1()
+            .min_w(px(0.0))
+            .child(
+                text(display)
+                    .max_w(px(140.0))
+                    .flex_shrink(0.0)
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || {
+                        if selected() {
+                            theme().accent_foreground
+                        } else {
+                            theme().foreground
+                        }
+                    }),
+            )
+            .child(
+                text(format!("<{address}>"))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_xs()
+                    .text_color(move || theme().muted_foreground),
+            ),
+        None => view().flex_row().items_center().flex_1().min_w(px(0.0)).child(
+            text(address)
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_sm()
+                .text_color(move || {
+                    if selected() {
+                        theme().accent_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        ),
+    };
+    let row = button()
+        .w_full()
+        .min_h(row_height())
+        .px_2p5()
+        .py_1()
+        .flex_row()
+        .items_center()
+        .justify_start()
+        .rounded(small_radius)
+        .bg(move || {
+            if selected() {
+                theme().accent
+            } else {
+                theme().popover.opacity(0.0)
+            }
+        })
+        .active(|s| s.bg(move || theme().accent.opacity(0.8)))
+        .role(AccessibilityRole::Option)
+        .accessibility_label(accessible_name)
+        .selected(selected)
+        .on_mouse_enter(move |_: &MouseEvent| on_hover())
+        .on_press(on_pick)
+        .child(content);
+    let reduced = reduce_motion();
+    row.when(!reduced, |b| b.transition().duration(INSTANT_MS).ease_out())
 }
 
 /// Compact attachment chip displaying file name, size, and optional remove button.
@@ -587,7 +764,7 @@ pub(crate) fn attachment_chip(
                 .text_color(move || theme().muted_foreground),
         )
         .child(removable.then(|| {
-            sized_icon_button(ButtonSize::Xs, Icon::Close, move || {
+            sized_icon_button(ButtonSize::Inset, Icon::Close, move || {
                 nsh_core::t!("compose.remove_attachment", name = remove_name)
             })
             .disabled(disabled)
@@ -595,22 +772,28 @@ pub(crate) fn attachment_chip(
         }))
 }
 
-/// Inline borderless text input used inside compose header rows (recipients, subject).
+/// Inline borderless text input used inside compose header rows (recipients,
+/// subject). `placeholder_key` is for a hint the row's label does not give
+/// (how to add a recipient); a field its label already explains has none.
 pub(crate) fn inline_header_input(
     value: Signal<String>,
     label_key: &'static str,
-    placeholder_key: &'static str,
+    placeholder_key: Option<&'static str>,
     disabled: impl Fn() -> bool + Copy + 'static,
     on_change: impl Fn(String) + 'static,
     on_submit: impl Fn() + 'static,
-) -> impl IntoElement {
+) -> Input {
     input()
         .label(tr(label_key))
         .flex_1()
         .min_w(px(140.0))
-        .min_h(px(28.0))
+        .min_h(control_height())
         .value(move || value.get())
-        .placeholder(move || nsh_core::t!(placeholder_key).to_string())
+        .placeholder(move || {
+            placeholder_key
+                .map(|key| nsh_core::t!(key).to_string())
+                .unwrap_or_default()
+        })
         .disabled(disabled)
         .text_sm()
         .bg(move || theme().background.opacity(0.0))
@@ -647,7 +830,169 @@ pub(crate) fn compose_header_row(
 
 #[cfg(test)]
 mod tests {
+    use nsh_core::{
+        Size,
+        element::desktop::window as app_window,
+        keymap::When,
+        platform::{Idiom, Os},
+    };
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+
     use super::*;
+
+    fn desktop_headless<C: nsh_core::element::Component<Props = ()>>() -> Headless {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(1200.0), px(720.0)),
+            ..EngineConfig::new(Root::of::<C>().translations(crate::i18n::translations()))
+        };
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        Headless::start(config).unwrap()
+    }
+
+    #[component]
+    fn ChipLayoutFixture() -> impl IntoElement {
+        app_window().id("main").content(|| {
+            let input_val = signal(String::new());
+            view().w_full().p_4().child(
+                view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    view().test_id("short-chip").child(recipient_chip(
+                        SharedString::from("Zerx"),
+                        SharedString::from("Zerx <1603852@qq.com>"),
+                        || false,
+                        || {},
+                    )),
+                )
+                .child(
+                    view().test_id("long-chip").child(recipient_chip(
+                        SharedString::from(
+                            "reply+AUVXJ5PIYAIPMMXSBUPYTJ6K4J7L5M2N3O4P5Q6R7S8T9U@reply.github.com",
+                        ),
+                        SharedString::from(
+                            "reply+AUVXJ5PIYAIPMMXSBUPYTJ6K4J7L5M2N3O4P5Q6R7S8T9U@reply.github.com",
+                        ),
+                        || false,
+                        || {},
+                    )),
+                )
+                .child(
+                    input()
+                        .test_id("recipient-input")
+                        .flex_1()
+                        .min_w(px(140.0))
+                        .value(move || input_val.get()),
+                ),
+            )
+        })
+    }
+
+    #[component]
+    fn AutocompleteFixture() -> impl IntoElement {
+        app_window().id("main").content(|| {
+            let input_val = signal(String::new());
+        let candidates = signal(Vec::<(Option<&'static str>, &'static str)>::new());
+        let selected = signal(0_usize);
+        let focused = signal(false);
+        let chosen = signal(String::new());
+        let anchor = element_ref();
+
+        effect(move || {
+            if !focused.get() || candidates.with(Vec::is_empty) {
+                return;
+            }
+            let opts = KeyOptions {
+                when: When::Always,
+                repeat: true,
+                for_focus: true,
+                ..Default::default()
+            };
+            let step = move |delta: isize| {
+                let len = candidates.with_untracked(Vec::len);
+                if len == 0 {
+                    return;
+                }
+                selected.update(|idx| {
+                    let cur = (*idx).min(len - 1);
+                    *idx = if delta >= 0 {
+                        (cur + 1) % len
+                    } else if cur == 0 {
+                        len - 1
+                    } else {
+                        cur - 1
+                    };
+                });
+            };
+            for key in ["down", "ctrl+n"] {
+                on_key_with(key, opts, move |_| step(1));
+            }
+            for key in ["up", "ctrl+p"] {
+                on_key_with(key, opts, move |_| step(-1));
+            }
+        });
+            view()
+                .w_full()
+                .p_4()
+            .child(
+                input()
+                    .test_id("to-input")
+                    .element_ref(&anchor)
+                    .value(move || input_val.get())
+                    .on_focus(move || focused.set(true))
+                    .on_blur(move || focused.set(false))
+                    .on_change(move |v: &str| {
+                        input_val.set(v.to_owned());
+                        if v.trim().is_empty() {
+                            candidates.set(Vec::new());
+                        } else {
+                            candidates.set(vec![
+                                (Some("Zerx"), "1603852@qq.com"),
+                                (None, "clown166997982@gmail.com"),
+                                (Some("Alice"), "alice@example.org"),
+                            ]);
+                        }
+                        selected.set(0);
+                    })
+                    .on_submit(move |_: &str| {
+                        if let Some((_, addr)) = candidates
+                            .with_untracked(|list| list.get(selected.get_untracked()).copied())
+                        {
+                            chosen.set(addr.to_owned());
+                            candidates.set(Vec::new());
+                            anchor.focus();
+                        }
+                    }),
+            )
+            .child(recipient_suggestions_popover(
+                anchor,
+                move || !candidates.with(Vec::is_empty),
+                move || candidates.set(Vec::new()),
+                each(
+                    move || candidates.get(),
+                    |(_, addr): &(Option<&'static str>, &'static str)| *addr,
+                    move |item, idx| {
+                        let (name, addr) = item.get_untracked();
+                        recipient_suggestion_option(
+                            name.map(SharedString::from),
+                            SharedString::from(addr),
+                            move || selected.get() == idx.get(),
+                            move || selected.set(idx.get_untracked()),
+                            move || {
+                                chosen.set(addr.to_owned());
+                                candidates.set(Vec::new());
+                            },
+                        )
+                    },
+                ),
+            ))
+                .child(text(move || format!("chosen:{}", chosen.get())))
+        })
+    }
 
     #[test]
     fn markdown_converts_to_html_and_plain_text() {
@@ -672,5 +1017,73 @@ mod tests {
         let md = session.to_markdown();
         assert!(md.contains("Agenda"), "unexpected md: {md}");
         assert!(md.contains("Item 1"), "unexpected md: {md}");
+    }
+
+    #[test]
+    fn recipient_chip_hugs_short_labels_and_caps_long_labels_without_empty_tail() {
+        let mut app = desktop_headless::<ChipLayoutFixture>();
+        app.wait_for("Zerx").unwrap();
+        let screen = app.screen();
+        let short_chip = screen.layout("id:short-chip").unwrap().unwrap().bounds;
+        let long_chip = screen.layout("id:long-chip").unwrap().unwrap().bounds;
+        let input_box = screen.layout("id:recipient-input").unwrap().unwrap().bounds;
+
+        assert!(
+            short_chip.size.width < px(140.0),
+            "short chip should hug its label, got {:?}",
+            short_chip.size.width
+        );
+        assert!(
+            long_chip.size.width <= CHIP_MAX_WIDTH + px(0.5),
+            "long chip must be capped at {:?}, got {:?}",
+            CHIP_MAX_WIDTH,
+            long_chip.size.width
+        );
+        assert!(
+            long_chip.size.width > short_chip.size.width,
+            "long chip should grow up to its max width"
+        );
+        // Input must start immediately after the long chip (no hidden blank tail).
+        let gap = input_box.origin.x - (long_chip.origin.x + long_chip.size.width);
+        assert!(
+            gap <= px(10.0),
+            "input started too far after long chip: gap={gap:?}, chip={long_chip:?}, input={input_box:?}"
+        );
+    }
+
+    #[test]
+    fn recipient_autocomplete_popover_is_bounded_and_navigates_with_ctrl_np_and_arrows() {
+        let mut app = desktop_headless::<AutocompleteFixture>();
+        app.wait_for("text:chosen:").unwrap();
+        app.type_text("id:to-input", "16").unwrap();
+        app.wait_for("<1603852@qq.com>").unwrap();
+        let listbox = app
+            .screen()
+            .layout("role:listbox")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            listbox.size.width <= SUGGESTION_MAX_WIDTH + px(1.0),
+            "autocomplete popover must not be full-width on 1200px viewport, got {:?}",
+            listbox.size.width
+        );
+
+        // Navigate with ctrl+n, down, ctrl+p, up, then commit with Enter.
+        // 0 -> ctrl+n -> 1 -> down -> 2 -> ctrl+p -> 1 -> up -> 0 -> ctrl+n -> 1
+        app.press_key("ctrl+n").unwrap();
+        app.press_key("down").unwrap();
+        app.press_key("ctrl+p").unwrap();
+        app.press_key("up").unwrap();
+        app.press_key("ctrl+n").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("text:chosen:clown166997982@gmail.com").unwrap();
+
+        // Re-open suggestions and verify Escape dismisses the popover.
+        app.type_text("id:to-input", "a").unwrap();
+        app.wait_for("<alice@example.org>").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for_gone("<alice@example.org>", std::time::Duration::from_secs(2))
+            .unwrap();
     }
 }

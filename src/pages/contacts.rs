@@ -9,7 +9,7 @@ use crate::{
     i18n::tr,
     nav::{ComposeRequest, Nav, ensure_nav},
     store::{Load, use_store},
-    ui::{self, ButtonSize, Icon, PaneSurface, Variant},
+    ui::{self, Icon, PaneSurface},
 };
 
 /// Standalone hot-swappable contacts surface.
@@ -41,13 +41,15 @@ fn contacts_view() -> impl IntoElement {
     };
     let clearable = move || !query.with(String::is_empty) || !submitted.with(String::is_empty);
 
-    let search = view().px_4().py_3().child(ui::search_field(
+    let search = ui::centered_column(ui::search_field(
         "contacts.search",
         query,
         clearable,
         on_submit,
         on_clear,
-    ));
+    ))
+    .pt_4()
+    .pb_3();
 
     let body = dynamic(move || {
         if let Some(err) = list.error() {
@@ -64,11 +66,14 @@ fn contacts_view() -> impl IntoElement {
             .into_element(),
             Some(items) => scroll()
                 .flex_1()
-                .child(view().px_4().pb_6().gap_1p5().child(each(
-                    move || items.clone(),
-                    |contact: &Contact| contact.id,
-                    move |contact, _| contact_row(contact, nav),
-                )))
+                .child(
+                    ui::centered_column(ui::list(each(
+                        move || items.clone(),
+                        |contact: &Contact| contact.id,
+                        move |contact, index| contact_row(contact, index, nav),
+                    )))
+                    .pb_6(),
+                )
                 .into_element(),
         }
     });
@@ -84,7 +89,13 @@ fn contacts_view() -> impl IntoElement {
         .content(view().flex_1().min_h(px(0.0)).child(search).child(body))
 }
 
-fn contact_row(contact: ReadSignal<Contact>, nav: Nav) -> impl IntoElement {
+/// A contact: its avatar, its name over its first address (the address
+/// alone where it has no name), and the command that writes to it.
+fn contact_row(
+    contact: ReadSignal<Contact>,
+    index: ReadSignal<usize>,
+    nav: Nav,
+) -> impl IntoElement {
     let primary_email = move || {
         contact.with(|c| {
             c.fields
@@ -94,64 +105,27 @@ fn contact_row(contact: ReadSignal<Contact>, nav: Nav) -> impl IntoElement {
                 .unwrap_or_default()
         })
     };
+    let named = move || contact.with(|c| !c.fields.name.trim().is_empty());
     let display_name = move || {
-        contact.with(|c| {
-            let name = c.fields.name.trim();
-            if name.is_empty() {
-                c.fields
-                    .emails
-                    .first()
-                    .map(|e| e.address.clone())
-                    .unwrap_or_default()
-            } else {
-                name.to_owned()
-            }
-        })
+        if named() {
+            contact.with(|c| c.fields.name.trim().to_owned())
+        } else {
+            primary_email()
+        }
     };
     let can_compose = move || !primary_email().is_empty();
-
-    view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .px_3()
-        .py_2p5()
-        .rounded(px(8.0))
-        .border(px(1.0))
-        .border_color(move || nsh_base::theme().border)
-        .bg(move || nsh_base::theme().card)
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .gap_0p5()
-                .child(
-                    text(display_name)
-                        .truncate()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || nsh_base::theme().foreground),
-                )
-                .child(
-                    text(primary_email)
-                        .truncate()
-                        .text_xs()
-                        .text_color(move || nsh_base::theme().muted_foreground),
-                ),
-        )
-        .child(when(can_compose, move || {
-            ui::sized_icon_label_button(
-                Variant::Outline,
-                ButtonSize::Sm,
-                Icon::Compose,
-                tr("contacts.compose"),
-            )
-            .on_press(move || {
+    ui::list_line(
+        index,
+        ui::person_avatar(display_name),
+        move || SharedString::from(display_name()),
+        move || (named() && can_compose()).then(|| SharedString::from(primary_email())),
+        when(can_compose, move || {
+            ui::header_button(Icon::Compose, "contacts.compose", || false).on_press(move || {
                 let addr = primary_email();
                 if !addr.is_empty() {
                     nav.open_compose(ComposeRequest::NewTo(addr));
                 }
             })
-        }))
+        }),
+    )
 }

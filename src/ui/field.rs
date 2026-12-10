@@ -11,7 +11,7 @@ use super::{
     button::{ButtonSize, sized_icon_button},
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, INSTANT_MS, RISE_SM, fade_in, rise_in},
-    tokens::{HAIRLINE, RING_WIDTH, control_height},
+    tokens::{HAIRLINE, RING_WIDTH, SHORT_FIELD_WIDTH, control_height},
 };
 use crate::i18n::tr;
 
@@ -179,6 +179,17 @@ impl IntoElement for TextField {
             .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
         view().gap_1().child(caption).child(control).into_element()
     }
+}
+
+/// Two fields on one line: `main` takes the room, and `aside` (a short
+/// value, a port) keeps a narrow column at the end.
+pub(crate) fn field_row(main: impl IntoElement, aside: impl IntoElement) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_start()
+        .gap_3()
+        .child(view().flex_1().min_w(px(0.0)).child(main))
+        .child(view().w(SHORT_FIELD_WIDTH).flex_shrink(0.0).child(aside))
 }
 
 /// The search field at the top of a list: no visible label (`label`, a
