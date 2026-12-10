@@ -3,7 +3,7 @@ id: nsh-bound-overrides-static-style
 kind: gotcha
 summary: NSH StyleRefinement::resolved 先应用静态属性再执行响应式闭包,因此后调用静态 .rounded_full() 无法覆盖先前的 .rounded(fn);需圆形的按钮不能先绑定响应式圆角
 anchors: [src/ui/button.rs, src/ui/reader.rs]
-verified: 2026-12-09
+verified: 2026-12-10
 ---
 
 ## 结论

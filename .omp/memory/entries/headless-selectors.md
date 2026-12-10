@@ -3,7 +3,7 @@ id: headless-selectors
 kind: gotcha
 summary: Headless 选择器:滑杆角色是 adjustable;nav_page 页头动作在应用页头与系统页头各一份需 nth=0;Screen::shows 只认文字、选择器用 matches;窗口属性要按窗口节点合并 OpenWindow 与 SetAttributes 命令
 anchors: [tests/appearance.rs, tests/mail.rs, src/ui/switch.rs]
-verified: 2026-12-09
+verified: 2026-12-10
 ttl_days: 90
 ---
 
@@ -18,4 +18,4 @@ ttl_days: 90
 - `nsh_base::command` 的行是 `role:option[标题]`,搜索框按占位符选 `text:<placeholder>`。
 
 ## 证据
-`tests/appearance.rs` 的 `OPACITY` 和 `window_attributes`，以及 `tests/mail.rs` 的分栏手柄和返回按钮选择器。NSH 0.8.0 的 `slider.rs` 仍使用 `AccessibilityRole::Adjustable`。
+`tests/appearance.rs` 的 `OPACITY` 和 `window_attributes`，以及 `tests/mail.rs` 的分栏手柄和返回按钮选择器。NSH 0.9.0 的 `slider.rs` 仍使用 `AccessibilityRole::Adjustable`。

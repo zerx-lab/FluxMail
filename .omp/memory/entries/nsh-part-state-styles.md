@@ -1,9 +1,9 @@
 ---
 id: nsh-part-state-styles
 kind: gotcha
-summary: NSH 0.8.0 组件部件样式(item_style 等 TextPartStyle/StyleRefinement)没有 focus:/hover: 变体方法,状态样式只能走 *_class 主题类(如 focus:bg-accent);View::expanded_style 收 Style 值不收闭包
+summary: NSH 0.9.0 组件部件样式(item_style 等 TextPartStyle/StyleRefinement)没有 focus:/hover: 变体方法,状态样式只能走 *_class 主题类(如 focus:bg-accent);View::expanded_style 收 Style 值不收闭包
 anchors: [src/ui/palette.rs, src/ui/menu.rs]
-verified: 2026-12-09
+verified: 2026-12-10
 ---
 
 ## 结论
@@ -15,4 +15,4 @@ verified: 2026-12-09
 给 nsh_base 组件的部件(列表行、拇指、轨道)加状态样式时直接用 `*_class`;元素本身用构建器的 `.hover()` 等。
 
 ## 证据
-`nsh-base-0.8.0/src/command.rs` `item_class` 文档("`focus:` while highlighted");2026-12-06 `cargo check` 报 `no method named focus found for StyleRefinement`。
+`nsh-base-0.9.0/src/command.rs` `item_class` 文档("`focus:` while highlighted");`nsh-core-0.9.0` 的 `hover/focus/active` 只在 `element/builder.rs`,`style.rs` 无;2026-12-06 `cargo check` 报 `no method named focus found for StyleRefinement`。

@@ -6,7 +6,7 @@
 - [headless-ios-split-view](entries/headless-ios-split-view.md) · gotcha · Headless 默认 Os 是 iOS,split_view 在 iOS 是系统 UISplitViewController、Headless 不布局(按钮报 covered);手机分栏测试设 Os::Android
 - [android-package-env](entries/android-package-env.md) · gotcha · 本机 Android 默认打包缺 armv7-linux-androideabi target。arm64 编译需按 NDK 完整版本核对 clang 路径
 - [split-view-no-widths](entries/split-view-no-widths.md) · gotcha · NSH 0.8.0 的 split_view 无列宽 prop；桌面用受控 dock_area 恢复列宽，用 window().restore_bounds(true) 恢复窗口位置
-- [nav-page-opaque-backdrop](entries/nav-page-opaque-backdrop.md) · gotcha · NSH 0.7.2 起(0.8.0 仍在)在 macOS/Windows 给每个 nav_page(ViewKind::Screen)垫一层窗口色不透明底,会盖住窗口玻璃;桌面主窗口表面不要用 nav_stack/nav_page
+- [nav-page-opaque-backdrop](entries/nav-page-opaque-backdrop.md) · gotcha · NSH 0.7.2 起(0.9.0 仍在)在 macOS/Windows 给每个 nav_page(ViewKind::Screen)垫一层窗口色不透明底,会盖住窗口玻璃;桌面主窗口表面不要用 nav_stack/nav_page
 - [netease-imap-id](entries/netease-imap-id.md) · gotcha · 网易 163/126/yeah 登录后不发 IMAP ID 命令就拒绝 SELECT(Unsafe Login);fluxmail-imap 在服务器声明 ID 时登录后立即发送
 - [imap-wire-gotchas](entries/imap-wire-gotchas.md) · gotcha · fluxmail-imap 是自写协议层(不再用 imap crate);COMPRESS 启用时 OK 之后已缓冲字节须交给解压层;非 ASCII 的 LOGIN 凭据必须用 literal;STORE 先清后设,UNCHANGEDSINCE 拒绝见 [MODIFIED];UNKNOWN-CTE 后整段回退不得再用 BINARY;SAVE PARTIAL 不能带 COUNT;OBJECTID 下复制与移动同 EMAILID
 - [engine-workers-start-early](entries/engine-workers-start-early.md) · gotcha · Engine::new 返回前已启动已配置账户的同步线程。Store 先订阅，再取 Accounts、Mailboxes、SyncStates 和 Outbox 快照，随后消费事件
@@ -27,7 +27,11 @@
 - [jscontact-vcard-bridge](entries/jscontact-vcard-bridge.md) · gotcha · JMAP 联系人经 vCard 桥接:VCard::new 只有全名时会猜 N 拆分,回写 JSContact 须区分猜测与真实编辑;ContactCard state 整账户共享,增量要按 addressBookIds 自行过滤
 - [people-api-quirks](entries/people-api-quirks.md) · fact · Google People API:syncToken 约 7 天过期回 400 EXPIRED_SYNC_TOKEN(或 410)须全量重拉且绑定首次 personFields;updateContact etag 冲突是 400 FAILED_PRECONDITION 非 412;contactGroups.list 不带成员需 batchGet+maxMembers;缺 contacts 作用域回 403 ACCESS_TOKEN_SCOPE_INSUFFICIENT
 - [graph-contacts-facts](entries/graph-contacts-facts.md) · fact · Graph 联系人:v1.0 GET contactFolders 不列默认文件夹(用 contactFolders/contacts 或 /me/contacts 的 parentFolderId);delta 只有按文件夹;无 UID 查找(丢应答重试会建出重复卡)、无分组、无删除照片接口
-- [nsh-part-state-styles](entries/nsh-part-state-styles.md) · gotcha · NSH 0.8.0 组件部件样式(item_style 等 TextPartStyle/StyleRefinement)没有 focus:/hover: 变体方法,状态样式只能走 *_class 主题类(如 focus:bg-accent);View::expanded_style 收 Style 值不收闭包
+- [nsh-part-state-styles](entries/nsh-part-state-styles.md) · gotcha · NSH 0.9.0 组件部件样式(item_style 等 TextPartStyle/StyleRefinement)没有 focus:/hover: 变体方法,状态样式只能走 *_class 主题类(如 focus:bg-accent);View::expanded_style 收 Style 值不收闭包
 - [qq-imap-quirks](entries/qq-imap-quirks.md) · fact · QQ 邮箱 XMIMAP4Server 登录后声明 IDLE 但实测不实时推送 EXISTS(SMTP 与 APPEND 到达后 20s 内及 DONE 均无推送),且新邮件到达后 SELECT 的 UIDNEXT 可能滞后小于实际新邮件 UID;无 CONDSTORE/UNSELECT
 - [modular-hot-ui-architecture](entries/modular-hot-ui-architecture.md) · preference · UI 模块化与热更新扩展架构:核心引擎协议之外每个页面与业务块都是只经上下文取状态的低耦合独立组件,经 Extensions 注册表与 fluxmail/native 导出支持 TSX/.nshpkg 热更新、插槽注入与面板替换
 - [nsh-bound-overrides-static-style](entries/nsh-bound-overrides-static-style.md) · gotcha · NSH StyleRefinement::resolved 先应用静态属性再执行响应式闭包,因此后调用静态 .rounded_full() 无法覆盖先前的 .rounded(fn);需圆形的按钮不能先绑定响应式圆角
+- [nsh-rn-layout-defaults](entries/nsh-rn-layout-defaults.md) · gotcha · NSH 布局默认值是 React Native 的(flex_shrink 0、最小尺寸 0、列方向):flex 子项空间不足时不会自动收缩,须显式 .flex_shrink(1.0) 或 .flex_1();只写 min_w(0)+overflow_hidden 只会被裁切
+- [nsh-overlay-cancel-steals-escape](entries/nsh-overlay-cancel-steals-escape.md) · gotcha · NSH overlay 一旦监听 on_cancel,核心就注册最高优先级的 Escape 绑定(When::Always),抢在命令面板、对话框、搜索框之前吃掉第一次 Escape;不持焦点的浮层(错误通知)不要监听 on_cancel
+- [visual-harness-macos](entries/visual-harness-macos.md) · fact · 目视检查用 nsh test <x>.test.tsx --target macos:app.screenshot(path) 在真实 AppKit 出 PNG(headless 不出图),app.layout(selector) 量尺寸;默认后台窗口不抢焦点,--foreground 才成为活动应用;种子数据靠 TSX 入口把 sqlite 写进 process.dataDir 再挂 <App ephemeral />;open 的 width/height 在 macOS 不生效(窗口先开 480×360),open 后须立刻 setViewport;本机真实点击会以 PressOutside 随机关掉已打开的菜单
+- [visual-harness-ios-sim](entries/visual-harness-ios-sim.md) · fact · 手机布局目视检查用 nsh test <x>.test.tsx --target ios:在 iOS 模拟器上跑真实 UIKit 并 app.screenshot 出 PNG;需 rustup target aarch64-apple-ios-sim(首次宿主构建约 3 分钟);模拟器能读宿主 /tmp 种子库;open 不可传 width/height;菜单是贴底 sheet,靠选项或 Escape 关闭

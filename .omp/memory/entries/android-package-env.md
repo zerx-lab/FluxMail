@@ -3,7 +3,7 @@ id: android-package-env
 kind: gotcha
 summary: 本机 Android 默认打包缺 armv7-linux-androideabi target。arm64 编译需按 NDK 完整版本核对 clang 路径
 anchors: [nsh.json, crates/fluxmail-net/Cargo.toml]
-verified: 2026-12-09
+verified: 2026-12-10
 ttl_days: 90
 ---
 

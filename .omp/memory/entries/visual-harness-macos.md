@@ -1,0 +1,29 @@
+---
+id: visual-harness-macos
+kind: fact
+summary: 目视检查用 nsh test <x>.test.tsx --target macos:app.screenshot(path) 在真实 AppKit 出 PNG(headless 不出图),app.layout(selector) 量尺寸;默认后台窗口不抢焦点,--foreground 才成为活动应用;种子数据靠 TSX 入口把 sqlite 写进 process.dataDir 再挂 <App ephemeral />;open 的 width/height 在 macOS 不生效(窗口先开 480×360),open 后须立刻 setViewport;本机真实点击会以 PressOutside 随机关掉已打开的菜单
+anchors: []
+verified: 2026-12-10
+ttl_days: 120
+---
+
+## 结论
+- `nsh test file.test.tsx --target macos` 在真实 macOS 宿主上跑 TSX 测试:`await app.screenshot("/abs/out.png")` 得到窗口内容 PNG(2x);headless 运行不画图。`open(entry, { platform, width, height, colorScheme, storage })` 设初始外观与偏好,之后 `app.setViewport(w, h)` 改窗口尺寸。
+- 窗口默认开在后台(不抢键盘),测试输入直接送给它;`--foreground` 让它成为活动应用。`--filter <name>` 只跑一个测试。应用内 `log::warn!` 会出现在测试输出里,可作探针。
+- `app.layout(selector)` 返回 `{x, y, width, height, hidden, clipped}`,`app.value(selector)` 读输入框文本,`app.shows(selector)` 判断是否在屏;`app.keyboard.press("escape")` 走应用快捷键 → 菜单 → 聚焦输入框 → 返回的顺序。
+- `app.press()` 之后指针停在控件上,约 500ms 后该控件的 tooltip 会出现在截图里;要干净截图先 `app.hover` 到别处。
+- `open(entry, { width, height })` 在 `--target macos` 下不决定窗口大小:窗口先以 480×360 打开,`setViewport` 才把它拉到目标尺寸。若等内容出现后再 `setViewport`,列表行已按窄栏排过字,约 1/8 的会话里个别行的文字停在窄宽度的栅格上(核心 `app.layout` 报的宽度正确,画面里是 "A / … / My de…"),直到该行重新绑定。这是 NSH 调整窗口时暂缓文字重排的竞态,不是应用缺陷:应用窗口最小 900×560,列表栏宽不随窗口变。
+- 菜单 / 弹出层在桌面是独立窗口:测试窗口开着菜单时,这台机器上任何真实的鼠标按下(用户或别的自动化在点别的应用)都会让它以 `OpenChangeReason::PressOutside` 关闭,`--foreground` 也一样。表现为"打开菜单 → 稍后按菜单项"随机报 `no pressable view matches`,或浮层里的输入框丢键。这不是应用缺陷。
+
+## 如何应用
+- `open` 之后不等待、立刻 `await app.setViewport(w, h)`,再 `waitFor` 内容(12 个会话 0 次复现);之后才截图。
+- 菜单内的步骤要紧跟在打开之后(不夹截图与长等待),失败就重跑;怀疑菜单自己关闭时,临时在 `ui::menu::anchored` 加 `.on_open_change(|e: &nsh_base::MenuEvent| ..)` 打印 `reason` 再下结论。
+- 种子数据:写一个一次性 `examples/seed_*.rs` 用 `SqliteStorage` 建库(账户需 `set_account_settings` 才算已配置),TSX 入口用 `fs/promises` 把它复制到 `${process.dataDir}/fluxmail.sqlite`,就绪后再渲染 `<App ephemeral />`(`fluxmail/native`)。
+- 偏好走 `storage: { "fluxmail.preferences": JSON.stringify({ themeMode, glass: { enabled, opacity, blur } }) }`。
+- 这些文件是一次性的,检查完删除,不入库。
+
+## 证据
+- `.nsh/types/nsh/test.d.ts`(`App`、`Keyboard`、`OpenOptions`);`nsh test --help`(`--target`、`--foreground`、`--display`)。
+- 2026-12-10 UI 打磨:用此法截了 light / dark / 玻璃共约 60 张图,并定位了标签条不收缩与通知抢 Escape 两个 headless 测不出的问题。
+- 2026-12-10 行文字塌缩:先等 300ms 再 `setViewport` 的 8 个深色玻璃会话里 1 个复现(另有 2 次见于巡检截图);不调 `setViewport` 的截图是 960×720 像素;立刻 `setViewport` 的 12 个会话 0 次。
+- 2026-12-10 菜单自行关闭:被动轮询 16 次(阅读器与侧边栏账户菜单、前后台各 8 次)有 14 次在 0.2–8s 内消失,探针打印全部是 `open=false reason=PressOutside`,而测试脚本没有发出任何按下。
