@@ -16,14 +16,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ammonia::Builder;
+/// What a blocked image becomes: an image of one transparent pixel, so the
+/// page loads nothing.
+pub(crate) use fluxmail_proto::BLOCKED_IMAGE_SRC as PLACEHOLDER;
 use fluxmail_proto::RemoteContentRule;
 
 mod css;
-
-/// An image of one transparent pixel: what a blocked image becomes, so the
-/// page keeps its layout and loads nothing.
-pub(crate) const PLACEHOLDER: &str =
-    "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 
 /// What to do with a resource on a remote server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

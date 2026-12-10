@@ -100,13 +100,13 @@ pub use keys::{
     VerificationStatus,
 };
 pub use mail::{
-    AbuseKind, AccountSync, Attachment, Correspondent, CryptoScheme, DeliveryAction, FlagChange,
-    FollowUp, JunkState, KEYWORD_JUNK, KEYWORD_MDN_SENT, KEYWORD_NOT_JUNK, KEYWORD_PHISHING,
-    KeywordColor, KeywordHue, ListInfo, Mailbox, MailboxColor, MailboxId, MailboxRights,
-    MailboxRole, MessageBody, MessageFlags, MessageFormat, MessageId, MessageScope,
-    MessageSecurity, MessageSource, MessageSummary, PartId, ProtectedHeaders, ReceiptDisposition,
-    ReceiptKind, RemoteContentRule, Report, ReportKind, ReportRecipient, Signature,
-    SignatureStatus, SyncState, ThreadId, Unsubscribe, UnsubscribeMethod,
+    AbuseKind, AccountSync, Attachment, BLOCKED_IMAGE_SRC, Correspondent, CryptoScheme,
+    DeliveryAction, FlagChange, FollowUp, JunkState, KEYWORD_JUNK, KEYWORD_MDN_SENT,
+    KEYWORD_NOT_JUNK, KEYWORD_PHISHING, KeywordColor, KeywordHue, ListInfo, Mailbox, MailboxColor,
+    MailboxId, MailboxRights, MailboxRole, MessageBody, MessageFlags, MessageFormat, MessageId,
+    MessageScope, MessageSecurity, MessageSource, MessageSummary, PartId, ProtectedHeaders,
+    ReceiptDisposition, ReceiptKind, RemoteContentRule, Report, ReportKind, ReportRecipient,
+    Signature, SignatureStatus, SyncState, ThreadId, Unsubscribe, UnsubscribeMethod,
 };
 pub use network::{
     AccountProxy, CertificateInfo, CertificatePin, NetworkSettings, NewProxy, NewProxyRoute,

@@ -349,6 +349,13 @@ impl MessageSummary {
 #[serde(transparent)]
 pub struct PartId(pub String);
 
+/// The `src` of a blocked remote image in [`MessageBody::safe_html`]: an image
+/// of one transparent pixel, so the page loads nothing. The image keeps the
+/// size its message gave it; a client laying the HTML out tells a blocked
+/// image from the message's own by this source.
+pub const BLOCKED_IMAGE_SRC: &str =
+    "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+
 /// A message's content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageBody {
@@ -390,7 +397,8 @@ pub struct MessageBody {
     /// The HTML body as the client may show it: scripts, event handlers,
     /// forms, frames, dangerous links and styles are gone, and every
     /// resource that lives on a remote server (images, background images,
-    /// style sheets, fonts) is replaced by an inert placeholder, unless the
+    /// style sheets, fonts) is replaced by an inert placeholder (an image by
+    /// [`BLOCKED_IMAGE_SRC`]), unless the
     /// sender is on the [remote content](crate::Command::AllowRemoteContent)
     /// list. Inline images that `cid:` names stay: they are among
     /// `attachments`. `None` when the message has no HTML body.
