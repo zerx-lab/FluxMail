@@ -56,7 +56,7 @@ Liquid Glass(`NSGlassEffectView`,随模糊强度取 clear / regular),其余情�
 | 侧边栏 / 外壳 | `sidebar`、`sidebar_foreground`、`sidebar_accent`(选中底)、`sidebar_primary`(图标) | 邮件侧边栏、设置分区栏、标题栏、活动栏、状态栏 |
 | 卡片 | `card` / `border` | 欢迎页的选择卡片、图标底块 |
 | 浮层 | `popover` / `popover_foreground` | 对话框、命令面板、菜单、提示 |
-| 遮罩 | `scrim`(主题无此色时 `foreground` × 0.4) | 对话框背后的窗口 |
+| 遮罩 | `scrim`(浅色黑 × 0.32,深色黑 × 0.6:两种外观都压暗窗口) | 对话框背后的窗口 |
 | 列表行 | `card` / `card_foreground` | 行底与行标题 |
 | 次要信息 | `muted_foreground` | 地址行、占位符、说明、快捷键、未选中的标签与活动栏图标 |
 | 主操作 | `primary` / `primary_foreground` | Add 按钮;账户头像(`primary` × 0.12 底) |
@@ -67,7 +67,7 @@ Liquid Glass(`NSGlassEffectView`,随模糊强度取 clear / regular),其余情�
 | 尺寸令牌 | 值 | 说明 |
 |---|---|---|
 | 圆角 | `theme().radius`(0.625rem) | 按钮、输入框、列表容器、状态面板共用一档 |
-| 控件最小高度 | 指针 32pt / 触屏 44pt | `tokens::control_height()`;文字变大时控件随内容变高 |
+| 控件最小高度 | 指针 28pt / 触屏 44pt(Android 48dp) | `tokens::control_height()`,触屏取 `touch_target()`;文字变大时控件随内容变高 |
 | 页面内边距 `GUTTER` | 16pt | 页面、页头、栏内容 |
 | 内容最大宽度 | 560pt | 宽窗口下的阅读栏(设置) |
 | 欢迎栏最大宽度 `WELCOME_MAX_WIDTH` | 400pt | 欢迎页的问候与选择 |
@@ -91,7 +91,12 @@ Liquid Glass(`NSGlassEffectView`,随模糊强度取 clear / regular),其余情�
 表单字段组 `gap_4`(16);分区之间 `gap_6`(24)。字号:设置分区标题 `text_2xl`、对话框标题 `text_lg`、页标题 `text_lg`,均半粗;分区标题
 默认字号 + 半粗;控件、行与说明 `text_sm`;“Optional”、快捷键、侧边栏分组标题、状态栏 `text_xs`。
 
-按钮三档(`ButtonSize`):`Xs` 20pt(标签内的关闭、状态栏)、`Sm` 28pt(标题栏、侧边栏分组标题的动作、对话框关闭)、`Md` 为控件高度。
+按钮尺寸(`ButtonSize`):`Xs` 20pt(标签内的关闭、状态栏)、`Sm` 26pt(标题栏、侧边栏分组标题的动作、对话框关闭)、`Md` 为控件高度。
+`Xs` / `Sm` 是指针尺寸:触屏上按钮一律按控件高度绘制。按钮不窄于自身高度。`Inset` 在所有平台都是 20pt(收件人与附件标签内的移除按钮)。
+
+触控目标 `touch_target()`:iOS 44pt / Android 48dp。画得比它小的控件(`Inset` 按钮、分段选项、筛选药丸、附件下载、快速回复发送)用 `touch_slop()` 把按压范围四边补足。
+排成一条的图标命令(阅读栏工具组、格式栏)在触屏上画 36pt(`strip_button()`),只在上下补足(`touch_slop_across()`),左右相邻的命令互不抢按压。
+
 小控件、标签与菜单行用半档圆角 `small_radius()`(主题圆角的一半)。
 
 ## 3. 动效令牌
@@ -124,39 +129,39 @@ Liquid Glass(`NSGlassEffectView`,随模糊强度取 clear / regular),其余情�
 | `button(Variant, label)` | `Primary`(表单的默认提交)、`Outline`(普通动作)、`Danger`(破坏性:destructive 文字 + 10% / 20% / 40% 色调)、`Ghost`(页头动作:悬停才有底色)、`Subtle`(状态栏:Ghost + `muted_foreground` 内容)。休息 / 悬停 / 按下 / 焦点环 / 禁用(`DISABLED_OPACITY` 0.5)齐全;调用方加 `on_press`、`busy`、`disabled`、`accessibility_label` 与布局。`sized_icon_button` / `sized_icon_label_button` 按 `ButtonSize` 取高度、图标与字号 |
 | `search_button(label, keys)` / `option_button(icon, title, detail)` | 标题栏里形如输入框的命令面板入口(放大镜 + 文字 + 快捷键);通向下一步的整行选项(图标底块 + 标题 + 说明 + 箭头) |
 | `kbd(keys)` | 快捷键,按平台书写(`⌘K` / `Ctrl+K`),`text_xs`、等宽数字、`muted_foreground` |
-| `modal(name, width, placement, on_close, content)` / `dialog_header(title, on_close)` | 窗口内的对话框:`nsh_base` 的 `dialog`(`ModalAnimation::None`,动效由应用画);遮罩淡入、面板上浮并从 `ENTER_SCALE` 长大;Escape 与按遮罩运行 `on_close`。`Center`(短表单)或 `Top`(命令面板,向下生长)。页头为标题(`role=header`)+ 关闭按钮 |
+| `modal(name, width, placement, on_close, content)` / `dialog_header(title, on_close)` / `dialog_body()` / `dialog_footer(content)` | 窗口内的对话框:`nsh_base` 的 `dialog`(`ModalAnimation::None`,动效由应用画);遮罩淡入、面板上浮并从 `ENTER_SCALE` 长大;Escape 与按遮罩运行 `on_close`。`Center`(短表单)、`Top`(命令面板,向下生长)或 `Fill`(占满窗口,留出安全区并停在键盘之上,无圆角:手机上的写信)。页头为标题(`role=header`)+ 关闭按钮;正文与页头标题、页脚同一条 20pt 起始边;页脚是正文滚动时留在原位的一条(发丝线 + `muted` × 32% 底),放表单错误与提交动作 |
 | `palette(name, placeholder, empty, items, on_select, on_close)` / `PaletteItem` | 命令面板:`nsh_base` 的 `command` 放在 `Top` 对话框里;输入即过滤,方向键移动高亮(`focus:bg-accent` 类),Return 执行,行尾显示快捷键,当前主题打勾;选中后先关闭再执行 |
-| `menu(trigger, opens_up)` / `menu_trigger(size, icon, name)` / `menu_item` / `check_menu_item` / `danger_menu_item` / `menu_separator` | 弹出菜单:共用浮层表面,从触发器一侧滑出并长大(`popup_away` + `popup_motion`);行有固定图标槽,单选行为 `MenuItemRadio` 带对勾;触发器打开时保持洗色(`expanded_style`) |
+| `menu(trigger, opens_up)` / `menu_trigger(size, icon, name)` / `menu_item` / `check_menu_item` / `danger_menu_item` / `menu_separator` | 弹出菜单:共用浮层表面,从触发器一侧滑出并长大(`popup_away` + `popup_motion`);行有固定图标槽,单选行为 `MenuItemRadio` 带对勾;触发器打开时保持洗色(`expanded_style`)。手机与紧凑宽度的平板上,菜单是贴在屏幕底边的面板(`nsh_base` 的 sheet):只圆顶部两角(两倍主题圆角),底部留出安全区,其后是 `scrim` 遮罩 |
 | `tip(label, placement)` | 指针停留或键盘聚焦后出现的提示(仅图标控件的名称),从触发器一侧滑出 |
 | `avatar(name)` | 账户头像:有图用图,否则名字首字母放在 `primary` 淡底圆上;对屏幕阅读器隐藏 |
-| `text_field(label_key, value)` | 可见标签在上,受控输入;`.optional()`、`.placeholder(key)`、`.email()`(邮箱键盘、不自动大写 / 纠正)、`.on_edit()`、`.on_submit()`。输入框的无障碍名称就是标签 |
+| `text_field(label_key, value)` / `field_row(main, aside)` | 可见标签在上,受控输入;`.optional()`、`.placeholder(key)`、`.email()`(邮箱键盘、不自动大写 / 纠正)、`.on_edit()`、`.on_submit()`。输入框的无障碍名称就是标签。`field_row` 把两个输入框排成一行:主输入框占满,短值(端口)守 `SHORT_FIELD_WIDTH` 112pt 的行尾列 |
 | `caption(text)` | 一组控件的可见标签(与 `text_field` 的标签同款) |
 | `inline_error(message)` | 控件下方的错误句,`role=Alert`,上浮 4pt 淡入 |
 | `list` / `list_row` / `list_status` | 账户共用一个圆角卡片表面；每行分为顶部身份区（服务商图标、名称/地址靠左，同步状态靠右）与底部整宽操作栏（同步频率与服务器设置靠左，移除按钮靠右）；相邻两行之间绘制内缩分隔线。 |
-| `empty_state` / `loading_state` / `loading_banner` / `error_state` / `note` | 空、居中加载(`busy`,柔底圆盘 + 旋转弧 + 柔和扩散光圈)、行内紧凑加载条、失败(标题 `Alert`、说明、恢复按钮);`note` 说明某功能为何不提供 |
-| 错误通知 | 应用窗口和当前对话框共用通知队列。桌面右下角，手机在键盘与安全区上方。一次显示一条，按到达顺序查看；关闭按钮可用键盘操作，通知由屏幕阅读器播报，不主动移动焦点。 |
+| `empty_state` / `loading_state` / `loading_banner` / `error_state` / `note` | 空、居中加载(`busy`,柔底圆盘 + 旋转弧 + 柔和扩散光圈)、行内紧凑加载条、失败(`destructive` 警示字形、标题 `Alert`、说明、恢复按钮);`note` 说明某功能为何不提供 |
+| 错误通知 | 应用窗口和当前对话框共用通知队列。桌面右下角，手机在键盘与安全区上方。一次显示一条，按到达顺序查看；关闭按钮可用键盘操作，通知由屏幕阅读器播报，不主动移动焦点。通知不占用 Escape:它不持有焦点，Escape 留给正在使用的命令面板、对话框与搜索框。 |
 | `confirm_destructive(title, consequence, action)` | 平台 AlertDialog:取消 + 破坏性动作;只有该动作返回 `true` |
 | `choice(label_key, options, selected, on_select)` / `option(value, key).swatch(color)` | 分段单选:`radio_group`,一个 Tab 停靠点,方向键移动并选中;选中项为 `background` 底 + 阴影,可带色块。`.disabled()` 整组禁用 |
 | `switch_row(label, hint, checked, on_change)` | 整行可按的开关:标签 + 可选说明在前,开关在行尾;无障碍名称只用标签,说明作为 hint |
 | `slider_row(label, (min, max, step), value, shown, on_change)` | 标签与当前值在上、滑杆在下;方向键步进,Page Up / Down 大步,Home / End 到两端。`.disabled()` |
-| `page(title).back(..).content(..)` / `reading_column(content)` / `section(title, content)` | 叠在导航栈上的页面(手机 / 平板的设置):`nav_page` 外壳(iOS / Android 用系统页头,桌面与 Web 用应用页头,含返回)+ 居中滚动栏;分区标题为 `role=header` |
+| `page(title).back(..).content(..)` / `reading_column(content)` / `section(title, content)` | 叠在导航栈上的页面(手机 / 平板的设置):`nav_page` 外壳(iOS / Android 用系统页头,桌面与 Web 用应用页头,含返回)+ 居中滚动栏;页面与系统页头同用 `background`(不沿用系统的页面底色,iOS 深色下那是纯黑);分区标题为 `role=header` |
 | `columns` | 邮件三栏。桌面可收起邮箱侧栏，拖动分隔手柄可调整侧栏和邮件列表宽度，再次展开时恢复侧栏宽度；侧栏边缘的手柄只在悬停时显示握柄，列表与阅读栏之间的手柄画发丝线(`render_handle`)。其他平台使用 `split_view`，紧凑宽度下一次显示一栏。 |
-| `pane(surface, title).subtitle(..).actions(..).back(..).footer(..).untitled().over(..).content(..)` | 桌面 `Sidebar` 为浮动面板(见第 2 节);`Mailbox` 页头无分隔线:标题 `text_lg` 半粗与行尾动作(32pt)共用一条中线,副标题 `text_xs`;`Content` 页头带发丝线;`Reader` 使用实色。其他平台由导航栈显示系统页头，`over` 可推入叠加页。 |
+| `pane(surface, title).subtitle(..).actions(..).back(..).footer(..).untitled().over(..).content(..)` | 桌面 `Sidebar` 为浮动面板(见第 2 节);`Mailbox` 页头无分隔线:标题 `text_base` 半粗与行尾动作共用一条中线,副标题 `text_xs`;`Content` 页头带发丝线;`Reader` 使用实色。其他平台由导航栈显示系统页头，`over` 可推入叠加页;系统页头已有标题与返回,栏内页头不重复它们:`Mailbox` 只留副标题(`text_sm`)与行尾动作,`Content` 没有副标题和动作时整条省略。系统页头取所在栏的表面色,标题与按钮取 `foreground`(`system_header`),页头与栏内容读作同一张纸。 |
 | `nav_columns(side, main)` | 工作台标签内的固定两栏(设置):左侧 `SETTINGS_NAV_WIDTH` 宽的侧边栏表面,右侧内容表面 |
 | `sidebar_heading(title, action)` | 侧边栏分组标题:`text_xs` 半粗、`muted_foreground`、`role=header`,末尾可放一个小动作或菜单;每个账户以自己的名字作分组标题,行尾是账户菜单 |
 | `tab_list(variant, label, items, selected, on_select)` / `tab_item(value, icon, key).badge(..)` | `nsh_base` 的 Tabs:一个 Tab 停靠点,方向键移动并选中;一块选中底色原生弹簧滑到当前项(减少动效时直接到位)。`Sidebar`(整行 32pt,图标恒为 `sidebar_primary`,行尾未读数 `text_xs` 等宽数字)与 `Segmented`(居中分段) |
 | `sidebar_row(icon, label, selected).badge(..)` | 侧边栏里可按、但不属于 Tabs 组的行(账户文件夹、添加账户):与 `Sidebar` Tabs 行同高、同内边距、同图标槽与圆角,选中为 `sidebar_accent` 底 |
 | `message_row(MessageRowData, selected, separated)` | 邮件列表行:主题圆角,左右内缩 8pt;起始 16pt 槽放未读圆点(`primary`,8pt),发件人(半粗)与日期(`text_xs` 等宽数字,今天显示时间、昨天、今年月日、更早完整日期,按系统时区与时制)一行,主题(未读时中粗)与附件 / 星标(`star`)图标一行,预览两行 `muted_foreground`。悬停 `foreground` × 4% 洗色,按下 × 8%;选中为 `selection` 底(主题未设时 `primary` × 22%),悬停不覆盖选中。行间内缩分隔线从文字起点到行尾内边距,与选中行相邻时隐藏。圆点与星标只是视觉,读状态作为行的无障碍值播报 |
 | `search_field(label, value, clearable, on_submit, on_clear)` | 列表顶部的搜索框:无可见标签(无障碍名称为标签,占位符同文),`foreground` × 5% 底、主题圆角、前置放大镜,获得焦点时整框焦点环;有内容或正在搜索时行尾淡入圆形清除按钮;Return 提交 |
-| `header_button(icon, name, spinning)` | 列页头的圆形 Ghost 图标按钮(28pt):同步、发件箱、写邮件,同放在一个 `toolbar_group` 胶囊里;桌面带提示;`spinning` 时图标旋转(减少动效时不转) |
-| `toolbar_group()` / `toolbar_button(glyph, name)` / `actions_trigger()` | 阅读栏工具栏(靠行尾):胶囊形按钮组(2pt 内缩),macOS 上胶囊常驻 Liquid Glass(`toolbar_glass`,与系统工具栏一致,静止时就在，悬停不弹出玻璃),其他平台为 `foreground` × 5% 底;组内 28pt 圆形图标按钮与组同心，悬停只做 `foreground` × 8% 洗色并随按钮过渡淡入;按钮带提示与无障碍名称，切换类按钮(星标、读状态)换图标时缩放淡入。分组：回复 / 转发;归档 / 废纸篓(不可用时禁用);读状态 / 星标 / 更多(移动、彻底删除)。打开未读邮件即标为已读，读状态按钮可再标回未读 |
-| `envelope(subject, sender, address, date, fields)` / `message(envelope, body)` | 阅读栏:主题 `text_2xl` 半粗在上;36pt 头像 + 发件人名(半粗)/ 地址 + 收件人等字段(`text_xs`),日期在行尾;正文 `text_base`、1.6 倍行高,栏宽最大 `READING_MAX_WIDTH` 720pt 居中,左右 32pt |
-| `phishing_banner()` / `remote_content_banner(..)` / `attachments_section(..)` / `attachment_card(..)` / `html_body(..)` / `link_hover_bar(..)` / `link_confirm_dialog(..)` / `attachment_preview_dialog(..)` | 阅读栏内容安全与附件区:钓鱼警告横幅(`destructive` 淡底)、远程内容拦截横幅(`muted` 底 + 仅本次显示 / 始终允许发件人)、附件卡片网格(按类型着色图标 + 清洗后文件名 + 等宽大小 + 风险标签 + 预览与下载动作)、沙盒 HTML WebView(严格 CSP `script-src 'none'` + 仅 HTTPS 远程图 + `fluxmail-cid://` 内联图 + 自动高度 + 链接拦截)、悬停链接预览胶囊、可疑链接二次确认框及应用内图片/文本附件预览框 |
+| `header_button(icon, name, spinning)` | 列页头的圆形 Ghost 图标按钮(26pt,触屏为控件高度):同步、发件箱、写邮件,同放在一个 `toolbar_group` 胶囊里;桌面带提示;`spinning` 时图标旋转(减少动效时不转) |
+| `toolbar_group()` / `toolbar_button(glyph, name)` / `actions_trigger()` | 阅读栏工具栏(靠行尾):胶囊形按钮组(2pt 内缩),macOS 上胶囊常驻 Liquid Glass(`toolbar_glass`,与系统工具栏一致,静止时就在，悬停不弹出玻璃),其他平台为 `foreground` × 5% 底;组内 24pt(触屏 36pt)圆形图标按钮与组同心，悬停只做 `foreground` × 8% 洗色并随按钮过渡淡入;按钮带提示与无障碍名称，切换类按钮(星标、读状态)换图标时缩放淡入。分组：回复 / 转发;归档 / 废纸篓(不可用时禁用);读状态 / 星标 / 更多(移动、彻底删除)。打开未读邮件即标为已读，读状态按钮可再标回未读 |
+| `envelope(subject, sender, address, date, fields)` / `envelope_fields(fields)` / `message(envelope, body)` | 阅读栏:主题 `text_2xl` 半粗在上;36pt 头像 + 发件人名(半粗)/ 地址,日期在行尾;一行放不下时日期换到下一行,仍放不下则地址换到名字下方,各自截断而不互相覆盖。收件人等字段(`text_xs`)排成两列网格,字段名一列取最宽者,各语言下值都从同一条边起;正文 `text_base`、1.6 倍行高,栏宽最大 `READING_MAX_WIDTH` 720pt 居中,左右 32pt |
+| `phishing_banner()` / `remote_content_banner(..)` / `attachments_section(..)` / `attachment_card(..)` / `html_body(..)` / `link_hover_bar(..)` / `link_confirm_dialog(..)` / `attachment_preview_dialog(..)` | 阅读栏内容安全与附件区:钓鱼警告横幅(`destructive` 淡底)、远程内容拦截横幅(`muted` 底 + 仅本次显示 / 始终允许发件人)、附件卡片网格(按类型着色图标 + 清洗后文件名 + 等宽大小 + 风险标签 + 预览与下载动作;卡片一律 248pt 宽,手机上一行一张并占满整行)、沙盒 HTML WebView(严格 CSP `script-src 'none'` + 仅 HTTPS 远程图 + `fluxmail-cid://` 内联图 + 自动高度 + 链接拦截;被拦截的远程图(`BLOCKED_IMAGE_SRC`)邮件给了高度就保留占位,没给就不占位)、悬停链接预览胶囊、可疑链接二次确认框及应用内图片/文本附件预览框 |
 | `splash(content, over)` / `centered_panel(content)` / `hero(icon, title, lead)` / `card(content)` | 没有分栏时的整窗(标题栏 + 居中栏;桌面普通列,其他平台导航栈的一页,`over` 叠在其上);工作台标签里的同款居中栏;顶部应用字形与问候;带边框阴影的卡片 |
 | `pane_placeholder(icon, title, hint)` | 空栏的字形、标题和说明居中，切页时立即可读 |
 | `icon(icon, size)` / `icon_button(icon, name)` / `icon_label_button(variant, icon, text)` | Lucide 线性图标(ISC),`currentColor` 随文字色(实心星标为填充版);四档 `Sm` 14 / `Md` 16 / `Nav` 20 / `Lg` 28pt;图标对屏幕阅读器隐藏,名称在所属控件上 |
 | `titlebar()` | 无分栏窗口(状态、手机与平板的欢迎)的自绘标题栏(见第 6 节) |
-| `window_titlebar(start, end)` / `tab_strip(name, items, selected, on_select, on_close)` / `activity_bar(name, top, bottom, selected, on_select)` / `status_bar(start, end)` | 工作台外壳(仅桌面):40pt 标题栏(避开系统窗口按钮,其余区域拖动窗口,全屏时保留);标签条(一个 Tab 停靠点,方向键移动并显示,选中底为 `background` + 阴影原生滑动,可关闭的标签末尾有 `Close <标签>`,新标签淡入);活动栏(纵向 Tabs,位置为图标 + 提示,选中图标为 `sidebar_primary`,选中底滑动);状态栏(两端各一组小控件)。三者都是 `sidebar` 色 × 玻璃不透明度,与内容之间一条发丝线 |
+| `window_titlebar(start, end)` / `tab_strip(name, items, selected, on_select, on_close)` / `activity_bar(name, top, bottom, selected, on_select)` / `status_bar(start, end)` | 工作台外壳(仅桌面):40pt 标题栏(避开系统窗口按钮,其余区域拖动窗口,全屏时保留);标签条(一个 Tab 停靠点,方向键移动并显示,选中底为 `background` + 阴影原生滑动,可关闭的标签末尾有 `Close <标签>`,新标签淡入;空间不足时以内容命名的标签(草稿主题)先收窄并截断,到 `TAB_MIN_WIDTH` 后固定文案的标签才让宽;只有以内容命名的标签带提示,读出完整标题);活动栏(纵向 Tabs,位置为图标 + 提示,选中图标为 `sidebar_primary`,选中底滑动);状态栏(两端各一组小控件)。三者都是 `sidebar` 色 × 玻璃不透明度,与内容之间一条发丝线 |
 
 控件展示页(gallery)等真有需要时再建,避免只为展示而存在的代码。
 
@@ -188,7 +193,7 @@ Liquid Glass(`NSGlassEffectView`,随模糊强度取 clear / regular),其余情�
     归档、所有邮件、垃圾邮件、废纸篓，其余按路径),用途文件夹显示本地化名称;最后一行 `Add account`)、
     邮件列表(页头为当前邮箱与范围 · 未读数，行尾同步、发件箱、写信三个图标按钮;其下搜索框)和阅读栏(工具栏按钮组 + 信头 + 正文)。
     邮件列表按时间加载，同步时同步按钮的图标旋转。阅读栏显示纯文本正文，可回复、转发、归档、移到废纸篓、切换读状态和星标，更多菜单里移动与永久删除。
-    手机从列表进入阅读栏，返回时保留邮箱。写信在窗口对话框中完成，提交后可以在发件箱查看排队状态。失败原因显示在窗口通知里。
+    手机从列表进入阅读栏，返回时保留邮箱。手机上写信占满整个窗口(`ModalPlacement::Fill`)，平板在居中对话框中完成;触屏的格式栏是一行，可横向滚动。提交后可以在发件箱查看排队状态。失败原因显示在窗口通知里。
     侧边栏与列表的宽度由用户拖动,存在本机 NSH storage 的 `fluxmail.columns`(JSON,不可用的值回到默认),重开按上次宽度。
   - **联系人标签**:空态(`No contacts`);引擎的通讯录尚未接入。
   - **设置标签**:左侧分区栏(`Accounts` / `Appearance`,`Sidebar` 样式的 Tabs),右侧阅读栏:分区名(大标题)+ 分区内容。
