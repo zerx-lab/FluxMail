@@ -3013,6 +3013,7 @@ impl Fixture {
             directory: Box::new(self.directory.clone()),
             addressbook: Box::new(self.addressbook.clone()),
             files: Box::new(self.files.clone()),
+            translator: Box::new(UnusedService),
         }
     }
 

@@ -91,7 +91,9 @@ pub use remote::{
 };
 pub use retry_after::parse_retry_after;
 pub use secrets::{SecretSlot, Secrets, SecretsError};
-pub use services::{CertificateFetcher, EngineOptions, ListVerifier, Services, UnsubscribeHttp};
+pub use services::{
+    CertificateFetcher, EngineOptions, ListVerifier, Services, Translator, UnsubscribeHttp,
+};
 pub use sieve::{SieveCapabilities, SieveConnector, SieveSession};
 pub use storage::{
     AutocryptPeer, BodyState, DirectoryFields, DirtyMessage, DkimSetup, HeldKey, Inserted,

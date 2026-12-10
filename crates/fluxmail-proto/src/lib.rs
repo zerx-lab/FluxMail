@@ -63,6 +63,7 @@ mod settings;
 mod submission;
 mod template;
 mod transfer;
+mod translate;
 mod trust;
 
 pub use account::{Account, AccountId, JmapAccount, NewAccount};
@@ -140,4 +141,5 @@ pub use transfer::{
     ArchiveFormat, BackupExport, ExportReport, MailboxNotify, NewMailSettings, RestoreReport,
     RestoredAccount, RestoredAccountOutcome,
 };
+pub use translate::{TranslationProvider, TranslationRequest, TranslationResult};
 pub use trust::{SmimeTrust, TrustedCertificate};

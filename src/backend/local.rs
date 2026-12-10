@@ -21,6 +21,7 @@ use fluxmail_proto::{Command, Event, Failure, FailureKind, Query, Response};
 use fluxmail_sieve::ManageSieveConnector;
 use fluxmail_smtp::SmtpSubmitter;
 use fluxmail_store_sqlite::SqliteStorage;
+use fluxmail_translate::TranslatorService;
 use nsh_core::prelude::{blocking, data_dir};
 
 use super::{
@@ -110,6 +111,7 @@ impl LocalBackend {
                     directory: Box::new(LdapConnector::new(network.clone())),
                     addressbook: Box::new(CardDavConnector::new(network.clone())),
                     files: Box::new(NativeFiles),
+                    translator: Box::new(TranslatorService::new(network.clone())),
                     network: Box::new(SharedNetwork(network)),
                     clock: Box::new(SystemClock),
                 },

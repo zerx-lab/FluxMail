@@ -38,6 +38,7 @@ pub(crate) mod sieve;
 pub(crate) mod snooze;
 mod templates;
 mod transfer;
+mod translate;
 mod trust;
 
 /// One engine instance: its storage and services, the subscribers to its
@@ -260,6 +261,7 @@ impl Engine {
                 .export_backup(secret_key_passphrase.as_deref())
                 .map(Response::ExportBackup),
             Query::NewMailSettings => self.new_mail_settings().map(Response::NewMailSettings),
+            Query::Translate(request) => self.translate(request).map(Response::Translate),
         }
     }
 

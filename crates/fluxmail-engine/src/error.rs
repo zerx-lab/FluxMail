@@ -209,6 +209,12 @@ pub enum Error {
     /// A retention policy that cannot be kept as given.
     #[error("{0}")]
     InvalidRetention(String),
+    /// A translation request that cannot be carried out as given.
+    #[error("{0}")]
+    InvalidTranslation(String),
+    /// The translation service failed a request.
+    #[error("translation failed: {0}")]
+    Translation(RemoteError),
 }
 
 fn describe(error: &RemoteError) -> String {
@@ -295,6 +301,7 @@ impl From<Error> for Failure {
             | Error::InvalidTemplate(_)
             | Error::InvalidReminder(_)
             | Error::InvalidRetention(_)
+            | Error::InvalidTranslation(_)
             | Error::AccountNotConfigured(_) => FailureKind::InvalidInput,
             Error::PasswordMissing(_) => FailureKind::Unauthenticated,
             Error::NotPermitted { .. } => FailureKind::PermissionDenied,
@@ -316,6 +323,18 @@ impl From<Error> for Failure {
                 CryptoError::Failed(_) => FailureKind::Internal,
             },
             Error::Remote(remote) => match remote.kind {
+                RemoteErrorKind::Rejected => FailureKind::Unauthenticated,
+                RemoteErrorKind::Unsupported => FailureKind::Unsupported,
+                RemoteErrorKind::Denied => FailureKind::PermissionDenied,
+                RemoteErrorKind::OverQuota => FailureKind::QuotaExceeded,
+                RemoteErrorKind::RateLimited | RemoteErrorKind::Paced => FailureKind::RateLimited,
+                RemoteErrorKind::UntrustedCertificate => FailureKind::UntrustedCertificate,
+                RemoteErrorKind::InvalidInput => FailureKind::InvalidInput,
+                RemoteErrorKind::Unreachable
+                | RemoteErrorKind::Protocol
+                | RemoteErrorKind::Deferred => FailureKind::Unavailable,
+            },
+            Error::Translation(remote) => match remote.kind {
                 RemoteErrorKind::Rejected => FailureKind::Unauthenticated,
                 RemoteErrorKind::Unsupported => FailureKind::Unsupported,
                 RemoteErrorKind::Denied => FailureKind::PermissionDenied,

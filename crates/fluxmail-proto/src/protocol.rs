@@ -19,7 +19,7 @@ use crate::{
 
 use crate::{
     MergeRequest, ReplyReminder, RetentionPolicy, Template, TemplateDraft, TemplateId,
-    TemplateRequest,
+    TemplateRequest, TranslationRequest, TranslationResult,
 };
 
 /// A read. The engine answers each with exactly one [`Response`] variant:
@@ -331,6 +331,8 @@ pub enum Query {
     },
     /// Which folders announce new mail and which senders are marked.
     NewMailSettings,
+    /// Translates text segments with the requested translation provider.
+    Translate(TranslationRequest),
 }
 
 /// The answer to a [`Query`].
@@ -403,6 +405,7 @@ pub enum Response {
     ExportAccount(crate::ExportReport),
     ExportBackup(crate::BackupExport),
     NewMailSettings(crate::NewMailSettings),
+    Translate(TranslationResult),
 }
 
 /// A change request. Accepting it returns nothing; its effect arrives as
@@ -1980,6 +1983,17 @@ mod tests {
         });
         round_trip(&Query::MessageBody { id });
         round_trip(&Query::RemoteHtml { id });
+        round_trip(&Query::Translate(TranslationRequest {
+            provider: crate::TranslationProvider::GoogleFree,
+            source: None,
+            target: "zh-CN".to_owned(),
+            texts: vec!["Hello".to_owned(), "World".to_owned()],
+        }));
+        round_trip(&Response::Translate(TranslationResult {
+            provider: crate::TranslationProvider::GoogleFree,
+            detected_source: Some("en".to_owned()),
+            translations: vec!["你好".to_owned(), "世界".to_owned()],
+        }));
         round_trip(&Query::MessageSource { id });
         round_trip(&Query::MessageAuthentication { id });
         round_trip(&Query::SenderLogo { message: id });

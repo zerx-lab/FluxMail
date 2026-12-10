@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use fluxmail_proto::{TranslationRequest, TranslationResult};
+
 use crate::{
     AddressBookConnector, Authorizer, Clock, Connector, Crypto, DirectoryConnector, Discovery,
     Files, MailAuth, Network, PopConnector, RemoteError, Secrets, SieveConnector, Storage,
@@ -31,6 +33,11 @@ pub trait CertificateFetcher: Send + Sync {
     fn post(&self, url: &str, content_type: &str, body: &[u8]) -> Result<Vec<u8>, RemoteError>;
 }
 
+/// Translates text segments through an external translation service.
+pub trait Translator: Send + Sync {
+    fn translate(&self, request: &TranslationRequest) -> Result<TranslationResult, RemoteError>;
+}
+
 /// What an [`Engine`](crate::Engine) is built from: the host chooses each.
 pub struct Services {
     pub storage: Box<dyn Storage>,
@@ -54,6 +61,7 @@ pub struct Services {
     pub directory: Box<dyn DirectoryConnector>,
     pub addressbook: Box<dyn AddressBookConnector>,
     pub files: Box<dyn Files>,
+    pub translator: Box<dyn Translator>,
 }
 
 /// How an [`Engine`](crate::Engine) syncs.
