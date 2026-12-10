@@ -45,8 +45,9 @@ fn mail_view() -> impl IntoElement {
     let nav = ensure_nav();
     let ws = provide_mail_workspace();
     let columns = if is_desktop() {
+        let columns_layout = use_context::<ColumnLayout>().unwrap_or_else(ColumnLayout::load);
         ui::desktop_columns(
-            ColumnLayout::load(),
+            columns_layout,
             move || nav.mail_sidebar_open(),
             mail_sidebar_surface,
             mail_list_surface,

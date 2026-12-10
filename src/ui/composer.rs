@@ -687,20 +687,25 @@ pub(crate) fn recipient_suggestion_option(
                     .text_xs()
                     .text_color(move || theme().muted_foreground),
             ),
-        None => view().flex_row().items_center().flex_1().min_w(px(0.0)).child(
-            text(address)
-                .flex_1()
-                .min_w(px(0.0))
-                .truncate()
-                .text_sm()
-                .text_color(move || {
-                    if selected() {
-                        theme().accent_foreground
-                    } else {
-                        theme().foreground
-                    }
-                }),
-        ),
+        None => view()
+            .flex_row()
+            .items_center()
+            .flex_1()
+            .min_w(px(0.0))
+            .child(
+                text(address)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_sm()
+                    .text_color(move || {
+                        if selected() {
+                            theme().accent_foreground
+                        } else {
+                            theme().foreground
+                        }
+                    }),
+            ),
     };
     let row = button()
         .w_full()
@@ -857,20 +862,17 @@ mod tests {
             let input_val = signal(String::new());
             view().w_full().p_4().child(
                 view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    view().test_id("short-chip").child(recipient_chip(
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(view().test_id("short-chip").child(recipient_chip(
                         SharedString::from("Zerx"),
                         SharedString::from("Zerx <1603852@qq.com>"),
                         || false,
                         || {},
-                    )),
-                )
-                .child(
-                    view().test_id("long-chip").child(recipient_chip(
+                    )))
+                    .child(view().test_id("long-chip").child(recipient_chip(
                         SharedString::from(
                             "reply+AUVXJ5PIYAIPMMXSBUPYTJ6K4J7L5M2N3O4P5Q6R7S8T9U@reply.github.com",
                         ),
@@ -879,15 +881,14 @@ mod tests {
                         ),
                         || false,
                         || {},
-                    )),
-                )
-                .child(
-                    input()
-                        .test_id("recipient-input")
-                        .flex_1()
-                        .min_w(px(140.0))
-                        .value(move || input_val.get()),
-                ),
+                    )))
+                    .child(
+                        input()
+                            .test_id("recipient-input")
+                            .flex_1()
+                            .min_w(px(140.0))
+                            .value(move || input_val.get()),
+                    ),
             )
         })
     }
@@ -896,100 +897,100 @@ mod tests {
     fn AutocompleteFixture() -> impl IntoElement {
         app_window().id("main").content(|| {
             let input_val = signal(String::new());
-        let candidates = signal(Vec::<(Option<&'static str>, &'static str)>::new());
-        let selected = signal(0_usize);
-        let focused = signal(false);
-        let chosen = signal(String::new());
-        let anchor = element_ref();
+            let candidates = signal(Vec::<(Option<&'static str>, &'static str)>::new());
+            let selected = signal(0_usize);
+            let focused = signal(false);
+            let chosen = signal(String::new());
+            let anchor = element_ref();
 
-        effect(move || {
-            if !focused.get() || candidates.with(Vec::is_empty) {
-                return;
-            }
-            let opts = KeyOptions {
-                when: When::Always,
-                repeat: true,
-                for_focus: true,
-                ..Default::default()
-            };
-            let step = move |delta: isize| {
-                let len = candidates.with_untracked(Vec::len);
-                if len == 0 {
+            effect(move || {
+                if !focused.get() || candidates.with(Vec::is_empty) {
                     return;
                 }
-                selected.update(|idx| {
-                    let cur = (*idx).min(len - 1);
-                    *idx = if delta >= 0 {
-                        (cur + 1) % len
-                    } else if cur == 0 {
-                        len - 1
-                    } else {
-                        cur - 1
-                    };
-                });
-            };
-            for key in ["down", "ctrl+n"] {
-                on_key_with(key, opts, move |_| step(1));
-            }
-            for key in ["up", "ctrl+p"] {
-                on_key_with(key, opts, move |_| step(-1));
-            }
-        });
+                let opts = KeyOptions {
+                    when: When::Always,
+                    repeat: true,
+                    for_focus: true,
+                    ..Default::default()
+                };
+                let step = move |delta: isize| {
+                    let len = candidates.with_untracked(Vec::len);
+                    if len == 0 {
+                        return;
+                    }
+                    selected.update(|idx| {
+                        let cur = (*idx).min(len - 1);
+                        *idx = if delta >= 0 {
+                            (cur + 1) % len
+                        } else if cur == 0 {
+                            len - 1
+                        } else {
+                            cur - 1
+                        };
+                    });
+                };
+                for key in ["down", "ctrl+n"] {
+                    on_key_with(key, opts, move |_| step(1));
+                }
+                for key in ["up", "ctrl+p"] {
+                    on_key_with(key, opts, move |_| step(-1));
+                }
+            });
             view()
                 .w_full()
                 .p_4()
-            .child(
-                input()
-                    .test_id("to-input")
-                    .element_ref(&anchor)
-                    .value(move || input_val.get())
-                    .on_focus(move || focused.set(true))
-                    .on_blur(move || focused.set(false))
-                    .on_change(move |v: &str| {
-                        input_val.set(v.to_owned());
-                        if v.trim().is_empty() {
-                            candidates.set(Vec::new());
-                        } else {
-                            candidates.set(vec![
-                                (Some("Zerx"), "1603852@qq.com"),
-                                (None, "clown166997982@gmail.com"),
-                                (Some("Alice"), "alice@example.org"),
-                            ]);
-                        }
-                        selected.set(0);
-                    })
-                    .on_submit(move |_: &str| {
-                        if let Some((_, addr)) = candidates
-                            .with_untracked(|list| list.get(selected.get_untracked()).copied())
-                        {
-                            chosen.set(addr.to_owned());
-                            candidates.set(Vec::new());
-                            anchor.focus();
-                        }
-                    }),
-            )
-            .child(recipient_suggestions_popover(
-                anchor,
-                move || !candidates.with(Vec::is_empty),
-                move || candidates.set(Vec::new()),
-                each(
-                    move || candidates.get(),
-                    |(_, addr): &(Option<&'static str>, &'static str)| *addr,
-                    move |item, idx| {
-                        let (name, addr) = item.get_untracked();
-                        recipient_suggestion_option(
-                            name.map(SharedString::from),
-                            SharedString::from(addr),
-                            move || selected.get() == idx.get(),
-                            move || selected.set(idx.get_untracked()),
-                            move || {
+                .child(
+                    input()
+                        .test_id("to-input")
+                        .element_ref(&anchor)
+                        .value(move || input_val.get())
+                        .on_focus(move || focused.set(true))
+                        .on_blur(move || focused.set(false))
+                        .on_change(move |v: &str| {
+                            input_val.set(v.to_owned());
+                            if v.trim().is_empty() {
+                                candidates.set(Vec::new());
+                            } else {
+                                candidates.set(vec![
+                                    (Some("Zerx"), "1603852@qq.com"),
+                                    (None, "clown166997982@gmail.com"),
+                                    (Some("Alice"), "alice@example.org"),
+                                ]);
+                            }
+                            selected.set(0);
+                        })
+                        .on_submit(move |_: &str| {
+                            if let Some((_, addr)) = candidates
+                                .with_untracked(|list| list.get(selected.get_untracked()).copied())
+                            {
                                 chosen.set(addr.to_owned());
                                 candidates.set(Vec::new());
-                            },
-                        )
-                    },
-                ),
-            ))
+                                anchor.focus();
+                            }
+                        }),
+                )
+                .child(recipient_suggestions_popover(
+                    anchor,
+                    move || !candidates.with(Vec::is_empty),
+                    move || candidates.set(Vec::new()),
+                    each(
+                        move || candidates.get(),
+                        |(_, addr): &(Option<&'static str>, &'static str)| *addr,
+                        move |item, idx| {
+                            let (name, addr) = item.get_untracked();
+                            recipient_suggestion_option(
+                                name.map(SharedString::from),
+                                SharedString::from(addr),
+                                move || selected.get() == idx.get(),
+                                move || selected.set(idx.get_untracked()),
+                                move || {
+                                    chosen.set(addr.to_owned());
+                                    candidates.set(Vec::new());
+                                },
+                            )
+                        },
+                    ),
+                ))
                 .child(text(move || format!("chosen:{}", chosen.get())))
         })
     }
@@ -1057,12 +1058,7 @@ mod tests {
         app.wait_for("text:chosen:").unwrap();
         app.type_text("id:to-input", "16").unwrap();
         app.wait_for("<1603852@qq.com>").unwrap();
-        let listbox = app
-            .screen()
-            .layout("role:listbox")
-            .unwrap()
-            .unwrap()
-            .bounds;
+        let listbox = app.screen().layout("role:listbox").unwrap().unwrap().bounds;
         assert!(
             listbox.size.width <= SUGGESTION_MAX_WIDTH + px(1.0),
             "autocomplete popover must not be full-width on 1200px viewport, got {:?}",
@@ -1077,13 +1073,90 @@ mod tests {
         app.press_key("up").unwrap();
         app.press_key("ctrl+n").unwrap();
         app.press_key("enter").unwrap();
-        app.wait_for("text:chosen:clown166997982@gmail.com").unwrap();
+        app.wait_for("text:chosen:clown166997982@gmail.com")
+            .unwrap();
 
         // Re-open suggestions and verify Escape dismisses the popover.
         app.type_text("id:to-input", "a").unwrap();
         app.wait_for("<alice@example.org>").unwrap();
         app.press_key("escape").unwrap();
         app.wait_for_gone("<alice@example.org>", std::time::Duration::from_secs(2))
+            .unwrap();
+    }
+
+    #[component]
+    fn BackspaceChipFixture() -> impl IntoElement {
+        app_window().id("main").content(|| {
+            let chips = signal(vec!["Zerx", "Claude Team"]);
+            let input_val = signal(String::new());
+            let focused = signal(false);
+
+            effect(move || {
+                if !focused.get() || !input_val.with(String::is_empty) || chips.with(Vec::is_empty)
+                {
+                    return;
+                }
+                let opts = KeyOptions {
+                    when: When::Always,
+                    repeat: true,
+                    for_focus: true,
+                    ..Default::default()
+                };
+                on_key_with("backspace", opts, move |_| {
+                    chips.update(|list| {
+                        list.pop();
+                    });
+                });
+            });
+
+            view().w_full().p_4().child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .child(each(
+                        move || chips.get(),
+                        |name: &&'static str| *name,
+                        move |item, _| {
+                            let label = SharedString::from(item.get_untracked());
+                            recipient_chip(label.clone(), label, || false, || {})
+                        },
+                    ))
+                    .child(
+                        input()
+                            .test_id("bs-input")
+                            .flex_1()
+                            .min_w(px(140.0))
+                            .value(move || input_val.get())
+                            .on_focus(move || focused.set(true))
+                            .on_blur(move || focused.set(false))
+                            .on_change(move |v: &str| input_val.set(v.to_owned())),
+                    ),
+            )
+        })
+    }
+
+    #[test]
+    fn backspace_on_empty_recipient_input_removes_last_chip() {
+        let mut app = desktop_headless::<BackspaceChipFixture>();
+        app.wait_for("Claude Team").unwrap();
+
+        // Typing a character and pressing Backspace must only clear the input,
+        // not delete the last chip.
+        app.type_text("id:bs-input", "a").unwrap();
+        app.press_key("backspace").unwrap();
+        assert!(app.screen().shows("Claude Team"));
+
+        // Pressing Backspace when empty removes the last chip ("Claude Team").
+        app.press_key("backspace").unwrap();
+        app.wait_for_gone("Claude Team", std::time::Duration::from_secs(2))
+            .unwrap();
+        assert!(app.screen().shows("Zerx"));
+
+        // Pressing Backspace again removes "Zerx".
+        app.press_key("backspace").unwrap();
+        app.wait_for_gone("Zerx", std::time::Duration::from_secs(2))
             .unwrap();
     }
 }

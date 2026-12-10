@@ -236,6 +236,8 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
                             sized_icon_button(ButtonSize::Xs, Icon::Close, move || {
                                 nsh_core::t!("tabs.close", name = display())
                             })
+                            .hover(|s| s.bg(move || theme().foreground.opacity(0.08)))
+                            .active(|s| s.bg(move || theme().foreground.opacity(0.14)))
                             .on_press(move || on_close(value)),
                         )
                 }))

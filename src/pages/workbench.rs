@@ -22,7 +22,7 @@ use crate::{
     },
     i18n::tr,
     nav::{ComposeRequest, Nav, SettingsSection, Tab, ensure_nav},
-    store::{Store, use_preferences, use_store},
+    store::{ColumnLayout, Store, use_preferences, use_store},
     ui::{self, Activity, ButtonSize, Icon, PaletteItem, StripTab, UiLabel, Variant, activity},
 };
 
@@ -37,6 +37,11 @@ fn workbench_view() -> impl IntoElement {
     let nav = ensure_nav();
     let prefs = use_preferences();
     let extensions = ensure_extensions();
+    let _columns = use_context::<ColumnLayout>().unwrap_or_else(|| {
+        let layout = ColumnLayout::load();
+        provide_context(layout);
+        layout
+    });
     let cx = Context {
         nav,
         prefs,
