@@ -3,7 +3,7 @@ id: engine-test-barriers
 kind: gotcha
 summary: PushFlags 通常不发 Idle；限流等待期间发件箱到期可独立处理。发件测试等目标条目的结果事件，IMAP 正文请求用暂停点作屏障
 anchors: [crates/fluxmail-engine/src/testing.rs, crates/fluxmail-engine/src/worker.rs, crates/fluxmail-engine/src/engine/tests.rs]
-verified: 2026-12-09
+verified: 2026-12-10
 ttl_days: 90
 ---
 

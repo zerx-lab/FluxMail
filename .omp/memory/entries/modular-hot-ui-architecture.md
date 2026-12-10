@@ -3,7 +3,7 @@ id: modular-hot-ui-architecture
 kind: preference
 summary: UI 模块化与热更新扩展架构:核心引擎协议之外每个页面与业务块都是只经上下文取状态的低耦合独立组件,经 Extensions 注册表与 fluxmail/native 导出支持 TSX/.nshpkg 热更新、插槽注入与面板替换
 anchors: [src/lib.rs, src/extensions.rs, src/bridge.rs, src/nav.rs, src/commands.rs, src/pages/mod.rs]
-verified: 2026-12-09
+verified: 2026-12-10
 ---
 
 ## 结论

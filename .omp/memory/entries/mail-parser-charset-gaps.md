@@ -3,7 +3,7 @@ id: mail-parser-charset-gaps
 kind: gotcha
 summary: mail-parser(full_encoding)把 ISO-2022-KR 与 HZ-GB-2312 整段替换为占位符,引擎在 parse/charsets.rs 自行解码;新增字符集问题先查这里
 anchors: [crates/fluxmail-engine/src/parse/charsets.rs, Cargo.toml]
-verified: 2026-12-09
+verified: 2026-12-10
 ---
 
 ## 结论
