@@ -259,6 +259,13 @@ pub fn AccountsSettingsModule() -> impl IntoElement {
     pages::accounts_settings_surface()
 }
 
+/// Standalone close-window behavior and open-at-login settings module
+/// (desktops).
+#[component]
+pub fn GeneralSettingsModule() -> impl IntoElement {
+    pages::general_settings_surface()
+}
+
 /// Standalone theme, palette, language, and window glass settings module.
 #[component]
 pub fn AppearanceSettingsModule() -> impl IntoElement {
@@ -851,11 +858,12 @@ impl FluxMailNav {
         with_active_app(|app| app.nav.open_compose(req))
     }
 
-    /// Opens Settings at `"accounts"`, `"appearance"`, or a registered custom
-    /// settings section ID.
+    /// Opens Settings at `"accounts"`, `"general"`, `"appearance"`, or a
+    /// registered custom settings section ID.
     pub async fn open_settings(section: Option<SharedString>) -> Result<(), String> {
         let target = match section.as_deref().map(str::trim) {
             None | Some("") | Some("accounts") => SettingsSection::Accounts,
+            Some("general") => SettingsSection::General,
             Some("appearance") => SettingsSection::Appearance,
             Some("notifications") => SettingsSection::Notifications,
             Some("translation") => SettingsSection::Translation,

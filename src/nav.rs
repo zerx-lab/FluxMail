@@ -216,6 +216,9 @@ fn standard_name_locale_key(name: &str) -> Option<&'static str> {
 pub(crate) enum SettingsSection {
     #[default]
     Accounts,
+    /// The app's lifecycle on the desktops: what closing the window does
+    /// and opening at login.
+    General,
     Appearance,
     Notifications,
     Translation,
@@ -225,8 +228,9 @@ pub(crate) enum SettingsSection {
 
 impl SettingsSection {
     /// Built-in sections, in their default order.
-    pub(crate) const ALL: [SettingsSection; 4] = [
+    pub(crate) const ALL: [SettingsSection; 5] = [
         SettingsSection::Accounts,
+        SettingsSection::General,
         SettingsSection::Appearance,
         SettingsSection::Notifications,
         SettingsSection::Translation,
@@ -235,6 +239,7 @@ impl SettingsSection {
     /// Whether `self` should be presented on the active platform.
     pub(crate) fn is_available(self) -> bool {
         match self {
+            SettingsSection::General => is_desktop(),
             SettingsSection::Notifications => crate::store::macos_mail_alerts_supported(),
             _ => true,
         }
@@ -244,6 +249,7 @@ impl SettingsSection {
     pub(crate) fn builtin_label(self) -> Option<&'static str> {
         match self {
             SettingsSection::Accounts => Some("settings.accounts"),
+            SettingsSection::General => Some("settings.general"),
             SettingsSection::Appearance => Some("settings.appearance"),
             SettingsSection::Notifications => Some("settings.notifications"),
             SettingsSection::Translation => Some("settings.translation"),
@@ -255,6 +261,7 @@ impl SettingsSection {
     pub(crate) fn title(self, extensions: Extensions) -> UiLabel {
         match self {
             SettingsSection::Accounts => UiLabel::Key("settings.accounts"),
+            SettingsSection::General => UiLabel::Key("settings.general"),
             SettingsSection::Appearance => UiLabel::Key("settings.appearance"),
             SettingsSection::Notifications => UiLabel::Key("settings.notifications"),
             SettingsSection::Translation => UiLabel::Key("settings.translation"),

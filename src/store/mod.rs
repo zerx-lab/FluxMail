@@ -17,6 +17,7 @@ mod message;
 mod notification_tests;
 mod notifications;
 mod preferences;
+mod residency;
 mod server_settings;
 use std::{
     collections::{HashMap, VecDeque},
@@ -43,9 +44,10 @@ pub(crate) use mail_alerts::{
 pub(crate) use message::{Message, failure as describe};
 pub(crate) use notifications::Notifications;
 pub(crate) use preferences::{
-    Blur, Glass, Language, MailNotificationMode, Palette, Preferences, ThemeMode,
+    Blur, CloseAction, Glass, Language, MailNotificationMode, Palette, Preferences, ThemeMode,
     TranslationTarget, use_preferences,
 };
+pub(crate) use residency::{Residency, try_use_residency};
 
 /// Final outcome of a completed background send/draft task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

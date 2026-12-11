@@ -7,7 +7,8 @@ use nsh_core::prelude::*;
 
 use super::{
     accounts::accounts_settings_surface, appearance::appearance_settings_surface,
-    notifications::notifications_settings_surface, translation::translation_settings_surface,
+    general::general_settings_surface, notifications::notifications_settings_surface,
+    translation::translation_settings_surface,
 };
 use crate::{
     extensions::{ExtensionId, Extensions, SurfaceId, ensure_extensions},
@@ -24,6 +25,7 @@ fn sections(extensions: Extensions) -> Vec<TabItem<SettingsSection>> {
         .map(|section| {
             let glyph = match section {
                 SettingsSection::Accounts => Icon::Account,
+                SettingsSection::General => Icon::Settings,
                 SettingsSection::Appearance | SettingsSection::Extension(_) => Icon::Palette,
                 SettingsSection::Notifications => Icon::Bell,
                 SettingsSection::Translation => Icon::Languages,
@@ -144,6 +146,10 @@ fn section_body(nav: Nav, extensions: Extensions, titled: bool) -> impl IntoElem
                 SettingsSection::Accounts => (
                     SharedString::from(nsh_core::t!("settings.accounts")),
                     accounts_settings_surface().into_element(),
+                ),
+                SettingsSection::General => (
+                    SharedString::from(nsh_core::t!("settings.general")),
+                    general_settings_surface().into_element(),
                 ),
                 SettingsSection::Appearance => (
                     SharedString::from(nsh_core::t!("settings.appearance")),

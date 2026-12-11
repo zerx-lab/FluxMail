@@ -285,6 +285,19 @@ impl MailNotificationMode {
     }
 }
 
+/// What closing the main window does on the desktops (its close button,
+/// the close key, `⌘W` / `Ctrl+W` with no tab to close).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CloseAction {
+    /// Hides the window; the app keeps syncing and alerting from the menu
+    /// bar (the system tray elsewhere) until the person quits it.
+    #[default]
+    Background,
+    /// Quits the app.
+    Quit,
+}
+
 /// What is saved: every preference, each its default when the saved JSON
 /// leaves it out (one saved by an older version).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -296,6 +309,7 @@ struct Saved {
     glass: Glass,
     translation: TranslationPreferences,
     mail_notification: MailNotificationMode,
+    close_action: CloseAction,
 }
 
 /// A `Copy` handle to the preferences. [`provide_context`] it once, at the
@@ -309,6 +323,7 @@ pub(crate) struct Preferences {
     glass: Signal<Glass>,
     translation: Signal<TranslationPreferences>,
     mail_notification: Signal<MailNotificationMode>,
+    close_action: Signal<CloseAction>,
 }
 
 /// Returns the ambient [`Preferences`], or loads and provides them when a
@@ -342,6 +357,7 @@ impl Preferences {
             glass: signal(saved.glass.clamped()),
             translation: signal(saved.translation),
             mail_notification: signal(saved.mail_notification),
+            close_action: signal(saved.close_action),
         }
     }
 
@@ -367,6 +383,10 @@ impl Preferences {
 
     pub(crate) fn mail_notification(self) -> MailNotificationMode {
         self.mail_notification.get()
+    }
+
+    pub(crate) fn close_action(self) -> CloseAction {
+        self.close_action.get()
     }
 
     pub(crate) fn set_theme_mode(self, mode: ThemeMode) {
@@ -442,6 +462,10 @@ impl Preferences {
         self.change(self.mail_notification, mode);
     }
 
+    pub(crate) fn set_close_action(self, action: CloseAction) {
+        self.change(self.close_action, action);
+    }
+
     /// Sets `value` and saves, unless it is what the signal holds.
     fn change<T: PartialEq + 'static>(self, signal: Signal<T>, value: T) {
         if signal.with_untracked(|current| *current == value) {
@@ -459,6 +483,7 @@ impl Preferences {
             glass: self.glass.get_untracked(),
             translation: self.translation.get_untracked(),
             mail_notification: self.mail_notification.get_untracked(),
+            close_action: self.close_action.get_untracked(),
         };
         match serde_json::to_string(&saved) {
             Ok(json) => {
@@ -482,6 +507,7 @@ mod tests {
         assert_eq!(saved.glass, Glass::default());
         assert_eq!(saved.theme_mode, ThemeMode::System);
         assert_eq!(saved.mail_notification, MailNotificationMode::DynamicIsland);
+        assert_eq!(saved.close_action, CloseAction::Background);
     }
 
     #[test]

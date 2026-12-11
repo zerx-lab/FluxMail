@@ -22,7 +22,7 @@ use crate::{
     },
     i18n::tr,
     nav::{ComposeRequest, Nav, SettingsSection, Tab, ensure_nav},
-    store::{ColumnLayout, Store, use_preferences, use_store},
+    store::{ColumnLayout, Store, try_use_residency, use_preferences, use_store},
     ui::{self, Activity, ButtonSize, Icon, PaletteItem, StripTab, UiLabel, Variant, activity},
 };
 
@@ -46,11 +46,12 @@ fn workbench_view() -> impl IntoElement {
         nav,
         prefs,
         extensions,
+        residency: try_use_residency(),
     };
     for command in Command::all().into_iter().chain([Command::Palette]) {
         if let Some(chord) = command.shortcut(extensions) {
             on_key(&chord, move |_| {
-                if command.available(cx) {
+                if let Some(command) = command.for_shortcut(cx) {
                     command.run(cx);
                 }
             });

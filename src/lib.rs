@@ -37,17 +37,18 @@ pub use crate::{
         AttachmentSecurityInspectorExtEvent, AttachmentSecurityInspectorExtProps, CommandExt,
         CommandExtEvent, CommandExtProps, ComposeModule, ComposeModuleEvent, ComposeModuleProps,
         ContactsModule, ExtensionHost, ExtensionSlot, ExtensionSlotProps, FluxMailNav,
-        FluxMailPrefs, FluxMailStore, MailListModule, MailModule, MailReaderModule,
-        MailSidebarModule, NotificationsSettingsModule, SettingsModule, SettingsSectionExt,
-        SettingsSectionExtProps, SurfaceOverride, SurfaceOverrideProps, TaskBellModule,
-        TranslationSettingsModule, TranslatorProviderExt, TranslatorProviderExtEvent,
-        TranslatorProviderExtProps, WelcomeModule, WorkbenchModule, WorkspacePlace,
-        WorkspacePlaceProps, accounts_settings_module, add_account_dialog_module, app_provider,
-        appearance_settings_module, attachment_security_inspector_ext, command_ext, compose_module,
-        contacts_module, extension_slot, mail_list_module, mail_module, mail_reader_module,
-        mail_sidebar_module, notifications_settings_module, settings_module, settings_section_ext,
-        surface_override, task_bell_module, translation_settings_module, translator_provider_ext,
-        welcome_module, workbench_module, workspace_place,
+        FluxMailPrefs, FluxMailStore, GeneralSettingsModule, MailListModule, MailModule,
+        MailReaderModule, MailSidebarModule, NotificationsSettingsModule, SettingsModule,
+        SettingsSectionExt, SettingsSectionExtProps, SurfaceOverride, SurfaceOverrideProps,
+        TaskBellModule, TranslationSettingsModule, TranslatorProviderExt,
+        TranslatorProviderExtEvent, TranslatorProviderExtProps, WelcomeModule, WorkbenchModule,
+        WorkspacePlace, WorkspacePlaceProps, accounts_settings_module, add_account_dialog_module,
+        app_provider, appearance_settings_module, attachment_security_inspector_ext, command_ext,
+        compose_module, contacts_module, extension_slot, general_settings_module,
+        mail_list_module, mail_module, mail_reader_module, mail_sidebar_module,
+        notifications_settings_module, settings_module, settings_section_ext, surface_override,
+        task_bell_module, translation_settings_module, translator_provider_ext, welcome_module,
+        workbench_module, workspace_place,
     },
     extensions::{
         ActivityPlacement, AttachmentInspectionFuture, AttachmentInspectionInput,
@@ -62,7 +63,7 @@ pub use crate::{
 };
 use crate::{
     nav::Nav,
-    store::{Load, MailAlerts, Preferences},
+    store::{Load, MailAlerts, Preferences, Residency},
 };
 
 /// The app's modular UI set (`nsh.json` `"rust"`): every standalone surface
@@ -81,6 +82,7 @@ fn native(registry: &mut Registry) {
         .register::<ContactsModule>()
         .register::<SettingsModule>()
         .register::<AccountsSettingsModule>()
+        .register::<GeneralSettingsModule>()
         .register::<AppearanceSettingsModule>()
         .register::<NotificationsSettingsModule>()
         .register::<TranslationSettingsModule>()
@@ -241,6 +243,8 @@ fn app_shell(
     }
     let alerts = MailAlerts::start(store, prefs, nav);
     provide_context(alerts);
+    let residency = Residency::start(store, prefs, nav);
+    provide_context(residency);
     bridge::bind_active_app(store, nav, prefs, extensions);
 
     let surface = computed(move || match store.load() {
@@ -251,7 +255,9 @@ fn app_shell(
     });
     let ext_nodes = extension_children.filter(|c| !c.is_empty());
     let content = move || {
-        alerts.bind_main_window(current_window());
+        let window = current_window();
+        alerts.bind_main_window(window.clone());
+        residency.bind_main_window(window);
         view()
             .flex_1()
             .text_color(move || theme().foreground)
@@ -274,5 +280,8 @@ fn app_shell(
         .id("main")
         .restore_bounds(true)
         .attributes(ui::appearance::window_attributes(prefs))
+        // Closing is the app's: it hides to the menu bar or quits, as the
+        // person chose (`ui::appearance::window_attributes` keeps it open).
+        .on_close_press(move |reason| residency.close_main_window(reason))
         .content(content)
 }

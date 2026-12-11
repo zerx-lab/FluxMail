@@ -264,21 +264,27 @@ fn the_settings_open_as_a_tab_and_close_with_it() {
 }
 
 #[test]
-fn closing_the_tab_shown_shows_the_one_before_it() {
-    let dir = tempdir().unwrap();
-    let mut app = desktop(Os::MacOs, 1200.0, dir.path());
-    add_first_account(&mut app);
+fn closing_the_tab_shown_shows_the_one_before_it_then_closes_the_window() {
+    for (os, primary) in [(Os::MacOs, "Meta"), (Os::Windows, "Control")] {
+        let close = format!("{primary}+w");
+        let dir = tempdir().unwrap();
+        let mut app = desktop(os, 1200.0, dir.path());
+        add_first_account(&mut app);
 
-    app.press_key("Meta+,").unwrap();
-    app.wait_for("role:tab[Accounts]").unwrap();
+        app.press_key(&format!("{primary}+,")).unwrap();
+        app.wait_for("role:tab[Accounts]").unwrap();
 
-    app.press_key("Meta+w").unwrap();
+        app.press_key(&close).unwrap();
 
-    app.wait_for(INBOX).unwrap();
-    app.wait_for_gone(CLOSE_SETTINGS, GONE).unwrap();
-    // The mail stays: there is no tab to close.
-    app.press_key("Meta+w").unwrap();
-    assert!(app.screen().matches(INBOX).unwrap());
+        app.wait_for(INBOX).unwrap();
+        app.wait_for_gone(CLOSE_SETTINGS, GONE).unwrap();
+        assert!(app.window_state("main").unwrap().unwrap().visible);
+        // The mail cannot close: the shortcut closes the window instead,
+        // which keeps running in the background by default.
+        app.press_key(&close).unwrap();
+        assert!(!app.window_state("main").unwrap().unwrap().visible, "{os:?}");
+        assert!(!app.quit(), "{os:?}");
+    }
 }
 
 #[test]

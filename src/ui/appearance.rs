@@ -93,7 +93,8 @@ pub(crate) fn main_window_options() -> MainWindowOptions {
 /// The main window's attributes, following the language (its title) and
 /// the glass: the app's own title bar, the least size its columns work at,
 /// and a transparent window while the glass is on, over the system's
-/// material on Windows (macOS draws [`window_glass`] instead).
+/// material on Windows (macOS draws [`window_glass`] instead). A close
+/// press leaves it open: `store::Residency` hides it or quits.
 pub(crate) fn window_attributes(prefs: Preferences) -> impl Fn() -> WindowAttributes + 'static {
     move || {
         let glass = active_glass(prefs);
@@ -102,6 +103,7 @@ pub(crate) fn window_attributes(prefs: Preferences) -> impl Fn() -> WindowAttrib
         attributes.title = Some(nsh_core::t!("app.name"));
         attributes.title_bar = Some(main_title_bar());
         attributes.transparent = Some(glass.is_some());
+        attributes.close_on_press = Some(false);
         attributes.backdrop = Some(match glass {
             Some(glass) if os() != Os::MacOs => backdrop(glass.blur),
             _ => Backdrop::None,

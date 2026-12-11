@@ -3,12 +3,12 @@
 //! optional shortcut, and what it does; the palette and the shortcuts both
 //! read them from here, so a new command is one more entry.
 
-use nsh_core::prelude::SharedString;
+use nsh_core::{desktop::CloseReason, prelude::SharedString};
 
 use crate::{
     extensions::{ExtensionId, Extensions},
     nav::{AddStep, Mailbox, Nav, SettingsSection, Tab},
-    store::{Preferences, ThemeMode},
+    store::{Preferences, Residency, ThemeMode},
     ui::UiLabel,
 };
 
@@ -29,6 +29,9 @@ pub(crate) enum Command {
     Theme(ThemeMode),
     /// Closes the tab shown.
     CloseTab,
+    /// Closes the main window: hides it to the menu bar or quits, as the
+    /// person chose.
+    CloseWindow,
     /// Opens the command palette.
     Palette,
     /// Invokes a dynamically registered extension command.
@@ -76,6 +79,8 @@ pub(crate) struct Context {
     pub(crate) nav: Nav,
     pub(crate) prefs: Preferences,
     pub(crate) extensions: Extensions,
+    /// The main window's owner; `None` in a tree that does not own it.
+    pub(crate) residency: Option<Residency>,
 }
 
 impl Command {
@@ -87,6 +92,7 @@ impl Command {
         all.extend(SettingsSection::ALL.map(Command::Settings));
         all.extend([ThemeMode::System, ThemeMode::Light, ThemeMode::Dark].map(Command::Theme));
         all.push(Command::CloseTab);
+        all.push(Command::CloseWindow);
         all
     }
 
@@ -121,6 +127,7 @@ impl Command {
         push_custom(&mut all, Group::Theme);
 
         all.push(Command::CloseTab);
+        all.push(Command::CloseWindow);
         push_custom(&mut all, Group::View);
 
         push_custom(&mut all, Group::Extensions);
@@ -139,6 +146,7 @@ impl Command {
             Command::Theme(ThemeMode::Light) => Some("appearance.mode.light"),
             Command::Theme(ThemeMode::Dark) => Some("appearance.mode.dark"),
             Command::CloseTab => Some("command.close_tab"),
+            Command::CloseWindow => Some("command.close_window"),
             Command::Palette => Some("command.palette"),
             Command::GoToExtension(_) | Command::Extension(_) => None,
         }
@@ -158,6 +166,7 @@ impl Command {
             Command::Theme(ThemeMode::Light) => UiLabel::Key("appearance.mode.light"),
             Command::Theme(ThemeMode::Dark) => UiLabel::Key("appearance.mode.dark"),
             Command::CloseTab => UiLabel::Key("command.close_tab"),
+            Command::CloseWindow => UiLabel::Key("command.close_window"),
             Command::Palette => UiLabel::Key("command.palette"),
             Command::Extension(id) => extensions
                 .command_untracked(id)
@@ -171,7 +180,7 @@ impl Command {
             Command::AddAccount => Group::Accounts,
             Command::Settings(_) => Group::Settings,
             Command::Theme(_) => Group::Theme,
-            Command::CloseTab | Command::Palette => Group::View,
+            Command::CloseTab | Command::CloseWindow | Command::Palette => Group::View,
             Command::Extension(id) => extensions
                 .command_untracked(id)
                 .map_or(Group::Extensions, |cmd| cmd.group),
@@ -183,6 +192,7 @@ impl Command {
         match self {
             Command::Settings(SettingsSection::Accounts) => Some("mod+,"),
             Command::CloseTab => Some("mod+w"),
+            Command::CloseWindow => Some("mod+shift+w"),
             Command::Palette => Some("mod+k"),
             _ => None,
         }
@@ -201,10 +211,12 @@ impl Command {
         None
     }
 
-    /// Whether it does something now: closing needs a closable tab shown.
+    /// Whether it does something now: closing needs a closable tab shown,
+    /// or the main window's owner.
     pub(crate) fn available(self, cx: Context) -> bool {
         match self {
             Command::CloseTab => cx.nav.active().closable_with(cx.extensions),
+            Command::CloseWindow => cx.residency.is_some(),
             Command::Settings(section) => section.is_available(),
             Command::Extension(id) => cx
                 .extensions
@@ -212,6 +224,19 @@ impl Command {
                 .is_some_and(|cmd| (cmd.available)()),
             _ => true,
         }
+    }
+
+    /// What its shortcut runs now: itself while available, else what it
+    /// falls back to. `⌘W` / `Ctrl+W` closes the window when no tab can
+    /// close, as an editor's does.
+    pub(crate) fn for_shortcut(self, cx: Context) -> Option<Command> {
+        let fallback = match self {
+            Command::CloseTab => Some(Command::CloseWindow),
+            _ => None,
+        };
+        std::iter::once(self)
+            .chain(fallback)
+            .find(|command| command.available(cx))
     }
 
     /// Whether it is the choice of a set that holds now: the theme in use.
@@ -232,6 +257,7 @@ impl Command {
             nav,
             prefs,
             extensions,
+            residency,
         } = cx;
         match self {
             Command::GoTo(mailbox) => nav.select_mailbox(mailbox),
@@ -241,6 +267,11 @@ impl Command {
             Command::Settings(section) => nav.open_settings(section),
             Command::Theme(mode) => prefs.set_theme_mode(mode),
             Command::CloseTab => nav.close(nav.active()),
+            Command::CloseWindow => {
+                if let Some(residency) = residency {
+                    residency.close_main_window(CloseReason::Shortcut);
+                }
+            }
             Command::Palette => nav.open_palette(),
             Command::Extension(id) => {
                 if let Some(cmd) = extensions.command_untracked(id) {
@@ -293,7 +324,7 @@ mod tests {
                 Command::AddAccount => Group::Accounts,
                 Command::Settings(_) => Group::Settings,
                 Command::Theme(_) => Group::Theme,
-                Command::CloseTab | Command::Palette => Group::View,
+                Command::CloseTab | Command::CloseWindow | Command::Palette => Group::View,
                 Command::Extension(_) => Group::Extensions,
             })
             .collect();

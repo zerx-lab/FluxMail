@@ -116,6 +116,8 @@ pub enum SlotId {
     ContactsHeader,
     /// Additional sections below the Accounts settings list.
     SettingsAccountsAfter,
+    /// Additional sections below the General settings controls (desktops).
+    SettingsGeneralAfter,
     /// Additional sections below the Appearance settings controls.
     SettingsAppearanceAfter,
     /// Additional sections below the Notifications settings controls (macOS).
@@ -148,6 +150,7 @@ impl SlotId {
             Self::ComposeFooter => "composeFooter",
             Self::ContactsHeader => "contactsHeader",
             Self::SettingsAccountsAfter => "settingsAccountsAfter",
+            Self::SettingsGeneralAfter => "settingsGeneralAfter",
             Self::SettingsAppearanceAfter => "settingsAppearanceAfter",
             Self::SettingsNotificationsAfter => "settingsNotificationsAfter",
             Self::SettingsTranslationAfter => "settingsTranslationAfter",
@@ -185,6 +188,8 @@ pub enum SurfaceId {
     Settings,
     /// Accounts management settings section.
     SettingsAccounts,
+    /// Close-window behavior and open-at-login settings section (desktops).
+    SettingsGeneral,
     /// Theme, palette, language, and window glass settings section.
     SettingsAppearance,
     /// macOS incoming mail notification & Dynamic Island settings section.
@@ -208,6 +213,7 @@ impl SurfaceId {
     pub const CONTACTS: Self = Self::Contacts;
     pub const SETTINGS: Self = Self::Settings;
     pub const SETTINGS_ACCOUNTS: Self = Self::SettingsAccounts;
+    pub const SETTINGS_GENERAL: Self = Self::SettingsGeneral;
     pub const SETTINGS_APPEARANCE: Self = Self::SettingsAppearance;
     pub const SETTINGS_NOTIFICATIONS: Self = Self::SettingsNotifications;
     pub const SETTINGS_TRANSLATION: Self = Self::SettingsTranslation;
@@ -227,6 +233,7 @@ impl SurfaceId {
             Self::Contacts => "contacts",
             Self::Settings => "settings",
             Self::SettingsAccounts => "settingsAccounts",
+            Self::SettingsGeneral => "settingsGeneral",
             Self::SettingsAppearance => "settingsAppearance",
             Self::SettingsNotifications => "settingsNotifications",
             Self::SettingsTranslation => "settingsTranslation",
