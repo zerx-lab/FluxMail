@@ -3,7 +3,7 @@ id: nav-page-opaque-backdrop
 kind: gotcha
 summary: NSH 0.7.2 起(0.9.0 仍在)在 macOS/Windows 给每个 nav_page(ViewKind::Screen)垫一层窗口色不透明底,会盖住窗口玻璃;桌面主窗口表面不要用 nav_stack/nav_page
 anchors: [src/ui/pane.rs, src/ui/splash.rs, tests/mail.rs]
-verified: 2026-12-10
+verified: 2026-12-11
 ttl_days: 90
 ---
 
