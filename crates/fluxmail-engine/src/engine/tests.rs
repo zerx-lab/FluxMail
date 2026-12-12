@@ -420,6 +420,126 @@ fn configuring_an_unknown_account_is_not_found_without_a_login() {
 }
 
 #[test]
+fn undo_an_offline_gmail_junk_move_restores_its_identity_and_leaves_other_moves_queued() {
+    use crate::{MailboxRecord, NewMessage, QueuedOp, ops};
+
+    let fx = Fixture::new();
+    let account = fx.account("ada@gmail.com").id;
+    let mut storage = fx.storage.clone();
+    storage
+        .set_account_settings(
+            account,
+            &ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
+        )
+        .unwrap();
+    let mut folder = |remote: &str, role| {
+        storage
+            .insert_mailbox(
+                account,
+                &MailboxRecord {
+                    remote: remote.to_owned(),
+                    path: vec![remote.to_owned()],
+                    role,
+                    subscribed: true,
+                    selectable: true,
+                    parent_remote: None,
+                },
+            )
+            .unwrap()
+            .mailbox
+            .id
+    };
+    let inbox = folder("INBOX", MailboxRole::Inbox);
+    let junk = folder("SPAM", MailboxRole::Junk);
+    let archive = folder("Archive", MailboxRole::Archive);
+    let [message, other, third]: [MessageSummary; 3] = storage
+        .insert_messages(
+            inbox,
+            ["first", "second", "third"]
+                .into_iter()
+                .map(|id| NewMessage {
+                    remote_id: Some(id.to_owned()),
+                    subject: id.to_owned(),
+                    keywords: vec!["$NotJunk".to_owned(), "work".to_owned()],
+                    ..NewMessage::default()
+                })
+                .collect(),
+        )
+        .unwrap()
+        .added
+        .try_into()
+        .unwrap();
+    storage.set_mailbox_counts(inbox, 3, 3).unwrap();
+    let engine = engine(&fx);
+    let original = storage.message_location(message.id).unwrap().unwrap();
+
+    engine
+        .execute(Command::MoveMessages {
+            messages: vec![other.id, third.id],
+            to: archive,
+        })
+        .unwrap();
+    engine
+        .execute(Command::MarkJunk {
+            messages: vec![message.id],
+            junk: true,
+        })
+        .unwrap();
+    engine
+        .execute(Command::SetFlags {
+            messages: vec![message.id],
+            change: FlagChange {
+                seen: Some(true),
+                flagged: Some(true),
+                add_keywords: vec!["later".to_owned()],
+                ..FlagChange::default()
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        storage.message_location(message.id).unwrap().unwrap().mailbox,
+        junk
+    );
+    let [batch, entry]: [QueuedOp; 2] = storage.queued_ops(account).unwrap().try_into().unwrap();
+    let mut worker_snapshot = ops::Op::decode(&entry).unwrap();
+
+    engine
+        .execute(Command::UndoMessageMove {
+            message: message.id,
+            from: inbox,
+            to: junk,
+            junk_keywords: Some(vec!["$NotJunk".to_owned()]),
+        })
+        .unwrap();
+    assert!(matches!(
+        engine.execute(Command::UndoMessageMove {
+            message: other.id,
+            from: inbox,
+            to: archive,
+            junk_keywords: None,
+        }),
+        Err(Error::MessageBusy(id)) if id == other.id
+    ));
+    assert!(!worker_snapshot.claim_move(&mut storage, entry.id).unwrap());
+    assert_eq!(storage.queued_ops(account).unwrap(), [batch]);
+
+    let restored = storage.message_location(message.id).unwrap().unwrap();
+    assert_eq!(restored.mailbox, inbox);
+    assert_eq!(restored.uid, original.uid);
+    assert_eq!(restored.remote_id, original.remote_id);
+    assert_eq!(restored.keywords, ["$NotJunk", "later", "work"]);
+    assert!(restored.flags.seen);
+    assert!(restored.flags.flagged);
+    let counts = |id| {
+        let mailbox = storage.mailbox(id).unwrap().unwrap().mailbox;
+        (mailbox.total, mailbox.unread)
+    };
+    assert_eq!(counts(inbox), (1, 0));
+    assert_eq!(counts(junk), (0, 0));
+    assert_eq!(counts(archive), (2, 2));
+}
+
+#[test]
 fn gmail_and_imap_cannot_reuse_each_others_remote_cache() {
     for (previous, next, secret) in [
         (

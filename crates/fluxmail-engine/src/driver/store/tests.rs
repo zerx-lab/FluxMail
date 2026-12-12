@@ -1562,6 +1562,7 @@ fn graph_settles_copy_and_a_refused_move_restores_original() {
         to,
         add_keywords: vec![],
         remove_keywords: vec![],
+        can_cancel: true,
     });
     assert!(
         matches!(rig.run(&script, &Scope::Only(vec![])), Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Protocol)
@@ -1643,6 +1644,7 @@ fn graph_copy_with_lost_response_is_never_replayed_after_restart() {
         to,
         add_keywords: vec![],
         remove_keywords: vec![],
+        can_cancel: true,
     });
     assert!(
         matches!(rig.run(&script, &Scope::Only(vec![])), Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Unreachable)

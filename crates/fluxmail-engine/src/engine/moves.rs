@@ -30,7 +30,7 @@ use super::transfer::import_target;
 use crate::driver::Placement;
 use crate::ops::{self, Op, Origin};
 use crate::shared::{Ctx, Locked, Shared};
-use crate::{Error, Storage};
+use crate::{Error, QueuedOp, Relocation, Storage};
 
 impl Engine {
     /// Moves the messages to the mailbox `to`, which can be of another
@@ -45,6 +45,64 @@ impl Engine {
         let mut storage = self.shared.lock()?;
         let placed = place(&*storage, own)?;
         self.move_placed(&mut storage, placed, to, &FlagChange::default())
+    }
+
+    pub(super) fn undo_message_move(
+        &self,
+        message: MessageId,
+        from: MailboxId,
+        to: MailboxId,
+        junk_keywords: Option<Vec<String>>,
+    ) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        let location = storage
+            .message_location(message)?
+            .ok_or(Error::MessageNotFound(message))?;
+        if location.mailbox != to {
+            return Err(Error::MessageMoved(message));
+        }
+        let account = location.account;
+        if target_account(&*storage, from)? != account {
+            return Err(Error::CrossAccount);
+        }
+        let restore_keywords = junk_keywords.is_some();
+        let retag = if let Some(keywords) = junk_keywords {
+            ensure_rights(&*storage, [to], Needs::Write)?;
+            restore_junk_keywords(&*storage, account, &location.keywords, keywords)?
+        } else {
+            FlagChange::default()
+        };
+        let placed = Placed {
+            id: message,
+            location,
+        };
+        if from == to {
+            return if retag.is_empty() {
+                Ok(())
+            } else {
+                change_flags(&self.shared, &mut storage, vec![placed], &retag)
+            };
+        }
+
+        vet_rights(&*storage, std::iter::once(&placed), from, true)?;
+        if let Some((queued, origin)) =
+            cancellable_move(&*storage, account, message, from, to, restore_keywords)?
+        {
+            cancel_move(&mut storage, &queued, origin, &placed, &retag)?;
+            self.shared.push_flags(account);
+            return Ok(());
+        }
+
+        let push = |account| self.shared.push_flags(account);
+        relocate(
+            &self.shared,
+            &push,
+            &mut storage,
+            vec![placed],
+            from,
+            &retag,
+            MoveMode::Undo,
+        )
     }
 
     /// Copies the messages into the mailbox `to`, which can be of another
@@ -259,6 +317,132 @@ fn phishing_change() -> FlagChange {
     change
 }
 
+/// Builds a change from the current flags, so unrelated keywords (including
+/// any added since the move) remain in place.
+fn restore_junk_keywords(
+    storage: &dyn Storage,
+    account: AccountId,
+    current: &[String],
+    original: Vec<String>,
+) -> Result<FlagChange, Error> {
+    let is_junk_keyword = |keyword: &str| {
+        [KEYWORD_JUNK, KEYWORD_NOT_JUNK, KEYWORD_PHISHING]
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(keyword))
+    };
+    if let Some(invalid) = original.iter().find(|keyword| !is_junk_keyword(keyword)) {
+        return Err(Error::InvalidKeyword(invalid.clone()));
+    }
+    let rules = KeywordRules::of(storage, account)?;
+    let matches = |left: &str, right: &str| {
+        if matches!(rules, KeywordRules::Graph) {
+            left == right
+        } else {
+            left.eq_ignore_ascii_case(right)
+        }
+    };
+    let remove_keywords = current
+        .iter()
+        .filter(|keyword| {
+            is_junk_keyword(keyword) && !original.iter().any(|prior| matches(prior, keyword))
+        })
+        .cloned()
+        .collect();
+    let add_keywords = original
+        .into_iter()
+        .filter(|keyword| !current.iter().any(|present| matches(present, keyword)))
+        .collect();
+    Ok(FlagChange {
+        add_keywords,
+        remove_keywords,
+        ..FlagChange::default()
+    })
+}
+
+/// Finds the exact unsent operation to take back. A batch remains intact,
+/// as do moves already claimed by the worker or of a different kind.
+fn cancellable_move(
+    storage: &dyn Storage,
+    account: AccountId,
+    message: MessageId,
+    from: MailboxId,
+    to: MailboxId,
+    restore_keywords: bool,
+) -> Result<Option<(QueuedOp, Origin)>, Error> {
+    for entry in storage.queued_ops(account)? {
+        if entry.discarded || entry.kind != crate::OpKind::Move {
+            continue;
+        }
+        let Some(Op::Move {
+            mut items,
+            to: target,
+            add_keywords,
+            remove_keywords,
+            can_cancel: true,
+        }) = Op::decode(&entry)
+        else {
+            continue;
+        };
+        let had_keywords = !add_keywords.is_empty() || !remove_keywords.is_empty();
+        if target == to
+            && restore_keywords == had_keywords
+            && let [origin] = items.as_slice()
+            && origin.id == message
+            && origin.mailbox == from
+        {
+            return Ok(items.pop().map(|origin| (entry, origin)));
+        }
+    }
+    Ok(None)
+}
+
+/// Takes an unsent move off the queue and restores its server identity.
+/// The same lock protects this change and the worker's replay claim.
+fn cancel_move(
+    storage: &mut Locked<'_>,
+    queued: &QueuedOp,
+    origin: Origin,
+    placed: &Placed,
+    retag: &FlagChange,
+) -> Result<(), Error> {
+    let from = origin.mailbox;
+    let to = placed.location.mailbox;
+    let account = placed.location.account;
+    let restored = if retag.is_empty() {
+        None
+    } else {
+        let rules = KeywordRules::of(&**storage, account)?;
+        Some(rules.apply(retag, &placed.location.keywords))
+    };
+    let relocated = storage.relocate_messages(&[Relocation {
+        id: placed.id,
+        mailbox: from,
+        uid: Some(origin.uid),
+        remote_id: origin.remote_id,
+    }])?;
+    let mut moved = relocated.moved;
+    if !moved.is_empty()
+        && let Some(restored) = restored
+    {
+        for summary in storage.set_keywords(&[(placed.id, restored)], true)? {
+            upsert(&mut moved, summary);
+        }
+    }
+    let unread = i64::from(u8::from(!placed.location.flags.seen));
+    ops::shift_counts(&mut **storage, to, -1, -unread)?;
+    if !moved.is_empty() {
+        ops::shift_counts(&mut **storage, from, 1, unread)?;
+        storage.publish(Event::MessagesUpserted(moved));
+    }
+    if !relocated.dropped.is_empty() {
+        storage.publish(Event::MessagesRemoved {
+            ids: relocated.dropped,
+        });
+    }
+    ops::finish(storage, queued)?;
+    announce_mailboxes(storage, account)
+}
+
 /// Moves `placed` to the mailbox `to`, adding and removing the keywords
 /// of `retag` on the way. Messages already in `to` are left alone. `push`
 /// asks the account's worker to send the change to its server, still under
@@ -271,7 +455,7 @@ pub(super) fn move_with(
     to: MailboxId,
     retag: &FlagChange,
 ) -> Result<(), Error> {
-    relocate(shared, push, storage, placed, to, retag, true)
+    relocate(shared, push, storage, placed, to, retag, MoveMode::Settled)
 }
 
 /// [`move_with`] for messages that were copied just now (and checked with
@@ -286,10 +470,17 @@ pub(super) fn move_after_copies(
     to: MailboxId,
     retag: &FlagChange,
 ) -> Result<(), Error> {
-    relocate(shared, push, storage, placed, to, retag, false)
+    relocate(shared, push, storage, placed, to, retag, MoveMode::AfterCopies)
 }
 
-/// `settled`: refuse messages a queued operation has yet to place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MoveMode {
+    Settled,
+    AfterCopies,
+    /// Preserve newer flag changes as dirty when applying the inverse retag.
+    Undo,
+}
+
 fn relocate(
     shared: &Shared,
     push: &dyn Fn(AccountId),
@@ -297,7 +488,7 @@ fn relocate(
     placed: Vec<Placed>,
     to: MailboxId,
     retag: &FlagChange,
-    settled: bool,
+    mode: MoveMode,
 ) -> Result<(), Error> {
     let account = target_account(&**storage, to)?;
     let moving: Vec<Placed> = placed
@@ -310,7 +501,7 @@ fn relocate(
     // A move reads the messages, deletes them from where they were and
     // adds them to `to`.
     vet_rights(&**storage, moving.iter(), to, true)?;
-    if settled {
+    if mode != MoveMode::AfterCopies {
         ensure_settled(&**storage, moving.iter())?;
     }
     let placement = placement_of(&**storage, account)?;
@@ -326,6 +517,7 @@ fn relocate(
         let now = shared.clock.now();
         for (_, items) in by_mailbox(origins.clone()) {
             Op::Move {
+                can_cancel: items.len() == 1,
                 items,
                 to,
                 add_keywords: retag.add_keywords.clone(),
@@ -341,8 +533,10 @@ fn relocate(
             .iter()
             .map(|summary| (summary.id, rules.apply(retag, &summary.keywords)))
             .collect();
-        // The move carries the keywords to the server: not dirty.
-        for summary in storage.set_keywords(&changes, false)? {
+        // The move carries the keywords. Undo also preserves changes to
+        // unrelated flags that may still need to reach the server.
+        let dirty = mode == MoveMode::Undo && placement != Placement::Local;
+        for summary in storage.set_keywords(&changes, dirty)? {
             upsert(&mut upserted, summary);
         }
     }

@@ -27,6 +27,11 @@ impl Round<'_, '_, '_> {
             if self.pause() {
                 return Ok(ControlFlow::Break(()));
             }
+            if matches!(op, Op::Move { can_cancel: true, .. })
+                && !op.claim_move(&mut *self.ctx.lock()?, entry.id)?
+            {
+                continue;
+            }
             if entry.discarded {
                 if self.revert(&op, &mut cancelled)?.is_break() {
                     return Ok(ControlFlow::Break(()));
@@ -71,6 +76,7 @@ impl Round<'_, '_, '_> {
                     to,
                     add_keywords,
                     remove_keywords,
+                    ..
                 } => {
                     let Some(item) = items.last() else { break };
                     match self.replay_move(item, *to, add_keywords, remove_keywords) {
@@ -617,6 +623,7 @@ impl Round<'_, '_, '_> {
                 to,
                 add_keywords,
                 remove_keywords,
+                ..
             } => {
                 self.restore_moves(
                     items,
@@ -653,8 +660,13 @@ impl Round<'_, '_, '_> {
             Op::CreateMailbox { mailbox, .. } => {
                 // Undo dependents first so messages can return to their origins.
                 let queued = ops::queued(&mut *self.ctx.lock()?, self.ctx.account)?;
-                for (entry, dependent) in queued {
+                for (entry, mut dependent) in queued {
                     if dependent.needs(*mailbox) && cancelled.insert(entry.id) {
+                        if matches!(dependent, Op::Move { can_cancel: true, .. })
+                            && !dependent.claim_move(&mut *self.ctx.lock()?, entry.id)?
+                        {
+                            continue;
+                        }
                         if self.revert(&dependent, cancelled)?.is_break() {
                             return Ok(ControlFlow::Break(()));
                         }

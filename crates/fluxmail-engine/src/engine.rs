@@ -369,6 +369,12 @@ impl Engine {
             Command::FetchThread { thread } => self.fetch_thread(thread),
             Command::SetFlags { messages, change } => self.set_flags(messages, &change),
             Command::MoveMessages { messages, to } => self.move_messages(messages, to),
+            Command::UndoMessageMove {
+                message,
+                from,
+                to,
+                junk_keywords,
+            } => self.undo_message_move(message, from, to, junk_keywords),
             Command::CopyMessages { messages, to } => self.copy_messages(messages, to),
             Command::DeleteMessages {
                 messages,

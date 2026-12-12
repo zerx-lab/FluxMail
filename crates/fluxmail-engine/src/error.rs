@@ -117,6 +117,8 @@ pub enum Error {
     MailboxBusy(MailboxId),
     #[error("message {0} is still waiting for its server to finish an earlier change")]
     MessageBusy(MessageId),
+    #[error("message {0} is no longer in the folder it moved to")]
+    MessageMoved(MessageId),
     #[error("no conversation has id {0}")]
     ThreadNotFound(ThreadId),
     #[error(
@@ -276,7 +278,9 @@ impl From<Error> for Failure {
             | Error::OperationNotFound(_)
             | Error::ThreadNotFound(_)
             | Error::NoRoleMailbox { .. } => FailureKind::NotFound,
-            Error::MessageBusy(_) | Error::MailboxBusy(_) => FailureKind::Conflict,
+            Error::MessageBusy(_) | Error::MessageMoved(_) | Error::MailboxBusy(_) => {
+                FailureKind::Conflict
+            }
             Error::DisplayNameTooLong
             | Error::DisplayNameControlCharacters
             | Error::InvalidSyncInterval

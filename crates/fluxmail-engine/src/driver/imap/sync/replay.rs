@@ -57,18 +57,24 @@ impl Round<'_> {
     /// the round's end. A lost connection ends the round at once.
     pub(super) fn replay(&mut self) -> Result<(), Error> {
         let account = self.ctx.account;
-        let queued = ops::queued(&mut *self.ctx.lock()?, account)?;
+        let mut queued = ops::queued(&mut *self.ctx.lock()?, account)?;
         let mut taken_back: HashSet<OpId> = HashSet::new();
-        for (index, (entry, op)) in queued.iter().enumerate() {
+        let mut remaining = queued.as_mut_slice();
+        while let Some(((entry, op), later)) = remaining.split_first_mut() {
+            remaining = later;
             if taken_back.contains(&entry.id) {
                 continue;
             }
             if self.pause() {
                 break;
             }
+            if matches!(op, Op::Move { can_cancel: true, .. })
+                && !op.claim_move(&mut *self.ctx.lock()?, entry.id)?
+            {
+                continue;
+            }
             if entry.discarded {
-                let later = queued.get(index.saturating_add(1)..).unwrap_or_default();
-                self.take_back(op, later, &mut taken_back)?;
+                self.take_back(op, remaining, &mut taken_back)?;
                 ops::finish(&mut self.ctx.lock()?, entry)?;
                 continue;
             }
@@ -81,8 +87,7 @@ impl Round<'_> {
                         "account {account}: the server refused a queued {:?}: {refusal}",
                         entry.kind
                     );
-                    let later = queued.get(index.saturating_add(1)..).unwrap_or_default();
-                    self.take_back(op, later, &mut taken_back)?;
+                    self.take_back(op, remaining, &mut taken_back)?;
                     ops::finish(&mut self.ctx.lock()?, entry)?;
                     self.tolerated.get_or_insert(Error::Remote(refusal));
                 }
@@ -117,6 +122,7 @@ impl Round<'_> {
                 to,
                 add_keywords,
                 remove_keywords,
+                ..
             } => self.replay_move(items, *to, add_keywords, remove_keywords),
             Op::Copy { items, to } => self.replay_copy(items, *to),
             Op::Append {
@@ -475,7 +481,7 @@ impl Round<'_> {
     fn take_back(
         &mut self,
         op: &Op,
-        later: &[(QueuedOp, Op)],
+        later: &mut [(QueuedOp, Op)],
         taken_back: &mut HashSet<OpId>,
     ) -> Result<(), Error> {
         match op {
@@ -484,6 +490,7 @@ impl Round<'_> {
                 to,
                 add_keywords,
                 remove_keywords,
+                ..
             } => self.restore_moved(
                 items,
                 *to,
@@ -497,12 +504,18 @@ impl Round<'_> {
             }
             Op::StoreExpunge { .. } | Op::StoreMarkRead { .. } => Ok(()),
             Op::CreateMailbox { mailbox, .. } => {
-                for (index, (entry, dependent)) in later.iter().enumerate() {
+                let mut remaining = later;
+                while let Some(((entry, dependent), after)) = remaining.split_first_mut() {
+                    remaining = after;
                     if !dependent.needs(*mailbox) || !taken_back.insert(entry.id) {
                         continue;
                     }
-                    let after = later.get(index.saturating_add(1)..).unwrap_or_default();
-                    self.take_back(dependent, after, taken_back)?;
+                    if matches!(dependent, Op::Move { can_cancel: true, .. })
+                        && !dependent.claim_move(&mut *self.ctx.lock()?, entry.id)?
+                    {
+                        continue;
+                    }
+                    self.take_back(dependent, remaining, taken_back)?;
                     self.ctx.lock()?.finish_op(entry.id)?;
                 }
                 self.drop_mailbox(*mailbox)

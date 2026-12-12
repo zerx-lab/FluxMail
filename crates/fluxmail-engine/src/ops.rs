@@ -126,6 +126,10 @@ pub(crate) enum Op {
         to: MailboxId,
         add_keywords: Vec<String>,
         remove_keywords: Vec<String>,
+        /// A new single-message move can be cancelled before replay claims
+        /// it. Old payloads and retried moves may already have been sent.
+        #[serde(default)]
+        can_cancel: bool,
     },
     /// Copy messages to a mailbox of their account. Kind [`OpKind::Copy`].
     Copy { items: Vec<Copied>, to: MailboxId },
@@ -305,6 +309,19 @@ impl Op {
             return Err(Error::SyncStopped);
         }
         Ok(())
+    }
+
+    /// Claims a cancellable move before doing anything with it. The
+    /// checkpoint both closes the undo window durably and detects an undo
+    /// that already removed the entry after the worker listed the queue.
+    pub(crate) fn claim_move(&mut self, storage: &mut dyn Storage, id: OpId) -> Result<bool, Error> {
+        if let Self::Move { can_cancel, .. } = self
+            && std::mem::take(can_cancel)
+        {
+            let payload = serde_json::to_vec(self).map_err(StorageError::backend)?;
+            return Ok(storage.replace_op_payload(id, payload)?);
+        }
+        Ok(true)
     }
 
     /// The operation a queue entry holds; `None` for one this engine cannot
@@ -559,6 +576,7 @@ mod tests {
                 to: MailboxId::new(2),
                 add_keywords: vec!["$Junk".to_owned()],
                 remove_keywords: Vec::new(),
+                can_cancel: true,
             },
             Op::Copy {
                 items: vec![Copied::new(origin(1), MessageId::new(9))],

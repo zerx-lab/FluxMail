@@ -561,6 +561,17 @@ pub enum Command {
         messages: Vec<MessageId>,
         to: MailboxId,
     },
+    /// Restores one message from its current folder `to` to its original
+    /// folder `from`, within its account. It must still be in `to`.
+    /// For a junk action, `junk_keywords` holds its original subset of
+    /// `$Junk`, `$NotJunk` and `$Phishing`, even if the action did not
+    /// change folders. `None` leaves keywords alone.
+    UndoMessageMove {
+        message: MessageId,
+        from: MailboxId,
+        to: MailboxId,
+        junk_keywords: Option<Vec<String>>,
+    },
     /// Copies messages to another folder, of their account or of another
     /// one, with their flags.
     CopyMessages {
@@ -2616,6 +2627,12 @@ mod tests {
             Command::MoveMessages {
                 messages: vec![id],
                 to: mailbox_id,
+            },
+            Command::UndoMessageMove {
+                message: id,
+                from: mailbox_id,
+                to: MailboxId::new(2),
+                junk_keywords: Some(vec![crate::KEYWORD_NOT_JUNK.to_owned()]),
             },
             Command::CopyMessages {
                 messages: vec![id],

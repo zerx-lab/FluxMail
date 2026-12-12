@@ -230,6 +230,155 @@ fn refused_parent_creation_takes_back_its_child_and_move() {
 }
 
 #[test]
+fn undo_a_settled_junk_move_restores_its_folder_and_preserves_later_flags() {
+    let fx = Fixture::new();
+    fx.server.offer(|features| features.uidplus = true);
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    fx.server.add_mailbox("Junk", Some(MailboxRole::Junk));
+    fx.server.deliver("INBOX", "Keep this", unseen());
+    let (engine, events, account) = synced(&fx, manual_sync(50));
+    let from = mailbox(&engine, &["INBOX"]).id;
+    let to = mailbox(&engine, &["Junk"]).id;
+    let message = inbox_messages(&engine, 10).remove(0).id;
+    let change = |flagged, keywords| Command::SetFlags {
+        messages: vec![message],
+        change: FlagChange {
+            flagged,
+            add_keywords: keywords,
+            ..FlagChange::default()
+        },
+    };
+    engine
+        .execute(change(None, vec!["$NotJunk".to_owned(), "work".to_owned()]))
+        .unwrap();
+    flush(&engine, &events, account);
+    engine
+        .execute(Command::MarkJunk {
+            messages: vec![message],
+            junk: true,
+        })
+        .unwrap();
+    flush(&engine, &events, account);
+    assert_eq!(messages(&engine, to)[0].keywords, ["$Junk", "work"]);
+
+    engine
+        .execute(change(Some(true), vec!["later".to_owned()]))
+        .unwrap();
+    engine
+        .execute(Command::UndoMessageMove {
+            message,
+            from,
+            to,
+            junk_keywords: Some(vec!["$NotJunk".to_owned()]),
+        })
+        .unwrap();
+    flush(&engine, &events, account);
+
+    assert!(fx.server.uids_of("Junk").is_empty());
+    let local = inbox_messages(&engine, 10).remove(0);
+    let uid = fx.server.uids_of("INBOX")[0];
+    assert_eq!(local.id, message);
+    assert!(local.flags.flagged);
+    // IMAP flags are a set; the server need not preserve the cache's order.
+    for mut keywords in [local.keywords, fx.server.keywords_of("INBOX", uid).unwrap()] {
+        keywords.sort_unstable();
+        assert_eq!(keywords, ["$NotJunk", "later", "work"]);
+    }
+    assert!(fx.server.flags_of("INBOX", uid).unwrap().flagged);
+}
+
+#[test]
+fn undo_a_phishing_report_in_place_keeps_existing_junk_and_other_keywords() {
+    let fx = Fixture::new();
+    fx.server.add_mailbox("Junk", Some(MailboxRole::Junk));
+    let uid = fx.server.deliver("Junk", "Review this", unseen());
+    let (engine, events, account) = synced(&fx, manual_sync(50));
+    let folder = mailbox(&engine, &["Junk"]).id;
+    let message = messages(&engine, folder).remove(0).id;
+    engine
+        .execute(Command::SetFlags {
+            messages: vec![message],
+            change: FlagChange {
+                add_keywords: vec!["$Junk".to_owned(), "work".to_owned()],
+                ..FlagChange::default()
+            },
+        })
+        .unwrap();
+    flush(&engine, &events, account);
+    engine
+        .execute(Command::ReportPhishing {
+            messages: vec![message],
+        })
+        .unwrap();
+    flush(&engine, &events, account);
+    assert_eq!(
+        messages(&engine, folder)[0].keywords,
+        ["$Junk", "$Phishing", "work"]
+    );
+    engine
+        .execute(Command::UndoMessageMove {
+            message,
+            from: folder,
+            to: folder,
+            junk_keywords: Some(vec!["$Junk".to_owned()]),
+        })
+        .unwrap();
+    flush(&engine, &events, account);
+
+    let restored = messages(&engine, folder).remove(0);
+    assert_eq!(restored.id, message);
+    assert_eq!(restored.keywords, ["$Junk", "work"]);
+    assert_eq!(fx.server.uids_of("Junk"), [uid]);
+    assert_eq!(fx.server.keywords_of("Junk", uid).unwrap(), ["$Junk", "work"]);
+}
+
+#[test]
+fn undo_rejects_a_stale_destination_and_a_denied_return_to_the_original_folder() {
+    let (fx, engine, events, account, message, archive) = synced_with_a_message_to_archive();
+    let inbox = mailbox(&engine, &["INBOX"]).id;
+    let undo = || Command::UndoMessageMove {
+        message,
+        from: inbox,
+        to: archive,
+        junk_keywords: None,
+    };
+    assert!(matches!(
+        engine.execute(undo()),
+        Err(Error::MessageMoved(id)) if id == message
+    ));
+    engine
+        .execute(Command::MoveMessages {
+            messages: vec![message],
+            to: archive,
+        })
+        .unwrap();
+    flush(&engine, &events, account);
+    fx.server.set_access(
+        "INBOX",
+        true,
+        Some(MailboxRights {
+            insert: false,
+            ..MailboxRights::ALL
+        }),
+    );
+    flush(&engine, &events, account);
+    assert!(matches!(
+        engine.execute(undo()),
+        Err(Error::NotPermitted { mailbox, .. }) if mailbox == inbox
+    ));
+    assert_eq!(messages(&engine, archive)[0].id, message);
+    assert!(fx.storage.queued_ops(account).unwrap().is_empty());
+
+    fx.server
+        .set_access("INBOX", true, Some(MailboxRights::ALL));
+    flush(&engine, &events, account);
+    engine.execute(undo()).unwrap();
+    flush(&engine, &events, account);
+    assert_eq!(inbox_messages(&engine, 10)[0].id, message);
+    assert!(fx.server.uids_of("Archive").is_empty());
+}
+
+#[test]
 fn copy_junk_and_trash_operations_settle_then_delete_the_right_uids() {
     let fx = Fixture::new();
     fx.server.offer(|features| features.uidplus = true);
@@ -972,6 +1121,15 @@ fn a_failed_move_is_listed_with_its_failure_until_given_up_and_then_taken_back()
         Response::PendingOperations(operations.clone())
     );
     assert!(inbox_messages(&engine, 10).is_empty());
+    assert!(matches!(
+        engine.execute(Command::UndoMessageMove {
+            message: id,
+            from: mailbox(&engine, &["INBOX"]).id,
+            to: archive,
+            junk_keywords: None,
+        }),
+        Err(Error::MessageBusy(busy)) if busy == id
+    ));
 
     let operation = operation.id;
     fx.server.set_unreachable(false);
@@ -1000,6 +1158,43 @@ fn a_failed_move_is_listed_with_its_failure_until_given_up_and_then_taken_back()
         .execute(Command::DiscardOperation { id: operation })
         .unwrap_err();
     assert_eq!(Failure::from(error).kind, FailureKind::NotFound);
+}
+
+#[test]
+fn undo_an_unsent_imap_move_restores_the_original_uid_without_sending_the_move() {
+    let (fx, engine, _events, account, message, archive) = synced_with_a_message_to_archive();
+    let original = fx.storage.message_location(message).unwrap().unwrap();
+    drop(engine);
+    fx.server.clear_calls();
+    let release = fx.server.hold_next_connect();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let events = engine.subscribe();
+    engine
+        .execute(Command::MoveMessages {
+            messages: vec![message],
+            to: archive,
+        })
+        .unwrap();
+    assert_eq!(messages(&engine, archive)[0].id, message);
+    engine
+        .execute(Command::UndoMessageMove {
+            message,
+            from: original.mailbox,
+            to: archive,
+            junk_keywords: None,
+        })
+        .unwrap();
+    assert_eq!(
+        fx.storage.message_location(message).unwrap().unwrap(),
+        original
+    );
+    assert!(fx.storage.queued_ops(account).unwrap().is_empty());
+
+    release.send(()).unwrap();
+    wait_for(&events, is_idle);
+    assert_eq!(fx.server.uids_of("INBOX"), [original.uid]);
+    assert!(fx.server.uids_of("Archive").is_empty());
+    assert!(!fx.server.calls().iter().any(|call| matches!(call, Call::Move { .. })));
 }
 
 #[test]
