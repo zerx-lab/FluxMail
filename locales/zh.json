@@ -534,7 +534,7 @@
   "notifications.island.undo": "撤销",
   "notifications.island.sent": "已发送！",
   "notifications.island.open_message": "打开邮件",
-  "notifications.island.dismiss": "关闭提醒",
+  "notifications.island.dismiss": "关闭通知",
   "notifications.island.preview_sender": "Sam Carter",
   "notifications.island.preview_subject": "Launch moves to Friday?"
 }

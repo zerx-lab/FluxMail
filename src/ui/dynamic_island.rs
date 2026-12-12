@@ -34,6 +34,7 @@ use super::{
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, INSTANT_MS, PRESS_SCALE, PRESS_SCALE_ICON, SOFT_SETTLE, fade_in},
     tokens::{HAIRLINE, RING_WIDTH},
+    tooltip::tip,
 };
 use crate::{
     i18n::tr,
@@ -71,8 +72,8 @@ const ISLAND_BOTTOM_RADIUS: Points = px(24.0);
 /// Height of the bottom quick-reply / progress / sent pill bar.
 const PILL_HEIGHT: Points = px(38.0);
 
-/// Diameter of the circular upward-arrow send button.
-const SEND_BUTTON_SIZE: Points = px(28.0);
+/// Diameter of the circular header actions and send button.
+const ACTION_SIZE: Points = px(28.0);
 
 /// Concave top-left fillet ear connecting the horizontal screen edge to the
 /// vertical left side of the island body.
@@ -332,9 +333,11 @@ fn header_row(alerts: MailAlerts) -> impl IntoElement {
     };
     let avatar = island_avatar(sender_name);
 
-    button()
+    let open = button()
         .test_id("dynamic-island-header")
-        .w_full()
+        .flex_1()
+        .min_w(px(0.0))
+        .disabled(move || matches!(alerts.phase(), IslandPhase::Closing))
         .flex_row()
         .items_center()
         .gap_3()
@@ -352,6 +355,8 @@ fn header_row(alerts: MailAlerts) -> impl IntoElement {
                 .duration(INSTANT_MS)
                 .ease_bezier(x1, y1, x2, y2)
         })
+        .hover(|s| s.bg(move || island_fg().opacity(0.06)))
+        .active(|s| s.bg(move || island_fg().opacity(0.1)))
         .on_press(move || alerts.open_current_message())
         .child(avatar)
         .child(
@@ -362,15 +367,24 @@ fn header_row(alerts: MailAlerts) -> impl IntoElement {
                 .overflow_hidden()
                 .gap_0p5()
                 .child(
-                    text(move || {
-                        alerts
-                            .current_alert()
-                            .map_or_else(SharedString::default, |a| a.sender_name)
-                    })
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(island_fg)
-                    .truncate(),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            text(sender_name)
+                                .flex_shrink(1.0)
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(island_fg)
+                                .truncate(),
+                        )
+                        .child(
+                            text(tr("notifications.island.now"))
+                                .text_xs()
+                                .text_color(island_muted_fg)
+                                .flex_shrink(0.0),
+                        ),
                 )
                 .child(
                     text(subtitle)
@@ -378,13 +392,63 @@ fn header_row(alerts: MailAlerts) -> impl IntoElement {
                         .text_color(island_muted_fg)
                         .truncate(),
                 ),
-        )
-        .child(
-            text(tr("notifications.island.now"))
-                .text_xs()
-                .text_color(island_subtle_fg)
-                .flex_shrink(0.0),
-        )
+        );
+
+    view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(open)
+        .child(when(
+            move || alerts.accepts_actions(),
+            move || {
+                view()
+                    .flex_row()
+                    .gap_1()
+                    .child(header_action(
+                        "dynamic-island-mark-read",
+                        Icon::MailOpen,
+                        tr("mail.reader.mark_read"),
+                        move || alerts.mark_current_read(),
+                    ))
+                    .child(header_action(
+                        "dynamic-island-dismiss",
+                        Icon::Close,
+                        tr("notifications.island.dismiss"),
+                        move || alerts.dismiss(),
+                    ))
+            },
+        ))
+}
+
+fn header_action(
+    id: &'static str,
+    glyph: Icon,
+    label: impl Fn() -> String + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let [x1, y1, x2, y2] = SOFT_SETTLE;
+    button()
+        .test_id(id)
+        .size(ACTION_SIZE)
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(island_field)
+        .hover(|s| s.bg(move || island_fg().opacity(0.18)))
+        .active(|s| s.bg(move || island_fg().opacity(0.26)))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .when(!reduce_motion(), |btn| {
+            btn.transition()
+                .duration(INSTANT_MS)
+                .ease_bezier(x1, y1, x2, y2)
+                .active(|s| s.scale(PRESS_SCALE_ICON))
+        })
+        .accessibility_label(move || Some(SharedString::from(label())))
+        .tooltip(tip(label, Placement::Bottom))
+        .on_press(on_press)
+        .child(icon(glyph, IconSize::Md).text_color(island_fg))
 }
 
 fn action_pill_slot(alerts: MailAlerts, progress: AnimatedValue) -> impl IntoElement {
@@ -436,7 +500,7 @@ fn reply_pill(alerts: MailAlerts) -> impl IntoElement {
 
     let send_button = button()
         .test_id("dynamic-island-send")
-        .size(SEND_BUTTON_SIZE)
+        .size(ACTION_SIZE)
         .flex_shrink(0.0)
         .items_center()
         .justify_center()

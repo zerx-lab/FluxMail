@@ -143,6 +143,8 @@ fn macos_dynamic_island_preview_supports_reply_undo_and_sent() {
     // Undo progress pill appears with "Sending to Sam…" and "Undo".
     app.wait_for("Sending to Sam…").unwrap();
     app.wait_for("id:dynamic-island-undo").unwrap();
+    assert!(!app.screen().matches("id:dynamic-island-mark-read").unwrap());
+    assert!(!app.screen().matches("id:dynamic-island-dismiss").unwrap());
 
     // Undo restores the quick-reply input with the previous draft text.
     app.press("id:dynamic-island-undo").unwrap();
@@ -174,4 +176,16 @@ fn macos_notifications_settings_translates_to_chinese() {
     assert!(app.screen().matches("role:radio[灵动岛通知]").unwrap());
     assert!(app.screen().matches("role:radio[全部都要]").unwrap());
     assert!(app.screen().matches("role:button[预览灵动岛效果]").unwrap());
+
+    app.press("role:button[预览灵动岛效果]").unwrap();
+    app.wait_for("role:button[标为已读]").unwrap();
+    app.press("role:button[关闭通知]").unwrap();
+    app.wait_for_gone("id:dynamic-island", GONE).unwrap();
+
+    app.press("role:button[预览灵动岛效果]").unwrap();
+    app.wait_for("id:dynamic-island-header").unwrap();
+    app.press("id:dynamic-island-header").unwrap();
+    app.wait_for("id:dynamic-island-input").unwrap();
+    app.press("role:button[标为已读]").unwrap();
+    app.wait_for_gone("id:dynamic-island", GONE).unwrap();
 }

@@ -12,8 +12,8 @@ use std::{
 };
 
 use fluxmail_proto::{
-    AccountId, ComposeId, Event, MailboxId, MailboxRole, MessageId, MessageScope, MessageSummary,
-    OutboxId, OutboxState, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
+    AccountId, ComposeId, Event, FlagChange, MailboxId, MailboxRole, MessageId, MessageScope,
+    MessageSummary, OutboxId, OutboxState, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
 };
 use nsh_core::{
     element::desktop::WindowRef,
@@ -370,6 +370,10 @@ impl MailAlerts {
 
     /// Tracks pointer hover over the Dynamic Island body.
     pub(crate) fn set_hovered(self, hovered: bool) {
+        // Pointer movement during retraction must not invalidate the close timer.
+        if !self.accepts_actions() {
+            return;
+        }
         self.pending.with(|state| state.hovered = hovered);
         if hovered {
             self.bump_timer();
@@ -563,6 +567,35 @@ impl MailAlerts {
             self.spawn_task(async move {
                 if let Err(error) = self.store.cancel_outgoing(id).await {
                     log::debug!("dynamic island undo cancel failed: {error:?}");
+                }
+            });
+        }
+    }
+
+    /// Only incoming alerts have actions; a pending send has its own Undo control.
+    pub(crate) fn accepts_actions(self) -> bool {
+        self.phase
+            .with(|phase| matches!(phase, IslandPhase::Compact | IslandPhase::Expanded))
+    }
+
+    /// Capture the target before dismissal can advance the queue. A settings
+    /// preview has no message, so the same action only retracts the preview.
+    pub(crate) fn mark_current_read(self) {
+        if !self.accepts_actions() {
+            return;
+        }
+        let message = self
+            .alert
+            .with_untracked(|alert| alert.as_ref().and_then(|a| a.message_id));
+        self.dismiss();
+        if let Some(id) = message {
+            self.spawn_task(async move {
+                let read = FlagChange {
+                    seen: Some(true),
+                    ..FlagChange::default()
+                };
+                if let Err(error) = self.store.set_flags(id, read).await {
+                    self.store.report("notifications.message_action", error);
                 }
             });
         }

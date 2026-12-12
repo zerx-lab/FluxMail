@@ -6,7 +6,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use fluxmail_proto::{GmailSettings, ServerSettings};
+use fluxmail_proto::{FlagChange, GmailSettings, ServerSettings};
 use nsh_core::{
     element::desktop::window as app_window,
     platform::{Idiom, Languages, Locale, Os},
@@ -51,6 +51,20 @@ impl Backend for ScriptedBackend {
     }
 
     fn send(&self, command: Command) -> BoxFuture<Result<(), Failure>> {
+        if let Command::SetFlags { messages, change } = command {
+            assert_eq!(messages, [MessageId::new(42)]);
+            assert_eq!(
+                change,
+                FlagChange {
+                    seen: Some(true),
+                    ..FlagChange::default()
+                }
+            );
+            return Box::pin(async {
+                timer(Duration::from_millis(400)).await;
+                Err(Failure::new(FailureKind::Unavailable, "flag update failed"))
+            });
+        }
         assert!(matches!(command, Command::Sync { .. }));
         Box::pin(async {
             timer(Duration::from_millis(300)).await;
@@ -85,12 +99,13 @@ fn Fixture() -> impl IntoElement {
     provide_context(nav);
     provide_context(crate::extensions::Extensions::new());
     ui::appearance::apply(prefs);
+    let alerts = MailAlerts::start(store, prefs, nav);
     app_window()
         .id("main")
-        .content(move || fixture_content(store))
+        .content(move || fixture_content(store, alerts))
 }
 
-fn fixture_content(store: Store) -> impl IntoElement {
+fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
     let rate_count = stored(0_i64);
     let state = move |state, retry_at| {
         store.apply(Event::SyncStateChanged(AccountSync {
@@ -133,6 +148,23 @@ fn fixture_content(store: Store) -> impl IntoElement {
                 ui::button(ui::Variant::Outline, "Show dialog").on_press(move || modal.set(true)),
             ]),
         )
+        .child(
+            ui::button(ui::Variant::Outline, "Incoming mail").on_press(move || {
+                alerts.present_alert(IncomingMailAlert {
+                    message_id: Some(MessageId::new(42)),
+                    subject: "First message".into(),
+                    ..IncomingMailAlert::preview_sample()
+                });
+                alerts.expand();
+                alerts.reply_draft().set("Unsent reply".into());
+                alerts.present_alert(IncomingMailAlert {
+                    message_id: Some(MessageId::new(43)),
+                    subject: "Queued message".into(),
+                    ..IncomingMailAlert::preview_sample()
+                });
+            }),
+        )
+        .child(ui::macos_dynamic_island_window(alerts))
         .child(when(
             move || store.load() == Load::Ready,
             pages::workbench_surface,
@@ -158,6 +190,24 @@ fn start() -> Headless {
     config.environment.os = Os::MacOs;
     config.environment.idiom = Idiom::Desktop;
     Headless::start(config).unwrap()
+}
+
+#[test]
+fn island_read_failure_survives_retraction_without_affecting_the_next_message() -> Result<(), String>
+{
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.press("Incoming mail")?;
+    app.wait_for("First message")?;
+    app.press("role:button[Mark as read]")?;
+    app.run_for(Duration::from_millis(300))?;
+    app.wait_for("Queued message")?;
+    app.run_for(Duration::from_millis(200))?;
+    app.wait_for("Couldn’t update the message")?;
+    app.press("id:dynamic-island-dismiss")?;
+    app.run_for(Duration::from_millis(500))?;
+    app.wait_for_gone("id:dynamic-island", WINDOW_GONE)?;
+    app.wait_for("Checking the mail server…")
 }
 
 #[test]

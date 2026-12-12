@@ -333,7 +333,8 @@ Windows 11 标题按钮与 GTK 窗口控件按桌面设置的位置),`nsh_base::
 
 - **设置分区（通知）**：单选组选择收到新邮件时的通知方式——**系统通知**（`System`）、**灵动岛通知**（`DynamicIsland`，默认）或**全部都要**（`Both`）；提供系统通知权限状态/授权入口与灵动岛一键预览按钮。
 - **灵动岛窗口**：独立 `WindowKind::Overlay` 透明无边框浮层（`WindowLevel::AboveDock`、`Workspaces::All`、`WindowPointerEvents::BoxNone`、`activate: false`、`focusable: true`），锚定在主屏刘海中央（`Display::cutouts`）或屏幕顶部中央，顶部两侧带内凹圆弧耳与刘海融为一体，不抢占前台应用焦点。
-- **交互状态**：紧凑到达（头像 + 发件人 + 主题/摘要 + 时间）→ 悬停/点击展开快速回复输入框与圆形向上发送按钮 → 提交后经 `Command::SendWithUndo` 进入可撤销进度条（`Sending to …` + `Undo`）→ 撤销还原草稿，或完成后转为绿色 `✓ Sent!` 胶囊并收回刘海；点击头部打开主窗口并定位到该邮件。
+- **通知头部**：时间紧随发件人，主题独占第二行。点击头像或文字打开邮件；右侧独立的开信封按钮将当前邮件标为已读并收起，叉号按钮与 Esc 只关闭当前通知。两者均不打开主窗口，预览不修改邮件。紧凑与展开时均可用，支持悬停提示和键盘操作。
+- **快速回复**：悬停展开输入框与圆形向上发送按钮 → 提交后经 `Command::SendWithUndo` 进入可撤销进度条（`Sending to …` + `Undo`），此时隐藏头部快捷操作 → 撤销还原草稿，或完成后转为绿色 `✓ Sent!` 胶囊并收回刘海。
 
 ### 动效清单
 
@@ -344,6 +345,7 @@ Windows 11 标题按钮与 GTK 窗口控件按桌面设置的位置),`nsh_base::
 | 发送倒计时进度条 | `AnimatedValue::timing` 线性扫过 `scaleX`（0 → 1，`origin_left`），时长与撤销窗口一致 | 仍线性显示剩余进度 |
 | 发送按钮状态与按压 | 空输入态与就绪态底色过渡 `FAST_MS`、`SOFT_SETTLE`；按压缩放 `PRESS_SCALE_ICON` | 颜色直接切换，无缩放 |
 | 撤销按钮悬停 / 按下 | 颜色过渡 `INSTANT_MS`；按压缩放 `PRESS_SCALE` | 颜色直接切换，无缩放 |
+| 标为已读 / 关闭通知 | 圆形底色随悬停、按下加深，`INSTANT_MS` + `SOFT_SETTLE`，按压缩放 `PRESS_SCALE_ICON`；触发后沿用收回动效 | 颜色直接切换，无缩放，直接收起 |
 
 ## 7.6 后台常驻与菜单栏图标
 
