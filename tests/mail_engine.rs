@@ -526,6 +526,8 @@ fn switching_translation_target_language_from_banner_finishes_cleanly() -> Resul
 
     // 1. Message is in Chinese while the UI locale (Auto target) is English,
     // so the on-demand pill Translate button appears below the header.
+    // BODY can already match the list excerpt while the reader is loading.
+    app.wait_for("role:button[Translate]")?;
     app.press("role:button[Translate]")?;
     app.wait_for(&format!("[en] {BODY}"))?;
 
