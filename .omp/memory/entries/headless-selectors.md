@@ -1,7 +1,7 @@
 ---
 id: headless-selectors
 kind: gotcha
-summary: Headless 测试:TSX 工作台用 ephemeral;滑杆 adjustable 用 Tab 聚焦;重复页头用 nth=0;文字用 shows、选择器用 matches;窗口属性合并 OpenWindow 与 SetAttributes;主窗隐藏后用宿主事件触发浮窗动作
+summary: Headless 测试:TSX 工作台用 ephemeral;滑杆 adjustable 用 Tab 聚焦;nth 只支持非负索引;文字用 shows、选择器用 matches;窗口属性合并 OpenWindow 与 SetAttributes;主窗隐藏后用宿主事件触发浮窗动作
 anchors: [tests/appearance.rs, tests/mail.rs, src/ui/switch.rs]
 verified: 2026-12-12
 ttl_days: 90
@@ -11,6 +11,7 @@ ttl_days: 90
 - `nsh_base::slider` 的角色是 `AccessibilityRole::Adjustable`,选择器写 `role:adjustable[名称]`,`role:slider` 匹配不到。
 - NSH 0.9.0 桌面 Headless 的 `press` 滑杆拇指不会赋予键盘焦点(`headless/mod.rs` 的 `press_payload`)，先用 Tab / Shift+Tab 聚焦再发 Home、End、方向键，否则数值不变。
 - `nav_page` 的页头动作在 Headless 里同时出现在应用页头与系统页头,`role:button[X]` 匹配 2 个,写 `>> nth=0`。
+- `>> nth=-1` 不能表示最后一项，解析会报 `not an index: invalid digit found in string`；从 0 开始显式计数，或限定可见父节点。
 - 同名单选(主题与语言都有 "System")用组限定:`role:radiogroup[Language] >> role:radio[System]`。
 - `switch` 的无障碍名称默认拼接所有子文字(标签 + 说明),要按标签选中须显式 `accessibility_label`。
 - 窗口初始属性在 `DesktopCommand::OpenWindow(open).options.attributes`,之后的变化才是 `SetAttributes`;读窗口状态要按顺序合并两者,且只合并 `commands()` 里节点与该窗口 `OpenWindow` 相同的 `SetAttributes`(设置窗口也会发)。

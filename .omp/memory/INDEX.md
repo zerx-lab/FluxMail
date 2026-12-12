@@ -2,7 +2,7 @@
 
 行格式:`- [<id>](entries/<id>.md) · <kind> · <summary>`;kind 取 decision|constraint|gotcha|preference|fact。协议见 `.omp/RULES.md`。
 
-- [headless-selectors](entries/headless-selectors.md) · gotcha · Headless 测试:TSX 工作台用 ephemeral;滑杆 adjustable 用 Tab 聚焦;重复页头用 nth=0;文字用 shows、选择器用 matches;窗口属性合并 OpenWindow 与 SetAttributes;主窗隐藏后用宿主事件触发浮窗动作
+- [headless-selectors](entries/headless-selectors.md) · gotcha · Headless 测试:TSX 工作台用 ephemeral;滑杆 adjustable 用 Tab 聚焦;nth 只支持非负索引;文字用 shows、选择器用 matches;窗口属性合并 OpenWindow 与 SetAttributes;主窗隐藏后用宿主事件触发浮窗动作
 - [headless-ios-split-view](entries/headless-ios-split-view.md) · gotcha · Headless 默认 Os 是 iOS,split_view 在 iOS 是系统 UISplitViewController、Headless 不布局(按钮报 covered);手机分栏测试设 Os::Android
 - [android-package-env](entries/android-package-env.md) · gotcha · 本机 Android 默认打包缺 armv7-linux-androideabi target。arm64 编译需按 NDK 完整版本核对 clang 路径
 - [split-view-no-widths](entries/split-view-no-widths.md) · gotcha · NSH 0.9.0 的 split_view 无列宽 prop；桌面用受控 dock_area 恢复列宽，用 window().restore_bounds(true) 恢复窗口位置
@@ -38,3 +38,4 @@
 - [nsh-webview-blob-and-tree-gotchas](entries/nsh-webview-blob-and-tree-gotchas.md) · gotcha · NSH 0.9.0 WebView 拒绝 blob:null 与非 http/https 主帧 base_url(PDF 须用 base_url=None + 静态 iframe 走自定义 url_scheme,零 JS);nsh_base::Tree 在 GUI 下不传 render_item 只画裸文本(无缩进无箭头)且内置滚动不可外包 scroll
 - [nsh-dynamic-spawn-cancelled](entries/nsh-dynamic-spawn-cancelled.md) · gotcha · NSH 0.9.0 中 dynamic 重建会取消旧 Owner 下的 spawn；跨重建任务用稳定父 Owner::run，条件显隐用 when
 - [logo-paper-color](entries/logo-paper-color.md) · preference · FluxMail 标志的白色折面不要过渡到薄荷绿，用户认为两侧会显得变色
+- [reader-direct-actions](entries/reader-direct-actions.md) · preference · 阅读栏操作优先直接放在左侧图标组，删除用红色；查看邮件原文不等同于切换正文格式
