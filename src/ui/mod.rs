@@ -50,6 +50,7 @@ mod button;
 mod choice;
 mod columns;
 pub(crate) mod composer;
+pub(crate) mod contacts;
 mod date;
 mod dialog;
 mod dynamic_island;
@@ -94,10 +95,12 @@ pub(crate) use dialog::{
     ModalPlacement, confirm_destructive, dialog_body, dialog_footer, dialog_header, modal,
 };
 pub(crate) use dynamic_island::macos_dynamic_island_window;
-pub(crate) use field::{caption, field_row, inline_error, search_field, text_field};
+pub(crate) use field::{
+    caption, field_row, inline_error, search_field, search_with_ref, text_field,
+};
 pub use icon::Icon;
 pub(crate) use icon::{IconSize, icon};
-pub(crate) use list::{list, list_line, list_row, list_status};
+pub(crate) use list::{list, list_row, list_status};
 pub(crate) use mail_row::{MessageRowData, message_row, star_color};
 pub(crate) use menu::{
     check_menu_item, danger_menu_item, dropdown_field_trigger, menu, menu_button, menu_item,
@@ -105,7 +108,7 @@ pub(crate) use menu::{
 };
 pub(crate) use motion::{SLIDE_LG, cross_fade, slide};
 pub(crate) use notifications::notification_layer;
-pub(crate) use page::{centered_column, page, page_title, reading_column, section};
+pub(crate) use page::{page, page_title, reading_column, section};
 pub(crate) use palette::{PaletteItem, palette};
 pub(crate) use pane::{
     PaneSurface, count_badge, disclosure_chevron, foot_bar, nav_columns, pane, sidebar_heading,

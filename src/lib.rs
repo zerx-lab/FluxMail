@@ -20,6 +20,7 @@ mod mail_html_translate;
 mod mail_security;
 mod nav;
 mod pages;
+mod recipient;
 mod store;
 mod ui;
 
@@ -44,11 +45,11 @@ pub use crate::{
         TranslatorProviderExtEvent, TranslatorProviderExtProps, WelcomeModule, WorkbenchModule,
         WorkspacePlace, WorkspacePlaceProps, accounts_settings_module, add_account_dialog_module,
         app_provider, appearance_settings_module, attachment_security_inspector_ext, command_ext,
-        compose_module, contacts_module, extension_slot, general_settings_module,
-        mail_list_module, mail_module, mail_reader_module, mail_sidebar_module,
-        notifications_settings_module, settings_module, settings_section_ext, surface_override,
-        task_bell_module, translation_settings_module, translator_provider_ext, welcome_module,
-        workbench_module, workspace_place,
+        compose_module, contacts_module, extension_slot, general_settings_module, mail_list_module,
+        mail_module, mail_reader_module, mail_sidebar_module, notifications_settings_module,
+        settings_module, settings_section_ext, surface_override, task_bell_module,
+        translation_settings_module, translator_provider_ext, welcome_module, workbench_module,
+        workspace_place,
     },
     extensions::{
         ActivityPlacement, AttachmentInspectionFuture, AttachmentInspectionInput,
@@ -238,6 +239,7 @@ fn app_shell(
     ui::appearance::apply(prefs);
     let nav = Nav::new();
     provide_context(nav);
+    pages::provide_book();
     let extensions = Extensions::new();
     provide_context(extensions);
     if let Some(setup) = setup_extensions {
@@ -275,6 +277,8 @@ fn app_shell(
                 ui::cross_fade(shown).flex_1()
             }))
             .child((!is_desktop()).then(pages::add_account_dialog))
+            .child(pages::correspondence_overlay())
+            .child(pages::contact_editor_overlay())
             .child(ui::notification_layer(store.notifications(), None))
             .child(ui::macos_dynamic_island_window(alerts))
     };

@@ -160,6 +160,8 @@ pub struct AppProviderProps {
 pub fn AppProvider(props: AppProviderProps) -> impl IntoElement {
     let ephemeral = props.ephemeral.get_untracked();
     let show_notifications = props.notifications;
+    let root_provider = use_context::<Nav>().is_none();
+    pages::provide_book();
     let store = if let Some(existing) = try_use_store() {
         existing
     } else {
@@ -202,6 +204,8 @@ pub fn AppProvider(props: AppProviderProps) -> impl IntoElement {
         .min_h(px(0.0))
         .text_color(move || theme().foreground)
         .child(ui::appearance::window_glass(prefs))
+        .child(root_provider.then(pages::correspondence_overlay))
+        .child(root_provider.then(pages::contact_editor_overlay))
         .child(props.children.get_untracked())
         .child(when(
             move || show_notifications.get(),

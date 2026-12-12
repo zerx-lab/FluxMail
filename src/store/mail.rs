@@ -3,9 +3,10 @@
 use std::rc::Rc;
 
 use fluxmail_proto::{
-    AccountId, AccountSync, Command, FlagChange, Mailbox, MailboxId, MessageBody, MessageId,
-    MessageScope, MessageSummary, OutboxItem, PartId, Query, RemoteContentRule, Response, Search,
-    SearchCriteria, SearchScope, TranslationRequest, TranslationResult,
+    AccountId, AccountSync, Command, Correspondence, CorrespondencePage, FlagChange, Mailbox,
+    MailboxId, MessageBody, MessageId, MessageScope, MessageSummary, OutboxItem, PartId, Query,
+    RemoteContentRule, Response, Search, SearchCriteria, SearchScope, TranslationRequest,
+    TranslationResult,
 };
 use nsh_core::prelude::spawn;
 
@@ -62,17 +63,7 @@ impl Store {
             .await
             .map_err(mail_failure)?
         {
-            Response::Messages(messages) => {
-                let mut people = Vec::new();
-                for msg in &messages {
-                    if let Some(from) = &msg.from {
-                        people.push(from.clone());
-                    }
-                    people.extend(msg.to.iter().cloned());
-                }
-                self.remember_recipients(&people);
-                Ok(messages)
-            }
+            Response::Messages(messages) => Ok(messages),
             _ => Err(Message::MailOperation),
         }
     }
@@ -100,6 +91,29 @@ impl Store {
             .map_err(mail_failure)?
         {
             Response::Search(result) => Ok(result.messages),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    /// One local page of exact address matches in the stored envelope.
+    pub(crate) async fn correspondence(
+        self,
+        request: Correspondence,
+    ) -> Result<CorrespondencePage, Message> {
+        match self
+            .request(Query::Correspondence(request))
+            .await
+            .map_err(mail_failure)?
+        {
+            Response::Correspondence(page) => Ok(page),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    /// Loads a message summary by stable ID, independent of its folder and age.
+    pub(crate) async fn message_summary(self, id: MessageId) -> Result<MessageSummary, Message> {
+        match self.request(Query::MessageSummary { id }).await? {
+            Response::MessageSummary(summary) => Ok(summary),
             _ => Err(Message::MailOperation),
         }
     }

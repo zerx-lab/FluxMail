@@ -3,7 +3,8 @@
 use std::rc::Rc;
 
 use fluxmail_proto::{
-    FailureKind, Mailbox as Folder, MessageId, MessageScope, MessageSummary, SyncState,
+    Correspondent, FailureKind, Mailbox as Folder, MessageId, MessageScope, MessageSummary,
+    SyncState,
 };
 use nsh_core::prelude::*;
 
@@ -639,29 +640,41 @@ fn row_data(store: Store, nav: Nav, message: &MessageSummary) -> ui::MessageRowD
         Mailbox::Sent | Mailbox::Drafts if nav.folder().is_none() => message.to.first(),
         _ => message.from.as_ref(),
     };
+    let show_account = nav.folder().is_none();
+    message_row_data(store, message, address, show_account)
+}
+
+pub(super) fn message_subject(message: &MessageSummary) -> SharedString {
+    if message.subject.trim().is_empty() {
+        SharedString::from(nsh_core::t!("mail.no_subject"))
+    } else {
+        SharedString::from(message.subject.clone())
+    }
+}
+
+pub(super) fn message_row_data(
+    store: Store,
+    message: &MessageSummary,
+    address: Option<&Correspondent>,
+    show_account: bool,
+) -> ui::MessageRowData {
     let correspondent = address.map_or_else(SharedString::default, |address| {
         SharedString::from(
             address
                 .name
-                .clone()
+                .as_deref()
                 .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| address.address.clone()),
+                .unwrap_or(&address.address)
+                .to_owned(),
         )
     });
-    let subject = if message.subject.trim().is_empty() {
-        SharedString::from(nsh_core::t!("mail.no_subject"))
-    } else {
-        SharedString::from(message.subject.clone())
-    };
     let preview = message
         .preview
         .as_deref()
         .map(|preview| preview.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|preview| !preview.is_empty())
         .map(SharedString::from);
-    let account = nav
-        .folder()
-        .is_none()
+    let account = show_account
         .then(|| {
             store
                 .accounts()
@@ -681,7 +694,7 @@ fn row_data(store: Store, nav: Nav, message: &MessageSummary) -> ui::MessageRowD
     ui::MessageRowData {
         correspondent,
         date: ui::list_date(message.date),
-        subject,
+        subject: message_subject(message),
         preview,
         account,
         unread,

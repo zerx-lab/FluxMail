@@ -73,6 +73,8 @@ fn settings_tab_view() -> impl IntoElement {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum MobileOver {
     Settings,
+    Contacts,
+    ContactDetail,
     Extension(ExtensionId),
 }
 
@@ -81,9 +83,16 @@ enum MobileOver {
 pub(crate) fn mobile_over_pages() -> impl IntoElement {
     let nav = ensure_nav();
     let extensions = ensure_extensions();
+    let book = super::contacts::provide_book();
     each(
         move || {
             let mut stack = Vec::new();
+            if book.open.get() {
+                stack.push(MobileOver::Contacts);
+                if book.selected.get().is_some() {
+                    stack.push(MobileOver::ContactDetail);
+                }
+            }
             if nav.settings_page_open() {
                 stack.push(MobileOver::Settings);
             }
@@ -94,6 +103,14 @@ pub(crate) fn mobile_over_pages() -> impl IntoElement {
         },
         |item: &MobileOver| *item,
         move |item, _| match item.get_untracked() {
+            MobileOver::Contacts => ui::page(tr("contacts.title"))
+                .back(move || book.close())
+                .fill(super::contacts::contacts_surface())
+                .on_dismiss(move || book.close()),
+            MobileOver::ContactDetail => ui::page(tr("book.detail"))
+                .back(move || book.selected.set(None))
+                .fill(super::contacts::mobile_detail(book))
+                .on_dismiss(move || book.selected.set(None)),
             MobileOver::Settings => ui::page(tr("settings.title"))
                 .back(move || nav.close_settings_page())
                 .content(

@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use nsh_base::{ButtonElement, button, input, theme};
+use nsh_base::{ButtonElement, PopoverEvent, button, input, theme};
 use nsh_core::{
     LineHeight,
     element::{Style, StyleRefinement, web_view_html},
@@ -19,7 +19,7 @@ use super::{
     },
     dialog::{ModalPlacement, dialog_footer, dialog_header, modal},
     icon::{Icon, IconSize, icon},
-    menu::{check_menu_item, trailing_menu},
+    menu::{check_menu_item, popover, trailing_menu},
     motion::{
         FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, RISE_SM, SOFT_SETTLE, rise_in, spinner_animation,
         swap_in,
@@ -28,7 +28,8 @@ use super::{
     tabs::{TabsVariant, tab_item, tab_list},
     tokens::{
         DIALOG_WIDTH, DISABLED_OPACITY, GROUP_BUTTON, GROUP_INSET, GUTTER, HAIRLINE,
-        READING_MAX_WIDTH, RING_WIDTH, small_radius, strip_button, touch_slop, touch_slop_across,
+        READING_MAX_WIDTH, RING_WIDTH, control_height, small_radius, strip_button, touch_slop,
+        touch_slop_across,
     },
     tooltip::tip,
 };
@@ -206,17 +207,16 @@ pub(crate) fn body_slot(
         }))
 }
 
-/// The envelope: the subject large on top, then the sender's avatar, name
-/// and address with the date at the line's end, and the other `fields`
-/// (recipients) under them.
+/// The envelope: the subject large on top, then the sender's avatar and
+/// identity with the date at the line's end, and the other envelope fields
+/// below them.
 pub(crate) fn envelope(
     subject: impl IntoReactive<SharedString>,
-    sender: SharedString,
-    address: Option<SharedString>,
+    initials: SharedString,
+    sender: impl IntoElement,
     date: Option<SharedString>,
     fields: impl IntoElement,
 ) -> impl IntoElement {
-    let initials = sender.clone();
     view()
         .gap_4()
         .child(
@@ -253,27 +253,9 @@ pub(crate) fn envelope(
                                     view()
                                         .flex_grow(1.0)
                                         .flex_shrink(1.0)
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap_x_2()
-                                        .child(
-                                            text(sender)
-                                                .flex_shrink(1.0)
-                                                .truncate()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .selectable(true)
-                                                .text_color(move || theme().card_foreground),
-                                        )
-                                        .child(address.map(|address| {
-                                            text(address)
-                                                .flex_shrink(1.0)
-                                                .truncate()
-                                                .text_xs()
-                                                .selectable(true)
-                                                .text_color(move || theme().muted_foreground)
-                                        })),
+                                        .min_w(px(0.0))
+                                        .items_start()
+                                        .child(sender),
                                 )
                                 .child(date.map(|date| {
                                     text(date)
@@ -289,11 +271,51 @@ pub(crate) fn envelope(
         )
 }
 
+/// The sender's name and address wrap independently when space is tight.
+pub(crate) fn envelope_sender(
+    sender: SharedString,
+    address: Option<SharedString>,
+    selectable: bool,
+) -> View {
+    view()
+        .flex_row()
+        .flex_wrap()
+        .min_w(px(0.0))
+        .items_center()
+        .gap_x_2()
+        .child(
+            text(sender)
+                .flex_shrink(1.0)
+                .truncate()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .selectable(selectable)
+                .text_color(move || theme().card_foreground),
+        )
+        .child(address.map(|address| {
+            text(address)
+                .flex_shrink(1.0)
+                .truncate()
+                .text_xs()
+                .selectable(selectable)
+                .text_color(move || theme().muted_foreground)
+        }))
+}
+
+/// One recipient's envelope text, also used by compact address controls.
+pub(crate) fn envelope_address(value: SharedString, selectable: bool) -> Text {
+    text(value)
+        .flex_shrink(1.0)
+        .text_xs()
+        .selectable(selectable)
+        .text_color(move || theme().card_foreground)
+}
+
 /// The lines of the envelope under the sender, each what it is (a key) and
 /// who. The names share one column, as wide as the longest of them, so the
 /// values start on one edge in every language.
 pub(crate) fn envelope_fields(
-    fields: impl IntoIterator<Item = (&'static str, SharedString)>,
+    fields: impl IntoIterator<Item = (&'static str, AnyElement)>,
 ) -> impl IntoElement {
     view()
         .pt_1()
@@ -303,17 +325,168 @@ pub(crate) fn envelope_fields(
         .gap_y_0p5()
         .children(fields.into_iter().flat_map(|(name, value)| {
             [
-                text(tr(name))
-                    .text_xs()
-                    .text_color(move || theme().muted_foreground)
+                view()
+                    .min_h(person_trigger_height())
+                    .justify_center()
+                    .child(
+                        text(tr(name))
+                            .text_xs()
+                            .text_color(move || theme().muted_foreground),
+                    )
                     .into_element(),
-                text(value)
-                    .text_xs()
-                    .selectable(true)
-                    .text_color(move || theme().card_foreground)
-                    .into_element(),
+                value,
             ]
         }))
+}
+
+fn person_trigger_height() -> Points {
+    if is_desktop() {
+        px(20.0)
+    } else {
+        control_height()
+    }
+}
+
+/// The focusable semantic trigger of a person popover. The popover installs
+/// its own press handler and expanded state on this native element.
+pub(crate) fn person_trigger(label: SharedString, content: impl IntoElement) -> View {
+    let [x1, y1, x2, y2] = SOFT_SETTLE;
+    view()
+        .role(AccessibilityRole::Button)
+        .label(label)
+        .focusable(true)
+        .cursor_pointer()
+        .min_h(person_trigger_height())
+        .min_w(px(0.0))
+        .justify_center()
+        .rounded(small_radius)
+        .hover(|s| s.bg(move || theme().foreground.opacity(0.08)))
+        .active(|s| s.bg(move || theme().foreground.opacity(0.12)))
+        .expanded_style(Style::from(
+            StyleRefinement::default().bg(move || theme().foreground.opacity(0.12)),
+        ))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .when(!reduce_motion(), |trigger| {
+            trigger
+                .transition()
+                .duration(FAST_MS)
+                .ease_bezier(x1, y1, x2, y2)
+                .active(|s| s.scale(PRESS_SCALE))
+        })
+        .child(content)
+}
+
+/// An anchored card that moves keyboard focus into its actions and lets the
+/// popover restore it to the corresponding address on dismissal.
+pub(crate) fn person_popover(
+    trigger: impl IntoElement,
+    open: Signal<bool>,
+    first_action: ElementRef,
+    content: impl IntoElement + 'static,
+) -> impl IntoElement {
+    popover(trigger, Align::Start, px(344.0), content)
+        .margin(px(8.0))
+        .min_w(px(0.0))
+        .max_w(percentage(1.0))
+        .flex_shrink(1.0)
+        .open(move || Some(open.get()))
+        .on_open_change(move |event: &PopoverEvent| {
+            if let PopoverEvent::OpenChange(next, _) = event {
+                open.set(*next);
+            }
+        })
+        .on_open(move || first_action.focus())
+}
+
+/// Identity at the top of a contextual person card. Keep the message's
+/// actual mailbox legible and selectable, including when cards match it.
+pub(crate) fn person_identity(name: SharedString, address: SharedString) -> View {
+    let initials = if name.is_empty() {
+        address.clone()
+    } else {
+        name.clone()
+    };
+    view()
+        .flex_row()
+        .items_start()
+        .gap_3()
+        .child(sender_avatar(move || initials.to_string()))
+        .child(
+            view()
+                .min_w(px(0.0))
+                .flex_1()
+                .gap_0p5()
+                .child((!name.is_empty()).then(|| {
+                    text(name)
+                        .role(AccessibilityRole::Header)
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .selectable(true)
+                        .text_color(move || theme().popover_foreground)
+                }))
+                .child(
+                    text(address)
+                        .selectable(true)
+                        .text_sm()
+                        .text_color(move || theme().popover_foreground),
+                ),
+        )
+}
+
+/// The name and identifying details of a matching card or an add-address
+/// destination, with storage source kept visible for duplicate names.
+pub(crate) fn person_match(
+    name: SharedString,
+    detail: SharedString,
+    source: impl IntoReactive<SharedString>,
+) -> View {
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap_0p5()
+        .child(text(name).text_sm().font_weight(FontWeight::MEDIUM))
+        .child((!detail.is_empty()).then(|| {
+            text(detail)
+                .text_xs()
+                .text_color(move || theme().muted_foreground)
+        }))
+        .child(
+            text(source)
+                .text_xs()
+                .text_color(move || theme().muted_foreground),
+        )
+}
+
+/// A full-width saved-card choice in the add-to-existing picker.
+pub(crate) fn person_picker_row(label: SharedString, content: impl IntoElement) -> ButtonElement {
+    button()
+        .accessibility_label(label)
+        .min_h(control_height())
+        .justify_center()
+        .px_2()
+        .py_1()
+        .rounded(small_radius)
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.bg(move || theme().foreground.opacity(0.12)))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .disabled_style(|s| s.opacity(DISABLED_OPACITY))
+        .child(content)
+}
+
+pub(crate) fn person_card_section() -> View {
+    view()
+        .gap_2()
+        .pt_3()
+        .border_t(HAIRLINE)
+        .border_color(move || theme().border)
+}
+
+pub(crate) fn person_copy_button(on_copy: impl Fn(CopyDone) + 'static) -> ButtonElement {
+    let feedback = CopyFeedback::new();
+    copy_button(ButtonSize::Sm, tr("contacts.person.copy"), move || {
+        feedback.state(())
+    })
+    .on_press(move || on_copy(feedback.begin(())))
 }
 
 /// MIME text is passed straight to the native text element, with no markup or
@@ -1545,7 +1718,7 @@ mod tests {
             envelope(
                 SharedString::from("Subject line"),
                 SharedString::from("Alice"),
-                Some(SharedString::from("alice@example.org")),
+                super::envelope_sender("Alice".into(), Some("alice@example.org".into()), false),
                 Some(SharedString::from("16:48")),
                 view(),
             ),

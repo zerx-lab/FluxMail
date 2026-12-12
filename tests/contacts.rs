@@ -1,0 +1,202 @@
+#![cfg(test)]
+
+//! Real workbench, temporary local database, no mail account or network.
+use fluxmail_engine::{ContactState, Storage, StoredContact};
+use fluxmail_proto::{Contact, ContactEmail, ContactFields, ContactId};
+use fluxmail_store_sqlite::SqliteStorage;
+use nsh_core::{
+    Size,
+    platform::{Idiom, Os},
+    prelude::px,
+};
+use nsh_engine::EngineConfig;
+use nsh_testing::{DialogAnswer, Headless};
+use std::{path::Path, time::Duration};
+use tempfile::tempdir;
+
+fn open(dir: &Path, phone: bool) -> Headless {
+    let mut cfg = EngineConfig::new(nsh_app_fluxmail::test_root());
+    cfg.data_dir = Some(dir.to_owned());
+    cfg.environment.os = if phone { Os::Android } else { Os::MacOs };
+    if !phone {
+        cfg.environment.idiom = Idiom::Desktop;
+        cfg.viewport = Size::new(px(900.0), px(560.0));
+    }
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("Welcome to FluxMail").unwrap();
+    app.press(if phone {
+        "role:button[Contacts]"
+    } else {
+        "role:tab[Contacts]"
+    })
+    .unwrap();
+    app
+}
+
+fn seed(dir: &Path, count: usize) {
+    let mut db = SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap();
+    for i in 0..=count {
+        let name = if i == count {
+            "Past recipient".to_owned()
+        } else {
+            format!("Friend {i:03}")
+        };
+        let fields = ContactFields {
+            name,
+            emails: vec![ContactEmail {
+                address: format!("friend{i}@example.org"),
+                label: None,
+            }],
+            notes: format!("Private note {i}"),
+            ..Default::default()
+        };
+        db.insert_contact(&StoredContact {
+            contact: Contact {
+                id: ContactId::new(0),
+                fields,
+                uid: format!("fixture-{i}"),
+                collected: i == count,
+                uses: 1,
+                last_used: Some(123),
+                source: None,
+            },
+            members: None,
+            link: None,
+            vcard: None,
+            state: ContactState::Clean,
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn contact_crud_favorite_and_confirmed_removal() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path(), false);
+    app.wait_for("No contacts yet")?;
+    app.press("role:button[New contact…]")?;
+    app.type_text("label:Display name", "Ada Lovelace")?;
+    app.type_text("label:Email address", "ada@example.org")?;
+    app.press("role:button[Save contact]")?;
+    app.wait_for("ada@example.org")?;
+    app.press("role:button[Add to favorites]")?;
+    app.press("role:button[Favorites]")?;
+    app.wait_for("role:button[Remove from favorites]")?;
+    app.press("role:button[Edit contact…]")?;
+    app.type_text("label:Organization", "Analytical Engines")?;
+    app.press("role:button[Save contact]")?;
+    app.wait_for_gone("role:button[Save contact]", Duration::from_secs(5))?;
+    app.wait_for("Analytical Engines")?;
+    app.press("role:button[Delete contact]")?;
+    app.wait_for("Analytical Engines")?;
+    app.on_dialog(|_| DialogAnswer::Press("Delete contact".to_owned()));
+    app.press("role:button[Delete contact]")?;
+    app.wait_for("No favorites yet")?;
+    app.press("role:button[All contacts]")?;
+    app.wait_for("No contacts yet")?;
+    Ok(())
+}
+
+#[test]
+fn paging_keyboard_and_scope_never_reuse_a_stale_card() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 212);
+    let mut app = open(dir.path(), false);
+    app.wait_for("Private note 0")?;
+    app.press_key("Meta+f")?;
+    for _ in 0..15 {
+        app.press_key("down")?;
+    }
+    app.wait_for("Private note 15")?;
+    app.press_key("Enter")?;
+    app.wait_for("Private note 15")?;
+    app.wait_for("Friend 015")?;
+    app.press("role:button[Next page]")?;
+    app.wait_for("Private note 80")?;
+    app.type_text(
+        "label:Search contacts or recipients",
+        "friend211@example.org",
+    )?;
+    app.wait_for("Private note 211")?;
+    app.press("role:button[Previous recipients]")?;
+    app.wait_for("Past recipient")?;
+    app.wait_for("Private note 212")?;
+    app.wait_for_gone("Private note 211", Duration::from_secs(5))?;
+    app.press("role:button[Save as contact…]")?;
+    app.press("role:button[Save contact]")?;
+    app.wait_for("No recipients yet")?;
+    app.press("role:button[All contacts]")?;
+    app.type_text(
+        "label:Search contacts or recipients",
+        "friend212@example.org",
+    )?;
+    app.wait_for("Private note 212")?;
+    Ok(())
+}
+
+#[test]
+fn disabling_history_survives_reopening_without_erasing_recipients() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 1);
+    {
+        let mut app = open(dir.path(), false);
+        app.press("role:button[Previous recipients]")?;
+        app.wait_for("Private note 1")?;
+        let observer = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        app.press("role:switch[Remember recipients]")?;
+        app.wait_until("history disabled", Duration::from_secs(5), |_| {
+            !observer.remember_recipients().unwrap()
+        })?;
+    }
+    let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    if db.remember_recipients().unwrap()
+        || !db
+            .contacts(&[])
+            .unwrap()
+            .iter()
+            .any(|c| c.contact.collected)
+    {
+        return Err("Reopening reset the privacy preference or removed previous recipients".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn group_selection_shows_only_saved_members() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 2);
+    let mut app = open(dir.path(), false);
+    app.wait_for("Private note 0")?;
+    app.press("role:button[More contact actions]")?;
+    app.press("New group…")?;
+    app.wait_for("label:Group name")?;
+    app.type_text("label:Group name", "Reviewers")?;
+    app.press("role:button[Create group]")?;
+    app.wait_for("role:button[Reviewers]")?;
+    app.press("role:button[More contact actions]")?;
+    app.press("Add selected contact to a group…")?;
+    app.wait_for("role:option[Reviewers]")?;
+    app.press("role:option[Reviewers]")?;
+    app.wait_for("Groups")?;
+    app.press("role:button[Reviewers]")?;
+    app.wait_for("Private note 0")?;
+    app.wait_for_gone("Friend 001", Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
+fn android_opens_selected_contact_without_an_email_account() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 2);
+    let mut app = open(dir.path(), true);
+    app.wait_for("Friend 001")?;
+    if app.screen().shows("Private note 0") {
+        return Err("Phone opened a contact before selection".into());
+    }
+    app.press("role:button[Friend 001 friend1@example.org]")?;
+    app.wait_for("Private note 1")?;
+    app.press("role:button[Back]")?;
+    app.wait_for_gone("Private note 1", Duration::from_secs(5))?;
+    app.wait_for("Friend 001")?;
+    Ok(())
+}

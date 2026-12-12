@@ -31,9 +31,6 @@ pub(crate) enum PaneSurface {
     /// Places to go: a floating panel on the desktops, the sidebar's color
     /// over the window's glass elsewhere.
     Sidebar,
-    /// What the person reads: the background's color over the window's
-    /// glass, a hairline at its leading edge.
-    Content,
     /// The message list: the desktop dock's paper, a large title without a
     /// divider under it.
     Mailbox,
@@ -186,7 +183,7 @@ fn surface_color(surface: PaneSurface, prefs: Preferences) -> AdaptiveColor {
     match surface {
         PaneSurface::Sidebar => sidebar_surface(prefs),
         PaneSurface::Mailbox | PaneSurface::Reader if is_desktop() => theme().card,
-        PaneSurface::Mailbox | PaneSurface::Content => content_surface(prefs),
+        PaneSurface::Mailbox => content_surface(prefs),
         PaneSurface::Reader => theme().card,
     }
 }

@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use nsh_base::{
-    button, input, popover as base_popover,
+    ButtonElement, button, input, popover as base_popover,
     rich_editor::{
         commands::{helpers, tiptap},
         extensions::{history, starter},
@@ -20,7 +20,7 @@ use nsh_base::{
     text_view, theme,
 };
 use nsh_core::{
-    element::{Input, StyleRefinement},
+    element::{Input, LayoutCurve, LayoutTransition, StyleRefinement},
     prelude::*,
 };
 use serde_json::Value;
@@ -28,7 +28,7 @@ use serde_json::Value;
 use super::{
     button::{ButtonSize, sized_icon_button},
     icon::{Icon, IconSize, icon},
-    motion::{INSTANT_MS, popup_away, popup_motion},
+    motion::{BASE_MS, INSTANT_MS, popup_away, popup_motion, settle},
     tokens::{
         HAIRLINE, RING_WIDTH, control_height, row_height, small_radius, strip_button,
         touch_slop_across,
@@ -555,12 +555,12 @@ pub(crate) fn format_toolbar(
 /// text.
 const CHIP_MAX_WIDTH: Points = px(260.0);
 
-/// Compact recipient chip inside the To / Cc / Bcc field: `label` (the
-/// person's name, or the address of one without a name), cut where it runs
-/// long, with `detail` (the name and the address in full) in its tooltip.
+/// A compact recipient chip. The opening control and remove button are
+/// siblings so a press on one cannot activate the other.
 pub(crate) fn recipient_chip(
     label: SharedString,
     detail: SharedString,
+    content: impl IntoElement,
     disabled: impl Fn() -> bool + Copy + 'static,
     on_remove: impl Fn() + 'static,
 ) -> impl IntoElement {
@@ -579,15 +579,7 @@ pub(crate) fn recipient_chip(
         .border(HAIRLINE)
         .border_color(move || theme().border)
         .tooltip(tip(move || detail.to_string(), Placement::Bottom))
-        .child(
-            text(label)
-                .flex_shrink(1.0)
-                .min_w(px(0.0))
-                .truncate()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().foreground),
-        )
+        .child(view().min_w(px(0.0)).flex_shrink(1.0).child(content))
         .child(
             sized_icon_button(ButtonSize::Inset, Icon::Close, move || {
                 nsh_core::t!("compose.remove_recipient", name = remove_name)
@@ -596,6 +588,123 @@ pub(crate) fn recipient_chip(
             .disabled(disabled)
             .on_press(on_remove),
         )
+}
+
+fn recipient_chip_label(label: SharedString) -> Text {
+    text(label)
+        .flex_shrink(1.0)
+        .min_w(px(0.0))
+        .truncate()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(move || theme().foreground)
+}
+
+/// The label opens the anchored person card while the chip's X removes it.
+pub(crate) fn recipient_chip_trigger(
+    label: SharedString,
+    detail: SharedString,
+    disabled: impl Fn() -> bool + Copy + 'static,
+) -> impl IntoElement {
+    let trigger = button()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .self_stretch()
+        .rounded_full()
+        .hover(|s| s.bg(move || theme().accent.opacity(0.75)))
+        .active(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .accessibility_label(detail)
+        .disabled(disabled)
+        .child(recipient_chip_label(label));
+    settle(trigger, reduce_motion())
+}
+
+pub(crate) fn animate_recipient_chips(row: ElementRef) {
+    if !reduce_motion() {
+        row.animate_layout(LayoutTransition::new(LayoutCurve::EaseInEaseOut, BASE_MS));
+    }
+}
+
+pub(crate) fn recipient_picker_button(label: impl Fn() -> String + 'static) -> ButtonElement {
+    sized_icon_button(ButtonSize::Sm, Icon::Contacts, label)
+}
+
+/// The picker and review share a full-width row with an always reserved
+/// checkmark slot. Disabled rows still describe unavailable addresses.
+pub(crate) fn recipient_choice_row(
+    title: impl Fn() -> String + 'static,
+    detail: impl Fn() -> String + 'static,
+    selected: impl Fn() -> bool + 'static,
+    disabled: impl Fn() -> bool + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let title_value = computed(title);
+    let detail_value = computed(detail);
+    let selection = computed(selected);
+    let unavailable = computed(disabled);
+    let title = move || title_value.get();
+    let detail = move || detail_value.get();
+    let selected = move || selection.get();
+    let disabled = move || unavailable.get();
+    let row = button()
+        .flex_row()
+        .items_center()
+        .justify_start()
+        .gap_3()
+        .min_h(row_height())
+        .px_2p5()
+        .py_1p5()
+        .rounded(small_radius)
+        .hover(|s| s.bg(move || theme().accent.opacity(0.65)))
+        .active(|s| s.bg(move || theme().accent.opacity(0.8)))
+        .selected_style(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .accessibility_label(move || {
+            let title = title();
+            let detail = detail();
+            Some(SharedString::from(if detail.is_empty() {
+                title
+            } else {
+                format!("{title}, {detail}")
+            }))
+        })
+        .selected(selected)
+        .disabled(disabled)
+        .on_press(on_press)
+        .child(
+            icon(Icon::Check, IconSize::Sm)
+                .text_color(move || theme().primary)
+                .opacity(move || if selected() { 1.0_f32 } else { 0.0_f32 })
+                .accessibility_elements_hidden(true),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    text(title)
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if disabled() {
+                                theme().muted_foreground
+                            } else {
+                                theme().foreground
+                            }
+                        }),
+                )
+                .child(when(
+                    move || !detail().is_empty(),
+                    move || {
+                        text(detail)
+                            .text_xs()
+                            .text_color(move || theme().muted_foreground)
+                    },
+                )),
+        );
+    settle(row, reduce_motion())
 }
 
 /// Bounds of the floating recipient autocomplete popover anchored to the input.
@@ -645,76 +754,24 @@ pub(crate) fn recipient_suggestions_popover(
         )
 }
 
-/// One selectable row inside [`recipient_suggestions_popover`].
+/// A suggestion with an independent action to hide it from future results.
 pub(crate) fn recipient_suggestion_option(
-    name: Option<SharedString>,
-    address: SharedString,
+    name: impl Fn() -> Option<SharedString> + Copy + 'static,
+    address: impl Fn() -> SharedString + Copy + 'static,
     selected: impl Fn() -> bool + Copy + 'static,
-    on_hover: impl Fn() + 'static,
     on_pick: impl Fn() + 'static,
+    on_hide: Option<impl Fn() + 'static>,
 ) -> impl IntoElement {
-    let accessible_name: SharedString = match &name {
-        Some(display) => SharedString::from(format!("{display} <{address}>")),
-        None => address.clone(),
-    };
-    let content = match name {
-        Some(display) => view()
-            .flex_row()
-            .items_center()
-            .gap_1p5()
-            .flex_1()
-            .min_w(px(0.0))
-            .child(
-                text(display)
-                    .max_w(px(140.0))
-                    .flex_shrink(0.0)
-                    .truncate()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || {
-                        if selected() {
-                            theme().accent_foreground
-                        } else {
-                            theme().foreground
-                        }
-                    }),
-            )
-            .child(
-                text(format!("<{address}>"))
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_xs()
-                    .text_color(move || theme().muted_foreground),
-            ),
-        None => view()
-            .flex_row()
-            .items_center()
-            .flex_1()
-            .min_w(px(0.0))
-            .child(
-                text(address)
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_sm()
-                    .text_color(move || {
-                        if selected() {
-                            theme().accent_foreground
-                        } else {
-                            theme().foreground
-                        }
-                    }),
-            ),
-    };
     let row = button()
-        .w_full()
+        .flex_1()
+        .min_w(px(0.0))
         .min_h(row_height())
         .px_2p5()
         .py_1()
         .flex_row()
         .items_center()
         .justify_start()
+        .gap_1p5()
         .rounded(small_radius)
         .bg(move || {
             if selected() {
@@ -723,15 +780,68 @@ pub(crate) fn recipient_suggestion_option(
                 theme().popover.opacity(0.0)
             }
         })
+        .hover(|s| s.bg(move || theme().accent.opacity(0.65)))
         .active(|s| s.bg(move || theme().accent.opacity(0.8)))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
         .role(AccessibilityRole::Option)
-        .accessibility_label(accessible_name)
+        .accessibility_label(move || {
+            Some(match name() {
+                Some(display) => SharedString::from(format!("{display} <{}>", address())),
+                None => address(),
+            })
+        })
         .selected(selected)
-        .on_mouse_enter(move |_: &MouseEvent| on_hover())
         .on_press(on_pick)
-        .child(content);
+        .child(when(
+            move || name().is_some(),
+            move || {
+                text(move || name().unwrap_or_default())
+                    .max_w(px(140.0))
+                    .flex_shrink(0.0)
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || theme().foreground)
+            },
+        ))
+        .child(
+            text(move || {
+                let address = address();
+                if name().is_some() {
+                    SharedString::from(format!("<{address}>"))
+                } else {
+                    address
+                }
+            })
+            .flex_1()
+            .min_w(px(0.0))
+            .truncate()
+            .text_xs()
+            .text_color(move || {
+                if name().is_some() {
+                    theme().muted_foreground
+                } else {
+                    theme().foreground
+                }
+            }),
+        );
     let reduced = reduce_motion();
-    row.when(!reduced, |b| b.transition().duration(INSTANT_MS).ease_out())
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(row.when(!reduced, |b| b.transition().duration(INSTANT_MS).ease_out()))
+        .child(on_hide.map(|hide| {
+            sized_icon_button(ButtonSize::Sm, Icon::Close, move || {
+                nsh_core::t!("compose.hide_suggestion", address = address())
+            })
+            .flex_shrink(0.0)
+            .tooltip(tip(
+                tr("compose.hide_suggestion_tooltip"),
+                Placement::Bottom,
+            ))
+            .on_press(hide)
+        }))
 }
 
 /// Compact attachment chip displaying file name, size, and optional remove button.
@@ -869,6 +979,7 @@ mod tests {
                     .child(view().test_id("short-chip").child(recipient_chip(
                         SharedString::from("Zerx"),
                         SharedString::from("Zerx <1603852@qq.com>"),
+                        recipient_chip_label(SharedString::from("Zerx")),
                         || false,
                         || {},
                     )))
@@ -879,6 +990,9 @@ mod tests {
                         SharedString::from(
                             "reply+AUVXJ5PIYAIPMMXSBUPYTJ6K4J7L5M2N3O4P5Q6R7S8T9U@reply.github.com",
                         ),
+                        recipient_chip_label(SharedString::from(
+                            "reply+AUVXJ5PIYAIPMMXSBUPYTJ6K4J7L5M2N3O4P5Q6R7S8T9U@reply.github.com",
+                        )),
                         || false,
                         || {},
                     )))
@@ -979,14 +1093,14 @@ mod tests {
                         move |item, idx| {
                             let (name, addr) = item.get_untracked();
                             recipient_suggestion_option(
-                                name.map(SharedString::from),
-                                SharedString::from(addr),
+                                move || name.map(SharedString::from),
+                                move || SharedString::from(addr),
                                 move || selected.get() == idx.get(),
-                                move || selected.set(idx.get_untracked()),
                                 move || {
                                     chosen.set(addr.to_owned());
                                     candidates.set(Vec::new());
                                 },
+                                None::<fn()>,
                             )
                         },
                     ),
@@ -1120,7 +1234,13 @@ mod tests {
                         |name: &&'static str| *name,
                         move |item, _| {
                             let label = SharedString::from(item.get_untracked());
-                            recipient_chip(label.clone(), label, || false, || {})
+                            recipient_chip(
+                                label.clone(),
+                                label.clone(),
+                                recipient_chip_label(label),
+                                || false,
+                                || {},
+                            )
                         },
                     ))
                     .child(

@@ -1,131 +1,698 @@
-//! The contacts' tab of the workbench: displays address-book and auto-collected
-//! recipients with live search and one-click compose.
+//! Address book workspace. Navigation and draft triggers outlive tab changes;
+//! queries and focus bindings live only while the workspace is visible.
 
-use fluxmail_proto::Contact;
-use nsh_core::prelude::*;
+mod detail;
+mod tools;
 
+use super::contact_editor::{EditContact, editor};
 use crate::{
     extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
-    nav::{ComposeRequest, Nav, ensure_nav},
-    store::{Load, use_store},
-    ui::{self, Icon, PaneSurface},
+    store::{ColumnLayout, Load, Message, Store, use_store},
+    ui::{self, ButtonSize, Icon, PaneSurface, Variant},
 };
+use fluxmail_proto::{
+    AccountId, ContactGroup, ContactId, ContactPage, ContactPageRequest, ContactScope, ContactSort,
+    ContactSummary,
+};
+use nsh_core::prelude::*;
+use std::rc::Rc;
 
-/// Standalone hot-swappable contacts surface.
+const PAGE: u32 = 80;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Saved,
+    Favorites,
+    Frequent,
+    Collected,
+    Local,
+    Account(AccountId),
+    Group(ContactId),
+}
+
+impl Place {
+    fn scope(self, store: Store) -> ContactScope {
+        match self {
+            Self::Saved => ContactScope::Saved,
+            Self::Favorites => ContactScope::Ids(store.favorite_contacts()),
+            Self::Frequent => ContactScope::Frequent,
+            Self::Collected => ContactScope::Collected,
+            Self::Local => ContactScope::Local,
+            Self::Account(id) => ContactScope::Account(id),
+            Self::Group(id) => ContactScope::Group(id),
+        }
+    }
+
+    fn label(self, store: Store, groups: Signal<Vec<ContactGroup>>) -> String {
+        let key = match self {
+            Self::Saved => "book.saved",
+            Self::Favorites => "book.favorites",
+            Self::Frequent => "book.frequent",
+            Self::Collected => "book.collected",
+            Self::Local => "book.local",
+            Self::Account(id) => {
+                return store
+                    .accounts()
+                    .into_iter()
+                    .find(|a| a.id == id)
+                    .map(|a| a.label().to_owned())
+                    .unwrap_or_default();
+            }
+            Self::Group(id) => {
+                return groups.with(|gs| {
+                    gs.iter()
+                        .find(|g| g.id == id)
+                        .map(|g| g.name.clone())
+                        .unwrap_or_default()
+                });
+            }
+        };
+        tr(key)()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Book {
+    pub(super) open: Signal<bool>,
+    pub(super) selected: Signal<Option<ContactId>>,
+    place: Signal<Place>,
+    search: Signal<String>,
+    sort: Signal<ContactSort>,
+    offset: Signal<u32>,
+    pub(super) draft: Signal<Option<EditContact>>,
+    groups: Signal<Vec<ContactGroup>>,
+}
+
+pub(crate) fn provide_book() -> Book {
+    use_context::<Book>().unwrap_or_else(|| {
+        let book = Book {
+            open: signal(false),
+            selected: signal(None),
+            place: signal(Place::Saved),
+            search: signal(String::new()),
+            sort: signal(ContactSort::Name),
+            offset: signal(0),
+            draft: signal(None),
+            groups: signal(Vec::new()),
+        };
+        provide_context(book);
+        book
+    })
+}
+
+impl Book {
+    pub(super) fn close(self) {
+        batch(|| {
+            self.selected.set(None);
+            self.open.set(false);
+        });
+    }
+    fn choose(self, place: Place) {
+        batch(|| {
+            self.place.set(place);
+            self.search.set(String::new());
+            self.sort.set(match place {
+                Place::Frequent => ContactSort::Frequency,
+                Place::Collected => ContactSort::Recent,
+                _ => ContactSort::Name,
+            });
+            self.offset.set(0);
+            self.selected.set(None);
+        });
+    }
+    pub(crate) fn create(self) {
+        if self.draft.with_untracked(Option::is_some) {
+            return;
+        }
+        let account = match self.place.get_untracked() {
+            Place::Account(id) => Some(id),
+            _ => None,
+        };
+        self.draft.set(Some(EditContact {
+            existing: None,
+            fields: Default::default(),
+            account,
+        }));
+    }
+}
+
+pub(super) fn mobile_button() -> impl IntoElement {
+    let book = provide_book();
+    ui::icon_label_button(Variant::Ghost, Icon::Contacts, tr("contacts.title"))
+        .justify_start()
+        .on_press(move || book.open.set(true))
+}
+
+/// Owned by the shell, not by the replaceable list, detail or workbench tab.
+pub(crate) fn contact_editor_overlay() -> impl IntoElement {
+    editor(provide_book().draft)
+}
+
+pub(super) fn mobile_detail(book: Book) -> impl IntoElement {
+    let store = use_store();
+    let scope = signal(book.place.get_untracked().scope(store));
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(view().flex_row().justify_end().px_3().child(tools::tools(
+            book.groups.read_only(),
+            book.selected.read_only(),
+            scope.read_only(),
+        )))
+        .child(detail::body(book, book.draft))
+}
+
 pub(crate) fn contacts_surface() -> impl IntoElement {
     ensure_extensions().render_surface(SurfaceId::CONTACTS, contacts_view)
 }
 
-/// The contacts tab body.
 fn contacts_view() -> impl IntoElement {
     let store = use_store();
-    let nav = ensure_nav();
-    let extensions = ensure_extensions();
-    let query = signal(String::new());
-    let submitted = signal(String::new());
-    let list = resource(
-        move || {
-            matches!(store.load(), Load::Ready)
-                .then(|| (submitted.get(), store.contacts_revision()))
-        },
-        move |(term, _), _| async move { store.list_contacts(term, 200).await },
+    let book = provide_book();
+    let groups = resource(
+        move || matches!(store.load(), Load::Ready).then(|| store.contacts_revision()),
+        move |_, _| async move { store.contact_groups().await },
     );
-
-    let on_submit = move || {
-        submitted.set(query.get_untracked());
-    };
-    let on_clear = move || {
-        query.set(String::new());
-        submitted.set(String::new());
-    };
-    let clearable = move || !query.with(String::is_empty) || !submitted.with(String::is_empty);
-
-    let search = ui::centered_column(ui::search_field(
-        "contacts.search",
-        query,
-        clearable,
-        on_submit,
-        on_clear,
-    ))
-    .pt_4()
-    .pb_3();
-
-    let body = dynamic(move || {
-        if let Some(err) = list.error() {
-            let _ = err;
-            return ui::retry_state("contacts.load_failed", move || list.refetch()).into_element();
-        }
-        match list.get() {
-            None => ui::loading_state("contacts.loading").into_element(),
-            Some(items) if items.is_empty() => ui::pane_placeholder(
-                Icon::Contacts,
-                tr("contacts.empty"),
-                tr("contacts.empty_hint"),
-            )
-            .into_element(),
-            Some(items) => scroll()
-                .flex_1()
-                .child(
-                    ui::centered_column(ui::list(each(
-                        move || items.clone(),
-                        |contact: &Contact| contact.id,
-                        move |contact, index| contact_row(contact, index, nav),
-                    )))
-                    .pb_6(),
-                )
-                .into_element(),
+    effect(move || {
+        if let Some(list) = groups.get() {
+            if let Place::Group(id) = book.place.get_untracked()
+                && !list.iter().any(|g| g.id == id)
+            {
+                book.choose(Place::Saved);
+            }
+            book.groups.set(list);
         }
     });
-
-    ui::pane(PaneSurface::Content, tr("contacts.title"))
-        .actions(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(extensions.render_slot(SlotId::ContactsHeader)),
+    effect(move || {
+        if let Place::Account(id) = book.place.get()
+            && !store.accounts().iter().any(|a| a.id == id)
+        {
+            book.choose(Place::Saved);
+        }
+    });
+    let scope = signal(book.place.get_untracked().scope(store));
+    effect(move || {
+        let next = book.place.get().scope(store);
+        if !scope.with_untracked(|s| *s == next) {
+            scope.set(next);
+        }
+    });
+    let list = move || directory(store, book, scope.read_only(), groups);
+    let columns = if is_desktop() {
+        let layout = use_context::<ColumnLayout>().unwrap_or_else(ColumnLayout::load);
+        ui::desktop_columns(
+            layout,
+            || true,
+            move || sidebar(store, book),
+            list,
+            move || {
+                ui::pane(PaneSurface::Reader, tr("book.detail"))
+                    .untitled()
+                    .content(detail::body(book, book.draft))
+            },
         )
-        .content(view().flex_1().min_h(px(0.0)).child(search).child(body))
+    } else if book.open.get_untracked() {
+        list()
+    } else {
+        // The standalone module has no Mail/Welcome stack to push onto.
+        ui::pane(PaneSurface::Mailbox, tr("contacts.title"))
+            .untitled()
+            .over(when(
+                move || book.selected.get().is_some(),
+                move || {
+                    ui::page(tr("book.detail"))
+                        .back(move || book.selected.set(None))
+                        .fill(mobile_detail(book))
+                        .on_dismiss(move || book.selected.set(None))
+                },
+            ))
+            .content(list())
+    };
+    view().flex_1().min_h(px(0.0)).child(columns)
 }
 
-/// A contact: its avatar, its name over its first address (the address
-/// alone where it has no name), and the command that writes to it.
-fn contact_row(
-    contact: ReadSignal<Contact>,
-    index: ReadSignal<usize>,
-    nav: Nav,
-) -> impl IntoElement {
-    let primary_email = move || {
-        contact.with(|c| {
-            c.fields
-                .emails
-                .first()
-                .map(|e| e.address.clone())
-                .unwrap_or_default()
-        })
+const VIEWS: [(Place, Icon); 4] = [
+    (Place::Saved, Icon::Contacts),
+    (Place::Favorites, Icon::Star),
+    (Place::Frequent, Icon::Clock),
+    (Place::Collected, Icon::Send),
+];
+
+fn sidebar(store: Store, book: Book) -> AnyElement {
+    let item = move |place: Place, glyph| {
+        ui::sidebar_row(
+            glyph,
+            move || place.label(store, book.groups),
+            move || book.place.get() == place,
+        )
+        .on_press(move || book.choose(place))
     };
-    let named = move || contact.with(|c| !c.fields.name.trim().is_empty());
-    let display_name = move || {
-        if named() {
-            contact.with(|c| c.fields.name.trim().to_owned())
-        } else {
-            primary_email()
-        }
-    };
-    let can_compose = move || !primary_email().is_empty();
-    ui::list_line(
-        index,
-        ui::person_avatar(display_name),
-        move || SharedString::from(display_name()),
-        move || (named() && can_compose()).then(|| SharedString::from(primary_email())),
-        when(can_compose, move || {
-            ui::header_button(Icon::Compose, "contacts.compose", || false).on_press(move || {
-                let addr = primary_email();
-                if !addr.is_empty() {
-                    nav.open_compose(ComposeRequest::NewTo(addr));
-                }
-            })
-        }),
+    ui::pane(PaneSurface::Sidebar, tr("contacts.title")).content(
+        scroll().flex_1().child(
+            view()
+                .px_2()
+                .pb_3()
+                .gap_0p5()
+                .child(ui::sidebar_heading(tr("contacts.title"), None))
+                .children(VIEWS.into_iter().map(|(place, icon)| item(place, icon)))
+                .child(ui::sidebar_heading(tr("book.sources"), None))
+                .child(item(Place::Local, Icon::Account))
+                .child(each(
+                    move || store.accounts(),
+                    |a: &fluxmail_proto::Account| a.id,
+                    move |a, _| {
+                        let id = a.with_untracked(|a| a.id);
+                        ui::sidebar_row_with_leading(
+                            ui::provider_badge(move || a.with(|a| a.address.to_string()), px(16.0)),
+                            move || a.with(|a| a.label().to_owned()),
+                            move || book.place.get() == Place::Account(id),
+                        )
+                        .on_press(move || book.choose(Place::Account(id)))
+                    },
+                ))
+                .child(when(
+                    move || !book.groups.with(Vec::is_empty),
+                    move || ui::sidebar_heading(tr("book.groups"), None),
+                ))
+                .child(each(
+                    move || book.groups.get(),
+                    |g: &ContactGroup| g.id,
+                    move |g, _| item(Place::Group(g.with_untracked(|g| g.id)), Icon::Folder),
+                )),
+        ),
     )
+}
+
+fn place_menu(store: Store, book: Book) -> impl IntoElement {
+    let item = move |p: Place| {
+        ui::check_menu_item(
+            move || p.label(store, book.groups),
+            move || book.place.get() == p,
+            move || book.choose(p),
+        )
+    };
+    ui::menu(
+        ui::menu_button(
+            move || book.place.get().label(store, book.groups),
+            tr("book.sources"),
+        ),
+        false,
+    )
+    .children(VIEWS.into_iter().map(|(p, _)| item(p)))
+    .child(ui::menu_separator())
+    .child(item(Place::Local))
+    .child(each(
+        move || store.accounts(),
+        |a: &fluxmail_proto::Account| a.id,
+        move |a, _| item(Place::Account(a.with_untracked(|a| a.id))),
+    ))
+    .child(each(
+        move || book.groups.get(),
+        |g: &ContactGroup| g.id,
+        move |g, _| item(Place::Group(g.with_untracked(|g| g.id))),
+    ))
+}
+
+fn history_settings(store: Store) -> impl IntoElement {
+    let enabled = resource(
+        move || Some(store.contacts_revision()),
+        move |_, _| async move { store.remember_history().await },
+    );
+    view()
+        .px_4()
+        .py_2()
+        .gap_2()
+        .child(dynamic(move || {
+            if enabled.error().is_some() {
+                return ui::retry_state("contacts.load_failed", move || enabled.refetch())
+                    .into_element();
+            }
+            let Some(current) = enabled.get() else {
+                return view().into_element();
+            };
+            ui::switch_row(
+                "book.history",
+                Some("book.history_policy"),
+                move || current,
+                move |value| {
+                    store.run_operation(async move {
+                        if let Err(error) = store.set_remember_history(value).await {
+                            store.report("book.history", error);
+                        }
+                    });
+                },
+            )
+            .into_element()
+        }))
+        .child(when(
+            move || store.has_hidden_suggestions(),
+            move || {
+                ui::button(Variant::Ghost, tr("book.restore"))
+                    .on_press(move || store.restore_suggestions())
+            },
+        ))
+}
+
+fn sort_menu(book: Book) -> impl IntoElement {
+    let item = move |key, sort: ContactSort| {
+        ui::check_menu_item(
+            tr(key),
+            move || book.sort.get() == sort,
+            move || {
+                batch(|| {
+                    book.offset.set(0);
+                    book.sort.set(sort);
+                })
+            },
+        )
+    };
+    ui::trailing_menu(ui::menu_trigger(
+        ButtonSize::Sm,
+        Icon::ListOrdered,
+        tr("book.sort"),
+    ))
+    .child(item("book.name", ContactSort::Name))
+    .child(item("book.recent", ContactSort::Recent))
+    .child(item("book.frequency", ContactSort::Frequency))
+}
+
+#[derive(Clone)]
+struct Results {
+    request: ContactPageRequest,
+    page: ContactPage,
+}
+
+fn directory(
+    store: Store,
+    book: Book,
+    scope: ReadSignal<ContactScope>,
+    groups: Resource<Vec<ContactGroup>, Message>,
+) -> AnyElement {
+    let request = computed(move || ContactPageRequest {
+        scope: scope.get(),
+        search: book.search.with(|s| s.trim().to_owned()),
+        sort: book.sort.get(),
+        offset: book.offset.get(),
+        limit: PAGE,
+    });
+    let list = resource(
+        move || {
+            matches!(store.load(), Load::Ready).then(|| (request.get(), store.contacts_revision()))
+        },
+        move |(request, _), _| async move {
+            let page = store.contact_page(request.clone()).await?;
+            Ok::<_, Message>(Rc::new(Results { request, page }))
+        },
+    );
+    let results = move || list.get().filter(|r| request.with(|q| *q == r.request));
+    let last = stored(book.search.get_untracked());
+    effect(move || {
+        let input = book.search.get();
+        if last.with(|old| *old != input) {
+            last.replace(input);
+            book.offset.set(0);
+            book.selected.set(None);
+        }
+    });
+    effect(move || {
+        let Some(result) = results() else { return };
+        if result.page.items.is_empty() && result.request.offset > 0 {
+            book.offset
+                .set(result.page.total.saturating_sub(1) / PAGE * PAGE);
+            return;
+        }
+        let current = book.selected.get_untracked();
+        if !result.page.items.iter().any(|row| Some(row.id) == current) {
+            book.selected.set(if is_desktop() {
+                result.page.items.first().map(|c| c.id)
+            } else {
+                None
+            });
+        }
+    });
+    let search_handle = element_ref();
+    let list_handle = element_ref();
+    let focus_target = signal(None::<ContactId>);
+    let list_focused = signal(false);
+    let search_focused = signal(false);
+    if is_desktop() {
+        list_handle.on_focus_in(move || list_focused.set(true));
+        list_handle.on_focus_out(move || list_focused.set(false));
+        search_handle.on_focus_in(move || search_focused.set(true));
+        search_handle.on_focus_out(move || search_focused.set(false));
+        on_key("mod+f", move |_| search_handle.focus());
+        let step = move |delta: isize| {
+            let Some(r) = untracked(results) else { return };
+            let position = r
+                .page
+                .items
+                .iter()
+                .position(|c| Some(c.id) == book.selected.get_untracked())
+                .map_or(0, |i| i.saturating_add_signed(delta));
+            if let Some(row) = r.page.items.get(position) {
+                book.selected.set(Some(row.id));
+                focus_target.set(Some(row.id));
+                if let Ok(index) = u32::try_from(position) {
+                    list_handle.scroll_to_index(
+                        index,
+                        nsh_core::geometry::percentage(0.5),
+                        px(0.0),
+                        false,
+                    );
+                }
+            }
+        };
+        effect(move || {
+            if book.draft.with(Option::is_none) && (list_focused.get() || search_focused.get()) {
+                let options = KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    repeat: true,
+                    for_focus: true,
+                    ..Default::default()
+                };
+                on_key_with("down", options, move |_| step(1));
+                on_key_with("up", options, move |_| step(-1));
+            }
+        });
+    }
+    let search = ui::search_with_ref(
+        "contacts.search",
+        book.search,
+        move || !book.search.with(String::is_empty),
+        move || {
+            if let Some(page) = untracked(results)
+                && let Some(row) = page.page.items.first()
+            {
+                book.selected.set(Some(row.id));
+            }
+        },
+        move || book.search.set(String::new()),
+        search_handle,
+    );
+    let ext = ensure_extensions();
+    let actions = view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(ext.render_slot(SlotId::ContactsHeader))
+        .child(sort_menu(book))
+        .child(tools::tools(
+            book.groups.read_only(),
+            book.selected.read_only(),
+            scope,
+        ))
+        .child(ui::header_button(Icon::Plus, "book.new", || false).on_press(move || book.create()));
+    let rows = nsh_core::element::list(
+        move || results().map_or(0, |r| r.page.items.len()),
+        move |at| {
+            let row =
+                computed(move || results().and_then(|r| r.page.items.get(at.index()).cloned()));
+            let id = move || row.with(|r| r.as_ref().map(|c| c.id));
+            let title = move || row.with(|row| row.as_ref().map(display_name).unwrap_or_default());
+            let secondary = move || {
+                row.with(|row| {
+                    row.as_ref()
+                        .map(|row| secondary_line(store, row, &book.search.get()))
+                        .unwrap_or_default()
+                })
+            };
+            let handle = element_ref();
+            if is_desktop() {
+                handle.on_focus_in(move || {
+                    if let Some(id) = untracked(id) {
+                        book.selected.set(Some(id));
+                    }
+                });
+                effect(move || {
+                    if let Some(target) = focus_target.get()
+                        && id() == Some(target)
+                    {
+                        handle.focus();
+                        focus_target.set(None);
+                    }
+                });
+            }
+            view().px_2().py_0p5().child(
+                ui::contacts::row(
+                    title,
+                    secondary,
+                    move || id().is_some() && id() == book.selected.get(),
+                    move || id().is_some_and(|id| store.favorite(id)),
+                )
+                .element_ref(&handle)
+                .on_press(move || {
+                    if !is_desktop() {
+                        search_handle.blur();
+                    }
+                    book.selected.set(untracked(id));
+                }),
+            )
+        },
+    )
+    .element_ref(&list_handle)
+    .keyboard_taps(KeyboardTaps::Handled)
+    .keys(move || {
+        results()
+            .map(|r| r.page.items.iter().map(|c| c.id.get()).collect::<Vec<_>>())
+            .unwrap_or_default()
+    })
+    .estimated_item_size(px(60.0))
+    .flex_1();
+    let state = dynamic(move || {
+        if list.error().is_some() {
+            return ui::retry_state("contacts.load_failed", move || list.refetch()).into_element();
+        }
+        let Some(r) = results() else {
+            return ui::loading_state("contacts.loading").into_element();
+        };
+        if !r.page.items.is_empty() {
+            return view().into_element();
+        }
+        let (title, hint) = if !r.request.search.is_empty() {
+            ("book.no_matches", "book.search_hint")
+        } else {
+            match book.place.get() {
+                Place::Saved | Place::Local | Place::Account(_) => {
+                    ("contacts.empty", "contacts.empty_hint")
+                }
+                Place::Collected | Place::Frequent => ("book.history_empty", "book.history_hint"),
+                Place::Favorites => ("book.no_favorites", "book.favorite_hint"),
+                Place::Group(_) => ("book.empty_group", "book.group_hint"),
+            }
+        };
+        ui::pane_placeholder(Icon::Contacts, tr(title), tr(hint)).into_element()
+    });
+    let pager = when(
+        move || results().is_some_and(|r| r.page.total > PAGE),
+        move || {
+            ui::foot_bar(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        ui::header_button(Icon::ChevronLeft, "book.previous", || false)
+                            .disabled(move || book.offset.get() == 0)
+                            .on_press(move || book.offset.update(|o| *o = o.saturating_sub(PAGE))),
+                    )
+                    .child(ui::contacts::muted(move || {
+                        results()
+                            .map(|r| {
+                                format!(
+                                    "{}–{} / {}",
+                                    r.request.offset + 1,
+                                    (r.request.offset + PAGE).min(r.page.total),
+                                    r.page.total
+                                )
+                            })
+                            .unwrap_or_default()
+                    }))
+                    .child(
+                        ui::header_button(Icon::ChevronRight, "book.next", || false)
+                            .disabled(move || {
+                                results().is_none_or(|r| {
+                                    r.request.offset.saturating_add(PAGE) >= r.page.total
+                                })
+                            })
+                            .on_press(move || book.offset.update(|o| *o = o.saturating_add(PAGE))),
+                    ),
+            )
+        },
+    );
+    let body = view()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(view().px_4().pb_2().child(search))
+        .child(when(
+            move || book.place.get() == Place::Collected,
+            move || history_settings(store),
+        ))
+        .child(when(
+            move || groups.error().is_some(),
+            move || ui::retry_state("book.group_error", move || groups.refetch()),
+        ))
+        .child(state)
+        .child(rows.style_when(
+            move || results().is_none_or(|r| r.page.items.is_empty()) || list.error().is_some(),
+            |s| s.hidden(),
+        ))
+        .child(pager);
+    if is_desktop() {
+        ui::pane(PaneSurface::Mailbox, move || {
+            book.place.get().label(store, book.groups)
+        })
+        .actions(actions)
+        .content(body)
+    } else {
+        view()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(
+                view()
+                    .flex_row()
+                    .px_3()
+                    .py_2()
+                    .items_center()
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(place_menu(store, book)),
+                    )
+                    .child(actions),
+            )
+            .child(body)
+            .into_element()
+    }
+}
+
+fn display_name(row: &ContactSummary) -> String {
+    if !row.name.is_empty() {
+        row.name.clone()
+    } else {
+        row.emails
+            .first()
+            .map_or_else(|| row.organization.clone(), |e| e.address.clone())
+    }
+}
+
+fn secondary_line(store: Store, row: &ContactSummary, search: &str) -> String {
+    let needle = search.trim().to_lowercase();
+    let email = row
+        .emails
+        .iter()
+        .find(|e| !needle.is_empty() && e.address.to_lowercase().contains(&needle))
+        .or_else(|| {
+            row.emails
+                .iter()
+                .find(|e| store.primary_address(row.id, &e.address))
+        })
+        .or_else(|| row.emails.first());
+    match email {
+        Some(email) if !row.name.is_empty() || row.emails.first() != Some(email) => {
+            email.address.clone()
+        }
+        _ => row.organization.clone(),
+    }
 }

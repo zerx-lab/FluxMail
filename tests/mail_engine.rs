@@ -114,6 +114,39 @@ fn cached_message(uid: u32, subject: &str, body: &str) -> NewMessage {
 }
 
 #[test]
+fn sender_card_saves_the_exact_address_and_reopens_correspondence() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let id = account(&mut storage, "Ada", "ada@example.org");
+        let inbox = mailbox(&mut storage, id, "INBOX", MailboxRole::Inbox);
+        storage
+            .insert_messages(
+                inbox,
+                vec![cached_message(1, "Night sky", "Observation planned.")],
+            )
+            .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for("Observation planned.")?;
+    app.press("role:button[Observatory <observatory@example.org>]")?;
+    app.press("role:button[Save contact…]")?;
+    app.press("role:button[Save contact]")?;
+    app.wait_for_gone("role:button[Save contact]", GONE)?;
+    app.press_key("escape")?;
+    app.press("role:tab[Contacts]")?;
+    app.wait_for("role:button[Observatory observatory@example.org]")?;
+    app.wait_for("Night sky")?;
+    app.press("role:button[View all]")?;
+    app.wait_for("From this contact")?;
+    app.wait_for("From Observatory")?;
+    app.press("From Observatory")?;
+    app.wait_for("role:button[Observatory <observatory@example.org>]")?;
+    app.wait_for("Observation planned.")?;
+    Ok(())
+}
+
+#[test]
 fn replacing_reader_parts_keeps_the_message_and_reply_draft() -> Result<(), String> {
     use std::{cell::RefCell, rc::Rc};
 
@@ -174,7 +207,9 @@ fn replacing_reader_parts_keeps_the_message_and_reply_draft() -> Result<(), Stri
     app.wait_for("Reply hidden")?;
     app.wait_for("From: observatory@example.org")?;
     app.wait_for_gone("label:Quick reply…", GONE)?;
-    assert!(app.shows("Meet at sunset."));
+    if !app.shows("Meet at sunset.") {
+        return Err("Replacing the sender card removed the active message body".into());
+    }
     app.press("Toggle reader parts")?;
     app.wait_for_gone("Reply hidden", GONE)?;
     app.wait_for("Keep my draft")?;

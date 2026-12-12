@@ -31,7 +31,9 @@ pub(crate) struct TextField {
     value: Signal<String>,
     placeholder: Option<&'static str>,
     optional: bool,
-    email: bool,
+    keyboard_type: KeyboardType,
+    multiline: bool,
+    auto_focus: bool,
     masked: bool,
     disabled: Option<Rc<dyn Fn() -> bool>>,
     on_edit: Option<Rc<dyn Fn()>>,
@@ -45,7 +47,9 @@ pub(crate) fn text_field(label: &'static str, value: Signal<String>) -> TextFiel
         value,
         placeholder: None,
         optional: false,
-        email: false,
+        keyboard_type: KeyboardType::Default,
+        multiline: false,
+        auto_focus: false,
         masked: false,
         disabled: None,
         on_edit: None,
@@ -70,7 +74,25 @@ impl TextField {
     /// Holds an email address: the email keyboard, no capitalizing or
     /// correcting.
     pub(crate) fn email(mut self) -> Self {
-        self.email = true;
+        self.keyboard_type = KeyboardType::Email;
+        self
+    }
+
+    /// Holds a phone number, using the phone keyboard on touch devices.
+    pub(crate) fn phone(mut self) -> Self {
+        self.keyboard_type = KeyboardType::Phone;
+        self
+    }
+
+    /// A multiline field for prose such as notes.
+    pub(crate) fn multiline(mut self) -> Self {
+        self.multiline = true;
+        self
+    }
+
+    /// Receives the initial focus when a pointer-and-keyboard form opens.
+    pub(crate) fn auto_focus(mut self) -> Self {
+        self.auto_focus = is_desktop();
         self
     }
 
@@ -106,7 +128,9 @@ impl IntoElement for TextField {
             value,
             placeholder,
             optional,
-            email,
+            keyboard_type,
+            multiline,
+            auto_focus,
             masked,
             disabled,
             on_edit,
@@ -133,6 +157,9 @@ impl IntoElement for TextField {
         let can_edit = disabled.clone();
         let control = input()
             .label(tr(label))
+            .auto_focus(auto_focus)
+            .multiline(multiline)
+            .keyboard_type(keyboard_type)
             .readonly(move || readonly.as_ref().is_some_and(|disabled| disabled()))
             .accessibility_state(move || AccessibilityState {
                 disabled: disabled.as_ref().is_some_and(|disabled| disabled()),
@@ -154,19 +181,12 @@ impl IntoElement for TextField {
                     on_submit();
                 }
             })
-            .when(email, |control| {
-                control
-                    .keyboard_type(KeyboardType::Email)
-                    .auto_capitalize(AutoCapitalize::None)
-                    .auto_correct(false)
-            })
-            .when(masked, |control| {
-                control
-                    .masked(true)
-                    .auto_capitalize(AutoCapitalize::None)
-                    .auto_correct(false)
+            .masked(masked)
+            .when(keyboard_type != KeyboardType::Default || masked, |control| {
+                control.auto_capitalize(AutoCapitalize::None).auto_correct(false)
             })
             .min_h(control_height())
+            .when(multiline, |control| control.min_h(px(96.0)).py_2())
             .px_3()
             .text_sm()
             .text_color(move || theme().foreground)
@@ -203,7 +223,19 @@ pub(crate) fn search_field(
     on_submit: impl Fn() + 'static,
     on_clear: impl Fn() + Clone + 'static,
 ) -> impl IntoElement {
+    search_with_ref(label, value, clearable, on_submit, on_clear, element_ref())
+}
+
+pub(crate) fn search_with_ref(
+    label: &'static str,
+    value: Signal<String>,
+    clearable: impl Fn() -> bool + Copy + 'static,
+    on_submit: impl Fn() + 'static,
+    on_clear: impl Fn() + Clone + 'static,
+    handle: ElementRef,
+) -> impl IntoElement {
     let control = input()
+        .element_ref(&handle)
         .label(tr(label))
         .flex_1()
         .min_w(px(0.0))

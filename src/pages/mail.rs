@@ -121,10 +121,11 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
         pane
     } else {
         pane.footer(
-            ui::icon_label_button(Variant::Ghost, Icon::Settings, tr("settings.title"))
-                .justify_start()
-                .m_2()
-                .on_press(move || nav.open_settings(SettingsSection::Accounts)),
+            view().p_2().child(super::contacts::mobile_button()).child(
+                ui::icon_label_button(Variant::Ghost, Icon::Settings, tr("settings.title"))
+                    .justify_start()
+                    .on_press(move || nav.open_settings(SettingsSection::Accounts)),
+            ),
         )
         .over(mobile_over_pages())
     };

@@ -4,6 +4,7 @@
 //! window's overlays are open (adding an account, the command palette).
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use fluxmail_proto::{MailboxId, MailboxRole, MessageId};
 use nsh_base::ColumnVisibility;
@@ -20,6 +21,7 @@ use crate::{
 pub(crate) enum ComposeRequest {
     New,
     NewTo(String),
+    NewToMany(Vec<fluxmail_proto::Correspondent>),
     Reply(MessageId, Option<SharedString>),
     Forward(MessageId),
 }
@@ -27,7 +29,7 @@ pub(crate) enum ComposeRequest {
 impl ComposeRequest {
     pub(crate) fn fallback_title_key(&self) -> &'static str {
         match self {
-            Self::New | Self::NewTo(_) => "compose.new",
+            Self::New | Self::NewTo(_) | Self::NewToMany(_) => "compose.new",
             Self::Reply(_, _) => "compose.reply",
             Self::Forward(_) => "compose.forward",
         }
@@ -295,6 +297,19 @@ impl Tab {
         }
     }
 }
+/// A correspondence overlay page. Lower pages keep their state during a push.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum CorrespondencePage {
+    Results(Rc<[String]>),
+    Message(MessageId),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct CorrespondenceRoute {
+    pub(crate) key: u64,
+    pub(crate) page: CorrespondencePage,
+}
+
 /// A `Copy` handle to where the person is: the root makes it and hands it
 /// to the surfaces that read or change it.
 #[derive(Clone, Copy)]
@@ -313,6 +328,8 @@ pub(crate) struct Nav {
     compose_tabs: Signal<HashMap<u64, ComposeTabMeta>>,
     mobile_compose: Signal<Option<ComposeRequest>>,
     pending_message: Signal<Option<MessageId>>,
+    correspondence: Signal<Vec<CorrespondenceRoute>>,
+    next_correspondence: Stored<u64>,
     confirming_close: Stored<bool>,
 }
 
@@ -345,6 +362,8 @@ impl Nav {
             compose_tabs: signal(HashMap::new()),
             mobile_compose: signal(None),
             pending_message: signal(None),
+            correspondence: signal(Vec::new()),
+            next_correspondence: stored(0),
             confirming_close: stored(false),
         }
     }
@@ -381,6 +400,7 @@ impl Nav {
     /// schedules it for selection in the mail list.
     pub(crate) fn open_message(self, mailbox: Option<MailboxId>, message: MessageId) {
         batch(|| {
+            self.close_correspondence();
             match mailbox {
                 Some(folder) => self.folder.set(Some(folder)),
                 None => {
@@ -393,6 +413,45 @@ impl Nav {
             self.show_message();
             self.pending_message.set(Some(message));
         });
+    }
+
+    /// Pushes a page above its launch surface without changing the workbench tab.
+    pub(crate) fn open_correspondence(self, page: CorrespondencePage) {
+        if self
+            .correspondence
+            .with_untracked(|routes| routes.last().is_some_and(|route| route.page == page))
+        {
+            return;
+        }
+        let key = self.next_correspondence.get();
+        self.next_correspondence.replace(key.wrapping_add(1));
+        self.correspondence
+            .update(|routes| routes.push(CorrespondenceRoute { key, page }));
+    }
+
+    pub(crate) fn correspondence_routes(self) -> Vec<CorrespondenceRoute> {
+        self.correspondence.get()
+    }
+
+    pub(crate) fn current_correspondence(self) -> Option<u64> {
+        self.correspondence
+            .with(|routes| routes.last().map(|route| route.key))
+    }
+
+    pub(crate) fn correspondence_depth(self) -> usize {
+        self.correspondence.with(Vec::len)
+    }
+
+    pub(crate) fn back_correspondence(self, key: u64) {
+        if untracked(|| self.current_correspondence()) == Some(key) {
+            self.correspondence.update(|routes| {
+                routes.pop();
+            });
+        }
+    }
+
+    pub(crate) fn close_correspondence(self) {
+        self.correspondence.set(Vec::new());
     }
 
     /// Target message requested by a notification or external jump (tracked).
@@ -548,7 +607,16 @@ impl Nav {
     /// or as a modal sheet on mobile/compact targets.
     pub(crate) fn open_compose(self, request: ComposeRequest) {
         if !is_desktop() {
-            self.mobile_compose.set(Some(request));
+            // A nested person card or history reader must never replace
+            // the single mobile composer (including attachments) underneath.
+            if self.mobile_compose.with_untracked(Option::is_some) {
+                self.close_correspondence();
+                return;
+            }
+            batch(|| {
+                self.close_correspondence();
+                self.mobile_compose.set(Some(request));
+            });
             return;
         }
         let id = next_compose_id().0;
@@ -559,6 +627,7 @@ impl Nav {
             busy: false,
         };
         batch(|| {
+            self.close_correspondence();
             self.compose_tabs.update(|map| {
                 map.insert(id, meta);
             });

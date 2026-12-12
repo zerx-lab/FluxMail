@@ -19,6 +19,7 @@ pub(crate) enum Command {
     GoTo(Mailbox),
     /// Opens the contacts' tab.
     Contacts,
+    NewContact,
     /// Opens a dynamically registered workspace tab/overlay.
     GoToExtension(ExtensionId),
     /// Opens the dialog that adds an account.
@@ -87,7 +88,7 @@ impl Command {
     /// Built-in commands, in the palette's order.
     pub(crate) fn all() -> Vec<Command> {
         let mut all: Vec<Command> = Mailbox::ALL.into_iter().map(Command::GoTo).collect();
-        all.push(Command::Contacts);
+        all.extend([Command::Contacts, Command::NewContact]);
         all.push(Command::AddAccount);
         all.extend(SettingsSection::ALL.map(Command::Settings));
         all.extend([ThemeMode::System, ThemeMode::Light, ThemeMode::Dark].map(Command::Theme));
@@ -108,7 +109,7 @@ impl Command {
             }
         };
         let mut all: Vec<Command> = Mailbox::ALL.into_iter().map(Command::GoTo).collect();
-        all.push(Command::Contacts);
+        all.extend([Command::Contacts, Command::NewContact]);
         for ws in extensions.workspaces() {
             all.push(Command::GoToExtension(ws.id));
         }
@@ -140,6 +141,7 @@ impl Command {
         match self {
             Command::GoTo(mailbox) => Some(mailbox.label()),
             Command::Contacts => Some("contacts.title"),
+            Command::NewContact => Some("book.new"),
             Command::AddAccount => Some("accounts.add"),
             Command::Settings(section) => section.builtin_label(),
             Command::Theme(ThemeMode::System) => Some("appearance.mode.system"),
@@ -157,6 +159,7 @@ impl Command {
         match self {
             Command::GoTo(mailbox) => UiLabel::Key(mailbox.label()),
             Command::Contacts => UiLabel::Key("contacts.title"),
+            Command::NewContact => UiLabel::Key("book.new"),
             Command::GoToExtension(id) => extensions
                 .workspace(id)
                 .map_or_else(|| UiLabel::Text(id.as_str()), |ws| ws.label),
@@ -176,7 +179,10 @@ impl Command {
 
     pub(crate) fn group(self, extensions: Extensions) -> Group {
         match self {
-            Command::GoTo(_) | Command::Contacts | Command::GoToExtension(_) => Group::GoTo,
+            Command::GoTo(_)
+            | Command::Contacts
+            | Command::NewContact
+            | Command::GoToExtension(_) => Group::GoTo,
             Command::AddAccount => Group::Accounts,
             Command::Settings(_) => Group::Settings,
             Command::Theme(_) => Group::Theme,
@@ -262,6 +268,10 @@ impl Command {
         match self {
             Command::GoTo(mailbox) => nav.select_mailbox(mailbox),
             Command::Contacts => nav.activate(Tab::Contacts),
+            Command::NewContact => {
+                nav.activate(Tab::Contacts);
+                crate::pages::provide_book().create();
+            }
             Command::GoToExtension(id) => nav.activate(Tab::Extension(id)),
             Command::AddAccount => nav.open_add_account(AddStep::Choose),
             Command::Settings(section) => nav.open_settings(section),
@@ -320,7 +330,10 @@ mod tests {
         let groups: Vec<Group> = Command::all()
             .into_iter()
             .map(|cmd| match cmd {
-                Command::GoTo(_) | Command::Contacts | Command::GoToExtension(_) => Group::GoTo,
+                Command::GoTo(_)
+                | Command::Contacts
+                | Command::NewContact
+                | Command::GoToExtension(_) => Group::GoTo,
                 Command::AddAccount => Group::Accounts,
                 Command::Settings(_) => Group::Settings,
                 Command::Theme(_) => Group::Theme,

@@ -58,6 +58,10 @@ fn workbench_view() -> impl IntoElement {
         }
     }
     on_key("mod+n", move |_| {
+        if nav.active() == Tab::Contacts {
+            Command::NewContact.run(cx);
+            return;
+        }
         let can_send = store
             .accounts()
             .iter()
@@ -254,6 +258,7 @@ fn body(store: Store, nav: Nav, extensions: Extensions) -> impl IntoElement {
         Extension(ExtensionId),
     }
     let cache = ComposeTabCache::new();
+    super::contacts::provide_book();
     let shown = computed(move || match nav.active() {
         Tab::Mail if store.has_accounts() => Shown::Mail,
         Tab::Mail => Shown::Welcome,

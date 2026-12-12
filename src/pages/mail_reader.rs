@@ -20,7 +20,13 @@ use nsh_core::{
     web_resource::{WebResource, WebResourceRequest},
 };
 
-use super::mail_list::ensure_mail_workspace;
+use super::{
+    mail_list::ensure_mail_workspace,
+    people::{
+        card_address, display_header, display_mailbox_address, mailbox_label, person_card,
+        person_card_with_trigger,
+    },
+};
 use crate::{
     attachment_preview::{
         ArchiveFormat, AttachmentFormat, FetchStrategy, classify_format, extract_archive_entry,
@@ -75,7 +81,11 @@ fn reader(
         .untitled()
         .back("nav.back", move || nav.show_message_list())
         .content(dynamic(move || match id.get() {
-            Some(id) => untracked(|| selected_message(store, nav, selected, auto_selected, id)),
+            Some(id) => untracked(|| {
+                selected_message(store, nav, selected, auto_selected, id, move || {
+                    nav.show_message_list()
+                })
+            }),
             None => ui::pane_placeholder(
                 Icon::MailOpen,
                 tr("mail.no_selection"),
@@ -85,12 +95,29 @@ fn reader(
         }))
 }
 
+/// The normal reader content for a message opened above contact correspondence.
+pub(super) fn correspondence_message_reader(
+    store: Store,
+    nav: Nav,
+    selected: Memo<Option<Rc<MessageSummary>>>,
+    id: MessageId,
+    on_departure: impl Fn() + Copy + 'static,
+) -> AnyElement {
+    let auto_selected = signal(false);
+    ensure_extensions()
+        .render_surface(SurfaceId::MAIL_READER, move || {
+            selected_message(store, nav, selected, auto_selected, id, on_departure)
+        })
+        .into_element()
+}
+
 fn selected_message(
     store: Store,
     nav: Nav,
     selected: Memo<Option<Rc<MessageSummary>>>,
     auto_selected: Signal<bool>,
     id: MessageId,
+    on_departure: impl Fn() + Copy + 'static,
 ) -> AnyElement {
     let body = BodyHandle::new(store, id);
     let plain_mode = signal(false);
@@ -309,7 +336,7 @@ fn selected_message(
         let owner = Owner::current();
         store.run_operation(async move {
             match apply(store, id, folders, action, owner).await {
-                Ok(true) if owner.is_live() => nav.show_message_list(),
+                Ok(true) if owner.is_live() => on_departure(),
                 Ok(_) => {}
                 Err(error) => store.report("notifications.message_action", error),
             }
@@ -2241,12 +2268,9 @@ impl BodyHandle {
 #[derive(PartialEq)]
 struct Envelope {
     subject: Option<SharedString>,
-    /// The sender's name, else their address.
-    sender: Option<SharedString>,
-    /// The sender's address, where their name is shown above it.
-    address: Option<SharedString>,
-    to: Option<SharedString>,
-    cc: Option<SharedString>,
+    sender: Option<Correspondent>,
+    to: Vec<Correspondent>,
+    cc: Vec<Correspondent>,
     bcc: Option<SharedString>,
     reply_to: Option<SharedString>,
     date: Option<SharedString>,
@@ -2278,13 +2302,11 @@ impl Envelope {
             .filter(|reply_to| !reply_to.is_empty())
             .or_else(|| body.map(|body| body.reply_to.as_slice()))
             .unwrap_or_default();
-        let (sender, address) = from.map_or((None, None), sender);
         Self {
             subject: (!subject.trim().is_empty()).then(|| SharedString::from(subject.to_owned())),
-            sender,
-            address,
-            to: addresses(to.iter()),
-            cc: addresses(cc.iter()),
+            sender: from.cloned(),
+            to: to.to_vec(),
+            cc: cc.to_vec(),
             bcc: body.and_then(|body| addresses(body.bcc.iter())),
             reply_to: addresses(reply_to.iter()),
             date: ui::message_date(
@@ -2298,25 +2320,49 @@ impl Envelope {
     fn view(&self) -> AnyElement {
         let fields = styled::envelope_fields(
             [
-                ("mail.reader.to", &self.to),
-                ("mail.reader.cc", &self.cc),
-                ("mail.reader.bcc", &self.bcc),
-                ("mail.reader.reply_to", &self.reply_to),
+                ("mail.reader.to", recipient_cards(&self.to)),
+                ("mail.reader.cc", recipient_cards(&self.cc)),
+                (
+                    "mail.reader.bcc",
+                    self.bcc
+                        .clone()
+                        .map(|value| styled::envelope_address(value, true).into_element()),
+                ),
+                (
+                    "mail.reader.reply_to",
+                    self.reply_to
+                        .clone()
+                        .map(|value| styled::envelope_address(value, true).into_element()),
+                ),
             ]
             .into_iter()
-            .filter_map(|(key, value)| value.clone().map(|value| (key, value))),
+            .filter_map(|(key, value)| value.map(|value| (key, value))),
         );
         let subject = self.subject.clone();
+        let (name, address) = self.sender.as_ref().map_or((None, None), sender);
+        let name = name.unwrap_or_else(|| nsh_core::t!("mail.reader.unknown_sender").into());
+        let content = self
+            .sender
+            .as_ref()
+            .filter(|from| card_address(from).is_some())
+            .map_or_else(
+                || styled::envelope_sender(name.clone(), address.clone(), true).into_element(),
+                |from| {
+                    let trigger = styled::person_trigger(
+                        mailbox_label(from),
+                        styled::envelope_sender(name.clone(), address.clone(), false),
+                    );
+                    person_card_with_trigger(from.clone(), trigger).into_element()
+                },
+            );
         styled::envelope(
             move || {
                 subject
                     .clone()
                     .unwrap_or_else(|| nsh_core::t!("mail.no_subject").into())
             },
-            self.sender
-                .clone()
-                .unwrap_or_else(|| nsh_core::t!("mail.reader.unknown_sender").into()),
-            self.address.clone(),
+            name,
+            content,
             self.date.clone(),
             fields,
         )
@@ -2327,9 +2373,9 @@ impl Envelope {
 /// How the envelope names its sender: their name with their address under
 /// it, or their address alone where they gave no other name.
 fn sender(from: &Correspondent) -> (Option<SharedString>, Option<SharedString>) {
-    let name = from.name.as_deref().unwrap_or_default().trim();
-    let address = from.address.trim();
-    let address = (!address.is_empty()).then(|| SharedString::from(address.to_owned()));
+    let name = display_header(from.name.as_deref().unwrap_or_default());
+    let address = display_mailbox_address(&from.address);
+    let address = (!address.is_empty()).then(|| SharedString::from(address));
     if name.is_empty()
         || address
             .as_deref()
@@ -2337,8 +2383,42 @@ fn sender(from: &Correspondent) -> (Option<SharedString>, Option<SharedString>) 
     {
         (address, None)
     } else {
-        (Some(SharedString::from(name.to_owned())), address)
+        (Some(SharedString::from(name)), address)
     }
+}
+
+fn recipient_cards(recipients: &[Correspondent]) -> Option<AnyElement> {
+    let mut recipients = recipients
+        .iter()
+        .filter(|person| {
+            !person.address.trim().is_empty()
+                || person
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| !name.trim().is_empty())
+        })
+        .peekable();
+    recipients.peek()?;
+    Some(
+        view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_x_1()
+            .children(std::iter::from_fn(|| {
+                let person = recipients.next()?;
+                let has_next = recipients.peek().is_some();
+                Some(
+                    view()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .child(person_card(person.clone()))
+                        .child(has_next.then(|| styled::envelope_address(",".into(), false))),
+                )
+            }))
+            .into_element(),
+    )
 }
 
 fn addresses<'a>(

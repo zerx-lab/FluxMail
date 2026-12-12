@@ -70,54 +70,6 @@ pub(crate) fn list_row(
         .child(actions)
 }
 
-/// A compact row of a grouped list: `leading`, a title over an optional
-/// detail, and `trailing` at its end. The first row has no divider,
-/// including after a preceding row is removed.
-pub(crate) fn list_line(
-    index: ReadSignal<usize>,
-    leading: impl IntoElement,
-    title: impl IntoReactive<SharedString>,
-    detail: impl Fn() -> Option<SharedString> + 'static,
-    trailing: impl IntoElement,
-) -> impl IntoElement {
-    let detail = Rc::new(detail);
-    let has_detail = {
-        let detail = Rc::clone(&detail);
-        move || detail().is_some()
-    };
-    view()
-        .flex_row()
-        .items_center()
-        .gap_3()
-        .py_2p5()
-        .style_when(
-            move || index.get() > 0,
-            |s| s.border_t_1().border_color(move || theme().border),
-        )
-        .child(view().flex_shrink_0().child(leading))
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .gap_0p5()
-                .child(
-                    text(title)
-                        .truncate()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().card_foreground),
-                )
-                .child(when(has_detail, move || {
-                    let detail = Rc::clone(&detail);
-                    text(move || detail().unwrap_or_default())
-                        .truncate()
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground)
-                })),
-        )
-        .child(trailing)
-}
-
 /// A quiet trailing status for a list row; uses destructive color on failure.
 pub(crate) fn list_status(
     label: impl IntoReactive<SharedString>,

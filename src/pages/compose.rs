@@ -1,18 +1,23 @@
 //! Independent compose tab (desktop) and modal (compact) supporting rich text,
 //! Markdown with live split preview, file attachments, full-row sender picker,
-//! and recipient chips with contact memory & live autocomplete.
+//! and recipient chips with contact suggestions and address-book selection.
+
+mod recipients;
 
 use std::{collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
 
 use fluxmail_proto::{
-    AccountId, AttachmentContent, Bytes, ComposeId, Correspondent, Draft, EmailAddress,
-    NewAttachment, Priority, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
+    AccountId, AttachmentContent, Bytes, ComposeId, Correspondent, Draft, NewAttachment, Priority,
+    QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
 };
 use nsh_core::{
     element::{blocking, pick_paths},
     file_dialog::OpenDialog,
-    keymap::When,
     prelude::*,
+};
+
+use self::recipients::{
+    Field, RecipientLists, RecipientSession, Recipients, Row, parse_recipient_tokens,
 };
 
 use crate::{
@@ -20,7 +25,8 @@ use crate::{
     i18n::tr,
     mail_security::format_file_size,
     nav::{ComposeRequest, ensure_nav},
-    store::{ComposeSender, ContactSuggestion, Message, Store, next_compose_id, use_store},
+    recipient::recipient_address,
+    store::{ComposeSender, Message, Store, next_compose_id, use_store},
     ui::{
         self, ButtonSize, FilterTab, Icon, ModalPlacement, RichDocSession, Variant,
         escape_plain_html, markdown_to_html_and_text,
@@ -114,7 +120,7 @@ impl ComposeTabCache {
 #[derive(Clone)]
 struct ComposeSession {
     compose: ComposeId,
-    prepared: Signal<Option<Result<Prepared, Message>>>,
+    prepared: Signal<Option<Result<Prepared, PrepareError>>>,
     restored: Stored<Option<ComposeSnapshot>>,
     active_fields: Stored<Option<ComposeFields>>,
     revision: Signal<u32>,
@@ -196,9 +202,10 @@ impl ComposeSession {
                         title.try_set(Some(SharedString::from(subject.to_owned())));
                     }
                 }
-                Err(error) => {
+                Err(PrepareError::Load(error)) => {
                     store.report("compose.load_failed", error.clone());
                 }
+                Err(PrepareError::Recipients(_)) => {}
             }
             prepared.try_set(Some(result));
         });
@@ -335,11 +342,38 @@ pub(crate) fn mobile_compose_dialog(request: Signal<Option<ComposeRequest>>) -> 
     })
 }
 
+#[derive(Clone, PartialEq)]
+enum PrepareError {
+    Load(Message),
+    Recipients(Issue),
+}
+
+impl From<Message> for PrepareError {
+    fn from(error: Message) -> Self {
+        Self::Load(error)
+    }
+}
+
+impl From<Issue> for PrepareError {
+    fn from(issue: Issue) -> Self {
+        Self::Recipients(issue)
+    }
+}
+
+fn validate_initial_to(mut people: Vec<Correspondent>) -> Result<Vec<Correspondent>, Issue> {
+    for person in &mut people {
+        person.address = recipient_address(&person.address)
+            .ok_or(Issue::InvalidAddress(Field::To.label()))?
+            .into();
+    }
+    Ok(people)
+}
+
 async fn prepare_request(
     request: ComposeRequest,
     store: Store,
     compose: ComposeId,
-) -> Result<Prepared, Message> {
+) -> Result<Prepared, PrepareError> {
     let (message, kind, initial_body) = match request {
         ComposeRequest::New => {
             return Ok(Prepared {
@@ -350,8 +384,16 @@ async fn prepare_request(
             });
         }
         ComposeRequest::NewTo(address) => {
-            let initial_to =
-                parse_recipient_tokens(&address, &[], "compose.to").unwrap_or_default();
+            let initial_to = parse_recipient_tokens(&address, &[], Field::To.label())?;
+            return Ok(Prepared {
+                senders: store.compose_senders().await?,
+                quote: None,
+                initial_body: None,
+                initial_to,
+            });
+        }
+        ComposeRequest::NewToMany(initial_to) => {
+            let initial_to = validate_initial_to(initial_to)?;
             return Ok(Prepared {
                 senders: store.compose_senders().await?,
                 quote: None,
@@ -470,14 +512,17 @@ impl ComposeFields {
         initial_body: Option<&SharedString>,
         initial_to: &[Correspondent],
     ) -> Self {
-        let to_list = quote
-            .map(|draft| draft.to.clone())
-            .filter(|list| !list.is_empty())
-            .unwrap_or_else(|| initial_to.to_vec());
-        let cc_list = quote.map(|draft| draft.cc.clone()).unwrap_or_default();
-        let bcc_list = quote.map(|draft| draft.bcc.clone()).unwrap_or_default();
-        let show_cc = !cc_list.is_empty();
-        let show_bcc = !bcc_list.is_empty();
+        let mut recipients = RecipientLists {
+            to: quote
+                .map(|draft| draft.to.clone())
+                .filter(|list| !list.is_empty())
+                .unwrap_or_else(|| initial_to.to_vec()),
+            cc: quote.map(|draft| draft.cc.clone()).unwrap_or_default(),
+            bcc: quote.map(|draft| draft.bcc.clone()).unwrap_or_default(),
+        };
+        recipients.dedup();
+        let show_cc = !recipients.cc.is_empty();
+        let show_bcc = !recipients.bcc.is_empty();
         let initial_text = initial_body.map(SharedString::as_str);
         let rich_doc = RichDocSession::new(initial_text);
         let md_text = initial_text.unwrap_or_default().to_owned();
@@ -510,11 +555,11 @@ impl ComposeFields {
 
         Self {
             sender: signal(sender),
-            to_chips: signal(to_list),
+            to_chips: signal(recipients.to),
             to_input: signal(String::new()),
-            cc_chips: signal(cc_list),
+            cc_chips: signal(recipients.cc),
             cc_input: signal(String::new()),
-            bcc_chips: signal(bcc_list),
+            bcc_chips: signal(recipients.bcc),
             bcc_input: signal(String::new()),
             show_cc: signal(show_cc),
             show_bcc: signal(show_bcc),
@@ -548,6 +593,23 @@ impl ComposeFields {
             request_receipt: signal(snap.request_receipt),
         }
     }
+
+    fn recipients(&self) -> Recipients {
+        Recipients {
+            to: Row {
+                chips: self.to_chips,
+                input: self.to_input,
+            },
+            cc: Row {
+                chips: self.cc_chips,
+                input: self.cc_input,
+            },
+            bcc: Row {
+                chips: self.bcc_chips,
+                input: self.bcc_input,
+            },
+        }
+    }
     fn build_draft(
         &self,
         compose: ComposeId,
@@ -555,25 +617,7 @@ impl ComposeFields {
         mode: EditorMode,
         action: Action,
     ) -> Result<Draft, Issue> {
-        let to = collect_field_recipients(
-            self.to_chips,
-            self.to_input,
-            quote.map_or(&[], |d| d.to.as_slice()),
-            "compose.to",
-        )?;
-        let cc = collect_field_recipients(
-            self.cc_chips,
-            self.cc_input,
-            quote.map_or(&[], |d| d.cc.as_slice()),
-            "compose.cc",
-        )?;
-        let bcc = collect_field_recipients(
-            self.bcc_chips,
-            self.bcc_input,
-            quote.map_or(&[], |d| d.bcc.as_slice()),
-            "compose.bcc",
-        )?;
-
+        let RecipientLists { to, cc, bcc } = self.recipients().for_draft(quote)?;
         if action == Action::Send && to.is_empty() && cc.is_empty() && bcc.is_empty() {
             return Err(Issue::NoRecipient);
         }
@@ -642,7 +686,14 @@ fn compose_surface(
                         .justify_center()
                         .child(ui::loading_state("compose.loading"))
                         .into_element(),
-                    Some(Err(_)) => {
+                    Some(Err(PrepareError::Recipients(issue))) => view()
+                        .flex_1()
+                        .bg(move || nsh_base::theme().background)
+                        .items_center()
+                        .justify_center()
+                        .child(ui::inline_error(move || issue.text()))
+                        .into_element(),
+                    Some(Err(PrepareError::Load(_))) => {
                         let retry_session = session.clone();
                         view()
                             .flex_1()
@@ -726,10 +777,11 @@ fn compose_editor_body(
         issue.set(None);
     };
 
+    let picker = signal(None);
     let fields_for_submit = fields.clone();
     let quote_for_submit = quote.clone();
     let submit = move |action: Action| {
-        if busy.get_untracked() {
+        if busy.get_untracked() || picker.get_untracked().is_some() {
             return;
         }
         let mode = editor_mode.get_untracked();
@@ -872,7 +924,7 @@ fn compose_editor_body(
                         tr("compose.send"),
                     )
                     .busy(move || pending.get() == Some(Action::Send))
-                    .disabled(busy)
+                    .disabled(move || busy.get() || picker.get().is_some())
                     .on_press(move || send_action(Action::Send)),
                 )
                 .child(
@@ -883,7 +935,7 @@ fn compose_editor_body(
                         tr("compose.save"),
                     )
                     .busy(move || pending.get() == Some(Action::Save))
-                    .disabled(busy)
+                    .disabled(move || busy.get() || picker.get().is_some())
                     .on_press(move || save_action(Action::Save)),
                 )
                 .child(
@@ -982,59 +1034,17 @@ fn compose_editor_body(
 
     let sender_row = sender_header_row(fields.sender, prepared.senders, busy, mark_dirty);
 
-    let show_cc = fields.show_cc;
-    let show_bcc = fields.show_bcc;
-    let cc_bcc_toggles = view()
-        .flex_row()
-        .items_center()
-        .gap_1()
-        .child(when(
-            move || !show_cc.get(),
-            move || {
-                ui::sized_button(Variant::Ghost, ButtonSize::Xs, tr("compose.cc"))
-                    .on_press(move || show_cc.set(true))
-            },
-        ))
-        .child(when(
-            move || !show_bcc.get(),
-            move || {
-                ui::sized_button(Variant::Ghost, ButtonSize::Xs, tr("compose.bcc"))
-                    .on_press(move || show_bcc.set(true))
-            },
-        ))
-        .into_element();
-
-    let to_row = recipient_header_row(
+    let recipient_rows = fields.recipients().editor(
         store,
-        "compose.to",
-        fields.to_chips,
-        fields.to_input,
-        busy,
-        mark_dirty,
-        Some(cc_bcc_toggles),
+        fields.sender,
+        RecipientSession {
+            show_cc: fields.show_cc,
+            show_bcc: fields.show_bcc,
+            busy,
+            picker,
+            edit: mark_dirty,
+        },
     );
-    let cc_row = when(show_cc, move || {
-        recipient_header_row(
-            store,
-            "compose.cc",
-            fields.cc_chips,
-            fields.cc_input,
-            busy,
-            mark_dirty,
-            None,
-        )
-    });
-    let bcc_row = when(show_bcc, move || {
-        recipient_header_row(
-            store,
-            "compose.bcc",
-            fields.bcc_chips,
-            fields.bcc_input,
-            busy,
-            mark_dirty,
-            None,
-        )
-    });
 
     let subject_sig = fields.subject;
     let subject_row = ui::compose_header_row(
@@ -1233,9 +1243,7 @@ fn compose_editor_body(
         .bg(move || nsh_base::theme().background)
         .child(top_toolbar)
         .child(sender_row)
-        .child(to_row)
-        .child(cc_row)
-        .child(bcc_row)
+        .child(recipient_rows)
         .child(issue_row(true))
         .child(subject_row)
         .child(attachment_bar)
@@ -1274,296 +1282,6 @@ fn sender_header_row(
     }));
 
     ui::compose_header_row(tr("compose.from"), control, None)
-}
-
-/// Recipient input row with chips, delimiter auto-commit, and live contact autocomplete.
-fn recipient_header_row(
-    store: Store,
-    label_key: &'static str,
-    chips: Signal<Vec<Correspondent>>,
-    input_sig: Signal<String>,
-    busy: Signal<bool>,
-    edit: impl Fn() + Copy + 'static,
-    trailing: Option<AnyElement>,
-) -> impl IntoElement {
-    let suggestions = signal(Vec::<ContactSuggestion>::new());
-    let selected_idx = signal(0_usize);
-    let focused = signal(false);
-    let input_ref = element_ref();
-    let query_seq = stored(0_u64);
-
-    let clear_suggestions = move || {
-        suggestions.set(Vec::new());
-        selected_idx.set(0);
-    };
-
-    let refresh_suggestions = move |raw: String| {
-        let trimmed = raw.trim().to_owned();
-        if trimmed.is_empty() {
-            clear_suggestions();
-            return;
-        }
-        let seq = query_seq.with(|n| {
-            *n = n.wrapping_add(1);
-            *n
-        });
-        spawn(async move {
-            let found = store.suggest_contacts(trimmed, 8).await;
-            if query_seq.get() != seq {
-                return;
-            }
-            let filtered: Vec<ContactSuggestion> = chips.with_untracked(|existing| {
-                found
-                    .into_iter()
-                    .filter(|cand| {
-                        !existing
-                            .iter()
-                            .any(|e| e.address.eq_ignore_ascii_case(&cand.address))
-                    })
-                    .collect()
-            });
-            suggestions.try_set(filtered);
-            selected_idx.try_set(0);
-        });
-    };
-
-    effect(move || {
-        if !focused.get() || suggestions.with(Vec::is_empty) {
-            return;
-        }
-        let opts = KeyOptions {
-            when: When::Always,
-            repeat: true,
-            for_focus: true,
-            ..Default::default()
-        };
-        let step = move |delta: isize| {
-            let len = suggestions.with_untracked(Vec::len);
-            if len == 0 {
-                return;
-            }
-            selected_idx.update(|idx| {
-                let cur = (*idx).min(len - 1);
-                *idx = if delta >= 0 {
-                    (cur + 1) % len
-                } else if cur == 0 {
-                    len - 1
-                } else {
-                    cur - 1
-                };
-            });
-        };
-        for key in ["down", "ctrl+n"] {
-            on_key_with(key, opts, move |_| step(1));
-        }
-        for key in ["up", "ctrl+p"] {
-            on_key_with(key, opts, move |_| step(-1));
-        }
-    });
-
-    effect(move || {
-        if !focused.get()
-            || busy.get()
-            || !input_sig.with(String::is_empty)
-            || chips.with(Vec::is_empty)
-        {
-            return;
-        }
-        let opts = KeyOptions {
-            when: When::Always,
-            repeat: true,
-            for_focus: true,
-            ..Default::default()
-        };
-        on_key_with("backspace", opts, move |_| {
-            let mut removed = false;
-            chips.update(|list| {
-                if list.pop().is_some() {
-                    removed = true;
-                }
-            });
-            if removed {
-                edit();
-            }
-        });
-    });
-
-    let commit_token = move |raw: &str| {
-        if let Ok(parsed) = parse_recipient_tokens(raw, &[], label_key)
-            && !parsed.is_empty()
-        {
-            chips.update(|list| {
-                for person in parsed {
-                    if !list
-                        .iter()
-                        .any(|e| e.address.eq_ignore_ascii_case(&person.address))
-                    {
-                        list.push(person);
-                    }
-                }
-            });
-            input_sig.set(String::new());
-            clear_suggestions();
-            edit();
-        }
-    };
-
-    let on_change = move |next: String| {
-        if next.contains([',', ';', '，', '；', '\n']) {
-            let mut parts = next.split([',', ';', '，', '；', '\n']).collect::<Vec<_>>();
-            let tail = parts.pop().unwrap_or_default().to_owned();
-            let head = parts.join(",");
-            commit_token(&head);
-            input_sig.set(tail.clone());
-            refresh_suggestions(tail);
-            edit();
-        } else {
-            input_sig.set(next.clone());
-            refresh_suggestions(next);
-            edit();
-        }
-    };
-
-    let on_submit = move || {
-        let picked = suggestions.with_untracked(|list| {
-            let idx = selected_idx.get_untracked();
-            list.get(idx).or_else(|| list.first()).cloned()
-        });
-        if let Some(suggestion) = picked {
-            add_suggestion(
-                chips,
-                input_sig,
-                suggestions,
-                selected_idx,
-                input_ref,
-                suggestion,
-                edit,
-            );
-            return;
-        }
-        let raw = input_sig.get_untracked();
-        commit_token(&raw);
-        input_ref.focus();
-    };
-    let chip_and_input = view()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap_1p5()
-        .child(each(
-            move || chips.get(),
-            |person: &Correspondent| person.address.to_lowercase(),
-            move |person, _| {
-                let p = person.get_untracked();
-                let addr = p.address.clone();
-                let name = p.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
-                let (label, detail) = match name {
-                    Some(name) => (
-                        SharedString::from(name.to_owned()),
-                        SharedString::from(format!("{name} <{}>", p.address)),
-                    ),
-                    None => {
-                        let address = SharedString::from(p.address.clone());
-                        (address.clone(), address)
-                    }
-                };
-                ui::recipient_chip(
-                    label,
-                    detail,
-                    move || busy.get(),
-                    move || {
-                        chips.update(|list| {
-                            list.retain(|item| !item.address.eq_ignore_ascii_case(&addr));
-                        });
-                        edit();
-                    },
-                )
-            },
-        ))
-        .child(
-            ui::inline_header_input(
-                input_sig,
-                label_key,
-                Some("compose.recipient_placeholder"),
-                move || busy.get(),
-                on_change,
-                on_submit,
-            )
-            .element_ref(&input_ref)
-            .on_focus(move || focused.set(true))
-            .on_blur(move || focused.set(false)),
-        );
-
-    view()
-        .child(ui::compose_header_row(
-            tr(label_key),
-            chip_and_input,
-            trailing,
-        ))
-        .child(ui::recipient_suggestions_popover(
-            input_ref,
-            move || suggestions.with(|list| !list.is_empty()),
-            clear_suggestions,
-            each(
-                move || suggestions.get(),
-                |s: &ContactSuggestion| s.address.to_lowercase(),
-                move |item, idx| {
-                    let cand = item.get_untracked();
-                    let name = cand
-                        .name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|n| !n.is_empty())
-                        .map(|n| SharedString::from(n.to_owned()));
-                    let address = SharedString::from(cand.address.clone());
-                    let pick_cand = cand.clone();
-                    ui::recipient_suggestion_option(
-                        name,
-                        address,
-                        move || selected_idx.get() == idx.get(),
-                        move || selected_idx.set(idx.get_untracked()),
-                        move || {
-                            add_suggestion(
-                                chips,
-                                input_sig,
-                                suggestions,
-                                selected_idx,
-                                input_ref,
-                                pick_cand.clone(),
-                                edit,
-                            );
-                        },
-                    )
-                },
-            ),
-        ))
-}
-
-fn add_suggestion(
-    chips: Signal<Vec<Correspondent>>,
-    input_sig: Signal<String>,
-    suggestions: Signal<Vec<ContactSuggestion>>,
-    selected_idx: Signal<usize>,
-    input_ref: ElementRef,
-    suggestion: ContactSuggestion,
-    edit: impl Fn() + Copy,
-) {
-    chips.update(|list| {
-        if !list
-            .iter()
-            .any(|e| e.address.eq_ignore_ascii_case(&suggestion.address))
-        {
-            list.push(Correspondent {
-                name: suggestion.name.clone(),
-                address: suggestion.address.clone(),
-            });
-        }
-    });
-    input_sig.set(String::new());
-    suggestions.set(Vec::new());
-    selected_idx.set(0);
-    input_ref.focus();
-    edit();
 }
 
 async fn add_attachment_from_path(
@@ -1737,82 +1455,6 @@ fn new_draft(compose: ComposeId, account: AccountId) -> Draft {
     }
 }
 
-fn collect_field_recipients(
-    chips: Signal<Vec<Correspondent>>,
-    input: Signal<String>,
-    original: &[Correspondent],
-    field: &'static str,
-) -> Result<Vec<Correspondent>, Issue> {
-    let mut out = chips.get_untracked();
-    let pending = input.with_untracked(|raw| parse_recipient_tokens(raw, original, field))?;
-    for person in pending {
-        if !out
-            .iter()
-            .any(|e| e.address.eq_ignore_ascii_case(&person.address))
-        {
-            out.push(person);
-        }
-    }
-    Ok(out)
-}
-
-fn parse_recipient_tokens(
-    input: &str,
-    original: &[Correspondent],
-    field: &'static str,
-) -> Result<Vec<Correspondent>, Issue> {
-    input
-        .split([',', ';', '，', '；', '\n', '\r'])
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(|token| {
-            let (explicit_name, addr_str) = split_display_address(token);
-            let parsed = EmailAddress::parse(addr_str).map_err(|_| Issue::InvalidAddress(field))?;
-            let valid_local = addr_str.split_once('@').is_some_and(|(local, _)| {
-                local.split('.').all(|atom| {
-                    !atom.is_empty()
-                        && atom.chars().all(|ch| {
-                            ch.is_alphanumeric()
-                                || "!#$%&'*+-/=?^_`{|}~".contains(ch)
-                                || (!ch.is_ascii() && !ch.is_whitespace() && !ch.is_control())
-                        })
-                })
-            });
-            if !valid_local {
-                return Err(Issue::InvalidAddress(field));
-            }
-            let name = explicit_name.or_else(|| {
-                original
-                    .iter()
-                    .find(|person| person.address.trim().eq_ignore_ascii_case(addr_str))
-                    .and_then(|person| person.name.clone())
-            });
-            Ok(Correspondent {
-                name,
-                address: parsed.into(),
-            })
-        })
-        .collect()
-}
-
-fn split_display_address(token: &str) -> (Option<String>, &str) {
-    if let (Some(open), Some(close)) = (token.find('<'), token.rfind('>'))
-        && open < close
-    {
-        let name = token.get(..open).map(str::trim).unwrap_or_default();
-        let addr = token
-            .get(open + 1..close)
-            .map(str::trim)
-            .unwrap_or_default();
-        let cleaned_name = name.trim_matches('"').trim();
-        return (
-            (!cleaned_name.is_empty()).then(|| cleaned_name.to_owned()),
-            addr,
-        );
-    }
-    (None, token)
-}
-
 fn apply_body_to_draft(draft: &mut Draft, entered_text: &str, entered_html: &str) {
     if entered_text.is_empty() && entered_html.is_empty() {
         return;
@@ -1845,6 +1487,31 @@ mod tests {
     use fluxmail_proto::{MessageId, PartId};
 
     use super::*;
+
+    #[test]
+    fn initial_recipients_reject_the_entire_request_if_one_mailbox_is_invalid() {
+        let named = Correspondent {
+            name: Some("Ada Lovelace".to_owned()),
+            address: " Ada+work@EXAMPLE.ORG ".to_owned(),
+        };
+        assert_eq!(
+            validate_initial_to(vec![named.clone()]),
+            Ok(vec![Correspondent {
+                address: "Ada+work@example.org".to_owned(),
+                ..named.clone()
+            }])
+        );
+        assert_eq!(
+            validate_initial_to(vec![
+                named,
+                Correspondent {
+                    name: None,
+                    address: "bad..address@example.org".to_owned(),
+                }
+            ]),
+            Err(Issue::InvalidAddress("compose.to"))
+        );
+    }
 
     #[test]
     fn parses_plain_and_named_recipients() {

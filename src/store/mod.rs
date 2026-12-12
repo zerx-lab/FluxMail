@@ -8,6 +8,7 @@
 
 mod columns;
 mod compose;
+mod contact_tools;
 mod contacts;
 mod gmail;
 mod mail;
@@ -36,6 +37,7 @@ use crate::backend::{BoxFuture, SharedBackend};
 
 pub(crate) use columns::{ColumnLayout, ColumnWidths};
 pub(crate) use compose::{ComposeSender, next_compose_id};
+pub(crate) use contact_tools::can_join_group;
 pub(crate) use contacts::ContactSuggestion;
 pub(crate) use gmail::AddMethod;
 pub(crate) use mail_alerts::{
@@ -150,7 +152,7 @@ pub(crate) struct Store {
     next_task_id: Stored<u64>,
     mail_revision: Signal<u64>,
     contacts_revision: Signal<u64>,
-    remembered_contacts: Stored<Vec<ContactSuggestion>>,
+    contact_prefs: Signal<contacts::ContactPreferences>,
     remote_rules_revision: Signal<u64>,
     body_cache: Stored<BodyCache>,
     backend: Stored<Option<SharedBackend>>,
@@ -203,7 +205,7 @@ impl Store {
             next_task_id: stored(1),
             mail_revision: signal(0),
             contacts_revision: signal(0),
-            remembered_contacts: stored(Vec::new()),
+            contact_prefs: signal(contacts::ContactPreferences::load()),
             remote_rules_revision: signal(0),
             body_cache: stored(BodyCache::default()),
             backend: stored(None),
@@ -556,6 +558,8 @@ impl Store {
                     .update(|states| states.retain(|sync| sync.account != id));
                 self.sync_failures.with(|known| known.remove(&id));
                 self.pending_failures.with(|known| known.remove(&id));
+                self.contacts_revision
+                    .update(|rev| *rev = rev.wrapping_add(1));
                 self.mail_changed();
             }),
             Event::MailboxesChanged { account, mailboxes } => batch(|| {
