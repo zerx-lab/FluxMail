@@ -21,7 +21,7 @@ use crate::{
         ActivityPlacement, ExtensionId, Extensions, SlotId, SurfaceId, ensure_extensions,
     },
     i18n::tr,
-    nav::{ComposeRequest, Nav, SettingsSection, Tab, ensure_nav},
+    nav::{ComposeRequest, MailPage, Nav, SettingsSection, Tab, ensure_nav},
     store::{ColumnLayout, Store, try_use_residency, use_preferences, use_store},
     ui::{self, Activity, ButtonSize, Icon, PaletteItem, StripTab, UiLabel, Variant, activity},
 };
@@ -35,9 +35,10 @@ pub(crate) fn workbench_surface() -> impl IntoElement {
 fn workbench_view() -> impl IntoElement {
     let store = use_store();
     let nav = ensure_nav();
+    nav.attach_workbench();
     let prefs = use_preferences();
     let extensions = ensure_extensions();
-    let _columns = use_context::<ColumnLayout>().unwrap_or_else(|| {
+    let columns = use_context::<ColumnLayout>().unwrap_or_else(|| {
         let layout = ColumnLayout::load();
         provide_context(layout);
         layout
@@ -187,7 +188,7 @@ fn workbench_view() -> impl IntoElement {
                     view()
                         .flex_1()
                         .min_w(px(0.0))
-                        .child(body(store, nav, extensions)),
+                        .child(body(store, nav, extensions, columns)),
                 ),
         )
         .child(extensions.render_slot(SlotId::WorkbenchOverlay))
@@ -219,6 +220,20 @@ fn strip_tab(nav: Nav, extensions: Extensions, tab: Tab) -> Option<StripTab<Tab>
             title: None,
             closable: tab.closable_with(extensions),
         }),
+        Tab::MailPage(key) => {
+            let route = nav.mail_route(key)?;
+            let (glyph, label) = match route.page {
+                MailPage::Search(_) => (Icon::Search, "mail.search_results"),
+                MailPage::Reader(_) => (Icon::MailOpen, "mail.message"),
+            };
+            Some(StripTab {
+                value: tab,
+                glyph,
+                label: UiLabel::Key(label),
+                title: route.title,
+                closable: true,
+            })
+        }
         Tab::Compose(id) => {
             let (label, title) = nav
                 .compose_meta(id)
@@ -247,11 +262,11 @@ fn strip_tab(nav: Nav, extensions: Extensions, tab: Tab) -> Option<StripTab<Tab>
 
 /// The active tab's body. The mail shows the welcome until there is an account.
 /// Replace the body in place so pane tints never fade toward the window glass.
-fn body(store: Store, nav: Nav, extensions: Extensions) -> impl IntoElement {
+fn body(store: Store, nav: Nav, extensions: Extensions, columns: ColumnLayout) -> impl IntoElement {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Shown {
         Welcome,
-        Mail,
+        MailSurface,
         Contacts,
         Settings,
         Compose(u64),
@@ -260,26 +275,45 @@ fn body(store: Store, nav: Nav, extensions: Extensions) -> impl IntoElement {
     let cache = ComposeTabCache::new();
     super::contacts::provide_book();
     let shown = computed(move || match nav.active() {
-        Tab::Mail if store.has_accounts() => Shown::Mail,
+        Tab::Mail if store.has_accounts() => Shown::MailSurface,
+        Tab::MailPage(_) => Shown::MailSurface,
         Tab::Mail => Shown::Welcome,
         Tab::Contacts => Shown::Contacts,
         Tab::Settings => Shown::Settings,
         Tab::Compose(id) => Shown::Compose(id),
         Tab::Extension(id) => Shown::Extension(id),
     });
-    dynamic(move || {
-        let active = shown.get();
-        untracked(move || match active {
-            Shown::Welcome => welcome_panel_surface().into_element(),
-            Shown::Mail => mail_surface().into_element(),
-            Shown::Contacts => contacts_surface().into_element(),
-            Shown::Settings => settings_tab_surface().into_element(),
-            Shown::Compose(id) => compose_tab(id, cache).into_element(),
-            Shown::Extension(id) => extensions
-                .render_workspace(id)
-                .unwrap_or_else(|| welcome_panel_surface().into_element()),
-        })
-    })
+    // Keep the virtual list and its scroll position, query and page depth while
+    // reading in a separate tab. Split readers only run while Mail is visible.
+    let hidden = move || nav.active() != Tab::Mail;
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(when(
+            move || store.has_accounts() && (!hidden() || columns.mail_list_only()),
+            move || {
+                view()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .style_when(hidden, |style| style.hidden())
+                    .accessibility_elements_hidden(hidden)
+                    .child(mail_surface())
+            },
+        ))
+        .child(super::correspondence::mail_pages(store, nav, true))
+        .child(dynamic(move || {
+            let active = shown.get();
+            untracked(move || match active {
+                Shown::Welcome => welcome_panel_surface().into_element(),
+                Shown::MailSurface => view().hidden().into_element(),
+                Shown::Contacts => contacts_surface().into_element(),
+                Shown::Settings => settings_tab_surface().into_element(),
+                Shown::Compose(id) => compose_tab(id, cache).into_element(),
+                Shown::Extension(id) => extensions
+                    .render_workspace(id)
+                    .unwrap_or_else(|| welcome_panel_surface().into_element()),
+            })
+        }))
 }
 
 /// The command palette over the window: every built-in and dynamically

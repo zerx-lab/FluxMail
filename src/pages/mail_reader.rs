@@ -4,6 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
 };
 
 use fluxmail_proto::{
@@ -49,7 +50,7 @@ use crate::{
         visible_attachments,
     },
     nav::{ComposeRequest, Nav, ensure_nav},
-    store::{Message, Store, TranslationTarget, use_preferences, use_store},
+    store::{Message, MoveReceipt, Store, TranslationTarget, use_preferences, use_store},
     ui::{
         self, CopyDone, CopyState, Icon, PaneSurface,
         reader::{self as styled, AttachmentCardData, PreviewSnapshot, PreviewStage},
@@ -95,8 +96,8 @@ fn reader(
         }))
 }
 
-/// The normal reader content for a message opened above contact correspondence.
-pub(super) fn correspondence_message_reader(
+/// A reader opened by stable ID, independent of the mailbox's split selection.
+pub(super) fn standalone_message_reader(
     store: Store,
     nav: Nav,
     selected: Memo<Option<Rc<MessageSummary>>>,
@@ -120,7 +121,7 @@ fn selected_message(
     on_departure: impl Fn() + Copy + 'static,
 ) -> AnyElement {
     let body = BodyHandle::new(store, id);
-    let plain_mode = signal(false);
+    let viewing_source = signal(false);
     let web_unavailable = signal(false);
     let web_height = signal(260.0_f32);
     let web_ready = signal(false);
@@ -191,7 +192,6 @@ fn selected_message(
                     .is_some_and(|t| t.html.is_none() && t.plain.is_some())
             });
         let expects_html = !showing_plain_translation
-            && !plain_mode.get()
             && !web_unavailable.get()
             && prepared_html.with(Option::is_some);
         expects_html && !web_ready.get()
@@ -303,8 +303,6 @@ fn selected_message(
             })
         })
     });
-    let has_html =
-        computed(move || body.with(|body| body.is_some_and(|body| body.safe_html.is_some())));
     let location = computed(move || {
         selected.with(|message| {
             message
@@ -316,13 +314,18 @@ fn selected_message(
         location
             .get()
             .map_or_else(FolderActions::default, |(account, source)| {
-                FolderActions::new(store.mailboxes(), account, source)
+                FolderActions::new(
+                    store.mailboxes(),
+                    account,
+                    source,
+                    store.mail_configured(account),
+                )
             })
     });
     let moving = signal(false);
     let pending = signal(None::<Action>);
 
-    // Wait for the menu or picker to close before dispatch. Once started,
+    // Wait for the picker to close before dispatch. Once started,
     // the operation reports its failure even if this message is left.
     effect(move || {
         let Some(action) = pending.get() else {
@@ -333,11 +336,26 @@ fn selected_message(
             pending.set(None);
             return;
         }
+        // Capture before sending: the engine can publish a new summary and
+        // dispose this reader before the command's future completes.
+        let receipt = selected.with_untracked(|message| {
+            message.as_deref().and_then(|message| {
+                folders.with_untracked(|folders| action.receipt(message, folders))
+            })
+        });
         let owner = Owner::current();
         store.run_operation(async move {
             match apply(store, id, folders, action, owner).await {
-                Ok(true) if owner.is_live() => on_departure(),
-                Ok(_) => {}
+                Ok(departed) => {
+                    if let Some(receipt) = receipt {
+                        store.notifications().moved(receipt);
+                    } else if departed && action == Action::Delete {
+                        store.notifications().forget_move(id);
+                    }
+                    if departed && owner.is_live() {
+                        on_departure();
+                    }
+                }
                 Err(error) => store.report("notifications.message_action", error),
             }
             pending.try_set(None);
@@ -355,8 +373,7 @@ fn selected_message(
         let subject = selected
             .with_untracked(|msg| msg.as_ref().map(|m| m.subject.clone()))
             .unwrap_or_default();
-        let in_html_mode = !plain_mode.get_untracked() && !web_unavailable.get_untracked();
-        let active_html = if in_html_mode {
+        let active_html = if !web_unavailable.get_untracked() {
             let once_html = once_remote_html.get_untracked();
             once_html.or_else(|| untracked(|| body.with(|b| b.and_then(|b| b.safe_html.clone()))))
         } else {
@@ -493,51 +510,7 @@ fn selected_message(
         });
     });
     let archive = move || folders.with(FolderActions::archive);
-    let trash = move || folders.with(|folders| folders.destination(MailboxRole::Trash));
-    let menu_open = signal(false);
-    let actions = ui::trailing_menu(styled::actions_trigger(move || menu_open.get()))
-        .on_open(move || menu_open.set(true))
-        .on_close(move || menu_open.set(false))
-        .child(when(has_html, move || {
-            ui::menu_item(
-                Some(Icon::Code),
-                move || {
-                    if plain_mode.get() {
-                        nsh_core::t!("mail.reader.view_html")
-                    } else {
-                        nsh_core::t!("mail.reader.view_plain")
-                    }
-                },
-                move || plain_mode.update(|mode| *mode = !*mode),
-            )
-        }))
-        .child(
-            ui::menu_item(
-                Some(Icon::ShieldAlert),
-                tr("mail.reader.report_phishing"),
-                move || start(Action::ReportPhishing),
-            )
-            .disabled(move || busy() || is_phishing.get()),
-        )
-        .child(
-            ui::menu_item(Some(Icon::MoveTo), tr("mail.reader.move"), move || {
-                moving.set(true)
-            })
-            .disabled(move || busy() || folders.with(|folders| folders.destinations.is_empty())),
-        )
-        .child(when(
-            move || folders.with(FolderActions::permanent_delete),
-            move || {
-                ui::danger_menu_item(
-                    Some(Icon::Trash),
-                    tr("mail.reader.delete_menu"),
-                    move || {
-                        start(Action::Delete);
-                    },
-                )
-                .disabled(busy)
-            },
-        ));
+    let deletion = move || folders.with(FolderActions::deletion);
     let respond = styled::toolbar_group()
         .child(
             styled::toolbar_button(|| (Icon::Reply, None), tr("mail.reader.reply"))
@@ -553,18 +526,25 @@ fn selected_message(
                 .disabled(move || busy() || archive().is_none())
                 .on_press(move || {
                     if let Some(to) = archive() {
-                        start(Action::Move(to));
+                        start(Action::Archive(to));
                     }
                 }),
         )
         .child(
-            styled::toolbar_button(|| (Icon::Trash, None), tr("mail.reader.trash"))
-                .disabled(move || busy() || trash().is_none())
-                .on_press(move || {
-                    if let Some(to) = trash() {
-                        start(Action::Move(to));
-                    }
-                }),
+            styled::toolbar_button(|| (Icon::MoveTo, None), tr("mail.reader.move"))
+                .disabled(move || busy() || folders.with(|folders| folders.destinations.is_empty()))
+                .on_press(move || moving.set(true)),
+        )
+        .child(
+            styled::delete_button(move || {
+                folders.with(|f| f.source_role == Some(MailboxRole::Trash))
+            })
+            .disabled(move || busy() || deletion().is_none())
+            .on_press(move || {
+                if let Some(action) = deletion() {
+                    start(action);
+                }
+            }),
         );
     let mark = styled::toolbar_group()
         .child(
@@ -608,6 +588,35 @@ fn selected_message(
             .disabled(flag_disabled)
             .on_press(move || start(Action::Star(!starred.get_untracked()))),
         );
+    let inspect = styled::toolbar_group()
+        .child(dynamic(move || {
+            folders.with(|f| f.junk_action).map(|junk| {
+                let (icon, label) = if junk {
+                    (Icon::Junk, "mail.reader.mark_junk")
+                } else {
+                    (Icon::Inbox, "mail.reader.not_junk")
+                };
+                styled::toolbar_button(move || (icon, None), tr(label))
+                    .disabled(busy)
+                    .on_press(move || start(Action::Junk(junk)))
+                    .into_element()
+            })
+        }))
+        .child(when(
+            move || !is_phishing.get() && folders.with(|f| f.phishing),
+            move || {
+                styled::toolbar_button(
+                    || (Icon::ShieldAlert, None),
+                    tr("mail.reader.report_phishing"),
+                )
+                .disabled(busy)
+                .on_press(move || start(Action::ReportPhishing))
+            },
+        ))
+        .child(
+            styled::toolbar_button(|| (Icon::Code, None), tr("mail.reader.view_source"))
+                .on_press(move || viewing_source.set(true)),
+        );
     let message_ctx = move || {
         selected.with(|msg| match msg {
             Some(m) => MessageContext {
@@ -633,9 +642,6 @@ fn selected_message(
             },
         })
     };
-    let trailing = styled::toolbar_group()
-        .child(extensions.render_slot_with(SlotId::ReaderActions, message_ctx))
-        .child(actions);
     let quick_draft = signal(String::new());
     let send_quick = move || {
         let text = quick_draft.with_untracked(|value| {
@@ -650,16 +656,14 @@ fn selected_message(
     view()
         .flex_1()
         .min_h(px(0.0))
-        .child(styled::toolbar(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
+        .child(
+            styled::toolbar()
                 .child(respond)
                 .child(file)
-                .child(mark),
-            trailing,
-        ))
+                .child(mark)
+                .child(inspect)
+                .child(extensions.render_slot_with(SlotId::ReaderActions, message_ctx)),
+        )
         .child(when(busy, || ui::loading_banner("mail.reader.moving")))
         .child(styled::message(
             extensions.render_surface_with(SurfaceId::ReaderEnvelope, message_ctx, move || {
@@ -681,7 +685,6 @@ fn selected_message(
                         prepared_html,
                         is_phishing,
                         sender_address,
-                        plain_mode,
                         web_unavailable,
                         once_remote_html,
                         loading_remote,
@@ -705,7 +708,6 @@ fn selected_message(
                         prepared_html,
                         nav,
                         is_phishing,
-                        plain_mode,
                         translated,
                         show_translated,
                         web_unavailable,
@@ -738,6 +740,9 @@ fn selected_message(
                     move || styled::quick_reply_bar(quick_draft, send_quick),
                 )),
         )
+        .child(when(viewing_source, move || {
+            message_source_dialog(store, id, move || viewing_source.set(false))
+        }))
         .child(when(moving, move || {
             folder_picker(
                 folders,
@@ -980,6 +985,65 @@ fn selected_message(
         .into_element()
 }
 
+/// The dialog owns the request and releases the source when dismissed. Only
+/// the preview is bounded; export never round-trips through a text codec.
+fn message_source_dialog(
+    store: Store,
+    id: MessageId,
+    close: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    let source = resource(
+        move || Some(id),
+        move |id, _| async move { store.message_source(id).await.map(Arc::new) },
+    );
+    let content = dynamic(move || {
+        if source.with_error(|error| error.is_some()) {
+            return ui::retry_state("mail.reader.source_failed", move || source.refetch())
+                .into_element();
+        }
+        let Some(raw) = source.with(|value| value.cloned()) else {
+            return ui::loading_state("mail.reader.loading").into_element();
+        };
+        let limit = crate::mail_security::MAX_TEXT_PREVIEW_BYTES;
+        let preview = String::from_utf8_lossy(raw.get(..limit).unwrap_or(&raw)).into_owned();
+        let truncated = raw.len() > limit;
+        let copy = Arc::clone(&raw);
+        let saving = signal(false);
+        styled::message_source(
+            preview.into(),
+            truncated,
+            move |done| copy_to_clipboard(String::from_utf8_lossy(&copy).into_owned(), done),
+            saving,
+            move || {
+                if saving.get_untracked() {
+                    return;
+                }
+                saving.set(true);
+                let bytes = Arc::clone(&raw);
+                store.run_operation(async move {
+                    if let Err(error) = save_eml(id, bytes).await {
+                        store.report("mail.reader.export_eml", Message::Unavailable(error));
+                    }
+                    saving.try_set(false);
+                });
+            },
+        )
+        .into_element()
+    });
+    styled::source_dialog(content, close)
+}
+
+async fn save_eml(id: MessageId, bytes: Arc<Vec<u8>>) -> Result<(), String> {
+    let name = format!("message-{}.eml", id.get());
+    if let Some(path) = pick_save_path(SaveDialog::new().file_name(&name)).await? {
+        blocking(move || std::fs::write(path, bytes.as_slice()))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 fn copy_to_clipboard(text: String, done: CopyDone) {
     spawn(async move {
         let result = set_clipboard_text(text).await;
@@ -1024,7 +1088,6 @@ struct ReaderContentCtx {
     prepared_html: Memo<Option<PreparedHtml>>,
     nav: Nav,
     is_phishing: Memo<bool>,
-    plain_mode: Signal<bool>,
     translated: Signal<Option<TranslatedMessage>>,
     show_translated: Signal<bool>,
     web_unavailable: Signal<bool>,
@@ -1051,7 +1114,6 @@ fn message_notices(
     prepared_html: Memo<Option<PreparedHtml>>,
     is_phishing: Memo<bool>,
     sender_address: Memo<Option<String>>,
-    plain_mode: Signal<bool>,
     web_unavailable: Signal<bool>,
     once_remote_html: Signal<Option<String>>,
     loading_remote: Signal<bool>,
@@ -1087,7 +1149,7 @@ fn message_notices(
     if let Some((has_safe_html, can_inspect, remote_allowed, blocked_remote, raw_trackers)) =
         body_meta
     {
-        let show_plain = plain_mode.get() || web_unavailable.get() || !has_safe_html;
+        let show_plain = web_unavailable.get() || !has_safe_html;
         let allow_remote_https = remote_allowed || once_remote_html.with(Option::is_some);
         let (stripped_trackers, hidden_images) = prepared_html.with(|p| {
             p.as_ref()
@@ -1227,8 +1289,7 @@ fn message_content(ctx: ReaderContentCtx) -> AnyElement {
         return ui::note(tr("mail.reader.empty_body")).into_element();
     };
 
-    let show_plain =
-        ctx.plain_mode.get() || ctx.web_unavailable.get() || body_data.safe_html.is_none();
+    let show_plain = ctx.web_unavailable.get() || body_data.safe_html.is_none();
     let prepared = ctx.prepared_html.get();
     let referenced_parts = prepared
         .as_ref()
@@ -2453,11 +2514,19 @@ struct FolderActions {
     flags: bool,
     delete: bool,
     source_role: Option<MailboxRole>,
+    junk_action: Option<bool>,
+    junk_target: Option<MailboxId>,
+    phishing: bool,
     destinations: Vec<Mailbox>,
 }
 
 impl FolderActions {
-    fn new(mut mailboxes: Vec<Mailbox>, account: AccountId, source: MailboxId) -> Self {
+    fn new(
+        mut mailboxes: Vec<Mailbox>,
+        account: AccountId,
+        source: MailboxId,
+        configured: bool,
+    ) -> Self {
         let current = mailboxes
             .iter()
             .find(|folder| folder.account == account && folder.id == source);
@@ -2465,7 +2534,31 @@ impl FolderActions {
         let flags = rights.is_none_or(|rights| rights.write);
         let delete = rights.is_none_or(|rights| rights.delete);
         let source_role = current.map(|folder| folder.role);
-        if delete {
+        let can_move = current.is_some_and(|folder| folder.selectable)
+            && delete
+            && rights.is_none_or(|rights| rights.read);
+        // The engine picks the first selectable mailbox of the requested
+        // role, before testing its ACL. Never substitute another account's
+        // folder or a later writable duplicate.
+        let in_junk = source_role == Some(MailboxRole::Junk);
+        let target_role = if in_junk {
+            MailboxRole::Inbox
+        } else {
+            MailboxRole::Junk
+        };
+        let junk_target = mailboxes
+            .iter()
+            .find(|f| f.account == account && f.role == target_role && f.selectable)
+            .filter(|f| configured && can_move && f.rights.is_none_or(|r| r.insert))
+            .map(|f| f.id);
+        let junk_action = junk_target.map(|_| !in_junk);
+        // Within Junk, phishing changes keywords without moving the message.
+        let phishing = if in_junk {
+            configured && flags && current.is_some_and(|f| f.selectable)
+        } else {
+            junk_action == Some(true)
+        };
+        if can_move {
             mailboxes.retain(|folder| {
                 folder.id != source
                     && folder.account == account
@@ -2486,6 +2579,9 @@ impl FolderActions {
             flags,
             delete,
             source_role,
+            junk_action,
+            junk_target,
+            phishing,
             destinations: mailboxes,
         }
     }
@@ -2507,6 +2603,14 @@ impl FolderActions {
         // Gmail exposes its archive as All Mail, as in the engine's retention rules.
         self.destination(MailboxRole::Archive)
             .or_else(|| self.destination(MailboxRole::All))
+    }
+
+    fn deletion(&self) -> Option<Action> {
+        if self.permanent_delete() {
+            Some(Action::Delete)
+        } else {
+            self.destination(MailboxRole::Trash).map(Action::Move)
+        }
     }
 
     fn permanent_delete(&self) -> bool {
@@ -2551,18 +2655,62 @@ fn folder_picker(
 enum Action {
     Seen(bool),
     Star(bool),
+    Archive(MailboxId),
     Move(MailboxId),
     Delete,
+    Junk(bool),
     ReportPhishing,
 }
 
 impl Action {
+    fn receipt(self, message: &MessageSummary, folders: &FolderActions) -> Option<MoveReceipt> {
+        use fluxmail_proto::{KEYWORD_JUNK, KEYWORD_NOT_JUNK, KEYWORD_PHISHING};
+        let (to, description) = match self {
+            Self::Archive(to) => (to, nsh_core::t!("mail.move.archived")),
+            Self::Move(to) => {
+                let folder = folders.destinations.iter().find(|f| f.id == to)?;
+                let text = match folder.role {
+                    MailboxRole::Trash => nsh_core::t!("mail.move.trash"),
+                    MailboxRole::Junk => nsh_core::t!("mail.move.spam"),
+                    _ => nsh_core::t!(
+                        "mail.move.moved",
+                        folder = crate::nav::folder_display_name(folder)
+                    ),
+                };
+                (to, text)
+            }
+            Self::Junk(true) => (folders.junk_target?, nsh_core::t!("mail.move.spam")),
+            Self::Junk(false) => (folders.junk_target?, nsh_core::t!("mail.move.restored")),
+            Self::ReportPhishing if folders.source_role == Some(MailboxRole::Junk) => {
+                (message.mailbox, nsh_core::t!("mail.move.flagged"))
+            }
+            Self::ReportPhishing => (folders.junk_target?, nsh_core::t!("mail.move.phishing")),
+            Self::Seen(_) | Self::Star(_) | Self::Delete => return None,
+        };
+        let junk_keywords = matches!(self, Self::Junk(_) | Self::ReportPhishing).then(|| {
+            [KEYWORD_JUNK, KEYWORD_NOT_JUNK, KEYWORD_PHISHING]
+                .into_iter()
+                .filter(|key| message.has_keyword(key))
+                .map(str::to_owned)
+                .collect()
+        });
+        Some(MoveReceipt {
+            message: message.id,
+            from: message.mailbox,
+            to,
+            junk_keywords,
+            description,
+        })
+    }
+
     fn available(self, folders: &FolderActions) -> bool {
         match self {
             Self::Seen(_) | Self::Star(_) => folders.flags,
+            Self::Archive(to) => folders.archive() == Some(to),
             Self::Move(to) => folders.destinations.iter().any(|folder| folder.id == to),
             Self::Delete => folders.permanent_delete(),
-            Self::ReportPhishing => true,
+            Self::Junk(junk) => folders.junk_action == Some(junk),
+            Self::ReportPhishing => folders.phishing,
         }
     }
 }
@@ -2600,7 +2748,7 @@ async fn apply(
                 .await?;
             Ok(false)
         }
-        Action::Move(to) => {
+        Action::Move(to) | Action::Archive(to) => {
             // Delete-to-Trash can expunge mail when Trash is unavailable. A move cannot.
             store.move_message(id, to).await?;
             Ok(true)
@@ -2621,9 +2769,14 @@ async fn apply(
             store.delete_message(id, true).await?;
             Ok(true)
         }
-        Action::ReportPhishing => {
-            store.report_phishing(id).await?;
+        Action::Junk(junk) => {
+            store.mark_junk(id, junk).await?;
             Ok(true)
+        }
+        Action::ReportPhishing => {
+            let moves = folders.with_untracked(|f| f.source_role != Some(MailboxRole::Junk));
+            store.report_phishing(id).await?;
+            Ok(moves)
         }
     }
 }
@@ -2789,9 +2942,49 @@ mod tests {
             vec![inbox.clone(), other_trash, unselectable_trash],
             inbox.account,
             inbox.id,
+            true,
         );
         assert_eq!(folders.destination(MailboxRole::Trash), None);
         assert!(!folders.permanent_delete());
+    }
+
+    #[test]
+    fn spam_requires_a_configured_account_and_permitted_destination() {
+        use fluxmail_proto::MailboxRights;
+        let inbox = folder(1, 1, MailboxRole::Inbox, true);
+        let junk = folder(2, 1, MailboxRole::Junk, true);
+        let mut read_only = inbox.clone();
+        read_only.rights = Some(MailboxRights {
+            delete: false,
+            ..MailboxRights::ALL
+        });
+        let mut denied = junk.clone();
+        denied.rights = Some(MailboxRights {
+            insert: false,
+            ..MailboxRights::ALL
+        });
+        for (from, to, configured) in [
+            (inbox.clone(), junk.clone(), false),
+            (inbox.clone(), folder(3, 2, MailboxRole::Junk, true), true),
+            (inbox.clone(), folder(4, 1, MailboxRole::Junk, false), true),
+            (read_only, junk.clone(), true),
+            (inbox.clone(), denied, true),
+        ] {
+            let folders = FolderActions::new(vec![from, to], inbox.account, inbox.id, configured);
+            assert!(!Action::Junk(true).available(&folders));
+            assert!(!Action::ReportPhishing.available(&folders));
+        }
+        let folders = FolderActions::new(
+            vec![inbox.clone(), junk.clone()],
+            inbox.account,
+            inbox.id,
+            true,
+        );
+        assert!(Action::Junk(true).available(&folders));
+        assert!(Action::ReportPhishing.available(&folders));
+        let folders = FolderActions::new(vec![inbox, junk.clone()], junk.account, junk.id, true);
+        assert!(Action::Junk(false).available(&folders));
+        assert!(!Action::Junk(true).available(&folders));
     }
 
     #[test]
@@ -2800,11 +2993,11 @@ mod tests {
         let all = folder(2, 1, MailboxRole::All, true);
         let folders = vec![inbox.clone(), all.clone()];
         assert_eq!(
-            FolderActions::new(folders.clone(), inbox.account, inbox.id).archive(),
+            FolderActions::new(folders.clone(), inbox.account, inbox.id, true).archive(),
             Some(all.id),
         );
         assert_eq!(
-            FolderActions::new(folders, all.account, all.id).archive(),
+            FolderActions::new(folders, all.account, all.id, true).archive(),
             None
         );
     }

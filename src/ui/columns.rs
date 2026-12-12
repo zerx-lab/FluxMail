@@ -3,8 +3,9 @@
 //!
 //! On the desktops the sidebar lives in a persistent clipped shell whose width
 //! animates cleanly in both directions (`ElementRef::animate_layout`), beside a
-//! dock area holding the message list and reading pane. The person drags the
-//! sidebar and list to the widths they want; the app keeps those ([`ColumnLayout`]).
+//! dock area holding the list and detail panes. Mail can show a full-width list
+//! instead. The person drags the sidebar and list to the widths they want;
+//! the app keeps those and the desktop mail layout ([`ColumnLayout`]).
 //!
 //! Elsewhere they are `nsh_base`'s split view: iOS's
 //! `UISplitViewController`, and one column at a time where the room is
@@ -61,8 +62,40 @@ pub(crate) fn desktop_columns(
     list: impl Fn() -> AnyElement + 'static,
     detail: impl Fn() -> AnyElement + 'static,
 ) -> AnyElement {
-    let base = desktop_layout();
-    let shown = computed(move || at_list_width(&base, layout.widths().list));
+    desktop_shell(
+        layout,
+        sidebar_open,
+        sidebar,
+        desktop_dock(layout, list, detail),
+    )
+}
+
+/// Desktop mail columns following the saved list or split layout.
+pub(crate) fn desktop_mail_columns(
+    layout: ColumnLayout,
+    sidebar_open: impl Fn() -> bool + Copy + 'static,
+    sidebar: impl Fn() -> AnyElement + 'static,
+    list: impl Fn() -> AnyElement + Copy + 'static,
+    detail: impl Fn() -> AnyElement + Copy + 'static,
+) -> AnyElement {
+    desktop_shell(
+        layout,
+        sidebar_open,
+        sidebar,
+        when(
+            move || layout.mail_list_only(),
+            move || view().flex_1().min_w(px(0.0)).min_h(px(0.0)).child(list()),
+        )
+        .otherwise(move || desktop_dock(layout, list, detail)),
+    )
+}
+
+fn desktop_shell(
+    layout: ColumnLayout,
+    sidebar_open: impl Fn() -> bool + Copy + 'static,
+    sidebar: impl Fn() -> AnyElement + 'static,
+    center: impl IntoElement,
+) -> AnyElement {
     let reduced = reduce_motion();
     let area_width = signal(Points::ZERO);
     let drag = signal(None::<(Points, Points)>);
@@ -141,7 +174,27 @@ pub(crate) fn desktop_columns(
         ))
         .child(when(sidebar_open, sidebar_handle));
 
-    let center_dock = dock_area()
+    // Each pane owns its tint. A second fill here would compound its opacity.
+    view()
+        .flex_1()
+        .flex_row()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .on_layout(move |bounds: &Bounds<Points>| area_width.set(bounds.size.width))
+        .child(sidebar_shell)
+        .child(center)
+        .into_element()
+}
+
+fn desktop_dock(
+    layout: ColumnLayout,
+    list: impl Fn() -> AnyElement + 'static,
+    detail: impl Fn() -> AnyElement + 'static,
+) -> impl IntoElement {
+    let base = desktop_layout();
+    let shown = computed(move || at_list_width(&base, layout.widths().list));
+    let reduced = reduce_motion();
+    dock_area()
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
@@ -169,18 +222,7 @@ pub(crate) fn desktop_columns(
                 sidebar: previous.sidebar,
                 list: list_size(&next.center).map(|width| width.0),
             });
-        });
-
-    // Each pane owns its tint. A second fill here would compound its opacity.
-    view()
-        .flex_1()
-        .flex_row()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .on_layout(move |bounds: &Bounds<Points>| area_width.set(bounds.size.width))
-        .child(sidebar_shell)
-        .child(center_dock)
-        .into_element()
+        })
 }
 
 /// Keeps the sidebar mounted while its closing width reveal animates, and

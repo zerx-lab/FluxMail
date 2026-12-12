@@ -10,7 +10,7 @@ use fluxmail_proto::{
 };
 use nsh_core::prelude::spawn;
 
-use super::{Message, Store};
+use super::{Message, MoveReceipt, Store};
 
 const SEARCH_LIMIT: u32 = 100;
 
@@ -189,6 +189,18 @@ impl Store {
         });
     }
 
+    /// Original RFC 5322 bytes, not the sanitized or translated body.
+    pub(crate) async fn message_source(self, id: MessageId) -> Result<Vec<u8>, Message> {
+        match self
+            .request(Query::MessageSource { id })
+            .await
+            .map_err(mail_failure)?
+        {
+            Response::MessageSource(source) if source.id == id => Ok(source.raw.0),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
     /// Reads sanitized HTML with remote HTTPS images allowed for one view.
     pub(crate) async fn remote_html(self, id: MessageId) -> Result<Option<String>, Message> {
         match self
@@ -263,6 +275,22 @@ impl Store {
         self.send_mail(Command::AllowRemoteContent { rule }).await
     }
 
+    pub(crate) fn mail_configured(self, id: AccountId) -> bool {
+        self.accounts.with(|accounts| {
+            accounts
+                .iter()
+                .any(|account| account.id == id && account.settings.is_some())
+        })
+    }
+
+    pub(crate) async fn mark_junk(self, id: MessageId, junk: bool) -> Result<(), Message> {
+        self.send_mail(Command::MarkJunk {
+            messages: vec![id],
+            junk,
+        })
+        .await
+    }
+
     /// Reports a message as phishing (moves to junk with `$Phishing`).
     pub(crate) async fn report_phishing(self, id: MessageId) -> Result<(), Message> {
         self.send_mail(Command::ReportPhishing { messages: vec![id] })
@@ -294,6 +322,24 @@ impl Store {
             to,
         })
         .await
+    }
+
+    pub(crate) fn undo_move(self, receipt: &MoveReceipt) {
+        let command = Command::UndoMessageMove {
+            message: receipt.message,
+            from: receipt.from,
+            to: receipt.to,
+            junk_keywords: receipt.junk_keywords.clone(),
+        };
+        self.run_operation(async move {
+            if let Err(error) = self.send(command).await {
+                let reason = match error {
+                    Message::Conflict | Message::NotFound => Message::Label("mail.move.changed"),
+                    other => other,
+                };
+                self.report("mail.move.undo_failed", reason);
+            }
+        });
     }
 
     /// Deletes permanently when requested, when the message is already in

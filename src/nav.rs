@@ -62,16 +62,18 @@ pub(crate) enum Mailbox {
     Drafts,
     Sent,
     Archive,
+    Junk,
     Trash,
 }
 
 impl Mailbox {
     /// The sidebar's order.
-    pub(crate) const ALL: [Mailbox; 5] = [
+    pub(crate) const ALL: [Mailbox; 6] = [
         Mailbox::Inbox,
         Mailbox::Drafts,
         Mailbox::Sent,
         Mailbox::Archive,
+        Mailbox::Junk,
         Mailbox::Trash,
     ];
 
@@ -82,6 +84,7 @@ impl Mailbox {
             Mailbox::Drafts => "mailbox.drafts",
             Mailbox::Sent => "mailbox.sent",
             Mailbox::Archive => "mailbox.archive",
+            Mailbox::Junk => "mailbox.junk",
             Mailbox::Trash => "mailbox.trash",
         }
     }
@@ -93,6 +96,7 @@ impl Mailbox {
             Mailbox::Drafts => "mailbox.drafts.empty",
             Mailbox::Sent => "mailbox.sent.empty",
             Mailbox::Archive => "mailbox.archive.empty",
+            Mailbox::Junk => "mailbox.junk.empty",
             Mailbox::Trash => "mailbox.trash.empty",
         }
     }
@@ -103,6 +107,7 @@ impl Mailbox {
             Self::Drafts => MailboxRole::Drafts,
             Self::Sent => MailboxRole::Sent,
             Self::Archive => MailboxRole::Archive,
+            Self::Junk => MailboxRole::Junk,
             Self::Trash => MailboxRole::Trash,
         }
     }
@@ -114,17 +119,19 @@ impl Mailbox {
             Self::Drafts => "drafts",
             Self::Sent => "sent",
             Self::Archive => "archive",
+            Self::Junk => "junk",
             Self::Trash => "trash",
         }
     }
 
-    /// Parses a mailbox key (`"inbox"`, `"drafts"`, `"sent"`, `"archive"`, `"trash"`).
+    /// Parses a unified mailbox key.
     pub(crate) fn from_key(key: &str) -> Option<Self> {
         match key.trim().to_ascii_lowercase().as_str() {
             "inbox" => Some(Self::Inbox),
             "drafts" | "draft" => Some(Self::Drafts),
             "sent" => Some(Self::Sent),
             "archive" => Some(Self::Archive),
+            "junk" => Some(Self::Junk),
             "trash" => Some(Self::Trash),
             _ => None,
         }
@@ -137,6 +144,7 @@ impl Mailbox {
             Self::Drafts => Icon::Drafts,
             Self::Sent => Icon::Send,
             Self::Archive => Icon::Archive,
+            Self::Junk => Icon::Junk,
             Self::Trash => Icon::Trash,
         }
     }
@@ -283,6 +291,7 @@ pub(crate) enum Tab {
     Contacts,
     Settings,
     Compose(u64),
+    MailPage(u64),
     /// Dynamically registered workspace tab (`<WorkspaceExtension />` or Rust).
     Extension(ExtensionId),
 }
@@ -293,21 +302,24 @@ impl Tab {
         match self {
             Tab::Mail => false,
             Tab::Extension(id) => extensions.workspace_closable(id),
-            Tab::Contacts | Tab::Settings | Tab::Compose(_) => true,
+            Tab::Contacts | Tab::Settings | Tab::Compose(_) | Tab::MailPage(_) => true,
         }
     }
 }
-/// A correspondence overlay page. Lower pages keep their state during a push.
+
+/// A search is scoped by normalized addresses, a reader by the stable message ID.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) enum CorrespondencePage {
-    Results(Rc<[String]>),
-    Message(MessageId),
+pub(crate) enum MailPage {
+    Search(Rc<[String]>),
+    Reader(MessageId),
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct CorrespondenceRoute {
+#[derive(Clone, PartialEq)]
+pub(crate) struct MailRoute {
     pub(crate) key: u64,
-    pub(crate) page: CorrespondencePage,
+    pub(crate) page: MailPage,
+    pub(crate) title: Option<SharedString>,
+    origin: Option<Tab>,
 }
 
 /// A `Copy` handle to where the person is: the root makes it and hands it
@@ -328,8 +340,9 @@ pub(crate) struct Nav {
     compose_tabs: Signal<HashMap<u64, ComposeTabMeta>>,
     mobile_compose: Signal<Option<ComposeRequest>>,
     pending_message: Signal<Option<MessageId>>,
-    correspondence: Signal<Vec<CorrespondenceRoute>>,
-    next_correspondence: Stored<u64>,
+    mail_routes: Signal<Vec<MailRoute>>,
+    next_route: Stored<u64>,
+    workbench: Stored<bool>,
     confirming_close: Stored<bool>,
 }
 
@@ -362,8 +375,9 @@ impl Nav {
             compose_tabs: signal(HashMap::new()),
             mobile_compose: signal(None),
             pending_message: signal(None),
-            correspondence: signal(Vec::new()),
-            next_correspondence: stored(0),
+            mail_routes: signal(Vec::new()),
+            next_route: stored(0),
+            workbench: stored(false),
             confirming_close: stored(false),
         }
     }
@@ -378,6 +392,7 @@ impl Nav {
 
     pub(crate) fn select_folder(self, folder: MailboxId) {
         batch(|| {
+            self.clear_pending_message();
             self.folder.set(Some(folder));
             self.show_message_list();
             self.extension_page.set(None);
@@ -388,6 +403,7 @@ impl Nav {
     /// shows at a time, its list comes forward in place of the sidebar.
     pub(crate) fn select_mailbox(self, mailbox: Mailbox) {
         batch(|| {
+            self.clear_pending_message();
             self.folder.set(None);
             self.mailbox.set(mailbox);
             self.extension_page.set(None);
@@ -400,7 +416,7 @@ impl Nav {
     /// schedules it for selection in the mail list.
     pub(crate) fn open_message(self, mailbox: Option<MailboxId>, message: MessageId) {
         batch(|| {
-            self.close_correspondence();
+            self.dismiss_standalone_pages();
             match mailbox {
                 Some(folder) => self.folder.set(Some(folder)),
                 None => {
@@ -409,49 +425,101 @@ impl Nav {
                 }
             }
             self.extension_page.set(None);
+            self.settings_page.set(false);
             self.active.set(Tab::Mail);
-            self.show_message();
+            self.show_message_list();
             self.pending_message.set(Some(message));
         });
     }
 
-    /// Pushes a page above its launch surface without changing the workbench tab.
-    pub(crate) fn open_correspondence(self, page: CorrespondencePage) {
-        if self
-            .correspondence
-            .with_untracked(|routes| routes.last().is_some_and(|route| route.page == page))
-        {
-            return;
-        }
-        let key = self.next_correspondence.get();
-        self.next_correspondence.replace(key.wrapping_add(1));
-        self.correspondence
-            .update(|routes| routes.push(CorrespondenceRoute { key, page }));
+    /// AppProvider can also host mail and contacts without a tab strip.
+    pub(crate) fn attach_workbench(self) {
+        self.workbench.replace(true);
+        cleanup(move || {
+            self.workbench.replace(false);
+        });
     }
 
-    pub(crate) fn correspondence_routes(self) -> Vec<CorrespondenceRoute> {
-        self.correspondence.get()
+    pub(crate) fn open_reader(self, id: MessageId, title: SharedString) {
+        self.open_mail_page(MailPage::Reader(id), Some(title));
     }
 
-    pub(crate) fn current_correspondence(self) -> Option<u64> {
-        self.correspondence
-            .with(|routes| routes.last().map(|route| route.key))
+    pub(crate) fn open_search(self, addresses: Rc<[String]>) {
+        self.open_mail_page(MailPage::Search(addresses), None);
     }
 
-    pub(crate) fn correspondence_depth(self) -> usize {
-        self.correspondence.with(Vec::len)
+    fn open_mail_page(self, page: MailPage, title: Option<SharedString>) {
+        let tabbed = self.workbench.get();
+        let origin = tabbed.then(|| self.active.get_untracked());
+        let existing = self.mail_routes.with_untracked(|routes| {
+            if tabbed {
+                routes.iter().find(|route| route.page == page)
+            } else {
+                routes.last().filter(|route| route.page == page)
+            }
+            .map(|route| route.key)
+        });
+        batch(|| {
+            let key = if let Some(key) = existing {
+                if tabbed && origin != Some(Tab::MailPage(key)) {
+                    self.mail_routes.update(|routes| {
+                        if let Some(route) = routes.iter_mut().find(|route| route.key == key) {
+                            route.origin = origin;
+                        }
+                    });
+                }
+                key
+            } else {
+                let key = self.next_route.get();
+                self.next_route.replace(key.wrapping_add(1));
+                self.mail_routes.update(|routes| {
+                    routes.push(MailRoute {
+                        key,
+                        page,
+                        title,
+                        origin,
+                    })
+                });
+                key
+            };
+            if tabbed {
+                self.activate(Tab::MailPage(key));
+            }
+        });
     }
 
-    pub(crate) fn back_correspondence(self, key: u64) {
-        if untracked(|| self.current_correspondence()) == Some(key) {
-            self.correspondence.update(|routes| {
+    pub(crate) fn mail_routes(self) -> Vec<MailRoute> {
+        self.mail_routes.get()
+    }
+
+    pub(crate) fn mail_route(self, key: u64) -> Option<MailRoute> {
+        self.mail_routes
+            .with(|routes| routes.iter().find(|route| route.key == key).cloned())
+    }
+
+    pub(crate) fn standalone_page(self) -> Option<u64> {
+        self.mail_routes.with(|routes| {
+            routes
+                .last()
+                .filter(|route| route.origin.is_none())
+                .map(|route| route.key)
+        })
+    }
+
+    pub(crate) fn close_mail_page(self, key: u64) {
+        if self.workbench.get() {
+            self.close(Tab::MailPage(key));
+        } else if untracked(|| self.standalone_page()) == Some(key) {
+            self.mail_routes.update(|routes| {
                 routes.pop();
             });
         }
     }
 
-    pub(crate) fn close_correspondence(self) {
-        self.correspondence.set(Vec::new());
+    fn dismiss_standalone_pages(self) {
+        if !self.workbench.get() {
+            self.mail_routes.set(Vec::new());
+        }
     }
 
     /// Target message requested by a notification or external jump (tracked).
@@ -459,7 +527,7 @@ impl Nav {
         self.pending_message.get()
     }
 
-    /// Clears the pending target message once the mail list has selected it.
+    /// Clears an applied or superseded navigation request.
     pub(crate) fn clear_pending_message(self) {
         self.pending_message.set(None);
     }
@@ -489,7 +557,10 @@ impl Nav {
     /// Back from a mailbox's list to the sidebar, where one column shows at
     /// a time.
     pub(crate) fn show_mailboxes(self) {
-        self.columns.set(ColumnVisibility::All);
+        batch(|| {
+            self.clear_pending_message();
+            self.columns.set(ColumnVisibility::All);
+        });
     }
 
     /// Which columns of the mail show (tracked).
@@ -516,6 +587,9 @@ impl Nav {
     /// Shows `tab`, opening it at the end of the strip if it is closed.
     pub(crate) fn activate(self, tab: Tab) {
         batch(|| {
+            if tab != Tab::Mail {
+                self.clear_pending_message();
+            }
             if !self.tabs.with(|tabs| tabs.contains(&tab)) {
                 self.tabs.update(|tabs| tabs.push(tab));
             }
@@ -589,13 +663,22 @@ impl Nav {
             else {
                 return;
             };
+            let mut origin = None;
+            if let Tab::MailPage(key) = tab {
+                self.mail_routes.update(|routes| {
+                    if let Some(at) = routes.iter().position(|route| route.key == key) {
+                        origin = routes.remove(at).origin;
+                    }
+                });
+            }
             self.tabs.update(|tabs| {
                 tabs.remove(index);
             });
             if self.active.get_untracked() == tab {
                 let before = self.tabs.with(|tabs| {
-                    tabs.get(index.saturating_sub(1))
-                        .copied()
+                    origin
+                        .filter(|tab| tabs.contains(tab))
+                        .or_else(|| tabs.get(index.saturating_sub(1)).copied())
                         .unwrap_or(Tab::Mail)
                 });
                 self.active.set(before);
@@ -610,11 +693,11 @@ impl Nav {
             // A nested person card or history reader must never replace
             // the single mobile composer (including attachments) underneath.
             if self.mobile_compose.with_untracked(Option::is_some) {
-                self.close_correspondence();
+                self.dismiss_standalone_pages();
                 return;
             }
             batch(|| {
-                self.close_correspondence();
+                self.dismiss_standalone_pages();
                 self.mobile_compose.set(Some(request));
             });
             return;
@@ -627,7 +710,7 @@ impl Nav {
             busy: false,
         };
         batch(|| {
-            self.close_correspondence();
+            self.dismiss_standalone_pages();
             self.compose_tabs.update(|map| {
                 map.insert(id, meta);
             });
@@ -770,6 +853,144 @@ mod tests {
                 "{section:?}"
             );
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn message_jump_reveals_filtered_and_older_mail_in_both_layouts() -> Result<(), String> {
+        use fluxmail_engine::{MailboxRecord, NewMessage, Storage};
+        use fluxmail_proto::{EmailAddress, MessageFlags, NewAccount};
+        use fluxmail_store_sqlite::SqliteStorage;
+        use nsh_core::platform::{Idiom, Os};
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        use crate::extensions::SlotId;
+
+        const SUBJECT: &str = "Older destination message";
+        const BODY: &str = "Exact destination message body.";
+        const FOLDER: &str = "Filed correspondence";
+        const TRIGGER: &str = "Open filed message";
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (folder, target) = {
+            let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+            let (account, _) = storage
+                .insert_account_with_identity(&NewAccount {
+                    display_name: "Ada".to_owned(),
+                    address: EmailAddress::parse("ada@example.org").unwrap(),
+                })
+                .unwrap();
+            let folder = storage
+                .insert_mailbox(
+                    account.id,
+                    &MailboxRecord {
+                        remote: FOLDER.to_owned(),
+                        path: vec![FOLDER.to_owned()],
+                        role: MailboxRole::Other,
+                        selectable: true,
+                        subscribed: true,
+                        parent_remote: None,
+                    },
+                )
+                .unwrap()
+                .mailbox
+                .id;
+            let target = storage
+                .insert_messages(
+                    folder,
+                    vec![NewMessage {
+                        uid: 1,
+                        subject: SUBJECT.to_owned(),
+                        date: 1,
+                        flags: MessageFlags {
+                            seen: true,
+                            ..MessageFlags::default()
+                        },
+                        raw: Some(
+                            format!(
+                                "From: Sender <sender@example.org>\r\n\
+                                 Subject: {SUBJECT}\r\n\
+                                 MIME-Version: 1.0\r\n\
+                                 Content-Type: text/plain; charset=utf-8\r\n\r\n\
+                                 {BODY}"
+                            )
+                            .into_bytes(),
+                        ),
+                        ..NewMessage::default()
+                    }],
+                )
+                .unwrap()
+                .added
+                .first()
+                .unwrap()
+                .id;
+            storage
+                .insert_messages(
+                    folder,
+                    (2..=55)
+                        .map(|uid| NewMessage {
+                            uid,
+                            subject: "A newer starred message".to_owned(),
+                            date: i64::from(uid),
+                            flags: MessageFlags {
+                                seen: true,
+                                flagged: true,
+                                ..MessageFlags::default()
+                            },
+                            ..NewMessage::default()
+                        })
+                        .collect(),
+                )
+                .unwrap();
+            (folder, target)
+        };
+        let root = crate::test_root_with_extensions(move |extensions| {
+            extensions
+                .register_slot(
+                    SlotId::TitlebarEnd,
+                    ExtensionId::new("test.message-jump"),
+                    0,
+                    move || {
+                        let nav = ensure_nav();
+                        nsh_base::button()
+                            .child(text(TRIGGER))
+                            .on_press(move || nav.open_message(Some(folder), target))
+                    },
+                )
+                .leak();
+        });
+        let mut config = EngineConfig {
+            viewport: Size::new(px(1200.0), px(800.0)),
+            ..EngineConfig::new(root)
+        };
+        config.data_dir = Some(dir.path().to_owned());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+
+        app.wait_for(&format!("role:button[{FOLDER}]"))?;
+        app.press(&format!("role:button[{FOLDER}]"))?;
+        app.wait_for("A newer starred message")?;
+        app.press("text:Starred")?;
+        assert!(!app.screen().shows(SUBJECT));
+
+        app.press(TRIGGER)?;
+        app.wait_for(BODY)?;
+        app.wait_for(&format!("id:pane-mailbox >> text:{SUBJECT}"))?;
+
+        app.press("role:button[Switch to list layout]")?;
+        app.wait_for_gone(BODY, TIMEOUT)?;
+        app.press("role:tab[Inbox]")?;
+
+        app.press(TRIGGER)?;
+        app.wait_for(&format!("role:tab[{SUBJECT}]"))?;
+        app.wait_for(BODY)?;
+        app.press(&format!("role:button[Close {SUBJECT}]"))?;
+        app.wait_for(&format!("id:pane-mailbox >> text:{SUBJECT}"))?;
+        assert!(app.screen().selected(&format!("role:button[{FOLDER}]"))?);
+        Ok(())
     }
 
     #[test]

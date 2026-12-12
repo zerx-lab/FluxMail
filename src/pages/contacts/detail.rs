@@ -189,7 +189,7 @@ fn content(
         move || ui::section(tr("book.groups"), muted(move || groups.get())),
     ));
     if !addresses.is_empty() {
-        profile = profile.child(block(correspondence(addresses)));
+        profile = profile.child(block(correspondence(addresses, || {})));
     }
     if !fields.notes.is_empty() {
         profile = profile.child(block(ui::section(

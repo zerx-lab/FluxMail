@@ -44,7 +44,7 @@ pub(crate) use mail_alerts::{
     IncomingMailAlert, IslandPhase, MailAlerts, macos_mail_alerts_supported, try_use_mail_alerts,
 };
 pub(crate) use message::{Message, failure as describe};
-pub(crate) use notifications::Notifications;
+pub(crate) use notifications::{MoveReceipt, Notifications};
 pub(crate) use preferences::{
     Blur, CloseAction, Glass, Language, MailNotificationMode, Palette, Preferences, ThemeMode,
     TranslationTarget, use_preferences,

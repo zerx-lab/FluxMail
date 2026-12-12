@@ -37,7 +37,7 @@ pub(crate) use add_account::add_account_dialog;
 pub(crate) use appearance::appearance_settings_surface;
 pub(crate) use compose::compose_standalone;
 pub(crate) use contacts::{contact_editor_overlay, contacts_surface, provide_book};
-pub(crate) use correspondence::correspondence_overlay;
+pub(crate) use correspondence::standalone_mail_pages;
 pub(crate) use general::general_settings_surface;
 pub(crate) use mail::{mail_sidebar_surface, mail_surface};
 pub(crate) use mail_list::mail_list_surface;

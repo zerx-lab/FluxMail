@@ -26,7 +26,7 @@ use crate::{
     },
 };
 
-/// Standalone hot-swappable 3-column mail workspace surface.
+/// Standalone hot-swappable mail workspace surface.
 pub(crate) fn mail_surface() -> impl IntoElement {
     ensure_extensions().render_surface(SurfaceId::MAIL, mail_view)
 }
@@ -43,11 +43,12 @@ pub(crate) fn mail_sidebar_surface() -> AnyElement {
 
 fn mail_view() -> impl IntoElement {
     let nav = ensure_nav();
-    let ws = provide_mail_workspace();
-    let columns = if is_desktop() {
-        let columns_layout = use_context::<ColumnLayout>().unwrap_or_else(ColumnLayout::load);
-        ui::desktop_columns(
-            columns_layout,
+    let layout =
+        is_desktop().then(|| use_context::<ColumnLayout>().unwrap_or_else(ColumnLayout::load));
+    let ws = provide_mail_workspace(layout);
+    let columns = if let Some(layout) = layout {
+        ui::desktop_mail_columns(
+            layout,
             move || nav.mail_sidebar_open(),
             mail_sidebar_surface,
             mail_list_surface,

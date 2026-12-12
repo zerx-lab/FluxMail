@@ -272,10 +272,14 @@ fn app_shell(
                     Surface::Welcome => pages::welcome_surface().into_element(),
                     Surface::Mail => pages::mail_surface().into_element(),
                 };
-                ui::cross_fade(shown).flex_1()
+                let hidden = move || nav.standalone_page().is_some();
+                ui::cross_fade(shown)
+                    .flex_1()
+                    .style_when(hidden, |style| style.hidden())
+                    .accessibility_elements_hidden(hidden)
             }))
             .child((!is_desktop()).then(pages::add_account_dialog))
-            .child(pages::correspondence_overlay())
+            .child(pages::standalone_mail_pages())
             .child(pages::contact_editor_overlay())
             .child(ui::notification_layer(store.notifications(), None))
             .child(ui::macos_dynamic_island_window(alerts))

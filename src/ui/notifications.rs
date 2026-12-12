@@ -1,15 +1,23 @@
-//! The window's dismissible error notification, also shown inside native dialogs.
+//! Window notifications. Errors also appear inside dialogs; command feedback
+//! and its keyboard shortcut belong only to the main window.
+
+use std::{rc::Rc, time::Duration};
 
 use nsh_base::{SwipeDirection, theme, toast};
 use nsh_core::prelude::*;
 
 use super::{
-    button::{ButtonSize, sized_icon_button},
+    button::{ButtonSize, Variant, sized_button, sized_icon_button},
     icon::Icon,
     motion::{FAST_MS, RISE_SM, rise_in},
     tokens::{GUTTER, HAIRLINE},
+    tooltip::tip,
 };
-use crate::{i18n::tr, store::Notifications};
+use crate::{
+    i18n::tr,
+    nav::ensure_nav,
+    store::{MoveReceipt, Notifications, use_store},
+};
 
 const MAX_WIDTH: Points = px(400.0);
 
@@ -19,14 +27,66 @@ pub(crate) fn notification_layer(
 ) -> impl IntoElement {
     let visible = computed(move || notifications.visible(dialog));
     dynamic(move || {
-        let notice = visible.get()?;
-        let id = notice.id;
-        let dismiss = move || notifications.dismiss(id);
         let desktop = is_desktop();
+        let content = if dialog.is_none()
+            && let Some(receipt) = notifications.movement()
+        {
+            move_feedback(notifications, receipt).into_element()
+        } else {
+            let notice = visible.get()?;
+            let id = notice.id;
+            let dismiss = move || notifications.dismiss(id);
+            let spoken = notice.clone();
+            let title = tr(notice.title);
+            let detail = notice.clone();
+            toast()
+                .accessibility_label(move || {
+                    let title = nsh_core::t!(spoken.title);
+                    let detail = spoken.message.text();
+                    Some(match &spoken.subject {
+                        Some(subject) => format!("{title}\n{subject}\n{detail}").into(),
+                        None => format!("{title}\n{detail}").into(),
+                    })
+                })
+                .swipe_direction(Some(if desktop {
+                    SwipeDirection::Right
+                } else {
+                    SwipeDirection::Down
+                }))
+                .on_dismiss_request(dismiss)
+                .flex_row()
+                .items_start()
+                .gap_3()
+                .p_3()
+                .child(
+                    scroll()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .max_h(move || px(window().height.0 / 3.0))
+                        .child(
+                            view()
+                                .gap_1()
+                                .child(text(title).text_sm().font_weight(FontWeight::SEMIBOLD))
+                                .child(
+                                    notice
+                                        .subject
+                                        .clone()
+                                        .map(|subject| text(subject).text_sm()),
+                                )
+                                .child(
+                                    text(move || detail.message.text())
+                                        .text_sm()
+                                        .text_color(move || theme().muted_foreground),
+                                ),
+                        ),
+                )
+                .child(
+                    sized_icon_button(ButtonSize::Sm, Icon::Close, tr("notifications.dismiss"))
+                        .on_press(dismiss),
+                )
+                .into_element()
+        };
         let entrance = motion().entering(rise_in(RISE_SM, FAST_MS, 0.0));
-        let spoken = notice.clone();
-        let title = tr(notice.title);
-        let detail = notice.clone();
         Some(
             overlay()
                 .bottom(move || {
@@ -63,68 +123,104 @@ pub(crate) fn notification_layer(
                 // the focus. Escape stays with what the person is in (the
                 // palette, a dialog, a search field).
                 .child(
-                    view().bind_motion(&entrance).child(
-                        toast()
-                            .accessibility_label(move || {
-                                let title = nsh_core::t!(spoken.title);
-                                let detail = spoken.message.text();
-                                Some(match &spoken.subject {
-                                    Some(subject) => format!("{title}\n{subject}\n{detail}").into(),
-                                    None => format!("{title}\n{detail}").into(),
-                                })
-                            })
-                            .swipe_direction(Some(if desktop {
-                                SwipeDirection::Right
-                            } else {
-                                SwipeDirection::Down
-                            }))
-                            .on_dismiss_request(dismiss)
-                            .flex_row()
-                            .items_start()
-                            .gap_3()
-                            .p_3()
-                            .rounded(move || theme().radius)
-                            .border(HAIRLINE)
-                            .border_color(move || theme().border)
-                            .bg(move || theme().popover)
-                            .text_color(move || theme().popover_foreground)
-                            .shadow_lg()
-                            .child(
-                                scroll()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .max_h(move || px(window().height.0 / 3.0))
-                                    .child(
-                                        view()
-                                            .gap_1()
-                                            .child(
-                                                text(title)
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD),
-                                            )
-                                            .child(
-                                                notice
-                                                    .subject
-                                                    .clone()
-                                                    .map(|subject| text(subject).text_sm()),
-                                            )
-                                            .child(
-                                                text(move || detail.message.text())
-                                                    .text_sm()
-                                                    .text_color(move || theme().muted_foreground),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                sized_icon_button(
-                                    ButtonSize::Sm,
-                                    Icon::Close,
-                                    tr("notifications.dismiss"),
-                                )
-                                .on_press(dismiss),
-                            ),
-                    ),
+                    view()
+                        .bind_motion(&entrance)
+                        .rounded(move || theme().radius)
+                        .border(HAIRLINE)
+                        .border_color(move || theme().border)
+                        .bg(move || theme().popover)
+                        .text_color(move || theme().popover_foreground)
+                        .shadow_lg()
+                        .child(content),
                 ),
         )
     })
+}
+
+fn move_feedback(notifications: Notifications, receipt: Rc<MoveReceipt>) -> impl IntoElement {
+    let store = use_store();
+    let nav = ensure_nav();
+    let current = stored(receipt);
+    let dismiss = move || {
+        current.with(|r| notifications.consume_move(r));
+    };
+    let undo = move || {
+        current.with(|r| {
+            if notifications.consume_move(r) {
+                store.undo_move(r);
+            }
+        })
+    };
+    let show = move || {
+        current.with(|r| {
+            if notifications.consume_move(r) {
+                nav.open_message(Some(r.to), r.message);
+            }
+        })
+    };
+    on_key_with(
+        "mod+z",
+        KeyOptions {
+            when: nsh_core::keymap::When::NotEditing,
+            ..Default::default()
+        },
+        move |_| undo(),
+    );
+
+    let hovered = signal(false);
+    let remaining = stored(Duration::from_secs(8));
+    // Each effect run owns its timer. Entering cancels that run, deducting
+    // only time actually displayed, rather than restarting eight seconds.
+    effect(move || {
+        if hovered.get() {
+            return;
+        }
+        let started = nsh_core::time::now();
+        let delay = remaining.get();
+        cleanup(move || {
+            remaining.try_with(|left| {
+                *left = delay.saturating_sub(nsh_core::time::now().duration_since(started));
+            });
+        });
+        spawn(async move {
+            timer(delay).await;
+            dismiss();
+        });
+    });
+
+    view()
+        .p_3()
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .child(
+            toast()
+                .accessibility_label(move || {
+                    Some(current.with(|r| SharedString::from(r.description.clone())))
+                })
+                .on_dismiss_request(dismiss)
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    text(current.with(|r| r.description.clone()))
+                        .text_sm()
+                        .flex_1()
+                        .min_w(px(0.0)),
+                )
+                .child(
+                    sized_button(Variant::Outline, ButtonSize::Sm, tr("mail.move.undo"))
+                        .when(is_desktop(), |button| {
+                            button.tooltip(tip(|| key_label("mod+z"), Placement::Top))
+                        })
+                        .on_press(undo),
+                )
+                .child(
+                    sized_button(Variant::Ghost, ButtonSize::Sm, tr("mail.move.view"))
+                        .on_press(show),
+                )
+                .child(
+                    sized_icon_button(ButtonSize::Sm, Icon::Close, tr("notifications.dismiss"))
+                        .on_press(dismiss),
+                ),
+        )
 }

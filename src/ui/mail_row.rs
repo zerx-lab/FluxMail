@@ -9,7 +9,7 @@ use super::{
     avatar::list_avatar,
     icon::{Icon, IconSize, icon},
     motion::settle,
-    tokens::{HAIRLINE, RING_WIDTH, SELECTION_BAR_WIDTH},
+    tokens::{HAIRLINE, RING_WIDTH, SELECTION_BAR_WIDTH, UNREAD_DOT},
 };
 
 /// What a message row shows, made by the page from the message.
@@ -47,37 +47,12 @@ pub(crate) fn message_row(
 ) -> ButtonElement {
     let reduced = reduce_motion();
     let unread = move || data.with(|data| data.unread);
-    let row = button()
-        .relative()
+    let row = mail_row_button(data, selected)
         .flex_row()
         .items_start()
         .justify_start()
         .gap_3()
-        .ps_3p5()
-        .pe_3p5()
-        .py_3()
-        .selected(selected)
-        .accessibility_value(move || {
-            data.with(|data| {
-                (!data.status.is_empty()).then(|| AccessibilityValue {
-                    text: Some(Arc::from(data.status.as_ref())),
-                    ..AccessibilityValue::default()
-                })
-            })
-        })
-        .style_when(selected, |s| s.bg(move || theme().primary.opacity(0.08)))
-        // A selected row keeps its selection under the pointer.
-        .hover(move |s| {
-            s.bg(move || {
-                if selected() {
-                    theme().primary.opacity(0.11)
-                } else {
-                    theme().foreground.opacity(0.03)
-                }
-            })
-        })
-        .active(|s| s.bg(move || theme().foreground.opacity(0.06)))
-        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
+        .py_3();
     let accent_bar = settle(
         view()
             .absolute()
@@ -169,14 +144,211 @@ pub(crate) fn message_row(
                     },
                 )),
         )
+        .child(mail_row_divider(separated))
+}
+
+const COLUMN_GAP: Points = px(8.0);
+const CORRESPONDENT_WIDTH: Points = px(144.0);
+const ACCOUNT_WIDTH: Points = px(96.0);
+const DATE_WIDTH: Points = px(96.0);
+const STATUS_ICON_WIDTH: Points = px(16.0);
+
+/// The desktop mailbox's single-line row. The subject uses the remaining width.
+pub(crate) fn compact_message_row(
+    data: Memo<MessageRowData>,
+    selected: impl Fn() -> bool + Copy + 'static,
+    separated: impl Fn() -> bool + Copy + 'static,
+) -> ButtonElement {
+    column_message_row(data, selected, separated, false)
+}
+
+/// A desktop search result, with an account and a snippet beneath the main line.
+pub(crate) fn search_message_row(
+    data: Memo<MessageRowData>,
+    selected: impl Fn() -> bool + Copy + 'static,
+    separated: impl Fn() -> bool + Copy + 'static,
+) -> ButtonElement {
+    column_message_row(data, selected, separated, true)
+}
+
+fn column_message_row(
+    data: Memo<MessageRowData>,
+    selected: impl Fn() -> bool + Copy + 'static,
+    separated: impl Fn() -> bool + Copy + 'static,
+    with_preview: bool,
+) -> ButtonElement {
+    let unread = move || data.with(|data| data.unread);
+    let account = move || data.with(|data| data.account.clone().unwrap_or_default());
+    let preview = move || data.with(|data| data.preview.clone().unwrap_or_default());
+    let headline = view()
+        .flex_row()
+        .items_center()
+        .gap(COLUMN_GAP)
         .child(
             view()
-                .absolute()
-                .bottom(px(0.0))
-                .left(px(14.0))
-                .right(px(14.0))
-                .h(HAIRLINE)
-                .bg(move || theme().border)
-                .opacity(move || if separated() { 1.0_f32 } else { 0.0 }),
+                .size(UNREAD_DOT)
+                .flex_shrink(0.0)
+                .rounded_full()
+                .bg(move || theme().primary)
+                .opacity(move || if unread() { 1.0_f32 } else { 0.0 }),
         )
+        .child(
+            text(move || data.with(|data| data.correspondent.clone()))
+                .w(CORRESPONDENT_WIDTH)
+                .flex_shrink(0.0)
+                .truncate()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .style_when(unread, |s| s.font_weight(FontWeight::SEMIBOLD))
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            text(move || data.with(|data| data.subject.clone()))
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_sm()
+                .style_when(unread, |s| s.font_weight(FontWeight::SEMIBOLD))
+                .text_color(move || theme().foreground),
+        )
+        .child((!with_preview).then(|| {
+            when(
+                move || data.with(|data| data.account.is_some()),
+                move || {
+                    text(account)
+                        .w(ACCOUNT_WIDTH)
+                        .flex_shrink(0.0)
+                        .truncate()
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground)
+                },
+            )
+        }))
+        .child(
+            view()
+                .w(STATUS_ICON_WIDTH)
+                .flex_shrink(0.0)
+                .items_center()
+                .child(when(
+                    move || data.with(|data| data.attachment),
+                    || {
+                        icon(Icon::Paperclip, IconSize::Sm)
+                            .text_color(move || theme().muted_foreground)
+                    },
+                )),
+        )
+        .child(
+            text(move || data.with(|data| data.date.clone()))
+                .w(DATE_WIDTH)
+                .flex_shrink(0.0)
+                .truncate()
+                .text_xs()
+                .text_right()
+                .tabular_nums()
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            view()
+                .w(STATUS_ICON_WIDTH)
+                .flex_shrink(0.0)
+                .items_center()
+                .child(when(
+                    move || data.with(|data| data.starred),
+                    || icon(Icon::StarFilled, IconSize::Sm).text_color(star_color),
+                )),
+        );
+    let row = mail_row_button(data, selected)
+        .items_stretch()
+        .justify_center()
+        .min_h(px(if with_preview { 56.0 } else { 36.0 }))
+        .gap_0p5()
+        .py_2()
+        .accessibility_label(move || data.with(column_row_label))
+        .when(with_preview, |row| row.accessibility_description(preview))
+        .child(headline)
+        .child(with_preview.then(|| {
+            view()
+                .flex_row()
+                .items_center()
+                .ps(px(UNREAD_DOT.0 + COLUMN_GAP.0))
+                .gap(COLUMN_GAP)
+                .min_h(px(16.0))
+                .text_color(move || theme().muted_foreground)
+                .child(
+                    text(account)
+                        .w(CORRESPONDENT_WIDTH)
+                        .flex_shrink(0.0)
+                        .truncate()
+                        .text_xs(),
+                )
+                .child(text(preview).flex_1().min_w(px(0.0)).truncate().text_xs())
+        }))
+        .child(mail_row_divider(separated));
+    settle(row, reduce_motion())
+}
+
+fn column_row_label(data: &MessageRowData) -> Option<SharedString> {
+    const SEPARATOR: &str = " · ";
+    let attachment = data.attachment.then(|| nsh_core::t!("compose.attachments"));
+    let mut parts = [
+        data.correspondent.as_str(),
+        data.subject.as_str(),
+        data.account.as_deref().unwrap_or_default(),
+        data.date.as_str(),
+        attachment.as_deref().unwrap_or_default(),
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty());
+    let first = parts.next()?;
+    let remaining: usize = parts.clone().map(|part| SEPARATOR.len() + part.len()).sum();
+    let mut label = String::with_capacity(first.len() + remaining);
+    label.push_str(first);
+    for part in parts {
+        label.push_str(SEPARATOR);
+        label.push_str(part);
+    }
+    Some(label.into())
+}
+
+fn mail_row_button(
+    data: Memo<MessageRowData>,
+    selected: impl Fn() -> bool + Copy + 'static,
+) -> ButtonElement {
+    button()
+        .relative()
+        .ps_3p5()
+        .pe_3p5()
+        .selected(selected)
+        .accessibility_value(move || {
+            data.with(|data| {
+                (!data.status.is_empty()).then(|| AccessibilityValue {
+                    text: Some(Arc::from(data.status.as_ref())),
+                    ..AccessibilityValue::default()
+                })
+            })
+        })
+        .style_when(selected, |s| s.bg(move || theme().primary.opacity(0.08)))
+        // A selected row keeps its selection under the pointer.
+        .hover(move |s| {
+            s.bg(move || {
+                if selected() {
+                    theme().primary.opacity(0.11)
+                } else {
+                    theme().foreground.opacity(0.03)
+                }
+            })
+        })
+        .active(|s| s.bg(move || theme().foreground.opacity(0.06)))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+}
+
+fn mail_row_divider(separated: impl Fn() -> bool + 'static) -> View {
+    view()
+        .absolute()
+        .bottom(px(0.0))
+        .left(px(14.0))
+        .right(px(14.0))
+        .h(HAIRLINE)
+        .bg(move || theme().border)
+        .opacity(move || if separated() { 1.0_f32 } else { 0.0 })
 }

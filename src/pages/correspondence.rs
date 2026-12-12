@@ -10,20 +10,23 @@ use nsh_core::prelude::*;
 
 use super::{
     mail_list::{message_row_data, message_subject},
-    mail_reader::correspondence_message_reader,
+    mail_reader::standalone_message_reader,
 };
 use crate::{
     i18n::tr,
-    nav::{CorrespondencePage, CorrespondenceRoute, Nav, ensure_nav},
+    nav::{MailPage, MailRoute, Nav, Tab, ensure_nav},
     store::{Message, Store, use_store},
-    ui::{self, ButtonSize, FilterTab, Icon, ModalPlacement, Variant},
+    ui::{self, ButtonSize, FilterTab, Icon, PaneSurface, Variant},
 };
 
 const RECENT: u32 = 3;
 const PAGE_SIZE: u32 = 50;
 
 /// A bounded preview for an embedded contact surface, with a separate full history.
-pub(super) fn correspondence(mut addresses: Vec<String>) -> impl IntoElement {
+pub(super) fn correspondence(
+    mut addresses: Vec<String>,
+    on_navigate: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
     for address in &mut addresses {
         if address.trim().len() != address.len() {
             *address = address.trim().to_owned();
@@ -67,7 +70,8 @@ pub(super) fn correspondence(mut addresses: Vec<String>) -> impl IntoElement {
                     tr("contacts.correspondence_show_all"),
                 )
                 .on_press(move || {
-                    nav.open_correspondence(CorrespondencePage::Results(Rc::clone(&addresses)));
+                    on_navigate();
+                    nav.open_search(Rc::clone(&addresses));
                 })
                 .into_element(),
             ),
@@ -82,9 +86,9 @@ pub(super) fn correspondence(mut addresses: Vec<String>) -> impl IntoElement {
                     || false,
                 )
                 .on_press(move || {
-                    nav.open_correspondence(CorrespondencePage::Message(
-                        row.with_untracked(|message| message.id),
-                    ));
+                    let message = row.get_untracked();
+                    on_navigate();
+                    nav.open_reader(message.id, message_subject(&message));
                 })
                 .child(ui::caption(move || {
                     row.with(|message| ui::list_date(message.date))
@@ -111,73 +115,68 @@ pub(super) fn correspondence(mut addresses: Vec<String>) -> impl IntoElement {
         .into_element()
 }
 
-/// Root-owned overlay. The origin and each lower route stay mounted on a push.
-pub(crate) fn correspondence_overlay() -> impl IntoElement {
+/// Without a workbench, a page takes the whole surface rather than a dialog.
+pub(crate) fn standalone_mail_pages() -> impl IntoElement {
     let nav = ensure_nav();
     let store = use_store();
     when(
-        move || nav.current_correspondence().is_some(),
+        move || nav.standalone_page().is_some(),
         move || {
-            let back = move || {
-                if let Some(key) = nav.current_correspondence() {
-                    nav.back_correspondence(key);
-                }
-            };
-            let title = tr("contacts.correspondence");
-            let body = view()
-                .min_h(px(0.0))
-                .child(ui::dialog_header(title, move || nav.close_correspondence()))
-                .child(when(
-                    move || nav.correspondence_depth() > 1,
-                    move || {
-                        view().px_4().pt_2().child(
-                            ui::sized_icon_label_button(
-                                Variant::Ghost,
-                                ButtonSize::Sm,
-                                Icon::Back,
-                                tr("nav.back"),
-                            )
-                            .self_start()
-                            .on_press(back),
-                        )
-                    },
-                ))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .relative()
-                        .child(overlay_pages(store, nav)),
-                );
-            let (placement, body) = if is_desktop() {
-                (
-                    ModalPlacement::Center,
-                    body.h(move || px((window().height.0 - 48.0).clamp(0.0, 720.0))),
-                )
-            } else {
-                (ModalPlacement::Fill, body.flex_1())
-            };
-            ui::modal(title, px(760.0), placement, back, body)
+            view()
+                .absolute()
+                .inset_0()
+                .child(mail_pages(store, nav, false))
         },
     )
 }
 
-fn overlay_pages(store: Store, nav: Nav) -> impl IntoElement {
+/// Keys keep search pagination, filter selection and scroll position alive when
+/// a reader opens. Removing the tab releases its resources.
+pub(super) fn mail_pages(store: Store, nav: Nav, tabbed: bool) -> impl IntoElement {
     each(
-        move || nav.correspondence_routes(),
-        |route: &CorrespondenceRoute| route.key,
+        move || nav.mail_routes(),
+        |route: &MailRoute| route.key,
         move |route, _| {
-            let CorrespondenceRoute { key, page } = route.get_untracked();
-            let hidden = move || nav.current_correspondence() != Some(key);
-            let content = match page {
-                CorrespondencePage::Results(addresses) => {
-                    results(store, nav, addresses).into_element()
+            let MailRoute { key, page, .. } = route.get_untracked();
+            let hidden = move || {
+                if tabbed {
+                    nav.active() != Tab::MailPage(key)
+                } else {
+                    nav.standalone_page() != Some(key)
                 }
-                CorrespondencePage::Message(id) => message(store, nav, key, id).into_element(),
+            };
+            let back = move || {
+                ui::sized_icon_label_button(
+                    Variant::Ghost,
+                    ButtonSize::Sm,
+                    Icon::Back,
+                    tr("nav.back"),
+                )
+                .on_press(move || nav.close_mail_page(key))
+            };
+            let content = match page {
+                MailPage::Search(addresses) => {
+                    let scope = addresses.join(", ");
+                    ui::pane(PaneSurface::Mailbox, tr("mail.search_results"))
+                        .subtitle(move || {
+                            nsh_core::t!("mail.correspondence_with", addresses = scope.as_str())
+                        })
+                        .actions(back())
+                        .content(results(store, nav, addresses))
+                }
+                MailPage::Reader(id) => {
+                    let pane = ui::pane(PaneSurface::Reader, tr("mail.message"));
+                    let pane = if tabbed {
+                        pane.untitled()
+                    } else {
+                        pane.actions(back())
+                    };
+                    pane.content(message(store, nav, key, id))
+                }
             };
             view()
-                .absolute()
-                .inset_0()
+                .flex_1()
+                .min_h(px(0.0))
                 .style_when(hidden, |style| style.hidden())
                 .accessibility_elements_hidden(hidden)
                 .child(content)
@@ -354,14 +353,15 @@ fn history_rows(
                         })
                 })
             });
-            ui::message_row(
-                data,
-                || false,
-                move || at.index().saturating_add(1) < count.get(),
-            )
-            .on_press(move || {
-                if let Some(id) = row.with_untracked(|row| row.as_ref().map(|row| row.id)) {
-                    nav.open_correspondence(CorrespondencePage::Message(id));
+            let divider = move || at.index().saturating_add(1) < count.get();
+            let button = if is_desktop() {
+                ui::search_message_row(data, || false, divider)
+            } else {
+                ui::message_row(data, || false, divider)
+            };
+            button.on_press(move || {
+                if let Some(message) = row.get_untracked() {
+                    nav.open_reader(message.id, message_subject(&message));
                 }
             })
         },
@@ -374,7 +374,7 @@ fn history_rows(
                 })
         })
     })
-    .estimated_item_size(px(104.0))
+    .estimated_item_size(px(if is_desktop() { 56.0 } else { 104.0 }))
     .flex_1()
 }
 
@@ -422,11 +422,11 @@ fn message(store: Store, nav: Nav, key: u64, id: MessageId) -> impl IntoElement 
     );
     let unavailable = move || summary.with_error(|error| error == Some(&Message::NotFound));
     let selected = computed(move || summary.with(|loaded| loaded.cloned()));
-    let departure = move || nav.back_correspondence(key);
+    let departure = move || nav.close_mail_page(key);
     view().flex_1().min_h(px(0.0)).child(
         when(
             move || !unavailable() && selected.with(Option::is_some),
-            move || correspondence_message_reader(store, nav, selected, id, departure),
+            move || standalone_message_reader(store, nav, selected, id, departure),
         )
         .otherwise(move || {
             dynamic(move || {

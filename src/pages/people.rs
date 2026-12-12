@@ -143,7 +143,9 @@ fn card_contents(
                         ))
                         .child(
                             styled::person_card_section()
-                                .child(correspondence(vec![exact_address.to_owned()])),
+                                .child(correspondence(vec![exact_address.to_owned()], move || {
+                                    open.set(false)
+                                })),
                         ),
                 ),
         )

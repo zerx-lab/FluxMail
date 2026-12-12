@@ -40,29 +40,17 @@ use crate::{
         READER_BRIDGE_JS, ReaderTheme, RemoteResourcePolicy, format_file_size,
     },
 };
-/// The band of commands at the top of the reading card, separated from the
-/// scrolling message by a crisp hairline. Leading groups sit on the left,
-/// trailing actions on the right.
-pub(crate) fn toolbar(leading: impl IntoElement, trailing: impl IntoElement) -> View {
+/// Keep each capsule intact as the reading column narrows.
+pub(crate) fn toolbar() -> View {
     view()
         .flex_row()
         .flex_wrap()
         .items_center()
-        .justify_between()
         .gap_2()
         .px(GUTTER)
         .py_2p5()
         .border_b(HAIRLINE)
         .border_color(move || theme().border)
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(leading),
-        )
-        .child(view().flex_row().items_center().gap_2().child(trailing))
 }
 
 /// A capsule holding related round buttons, with a crisp hairline border
@@ -123,39 +111,17 @@ pub(crate) fn toolbar_button(
         }))
 }
 
-/// The round trigger of the message's other actions, matching [`toolbar_button`]
-/// inside a capsule group.
-pub(crate) fn actions_trigger(menu_open: impl Fn() -> bool + 'static) -> View {
-    let name = tr("mail.reader.actions");
-    let [x1, y1, x2, y2] = SOFT_SETTLE;
-    let reduced = reduce_motion();
-    view()
-        .role(AccessibilityRole::Button)
-        .label(move || SharedString::from(name()))
-        .focusable(true)
-        .items_center()
-        .justify_center()
-        .size(strip_button(GROUP_BUTTON))
-        .hit_slop(touch_slop_across(strip_button(GROUP_BUTTON)))
-        .rounded_full()
-        .hover(|s| s.bg(move || theme().foreground.opacity(0.08)))
-        .active(|s| s.bg(move || theme().foreground.opacity(0.12)))
-        .expanded_style(Style::from(
-            StyleRefinement::default().bg(move || theme().foreground.opacity(0.12)),
-        ))
-        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
-        .when(!reduced, |trigger| {
-            trigger
-                .transition()
-                .duration(FAST_MS)
-                .ease_bezier(x1, y1, x2, y2)
-                .active(|s| s.scale(PRESS_SCALE_ICON))
-        })
-        .when(is_desktop(), |trigger| {
-            // The menu opens where the tooltip shows: one at a time.
-            trigger.tooltip(tip(name, Placement::Bottom).disabled(menu_open))
-        })
-        .child(icon(Icon::More, IconSize::Md).text_color(move || theme().foreground))
+pub(crate) fn delete_button(permanent: impl Fn() -> bool + Copy + 'static) -> ButtonElement {
+    toolbar_button(
+        || (Icon::Trash, Some(theme().destructive)),
+        move || {
+            nsh_core::t!(if permanent() {
+                "mail.reader.delete"
+            } else {
+                "mail.reader.trash"
+            })
+        },
+    )
 }
 
 /// One scroll owner holds the envelope, header-level security notices, hairline
@@ -1383,6 +1349,83 @@ pub(crate) fn link_confirm_dialog(
 pub(crate) use super::attachment_viewer::{
     AttachmentPreviewSnapshot as PreviewSnapshot, PreviewStage, attachment_preview_modal,
 };
+
+pub(crate) fn source_dialog(
+    content: impl IntoElement,
+    close: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    let title = tr("mail.reader.source_title");
+    modal(
+        title,
+        px(720.0),
+        ModalPlacement::Center,
+        close,
+        view()
+            .h(move || px((window().height.0 - 48.0).clamp(0.0, 640.0)))
+            .child(dialog_header(title, close))
+            .child(content),
+    )
+}
+
+pub(crate) fn message_source(
+    preview: SharedString,
+    truncated: bool,
+    on_copy: impl Fn(CopyDone) + 'static,
+    saving: Signal<bool>,
+    on_save: impl Fn() + 'static,
+) -> impl IntoElement {
+    let feedback = CopyFeedback::<()>::new();
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .px_5()
+                    .py_4()
+                    .gap_3()
+                    .child(
+                        text(preview)
+                            .font_family("monospace")
+                            .text_xs()
+                            .line_height(LineHeight::Multiple(1.5))
+                            .selectable(true)
+                            .text_color(move || theme().popover_foreground),
+                    )
+                    .child(truncated.then(|| {
+                        text(tr("mail.reader.source_truncated"))
+                            .text_xs()
+                            .text_color(move || theme().muted_foreground)
+                    })),
+            ),
+        )
+        .child(dialog_footer(
+            view()
+                .flex_1()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    copy_button(ButtonSize::Sm, tr("mail.reader.copy_source"), move || {
+                        feedback.state(())
+                    })
+                    .on_press(move || on_copy(feedback.begin(()))),
+                )
+                .child(
+                    sized_icon_label_button(
+                        Variant::Outline,
+                        ButtonSize::Sm,
+                        Icon::Download,
+                        tr("mail.reader.export_eml"),
+                    )
+                    .disabled(saving)
+                    .on_press(on_save),
+                ),
+        ))
+}
+
 /// Active tab inside [`blocked_content_dialog`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum BlockedInspectorTab {

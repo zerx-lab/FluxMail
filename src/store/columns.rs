@@ -1,14 +1,12 @@
-//! Where the person left the mail window's columns on this device: the
-//! widths they dragged the sidebar and the message list to. Kept in NSH's
-//! storage (`nsh_core::storage`) beside the preferences, never in the mail
-//! engine. The window's own size, place and mode NSH keeps itself
-//! (`restore_bounds` on the window).
+//! Where the person left the columns and which desktop mail layout they use.
+//! Kept in NSH's storage (`nsh_core::storage`) beside the preferences. NSH
+//! keeps the window's own bounds through `restore_bounds`.
 
 use nsh_core::{prelude::*, storage::Storage};
 use serde::{Deserialize, Serialize};
 
-/// The storage key of the saved widths (JSON).
 const KEY: &str = "fluxmail.columns";
+const MAIL_LIST_ONLY_KEY: &str = "fluxmail.mailListOnly";
 
 /// The widths of the columns before the reading pane, in points: `None`
 /// for one the person has not resized, which opens at the app's default.
@@ -31,16 +29,15 @@ impl ColumnWidths {
     }
 }
 
-/// A `Copy` handle to the saved column widths. The mail window loads it
-/// when it opens and is its only owner.
+/// A `Copy` handle to the desktop window's saved widths and mail layout.
 #[derive(Clone, Copy)]
 pub(crate) struct ColumnLayout {
     widths: Signal<ColumnWidths>,
+    mail_list_only: Signal<bool>,
 }
 
 impl ColumnLayout {
-    /// The saved widths, or none where nothing (or nothing readable) is
-    /// saved.
+    /// The saved widths and mail layout. An unset layout opens split.
     pub(crate) fn load() -> Self {
         let saved = Storage::get_item(KEY)
             .and_then(|json| {
@@ -49,8 +46,26 @@ impl ColumnLayout {
                     .ok()
             })
             .unwrap_or_default();
+        let mail_list_only =
+            Storage::get_item(MAIL_LIST_ONLY_KEY).is_some_and(|mode| mode == "true");
         Self {
             widths: signal(saved.sanitized()),
+            mail_list_only: signal(mail_list_only),
+        }
+    }
+
+    /// Whether desktop mail shows only its message list beside the sidebar (tracked).
+    pub(crate) fn mail_list_only(self) -> bool {
+        self.mail_list_only.get()
+    }
+
+    pub(crate) fn set_mail_list_only(self, list_only: bool) {
+        if self.mail_list_only.get_untracked() == list_only {
+            return;
+        }
+        self.mail_list_only.set(list_only);
+        if let Err(error) = Storage::set_item(MAIL_LIST_ONLY_KEY, list_only.to_string()) {
+            log::warn!("mail layout: not saved: {error:?}");
         }
     }
 

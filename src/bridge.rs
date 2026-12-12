@@ -204,9 +204,9 @@ pub fn AppProvider(props: AppProviderProps) -> impl IntoElement {
         .min_h(px(0.0))
         .text_color(move || theme().foreground)
         .child(ui::appearance::window_glass(prefs))
-        .child(root_provider.then(pages::correspondence_overlay))
-        .child(root_provider.then(pages::contact_editor_overlay))
         .child(props.children.get_untracked())
+        .child(root_provider.then(pages::standalone_mail_pages))
+        .child(root_provider.then(pages::contact_editor_overlay))
         .child(when(
             move || show_notifications.get(),
             move || ui::notification_layer(store.notifications(), None),
@@ -837,7 +837,7 @@ pub struct FluxMailNav;
 #[module]
 impl FluxMailNav {
     /// Switches to the mail workspace and selects a unified mailbox
-    /// (`"inbox"`, `"drafts"`, `"sent"`, `"archive"`, `"trash"`).
+    /// (`"inbox"`, `"drafts"`, `"sent"`, `"archive"`, `"junk"`, `"trash"`).
     pub async fn select_mailbox(mailbox: SharedString) -> Result<(), String> {
         let parsed = Mailbox::from_key(mailbox.as_ref())
             .ok_or_else(|| format!("unknown mailbox '{}'", mailbox.as_ref()))?;

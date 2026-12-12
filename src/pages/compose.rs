@@ -296,6 +296,7 @@ pub(crate) fn compose_standalone(
 /// sent: a phone gives it the whole screen, a wider window a dialog.
 pub(crate) fn mobile_compose_dialog(request: Signal<Option<ComposeRequest>>) -> impl IntoElement {
     let store = use_store();
+    let nav = ensure_nav();
     dynamic(move || {
         request.get().map(|shown| {
             untracked(|| {
@@ -324,19 +325,26 @@ pub(crate) fn mobile_compose_dialog(request: Signal<Option<ComposeRequest>>) -> 
                         }
                     });
                 };
+                // The recipient card can navigate to mail. Suspend the native
+                // dialog, not the compose session that owns the draft.
                 let title = tr(shown.fallback_title_key());
-                let body = view()
-                    .child(ui::dialog_header(title, close))
-                    .child(compose_surface(store, session, dismiss));
-                let (placement, body) = if horizontal_size_class() == SizeClass::Compact {
-                    (ModalPlacement::Fill, body.flex_1().min_h(px(0.0)))
-                } else {
-                    (
-                        ModalPlacement::Center,
-                        body.max_h(move || px((window().height.0 - 80.0).max(320.0))),
-                    )
-                };
-                ui::modal(title, MOBILE_DIALOG_WIDTH, placement, close, body)
+                when(
+                    move || nav.standalone_page().is_none(),
+                    move || {
+                        let body = view()
+                            .child(ui::dialog_header(title, close))
+                            .child(compose_surface(store, session.clone(), dismiss));
+                        let (placement, body) = if horizontal_size_class() == SizeClass::Compact {
+                            (ModalPlacement::Fill, body.flex_1().min_h(px(0.0)))
+                        } else {
+                            (
+                                ModalPlacement::Center,
+                                body.max_h(move || px((window().height.0 - 80.0).max(320.0))),
+                            )
+                        };
+                        ui::modal(title, MOBILE_DIALOG_WIDTH, placement, close, body)
+                    },
+                )
             })
         })
     })

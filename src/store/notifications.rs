@@ -1,7 +1,9 @@
-//! App-owned notices survive page changes and remain until acknowledged.
+//! Errors remain queued until acknowledged. One short-lived move receipt
+//! survives changes of reader, but is superseded by the next successful move.
 
 use std::{collections::VecDeque, rc::Rc};
 
+use fluxmail_proto::{MailboxId, MessageId};
 use nsh_core::prelude::*;
 
 use super::Message;
@@ -14,10 +16,20 @@ pub(crate) struct Notice {
     pub(crate) message: Message,
 }
 
+#[derive(PartialEq)]
+pub(crate) struct MoveReceipt {
+    pub(crate) message: MessageId,
+    pub(crate) from: MailboxId,
+    pub(crate) to: MailboxId,
+    pub(crate) junk_keywords: Option<Vec<String>>,
+    pub(crate) description: String,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Notifications {
     queue: Stored<VecDeque<Rc<Notice>>>,
     visible: Signal<Option<Rc<Notice>>>,
+    movement: Signal<Option<Rc<MoveReceipt>>>,
     next_id: Stored<u64>,
     dialogs: Signal<Vec<u64>>,
     bottom_bars: Signal<Vec<(u64, f32)>>,
@@ -28,6 +40,7 @@ impl Notifications {
         Self {
             queue: stored(VecDeque::new()),
             visible: signal(None),
+            movement: signal(None),
             next_id: stored(0),
             dialogs: signal(Vec::new()),
             bottom_bars: signal(Vec::new()),
@@ -62,6 +75,39 @@ impl Notifications {
             self.visible.get()
         } else {
             None
+        }
+    }
+
+    pub(crate) fn moved(self, receipt: MoveReceipt) {
+        self.movement.set(Some(Rc::new(receipt)));
+    }
+
+    pub(crate) fn movement(self) -> Option<Rc<MoveReceipt>> {
+        self.dialogs
+            .with(Vec::is_empty)
+            .then(|| self.movement.get())
+            .flatten()
+    }
+
+    /// A timeout or second press must not consume a newer command.
+    pub(crate) fn consume_move(self, receipt: &Rc<MoveReceipt>) -> bool {
+        let current = self.movement.with_untracked(|latest| {
+            latest
+                .as_ref()
+                .is_some_and(|latest| Rc::ptr_eq(latest, receipt))
+        });
+        if current {
+            self.movement.set(None);
+        }
+        current
+    }
+
+    pub(crate) fn forget_move(self, message: MessageId) {
+        if self
+            .movement
+            .with_untracked(|latest| latest.as_ref().is_some_and(|m| m.message == message))
+        {
+            self.movement.set(None);
         }
     }
 
