@@ -23,7 +23,7 @@ test("TSX extensions inject slots, workspaces, commands and hot-swap surfaces", 
   // Slot injection into TitlebarEnd and WelcomeActions renders immediately.
   await app.waitFor("TSX Slot v1");
   await app.waitFor("Welcome Plugin Card");
-  await app.waitFor("API v1");
+  await app.waitFor("API v2");
 
   // Live signal update hot-swaps slot contribution in place without reload.
   await app.press("Upgrade Slot");

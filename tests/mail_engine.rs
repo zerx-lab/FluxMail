@@ -30,10 +30,14 @@ const LOAD_MORE: &str = "role:button[Load more]";
 const GONE: Duration = Duration::from_secs(5);
 
 fn desktop(data_dir: &Path) -> Headless {
+    desktop_root(data_dir, nsh_app_fluxmail::test_root())
+}
+
+fn desktop_root(data_dir: &Path, root: nsh_core::element::Root) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(1200.0), px(800.0)),
         clock: Clock::manual(SystemTime::UNIX_EPOCH),
-        ..EngineConfig::new(nsh_app_fluxmail::test_root())
+        ..EngineConfig::new(root)
     };
     config.data_dir = Some(data_dir.to_owned());
     config.environment.os = Os::MacOs;
@@ -107,6 +111,75 @@ fn cached_message(uid: u32, subject: &str, body: &str) -> NewMessage {
         ),
         ..summary(uid, subject)
     }
+}
+
+#[test]
+fn replacing_reader_parts_keeps_the_message_and_reply_draft() -> Result<(), String> {
+    use std::{cell::RefCell, rc::Rc};
+
+    use nsh_app_fluxmail::{ExtensionId, SlotId, SurfaceId, test_root_with_extensions};
+    use nsh_base::button;
+    use nsh_core::prelude::*;
+
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let ada = account(&mut storage, "Ada", "ada@example.org");
+        let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
+        storage
+            .insert_messages(
+                inbox,
+                vec![cached_message(1, "Schedule", "Meet at sunset.")],
+            )
+            .unwrap();
+    }
+    let root = test_root_with_extensions(|ext| {
+        ext.register_slot(
+            SlotId::TitlebarEnd,
+            ExtensionId::new("test.reader"),
+            0,
+            move || {
+                let held = Rc::new(RefCell::new(None));
+                button()
+                    .child(text("Toggle reader parts"))
+                    .on_press(move || {
+                        let mut tokens = held.borrow_mut();
+                        if tokens.take().is_none() {
+                            *tokens = Some((
+                                ext.override_surface_renderer(
+                                    SurfaceId::ReaderEnvelope,
+                                    ExtensionId::new("test.sender"),
+                                    0,
+                                    Renderer::new(|ctx: &nsh_app_fluxmail::SlotContext| {
+                                        text(format!("From: {}", ctx.from.as_deref().unwrap_or("")))
+                                    }),
+                                ),
+                                ext.override_surface(
+                                    SurfaceId::ReaderQuickReply,
+                                    ExtensionId::new("test.reply"),
+                                    0,
+                                    || text("Reply hidden"),
+                                ),
+                            ));
+                        }
+                    })
+            },
+        )
+        .leak();
+    });
+    let mut app = desktop_root(dir.path(), root);
+    app.wait_for("Meet at sunset.")?;
+    app.type_text("label:Quick reply…", "Keep my draft")?;
+    app.press("Toggle reader parts")?;
+    app.wait_for("Reply hidden")?;
+    app.wait_for("From: observatory@example.org")?;
+    app.wait_for_gone("label:Quick reply…", GONE)?;
+    assert!(app.shows("Meet at sunset."));
+    app.press("Toggle reader parts")?;
+    app.wait_for_gone("Reply hidden", GONE)?;
+    app.wait_for("Keep my draft")?;
+    app.wait_for_gone("From: observatory@example.org", GONE)?;
+    Ok(())
 }
 
 #[test]

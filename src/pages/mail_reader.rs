@@ -635,11 +635,13 @@ fn selected_message(
         ))
         .child(when(busy, || ui::loading_banner("mail.reader.moving")))
         .child(styled::message(
-            dynamic(move || {
-                envelope.with(|envelope| {
-                    envelope
-                        .as_ref()
-                        .map_or_else(|| view().into_element(), Envelope::view)
+            extensions.render_surface_with(SurfaceId::ReaderEnvelope, message_ctx, move || {
+                dynamic(move || {
+                    envelope.with(|envelope| {
+                        envelope
+                            .as_ref()
+                            .map_or_else(|| view().into_element(), Envelope::view)
+                    })
                 })
             }),
             view()
@@ -703,7 +705,11 @@ fn selected_message(
                 .on_layout(move |bounds: &Bounds<Points>| {
                     keep_notices_clear(bounds.size.height.0);
                 })
-                .child(styled::quick_reply_bar(quick_draft, send_quick)),
+                .child(extensions.render_surface_with(
+                    SurfaceId::ReaderQuickReply,
+                    message_ctx,
+                    move || styled::quick_reply_bar(quick_draft, send_quick),
+                )),
         )
         .child(when(moving, move || {
             folder_picker(

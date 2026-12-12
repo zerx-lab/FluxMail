@@ -75,6 +75,7 @@ fn native(registry: &mut Registry) {
         .register::<App>()
         .register::<AppProvider>()
         .register::<WorkbenchModule>()
+        .register::<WelcomeModule>()
         .register::<MailModule>()
         .register::<MailSidebarModule>()
         .register::<MailListModule>()

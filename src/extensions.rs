@@ -180,6 +180,10 @@ pub enum SurfaceId {
     MailList,
     /// Message reader & security inspector column.
     MailReader,
+    /// Sender, recipients and subject, without the security notices or body.
+    ReaderEnvelope,
+    /// Bottom reply input; its draft belongs to the enclosing message.
+    ReaderQuickReply,
     /// Rich-text / Markdown message composer surface.
     Compose,
     /// Contacts directory surface.
@@ -229,6 +233,8 @@ impl SurfaceId {
             Self::MailSidebar => "mailSidebar",
             Self::MailList => "mailList",
             Self::MailReader => "mailReader",
+            Self::ReaderEnvelope => "readerEnvelope",
+            Self::ReaderQuickReply => "readerQuickReply",
             Self::Compose => "compose",
             Self::Contacts => "contacts",
             Self::Settings => "settings",

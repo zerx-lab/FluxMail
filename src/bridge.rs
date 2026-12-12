@@ -949,7 +949,7 @@ pub struct ExtensionHost;
 impl ExtensionHost {
     /// Host extension API version for `.nshpkg` hot-update compatibility checks.
     pub fn api_version() -> u32 {
-        1
+        2
     }
 
     /// Lists actively overridden surface keys.
