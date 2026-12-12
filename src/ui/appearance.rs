@@ -9,15 +9,16 @@
 //!
 //! | | transparent window | material ([`Blur`]) |
 //! |---|---|---|
-//! | macOS | yes | Liquid Glass (`NSGlassEffectView`) under the content: clear (soft), regular (strong) |
-//! | Windows 11 | yes | DWM backdrop: Mica (soft), Acrylic (strong) |
+//! | macOS | yes | System glass or a variable mix of behind-window material |
+//! | Windows 11 | yes | Mica, Acrylic or a variable mix of host backdrop blur |
 //! | Linux, iOS, Android, web | no: the window stays opaque | none |
 
 use nsh_base::theme;
 use nsh_core::{
-    GlassEffect,
+    GlassEffect, MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState,
+    WindowsBackdrop,
     desktop::{Backdrop, MainWindowOptions, TitleBarOptions, TitleBarStyle, WindowAttributes},
-    element::{os, set_color_scheme, set_tokens},
+    element::{os, os_version, set_color_scheme, set_tokens},
     platform::Os,
     prelude::*,
 };
@@ -54,7 +55,7 @@ pub(crate) fn glass_available() -> bool {
 /// The glass the window shows now: `None` where it is off or unavailable.
 fn active_glass(prefs: Preferences) -> Option<Glass> {
     let glass = prefs.glass();
-    (glass.enabled && glass_available()).then_some(glass)
+    (glass.enabled && glass_available() && !prefs.reduced_transparency()).then_some(glass)
 }
 
 /// The opacity of the app's glass surfaces (tracked): the glass's over a
@@ -96,16 +97,18 @@ pub(crate) fn main_window_options() -> MainWindowOptions {
 /// material on Windows (macOS draws [`window_glass`] instead). A close
 /// press leaves it open: `store::Residency` hides it or quits.
 pub(crate) fn window_attributes(prefs: Preferences) -> impl Fn() -> WindowAttributes + 'static {
+    // Slider changes affect only the painted layers, not the native window.
+    let mode = computed(move || active_glass(prefs).map(|glass| glass.blur));
     move || {
-        let glass = active_glass(prefs);
         let mut attributes = WindowAttributes::default();
         attributes.min_size = Some(Some(main_min_size()));
         attributes.title = Some(nsh_core::t!("app.name"));
         attributes.title_bar = Some(main_title_bar());
-        attributes.transparent = Some(glass.is_some());
+        attributes.transparent = Some(mode.get().is_some());
         attributes.close_on_press = Some(false);
-        attributes.backdrop = Some(match glass {
-            Some(glass) if os() != Os::MacOs => backdrop(glass.blur),
+        attributes.backdrop = Some(match (os(), mode.get()) {
+            (Os::Windows, Some(Blur::Soft)) => Backdrop::Sidebar,
+            (Os::Windows, Some(Blur::Strong)) => Backdrop::Popover,
             _ => Backdrop::None,
         });
         attributes
@@ -119,40 +122,43 @@ fn main_title_bar() -> TitleBarOptions {
     title_bar
 }
 
-/// The Liquid Glass of a blur strength on macOS: the material Rex and the
-/// system's own windows use, sharper and deeper than `NSVisualEffectView`.
-pub(crate) fn glass_effect(prefs: Preferences) -> GlassEffect {
-    match active_glass(prefs) {
-        Some(glass) if os() == Os::MacOs => match glass.blur {
-            Blur::None => GlassEffect::None,
-            Blur::Soft => GlassEffect::Clear,
-            Blur::Strong => GlassEffect::Regular,
-        },
-        _ => GlassEffect::None,
-    }
-}
-
-/// The main window's glass on macOS, filling the window under its content
-/// (`id:window-glass`); nothing elsewhere or while the glass is off.
+/// Only the material is faded, never the text or its tint. AppKit and DWM
+/// own the blur kernel; a percentage mixes their blur with the clear desktop.
 pub(crate) fn window_glass(prefs: Preferences) -> impl IntoElement {
-    let effect = computed(move || glass_effect(prefs));
+    let material = computed(move || {
+        let glass = active_glass(prefs)?;
+        match glass.blur {
+            Blur::System => Some(Blur::System),
+            Blur::Custom if glass.blur_strength > 0 => Some(Blur::Custom),
+            _ => None,
+        }
+    });
     dynamic(move || {
-        let effect = effect.get();
-        (effect != GlassEffect::None).then(|| {
-            view()
+        material.get().map(|mode| {
+            let layer = view()
                 .test_id("window-glass")
                 .absolute()
                 .inset_0()
-                .glass_effect(effect)
+                .pointer_events(PointerEvents::None)
+                .accessibility_elements_hidden(true);
+            let layer = if mode == Blur::Custom {
+                layer.opacity(move || f32::from(prefs.glass().blur_strength) / 100.0)
+            } else {
+                layer
+            };
+            if os() == Os::Windows {
+                return layer.windows_backdrop(Some(WindowsBackdrop::default()));
+            }
+            if mode == Blur::System && os_version().0 >= 26 {
+                return layer.glass_effect(GlassEffect::Regular);
+            }
+            let mut backdrop = MacOsBackdrop::default();
+            backdrop.blending = MacOsBackdropBlending::BehindWindow;
+            if mode == Blur::System {
+                backdrop.material = MacOsBackdropMaterial::Sidebar;
+                backdrop.state = MacOsBackdropState::FollowsWindowActiveState;
+            }
+            layer.macos_backdrop(Some(backdrop))
         })
     })
-}
-
-/// The system material of a blur strength.
-fn backdrop(blur: Blur) -> Backdrop {
-    match blur {
-        Blur::None => Backdrop::None,
-        Blur::Soft => Backdrop::Sidebar,
-        Blur::Strong => Backdrop::Popover,
-    }
 }

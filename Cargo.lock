@@ -4038,6 +4038,7 @@ dependencies = [
  "nsh-platform-macos",
  "nsh-platform-windows",
  "nsh-testing",
+ "objc2-app-kit",
  "rcgen",
  "roxmltree 0.21.2",
  "rustls",

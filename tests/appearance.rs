@@ -23,6 +23,9 @@ const OPEN: &str = "role:button[Settings]";
 const GLASS: &str = "role:switch[Glass effect]";
 // nsh_base's slider has the `adjustable` role (a slider, as screen readers say).
 const OPACITY: &str = "role:adjustable[Background opacity]";
+const STRENGTH: &str = "role:adjustable[Blur strength]";
+const SYSTEM: &str = "role:radiogroup[Blur mode] >> role:radio[System]";
+const CUSTOM: &str = "role:radio[Custom]";
 const GONE: Duration = Duration::from_secs(5);
 
 fn config(data_dir: &Path) -> EngineConfig {
@@ -49,6 +52,8 @@ fn open_on(os: Os, data_dir: &Path) -> Headless {
     let mut config = config(data_dir);
     config.environment.os = os;
     config.environment.idiom = Idiom::Desktop;
+    config.viewport =
+        nsh_core::Size::new(nsh_core::prelude::px(1100.0), nsh_core::prelude::px(900.0));
     open_settings(Headless::start(config).unwrap())
 }
 
@@ -137,7 +142,8 @@ fn glass_is_offered_on_macos_and_turning_it_off_makes_the_window_opaque() {
     let mut app = open_on(Os::MacOs, dir.path());
     let attributes = window_attributes(app.screen());
     assert_eq!(attributes.transparent, Some(true));
-    // Liquid Glass under the content, not the window's older material.
+    assert!(app.screen().selected(SYSTEM).unwrap());
+    assert!(!app.screen().enabled(STRENGTH).unwrap());
     assert_eq!(attributes.backdrop, Some(Backdrop::None));
     assert_eq!(app.screen().count("id:window-glass").unwrap(), 1);
     let min = attributes.min_size.flatten().unwrap();
@@ -146,6 +152,25 @@ fn glass_is_offered_on_macos_and_turning_it_off_makes_the_window_opaque() {
         "the mail's columns need a regular width"
     );
     assert!(app.screen().enabled(OPACITY).unwrap());
+    let titlebar = "id:workbench-titlebar";
+    let light = app
+        .screen()
+        .view_style(titlebar)
+        .unwrap()
+        .unwrap()
+        .background_color;
+    app.set_environment("macOS dark appearance", |env| {
+        env.color_scheme = nsh_core::platform::ColorScheme::Dark;
+    })
+    .unwrap();
+    let dark = app
+        .screen()
+        .view_style(titlebar)
+        .unwrap()
+        .unwrap()
+        .background_color;
+    assert_ne!(light, dark);
+    assert_eq!(background_alpha(app.screen(), titlebar), 204);
 
     app.press(GLASS).unwrap();
 
@@ -158,7 +183,77 @@ fn glass_is_offered_on_macos_and_turning_it_off_makes_the_window_opaque() {
     );
     assert!(!app.screen().enabled(OPACITY).unwrap());
     assert_eq!(app.screen().count("id:window-glass").unwrap(), 0);
-    assert!(!app.screen().enabled("role:radio[Strong]").unwrap());
+    assert!(!app.screen().enabled(CUSTOM).unwrap());
+    assert!(!app.screen().enabled(STRENGTH).unwrap());
+    for pane in [
+        "id:workbench-titlebar",
+        "id:pane-sidebar",
+        "id:pane-mailbox",
+    ] {
+        assert_eq!(background_alpha(app.screen(), pane), 255);
+    }
+}
+
+fn background_alpha(screen: &Screen, pane: &str) -> u32 {
+    screen
+        .view_style(pane)
+        .unwrap()
+        .unwrap()
+        .background_color
+        .unwrap()
+        & 0xff
+}
+
+#[test]
+fn custom_blur_is_independent_of_tint_and_survives_switching_modes_and_restarting() {
+    let dir = tempdir().unwrap();
+    {
+        let mut app = open_on(Os::MacOs, dir.path());
+        app.press(CUSTOM).unwrap();
+        assert!(app.screen().enabled(STRENGTH).unwrap());
+        // Pointer presses don't give a desktop thumb keyboard focus. The
+        // strength slider is the last tab stop, after the mode group.
+        app.press_key("shift+tab").unwrap();
+        app.press_key("home").unwrap();
+        app.wait_for("0%").unwrap();
+        assert_eq!(app.screen().count("id:window-glass").unwrap(), 0);
+        assert_eq!(window_attributes(app.screen()).transparent, Some(true));
+        app.press_key("end").unwrap();
+        app.wait_for("100%").unwrap();
+        app.press_key("left").unwrap();
+        app.wait_for("99%").unwrap();
+        let layer = app.screen().view_style("id:window-glass").unwrap().unwrap();
+        assert!((layer.opacity - 0.99).abs() < 0.001);
+
+        app.press_keys(&["shift+tab", "shift+tab"]).unwrap();
+        app.press_key("home").unwrap();
+        app.press_key("right").unwrap();
+        app.wait_for("41%").unwrap();
+        for pane in [
+            "id:workbench-titlebar",
+            "id:pane-sidebar",
+            "id:pane-mailbox",
+        ] {
+            assert!((104..=105).contains(&background_alpha(app.screen(), pane)));
+        }
+        app.press(SYSTEM).unwrap();
+        assert!(!app.screen().enabled(STRENGTH).unwrap());
+        assert_eq!(
+            app.screen()
+                .view_style("id:window-glass")
+                .unwrap()
+                .unwrap()
+                .opacity,
+            1.0
+        );
+        app.press(CUSTOM).unwrap();
+    }
+    let app = open_on(Os::MacOs, dir.path());
+    assert!(app.screen().selected(CUSTOM).unwrap());
+    assert!(app.screen().shows("41%"));
+    assert!(app.screen().shows("99%"));
+    let layer = app.screen().view_style("id:window-glass").unwrap().unwrap();
+    assert!((layer.opacity - 0.99).abs() < 0.001);
 }
 
 #[test]
@@ -177,6 +272,12 @@ fn a_stronger_blur_picks_the_stronger_material_on_windows() {
     });
     // Still see-through: no blur is not no glass.
     assert_eq!(window_attributes(app.screen()).transparent, Some(true));
+    app.press(CUSTOM).unwrap();
+    assert!(app.screen().enabled(STRENGTH).unwrap());
+    assert_eq!(app.screen().count("id:window-glass").unwrap(), 1);
+    app.press("role:radio[Soft]").unwrap();
+    wait_for_window(&mut app, "mica", |a| a.backdrop == Some(Backdrop::Sidebar));
+    assert_eq!(app.screen().count("id:window-glass").unwrap(), 0);
 }
 
 #[test]

@@ -24,11 +24,10 @@ use nsh_core::{
 };
 
 use super::{
-    appearance::content_surface,
     motion::{BASE_MS, settle},
     tokens::{LIST_WIDTH, SIDEBAR_WIDTH},
 };
-use crate::store::{ColumnLayout, ColumnWidths, use_preferences};
+use crate::store::{ColumnLayout, ColumnWidths};
 /// The dock area's panel keys of the center columns.
 const LIST: &str = "list";
 const DETAIL: &str = "detail";
@@ -62,7 +61,6 @@ pub(crate) fn desktop_columns(
     list: impl Fn() -> AnyElement + 'static,
     detail: impl Fn() -> AnyElement + 'static,
 ) -> AnyElement {
-    let prefs = use_preferences();
     let base = desktop_layout();
     let shown = computed(move || at_list_width(&base, layout.widths().list));
     let reduced = reduce_motion();
@@ -173,13 +171,12 @@ pub(crate) fn desktop_columns(
             });
         });
 
-    // Columns sit directly on the crisp content surface with hairline borders.
+    // Each pane owns its tint. A second fill here would compound its opacity.
     view()
         .flex_1()
         .flex_row()
         .min_w(px(0.0))
         .min_h(px(0.0))
-        .bg(move || content_surface(prefs))
         .on_layout(move |bounds: &Bounds<Points>| area_width.set(bounds.size.width))
         .child(sidebar_shell)
         .child(center_dock)

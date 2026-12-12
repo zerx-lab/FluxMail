@@ -139,10 +139,10 @@ caption buttons, GTK's window controls), and the bar keeps its content clear of 
   the fallback of every `zh-*` system language); both files hold the same keys. A new language is a new file there and
   an entry in `LOCALES` in `src/i18n.rs` (`cargo run` and the Rust tests load translations from it; `nsh run` reads
   `locales/` itself).
-- **Window glass** (macOS, Windows 11): the window turns transparent over the system's material, which shows through
-  the sidebar (and the whole welcome) while the content columns stay opaque; the appearance tab sets the glass
-  surfaces' opacity and the blur (none, soft: macOS sidebar / Mica, strong: popover / Acrylic). Linux, mobile and the
-  web keep an opaque window.
+- **Window glass** (macOS, Windows 11): in Appearance, adjust background opacity separately from blur.
+  Choose Custom to blend 0–100% of the native blur into the backdrop. macOS defaults to System and respects
+  Reduce Transparency. Windows also offers None, Soft (Mica) and Strong (Acrylic). The reader stays solid,
+  as do windows on Linux, mobile and the web.
 
 The person's choices are saved on the device in NSH storage (`fluxmail.preferences`), not in the mail engine.
 

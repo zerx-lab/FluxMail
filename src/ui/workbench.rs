@@ -14,7 +14,7 @@ use nsh_core::{
 
 use super::{
     UiLabel,
-    appearance::sidebar_surface,
+    appearance::{content_surface, sidebar_surface},
     button::{ButtonSize, sized_icon_button},
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, INSTANT_MS, fade_in, settle},
@@ -43,9 +43,11 @@ pub(crate) fn titlebar(
     start: impl IntoElement,
     end: impl IntoElement,
 ) -> impl IntoElement {
+    let prefs = use_preferences();
     view()
+        .test_id("workbench-titlebar")
         .min_h(TITLE_BAR_HEIGHT)
-        .bg(move || theme().background)
+        .bg(move || content_surface(prefs))
         .border_b(HAIRLINE)
         .border_color(move || theme().border)
         .child(

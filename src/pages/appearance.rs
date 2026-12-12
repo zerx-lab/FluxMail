@@ -1,7 +1,7 @@
 //! The settings' appearance tab: theme, accent color, language and window
 //! glass. Every change applies at once and is saved on this device.
 
-use nsh_core::prelude::*;
+use nsh_core::{element::os, platform::Os, prelude::*};
 
 use crate::{
     extensions::{SlotId, SurfaceId, ensure_extensions},
@@ -79,7 +79,20 @@ fn window(prefs: Preferences) -> AnyElement {
     if !glass_available() {
         return ui::note(tr("appearance.glass.unavailable")).into_element();
     }
-    let off = move || !prefs.glass().enabled;
+    let off = move || !prefs.glass().enabled || prefs.reduced_transparency();
+    let modes = if os() == Os::MacOs {
+        vec![
+            option(Blur::System, "appearance.mode.system"),
+            option(Blur::Custom, "appearance.glass.blur.custom"),
+        ]
+    } else {
+        vec![
+            option(Blur::None, "appearance.glass.blur.none"),
+            option(Blur::Soft, "appearance.glass.blur.soft"),
+            option(Blur::Strong, "appearance.glass.blur.strong"),
+            option(Blur::Custom, "appearance.glass.blur.custom"),
+        ]
+    };
     view()
         .gap_4()
         .child(ui::switch_row(
@@ -87,6 +100,10 @@ fn window(prefs: Preferences) -> AnyElement {
             Some("appearance.glass.hint"),
             move || prefs.glass().enabled,
             move |enabled| prefs.set_glass_enabled(enabled),
+        ))
+        .child(when(
+            move || prefs.reduced_transparency(),
+            || ui::note(tr("appearance.glass.reduced")),
         ))
         .child(
             ui::slider_row(
@@ -109,16 +126,22 @@ fn window(prefs: Preferences) -> AnyElement {
                 .child(
                     ui::choice(
                         "appearance.glass.blur",
-                        vec![
-                            option(Blur::None, "appearance.glass.blur.none"),
-                            option(Blur::Soft, "appearance.glass.blur.soft"),
-                            option(Blur::Strong, "appearance.glass.blur.strong"),
-                        ],
+                        modes,
                         move || prefs.glass().blur,
                         move |blur| prefs.set_glass_blur(blur),
                     )
                     .disabled(off),
                 ),
+        )
+        .child(
+            ui::slider_row(
+                "appearance.glass.strength",
+                (0.0, 100.0, 1.0),
+                move || f64::from(prefs.glass().blur_strength),
+                move || nsh_core::t!("format.percent", value = prefs.glass().blur_strength),
+                move |value| prefs.set_blur_strength(percent(value)),
+            )
+            .disabled(move || off() || prefs.glass().blur != Blur::Custom),
         )
         .into_element()
 }

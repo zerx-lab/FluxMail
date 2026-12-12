@@ -143,6 +143,18 @@ fn the_desktop_window_leaves_its_glass_uncovered() {
     add_first_account(&mut app);
     app.wait_for_gone(WELCOME, GONE).unwrap();
     assert!(holds_no_page(app.screen()));
+    let alpha = |pane| {
+        app.screen()
+            .view_style(pane)
+            .unwrap()
+            .unwrap()
+            .background_color
+            .unwrap()
+            & 0xff
+    };
+    assert!(alpha("id:pane-sidebar") < 255);
+    assert!(alpha("id:pane-mailbox") < 255);
+    assert_eq!(alpha("id:pane-reader"), 255);
 
     app.press_key("Meta+,").unwrap();
     app.wait_for("role:tab[Accounts]").unwrap();
@@ -282,7 +294,10 @@ fn closing_the_tab_shown_shows_the_one_before_it_then_closes_the_window() {
         // The mail cannot close: the shortcut closes the window instead,
         // which keeps running in the background by default.
         app.press_key(&close).unwrap();
-        assert!(!app.window_state("main").unwrap().unwrap().visible, "{os:?}");
+        assert!(
+            !app.window_state("main").unwrap().unwrap().visible,
+            "{os:?}"
+        );
         assert!(!app.quit(), "{os:?}");
     }
 }

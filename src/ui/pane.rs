@@ -177,12 +177,10 @@ impl<T: Fn() -> String + Copy + 'static> Pane<T> {
     }
 }
 
-/// What a column sits on. On the desktops the sidebar uses the quiet
-/// sidebar tint while Mailbox and Reader sit on pure white `card`.
+/// Only the reader needs solid paper over a busy desktop.
 fn surface_color(surface: PaneSurface, prefs: Preferences) -> AdaptiveColor {
     match surface {
         PaneSurface::Sidebar => sidebar_surface(prefs),
-        PaneSurface::Mailbox | PaneSurface::Reader if is_desktop() => theme().card,
         PaneSurface::Mailbox => content_surface(prefs),
         PaneSurface::Reader => theme().card,
     }
@@ -192,7 +190,13 @@ fn surface_color(surface: PaneSurface, prefs: Preferences) -> AdaptiveColor {
 /// before it; the sidebar, the first column, has none.
 fn paint(surface: PaneSurface, column: View) -> View {
     let prefs = use_preferences();
-    let column = column.bg(move || surface_color(surface, prefs));
+    let column = column
+        .test_id(match surface {
+            PaneSurface::Sidebar => "pane-sidebar",
+            PaneSurface::Mailbox => "pane-mailbox",
+            PaneSurface::Reader => "pane-reader",
+        })
+        .bg(move || surface_color(surface, prefs));
     if surface == PaneSurface::Sidebar {
         return column;
     }
@@ -443,16 +447,19 @@ pub(crate) fn nav_columns(side: impl IntoElement, main: impl IntoElement) -> imp
         .flex_1()
         .flex_row()
         .min_h(px(0.0))
-        .bg(move || theme().card)
-        .child(view().w(SETTINGS_NAV_WIDTH).min_h(px(0.0)).child(side))
         .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .border_l(HAIRLINE)
-                .border_color(move || theme().border)
-                .child(main),
+            paint(
+                PaneSurface::Sidebar,
+                view().w(SETTINGS_NAV_WIDTH).min_h(px(0.0)),
+            )
+            .child(side),
+        )
+        .child(
+            paint(
+                PaneSurface::Mailbox,
+                view().flex_1().min_w(px(0.0)).min_h(px(0.0)),
+            )
+            .child(main),
         )
 }
 

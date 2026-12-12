@@ -6,7 +6,7 @@
 //! [`Preferences`] owns the values; `ui::appearance` applies them to the
 //! surface (color scheme, locale, tokens, window attributes).
 
-use nsh_core::{prelude::*, storage::Storage};
+use nsh_core::{element::os, platform::Os, prelude::*, storage::Storage};
 use serde::{Deserialize, Serialize};
 
 /// The storage key of the saved preferences (JSON).
@@ -44,13 +44,15 @@ pub(crate) enum Language {
     SimplifiedChinese,
 }
 
-/// How strongly the system's material blurs what is behind the window.
+/// Native material selection, independent of the last custom strength.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Blur {
-    /// None: the desktop shows through, only tinted.
-    None,
     #[default]
+    System,
+    Custom,
+    // Windows presets, also read from older macOS preferences.
+    None,
     Soft,
     Strong,
 }
@@ -65,17 +67,34 @@ pub(crate) struct Glass {
     /// to 100: below it text over a busy desktop stops being legible.
     pub(crate) opacity: u8,
     pub(crate) blur: Blur,
+    pub(crate) blur_strength: u8,
 }
 
 impl Glass {
     pub(crate) const MIN_OPACITY: u8 = 40;
     pub(crate) const MAX_OPACITY: u8 = 100;
-    pub(crate) const OPACITY_STEP: u8 = 5;
+    pub(crate) const OPACITY_STEP: u8 = 1;
 
-    /// The same glass with its opacity inside the range the UI offers.
+    fn for_platform(mut self, platform: Os) -> Self {
+        match (platform, self.blur) {
+            (Os::MacOs, Blur::None | Blur::Soft | Blur::Strong) => {
+                self.blur_strength = match self.blur {
+                    Blur::None => 0,
+                    Blur::Strong => 100,
+                    _ => 50,
+                };
+                self.blur = Blur::Custom;
+            }
+            (Os::Windows, Blur::System) => self.blur = Blur::Soft,
+            _ => {}
+        }
+        self.clamped()
+    }
+
     fn clamped(self) -> Self {
         Self {
             opacity: self.opacity.clamp(Self::MIN_OPACITY, Self::MAX_OPACITY),
+            blur_strength: self.blur_strength.min(100),
             ..self
         }
     }
@@ -86,7 +105,8 @@ impl Default for Glass {
         Self {
             enabled: true,
             opacity: 80,
-            blur: Blur::Soft,
+            blur: Blur::System,
+            blur_strength: 50,
         }
     }
 }
@@ -321,6 +341,7 @@ pub(crate) struct Preferences {
     palette: Signal<Palette>,
     language: Signal<Language>,
     glass: Signal<Glass>,
+    reduced_transparency: Signal<bool>,
     translation: Signal<TranslationPreferences>,
     mail_notification: Signal<MailNotificationMode>,
     close_action: Signal<CloseAction>,
@@ -354,7 +375,8 @@ impl Preferences {
             theme_mode: signal(saved.theme_mode),
             palette: signal(saved.palette),
             language: signal(saved.language),
-            glass: signal(saved.glass.clamped()),
+            glass: signal(saved.glass.for_platform(os())),
+            reduced_transparency: system_transparency(),
             translation: signal(saved.translation),
             mail_notification: signal(saved.mail_notification),
             close_action: signal(saved.close_action),
@@ -375,6 +397,10 @@ impl Preferences {
 
     pub(crate) fn glass(self) -> Glass {
         self.glass.get()
+    }
+
+    pub(crate) fn reduced_transparency(self) -> bool {
+        self.reduced_transparency.get()
     }
 
     pub(crate) fn translation(self) -> TranslationPreferences {
@@ -426,6 +452,16 @@ impl Preferences {
             self.glass,
             Glass {
                 blur,
+                ..self.glass.get_untracked()
+            },
+        );
+    }
+
+    pub(crate) fn set_blur_strength(self, strength: u8) {
+        self.change(
+            self.glass,
+            Glass {
+                blur_strength: strength.min(100),
                 ..self.glass.get_untracked()
             },
         );
@@ -496,6 +532,27 @@ impl Preferences {
     }
 }
 
+/// NSH exposes Reduce Motion but not Reduce Transparency. Keep the latter
+/// out of saved preferences so turning it off restores the user's glass.
+fn system_transparency() -> Signal<bool> {
+    #[cfg(target_os = "macos")]
+    if os() == Os::MacOs && nsh_core::element::os_version().0 != 0 {
+        let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
+        let reduced = signal(workspace.accessibilityDisplayShouldReduceTransparency());
+        // The interval belongs to the preferences owner, never to a settings tab.
+        set_interval(std::time::Duration::from_secs(1), move || {
+            if lifecycle() != nsh_core::platform::Lifecycle::Background {
+                let next = workspace.accessibilityDisplayShouldReduceTransparency();
+                if reduced.get_untracked() != next {
+                    reduced.set(next);
+                }
+            }
+        });
+        return reduced;
+    }
+    signal(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,6 +585,66 @@ mod tests {
             let decoded: MailNotificationMode = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded, mode);
         }
+    }
+
+    #[component]
+    fn TransparencyFixture() -> impl IntoElement {
+        use crate::ui::appearance;
+
+        let prefs = Preferences::load();
+        provide_context(prefs);
+        appearance::apply(prefs);
+        on_key("mod+r", move |_| {
+            prefs.reduced_transparency.update(|v| *v = !*v)
+        });
+        nsh_core::element::desktop::window()
+            .id("main")
+            .attributes(appearance::window_attributes(prefs))
+            .content(move || {
+                view()
+                    .flex_1()
+                    .child(appearance::window_glass(prefs))
+                    .child(crate::pages::appearance_settings_surface())
+            })
+    }
+
+    #[test]
+    fn reduce_transparency_temporarily_overrides_custom_glass() {
+        use nsh_engine::{EngineConfig, Root};
+        use nsh_testing::Headless;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config =
+            EngineConfig::new(crate::configure_root(Root::of::<TransparencyFixture>()));
+        config.data_dir = Some(dir.path().to_owned());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        config.viewport = Size::new(px(900.0), px(900.0));
+        let mut app = Headless::start(config).unwrap();
+        let custom = "role:radio[Custom]";
+        let slider = "role:adjustable[Blur strength]";
+        app.wait_for(custom).unwrap();
+        app.press(custom).unwrap();
+        app.press_key("mod+r").unwrap();
+        assert_eq!(app.screen().count("id:window-glass").unwrap(), 0);
+        assert!(!app.screen().enabled(slider).unwrap());
+        app.press_key("mod+r").unwrap();
+        assert!(app.screen().selected(custom).unwrap());
+        assert!(app.screen().enabled(slider).unwrap());
+        assert_eq!(app.screen().count("id:window-glass").unwrap(), 1);
+    }
+
+    #[test]
+    fn legacy_mac_blur_keeps_zero_and_the_strength_order() {
+        for (old, strength) in [("none", 0), ("soft", 50), ("strong", 100)] {
+            let saved: Glass = serde_json::from_value(serde_json::json!({"blur": old})).unwrap();
+            let glass = saved.for_platform(Os::MacOs);
+            assert_eq!(glass.blur, Blur::Custom);
+            assert_eq!(glass.blur_strength, strength);
+            assert_eq!(saved.for_platform(Os::Windows).blur, saved.blur);
+        }
+        let saved: Glass = serde_json::from_str(r#"{"blur":"custom","blurStrength":255}"#).unwrap();
+        assert_eq!(saved.for_platform(Os::MacOs).blur_strength, 100);
     }
 
     #[test]

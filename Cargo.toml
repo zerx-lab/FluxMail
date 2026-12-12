@@ -205,6 +205,7 @@ nsh-platform-linux = { version = "0.9.0", default-features = false, features = [
 zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-crypto-rust"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace", "NSAccessibility"] }
 nsh-platform-macos = { version = "0.9.0", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg"] }
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
 
