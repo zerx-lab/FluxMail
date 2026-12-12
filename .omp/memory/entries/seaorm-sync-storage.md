@@ -3,7 +3,7 @@ id: seaorm-sync-storage
 kind: decision
 summary: 存储选 sea-orm-sync 而非 async sea-orm(Storage 同步、跑在引擎线程);坑:连接 !Send、读不了 u64、STRICT 表 u16/bool 需显式 column_type、schema sync 不发现类型漂移
 anchors: [crates/fluxmail-store-sqlite/Cargo.toml, crates/fluxmail-store-sqlite/src/migrate.rs, crates/fluxmail-store-sqlite/src/worker.rs, crates/fluxmail-store-sqlite/src/entity]
-verified: 2026-12-09
+verified: 2026-12-12
 ttl_days: 180
 ---
 

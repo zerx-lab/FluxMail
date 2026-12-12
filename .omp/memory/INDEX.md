@@ -37,3 +37,4 @@
 - [visual-harness-ios-sim](entries/visual-harness-ios-sim.md) · fact · 手机布局目视检查用 nsh test <x>.test.tsx --target ios:在 iOS 模拟器上跑真实 UIKit 并 app.screenshot 出 PNG;需 rustup target aarch64-apple-ios-sim(首次宿主构建约 3 分钟);模拟器能读宿主 /tmp 种子库;open 不可传 width/height;菜单是贴底 sheet,靠选项或 Escape 关闭
 - [nsh-webview-blob-and-tree-gotchas](entries/nsh-webview-blob-and-tree-gotchas.md) · gotcha · NSH 0.9.0 WebView 拒绝 blob:null 与非 http/https 主帧 base_url(PDF 须用 base_url=None + 静态 iframe 走自定义 url_scheme,零 JS);nsh_base::Tree 在 GUI 下不传 render_item 只画裸文本(无缩进无箭头)且内置滚动不可外包 scroll
 - [nsh-dynamic-spawn-cancelled](entries/nsh-dynamic-spawn-cancelled.md) · gotcha · NSH 0.9.0 中 dynamic 重建会取消旧 Owner 下的 spawn；跨重建任务用稳定父 Owner::run，条件显隐用 when
+- [logo-paper-color](entries/logo-paper-color.md) · preference · FluxMail 标志的白色折面不要过渡到薄荷绿，用户认为两侧会显得变色
