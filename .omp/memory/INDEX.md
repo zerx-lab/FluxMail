@@ -5,7 +5,7 @@
 - [headless-selectors](entries/headless-selectors.md) · gotcha · Headless 测试:TSX 工作台用 ephemeral;滑杆 adjustable;重复页头用 nth=0;文字用 shows、选择器用 matches;窗口属性合并 OpenWindow 与 SetAttributes
 - [headless-ios-split-view](entries/headless-ios-split-view.md) · gotcha · Headless 默认 Os 是 iOS,split_view 在 iOS 是系统 UISplitViewController、Headless 不布局(按钮报 covered);手机分栏测试设 Os::Android
 - [android-package-env](entries/android-package-env.md) · gotcha · 本机 Android 默认打包缺 armv7-linux-androideabi target。arm64 编译需按 NDK 完整版本核对 clang 路径
-- [split-view-no-widths](entries/split-view-no-widths.md) · gotcha · NSH 0.8.0 的 split_view 无列宽 prop；桌面用受控 dock_area 恢复列宽，用 window().restore_bounds(true) 恢复窗口位置
+- [split-view-no-widths](entries/split-view-no-widths.md) · gotcha · NSH 0.9.0 的 split_view 无列宽 prop；桌面用受控 dock_area 恢复列宽，用 window().restore_bounds(true) 恢复窗口位置
 - [nav-page-opaque-backdrop](entries/nav-page-opaque-backdrop.md) · gotcha · NSH 0.7.2 起(0.9.0 仍在)在 macOS/Windows 给每个 nav_page(ViewKind::Screen)垫一层窗口色不透明底,会盖住窗口玻璃;桌面主窗口表面不要用 nav_stack/nav_page
 - [netease-imap-id](entries/netease-imap-id.md) · gotcha · 网易 163/126/yeah 登录后不发 IMAP ID 命令就拒绝 SELECT(Unsafe Login);fluxmail-imap 在服务器声明 ID 时登录后立即发送
 - [imap-wire-gotchas](entries/imap-wire-gotchas.md) · gotcha · fluxmail-imap 是自写协议层(不再用 imap crate);COMPRESS 启用时 OK 之后已缓冲字节须交给解压层;非 ASCII 的 LOGIN 凭据必须用 literal;STORE 先清后设,UNCHANGEDSINCE 拒绝见 [MODIFIED];UNKNOWN-CTE 后整段回退不得再用 BINARY;SAVE PARTIAL 不能带 COUNT;OBJECTID 下复制与移动同 EMAILID
@@ -36,4 +36,4 @@
 - [visual-harness-macos](entries/visual-harness-macos.md) · fact · 目视检查用 nsh test <x>.test.tsx --target macos:app.screenshot(path) 在真实 AppKit 出 PNG(headless 不出图),app.layout(selector) 量尺寸;默认后台窗口不抢焦点,--foreground 才成为活动应用;种子数据靠 TSX 入口把 sqlite 写进 process.dataDir 再挂 <App ephemeral />;open 的 width/height 在 macOS 不生效(窗口先开 480×360),open 后须立刻 setViewport;本机真实点击会以 PressOutside 随机关掉已打开的菜单
 - [visual-harness-ios-sim](entries/visual-harness-ios-sim.md) · fact · 手机布局目视检查用 nsh test <x>.test.tsx --target ios:在 iOS 模拟器上跑真实 UIKit 并 app.screenshot 出 PNG;需 rustup target aarch64-apple-ios-sim(首次宿主构建约 3 分钟);模拟器能读宿主 /tmp 种子库;open 不可传 width/height;菜单是贴底 sheet,靠选项或 Escape 关闭
 - [nsh-webview-blob-and-tree-gotchas](entries/nsh-webview-blob-and-tree-gotchas.md) · gotcha · NSH 0.9.0 WebView 拒绝 blob:null 与非 http/https 主帧 base_url(PDF 须用 base_url=None + 静态 iframe 走自定义 url_scheme,零 JS);nsh_base::Tree 在 GUI 下不传 render_item 只画裸文本(无缩进无箭头)且内置滚动不可外包 scroll
-- [nsh-dynamic-spawn-cancelled](entries/nsh-dynamic-spawn-cancelled.md) · gotcha · NSH 事件回调在控件所属 Owner::scope 下同步通知信号;dynamic 内按钮若先写回触发该 dynamic 重建的信号再 spawn,旧 Owner 立即 dispose 并当场 cancel 新任务,须用长生命周期 Owner::run(|| spawn(...)) 且条件显隐改用 when
+- [nsh-dynamic-spawn-cancelled](entries/nsh-dynamic-spawn-cancelled.md) · gotcha · NSH 0.9.0 中 dynamic 重建会取消旧 Owner 下的 spawn；跨重建任务用稳定父 Owner::run，条件显隐用 when
