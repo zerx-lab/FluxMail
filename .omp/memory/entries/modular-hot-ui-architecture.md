@@ -1,16 +1,16 @@
 ---
 id: modular-hot-ui-architecture
 kind: preference
-summary: UI 模块化与热更新扩展架构:核心引擎协议之外每个页面与业务块都是只经上下文取状态的低耦合独立组件,经 Extensions 注册表与 fluxmail/native 导出支持 TSX/.nshpkg 热更新、插槽注入与面板替换
+summary: UI 架构目标:页面与业务块低耦合、独立组合和替换;区分 TSX 扩展点与生产宿主的 .nshpkg 更新能力
 anchors: [src/lib.rs, src/extensions.rs, src/bridge.rs, src/nav.rs, src/commands.rs, src/pages/mod.rs]
-verified: 2026-12-11
+verified: 2026-12-12
 ---
 
 ## 结论
-核心引擎(`fluxmail-engine`/`fluxmail-proto`)与 `Store` 之外,所有 UI 模块保持最低耦合、独立可挂载、可被动态替换与插槽扩展,并通过 `#[native_module("fluxmail/native")]` 暴露给 TSX 与 `.nshpkg` 热更新包。
+目标是让核心引擎与 Store 之外的页面与业务块独立可挂载、组合和替换。不能由模块导出推断所有内部控件已可替换,也不能由 TSX 测试推断生产宿主已支持包更新。
 
 ## 原因
-NSH 原生二进制编译的 Rust 代码需整包升级,而 TSX bundle 可经 `nsh dev` 热重载(`__nsh_hot`)、`import()` 按需分片加载及 `nsh publish` 签名的 `.nshpkg`(`nsh_engine::updates` 带 10s trial 自动回滚)实现无线热更新与动态能力插入。只有每个 UI 单元不互相硬引用、不层层透传私有参数,才能在纯 Rust 默认壳与 TSX 热更新壳之间自由拼装或局部热替换。
+NSH 的签名 `.nshpkg` 交付 TSX 和资源,不改编译进二进制的 Rust。0.9.0 的 `nsh/updater` 除整应用更新外还有 `checkForPackage`/`downloadPackage`,需打包 TSX 入口并信任 `updater.packages.roots`。`nsh-engine/src/updates.rs` 在下次启动验证、试运行,失败回退。不同于当前会话插槽变更和开发期 HMR。
 
 ## 如何应用
 1. 新增 UI 功能必须封装为独立 `#[component]` 模块,状态只经 `use_store()` / `use_nav()` / `use_preferences()` / `use_extensions()` 上下文读取,禁止跨 `src/pages/*` 兄弟模块直接依赖私有内部函数。

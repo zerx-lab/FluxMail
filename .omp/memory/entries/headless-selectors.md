@@ -1,9 +1,9 @@
 ---
 id: headless-selectors
 kind: gotcha
-summary: Headless 选择器:滑杆角色是 adjustable;nav_page 页头动作在应用页头与系统页头各一份需 nth=0;Screen::shows 只认文字、选择器用 matches;窗口属性要按窗口节点合并 OpenWindow 与 SetAttributes 命令
+summary: Headless 测试:TSX 工作台用 ephemeral;滑杆 adjustable;重复页头用 nth=0;文字用 shows、选择器用 matches;窗口属性合并 OpenWindow 与 SetAttributes
 anchors: [tests/appearance.rs, tests/mail.rs, src/ui/switch.rs]
-verified: 2026-12-11
+verified: 2026-12-12
 ttl_days: 90
 ---
 
@@ -16,6 +16,7 @@ ttl_days: 90
 - 切换语言:`set_environment` 里设 `env.locale` 与 `env.locale_settings.languages`(`Languages::parse` 公开但 doc(hidden))。
 - `Screen::shows(text)` 只按文字查找,传 `role:..`/`text:..` 选择器恒为 false;选择器用 `matches(sel)?` 或 `count(sel)?`。被导航页盖住(不在屏上)的视图不计入 `count`,也按不到。
 - `nsh_base::command` 的行是 `role:option[标题]`,搜索框按占位符选 `text:<placeholder>`。
+- `nsh test` 的 TSX headless 没有持久数据目录,直接挂 `<App />` 会进入账户打开失败页;要走工作台交互用 `<App ephemeral />`。邮件列表摘要可先于阅读器匹配正文,点击翻译前等按钮本身。
 
 ## 证据
 `tests/appearance.rs` 的 `OPACITY` 和 `window_attributes`，以及 `tests/mail.rs` 的分栏手柄和返回按钮选择器。NSH 0.9.0 的 `slider.rs` 仍使用 `AccessibilityRole::Adjustable`。
