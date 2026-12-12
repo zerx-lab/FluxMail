@@ -245,10 +245,10 @@ fn app_shell(
     if let Some(setup) = setup_extensions {
         setup(extensions);
     }
-    let alerts = MailAlerts::start(store, prefs, nav);
-    provide_context(alerts);
     let residency = Residency::start(store, prefs, nav);
     provide_context(residency);
+    let alerts = MailAlerts::start(store, prefs, nav);
+    provide_context(alerts);
     bridge::bind_active_app(store, nav, prefs, extensions);
 
     let surface = computed(move || match store.load() {
@@ -259,9 +259,7 @@ fn app_shell(
     });
     let ext_nodes = extension_children.filter(|c| !c.is_empty());
     let content = move || {
-        let window = current_window();
-        alerts.bind_main_window(window.clone());
-        residency.bind_main_window(window);
+        residency.bind_main_window(current_window());
         view()
             .flex_1()
             .text_color(move || theme().foreground)

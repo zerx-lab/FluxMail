@@ -8,7 +8,7 @@ use std::{
 
 use fluxmail_proto::{FlagChange, GmailSettings, ServerSettings};
 use nsh_core::{
-    element::desktop::window as app_window,
+    element::desktop::{current_window, window as app_window},
     platform::{Idiom, Languages, Locale, Os},
 };
 use nsh_engine::{Clock, EngineConfig, Root};
@@ -99,10 +99,19 @@ fn Fixture() -> impl IntoElement {
     provide_context(nav);
     provide_context(crate::extensions::Extensions::new());
     ui::appearance::apply(prefs);
+    let residency = Residency::start(store, prefs, nav);
+    provide_context(residency);
     let alerts = MailAlerts::start(store, prefs, nav);
+    // Headless can't target the overlay by selector while the root is hidden.
+    on_host_event("open-island-message", move |_| alerts.open_current_message());
     app_window()
         .id("main")
-        .content(move || fixture_content(store, alerts))
+        .attributes(ui::appearance::window_attributes(prefs))
+        .on_close_press(move |reason| residency.close_main_window(reason))
+        .content(move || {
+            residency.bind_main_window(current_window());
+            fixture_content(store, alerts)
+        })
 }
 
 fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
@@ -190,6 +199,19 @@ fn start() -> Headless {
     config.environment.os = Os::MacOs;
     config.environment.idiom = Idiom::Desktop;
     Headless::start(config).unwrap()
+}
+
+#[test]
+fn opening_mail_from_the_island_restores_the_hidden_main_window() -> Result<(), String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.press("Incoming mail")?;
+    app.wait_for("First message")?;
+    app.press_window_close("main")?;
+    assert!(!app.window_state("main")?.unwrap().visible);
+    app.send_host_event("open-island-message", nsh_core::JsonValue::Null)?;
+    assert!(app.window_state("main")?.unwrap().visible);
+    Ok(())
 }
 
 #[test]

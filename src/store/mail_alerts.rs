@@ -16,13 +16,12 @@ use fluxmail_proto::{
     MessageSummary, OutboxId, OutboxState, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
 };
 use nsh_core::{
-    element::desktop::WindowRef,
     notifications::{Notification, NotificationPermission},
     platform::Os,
     prelude::*,
 };
 
-use super::{Message, Preferences, Store, next_compose_id};
+use super::{Message, Preferences, Residency, Store, next_compose_id, try_use_residency};
 use crate::nav::Nav;
 
 /// How long the quick-reply undo bar sweeps before releasing the send.
@@ -198,8 +197,6 @@ struct PendingState {
     send_gen: u64,
     /// Set if the user pressed Undo before `OutboxChanged` reported the `OutboxId`.
     pending_cancel_compose: Option<ComposeId>,
-    /// Main window handle used to raise FluxMail when clicking a notification.
-    main_window: Option<WindowRef>,
     /// System notification permission cached once checked.
     permission_requested: bool,
 }
@@ -211,6 +208,7 @@ pub(crate) struct MailAlerts {
     store: Store,
     prefs: Preferences,
     nav: Nav,
+    residency: Option<Residency>,
     phase: Signal<IslandPhase>,
     alert: Signal<Option<IncomingMailAlert>>,
     reply_draft: Signal<String>,
@@ -234,6 +232,7 @@ impl MailAlerts {
             store,
             prefs,
             nav,
+            residency: try_use_residency(),
             phase: signal(IslandPhase::Hidden),
             alert: signal(None),
             reply_draft: signal(String::new()),
@@ -265,13 +264,6 @@ impl MailAlerts {
     fn spawn_task(self, future: impl Future<Output = ()> + 'static) {
         self.owner.run(|| {
             spawn(future);
-        });
-    }
-    /// Registers the main window reference so clicking a notification or the
-    /// Dynamic Island header raises and focuses FluxMail.
-    pub(crate) fn bind_main_window(self, window: WindowRef) {
-        self.pending.with(|state| {
-            state.main_window = Some(window);
         });
     }
 
@@ -720,8 +712,8 @@ impl MailAlerts {
     }
 
     fn focus_main_window(self) {
-        if let Some(window) = self.pending.with(|state| state.main_window.clone()) {
-            window.focus();
+        if let Some(residency) = self.residency {
+            residency.show();
         }
     }
 
