@@ -19,7 +19,7 @@ use nsh_core::{
     prelude::px,
 };
 use nsh_engine::{Clock, EngineConfig};
-use nsh_testing::Headless;
+use nsh_testing::{DialogAnswer, Headless};
 use tempfile::tempdir;
 
 const INBOX: &str = "role:tab[Inbox]";
@@ -34,13 +34,17 @@ fn desktop(data_dir: &Path) -> Headless {
 }
 
 fn desktop_root(data_dir: &Path, root: nsh_core::element::Root) -> Headless {
+    desktop_on(data_dir, root, Os::MacOs)
+}
+
+fn desktop_on(data_dir: &Path, root: nsh_core::element::Root, os: Os) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(1200.0), px(800.0)),
         clock: Clock::manual(SystemTime::UNIX_EPOCH),
         ..EngineConfig::new(root)
     };
     config.data_dir = Some(data_dir.to_owned());
-    config.environment.os = Os::MacOs;
+    config.environment.os = os;
     config.environment.idiom = Idiom::Desktop;
     Headless::start(config).unwrap()
 }
@@ -138,11 +142,58 @@ fn sender_card_saves_the_exact_address_and_reopens_correspondence() -> Result<()
     app.wait_for("role:button[Observatory observatory@example.org]")?;
     app.wait_for("Night sky")?;
     app.press("role:button[View all]")?;
-    app.wait_for("From this contact")?;
+    app.wait_for("role:tab[Mail search results]")?;
+    app.wait_for("Correspondence with observatory@example.org")?;
+    app.press("From this contact")?;
     app.wait_for("From Observatory")?;
     app.press("From Observatory")?;
+    app.wait_for("role:tab[Night sky]")?;
     app.wait_for("role:button[Observatory <observatory@example.org>]")?;
     app.wait_for("Observation planned.")?;
+    app.press("role:button[Close Night sky]")?;
+    app.wait_for("From Observatory")?;
+    app.press("role:button[Back]")?;
+    app.wait_for_gone("role:tab[Mail search results]", GONE)?;
+    app.wait_for("role:button[View all]")?;
+    Ok(())
+}
+
+#[test]
+fn list_layout_reuses_reader_tabs_and_preserves_the_source_list() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let id = account(&mut storage, "Ada", "ada@example.org");
+        let inbox = mailbox(&mut storage, id, "INBOX", MailboxRole::Inbox);
+        storage
+            .insert_messages(
+                inbox,
+                vec![
+                    cached_message(1, "First message", "First body."),
+                    cached_message(2, "Second message", "Second body."),
+                ],
+            )
+            .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for("Second body.")?;
+    app.press("role:button[Switch to list layout]")?;
+    app.wait_for_gone("Second body.", GONE)?;
+    app.press("First message")?;
+    app.wait_for("role:tab[First message]")?;
+    app.wait_for("First body.")?;
+    app.press("role:tab[Mail] >> nth=0")?;
+    app.press("Second message")?;
+    app.wait_for("Second body.")?;
+    app.press("role:button[Close Second message]")?;
+    app.wait_for("role:button[Switch to split layout]")?;
+    // The tab title precedes the row with the same subject.
+    app.press("First message >> nth=1")?;
+    app.wait_for("First body.")?;
+    assert_eq!(app.screen().count("role:tab[First message]")?, 1);
+    app.press("role:button[Close First message]")?;
+    app.press("role:button[Switch to split layout]")?;
+    app.wait_for("Second body.")?;
     Ok(())
 }
 
@@ -299,6 +350,18 @@ fn load_more_keeps_newest_mail_and_reaches_the_oldest_cached_row() -> Result<(),
     app.wait_for_gone(LOAD_MORE, GONE)?;
     app.wait_for("Dispatch 51")?;
     app.scroll("Dispatch 51 >> nth=0", px(5000.0))?;
+    app.wait_for("Dispatch 01")?;
+    app.press("role:button[Switch to list layout]")?;
+    drop(app);
+    let mut app = desktop(dir.path());
+    app.wait_for("role:button[Switch to split layout]")?;
+    app.wait_for("Dispatch 51")?;
+    app.press(LOAD_MORE)?;
+    app.wait_for_gone(LOAD_MORE, GONE)?;
+    app.scroll("Dispatch 51", px(5000.0))?;
+    app.press("Dispatch 01")?;
+    app.wait_for("role:tab[Dispatch 01]")?;
+    app.press("role:button[Close Dispatch 01]")?;
     app.wait_for("Dispatch 01")
 }
 
@@ -344,12 +407,13 @@ fn clicking_an_unread_message_under_unread_filter_keeps_it_open_after_marking_re
 }
 
 #[test]
-fn html_message_blocks_remote_content_shows_phishing_banner_and_toggles_plain_text()
--> Result<(), String> {
+fn html_message_shows_complete_source_without_changing_remote_content_policy() -> Result<(), String>
+{
     const SUBJECT: &str = "Urgent account notice";
     const PLAIN_BODY: &str = "Plain text fallback body.";
 
     let dir = tempdir().unwrap();
+    let original;
     {
         let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
         let ada = account(&mut storage, "Ada", "ada@example.org");
@@ -368,6 +432,7 @@ fn html_message_blocks_remote_content_shows_phishing_banner_and_toggles_plain_te
              <html><body><p>HTML body</p><img src=\"https://cdn.example.org/banner.png\"><img src=\"http://leak.example.org/p.gif\"></body></html>\r\n\
              --alt-bound--\r\n"
         );
+        original = raw.clone();
         let mut msg = NewMessage {
             from: Some(Correspondent {
                 name: Some("Security".to_owned()),
@@ -397,14 +462,245 @@ fn html_message_blocks_remote_content_shows_phishing_banner_and_toggles_plain_te
     )?;
     app.press("role:button[Close] >> nth=1")?;
     app.wait_for_gone("Blocked content and raw HTML", GONE)?;
-    app.press("role:button[Message actions]")?;
-    app.press("View as plain text")?;
-    app.wait_for(PLAIN_BODY)?;
-    app.press("role:button[Message actions]")?;
-    app.press("View formatted HTML")?;
+    assert!(!app.screen().matches("role:button[Message actions]")?);
+    assert!(!app.screen().matches("role:button[Mark as spam]")?);
+    assert!(!app.screen().matches("role:button[Mark as phishing]")?);
+    app.press("role:button[View message source]")?;
+    app.wait_for("Message source")?;
+    app.press("Copy source")?;
+    app.wait_until("complete MIME source", GONE, |screen| {
+        screen.clipboard() == Some(original.as_str())
+    })?;
+    let export = dir.path().join("original.eml");
+    app.on_pick_save_path(Some(export.clone()))?;
+    app.press("Export .eml")?;
+    app.wait_until("original bytes exported", GONE, |_| {
+        std::fs::read(&export).is_ok_and(|bytes| bytes == original.as_bytes())
+    })?;
+    app.press_key("escape")?;
+    app.wait_for_gone("Message source", GONE)?;
     app.wait_for("Blocked 2 remote items")?;
     app.press("role:button[Always allow]")?;
     app.wait_for_gone("Blocked 2 remote items", GONE)
+}
+
+#[test]
+fn reader_actions_follow_the_selected_accounts_spam_folder() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let ada = account(&mut storage, "Ada", "ada@example.org");
+        storage
+            .set_account_settings(ada, &ServerSettings::Gmail(GmailSettings::default()))
+            .unwrap();
+        let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
+        let spam = mailbox(&mut storage, ada, "SPAM", MailboxRole::Junk);
+        storage
+            .insert_messages(inbox, vec![cached_message(1, "Schedule", "Meet at noon.")])
+            .unwrap();
+        let mut marked = cached_message(2, "False positive", "Already flagged.");
+        marked.keywords.push("$Phishing".to_owned());
+        storage.insert_messages(spam, vec![marked]).unwrap();
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for("Meet at noon.")?;
+    app.wait_for("role:button[Mark as spam]")?;
+    app.wait_for("role:button[Mark as phishing]")?;
+    app.press("role:button[View message source]")?;
+    app.wait_for("Copy source")?;
+    app.press_key("escape")?;
+    app.press("role:button[Move to…]")?;
+    app.wait_for("label:Move message to")?;
+    app.press_key("escape")?;
+    app.press("role:button[Mark as spam]")?;
+    app.wait_for_gone("Meet at noon.", GONE)?;
+    app.wait_for("Moved to Spam")?;
+    app.press("role:button[View]")?;
+    app.wait_for("Meet at noon.")?;
+    app.wait_for_gone("role:button[Undo]", GONE)?;
+    app.press("role:tab[Spam]")?;
+    app.wait_for("False positive")?;
+    app.press("False positive")?;
+    app.wait_for("Already flagged.")?;
+    app.wait_for("role:button[Not spam]")?;
+    assert!(!app.screen().matches("role:button[Mark as phishing]")?);
+    assert!(!app.screen().matches("role:button[Mark as spam]")?);
+    app.press("role:button[Not spam]")?;
+    app.wait_for_gone("Already flagged.", GONE)?;
+    app.wait_for("Moved back to Inbox")?;
+    app.press("role:button[Undo]")?;
+    app.wait_for("False positive")?;
+    app.press("False positive")?;
+    app.wait_for("Already flagged.")?;
+    app.wait_for("Suspected phishing message")
+}
+
+const UNDO: &str = "role:button[Undo]";
+const VIEW_MOVE: &str = "role:button[View]";
+
+/// A cached account with no credentials: server operations remain pending.
+fn move_fixture(os: Os) -> (tempfile::TempDir, Headless) {
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let id = account(&mut storage, "Ada", "ada@example.org");
+        storage
+            .set_account_settings(id, &ServerSettings::Gmail(GmailSettings::default()))
+            .unwrap();
+        let inbox = mailbox(&mut storage, id, "INBOX", MailboxRole::Inbox);
+        let spam = mailbox(&mut storage, id, "SPAM", MailboxRole::Junk);
+        let trash = mailbox(&mut storage, id, "TRASH", MailboxRole::Trash);
+        let archive = mailbox(&mut storage, id, "Archive", MailboxRole::Archive);
+        storage
+            .insert_messages(
+                archive,
+                vec![cached_message(1, "Old notes", "Archived notes.")],
+            )
+            .unwrap();
+        let work = mailbox(&mut storage, id, "Work", MailboxRole::Other);
+        storage
+            .insert_messages(inbox, vec![cached_message(1, "Meeting", "Meet tomorrow.")])
+            .unwrap();
+        storage
+            .insert_messages(
+                work,
+                vec![cached_message(2, "Important", "From a custom folder.")],
+            )
+            .unwrap();
+        storage
+            .insert_messages(
+                trash,
+                vec![cached_message(3, "Obsolete", "Permanently discard me.")],
+            )
+            .unwrap();
+        storage
+            .insert_messages(
+                spam,
+                (4..=56)
+                    .map(|uid| cached_message(uid, &format!("Spam {uid}"), "A newer message."))
+                    .collect(),
+            )
+            .unwrap();
+    }
+    let app = desktop_on(dir.path(), nsh_app_fluxmail::test_root(), os);
+    (dir, app)
+}
+
+#[test]
+fn undo_phishing_returns_to_custom_folder_and_clears_warning() -> Result<(), String> {
+    let (_dir, mut app) = move_fixture(Os::MacOs);
+    app.wait_for("Meet tomorrow.")?;
+    app.press("role:button[Work]")?;
+    app.wait_for("From a custom folder.")?;
+    app.press("role:button[Mark as phishing]")?;
+    app.wait_for("Marked as phishing and moved to Spam")?;
+    app.wait_for_gone("From a custom folder.", GONE)?;
+    app.press(UNDO)?;
+    app.wait_for("From a custom folder.")?;
+    assert!(!app.shows("Suspected phishing message"));
+    app.wait_for("role:button[Mark as phishing]")?;
+    app.wait_for_gone(UNDO, GONE)
+}
+
+#[test]
+fn view_moved_message_finds_it_beyond_first_page() -> Result<(), String> {
+    let (_dir, mut app) = move_fixture(Os::MacOs);
+    app.wait_for("Meet tomorrow.")?;
+    app.press("role:button[Mark as spam]")?;
+    app.wait_for_gone("Meet tomorrow.", GONE)?;
+    app.press(VIEW_MOVE)?;
+    app.wait_for("Meet tomorrow.")?;
+    app.wait_for("role:button[Not spam]")
+}
+
+#[test]
+fn view_from_list_layout_reopens_the_moved_message_in_its_own_tab() -> Result<(), String> {
+    let (_dir, mut app) = move_fixture(Os::MacOs);
+    app.wait_for("Meet tomorrow.")?;
+    app.press("role:button[Switch to list layout]")?;
+    app.wait_for_gone("Meet tomorrow.", GONE)?;
+    app.press("Meeting")?;
+    app.wait_for("Meet tomorrow.")?;
+    app.press("role:button[Mark as spam]")?;
+    app.wait_for_gone("Meet tomorrow.", GONE)?;
+    app.press(VIEW_MOVE)?;
+    app.wait_for("role:tab[Meeting]")?;
+    app.wait_for("Meet tomorrow.")?;
+    app.wait_for("role:button[Not spam]")?;
+    app.press("role:button[Close Meeting]")?;
+    app.wait_for("Meeting")?;
+    app.wait_for("Spam 56")
+}
+
+#[test]
+fn archive_undo_shortcut_skips_text_editing() -> Result<(), String> {
+    for (os, chord) in [(Os::MacOs, "cmd+z"), (Os::Windows, "ctrl+z")] {
+        let (_dir, mut app) = move_fixture(os);
+        app.wait_for("Meet tomorrow.")?;
+        app.press("id:pane-reader >> role:button[Archive]")?;
+        app.wait_for("Message archived")?;
+        app.wait_for_gone("Meet tomorrow.", GONE)?;
+        app.type_text(SEARCH_FIELD, "abc")?;
+        app.press_key(chord)?;
+        assert!(app.screen().matches(UNDO)?);
+        // A pointer press on a sidebar tab need not take focus from Search.
+        // Explicitly leave the editor before testing the window shortcut.
+        app.press_key("tab")?;
+        app.press_key(chord)?;
+        app.wait_for_gone(UNDO, GONE)?;
+        app.wait_for("Meet tomorrow.")?;
+        app.press("role:tab[Archive]")?;
+        app.wait_for("Old notes")?;
+        assert!(!app.shows("Meeting"));
+    }
+    Ok(())
+}
+
+#[test]
+fn move_toast_pauses_on_hover_then_uses_only_remaining_time() -> Result<(), String> {
+    let (_dir, mut app) = move_fixture(Os::MacOs);
+    app.wait_for("Meet tomorrow.")?;
+    app.press("role:button[Move to…]")?;
+    app.press("role:option[Work]")?;
+    app.wait_for("Moved to “Work”")?;
+    app.fast_forward(Duration::from_secs(3))?;
+    app.hover(UNDO)?;
+    app.fast_forward(Duration::from_secs(10))?;
+    assert!(app.screen().matches(VIEW_MOVE)?);
+    app.hover(INBOX)?;
+    app.fast_forward(Duration::from_secs(4))?;
+    assert!(app.screen().matches(UNDO)?);
+    app.fast_forward(Duration::from_millis(1100))?;
+    assert!(!app.screen().matches(UNDO)?);
+    app.press("role:button[Work]")?;
+    app.wait_for("Meeting")?;
+    app.press("Meeting")?;
+    app.wait_for("Meet tomorrow.")
+}
+
+#[test]
+fn trash_is_reversible_but_permanent_deletion_only_offers_confirmation() -> Result<(), String> {
+    let (_dir, mut app) = move_fixture(Os::MacOs);
+    app.wait_for("Meet tomorrow.")?;
+    app.press("role:button[Move to Trash]")?;
+    app.wait_for("Moved to Trash")?;
+    app.press(UNDO)?;
+    app.wait_for("Meet tomorrow.")?;
+    app.press("role:button[Move to Trash]")?;
+    app.wait_for("Moved to Trash")?;
+    app.press("role:button[Dismiss notification]")?;
+    app.wait_for_gone(UNDO, GONE)?;
+    app.press("role:tab[Trash]")?;
+    app.wait_for("Permanently discard me.")?;
+    app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
+    app.press("role:button[Delete permanently]")?;
+    app.wait_for_gone("Updating message…", GONE)?;
+    app.wait_for("Permanently discard me.")?;
+    app.on_dialog(|_| DialogAnswer::Press("Delete permanently".to_owned()));
+    app.press("role:button[Delete permanently]")?;
+    app.wait_for_gone("Permanently discard me.", GONE)?;
+    assert!(!app.screen().matches(UNDO)?);
+    app.wait_for("Meet tomorrow.")
 }
 
 #[test]

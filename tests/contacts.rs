@@ -195,6 +195,14 @@ fn android_opens_selected_contact_without_an_email_account() -> Result<(), Strin
     }
     app.press("role:button[Friend 001 friend1@example.org]")?;
     app.wait_for("Private note 1")?;
+    app.press("role:button[View all]")?;
+    app.wait_for("Correspondence with friend1@example.org")?;
+    app.press("role:button[Back]")?;
+    app.wait_for_gone(
+        "Correspondence with friend1@example.org",
+        Duration::from_secs(5),
+    )?;
+    app.wait_for("Private note 1")?;
     app.press("role:button[Back]")?;
     app.wait_for_gone("Private note 1", Duration::from_secs(5))?;
     app.wait_for("Friend 001")?;

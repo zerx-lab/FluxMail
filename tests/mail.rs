@@ -27,6 +27,7 @@ const ADDRESS: &str = "label:Email address";
 const ADD: &str = "role:button[Add]";
 const INBOX: &str = "role:tab[Inbox]";
 const SENT: &str = "role:tab[Sent]";
+const JUNK: &str = "role:tab[Spam]";
 const MAIL_TAB: &str = "role:tab[Mail] >> nth=0";
 const SETTINGS: &str = "role:button[Settings]";
 const CLOSE_SETTINGS: &str = "role:button[Close Settings]";
@@ -182,6 +183,73 @@ fn the_sidebar_picks_the_mailbox_by_press_and_by_arrow() {
     app.wait_for("Messages you archive are kept here, out of your inbox.")
         .unwrap();
     assert!(app.screen().selected("role:tab[Archive]").unwrap());
+
+    app.press_key("down").unwrap();
+    app.wait_for("Spam from all your accounts appears here.")
+        .unwrap();
+    assert!(app.screen().selected(JUNK).unwrap());
+}
+
+#[test]
+fn unified_spam_combines_accounts_and_excludes_inbox() -> Result<(), String> {
+    use fluxmail_engine::{MailboxRecord, NewMessage, Storage};
+    use fluxmail_proto::{EmailAddress, MailboxRole, NewAccount};
+    use fluxmail_store_sqlite::SqliteStorage;
+
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        for (address, name, spam) in [
+            ("ada@example.org", "Provider Junk Mail", "Ada’s spam"),
+            ("grace@example.org", "Provider Bulk Mail", "Grace’s spam"),
+        ] {
+            let (account, _) = storage
+                .insert_account_with_identity(&NewAccount {
+                    display_name: String::new(),
+                    address: EmailAddress::parse(address).unwrap(),
+                })
+                .unwrap();
+            let folders = [
+                (name, MailboxRole::Junk, spam),
+                ("INBOX", MailboxRole::Inbox, "Inbox only"),
+            ];
+            for (name, role, subject) in folders {
+                let folder = storage
+                    .insert_mailbox(
+                        account.id,
+                        &MailboxRecord {
+                            remote: name.to_owned(),
+                            path: vec![name.to_owned()],
+                            role,
+                            subscribed: true,
+                            selectable: true,
+                            parent_remote: None,
+                        },
+                    )
+                    .unwrap()
+                    .mailbox
+                    .id;
+                storage
+                    .insert_messages(
+                        folder,
+                        vec![NewMessage {
+                            uid: 1,
+                            subject: subject.to_owned(),
+                            ..NewMessage::default()
+                        }],
+                    )
+                    .unwrap();
+            }
+        }
+    }
+    let mut app = desktop(Os::MacOs, 1200.0, dir.path());
+    app.wait_for("Inbox only")?;
+    app.press(JUNK)?;
+    app.wait_for("Ada’s spam")?;
+    app.wait_for("Grace’s spam")?;
+    app.wait_for_gone("Inbox only", GONE)?;
+    assert!(app.screen().selected(JUNK)?);
+    Ok(())
 }
 
 #[test]
