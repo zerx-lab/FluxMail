@@ -148,11 +148,14 @@ The person's choices are saved on the device in NSH storage (`fluxmail.preferenc
 
 ## Modular UI, dynamic extensions and `.nshpkg` hot updates
 
-Every UI screen and column is a low-coupled, context-driven module registered in `#[native_module("fluxmail/native")]`
-(`src/extensions.rs`, `src/bridge.rs`). Default builds (`cargo run`, `nsh run`, `nsh package`) mount the Rust `App`
-directly with zero JS VM overhead, while TSX entries and signed `.nshpkg` over-the-air bundles (`nsh/updater`) can
-dynamically inject UI, add tabs/commands/settings, hot-swap any surface, or compose custom shells without rebuilding
-the native engine:
+`cargo run`, `nsh run` and `nsh package` use the Rust root without a JS VM. For the dynamic edition use
+`nsh run App.tsx` or `nsh package App.tsx --target macos` (or another native target). Both use the same Rust mail
+engine. The dynamic edition adds a command to hide/show quick reply without discarding the current draft.
+
+`App.tsx` mounts trusted modules inside the native shell. Each has an id, version, minimum host API, component
+and optional reactive enablement and minimum dependency versions. Changing version remounts that module;
+disabling it removes its registrations and dependent modules. Use unique ids for contributions across the bundle.
+Only named surfaces can be replaced directly. See `.nsh/types/fluxmail/native.d.ts` after `nsh check` for all keys.
 
 - **Standalone composable modules**: `AppProvider`, `WorkbenchModule`, `MailModule`, `MailSidebarModule`,
   `MailListModule`, `MailReaderModule`, `ContactsModule`, `SettingsModule`, `AccountsSettingsModule`,
@@ -160,12 +163,12 @@ the native engine:
 - **Declarative hot-swap & slot injection**: `ExtensionSlot` (`titlebarStart`, `titlebarEnd`, `activityRailTools`,
   `sidebarTop`, `sidebarBottom`, `mailboxBanner`, `mailboxActions`, `readerHeader`, `readerActions`, `composeToolbar`,
   `composeFooter`, `contactsHeader`, `settingsAccountsAfter`, `settingsAppearanceAfter`, `welcomeActions`,
-  `workbenchOverlay`), `SurfaceOverride` (`workbench`, `mail`, `mail.sidebar`, `mail.list`, `mail.reader`, `contacts`,
-  `compose`, `settings`, `settings.accounts`, `settings.appearance`, `welcome`, `tasks`, `addAccount`),
+  `workbenchOverlay`), `SurfaceOverride` (including `workbench`, `mail`, `mailSidebar`, `mailList`, `mailReader`,
+  `readerEnvelope`, `readerQuickReply`, `contacts`, `compose`, `settings`, `settingsAccounts`, `welcome`),
   `WorkspacePlace`, `SettingsSectionExt`, and `CommandExt`. Each contribution isolates panics/exceptions via
   `catch_error` and cleans up automatically on unmount or HMR.
 - **Protocol host modules**: `FluxMailStore` (`query`, `command`, `accounts`, `mailboxes`, `syncStates`, `outbox`,
-  `onEvent`), `FluxMailNav`, `FluxMailPrefs`, and `ExtensionHost` (`apiVersion` = `1`).
+  `onEvent`), `FluxMailNav`, `FluxMailPrefs`, and `ExtensionHost` (`apiVersion` = `2`).
 
 ```tsx
 import { mount, Text } from "nsh";
@@ -178,6 +181,25 @@ mount(() => (
   </App>
 ));
 ```
+
+### Shipping signed UI updates
+
+Updates are off by default. Before packaging **App.tsx**, set `updater.url` in `nsh.json` to your HTTPS
+`latest.json`, `updater.publicKey` to the base64 manifest public key, and `updater.packages.roots` to an array
+of trusted base64 root public keys. Keep root secrets offline. Certify the release key for this application's
+exact `id` using `nsh certify`. Only trust first-party releases: the package can use the native mail bridge;
+module boundaries do not sandbox untrusted code.
+
+```sh
+# Use a build higher than the installed app and all earlier packages.
+nsh publish App.tsx --build 2 --key release.secret --cert release.cert -o ui-2.nshpkg
+nsh verify ui-2.nshpkg --root root.pub
+nsh update-manifest --entry App.tsx --package ui-2.nshpkg --key manifest.secret
+```
+
+Publish the package, manifest and signature together. The installed dynamic edition checks in the background
+and stages a verified bundle for the next launch. NSH falls back to the previous healthy or bundled UI if the trial
+fails. One package replaces the TSX bundle, not individual installed plugins. New native APIs require a new binary.
 
 Run a TSX entry with `nsh dev App.tsx` (~120 ms TSX hot reload) or `nsh run App.tsx`; `nsh check` regenerates
 `.nsh/types/fluxmail/native.d.ts` and type-checks all TSX against the Rust signatures.

@@ -70,6 +70,8 @@
   "mail.reader.failed": "Couldn’t load message",
   "mail.reader.empty_body": "This message has no text.",
   "mail.reader.reply": "Reply…",
+  "mail.reader.hide_quick_reply": "Hide quick reply",
+  "mail.reader.show_quick_reply": "Show quick reply",
   "mail.reader.forward": "Forward…",
   "mail.reader.mark_read": "Mark as read",
   "mail.reader.mark_unread": "Mark as unread",

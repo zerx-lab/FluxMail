@@ -1,5 +1,7 @@
 {
   "app.name": "FluxMail",
+  "mail.reader.hide_quick_reply": "隐藏快速回复",
+  "mail.reader.show_quick_reply": "显示快速回复",
   "nav.back": "返回",
   "welcome.title": "欢迎使用 FluxMail",
   "welcome.lead": "添加一个电子邮件账户即可开始。邮件只保存在这台设备上。",

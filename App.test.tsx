@@ -13,6 +13,23 @@ test("the root leaves loading for the welcome, the mail or the failure", async (
   expect(app.shows("Opening your accounts…")).toBe(false);
 });
 
+test("the dynamic shell can restore quick reply without reopening the app", async () => {
+  // The headless runner has no persistent data directory. Exercise the same
+  // modules with the ephemeral native store, not the user's real accounts.
+  const app = await open("./tests/tsx/extension_host_fixture.tsx", {
+    platform: "macos",
+    width: 1120,
+    height: 760,
+  });
+  await app.waitFor("Welcome to FluxMail");
+  await app.keyboard.press("mod+k");
+  await app.press("Hide quick reply");
+  await app.keyboard.press("mod+k");
+  await app.press("Show quick reply");
+  await app.keyboard.press("mod+k");
+  await app.waitFor("Hide quick reply");
+});
+
 test("TSX extensions inject slots, workspaces, commands and hot-swap surfaces", async () => {
   const app = await open("./tests/tsx/extension_host_fixture.tsx", {
     platform: "macos",
@@ -50,9 +67,13 @@ test("TSX extensions inject slots, workspaces, commands and hot-swap surfaces", 
   await app.waitFor("Welcome to FluxMail");
   await app.press("Toggle Welcome Override");
   await app.waitFor("Hot-Swapped Custom Welcome Surface");
+  await app.waitFor("Active");
+  expect(app.shows("Unsupported")).toBe(false);
   expect(app.shows("Welcome to FluxMail")).toBe(false);
 
   await app.press("Toggle Welcome Override");
   await app.waitFor("Welcome to FluxMail");
   expect(app.shows("Hot-Swapped Custom Welcome Surface")).toBe(false);
+  await app.waitUntil(() => !app.shows("Active"));
+  expect(app.shows("Triage Count: 1")).toBe(true);
 });

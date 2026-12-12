@@ -1,4 +1,6 @@
 .nsh/
 target/
 oauth.local.json
+*.secret
+*.nshpkg
 .DS_Store
