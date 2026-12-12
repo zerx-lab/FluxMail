@@ -2,7 +2,7 @@
 
 行格式:`- [<id>](entries/<id>.md) · <kind> · <summary>`;kind 取 decision|constraint|gotcha|preference|fact。协议见 `.omp/RULES.md`。
 
-- [headless-selectors](entries/headless-selectors.md) · gotcha · Headless 测试:TSX 工作台用 ephemeral;滑杆 adjustable;重复页头用 nth=0;文字用 shows、选择器用 matches;窗口属性合并 OpenWindow 与 SetAttributes
+- [headless-selectors](entries/headless-selectors.md) · gotcha · Headless 测试:TSX 工作台用 ephemeral;滑杆 adjustable 用 Tab 聚焦;重复页头用 nth=0;文字用 shows、选择器用 matches;窗口属性合并 OpenWindow 与 SetAttributes
 - [headless-ios-split-view](entries/headless-ios-split-view.md) · gotcha · Headless 默认 Os 是 iOS,split_view 在 iOS 是系统 UISplitViewController、Headless 不布局(按钮报 covered);手机分栏测试设 Os::Android
 - [android-package-env](entries/android-package-env.md) · gotcha · 本机 Android 默认打包缺 armv7-linux-androideabi target。arm64 编译需按 NDK 完整版本核对 clang 路径
 - [split-view-no-widths](entries/split-view-no-widths.md) · gotcha · NSH 0.9.0 的 split_view 无列宽 prop；桌面用受控 dock_area 恢复列宽，用 window().restore_bounds(true) 恢复窗口位置
