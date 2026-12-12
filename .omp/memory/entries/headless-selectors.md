@@ -1,7 +1,7 @@
 ---
 id: headless-selectors
 kind: gotcha
-summary: Headless 测试:TSX 工作台用 ephemeral;滑杆 adjustable 用 Tab 聚焦;重复页头用 nth=0;文字用 shows、选择器用 matches;窗口属性合并 OpenWindow 与 SetAttributes
+summary: Headless 测试:TSX 工作台用 ephemeral;滑杆 adjustable 用 Tab 聚焦;重复页头用 nth=0;文字用 shows、选择器用 matches;窗口属性合并 OpenWindow 与 SetAttributes;主窗隐藏后用宿主事件触发浮窗动作
 anchors: [tests/appearance.rs, tests/mail.rs, src/ui/switch.rs]
 verified: 2026-12-12
 ttl_days: 90
@@ -16,6 +16,7 @@ ttl_days: 90
 - 窗口初始属性在 `DesktopCommand::OpenWindow(open).options.attributes`,之后的变化才是 `SetAttributes`;读窗口状态要按顺序合并两者,且只合并 `commands()` 里节点与该窗口 `OpenWindow` 相同的 `SetAttributes`(设置窗口也会发)。
 - 切换语言:`set_environment` 里设 `env.locale` 与 `env.locale_settings.languages`(`Languages::parse` 公开但 doc(hidden))。
 - `Screen::shows(text)` 只按文字查找,传 `role:..`/`text:..` 选择器恒为 false;选择器用 `matches(sel)?` 或 `count(sel)?`。被导航页盖住(不在屏上)的视图不计入 `count`,也按不到。
+- NSH 0.9.0 Headless 隐藏主窗后,`press("id:dynamic-island-header")` 也匹配不到浮窗按钮(`on screen: []`)。测后台唤回时在 fixture 用 `on_host_event` 绑定同一个动作,用 `send_host_event` 触发,断言 `window_state("main")`。这不验证原生点击。
 - `nsh_base::command` 的行是 `role:option[标题]`,搜索框按占位符选 `text:<placeholder>`。
 - `nsh test` 的 TSX headless 没有持久数据目录,直接挂 `<App />` 会进入账户打开失败页;要走工作台交互用 `<App ephemeral />`。邮件列表摘要可先于阅读器匹配正文,点击翻译前等按钮本身。
 

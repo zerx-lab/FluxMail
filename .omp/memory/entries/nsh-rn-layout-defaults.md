@@ -1,9 +1,9 @@
 ---
 id: nsh-rn-layout-defaults
 kind: gotcha
-summary: NSH 布局默认值是 React Native 的(flex_shrink 0、最小尺寸 0、列方向):flex 子项空间不足时不会自动收缩,须显式 .flex_shrink(1.0) 或 .flex_1();只写 min_w(0)+overflow_hidden 只会被裁切
+summary: NSH 沿用 React Native 布局默认值(flex_shrink 0、最小尺寸 0、列方向):flex 子项空间不足时不会自动收缩,须显式 .flex_shrink(1.0) 或 .flex_1();只写 min_w(0)+overflow_hidden 只会被裁切
 anchors: [src/ui/workbench.rs]
-verified: 2026-12-10
+verified: 2026-12-12
 ---
 
 ## 结论
