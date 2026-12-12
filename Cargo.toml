@@ -72,6 +72,8 @@ rustls-native-certs = "0.8"
 hmac = "0.12"
 stringprep = "0.1"
 idna = "1"
+pinyin = { version = "0.11", default-features = false, features = ["plain"] }
+unicode-normalization = "0.1"
 # fluxmail-engine: IANA time zones for the TZID of iCalendar invitations, from the bundled database so every platform resolves the same names.
 jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 

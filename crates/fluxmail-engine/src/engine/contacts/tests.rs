@@ -1,7 +1,7 @@
 use fluxmail_proto::{
     Bytes, CardDavSettings, Command, Contact, ContactEmail, ContactFields, ContactId, ContactPhone,
-    ContactSource, EmailAddress, Event, GraphSettings, OAuthProvider, Query, Response,
-    ServerSettings,
+    ContactSource, EmailAddress, Event, Failure, FailureKind, GraphSettings, OAuthProvider, Query,
+    Response, ServerSettings,
 };
 
 use super::*;
@@ -156,6 +156,256 @@ fn the_limit_is_the_asked_one_and_never_more_than_a_page() {
     assert_eq!(order(many(), "", 10_000).len(), 500);
 }
 
+fn page(rig: &Rig, request: fluxmail_proto::ContactPageRequest) -> fluxmail_proto::ContactPage {
+    let Response::ContactPage(page) = rig.engine.query(Query::ContactPage { request }).unwrap()
+    else {
+        panic!("not a contact page");
+    };
+    page
+}
+
+#[test]
+fn contact_pages_filter_and_order_the_whole_book_before_slicing() {
+    use fluxmail_proto::{ContactPageRequest, ContactScope, ContactSort};
+
+    let rig = rig();
+    let mut storage = rig.fx.storage.clone();
+    for index in (0..=Engine::MAX_PAGE_SIZE).rev() {
+        storage
+            .insert_contact(&stored(
+                0,
+                &format!("Person {index:03}"),
+                "person@example.org",
+                false,
+                0,
+                None,
+            ))
+            .unwrap();
+    }
+    let collected = storage
+        .insert_contact(&stored(
+            0,
+            "Before Everyone",
+            "a@example.org",
+            true,
+            9,
+            Some(NOW),
+        ))
+        .unwrap();
+    let request = ContactPageRequest {
+        limit: u32::MAX,
+        ..Default::default()
+    };
+    let first = page(&rig, request.clone());
+    assert_eq!(first.total, Engine::MAX_PAGE_SIZE + 1);
+    assert_eq!(
+        first.items.len(),
+        usize::try_from(Engine::MAX_PAGE_SIZE).unwrap()
+    );
+    assert_eq!(first.items.first().unwrap().name, "Person 000");
+    assert_eq!(first.items.last().unwrap().name, "Person 499");
+    let next = page(
+        &rig,
+        ContactPageRequest {
+            offset: Engine::MAX_PAGE_SIZE,
+            ..request.clone()
+        },
+    );
+    assert_eq!(next.total, first.total);
+    assert_eq!(
+        next.items
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Person 500"]
+    );
+    let past_end = page(
+        &rig,
+        ContactPageRequest {
+            offset: first.total,
+            ..request.clone()
+        },
+    );
+    assert_eq!(past_end.total, first.total);
+    assert!(past_end.items.is_empty());
+
+    let all = page(
+        &rig,
+        ContactPageRequest {
+            scope: ContactScope::All,
+            sort: ContactSort::Frequency,
+            limit: 1,
+            ..request.clone()
+        },
+    );
+    assert_eq!(all.total, first.total + 1);
+    assert_eq!(all.items.first().unwrap().id, collected);
+    let collected_page = page(
+        &rig,
+        ContactPageRequest {
+            scope: ContactScope::Collected,
+            ..request
+        },
+    );
+    assert_eq!(collected_page.total, 1);
+    assert_eq!(collected_page.items.first().unwrap().id, collected);
+}
+
+#[test]
+fn contact_pages_match_names_by_accents_han_characters_pinyin_and_initials() {
+    use fluxmail_proto::{ContactPageRequest, ContactSort};
+
+    let rig = rig();
+    let mut storage = rig.fx.storage.clone();
+    for (name, address, uses) in [
+        ("Maria José", "mj@example.org", 40),
+        ("José", "j@example.org", 0),
+        ("张小明", "z@example.org", 0),
+    ] {
+        storage
+            .insert_contact(&stored(0, name, address, false, uses, Some(NOW)))
+            .unwrap();
+    }
+    let names = |search: &str| {
+        page(
+            &rig,
+            ContactPageRequest {
+                search: search.to_owned(),
+                sort: ContactSort::Relevance,
+                ..Default::default()
+            },
+        )
+        .items
+        .into_iter()
+        .map(|row| row.name)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(names("JOSE"), ["José", "Maria José"]);
+    assert_eq!(names("jose maria"), ["Maria José"]);
+    for search in ["小明", "Zhāng xiao", "zhangxiaoming", "zxm"] {
+        assert_eq!(names(search), ["张小明"], "search {search:?}");
+    }
+    assert!(names("zhang maria").is_empty());
+}
+
+#[test]
+fn paged_group_scope_matches_normalized_member_uids_and_hides_deleted_cards() {
+    use fluxmail_proto::{ContactPageRequest, ContactScope};
+
+    let rig = rig();
+    let mut storage = rig.fx.storage.clone();
+    let mut member = stored(0, "Person", "member@example.org", false, 0, None);
+    member.contact.uid = "URN:UUID:ABC".to_owned();
+    let member = storage.insert_contact(&member).unwrap();
+    let mut removed = stored(0, "Removed", "removed@example.org", false, 0, None);
+    removed.contact.uid = "def".to_owned();
+    removed.state = ContactState::Deleted;
+    storage.insert_contact(&removed).unwrap();
+    storage
+        .insert_contact(&stored(0, "Other", "other@example.org", false, 0, None))
+        .unwrap();
+    let mut group = stored(0, "Book Club", "club@example.org", false, 0, None);
+    group.members = Some(vec!["abc".to_owned(), "def".to_owned()]);
+    let group = storage.insert_contact(&group).unwrap();
+
+    let results = page(
+        &rig,
+        ContactPageRequest {
+            scope: ContactScope::Group(group),
+            ..Default::default()
+        },
+    );
+    assert_eq!(results.total, 1);
+    assert_eq!(results.items.first().unwrap().id, member);
+}
+
+#[test]
+fn contact_address_lookup_returns_all_exact_cards_including_collected() {
+    let rig = rig();
+    let mut storage = rig.fx.storage.clone();
+    let collected = storage
+        .insert_contact(&stored(
+            0,
+            "Collected",
+            "person@example.org",
+            true,
+            5,
+            Some(NOW),
+        ))
+        .unwrap();
+    let first = storage
+        .insert_contact(&stored(0, "First", "PERSON@example.org", false, 0, None))
+        .unwrap();
+    let mut second = stored(0, "Second", "other@example.org", false, 0, None);
+    second.contact.fields.emails.push(ContactEmail {
+        address: "person@example.org".to_owned(),
+        label: Some("work".to_owned()),
+    });
+    let second = storage.insert_contact(&second).unwrap();
+    storage
+        .insert_contact(&stored(
+            0,
+            "Substring",
+            "notperson@example.org",
+            false,
+            0,
+            None,
+        ))
+        .unwrap();
+    let mut removed = stored(0, "Removed", "person@example.org", false, 0, None);
+    removed.state = ContactState::Deleted;
+    storage.insert_contact(&removed).unwrap();
+
+    let Response::ContactsByEmail(found) = rig
+        .engine
+        .query(Query::ContactsByEmail {
+            address: " Person@Example.ORG ".to_owned(),
+        })
+        .unwrap()
+    else {
+        panic!("not a contact match");
+    };
+    assert_eq!(
+        found.iter().map(|contact| contact.id).collect::<Vec<_>>(),
+        [first, second, collected],
+    );
+}
+
+#[test]
+fn contact_account_choices_require_configured_mail_and_an_address_book() {
+    let rig = rig();
+    let mut storage = rig.fx.storage.clone();
+    let choices = || {
+        let Response::ContactAccounts(accounts) = rig.engine.query(Query::ContactAccounts).unwrap()
+        else {
+            panic!("not contact accounts");
+        };
+        accounts
+    };
+    let settings = dav_settings();
+    let unconfigured = rig.fx.account("no-mail@example.org").id;
+    storage.set_card_dav(unconfigured, Some(&settings)).unwrap();
+    assert!(choices().is_empty());
+
+    // CardDAV is a valid destination before its first discovery.
+    storage.set_card_dav(rig.account, Some(&settings)).unwrap();
+    assert_eq!(choices(), [rig.account]);
+    storage.set_card_dav(rig.account, None).unwrap();
+
+    // A mail provider that keeps contacts needs to have discovered a book.
+    jmap_account(&rig);
+    assert!(choices().is_empty());
+    storage
+        .put_address_book(&crate::StoredAddressBook {
+            account: rig.account,
+            href: MAIL_BOOK.to_owned(),
+            name: "Contacts".to_owned(),
+            state: crate::BookState::default(),
+        })
+        .unwrap();
+    assert_eq!(choices(), [rig.account]);
+}
+
 // ---------------------------------------------------------------- commands
 
 fn rig() -> Rig {
@@ -248,6 +498,95 @@ fn contacts_are_added_found_edited_and_removed() {
 }
 
 #[test]
+fn checked_edits_and_removals_refuse_changed_snapshots() {
+    let rig = rig();
+    let original = add(&rig, "Ada", "ada@example.org");
+    let mut current = state_of(&rig, original.id).unwrap();
+
+    for changed in [
+        Contact {
+            fields: fields("Ada Lovelace", "ada@example.org"),
+            ..original.clone()
+        },
+        Contact {
+            source: Some(ContactSource {
+                account: rig.account,
+                addressbook: "Contacts".to_owned(),
+            }),
+            ..original.clone()
+        },
+        Contact {
+            uid: "replacement".to_owned(),
+            ..original.clone()
+        },
+        Contact {
+            collected: true,
+            ..original.clone()
+        },
+    ] {
+        current.contact = changed;
+        rig.fx.storage.clone().update_contact(&current).unwrap();
+        rig.drain();
+        for command in [
+            Command::EditContactChecked {
+                original: Box::new(original.clone()),
+                fields: Box::new(fields("Old draft", "old@example.org")),
+            },
+            Command::RemoveContactChecked {
+                original: Box::new(original.clone()),
+            },
+        ] {
+            let error = rig.engine.execute(command).unwrap_err();
+            assert_eq!(Failure::from(error).kind, FailureKind::Conflict);
+        }
+        assert_eq!(state_of(&rig, original.id), Some(current.clone()));
+        assert!(!rig.drain().contains(&Event::ContactsChanged));
+    }
+}
+
+#[test]
+fn checked_edits_and_removals_ignore_usage_and_refuse_missing_contacts() {
+    let rig = rig();
+    let original = add(&rig, "Ada", "ada@example.org");
+    let mut current = state_of(&rig, original.id).unwrap();
+    current.contact.uses = 2;
+    current.contact.last_used = Some(NOW);
+    rig.fx.storage.clone().update_contact(&current).unwrap();
+
+    rig.engine
+        .execute(Command::EditContactChecked {
+            original: Box::new(original.clone()),
+            fields: Box::new(fields("Ada Lovelace", "ada@example.org")),
+        })
+        .unwrap();
+    let mut updated = named(&rig, "Ada Lovelace");
+    assert_eq!(updated.uses, 2);
+    assert_eq!(updated.last_used, Some(NOW));
+    updated.uses = 0;
+    updated.last_used = None;
+    rig.engine
+        .execute(Command::RemoveContactChecked {
+            original: Box::new(updated.clone()),
+        })
+        .unwrap();
+    assert!(contacts(&rig).is_empty());
+
+    for command in [
+        Command::RemoveContactChecked {
+            original: Box::new(updated),
+        },
+        Command::EditContactChecked {
+            original: Box::new(original),
+            fields: Box::new(fields("Old draft", "old@example.org")),
+        },
+    ] {
+        let error = rig.engine.execute(command).unwrap_err();
+        assert_eq!(Failure::from(error).kind, FailureKind::Conflict);
+    }
+    assert!(contacts(&rig).is_empty());
+}
+
+#[test]
 fn a_contact_needs_a_name_or_an_address_and_a_real_one() {
     let rig = rig();
     let add = |fields| {
@@ -323,6 +662,46 @@ fn groups(rig: &Rig) -> Vec<ContactGroup> {
         panic!("not contact groups");
     };
     groups
+}
+
+#[test]
+fn importing_the_same_uid_never_retargets_a_remote_group() {
+    use fluxmail_proto::{ContactPageRequest, ContactScope};
+    let rig = rig();
+    dav(&rig);
+    rig.fx
+        .addressbook
+        .put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    rig.fx.addressbook.put(BOOK,&href("group"),"BEGIN:VCARD\r\nVERSION:4.0\r\nUID:team\r\nKIND:group\r\nFN:Team\r\nMEMBER:urn:uuid:ua\r\nEND:VCARD\r\n");
+    sync(&rig);
+    let ada = named(&rig, "Ada");
+    import(&rig, &card("ua", "Imported", "elsewhere@example.org")).unwrap();
+    let local = named(&rig, "Imported");
+    assert!(local.source.is_none());
+    let group = groups(&rig).remove(0);
+    assert_eq!(group.members, [ada.id]);
+    let selected = page(
+        &rig,
+        ContactPageRequest {
+            scope: ContactScope::Group(group.id),
+            ..Default::default()
+        },
+    );
+    assert_eq!(selected.total, 1);
+    assert_eq!(selected.items.first().unwrap().id, ada.id);
+    assert!(
+        rig.engine
+            .execute(Command::AddContactGroupMembers {
+                id: group.id,
+                members: vec![local.id]
+            })
+            .is_err()
+    );
+    rig.engine
+        .execute(Command::RemoveContact { id: local.id })
+        .unwrap();
+    assert_eq!(groups(&rig).remove(0).members, [ada.id]);
+    assert_eq!(named(&rig, "Ada").fields, ada.fields);
 }
 
 #[test]
@@ -539,6 +918,16 @@ fn sync(rig: &Rig) {
             account: rig.account,
         })
         .unwrap();
+}
+
+fn sync_conflict(rig: &Rig) {
+    let error = rig
+        .engine
+        .execute(Command::SyncContacts {
+            account: rig.account,
+        })
+        .unwrap_err();
+    assert_eq!(Failure::from(error).kind, FailureKind::Conflict);
 }
 
 fn state_of(rig: &Rig, id: ContactId) -> Option<StoredContact> {
@@ -835,7 +1224,37 @@ fn a_contact_made_for_the_account_is_created_in_its_first_address_book() {
 }
 
 #[test]
-fn a_card_changed_on_the_server_meanwhile_wins_over_the_edit() {
+fn a_retry_of_an_identical_creation_does_not_overwrite_or_duplicate_it() {
+    let rig = rig();
+    dav(&rig);
+    rig.engine
+        .execute(Command::AddContact {
+            fields: fields("Ada", "ada@example.org"),
+            account: Some(rig.account),
+        })
+        .unwrap();
+    let ada = named(&rig, "Ada");
+    let remote_href = href(ada.uid.strip_prefix("urn:uuid:").unwrap());
+    let text = export(&rig, vec![ada.id]).unwrap();
+    rig.fx.addressbook.put(BOOK, &remote_href, &text);
+
+    rig.fx.addressbook.clear_log();
+    sync(&rig);
+    assert_eq!(
+        rig.fx.addressbook.log(),
+        [
+            format!("put {remote_href} create"),
+            format!("fetch {remote_href}"),
+            format!("changes {BOOK}"),
+        ]
+    );
+    assert_eq!(names(&contacts(&rig)), ["Ada"]);
+    assert_eq!(named(&rig, "Ada").id, ada.id);
+    assert_eq!(rig.fx.addressbook.card(BOOK, &remote_href).unwrap().1, text);
+}
+
+#[test]
+fn a_conflicting_edit_is_kept_as_a_local_recovery_card() {
     let rig = rig();
     dav(&rig);
     rig.fx
@@ -843,10 +1262,12 @@ fn a_card_changed_on_the_server_meanwhile_wins_over_the_edit() {
         .put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
     sync(&rig);
     let ada = named(&rig, "Ada");
+    let mut draft = fields("Ada Local", "local@example.org");
+    draft.notes = "Local revision".to_owned();
     rig.engine
-        .execute(Command::UpdateContact {
-            id: ada.id,
-            fields: fields("Ada Local", "ada@example.org"),
+        .execute(Command::EditContactChecked {
+            original: Box::new(ada.clone()),
+            fields: Box::new(draft),
         })
         .unwrap();
     rig.fx.addressbook.put(
@@ -855,8 +1276,10 @@ fn a_card_changed_on_the_server_meanwhile_wins_over_the_edit() {
         &card("ua", "Ada Server", "ada@example.org"),
     );
     rig.fx.addressbook.clear_log();
-    sync(&rig);
-    // The upload was refused (412), the card read again.
+    rig.drain();
+    sync_conflict(&rig);
+    assert!(rig.drain().contains(&Event::ContactsChanged));
+    // The remote card was read again after its upload was refused.
     assert_eq!(
         rig.fx.addressbook.log(),
         [
@@ -865,12 +1288,104 @@ fn a_card_changed_on_the_server_meanwhile_wins_over_the_edit() {
             format!("changes {BOOK}")
         ]
     );
-    assert_eq!(names(&contacts(&rig)), ["Ada Server"]);
+    let server = named(&rig, "Ada Server");
+    assert_eq!(server.id, ada.id);
+    assert_eq!(server.uid, ada.uid);
     let kept = state_of(&rig, ada.id).unwrap();
     assert_eq!(kept.state, ContactState::Clean);
     assert_eq!(kept.link.unwrap().etag.as_deref(), Some("\"2\""));
     let (_, text) = rig.fx.addressbook.card(BOOK, &href("a")).unwrap();
     assert!(text.contains("Ada Server"), "{text}");
+    let recovered = named(&rig, "Sync conflict: Ada Local");
+    assert_ne!(recovered.id, ada.id);
+    assert_ne!(recovered.uid, ada.uid);
+    assert_eq!(recovered.source, None);
+    assert_eq!(
+        recovered.fields.emails,
+        fields("Ada", "local@example.org").emails
+    );
+    assert_eq!(recovered.fields.notes, "Local revision");
+    let exported = export(&rig, vec![recovered.id]).unwrap();
+    let parsed = VCard::parse_all(&exported).unwrap();
+    assert_eq!(parsed.first().and_then(VCard::uid), Some(recovered.uid));
+    assert!(exported.contains("X-KEEP:yes"), "{exported}");
+    assert!(
+        exported.contains("X-FLUXMAIL-ORIGINAL-FN:Ada Local"),
+        "{exported}"
+    );
+
+    rig.fx.addressbook.clear_log();
+    sync(&rig);
+    assert_eq!(rig.fx.addressbook.log(), [format!("changes {BOOK}")]);
+    assert_eq!(
+        names(&contacts(&rig)),
+        ["Ada Server", "Sync conflict: Ada Local"]
+    );
+    assert_eq!(rig.fx.addressbook.count(BOOK), 1);
+}
+
+#[test]
+fn an_edit_made_while_a_remote_card_is_downloading_also_gets_a_recovery_copy() {
+    let rig = rig();
+    dav(&rig);
+    rig.fx
+        .addressbook
+        .put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    sync(&rig);
+    let ada = named(&rig, "Ada");
+    let mut storage = rig.fx.storage.clone();
+    rig.fx.addressbook.during_next_fetch(move || {
+        let mut contact = storage.contact(ada.id).unwrap().unwrap();
+        contact.contact.fields = fields("Ada During Fetch", "local@example.org");
+        contact.vcard = Some(edited(
+            contact.vcard.as_deref().unwrap(),
+            &contact.contact.uid,
+            &contact.contact.fields,
+            NOW,
+        ));
+        contact.state = ContactState::Modified;
+        storage.update_contact(&contact).unwrap();
+    });
+    rig.fx.addressbook.put(
+        BOOK,
+        &href("a"),
+        &card("ua", "Ada Server", "ada@example.org"),
+    );
+    sync_conflict(&rig);
+    assert_eq!(
+        names(&contacts(&rig)),
+        ["Ada Server", "Sync conflict: Ada During Fetch"]
+    );
+}
+
+#[test]
+fn a_conflicting_edit_survives_an_unreadable_remote_card_without_retrying_the_write() {
+    let rig = rig();
+    dav(&rig);
+    rig.fx
+        .addressbook
+        .put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    sync(&rig);
+    let ada = named(&rig, "Ada");
+    rig.engine
+        .execute(Command::EditContactChecked {
+            original: Box::new(ada),
+            fields: Box::new(fields("Ada Local", "ada@example.org")),
+        })
+        .unwrap();
+    rig.fx.addressbook.put(BOOK, &href("a"), "not a vCard");
+    sync_conflict(&rig);
+    let local = named(&rig, "Sync conflict: Ada Local");
+    assert_eq!(local.source, None);
+    assert_eq!(
+        rig.fx.addressbook.card(BOOK, &href("a")).unwrap().1,
+        "not a vCard"
+    );
+
+    rig.fx.addressbook.clear_log();
+    sync(&rig);
+    assert_eq!(rig.fx.addressbook.log(), [format!("changes {BOOK}")]);
+    assert_eq!(names(&contacts(&rig)), ["Sync conflict: Ada Local"]);
 }
 
 #[test]
@@ -902,7 +1417,42 @@ fn a_removal_is_hidden_at_once_and_reaches_the_server_at_the_next_sync() {
 }
 
 #[test]
-fn a_removal_of_a_card_the_server_changed_is_undone() {
+fn a_conflicting_removal_restores_the_contact_and_keeps_its_group_memberships() {
+    let rig = rig();
+    dav(&rig);
+    rig.fx
+        .addressbook
+        .put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    let group_card = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:team\r\nKIND:group\r\nFN:Team\r\nMEMBER:urn:uuid:ua\r\nEND:VCARD\r\n";
+    rig.fx.addressbook.put(BOOK, &href("group"), group_card);
+    sync(&rig);
+    let ada = named(&rig, "Ada");
+    assert_eq!(groups(&rig).first().unwrap().members, [ada.id]);
+    rig.engine
+        .execute(Command::RemoveContactChecked {
+            original: Box::new(ada.clone()),
+        })
+        .unwrap();
+    assert!(groups(&rig).first().unwrap().members.is_empty());
+    rig.fx.addressbook.put(
+        BOOK,
+        &href("a"),
+        &card("ua", "Ada Server", "ada@example.org"),
+    );
+    sync_conflict(&rig);
+    assert_eq!(names(&contacts(&rig)), ["Ada Server"]);
+    assert_eq!(groups(&rig).first().unwrap().members, [ada.id]);
+    assert_eq!(rig.fx.addressbook.count(BOOK), 2);
+
+    rig.fx.addressbook.clear_log();
+    sync(&rig);
+    assert_eq!(rig.fx.addressbook.log(), [format!("changes {BOOK}")]);
+    let (_, remote_group) = rig.fx.addressbook.card(BOOK, &href("group")).unwrap();
+    assert_eq!(remote_group, group_card);
+}
+
+#[test]
+fn a_removal_without_a_known_version_never_deletes_a_server_card() {
     let rig = rig();
     dav(&rig);
     rig.fx
@@ -910,16 +1460,26 @@ fn a_removal_of_a_card_the_server_changed_is_undone() {
         .put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
     sync(&rig);
     let ada = named(&rig, "Ada");
+    let mut stored = state_of(&rig, ada.id).unwrap();
+    stored.link.as_mut().unwrap().etag = None;
+    rig.fx.storage.clone().update_contact(&stored).unwrap();
     rig.engine
-        .execute(Command::RemoveContact { id: ada.id })
+        .execute(Command::RemoveContactChecked {
+            original: Box::new(ada),
+        })
         .unwrap();
     rig.fx.addressbook.put(
         BOOK,
         &href("a"),
         &card("ua", "Ada Server", "ada@example.org"),
     );
-    sync(&rig);
+    rig.fx.addressbook.clear_log();
+    sync_conflict(&rig);
     assert_eq!(names(&contacts(&rig)), ["Ada Server"]);
+    assert_eq!(
+        rig.fx.addressbook.log(),
+        [format!("fetch {}", href("a")), format!("changes {BOOK}")]
+    );
     assert_eq!(rig.fx.addressbook.count(BOOK), 1);
 }
 

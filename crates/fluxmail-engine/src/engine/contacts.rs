@@ -20,6 +20,7 @@ use crate::{
     Storage, StoredContact,
 };
 
+mod queries;
 mod sync;
 
 pub(crate) use sync::sync_account;
@@ -41,6 +42,17 @@ const MAX_IMPORT: usize = 32 * 1024 * 1024;
 const DAY: i64 = 86_400;
 
 impl Engine {
+    pub(super) fn remember_recipients(&self) -> Result<bool, Error> {
+        Ok(self.shared.lock()?.remember_recipients()?)
+    }
+
+    pub(super) fn set_remember_recipients(&self, enabled: bool) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        storage.set_remember_recipients(enabled)?;
+        storage.publish(Event::ContactsChanged);
+        Ok(())
+    }
+
     pub(super) fn contacts(&self, search: &str, limit: u32) -> Result<Vec<Contact>, Error> {
         let terms: Vec<String> = search.split_whitespace().map(str::to_lowercase).collect();
         let found = self.shared.lock()?.contacts(&terms)?;
@@ -126,11 +138,12 @@ impl Engine {
     pub(super) fn update_contact(
         &self,
         id: ContactId,
+        original: Option<&Contact>,
         mut fields: ContactFields,
     ) -> Result<(), Error> {
         let now = self.shared.clock.now();
         let mut storage = self.shared.lock()?;
-        let mut stored = visible(&*storage, id)?;
+        let mut stored = contact_for_mutation(&*storage, id, original)?;
         let held = &stored.contact.fields;
         // A name edited alone gives the person the given and family name
         // that go with it.
@@ -164,11 +177,18 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) fn remove_contact(&self, id: ContactId) -> Result<(), Error> {
-        let now = self.shared.clock.now();
+    pub(super) fn remove_contact(
+        &self,
+        id: ContactId,
+        original: Option<&Contact>,
+    ) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
-        let stored = visible(&*storage, id)?;
-        leave_groups(&mut *storage, &vcard::member_key(&stored.contact.uid), now)?;
+        let stored = contact_for_mutation(&*storage, id, original)?;
+        // Synced contacts are hidden while awaiting removal. Keep their
+        // memberships until the server accepts the deletion.
+        if stored.link.is_none() {
+            leave_groups(&mut *storage, &stored.contact, self.shared.clock.now())?;
+        }
         remove_stored(&mut *storage, stored)?;
         storage.publish(Event::ContactsChanged);
         Ok(())
@@ -204,6 +224,9 @@ impl Engine {
             .contacts(&[])?
             .into_iter()
             .chain(storage.contact_groups()?)
+            // A file is a local import, never an instruction to edit a
+            // matching UID on an account's server.
+            .filter(|stored| stored.contact.source.is_none())
             .map(|stored| (stored.contact.uid.clone(), stored))
             .collect();
         for (card, fields, members) in incoming {
@@ -337,7 +360,10 @@ impl Engine {
                 return Err(no_book_server());
             }
         }
-        sync_account(&self.shared, account).map(|_| ())
+        if sync_account(&self.shared, account)?.conflicted {
+            return Err(Error::ContactSyncConflict);
+        }
+        Ok(())
     }
 }
 
@@ -345,12 +371,12 @@ impl Engine {
     pub(super) fn contact_groups(&self) -> Result<Vec<ContactGroup>, Error> {
         let storage = self.shared.lock()?;
         let groups = storage.contact_groups()?;
-        let people = storage.contacts(&[])?;
+        if groups.is_empty() {
+            return Ok(Vec::new());
+        }
+        let people = storage.contact_candidates(false)?;
         drop(storage);
-        let ids: HashMap<String, ContactId> = people
-            .iter()
-            .map(|stored| (vcard::member_key(&stored.contact.uid), stored.contact.id))
-            .collect();
+        let ids = MemberIndex::new(&people);
         let mut found: Vec<ContactGroup> = groups
             .into_iter()
             .map(|stored| {
@@ -358,9 +384,10 @@ impl Engine {
                     .members
                     .iter()
                     .flatten()
-                    .filter_map(|key| ids.get(key).copied())
+                    .filter_map(|key| ids.resolve(&stored.contact.source, key))
                     .collect();
-                members.sort();
+                members.sort_unstable();
+                members.dedup();
                 ContactGroup {
                     id: stored.contact.id,
                     uid: stored.contact.uid,
@@ -384,8 +411,8 @@ impl Engine {
         let uid = new_uid()?;
         let now = self.shared.clock.now();
         let mut storage = self.shared.lock()?;
-        let keys = member_keys(&*storage, members)?;
         let source = new_source(&*storage, account, true)?;
+        let keys = member_keys(&*storage, members, &source)?;
         let state = if source.is_some() {
             ContactState::Created
         } else {
@@ -440,7 +467,7 @@ impl Engine {
         let mut storage = self.shared.lock()?;
         let group = visible_group(&*storage, id)?;
         let mut keys = group.members.clone().unwrap_or_default();
-        for key in member_keys(&*storage, members)? {
+        for key in member_keys(&*storage, members, &group.contact.source)? {
             if !keys.contains(&key) {
                 keys.push(key);
             }
@@ -458,7 +485,7 @@ impl Engine {
         let now = self.shared.clock.now();
         let mut storage = self.shared.lock()?;
         let group = visible_group(&*storage, id)?;
-        let gone = member_keys(&*storage, members)?;
+        let gone = member_keys(&*storage, members, &group.contact.source)?;
         let keys: Vec<String> = group
             .members
             .iter()
@@ -494,11 +521,61 @@ fn group_name(name: &str) -> Result<String, Error> {
     Ok(name.to_owned())
 }
 
+/// A UID is meaningful within a remote book. Local groups may reference
+/// another book, but never pick a mailbox arbitrarily if the UID collides.
+struct MemberIndex<'a> {
+    by_uid: HashMap<String, Vec<&'a fluxmail_proto::ContactSummary>>,
+}
+
+impl<'a> MemberIndex<'a> {
+    fn new(people: &'a [crate::ContactCandidate]) -> Self {
+        let mut index = Self {
+            by_uid: HashMap::new(),
+        };
+        for candidate in people {
+            let person = &candidate.summary;
+            if !person.collected {
+                index
+                    .by_uid
+                    .entry(vcard::member_key(&person.uid))
+                    .or_default()
+                    .push(person);
+            }
+        }
+        index
+    }
+
+    fn resolve(&self, source: &Option<ContactSource>, key: &str) -> Option<ContactId> {
+        let mut matching = self
+            .by_uid
+            .get(key)?
+            .iter()
+            .filter(|person| source.is_none() || &person.source == source);
+        let first = matching.next()?;
+        matching.next().is_none().then_some(first.id)
+    }
+}
+
 /// What a group's card calls each of `ids`, once.
-fn member_keys(storage: &dyn Storage, ids: &[ContactId]) -> Result<Vec<String>, Error> {
+fn member_keys(
+    storage: &dyn Storage,
+    ids: &[ContactId],
+    source: &Option<ContactSource>,
+) -> Result<Vec<String>, Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let people = storage.contact_candidates(false)?;
+    let index = MemberIndex::new(&people);
     let mut keys: Vec<String> = Vec::with_capacity(ids.len());
     for &id in ids {
         let key = vcard::member_key(&visible(storage, id)?.contact.uid);
+        if index.resolve(source, &key) != Some(id) {
+            return Err(Error::InvalidContact(
+                "save the contact in this address book and resolve any duplicate card IDs first"
+                    .to_owned(),
+            ));
+        }
         if !keys.contains(&key) {
             keys.push(key);
         }
@@ -523,8 +600,12 @@ fn write_members(
 }
 
 /// Takes the contact called `key` out of every group that lists it.
-fn leave_groups(storage: &mut dyn Storage, key: &str, now: i64) -> Result<(), Error> {
+fn leave_groups(storage: &mut dyn Storage, contact: &Contact, now: i64) -> Result<(), Error> {
+    let key = &vcard::member_key(&contact.uid);
     for group in storage.contact_groups()? {
+        if group.contact.source.is_some() && group.contact.source != contact.source {
+            continue;
+        }
         let kept: Option<Vec<String>> = group
             .members
             .as_ref()
@@ -629,6 +710,29 @@ fn visible(storage: &dyn Storage, id: ContactId) -> Result<StoredContact, Error>
         Ok(stored)
     } else {
         Err(Error::ContactNotFound(id))
+    }
+}
+
+/// Reads and compares the original under the same lock as the mutation.
+fn contact_for_mutation(
+    storage: &dyn Storage,
+    id: ContactId,
+    original: Option<&Contact>,
+) -> Result<StoredContact, Error> {
+    let Some(original) = original else {
+        return visible(storage, id);
+    };
+    match visible(storage, id) {
+        Ok(stored)
+            if stored.contact.fields == original.fields
+                && stored.contact.source == original.source
+                && stored.contact.uid == original.uid
+                && stored.contact.collected == original.collected =>
+        {
+            Ok(stored)
+        }
+        Ok(_) | Err(Error::ContactNotFound(_)) => Err(Error::ContactChanged(id)),
+        Err(error) => Err(error),
     }
 }
 
@@ -956,12 +1060,11 @@ fn recency_weight(age: i64) -> u64 {
     }
 }
 
-/// How often and how recently the person wrote to `contact`.
-fn frecency(contact: &Contact, now: i64) -> u64 {
-    let Some(last) = contact.last_used else {
-        return 0;
-    };
-    u64::from(contact.uses).saturating_mul(recency_weight(now.saturating_sub(last).max(0)))
+/// A contact's use count, weighted by how recently the person wrote to it.
+fn frecency(uses: u32, last_used: Option<i64>, now: i64) -> u64 {
+    last_used.map_or(0, |last| {
+        u64::from(uses) * recency_weight(now.saturating_sub(last).max(0))
+    })
 }
 
 /// The lowercase text a search looks in.
@@ -1060,7 +1163,7 @@ fn rank(found: Vec<StoredContact>, terms: &[String], now: i64, limit: u32) -> Ve
             let key = (
                 contact.collected,
                 Reverse(relevance),
-                Reverse(frecency(&contact, now)),
+                Reverse(frecency(contact.uses, contact.last_used, now)),
                 haystack.name,
                 contact.id,
             );
@@ -1133,6 +1236,9 @@ pub(crate) fn record_sent(
     entry: &OutboxEntry,
     now: i64,
 ) -> Result<bool, Error> {
+    if !storage.remember_recipients()? {
+        return Ok(false);
+    }
     let mut people: Vec<(String, Option<String>)> = Vec::new();
     let mut add = |address: &str, name: Option<&str>| {
         let address = address.trim();

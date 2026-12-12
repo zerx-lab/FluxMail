@@ -213,6 +213,74 @@ pub struct Contact {
     pub source: Option<ContactSource>,
 }
 
+/// Which part of the address book to browse.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum ContactScope {
+    /// Every contact the person saved, on this device or an account.
+    #[default]
+    Saved,
+    /// Saved and collected contacts together.
+    All,
+    /// Only contacts collected from sent mail.
+    Collected,
+    /// Saved contacts kept only on this device.
+    Local,
+    Account(AccountId),
+    Group(ContactId),
+    /// Contacts the person has written to.
+    Frequent,
+    /// Contacts with these ids, in the requested sort order.
+    Ids(Vec<ContactId>),
+}
+
+/// The order of a contact list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactSort {
+    #[default]
+    Name,
+    /// Most recently written to first.
+    Recent,
+    /// Most often written to first.
+    Frequency,
+    /// Saved contacts first, then best match and recent use.
+    Relevance,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContactPageRequest {
+    pub search: String,
+    pub scope: ContactScope,
+    pub sort: ContactSort,
+    /// The number of matching contacts to skip in the requested order.
+    pub offset: u32,
+    /// The number of rows to return. Zero asks for the engine's maximum.
+    pub limit: u32,
+}
+
+/// A row of the address book. Ask for `Query::Contact` for the full card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactSummary {
+    pub id: ContactId,
+    pub uid: String,
+    pub name: String,
+    pub organization: String,
+    pub emails: Vec<ContactEmail>,
+    pub collected: bool,
+    pub uses: u32,
+    pub last_used: Option<i64>,
+    pub source: Option<ContactSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactPage {
+    pub items: Vec<ContactSummary>,
+    /// All matches within the scope and search, before paging.
+    pub total: u32,
+}
+
 /// The CardDAV server of an account (RFC 6352). Its address books sync with
 /// the account's own sync rounds and on request.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

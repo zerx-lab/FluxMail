@@ -584,6 +584,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     TRANSFER_STEP,
     ATTACHMENT_FLAGS_STEP,
     ACCOUNT_SYNC_INTERVAL_STEP,
+    "CREATE TABLE contact_preferences (
+        id INTEGER PRIMARY KEY,
+        remember_recipients INTEGER NOT NULL
+    ) STRICT;",
 ];
 
 /// Schema step of the transfer slice (backup, export and new mail

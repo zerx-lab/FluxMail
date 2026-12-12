@@ -46,12 +46,13 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use fluxmail_engine::{
-    Authority, AutocryptPeer, BodyState, DirectoryFields, DirtyMessage, DkimSetup, HeldKey,
-    Inserted, InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord,
-    MailboxStatus, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText,
-    NetworkOptions, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind, OutboxEntry,
-    OutboxPhase, QueuedOp, Relocated, Relocation, Storage, StorageError, StoredAddressBook,
-    StoredContact, StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks, Uid,
+    Authority, AutocryptPeer, BodyState, ContactCandidate, DirectoryFields, DirtyMessage,
+    DkimSetup, HeldKey, Inserted, InvitationRecord, JunkModel, JunkTraining, LocalRules,
+    MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced, MessageLocation,
+    MessageRef, MessageText, NetworkOptions, NewKey, NewMessage, NewOutbox, ObjectRef, OpId,
+    OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Storage, StorageError,
+    StoredAddressBook, StoredContact, StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks,
+    Uid,
 };
 use fluxmail_proto::{
     Account, AccountId, CardDavSettings, CertificatePin, ContactId, CryptoScheme, Directory,
@@ -167,6 +168,15 @@ impl SqliteStorage {
 }
 
 impl Storage for SqliteStorage {
+    fn remember_recipients(&self) -> Result<bool, StorageError> {
+        self.worker.run(contacts::remember_recipients)
+    }
+
+    fn set_remember_recipients(&mut self, enabled: bool) -> Result<(), StorageError> {
+        self.worker
+            .run(move |db| contacts::set_remember_recipients(db, enabled))
+    }
+
     // Accounts
 
     fn accounts(&self) -> Result<Vec<Account>, StorageError> {
@@ -673,6 +683,16 @@ impl Storage for SqliteStorage {
         let criteria = criteria.clone();
         self.worker
             .run(move |db| search::search(db, scope, &criteria, after, limit))
+    }
+
+    fn correspondence(
+        &self,
+        request: &fluxmail_proto::Correspondence,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let request = request.clone();
+        self.worker
+            .run(move |db| search::correspondence(db, &request, limit))
     }
 
     fn search_snippets(
@@ -1228,6 +1248,17 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| contacts::contacts(db, &terms))
     }
 
+    fn contact_candidates(&self, searchable: bool) -> Result<Vec<ContactCandidate>, StorageError> {
+        self.worker
+            .run(move |db| contacts::contact_candidates(db, searchable))
+    }
+
+    fn contacts_by_email(&self, address: &str) -> Result<Vec<StoredContact>, StorageError> {
+        let address = address.to_owned();
+        self.worker
+            .run(move |db| contacts::contacts_by_email(db, &address))
+    }
+
     fn contact_groups(&self) -> Result<Vec<StoredContact>, StorageError> {
         self.worker.run(contacts::contact_groups)
     }
@@ -1246,6 +1277,17 @@ impl Storage for SqliteStorage {
         let contact = contact.clone();
         self.worker
             .run(move |db| contacts::update_contact(db, &contact))
+    }
+
+    fn replace_contact_with_recovery(
+        &mut self,
+        remote: &StoredContact,
+        recovery: &StoredContact,
+    ) -> Result<(), StorageError> {
+        let remote = remote.clone();
+        let recovery = recovery.clone();
+        self.worker
+            .run(move |db| contacts::replace_contact_with_recovery(db, &remote, &recovery))
     }
 
     fn delete_contact(&mut self, id: ContactId) -> Result<bool, StorageError> {

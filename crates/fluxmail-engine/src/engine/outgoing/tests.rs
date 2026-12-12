@@ -2157,6 +2157,24 @@ fn what_the_server_said_it_lacks_refuses_a_draft_before_it_is_queued() {
 }
 
 #[test]
+fn disabling_contact_history_excludes_successful_deliveries_including_bcc() {
+    let (fixture, account, smtp) = setup();
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    engine
+        .execute(Command::SetRememberRecipients { enabled: false })
+        .unwrap();
+    queue(&engine, draft(account));
+    until(&events, |event| matches!(event, Event::MessageSent { .. }));
+    let history = engine
+        .query(Query::Contacts {
+            search: String::new(),
+            limit: 0,
+        })
+        .unwrap();
+    assert!(matches!(history,Response::Contacts(rows) if rows.is_empty()));
+}
+
+#[test]
 fn sending_collects_the_recipients_and_the_sender_answered_as_contacts() {
     let contacts = |engine: &Engine| match engine
         .query(Query::Contacts {

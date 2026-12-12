@@ -2,9 +2,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AbuseKind, Account, AccountId, AccountSync, AclEntry, AclRights, AutocryptPreference, Bytes,
-    CardDavSettings, CertificateInfo, Contact, ContactFields, ContactGroup, ContactId, CustomOAuth,
-    Directory, DirectoryEntry, DirectoryId, DiscoveredKey, DkimKeyConfig, DkimKeySource, Draft,
-    EmailAddress, EncryptionRecommendation, Endpoint, Failure, FlagChange, Identity,
+    CardDavSettings, CertificateInfo, Contact, ContactFields, ContactGroup, ContactId, ContactPage,
+    ContactPageRequest, CustomOAuth, Directory, DirectoryEntry, DirectoryId, DiscoveredKey,
+    DkimKeyConfig, DkimKeySource, Draft, EmailAddress, EncryptionRecommendation, Endpoint,
+    Failure, FlagChange, Identity,
     IdentityFields, IdentityId, InvitationResponse, JmapAccount, JunkFilter, KeyGeneration, KeyId,
     KeyImport, KeyInfo, KeyPublication, KeyPublishTarget, KeyRevocationReason, Keyserver, Mailbox,
     MailboxId, MailboxRole, MessageAuthentication, MessageBody, MessageFormat, MessageId,
@@ -115,6 +116,10 @@ pub enum Query {
     /// Messages matching a search, newest first, with what asking the
     /// servers came to.
     Search(Search),
+    /// Local messages with exact matches in the stored From, To or Cc fields.
+    Correspondence(crate::Correspondence),
+    /// The current local summary of a single message.
+    MessageSummary { id: MessageId },
     /// An account's local junk filter: whether it is on and how much it has
     /// learned.
     JunkFilter { account: AccountId },
@@ -232,6 +237,15 @@ pub enum Query {
     /// in that order. At most `limit` contacts, and never more than
     /// `MAX_PAGE_SIZE` of the engine; 0 asks for that many.
     Contacts { search: String, limit: u32 },
+    /// A sorted page of photo-free contact summaries within the requested scope.
+    ContactPage { request: ContactPageRequest },
+    /// Every visible card holding this exact address, ignoring ASCII case.
+    /// Saved cards precede collected cards, then by id.
+    ContactsByEmail { address: String },
+    /// Configured accounts that can hold a newly added contact now.
+    ContactAccounts,
+    /// Local recipient history policy, independent of address book sync.
+    RememberRecipients,
     /// One contact. Refused with
     /// [`FailureKind::NotFound`](crate::FailureKind) when there is none.
     Contact { id: ContactId },
@@ -357,6 +371,8 @@ pub enum Response {
     DkimKey(Option<DkimKeyConfig>),
     Attachment(Bytes),
     Search(SearchResult),
+    Correspondence(crate::CorrespondencePage),
+    MessageSummary(MessageSummary),
     JunkFilter(JunkFilter),
     SyncStates(Vec<AccountSync>),
     PendingOperations(Vec<PendingOperation>),
@@ -384,6 +400,10 @@ pub enum Response {
     AutocryptSetupCode(String),
     DiscoverOAuth(CustomOAuth),
     Contacts(Vec<Contact>),
+    ContactPage(ContactPage),
+    ContactsByEmail(Vec<Contact>),
+    ContactAccounts(Vec<AccountId>),
+    RememberRecipients(bool),
     Contact(Contact),
     ExportVcard(Bytes),
     CardDav(Option<CardDavSettings>),
@@ -970,15 +990,30 @@ pub enum Command {
         id: ContactId,
         fields: ContactFields,
     },
+    /// Edits a contact only if the original still matches its current
+    /// editable fields and identity. Usage statistics do not affect the
+    /// check. A changed or removed contact returns [`crate::FailureKind::Conflict`].
+    EditContactChecked {
+        original: Box<Contact>,
+        fields: Box<ContactFields>,
+    },
+    /// Removes a contact only if the original still matches its current
+    /// editable fields and identity. A changed or removed contact returns
+    /// [`crate::FailureKind::Conflict`].
+    RemoveContactChecked {
+        original: Box<Contact>,
+    },
     /// Removes a contact. A synced contact is removed from its server at
     /// the next sync of its contacts. Answered with
     /// [`Event::ContactsChanged`].
     RemoveContact {
         id: ContactId,
     },
+    /// Enable or disable recipient history for future sends. Retains existing records.
+    SetRememberRecipients { enabled: bool },
     /// Imports the contacts of vCard text (versions 2.1, 3.0 and 4.0, one
-    /// card or many). A card whose `UID` matches a contact held here
-    /// replaces that contact. A card with `KIND:group` (or Apple's
+    /// card or many). A matching `UID` updates a local card only, never
+    /// an account's synced contact. A card with `KIND:group` (or Apple's
     /// `X-ADDRESSBOOKSERVER-KIND:group`) becomes a contact group. Answered
     /// with [`Event::ContactsChanged`]; a text that
     /// holds no card is refused with
@@ -998,9 +1033,12 @@ pub enum Command {
         #[serde(default)]
         password: Option<String>,
     },
-    /// Syncs the account's CardDAV address books now: uploads what changed
-    /// here, then reads what changed on the server. Blocks on the server.
-    /// Answered with [`Event::ContactsChanged`].
+    /// Syncs the account's address books now: uploads what changed here,
+    /// then reads what changed on the server. Blocks on the server.
+    /// Answered with [`Event::ContactsChanged`]. Conflicts leave the
+    /// server's version, preserve local edits in a recovery copy, and
+    /// cancel conflicting removals. The command also reports
+    /// [`crate::FailureKind::Conflict`] when a conflict was resolved.
     SyncContacts {
         account: AccountId,
     },
@@ -3323,6 +3361,42 @@ mod tests {
     }
 
     #[test]
+    fn contact_page_and_exact_lookup_round_trip() {
+        use crate::{ContactScope, ContactSort, ContactSummary};
+
+        let page = ContactPage {
+            items: vec![ContactSummary {
+                id: ContactId::new(8),
+                uid: "uid-8".to_owned(),
+                name: "张小明".to_owned(),
+                organization: "Example".to_owned(),
+                emails: Vec::new(),
+                collected: false,
+                uses: 3,
+                last_used: Some(123),
+                source: None,
+            }],
+            total: 4,
+        };
+        round_trip(&Query::ContactPage {
+            request: ContactPageRequest {
+                search: "zhang".to_owned(),
+                scope: ContactScope::Account(AccountId::new(2)),
+                sort: ContactSort::Relevance,
+                offset: 1,
+                limit: 1,
+            },
+        });
+        round_trip(&Response::ContactPage(page));
+        round_trip(&Query::ContactsByEmail {
+            address: "ada@example.org".to_owned(),
+        });
+        round_trip(&Response::ContactsByEmail(Vec::new()));
+        round_trip(&Query::ContactAccounts);
+        round_trip(&Response::ContactAccounts(vec![AccountId::new(2)]));
+    }
+
+    #[test]
     fn contacts_and_card_dav_round_trip() {
         use crate::{
             CardDavSettings, Contact, ContactAddress, ContactDate, ContactEmail, ContactFields,
@@ -3379,7 +3453,7 @@ mod tests {
             account: AccountId::new(2),
         });
         round_trip(&Response::Contacts(vec![contact.clone()]));
-        round_trip(&Response::Contact(contact));
+        round_trip(&Response::Contact(contact.clone()));
         round_trip(&Response::ExportVcard(Bytes(b"BEGIN:VCARD\r\n".to_vec())));
         round_trip(&Response::CardDav(Some(settings.clone())));
         round_trip(&Response::CardDav(None));
@@ -3390,7 +3464,14 @@ mod tests {
             },
             Command::UpdateContact {
                 id: ContactId::new(7),
-                fields,
+                fields: fields.clone(),
+            },
+            Command::EditContactChecked {
+                original: Box::new(contact.clone()),
+                fields: Box::new(fields),
+            },
+            Command::RemoveContactChecked {
+                original: Box::new(contact),
             },
             Command::RemoveContact {
                 id: ContactId::new(7),

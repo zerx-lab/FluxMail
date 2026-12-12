@@ -178,6 +178,12 @@ pub enum Error {
     },
     #[error("no contact has id {0}")]
     ContactNotFound(ContactId),
+    #[error("contact {0} changed or was removed")]
+    ContactChanged(ContactId),
+    #[error(
+        "the server kept its contact changes; check the address book for local sync conflict copies or restored contacts"
+    )]
+    ContactSyncConflict,
     /// A contact, vCard or CardDAV setting that cannot be kept as given.
     #[error("{0}")]
     InvalidContact(String),
@@ -247,6 +253,8 @@ impl From<Error> for Failure {
             | Error::OperationNotFailed(_)
             | Error::SavedSearchExists(_)
             | Error::TemplateExists(_)
+            | Error::ContactChanged(_)
+            | Error::ContactSyncConflict
             | Error::MailboxExists(_) => FailureKind::Conflict,
             Error::AccountNotFound(_)
             | Error::KeyNotFound(_)

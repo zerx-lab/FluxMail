@@ -9,7 +9,7 @@
 //! card is named by the URL of its resource (`href`) and versioned by its
 //! entity tag (`etag`), both opaque to the engine.
 
-use fluxmail_proto::{Contact, ContactFields};
+use fluxmail_proto::{Contact, ContactFields, ContactSummary};
 
 use crate::{Login, RemoteError};
 
@@ -34,6 +34,14 @@ pub fn contact_search_text(fields: &ContactFields) -> String {
         text.push_str(&line.to_lowercase());
     }
     text
+}
+
+/// The storage projection for a contact list. Search text is only needed
+/// when the list is filtered by text.
+#[derive(Debug)]
+pub struct ContactCandidate {
+    pub summary: ContactSummary,
+    pub search: String,
 }
 
 /// Recovers contact details and group membership from a saved vCard for

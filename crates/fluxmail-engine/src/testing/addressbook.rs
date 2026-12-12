@@ -41,6 +41,7 @@ struct Data {
     log: Vec<String>,
     /// The `(url, username)` of every session opened.
     sessions: Vec<(String, String)>,
+    during_fetch: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// Address books by URL. Clones share state.
@@ -101,6 +102,11 @@ impl FakeAddressBook {
         if book.cards.remove(href).is_some() {
             book.removed.push((href.to_owned(), book.revision));
         }
+    }
+
+    /// Runs an action during the next fetch, before the engine applies its cards.
+    pub(crate) fn during_next_fetch(&self, action: impl FnOnce() + Send + 'static) {
+        locked(&self.0).during_fetch = Some(Box::new(action));
     }
 
     /// The card and its entity tag as the server holds it.
@@ -266,6 +272,10 @@ impl AddressBookSession for Session {
     }
 
     fn fetch(&mut self, book: &str, hrefs: &[String]) -> Result<Vec<RemoteCard>, RemoteError> {
+        let action = locked(&self.0).during_fetch.take();
+        if let Some(action) = action {
+            action();
+        }
         let mut data = locked(&self.0);
         let mut found = Vec::new();
         for href in hrefs {

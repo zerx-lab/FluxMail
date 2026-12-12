@@ -12,11 +12,13 @@
 //! [`Storage::search`](fluxmail_engine::Storage::search) comes from.
 
 use fluxmail_engine::StorageError;
-use fluxmail_proto::{MessageId, MessageSummary, SearchCriteria, SearchScope};
+use fluxmail_proto::{
+    Correspondence, CorrespondenceDirection, MessageId, MessageSummary, SearchCriteria, SearchScope,
+};
 use sea_orm::ConnectionTrait;
 use sea_orm::sea_query::Value;
 
-use crate::convert::role_text;
+use crate::convert::{encode, role_text};
 use crate::db::{column, query};
 use crate::messages::summaries_in_order;
 
@@ -182,6 +184,63 @@ pub(crate) fn search(
     for row in &rows {
         ids.push(column::<i64>(row, "id")?);
     }
+    summaries_in_order(db, &ids)
+}
+
+/// Compare the address property of each stored person before applying the
+/// page limit. The full-text index mixes names and addresses into one field.
+pub(crate) fn correspondence(
+    db: &impl ConnectionTrait,
+    request: &Correspondence,
+    limit: u32,
+) -> Result<Vec<MessageSummary>, StorageError> {
+    const SENDER: &str =
+        "json_extract(m.sender, '$.address') COLLATE NOCASE IN (SELECT address FROM addresses)";
+    const TO: &str = "EXISTS (
+        SELECT 1 FROM json_each(m.recipients) AS recipient
+        WHERE json_extract(recipient.value, '$.address') COLLATE NOCASE IN (SELECT address FROM addresses)
+    )";
+    const CC: &str = "EXISTS (
+        SELECT 1 FROM json_each(m.cc) AS recipient
+        WHERE json_extract(recipient.value, '$.address') COLLATE NOCASE IN (SELECT address FROM addresses)
+    )";
+
+    let addresses: Vec<_> = request
+        .addresses
+        .iter()
+        .map(|address| address.trim())
+        .filter(|address| !address.is_empty())
+        .collect();
+    if addresses.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let matching = match request.direction {
+        CorrespondenceDirection::All => format!("{SENDER} OR {TO} OR {CC}"),
+        CorrespondenceDirection::From => SENDER.to_owned(),
+        CorrespondenceDirection::To => format!("{TO} OR {CC}"),
+    };
+    let mut values = vec![encode(&addresses)?.into()];
+    let cursor = if let Some(after) = request.after {
+        values.push(after.date.into());
+        values.push(after.id.get().into());
+        " AND (m.date, m.id) < (?, ?)"
+    } else {
+        ""
+    };
+    values.push(i64::from(limit).into());
+    let rows = query(
+        db,
+        &format!(
+            "WITH addresses(address) AS MATERIALIZED (SELECT value FROM json_each(?))
+             SELECT m.id AS id FROM messages AS m WHERE m.draft = 0{cursor} AND ({matching})
+             ORDER BY m.date DESC, m.id DESC LIMIT ?"
+        ),
+        values,
+    )?;
+    let ids = rows
+        .iter()
+        .map(|row| column::<i64>(row, "id"))
+        .collect::<Result<Vec<_>, _>>()?;
     summaries_in_order(db, &ids)
 }
 

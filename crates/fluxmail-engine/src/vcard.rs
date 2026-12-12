@@ -286,6 +286,14 @@ impl VCard {
         }
     }
 
+    /// Gives a local recovery card its own identity and visible name,
+    /// leaving its structured name and every other property intact.
+    pub(crate) fn mark_sync_conflict(&mut self, uid: &str, name: &str, original_name: &str) {
+        self.set("UID", Some(escape(uid)));
+        self.set("FN", Some(escape(name)));
+        self.set("X-FLUXMAIL-ORIGINAL-FN", Some(escape(original_name)));
+    }
+
     /// What the address book keeps of the card.
     pub fn fields(&self) -> ContactFields {
         let emails = self

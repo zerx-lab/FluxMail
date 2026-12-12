@@ -3,9 +3,10 @@
 use std::collections::BTreeMap;
 
 use fluxmail_proto::{
-    AccountId, AttachmentLocation, Bytes, Event, MailboxId, MessageBody, MessageId, MessageScope,
-    MessageSource, MessageSummary, PartId, Quota, QuotaLimit, RemoteSearch, Report, ReportKind,
-    Search, SearchCriteria, SearchCursor, SearchResult, SearchScope, SearchSnippet, ServerSettings,
+    AccountId, AttachmentLocation, Bytes, Correspondence, CorrespondenceCursor,
+    CorrespondencePage, Event, MailboxId, MessageBody, MessageId, MessageScope, MessageSource,
+    MessageSummary, PartId, Quota, QuotaLimit, RemoteSearch, Report, ReportKind, Search,
+    SearchCriteria, SearchCursor, SearchResult, SearchScope, SearchSnippet, ServerSettings,
     ThreadId, ThreadNode, ThreadSummary,
 };
 
@@ -32,6 +33,36 @@ impl Engine {
         }
         let limit = limit.min(Self::MAX_PAGE_SIZE);
         Ok(self.shared.lock()?.messages(scope, before, limit)?)
+    }
+
+    pub(super) fn message_summary(&self, id: MessageId) -> Result<MessageSummary, Error> {
+        self.shared
+            .lock()?
+            .summaries(&[id])?
+            .pop()
+            .ok_or(Error::MessageNotFound(id))
+    }
+
+    pub(super) fn correspondence(&self, request: Correspondence) -> Result<CorrespondencePage, Error> {
+        let limit = request.limit.min(Self::MAX_PAGE_SIZE);
+        if limit == 0 || request.addresses.iter().all(|address| address.trim().is_empty()) {
+            return Ok(CorrespondencePage {
+                messages: Vec::new(),
+                next: None,
+            });
+        }
+        let mut messages = self.shared.lock()?.correspondence(&request, limit + 1)?;
+        let more = u32::try_from(messages.len()).is_ok_and(|count| count > limit);
+        let next = if more {
+            messages.pop();
+            messages.last().map(|message| CorrespondenceCursor {
+                date: message.date,
+                id: message.id,
+            })
+        } else {
+            None
+        };
+        Ok(CorrespondencePage { messages, next })
     }
 
     /// Up to `limit` conversations of `scope`, the one with the newest

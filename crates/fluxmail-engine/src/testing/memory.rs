@@ -8,24 +8,24 @@ use std::sync::{Arc, Mutex};
 
 use fluxmail_proto::{
     Account, AccountId, AccountProxy, CardDavSettings, CertificatePin, ContactId, ContactSource,
-    Correspondent, CryptoScheme, Directory, DirectoryId, Identity, IdentityFields, IdentityId,
-    KeyId, KeyInfo, KeyPublication, KeyVerification, Keyserver, Mailbox, MailboxId, MailboxRole,
-    MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount, OutboxId, OutboxItem,
-    OutboxState, PartId, Proxy, ProxyRoute, ReceiptPolicy, RemoteContentRule, SavedSearch,
-    SavedSearchId, Search, SearchCriteria, SearchScope, ServerSettings, ThreadId, ThreadSummary,
-    TrustedCertificate,
+    ContactSummary, Correspondent, CryptoScheme, Directory, DirectoryId, Identity, IdentityFields,
+    IdentityId, KeyId, KeyInfo, KeyPublication, KeyVerification, Keyserver, Mailbox, MailboxId,
+    MailboxRole, MessageFlags, MessageId, MessageScope, MessageSummary, NewAccount, OutboxId,
+    OutboxItem, OutboxState, PartId, Proxy, ProxyRoute, ReceiptPolicy, RemoteContentRule,
+    SavedSearch, SavedSearchId, Search, SearchCriteria, SearchScope, ServerSettings, ThreadId,
+    ThreadSummary, TrustedCertificate,
 };
 
 use super::locked;
 use crate::threading::{SUBJECT_WINDOW, SubjectKey, subject_key};
 use crate::{
-    Authority, AutocryptPeer, BodyState, ContactState, DirectoryFields, DirtyMessage, DkimSetup,
-    HeldKey, Inserted, InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess,
-    MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef,
-    MessageText, NetworkOptions, NewKey, NewMessage, NewOutbox, ObjectRef, OpId, OpKind,
-    OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Storage, StorageError,
-    StoredAddressBook, StoredContact, StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks,
-    TokenCounts, Uid, contact_search_text,
+    Authority, AutocryptPeer, BodyState, ContactCandidate, ContactState, DirectoryFields,
+    DirtyMessage, DkimSetup, HeldKey, Inserted, InvitationRecord, JunkModel, JunkTraining,
+    LocalRules, MailboxAccess, MailboxRecord, MailboxStatus, MailboxUpdate, MailboxesReplaced,
+    MessageLocation, MessageRef, MessageText, NetworkOptions, NewKey, NewMessage, NewOutbox,
+    ObjectRef, OpId, OpKind, OutboxEntry, OutboxPhase, QueuedOp, Relocated, Relocation, Storage,
+    StorageError, StoredAddressBook, StoredContact, StoredMailbox, StoredNetwork, StoredSmimeTrust,
+    ThreadLinks, TokenCounts, Uid, contact_search_text,
 };
 use fluxmail_proto::{ReplyReminder, RetentionPolicy, Template, TemplateDraft, TemplateId};
 
@@ -46,6 +46,7 @@ struct StorageData {
     prefer_encrypt: HashSet<AccountId>,
     proxy: Option<Proxy>,
     options: NetworkOptions,
+    history_disabled: bool,
     account_proxies: Vec<AccountProxy>,
     authorities: Vec<Authority>,
     smime_authorities: Vec<Authority>,
@@ -638,6 +639,15 @@ impl MemoryStorage {
 }
 
 impl Storage for MemoryStorage {
+    fn remember_recipients(&self) -> Result<bool, StorageError> {
+        Ok(!locked(&self.0).history_disabled)
+    }
+
+    fn set_remember_recipients(&mut self, enabled: bool) -> Result<(), StorageError> {
+        locked(&self.0).history_disabled = !enabled;
+        Ok(())
+    }
+
     fn accounts(&self) -> Result<Vec<Account>, StorageError> {
         Ok(locked(&self.0).accounts.clone())
     }
@@ -2165,6 +2175,43 @@ impl Storage for MemoryStorage {
             .collect())
     }
 
+    fn correspondence(
+        &self,
+        request: &fluxmail_proto::Correspondence,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        use fluxmail_proto::CorrespondenceDirection::{All, From, To};
+
+        let data = locked(&self.0);
+        let matches_address = |person: &Correspondent| {
+            request.addresses.iter().any(|address| {
+                let address = address.trim();
+                !address.is_empty() && person.address.eq_ignore_ascii_case(address)
+            })
+        };
+        let mut messages: Vec<_> = data
+            .messages
+            .iter()
+            .map(|message| &message.summary)
+            .filter(|summary| {
+                !summary.flags.draft
+                    && request
+                        .after
+                        .is_none_or(|after| (summary.date, summary.id) < (after.date, after.id))
+                    && ((matches!(request.direction, All | From)
+                        && summary.from.as_ref().is_some_and(matches_address))
+                        || (matches!(request.direction, All | To)
+                            && summary.to.iter().chain(&summary.cc).any(matches_address)))
+            })
+            .collect();
+        messages.sort_unstable_by_key(|summary| std::cmp::Reverse((summary.date, summary.id)));
+        Ok(messages
+            .into_iter()
+            .take(usize::try_from(limit).unwrap())
+            .cloned()
+            .collect())
+    }
+
     fn search_snippets(
         &self,
         criteria: &SearchCriteria,
@@ -3450,6 +3497,55 @@ impl Storage for MemoryStorage {
             .collect())
     }
 
+    fn contact_candidates(&self, searchable: bool) -> Result<Vec<ContactCandidate>, StorageError> {
+        let data = locked(&self.0);
+        Ok(data
+            .contacts
+            .iter()
+            .filter(|stored| stored.state != ContactState::Deleted && stored.members.is_none())
+            .map(|stored| {
+                let contact = &stored.contact;
+                let fields = &contact.fields;
+                ContactCandidate {
+                    summary: ContactSummary {
+                        id: contact.id,
+                        uid: contact.uid.clone(),
+                        name: fields.name.clone(),
+                        organization: fields.organization.clone(),
+                        emails: fields.emails.clone(),
+                        collected: contact.collected,
+                        uses: contact.uses,
+                        last_used: contact.last_used,
+                        source: data.resolved_source(stored),
+                    },
+                    search: if searchable {
+                        contact_search_text(fields)
+                    } else {
+                        String::new()
+                    },
+                }
+            })
+            .collect())
+    }
+
+    fn contacts_by_email(&self, address: &str) -> Result<Vec<StoredContact>, StorageError> {
+        let data = locked(&self.0);
+        Ok(data
+            .contacts
+            .iter()
+            .filter(|stored| stored.state != ContactState::Deleted && stored.members.is_none())
+            .filter(|stored| {
+                stored
+                    .contact
+                    .fields
+                    .emails
+                    .iter()
+                    .any(|email| email.address.eq_ignore_ascii_case(address))
+            })
+            .map(|stored| data.resolved(stored))
+            .collect())
+    }
+
     fn contact_groups(&self) -> Result<Vec<StoredContact>, StorageError> {
         let data = locked(&self.0);
         let mut found: Vec<StoredContact> = data
@@ -3494,6 +3590,30 @@ impl Storage for MemoryStorage {
         *slot = contact.clone();
         data.writes += 1;
         Ok(true)
+    }
+
+    fn replace_contact_with_recovery(
+        &mut self,
+        remote: &StoredContact,
+        recovery: &StoredContact,
+    ) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        let Some(slot) = data
+            .contacts
+            .iter_mut()
+            .find(|stored| stored.contact.id == remote.contact.id)
+        else {
+            return Err(failure(
+                "the contact whose edits conflicted no longer exists",
+            ));
+        };
+        *slot = remote.clone();
+        let mut recovery = recovery.clone();
+        data.last_contact += 1;
+        recovery.contact.id = ContactId::new(data.last_contact);
+        data.contacts.push(recovery);
+        data.writes += 1;
+        Ok(())
     }
 
     fn delete_contact(&mut self, id: ContactId) -> Result<bool, StorageError> {
@@ -3855,19 +3975,32 @@ impl Storage for MemoryStorage {
 impl StorageData {
     /// `stored` with the name of its address book as the book is known now.
     fn resolved(&self, stored: &StoredContact) -> StoredContact {
+        let source = self.current_book_name(stored);
         let mut stored = stored.clone();
-        if let (Some(source), Some(link)) = (&mut stored.contact.source, &stored.link)
-            && let Some(book) = self
-                .address_books
-                .iter()
-                .find(|book| book.account == source.account && book.href == link.book)
-        {
-            *source = ContactSource {
-                account: source.account,
-                addressbook: book.name.clone(),
-            };
+        if let (Some(source), Some(name)) = (&mut stored.contact.source, source) {
+            source.addressbook = name.to_owned();
         }
         stored
+    }
+
+    fn resolved_source(&self, stored: &StoredContact) -> Option<ContactSource> {
+        let source = stored.contact.source.as_ref()?;
+        Some(ContactSource {
+            account: source.account,
+            addressbook: self
+                .current_book_name(stored)
+                .unwrap_or(&source.addressbook)
+                .to_owned(),
+        })
+    }
+
+    fn current_book_name(&self, stored: &StoredContact) -> Option<&str> {
+        let source = stored.contact.source.as_ref()?;
+        let link = stored.link.as_ref()?;
+        self.address_books
+            .iter()
+            .find(|book| book.account == source.account && book.href == link.book)
+            .map(|book| book.name.as_str())
     }
 }
 /// Removes the key and the peers' reference to it.

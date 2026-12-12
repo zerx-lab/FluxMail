@@ -5,23 +5,50 @@
 use std::io;
 
 use fluxmail_engine::{
-    BookState, ContactLink, ContactState, StorageError, StoredAddressBook, StoredContact,
-    contact_search_text,
+    BookState, ContactCandidate, ContactLink, ContactState, StorageError, StoredAddressBook,
+    StoredContact, contact_search_text,
 };
 use fluxmail_proto::{
     AccountId, CardDavSettings, Contact, ContactAddress, ContactDate, ContactFields, ContactId,
-    ContactPhoto, ContactSource, ContactUrl,
+    ContactPhoto, ContactSource, ContactSummary, ContactUrl,
 };
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, Set,
+    FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::convert::{decode, encode};
 use crate::db::{backend, write};
 use crate::entity::{address_book, card_dav_setting, contact};
+
+pub(crate) fn remember_recipients(db: &DatabaseConnection) -> Result<bool, StorageError> {
+    use crate::entity::contact_preference::Entity;
+    Ok(Entity::find_by_id(1)
+        .one(db)
+        .map_err(backend)?
+        .is_none_or(|row| row.remember_recipients))
+}
+
+pub(crate) fn set_remember_recipients(
+    db: &DatabaseConnection,
+    enabled: bool,
+) -> Result<(), StorageError> {
+    use crate::entity::contact_preference::{ActiveModel, Column, Entity};
+    Entity::insert(ActiveModel {
+        id: Set(1),
+        remember_recipients: Set(enabled),
+    })
+    .on_conflict(
+        OnConflict::column(Column::Id)
+            .update_column(Column::RememberRecipients)
+            .to_owned(),
+    )
+    .exec_without_returning(db)
+    .map_err(backend)?;
+    Ok(())
+}
 
 fn state_text(state: ContactState) -> &'static str {
     match state {
@@ -93,17 +120,9 @@ fn convert(
         }),
         _ => None,
     };
-    let source = row.account_id.map(|account| {
-        let known = row.book_href.as_ref().and_then(|href| {
-            books
-                .iter()
-                .find(|book| book.account_id == account && &book.href == href)
-        });
-        ContactSource {
-            account: AccountId::new(account),
-            addressbook: known.map_or_else(|| row.addressbook.clone(), |book| book.name.clone()),
-        }
-    });
+    let source = row
+        .account_id
+        .map(|account| resolve_source(account, row.addressbook, row.book_href.as_deref(), books));
     let details: Details = decode(&row.details)?;
     Ok(StoredContact {
         contact: Contact {
@@ -136,6 +155,23 @@ fn convert(
         members: row.members.as_deref().map(decode).transpose()?,
         state: state_of(&row.state)?,
     })
+}
+
+fn resolve_source(
+    account: i64,
+    fallback: String,
+    href: Option<&str>,
+    books: &[address_book::Model],
+) -> ContactSource {
+    let known = href.and_then(|href| {
+        books
+            .iter()
+            .find(|book| book.account_id == account && book.href == href)
+    });
+    ContactSource {
+        account: AccountId::new(account),
+        addressbook: known.map_or(fallback, |book| book.name.clone()),
+    }
 }
 
 fn all_books(db: &impl ConnectionTrait) -> Result<Vec<address_book::Model>, StorageError> {
@@ -216,6 +252,101 @@ pub(crate) fn contacts(
     converted(db, rows)
 }
 
+#[derive(Debug, FromQueryResult)]
+struct CandidateRow {
+    id: i64,
+    uid: String,
+    name: String,
+    organization: String,
+    emails: String,
+    collected: bool,
+    uses: u32,
+    last_used: Option<i64>,
+    account_id: Option<i64>,
+    addressbook: String,
+    book_href: Option<String>,
+    search: String,
+}
+
+pub(crate) fn contact_candidates(
+    db: &impl ConnectionTrait,
+    searchable: bool,
+) -> Result<Vec<ContactCandidate>, StorageError> {
+    use contact::Column;
+    let query = contact::Entity::find()
+        .select_only()
+        .columns([
+            Column::Id,
+            Column::Uid,
+            Column::Name,
+            Column::Organization,
+            Column::Emails,
+            Column::Collected,
+            Column::Uses,
+            Column::LastUsed,
+            Column::AccountId,
+            Column::Addressbook,
+            Column::BookHref,
+        ])
+        .filter(Column::State.ne("deleted"))
+        .filter(Column::Members.is_null());
+    let query = if searchable {
+        query.column(Column::Search)
+    } else {
+        query.column_as(Expr::val(""), "search")
+    };
+    let rows = query
+        .into_model::<CandidateRow>()
+        .all(db)
+        .map_err(backend)?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let books = if rows.iter().any(|row| row.book_href.is_some()) {
+        all_books(db)?
+    } else {
+        Vec::new()
+    };
+    rows.into_iter()
+        .map(|row| {
+            let source = row.account_id.map(|account| {
+                resolve_source(account, row.addressbook, row.book_href.as_deref(), &books)
+            });
+            Ok(ContactCandidate {
+                summary: ContactSummary {
+                    id: ContactId::new(row.id),
+                    uid: row.uid,
+                    name: row.name,
+                    organization: row.organization,
+                    emails: decode(&row.emails)?,
+                    collected: row.collected,
+                    uses: row.uses,
+                    last_used: row.last_used,
+                    source,
+                },
+                search: row.search,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn contacts_by_email(
+    db: &impl ConnectionTrait,
+    address: &str,
+) -> Result<Vec<StoredContact>, StorageError> {
+    let rows = contact::Entity::find()
+        .filter(contact::Column::State.ne("deleted"))
+        .filter(contact::Column::Members.is_null())
+        .filter(Expr::cust_with_values(
+            "EXISTS (SELECT 1 FROM json_each(contacts.emails) AS email \
+             WHERE lower(json_extract(email.value, '$.address')) = lower(?))",
+            [address],
+        ))
+        .all(db)
+        .map_err(backend)?;
+    converted(db, rows)
+}
+
 pub(crate) fn contact_groups(
     db: &impl ConnectionTrait,
 ) -> Result<Vec<StoredContact>, StorageError> {
@@ -257,6 +388,22 @@ pub(crate) fn update_contact(
         Err(DbErr::RecordNotUpdated) => Ok(false),
         Err(error) => Err(backend(error)),
     }
+}
+
+pub(crate) fn replace_contact_with_recovery(
+    db: &DatabaseConnection,
+    remote: &StoredContact,
+    recovery: &StoredContact,
+) -> Result<(), StorageError> {
+    write(db, |transaction| {
+        if !update_contact(transaction, remote)? {
+            return Err(StorageError::backend(io::Error::other(
+                "the contact whose edits conflicted no longer exists",
+            )));
+        }
+        insert_contact(transaction, recovery)?;
+        Ok(())
+    })
 }
 
 pub(crate) fn delete_contact(

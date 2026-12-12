@@ -22,6 +22,7 @@ mail-parser.workspace = true
 md-5.workspace = true
 md4.workspace = true
 percent-encoding.workspace = true
+pinyin.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -29,6 +30,7 @@ sha1.workspace = true
 sha2.workspace = true
 stringprep.workspace = true
 thiserror.workspace = true
+unicode-normalization.workspace = true
 
 [lints]
 workspace = true

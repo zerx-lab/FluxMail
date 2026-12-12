@@ -16,7 +16,9 @@ use fluxmail_proto::{
 use fluxmail_proto::{ReplyReminder, RetentionPolicy, Template, TemplateDraft, TemplateId};
 use serde::{Deserialize, Serialize};
 
-use crate::{Authority, Envelope, MailboxStatus, StoredAddressBook, StoredContact, Uid};
+use crate::{
+    Authority, ContactCandidate, Envelope, MailboxStatus, StoredAddressBook, StoredContact, Uid,
+};
 
 /// Where an [`Engine`](crate::Engine) keeps its state.
 ///
@@ -58,6 +60,10 @@ use crate::{Authority, Envelope, MailboxStatus, StoredAddressBook, StoredContact
 /// [`dirty_messages`]: Storage::dirty_messages
 /// [`relocate_messages`]: Storage::relocate_messages
 pub trait Storage: Send {
+    /// Whether successful sends may contribute to recipient history on this device.
+    fn remember_recipients(&self) -> Result<bool, StorageError>;
+    fn set_remember_recipients(&mut self, enabled: bool) -> Result<(), StorageError>;
+
     // Accounts
 
     /// Every account, oldest first.
@@ -578,6 +584,14 @@ pub trait Storage: Send {
         limit: u32,
     ) -> Result<Vec<MessageSummary>, StorageError>;
 
+    /// Local, non-draft messages matching the request's exact stored header
+    /// addresses, in descending (date, id) order. `limit` includes lookahead.
+    fn correspondence(
+        &self,
+        request: &fluxmail_proto::Correspondence,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
     /// Where the text criteria of `criteria` hit each of the stored messages
     /// `ids`, as `(id, excerpt)`; a message they do not hit, or a search
     /// without text criteria, yields none. The excerpt is HTML-ready (see
@@ -1070,6 +1084,14 @@ pub trait Storage: Send {
     /// all. In no particular order.
     fn contacts(&self, terms: &[String]) -> Result<Vec<StoredContact>, StorageError>;
 
+    /// The visible contacts' summary fields and, when requested, their search
+    /// text. Implementations can omit photos, vCards and other detail data.
+    fn contact_candidates(&self, searchable: bool) -> Result<Vec<ContactCandidate>, StorageError>;
+
+    /// Every visible contact whose address list contains `address`, compared
+    /// case-insensitively for ASCII letters.
+    fn contacts_by_email(&self, address: &str) -> Result<Vec<StoredContact>, StorageError>;
+
     /// The contact groups that are not waiting to be removed from their
     /// server, in the order of their ids.
     fn contact_groups(&self) -> Result<Vec<StoredContact>, StorageError>;
@@ -1083,6 +1105,14 @@ pub trait Storage: Send {
     /// Replaces the contact that has the id `contact` carries, whatever its
     /// state; `Ok(false)` when there is none.
     fn update_contact(&mut self, contact: &StoredContact) -> Result<bool, StorageError>;
+
+    /// Replaces an existing synced contact and inserts its local recovery
+    /// copy in one transaction. Both records are kept or neither is changed.
+    fn replace_contact_with_recovery(
+        &mut self,
+        remote: &StoredContact,
+        recovery: &StoredContact,
+    ) -> Result<(), StorageError>;
 
     /// Forgets the contact; `Ok(false)` when there is none.
     fn delete_contact(&mut self, id: ContactId) -> Result<bool, StorageError>;

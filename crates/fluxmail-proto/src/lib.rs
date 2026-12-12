@@ -92,7 +92,8 @@ pub use compose::{
 };
 pub use contacts::{
     CardDavSettings, Contact, ContactAddress, ContactDate, ContactEmail, ContactFields,
-    ContactGroup, ContactId, ContactPhone, ContactPhoto, ContactSource, ContactUrl,
+    ContactGroup, ContactId, ContactPage, ContactPageRequest, ContactPhone, ContactPhoto,
+    ContactScope, ContactSort, ContactSource, ContactSummary, ContactUrl,
 };
 pub use directory::{
     Directory, DirectoryEntry, DirectoryId, DirectoryLogin, DirectorySearch, NewDirectory,
@@ -126,8 +127,9 @@ pub use rules::{
     MatchKind, Rule, RuleAction, RuleCondition, RuleHost, RuleSet, TextMatch, Vacation,
 };
 pub use search::{
-    RemoteSearch, SavedSearch, SavedSearchId, Search, SearchCriteria, SearchCursor, SearchResult,
-    SearchScope, SearchSnippet, ThreadNode, ThreadSummary,
+    Correspondence, CorrespondenceCursor, CorrespondenceDirection, CorrespondencePage, RemoteSearch,
+    SavedSearch, SavedSearchId, Search, SearchCriteria, SearchCursor, SearchResult, SearchScope,
+    SearchSnippet, ThreadNode, ThreadSummary,
 };
 pub use server::{Quota, QuotaLimit, QuotaResource, SieveScript};
 pub use settings::{

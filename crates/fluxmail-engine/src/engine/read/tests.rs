@@ -75,6 +75,68 @@ fn pages(rig: &Rig, first: Search) -> Vec<Vec<String>> {
 }
 
 #[test]
+fn correspondence_page_cursor_is_stable_among_ties_and_after_a_deleted_anchor() {
+    use fluxmail_proto::{Correspondence, CorrespondenceDirection};
+
+    let fx = server();
+    for index in 0..5 {
+        let raw = format!(
+            "Date: Tue, 02 Dec 2025 09:00:00 +0000\r\n\
+             From: Bob <bob@example.org>\r\nTo: Ada <ada@example.com>\r\n\
+             Subject: Correspondence {index}\r\n\r\nMessage {index}\r\n"
+        );
+        fx.server.deliver_raw("INBOX", raw.as_bytes(), seen());
+    }
+    let rig = Rig::new(fx);
+    let mut request = Correspondence {
+        addresses: vec!["BOB@example.org".into()],
+        direction: CorrespondenceDirection::From,
+        after: None,
+        limit: 2,
+    };
+    let Response::Correspondence(first) = rig
+        .engine
+        .query(Query::Correspondence(request.clone()))
+        .unwrap()
+    else {
+        panic!("expected a correspondence page");
+    };
+    assert_eq!(first.messages.len(), 2);
+    let cursor = first.next.unwrap();
+    assert_eq!(cursor.id, first.messages.last().unwrap().id);
+    rig.fx
+        .storage
+        .clone()
+        .delete_messages(&[cursor.id])
+        .unwrap();
+
+    request.after = Some(cursor);
+    let Response::Correspondence(second) = rig
+        .engine
+        .query(Query::Correspondence(request.clone()))
+        .unwrap()
+    else {
+        panic!("expected a correspondence page");
+    };
+    assert_eq!(second.messages.len(), 2);
+    assert!(
+        second
+            .messages
+            .iter()
+            .all(|message| message.date == cursor.date && message.id < cursor.id)
+    );
+    request.after = second.next;
+    assert!(request.after.is_some());
+    let Response::Correspondence(last) = rig.engine.query(Query::Correspondence(request)).unwrap()
+    else {
+        panic!("expected a correspondence page");
+    };
+    assert_eq!(last.messages.len(), 1);
+    assert!(last.messages.first().unwrap().id < second.messages.last().unwrap().id);
+    assert!(last.next.is_none());
+}
+
+#[test]
 fn reading_cached_mime_corrects_the_attachment_flag_and_search_index() {
     let fx = server();
     fx.server.deliver("INBOX", "Cached MIME", seen());

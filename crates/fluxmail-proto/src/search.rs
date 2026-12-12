@@ -187,6 +187,45 @@ pub struct SearchResult {
     pub snippets: Vec<SearchSnippet>,
 }
 
+/// Which stored address fields to match for a person's correspondence.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CorrespondenceDirection {
+    /// A sender or any To/Cc recipient.
+    #[default]
+    All,
+    /// The From address.
+    From,
+    /// Any To/Cc recipient.
+    To,
+}
+
+/// Position immediately after a message, valid even if the message is removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrespondenceCursor {
+    pub date: i64,
+    pub id: MessageId,
+}
+
+/// One page of local correspondence, newest first (descending date and id).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Correspondence {
+    /// Complete mailbox addresses, compared without regard to ASCII case.
+    pub addresses: Vec<String>,
+    #[serde(default)]
+    pub direction: CorrespondenceDirection,
+    #[serde(default)]
+    pub after: Option<CorrespondenceCursor>,
+    pub limit: u32,
+}
+
+/// Matching messages and the cursor to use if more matches follow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrespondencePage {
+    pub messages: Vec<MessageSummary>,
+    pub next: Option<CorrespondenceCursor>,
+}
+
 /// A search kept under a name, which a client lists as a smart folder: the
 /// engine stores it and runs it with [`Query::Search`](crate::Query::Search)
 /// like any other. The cursor of a stored search is always empty.

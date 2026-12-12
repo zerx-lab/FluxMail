@@ -7122,6 +7122,65 @@ fn names(contacts: Vec<StoredContact>) -> Vec<String> {
 }
 
 #[test]
+fn contact_projection_and_exact_address_lookup_preserve_visible_duplicates() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let account = storage
+        .insert_account(&new_account("Ada", "mail@example.org"))
+        .unwrap()
+        .id;
+    storage
+        .put_address_book(&StoredAddressBook {
+            account,
+            href: "/dav/book/".to_owned(),
+            name: "Current name".to_owned(),
+            state: BookState::default(),
+        })
+        .unwrap();
+    let mut saved = synced_contact(account, "Ada", "ada@example.org", "/dav/book/ada.vcf");
+    saved.contact.fields.nickname = "Countess".to_owned();
+    saved.contact.fields.photo = Some(fluxmail_proto::ContactPhoto {
+        media_type: "image/png".to_owned(),
+        data: fluxmail_proto::Bytes(vec![1, 2, 3]),
+    });
+    let saved_id = storage.insert_contact(&saved).unwrap();
+    let mut collected = stored_contact("Collected", "ADA@example.org");
+    collected.contact.collected = true;
+    let collected_id = storage.insert_contact(&collected).unwrap();
+    let mut group = stored_contact("Group", "ada@example.org");
+    group.members = Some(vec![saved.contact.uid.clone()]);
+    storage.insert_contact(&group).unwrap();
+    let mut removed = stored_contact("Gone", "ada@example.org");
+    removed.state = ContactState::Deleted;
+    storage.insert_contact(&removed).unwrap();
+    storage
+        .insert_contact(&stored_contact("Near Match", "notada@example.org"))
+        .unwrap();
+
+    let candidates = storage.contact_candidates(true).unwrap();
+    assert_eq!(candidates.len(), 3);
+    let row = candidates
+        .iter()
+        .find(|row| row.summary.id == saved_id)
+        .unwrap();
+    assert_eq!(
+        row.summary.source.as_ref().unwrap().addressbook,
+        "Current name"
+    );
+    assert!(row.search.contains("countess"));
+    let mut exact = storage.contacts_by_email("ADA@Example.Org").unwrap();
+    exact.sort_by_key(|row| row.contact.id);
+    assert_eq!(
+        exact.iter().map(|row| row.contact.id).collect::<Vec<_>>(),
+        [saved_id, collected_id],
+    );
+    assert_eq!(
+        exact.first().unwrap().contact.fields.photo,
+        saved.contact.fields.photo
+    );
+    assert!(storage.contacts_by_email("ada@example").unwrap().is_empty());
+}
+
+#[test]
 fn contacts_are_kept_found_by_literal_text_and_hidden_once_deleted() {
     let mut storage = SqliteStorage::open_in_memory().unwrap();
     let ada = stored_contact("Ada Lovelace", "ada@example.com");
@@ -7239,6 +7298,44 @@ fn contact_details_and_groups_survive_sqlite_round_trip() {
     group.members = Some(Vec::new());
     storage.update_contact(&group).unwrap();
     assert_eq!(storage.contact_groups().unwrap(), [group]);
+}
+
+#[test]
+fn a_recovery_copy_and_its_server_version_are_written_together() {
+    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let account = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap()
+        .id;
+    let mut latest = synced_contact(account, "Ada Local", "a@example.com", "/dav/book/a.vcf");
+    latest.state = ContactState::Modified;
+    latest.contact.id = storage.insert_contact(&latest).unwrap();
+    let mut server = latest.clone();
+    server.state = ContactState::Clean;
+    server.contact.fields.name = "Ada Server".to_owned();
+
+    let mut recovery = stored_contact("Sync conflict: Ada Local", "a@example.com");
+    recovery.contact.uid = "recovery-ada".to_owned();
+    recovery.contact.source = Some(ContactSource {
+        account: AccountId::new(i64::MAX),
+        addressbook: "Missing".to_owned(),
+    });
+    assert!(
+        storage
+            .replace_contact_with_recovery(&server, &recovery)
+            .is_err()
+    );
+    assert_eq!(storage.contacts(&[]).unwrap(), [latest]);
+
+    recovery.contact.source = None;
+    storage
+        .replace_contact_with_recovery(&server, &recovery)
+        .unwrap();
+    assert_eq!(
+        names(storage.contacts(&[]).unwrap()),
+        ["Ada Server", "Sync conflict: Ada Local"]
+    );
+    assert_eq!(storage.contact(server.contact.id).unwrap(), Some(server));
 }
 
 #[test]
@@ -7596,6 +7693,110 @@ fn paged(
         }
         assert!(pages.len() < 100, "the pages never end: {pages:?}");
     }
+}
+
+#[test]
+fn correspondence_matches_only_complete_header_addresses_before_paging() {
+    use fluxmail_proto::{Correspondence, CorrespondenceCursor, CorrespondenceDirection};
+
+    let (mut storage, _, inbox) = with_inbox();
+    let person = |address: &str| Correspondent {
+        name: None,
+        address: address.into(),
+    };
+    let exact = "grace@example.com";
+    let alias = "alias@example.com";
+    let rows = vec![
+        NewMessage {
+            uid: 1,
+            date: 300,
+            subject: "From address".into(),
+            from: Some(person("GRACE@example.com")),
+            ..NewMessage::default()
+        },
+        NewMessage {
+            uid: 2,
+            date: 300,
+            subject: "To and Cc".into(),
+            to: vec![person("someone@example.com"), person(exact)],
+            cc: vec![person(alias)],
+            ..NewMessage::default()
+        },
+        NewMessage {
+            uid: 3,
+            date: 200,
+            subject: "Cc alias only".into(),
+            cc: vec![person(alias)],
+            ..NewMessage::default()
+        },
+        NewMessage {
+            uid: 4,
+            date: 500,
+            subject: "Address substring".into(),
+            from: Some(person("not-grace@example.com")),
+            to: vec![person("grace@example.com.invalid")],
+            ..NewMessage::default()
+        },
+        NewMessage {
+            uid: 5,
+            date: 500,
+            subject: exact.into(),
+            to: vec![Correspondent {
+                name: Some(exact.into()),
+                address: "someone@example.com".into(),
+            }],
+            ..NewMessage::default()
+        },
+        NewMessage {
+            uid: 6,
+            date: 400,
+            subject: "Unsent draft".into(),
+            to: vec![person(exact)],
+            flags: MessageFlags {
+                draft: true,
+                ..MessageFlags::default()
+            },
+            ..NewMessage::default()
+        },
+    ];
+    let added = storage.insert_messages(inbox, rows).unwrap().added;
+    let mut messages = added.iter();
+    let from = messages.next().unwrap();
+    let to = messages.next().unwrap();
+    let cc = messages.next().unwrap();
+    let mut request = Correspondence {
+        addresses: vec![format!(" {exact} "), alias.into(), exact.into()],
+        direction: CorrespondenceDirection::All,
+        after: None,
+        limit: 1,
+    };
+    let first = storage.correspondence(&request, 1).unwrap();
+    assert_eq!(ids(&first), [to.id]);
+
+    request.after = Some(CorrespondenceCursor {
+        date: to.date,
+        id: to.id,
+    });
+    assert_eq!(
+        ids(&storage.correspondence(&request, 2).unwrap()),
+        [from.id, cc.id]
+    );
+
+    request.after = None;
+    request.direction = CorrespondenceDirection::From;
+    assert_eq!(
+        ids(&storage.correspondence(&request, 10).unwrap()),
+        [from.id]
+    );
+
+    request.direction = CorrespondenceDirection::To;
+    assert_eq!(
+        ids(&storage.correspondence(&request, 10).unwrap()),
+        [to.id, cc.id]
+    );
+
+    request.addresses = vec![" ".into()];
+    assert!(storage.correspondence(&request, 10).unwrap().is_empty());
 }
 
 #[test]

@@ -141,6 +141,10 @@ impl Engine {
                 .attachment(message, part, range)
                 .map(Response::Attachment),
             Query::Search(search) => self.search(search).map(Response::Search),
+            Query::Correspondence(request) => {
+                self.correspondence(request).map(Response::Correspondence)
+            }
+            Query::MessageSummary { id } => self.message_summary(id).map(Response::MessageSummary),
             Query::JunkFilter { account } => self.junk_filter(account).map(Response::JunkFilter),
             Query::SyncStates => {
                 let storage = self.shared.lock()?;
@@ -153,6 +157,14 @@ impl Engine {
             Query::Directories => self.directories().map(Response::Directories),
             Query::Contacts { search, limit } => {
                 self.contacts(&search, limit).map(Response::Contacts)
+            }
+            Query::ContactPage { request } => self.contact_page(request).map(Response::ContactPage),
+            Query::ContactsByEmail { address } => self
+                .contacts_by_email(&address)
+                .map(Response::ContactsByEmail),
+            Query::ContactAccounts => self.contact_accounts().map(Response::ContactAccounts),
+            Query::RememberRecipients => {
+                self.remember_recipients().map(Response::RememberRecipients)
             }
             Query::Contact { id } => self.contact(id).map(Response::Contact),
             Query::ExportVcard { ids } => self.export_vcard(&ids).map(Response::ExportVcard),
@@ -305,8 +317,15 @@ impl Engine {
             } => self.untrust_smime_certificate(&fingerprint, &address),
             Command::AddDirectory(directory) => self.add_directory(directory),
             Command::AddContact { fields, account } => self.add_contact(fields, account),
-            Command::UpdateContact { id, fields } => self.update_contact(id, fields),
-            Command::RemoveContact { id } => self.remove_contact(id),
+            Command::UpdateContact { id, fields } => self.update_contact(id, None, fields),
+            Command::EditContactChecked { original, fields } => {
+                self.update_contact(original.id, Some(&original), *fields)
+            }
+            Command::RemoveContact { id } => self.remove_contact(id, None),
+            Command::RemoveContactChecked { original } => {
+                self.remove_contact(original.id, Some(&original))
+            }
+            Command::SetRememberRecipients { enabled } => self.set_remember_recipients(enabled),
             Command::ImportVcard { data } => self.import_vcard(data),
             Command::AddContactGroup {
                 name,
