@@ -12,7 +12,7 @@
   "general.close.title": "关闭主窗口时",
   "general.close.background": "保持后台运行",
   "general.close.quit": "退出 FluxMail",
-  "general.close.hint": "后台运行时，FluxMail 会继续同步邮件并提醒新邮件。可从菜单栏（或系统托盘）图标或程序坞重新打开窗口。",
+  "general.close.hint": "后台运行时，FluxMail 会继续同步邮件并提醒你有新邮件。可通过菜单栏或系统托盘中的 FluxMail 图标重新打开窗口。",
   "general.startup.title": "启动",
   "general.login": "登录时打开",
   "general.login.hint": "登录这台电脑时自动启动 FluxMail。",

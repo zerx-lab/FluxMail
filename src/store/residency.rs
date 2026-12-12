@@ -2,8 +2,8 @@
 //! main window hides it, or quits when the person chose [`CloseAction::Quit`];
 //! the engine goes on syncing and alerting meanwhile. The menu bar's icon
 //! (the system tray's on Windows and Linux) shows the inbox's unread mail and
-//! brings the window back, as do the Dock's icon and a second launch
-//! ([`on_reopen`]).
+//! brings the window back, as does a second launch ([`on_reopen`]). On
+//! macOS the Dock icon goes away with the window, not on minimization.
 
 use fluxmail_proto::MailboxRole;
 use nsh_core::{
@@ -11,9 +11,7 @@ use nsh_core::{
     element::{
         ImageSrc,
         desktop::{MenuItem, WindowRef, on_reopen, quit, set_tray, tray},
-        os,
     },
-    platform::Os,
     prelude::*,
 };
 
@@ -85,6 +83,8 @@ impl Residency {
             window.restore();
         }
         window.focus();
+        #[cfg(target_os = "macos")]
+        dock::set_visible(true);
     }
 
     /// What a request to close the main window does: the system ending the
@@ -97,13 +97,14 @@ impl Residency {
         }
         if let Some(window) = self.window.with(|window| window.clone()) {
             window.hide();
+            #[cfg(target_os = "macos")]
+            dock::set_visible(false);
         }
     }
 
     /// Sets the tray, and again whenever the unread count, the accounts or
-    /// the language change. On macOS any click opens its menu, as a menu bar
-    /// item's does; on Windows and Linux a click shows the window and the
-    /// menu is the secondary click's.
+    /// the language change. Primary click shows the main window; secondary
+    /// click opens the menu.
     fn keep_tray(self, store: Store, nav: Nav) {
         let icon = ImageSrc::svg_markup(ICON);
         let icon_unread = ImageSrc::svg_markup(ICON_UNREAD);
@@ -158,15 +159,54 @@ impl Residency {
             menu.push(MenuItem::separator());
             menu.push(MenuItem::new(model.quit).on_select(quit));
             let shown = if model.unread > 0 { &icon_unread } else { &icon };
-            let mut item = tray()
+            let item = tray()
                 .icon(shown.clone())
                 .tooltip(model.tooltip)
-                .menu(menu);
-            if os() != Os::MacOs {
-                item = item.on_click(move |_| self.show());
-            }
+                .menu(menu)
+                .on_click(move |_| self.show());
             set_tray(item);
         });
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod dock {
+    use nsh_core::element::run_on_main_thread;
+    use nsh_platform_macos::objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy as Policy};
+
+    // Accessory keeps the status item and allows window activation. Never
+    // promote a non-activating host (e.g. NSH's background test runner).
+    fn transition(current: Policy, visible: bool) -> Option<Policy> {
+        match (current, visible) {
+            (Policy::Regular, false) => Some(Policy::Accessory),
+            (Policy::Accessory, true) => Some(Policy::Regular),
+            _ => None,
+        }
+    }
+
+    pub(super) fn set_visible(visible: bool) {
+        // NSH runs this after the window command. Dropping the result
+        // leaves the task queued, without blocking the engine thread.
+        drop(run_on_main_thread(move || {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return; // Headless runs main-thread tasks on the engine thread.
+            };
+            let app = NSApplication::sharedApplication(mtm);
+            if let Some(policy) = transition(app.activationPolicy(), visible)
+                && !app.setActivationPolicy(policy)
+            {
+                log::warn!("macOS rejected activation policy {policy:?}");
+            }
+        }));
+    }
+
+    #[test]
+    fn only_regular_and_accessory_apps_switch_dock_presence() {
+        assert_eq!(transition(Policy::Regular, false), Some(Policy::Accessory));
+        assert_eq!(transition(Policy::Accessory, true), Some(Policy::Regular));
+        assert_eq!(transition(Policy::Prohibited, true), None);
+        assert_eq!(transition(Policy::Prohibited, false), None);
     }
 }
 

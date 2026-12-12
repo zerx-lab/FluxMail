@@ -10,7 +10,7 @@
   "general.close.title": "When closing the window",
   "general.close.background": "Keep running",
   "general.close.quit": "Quit FluxMail",
-  "general.close.hint": "While it keeps running, FluxMail goes on syncing and alerting you to new mail. Open the window again from its icon in the menu bar or system tray, or from the Dock.",
+  "general.close.hint": "FluxMail keeps syncing and notifying you of new mail in the background. Reopen the window from the FluxMail icon in the menu bar or system tray.",
   "general.startup.title": "Startup",
   "general.login": "Open at login",
   "general.login.hint": "Start FluxMail when you log in to this computer.",

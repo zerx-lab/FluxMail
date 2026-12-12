@@ -82,7 +82,7 @@ fn closing_the_window_keeps_the_app_running_until_reopened() {
         assert!(!main_visible(&mut app), "{os:?}: the window hides");
         assert!(!app.quit(), "{os:?}: the app keeps running");
 
-        // The Dock's icon, or a second launch on Windows and Linux.
+        // Finder on macOS, or a second launch on Windows and Linux.
         app.reopen().unwrap();
         assert!(main_visible(&mut app), "{os:?}: the window shows again");
     }
@@ -115,6 +115,7 @@ fn the_tray_offers_the_window_and_quitting_and_follows_the_language() {
     let mut app = start(Os::MacOs, Idiom::Desktop, dir.path());
     let shown = tray(app.screen()).expect("the app sets a tray on the desktops");
     assert!(shown.icon.is_some(), "the menu bar icon is the app's own template");
+    assert_ne!(shown.click, 0, "primary click must not open the menu");
     assert_eq!(
         tray_items(&shown),
         [
