@@ -54,7 +54,7 @@ Liquid Glass(`NSGlassEffectView`,随模糊强度取 clear / regular),其余情�
 |---|---|---|
 | 页面底 / 文字 | `background` / `foreground` | 内容栏、页头、标题、选中的标签条标签 |
 | 侧边栏 / 外壳 | `sidebar`、`sidebar_foreground`、`sidebar_accent`(选中底)、`sidebar_primary`(图标) | 邮件侧边栏、设置分区栏、标题栏、活动栏、状态栏 |
-| 卡片 | `card` / `border` | 欢迎页的选择卡片、图标底块 |
+| 卡片 | `card` / `border` | 欢迎页的选择卡片 |
 | 浮层 | `popover` / `popover_foreground` | 对话框、命令面板、菜单、提示 |
 | 遮罩 | `scrim`(浅色黑 × 0.32,深色黑 × 0.6:两种外观都压暗窗口) | 对话框背后的窗口 |
 | 列表行 | `card` / `card_foreground` | 行底与行标题 |
@@ -72,7 +72,7 @@ Liquid Glass(`NSGlassEffectView`,随模糊强度取 clear / regular),其余情�
 | 内容最大宽度 | 560pt | 宽窗口下的阅读栏(设置) |
 | 欢迎栏最大宽度 `WELCOME_MAX_WIDTH` | 400pt | 欢迎页的问候与选择 |
 | 占位说明最大宽度 `PLACEHOLDER_MAX_WIDTH` | 280pt | 空栏的说明文字换行宽度 |
-| 欢迎图标底块 `HERO_TILE` | 56pt | 欢迎页顶部的应用字形 |
+| 欢迎图标 `HERO_TILE` | 56pt | 欢迎页顶部的彩色应用图标，不随强调色变化 |
 | 标题栏高 `TITLE_BAR_HEIGHT` | 40pt | 工作台标题栏(标签条 + 搜索),系统窗口按钮在其中垂直居中 |
 | 活动栏 `ACTIVITY_BAR_WIDTH` / `ACTIVITY_ITEM` | 48pt / 36pt | 活动栏宽与每个位置的方块 |
 | 状态栏高 `STATUS_BAR_HEIGHT` | 24pt | 一行 `text_xs` |
@@ -157,7 +157,7 @@ Liquid Glass(`NSGlassEffectView`,随模糊强度取 clear / regular),其余情�
 | `toolbar_group()` / `toolbar_button(glyph, name)` / `actions_trigger()` | 阅读栏工具栏(靠行尾):胶囊形按钮组(2pt 内缩),macOS 上胶囊常驻 Liquid Glass(`toolbar_glass`,与系统工具栏一致,静止时就在，悬停不弹出玻璃),其他平台为 `foreground` × 5% 底;组内 24pt(触屏 36pt)圆形图标按钮与组同心，悬停只做 `foreground` × 8% 洗色并随按钮过渡淡入;按钮带提示与无障碍名称，切换类按钮(星标、读状态)换图标时缩放淡入。分组：回复 / 转发;归档 / 废纸篓(不可用时禁用);读状态 / 星标 / 更多(移动、彻底删除)。打开未读邮件即标为已读，读状态按钮可再标回未读 |
 | `envelope(subject, sender, address, date, fields)` / `envelope_fields(fields)` / `message(envelope, body)` | 阅读栏:主题 `text_2xl` 半粗在上;36pt 头像 + 发件人名(半粗)/ 地址,日期在行尾;一行放不下时日期换到下一行,仍放不下则地址换到名字下方,各自截断而不互相覆盖。收件人等字段(`text_xs`)排成两列网格,字段名一列取最宽者,各语言下值都从同一条边起;正文 `text_base`、1.6 倍行高,栏宽最大 `READING_MAX_WIDTH` 720pt 居中,左右 32pt |
 | `phishing_banner()` / `remote_content_banner(..)` / `attachments_section(..)` / `attachment_card(..)` / `html_body(..)` / `link_hover_bar(..)` / `link_confirm_dialog(..)` / `attachment_preview_dialog(..)` | 阅读栏内容安全与附件区:钓鱼警告横幅(`destructive` 淡底)、远程内容拦截横幅(`muted` 底 + 仅本次显示 / 始终允许发件人)、附件卡片网格(按类型着色图标 + 清洗后文件名 + 等宽大小 + 风险标签 + 预览与下载动作;卡片一律 248pt 宽,手机上一行一张并占满整行)、沙盒 HTML WebView(严格 CSP `script-src 'none'` + 仅 HTTPS 远程图 + `fluxmail-cid://` 内联图 + 自动高度 + 链接拦截;被拦截的远程图(`BLOCKED_IMAGE_SRC`)邮件给了高度就保留占位,没给就不占位)、悬停链接预览胶囊、可疑链接二次确认框及应用内图片/文本附件预览框 |
-| `splash(content, over)` / `centered_panel(content)` / `hero(icon, title, lead)` / `card(content)` | 没有分栏时的整窗(标题栏 + 居中栏;桌面普通列,其他平台导航栈的一页,`over` 叠在其上);工作台标签里的同款居中栏;顶部应用字形与问候;带边框阴影的卡片 |
+| `splash(content, over)` / `centered_panel(content)` / `hero(title, lead, animate)` / `card(content)` | 没有分栏时的整窗(标题栏 + 居中栏;桌面普通列,其他平台导航栈的一页,`over` 叠在其上);工作台标签里的同款居中栏;顶部应用图标与问候;带边框阴影的卡片 |
 | `pane_placeholder(icon, title, hint)` | 空栏的字形、标题和说明居中，切页时立即可读 |
 | `icon(icon, size)` / `icon_button(icon, name)` / `icon_label_button(variant, icon, text)` | Lucide 线性图标(ISC),`currentColor` 随文字色(实心星标为填充版);四档 `Sm` 14 / `Md` 16 / `Nav` 20 / `Lg` 28pt;图标对屏幕阅读器隐藏,名称在所属控件上 |
 | `titlebar()` | 无分栏窗口(状态、手机与平板的欢迎)的自绘标题栏(见第 6 节) |
@@ -355,9 +355,9 @@ Windows 11 标题按钮与 GTK 窗口控件按桌面设置的位置),`nsh_base::
   按偏好 `CloseAction`(存在 `fluxmail.preferences` 的 `closeAction`):`Background`(默认)隐藏窗口、应用继续运行;`Quit` 退出。系统注销 / 关机总是退出。
 - **快捷键**:`⌘W` / `Ctrl+W` 先关闭可关闭的标签;邮件标签不可关闭时关闭窗口(同上规则)。`⇧⌘W` / `Ctrl+Shift+W` 直接关闭窗口。
 - **重新显示**:程序坞图标、Windows / Linux 上再次启动(`on_reopen`)、托盘菜单、通知或灵动岛点击都把窗口从最小化恢复、显示并聚焦。
-- **菜单栏图标**(`set_tray`;Windows 通知区域、Linux StatusNotifierItem):`assets/tray/tray.svg` 是 18pt 模板图——信封轮廓 + 左侧三道速度线，取自应用图标的
-  信封与拖尾，1.5pt 线宽、圆头，去掉 App 图标的星光与渐变，以免菜单栏尺寸下发糊;各平台按面板文字色着色(macOS 跟随菜单栏深浅)。
-  收件箱有未读时换 `tray-unread.svg`:信封右上角一枚实心圆点，信封描边在圆点周围留 1pt 空隙。
+- **应用图标**:信封的折线组成前倾的 M。蓝底上，白色纸面向右上方延伸，折痕处的蓝色阴影沿各自的折面淡出至纸白。单色版只保留折纸轮廓。
+- **菜单栏图标**(`set_tray`;Windows 通知区域、Linux StatusNotifierItem):`assets/tray/tray.svg` 是 18pt 单色模板图，放大 M 下方的留白，按面板文字色着色(macOS 跟随菜单栏深浅)。
+  收件箱有未读时换 `tray-unread.svg`:右上翼尖留出弧形缺口，让未读圆点与主体分开。
   菜单:未读时首行 `N unread in Inbox`(不可点)+ 分隔线;`Open FluxMail`、`New Message`(有可发信账户才可用)、`Check for New Mail`(有账户才可用)、分隔线、`Quit FluxMail`。
   macOS 上任意点击打开菜单(菜单栏项惯例);Windows / Linux 主键点击显示窗口，副键打开菜单。提示文字为应用名，有未读时带数量。语言切换后菜单随之更新。
 - **设置分区(通用)**:单选 `关闭主窗口时`(保持后台运行 / 退出 FluxMail)+ 说明;开关 `登录时打开`(系统登录项，打开设置时读取当前状态，修改后重新读取;

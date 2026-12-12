@@ -19,17 +19,13 @@ fn welcome_content(nav: Nav, animate: bool) -> impl IntoElement {
     let extensions = ensure_extensions();
     view()
         .gap_6()
-        .child(ui::hero(
-            Icon::Mail,
-            "welcome.title",
-            "welcome.lead",
-            animate,
-        ))
+        .child(ui::hero("welcome.title", "welcome.lead", animate))
         .child(ui::card(
             choices(move |method| nav.open_add_account(AddStep::Form(method))),
             animate,
         ))
         .child(extensions.render_slot(SlotId::WelcomeActions))
+        .child((!is_desktop()).then(super::contacts::mobile_button))
         .child(
             ui::icon_label_button(Variant::Ghost, Icon::Settings, tr("settings.title"))
                 .self_center()

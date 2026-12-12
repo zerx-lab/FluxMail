@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <!-- Shade perpendicular to each fold, leaving the exposed tips white. -->
+    <linearGradient id="left" gradientUnits="userSpaceOnUse" x1="270" y1="518" x2="136" y2="652">
+      <stop stop-color="#8DAAF4"/>
+      <stop offset=".32" stop-color="#C4D6FF"/>
+      <stop offset=".72" stop-color="#EAF1FF"/>
+      <stop offset="1" stop-color="#F8FAFF"/>
+    </linearGradient>
+    <linearGradient id="right" gradientUnits="userSpaceOnUse" x1="804" y1="445" x2="918" y2="597">
+      <stop stop-color="#8DAAF4"/>
+      <stop offset=".32" stop-color="#C4D6FF"/>
+      <stop offset=".72" stop-color="#EAF1FF"/>
+      <stop offset="1" stop-color="#F8FAFF"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#left)" d="M228 352 L142 749 Q136 776 163 776 H224 C291 776 326 746 340 683 L379 506 Z"/>
+  <path fill="url(#right)" d="M878 343 L802 685 C788 748 753 776 686 776 H625 Q598 776 604 749 L685 384 Z"/>
+</svg>

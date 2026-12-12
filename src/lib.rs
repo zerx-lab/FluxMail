@@ -71,6 +71,7 @@ use crate::{
 /// entries and `.nshpkg` dynamic bundles may import from `fluxmail/native`.
 #[native_module("fluxmail/native")]
 fn native(registry: &mut Registry) {
+    registry.assets(assets!());
     registry
         .register::<App>()
         .register::<AppProvider>()

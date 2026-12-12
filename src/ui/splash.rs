@@ -8,7 +8,6 @@ use nsh_core::prelude::*;
 
 use super::{
     appearance::content_surface,
-    icon::{Icon, IconSize, icon},
     motion::{RISE_MD, SLOW_MS, rise_in, wave_delay_ms},
     pane::{system_header, window_page},
     titlebar::titlebar,
@@ -56,15 +55,10 @@ fn centered(content: impl IntoElement) -> impl IntoElement {
     )
 }
 
-/// A greeting: the app's glyph on an accent tile, a title (a key, the
+/// A greeting: the full-color application icon, a title (a key, the
 /// page's header for screen readers) and a lead sentence (a key) under it.
 /// It rises in when `animate` is enabled for the standalone welcome.
-pub(crate) fn hero(
-    glyph: Icon,
-    title: &'static str,
-    lead: &'static str,
-    animate: bool,
-) -> impl IntoElement {
+pub(crate) fn hero(title: &'static str, lead: &'static str, animate: bool) -> impl IntoElement {
     view()
         .when(animate, |content| {
             let entrance = motion().entering(rise_in(RISE_MD, SLOW_MS, wave_delay_ms(0)));
@@ -72,15 +66,7 @@ pub(crate) fn hero(
         })
         .items_center()
         .gap_4()
-        .child(
-            view()
-                .size(HERO_TILE)
-                .items_center()
-                .justify_center()
-                .rounded_xl()
-                .bg(move || theme().primary)
-                .child(icon(glyph, IconSize::Lg).text_color(move || theme().primary_foreground)),
-        )
+        .child(image(asset!("icon/square.png")).size(HERO_TILE))
         .child(
             view()
                 .items_center()

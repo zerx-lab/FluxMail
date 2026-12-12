@@ -20,11 +20,9 @@ use nsh_core::{
 use super::{CloseAction, Preferences, Store};
 use crate::nav::{ComposeRequest, Nav};
 
-/// The tray's icon: FluxMail's envelope and speed lines as an SVG template,
-/// which every platform paints in its panel's text color.
+/// FluxMail's folded M, painted in the panel's text color.
 const ICON: &str = include_str!("../../assets/tray/tray.svg");
-/// The icon while the inboxes hold unread mail: a dot on the envelope's
-/// corner, the envelope's outline kept clear of it.
+/// The unread dot sits in a cutout at the tip of the right wing.
 const ICON_UNREAD: &str = include_str!("../../assets/tray/tray-unread.svg");
 
 /// A `Copy` handle to the app's life outside its window. The app shell

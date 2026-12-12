@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="paper" gradientUnits="userSpaceOnUse" x1="650" y1="382" x2="740" y2="502">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#EEF3FF"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#paper)" d="M430 518 L762 269 C826 221 896 262 878 343 C869 383 844 415 804 445 L534 647 C486 683 434 682 390 638 C365 613 381 555 430 518 Z"/>
+</svg>

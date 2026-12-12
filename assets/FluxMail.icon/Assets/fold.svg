@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="crease" gradientUnits="userSpaceOnUse" x1="304" y1="350" x2="430" y2="518">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset=".58" stop-color="#F0F5FF"/>
+      <stop offset="1" stop-color="#B5CCFF"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#crease)" d="M228 352 C244 278 310 258 362 310 L532 480 L413 644 L390 638 L270 518 C226 474 211 429 225 366 Z"/>
+</svg>
