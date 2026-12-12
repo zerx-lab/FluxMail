@@ -3,7 +3,7 @@ id: jscontact-vcard-bridge
 kind: gotcha
 summary: JMAP 联系人经 vCard 桥接:VCard::new 只有全名时会猜 N 拆分,回写 JSContact 须区分猜测与真实编辑;ContactCard state 整账户共享,增量要按 addressBookIds 自行过滤
 anchors: [crates/fluxmail-jmap/src/jscontact.rs, crates/fluxmail-jmap/src/contacts.rs, crates/fluxmail-engine/src/vcard.rs]
-verified: 2026-12-03
+verified: 2026-12-12
 ---
 
 ## 结论

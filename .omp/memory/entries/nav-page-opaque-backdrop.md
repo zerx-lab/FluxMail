@@ -3,7 +3,7 @@ id: nav-page-opaque-backdrop
 kind: gotcha
 summary: NSH 0.7.2 起(0.9.0 仍在)在 macOS/Windows 给每个 nav_page(ViewKind::Screen)垫一层窗口色不透明底,会盖住窗口玻璃;桌面主窗口表面不要用 nav_stack/nav_page
 anchors: [src/ui/pane.rs, src/ui/splash.rs, tests/mail.rs]
-verified: 2026-12-11
+verified: 2026-12-12
 ttl_days: 90
 ---
 
@@ -14,7 +14,7 @@ ttl_days: 90
 ## 如何应用
 - 桌面主窗口用 `ui::pane::window_page`:桌面是普通 view 列,非桌面才是 `nav_stack` + `nav_page`(要系统页头与推入页)。桌面工作台(`pages/workbench.rs`)、对话框与命令面板同样不建导航页。
 - 新增主窗口表面时走同一函数;`tests/mail.rs` 的 `holds_no_page` 断言桌面主窗口里没有 `ViewKind::Screen`。
-- 桌面邮件工作台主动使用实色 `card` 纸面。检查导航页额外底色时，应选用支持透明度的页面。
+- 桌面阅读栏主动使用实色 `card`。检查导航页额外底色时，可用支持透明度的 `splash`，它也经 `window_page` 挂载。
 - dock_area 的 `render_panel` 结果会被包进一个 1×1 grid 的 View,返回多子 view 不会被拆进网格。
 
 ## 证据
