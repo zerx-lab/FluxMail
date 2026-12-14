@@ -820,6 +820,59 @@ fn with_condstore_a_flag_change_shows_in_an_ordinary_round_and_fetches_only_chan
 }
 
 #[test]
+fn condstore_rechecks_unseen_even_when_the_mod_sequence_matches() {
+    let mut rig = settled(false, true);
+    let before = rig.status_of("INBOX");
+    rig.fx.server.set_flags("INBOX", 1, seen());
+    // STATUS precedes the change in this observation, but SELECT and FETCH
+    // see it. The stored UNSEEN still comes from STATUS.
+    rig.fx.server.lag_next_status("INBOX", before);
+    rig.sync_forced().unwrap();
+    let mixed = rig.status_of("INBOX");
+    assert!(mixed.highest_mod_seq > before.highest_mod_seq);
+    assert_eq!(mixed.unseen, 2);
+    assert!(rig.message("INBOX", "m1").flags.seen);
+    rig.fx.server.clear_calls();
+
+    rig.sync().unwrap();
+
+    assert_eq!(rig.fx.server.selected(), ["INBOX"]);
+    assert_eq!(rig.mailbox("INBOX").unread, 1);
+    rig.fx.server.clear_calls();
+    rig.sync().unwrap();
+    assert!(rig.fx.server.selected().is_empty());
+}
+
+#[test]
+fn a_status_mod_sequence_ahead_of_select_does_not_commit_a_checkpoint() {
+    for qresync in [false, true] {
+        let mut rig = settled(false, true);
+        rig.fx.server.offer(|features| features.qresync = qresync);
+        let before = rig.status_of("INBOX");
+        rig.fx.server.set_flags("INBOX", 1, flagged());
+        rig.fx.server.lag_next_status(
+            "INBOX",
+            MailboxStatus {
+                highest_mod_seq: Some(u64::MAX),
+                ..before
+            },
+        );
+
+        rig.sync().unwrap();
+
+        assert_eq!(rig.status_of("INBOX"), before);
+        assert!(rig.message("INBOX", "m1").flags.flagged);
+        assert!(rig.fx.server.calls().contains(&Call::FetchFlags {
+            uids: 1..=2,
+            changed_since: None,
+        }));
+
+        rig.sync().unwrap();
+        assert!(rig.status_of("INBOX").highest_mod_seq > before.highest_mod_seq);
+    }
+}
+
+#[test]
 fn condstore_matches_keyword_case_and_repairs_legacy_duplicates() {
     let mut rig = settled(false, true);
     let update = |add: &[&str], remove: &[&str]| FlagUpdate {
@@ -1376,6 +1429,43 @@ fn an_empty_fetch_after_growth_defers_status_and_retries_next_round() {
     rig.sync().unwrap();
     assert_eq!(rig.subjects("INBOX"), ["new", "old"]);
     assert_eq!(rig.mailbox("INBOX").unread, 1);
+}
+
+#[test]
+fn an_incomplete_nonempty_fetch_keeps_its_retry_point_and_applies_expunges() {
+    for (reported_in_status, condstore) in SERVERS {
+        let mut rig = settled(false, condstore);
+        let before = rig.status_of("INBOX");
+        let doomed = rig.message("INBOX", "m1").id;
+        rig.fx.server.expunge("INBOX", 1);
+        rig.fx.server.deliver("INBOX", "m3", unseen());
+        // One report claims at least two arrivals, but FETCH accounts for one.
+        if reported_in_status {
+            rig.fx.server.lag_next_status(
+                "INBOX",
+                MailboxStatus {
+                    exists: 4,
+                    uid_next: Some(5),
+                    ..before
+                },
+            );
+        } else {
+            rig.fx.server.lag_next_select("INBOX", 4, Some(5));
+        }
+
+        rig.sync().unwrap();
+
+        assert_eq!(rig.status_of("INBOX"), before);
+        assert_eq!(rig.subjects("INBOX"), ["m2"]);
+        let events = rig.events();
+        assert_eq!(removed(&events), [doomed]);
+        assert!(upserted(&events).is_empty());
+
+        rig.sync().unwrap();
+
+        assert_eq!(rig.subjects("INBOX"), ["m3", "m2"]);
+        assert_eq!(rig.status_of("INBOX").uid_next, Some(4));
+    }
 }
 
 #[test]

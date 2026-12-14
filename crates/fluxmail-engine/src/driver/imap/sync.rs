@@ -85,6 +85,53 @@ fn recorded_uid_next(
     })
 }
 
+/// A STATUS counter can invalidate a checkpoint, but only SELECT can certify
+/// the mod-sequence used for the selected mailbox's reconciliation.
+fn snapshot_mod_seq(
+    previous: Option<u64>,
+    status: Option<u64>,
+    selected: Option<u64>,
+) -> Option<Option<u64>> {
+    match selected {
+        Some(current) => {
+            if let Some(previous) = previous
+                && current < previous
+            {
+                return None;
+            }
+            if let Some(status) = status
+                && current < status
+            {
+                return None;
+            }
+            Some(Some(current))
+        }
+        None => match status {
+            Some(_) => None,
+            None => Some(None),
+        },
+    }
+}
+
+/// Even if none of the old messages were expunged, the fetched arrivals
+/// must account for at least the net increase in EXISTS.
+fn arrivals_cover_growth(before: u32, selected: u32, fetched: u32) -> bool {
+    selected.saturating_sub(before) <= fetched
+}
+
+/// SELECT does not report UNSEEN. A matching mod-sequence cannot certify
+/// an UNSEEN count taken from an earlier STATUS.
+fn reported_counts_match(
+    known_exists: u32,
+    known_unseen: u32,
+    reported_exists: u32,
+    reported_unseen: u32,
+) -> bool {
+    known_exists == reported_exists
+        && known_unseen == reported_unseen
+        && reported_unseen <= reported_exists
+}
+
 /// The widest gap between two uids that one `FETCH` of flags still spans:
 /// beyond it the flags of the messages in between cost more than a second
 /// command.
@@ -522,6 +569,7 @@ impl Round<'_> {
         if !same_uid_epoch(stored.uid_validity, status.uid_validity)
             || !same_uid_epoch(Some(known.uid_validity), status.uid_validity)
             || status.uid_next.is_none()
+            || !reported_counts_match(known.exists, known.unseen, status.exists, status.unseen)
         {
             return false;
         }
@@ -530,9 +578,7 @@ impl Round<'_> {
             known.highest_mod_seq,
             status.highest_mod_seq,
         ) {
-            (true, Some(before), Some(now)) => {
-                before == now && known.uid_next == status.uid_next && known.exists == status.exists
-            }
+            (true, Some(before), Some(now)) => before == now && known.uid_next == status.uid_next,
             _ => !flag_check && known == *status,
         }
     }
@@ -564,15 +610,23 @@ impl Round<'_> {
                 .or_else(|| known.last().and_then(|newest| newest.uid.checked_add(1)))
         })
         .flatten();
-        let arrived = self.fetch_arrived(&known, before, status, &selected, force_fetch)?;
-        // The selection's count has the messages that were there when it
-        // answered; those that came after it, `late`, it lacks.
-        let counted = arrived
-            .iter()
-            .filter(|message| selected.uid_next.is_some_and(|next| message.uid < next))
-            .count();
-        let late = arrived.len().saturating_sub(counted);
-        let window = match resync.filter(|_| !known.is_empty()) {
+        let mut arrived = self.fetch_arrived(&known, before, status, &selected, force_fetch)?;
+        // Sessions return envelopes in UID order. Repeated UIDs are not
+        // distinct evidence of arrivals.
+        arrived.dedup_by_key(|message| message.uid);
+        // With no UIDNEXT boundary we cannot identify arrivals that were
+        // outside the selection's count.
+        let counted = selected.uid_next.map_or(arrived.len(), |next| {
+            arrived.iter().filter(|message| message.uid < next).count()
+        });
+        let late = arrived.len() - counted;
+        let mod_seq = snapshot_mod_seq(
+            before.and_then(|before| before.highest_mod_seq),
+            status.and_then(|status| status.highest_mod_seq),
+            selected.highest_mod_seq,
+        );
+        let incremental = matches!(mod_seq, Some(Some(_)));
+        let window = match resync.filter(|_| incremental && !known.is_empty()) {
             Some(resync) => Some(Window {
                 range: resync.range,
                 flags: resync
@@ -582,7 +636,7 @@ impl Round<'_> {
                     .collect(),
                 presence: Presence::Vanished(resync.vanished),
             }),
-            None => self.fetch_window(&known, before, &selected, counted)?,
+            None => self.fetch_window(&known, before, &selected, counted, incremental)?,
         };
         let select_lagged = status.is_some_and(|status| {
             status.exists > selected.exists
@@ -591,65 +645,79 @@ impl Round<'_> {
                     (Some(listed), Some(chosen)) if listed > chosen
                 )
         });
-        let missing_arrivals = arrived.is_empty()
-            && (select_lagged
-                || (known.is_empty() && selected.exists > 0)
-                || before.is_some_and(|before| selected.exists > before.exists));
+        let fetched = u32::try_from(arrived.len()).unwrap_or(u32::MAX);
+        let reported_exists = status.map_or(selected.exists, |status| {
+            selected.exists.max(status.exists)
+        });
+        let missing_arrivals = if known.is_empty() {
+            let expected = reported_exists.min(self.ctx.shared.options.sync_window);
+            !arrivals_cover_growth(0, expected, fetched)
+        } else {
+            before.is_some_and(|before| {
+                !arrivals_cover_growth(before.exists, reported_exists, fetched)
+            })
+        } || (fetched == 0 && select_lagged);
+        if missing_arrivals {
+            log::warn!(
+                "account {}: mailbox {:?} reported more arrivals than FETCH accounted for (status={status:?}; select={selected:?}; fetched={fetched}); deferring arrivals and status",
+                self.ctx.account,
+                stored.remote,
+            );
+            // Keeping even the returned envelopes could advance the next
+            // FETCH past missing lower UIDs. Flag and expunge evidence
+            // about previously stored messages remains usable.
+            arrived.clear();
+        }
         // A mailbox read from its start has older messages exactly when it
         // holds more than were fetched; later syncs add newer messages only.
-        let has_older = (known.is_empty() && !missing_arrivals)
-            .then(|| u64::from(selected.exists) > u64::try_from(arrived.len()).unwrap_or(u64::MAX));
+        let has_older =
+            (known.is_empty() && !missing_arrivals).then_some(selected.exists > fetched);
         for item in &arrived {
             crate::engine::keys::received_headers(self.ctx.shared, self.ctx.account, &item.header)?;
         }
         let messages: Vec<NewMessage> = arrived.iter().map(parse::envelope).collect();
-        if missing_arrivals {
-            log::warn!(
-                "account {}: mailbox {:?} reported new messages (status={status:?}; select={selected:?}) but fetch returned none; deferring status update",
-                self.ctx.account,
-                stored.remote,
-            );
-        }
         let arrived_next = arrived
             .iter()
             .map(|message| message.uid)
             .max()
             .and_then(|newest| newest.checked_add(1));
         let uid_next = recorded_uid_next(
-            status.is_some() && !missing_arrivals,
+            status.is_some() && mod_seq.is_some() && !missing_arrivals,
             before.and_then(|before| before.uid_next),
             selected
                 .uid_next
                 .or(status.and_then(|status| status.uid_next)),
             arrived_next,
         );
-        let recorded = status.zip(uid_next).map(|(status, uid_next)| {
-            let uncounted_unseen = status.uid_next.map_or(0, |next| {
-                arrived
-                    .iter()
-                    .filter(|message| message.uid >= next && !message.flags.seen)
-                    .count()
-            });
-            MailboxStatus {
-                // The status asked before the select may be seconds old, and
-                // what changed since is in what was just fetched: record what
-                // the selection reported, so that the next round compares
-                // against the state this one synced to. (A change after the
-                // select still differs from it, and syncs next round.)
-                uid_validity: selected.uid_validity,
-                uid_next,
+        let recorded = status
+            .zip(uid_next)
+            .zip(mod_seq)
+            .and_then(|((status, uid_next), highest_mod_seq)| {
+                let uncounted_unseen = status.uid_next.map_or(0, |next| {
+                    arrived
+                        .iter()
+                        .filter(|message| message.uid >= next && !message.flags.seen)
+                        .count()
+                });
                 // The late arrivals are stored now: counting them keeps the
                 // next round's expunge check honest about what is stored.
-                exists: selected
+                let exists = selected
                     .exists
-                    .saturating_add(u32::try_from(late).unwrap_or(u32::MAX)),
-                unseen: status
+                    .saturating_add(u32::try_from(late).unwrap_or(u32::MAX));
+                let unseen = status
                     .unseen
-                    .saturating_add(u32::try_from(uncounted_unseen).unwrap_or(u32::MAX)),
-                highest_mod_seq: selected.highest_mod_seq.or(status.highest_mod_seq),
-                size: status.size,
-            }
-        });
+                    .saturating_add(u32::try_from(uncounted_unseen).unwrap_or(u32::MAX));
+                // An earlier STATUS can include unseen mail expunged before
+                // SELECT. Wait for a subsequent consistent pair of counts.
+                (status.unseen <= status.exists && unseen <= exists).then_some(MailboxStatus {
+                    uid_validity: selected.uid_validity,
+                    uid_next,
+                    exists,
+                    unseen,
+                    highest_mod_seq,
+                    size: status.size,
+                })
+            });
         self.apply(
             stored.mailbox.id,
             messages,
@@ -757,14 +825,15 @@ impl Round<'_> {
         selected: &SelectedMailbox,
         force_fetch: bool,
     ) -> Result<Vec<RemoteMessage>, Error> {
+        let nonempty = selected.exists > 0 || status.is_some_and(|status| status.exists > 0);
         let arrived = match known.last() {
-            None if selected.exists == 0 => Vec::new(),
+            None if !nonempty => Vec::new(),
             None => self
                 .session
                 .fetch_newest(self.ctx.shared.options.sync_window)?,
             Some(newest) => match newest.uid.checked_add(1) {
                 Some(from)
-                    if selected.exists > 0
+                    if nonempty
                         && (force_fetch
                             || selected.uid_next.is_none_or(|next| next > from)
                             || status
@@ -802,6 +871,7 @@ impl Round<'_> {
         before: Option<MailboxStatus>,
         selected: &SelectedMailbox,
         counted: usize,
+        incremental: bool,
     ) -> Result<Option<Window>, Error> {
         let (Some(oldest), Some(newest)) = (known.first(), known.last()) else {
             return Ok(None);
@@ -809,7 +879,7 @@ impl Round<'_> {
         let range = oldest.uid..=newest.uid;
         let since = before
             .and_then(|before| before.highest_mod_seq)
-            .filter(|_| self.features.condstore);
+            .filter(|_| self.features.condstore && incremental);
         let (flags, presence) = match (since, before) {
             (Some(since), Some(before)) => {
                 let flags = self.session.fetch_flags(range.clone(), Some(since))?;
