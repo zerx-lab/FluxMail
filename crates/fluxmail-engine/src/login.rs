@@ -4,6 +4,18 @@ use fluxmail_proto::OAuthSasl;
 
 use crate::{RemoteError, RemoteErrorKind};
 
+/// Whether a credential may be presented to a parsed target origin.
+/// Connectors compare their canonical schemes and hosts and provide the
+/// effective ports, including defaults. Every part of the origin must agree.
+pub fn credential_origin_allowed(
+    same_scheme: bool,
+    same_host: bool,
+    configured_port: u16,
+    target_port: u16,
+) -> bool {
+    same_scheme && same_host && configured_port == target_port
+}
+
 /// What a connector logs in with: the login name and the secret that proves
 /// it. Borrowed from the engine's secret store for the length of one call.
 #[derive(Clone, Copy)]

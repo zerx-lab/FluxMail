@@ -10,7 +10,6 @@ use fluxmail_net::Network;
 
 use self::fake::{BOOK, Dav, HOME};
 use crate::CardDavConnector;
-use crate::http::Http;
 
 const PASSWORD: &str = "app password";
 
@@ -524,34 +523,11 @@ fn a_credential_is_never_sent_over_a_plain_connection() {
 #[test]
 fn a_redirect_to_another_host_is_not_followed() {
     let dav = Dav::start();
-    let http = Http::new(&Network::new(), &dav.url, &login(), false).unwrap();
-    // `localhost` is not the host the account was set up with, though it is
-    // this machine: the credential goes to the host it was given for only.
     let port = dav.url.rsplit(':').next().unwrap();
-    let away = Http::new(
-        &Network::new(),
-        &format!("http://localhost:{port}"),
-        &login(),
-        false,
-    )
-    .unwrap();
-    let reply = http
-        .call(
-            "PROPFIND",
-            &format!("{}/dav/", dav.url),
-            &[("Depth", "0")],
-            &[],
-        )
-        .unwrap();
-    assert_eq!(reply.status, 207);
-    // A server address that sends the client elsewhere.
-    let error = away
-        .call(
-            "PROPFIND",
-            &format!("{}/dav/", dav.url),
-            &[("Depth", "0")],
-            &[],
-        )
+    // Keep the scheme, port and loopback destination. Only the host changes.
+    dav.redirect_well_known_to(format!("http://localhost:{port}/dav/"));
+    let error = open(&format!("{}/.well-known/carddav", dav.url))
+        .address_books()
         .unwrap_err();
     assert_eq!(error.kind, RemoteErrorKind::Protocol);
     assert!(
@@ -559,6 +535,8 @@ fn a_redirect_to_another_host_is_not_followed() {
         "{}",
         error.message
     );
+    assert_eq!(dav.log(), ["PROPFIND /.well-known/carddav"]);
+    assert_eq!(dav.schemes(), ["Basic"]);
 }
 
 #[test]

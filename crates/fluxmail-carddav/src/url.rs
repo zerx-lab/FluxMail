@@ -1,6 +1,7 @@
 //! The little URL work CardDAV needs: an `href` a server names is resolved
 //! against the URL it came from, and two are compared by what they name.
 
+use fluxmail_engine::credential_origin_allowed;
 use percent_encoding::percent_decode_str;
 
 /// The length of the `scheme://authority` that starts `url`.
@@ -68,9 +69,17 @@ fn canonical(url: &str) -> Option<(String, String, u16)> {
 }
 
 /// Whether both URLs are on the same scheme, host and port.
-pub(crate) fn same_origin(a: &str, b: &str) -> bool {
-    match (canonical(a), canonical(b)) {
-        (Some(a), Some(b)) => a == b,
+pub(crate) fn same_origin(target: &str, configured: &str) -> bool {
+    match (canonical(target), canonical(configured)) {
+        (
+            Some((scheme, host, port)),
+            Some((configured_scheme, configured_host, configured_port)),
+        ) => credential_origin_allowed(
+            scheme == configured_scheme,
+            host == configured_host,
+            configured_port,
+            port,
+        ),
         _ => false,
     }
 }

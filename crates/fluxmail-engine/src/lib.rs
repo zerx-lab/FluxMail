@@ -74,7 +74,7 @@ pub use engine::rules::script as rule_script;
 pub use error::Error;
 pub use files::{FileEntry, FileError, FileErrorKind, FileWriter, Files};
 pub use fluxmail_proto::{DsnNotify, DsnRequest, DsnReturn};
-pub use login::{BearerMechanism, ClientCertificate, Credential, Login};
+pub use login::{BearerMechanism, ClientCertificate, Credential, Login, credential_origin_allowed};
 pub use mailauth::{DkimSigner, MailAuth, MailAuthError, NewDkimKey};
 pub use network::{Authority, Network, NetworkConfig};
 pub use oauth::{

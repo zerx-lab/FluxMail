@@ -39,6 +39,7 @@ struct State {
     page: Option<usize>,
     /// The `Authorization` header every request must carry.
     authorization: Option<String>,
+    well_known_location: String,
     /// Leaves the entity tag out of the answer to a write.
     silent_puts: bool,
     /// `METHOD path` of every request.
@@ -127,6 +128,7 @@ impl Dav {
             multiget: true,
             page: None,
             authorization: None,
+            well_known_location: "/dav/".to_owned(),
             silent_puts: false,
             log: Vec::new(),
             digest: None,
@@ -269,6 +271,10 @@ impl Dav {
     /// Answers 401 unless the request has this `Authorization` header.
     pub(crate) fn require_authorization(&self, value: &str) {
         locked(&self.state).authorization = Some(value.to_owned());
+    }
+
+    pub(crate) fn redirect_well_known_to(&self, location: String) {
+        locked(&self.state).well_known_location = location;
     }
 }
 
@@ -425,7 +431,7 @@ fn route(state: &mut State, conn: &mut Conn, request: &Request) -> Reply {
             let mut answer = plain(301);
             answer
                 .headers
-                .push(("Location".to_owned(), "/dav/".to_owned()));
+                .push(("Location".to_owned(), state.well_known_location.clone()));
             answer
         }
         "/dav/" => multistatus(&found(
