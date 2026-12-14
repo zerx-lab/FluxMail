@@ -1,5 +1,7 @@
 //! The selected message, its body request and the actions that act on it.
 
+mod actions;
+
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -668,6 +670,7 @@ fn selected_message(
             }),
             view()
                 .child(extensions.render_slot_with(SlotId::ReaderHeader, message_ctx))
+                .child(actions::notices(store, id, body))
                 .child(dynamic(move || {
                     message_notices(
                         store,

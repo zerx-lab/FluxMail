@@ -1,0 +1,182 @@
+#![cfg(test)]
+
+use std::{
+    path::Path,
+    time::{Duration, SystemTime},
+};
+
+use fluxmail_engine::{MailboxRecord, NewMessage, OutboxEntry, Storage};
+use fluxmail_proto::{
+    AccountId, Correspondent, EmailAddress, GmailSettings, MailboxRole, MessageFlags, NewAccount,
+    ServerSettings,
+};
+use fluxmail_store_sqlite::SqliteStorage;
+use nsh_core::{
+    Size,
+    platform::{Idiom, Os},
+    prelude::px,
+};
+use nsh_engine::{Clock, EngineConfig};
+use nsh_testing::Headless;
+use tempfile::tempdir;
+
+const EDITOR_ADDRESS: &str = "ada@example.org";
+const ORGANIZER: &str = "grace@example.org";
+const UNSUBSCRIBE: &str = "role:button[Unsubscribe…]";
+const GONE: Duration = Duration::from_secs(3);
+
+fn desktop(data_dir: &Path) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1200.0), px(800.0)),
+        clock: Clock::manual(SystemTime::UNIX_EPOCH),
+        ..EngineConfig::new(nsh_app_fluxmail::test_root())
+    };
+    config.data_dir = Some(data_dir.to_owned());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    Headless::start(config).unwrap()
+}
+
+fn seed(data_dir: &Path, configured: bool, messages: Vec<NewMessage>) -> AccountId {
+    let mut storage = SqliteStorage::open(&data_dir.join("fluxmail.sqlite")).unwrap();
+    let (account, _) = storage
+        .insert_account_with_identity(&NewAccount {
+            display_name: "Ada".to_owned(),
+            address: EmailAddress::parse(EDITOR_ADDRESS).unwrap(),
+        })
+        .unwrap();
+    if configured {
+        // No OAuth credentials. The real engine queues replies without delivering them.
+        storage
+            .set_account_settings(account.id, &ServerSettings::Gmail(GmailSettings::default()))
+            .unwrap();
+    }
+    insert_folder(
+        &mut storage,
+        account.id,
+        "INBOX",
+        MailboxRole::Inbox,
+        messages,
+    );
+    account.id
+}
+
+fn insert_folder(
+    storage: &mut SqliteStorage,
+    account: AccountId,
+    name: &str,
+    role: MailboxRole,
+    messages: Vec<NewMessage>,
+) {
+    let mailbox = storage
+        .insert_mailbox(
+            account,
+            &MailboxRecord {
+                remote: name.to_owned(),
+                path: vec![name.to_owned()],
+                role,
+                subscribed: true,
+                selectable: true,
+                parent_remote: None,
+            },
+        )
+        .unwrap()
+        .mailbox
+        .id;
+    storage.insert_messages(mailbox, messages).unwrap();
+}
+
+fn message(uid: u32, subject: &str, mime: &str) -> NewMessage {
+    NewMessage {
+        uid,
+        subject: subject.to_owned(),
+        date: 1_700_000_000 + i64::from(uid),
+        flags: MessageFlags { seen: true, ..MessageFlags::default() },
+        from: Some(Correspondent { name: Some("Grace".to_owned()), address: ORGANIZER.to_owned() }),
+        raw: Some(format!("From: Grace <{ORGANIZER}>\r\nTo: {EDITOR_ADDRESS}\r\nSubject: {subject}\r\nMessage-ID: <reader-{uid}@example.org>\r\nMIME-Version: 1.0\r\n{mime}").into_bytes()),
+        ..NewMessage::default()
+    }
+}
+
+fn outbox(data_dir: &Path) -> Vec<OutboxEntry> {
+    let storage = SqliteStorage::open(&data_dir.join("fluxmail.sqlite")).unwrap();
+    storage.outbox(None).unwrap()
+}
+
+#[test]
+fn unsigned_one_click_falls_back_to_the_confirmed_unsubscribe_email() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        true,
+        vec![message(
+            1,
+            "List digest",
+            "List-Unsubscribe: <https://letters.example.org/leave>, <mailto:leave%2Blist@example.org?subject=Stop%20now&body=Remove%20me&cc=archive@example.org&bcc=blind@example.org>\r\n\
+         List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\nContent-Type: text/plain\r\n\r\nList news.",
+        )],
+    );
+    let mut app = desktop(dir.path());
+    app.wait_for("List news.").unwrap();
+    app.wait_for(UNSUBSCRIBE).unwrap();
+    assert!(outbox(dir.path()).is_empty());
+    assert!(app.screen().opened_urls().is_empty());
+
+    app.press(UNSUBSCRIBE).unwrap();
+    app.wait_for("Send an unsubscribe email?").unwrap();
+    app.wait_for("text:leave+list@example.org").unwrap();
+    app.wait_for("text:archive@example.org").unwrap();
+    app.wait_for("Remove me").unwrap();
+    app.press("role:button[Cancel]").unwrap();
+    app.wait_for_gone("Send an unsubscribe email?", GONE)
+        .unwrap();
+    assert!(outbox(dir.path()).is_empty());
+
+    app.press(UNSUBSCRIBE).unwrap();
+    app.wait_for("role:button[Send unsubscribe email]").unwrap();
+    app.press("role:button[Send unsubscribe email]").unwrap();
+    app.wait_for("Unsubscribe email queued.").unwrap();
+    assert!(app.screen().opened_urls().is_empty());
+    drop(app);
+
+    let queued = outbox(dir.path());
+    assert_eq!(queued.len(), 1);
+    let entry = queued.first().unwrap();
+    assert_eq!(entry.item.subject, "Stop now");
+    assert_eq!(
+        entry.envelope.recipients,
+        ["leave+list@example.org", "archive@example.org"]
+    );
+}
+
+#[test]
+fn an_unsubscribe_page_opens_only_after_confirmation() {
+    const PAGE: &str = "http://letters.example.org/leave?list=updates";
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        false,
+        vec![message(
+            1,
+            "Updates",
+            &format!("List-Unsubscribe: <{PAGE}>\r\nContent-Type: text/plain\r\n\r\nList updates."),
+        )],
+    );
+    let mut app = desktop(dir.path());
+    app.wait_for("List updates.").unwrap();
+    app.wait_for(UNSUBSCRIBE).unwrap();
+    assert!(app.screen().opened_urls().is_empty());
+
+    app.press(UNSUBSCRIBE).unwrap();
+    app.wait_for("Open the unsubscribe page?").unwrap();
+    app.wait_for("This link uses unencrypted HTTP instead of HTTPS.")
+        .unwrap();
+    app.wait_for(&format!("text:{PAGE}")).unwrap();
+    assert!(app.screen().opened_urls().is_empty());
+    app.press("role:button[Open unsubscribe page]").unwrap();
+    app.wait_for("Unsubscribe page opened in your browser.")
+        .unwrap();
+    let urls = app.screen().opened_urls();
+    assert_eq!(urls.len(), 1);
+    assert_eq!(urls.first().map(ToString::to_string).as_deref(), Some(PAGE));
+}

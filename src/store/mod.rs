@@ -18,6 +18,7 @@ mod message;
 mod notification_tests;
 mod notifications;
 mod preferences;
+mod reader_actions;
 mod residency;
 mod server_settings;
 use std::{
