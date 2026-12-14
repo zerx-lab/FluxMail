@@ -356,6 +356,16 @@ pub struct PartId(pub String);
 pub const BLOCKED_IMAGE_SRC: &str =
     "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 
+/// The complete set of CSP image sources for a sanitized message. Neither
+/// the message nor a translated body can contribute a source expression.
+pub fn reader_image_sources(persistent: bool, one_view: bool) -> &'static str {
+    if persistent || one_view {
+        "https: fluxmail-cid: data:"
+    } else {
+        "fluxmail-cid: data:"
+    }
+}
+
 /// A message's content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageBody {

@@ -114,6 +114,7 @@ pub use mail::{
     MessageScope, MessageSecurity, MessageSource, MessageSummary, PartId, ProtectedHeaders,
     ReceiptDisposition, ReceiptKind, RemoteContentRule, Report, ReportKind, ReportRecipient,
     Signature, SignatureStatus, SyncState, ThreadId, Unsubscribe, UnsubscribeMethod,
+    reader_image_sources,
 };
 pub use network::{
     AccountProxy, CertificateInfo, CertificatePin, NetworkSettings, NewProxy, NewProxyRoute,
@@ -127,9 +128,9 @@ pub use rules::{
     MatchKind, Rule, RuleAction, RuleCondition, RuleHost, RuleSet, TextMatch, Vacation,
 };
 pub use search::{
-    Correspondence, CorrespondenceCursor, CorrespondenceDirection, CorrespondencePage, RemoteSearch,
-    SavedSearch, SavedSearchId, Search, SearchCriteria, SearchCursor, SearchResult, SearchScope,
-    SearchSnippet, ThreadNode, ThreadSummary,
+    Correspondence, CorrespondenceCursor, CorrespondenceDirection, CorrespondencePage,
+    RemoteSearch, SavedSearch, SavedSearchId, Search, SearchCriteria, SearchCursor, SearchResult,
+    SearchScope, SearchSnippet, ThreadNode, ThreadSummary,
 };
 pub use server::{Quota, QuotaLimit, QuotaResource, SieveScript};
 pub use settings::{

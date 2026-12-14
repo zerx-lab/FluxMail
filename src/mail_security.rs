@@ -575,7 +575,8 @@ fn hosts_align(claimed: &str, actual: &str) -> bool {
 pub(crate) fn build_safe_html_document(
     safe_html: &str,
     attachments: &[Attachment],
-    allow_remote_https: bool,
+    persistent: bool,
+    one_view: bool,
     colors: ReaderTheme,
 ) -> PreparedHtml {
     let cid_map: HashMap<String, String> = attachments
@@ -590,11 +591,7 @@ pub(crate) fn build_safe_html_document(
     let (processed_body, trackers_blocked, hidden_images_blocked, referenced_parts) =
         rewrite_html_images(safe_html, &cid_map);
     let processed_body = clean_invisible_text(&processed_body);
-    let img_src = if allow_remote_https {
-        format!("https: {CID_SCHEME}: data:")
-    } else {
-        format!("{CID_SCHEME}: data:")
-    };
+    let img_src = fluxmail_proto::reader_image_sources(persistent, one_view);
     let csp = format!(
         "default-src 'none'; img-src {img_src}; style-src 'unsafe-inline'; \
          font-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; \
@@ -1770,7 +1767,7 @@ mod tests {
             <img src="https://cdn.example/visible.png" width="200" height="40">"#
             .replace(r"\u{200B}", "\u{200B}");
 
-        let blocked = build_safe_html_document(&html, &attachments, false, test_theme());
+        let blocked = build_safe_html_document(&html, &attachments, false, false, test_theme());
         assert_eq!(blocked.trackers_blocked, 2);
         assert_eq!(blocked.hidden_images_blocked, 1);
         assert!(blocked.referenced_parts.contains("1.2"));
@@ -1783,7 +1780,9 @@ mod tests {
         assert!(blocked.document.contains("visible.png"));
         assert!(!blocked.document.contains('\u{200B}'));
 
-        let allowed = build_safe_html_document(&html, &attachments, true, test_theme());
+        let allowed = build_safe_html_document(&html, &attachments, true, false, test_theme());
+        let once = build_safe_html_document(&html, &attachments, false, true, test_theme());
+        assert_eq!(once.document, allowed.document);
         assert_eq!(allowed.trackers_blocked, 2);
         assert_eq!(allowed.hidden_images_blocked, 1);
         assert!(

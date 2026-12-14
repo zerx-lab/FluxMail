@@ -44,6 +44,10 @@ pub(crate) struct Clean {
 
 /// `html` made safe, with remote resources handled as `remote` says.
 pub(crate) fn clean(html: &str, remote: Remote) -> Clean {
+    // Remove controls before classification so stripping them cannot create a
+    // CSS function or URL scheme after the resource check.
+    let html = strip_dangerous_invisible(html);
+    let html = html.as_ref();
     let counter = Arc::new(AtomicU32::new(0));
     let seen = Arc::clone(&counter);
     let mut builder = Builder::default();
@@ -109,7 +113,11 @@ pub(crate) fn clean(html: &str, remote: Remote) -> Clean {
     } else {
         format!("<style>{sanitized_css}</style>{cleaned_body}")
     };
-    let safe = strip_dangerous_invisible(&combined);
+    // HTML entities can also introduce controls into parsed text nodes.
+    let safe = match strip_dangerous_invisible(&combined) {
+        Cow::Borrowed(_) => combined,
+        Cow::Owned(safe) => safe,
+    };
     let mut blocked = counter.load(Ordering::Relaxed);
     if remote == Remote::Block {
         blocked = blocked.saturating_add(remote_link_stylesheets(html));
@@ -152,14 +160,16 @@ fn bare_address(address: &str) -> String {
 /// Removes invisible control characters used for payload smuggling or visual
 /// spoofing (Unicode Tags U+E0000..=U+E007F and bidi override/isolate controls
 /// U+202A..=U+202E, U+2066..=U+2069).
-fn strip_dangerous_invisible(input: &str) -> String {
+fn strip_dangerous_invisible(input: &str) -> Cow<'_, str> {
     if !input.chars().any(is_dangerous_invisible) {
-        return input.to_owned();
+        return Cow::Borrowed(input);
     }
-    input
-        .chars()
-        .filter(|&ch| !is_dangerous_invisible(ch))
-        .collect()
+    Cow::Owned(
+        input
+            .chars()
+            .filter(|&ch| !is_dangerous_invisible(ch))
+            .collect(),
+    )
 }
 
 fn is_dangerous_invisible(ch: char) -> bool {
@@ -182,21 +192,80 @@ fn load_image(https: bool, remote: Remote) -> bool {
     https && matches!(remote, Remote::Allow)
 }
 
-/// What a URL in HTML or CSS points at.
+/// What an HTML or CSS resource reference points at.
+#[derive(Clone, Copy)]
 enum Target {
-    /// Part of the message: a `cid:` reference or a small embedded image.
+    /// Part of the message: a `cid:` reference or a raster `data:` image.
     Inline,
-    /// A remote HTTPS server.
     RemoteHttps,
-    /// An unencrypted HTTP or protocol-relative remote URL; never loaded even
-    /// when the sender is allowed, so cleartext HTTP never leaks traffic.
+    /// An unencrypted HTTP or protocol-relative remote URL.
     RemoteInsecure,
+    /// A reference in a CSS loading function we do not support.
+    UnsupportedRemote,
     /// Anything else: relative, unknown schemes, scripts.
     Other,
 }
 
+#[derive(Clone, Copy)]
+enum Surface {
+    Image,
+    Background,
+    StyleAttribute,
+    Stylesheet,
+}
+
+enum ResourceAction {
+    Keep,
+    Placeholder,
+    CountedPlaceholder,
+    CountedDrop,
+    Drop,
+}
+
+/// Shared decision for resource-bearing values before they reach the renderer.
+/// Style sheets cannot request remote images, even with consent.
+fn resource_action(surface: Surface, target: Target, remote: Remote) -> ResourceAction {
+    use ResourceAction::{CountedDrop, CountedPlaceholder, Drop, Keep, Placeholder};
+
+    match target {
+        Target::Inline => Keep,
+        Target::Other => Drop,
+        Target::UnsupportedRemote => match remote {
+            Remote::Block => CountedDrop,
+            Remote::Allow | Remote::Strip => Drop,
+        },
+        Target::RemoteHttps | Target::RemoteInsecure => {
+            let https = matches!(target, Target::RemoteHttps);
+            if !matches!(surface, Surface::Stylesheet) && load_image(https, remote) {
+                Keep
+            } else {
+                match (surface, remote) {
+                    (Surface::Image, Remote::Block) => CountedPlaceholder,
+                    (Surface::Image, Remote::Allow) => Placeholder,
+                    (_, Remote::Block) => CountedDrop,
+                    (_, Remote::Allow | Remote::Strip) => Drop,
+                }
+            }
+        }
+    }
+}
+
+/// Every URL in a CSS declaration must be admissible. Accumulate the most
+/// restrictive target so a later local or HTTPS URL cannot mask an earlier one.
+fn merge_css_targets(previous: Target, next: Target) -> Target {
+    match (previous, next) {
+        (Target::Other, _) | (_, Target::Other) => Target::Other,
+        (Target::UnsupportedRemote, _) | (_, Target::UnsupportedRemote) => Target::UnsupportedRemote,
+        (Target::RemoteInsecure, _) | (_, Target::RemoteInsecure) => Target::RemoteInsecure,
+        (Target::RemoteHttps, _) | (_, Target::RemoteHttps) => Target::RemoteHttps,
+        (Target::Inline, Target::Inline) => Target::Inline,
+    }
+}
+
 fn target(url: &str) -> Target {
-    let url = url.trim_matches(|ch: char| ch.is_whitespace() || ch.is_control());
+    // URL parsing trims only ASCII C0 controls and space, not Unicode
+    // whitespace that would leave what looks like an absolute URL relative.
+    let url = url.trim_matches(|ch: char| ch <= ' ');
     let head = |prefix: &str| {
         url.get(..prefix.len())
             .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
@@ -234,61 +303,48 @@ fn attribute<'u>(
     remote: Remote,
     blocked: &AtomicU32,
 ) -> Option<Cow<'u, str>> {
-    match (element, name) {
-        ("img", "src") => match target(value) {
-            Target::Inline => Some(Cow::Borrowed(value)),
-            kind @ (Target::RemoteHttps | Target::RemoteInsecure) => {
-                if load_image(matches!(kind, Target::RemoteHttps), remote) {
-                    return Some(Cow::Borrowed(value));
-                }
-                if remote == Remote::Block {
-                    blocked.fetch_add(1, Ordering::Relaxed);
-                }
-                (remote != Remote::Strip).then_some(Cow::Borrowed(PLACEHOLDER))
-            }
-            Target::Other => None,
-        },
+    // Ammonia has resolved HTML entities before calling this filter.
+    let value = strip_dangerous_invisible(value);
+    let surface = match (element, name) {
+        ("img", "src") => Surface::Image,
+        (_, "background") => Surface::Background,
         ("a" | "area", "href") => {
             let url = value.trim_matches(|ch: char| ch.is_whitespace() || ch.is_control());
             let head = |prefix: &str| {
                 url.get(..prefix.len())
                     .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
             };
-            (head("http://")
+            let link = head("http://")
                 || head("https://")
                 || head("mailto:")
                 || head("tel:")
                 || head("//")
-                || url.starts_with('#'))
-            .then_some(Cow::Borrowed(value))
+                || url.starts_with('#');
+            return link.then_some(value);
         }
-        (_, "background") => match target(value) {
-            Target::Inline => Some(Cow::Borrowed(value)),
-            Target::RemoteHttps => match remote {
-                Remote::Allow => Some(Cow::Borrowed(value)),
-                Remote::Block => {
-                    blocked.fetch_add(1, Ordering::Relaxed);
-                    None
-                }
-                Remote::Strip => None,
-            },
-            Target::RemoteInsecure => {
-                if remote == Remote::Block {
-                    blocked.fetch_add(1, Ordering::Relaxed);
-                }
-                None
-            }
-            Target::Other => None,
-        },
-        (_, "style") => style(value, remote, blocked),
+        (_, "style") => return style(value, remote, blocked),
         (_, "id") => {
             let trimmed = value.trim();
             let collides = trimmed
                 .get(.."fluxmail-".len())
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("fluxmail-"));
-            (!trimmed.is_empty() && !collides).then_some(Cow::Borrowed(value))
+            return (!trimmed.is_empty() && !collides).then_some(value);
         }
-        _ => Some(Cow::Borrowed(value)),
+        _ => return Some(value),
+    };
+    let action = resource_action(surface, target(&value), remote);
+    if matches!(
+        action,
+        ResourceAction::CountedDrop | ResourceAction::CountedPlaceholder
+    ) {
+        blocked.fetch_add(1, Ordering::Relaxed);
+    }
+    match action {
+        ResourceAction::Keep => Some(value),
+        ResourceAction::Placeholder | ResourceAction::CountedPlaceholder => {
+            Some(Cow::Borrowed(PLACEHOLDER))
+        }
+        ResourceAction::Drop | ResourceAction::CountedDrop => None,
     }
 }
 
@@ -307,15 +363,15 @@ const LOADING_FUNCTIONS: [&str; 8] = [
 
 /// A `style` attribute without the declarations that load remote content
 /// or cannot be read with certainty (CSS escapes can spell anything).
-fn style<'u>(value: &'u str, remote: Remote, blocked: &AtomicU32) -> Option<Cow<'u, str>> {
+fn style<'u>(value: Cow<'u, str>, remote: Remote, blocked: &AtomicU32) -> Option<Cow<'u, str>> {
     let mut kept: Vec<&str> = Vec::new();
     let mut changed = false;
-    for declaration in declarations(value) {
+    for declaration in declarations(&value) {
         if declaration.trim().is_empty() {
             changed = true;
             continue;
         }
-        if keep_declaration(declaration, remote, blocked) {
+        if keep_declaration(declaration, Surface::StyleAttribute, remote, blocked) {
             kept.push(declaration.trim());
         } else {
             changed = true;
@@ -327,33 +383,50 @@ fn style<'u>(value: &'u str, remote: Remote, blocked: &AtomicU32) -> Option<Cow<
     if changed {
         Some(Cow::Owned(kept.join(";")))
     } else {
-        Some(Cow::Borrowed(value))
+        Some(value)
     }
 }
 
-fn keep_declaration(declaration: &str, remote: Remote, blocked: &AtomicU32) -> bool {
-    if declaration.contains('\\') {
-        return false;
+fn keep_declaration(
+    declaration: &str,
+    surface: Surface,
+    remote: Remote,
+    blocked: &AtomicU32,
+) -> bool {
+    let target = declaration_target(declaration);
+    match resource_action(surface, target, remote) {
+        ResourceAction::Keep => true,
+        ResourceAction::CountedDrop | ResourceAction::CountedPlaceholder => {
+            blocked.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+        ResourceAction::Drop | ResourceAction::Placeholder => false,
+    }
+}
+
+fn declaration_target(declaration: &str) -> Target {
+    if declaration.contains(['\\', '{', '}']) {
+        return Target::Other;
     }
     let lower = declaration.to_ascii_lowercase();
     if lower.contains("javascript:") || lower.contains("expression(") {
-        return false;
+        return Target::Other;
     }
     if LOADING_FUNCTIONS
         .iter()
         .any(|function| lower.contains(function))
     {
-        if remote == Remote::Block && (lower.contains("http") || lower.contains("//")) {
-            blocked.fetch_add(1, Ordering::Relaxed);
-        }
-        return false;
+        return if lower.contains("http") || lower.contains("//") {
+            Target::UnsupportedRemote
+        } else {
+            Target::Other
+        };
     }
     let mut rest = lower.as_str();
-    let mut any_remote = false;
-    let mut any_insecure = false;
+    let mut combined = Target::Inline;
     while let Some(at) = rest.find("url(") {
         let after = rest.get(at + "url(".len()..).unwrap_or_default();
-        let after = after.trim_start();
+        let after = after.trim_start_matches(|c: char| c.is_ascii_whitespace());
         let url = match after.chars().next() {
             Some(quote @ ('"' | '\'')) => after
                 .get(1..)
@@ -363,28 +436,13 @@ fn keep_declaration(declaration: &str, remote: Remote, blocked: &AtomicU32) -> b
                 .unwrap_or_default(),
             _ => after.split(')').next().unwrap_or_default(),
         };
-        match target(url) {
-            Target::Inline => {}
-            Target::RemoteHttps => any_remote = true,
-            Target::RemoteInsecure => {
-                any_remote = true;
-                any_insecure = true;
-            }
-            Target::Other => return false,
+        combined = merge_css_targets(combined, target(url));
+        if matches!(combined, Target::Other) {
+            break;
         }
         rest = after;
     }
-    if !any_remote {
-        return true;
-    }
-    match remote {
-        Remote::Allow => !any_insecure,
-        Remote::Block => {
-            blocked.fetch_add(1, Ordering::Relaxed);
-            false
-        }
-        Remote::Strip => false,
-    }
+    combined
 }
 
 /// The declarations of a `style` attribute: split at the semicolons that
@@ -763,6 +821,62 @@ mod tests {
             "\\",
         ] {
             assert!(!out.html.contains(gone), "{gone} in {}", out.html);
+        }
+    }
+
+    #[test]
+    fn allowed_css_drops_a_declaration_if_any_url_is_insecure_or_unrecognized() {
+        let out = clean(
+            r#"<p style="background-image:url(http://insecure.example/a.png),url(https://tail.example/b.png);color:red">a</p>
+<p style="background-image:url(https://head.example/a.png),url(data:image/svg+xml,unsafe);color:blue">b</p>
+<p style="background-image:url(cid:logo),url(https://kept.example/a.png);color:green">c</p>
+<p style="background-image:image-set('https://unsupported.example/x.png' 1x);color:black">d</p>
+<p style="background-image:url('&#xa0;https://relative.example/x.png');color:white">e</p>"#,
+            Remote::Allow,
+        );
+        for gone in [
+            "insecure.example",
+            "tail.example",
+            "head.example",
+            "unsafe",
+            "unsupported.example",
+            "relative.example",
+        ] {
+            assert!(!out.html.contains(gone), "{gone} in {}", out.html);
+        }
+        for kept in [
+            "cid:logo",
+            "kept.example",
+            "color:red",
+            "color:blue",
+            "color:green",
+            "color:black",
+            "color:white",
+        ] {
+            assert!(out.html.contains(kept), "{kept} missing from {}", out.html);
+        }
+        assert_eq!(out.blocked, 0);
+    }
+
+    #[test]
+    fn resource_classification_follows_invisible_control_removal() {
+        let html = concat!(
+            "<style>p{color:red;background-image:u\u{202e}rl(https://sheet.example/a.png)}</style>",
+            "<p id='flux&#x202e;mail-root' style='color:blue;",
+            "background-image:u&#x2066;rl(https://attribute.example/b.png)'>Hi&#x202e;</p>",
+        );
+        let blocked = block(html);
+        assert_eq!(blocked.blocked, 2);
+        assert!(!blocked.html.contains("attribute.example"));
+        let allowed = clean(html, Remote::Allow);
+        assert!(allowed.html.contains("attribute.example"));
+        for out in [blocked, allowed] {
+            assert!(out.html.contains("<style>#fluxmail-root p{color:red}</style>"));
+            assert!(out.html.contains("color:blue"));
+            assert!(!out.html.contains("sheet.example"));
+            assert!(!out.html.contains(r#"id="fluxmail-root""#));
+            assert!(!out.html.contains('\u{202e}'));
+            assert!(!out.html.contains('\u{2066}'));
         }
     }
 

@@ -9,13 +9,17 @@ const HTML: &str = "<p>Hello</p><img src=\"https://tracker.example.net/p.gif\">\
 <script>alert(1)</script><a href=\"javascript:alert(2)\" onclick=\"x()\">go</a>";
 
 fn start() -> (Rig, MessageId) {
+    start_with_html(HTML)
+}
+
+fn start_with_html(html: &str) -> (Rig, MessageId) {
     let fx = rig::server();
     fx.server.add_mailbox("Sent", Some(MailboxRole::Sent));
     fx.server.deliver_raw(
         "INBOX",
         format!(
             "From: News <news@shop.example>\r\nTo: ada@example.com\r\nSubject: Sale\r\n\
-Content-Type: text/html; charset=utf-8\r\n\r\n{HTML}\r\n"
+Content-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n"
         )
         .as_bytes(),
         unseen(),
@@ -80,6 +84,60 @@ fn a_body_is_safe_and_its_remote_content_blocked_until_the_sender_is_allowed() {
         .unwrap();
     assert!(rules(&rig).is_empty());
     assert_eq!(body(&rig, id).blocked_remote, 1);
+}
+
+#[test]
+fn reader_html_only_exposes_consented_https_resource_surfaces() {
+    let (rig, id) = start_with_html(
+        r#"<img src="&#x48;TTPS://image.example/a.png" srcset="https://source-set.example/a.png 2x">
+<img src="//cleartext.example/b.png"><img src="cid:logo">
+<table background="https://background.example/c.png"><tr><td>Table</td></tr></table>
+<p style="background-image:url(https://inline-style.example/d.png);color:red">Some text</p>
+<link rel="stylesheet" href="https://link.example/a.css">
+<style>@import "https://import.example/b.css";
+@media screen {.card {background-image:url(https://sheet.example/e.png);color:blue}}
+</style>"#,
+    );
+    let Response::ReaderBody(Some(body)) = rig
+        .engine
+        .query(Query::ReaderBody {
+            id,
+            local_only: false,
+        })
+        .unwrap()
+    else {
+        panic!("expected reader body");
+    };
+    let blocked = body.safe_html.as_deref().unwrap();
+    let Response::RemoteHtml(Some(allowed)) = rig.engine.query(Query::RemoteHtml { id }).unwrap()
+    else {
+        panic!("expected remote HTML");
+    };
+
+    assert_eq!((body.blocked_remote, body.remote_allowed), (7, false));
+    assert_eq!(
+        blocked.matches(crate::sanitize::PLACEHOLDER).count(),
+        2
+    );
+    assert_eq!(allowed.matches(crate::sanitize::PLACEHOLDER).count(), 1);
+    for host in ["image.example", "background.example", "inline-style.example"] {
+        assert!(!blocked.contains(host), "{blocked}");
+        assert!(allowed.contains(host), "{allowed}");
+    }
+    for html in [blocked, allowed.as_str()] {
+        for host in [
+            "cleartext.example",
+            "source-set.example",
+            "link.example",
+            "import.example",
+            "sheet.example",
+        ] {
+            assert!(!html.contains(host), "{html}");
+        }
+        assert!(html.contains("cid:logo"), "{html}");
+        assert!(html.contains("color:red"), "{html}");
+        assert!(html.contains("@media screen{#fluxmail-root .card{color:blue}}"), "{html}");
+    }
 }
 
 #[test]

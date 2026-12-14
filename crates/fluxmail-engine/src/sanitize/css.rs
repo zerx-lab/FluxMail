@@ -19,7 +19,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::{Remote, STYLE_PROPERTIES, declarations, keep_declaration, remote_references};
+use super::{Remote, STYLE_PROPERTIES, Surface, declarations, keep_declaration, remote_references};
 
 /// The wrapper element ID inside the sandboxed reader document.
 pub(super) const SCOPE_ROOT: &str = "#fluxmail-root";
@@ -451,14 +451,6 @@ fn sanitize_qualified_rule(
         }
     }
 
-    // Remote URLs inside `<style>` are never loaded (matching the reader's
-    // `AlwaysBlocked` policy for stylesheet resources), while still counting
-    // them when `remote == Remote::Block`.
-    let css_remote = match remote {
-        Remote::Block => Remote::Block,
-        Remote::Allow | Remote::Strip => Remote::Strip,
-    };
-
     let mut all_decls = Vec::new();
     let mut root_decls = Vec::new();
 
@@ -476,7 +468,7 @@ fn sanitize_qualified_rule(
             continue;
         }
         let allowed_prop = STYLE_PROPERTIES.contains(&prop.as_str());
-        if !keep_declaration(decl, css_remote, blocked) {
+        if !keep_declaration(decl, Surface::Stylesheet, remote, blocked) {
             continue;
         }
         if !allowed_prop {

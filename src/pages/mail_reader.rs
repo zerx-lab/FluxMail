@@ -166,7 +166,6 @@ fn selected_message(
         let colors = styled::reader_theme();
         body.with(|body| {
             let body_data = body?;
-            let allow_remote_https = body_data.remote_allowed || once_html.is_some();
             let active_html = translated_html
                 .as_deref()
                 .or(once_html.as_deref())
@@ -174,7 +173,8 @@ fn selected_message(
             Some(Rc::new(build_safe_html_document(
                 active_html,
                 &body_data.attachments,
-                allow_remote_https,
+                body_data.remote_allowed,
+                once_html.is_some(),
                 colors,
             )))
         })
