@@ -141,17 +141,41 @@ fn finding_policy(kind: &AttachmentThreatKind, level: AttachmentRiskLevel) -> (b
     (malware, block_transfer, strip)
 }
 
+// Keep external-open and forwarding independent: a plugin may restrict only one.
+type Restrictions = (bool, bool, bool, bool);
+
+fn merge_restrictions(current: Restrictions, incoming: Restrictions) -> Restrictions {
+    (
+        current.0 || incoming.0,
+        current.1 || incoming.1,
+        current.2 || incoming.2,
+        current.3 || incoming.3,
+    )
+}
+
 impl AttachmentSecurityReport {
+    fn restrict(&mut self, incoming: Restrictions) {
+        let current = (
+            self.block_preview,
+            self.block_external_open,
+            self.block_forward,
+            self.strip_recommended,
+        );
+        (
+            self.block_preview,
+            self.block_external_open,
+            self.block_forward,
+            self.strip_recommended,
+        ) = merge_restrictions(current, incoming);
+    }
+
     /// Merges one finding and updates aggregate risk level and policy flags.
     pub fn push(&mut self, finding: AttachmentFinding) {
         if finding.level > self.level {
             self.level = finding.level;
         }
         let (preview, transfer, strip) = finding_policy(&finding.kind, finding.level);
-        self.block_preview |= preview;
-        self.block_external_open |= transfer;
-        self.block_forward |= transfer;
-        self.strip_recommended |= strip;
+        self.restrict((preview, transfer, transfer, strip));
         self.findings.push(finding);
     }
 
@@ -169,10 +193,12 @@ impl AttachmentSecurityReport {
         if other.level > self.level {
             self.level = other.level;
         }
-        self.block_preview |= other.block_preview;
-        self.block_external_open |= other.block_external_open;
-        self.block_forward |= other.block_forward;
-        self.strip_recommended |= other.strip_recommended;
+        self.restrict((
+            other.block_preview,
+            other.block_external_open,
+            other.block_forward,
+            other.strip_recommended,
+        ));
     }
 
     /// True when any finding is at least [`AttachmentRiskLevel::Suspicious`].
@@ -185,6 +211,34 @@ impl AttachmentSecurityReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn independent_plugin_restrictions_survive_later_findings() {
+        let mut report = AttachmentSecurityReport {
+            block_forward: true,
+            ..Default::default()
+        };
+        report.merge(AttachmentSecurityReport {
+            block_preview: true,
+            ..Default::default()
+        });
+        report.push(AttachmentFinding {
+            kind: AttachmentThreatKind::ExternalReference,
+            level: AttachmentRiskLevel::Notice,
+            detector: "link".to_owned(),
+            summary: String::new(),
+            detail: None,
+        });
+        assert!(report.block_forward && report.block_preview);
+        assert!(!report.block_external_open && !report.strip_recommended);
+        report.merge(AttachmentSecurityReport {
+            block_external_open: true,
+            strip_recommended: true,
+            ..Default::default()
+        });
+        assert!(report.block_forward && report.block_preview);
+        assert!(report.block_external_open && report.strip_recommended);
+    }
 
     #[test]
     fn report_escalates_level_and_propagation_flags() {
