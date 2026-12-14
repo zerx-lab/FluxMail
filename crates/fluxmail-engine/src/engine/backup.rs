@@ -25,7 +25,8 @@ use fluxmail_proto::{
     Account, AccountId, Auth, BackupExport, Bytes, CertificatePin, ContactFields, EmailAddress,
     Event, IdentityFields, KeyImport, MailboxId, NewAccount, NewProxy, NewProxyRoute, PinKind,
     Proxy, ProxyMode, ProxyRoute, RestoreReport, RestoredAccount, RestoredAccountOutcome,
-    RevocationPolicy, Rule, RuleAction, Search, ServerSettings, TrustedCertificate, Vacation,
+    RevocationPolicy, Rule, RuleAction, Search, SearchScope, ServerSettings, TrustedCertificate,
+    Vacation,
 };
 use serde::{Deserialize, Serialize};
 
@@ -96,6 +97,15 @@ struct VacationBackup {
 struct SavedSearchBackup {
     name: String,
     search: Search,
+    // Version 1 files without this field cannot identify device-local scopes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<SearchBinding>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SearchBinding {
+    account: EmailAddress,
+    path: Option<Vec<String>>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -188,14 +198,6 @@ impl Engine {
                 })
                 .map(|stored| stored.contact.fields)
                 .collect();
-            backup.saved_searches = storage
-                .saved_searches()?
-                .into_iter()
-                .map(|saved| SavedSearchBackup {
-                    name: saved.name,
-                    search: saved.search,
-                })
-                .collect();
             let network = storage.network()?;
             backup.network = NetworkBackup {
                 proxy: network.proxy,
@@ -218,7 +220,7 @@ impl Engine {
                     .collect(),
                 certificates: trust.certificates,
             };
-            backup.new_mail = new_mail_backup(&*storage)?;
+            (backup.new_mail, backup.saved_searches) = folder_backup(&*storage, &mut warnings)?;
         }
         backup.keys = self.backup_keys(&accounts, secret_key_passphrase, &mut warnings)?;
         let data = serde_json::to_vec_pretty(&backup)
@@ -358,7 +360,12 @@ impl Engine {
             });
             let verified = key.verification.is_verified();
             let mut secret = None;
-            if key.secret
+            if !backup_key_allowed(key.secret, key.account.is_some(), account.is_some()) {
+                warnings.push(format!(
+                    "only the public key {} is backed up because its account is missing",
+                    key.fingerprint
+                ));
+            } else if key.secret
                 && let Some(passphrase) = passphrase
             {
                 match self.export_secret_key(key.id, passphrase) {
@@ -400,7 +407,7 @@ impl Engine {
     ) -> Result<(), Error> {
         let version: Version = serde_json::from_slice(data)
             .map_err(|error| Error::InvalidBackup(error.to_string()))?;
-        if version.format > FORMAT {
+        if !backup_format_supported(version.format) {
             return Err(Error::BackupTooNew {
                 found: version.format,
                 supported: FORMAT,
@@ -414,7 +421,21 @@ impl Engine {
             report.accounts.push(restored);
         }
         self.restore_contacts(backup.contacts, &mut report)?;
-        for saved in backup.saved_searches {
+        for mut saved in backup.saved_searches {
+            let scope = saved.search.scope;
+            let local = matches!(scope, SearchScope::Account(_) | SearchScope::Mailbox(_));
+            let resolved = match saved.binding {
+                Some(binding) if local => self.resolve_search_binding(scope, binding)?,
+                _ => None,
+            };
+            let Some(scope) = restored_scope(scope, local, resolved) else {
+                report.warnings.push(format!(
+                    "saved search {:?} needs its original account or folder and was skipped",
+                    saved.name
+                ));
+                continue;
+            };
+            saved.search.scope = scope;
             // A name already taken is kept as it is.
             if self.add_saved_search(&saved.name, saved.search).is_ok() {
                 report.saved_searches = report.saved_searches.saturating_add(1);
@@ -426,6 +447,27 @@ impl Engine {
         self.restore_new_mail(backup.new_mail, &mut report.warnings)?;
         self.shared.lock()?.publish(Event::BackupRestored(report));
         Ok(())
+    }
+
+    fn resolve_search_binding(
+        &self,
+        scope: SearchScope,
+        binding: SearchBinding,
+    ) -> Result<Option<SearchScope>, Error> {
+        let Some(account) = self.account_with_address(&binding.account)? else {
+            return Ok(None);
+        };
+        Ok(match (scope, binding.path) {
+            (SearchScope::Account(_), None) => Some(SearchScope::Account(account.id)),
+            (SearchScope::Mailbox(_), Some(path)) => self
+                .shared
+                .lock()?
+                .mailboxes(Some(account.id))?
+                .into_iter()
+                .find(|stored| stored.mailbox.path == path)
+                .map(|stored| SearchScope::Mailbox(stored.mailbox.id)),
+            _ => None,
+        })
     }
 
     fn restore_account(
@@ -475,12 +517,13 @@ impl Engine {
                         .as_str()
                         .eq_ignore_ascii_case(fields.address.as_str())
                 });
-                let done = match existing {
-                    Some(identity) if outcome == RestoredAccountOutcome::Added => {
-                        self.update_identity(identity.id, fields)
-                    }
-                    Some(_) => Ok(()),
-                    None => self.add_identity(
+                let done = match backup_identity_action(
+                    outcome == RestoredAccountOutcome::Added,
+                    existing.map(|identity| identity.id),
+                ) {
+                    BackupIdentityAction::Update(id) => self.update_identity(id, fields),
+                    BackupIdentityAction::Keep => Ok(()),
+                    BackupIdentityAction::Add => self.add_identity(
                         id,
                         IdentityFields {
                             is_default: false,
@@ -757,6 +800,13 @@ impl Engine {
                     .map(|account| account.id),
                 None => None,
             };
+            if !backup_key_allowed(key.secret, key.account.is_some(), account.is_some()) {
+                report.warnings.push(format!(
+                    "the secret key {} is not restored because its account is missing",
+                    key.fingerprint
+                ));
+                continue;
+            }
             let imported = self.import_key(KeyImport {
                 account,
                 data: key.data,
@@ -849,7 +899,39 @@ impl Engine {
     }
 }
 
-fn new_mail_backup(storage: &dyn Storage) -> Result<NewMailBackup, Error> {
+// None is a global grant for secret keys, not a fallback for a failed lookup.
+fn backup_key_allowed(secret: bool, scoped: bool, resolved: bool) -> bool {
+    !secret || !scoped || resolved
+}
+
+fn backup_format_supported(found: u32) -> bool {
+    found <= FORMAT
+}
+
+enum BackupIdentityAction<I> {
+    Add,
+    Keep,
+    Update(I),
+}
+
+/// Only a newly created account can replace its generated identity.
+fn backup_identity_action<I>(account_added: bool, existing: Option<I>) -> BackupIdentityAction<I> {
+    match existing {
+        Some(id) if account_added => BackupIdentityAction::Update(id),
+        Some(_) => BackupIdentityAction::Keep,
+        None => BackupIdentityAction::Add,
+    }
+}
+
+// A device-local ID is never a fallback for an unresolved address or path.
+fn restored_scope<T>(original: T, local: bool, resolved: Option<T>) -> Option<T> {
+    if local { resolved } else { Some(original) }
+}
+
+fn folder_backup(
+    storage: &dyn Storage,
+    warnings: &mut Vec<String>,
+) -> Result<(NewMailBackup, Vec<SavedSearchBackup>), Error> {
     let settings = notify::settings(storage)?;
     let accounts: HashMap<AccountId, EmailAddress> = storage
         .accounts()?
@@ -878,10 +960,46 @@ fn new_mail_backup(storage: &dyn Storage) -> Result<NewMailBackup, Error> {
             })
         })
         .collect();
-    Ok(NewMailBackup {
-        folders,
-        vip: settings.vip,
-    })
+    let mut searches = Vec::new();
+    for saved in storage.saved_searches()? {
+        let binding = match saved.search.scope {
+            SearchScope::All | SearchScope::Role(_) => None,
+            SearchScope::Account(id) => accounts.get(&id).map(|account| SearchBinding {
+                account: account.clone(),
+                path: None,
+            }),
+            SearchScope::Mailbox(id) => places.get(&id).and_then(|(owner, path)| {
+                Some(SearchBinding {
+                    account: accounts.get(owner)?.clone(),
+                    path: Some(path.clone()),
+                })
+            }),
+        };
+        if binding.is_none()
+            && matches!(
+                saved.search.scope,
+                SearchScope::Account(_) | SearchScope::Mailbox(_)
+            )
+        {
+            warnings.push(format!(
+                "saved search {:?} has no account or folder and was skipped",
+                saved.name
+            ));
+            continue;
+        }
+        searches.push(SavedSearchBackup {
+            name: saved.name,
+            search: saved.search,
+            binding,
+        });
+    }
+    Ok((
+        NewMailBackup {
+            folders,
+            vip: settings.vip,
+        },
+        searches,
+    ))
 }
 
 /// Settings fit to keep for an account without credentials yet: the same
