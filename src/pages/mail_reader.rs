@@ -530,7 +530,13 @@ fn selected_message(
         )
         .child(
             styled::delete_button(move || {
-                folders.with(|f| f.source_role == Some(MailboxRole::Trash))
+                nsh_core::t!(
+                    if folders.with(|f| f.source_role == Some(MailboxRole::Trash)) {
+                        "mail.reader.delete"
+                    } else {
+                        "mail.reader.trash"
+                    }
+                )
             })
             .disabled(move || busy() || deletion().is_none())
             .on_press(move || {
@@ -541,45 +547,14 @@ fn selected_message(
         );
     let mark = styled::toolbar_group()
         .child(
-            styled::toolbar_button(
-                move || {
-                    let glyph = if seen.get() {
-                        Icon::Mail
-                    } else {
-                        Icon::MailOpen
-                    };
-                    (glyph, None)
-                },
-                move || {
-                    nsh_core::t!(if seen.get() {
-                        "mail.reader.mark_unread"
-                    } else {
-                        "mail.reader.mark_read"
-                    })
-                },
-            )
-            .disabled(flag_disabled)
-            .on_press(move || start(Action::Seen(!seen.get_untracked()))),
+            styled::read_button(move || seen.get())
+                .disabled(flag_disabled)
+                .on_press(move || start(Action::Seen(!seen.get_untracked()))),
         )
         .child(
-            styled::toolbar_button(
-                move || {
-                    if starred.get() {
-                        (Icon::StarFilled, Some(ui::star_color()))
-                    } else {
-                        (Icon::Star, None)
-                    }
-                },
-                move || {
-                    nsh_core::t!(if starred.get() {
-                        "mail.reader.unstar"
-                    } else {
-                        "mail.reader.star"
-                    })
-                },
-            )
-            .disabled(flag_disabled)
-            .on_press(move || start(Action::Star(!starred.get_untracked()))),
+            styled::star_button(move || starred.get())
+                .disabled(flag_disabled)
+                .on_press(move || start(Action::Star(!starred.get_untracked()))),
         );
     let inspect = styled::toolbar_group()
         .child(dynamic(move || {
@@ -658,69 +633,78 @@ fn selected_message(
                 .child(extensions.render_slot_with(SlotId::ReaderActions, message_ctx)),
         )
         .child(when(busy, || ui::loading_banner("mail.reader.moving")))
-        .child(styled::message(
-            hovered_link,
-            extensions.render_surface_with(SurfaceId::ReaderEnvelope, message_ctx, move || {
-                dynamic(move || {
-                    envelope.with(|envelope| {
-                        envelope
-                            .as_ref()
-                            .map_or_else(|| view().into_element(), Envelope::view)
-                    })
-                })
-            }),
-            view()
-                .child(extensions.render_slot_with(SlotId::ReaderHeader, message_ctx))
-                .child(actions::notices(store, id, body))
-                .child(dynamic(move || {
-                    message_notices(
-                        store,
-                        id,
-                        body,
-                        prepared_html,
-                        is_phishing,
-                        sender_address,
-                        web_unavailable,
-                        once_remote_html,
-                        loading_remote,
-                        inspecting_blocked,
-                        translated,
-                        show_translated,
-                        translating,
-                        needs_translate,
-                        prefs.translation().target.resolved_code(),
-                        trigger_translate,
-                        dismiss_translation,
-                    )
-                })),
-            styled::body_slot(
-                move || show_loading.get(),
-                dynamic(move || {
-                    message_content(ReaderContentCtx {
-                        store,
-                        id,
-                        body,
-                        prepared_html,
-                        nav,
-                        is_phishing,
-                        translated,
-                        show_translated,
-                        web_unavailable,
-                        web_height,
-                        web_ready,
-                        hovered_link,
-                        pending_link,
-                        downloading,
-                        saving_all,
-                        preview,
-                        part_cache,
-                        cid_tx: cid_tx.clone(),
-                        message_owner,
+        // NSH reconciles unkeyed native nodes across dynamic rebuilds. A
+        // different document must not inherit scroll offset or WebView state.
+        .child(
+            styled::message(
+                hovered_link,
+                extensions.render_surface_with(SurfaceId::ReaderEnvelope, message_ctx, move || {
+                    dynamic(move || {
+                        envelope.with(|envelope| {
+                            envelope
+                                .as_ref()
+                                .map_or_else(|| view().into_element(), Envelope::view)
+                        })
                     })
                 }),
-            ),
-            super::mail_list::conversation(store, nav, id, selected),
-        ))
+                view()
+                    .child(extensions.render_slot_with(SlotId::ReaderHeader, message_ctx))
+                    .child(actions::notices(store, id, body))
+                    .child(dynamic(move || {
+                        message_notices(
+                            store,
+                            id,
+                            body,
+                            prepared_html,
+                            is_phishing,
+                            sender_address,
+                            web_unavailable,
+                            once_remote_html,
+                            loading_remote,
+                            inspecting_blocked,
+                            translated,
+                            show_translated,
+                            translating,
+                            needs_translate,
+                            prefs.translation().target.resolved_code(),
+                            trigger_translate,
+                            dismiss_translation,
+                        )
+                    })),
+                styled::body_slot(
+                    move || show_loading.get(),
+                    dynamic(move || {
+                        message_content(ReaderContentCtx {
+                            store,
+                            id,
+                            body,
+                            prepared_html,
+                            nav,
+                            is_phishing,
+                            translated,
+                            show_translated,
+                            web_unavailable,
+                            web_height,
+                            web_ready,
+                            hovered_link,
+                            pending_link,
+                            downloading,
+                            saving_all,
+                            preview,
+                            part_cache,
+                            cid_tx: cid_tx.clone(),
+                            message_owner,
+                        })
+                    }),
+                ),
+                // Fetch history in parallel, but don't let it flash in the empty
+                // body slot and jump down when the first HTML height arrives.
+                view()
+                    .style_when(move || body_loading.get(), |style| style.hidden())
+                    .child(super::mail_list::conversation(store, nav, id, selected)),
+            )
+            .key(id.get().to_string()),
+        )
         .child(extensions.render_slot_with(SlotId::ReaderFooter, message_ctx))
         // The reply field sits on the pane's bottom edge, where notices
         // appear: they keep above it.

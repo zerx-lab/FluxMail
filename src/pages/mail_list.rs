@@ -8,6 +8,7 @@ use std::{
 
 mod batch;
 mod conversation;
+mod pointer;
 
 pub(super) use conversation::conversation;
 
@@ -184,7 +185,7 @@ pub(super) struct MailList {
     limit: Signal<u32>,
     selection: Signal<Option<MessageId>>,
     auto_selected: Signal<bool>,
-    revealed: Signal<Option<MessageId>>,
+    detached: Signal<Option<Rc<MessageSummary>>>,
     scroll_target: Signal<Option<MessageId>>,
     page: Resource<(), Message>,
     displayed: Memo<Option<Rc<Page>>>,
@@ -266,7 +267,7 @@ impl MailList {
         let limit = signal(PAGE_SIZE);
         let selection = signal(None);
         let auto_selected = signal(false);
-        let revealed = signal(None);
+        let detached = signal(None::<Rc<MessageSummary>>);
         let scroll_target = signal(None);
         let selection_batch = batch::Selection::new();
         // Switching folders must not retain selection, search or page depth.
@@ -279,7 +280,7 @@ impl MailList {
                 selection_batch.clear();
                 selection.set(None);
                 auto_selected.set(false);
-                revealed.set(None);
+                detached.set(None);
                 scroll_target.set(None);
                 limit.set(PAGE_SIZE);
             });
@@ -300,6 +301,27 @@ impl MailList {
             }
         });
         let subscription = store.subscribe_events(move |event| {
+            // History can point outside this folder or its loaded prefix. Keep
+            // the reader current without changing the mailbox or its cursor.
+            if let Some(open) = detached.get_untracked() {
+                match event {
+                    Event::MessagesUpserted(rows) => {
+                        if let Some(row) = rows.iter().find(|row| row.id == open.id) {
+                            detached
+                                .set((row.mailbox == open.mailbox).then(|| Rc::new(row.clone())));
+                        }
+                    }
+                    Event::MessagesRemoved { ids } if ids.contains(&open.id) => detached.set(None),
+                    Event::AccountRemoved { id } if *id == open.account => detached.set(None),
+                    Event::MailboxesChanged { account, mailboxes }
+                        if *account == open.account
+                            && !mailboxes.iter().any(|folder| folder.id == open.mailbox) =>
+                    {
+                        detached.set(None);
+                    }
+                    _ => {}
+                }
+            }
             let next = active_page.with_untracked(|active| {
                 let active = active.as_ref()?;
                 let page = active.page.apply(store, event)?;
@@ -411,7 +433,7 @@ impl MailList {
             if !matches!(store.load(), Load::Ready) {
                 return None;
             }
-            let id = nav.pending_message().or_else(|| revealed.get())?;
+            let id = nav.pending_message()?;
             Some((id, mailbox_scope.get(), store.mail_revision()))
         });
         let jump = resource(
@@ -445,39 +467,25 @@ impl MailList {
         let visible = computed(move || {
             let current_filter = filter.get();
             let selected_id = selection.get();
-            source.with(|src| {
-                displayed.with(|page| {
-                    let rows = page.as_ref().map_or(&[][..], |page| page.rows.as_slice());
-                    // Temporarily reveal an out-of-page selection at the top.
-                    // Leave the real page prefix and its cursor untouched.
-                    let outside_page = match (src, selected_id) {
-                        (Source::Mailbox(scope), Some(id))
-                            if revealed.get() == Some(id) && !jump.with_error(|e| e.is_some()) =>
-                        {
-                            jump.with(|row| {
-                                let row = row.filter(|row| row.id == id)?;
-                                if matches!(scope, MessageScope::Mailbox(folder) if row.mailbox != *folder)
-                                    || rows.iter().any(|loaded| loaded.id == id)
-                                    || !store.accounts().iter().any(|account| account.id == row.account)
-                                {
-                                    return None;
-                                }
-                                Some(Rc::clone(row))
+            displayed.with(|page| {
+                let rows = page.as_ref().map_or(&[][..], |page| page.rows.as_slice());
+                // In list-only mode a notification's exact destination must
+                // still be reachable after closing its standalone reader tab.
+                let destination = layout
+                    .is_some_and(ColumnLayout::mail_list_only)
+                    .then(|| detached.get())
+                    .flatten()
+                    .filter(|target| !rows.iter().any(|row| row.id == target.id));
+                destination
+                    .into_iter()
+                    .chain(
+                        rows.iter()
+                            .filter(|row| {
+                                selected_id == Some(row.id) || current_filter.matches(row)
                             })
-                        }
-                        _ => None,
-                    };
-                    outside_page
-                        .into_iter()
-                        .chain(
-                            rows.iter()
-                                .filter(|row| {
-                                    selected_id == Some(row.id) || current_filter.matches(row)
-                                })
-                                .cloned(),
-                        )
-                        .collect()
-                })
+                            .cloned(),
+                    )
+                    .collect()
             })
         });
         let list = Self {
@@ -490,7 +498,7 @@ impl MailList {
             limit,
             selection,
             auto_selected,
-            revealed,
+            detached,
             scroll_target,
             page,
             displayed,
@@ -506,6 +514,7 @@ impl MailList {
                 || list.mail_list_only()
                 || nav.pending_message().is_some()
                 || selection.get().is_some()
+                || detached.with(Option::is_some)
             {
                 return;
             }
@@ -538,14 +547,13 @@ impl MailList {
                     list.set_search(None);
                 }
                 draft.set(String::new());
-                revealed.set(Some(target));
-                selection.set(Some(target));
-                scroll_target.set(Some(target));
-                auto_selected.set(false);
+                list.read_summary(row.clone());
                 nav.clear_pending_message();
                 if list.mail_list_only() {
+                    scroll_target.set(Some(target));
                     nav.open_reader(target, message_subject(&row));
                 } else {
+                    scroll_target.set(selection.get_untracked());
                     nav.show_message();
                 }
             });
@@ -586,12 +594,20 @@ impl MailList {
     }
 
     fn set_selection(self, id: Option<MessageId>) {
-        if id.is_none() || self.revealed.get_untracked() != id {
-            self.revealed.set(None);
-            self.scroll_target.set(None);
-        }
+        self.detached.set(None);
+        self.scroll_target.set(None);
         self.auto_selected.set(false);
         self.selection.set(id);
+    }
+
+    fn read_summary(self, message: Rc<MessageSummary>) {
+        let loaded = self
+            .visible
+            .with_untracked(|rows| rows.iter().any(|row| row.id == message.id));
+        self.set_selection(loaded.then_some(message.id));
+        if !loaded {
+            self.detached.set(Some(message));
+        }
     }
 
     fn set_search(self, term: Option<SharedString>) {
@@ -632,6 +648,9 @@ impl MailList {
 
     pub(super) fn selected(self) -> Memo<Option<Rc<MessageSummary>>> {
         computed(move || {
+            if let Some(message) = self.detached.get() {
+                return Some(message);
+            }
             let id = self.selection.get()?;
             self.visible
                 .with(|rows| rows.iter().find(|row| row.id == id).cloned())
@@ -723,9 +742,36 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
     let clearable =
         move || draft.with(|value| !value.is_empty()) || list.search.with(Option::is_some);
     let refreshing = move || syncing.get() || refresh_busy.get();
+    let refresh = move || {
+        if refreshing() || !can_send() {
+            return;
+        }
+        let account = list
+            .folder
+            .with_untracked(|folder| folder.as_ref().map(|folder| folder.account));
+        refresh_busy.set(true);
+        store.run_operation(async move {
+            if let Err(error) = store.sync_mail(account).await {
+                store.report("notifications.sync", error);
+            }
+            refresh_busy.try_set(false);
+        });
+    };
+    // Only a pull should reserve space above the rows, never a background sync.
+    let pulling = signal(false);
+    let on_pull = move || {
+        pulling.set(true);
+        refresh();
+    };
+    effect(move || {
+        if pulling.get() && !refreshing() {
+            pulling.set(false);
+        }
+    });
     let compact = untracked(|| list.mail_list_only());
     // The header's commands share one capsule, like the reader's toolbar.
     let actions = ui::reader::toolbar_group()
+        .child(batch::select_button(list))
         .child(list.layout.map(|layout| {
             let (glyph, label) = if compact {
                 (Icon::PanelLeft, "mail.layout_split")
@@ -743,18 +789,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         .child(
             ui::header_button(Icon::Refresh, "mail.refresh", refreshing)
                 .disabled(move || refreshing() || !can_send())
-                .on_press(move || {
-                    let account = list
-                        .folder
-                        .with_untracked(|folder| folder.as_ref().map(|folder| folder.account));
-                    refresh_busy.set(true);
-                    store.run_operation(async move {
-                        if let Err(error) = store.sync_mail(account).await {
-                            store.report("notifications.sync", error);
-                        }
-                        refresh_busy.try_set(false);
-                    });
-                }),
+                .on_press(refresh),
         )
         .child((!is_desktop()).then(|| {
             ui::header_button(Icon::Outbox, "mail.outbox", || false)
@@ -825,7 +860,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                 }),
             )
             .child(batch::controls(store, nav, list))
-            .child(results(store, nav, list, compact))
+            .child(results(store, nav, list, compact, pulling, on_pull))
             .child(when(
                 move || list.with_page(|page| page.is_some_and(|page| page.more)),
                 move || {
@@ -924,26 +959,68 @@ fn filter_pills(nav: Nav, list: MailList) -> impl IntoElement {
     ))
 }
 
-fn results(store: Store, nav: Nav, list: MailList, compact: bool) -> impl IntoElement {
+fn results(
+    store: Store,
+    nav: Nav,
+    list: MailList,
+    compact: bool,
+    pulling: Signal<bool>,
+    on_pull: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
     let populated = computed(move || list.visible.with(|rows| !rows.is_empty()));
-    view().flex_1().min_h(px(0.0))
-        .child(when(populated, move || rows(store, nav, list, compact)).otherwise(move || {
-            dynamic(move || {
-                if list.page.loading() {
-                    return ui::loading_state("mail.loading").into_element();
-                }
-                if list.page.with_error(|error| error.is_some()) {
-                    return ui::retry_state("mail.list_failed", move || list.page.refetch()).into_element();
-                }
-                let source = list.source.get();
-                if matches!(source, Source::Search(_)) {
-                    return ui::pane_placeholder(Icon::Search, tr("mail.no_results"), tr("mail.no_results_hint")).into_element();
-                }
-                let mailbox = nav.mailbox();
-                let account = list.folder.with(|folder| folder.as_ref().map(|folder| folder.account));
-                let states = store.sync_states();
-                let scoped = || states.iter().filter(|sync| account.is_none_or(|id| id == sync.account));
-                let state = if scoped().any(|sync| matches!(&sync.state, SyncState::Failed(failure) if failure.kind == FailureKind::RateLimited)) {
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(
+            when(populated, move || {
+                rows(store, nav, list, compact, pulling, on_pull)
+            })
+            .otherwise(move || {
+                scroll()
+                    .flex_1()
+                    .refreshing(pulling)
+                    .on_refresh(on_pull)
+                    .child(view().flex_grow(1.0).child(empty_results(store, nav, list)))
+            }),
+        )
+        .child(when(
+            move || {
+                populated.get()
+                    && !list.page.loading()
+                    && list.page.with_error(|error| error.is_some())
+            },
+            move || ui::retry_state("mail.list_failed", move || list.page.refetch()),
+        ))
+}
+
+fn empty_results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
+    dynamic(move || {
+        if list.page.loading() {
+            return ui::loading_state("mail.loading").into_element();
+        }
+        if list.page.with_error(|error| error.is_some()) {
+            return ui::retry_state("mail.list_failed", move || list.page.refetch()).into_element();
+        }
+        let source = list.source.get();
+        if matches!(source, Source::Search(_)) {
+            return ui::pane_placeholder(
+                Icon::Search,
+                tr("mail.no_results"),
+                tr("mail.no_results_hint"),
+            )
+            .into_element();
+        }
+        let mailbox = nav.mailbox();
+        let account = list
+            .folder
+            .with(|folder| folder.as_ref().map(|folder| folder.account));
+        let states = store.sync_states();
+        let scoped = || {
+            states
+                .iter()
+                .filter(|sync| account.is_none_or(|id| id == sync.account))
+        };
+        let state = if scoped().any(|sync| matches!(&sync.state, SyncState::Failed(failure) if failure.kind == FailureKind::RateLimited)) {
                     Some(("mail.sync_paused", "mail.sync_paused_hint"))
                 } else if scoped().any(|sync| sync.state == SyncState::Syncing) {
                     return ui::loading_state("mail.fetching").into_element();
@@ -952,26 +1029,34 @@ fn results(store: Store, nav: Nav, list: MailList, compact: bool) -> impl IntoEl
                 } else {
                     None
                 };
-                if let Some((title, hint)) = state {
-                    return ui::pane_placeholder(mailbox.glyph(), tr(title), tr(hint)).into_element();
-                }
-                let concrete = matches!(source, Source::Mailbox(MessageScope::Mailbox(_)));
-                let hint = if concrete { "mail.folder_empty" } else { mailbox.empty_hint() };
-                let needs_setup = store.accounts().iter().all(|account| account.settings.is_none());
-                view().flex_1()
-                    .child(ui::pane_placeholder(mailbox.glyph(), tr("mail.empty"), tr(hint)))
-                    .child(needs_setup.then(|| {
-                        ui::button(Variant::Outline, tr("mail.configure"))
-                            .m_2()
-                            .self_center()
-                            .on_press(move || nav.open_settings(SettingsSection::Accounts))
-                    }))
-                    .into_element()
-            })
-        }))
-        .child(when(move || populated.get() && !list.page.loading() && list.page.with_error(|error| error.is_some()), move || {
-            ui::retry_state("mail.list_failed", move || list.page.refetch())
-        }))
+        if let Some((title, hint)) = state {
+            return ui::pane_placeholder(mailbox.glyph(), tr(title), tr(hint)).into_element();
+        }
+        let concrete = matches!(source, Source::Mailbox(MessageScope::Mailbox(_)));
+        let hint = if concrete {
+            "mail.folder_empty"
+        } else {
+            mailbox.empty_hint()
+        };
+        let needs_setup = store
+            .accounts()
+            .iter()
+            .all(|account| account.settings.is_none());
+        view()
+            .flex_1()
+            .child(ui::pane_placeholder(
+                mailbox.glyph(),
+                tr("mail.empty"),
+                tr(hint),
+            ))
+            .child(needs_setup.then(|| {
+                ui::button(Variant::Outline, tr("mail.configure"))
+                    .m_2()
+                    .self_center()
+                    .on_press(move || nav.open_settings(SettingsSection::Accounts))
+            }))
+            .into_element()
+    })
 }
 
 /// What a row shows of `message`: whom it is from (or to, in sent mail and
@@ -1065,8 +1150,16 @@ fn build_message_row_data(
     }
 }
 
-fn rows(store: Store, nav: Nav, list: MailList, compact: bool) -> impl IntoElement {
+fn rows(
+    store: Store,
+    nav: Nav,
+    list: MailList,
+    compact: bool,
+    pulling: Signal<bool>,
+    on_pull: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
     let list_ref = element_ref();
+    let show_top = signal(false);
     effect(move || {
         let Some(id) = list.scroll_target.get() else {
             return;
@@ -1089,18 +1182,25 @@ fn rows(store: Store, nav: Nav, list: MailList, compact: bool) -> impl IntoEleme
             list.scroll_target.set(None);
         }
     });
+    let pointer = is_desktop().then(|| pointer::PointerSelection::new(list));
     let selected_at = move |index: usize| {
         list.visible.with(|rows| {
             rows.get(index).is_some_and(|row| {
-                if list.batch.active.get() {
+                if let Some(preview) = pointer.and_then(|p| p.preview(row.id)) {
+                    preview
+                } else if list.batch.active.get() {
                     list.batch.contains(row.id)
                 } else {
-                    !compact && list.selection.get() == Some(row.id)
+                    !compact
+                        && (list.selection.get() == Some(row.id)
+                            || list
+                                .detached
+                                .with(|open| open.as_ref().is_some_and(|m| m.id == row.id)))
                 }
             })
         })
     };
-    nsh_core::element::list(
+    let rows = nsh_core::element::list(
         move || list.visible.with(Vec::len),
         move |at| {
             let row = computed(move || list.visible.with(|rows| rows.get(at.index()).cloned()));
@@ -1131,9 +1231,15 @@ fn rows(store: Store, nav: Nav, list: MailList, compact: bool) -> impl IntoEleme
                 let Some(message) = row.get_untracked() else {
                     return;
                 };
-                if multi.get_untracked() {
-                    list.batch.toggle(message.id);
-                } else if compact {
+                if let Some(pointer) = pointer {
+                    if pointer.click(message.id, false) {
+                        return;
+                    }
+                } else if multi.get_untracked() {
+                    list.batch.toggle(list, message.id);
+                    return;
+                }
+                if compact {
                     nav.open_reader(message.id, message_subject(&message));
                 } else {
                     batch(|| {
@@ -1143,15 +1249,29 @@ fn rows(store: Store, nav: Nav, list: MailList, compact: bool) -> impl IntoEleme
                     });
                 }
             });
-            ui::mail_row_selection(opened, data, multi, selected, list.batch.busy, move || {
-                let id = row.with_untracked(|row| row.as_ref().map(|message| message.id));
-                if let Some(id) = id {
-                    list.batch.toggle(id);
-                }
-            })
+            let cell =
+                ui::mail_row_selection(opened, data, multi, selected, list.batch.busy, move || {
+                    let id = row.with_untracked(|row| row.as_ref().map(|message| message.id));
+                    if let Some(id) = id {
+                        if let Some(pointer) = pointer {
+                            pointer.click(id, true);
+                        } else {
+                            list.batch.toggle(list, id);
+                        }
+                    }
+                });
+            match pointer {
+                Some(pointer) => pointer.cell(cell, at),
+                None => cell,
+            }
         },
     )
     .estimated_item_size(px(if compact { 36.0 } else { 104.0 }))
+    .refreshing(pulling)
+    .on_refresh(on_pull)
+    .on_viewable_items_change(move |items: &ViewableItems| {
+        show_top.set(items.viewable.is_some_and(|(first, _)| first > 0));
+    })
     .keys(move || {
         list.visible
             .with(|rows| rows.iter().map(|row| row.id.get()).collect::<Vec<_>>())
@@ -1165,5 +1285,22 @@ fn rows(store: Store, nav: Nav, list: MailList, compact: bool) -> impl IntoEleme
         }
     })
     .flex_1()
-    .element_ref(&list_ref)
+    .element_ref(&list_ref);
+    view()
+        .relative()
+        .flex_1()
+        .child(match pointer {
+            Some(pointer) => pointer.wrap(rows).into_element(),
+            None => rows.into_element(),
+        })
+        .child(when(show_top, move || {
+            ui::reader::toolbar_group()
+                .absolute()
+                .right(ui::GUTTER)
+                .bottom(ui::GUTTER)
+                .child(
+                    ui::header_button(Icon::ArrowUp, "mail.back_to_top", || false)
+                        .on_press(move || list_ref.scroll_to_offset(px(0.0), !reduce_motion())),
+                )
+        }))
 }

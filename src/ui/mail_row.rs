@@ -147,6 +147,26 @@ pub(crate) fn message_row(
         .child(mail_row_divider(separated))
 }
 
+/// The rubber band is visual only. The underlying list keeps the pointer.
+pub(crate) fn mail_selection_box(rect: Signal<Option<Bounds<Points>>>) -> impl IntoElement {
+    when(
+        move || rect.with(Option::is_some),
+        move || {
+            view()
+                .test_id("mail-selection-box")
+                .absolute()
+                .pointer_events(PointerEvents::None)
+                .left(move || rect.get().unwrap_or_default().origin.x)
+                .top(move || rect.get().unwrap_or_default().origin.y)
+                .w(move || rect.get().unwrap_or_default().size.width.max(px(1.0)))
+                .h(move || rect.get().unwrap_or_default().size.height.max(px(1.0)))
+                .bg(move || theme().primary.opacity(0.09))
+                .border_1()
+                .border_color(move || theme().primary.opacity(0.55))
+        },
+    )
+}
+
 /// Adds a semantic checkbox beside the row during batch selection.
 pub(crate) fn mail_row_selection(
     row: ButtonElement,

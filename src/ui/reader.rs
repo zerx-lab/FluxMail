@@ -21,8 +21,8 @@ use super::{
     icon::{Icon, IconSize, icon},
     menu::{check_menu_item, popover, trailing_menu},
     motion::{
-        FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, RISE_SM, SOFT_SETTLE, rise_in, spinner_animation,
-        swap_in,
+        FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, RISE_SM, SOFT_SETTLE, fade_in, rise_in,
+        spinner_animation, swap_in,
     },
     state::loading_state,
     tabs::{TabsVariant, tab_item, tab_list},
@@ -111,31 +111,53 @@ pub(crate) fn toolbar_button(
         }))
 }
 
-pub(crate) fn delete_button(permanent: impl Fn() -> bool + Copy + 'static) -> ButtonElement {
+pub(crate) fn read_button(seen: impl Fn() -> bool + Copy + 'static) -> ButtonElement {
     toolbar_button(
-        || (Icon::Trash, Some(theme().destructive)),
+        move || (if seen() { Icon::Mail } else { Icon::MailOpen }, None),
         move || {
-            nsh_core::t!(if permanent() {
-                "mail.reader.delete"
+            nsh_core::t!(if seen() {
+                "mail.reader.mark_unread"
             } else {
-                "mail.reader.trash"
+                "mail.reader.mark_read"
             })
         },
     )
 }
 
+pub(crate) fn star_button(starred: impl Fn() -> bool + Copy + 'static) -> ButtonElement {
+    toolbar_button(
+        move || {
+            if starred() {
+                (Icon::StarFilled, Some(super::star_color()))
+            } else {
+                (Icon::Star, None)
+            }
+        },
+        move || {
+            nsh_core::t!(if starred() {
+                "mail.reader.unstar"
+            } else {
+                "mail.reader.star"
+            })
+        },
+    )
+}
+
+pub(crate) fn delete_button(name: impl Fn() -> String + Copy + 'static) -> ButtonElement {
+    toolbar_button(|| (Icon::Trash, Some(theme().destructive)), name)
+}
+
 /// One scroll owner holds the envelope, header-level security notices, hairline
 /// trust boundary, body and conversation, centered at a comfortable width.
-/// They rise in together. The toolbar stays outside the scroll view.
+/// A new message starts at the top without translating its scroll contents.
 pub(crate) fn message(
     hovered: Signal<Option<SharedString>>,
     envelope: impl IntoElement,
     notices: impl IntoElement,
     body: impl IntoElement,
     conversation: impl IntoElement,
-) -> impl IntoElement {
-    let entrance = motion().entering(rise_in(RISE_SM, FAST_MS, 0.0));
-    let reading = scroll().flex_1().child(
+) -> View {
+    let reading = scroll().test_id("reader-scroll").flex_1().child(
         view()
             .w_full()
             .flex_grow(1.0)
@@ -145,7 +167,9 @@ pub(crate) fn message(
             .px_8()
             .pt_6()
             .pb_safe_area_plus(px(32.0))
-            .bind_motion(&entrance)
+            .when(!reduce_motion(), |column| {
+                column.bind_motion(&motion().entering(fade_in(FAST_MS)))
+            })
             .child(view().gap_3().child(envelope).child(notices))
             .child(view().h(HAIRLINE).bg(move || theme().border))
             .child(

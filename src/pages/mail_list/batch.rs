@@ -14,7 +14,7 @@ use crate::{
     i18n::tr,
     nav::{Nav, Tab, folder_display_name, folder_sort_rank},
     store::{Message, Store},
-    ui::{self, ButtonSize, Icon, Variant},
+    ui::{self, ButtonSize, Icon, Variant, reader as toolbar},
 };
 
 #[derive(Clone, Copy)]
@@ -22,6 +22,8 @@ pub(super) struct Selection {
     pub(super) active: Signal<bool>,
     pub(super) busy: Signal<bool>,
     ids: Signal<HashSet<MessageId>>,
+    anchor: Stored<Option<MessageId>>,
+    explicit: Stored<bool>,
     picker: Signal<Option<bool>>,
 }
 
@@ -31,6 +33,8 @@ impl Selection {
             active: signal(false),
             busy: signal(false),
             ids: signal(HashSet::new()),
+            anchor: stored(None),
+            explicit: stored(false),
             picker: signal(None),
         }
     }
@@ -38,6 +42,8 @@ impl Selection {
     pub(super) fn clear(self) {
         batch(|| {
             self.active.set(false);
+            self.anchor.replace(None);
+            self.explicit.replace(false);
             self.ids.set(HashSet::new());
             self.picker.set(None);
         });
@@ -47,14 +53,73 @@ impl Selection {
         self.ids.with(|ids| ids.contains(&id))
     }
 
-    pub(super) fn toggle(self, id: MessageId) {
-        if self.active.get_untracked() && !self.busy.get_untracked() {
-            self.ids.update(|ids| {
-                if !ids.remove(&id) {
-                    ids.insert(id);
-                }
-            });
+    pub(super) fn check_mode(self) -> bool {
+        self.explicit.get()
+    }
+
+    pub(super) fn base(self, list: MailList, additive: bool) -> HashSet<MessageId> {
+        if !additive {
+            HashSet::new()
+        } else if self.active.get_untracked() {
+            self.ids.get_untracked()
+        } else if list.auto_selected.get_untracked() {
+            HashSet::new()
+        } else {
+            list.selection.get_untracked().into_iter().collect()
         }
+    }
+
+    pub(super) fn select(self, ids: HashSet<MessageId>, anchor: Option<MessageId>) {
+        batch(|| {
+            if ids.is_empty() && !self.check_mode() {
+                self.clear();
+            } else {
+                self.anchor.replace(anchor);
+                self.ids.set(ids);
+                self.active.set(true);
+            }
+        });
+    }
+
+    pub(super) fn toggle(self, list: MailList, id: MessageId) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        if !self.active.get_untracked() {
+            let mut ids = self.base(list, true);
+            if !ids.remove(&id) {
+                ids.insert(id);
+            }
+            self.select(ids, Some(id));
+            return;
+        }
+        self.anchor.replace(Some(id));
+        self.ids.update(|ids| {
+            if !ids.remove(&id) {
+                ids.insert(id);
+            }
+        });
+        if !self.check_mode() && self.ids.with_untracked(HashSet::is_empty) {
+            self.clear();
+        }
+    }
+
+    pub(super) fn range(self, list: MailList, id: MessageId, additive: bool) {
+        let anchor = self.anchor.get().or_else(|| list.selection.get_untracked());
+        list.visible.with_untracked(|rows| {
+            let Some(end) = rows.iter().position(|row| row.id == id) else {
+                return;
+            };
+            let start = rows
+                .iter()
+                .position(|row| Some(row.id) == anchor)
+                .unwrap_or(end);
+            let mut ids = self.base(list, additive);
+            if let Some(range) = rows.get(start.min(end)..=start.max(end)) {
+                ids.extend(range.iter().map(|row| row.id));
+            }
+            self.select(ids, rows.get(start).map(|row| row.id));
+        });
     }
 }
 
@@ -324,6 +389,21 @@ fn selected_actions(store: Store, list: MailList) -> Actions {
     }
 }
 
+pub(super) fn select_button(list: MailList) -> impl IntoElement {
+    let selection = list.batch;
+    when(
+        move || !selection.active.get(),
+        move || {
+            ui::header_button(Icon::CheckCircle, "mail.batch.select", || false)
+                .disabled(move || selection.busy.get() || list.visible.with(Vec::is_empty))
+                .on_press(move || {
+                    selection.explicit.replace(true);
+                    selection.active.set(true);
+                })
+        },
+    )
+}
+
 pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
     let selection = list.batch;
     let outcome = Owner::current();
@@ -413,148 +493,179 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                 .collect::<Vec<_>>()
         })
     };
-    let delete_permanently = computed(move || {
-        actions.with(|actions| actions.delete().is_some_and(|plan| plan.permanent > 0))
-    });
     view()
-        .px_4()
-        .pb_2()
-        .child(
-            when(selection.active, move || {
-                use nsh_core::{
-                    element::{KeyOptions, on_key_with},
-                    keymap::When,
-                };
-                let hotkey = KeyOptions {
-                    when: When::NotEditing,
-                    ..KeyOptions::default()
-                };
-                on_key_with("mod+a", hotkey, move |_| {
-                    if nav.active() == Tab::Mail
-                        && picker.get_untracked().is_none()
-                        && !selection.busy.get_untracked()
-                    {
-                        selection.ids.set(
-                            list.visible
-                                .with_untracked(|rows| rows.iter().map(|row| row.id).collect()),
-                        );
-                    }
-                });
-                on_key_with("escape", hotkey, move |_| {
-                    if nav.active() == Tab::Mail
-                        && picker.get_untracked().is_none()
-                        && !selection.busy.get_untracked()
-                    {
-                        selection.clear();
-                    }
-                });
-                let command = move |glyph, label, action| {
-                    ui::menu_item(Some(glyph), tr(label), move || start(action)).disabled(
-                        move || {
-                            selection.busy.get()
-                                || actions.with(|actions| actions.plan(action).is_none())
-                        },
-                    )
-                };
-                let browse = move |glyph, label, moving| {
-                    ui::menu_item(Some(glyph), tr(label), move || picker.set(Some(moving)))
-                        .disabled(move || {
-                            selection.busy.get()
-                                || actions.with(|actions| actions.targets(moving).next().is_none())
+        .child(when(selection.active, move || {
+            use nsh_core::{
+                element::{KeyOptions, on_key_with},
+                keymap::When,
+            };
+            let hotkey = KeyOptions {
+                when: When::NotEditing,
+                ..KeyOptions::default()
+            };
+            on_key_with("mod+a", hotkey, move |_| {
+                if nav.active() == Tab::Mail
+                    && picker.get_untracked().is_none()
+                    && !selection.busy.get_untracked()
+                {
+                    selection.ids.set(
+                        list.visible
+                            .with_untracked(|rows| rows.iter().map(|row| row.id).collect()),
+                    );
+                }
+            });
+            on_key_with("escape", hotkey, move |_| {
+                if nav.active() == Tab::Mail
+                    && picker.get_untracked().is_none()
+                    && !selection.busy.get_untracked()
+                {
+                    selection.clear();
+                }
+            });
+            let command = move |glyph, label, action| {
+                ui::menu_item(Some(glyph), tr(label), move || start(action)).disabled(move || {
+                    selection.busy.get() || actions.with(|actions| actions.plan(action).is_none())
+                })
+            };
+            let unavailable = move |action| actions.with(|a| a.plan(action).is_none());
+            let no_target = move |moving| actions.with(|a| a.targets(moving).next().is_none());
+            let summary = view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .flex_shrink(1.0)
+                .child(
+                    ui::sized_button(Variant::Ghost, ButtonSize::Sm, move || {
+                        nsh_core::t!(if count.get() > 0 && count.get() == visible_count.get() {
+                            "mail.batch.clear"
+                        } else {
+                            "mail.batch.select_all"
                         })
-                };
-                view()
-                    .flex_row()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(
-                        ui::sized_button(Variant::Ghost, ButtonSize::Sm, move || {
-                            nsh_core::t!(if count.get() > 0 && count.get() == visible_count.get() {
-                                "mail.batch.clear"
-                            } else {
-                                "mail.batch.select_all"
-                            })
-                        })
-                        .disabled(move || selection.busy.get() || visible_count.get() == 0)
-                        .on_press(set_all),
-                    )
-                    .child(ui::caption(move || {
+                    })
+                    .disabled(move || selection.busy.get() || visible_count.get() == 0)
+                    .on_press(set_all),
+                )
+                .child(
+                    ui::caption(move || {
                         if selection.busy.get() {
                             nsh_core::t!("mail.batch.working")
                         } else {
                             nsh_core::t!("mail.batch.count", count = count.get())
                         }
-                    }))
+                    })
+                    .flex_shrink(1.0),
+                );
+            let tools = when(
+                move || count.get() > 0 && !selection.busy.get(),
+                move || {
+                    let seen =
+                        computed(move || actions.with(|a| a.messages.iter().all(|m| m.flags.seen)));
+                    let starred = computed(move || {
+                        actions.with(|a| a.messages.iter().all(|m| m.flags.flagged))
+                    });
+                    let deletion = computed(move || {
+                        actions.with(|a| a.plan(Action::Delete).map(|plan| plan.permanent > 0))
+                    });
+                    // With a mixed selection, keep both directions available.
+                    let more = ui::trailing_menu(ui::menu_trigger(
+                        ButtonSize::Sm,
+                        Icon::More,
+                        tr("mail.batch.actions"),
+                    ))
                     .child(when(
-                        move || count.get() > 0 && !selection.busy.get(),
                         move || {
-                            ui::trailing_menu(ui::menu_trigger(
-                                ButtonSize::Sm,
-                                Icon::More,
-                                tr("mail.batch.actions"),
-                            ))
-                            .child(command(
-                                Icon::MailOpen,
-                                "mail.reader.mark_read",
-                                Action::Seen(true),
-                            ))
-                            .child(command(
-                                Icon::Mail,
-                                "mail.reader.mark_unread",
-                                Action::Seen(false),
-                            ))
-                            .child(command(Icon::Star, "mail.reader.star", Action::Star(true)))
-                            .child(command(
-                                Icon::StarFilled,
-                                "mail.reader.unstar",
-                                Action::Star(false),
-                            ))
-                            .child(ui::menu_separator())
-                            .child(browse(Icon::MoveTo, "mail.reader.move", true))
-                            .child(browse(Icon::Copy, "mail.batch.copy", false))
-                            .child(command(
-                                Icon::Archive,
-                                "mail.reader.archive",
-                                Action::Archive,
-                            ))
-                            .child(command(
-                                Icon::Junk,
-                                "mail.reader.mark_junk",
-                                Action::Junk(true),
-                            ))
-                            .child(command(
-                                Icon::Inbox,
-                                "mail.reader.not_junk",
-                                Action::Junk(false),
-                            ))
-                            .child(
-                                when(delete_permanently, move || {
-                                    ui::danger_menu_item(
-                                        Some(Icon::Trash),
-                                        tr("mail.batch.delete"),
-                                        move || start(Action::Delete),
-                                    )
-                                })
-                                .otherwise(move || {
-                                    command(Icon::Trash, "mail.reader.trash", Action::Delete)
-                                }),
-                            )
+                            !seen.get() && actions.with(|a| a.messages.iter().any(|m| m.flags.seen))
+                        },
+                        move || command(Icon::Mail, "mail.reader.mark_unread", Action::Seen(false)),
+                    ))
+                    .child(when(
+                        move || {
+                            !starred.get()
+                                && actions.with(|a| a.messages.iter().any(|m| m.flags.flagged))
+                        },
+                        move || {
+                            command(Icon::StarFilled, "mail.reader.unstar", Action::Star(false))
                         },
                     ))
                     .child(
-                        ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("mail.batch.done"))
-                            .disabled(selection.busy)
-                            .on_press(move || selection.clear()),
+                        ui::menu_item(Some(Icon::Copy), tr("mail.batch.copy"), move || {
+                            picker.set(Some(false))
+                        })
+                        .disabled(move || no_target(false)),
                     )
-            })
-            .otherwise(move || {
-                ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("mail.batch.select"))
-                    .self_start()
-                    .disabled(move || visible_count.get() == 0 || selection.busy.get())
-                    .on_press(move || selection.active.set(true))
-            }),
-        )
+                    .child(command(
+                        Icon::Archive,
+                        "mail.reader.archive",
+                        Action::Archive,
+                    ))
+                    .child(command(
+                        Icon::Junk,
+                        "mail.reader.mark_junk",
+                        Action::Junk(true),
+                    ))
+                    .child(command(
+                        Icon::Inbox,
+                        "mail.reader.not_junk",
+                        Action::Junk(false),
+                    ));
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_0p5()
+                        .child(
+                            toolbar::read_button(move || seen.get())
+                                .disabled(move || unavailable(Action::Seen(!seen.get())))
+                                .on_press(move || start(Action::Seen(!seen.get_untracked()))),
+                        )
+                        .child(
+                            toolbar::star_button(move || starred.get())
+                                .disabled(move || unavailable(Action::Star(!starred.get())))
+                                .on_press(move || start(Action::Star(!starred.get_untracked()))),
+                        )
+                        .child(
+                            toolbar::toolbar_button(
+                                || (Icon::MoveTo, None),
+                                tr("mail.reader.move"),
+                            )
+                            .disabled(move || no_target(true))
+                            .on_press(move || picker.set(Some(true))),
+                        )
+                        .child(
+                            toolbar::delete_button(move || {
+                                nsh_core::t!(if deletion.get() == Some(true) {
+                                    "mail.batch.delete"
+                                } else {
+                                    "mail.reader.trash"
+                                })
+                            })
+                            .disabled(move || deletion.get().is_none())
+                            .on_press(move || start(Action::Delete)),
+                        )
+                        .child(more)
+                },
+            );
+            view()
+                .px_4()
+                .pb_2()
+                .flex_row()
+                .items_start()
+                .gap_1()
+                .child(
+                    view()
+                        .flex_1()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(summary)
+                        .child(tools),
+                )
+                .child(
+                    ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("mail.batch.done"))
+                        .disabled(selection.busy)
+                        .on_press(move || selection.clear()),
+                )
+        }))
         .child(dynamic(move || {
             picker
                 .get()

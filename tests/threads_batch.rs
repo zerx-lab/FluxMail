@@ -11,10 +11,10 @@ use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::{
     Size,
     platform::{Idiom, Os},
-    prelude::px,
+    prelude::{point, px},
 };
 use nsh_engine::EngineConfig;
-use nsh_testing::{DialogAnswer, Headless};
+use nsh_testing::{DialogAnswer, DragOptions, Headless};
 use tempfile::tempdir;
 
 const INBOX: &str = "role:tab[Inbox]";
@@ -23,7 +23,9 @@ const ARCHIVE: &str = "role:tab[Archive]";
 const TRASH: &str = "role:tab[Trash]";
 const SPAM: &str = "role:tab[Spam]";
 const SELECT: &str = "role:button[Select messages]";
-const SELECT_ALL: &str = "role:button[Select all shown]";
+const SELECT_ALL: &str = "id:pane-mailbox >> role:button[Select all]";
+const DESELECT_ALL: &str = "id:pane-mailbox >> role:button[Deselect all]";
+const DONE: &str = "id:pane-mailbox >> role:button[Done]";
 const ACTIONS: &str = "label:Actions for selected messages";
 const FIRST: &str = "First survey";
 const SECOND: &str = "Second survey";
@@ -218,6 +220,16 @@ fn conversation_orders_messages_and_opens_replies_from_other_folders() {
     );
     app.press(REPLY).unwrap();
     app.wait_for("The submitted follow-up is here.").unwrap();
+    assert!(
+        app.screen()
+            .matches("id:pane-mailbox >> text:Observation opens")
+            .unwrap()
+    );
+    assert!(
+        !app.screen()
+            .matches("id:pane-mailbox >> text:Observation reply")
+            .unwrap()
+    );
     app.wait_for(OPENING).unwrap();
     assert!(!app.screen().matches(REPLY).unwrap());
     app.press(OPENING).unwrap();
@@ -380,23 +392,187 @@ fn conversation_scrolls_through_pages_and_retries_only_the_failed_page() -> Resu
 }
 
 #[test]
+fn old_sender_mail_keeps_inbox_order_and_starts_at_the_top() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let owner = account(&mut db, "reader@example.org");
+        let inbox = folder(&mut db, owner, MailboxRole::Inbox, "INBOX");
+        let rows = (1..=65)
+            .map(|uid| {
+                let mut row = message(uid, &format!("Mail {uid}"), &format!("Report {uid}."), true);
+                if (2..=52).contains(&uid) {
+                    row.from = None;
+                }
+                row
+            })
+            .collect();
+        db.insert_messages(inbox, rows).unwrap();
+    }
+    let mut app = desktop(dir.path());
+    let top = "id:pane-mailbox >> text:Mail 65";
+    let title = "id:pane-reader >> role:header[Mail 65]";
+    let first = "id:mail-sender-history >> role:button[Mail 64]";
+    let old = "id:mail-sender-history >> role:button[Mail 1]";
+    app.wait_for(first)?;
+    let before = app.screen().layout(top)?.unwrap().bounds;
+    let header_inset = |app: &Headless, title: &str| -> Result<_, String> {
+        let scroll = app.screen().layout("id:reader-scroll")?.unwrap();
+        let header = app.screen().layout(title)?.unwrap();
+        Ok(header.bounds.origin.y - scroll.bounds.origin.y)
+    };
+    let inset = header_inset(&app, title)?;
+    app.scroll(first, px(5000.0))?;
+    app.wait_for(old)?;
+    app.press(old)?;
+    app.wait_for("Report 1.")?;
+    assert_eq!(app.screen().layout(top)?.unwrap().bounds, before);
+    assert!(!app.screen().matches("id:pane-mailbox >> text:Mail 1")?);
+    let next_title = "id:pane-reader >> role:header[Mail 1]";
+    assert_eq!(header_inset(&app, next_title)?, inset);
+    app.wait_for("id:mail-sender-history >> role:button[Mail 65]")?;
+    assert_eq!(header_inset(&app, next_title)?, inset);
+    app.press("id:pane-mailbox >> text:Mail 64")?;
+    app.wait_for("Report 64.")?;
+    assert_eq!(app.screen().layout(top)?.unwrap().bounds, before);
+    Ok(())
+}
+
+#[test]
+fn desktop_modified_clicks_toggle_and_extend_from_a_stable_anchor() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let owner = account(&mut db, "reader@example.org");
+        let inbox = folder(&mut db, owner, MailboxRole::Inbox, "INBOX");
+        db.insert_messages(
+            inbox,
+            (1..=5)
+                .map(|uid| {
+                    message(
+                        uid,
+                        &format!("Survey {uid}"),
+                        &format!("Result {uid}."),
+                        true,
+                    )
+                })
+                .collect(),
+        )
+        .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    let row = |n| format!("id:pane-mailbox >> text:Survey {n}");
+    app.wait_for(&row(1))?;
+    app.press(&row(2))?;
+    app.wait_for("Result 2.")?;
+    for (keys, n, count) in [
+        ("shift", 5, 4),
+        ("shift", 3, 2),
+        ("cmd", 5, 3),
+        ("ctrl", 3, 2),
+    ] {
+        app.hold_keys(keys, true)?;
+        app.press(&row(n))?;
+        app.hold_keys(keys, false)?;
+        app.wait_for(&format!("text:{count} selected"))?;
+        assert!(app.shows("Result 2."));
+    }
+    app.press("id:pane-mailbox >> role:button[Star]").unwrap();
+    app.wait_for("role:button[Starred 2]")?;
+    app.press("role:button[Starred 2]")?;
+    app.wait_for(&row(2))?;
+    assert!(app.screen().matches(&row(5))?);
+    assert!(!app.screen().matches(&row(3))?);
+    Ok(())
+}
+
+#[test]
+fn dragging_across_mail_rows_selects_in_both_directions_without_opening() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    app.wait_for("Results from night two.")?;
+    let upper = "id:pane-mailbox >> text:Second survey";
+    let lower = "id:pane-mailbox >> text:First survey";
+    for (from, to) in [(upper, lower), (lower, upper)] {
+        let start = app.screen().layout(from)?.unwrap().bounds.center();
+        let end = app.screen().layout(to)?.unwrap().bounds.center();
+        app.drag_and_hold(
+            from,
+            point(px(35.0), end.y - start.y),
+            DragOptions::default(),
+        )?;
+        app.wait_for("id:mail-selection-box")?;
+        app.drop_held()?;
+        app.wait_for("text:2 selected")?;
+        assert!(!app.screen().matches("id:mail-selection-box")?);
+        assert!(app.shows("Results from night two."));
+        app.press_key("escape")?;
+        app.wait_for(SELECT)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn batch_actions_keep_done_right_aligned_and_preserve_mixed_choices() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    app.press(SELECT)?;
+    let done = app.screen().layout(DONE)?.unwrap().bounds;
+    let select = app.screen().layout(SELECT_ALL)?.unwrap().bounds;
+    assert_eq!(done.center().y, select.center().y);
+    assert!(done.left() > select.right());
+    app.press(SELECT_ALL)?;
+    app.wait_for(DESELECT_ALL)?;
+    assert_eq!(app.screen().layout(DONE)?.unwrap().bounds, done);
+    app.press(DESELECT_ALL)?;
+    app.wait_for("text:0 selected")?;
+    assert!(!app.screen().matches(ACTIONS)?);
+    app.press("role:checkbox[/First survey/]")?;
+    app.press("id:pane-mailbox >> role:button[Star]")?;
+    app.wait_for("role:button[Starred 1]")?;
+    select_both(&mut app);
+    assert!(
+        app.screen()
+            .matches("id:pane-mailbox >> role:button[Star]")?
+    );
+    choose(&mut app, "Unstar");
+    app.wait_for(SELECT)?;
+    app.wait_for_gone("role:button[Starred 1]", Duration::from_secs(3))?;
+    app.press(SELECT)?;
+    app.press(DONE)?;
+    app.wait_for(SELECT)
+}
+
+#[test]
 fn batch_checkbox_and_keyboard_select_only_shown_messages() {
     let dir = tempdir().unwrap();
     seed_batch(dir.path());
     let mut app = desktop(dir.path());
     wait_for_inbox(&mut app);
+    let header = app
+        .screen()
+        .layout("role:button[Sync mail]")
+        .unwrap()
+        .unwrap();
+    let select = app.screen().layout(SELECT).unwrap().unwrap();
+    assert_eq!(select.bounds.center().y, header.bounds.center().y);
     app.press(SELECT).unwrap();
     app.press("role:checkbox[/First survey/]").unwrap();
     app.wait_for("text:1 selected").unwrap();
     app.press_key("Meta+a").unwrap();
     app.wait_for("text:2 selected").unwrap();
-    choose(&mut app, "Mark as unread");
+    app.press("id:pane-mailbox >> role:button[Mark as unread]")
+        .unwrap();
     app.wait_for(SELECT).unwrap();
     app.wait_for("role:button[Unread 2]").unwrap();
     app.press("role:button[Unread 2]").unwrap();
     wait_for_inbox(&mut app);
     select_both(&mut app);
-    choose(&mut app, "Star");
+    app.press("id:pane-mailbox >> role:button[Star]").unwrap();
     app.wait_for(SELECT).unwrap();
     app.wait_for("role:button[Starred 2]").unwrap();
     app.press("role:button[Starred 2]").unwrap();
@@ -422,7 +598,8 @@ fn copying_leaves_originals_and_batch_filing_uses_the_chosen_folders() {
     app.press("role:button[Research]").unwrap();
     wait_for_inbox(&mut app);
     select_both(&mut app);
-    choose(&mut app, "Move to…");
+    app.press("id:pane-mailbox >> role:button[Move to…]")
+        .unwrap();
     app.press("role:option[Sent]").unwrap();
     wait_for_empty(&mut app);
     app.press(SENT).unwrap();
@@ -452,13 +629,15 @@ fn revisiting_a_cached_folder_drops_moved_and_deleted_messages() {
     app.press(INBOX).unwrap();
     wait_for_inbox(&mut app);
     select_both(&mut app);
-    choose(&mut app, "Move to Trash");
+    app.press("id:pane-mailbox >> role:button[Move to Trash]")
+        .unwrap();
     wait_for_empty(&mut app);
     app.press(TRASH).unwrap();
     wait_for_inbox(&mut app);
     select_both(&mut app);
     app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
-    choose(&mut app, "Delete messages…");
+    app.press("id:pane-mailbox >> role:button[Delete messages…]")
+        .unwrap();
     app.wait_for("text:2 selected").unwrap();
     wait_for_inbox(&mut app);
     app.on_dialog(|dialog| {
@@ -468,7 +647,8 @@ fn revisiting_a_cached_folder_drops_moved_and_deleted_messages() {
         );
         DialogAnswer::Press("Delete permanently".to_owned())
     });
-    choose(&mut app, "Delete messages…");
+    app.press("id:pane-mailbox >> role:button[Delete messages…]")
+        .unwrap();
     app.wait_for_gone(FIRST, Duration::from_secs(3)).unwrap();
     app.press(SENT).unwrap();
     app.wait_for("Unrelated delivery").unwrap();

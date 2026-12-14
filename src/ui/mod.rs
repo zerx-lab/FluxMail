@@ -103,8 +103,8 @@ pub use icon::Icon;
 pub(crate) use icon::{IconSize, icon};
 pub(crate) use list::{list, list_row, list_status};
 pub(crate) use mail_row::{
-    MessageRowData, compact_message_row, mail_row_selection, message_row, search_message_row,
-    star_color,
+    MessageRowData, compact_message_row, mail_row_selection, mail_selection_box, message_row,
+    search_message_row, star_color,
 };
 pub(crate) use menu::{
     check_menu_item, context_menu, danger_menu_item, dropdown_field_trigger, menu, menu_button,
@@ -126,7 +126,7 @@ pub(crate) use state::{
 };
 pub(crate) use switch::switch_row;
 pub(crate) use tabs::{FilterTab, TabItem, TabsVariant, filter_bar, tab_item, tab_list};
-pub(crate) use tokens::DIALOG_WIDTH;
+pub(crate) use tokens::{DIALOG_WIDTH, GUTTER};
 pub(crate) use workbench::{
     Activity, StripTab, activity, activity_bar, notification_bell_trigger, sidebar_toggle,
     tab_strip, theme_toggle_pill, titlebar as window_titlebar,

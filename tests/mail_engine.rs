@@ -26,7 +26,7 @@ const INBOX: &str = "role:tab[Inbox]";
 const SENT: &str = "role:tab[Sent]";
 const SEARCH_FIELD: &str = "label:Search mail";
 const CLEAR_SEARCH: &str = "role:button[Clear search]";
-const LOAD_MORE: &str = "role:button[Load more]";
+const LOAD_MORE: &str = "id:pane-mailbox >> role:button[Load more]";
 const GONE: Duration = Duration::from_secs(5);
 
 fn desktop(data_dir: &Path) -> Headless {
@@ -281,7 +281,7 @@ fn cached_html_is_visible_before_load_and_falls_back_only_without_webview() -> R
         let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
         let html = NewMessage {
             raw: Some(b"Subject: Sky map\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Find Jupiter in the south.</p>".to_vec()),
-            ..summary(2, "Sky map")
+            ..cached_message(2, "Sky map", "")
         };
         storage
             .insert_messages(
@@ -305,10 +305,13 @@ fn cached_html_is_visible_before_load_and_falls_back_only_without_webview() -> R
         Ok(())
     };
     check_html(&mut app)?;
+    let history = "id:mail-sender-history >> role:button[Lens]";
+    assert!(!app.screen().matches(history)?);
     let web = app.screen().id(html)?;
     app.engine()
         .control()
         .dispatch_event(web, EventKind::Load, EventPayload::None);
+    app.wait_for(history)?;
     app.run_for(Duration::from_millis(400))?;
     assert!(!app.shows("Loading message…"));
     app.engine()
@@ -316,10 +319,10 @@ fn cached_html_is_visible_before_load_and_falls_back_only_without_webview() -> R
         .dispatch_event(web, EventKind::LoadStart, EventPayload::None);
     app.run_for(Duration::from_millis(70))?;
     assert!(!app.shows("Loading message…"));
-    app.press("Lens")?;
+    app.press("id:pane-mailbox >> text:Lens")?;
     app.wait_for(other_body)?;
     assert!(!app.screen().matches(html)?);
-    app.press("Sky map")?;
+    app.press("id:pane-mailbox >> text:Sky map")?;
     check_html(&mut app)?;
     let web = app.screen().id(html)?;
     app.run_for(Duration::from_millis(400))?;
@@ -335,6 +338,7 @@ fn cached_html_is_visible_before_load_and_falls_back_only_without_webview() -> R
     );
     app.wait_for_gone("Loading message…", GONE)?;
     assert_eq!(app.screen().id(html)?, web);
+    app.wait_for(history)?;
     drop(app);
 
     let mut config = desktop_config(dir.path(), nsh_app_fluxmail::test_root(), Os::MacOs);
@@ -419,19 +423,31 @@ fn load_more_keeps_newest_mail_and_reaches_the_oldest_cached_row() -> Result<(),
         let ada = account(&mut storage, "Ada", "ada@example.org");
         let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
         let messages = (1..=51)
-            .map(|uid| summary(uid, &format!("Dispatch {uid:02}")))
+            .map(|uid| cached_message(uid, &format!("Dispatch {uid:02}"), &format!("Body {uid}.")))
             .collect();
         storage.insert_messages(inbox, messages).unwrap();
     }
 
     let mut app = desktop(dir.path());
-    app.wait_for("Dispatch 51")?;
-    app.wait_for(LOAD_MORE)?;
+    // Reading the first body updates its preview and reloads the message page.
+    app.wait_for("id:pane-mailbox >> text:Body 51.")?;
+    app.wait_until("pagination ready", GONE, |screen| {
+        screen.enabled(LOAD_MORE) == Ok(true)
+    })?;
     app.press(LOAD_MORE)?;
     app.wait_for_gone(LOAD_MORE, GONE)?;
     app.wait_for("Dispatch 51")?;
-    app.scroll("Dispatch 51 >> nth=0", px(5000.0))?;
-    app.wait_for("Dispatch 01")?;
+    const TOP: &str = "role:button[Back to top]";
+    const NEWEST: &str = "id:pane-mailbox >> text:Dispatch 51";
+    const OLDEST: &str = "id:pane-mailbox >> text:Dispatch 01";
+    assert!(!app.screen().matches(TOP)?);
+    app.scroll(NEWEST, px(5000.0))?;
+    app.press(OLDEST)?;
+    app.wait_for("id:pane-reader >> text:Body 1.")?;
+    app.press(TOP)?;
+    app.wait_for(NEWEST)?;
+    app.wait_for_gone(TOP, GONE)?;
+    assert!(app.screen().matches("id:pane-reader >> text:Body 1.")?);
     app.press("role:button[Switch to list layout]")?;
     drop(app);
     let mut app = desktop(dir.path());
@@ -443,7 +459,10 @@ fn load_more_keeps_newest_mail_and_reaches_the_oldest_cached_row() -> Result<(),
     app.press("Dispatch 01")?;
     app.wait_for("role:tab[Dispatch 01]")?;
     app.press("role:button[Close Dispatch 01]")?;
-    app.wait_for("Dispatch 01")
+    app.wait_for(OLDEST)?;
+    app.press(TOP)?;
+    app.wait_for(NEWEST)?;
+    app.wait_for_gone(TOP, GONE)
 }
 
 #[test]

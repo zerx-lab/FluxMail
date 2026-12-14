@@ -182,20 +182,16 @@ fn history(
             && let Some(ws) = workspace
         {
             let list = ws.list;
-            if !list.mail_list_only()
-                && list
-                    .visible
-                    .with_untracked(|rows| rows.iter().any(|row| row.id == message.id))
-            {
-                batch(|| {
-                    nav.clear_pending_message();
-                    list.batch.clear();
-                    list.set_selection(Some(message.id));
-                    nav.show_message();
-                });
+            if list.mail_list_only() {
+                nav.open_reader(message.id, message_subject(message));
                 return;
             }
-            nav.open_message(Some(message.mailbox), message.id);
+            batch(|| {
+                nav.clear_pending_message();
+                list.batch.clear();
+                list.read_summary(Rc::new(message.clone()));
+                nav.show_message();
+            });
         } else {
             nav.open_reader(message.id, message_subject(message));
         }
