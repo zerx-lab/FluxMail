@@ -112,7 +112,9 @@ task formal                  # 记忆配对、策略模型、Rust 提取、契�
 
 ## Testing & QA
 
-- 形式化验证见 `.omp/skills/lean-verify/SKILL.md`。改动 `hax.toml` 的目标、相关契约或验证工具时运行 `task formal`。新增核心逻辑时评估可证明的性质，说明调用方和外部服务的验证边界。
+- 每次开发按 `.omp/skills/lean-verify/SKILL.md` 界定输入、失败语义、不变量和外部假设。生产 Rust 改动先用 `task formal:dev` 列出待核对位置，逐项检查新增、修改、删除和受影响调用方，包括后台同步和定时任务。该命令发现差异会非零退出。
+- 可提取的核心决策用 hax 验证实际函数，重构保留规格或证明等价。`scripts/formal/features.ts` 关联入口和规格，新增 Query、Command、Event 需登记契约或外部假设与回归测试。无法提取的 IO、并发和宿主行为单独测试。不得用审批代替已登记的证明或变异反例。
+- 改动验证目标、契约、工具或核心业务逻辑时运行 `task formal`。交付列明实际已证范围、模型和运行时边界。未覆盖改动和受保护的基线变更需其他维护者审批当前 PR 提交。
 
 - 引擎与存储:`cargo nextest run -p fluxmail-engine -p fluxmail-store-sqlite -p fluxmail-imap -p fluxmail-autoconfig`;引擎单测用 `testing.rs` 的内存存储、假钥匙串与脚本化假 IMAP,IMAP crate 用本机回环上的脚本化假服务器(含自签 TLS),autoconfig 用假 fetcher,都不依赖真实邮箱或外网。找竞态用 `cargo nextest run -p fluxmail-engine --stress-count 30`。
 - UI(Rust):`tests/*.rs` 用 `nsh_testing::Headless`,每个测试独立临时数据目录。

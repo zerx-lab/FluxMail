@@ -34,21 +34,38 @@ Install Task, Bun, Rust with rustup and Lean with elan. Run `task formal:setup` 
 and the shared Lake packages. Run `task formal` to check the memory index, policy models, extracted Rust
 contracts, proof dependencies and mutation counterexamples. Regular app builds need none of the proof tools.
 
-`hax.toml` lists the functions covered. `task formal:rust -- engine` checks scheduled release limits and
-contact recency weights. `task formal:rust -- protocol` checks the restrictions from one attachment finding.
+`hax.toml` lists the functions covered. `task formal:rust -- engine` checks outbox recovery and release,
+IMAP epoch and cursor decisions, contact recency, OAuth identity and CardDAV origin checks, unsubscribe
+and remote image policy, and backup version, identity and key ownership decisions. A missing account
+cannot turn an account-bound private key into a global key during restore. The restore skips that key
+and reports a warning. `task formal:rust -- storage` checks SQLite migration decisions and mailbox
+ownership gates. `task formal:rust -- protocol` checks attachment restrictions, their merge
+against the policy model, and both transfer restrictions after a blocked finding. The model proves
+that an arbitrary sequence of merges preserves existing restrictions.
 `task formal:memory` reads `.omp/memory/` directly in Lean. It checks metadata and anchor paths and proves
 that IDs, kinds and summaries match the index one-to-one. Review factual claims against their sources.
 There are no session hooks or Git-based expiry prompts.
-The same task checks separate models for one-click unsubscribe and remote images. These models
-assume classified inputs. They do not verify the parser, DNS, transport, or the callers that act on a decision.
+The same task checks policy models over classified inputs. The engine proofs relate those models to
+the extracted decisions. Parsing, DNS, transport, durable writes and the callers that act on each
+decision remain runtime boundaries. In particular, a lost SMTP reply leaves acceptance uncertain.
 
 Each scenario keeps independent propositions in `Spec/` and their proofs in `Verification/`.
-Re-extract with `task formal:rust` after Rust changes. Never edit `Extraction/` or commit its generated files.
-`task formal:coverage BASE=HEAD` flags changes outside extracted functions in the engine and protocol.
-`task formal:guard -- BASE HEAD` compares protected files and project decisions between commits.
-Both commands exit nonzero locally when review is needed. GitHub reports these gaps by default.
-Set the repository variable `FORMAL_REQUIRE_APPROVAL=true` to require another maintainer's approval of
-the current PR revision, then rerun the checks. Contract failures always fail verification.
+Every registered contract and extracted function needs a mutation with a Lean counterexample.
+The external audit checks empty templates and a single `MailboxId` wrapper over `i64` carried by
+outbox copies. Never edit generated files.
+Register new `Query`, `Command` and `Event` variants in `scripts/formal/features.ts` with their
+contracts or an external assumption and a regression test. `task formal` and `task formal:coverage`
+run the registered Rust tests by exact name and reject ignored or missing tests.
+The registry covers individual decisions. Existing operations without entries remain outside that guarantee.
+
+`task formal:dev` lists Rust and target changes since the fork from `origin/main` (or `HEAD`
+without that remote) and exits nonzero on differences. `task formal:coverage BASE=HEAD` re-extracts
+and checks changes in app and crate sources and build scripts. `task formal:guard -- BASE HEAD`
+compares protected files and project decisions. Both commands exit nonzero locally when review is needed.
+Pull requests require independent approval of the current revision for changes outside extraction
+or to protected baselines. Rerun both checks after approval. Push jobs report coverage gaps when a
+previous revision exists. Require `Lean memory and hax proofs` and `Protected specifications`
+in branch protection and restrict direct pushes. Approval cannot waive a missing contract or failed proof.
 
 ## Mail protocols and sign-in
 
@@ -156,6 +173,9 @@ writes the settings, rules, local contacts, saved searches and public keys as on
 passwords or tokens (private keys only when a passphrase protects them). `RestoreBackup` only adds:
 an account already here keeps its server settings and credentials, and a restored account asks for
 its credentials again.
+Saved searches for a specific account or mailbox use its address and folder path during restore.
+If an older backup only has device-local IDs, or a folder has not synced yet, restore skips that
+search and includes a warning. Global and role-based searches remain portable.
 
 ## Title bar, theme, languages and window glass
 
