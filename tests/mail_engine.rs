@@ -692,6 +692,7 @@ fn view_moved_message_finds_it_beyond_first_page() -> Result<(), String> {
     app.wait_for("Meet tomorrow.")?;
     app.press("role:button[Mark as spam]")?;
     app.wait_for_gone("Meet tomorrow.", GONE)?;
+    app.wait_for(VIEW_MOVE)?;
     app.press(VIEW_MOVE)?;
     app.wait_for("Meet tomorrow.")?;
     app.wait_for("role:button[Not spam]")
@@ -707,6 +708,7 @@ fn view_from_list_layout_reopens_the_moved_message_in_its_own_tab() -> Result<()
     app.wait_for("Meet tomorrow.")?;
     app.press("role:button[Mark as spam]")?;
     app.wait_for_gone("Meet tomorrow.", GONE)?;
+    app.wait_for(VIEW_MOVE)?;
     app.press(VIEW_MOVE)?;
     app.wait_for("role:tab[Meeting]")?;
     app.wait_for("Meet tomorrow.")?;
