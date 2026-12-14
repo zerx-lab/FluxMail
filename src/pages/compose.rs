@@ -4,6 +4,7 @@
 
 mod delivery;
 mod recipients;
+mod templates;
 
 use std::{collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
 
@@ -682,7 +683,13 @@ impl ComposeFields {
             .attachments
             .with_untracked(|files| files.iter().map(|f| f.attachment.clone()).collect());
 
-        let (entered_html, entered_text) = match mode {
+        let (entered_html, entered_text) = self.entered_body(mode);
+        apply_body_to_draft(&mut draft, &entered_text, &entered_html);
+        Ok(draft)
+    }
+
+    fn entered_body(&self, mode: EditorMode) -> (String, String) {
+        match mode {
             EditorMode::RichText => {
                 if self.rich_doc.is_empty() {
                     (String::new(), String::new())
@@ -698,10 +705,7 @@ impl ComposeFields {
                     markdown_to_html_and_text(&md)
                 }
             }
-        };
-
-        apply_body_to_draft(&mut draft, &entered_text, &entered_html);
-        Ok(draft)
+        }
     }
 }
 
@@ -823,6 +827,7 @@ fn compose_editor_body(
 
     let picker = signal(None);
     let schedule_open = signal(false);
+    let templates_open = signal(false);
     let fields_for_submit = fields.clone();
     let submit = move |action: Action| {
         if busy.get_untracked() || picker.get_untracked().is_some() {
@@ -1038,6 +1043,16 @@ fn compose_editor_body(
                     busy,
                     mark_dirty,
                 ))
+                .child(
+                    ui::sized_icon_label_button(
+                        Variant::Ghost,
+                        ButtonSize::Sm,
+                        Icon::FileText,
+                        tr("compose.templates.open"),
+                    )
+                    .disabled(unavailable)
+                    .on_press(move || templates_open.set(true)),
+                )
                 .child(ui::filter_bar(
                     vec![
                         FilterTab {
@@ -1322,7 +1337,17 @@ fn compose_editor_body(
                 .into_element(),
         });
 
+    let template_context = templates::Context {
+        store,
+        compose,
+        fields,
+        editor_mode,
+        selection_rev,
+        tab_title,
+        mark_dirty,
+    };
     let schedule_dialog = delivery::schedule_dialog(schedule_open, schedule_confirm);
+    let template_dialog = templates::dialog(templates_open, template_context);
 
     // Recipient problems sit under the address fields. Delivery problems
     // sit below the attachments.
@@ -1366,6 +1391,7 @@ fn compose_editor_body(
         ))
         .child(extensions.render_slot_with(SlotId::ComposeFooter, compose_ctx))
         .child(schedule_dialog)
+        .child(template_dialog)
 }
 
 /// Full-row clickable dropdown for choosing the sender account/identity.

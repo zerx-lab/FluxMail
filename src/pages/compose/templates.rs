@@ -1,0 +1,704 @@
+//! Save, manage and apply reusable message content without losing a draft silently.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use fluxmail_proto::{
+    ComposeId, Draft, Event, Template, TemplateDraft, TemplateId, TemplateRequest,
+};
+use nsh_core::prelude::*;
+
+use crate::{
+    i18n::tr,
+    store::{Message, Store},
+    ui::{self, ButtonSize, ModalPlacement, Variant},
+};
+
+use super::{AttachedFile, ComposeFields, EditorMode, Issue, RecipientLists};
+
+pub(super) struct Context<E> {
+    pub(super) store: Store,
+    pub(super) compose: ComposeId,
+    pub(super) fields: ComposeFields,
+    pub(super) editor_mode: Signal<EditorMode>,
+    pub(super) selection_rev: Signal<u64>,
+    pub(super) tab_title: Signal<Option<SharedString>>,
+    pub(super) mark_dirty: E,
+}
+
+impl<E: Fn()> Context<E> {
+    fn template_draft(&self) -> Result<TemplateDraft, Issue> {
+        let fields = &self.fields;
+        let RecipientLists { to, cc, bcc } = fields.recipients().for_draft(None)?;
+        let (html, text) = fields.entered_body(self.editor_mode.get_untracked());
+        Ok(TemplateDraft {
+            identity: None,
+            to,
+            cc,
+            bcc,
+            subject: fields.subject.get_untracked(),
+            text: (!text.is_empty()).then_some(text),
+            html: (!html.is_empty()).then_some(html),
+            attachments: fields.attachments.with_untracked(|files| {
+                files
+                    .iter()
+                    .filter(|file| file.removable)
+                    .map(|file| file.attachment.clone())
+                    .collect()
+            }),
+        })
+    }
+
+    fn has_draft_content(&self) -> bool {
+        let fields = &self.fields;
+        fields.subject.with_untracked(|subject| !subject.is_empty())
+            || [fields.to_chips, fields.cc_chips, fields.bcc_chips]
+                .into_iter()
+                .any(|chips| chips.with_untracked(|chips| !chips.is_empty()))
+            || [fields.to_input, fields.cc_input, fields.bcc_input]
+                .into_iter()
+                .any(|input| input.with_untracked(|input| !input.is_empty()))
+            || fields
+                .attachments
+                .with_untracked(|files| files.iter().any(|file| file.removable))
+            || match self.editor_mode.get_untracked() {
+                EditorMode::RichText => !fields.rich_doc.is_empty(),
+                EditorMode::Markdown => fields
+                    .markdown
+                    .with_untracked(|markdown| !markdown.is_empty()),
+            }
+    }
+
+    fn apply(&self, draft: Draft) {
+        let fields = &self.fields;
+        let mut recipients = RecipientLists {
+            to: draft.to,
+            cc: draft.cc,
+            bcc: draft.bcc,
+        };
+        recipients.dedup();
+        batch(|| {
+            fields.show_cc.set(!recipients.cc.is_empty());
+            fields.show_bcc.set(!recipients.bcc.is_empty());
+            fields.to_chips.set(recipients.to);
+            fields.cc_chips.set(recipients.cc);
+            fields.bcc_chips.set(recipients.bcc);
+            for input in [fields.to_input, fields.cc_input, fields.bcc_input] {
+                input.set(String::new());
+            }
+            let subject = draft.subject.trim();
+            self.tab_title
+                .set((!subject.is_empty()).then(|| subject.to_owned().into()));
+            fields.subject.set(draft.subject);
+            fields
+                .rich_doc
+                .load_template_body(draft.text.as_deref(), draft.html.as_deref());
+            if self.editor_mode.get_untracked() == EditorMode::Markdown {
+                fields.markdown.set(fields.rich_doc.to_markdown());
+            }
+            self.selection_rev.update(|rev| *rev = rev.wrapping_add(1));
+            if !draft.attachments.is_empty()
+                || fields
+                    .attachments
+                    .with_untracked(|files| files.iter().any(|file| file.removable))
+            {
+                fields.attachments.update(|files| {
+                    files.retain(|file| !file.removable);
+                    files.extend(draft.attachments.into_iter().map(|attachment| {
+                        let id = fields.next_attachment_id.with(|next| {
+                            let id = *next;
+                            *next = next.wrapping_add(1);
+                            id
+                        });
+                        let size = match &attachment.content {
+                            fluxmail_proto::AttachmentContent::Bytes(bytes) => {
+                                u64::try_from(bytes.0.len()).unwrap_or(u64::MAX)
+                            }
+                            _ => 0,
+                        };
+                        AttachedFile {
+                            id,
+                            name: attachment.name.clone().into(),
+                            size,
+                            removable: true,
+                            attachment,
+                        }
+                    }));
+                });
+            }
+            (self.mark_dirty)();
+        });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Panel {
+    Browse,
+    Save,
+    Rename(TemplateId),
+    Fill(TemplateId),
+}
+
+#[derive(Clone, Copy)]
+struct Dialog<E: 'static> {
+    context: Stored<Context<E>>,
+    open: Signal<bool>,
+    panel: Signal<Panel>,
+    busy: Signal<bool>,
+    entries: Signal<Option<Vec<Template>>>,
+    issue: Signal<Option<Error>>,
+}
+
+#[derive(Clone, PartialEq)]
+enum Error {
+    Message(Message),
+    Compose(Issue),
+    Label(&'static str),
+}
+
+impl Error {
+    fn text(&self) -> SharedString {
+        match self {
+            Self::Message(Message::Conflict) => nsh_core::t!("compose.templates.name_taken").into(),
+            Self::Message(message) => message.text().into(),
+            Self::Compose(issue) => issue.text(),
+            Self::Label(key) => nsh_core::t!(*key).into(),
+        }
+    }
+}
+
+pub(super) fn dialog(
+    open: Signal<bool>,
+    context: Context<impl Fn() + Copy + 'static>,
+) -> impl IntoElement {
+    let context = stored(context);
+    when(open, move || {
+        let dialog = Dialog {
+            context,
+            open,
+            panel: signal(Panel::Browse),
+            busy: signal(false),
+            entries: signal(None),
+            issue: signal(None),
+        };
+        let store = context.with(|context| context.store);
+        let subscription = store.subscribe_events(move |event| {
+            if let Event::TemplatesChanged(templates) = event {
+                dialog.entries.set(Some(templates.clone()));
+            }
+        });
+        cleanup(move || store.unsubscribe_event(subscription));
+        dialog.load();
+        dialog.render()
+    })
+}
+
+impl<E: Fn() + Copy + 'static> Dialog<E> {
+    fn store(self) -> Store {
+        self.context.with(|context| context.store)
+    }
+
+    fn load(self) {
+        self.issue.set(None);
+        spawn(async move {
+            let result = self.store().templates().await;
+            if self.entries.with_untracked(Option::is_none) {
+                match result {
+                    Ok(templates) => self.entries.set(Some(templates)),
+                    Err(error) => self.issue.set(Some(Error::Message(error))),
+                }
+            }
+        });
+    }
+
+    fn show(self, panel: Panel) {
+        self.issue.set(None);
+        self.panel.set(panel);
+    }
+
+    fn close(self) {
+        if !self.busy.get_untracked() {
+            self.open.set(false);
+        }
+    }
+
+    fn render(self) -> impl IntoElement {
+        let title = tr("compose.templates.title");
+        let placement = if horizontal_size_class() == SizeClass::Compact {
+            ModalPlacement::Fill
+        } else {
+            ModalPlacement::Center
+        };
+        let close = move || self.close();
+        ui::modal(
+            title,
+            px(680.0),
+            placement,
+            close,
+            view()
+                .when(placement == ModalPlacement::Fill, |body| body.flex_1())
+                .child(ui::dialog_header(title, close))
+                .child(dynamic(move || {
+                    let panel = self.panel.get();
+                    untracked(move || match panel {
+                        Panel::Browse => self.browse().into_element(),
+                        Panel::Save => self.name_form(None).into_element(),
+                        Panel::Rename(id) => self.name_form(Some(id)).into_element(),
+                        Panel::Fill(id) => self.fill_form(id).into_element(),
+                    })
+                }))
+                .child(when(
+                    move || self.issue.get().is_some(),
+                    move || {
+                        ui::dialog_body().child(ui::inline_error(move || {
+                            self.issue
+                                .with(|issue| issue.as_ref().map(Error::text).unwrap_or_default())
+                        }))
+                    },
+                )),
+        )
+    }
+
+    fn browse(self) -> impl IntoElement {
+        let loaded = computed(move || self.entries.with(Option::is_some));
+        let selected = signal(None::<TemplateId>);
+        let selection = move || {
+            selected.get().filter(|id| {
+                self.entries.with(|entries| {
+                    entries
+                        .as_ref()
+                        .is_some_and(|entries| entries.iter().any(|item| item.id == *id))
+                })
+            })
+        };
+        view()
+            .min_h(px(0.0))
+            .child(
+                when(
+                    move || !loaded.get(),
+                    move || {
+                        ui::dialog_body().child(
+                            when(
+                                move || self.issue.get().is_some(),
+                                move || {
+                                    ui::sized_button(
+                                        Variant::Outline,
+                                        ButtonSize::Md,
+                                        tr("common.retry"),
+                                    )
+                                    .on_press(move || self.load())
+                                },
+                            )
+                            .otherwise(|| ui::loading_state("compose.templates.loading")),
+                        )
+                    },
+                )
+                .otherwise(move || {
+                    let entries = self.entries;
+                    let rows = move || {
+                        list(
+                            move || entries.with(|entries| entries.as_ref().map_or(0, Vec::len)),
+                            move |at| {
+                                let id = move || {
+                                    entries.with(|items| Some(items.as_ref()?.get(at.index())?.id))
+                                };
+                                let name = move || {
+                                    entries.with(|items| {
+                                        items
+                                            .as_ref()
+                                            .and_then(|items| items.get(at.index()))
+                                            .map(|item| item.name.clone())
+                                            .unwrap_or_default()
+                                    })
+                                };
+                                let subtitle = move || {
+                                    entries.with(|items| {
+                                        items
+                                            .as_ref()
+                                            .and_then(|items| items.get(at.index()))
+                                            .map(|item| item.draft.subject.clone())
+                                            .unwrap_or_default()
+                                    })
+                                };
+                                view().px_3().child(ui::composer::recipient_choice_row(
+                                    name,
+                                    subtitle,
+                                    move || id().is_some_and(|id| selected.get() == Some(id)),
+                                    move || self.busy.get(),
+                                    move || selected.set(untracked(id)),
+                                ))
+                            },
+                        )
+                        .keys(move || {
+                            entries.with(|items| {
+                                items
+                                    .as_ref()
+                                    .map(|items| {
+                                        items.iter().map(|item| item.id.get()).collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default()
+                            })
+                        })
+                        .estimated_item_size(px(48.0))
+                        .h(move || px((window().height.0 * 0.38).clamp(120.0, 310.0)))
+                    };
+                    when(
+                        move || entries.with(|entries| entries.as_ref().is_some_and(Vec::is_empty)),
+                        || {
+                            ui::dialog_body().child(ui::empty_state(
+                                "compose.templates.empty",
+                                "compose.templates.empty_hint",
+                            ))
+                        },
+                    )
+                    .otherwise(rows)
+                }),
+            )
+            .child(ui::dialog_footer(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .flex_1()
+                    .gap_2()
+                    .child(
+                        ui::sized_button(
+                            Variant::Primary,
+                            ButtonSize::Md,
+                            tr("compose.templates.use"),
+                        )
+                        .disabled(move || self.busy.get() || selection().is_none())
+                        .on_press(move || {
+                            let Some(id) = selected.get_untracked() else {
+                                return;
+                            };
+                            let variables =
+                                self.with_template(id, |template| placeholders(&template.draft));
+                            match variables {
+                                Some(variables) if variables.is_empty() => {
+                                    self.apply(id, BTreeMap::new())
+                                }
+                                Some(_) => self.show(Panel::Fill(id)),
+                                None => self.issue.set(Some(Error::Message(Message::NotFound))),
+                            }
+                        }),
+                    )
+                    .child(
+                        ui::sized_button(
+                            Variant::Outline,
+                            ButtonSize::Md,
+                            tr("compose.templates.save_as"),
+                        )
+                        .disabled(self.busy)
+                        .on_press(move || self.show(Panel::Save)),
+                    )
+                    .child(when(
+                        move || selection().is_some(),
+                        move || {
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    ui::sized_button(
+                                        Variant::Ghost,
+                                        ButtonSize::Md,
+                                        tr("compose.templates.rename"),
+                                    )
+                                    .disabled(self.busy)
+                                    .on_press(move || {
+                                        if let Some(id) = selected.get_untracked() {
+                                            self.show(Panel::Rename(id));
+                                        }
+                                    }),
+                                )
+                                .child(
+                                    ui::sized_button(
+                                        Variant::Ghost,
+                                        ButtonSize::Md,
+                                        tr("compose.templates.update"),
+                                    )
+                                    .disabled(self.busy)
+                                    .on_press(move || {
+                                        if let Some(id) = selected.get_untracked() {
+                                            self.manage(id, true);
+                                        }
+                                    }),
+                                )
+                                .child(
+                                    ui::sized_button(
+                                        Variant::Danger,
+                                        ButtonSize::Md,
+                                        tr("compose.templates.delete"),
+                                    )
+                                    .disabled(self.busy)
+                                    .on_press(move || {
+                                        if let Some(id) = selected.get_untracked() {
+                                            self.manage(id, false);
+                                        }
+                                    }),
+                                )
+                        },
+                    )),
+            ))
+    }
+
+    fn with_template<R>(self, id: TemplateId, f: impl FnOnce(&Template) -> R) -> Option<R> {
+        self.entries
+            .with_untracked(|entries| entries.as_ref()?.iter().find(|entry| entry.id == id).map(f))
+    }
+
+    fn name_form(self, rename: Option<TemplateId>) -> impl IntoElement {
+        let initial = rename.and_then(|id| self.with_template(id, |entry| entry.name.clone()));
+        let name = signal(initial.unwrap_or_default());
+        let save = move || {
+            if self.busy.get_untracked() {
+                return;
+            }
+            let name = name.get_untracked();
+            if name.trim().is_empty() {
+                self.issue
+                    .set(Some(Error::Label("compose.templates.name_required")));
+                return;
+            }
+            let draft = match rename {
+                Some(id) => self
+                    .with_template(id, |entry| entry.draft.clone())
+                    .ok_or(Error::Message(Message::NotFound)),
+                None => self
+                    .context
+                    .with(|context| context.template_draft())
+                    .map_err(Error::Compose),
+            };
+            let draft = match draft {
+                Ok(draft) => draft,
+                Err(error) => {
+                    self.issue.set(Some(error));
+                    return;
+                }
+            };
+            self.busy.set(true);
+            self.issue.set(None);
+            let store = self.store();
+            spawn(async move {
+                let result = store.save_template(rename, name, draft).await;
+                self.busy.set(false);
+                match result {
+                    Ok(()) => self.show(Panel::Browse),
+                    Err(error) => self.issue.set(Some(Error::Message(error))),
+                }
+            });
+        };
+        view()
+            .child(
+                ui::dialog_body()
+                    .gap_3()
+                    .child(
+                        ui::text_field("compose.templates.name", name)
+                            .auto_focus()
+                            .on_submit(save)
+                            .on_edit(move || self.issue.set(None))
+                            .disabled(move || self.busy.get()),
+                    )
+                    .child(
+                        rename
+                            .is_none()
+                            .then(|| ui::note(tr("compose.templates.save_hint"))),
+                    ),
+            )
+            .child(self.form_footer("compose.templates.save", save))
+    }
+
+    fn form_footer(self, action: &'static str, run: impl Fn() + 'static) -> impl IntoElement {
+        ui::dialog_footer(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .justify_end()
+                .flex_1()
+                .gap_2()
+                .child(
+                    ui::sized_button(Variant::Outline, ButtonSize::Md, tr("common.cancel"))
+                        .disabled(self.busy)
+                        .on_press(move || self.show(Panel::Browse)),
+                )
+                .child(
+                    ui::sized_button(Variant::Primary, ButtonSize::Md, tr(action))
+                        .busy(self.busy)
+                        .disabled(self.busy)
+                        .on_press(run),
+                ),
+        )
+    }
+
+    fn manage(self, id: TemplateId, update: bool) {
+        let Some(name) = self.with_template(id, |entry| entry.name.clone()) else {
+            return;
+        };
+        let (title, hint, confirm) = if update {
+            (
+                "compose.templates.update_title",
+                "compose.templates.update_hint",
+                "compose.templates.update_confirm",
+            )
+        } else {
+            (
+                "compose.templates.delete_title",
+                "compose.templates.delete_hint",
+                "compose.templates.delete_confirm",
+            )
+        };
+        let store = self.store();
+        self.busy.set(true);
+        self.issue.set(None);
+        spawn(async move {
+            let result = match ui::confirm_destructive(
+                nsh_core::t!(title, name = name),
+                hint,
+                confirm,
+            )
+            .await
+            {
+                Ok(true) if update => match self.context.with(|context| context.template_draft()) {
+                    Ok(draft) => store
+                        .save_template(Some(id), name, draft)
+                        .await
+                        .map_err(Error::Message),
+                    Err(issue) => Err(Error::Compose(issue)),
+                },
+                Ok(true) => store.remove_template(id).await.map_err(Error::Message),
+                Ok(false) => Ok(()),
+                Err(error) => Err(Error::Message(error)),
+            };
+            self.busy.set(false);
+            if let Err(error) = result {
+                self.issue.set(Some(error));
+            }
+        });
+    }
+
+    fn fill_form(self, id: TemplateId) -> impl IntoElement {
+        let fields = self
+            .with_template(id, |entry| placeholders(&entry.draft))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|name| (name, signal(String::new())))
+            .collect::<Vec<_>>();
+        let submit = fields.clone();
+        view()
+            .min_h(px(0.0))
+            .child(
+                scroll().max_h(move || px(window().height.0 * 0.5)).child(
+                    ui::dialog_body()
+                        .gap_2()
+                        .child(ui::note(tr("compose.templates.values_hint")))
+                        .children(fields.into_iter().map(|(name, value)| {
+                            let label = SharedString::from(name);
+                            ui::compose_header_row(
+                                label.clone(),
+                                ui::inline_header_input(
+                                    value,
+                                    "compose.templates.value",
+                                    None,
+                                    move || self.busy.get(),
+                                    move |next| value.set(next),
+                                    || {},
+                                )
+                                .label(move || label.clone()),
+                                None,
+                            )
+                        })),
+                ),
+            )
+            .child(self.form_footer("compose.templates.apply", move || {
+                let values = submit
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        let text = value.get_untracked();
+                        (!text.is_empty()).then(|| (name.clone(), text))
+                    })
+                    .collect();
+                self.apply(id, values);
+            }))
+    }
+
+    fn apply(self, id: TemplateId, values: BTreeMap<String, String>) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        self.busy.set(true);
+        self.issue.set(None);
+        let store = self.store();
+        spawn(async move {
+            let replace = self.context.with(|context| context.has_draft_content());
+            if replace {
+                match ui::confirm_destructive(
+                    nsh_core::t!("compose.templates.replace_title"),
+                    "compose.templates.replace_hint",
+                    "compose.templates.replace_confirm",
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.busy.set(false);
+                        return;
+                    }
+                    Err(error) => {
+                        self.busy.set(false);
+                        self.issue.set(Some(Error::Message(error)));
+                        return;
+                    }
+                }
+            }
+            let request = self.context.with(|context| {
+                let sender = context.fields.sender.get_untracked();
+                TemplateRequest {
+                    template: id,
+                    account: sender.account,
+                    compose: context.compose,
+                    identity: Some(sender.identity),
+                    values,
+                }
+            });
+            let result = store.template_draft(request).await;
+            self.busy.set(false);
+            match result {
+                Ok(draft) => {
+                    self.context.with(|context| context.apply(draft));
+                    self.open.set(false);
+                }
+                Err(error) => self.issue.set(Some(Error::Message(error))),
+            }
+        });
+    }
+}
+
+fn placeholders(draft: &TemplateDraft) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for field in [
+        Some(draft.subject.as_str()),
+        draft.text.as_deref(),
+        draft.html.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let mut rest = field;
+        while let Some((_, after_open)) = rest.split_once("{{") {
+            let Some((inner, after)) = after_open.split_once("}}") else {
+                break;
+            };
+            let name = inner.trim();
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+            {
+                names.insert(name.to_owned());
+                rest = after;
+            } else {
+                rest = after_open;
+            }
+        }
+    }
+    names
+}

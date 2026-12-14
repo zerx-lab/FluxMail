@@ -7,6 +7,7 @@ use std::sync::{
 
 use fluxmail_proto::{
     AccountId, Command, ComposeId, Draft, IdentityId, OutboxId, Query, QuoteRequest, Response,
+    Template, TemplateDraft, TemplateId, TemplateRequest,
 };
 use nsh_core::prelude::SharedString;
 
@@ -101,6 +102,39 @@ impl Store {
             server_hold: false,
         })
         .await
+    }
+
+    pub(crate) async fn templates(self) -> Result<Vec<Template>, Message> {
+        match self.request(Query::Templates).await? {
+            Response::Templates(templates) => Ok(templates),
+            _ => Err(Message::Internal("expected message templates".to_owned())),
+        }
+    }
+
+    pub(crate) async fn template_draft(self, request: TemplateRequest) -> Result<Draft, Message> {
+        match self.request(Query::TemplateDraft { request }).await? {
+            Response::TemplateDraft(draft) => Ok(draft),
+            _ => Err(Message::Internal(
+                "expected a draft from the template".to_owned(),
+            )),
+        }
+    }
+
+    pub(crate) async fn save_template(
+        self,
+        id: Option<TemplateId>,
+        name: String,
+        draft: TemplateDraft,
+    ) -> Result<(), Message> {
+        self.send(match id {
+            Some(id) => Command::UpdateTemplate { id, name, draft },
+            None => Command::AddTemplate { name, draft },
+        })
+        .await
+    }
+
+    pub(crate) async fn remove_template(self, id: TemplateId) -> Result<(), Message> {
+        self.send(Command::RemoveTemplate { id }).await
     }
 
     /// Queues a send held for `seconds` so it can be canceled with

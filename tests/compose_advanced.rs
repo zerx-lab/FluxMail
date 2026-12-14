@@ -190,6 +190,69 @@ fn custom_local_schedule_uses_alias_and_can_be_canceled_from_outbox() {
 }
 
 #[test]
+fn scheduled_delivery_obeys_outgoing_attachment_policy() {
+    let dir = tempdir().unwrap();
+    let root = test_root_with_extensions(|extensions| {
+        extensions
+            .register_security_inspector(AttachmentSecurityInspectorRegistration::new(
+                ExtensionId::new("compose.confidential"),
+                "Confidential attachment policy",
+                |file| async move {
+                    Ok(AttachmentSecurityReport {
+                        block_forward: file.bytes.starts_with(b"CLASSIFICATION: PRIVATE"),
+                        ..AttachmentSecurityReport::default()
+                    })
+                },
+            ))
+            .leak();
+    });
+    let mut app = start_with_root(dir.path(), "UTC", root);
+    storage(dir.path())
+        .insert_template(
+            "Private report",
+            &TemplateDraft {
+                identity: None,
+                to: vec![Correspondent {
+                    address: "grace@example.org".to_owned(),
+                    name: None,
+                }],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "Private observation".to_owned(),
+                text: None,
+                html: None,
+                attachments: vec![NewAttachment {
+                    name: "notes.txt".to_owned(),
+                    mime_type: "text/plain".to_owned(),
+                    content_id: None,
+                    content: AttachmentContent::Bytes(Bytes(
+                        b"CLASSIFICATION: PRIVATE\nInternal research notes.".to_vec(),
+                    )),
+                }],
+            },
+        )
+        .unwrap();
+    app.press_key("Meta+n").unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    app.press(TEMPLATES).unwrap();
+    app.press("text:Private report").unwrap();
+    app.press("role:button[Use template…]").unwrap();
+    app.wait_for_gone("Message templates", GONE).unwrap();
+    app.press(SEND_LATER).unwrap();
+    replace(&mut app, DATE, "2090-01-20 03:17");
+    app.press("role:button[Schedule]").unwrap();
+    app.wait_for(
+        "Sending blocked: remove attachments flagged as blocked by security policy first.",
+    )
+    .unwrap();
+    assert_eq!(
+        app.screen().input_text(SUBJECT).unwrap(),
+        Some("Private observation")
+    );
+    assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+}
+
+#[test]
 fn switching_reply_alias_replaces_the_signature_and_preserves_its_position() {
     let dir = tempdir().unwrap();
     let mut app = start_inbox(dir.path(), "UTC");
@@ -254,4 +317,69 @@ fn protection_failure_names_the_missing_key_and_keeps_the_draft() {
         Some("Private observation")
     );
     assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn templates_can_be_saved_renamed_applied_and_removed_without_silent_replacement() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path(), "UTC");
+    app.type_text(TO, "team@example.org").unwrap();
+    app.type_text(SUBJECT, "Shift for {{name}}").unwrap();
+    app.press("Markdown").unwrap();
+    app.type_text(BODY, "**Welcome**, {{name}}.").unwrap();
+    app.press(TEMPLATES).unwrap();
+    app.wait_for("No message templates").unwrap();
+    app.press("role:button[Save draft as template…]").unwrap();
+    app.type_text(NAME, "Shift greeting").unwrap();
+    app.press("role:button[Save template]").unwrap();
+    app.press("text:Shift greeting").unwrap();
+    app.press("role:button[Rename…]").unwrap();
+    replace(&mut app, NAME, "Night shift greeting");
+    app.press("role:button[Save template]").unwrap();
+    app.wait_for("text:Night shift greeting").unwrap();
+    app.press("label:Close").unwrap();
+    replace(&mut app, SUBJECT, "Unfinished notes");
+
+    app.press(TEMPLATES).unwrap();
+    app.press("text:Night shift greeting").unwrap();
+    app.press("role:button[Use template…]").unwrap();
+    app.type_text("label:name", "Grace").unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
+    app.press("role:button[Apply template]").unwrap();
+    app.wait_for("role:button[Apply template]").unwrap();
+    assert_eq!(
+        app.screen().input_text(SUBJECT).unwrap(),
+        Some("Unfinished notes")
+    );
+    app.on_dialog(|_| DialogAnswer::Press("Replace draft content".to_owned()));
+    app.press("role:button[Apply template]").unwrap();
+    app.wait_for_gone("Message templates", GONE).unwrap();
+    assert_eq!(
+        app.screen().input_text(SUBJECT).unwrap(),
+        Some("Shift for Grace")
+    );
+    assert!(
+        app.screen()
+            .input_text(BODY)
+            .unwrap()
+            .unwrap()
+            .contains("Grace")
+    );
+
+    // Replace the saved content from the current draft, then delete the template.
+    app.press(TEMPLATES).unwrap();
+    app.press("text:Night shift greeting").unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Replace template content".to_owned()));
+    app.press("role:button[Replace template content…]").unwrap();
+    app.wait_for("label:Night shift greeting, Shift for Grace")
+        .unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Delete template".to_owned()));
+    app.press("role:button[Delete template…]").unwrap();
+    app.wait_for("No message templates").unwrap();
+    app.press("label:Close").unwrap();
+    assert_eq!(
+        app.screen().input_text(SUBJECT).unwrap(),
+        Some("Shift for Grace")
+    );
+    assert!(storage(dir.path()).templates().unwrap().is_empty());
 }

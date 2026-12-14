@@ -9,7 +9,7 @@ use nsh_base::{
     rich_editor::{
         commands::{helpers, tiptap},
         extensions::{history, starter},
-        formats::{DocFormat, MarkdownFormat, PlainTextFormat, doc_to_html},
+        formats::{DocFormat, HtmlFormat, MarkdownFormat, PlainTextFormat, doc_to_html},
         model::{Attrs, Node},
         state::{EditorState, EditorStateConfig},
         view::{
@@ -125,6 +125,23 @@ impl RichDocSession {
                 .ok()
                 .or_else(|| PlainTextFormat::default().parse(&schema, markdown).ok())
         };
+        self.replace_document(schema, parsed);
+    }
+
+    /// Loads the template into the editor, retaining formatting supported by the schema.
+    pub(crate) fn load_template_body(&self, text: Option<&str>, html: Option<&str>) {
+        let schema = starter::schema();
+        let parsed = html
+            .filter(|html| !html.is_empty())
+            .and_then(|html| HtmlFormat::default().parse(&schema, html).ok())
+            .or_else(|| {
+                text.filter(|text| !text.is_empty())
+                    .and_then(|text| PlainTextFormat::default().parse(&schema, text).ok())
+            });
+        self.replace_document(schema, parsed);
+    }
+
+    fn replace_document(&self, schema: nsh_base::rich_editor::model::Schema, parsed: Option<Node>) {
         let mut cfg = EditorStateConfig::new(schema.clone()).plugins(starter::plugins(&schema));
         if let Some(doc) = parsed {
             cfg = cfg.doc(doc);
@@ -134,9 +151,14 @@ impl RichDocSession {
         }
     }
 
-    /// Whether the document has no visible text content.
+    /// Whether the document still has the starter schema's single empty paragraph.
     pub(crate) fn is_empty(&self) -> bool {
-        self.to_plain_text().trim().is_empty()
+        let state = self.session.state();
+        match state.doc().content().children() {
+            [] => true,
+            [paragraph] => paragraph.ty().name() == "paragraph" && paragraph.child_count() == 0,
+            _ => false,
+        }
     }
 
     /// Runs a toolbar formatting command on the live selection.
