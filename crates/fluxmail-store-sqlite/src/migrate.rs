@@ -757,6 +757,26 @@ impl Default for SchemaMode {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MigrationPlan {
+    Refuse,
+    Open,
+    Initialize,
+    Upgrade,
+}
+
+fn migration_plan(current: i64, supported: i64) -> MigrationPlan {
+    if current > supported {
+        MigrationPlan::Refuse
+    } else if current == supported {
+        MigrationPlan::Open
+    } else if current > 0 {
+        MigrationPlan::Upgrade
+    } else {
+        MigrationPlan::Initialize
+    }
+}
+
 /// Sets `connection` up and migrates its database with `steps`.
 ///
 /// `backup_base` is the database file, when there is one: a database with
@@ -769,18 +789,21 @@ pub(crate) fn prepare(
     connection.busy_timeout(BUSY_TIMEOUT)?;
     let current = user_version(connection)?;
     let supported = i64::try_from(steps.len()).unwrap_or(i64::MAX);
-    if current > supported {
-        return Err(OpenError::TooNew {
-            found: current,
-            supported,
-        });
-    }
-
-    if current > 0 && current < supported {
-        check_integrity(connection)?;
-        if let Some(base) = backup_base {
-            back_up(connection, base, current)?;
+    let plan = migration_plan(current, supported);
+    match plan {
+        MigrationPlan::Refuse => {
+            return Err(OpenError::TooNew {
+                found: current,
+                supported,
+            });
         }
+        MigrationPlan::Upgrade => {
+            check_integrity(connection)?;
+            if let Some(base) = backup_base {
+                back_up(connection, base, current)?;
+            }
+        }
+        MigrationPlan::Open | MigrationPlan::Initialize => {}
     }
 
     // In-memory databases answer "memory"; either answer is fine.
@@ -788,6 +811,9 @@ pub(crate) fn prepare(
     connection.pragma_update(None, "synchronous", "NORMAL")?;
     connection.pragma_update(None, "foreign_keys", true)?;
 
+    if matches!(plan, MigrationPlan::Open) {
+        return Ok(());
+    }
     for (version, step) in (1_i64..)
         .zip(steps)
         .skip_while(|(version, _)| *version <= current)
