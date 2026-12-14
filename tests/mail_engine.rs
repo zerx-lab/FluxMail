@@ -375,36 +375,38 @@ fn cached_mail_opens_and_selection_clears_on_folder_and_search_changes() -> Resu
     }
 
     let mut app = desktop(dir.path());
-    app.wait_for(INBOX_SUBJECT)?;
+    let inbox_row = format!("id:pane-mailbox >> text:{INBOX_SUBJECT}");
+    let sent_row = format!("id:pane-mailbox >> text:{SENT_SUBJECT}");
+    app.wait_for(&inbox_row)?;
     app.wait_for(OTHER_INBOX_SUBJECT)?;
-    if app.screen().matches(SENT_SUBJECT)? {
+    if app.screen().matches(&sent_row)? {
         return Err("a message from Sent appeared in the unified inbox".to_owned());
     }
     app.wait_for(INBOX_BODY)?;
     app.press(SENT)?;
-    app.wait_for(SENT_SUBJECT)?;
-    app.wait_for_gone(INBOX_SUBJECT, GONE)?;
+    app.wait_for(&sent_row)?;
+    app.wait_for_gone(&inbox_row, GONE)?;
     app.wait_for_gone(OTHER_INBOX_SUBJECT, GONE)?;
     app.wait_for(SENT_BODY)?;
     app.wait_for_gone(INBOX_BODY, GONE)?;
 
     app.press(INBOX)?;
-    app.wait_for(INBOX_SUBJECT)?;
+    app.wait_for(&inbox_row)?;
     app.wait_for(INBOX_BODY)?;
 
     // The message in Sent is searchable from the unified Inbox.
     app.type_text(SEARCH_FIELD, "Telescope")?;
     app.press_key("enter")?;
-    app.wait_for(SENT_SUBJECT)?;
-    app.wait_for_gone(INBOX_SUBJECT, GONE)?;
+    app.wait_for(&sent_row)?;
+    app.wait_for_gone(&inbox_row, GONE)?;
     app.wait_for_gone(OTHER_INBOX_SUBJECT, GONE)?;
     app.wait_for(SENT_BODY)?;
     app.wait_for_gone(INBOX_BODY, GONE)?;
 
     app.press(CLEAR_SEARCH)?;
-    app.wait_for(INBOX_SUBJECT)?;
+    app.wait_for(&inbox_row)?;
     app.wait_for(OTHER_INBOX_SUBJECT)?;
-    app.wait_for_gone(SENT_SUBJECT, GONE)?;
+    app.wait_for_gone(&sent_row, GONE)?;
     app.wait_for(INBOX_BODY)?;
     app.wait_for_gone(SENT_BODY, GONE)
 }
@@ -482,7 +484,7 @@ fn clicking_an_unread_message_under_unread_filter_keeps_it_open_after_marking_re
     // Selecting the other unread message lets the read one leave the Unread list.
     app.press(SECOND_SUBJECT)?;
     app.wait_for(SECOND_BODY)?;
-    app.wait_for_gone(FIRST_SUBJECT, GONE)
+    app.wait_for_gone(&format!("id:pane-mailbox >> text:{FIRST_SUBJECT}"), GONE)
 }
 
 #[test]
@@ -728,7 +730,9 @@ fn archive_undo_shortcut_skips_text_editing() -> Result<(), String> {
         app.wait_for_gone("Meet tomorrow.", GONE)?;
         app.type_text(SEARCH_FIELD, "abc")?;
         app.press_key(chord)?;
-        assert!(app.screen().matches(UNDO)?);
+        if !app.screen().matches(UNDO)? {
+            return Err("Editing search text consumed the message undo action".into());
+        }
         // A pointer press on a sidebar tab need not take focus from Search.
         // Explicitly leave the editor before testing the window shortcut.
         app.press_key("tab")?;
@@ -737,7 +741,9 @@ fn archive_undo_shortcut_skips_text_editing() -> Result<(), String> {
         app.wait_for("Meet tomorrow.")?;
         app.press("role:tab[Archive]")?;
         app.wait_for("Old notes")?;
-        assert!(!app.shows("Meeting"));
+        if app.screen().matches("id:pane-mailbox >> text:Meeting")? {
+            return Err("The restored message still appears in Archive".into());
+        }
     }
     Ok(())
 }
