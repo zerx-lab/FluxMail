@@ -95,6 +95,12 @@ fn delete(db: &impl ConnectionTrait, id: MessageId) -> Result<(), StorageError> 
     Ok(())
 }
 
+// Only moves require a different mailbox. Copies and server reconciliation
+// may target the source mailbox, but never another account.
+fn relocation_allowed(source: i64, destination: i64, redundant_move: bool) -> bool {
+    source == destination && !redundant_move
+}
+
 pub(crate) fn move_messages(
     db: &DatabaseConnection,
     ids: &[MessageId],
@@ -115,7 +121,7 @@ pub(crate) fn move_messages(
             let Some(from) = source(txn, id)? else {
                 continue;
             };
-            if from.mailbox == to.get() || from.account != account {
+            if !relocation_allowed(from.account, account, from.mailbox == to.get()) {
                 continue;
             }
             // The target has the message already: that copy stays.
@@ -164,7 +170,7 @@ pub(crate) fn copy_messages(
             let Some(from) = source(txn, id)? else {
                 continue;
             };
-            if from.account != account {
+            if !relocation_allowed(from.account, account, false) {
                 continue;
             }
             let remote_id = if pending { None } else { from.remote_id };
@@ -258,7 +264,9 @@ pub(crate) fn relocate(
             let target = relocation.mailbox;
             let target_account = account_of(txn, target)?;
             // A target of another account is not one the server could name.
-            if target_account.is_some_and(|account| account != from.account) {
+            if target_account
+                .is_some_and(|account| !relocation_allowed(from.account, account, false))
+            {
                 continue;
             }
             // A target that is gone, or that holds the new place already, has

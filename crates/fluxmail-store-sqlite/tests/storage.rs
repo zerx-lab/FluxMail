@@ -2927,6 +2927,55 @@ fn moves_skip_what_cannot_move_and_a_final_move_keeps_remote_ids() {
 }
 
 #[test]
+fn foreign_mailboxes_cannot_receive_copies_or_settle_moves_even_on_uid_collision() {
+    let (mut storage, _, inbox, _, added) = with_three_messages();
+    let other = storage
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap();
+    let foreign = add_mailbox(&mut storage, other.id, "INBOX", MailboxRole::Inbox);
+    let id = added.first().unwrap().id;
+    for pending in [true, false] {
+        assert!(
+            storage
+                .copy_messages(&[id], foreign, pending)
+                .unwrap()
+                .is_empty()
+        );
+        let result = storage.move_messages(&[id], foreign, pending).unwrap();
+        assert!(result.moved.is_empty() && result.dropped.is_empty());
+    }
+    assert!(
+        storage
+            .messages(MessageScope::Mailbox(foreign), None, 10)
+            .unwrap()
+            .is_empty()
+    );
+    let existing = storage
+        .insert_messages(foreign, vec![remote_message("other", 1)])
+        .unwrap()
+        .added;
+    let result = storage
+        .relocate_messages(&[Relocation {
+            id,
+            mailbox: foreign,
+            uid: Some(1),
+            remote_id: Some("other".to_owned()),
+        }])
+        .unwrap();
+    assert!(result.moved.is_empty() && result.dropped.is_empty());
+    assert_eq!(
+        storage.message_location(id).unwrap().unwrap().mailbox,
+        inbox
+    );
+    assert_eq!(
+        storage
+            .messages(MessageScope::Mailbox(foreign), None, 10)
+            .unwrap(),
+        existing
+    );
+}
+
+#[test]
 fn pending_placeholders_never_collide_with_uids_storage_hands_out() {
     let (mut storage, _, inbox, archive, added) = with_three_messages();
     storage
