@@ -47,7 +47,15 @@ that IDs, kinds and summaries match the index one-to-one. Review factual claims 
 There are no session hooks or Git-based expiry prompts.
 The same task checks policy models over classified inputs. The engine proofs relate those models to
 the extracted decisions. Parsing, DNS, transport, durable writes and the callers that act on each
-decision remain runtime boundaries. In particular, a lost SMTP reply leaves acceptance uncertain.
+decision remain runtime boundaries. Lean also checks the SMTP final reply and retry decision,
+IMAP snapshot consistency, OAuth claim selection, CSS resource sequences and the reader's image
+sources. The cancellation proof covers requests during a pending poll. The migration proof covers
+failures before commit and either atomic outcome at interrupted commit. Key replacement compensates
+for a failed metadata write when the secret service accepts the recovery operation.
+
+A missing or malformed final SMTP reply leaves acceptance uncertain. Automatic retries stop because
+the same observation can mean either delivery or loss. Explicitly unverified or malformed identity
+verification claims prevent OAuth sign-in from falling back to a different identity source.
 
 Each scenario keeps independent propositions in `Spec/` and their proofs in `Verification/`.
 Every registered contract and extracted function needs a mutation with a Lean counterexample.
