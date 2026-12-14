@@ -759,6 +759,12 @@ pub enum Command {
     Unsubscribe {
         message: MessageId,
     },
+    /// Leaves the list only if the verified method still agrees with
+    /// the user's confirmation, including all recipients and mail fields.
+    UnsubscribeConfirmed {
+        id: MessageId,
+        method: UnsubscribeMethod,
+    },
     /// Makes the identity sign its outgoing mail with DKIM, replacing an
     /// earlier key. `domain` is the signing domain (`d=`): the address's
     /// domain or a parent of it. The key's DNS record is read back with
@@ -2739,6 +2745,10 @@ mod tests {
                 comment: Some("Away that week".to_owned()),
             },
             Command::Unsubscribe { message: id },
+            Command::UnsubscribeConfirmed {
+                id,
+                method: UnsubscribeMethod::OneClick,
+            },
             Command::SetDkimKey {
                 identity: IdentityId::new(2),
                 domain: "example.com".to_owned(),

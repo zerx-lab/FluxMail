@@ -433,7 +433,8 @@ impl Engine {
                 response,
                 comment,
             } => self.respond_to_invitation(account, message, response, comment),
-            Command::Unsubscribe { message } => self.unsubscribe(message),
+            Command::Unsubscribe { message } => self.unsubscribe(message, None),
+            Command::UnsubscribeConfirmed { id, method } => self.unsubscribe(id, Some(method)),
             Command::SetDkimKey {
                 identity,
                 domain,

@@ -104,6 +104,63 @@ fn a_one_click_list_whose_signature_does_not_cover_it_falls_back_to_what_else_it
 }
 
 #[test]
+fn a_verified_post_requires_the_confirmed_method() {
+    let (fixture, _, smtp) = setup();
+    fixture.server.deliver_raw("INBOX", ONE_CLICK, unseen());
+    let http = Http::default();
+    let (engine, _events) = start(&fixture, &smtp, http.clone());
+    let id = by_subject(&engine, "one-click");
+    let mail = UnsubscribeMethod::Mailto {
+        address: "list@example.org".into(),
+        subject: Some("remove".into()),
+        body: None,
+        cc: vec![],
+    };
+    let error = engine
+        .execute(Command::UnsubscribeConfirmed { id, method: mail })
+        .unwrap_err();
+    assert_eq!(Failure::from(error).kind, FailureKind::InvalidInput);
+    assert!(http.0.lock().unwrap().is_empty());
+    engine
+        .execute(Command::UnsubscribeConfirmed {
+            id,
+            method: method_of(&engine, "one-click"),
+        })
+        .unwrap();
+    assert_eq!(*http.0.lock().unwrap(), ["https://lists.example.org/u/abc"]);
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+}
+
+#[test]
+fn a_confirmed_post_cannot_turn_into_mail_or_add_a_recipient() {
+    let (fixture, _, smtp) = setup();
+    fixture.server.deliver_raw("INBOX", ONE_CLICK, unseen());
+    let http = Http::default();
+    let (engine, _events) = start_with_verifier(&fixture, &smtp, http.clone(), false);
+    let id = by_subject(&engine, "one-click");
+    for method in [
+        UnsubscribeMethod::OneClick,
+        UnsubscribeMethod::Mailto {
+            address: "list@example.org".into(),
+            subject: Some("remove".into()),
+            body: None,
+            cc: vec!["extra@example.org".into()],
+        },
+    ] {
+        let err = engine
+            .execute(Command::UnsubscribeConfirmed { id, method })
+            .unwrap_err();
+        assert_eq!(Failure::from(err).kind, FailureKind::InvalidInput);
+    }
+    assert_eq!(
+        engine.query(Query::Outbox).unwrap(),
+        Response::Outbox(vec![])
+    );
+    assert!(http.0.lock().unwrap().is_empty());
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+}
+
+#[test]
 fn a_mailto_list_gets_its_mail_with_the_addresses_it_asks_to_copy_and_no_others() {
     let (fixture, _, smtp) = setup();
     fixture.server.deliver_raw(
@@ -129,7 +186,12 @@ fn a_mailto_list_gets_its_mail_with_the_addresses_it_asks_to_copy_and_no_others(
         }
     );
     let message = by_subject(&engine, "copies");
-    engine.execute(Command::Unsubscribe { message }).unwrap();
+    engine
+        .execute(Command::UnsubscribeConfirmed {
+            id: message,
+            method: method_of(&engine, "copies"),
+        })
+        .unwrap();
     until(&events, |event| matches!(event, Event::MessageSent { .. }));
 
     let sends = smtp.0.lock().unwrap();

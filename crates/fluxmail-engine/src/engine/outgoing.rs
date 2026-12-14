@@ -584,9 +584,37 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) fn unsubscribe(&self, message: MessageId) -> Result<(), Error> {
+    pub(super) fn unsubscribe(
+        &self,
+        message: MessageId,
+        approved: Option<UnsubscribeMethod>,
+    ) -> Result<(), Error> {
         let source = self.message_source(message)?;
-        match self.way_out(&source.raw)? {
+        let way = self.way_out(&source.raw)?;
+        if let Some(method) = approved {
+            let matches = match (&way, method) {
+                (WayOut::OneClick(_), UnsubscribeMethod::OneClick) => true,
+                (
+                    WayOut::Mail(mail),
+                    UnsubscribeMethod::Mailto {
+                        address,
+                        subject,
+                        body,
+                        cc,
+                    },
+                ) => {
+                    mail.address == address
+                        && mail.subject == subject
+                        && mail.body == body
+                        && mail.cc == cc
+                }
+                _ => false,
+            };
+            if !matches {
+                return Err(invalid("the unsubscribe method changed; review it again"));
+            }
+        }
+        match way {
             WayOut::OneClick(url) => Ok(self.shared.unsubscribe_http.post_one_click(&url)?),
             WayOut::Mail(mail) => self.unsubscribe_by_mail(message, mail),
             WayOut::Page { unsigned: true, .. } => Err(invalid(
