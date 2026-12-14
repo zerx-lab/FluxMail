@@ -2,6 +2,7 @@
 //! Markdown with live split preview, file attachments, full-row sender picker,
 //! and recipient chips with contact suggestions and address-book selection.
 
+mod delivery;
 mod recipients;
 
 use std::{collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
@@ -461,6 +462,13 @@ fn quote_request(
 enum Action {
     Save,
     Send,
+    Schedule(i64),
+}
+
+impl Action {
+    fn sends(self) -> bool {
+        self != Self::Save
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -470,6 +478,7 @@ enum Issue {
     AttachmentTooLarge(SharedString),
     AttachmentReadFailed(SharedString),
     AttachmentBlocked,
+    SchedulePast,
 }
 
 impl Issue {
@@ -486,6 +495,7 @@ impl Issue {
                 nsh_core::t!("compose.attachment_read_failed", name = name)
             }
             Self::AttachmentBlocked => nsh_core::t!("compose.attachment_send_blocked"),
+            Self::SchedulePast => nsh_core::t!("compose.schedule.future"),
         }
         .into()
     }
@@ -644,7 +654,7 @@ impl ComposeFields {
         action: Action,
     ) -> Result<Draft, Issue> {
         let RecipientLists { to, cc, bcc } = self.recipients().for_draft(quote)?;
-        if action == Action::Send && to.is_empty() && cc.is_empty() && bcc.is_empty() {
+        if action.sends() && to.is_empty() && cc.is_empty() && bcc.is_empty() {
             return Err(Issue::NoRecipient);
         }
 
@@ -804,6 +814,7 @@ fn compose_editor_body(
     };
 
     let picker = signal(None);
+    let schedule_open = signal(false);
     let fields_for_submit = fields.clone();
     let submit = move |action: Action| {
         if busy.get_untracked() || picker.get_untracked().is_some() {
@@ -825,25 +836,34 @@ fn compose_editor_body(
             busy.set(true);
             pending.set(Some(action));
         });
-        let extensions_for_send = extensions;
         store.run_operation(async move {
-            if action == Action::Send
-                && check_outgoing_attachments_blocked(&draft, extensions_for_send).await
-            {
+            let blocked =
+                if action.sends() && check_outgoing_attachments_blocked(&draft, extensions).await {
+                    Some(Issue::AttachmentBlocked)
+                } else if matches!(action, Action::Schedule(at) if !delivery::is_future(at)) {
+                    Some(Issue::SchedulePast)
+                } else {
+                    None
+                };
+            if let Some(problem) = blocked {
                 batch(|| {
                     pending.try_set(None);
                     busy.try_set(false);
-                    issue.try_set(Some(Issue::AttachmentBlocked));
+                    issue.try_set(Some(problem));
                 });
                 return;
             }
-            let result = store.queue_composition(draft, action == Action::Send).await;
+
+            let result = match action {
+                Action::Schedule(at) => store.schedule_send(draft, at).await,
+                Action::Send | Action::Save => store.queue_composition(draft, action.sends()).await,
+            };
             batch(|| {
                 pending.try_set(None);
                 busy.try_set(false);
                 match result {
                     Ok(()) => match action {
-                        Action::Send => {
+                        Action::Send | Action::Schedule(_) => {
                             dirty.try_set(false);
                             on_sent();
                         }
@@ -856,6 +876,7 @@ fn compose_editor_body(
                         let title = match action {
                             Action::Save => "notifications.save_draft",
                             Action::Send => "notifications.send_message",
+                            Action::Schedule(_) => "compose.schedule.failed",
                         };
                         store.report(title, error);
                     }
@@ -865,7 +886,9 @@ fn compose_editor_body(
     };
 
     let save_action = submit.clone();
-    let send_action = submit;
+    let send_action = submit.clone();
+    let schedule_confirm = move |at| submit(Action::Schedule(at));
+    let unavailable = move || busy.get() || picker.get().is_some();
 
     let fields_for_attach = fields.clone();
     let attach_files = move || {
@@ -939,6 +962,7 @@ fn compose_editor_body(
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(
@@ -951,6 +975,17 @@ fn compose_editor_body(
                     .busy(move || pending.get() == Some(Action::Send))
                     .disabled(move || busy.get() || picker.get().is_some())
                     .on_press(move || send_action(Action::Send)),
+                )
+                .child(
+                    ui::sized_icon_label_button(
+                        Variant::Outline,
+                        ButtonSize::Sm,
+                        Icon::Clock,
+                        tr("compose.schedule.open"),
+                    )
+                    .busy(move || matches!(pending.get(), Some(Action::Schedule(_))))
+                    .disabled(unavailable)
+                    .on_press(move || schedule_open.set(true)),
                 )
                 .child(
                     ui::sized_icon_label_button(
@@ -1269,8 +1304,10 @@ fn compose_editor_body(
                 .into_element(),
         });
 
-    // What is wrong shows under what it is about: a recipient problem under
-    // the recipient rows, an attachment problem under the attachments.
+    let schedule_dialog = delivery::schedule_dialog(schedule_open, schedule_confirm);
+
+    // Recipient problems sit under the address fields. Delivery problems
+    // sit below the attachments.
     let issue_row = move |recipients: bool| {
         when(
             move || {
@@ -1310,6 +1347,7 @@ fn compose_editor_body(
             move || quote_collapsible(quote),
         ))
         .child(extensions.render_slot_with(SlotId::ComposeFooter, compose_ctx))
+        .child(schedule_dialog)
 }
 
 /// Full-row clickable dropdown for choosing the sender account/identity.

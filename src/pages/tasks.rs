@@ -281,6 +281,27 @@ fn active_task_row(
                 ),
         )
         .child(when(
+            move || item.with(|it| it.scheduled.is_some()),
+            move || {
+                ui::note(move || {
+                    item.with(|it| {
+                        let Some(scheduled) = it.scheduled else {
+                            return SharedString::default();
+                        };
+                        let Some(time) = ui::message_date(scheduled.at) else {
+                            return SharedString::default();
+                        };
+                        let key = if scheduled.on_server {
+                            "compose.schedule.held_server"
+                        } else {
+                            "compose.schedule.held_device"
+                        };
+                        nsh_core::t!(key, time = time).into()
+                    })
+                })
+            },
+        ))
+        .child(when(
             move || item.with(|it| !it.to.is_empty()),
             move || {
                 text(move || nsh_core::t!("compose.outbox.recipient", address = recipients_text()))

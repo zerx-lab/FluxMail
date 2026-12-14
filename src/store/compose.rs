@@ -92,6 +92,17 @@ impl Store {
         .await
     }
 
+    /// Queue for the requested local instant, retaining the ability to cancel.
+    pub(crate) async fn schedule_send(self, draft: Draft, at: i64) -> Result<(), Message> {
+        self.send(Command::SendLater {
+            draft,
+            replaces: None,
+            at,
+            server_hold: false,
+        })
+        .await
+    }
+
     /// Queues a send held for `seconds` so it can be canceled with
     /// [`Self::cancel_outgoing`].
     pub(crate) async fn send_with_undo(self, draft: Draft, seconds: u32) -> Result<(), Message> {

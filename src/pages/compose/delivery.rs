@@ -1,0 +1,159 @@
+use jiff::{
+    SignedDuration, Timestamp, civil::DateTime, fmt::temporal::DateTimeParser, tz::TimeZone,
+};
+use nsh_core::prelude::*;
+
+use crate::{
+    i18n::tr,
+    ui::{self, ButtonSize, ModalPlacement, Variant},
+};
+
+const LOCAL_FORMAT: &str = "%Y-%m-%d %H:%M";
+
+fn now() -> Option<Timestamp> {
+    let age = SignedDuration::try_from_secs_f64(nsh_core::time::unix_ms() / 1000.0).ok()?;
+    Timestamp::from_duration(age).ok()
+}
+
+pub(super) fn is_future(at: i64) -> bool {
+    now().is_some_and(|now| at > now.as_second())
+}
+
+fn parse_local(input: &str, zone: &TimeZone) -> Result<i64, &'static str> {
+    let input = input.trim();
+    let local = DateTime::strptime(LOCAL_FORMAT, input).map_err(|_| "compose.schedule.invalid")?;
+    if local.strftime(LOCAL_FORMAT).to_string() != input {
+        return Err("compose.schedule.invalid");
+    }
+    let instant = zone
+        .to_ambiguous_timestamp(local)
+        .unambiguous()
+        .map_err(|_| "compose.schedule.ambiguous")?;
+    let at = instant.as_second();
+    if !is_future(at) {
+        return Err("compose.schedule.future");
+    }
+    Ok(at)
+}
+
+pub(super) fn schedule_dialog(
+    open: Signal<bool>,
+    on_schedule: impl Fn(i64) + Clone + 'static,
+) -> impl IntoElement {
+    when(open, move || {
+        let zone_name = locale_settings().time_zone.to_string();
+        let parser = DateTimeParser::new();
+        let zone = parser
+            .parse_time_zone(&zone_name)
+            .or_else(|error| match zone_name.strip_prefix("GMT") {
+                Some(offset) => parser.parse_time_zone(offset),
+                None => Err(error),
+            })
+            .ok();
+        let initial = zone
+            .as_ref()
+            .and_then(|zone| {
+                now()?
+                    .checked_add(SignedDuration::from_hours(1))
+                    .ok()
+                    .map(|at| {
+                        at.to_zoned_datetime(zone.clone())
+                            .strftime(LOCAL_FORMAT)
+                            .to_string()
+                    })
+            })
+            .unwrap_or_default();
+        let value = signal(initial);
+        let error = signal(
+            zone.is_none()
+                .then_some("compose.schedule.zone_unavailable"),
+        );
+        let close = move || open.set(false);
+        let zone_unknown = zone.is_none();
+        let zone = stored(zone);
+        let on_schedule = on_schedule.clone();
+        let schedule = move || {
+            let result = zone.with(|zone| {
+                let zone = zone.as_ref().ok_or("compose.schedule.zone_unavailable")?;
+                value.with_untracked(|input| parse_local(input, zone))
+            });
+            match result {
+                Ok(at) => {
+                    close();
+                    on_schedule(at);
+                }
+                Err(key) => error.set(Some(key)),
+            }
+        };
+        let title = tr("compose.schedule.title");
+        let placement = if horizontal_size_class() == SizeClass::Compact {
+            ModalPlacement::Fill
+        } else {
+            ModalPlacement::Center
+        };
+        ui::modal(
+            title,
+            px(440.0),
+            placement,
+            close,
+            view()
+                .when(placement == ModalPlacement::Fill, |body| body.flex_1())
+                .child(ui::dialog_header(title, close))
+                .child(
+                    ui::dialog_body()
+                        .gap_3()
+                        .child(
+                            ui::text_field("compose.schedule.local_time", value)
+                                .placeholder("compose.schedule.format")
+                                .disabled(move || zone_unknown)
+                                .auto_focus()
+                                .on_edit(move || error.set(None))
+                                .on_submit(schedule.clone()),
+                        )
+                        .child(ui::note(move || {
+                            SharedString::from(nsh_core::t!(
+                                "compose.schedule.timezone",
+                                zone = zone_name
+                            ))
+                        }))
+                        .child(ui::note(move || {
+                            SharedString::from(nsh_core::t!("compose.schedule.outbox_hint"))
+                        }))
+                        .child(when(
+                            move || error.get().is_some(),
+                            move || {
+                                ui::inline_error(move || {
+                                    SharedString::from(
+                                        error
+                                            .get()
+                                            .map(|key| nsh_core::t!(key))
+                                            .unwrap_or_default(),
+                                    )
+                                })
+                            },
+                        )),
+                )
+                .child(ui::dialog_footer(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .justify_end()
+                        .flex_1()
+                        .gap_2()
+                        .child(
+                            ui::sized_button(Variant::Outline, ButtonSize::Md, tr("common.cancel"))
+                                .on_press(close),
+                        )
+                        .child(
+                            ui::sized_button(
+                                Variant::Primary,
+                                ButtonSize::Md,
+                                tr("compose.schedule.confirm"),
+                            )
+                            .disabled(zone_unknown)
+                            .on_press(schedule),
+                        ),
+                )),
+        )
+    })
+}
