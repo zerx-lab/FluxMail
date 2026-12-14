@@ -2,12 +2,15 @@
 //! the token answer; Yandex and Fastmail send none, and their new access
 //! token is traded for the address instead.
 
-use fluxmail_engine::AuthError;
-use serde::Deserialize;
+use fluxmail_engine::{
+    AuthError, EmailVerification, IdentityClaim, select_identity_claim, select_yandex_identity,
+};
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 
 use crate::error::invalid;
 use crate::http::Http;
-use crate::id_token::is_address;
+use crate::id_token;
 
 /// Where a provider tells the address of the account that signed in.
 #[derive(Clone)]
@@ -47,24 +50,27 @@ struct YandexInfo {
 #[derive(Deserialize)]
 struct UserInfo {
     email: Option<String>,
-    email_verified: Option<Verified>,
+    #[serde(default, deserialize_with = "email_verification")]
+    email_verified: EmailVerification,
 }
 
 /// `email_verified` is a boolean, though some servers quote it.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Verified {
-    Flag(bool),
-    Text(String),
-}
-
-impl Verified {
-    fn is_false(&self) -> bool {
-        match self {
-            Self::Flag(flag) => !flag,
-            Self::Text(text) => text.trim().eq_ignore_ascii_case("false"),
+/// Serde supplies the default only when the member is absent.
+pub(crate) fn email_verification<'de, D>(deserializer: D) -> Result<EmailVerification, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Bool(true) => EmailVerification::Verified,
+        Value::Bool(false) => EmailVerification::Unverified,
+        Value::String(text) if text.trim().eq_ignore_ascii_case("true") => {
+            EmailVerification::Verified
         }
-    }
+        Value::String(text) if text.trim().eq_ignore_ascii_case("false") => {
+            EmailVerification::Unverified
+        }
+        _ => EmailVerification::Malformed,
+    })
 }
 
 #[derive(Deserialize)]
@@ -72,15 +78,24 @@ struct JmapSession {
     username: Option<String>,
 }
 
-/// The address of the account `access_token` belongs to, for a provider whose
-/// token answer names none. `hint` is the address the person said they sign
-/// in with: Yandex accounts own several (`yandex.ru`, `yandex.com`, `ya.ru`,
-/// ...), and the one the person means is the answer when the account owns it.
-/// The default address is the answer otherwise.
-///
-/// The token goes only to the address the registry names, never to one the
-/// provider's answers give.
-pub(crate) fn lookup(
+/// Resolve the identity asserted during either code exchange or device polling.
+/// Consult a configured endpoint only if the token response has no assertion.
+pub(crate) fn resolve(
+    http: &Http,
+    identity: &Identity,
+    access_token: &str,
+    token: Option<&str>,
+    hint: Option<&str>,
+) -> Result<Option<String>, AuthError> {
+    match token.map_or(IdentityClaim::Lookup, id_token::claim) {
+        IdentityClaim::Address(email) => Ok(Some(email)),
+        IdentityClaim::Rejected => Ok(None),
+        IdentityClaim::Lookup => lookup(http, identity, access_token, hint),
+    }
+}
+
+/// The access token goes only to the configured endpoint.
+fn lookup(
     http: &Http,
     identity: &Identity,
     access_token: &str,
@@ -91,53 +106,48 @@ pub(crate) fn lookup(
         Identity::YandexInfo { url } => {
             let body = http.get(url, &format!("OAuth {access_token}"))?;
             let info: YandexInfo = parse(&body)?;
-            let owned: Vec<&str> = info
-                .emails
-                .iter()
-                .map(|address| address.trim())
-                .filter(|address| is_address(address))
-                .collect();
-            let default = info
-                .default_email
-                .as_deref()
-                .map(str::trim)
-                .filter(|address| is_address(address));
+            let default = info.default_email.as_deref().and_then(address);
+            let mut owned = info.emails.iter().filter_map(|email| address(email));
+            let first = owned.next();
             let hinted = hint.and_then(|hint| {
-                owned
-                    .iter()
-                    .copied()
-                    .find(|address| address.eq_ignore_ascii_case(hint))
+                first
+                    .filter(|email| email.eq_ignore_ascii_case(hint))
+                    .or_else(|| owned.find(|email| email.eq_ignore_ascii_case(hint)))
             });
-            Ok(hinted
-                .or(default)
-                .or_else(|| owned.first().copied())
-                .map(str::to_owned))
+            Ok(select_yandex_identity(hinted, default, first).map(str::to_owned))
         }
         Identity::UserInfo { url } => {
             let body = http.get(url, &format!("Bearer {access_token}"))?;
             let info: UserInfo = parse(&body)?;
-            Ok(info
-                .email
-                .map(|email| email.trim().to_owned())
-                .filter(|email| is_address(email))
-                .filter(|_| {
-                    !info
-                        .email_verified
-                        .is_some_and(|verified| verified.is_false())
-                }))
+            let claim = select_identity_claim(
+                info.email_verified,
+                info.email.as_deref().and_then(address),
+                None,
+            );
+            Ok(match claim {
+                IdentityClaim::Address(email) => Some(email.to_owned()),
+                IdentityClaim::Lookup | IdentityClaim::Rejected => None,
+            })
         }
         Identity::JmapSession { url } => {
             let body = http.get(url, &format!("Bearer {access_token}"))?;
             let session: JmapSession = parse(&body)?;
-            Ok(session
-                .username
-                .map(|username| username.trim().to_owned())
-                .filter(|username| is_address(username)))
+            Ok(session.username.as_deref().and_then(address).map(str::to_owned))
         }
     }
 }
 
+/// Account-address candidates need nonempty text on both sides of `@`.
+pub(crate) fn address(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let (local, domain) = text.split_once('@')?;
+    (!local.is_empty() && !domain.is_empty()).then_some(text)
+}
+
 fn parse<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, AuthError> {
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return Err(invalid("the account lookup did not answer with a JSON object"));
+    }
     serde_json::from_slice(body)
         .map_err(|error| invalid(format!("the account lookup did not answer JSON: {error}")))
 }

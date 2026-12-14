@@ -2,34 +2,43 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use fluxmail_engine::{EmailVerification, IdentityClaim, select_identity_claim};
 use serde::Deserialize;
+
+use crate::identity::{address, email_verification};
 
 #[derive(Deserialize)]
 struct Claims {
     email: Option<String>,
     /// Microsoft's account name, an address for most accounts.
     preferred_username: Option<String>,
+    #[serde(default, deserialize_with = "email_verification")]
+    email_verified: EmailVerification,
 }
 
-/// The email address in an identity token's payload.
-///
-/// The signature is not checked: the token comes straight from the provider's
-/// token endpoint over TLS, in answer to a request this client made, and the
-/// address is only a hint for the account's login name and display. Nothing
-/// is authorized by it.
-pub(crate) fn email(id_token: &str) -> Option<String> {
-    let payload = id_token.split('.').nth(1)?;
-    let bytes = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
-    let claims: Claims = serde_json::from_slice(&bytes).ok()?;
-    [claims.email, claims.preferred_username]
-        .into_iter()
-        .flatten()
-        .map(|candidate| candidate.trim().to_owned())
-        .find(|candidate| is_address(candidate))
-}
-
-/// Something with a local part and a domain around one `@`.
-pub(crate) fn is_address(text: &str) -> bool {
-    text.split_once('@')
-        .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty())
+/// The address assertion in the token endpoint's response over TLS.
+/// This does not validate the token's signature or authenticate an issuer's
+/// assertions separately from the endpoint that supplied them.
+pub(crate) fn claim(id_token: &str) -> IdentityClaim<String> {
+    let Some(payload) = id_token.split('.').nth(1) else {
+        return IdentityClaim::Rejected;
+    };
+    let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')) else {
+        return IdentityClaim::Rejected;
+    };
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return IdentityClaim::Rejected;
+    }
+    let Ok(claims) = serde_json::from_slice::<Claims>(&bytes) else {
+        return IdentityClaim::Rejected;
+    };
+    match select_identity_claim(
+        claims.email_verified,
+        claims.email.as_deref().and_then(address),
+        claims.preferred_username.as_deref().and_then(address),
+    ) {
+        IdentityClaim::Address(email) => IdentityClaim::Address(email.to_owned()),
+        IdentityClaim::Lookup => IdentityClaim::Lookup,
+        IdentityClaim::Rejected => IdentityClaim::Rejected,
+    }
 }

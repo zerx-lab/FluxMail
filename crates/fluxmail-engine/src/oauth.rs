@@ -16,6 +16,60 @@ pub use metadata::{
     MetadataUrls, is_https_endpoint, metadata_urls, normalize_issuer, parse_metadata,
 };
 
+/// How a provider describes its email claim.
+#[derive(Default)]
+pub enum EmailVerification {
+    /// The provider omitted `email_verified`.
+    #[default]
+    Unspecified,
+    Verified,
+    Unverified,
+    Malformed,
+}
+
+/// An address assertion or the decision whether to consult a second source.
+pub enum IdentityClaim<T> {
+    Address(T),
+    Lookup,
+    Rejected,
+}
+
+/// An explicit denial or malformed verification flag takes precedence over
+/// both address fields. Older providers may omit the flag or assert their
+/// address through `preferred_username`.
+pub fn select_identity_claim<T>(
+    verification: EmailVerification,
+    email: Option<T>,
+    preferred_username: Option<T>,
+) -> IdentityClaim<T> {
+    match verification {
+        EmailVerification::Unverified | EmailVerification::Malformed => IdentityClaim::Rejected,
+        EmailVerification::Unspecified | EmailVerification::Verified => match email {
+            Some(address) => IdentityClaim::Address(address),
+            None => match preferred_username {
+                Some(address) => IdentityClaim::Address(address),
+                None => IdentityClaim::Lookup,
+            },
+        },
+    }
+}
+
+/// The hint names an address only when it matched the provider's list.
+/// Otherwise the provider's default, then its first usable list entry, wins.
+pub fn select_yandex_identity<T>(
+    owned_hint: Option<T>,
+    default_email: Option<T>,
+    first_listed: Option<T>,
+) -> Option<T> {
+    match owned_hint {
+        Some(address) => Some(address),
+        None => match default_email {
+            Some(address) => Some(address),
+            None => first_listed,
+        },
+    }
+}
+
 /// What an access token is for. A token only works with the servers of the
 /// resource it was issued for, so one provider can need several.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -66,8 +120,7 @@ pub struct Grant {
     pub refresh_token: String,
     /// The first access token, for the purpose the grant was begun with.
     pub token: Token,
-    /// The address of the account that signed in, when the provider told
-    /// (from its identity token).
+    /// The address asserted by the provider's token or identity endpoint.
     pub email: Option<String>,
 }
 

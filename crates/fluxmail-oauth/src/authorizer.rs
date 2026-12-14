@@ -28,7 +28,7 @@ use crate::loopback::{self, Arrival, Bind, Loopback};
 use crate::pkce::{Pkce, random_state};
 use crate::provider::{self, Spec};
 use crate::revoke::Request;
-use crate::{id_token, identity, redirect, register};
+use crate::{identity, redirect, register};
 
 /// The app's registration with one provider, made in the provider's
 /// developer console.
@@ -617,16 +617,14 @@ impl Pending {
             .token(&self.spec.token_url, &form, basic.as_deref())
             .map_err(|error| from_provider(name, error))?;
         check_scope(&self.spec, &reply).map_err(|error| from_provider(name, error))?;
-        let email = match reply.id_token.as_deref().and_then(id_token::email) {
-            Some(email) => Some(email),
-            None => identity::lookup(
-                &self.http,
-                &self.spec.identity,
-                &reply.access_token,
-                self.hint.as_deref(),
-            )
-            .map_err(|error| from_provider(name, error))?,
-        };
+        let email = identity::resolve(
+            &self.http,
+            &self.spec.identity,
+            &reply.access_token,
+            reply.id_token.as_deref(),
+            self.hint.as_deref(),
+        )
+        .map_err(|error| from_provider(name, error))?;
         grant(self.clock.as_ref(), reply, email).map_err(|error| from_provider(name, error))
     }
 }

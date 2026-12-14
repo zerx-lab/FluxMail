@@ -16,7 +16,6 @@ use crate::assertion::ClientKey;
 use crate::authorizer::{ClientConfig, add_client, grant};
 use crate::error::from_provider;
 use crate::http::{DeviceReply, Http, Polled};
-use crate::id_token;
 use crate::identity::{self, Identity};
 use crate::provider::assertion_of;
 
@@ -136,13 +135,14 @@ impl PendingDevice for Device {
             .poll_device(&self.token_url, &form, basic.as_deref())
         {
             Ok(Polled::Tokens(reply)) => {
-                // Microsoft's device grant has no account lookup endpoint:
-                // the identity token is the only source of the address.
-                let email = match reply.id_token.as_deref().and_then(id_token::email) {
-                    Some(email) => Some(email),
-                    None => identity::lookup(&self.http, &self.identity, &reply.access_token, None)
-                        .map_err(|error| from_provider(&self.name, error))?,
-                };
+                let email = identity::resolve(
+                    &self.http,
+                    &self.identity,
+                    &reply.access_token,
+                    reply.id_token.as_deref(),
+                    None,
+                )
+                .map_err(|error| from_provider(&self.name, error))?;
                 grant(self.clock.as_ref(), reply, email)
                     .map(DevicePoll::Approved)
                     .map_err(|error| from_provider(&self.name, error))

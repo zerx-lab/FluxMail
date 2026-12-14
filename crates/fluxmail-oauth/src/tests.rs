@@ -11,8 +11,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use fluxmail_engine::{
-    AuthErrorKind, Authorizer, Clock, DevicePoll, Grant, PendingDevice, PendingGrant, Token,
-    TokenPurpose,
+    AuthErrorKind, Authorizer, Clock, DevicePoll, Grant, IdentityClaim, PendingDevice, PendingGrant,
+    Token, TokenPurpose,
 };
 use fluxmail_net::Network;
 use fluxmail_proto::OAuthProvider::{self, Aol, Fastmail, Google, Microsoft, Yahoo, Yandex};
@@ -1069,36 +1069,37 @@ fn the_challenge_is_the_s256_of_the_verifier_per_rfc_7636() {
 
 #[test]
 fn the_email_comes_from_the_identity_token() {
-    assert_eq!(
-        id_token::email(&jwt(
+    assert!(matches!(
+        id_token::claim(&jwt(
             r#"{"email":"a@b.example","preferred_username":"c@d.example"}"#
-        ))
-        .as_deref(),
-        Some("a@b.example")
-    );
-    assert_eq!(
-        id_token::email(&jwt(r#"{"preferred_username":"c@d.example"}"#)).as_deref(),
-        Some("c@d.example")
-    );
-    // A user name that is no address says nothing.
-    assert_eq!(
-        id_token::email(&jwt(r#"{"preferred_username":"jdoe"}"#)),
-        None
-    );
-    assert_eq!(id_token::email(&jwt(r#"{"email":"@x"}"#)), None);
-    assert_eq!(id_token::email(&jwt(r#"{"sub":"1"}"#)), None);
-    // Padded payloads and garbage.
+        )),
+        IdentityClaim::Address(email) if email == "a@b.example"
+    ));
+    assert!(matches!(
+        id_token::claim(&jwt(r#"{"preferred_username":"c@d.example"}"#)),
+        IdentityClaim::Address(email) if email == "c@d.example"
+    ));
+    for payload in [
+        r#"{"preferred_username":"jdoe"}"#,
+        r#"{"email":"@x"}"#,
+        r#"{"sub":"1"}"#,
+    ] {
+        assert!(matches!(
+            id_token::claim(&jwt(payload)),
+            IdentityClaim::Lookup
+        ));
+    }
     let padded = format!(
         "h.{}=.s",
         URL_SAFE_NO_PAD.encode(r#"{"email":"p@q.example"}"#)
     );
-    assert_eq!(id_token::email(&padded).as_deref(), Some("p@q.example"));
-    assert_eq!(id_token::email("not-a-jwt"), None);
-    assert_eq!(id_token::email("a.!!!.c"), None);
-    assert_eq!(
-        id_token::email(&format!("h.{}.s", URL_SAFE_NO_PAD.encode("[]"))),
-        None
-    );
+    assert!(matches!(
+        id_token::claim(&padded),
+        IdentityClaim::Address(email) if email == "p@q.example"
+    ));
+    for token in ["not-a-jwt", "a.!!!.c", &jwt(r#"["p@q.example"]"#)] {
+        assert!(matches!(id_token::claim(token), IdentityClaim::Rejected));
+    }
 }
 
 #[test]
@@ -1680,6 +1681,23 @@ fn a_yandex_sign_in_names_a_device_and_reads_the_address_from_its_user_info() {
     assert!(!again.params.contains_key("login_hint"));
     let grant = complete(&mut again).unwrap();
     assert_eq!(grant.email.as_deref(), Some("me@yandex.com"));
+}
+
+#[test]
+fn yandex_ignores_an_unowned_hint_and_filters_its_address_list() {
+    let (server, auth) = harness();
+    server.reply(200, YANDEX_TOKENS);
+    server.reply(
+        200,
+        r#"{"default_email":"not-an-address","emails":["@yandex.com"," me@ya.ru ","me@yandex.com"]}"#,
+    );
+    let pending = auth
+        .begin(&Yandex, TokenPurpose::Mail, Some("someone-else@yandex.com"))
+        .unwrap();
+    let params = query_params(pending.url());
+    let mut begun = Begun { pending, params };
+    let grant = complete(&mut begun).unwrap();
+    assert_eq!(grant.email.as_deref(), Some("me@ya.ru"));
 }
 
 #[test]
@@ -2335,11 +2353,88 @@ fn a_custom_provider_without_an_id_token_reads_the_address_from_its_user_info_en
     );
     assert_eq!(info.header("authorization"), Some("Bearer access-1"));
 
-    // An address the server calls unverified identifies nobody.
-    server.reply(200, TOKENS);
-    server.reply(200, r#"{"email":"me@example.org","email_verified":false}"#);
+    for flag in ["false", r#"" FaLsE ""#, r#""unknown""#, "null", "1", "{}"] {
+        server.reply(200, TOKENS);
+        server.reply(
+            200,
+            &format!(r#"{{"email":"me@example.org","email_verified":{flag}}}"#),
+        );
+        let mut begun = begin(&auth, provider.clone(), TokenPurpose::Mail);
+        assert_eq!(complete(&mut begun).unwrap().email, None, "{flag}");
+    }
+}
+
+#[test]
+fn a_token_email_takes_precedence_and_a_rejected_claim_cannot_fall_back() {
+    let provider = edited(&custom(false, OAuthClientAuth::Post), |custom| {
+        custom.userinfo_endpoint = Some("https://id.example.org/userinfo".to_owned());
+    });
+    for (flag, expected) in [
+        ("true", Some("other@example.org")),
+        ("false", None),
+        (r#"" FALSE ""#, None),
+        (r#""unrecognized""#, None),
+        ("null", None),
+        ("42", None),
+        (r#"true,"email_verified":false"#, None),
+    ] {
+        let (server, auth) = harness();
+        let token = jwt(&format!(
+            r#"{{"email":"other@example.org","preferred_username":"me@example.org","email_verified":{flag}}}"#,
+        ));
+        server.reply(
+            200,
+            &format!(
+                r#"{{"access_token":"access-1","refresh_token":"refresh-1","id_token":"{token}"}}"#,
+            ),
+        );
+        server.reply(200, r#"{"email":"me@example.org","email_verified":true}"#);
+        let pending = auth
+            .begin(&provider, TokenPurpose::Mail, Some("me@example.org"))
+            .unwrap();
+        let params = query_params(pending.url());
+        let mut begun = Begun { pending, params };
+        assert_eq!(
+            complete(&mut begun).unwrap().email.as_deref(),
+            expected,
+            "{flag}"
+        );
+        assert_eq!(server.last().path, "/token", "{flag}");
+    }
+
+    let (server, auth) = harness();
+    let token = jwt(r#"{"sub":"1"}"#);
+    server.reply(
+        200,
+        &format!(r#"{{"access_token":"access-1","refresh_token":"refresh-1","id_token":"{token}"}}"#),
+    );
+    server.reply(200, r#"{"email":"me@example.org"}"#);
     let mut begun = begin(&auth, provider, TokenPurpose::Mail);
-    assert_eq!(complete(&mut begun).unwrap().email, None);
+    assert_eq!(
+        complete(&mut begun).unwrap().email.as_deref(),
+        Some("me@example.org")
+    );
+    assert_eq!(server.last().path, "/identity");
+}
+
+#[test]
+fn a_device_grant_with_an_unverified_email_stays_unidentified() {
+    let (server, _clock, auth) = device_harness();
+    let provider = edited(&custom(true, OAuthClientAuth::Post), |custom| {
+        custom.userinfo_endpoint = Some("https://id.example.org/userinfo".to_owned());
+    });
+    server.reply(200, DEVICE_REPLY);
+    let mut device = auth.begin_device(&provider, TokenPurpose::Mail).unwrap();
+    let token = jwt(
+        r#"{"email":"me@example.org","preferred_username":"me@example.org","email_verified":false}"#,
+    );
+    server.reply(
+        200,
+        &format!(r#"{{"access_token":"access-1","refresh_token":"refresh-1","id_token":"{token}"}}"#),
+    );
+    server.reply(200, r#"{"email":"me@example.org","email_verified":true}"#);
+    assert_eq!(approved(device.poll().unwrap()).email, None);
+    assert_eq!(server.last().path, "/token");
 }
 
 // --- dynamic client registration (RFC 7591) ---

@@ -78,9 +78,10 @@ pub use login::{BearerMechanism, ClientCertificate, Credential, Login, credentia
 pub use mailauth::{DkimSigner, MailAuth, MailAuthError, NewDkimKey};
 pub use network::{Authority, Network, NetworkConfig};
 pub use oauth::{
-    AuthError, AuthErrorKind, Authorizer, ClientRegistration, DeviceCode, DevicePoll, Grant,
-    MetadataUrls, PendingDevice, PendingGrant, Refreshed, Token, TokenPurpose, is_https_endpoint,
-    metadata_urls, normalize_issuer, parse_metadata,
+    AuthError, AuthErrorKind, Authorizer, ClientRegistration, DeviceCode, DevicePoll,
+    EmailVerification, Grant, IdentityClaim, MetadataUrls, PendingDevice, PendingGrant, Refreshed,
+    Token, TokenPurpose, is_https_endpoint, metadata_urls, normalize_issuer, parse_metadata,
+    select_identity_claim, select_yandex_identity,
 };
 pub use pop::{PopConnector, PopEntry, PopExpire, PopFeatures, PopSession};
 pub use remote::{
