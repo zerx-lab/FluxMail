@@ -366,31 +366,34 @@ pub(crate) fn primary_pill_button(
     label_text: impl Fn() -> String + Copy + 'static,
     keys: Option<&'static str>,
 ) -> ButtonElement {
-    styled(Variant::Primary, ButtonSize::Md)
+    styled(Variant::Ghost, ButtonSize::Md)
         .flex_1()
         .min_h(px(PILL_HEIGHT.0.max(control_height().0)))
         .px_3()
         .gap_1p5()
         .rounded(move || theme().radius)
-        .child(icon(Icon::Compose, IconSize::Sm).text_color(move || theme().primary_foreground))
+        .bg(move || theme().primary.opacity(0.1))
+        .hover(|s| s.bg(move || theme().primary.opacity(0.16)))
+        .active(|s| s.bg(move || theme().primary.opacity(0.24)))
+        .child(icon(Icon::Compose, IconSize::Sm).text_color(move || theme().primary))
         .child(
             text(label_text)
                 .truncate()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().primary_foreground),
+                .text_color(move || theme().primary),
         )
         .child(keys.map(|keys| {
             view()
                 .px_1p5()
                 .py(px(1.0))
                 .rounded(px(4.0))
-                .bg(move || theme().primary_foreground.opacity(0.16))
+                .bg(move || theme().primary.opacity(0.12))
                 .child(
                     text(key_label(keys))
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(move || theme().primary_foreground.opacity(0.9)),
+                        .text_color(move || theme().primary.opacity(0.9)),
                 )
         }))
 }

@@ -1360,7 +1360,13 @@ fn rows(
             }
         },
     )
-    .estimated_item_size(px(if compact { 36.0 } else { 104.0 }))
+    .estimated_item_size(if compact {
+        px(36.0)
+    } else if is_desktop() {
+        ui::MessageRowData::DESKTOP_HEIGHT
+    } else {
+        px(104.0)
+    })
     .refreshing(pulling)
     .on_refresh(on_pull)
     .on_viewable_items_change(move |items: &ViewableItems| {

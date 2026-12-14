@@ -36,6 +36,23 @@ pub(crate) fn list_avatar(
     name: impl Fn() -> String + Copy + 'static,
     unread: impl Fn() -> bool + Copy + 'static,
 ) -> impl IntoElement {
+    list_avatar_styled(name, unread, false)
+}
+
+/// The quieter avatar on a desktop mailbox row: the unread dot stays clear,
+/// while the disc itself steps back and reads especially softly when read.
+pub(crate) fn quiet_list_avatar(
+    name: impl Fn() -> String + Copy + 'static,
+    unread: impl Fn() -> bool + Copy + 'static,
+) -> impl IntoElement {
+    list_avatar_styled(name, unread, true)
+}
+
+fn list_avatar_styled(
+    name: impl Fn() -> String + Copy + 'static,
+    unread: impl Fn() -> bool + Copy + 'static,
+    quiet: bool,
+) -> impl IntoElement {
     let reduced = reduce_motion();
     let dot = settle(
         view()
@@ -51,11 +68,18 @@ pub(crate) fn list_avatar(
             .scale(move || if unread() { 1.0_f32 } else { 0.4 }),
         reduced,
     );
+    let avatar = if quiet {
+        sized_with_weight(name, LIST_AVATAR_SIZE, FontWeight::MEDIUM)
+            .opacity(move || if unread() { 0.88_f32 } else { 0.62_f32 })
+            .into_element()
+    } else {
+        sized(name, LIST_AVATAR_SIZE).into_element()
+    };
     view()
         .relative()
         .size(LIST_AVATAR_SIZE)
         .flex_shrink(0.0)
-        .child(sized(name, LIST_AVATAR_SIZE))
+        .child(avatar)
         .child(dot)
 }
 
@@ -71,6 +95,14 @@ pub(crate) fn sender_avatar(name: impl Fn() -> String + 'static) -> AvatarElemen
 }
 
 fn sized(name: impl Fn() -> String + 'static, size: Points) -> AvatarElement {
+    sized_with_weight(name, size, FontWeight::SEMIBOLD)
+}
+
+fn sized_with_weight(
+    name: impl Fn() -> String + 'static,
+    size: Points,
+    weight: FontWeight,
+) -> AvatarElement {
     let large = size >= ENVELOPE_AVATAR_SIZE;
     let name: Rc<dyn Fn() -> String> = Rc::new(name);
     let name_for_bg = Rc::clone(&name);
@@ -88,7 +120,7 @@ fn sized(name: impl Fn() -> String + 'static, size: Points) -> AvatarElement {
                 .items_center()
                 .justify_center()
                 .bg(move || avatar_color(&name_for_bg()))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(weight)
                 .text_color(avatar_foreground);
             if large { s.text_sm() } else { s.text_xs() }
         })

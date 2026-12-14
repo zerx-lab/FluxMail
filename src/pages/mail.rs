@@ -6,6 +6,8 @@
 
 mod folders;
 
+use std::collections::HashMap;
+
 use fluxmail_proto::{Account, AccountId, GmailView, Mailbox as Folder, MailboxId, MailboxRole};
 use nsh_base::ColumnVisibility;
 use nsh_core::prelude::*;
@@ -111,11 +113,38 @@ fn unread(store: Store, prefs: Preferences, mailbox: Mailbox) -> u32 {
         .fold(0, |sum, folder| sum.saturating_add(folder.unread))
 }
 
+/// The account whose folder is open, when one is.
+fn current_account(store: Store, nav: Nav) -> Option<AccountId> {
+    let id = nav.folder()?;
+    store
+        .mailboxes()
+        .into_iter()
+        .find(|folder| folder.id == id)
+        .map(|folder| folder.account)
+}
+
+/// Whether an account's folders start open: on a desktop with several
+/// accounts only the current account's (or the first's), and all of them
+/// on touch or with a single account.
+fn account_starts_open(store: Store, nav: Nav, id: AccountId) -> bool {
+    let accounts = store.accounts();
+    if !is_desktop() || accounts.len() <= 1 {
+        return true;
+    }
+    match current_account(store, nav)
+        .filter(|current| accounts.iter().any(|account| account.id == *current))
+    {
+        Some(current) => current == id,
+        None => accounts.first().is_some_and(|account| account.id == id),
+    }
+}
+
 /// The places: New message CTA, every mailbox, then each account's folders
 /// under its collapsible header, then adding an account.
 fn sidebar(store: Store, nav: Nav) -> AnyElement {
     let extensions = ensure_extensions();
     let managing = signal(None::<AccountId>);
+    let expansion = signal(HashMap::<AccountId, bool>::new());
     effect(move || {
         if nav.active() == Tab::Mail && nav.folder().is_some_and(|id| !store.folder_selectable(id))
         {
@@ -192,7 +221,7 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
                 .child(each(
                     move || store.accounts(),
                     |account: &Account| account.id,
-                    move |account, _| account_section(store, nav, account, managing),
+                    move |account, _| account_section(store, nav, account, managing, expansion),
                 ))
                 .child(
                     view().pt_2().child(
@@ -218,8 +247,19 @@ fn account_section(
     nav: Nav,
     account: ReadSignal<Account>,
     managing: Signal<Option<AccountId>>,
+    expansion: Signal<HashMap<AccountId, bool>>,
 ) -> impl IntoElement {
-    let expanded = signal(true);
+    let account_id = account.with_untracked(|account| account.id);
+    let expanded = move || {
+        let chosen = expansion.with(|states| states.get(&account_id).copied());
+        chosen.unwrap_or_else(|| account_starts_open(store, nav, account_id))
+    };
+    let toggle_expanded = move || {
+        let next = !expanded();
+        expansion.update(|states| {
+            states.insert(account_id, next);
+        });
+    };
     let label = move || account.with(|account| account.label().to_owned());
     let name = move || {
         nsh_core::t!(
@@ -227,7 +267,6 @@ fn account_section(
             address = account.with(|account| account.address.to_string())
         )
     };
-    let account_id = account.with_untracked(|account| account.id);
     let actions = move || {
         [
             menu_item(Some(Icon::Folder), tr("mailbox.manage.open"), move || {
@@ -274,8 +313,8 @@ fn account_section(
         || false,
     )
     .child(ui::count_badge(std::rc::Rc::new(account_unread)))
-    .child(ui::disclosure_chevron(move || expanded.get()))
-    .on_press(move || expanded.update(|open| *open = !*open));
+    .child(ui::disclosure_chevron(expanded))
+    .on_press(toggle_expanded);
     view()
         .child(
             view()
@@ -287,26 +326,23 @@ fn account_section(
                         .children(actions()),
                 ),
         )
-        .child(when(
-            move || expanded.get(),
-            move || {
-                view().ps_3().gap_0p5().child(each(
-                    folders,
-                    |folder: &Folder| folder.id,
-                    move |folder, _| {
-                        let gmail = move || {
-                            folder.with(|f| f.role == MailboxRole::All)
-                                && store.folder_support(account_id).is_some_and(|s| s.labels)
-                        };
-                        let id = folder.with_untracked(|f| f.id);
-                        view()
-                            .child(when(gmail, move || gmail_row(nav, id, GmailView::Archive)))
-                            .child(folder_item(nav, folder))
-                            .child(when(gmail, move || gmail_categories(nav, id)))
-                    },
-                ))
-            },
-        ))
+        .child(when(expanded, move || {
+            view().ps_3().gap_0p5().child(each(
+                folders,
+                |folder: &Folder| folder.id,
+                move |folder, _| {
+                    let gmail = move || {
+                        folder.with(|f| f.role == MailboxRole::All)
+                            && store.folder_support(account_id).is_some_and(|s| s.labels)
+                    };
+                    let id = folder.with_untracked(|f| f.id);
+                    view()
+                        .child(when(gmail, move || gmail_row(nav, id, GmailView::Archive)))
+                        .child(folder_item(nav, folder))
+                        .child(when(gmail, move || gmail_categories(nav, id)))
+                },
+            ))
+        }))
 }
 
 fn gmail_row(nav: Nav, all: MailboxId, filter: GmailView) -> impl IntoElement {
@@ -362,14 +398,23 @@ fn folder_item(nav: Nav, folder: ReadSignal<Folder>) -> impl IntoElement {
     let id = move || folder.with(|folder| folder.id);
     let unread = move || folder.with(|folder| folder.unread);
     let glyph = computed(move || folder.with(|folder| folder_glyph(folder.role)));
+    let selected = move || nav.folder() == Some(id()) && nav.gmail_view().is_none();
     ui::sidebar_row_with_leading(
         dynamic(move || {
             ui::theme::folder_glyph(glyph.get(), move || {
-                folder.with(|folder| folders::color_indicator(folder.color.as_ref()))
+                folder
+                    .with(|folder| folders::color_indicator(folder.color.as_ref()))
+                    .or_else(|| {
+                        Some(if selected() {
+                            nsh_base::theme().sidebar_primary
+                        } else {
+                            nsh_base::theme().muted_foreground
+                        })
+                    })
             })
         }),
         move || folder.with(crate::nav::folder_display_name),
-        move || nav.folder() == Some(id()) && nav.gmail_view().is_none(),
+        selected,
     )
     .accessibility_value(move || ui::unread_value(unread()))
     .child(ui::count_badge(std::rc::Rc::new(unread)))

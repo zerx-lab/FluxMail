@@ -30,8 +30,8 @@ pub(crate) enum ThemeMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Palette {
-    #[default]
     Neutral,
+    #[default]
     Blue,
     Violet,
     Emerald,

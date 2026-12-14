@@ -37,6 +37,17 @@ fn desktop(dir: &Path) -> Headless {
     Headless::start(config).unwrap()
 }
 
+fn phone(dir: &Path) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_app_fluxmail::test_root())
+    };
+    config.data_dir = Some(dir.to_owned());
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    Headless::start(config).unwrap()
+}
+
 fn storage(dir: &Path) -> SqliteStorage {
     SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap()
 }
@@ -161,14 +172,17 @@ fn right_clicking_an_account_routes_each_action_to_that_account() {
         local_folder(&mut cache, grace, "Receipts", MailboxRole::Other);
     }
     let mut app = desktop(dir.path());
-    app.wait_for(GRACE_FOLDER).unwrap();
+    app.wait_for("id:pane-sidebar >> text:Projects").unwrap();
+    assert!(!app.screen().matches(GRACE_FOLDER).unwrap());
     app.right_click(GRACE).unwrap();
     app.press("text:Manage folders…").unwrap();
     app.wait_for(&folder("Receipts")).unwrap();
     assert!(!app.screen().matches(&folder("Projects")).unwrap());
     app.press(CLOSE).unwrap();
-    app.wait_for(GRACE_FOLDER).unwrap();
+    assert!(!app.screen().matches(GRACE_FOLDER).unwrap());
 
+    app.press(GRACE).unwrap();
+    app.wait_for(GRACE_FOLDER).unwrap();
     app.press(GRACE).unwrap();
     app.wait_for_gone(GRACE_FOLDER, GONE).unwrap();
     app.press(GRACE).unwrap();
@@ -189,6 +203,67 @@ fn right_clicking_an_account_routes_each_action_to_that_account() {
     app.press("text:Remove").unwrap();
     app.wait_for_gone(GRACE, GONE).unwrap();
     app.wait_for(ADA).unwrap();
+}
+
+#[test]
+fn desktop_multi_account_sidebar_keeps_manual_expansion_across_updates() {
+    const ADA: &str = "id:pane-sidebar >> text:Ada";
+    const GRACE: &str = "id:pane-sidebar >> text:Grace";
+    const PROJECTS: &str = "id:pane-sidebar >> text:Projects";
+    const RECEIPTS: &str = "id:pane-sidebar >> text:Receipts";
+    const LATER: &str = "id:pane-sidebar >> text:Later";
+
+    let dir = tempdir().unwrap();
+    {
+        let mut cache = storage(dir.path());
+        let ada = account(&mut cache, "Ada", "ada@example.org", pop());
+        let grace = account(&mut cache, "Grace", "grace@example.org", pop());
+        local_folder(&mut cache, ada, "Projects", MailboxRole::Other);
+        local_folder(&mut cache, grace, "Receipts", MailboxRole::Other);
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(PROJECTS).unwrap();
+    assert!(!app.screen().matches(RECEIPTS).unwrap());
+
+    app.press(GRACE).unwrap();
+    app.wait_for(RECEIPTS).unwrap();
+    manage(&mut app);
+    app.press("role:button[New folder…]").unwrap();
+    create(&mut app, "Shared");
+    app.press(CLOSE).unwrap();
+    app.wait_for(RECEIPTS).unwrap();
+
+    app.press(ADA).unwrap();
+    app.wait_for_gone(PROJECTS, GONE).unwrap();
+    manage(&mut app);
+    app.press("role:button[New folder…]").unwrap();
+    create(&mut app, "Later");
+    app.press(CLOSE).unwrap();
+    assert!(!app.screen().matches(PROJECTS).unwrap());
+    assert!(app.screen().matches(RECEIPTS).unwrap());
+
+    app.press(ADA).unwrap();
+    app.wait_for(PROJECTS).unwrap();
+    app.wait_for(LATER).unwrap();
+    assert!(app.screen().matches(RECEIPTS).unwrap());
+}
+
+#[test]
+fn phone_multi_account_sidebar_keeps_every_account_open() {
+    const PROJECTS: &str = "id:pane-sidebar >> text:Projects";
+    const RECEIPTS: &str = "id:pane-sidebar >> text:Receipts";
+
+    let dir = tempdir().unwrap();
+    {
+        let mut cache = storage(dir.path());
+        let ada = account(&mut cache, "Ada", "ada@example.org", pop());
+        let grace = account(&mut cache, "Grace", "grace@example.org", pop());
+        local_folder(&mut cache, ada, "Projects", MailboxRole::Other);
+        local_folder(&mut cache, grace, "Receipts", MailboxRole::Other);
+    }
+    let mut app = phone(dir.path());
+    app.wait_for(PROJECTS).unwrap();
+    app.wait_for(RECEIPTS).unwrap();
 }
 
 #[test]

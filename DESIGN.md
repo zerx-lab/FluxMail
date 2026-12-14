@@ -149,10 +149,10 @@ shadcn `cssVars`，定义浅深表面、文字、控件色和圆角)叠在 NSH �
 | `sidebar_heading(title, action)` | 侧边栏分组标题:`text_xs` 半粗、`muted_foreground`、`role=header`,末尾可放一个小动作或菜单;每个账户以自己的名字作分组标题,行尾是账户菜单 |
 | `tab_list(variant, label, items, selected, on_select)` / `tab_item(value, icon, key).badge(..)` | `nsh_base` 的 Tabs:一个 Tab 停靠点,方向键移动并选中;一块选中底色原生弹簧滑到当前项(减少动效时直接到位)。`Sidebar`(整行 32pt,图标恒为 `sidebar_primary`,行尾未读数 `text_xs` 等宽数字)与 `Segmented`(居中分段) |
 | `sidebar_row(icon, label, selected).badge(..)` | 侧边栏里可按、但不属于 Tabs 组的行(账户文件夹、添加账户):与 `Sidebar` Tabs 行同高、同内边距、同图标槽与圆角,选中为 `sidebar_accent` 底 |
-| `message_row(MessageRowData, selected, separated)` | 邮件列表行:主题圆角,左右内缩 8pt;起始 16pt 槽放未读圆点(`primary`,8pt),发件人(半粗)与日期(`text_xs` 等宽数字,今天显示时间、昨天、今年月日、更早完整日期,按系统时区与时制)一行,主题(未读时中粗)与附件 / 星标(`star`)图标一行,预览两行 `muted_foreground`。悬停 `foreground` × 4% 洗色,按下 × 8%;选中为 `selection` 底(主题未设时 `primary` × 22%),悬停不覆盖选中。行间内缩分隔线从文字起点到行尾内边距,与选中行相邻时隐藏。圆点与星标只是视觉,读状态作为行的无障碍值播报 |
+| `message_row(MessageRowData, selected, separated)` | 桌面三栏按发件人与时间、主题、单行摘要扫读；统一收件箱保留账户辨识。弱化头像，未读加重，选中行用强调色浅底和边标。触屏保留较宽松的行距。读状态作为无障碍值播报 |
 | `search_field(label, value, clearable, on_submit, on_clear)` | 列表顶部的搜索框:无可见标签(无障碍名称为标签,占位符同文),`foreground` × 5% 底、主题圆角、前置放大镜,获得焦点时整框焦点环;有内容或正在搜索时行尾淡入圆形清除按钮;Return 提交 |
-| `header_button(icon, name, spinning)` | 列页头的圆形 Ghost 图标按钮(26pt,触屏为控件高度)。选择邮件、布局、同步、发件箱、写邮件按平台共用一个 `toolbar_group` 胶囊；桌面带提示；`spinning` 时图标旋转(减少动效时不转) |
-| `toolbar_group()` / `toolbar_button(glyph, name)` | 阅读栏工具栏靠左，窄栏按胶囊组换行。回复 / 转发；绿色归档 / 移动 / 红色删除；读状态 / 星标；橙色垃圾邮件与钓鱼邮件举报 / 查看邮件原文。不支持的垃圾邮件操作隐藏；废纸篓内删除须确认。图标按钮带提示、焦点环和无障碍名称。 |
+| `header_button(icon, name, spinning)` | 列页头的 Ghost 图标按钮。选择邮件、布局、同步、发件箱、写邮件按平台共用扁平工具组；桌面带提示；`spinning` 时图标旋转(减少动效时不转) |
+| `toolbar_group()` / `toolbar_button(glyph, name)` | 阅读栏工具栏靠左，组间留白，窄栏按组换行。回复 / 转发；绿色归档 / 移动 / 红色删除；读状态 / 星标；橙色垃圾邮件与钓鱼邮件举报 / 查看邮件原文。不支持的垃圾邮件操作隐藏；废纸篓内删除须确认。图标按钮带提示、焦点环和无障碍名称。 |
 | `envelope(subject, sender, address, date, fields)` / `envelope_fields(fields)` / `message(envelope, body)` | 阅读栏:主题 `text_2xl` 半粗在上;36pt 头像 + 发件人名(半粗)/ 地址,日期在行尾;一行放不下时日期换到下一行,仍放不下则地址换到名字下方,各自截断而不互相覆盖。收件人等字段(`text_xs`)排成两列网格,字段名一列取最宽者,各语言下值都从同一条边起;正文 `text_base`、1.6 倍行高,栏宽最大 `READING_MAX_WIDTH` 720pt 居中,左右 32pt |
 | `phishing_banner()` / `remote_content_banner(..)` / `attachments_section(..)` / `attachment_card(..)` / `html_body(..)` / `link_hover_bar(..)` / `link_confirm_dialog(..)` / `attachment_preview_dialog(..)` | 阅读栏内容安全与附件区:钓鱼警告横幅(`destructive` 淡底)、远程内容拦截横幅(`muted` 底 + 仅本次显示 / 始终允许发件人)、附件卡片网格(按类型着色图标 + 清洗后文件名 + 等宽大小 + 风险标签 + 预览与下载动作;卡片一律 248pt 宽,手机上一行一张并占满整行)、沙盒 HTML WebView(严格 CSP `script-src 'none'` + 仅 HTTPS 远程图 + `fluxmail-cid://` 内联图 + 自动高度 + 链接拦截;被拦截的远程图(`BLOCKED_IMAGE_SRC`)邮件给了高度就保留占位,没给就不占位)、悬停链接预览胶囊、可疑链接二次确认框及应用内图片/文本附件预览框 |
 | `splash(content, over)` / `centered_panel(content)` / `hero(title, lead, animate)` / `card(content)` | 没有分栏时的整窗(标题栏 + 居中栏;桌面普通列,其他平台导航栈的一页,`over` 叠在其上);工作台标签里的同款居中栏;顶部应用图标与问候;带边框阴影的卡片 |
@@ -191,6 +191,7 @@ shadcn `cssVars`，定义浅深表面、文字、控件色和圆角)叠在 NSH �
     归档、所有邮件、垃圾邮件、废纸篓，其余按路径),用途文件夹显示本地化名称;最后一行 `Add account`)、
     邮件列表页头显示当前邮箱与范围，右侧按钮组的圆圈勾选图标进入多选。多选栏左侧放“全选 / 取消全选”、数量和操作图标，右侧放“完成”。空间不足时操作图标在左侧换行。阅读栏包含工具栏按钮组、信头和正文。
     邮件列表按时间加载，同步时同步按钮的图标旋转。阅读栏优先显示安全 HTML，不可用时回退到纯文本。查看邮件原文单独打开只读对话框，可复制原文、导出完整 .eml，不改变正文或快速回复。
+    - 工作台用浅色侧栏衬托阅读画布；强调色用于写信、未读和选中，账户较多时收起次要目录。账户展开沿用箭头反馈，目录就地显示或隐藏，邮件行与工具按钮沿用 `settle` 洗色和按压反馈。减少动效时直接切换。键盘焦点、触屏目标与快捷键保持独立于视觉密度。
     - HTML 正文不套用应用主题、字号、链接、引用或表格样式。保留发件人的安全排版和文字；过宽内容可横向滚动，不重排成应用自制模板。邮件切换、加载、远程内容授权沿用阅读栏动效，不在邮件内部添加动效。
     手机从列表进入阅读栏，返回时保留邮箱。手机上写信占满整个窗口(`ModalPlacement::Fill`)，平板在居中对话框中完成;触屏的格式栏是一行，可横向滚动。提交后可以在发件箱查看排队状态。失败原因显示在窗口通知里。
     侧边栏与列表的宽度由用户拖动,存在本机 NSH storage 的 `fluxmail.columns`(JSON,不可用的值回到默认),重开按上次宽度。

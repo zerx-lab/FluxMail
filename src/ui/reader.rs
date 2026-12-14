@@ -1,4 +1,4 @@
-//! The reading pane: its toolbar of round buttons in capsule groups, the
+//! The reading pane: its toolbar of grouped icon buttons, the
 //! message's envelope, and its plain text in a centered reading column.
 
 use std::rc::Rc;
@@ -40,7 +40,7 @@ use crate::{
         READER_BRIDGE_JS, RemoteResourcePolicy, format_file_size,
     },
 };
-/// Keep each capsule intact as the reading column narrows.
+/// Keep each action group intact as the reading column narrows.
 pub(crate) fn toolbar() -> View {
     view()
         .flex_row()
@@ -53,19 +53,9 @@ pub(crate) fn toolbar() -> View {
         .border_color(move || theme().border)
 }
 
-/// A capsule holding related round buttons, with a crisp hairline border
-/// and subtle elevation.
+/// Space separates action groups; only the active control gets a surface.
 pub(crate) fn toolbar_group() -> View {
-    view()
-        .flex_row()
-        .items_center()
-        .gap_0p5()
-        .p(GROUP_INSET)
-        .rounded_full()
-        .bg(move || theme().card)
-        .border(HAIRLINE)
-        .border_color(move || theme().border)
-        .shadow_xs()
+    view().flex_row().items_center().gap_0p5().p(GROUP_INSET)
 }
 
 /// A round button of a toolbar group showing `glyph` (tracked: a toggle's
@@ -82,7 +72,7 @@ pub(crate) fn toolbar_button(
         .justify_center()
         .size(strip_button(GROUP_BUTTON))
         .hit_slop(touch_slop_across(strip_button(GROUP_BUTTON)))
-        .rounded_full()
+        .rounded(small_radius)
         .accessibility_label(move || Some(SharedString::from(name())))
         .hover(|s| s.bg(move || theme().foreground.opacity(0.08)))
         .active(|s| s.bg(move || theme().foreground.opacity(0.12)))

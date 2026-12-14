@@ -253,7 +253,11 @@ fn history(
                                         rows.iter().map(|row| row.id.get()).collect::<Vec<_>>()
                                     })
                                 })
-                                .estimated_item_size(px(64.0))
+                                .estimated_item_size(if is_desktop() {
+                                    ui::MessageRowData::DESKTOP_HEIGHT
+                                } else {
+                                    px(64.0)
+                                })
                                 .viewport(ListViewport::Parent)
                                 .load_more_threshold(0.5)
                                 .on_load_more(advance),

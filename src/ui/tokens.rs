@@ -74,6 +74,11 @@ pub(crate) const SHORT_FIELD_WIDTH: Points = px(112.0);
 /// a row, never on a divider, so a cut row says the list goes on.
 pub(crate) const PALETTE_LIST_HEIGHT: Points = px(388.0);
 
+/// The desktop mailbox row's least height: compact sender and date, subject,
+/// and one line of excerpt. The virtual list reserves this height before it
+/// measures a row.
+pub(crate) const MESSAGE_ROW_HEIGHT: Points = px(72.0);
+
 /// A sender's avatar in a message list row.
 pub(crate) const LIST_AVATAR_SIZE: Points = px(32.0);
 

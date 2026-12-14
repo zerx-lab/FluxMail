@@ -6,10 +6,10 @@ use nsh_base::{ButtonElement, button, checkbox, theme};
 use nsh_core::{AccessibilityValue, prelude::*};
 
 use super::{
-    avatar::list_avatar,
+    avatar::{list_avatar, quiet_list_avatar},
     icon::{Icon, IconSize, icon},
     motion::settle,
-    tokens::{HAIRLINE, RING_WIDTH, SELECTION_BAR_WIDTH, UNREAD_DOT},
+    tokens::{HAIRLINE, MESSAGE_ROW_HEIGHT, RING_WIDTH, SELECTION_BAR_WIDTH, UNREAD_DOT},
 };
 
 /// What a message row shows, made by the page from the message.
@@ -22,7 +22,7 @@ pub(crate) struct MessageRowData {
     pub(crate) subject: SharedString,
     /// The start of its text, once its body has been fetched.
     pub(crate) preview: Option<SharedString>,
-    /// The account label shown beneath the preview in unified mailboxes.
+    /// The account label shown in unified mailboxes.
     pub(crate) account: Option<SharedString>,
     pub(crate) unread: bool,
     pub(crate) starred: bool,
@@ -31,16 +31,177 @@ pub(crate) struct MessageRowData {
     /// see neither the dot nor the star.
     pub(crate) status: SharedString,
 }
+
+impl MessageRowData {
+    /// The height a desktop mailbox row reserves, shared with the virtual
+    /// list's estimated item size so virtualization matches the rendered rows.
+    pub(crate) const DESKTOP_HEIGHT: Points = MESSAGE_ROW_HEIGHT;
+}
+
 /// The color of a star, the theme's `star` where it sets one.
 pub(crate) fn star_color() -> AdaptiveColor {
     theme().color("star").unwrap_or(theme().primary)
 }
 
-/// A message's row: the unread dot in its leading slot, the correspondent
-/// and the date on one line, the subject with its attachment and star on
-/// the next, and up to two lines of its text. The hairline under it runs
-/// from the texts' edge while `separated` holds (no neighbour is selected).
+/// A message's row. On the desktop mailbox it is compact: the correspondent
+/// and date on one line, the subject on the next, and one line of its text
+/// with an inline account label in unified mailboxes. Touch rows keep the
+/// roomier avatar-led layout with up to two lines of text. The hairline under
+/// it runs from the texts' edge while `separated` holds (no neighbour is
+/// selected).
 pub(crate) fn message_row(
+    data: Memo<MessageRowData>,
+    selected: impl Fn() -> bool + Copy + 'static,
+    separated: impl Fn() -> bool + Copy + 'static,
+) -> ButtonElement {
+    if is_desktop() {
+        desktop_message_row(data, selected, separated)
+    } else {
+        touch_message_row(data, selected, separated)
+    }
+}
+
+fn desktop_message_row(
+    data: Memo<MessageRowData>,
+    selected: impl Fn() -> bool + Copy + 'static,
+    separated: impl Fn() -> bool + Copy + 'static,
+) -> ButtonElement {
+    let reduced = reduce_motion();
+    let unread = move || data.with(|data| data.unread);
+    let row = mail_row_button(data, selected)
+        .flex_row()
+        .items_start()
+        .justify_start()
+        .gap_2()
+        .min_h(MessageRowData::DESKTOP_HEIGHT)
+        .py_1p5();
+    let accent_bar = settle(
+        view()
+            .absolute()
+            .top(px(0.0))
+            .bottom(px(0.0))
+            .left(px(0.0))
+            .w(SELECTION_BAR_WIDTH)
+            .bg(move || theme().primary)
+            .opacity(move || if selected() { 1.0_f32 } else { 0.0 }),
+        reduced,
+    );
+    settle(row, reduced)
+        .child(accent_bar)
+        .child(view().pt_0p5().child(quiet_list_avatar(
+            move || data.with(|data| data.correspondent.to_string()),
+            unread,
+        )))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap_0p5()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            text(move || data.with(|data| data.correspondent.clone()))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_sm()
+                                .font_weight(FontWeight::NORMAL)
+                                .style_when(unread, |s| s.font_weight(FontWeight::SEMIBOLD))
+                                .text_color(move || {
+                                    if unread() {
+                                        theme().foreground
+                                    } else {
+                                        theme().foreground.opacity(0.82)
+                                    }
+                                }),
+                        )
+                        .child(
+                            text(move || data.with(|data| data.date.clone()))
+                                .flex_shrink(0.0)
+                                .text_xs()
+                                .tabular_nums()
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            text(move || data.with(|data| data.subject.clone()))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_sm()
+                                .font_weight(FontWeight::NORMAL)
+                                .style_when(unread, |s| s.font_weight(FontWeight::SEMIBOLD))
+                                .text_color(move || {
+                                    if unread() {
+                                        theme().foreground
+                                    } else {
+                                        theme().foreground.opacity(0.86)
+                                    }
+                                }),
+                        )
+                        .child(when(
+                            move || data.with(|data| data.attachment),
+                            || {
+                                icon(Icon::Paperclip, IconSize::Sm)
+                                    .text_color(move || theme().muted_foreground)
+                            },
+                        ))
+                        .child(when(
+                            move || data.with(|data| data.starred),
+                            || icon(Icon::StarFilled, IconSize::Sm).text_color(star_color),
+                        )),
+                )
+                .child(when(
+                    move || data.with(|data| data.preview.is_some() || data.account.is_some()),
+                    move || {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                text(move || {
+                                    data.with(|data| data.preview.clone().unwrap_or_default())
+                                })
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_xs()
+                                .text_color(move || {
+                                    if unread() {
+                                        theme().muted_foreground
+                                    } else {
+                                        theme().muted_foreground.opacity(0.8)
+                                    }
+                                }),
+                            )
+                            .child(when(
+                                move || data.with(|data| data.account.is_some()),
+                                move || {
+                                    text(move || {
+                                        data.with(|data| data.account.clone().unwrap_or_default())
+                                    })
+                                    .max_w(ACCOUNT_WIDTH)
+                                    .flex_shrink(0.0)
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(move || theme().muted_foreground.opacity(0.75))
+                                },
+                            ))
+                    },
+                )),
+        )
+        .child(mail_row_divider(separated))
+}
+
+fn touch_message_row(
     data: Memo<MessageRowData>,
     selected: impl Fn() -> bool + Copy + 'static,
     separated: impl Fn() -> bool + Copy + 'static,

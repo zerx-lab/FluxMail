@@ -130,7 +130,8 @@ pub(crate) fn tab_list<T: Copy + Eq + Hash + 'static>(
             let glyph_color = {
                 let current = current.clone();
                 move || match variant {
-                    TabsVariant::Sidebar => theme().sidebar_primary,
+                    TabsVariant::Sidebar if current() => theme().sidebar_primary,
+                    TabsVariant::Sidebar => theme().muted_foreground,
                     TabsVariant::Segmented if current() => theme().foreground,
                     TabsVariant::Segmented => theme().muted_foreground,
                 }
