@@ -55,7 +55,7 @@ Engine::subscribe() ─▶ async_channel<Event> ─▶ store 在 nsh `spawn` 中
 - `crates/`:工作区成员(见上表)。
 - `tests/`:app 的 Rust headless UI 测试(`nsh_testing::Headless`)。
 - `locales/`:界面文字(`en.json`、`zh.json`);`theme.json` + `themes/`:主题基底与强调色调色板。
-- `.omp/`:omp 的粘性规则(`RULES.md`)、TTSR 规则(`rules/`)、扩展(`extensions/`)与记忆(`memory/`)。**不要创建 `.omp/AGENTS.md`**:同深度时它会遮蔽本文件。
+- `.omp/`:omp 的粘性规则(`RULES.md`)、TTSR 规则(`rules/`)、技能(`skills/`)与记忆(`memory/`)。**不要创建 `.omp/AGENTS.md`**:同深度时它会遮蔽本文件。
 - `.config/nextest.toml`、`.cargo/config.toml`、`clippy.toml`:测试与 lint 配置。
 - `.nsh/`(gitignore,生成物):runner 源码、打包产物、TSX 类型声明。勿手改。
 - `assets/`:图标源文件与构建脚本。
@@ -123,6 +123,6 @@ task formal                  # 记忆配对、策略模型、Rust 提取、契�
 
 ## 记忆(omp)
 
-协议在 `.omp/RULES.md`;索引如下,详情读 `.omp/memory/entries/<id>.md`。
+协议见 `.omp/RULES.md`，条目见 `.omp/memory/entries/<id>.md`。修改后运行 `task formal:memory`。
 
 @.omp/memory/INDEX.md
