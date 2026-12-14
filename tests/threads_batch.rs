@@ -2,7 +2,7 @@
 
 use std::{path::Path, time::Duration};
 
-use fluxmail_engine::{MailboxRecord, NewMessage, Storage};
+use fluxmail_engine::{MailboxRecord, NewMessage, Storage, ThreadLinks};
 use fluxmail_proto::{
     AccountId, Auth, Correspondent, EmailAddress, Endpoint, MailboxId, MailboxRole, MessageFlags,
     NewAccount, Pop3Retention, Pop3Settings, Security, ServerSettings,
@@ -161,6 +161,60 @@ fn wait_for_empty(app: &mut Headless) {
     assert!(!app.shows(FIRST));
     assert!(!app.shows(SECOND));
     assert!(!app.shows("Unrelated delivery"));
+}
+
+#[test]
+fn conversation_orders_messages_and_opens_replies_from_other_folders() {
+    let dir = tempdir().unwrap();
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let owner = account(&mut db, "reader@example.org");
+        let inbox = folder(&mut db, owner, MailboxRole::Inbox, "INBOX");
+        let sent = folder(&mut db, owner, MailboxRole::Sent, "Sent");
+        let mut opening = message(2, "Observation opens", "The opening report is here.", true);
+        opening.links = ThreadLinks {
+            message_id: Some("opening@example.org".to_owned()),
+            ..ThreadLinks::default()
+        };
+        let mut reply = message(
+            7,
+            "Observation reply",
+            "The submitted follow-up is here.",
+            true,
+        );
+        reply.links = ThreadLinks {
+            message_id: Some("reply@example.org".to_owned()),
+            references: vec!["opening@example.org".to_owned()],
+            ..ThreadLinks::default()
+        };
+        db.insert_messages(
+            inbox,
+            vec![
+                message(1, "Unrelated alert", "Outside this conversation.", true),
+                opening,
+            ],
+        )
+        .unwrap();
+        db.insert_messages(sent, vec![reply]).unwrap();
+    }
+    let mut app = desktop(dir.path());
+    const OPENING: &str = "id:mail-conversation >> role:button[Observation opens]";
+    const REPLY: &str = "id:mail-conversation >> role:button[Observation reply]";
+    app.wait_for("The opening report is here.").unwrap();
+    app.wait_for(OPENING).unwrap();
+    app.wait_for(REPLY).unwrap();
+    let opening = app.screen().layout(OPENING).unwrap().unwrap().bounds;
+    let reply = app.screen().layout(REPLY).unwrap().unwrap().bounds;
+    assert!(opening.origin.y < reply.origin.y);
+    assert!(
+        !app.screen()
+            .matches("id:mail-conversation >> text:Unrelated alert")
+            .unwrap()
+    );
+    app.press(REPLY).unwrap();
+    app.wait_for("The submitted follow-up is here.").unwrap();
+    app.press(OPENING).unwrap();
+    app.wait_for("The opening report is here.").unwrap();
 }
 
 #[test]

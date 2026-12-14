@@ -670,6 +670,7 @@ fn selected_message(
             }),
             view()
                 .child(extensions.render_slot_with(SlotId::ReaderHeader, message_ctx))
+                .child(super::mail_list::conversation(store, nav, id))
                 .child(actions::notices(store, id, body))
                 .child(dynamic(move || {
                     message_notices(

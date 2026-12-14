@@ -3,6 +3,9 @@
 use std::rc::Rc;
 
 mod batch;
+mod conversation;
+
+pub(super) use conversation::conversation;
 
 use fluxmail_proto::{
     Correspondent, FailureKind, Mailbox as Folder, MessageId, MessageScope, MessageSummary,
