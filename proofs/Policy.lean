@@ -33,4 +33,21 @@ theorem image_gate (https allowed once : Bool) :
 
 theorem one_view (https allowed : Bool) : (image https allowed true).2 = allowed := rfl
 
+-- Each inspector can add a restriction. No inspector can revoke another's.
+abbrev Restrictions := Bool × Bool × Bool × Bool
+
+def restrict (old added : Restrictions) : Restrictions :=
+  (old.1 || added.1, old.2.1 || added.2.1, old.2.2.1 || added.2.2.1, old.2.2.2 || added.2.2.2)
+
+theorem retains (old : Restrictions) (steps : List Restrictions) :
+    let final := steps.foldl restrict old
+    (old.1 → final.1) ∧ (old.2.1 → final.2.1) ∧
+    (old.2.2.1 → final.2.2.1) ∧ (old.2.2.2 → final.2.2.2) := by
+  induction steps generalizing old with
+  | nil => simp
+  | cons step rest ih =>
+    obtain ⟨hp, he, hf, hs⟩ := ih (restrict old step)
+    exact ⟨fun h => hp (by simp [restrict, h]), fun h => he (by simp [restrict, h]),
+      fun h => hf (by simp [restrict, h]), fun h => hs (by simp [restrict, h])⟩
+
 end Policy

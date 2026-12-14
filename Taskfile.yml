@@ -32,8 +32,13 @@ tasks:
     cmds:
       - bun scripts/formal/guard.ts {{.CLI_ARGS}}
 
+  formal:dev:
+    desc: "列出生产 Rust 改动与提取目标变化，默认比较 origin/main 分叉点，无远端时比较 HEAD"
+    cmds:
+      - bun scripts/formal/main.ts dev {{.BASE | default "" | shellQuote}}
+
   formal:coverage:
-    desc: "检查引擎与协议的改动是否在提取范围内，默认 BASE=HEAD"
+    desc: "重新提取并核对工作区全部生产 Rust 改动，默认 BASE=HEAD"
     cmds:
       - bun scripts/formal/main.ts coverage {{.BASE | default "HEAD" | shellQuote}}
 

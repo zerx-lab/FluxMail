@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
-import { git, requireApproval, revision } from "./guard";
+import { git, requireApproval, revision, targets } from "./guard";
+import { checkFeatures, protocolPath } from "./features";
 import type { Scenario } from "./plan";
 
 type Span = { path: string; start: number; end: number };
@@ -42,16 +43,40 @@ export function uncovered(patch: string, spans: Span[]) {
   return [...review];
 }
 
+const paths = [":(glob)src/**/*.rs", ":(glob)crates/*/src/**/*.rs", ":(glob)crates/*/build.rs", "build.rs"];
+
+function changedRust(base: string, spans: Span[]) {
+  const diff = git("-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-renames", "--unified=0",
+    base, "--", ...paths);
+  const newFiles = git("ls-files", "--others", "--exclude-standard", "-z", "--", ...paths)
+    .split("\0").filter(Boolean);
+  return [...uncovered(diff, spans), ...newFiles];
+}
+
+export function developmentCoverage(base: string) {
+  const ref = revision(base || (git("branch", "-r", "--list", "origin/main").trim()
+    ? git("merge-base", "HEAD", "origin/main").trim() : "HEAD"));
+  const changes = changedRust(ref, []);
+  const previous = new Set(targets(git("show", `${ref}:hax.toml`)));
+  const current = new Set(targets(readFileSync("hax.toml", "utf8")));
+  for (const name of current) if (!previous.has(name)) changes.push(`新增目标 ${name}`);
+  for (const name of previous) if (!current.has(name)) changes.push(`撤销目标 ${name}`);
+  console.log(`待核对的生产改动和提取目标 ${changes.length}`);
+  for (const change of changes) console.log(change);
+  if (changes.length) process.exitCode = 1;
+  checkFeatures(git("show", `${ref}:${protocolPath}`));
+}
+
 export function coverage(plan: Scenario[], base: string) {
+  const ref = revision(base);
+  checkFeatures(git("show", `${ref}:${protocolPath}`));
   const spans = plan.flatMap(({dir, mod, targets}) => sourceRanges(
     readFileSync(`${dir}/${mod}/Extraction/Funs.lean`, "utf8"), targets));
-  const paths = ["crates/fluxmail-engine/src", "crates/fluxmail-proto/src"];
-  const diff = git("-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-renames", "--unified=0",
-    revision(base), "--", ...paths.map(p => `:(glob)${p}/**/*.rs`));
-  const newFiles = git("ls-files", "--others", "--exclude-standard", "-z", "--", ...paths)
-    .split("\0").filter(p => p.endsWith(".rs"));
-  const gaps = [...uncovered(diff, spans), ...newFiles];
-  console.log(`核心变更未覆盖位置 ${gaps.length}`, gaps.slice(0, 30));
-  if (gaps.length) requireApproval([`未覆盖的核心变更 ${gaps.length} 处，需说明测试或模型依据`, ...gaps.slice(0, 30)],
-    process.env.PR_HEAD_SHA || revision("HEAD"));
+  const gaps = changedRust(ref, spans);
+  console.log(`提取范围外的生产改动 ${gaps.length}`, gaps.slice(0, 30));
+  // Push jobs have no PR identity. The required review runs on pull_request.
+  if (gaps.length && process.env.GITHUB_EVENT_NAME !== "push") {
+    requireApproval([`未覆盖的生产改动 ${gaps.length} 处，需说明测试或模型依据`, ...gaps.slice(0, 30)],
+      process.env.PR_HEAD_SHA || revision("HEAD"));
+  }
 }

@@ -1,13 +1,34 @@
 -- 在已构建的场景后加载。按独立规格逐项验收，不从候选证明反推验收条件。
 open Lean Elab Command
 
-def auditTheorem (decl : Name) : CommandElabM Unit := do
-  let .thmInfo info ← getConstInfo decl | throwError "{decl} is not a theorem"
-  let axioms ← collectAxioms decl
-  for ax in axioms do
+def auditDependencies (decl : Name) : CommandElabM Unit := do
+  for ax in ← collectAxioms decl do
     unless [`propext, `Quot.sound, `Classical.choice].contains ax do
       throwError "{decl} depends on unapproved axiom {ax}"
-  logInfo m!"{decl} : {info.type}\naxioms: {axioms}"
+
+def auditTheorem (decl : Name) : CommandElabM Unit := do
+  let .thmInfo info ← getConstInfo decl | throwError "{decl} is not a theorem"
+  auditDependencies decl
+  logInfo m!"{decl} : {info.type}"
+
+-- Outbox copies carry an external i64 mailbox ID. The template checker pins
+-- the entire declaration. No external function implementations are accepted.
+def auditModels (root : Name) : CommandElabM Unit := do
+  let env ← getEnv
+  for mod in env.header.moduleNames, data in env.header.moduleData do
+    let external := (`Foundation).isPrefixOf mod || (root ++ `Assumptions).isPrefixOf mod
+    unless external || (root ++ `Extraction).isPrefixOf mod do continue
+    for entry in data.constants do
+      match entry with
+      | .axiomInfo _ | .opaqueInfo _ => throwError "unapproved external declaration {entry.name} in {mod}"
+      | .defnInfo d =>
+        let mailboxField := mod == `Engine.Assumptions.TypesExternal &&
+          d.name == `fluxmail_proto.mail.MailboxId.value
+        if external && !mailboxField && !(← liftCoreM (isAutoDeclOrPrivate_Internal d.name)) then
+          throwError "unregistered model {d.name} in {mod}"
+        auditDependencies d.name
+      | .thmInfo thm => auditDependencies thm.name
+      | _ => pure ()
 
 def requireOrigin (decl prefixName : Name) : CommandElabM Unit := do
   let env ← getEnv
@@ -23,13 +44,15 @@ def checkContract (spec proof : Name) : CommandElabM Unit := do
     throwError "contract mismatch: {proof} must prove {spec} : {contract.value}"
   auditTheorem proof
 
-def auditScenario (root : Name) (paths requested : String) : CommandElabM Unit := do
+def auditScenario (root : Name) (paths contracts requested : String) : CommandElabM Unit := do
   let env ← getEnv
+  auditModels root
   let targets := (paths.splitOn " ").map String.toName
   for target in targets do
     let .defnInfo _ ← getConstInfo target | throwError "{target} is not a definition"
     requireOrigin target (root ++ `Extraction)
   let mut missing := targets
+  let mut pending := (contracts.splitOn " ").map String.toName
   let mut checked : NameSet := {}
   let mut found := requested.isEmpty
   for mod in env.header.moduleNames, data in env.header.moduleData do
@@ -37,11 +60,14 @@ def auditScenario (root : Name) (paths requested : String) : CommandElabM Unit :
     for entry in data.constants do
       let .defnInfo spec := entry | continue
       unless spec.type.isProp && (root ++ `Spec).isPrefixOf spec.name do continue
+      unless pending.contains spec.name do throwError "unregistered contract {spec.name}"
+      pending := pending.erase spec.name
       let proof := spec.name.replacePrefix (root ++ `Spec) root
       let some idx := env.getModuleIdxFor? proof | throwError "missing theorem {proof} for {spec.name}"
       let source := env.header.moduleNames[idx.toNat]!
       unless (root ++ `Verification).isPrefixOf source || (root ++ `Invariants).isPrefixOf source do
         throwError "{proof} must come from Verification or Invariants"
+      auditDependencies spec.name
       checkContract spec.name proof
       checked := checked.insert proof
       let refs := spec.value.getUsedConstants
@@ -55,4 +81,5 @@ def auditScenario (root : Name) (paths requested : String) : CommandElabM Unit :
       if checked.contains thm.name || (← liftCoreM (isAutoDeclOrPrivate_Internal thm.name)) then continue
       auditTheorem thm.name
   unless missing.isEmpty do throwError "{root}: missing contracts for {missing}"
+  unless pending.isEmpty do throwError "{root}: missing specifications {pending}"
   unless found do throwError "{requested} is not a registered theorem"

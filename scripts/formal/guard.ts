@@ -7,7 +7,7 @@ export function git(...args: string[]) {
 }
 
 export function protectedPath(path: string) {
-  return /^(?:hax\.toml|Taskfile\.yml|\.omp\/RULES\.md)$/.test(path)
+  return /^(?:hax\.toml|Taskfile\.yml|AGENTS\.md|\.github\/CODEOWNERS|\.omp\/RULES\.md)$/.test(path)
     || /^(?:scripts\/formal\/|\.github\/workflows\/formal(?:-baseline)?\.yml|\.omp\/skills\/lean-verify\/)/.test(path)
     || (path.startsWith("proofs/") && !/^proofs\/[^/]+\/[^/]+\/Verification\/.+\.lean$/.test(path));
 }
@@ -50,7 +50,6 @@ export function approved(reviews: Review[], sha: string, author: string) {
 export function requireApproval(review: string[], sha: string) {
   if (!review.length) return;
   console.error("需独立审查的变更", JSON.stringify(review));
-  if (process.env.GITHUB_ACTIONS && process.env.FORMAL_REQUIRE_APPROVAL !== "true") return;
   const { GITHUB_REPOSITORY, PR_NUMBER, PR_AUTHOR } = process.env;
   if (GITHUB_REPOSITORY && PR_NUMBER && PR_AUTHOR && /^\d+$/.test(PR_NUMBER)) {
     const pages = execFileSync("gh", ["api", "--paginate", "--slurp",

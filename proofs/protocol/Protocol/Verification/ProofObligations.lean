@@ -11,4 +11,19 @@ theorem containment_spec : Spec.containment_spec := by
   rw [finding_spec kind level]
   cases kind <;> cases level <;> simp
 
+theorem merge_spec : Spec.merge_spec := by
+  intro current incoming
+  rcases current with ⟨a,b,c,d⟩
+  rcases incoming with ⟨e,f,g,h⟩
+  cases a <;> cases b <;> cases c <;> cases d <;>
+    simp [fluxmail_proto.attachment_security.merge_restrictions, Policy.restrict]
+
+theorem accumulate_spec : Spec.accumulate_spec := by
+  intro kind old
+  obtain ⟨p, t, s, result, _, blocked⟩ := containment_spec kind .Blocked
+  have transfer := blocked rfl
+  refine ⟨old.1 || p, old.2.2.2 || s, ?_⟩
+  have merged := merge_spec old (p, true, true, s)
+  simp [result, transfer, merged, Policy.restrict]
+
 end Protocol

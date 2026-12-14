@@ -5,14 +5,39 @@ package = "fluxmail-engine"
 include = [
     "fluxmail_engine::submit::release_allowed",
     "fluxmail_engine::engine::contacts::recency_weight",
+    "fluxmail_engine::engine::outgoing::select_way_out",
+    "fluxmail_engine::sanitize::remote_mode",
+    "fluxmail_engine::sanitize::load_image",
+    "fluxmail_engine::engine::authorize::grant_identity_check",
+    "fluxmail_engine::login::credential_origin_allowed",
+    "fluxmail_engine::engine::outgoing::deliver::delivery_action",
+    "fluxmail_engine::engine::outgoing::retry_plan",
+    "fluxmail_engine::engine::backup::backup_format_supported",
+    "fluxmail_engine::engine::backup::backup_key_allowed",
+    "fluxmail_engine::engine::backup::restored_scope",
+    "fluxmail_engine::engine::backup::backup_identity_action",
+    "fluxmail_engine::driver::imap::sync::same_uid_epoch",
+    "fluxmail_engine::driver::imap::sync::recorded_uid_next",
 ]
 output-dir = "../../proofs/engine"
 
 [scenario.protocol]
 backend = "lean"
 package = "fluxmail-proto"
-include = ["fluxmail_proto::attachment_security::finding_policy"]
+include = [
+    "fluxmail_proto::attachment_security::finding_policy",
+    "fluxmail_proto::attachment_security::merge_restrictions",
+]
 output-dir = "../../proofs/protocol"
+
+[scenario.storage]
+backend = "lean"
+package = "fluxmail-store-sqlite"
+include = [
+    "fluxmail_store_sqlite::relocate::relocation_allowed",
+    "fluxmail_store_sqlite::migrate::migration_plan",
+]
+output-dir = "../../proofs/storage"
 
 [tools]
 aeneas = "build-2b9e3ea"

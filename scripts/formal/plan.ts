@@ -26,7 +26,7 @@ export function proofPlan(): Scenario[] {
     versions: { lean: string };
   };
   const names = Object.keys(config.scenario);
-  const packages = files("crates/*/Cargo.toml");
+  const packages = ["Cargo.toml", ...files("crates/*/Cargo.toml")];
   check(names.length, "hax.toml 缺少验证场景");
   same("hax 场景与证明目录", ["foundation", ...names], projects());
   check(load("proofs/foundation/lean-toolchain").trim() === config.versions.lean, "Foundation 工具链不一致");

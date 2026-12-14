@@ -1,4 +1,5 @@
 import Protocol.Extraction
+import Policy
 
 open fluxmail_proto.attachment_security
 namespace Protocol.Spec
@@ -17,5 +18,16 @@ def finding_spec : Prop := ∀ kind level,
 def containment_spec : Prop := ∀ kind level,
   ∃ preview transfer strip, finding_policy kind level = .ok (preview, transfer, strip) ∧
     (preview = true → transfer = true ∧ strip = true) ∧ (level = .Blocked → transfer = true)
+
+def merge_spec : Prop := ∀ current incoming : Policy.Restrictions,
+  merge_restrictions current incoming = .ok (Policy.restrict current incoming)
+
+-- A blocked finding must prevent both transfer paths even after merging
+-- into a report with independent, potentially asymmetric plugin flags.
+def accumulate_spec : Prop := ∀ kind (old : Policy.Restrictions),
+  ∃ p s, (do
+    let (preview, transfer, strip) ← finding_policy kind .Blocked
+    merge_restrictions old (preview, transfer, transfer, strip)) =
+    .ok (p, true, true, s)
 
 end Protocol.Spec
