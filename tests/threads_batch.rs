@@ -278,3 +278,87 @@ fn copying_leaves_originals_and_batch_filing_uses_the_chosen_folders() {
     app.press(SPAM).unwrap();
     wait_for_inbox(&mut app);
 }
+
+#[test]
+fn revisiting_a_cached_folder_drops_moved_and_deleted_messages() {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    app.press(TRASH).unwrap();
+    wait_for_empty(&mut app);
+    app.press(INBOX).unwrap();
+    wait_for_inbox(&mut app);
+    select_both(&mut app);
+    choose(&mut app, "Move to Trash");
+    wait_for_empty(&mut app);
+    app.press(TRASH).unwrap();
+    wait_for_inbox(&mut app);
+    select_both(&mut app);
+    app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
+    choose(&mut app, "Delete messages…");
+    app.wait_for("text:2 selected").unwrap();
+    wait_for_inbox(&mut app);
+    app.on_dialog(|dialog| {
+        assert_eq!(
+            dialog.title.as_deref(),
+            Some("Permanently delete 2 selected messages?")
+        );
+        DialogAnswer::Press("Delete permanently".to_owned())
+    });
+    choose(&mut app, "Delete messages…");
+    app.wait_for_gone(FIRST, Duration::from_secs(3)).unwrap();
+    app.press(SENT).unwrap();
+    app.wait_for("Unrelated delivery").unwrap();
+    app.press(TRASH).unwrap();
+    wait_for_empty(&mut app);
+    assert!(!app.screen().matches(SECOND).unwrap());
+}
+
+#[test]
+fn revisiting_unified_mail_and_search_excludes_a_removed_account() {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let departing = account(&mut db, "departing@example.org");
+        let inbox = folder(&mut db, departing, MailboxRole::Inbox, "INBOX");
+        db.insert_messages(
+            inbox,
+            vec![message(
+                8,
+                "Departing survey",
+                "This belongs to the removed account.",
+                true,
+            )],
+        )
+        .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for("Departing survey").unwrap();
+    app.type_text("label:Search mail", "survey").unwrap();
+    app.submit("label:Search mail").unwrap();
+    app.wait_for("On this device · up to 100 results").unwrap();
+    app.wait_for("Departing survey").unwrap();
+    app.press(SENT).unwrap();
+    app.wait_for("Unrelated delivery").unwrap();
+    app.press_key("Meta+,").unwrap();
+    app.wait_for("role:tab[Accounts]").unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Remove".to_owned()));
+    app.press("role:button[Remove departing@example.org]")
+        .unwrap();
+    app.wait_for_gone(
+        "role:button[Remove departing@example.org]",
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    app.press("role:button[Close Settings]").unwrap();
+    app.press(INBOX).unwrap();
+    wait_for_inbox(&mut app);
+    assert!(!app.screen().matches("Departing survey").unwrap());
+    app.type_text("label:Search mail", "survey").unwrap();
+    app.submit("label:Search mail").unwrap();
+    app.wait_for("On this device · up to 100 results").unwrap();
+    wait_for_inbox(&mut app);
+    assert!(!app.screen().matches("Departing survey").unwrap());
+}

@@ -1,6 +1,10 @@
 //! The mailbox's local results, search and synchronization controls.
 
-use std::rc::Rc;
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet, VecDeque},
+    rc::Rc,
+};
 
 mod batch;
 mod conversation;
@@ -8,7 +12,7 @@ mod conversation;
 pub(super) use conversation::conversation;
 
 use fluxmail_proto::{
-    Correspondent, FailureKind, Mailbox as Folder, MessageId, MessageScope, MessageSummary,
+    Correspondent, Event, FailureKind, Mailbox as Folder, MessageId, MessageScope, MessageSummary,
     SyncState,
 };
 use nsh_core::prelude::*;
@@ -22,6 +26,7 @@ use crate::{
 };
 
 const PAGE_SIZE: u32 = 50;
+const CACHED_SOURCES: usize = 6;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Filter {
@@ -47,10 +52,125 @@ enum Source {
     Search(SharedString),
 }
 
+#[derive(PartialEq)]
 struct Page {
     source: Source,
     rows: Vec<Rc<MessageSummary>>,
     more: bool,
+}
+
+enum RowChange<'a> {
+    Keep,
+    Remove,
+    Update(&'a MessageSummary),
+}
+
+impl Page {
+    /// Reflect changes to the visible prefix immediately. A fresh query fills
+    /// any holes and finds new matches, including changes to the search index.
+    fn apply(&self, store: Store, event: &Event) -> Option<Self> {
+        let remove_if = |remove| {
+            if remove {
+                RowChange::Remove
+            } else {
+                RowChange::Keep
+            }
+        };
+        match event {
+            Event::AccountRemoved { id } => self.patch_rows(|row| remove_if(row.account == *id)),
+            Event::MailboxesChanged { account, mailboxes } => self.patch_rows(|row| {
+                remove_if(
+                    row.account == *account
+                        && !mailboxes.iter().any(|folder| {
+                            folder.id == row.mailbox && self.source.includes_folder(folder)
+                        }),
+                )
+            }),
+            Event::MessagesRemoved { ids } => {
+                let ids: HashSet<_> = ids.iter().copied().collect();
+                self.patch_rows(|row| remove_if(ids.contains(&row.id)))
+            }
+            Event::MessagesUpserted(upserts) => {
+                let upserts: HashMap<_, _> = upserts.iter().map(|row| (row.id, row)).collect();
+                let mut mailboxes = None;
+                self.patch_rows(|row| {
+                    let Some(&new) = upserts.get(&row.id) else {
+                        return RowChange::Keep;
+                    };
+                    if new == row {
+                        return RowChange::Keep;
+                    }
+                    if matches!(self.source, Source::Mailbox(_)) && new.snoozed_until.is_some() {
+                        return RowChange::Remove;
+                    }
+                    if new.mailbox != row.mailbox
+                        && !mailboxes
+                            .get_or_insert_with(|| store.mailboxes())
+                            .iter()
+                            .any(|folder| {
+                                folder.id == new.mailbox && self.source.includes_folder(folder)
+                            })
+                    {
+                        return RowChange::Remove;
+                    }
+                    RowChange::Update(new)
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn patch_rows<'a>(
+        &self,
+        mut change: impl FnMut(&MessageSummary) -> RowChange<'a>,
+    ) -> Option<Self> {
+        let mut patched = None;
+        let mut resort = false;
+        for (index, row) in self.rows.iter().enumerate() {
+            let change = change(row);
+            if matches!(change, RowChange::Keep) && patched.is_none() {
+                continue;
+            }
+            let rows = patched.get_or_insert_with(|| {
+                let mut rows = Vec::with_capacity(self.rows.len());
+                rows.extend(self.rows.iter().take(index).cloned());
+                rows
+            });
+            match change {
+                RowChange::Keep => rows.push(Rc::clone(row)),
+                RowChange::Remove => {}
+                RowChange::Update(new) => {
+                    resort |= row.date != new.date;
+                    rows.push(Rc::new(new.clone()));
+                }
+            }
+        }
+        let mut rows = patched?;
+        if resort {
+            rows.sort_unstable_by_key(|row| Reverse((row.date, row.id)));
+        }
+        Some(Self {
+            source: self.source.clone(),
+            rows,
+            more: self.more,
+        })
+    }
+}
+
+impl Source {
+    fn includes_folder(&self, folder: &Folder) -> bool {
+        match self {
+            Self::Mailbox(MessageScope::Mailbox(id)) => folder.id == *id,
+            Self::Mailbox(MessageScope::Role(role)) => folder.role == *role,
+            Self::Search(_) => true,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct Snapshot {
+    revision: u64,
+    page: Rc<Page>,
 }
 
 #[derive(Clone, Copy)]
@@ -66,7 +186,8 @@ pub(super) struct MailList {
     auto_selected: Signal<bool>,
     revealed: Signal<Option<MessageId>>,
     scroll_target: Signal<Option<MessageId>>,
-    page: Resource<Rc<Page>, Message>,
+    page: Resource<(), Message>,
+    displayed: Memo<Option<Rc<Page>>>,
     visible: Memo<Vec<Rc<MessageSummary>>>,
     batch: batch::Selection,
 }
@@ -163,7 +284,35 @@ impl MailList {
                 limit.set(PAGE_SIZE);
             });
         });
-        let cached = stored(None::<(u64, Rc<Page>)>);
+        let cached = signal(VecDeque::<Snapshot>::new());
+        let active_page = signal(None::<Snapshot>);
+        effect(move || {
+            if !matches!(store.load(), Load::Ready) {
+                active_page.set(None);
+                cached.set(VecDeque::new());
+            } else if source.with(|source| {
+                active_page.with_untracked(|page| {
+                    page.as_ref()
+                        .is_some_and(|page| &page.page.source != source)
+                })
+            }) {
+                active_page.set(None);
+            }
+        });
+        let subscription = store.subscribe_events(move |event| {
+            let next = active_page.with_untracked(|active| {
+                let active = active.as_ref()?;
+                let page = active.page.apply(store, event)?;
+                Some(Snapshot {
+                    page: Rc::new(page),
+                    revision: active.revision,
+                })
+            });
+            if next.is_some() {
+                active_page.set(next);
+            }
+        });
+        cleanup(move || store.unsubscribe_event(subscription));
         let failed = stored(None::<(Source, Message)>);
         let page = resource(
             move || {
@@ -171,16 +320,20 @@ impl MailList {
                     .then(|| (source.get(), store.mail_revision(), limit.get()))
             },
             move |(source, revision, limit), info| async move {
-                let previous = cached.with(|cached| {
+                // Source switches always requery the first page. Pagination may
+                // take a matching, current prefix without loading it again.
+                let previous = active_page.with_untracked(|cached| {
                     cached
                         .as_ref()
-                        .filter(|(known_revision, page)| {
+                        .filter(|entry| {
                             !info.refetching
-                                && *known_revision == revision
-                                && page.source == source
-                                && u32::try_from(page.rows.len()).is_ok_and(|count| count < limit)
+                                && entry.revision == revision
+                                && entry.page.source == source
+                                && entry.page.more
+                                && u32::try_from(entry.page.rows.len())
+                                    .is_ok_and(|count| count < limit)
                         })
-                        .map(|(_, page)| Rc::clone(page))
+                        .map(|entry| Rc::clone(&entry.page))
                 });
                 let page = match load(store, source.clone(), limit, previous.as_deref()).await {
                     Ok(page) => {
@@ -200,10 +353,58 @@ impl MailList {
                         return Err(error);
                     }
                 };
-                cached.replace(Some((revision, Rc::clone(&page))));
-                Ok(page)
+                let snapshot = Snapshot { revision, page };
+                active_page.set(Some(snapshot.clone()));
+                let page = Rc::clone(&snapshot.page);
+                cached.update(|known| {
+                    known.retain(|entry| {
+                        entry.revision == revision && entry.page.source != page.source
+                    });
+                    const PREFIX: usize = PAGE_SIZE as usize;
+                    let prefix =
+                        if matches!(page.source, Source::Mailbox(_)) && page.rows.len() > PREFIX {
+                            Rc::new(Page {
+                                source: page.source.clone(),
+                                rows: page.rows.iter().take(PREFIX).cloned().collect(),
+                                more: true,
+                            })
+                        } else {
+                            page
+                        };
+                    known.push_front(Snapshot {
+                        revision,
+                        page: prefix,
+                    });
+                    known.truncate(CACHED_SOURCES);
+                });
+                Ok(())
             },
         );
+        let displayed = computed(move || {
+            if !matches!(store.load(), Load::Ready) {
+                return None;
+            }
+            let revision = store.mail_revision();
+            source.with(|source| {
+                active_page
+                    .with(|value| {
+                        value
+                            .as_ref()
+                            .filter(|value| &value.page.source == source)
+                            .map(|value| Rc::clone(&value.page))
+                    })
+                    .or_else(|| {
+                        cached.with(|known| {
+                            known
+                                .iter()
+                                .find(|entry| {
+                                    entry.revision == revision && &entry.page.source == source
+                                })
+                                .map(|entry| Rc::clone(&entry.page))
+                        })
+                    })
+            })
+        });
         // Look up an exact jump directly by ID. Old messages can be many
         // pages away, and extending the normal page would load unrelated mail.
         let jump_key = computed(move || {
@@ -215,14 +416,14 @@ impl MailList {
         });
         let jump = resource(
             move || jump_key.get(),
-            move |(id, scope, revision), _| async move {
-                if let Some(row) = cached.with(|cached| {
-                    let (known_revision, page) = cached.as_ref()?;
-                    if *known_revision == revision && page.source == Source::Mailbox(scope) {
-                        page.rows.iter().find(|row| row.id == id).cloned()
-                    } else {
-                        None
-                    }
+            move |(id, scope, _revision), _| async move {
+                if let Some(row) = displayed.with(|page| {
+                    page.as_ref()
+                        .filter(|page| page.source == Source::Mailbox(scope))?
+                        .rows
+                        .iter()
+                        .find(|row| row.id == id)
+                        .cloned()
                 }) {
                     return Ok(row);
                 }
@@ -245,10 +446,8 @@ impl MailList {
             let current_filter = filter.get();
             let selected_id = selection.get();
             source.with(|src| {
-                page.with(|page| {
-                    let rows = page
-                        .filter(|page| &page.source == src)
-                        .map_or(&[][..], |page| page.rows.as_slice());
+                displayed.with(|page| {
+                    let rows = page.as_ref().map_or(&[][..], |page| page.rows.as_slice());
                     // Temporarily reveal an out-of-page selection at the top.
                     // Leave the real page prefix and its cursor untouched.
                     let outside_page = match (src, selected_id) {
@@ -259,6 +458,7 @@ impl MailList {
                                 let row = row.filter(|row| row.id == id)?;
                                 if matches!(scope, MessageScope::Mailbox(folder) if row.mailbox != *folder)
                                     || rows.iter().any(|loaded| loaded.id == id)
+                                    || !store.accounts().iter().any(|account| account.id == row.account)
                                 {
                                     return None;
                                 }
@@ -293,6 +493,7 @@ impl MailList {
             revealed,
             scroll_target,
             page,
+            displayed,
             visible,
             batch: selection_batch,
         };
@@ -381,10 +582,7 @@ impl MailList {
     }
 
     fn with_page<T>(self, f: impl FnOnce(Option<&Page>) -> T) -> T {
-        self.source.with(|source| {
-            self.page
-                .with(|page| f(page.map(Rc::as_ref).filter(|page| &page.source == source)))
-        })
+        self.displayed.with(|page| f(page.as_deref()))
     }
 
     fn set_selection(self, id: Option<MessageId>) {
@@ -420,9 +618,8 @@ impl MailList {
             return;
         }
         let keep_selection = self.selection.get_untracked().is_some_and(|id| {
-            self.visible.with_untracked(|rows| {
-                rows.iter().any(|row| row.id == id && kind.matches(row))
-            })
+            self.visible
+                .with_untracked(|rows| rows.iter().any(|row| row.id == id && kind.matches(row)))
         });
         batch(|| {
             if !keep_selection {
@@ -436,7 +633,8 @@ impl MailList {
     pub(super) fn selected(self) -> Memo<Option<Rc<MessageSummary>>> {
         computed(move || {
             let id = self.selection.get()?;
-            self.visible.with(|rows| rows.iter().find(|row| row.id == id).cloned())
+            self.visible
+                .with(|rows| rows.iter().find(|row| row.id == id).cloned())
         })
     }
 }
