@@ -649,6 +649,36 @@ fn secret_of(fx: &Fixture, id: KeyId) -> Option<String> {
     fx.secrets.get(SecretSlot::PrivateKey(id)).unwrap()
 }
 
+#[test]
+fn a_failed_metadata_write_restores_the_old_secret_or_removes_the_new_slot() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    let id = KeyId::new(1);
+    let slot = SecretSlot::PrivateKey(id);
+    for before in [None, Some("previous".to_owned())] {
+        fx.secrets.set(slot, "replacement").unwrap();
+        let result = super::finish_key_write::<()>(
+            &engine.shared,
+            slot,
+            before.clone(),
+            Err(Error::Poisoned),
+            Error::KeyNotFound(id),
+        );
+        assert!(matches!(result, Err(Error::Poisoned)));
+        assert_eq!(secret_of(&fx, id), before);
+        fx.secrets.set(slot, "replacement").unwrap();
+        let missing = super::finish_key_write::<()>(
+            &engine.shared,
+            slot,
+            before.clone(),
+            Ok(None),
+            Error::KeyNotFound(id),
+        );
+        assert!(matches!(missing, Err(Error::KeyNotFound(key)) if key == id));
+        assert_eq!(secret_of(&fx, id), before);
+    }
+}
+
 fn revoke_command(id: KeyId) -> Command {
     Command::RevokeKey {
         id,

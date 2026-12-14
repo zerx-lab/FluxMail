@@ -623,14 +623,48 @@ fn replace_with_secret(
         Ok(mut storage) => storage.replace_key(id, new).map_err(Error::from),
         Err(error) => Err(error),
     };
-    match replaced {
-        Ok(Some(_)) => Ok(()),
-        failed => {
-            match before {
-                Some(before) => restore_secret(shared, slot, &before),
-                None => forget_secret(shared, slot),
-            }
-            Err(failed.err().unwrap_or(Error::KeyNotFound(id)))
+    finish_key_write(shared, slot, before, replaced, Error::KeyNotFound(id))
+}
+
+enum KeyWrite<T, E> {
+    Commit,
+    Restore(T, E),
+    Remove(E),
+}
+
+// Retain the original error, even if compensating the keychain also fails.
+fn key_write<T, K, E>(
+    before: Option<T>,
+    result: Result<Option<K>, E>,
+    missing: E,
+) -> KeyWrite<T, E> {
+    let failure = match result {
+        Ok(Some(_)) => return KeyWrite::Commit,
+        Ok(None) => missing,
+        Err(error) => error,
+    };
+    match before {
+        Some(old) => KeyWrite::Restore(old, failure),
+        None => KeyWrite::Remove(failure),
+    }
+}
+
+fn finish_key_write<K>(
+    shared: &Shared,
+    slot: SecretSlot,
+    before: Option<String>,
+    result: Result<Option<K>, Error>,
+    missing: Error,
+) -> Result<(), Error> {
+    match key_write(before, result, missing) {
+        KeyWrite::Commit => Ok(()),
+        KeyWrite::Restore(old, error) => {
+            restore_secret(shared, slot, &old);
+            Err(error)
+        }
+        KeyWrite::Remove(error) => {
+            forget_secret(shared, slot);
+            Err(error)
         }
     }
 }
@@ -735,15 +769,16 @@ fn put_key_and_secret(shared: &Shared, new: NewKey, secret: Option<String>) -> R
         drop(storage);
         let before = shared.secrets.get(slot)?;
         shared.secrets.set(slot, secret)?;
-        let stored = shared.lock()?.put_key(new);
-        if let Err(error) = stored {
-            if let Some(before) = before {
-                restore_secret(shared, slot, &before);
-            } else {
-                forget_secret(shared, slot);
-            }
-            return Err(error.into());
-        }
+        let stored = shared
+            .lock()
+            .and_then(|mut storage| storage.put_key(new).map(Some).map_err(Error::from));
+        finish_key_write(
+            shared,
+            slot,
+            before,
+            stored,
+            Error::KeyNotFound(previous.info.id),
+        )?;
         shared
             .unlocked
             .lock()
