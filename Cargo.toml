@@ -154,6 +154,7 @@ serde.workspace = true
 serde_json.workspace = true
 jiff.workspace = true
 whatlang = "0.18"
+url = "2.5"
 sha2.workspace = true
 roxmltree.workspace = true
 ammonia.workspace = true

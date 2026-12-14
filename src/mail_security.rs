@@ -332,10 +332,20 @@ pub(crate) fn parse_bridge_message(raw: &str) -> Option<BridgeMessage> {
             let href = value
                 .get("href")
                 .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
+                .and_then(link_destination);
             Some(BridgeMessage::Hover(href))
         }
+        _ => None,
+    }
+}
+
+/// Show the actual origin without credentials, tracking parameters or tokens.
+/// Clicks still go through `inspect_link` with the original, unmodified href.
+fn link_destination(href: &str) -> Option<String> {
+    let url = url::Url::parse(href).ok()?;
+    match url.scheme() {
+        "http" | "https" => Some(url.origin().ascii_serialization()),
+        "mailto" if !url.path().is_empty() => Some(format!("mailto:{}", url.path())),
         _ => None,
     }
 }
@@ -1838,6 +1848,38 @@ mod tests {
             parse_bridge_message(r#"{"type":"hover","href":null}"#),
             Some(BridgeMessage::Hover(None))
         );
+    }
+
+    #[test]
+    fn hover_shows_the_destination_but_click_retains_the_full_link() {
+        let href = format!(
+            "https://trusted.example@track.example:8443/path?t={}#token",
+            "x".repeat(4096)
+        );
+        let hover = serde_json::json!({"type":"hover", "href":href});
+        assert_eq!(
+            parse_bridge_message(&hover.to_string()),
+            Some(BridgeMessage::Hover(Some(
+                "https://track.example:8443".into()
+            )))
+        );
+        let click = serde_json::json!({"type":"link", "href":href});
+        assert_eq!(
+            parse_bridge_message(&click.to_string()),
+            Some(BridgeMessage::Link {
+                href,
+                text: String::new()
+            })
+        );
+        assert_eq!(
+            link_destination("mailto:a@example.org?body=secret").as_deref(),
+            Some("mailto:a@example.org")
+        );
+        assert_eq!(
+            link_destination("http://[::1]:8080/a").as_deref(),
+            Some("http://[::1]:8080")
+        );
+        assert_eq!(link_destination("javascript:alert(1)"), None);
     }
 
     #[test]
