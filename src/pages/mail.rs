@@ -4,7 +4,10 @@
 //! `UISplitViewController` there. Where the window is compact one column
 //! shows at a time.
 
-use fluxmail_proto::{Account, Mailbox as Folder, MailboxRole};
+mod folders;
+
+use fluxmail_proto::{Account, AccountId, Mailbox as Folder, MailboxRole};
+use nsh_base::ColumnVisibility;
 use nsh_core::prelude::*;
 
 use super::{
@@ -18,8 +21,8 @@ use super::{
 use crate::{
     extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
-    nav::{AddStep, ComposeRequest, Mailbox, Nav, SettingsSection, ensure_nav},
-    store::{ColumnLayout, Store, use_store},
+    nav::{AddStep, ComposeRequest, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
+    store::{ColumnLayout, Store, folders::visible_in_sidebar, use_store},
     ui::{
         self, ButtonSize, Icon, PaneSurface, TabsVariant, Variant, danger_menu_item, menu_item,
         menu_trigger, tab_item,
@@ -104,6 +107,19 @@ fn unread(store: Store, mailbox: Mailbox) -> u32 {
 /// under its collapsible header, then adding an account.
 fn sidebar(store: Store, nav: Nav) -> AnyElement {
     let extensions = ensure_extensions();
+    let managing = signal(None::<AccountId>);
+    effect(move || {
+        if nav.active() == Tab::Mail && nav.folder().is_some_and(|id| !store.folder_selectable(id))
+        {
+            batch(|| {
+                let was_sidebar = nav.columns() == ColumnVisibility::All;
+                nav.select_mailbox(Mailbox::Inbox);
+                if was_sidebar {
+                    nav.show_mailboxes();
+                }
+            });
+        }
+    });
     let can_send = move || {
         store
             .accounts()
@@ -144,7 +160,7 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
                     .on_press(move || nav.open_compose(ComposeRequest::New)),
             )
     });
-    pane.content(
+    let content = pane.content(
         scroll().flex_1().child(
             view()
                 .px_2()
@@ -167,7 +183,7 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
                 .child(each(
                     move || store.accounts(),
                     |account: &Account| account.id,
-                    move |account, _| account_section(store, nav, account),
+                    move |account, _| account_section(store, nav, account, managing),
                 ))
                 .child(
                     view().pt_2().child(
@@ -177,12 +193,23 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
                 )
                 .child(extensions.render_slot(SlotId::SidebarBottom)),
         ),
-    )
+    );
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(content)
+        .child(folders::management(store, managing))
+        .into_element()
 }
 
 /// An account of the sidebar: its collapsible row with unread count and
-/// menu (settings, remove), and its folders nested under it.
-fn account_section(store: Store, nav: Nav, account: ReadSignal<Account>) -> impl IntoElement {
+/// menu, and the folders shown beneath it.
+fn account_section(
+    store: Store,
+    nav: Nav,
+    account: ReadSignal<Account>,
+    managing: Signal<Option<AccountId>>,
+) -> impl IntoElement {
     let expanded = signal(true);
     let label = move || account.with(|account| account.label().to_owned());
     let name = move || {
@@ -192,6 +219,13 @@ fn account_section(store: Store, nav: Nav, account: ReadSignal<Account>) -> impl
         )
     };
     let actions = ui::trailing_menu(menu_trigger(ButtonSize::Xs, Icon::More, name))
+        .child(menu_item(
+            Some(Icon::Folder),
+            tr("mailbox.manage.open"),
+            move || {
+                managing.set(Some(account.with_untracked(|account| account.id)));
+            },
+        ))
         .child(menu_item(
             Some(Icon::Settings),
             tr("accounts.settings"),
@@ -206,8 +240,8 @@ fn account_section(store: Store, nav: Nav, account: ReadSignal<Account>) -> impl
         .into_element();
     let folders = move || {
         let id = account.with(|account| account.id);
-        let mut folders = store.mailboxes();
-        folders.retain(|folder| folder.account == id && folder.selectable);
+        let mut folders = store.account_folders(id);
+        folders.retain(visible_in_sidebar);
         folders.sort_unstable_by(|a, b| {
             crate::nav::folder_sort_rank(a)
                 .cmp(&crate::nav::folder_sort_rank(b))
@@ -262,8 +296,13 @@ fn account_section(store: Store, nav: Nav, account: ReadSignal<Account>) -> impl
 fn folder_item(nav: Nav, folder: ReadSignal<Folder>) -> impl IntoElement {
     let id = move || folder.with(|folder| folder.id);
     let unread = move || folder.with(|folder| folder.unread);
-    ui::sidebar_row(
-        folder.with_untracked(|folder| folder_glyph(folder.role)),
+    let glyph = computed(move || folder.with(|folder| folder_glyph(folder.role)));
+    ui::sidebar_row_with_leading(
+        dynamic(move || {
+            ui::theme::folder_glyph(glyph.get(), move || {
+                folder.with(|folder| folders::color_indicator(folder.color.as_ref()))
+            })
+        }),
         move || folder.with(crate::nav::folder_display_name),
         move || nav.folder() == Some(id()),
     )

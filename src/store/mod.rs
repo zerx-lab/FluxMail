@@ -10,6 +10,7 @@ mod columns;
 mod compose;
 mod contact_tools;
 mod contacts;
+pub(crate) mod folders;
 mod gmail;
 mod mail;
 mod mail_alerts;

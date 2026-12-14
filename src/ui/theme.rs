@@ -2,13 +2,61 @@
 //! theme) with the picked palette of `themes/` over it. Every color the app
 //! draws with is a token of the result; no color is written in Rust.
 
-use nsh_base::Theme;
+use std::sync::LazyLock;
+
+use fluxmail_proto::MailboxColor;
+use nsh_base::{Theme, theme};
+use nsh_core::prelude::*;
 use serde_json::Value;
+
+use super::{Icon, IconSize, icon};
 
 use crate::store::Palette;
 
 /// The base theme: what `nsh.json` `"theme"` names.
 const BASE: &str = include_str!("../../theme.json");
+
+/// The base light palette uses colors supported by Gmail's label API.
+/// Keep the server value independent of appearance and host theme overrides.
+static FOLDER_COLORS: LazyLock<Option<Value>> = LazyLock::new(|| {
+    let mut base: Value = serde_json::from_str(BASE).ok()?;
+    Some(base.get_mut("cssVars")?.get_mut("light")?.take())
+});
+
+fn folder_color_channels(token: &'static str) -> Option<(&'static str, &'static str)> {
+    let palette = FOLDER_COLORS.as_ref()?;
+    Some((
+        palette.get("folder-label-text")?.as_str()?,
+        palette.get(token)?.as_str()?,
+    ))
+}
+
+pub(crate) fn folder_color_value(token: &'static str) -> Option<MailboxColor> {
+    let (text, background) = folder_color_channels(token)?;
+    Some(MailboxColor {
+        text: text.to_ascii_lowercase(),
+        background: background.to_ascii_lowercase(),
+    })
+}
+
+pub(crate) fn folder_color_matches(token: &'static str, color: &MailboxColor) -> bool {
+    folder_color_channels(token).is_some_and(|(text, background)| {
+        color.text.eq_ignore_ascii_case(text) && color.background.eq_ignore_ascii_case(background)
+    })
+}
+
+pub(crate) fn folder_swatch(token: &'static str) -> Option<AdaptiveColor> {
+    theme().color(token)
+}
+
+/// A server's folder color is user data. Known presets use their
+/// appearance-aware swatches, and other valid colors use the server value.
+pub(crate) fn folder_glyph(
+    glyph: Icon,
+    paint: impl Fn() -> Option<AdaptiveColor> + 'static,
+) -> impl IntoElement {
+    icon(glyph, IconSize::Sm).text_color(move || paint().unwrap_or_else(|| theme().sidebar_primary))
+}
 
 /// The theme file of a palette: only the tokens it changes.
 fn palette_file(palette: Palette) -> Option<&'static str> {
