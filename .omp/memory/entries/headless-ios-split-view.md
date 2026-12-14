@@ -3,7 +3,7 @@ id: headless-ios-split-view
 kind: gotcha
 summary: Headless 默认 Os 是 iOS,split_view 在 iOS 是系统 UISplitViewController、Headless 不布局(按钮报 covered);手机分栏测试设 Os::Android
 anchors: [tests/accounts.rs, tests/mail.rs, src/pages/mail.rs]
-verified: 2026-12-12
+verified: 2026-12-14
 ttl_days: 90
 ---
 

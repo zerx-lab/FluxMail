@@ -19,6 +19,7 @@
 - [server-api-quirks](entries/server-api-quirks.md) · fact · Graph messageRule PATCH 整体替换 conditions/actions,无旗标动作，定时自动回复须起止俱全;Gmail 过滤器无 update、转发需已验证地址;JMAP 状态随计数变化、延迟发送靠 HOLDFOR 而非 holdUntil;SMTP FUTURERELEASE 不可撤回
 - [carddav-single-host](entries/carddav-single-host.md) · decision · fluxmail-carddav 只把凭据发往账户配置 URL 的主机,重定向或 href 指向其他主机即报 Protocol 错误;iCloud 这类跨主机服务商因此不可用,放宽前先设计按主机授权
 - [cargo-shared-target-lock](entries/cargo-shared-target-lock.md) · gotcha · 本机 huacnlee cargo 忽略 CARGO_TARGET_DIR/build-dir,所有检出共用 ~/.cargo/targets 并按单元 flock;多个子代理同时冷编译(如 rustup 更新后)会互锁挂死,需杀掉卡住的 cargo 后串行构建
+- [relay-borrow-nightly](entries/relay-borrow-nightly.md) · gotcha · Relay::open 在 rustc 1.100.1 stable 触发 E0499，本机默认 1.102.0-nightly 可编译，切工具链后注意还原 RUSTUP_TOOLCHAIN
 - [mail-parser-charset-gaps](entries/mail-parser-charset-gaps.md) · gotcha · mail-parser(full_encoding)把 ISO-2022-KR 与 HZ-GB-2312 整段替换为占位符,引擎在 parse/charsets.rs 自行解码;新增字符集问题先查这里
 - [pgp-crate-quirks](entries/pgp-crate-quirks.md) · gotcha · pgp 0.21.1:锁定私钥签名只报 invalid input(先查 is_encrypted 返回 PassphraseRequired);v6 有效期在直接密钥签名里;secret::export 忽略 public 参数，吊销/续期后用 Crypto::update_secret 同步
 - [carddav-ntlm-connection](entries/carddav-ntlm-connection.md) · decision · CardDAV 的 HTTP NTLM 每个请求在同一连接上走完三步握手,依赖 agent 每主机只留一条空闲连接加交换锁;服务器在 NTLM 质询里回 Connection: close 即报 Protocol 错误
@@ -30,7 +31,7 @@
 - [nsh-part-state-styles](entries/nsh-part-state-styles.md) · gotcha · NSH 0.9.0 组件部件样式(item_style 等 TextPartStyle/StyleRefinement)没有 focus:/hover: 变体方法,状态样式只能走 *_class 主题类(如 focus:bg-accent);View::expanded_style 收 Style 值不收闭包
 - [qq-imap-quirks](entries/qq-imap-quirks.md) · fact · QQ 邮箱 XMIMAP4Server 登录后声明 IDLE 但实测不实时推送 EXISTS(SMTP 与 APPEND 到达后 20s 内及 DONE 均无推送),且新邮件到达后 SELECT 的 UIDNEXT 可能滞后小于实际新邮件 UID;无 CONDSTORE/UNSELECT
 - [modular-hot-ui-architecture](entries/modular-hot-ui-architecture.md) · preference · UI 架构目标:页面与业务块低耦合、独立组合和替换;区分 TSX 扩展点与生产宿主的 .nshpkg 更新能力
-- [nsh-bound-overrides-static-style](entries/nsh-bound-overrides-static-style.md) · gotcha · NSH StyleRefinement::resolved 先应用静态属性再执行响应式闭包,因此后调用静态 .rounded_full() 无法覆盖先前的 .rounded(fn);需圆形的按钮不能先绑定响应式圆角
+- [nsh-bound-overrides-static-style](entries/nsh-bound-overrides-static-style.md) · gotcha · NSH StyleRefinement::resolved 先应用静态属性再执行响应式闭包，圆形按钮只设 .rounded_full()，不能先绑定 .rounded(fn)
 - [nsh-rn-layout-defaults](entries/nsh-rn-layout-defaults.md) · gotcha · NSH 沿用 React Native 布局默认值(flex_shrink 0、最小尺寸 0、列方向):flex 子项空间不足时不会自动收缩,须显式 .flex_shrink(1.0) 或 .flex_1();只写 min_w(0)+overflow_hidden 只会被裁切
 - [nsh-overlay-cancel-steals-escape](entries/nsh-overlay-cancel-steals-escape.md) · gotcha · NSH overlay 一旦监听 on_cancel,核心就注册最高优先级的 Escape 绑定(When::Always),抢在命令面板、对话框、搜索框之前吃掉第一次 Escape;不持焦点的浮层(错误通知)不要监听 on_cancel
 - [visual-harness-macos](entries/visual-harness-macos.md) · fact · 目视检查用 nsh test <x>.test.tsx --target macos:app.screenshot(path) 在真实 AppKit 出 PNG(headless 不出图),app.layout(selector) 量尺寸;默认后台窗口不抢焦点,--foreground 才成为活动应用;种子数据靠 TSX 入口把 sqlite 写进 process.dataDir 再挂 <App ephemeral />;open 的 width/height 在 macOS 不生效(窗口先开 480×360),open 后须立刻 setViewport;本机真实点击会以 PressOutside 随机关掉已打开的菜单

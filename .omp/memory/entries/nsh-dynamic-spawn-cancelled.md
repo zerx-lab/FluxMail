@@ -3,7 +3,7 @@ id: nsh-dynamic-spawn-cancelled
 kind: gotcha
 summary: NSH 0.9.0 中 dynamic 重建会取消旧 Owner 下的 spawn；跨重建任务用稳定父 Owner::run，条件显隐用 when
 anchors: [src/pages/mail_reader.rs, src/ui/attachment_viewer.rs]
-verified: 2026-12-12
+verified: 2026-12-14
 ---
 
 - **结论**: 在 `dynamic(...)` 子树内的按钮/回调里，若写入会触发该 `dynamic` 重建的 signal，随后(或之前)直接 `spawn(...)`，`spawn` 绑定的 `Owner::current()` 会被同步 dispose，任务在开始前就被 `handle.cancel()` 静默取消。

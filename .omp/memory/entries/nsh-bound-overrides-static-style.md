@@ -1,9 +1,9 @@
 ---
 id: nsh-bound-overrides-static-style
 kind: gotcha
-summary: NSH StyleRefinement::resolved 先应用静态属性再执行响应式闭包,因此后调用静态 .rounded_full() 无法覆盖先前的 .rounded(fn);需圆形的按钮不能先绑定响应式圆角
+summary: NSH StyleRefinement::resolved 先应用静态属性再执行响应式闭包，圆形按钮只设 .rounded_full()，不能先绑定 .rounded(fn)
 anchors: [src/ui/button.rs, src/ui/reader.rs]
-verified: 2026-12-12
+verified: 2026-12-14
 ---
 
 ## 结论
@@ -14,4 +14,4 @@ verified: 2026-12-12
 
 ## 证据
 - `nsh-core-0.9.0/src/element/style.rs` `bind_value` 与 `resolved()`。
-- 修复前 `src/ui/reader.rs::actions_trigger` 和 `src/ui/button.rs::header_button` 悬停时呈现 4pt 圆角矩形而非圆形。
+- `src/ui/reader.rs::toolbar_button` 直接设静态圆角，`src/ui/button.rs` 将圆形与响应式圆角分支分开，避免悬停时退回 4pt 圆角矩形。

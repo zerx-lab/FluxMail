@@ -3,7 +3,7 @@ id: modular-hot-ui-architecture
 kind: preference
 summary: UI 架构目标:页面与业务块低耦合、独立组合和替换;区分 TSX 扩展点与生产宿主的 .nshpkg 更新能力
 anchors: [src/lib.rs, src/extensions.rs, src/bridge.rs, src/nav.rs, src/commands.rs, src/pages/mod.rs]
-verified: 2026-12-12
+verified: 2026-12-14
 ---
 
 ## 结论
