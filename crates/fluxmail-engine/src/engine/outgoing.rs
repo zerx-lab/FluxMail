@@ -31,6 +31,26 @@ pub(crate) use deliver::drain;
 
 const MDN_SENT: &str = "$MDNSent";
 
+enum Cancellation {
+    Irreversible,
+    RequestRemote,
+    Busy,
+    Undo,
+    Discard,
+}
+
+fn cancellation(phase: &OutboxPhase, working: bool) -> Cancellation {
+    match phase {
+        OutboxPhase::ServerHeld { .. } => Cancellation::Irreversible,
+        OutboxPhase::ServerPending { .. } => Cancellation::RequestRemote,
+        // A worker querying capabilities has not reserved the send yet.
+        OutboxPhase::UndoWindow { .. } => Cancellation::Undo,
+        _ if working => Cancellation::Busy,
+        OutboxPhase::Ready | OutboxPhase::LocalHold { .. } => Cancellation::Undo,
+        _ => Cancellation::Discard,
+    }
+}
+
 /// What a message's list header lets the engine do to leave the list.
 enum WayOut<U = String, M = parse::Mailto> {
     /// A one-click request (RFC 8058) to the URL, which the message's DKIM
@@ -576,41 +596,26 @@ impl Engine {
     pub(super) fn cancel_outgoing(&self, id: OutboxId) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let entry = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
-        if matches!(entry.phase, OutboxPhase::ServerHeld { .. }) {
-            return Err(invalid(
+        match cancellation(&entry.phase, entry.item.state == OutboxState::Working) {
+            Cancellation::Irreversible => Err(invalid(
                 "the server holds this message and cannot give it back",
-            ));
+            )),
+            Cancellation::Busy => Err(invalid("the outbox entry is being worked on")),
+            Cancellation::RequestRemote => {
+                let mut phase = entry.phase;
+                if let OutboxPhase::ServerPending { cancel, .. } = &mut phase {
+                    *cancel = true;
+                }
+                storage.set_outbox_progress(id, None, Some(&phase))?;
+                self.shared.wake(entry.item.account);
+                Ok(())
+            }
+            Cancellation::Undo => finish_cancel(&mut storage, id, entry.item.account),
+            Cancellation::Discard => {
+                storage.delete_outbox(id)?;
+                announce_outbox(&storage)
+            }
         }
-        if let OutboxPhase::ServerPending {
-            submission, until, ..
-        } = entry.phase
-        {
-            storage.set_outbox_progress(
-                id,
-                None,
-                Some(&OutboxPhase::ServerPending {
-                    submission,
-                    until,
-                    cancel: true,
-                }),
-            )?;
-            self.shared.wake(entry.item.account);
-            return Ok(());
-        }
-        // The capability check has not started a submission and can still be undone.
-        if entry.item.state == OutboxState::Working
-            && !matches!(entry.phase, OutboxPhase::UndoWindow { .. })
-        {
-            return Err(invalid("the outbox entry is being worked on"));
-        }
-        if matches!(
-            entry.phase,
-            OutboxPhase::Ready | OutboxPhase::UndoWindow { .. } | OutboxPhase::LocalHold { .. }
-        ) {
-            return finish_cancel(&mut storage, id, entry.item.account);
-        }
-        storage.delete_outbox(id)?;
-        announce_outbox(&storage)
     }
 
     pub(super) fn retry_outgoing(&self, id: OutboxId) -> Result<(), Error> {

@@ -569,6 +569,12 @@ fn hold_locally(
     deliver(ctx, account, &current, relay)
 }
 
+// A pending poll may have raced with cancellation. Match the specific remote
+// submission before acting on state observed after the network round trip.
+fn cancel_after_poll(status: SubmissionStatus, claimed: bool, pending: Option<bool>) -> bool {
+    matches!(status, SubmissionStatus::Pending) && (claimed || matches!(pending, Some(true)))
+}
+
 fn reconcile_submission(
     ctx: &Ctx<'_>,
     account: &Account,
@@ -583,18 +589,21 @@ fn reconcile_submission(
     }
     let mut session = store_session(ctx, account, settings)?;
     let mut status = session.submission_status(submission)?;
-    if status == SubmissionStatus::Pending
-        && (cancel
-            || ctx
-                .lock()?
-                .outbox_entry(entry.item.id)?
-                .is_some_and(|current| {
-                    matches!(
-                        current.phase,
-                        OutboxPhase::ServerPending { cancel: true, .. }
-                    )
-                }))
-    {
+    let latest = if status == SubmissionStatus::Pending && !cancel {
+        ctx.lock()?
+            .outbox_entry(entry.item.id)?
+            .and_then(|current| match current.phase {
+                OutboxPhase::ServerPending {
+                    submission: current_id,
+                    cancel,
+                    ..
+                } if current_id == submission => Some(cancel),
+                _ => None,
+            })
+    } else {
+        None
+    };
+    if cancel_after_poll(status, cancel, latest) {
         match session.cancel_submission(submission) {
             Ok(()) => status = SubmissionStatus::Canceled,
             Err(error)
