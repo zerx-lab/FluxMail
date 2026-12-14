@@ -1,21 +1,33 @@
 //! Local conversations and commands that operate on a selected set of messages.
 
-use fluxmail_proto::{Command, Query, Response, ThreadId, ThreadNode};
+use fluxmail_proto::{
+    AccountId, Command, CorrespondenceCursor, CorrespondencePage, MessageId, Query, RemoteSearch,
+    Response, Search, SearchCriteria, SearchCursor, SearchScope, ThreadId,
+};
 
 use super::{Message, Store};
 
+const PAGE_SIZE: u32 = 20;
+
 impl Store {
-    /// Stored conversation members in reading order, breaking date ties by id.
-    pub(crate) async fn conversation(self, id: ThreadId) -> Result<Vec<ThreadNode>, Message> {
+    /// One page of the other stored messages, newest first.
+    pub(crate) async fn conversation(
+        self,
+        id: ThreadId,
+        exclude: MessageId,
+        after: Option<CorrespondenceCursor>,
+    ) -> Result<CorrespondencePage, Message> {
         match self
-            .request(Query::Thread { id })
+            .request(Query::ThreadPage {
+                id,
+                exclude,
+                after,
+                limit: PAGE_SIZE,
+            })
             .await
             .map_err(mail_error)?
         {
-            Response::Thread(mut nodes) => {
-                nodes.sort_unstable_by_key(|node| (node.message.date, node.message.id));
-                Ok(nodes)
-            }
+            Response::ThreadPage(page) => Ok(page),
             _ => Err(Message::MailOperation),
         }
     }
@@ -25,6 +37,38 @@ impl Store {
         self.send(Command::FetchThread { thread })
             .await
             .map_err(mail_error)
+    }
+
+    /// Server From searches can also match display names and partial addresses.
+    /// The reader shows only exact matches from the resulting stored envelopes.
+    pub(crate) async fn fetch_sender_history(
+        self,
+        account: AccountId,
+        address: String,
+        cursor: Option<SearchCursor>,
+    ) -> Result<Option<SearchCursor>, Message> {
+        let request = Search {
+            scope: SearchScope::Account(account),
+            criteria: SearchCriteria {
+                from: Some(address),
+                ..SearchCriteria::default()
+            },
+            remote: true,
+            limit: PAGE_SIZE,
+            cursor,
+        };
+        let Response::Search(result) = self
+            .request(Query::Search(request))
+            .await
+            .map_err(mail_error)?
+        else {
+            return Err(Message::MailOperation);
+        };
+        match result.remote {
+            RemoteSearch::Complete => Ok(result.next),
+            RemoteSearch::Failed(error) => Err(mail_error(super::describe(&error))),
+            RemoteSearch::NotRequested => Err(Message::MailOperation),
+        }
     }
 
     pub(crate) async fn run_mail_batch(self, commands: Vec<Command>) -> Result<(), Message> {

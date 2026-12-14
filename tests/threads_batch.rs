@@ -201,11 +201,16 @@ fn conversation_orders_messages_and_opens_replies_from_other_folders() {
     const OPENING: &str = "id:mail-conversation >> role:button[Observation opens]";
     const REPLY: &str = "id:mail-conversation >> role:button[Observation reply]";
     app.wait_for("The opening report is here.").unwrap();
-    app.wait_for(OPENING).unwrap();
     app.wait_for(REPLY).unwrap();
-    let opening = app.screen().layout(OPENING).unwrap().unwrap().bounds;
+    assert!(!app.screen().matches(OPENING).unwrap());
+    let body = app
+        .screen()
+        .layout("The opening report is here.")
+        .unwrap()
+        .unwrap()
+        .bounds;
     let reply = app.screen().layout(REPLY).unwrap().unwrap().bounds;
-    assert!(opening.origin.y < reply.origin.y);
+    assert!(body.origin.y + body.size.height <= reply.origin.y);
     assert!(
         !app.screen()
             .matches("id:mail-conversation >> text:Unrelated alert")
@@ -213,8 +218,165 @@ fn conversation_orders_messages_and_opens_replies_from_other_folders() {
     );
     app.press(REPLY).unwrap();
     app.wait_for("The submitted follow-up is here.").unwrap();
+    app.wait_for(OPENING).unwrap();
+    assert!(!app.screen().matches(REPLY).unwrap());
     app.press(OPENING).unwrap();
     app.wait_for("The opening report is here.").unwrap();
+    app.press("id:mail-sender-history >> role:button[Unrelated alert]")
+        .unwrap();
+    app.wait_for("Outside this conversation.").unwrap();
+    app.wait_for_gone("id:mail-conversation", Duration::from_secs(3))
+        .unwrap();
+}
+
+#[test]
+fn sender_search_reports_an_unavailable_server_and_keeps_the_cached_history() {
+    let dir = tempdir().unwrap();
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let owner = account(&mut db, "reader@example.org");
+        // The ephemeral keychain has no credentials for this account.
+        db.set_account_settings(owner, &ServerSettings::Gmail(Default::default()))
+            .unwrap();
+        let inbox = folder(&mut db, owner, MailboxRole::Inbox, "INBOX");
+        db.insert_messages(
+            inbox,
+            vec![
+                message(1, "Earlier order", "Earlier details.", true),
+                message(2, "New order", "Order details.", true),
+            ],
+        )
+        .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    let earlier = "id:mail-sender-history >> role:button[Earlier order]";
+    app.wait_for(earlier).unwrap();
+    app.press("role:button[Find messages from this sender on server]")
+        .unwrap();
+    app.wait_for("id:pane-reader >> text:Couldn’t search the server for messages from this sender")
+        .unwrap();
+    app.press(earlier).unwrap();
+    app.wait_for("Earlier details.").unwrap();
+}
+
+#[test]
+fn sender_history_pages_independent_subjects_only_within_the_open_account() {
+    let dir = tempdir().unwrap();
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let owner = account(&mut db, "reader@example.org");
+        let other = account(&mut db, "another@example.org");
+        let inbox = folder(&mut db, owner, MailboxRole::Inbox, "INBOX");
+        let archive = folder(&mut db, owner, MailboxRole::Archive, "Archive");
+        let separate = folder(&mut db, other, MailboxRole::Archive, "Archive");
+        db.insert_messages(
+            inbox,
+            vec![message(50, "New order", "Order details.", true)],
+        )
+        .unwrap();
+        let mut history: Vec<_> = (1..=23)
+            .map(|uid| {
+                let mut row = message(uid, &format!("Invoice {uid:02}"), "Older invoice.", true);
+                row.from.as_mut().unwrap().address = "Sky@EXAMPLE.org".into();
+                row
+            })
+            .collect();
+        let mut similar = message(40, "Another address", "Different address.", true);
+        similar.from.as_mut().unwrap().address = "not-sky@example.org".into();
+        history.push(similar);
+        db.insert_messages(archive, history).unwrap();
+        db.insert_messages(
+            separate,
+            vec![message(41, "Private invoice", "Different account.", true)],
+        )
+        .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    let first = "id:mail-sender-history >> role:button[Invoice 23]";
+    app.wait_for(first).unwrap();
+    for excluded in ["New order", "Another address", "Private invoice"] {
+        assert!(
+            !app.screen()
+                .matches(&format!(
+                    "id:mail-sender-history >> role:button[{excluded}]"
+                ))
+                .unwrap()
+        );
+    }
+    app.scroll(first, px(5000.0)).unwrap();
+    let oldest = "id:mail-sender-history >> role:button[Invoice 01]";
+    app.wait_for(oldest).unwrap();
+    app.scroll(oldest, px(5000.0)).unwrap();
+    app.press(oldest).unwrap();
+    app.wait_for("Older invoice.").unwrap();
+    app.wait_for("id:mail-sender-history >> role:button[New order]")
+        .unwrap();
+}
+
+#[test]
+fn conversation_scrolls_through_pages_and_retries_only_the_failed_page() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    {
+        let mut db = SqliteStorage::open(&path).unwrap();
+        let owner = account(&mut db, "reader@example.org");
+        let inbox = folder(&mut db, owner, MailboxRole::Inbox, "INBOX");
+        let sent = folder(&mut db, owner, MailboxRole::Sent, "Sent");
+        let mut current = message(49, "Latest report", "Current report body.", true);
+        current.links.message_id = Some("current@example.org".into());
+        db.insert_messages(inbox, vec![current]).unwrap();
+        let history = (1..=48)
+            .map(|uid| {
+                let mut row = message(
+                    uid,
+                    &format!("Report {uid:02}"),
+                    &format!("Body {uid:02}."),
+                    true,
+                );
+                row.links.references = vec!["current@example.org".into()];
+                row
+            })
+            .collect();
+        db.insert_messages(sent, history).unwrap();
+    }
+    // An unreadable envelope on page two must not prevent reading page one.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("UPDATE messages SET sender = 'invalid' WHERE uid = 23", [])
+        .unwrap();
+    let mut app = desktop(dir.path());
+    const FIRST: &str = "id:mail-conversation >> role:button[Report 48]";
+    const RETRY: &str = "id:mail-conversation >> role:button[Try again]";
+    const MORE: &str = "id:mail-conversation >> role:button[Load more]";
+    app.wait_for("Current report body.")?;
+    app.wait_for(FIRST)?;
+    app.wait_for(MORE)?;
+    let newest = app.screen().layout(FIRST)?.unwrap().bounds;
+    let previous = app
+        .screen()
+        .layout("id:mail-conversation >> role:button[Report 47]")?
+        .unwrap()
+        .bounds;
+    if newest.origin.y >= previous.origin.y {
+        return Err("Expected the newest conversation message first".into());
+    }
+    app.scroll(FIRST, px(5000.0))?;
+    app.wait_for(RETRY)?;
+    app.wait_for("id:mail-conversation >> role:button[Report 29]")?;
+    db.execute("UPDATE messages SET sender = NULL WHERE uid = 23", [])
+        .unwrap();
+    app.scroll(RETRY, px(500.0))?;
+    app.press(RETRY)?;
+    app.wait_for(MORE)?;
+    app.scroll("id:mail-conversation >> role:button[Report 29]", px(5000.0))?;
+    app.wait_for_gone(MORE, Duration::from_secs(3))?;
+    app.scroll("id:mail-conversation >> role:button[Report 09]", px(5000.0))?;
+    let oldest = "id:mail-conversation >> role:button[Report 01]";
+    app.wait_for(oldest)?;
+    app.scroll(oldest, px(-5000.0))?;
+    app.wait_for(FIRST)?;
+    app.scroll(FIRST, px(5000.0))?;
+    app.press(oldest)?;
+    app.wait_for("Body 01.")
 }
 
 #[test]
@@ -345,6 +507,7 @@ fn revisiting_unified_mail_and_search_excludes_a_removed_account() {
     app.press_key("Meta+,").unwrap();
     app.wait_for("role:tab[Accounts]").unwrap();
     app.on_dialog(|_| DialogAnswer::Press("Remove".to_owned()));
+    app.press("role:button[departing@example.org]").unwrap();
     app.press("role:button[Remove departing@example.org]")
         .unwrap();
     app.wait_for_gone(

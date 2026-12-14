@@ -194,6 +194,7 @@ keyring-core = "1.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rcgen = { workspace = true, features = ["pem"] }
+rusqlite.workspace = true
 rustls.workspace = true
 
 [dev-dependencies]

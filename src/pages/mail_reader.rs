@@ -659,6 +659,7 @@ fn selected_message(
         )
         .child(when(busy, || ui::loading_banner("mail.reader.moving")))
         .child(styled::message(
+            hovered_link,
             extensions.render_surface_with(SurfaceId::ReaderEnvelope, message_ctx, move || {
                 dynamic(move || {
                     envelope.with(|envelope| {
@@ -670,7 +671,6 @@ fn selected_message(
             }),
             view()
                 .child(extensions.render_slot_with(SlotId::ReaderHeader, message_ctx))
-                .child(super::mail_list::conversation(store, nav, id))
                 .child(actions::notices(store, id, body))
                 .child(dynamic(move || {
                     message_notices(
@@ -719,9 +719,9 @@ fn selected_message(
                     })
                 }),
             ),
+            super::mail_list::conversation(store, nav, id, selected),
         ))
         .child(extensions.render_slot_with(SlotId::ReaderFooter, message_ctx))
-        .child(styled::link_hover_bar(hovered_link))
         // The reply field sits on the pane's bottom edge, where notices
         // appear: they keep above it.
         .child(

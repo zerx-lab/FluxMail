@@ -1,6 +1,9 @@
-use std::rc::Rc;
+use std::{cmp::Reverse, rc::Rc};
 
-use fluxmail_proto::{MessageId, ServerSettings, ThreadNode};
+use fluxmail_proto::{
+    AccountId, Correspondence, CorrespondenceCursor, CorrespondenceDirection, Event, MessageId,
+    MessageSummary, SearchCursor, ServerSettings, ThreadId,
+};
 use nsh_core::{element::list, prelude::*};
 
 use super::{MailWorkspace, message_row_data, message_subject};
@@ -11,73 +14,170 @@ use crate::{
     ui::{self, ButtonSize, Variant},
 };
 
-const ROW_HEIGHT: u16 = 64;
-
-pub(in crate::pages) fn conversation(store: Store, nav: Nav, id: MessageId) -> AnyElement {
-    let workspace = use_context::<MailWorkspace>();
-    let summary = resource(
-        move || Some((id, store.mail_revision())),
-        move |(id, _), _| async move {
-            store
-                .message_summary(id)
-                .await
-                .map(|message| (message.thread, message.account))
-        },
-    );
-    let thread = resource(
-        move || {
-            if summary.with_error(|error| error.is_some()) {
-                return None;
-            }
-            summary
-                .get()
-                .map(|(thread, _)| (thread, store.mail_revision()))
-        },
-        move |(thread, _), _| async move { store.conversation(thread).await.map(Rc::new) },
-    );
-    let can_fetch = computed(move || {
-        summary.get().is_some_and(|(_, account)| {
-            store.accounts().iter().any(|candidate| {
-                candidate.id == account
-                    && candidate
-                        .settings
-                        .as_ref()
-                        .is_some_and(|settings| !matches!(settings, ServerSettings::Pop3(_)))
+pub(in crate::pages) fn conversation(
+    store: Store,
+    nav: Nav,
+    id: MessageId,
+    selected: Memo<Option<Rc<MessageSummary>>>,
+) -> AnyElement {
+    let source = computed(move || {
+        selected.with(|row| {
+            row.as_ref().map(|row| {
+                let sender = row
+                    .from
+                    .as_ref()
+                    .map(|from| from.address.trim())
+                    .filter(|address| !address.is_empty())
+                    .map(str::to_owned);
+                (row.thread, row.account, sender)
             })
         })
     });
-    let count = computed(move || {
-        thread.with(|nodes| {
-            nodes
-                .filter(|nodes| nodes.iter().any(|node| node.message.id == id))
-                .map_or(0, |nodes| nodes.len())
+    // A server sync can merge threads without changing the open message.
+    dynamic(move || {
+        source.get().map(|(thread, account, address)| {
+            untracked(|| {
+                let sender = address.map(stored);
+                let conversation = history(store, nav, id, thread, account, None);
+                let related =
+                    sender.map(|sender| history(store, nav, id, thread, account, Some(sender)));
+                view()
+                    .gap_2()
+                    .child(conversation)
+                    .child(related)
+                    .child(server_actions(store, account, thread, sender))
+            })
         })
-    });
-    let retry = move || {
-        summary.with_error(|error| error.is_some()) || thread.with_error(|error| error.is_some())
+    })
+    .into_element()
+}
+
+fn history(
+    store: Store,
+    nav: Nav,
+    id: MessageId,
+    thread: ThreadId,
+    account: AccountId,
+    sender: Option<Stored<String>>,
+) -> AnyElement {
+    let workspace = use_context::<MailWorkspace>();
+    let (test_id, title, failed_label) = if sender.is_some() {
+        (
+            "mail-sender-history",
+            "mail.thread.sender",
+            "mail.thread.sender_failed",
+        )
+    } else {
+        (
+            "mail-conversation",
+            "mail.thread.title",
+            "mail.thread.failed",
+        )
     };
-    let busy = signal(false);
-    let fetch = move || {
-        if busy.get_untracked() || !can_fetch.get_untracked() {
-            return;
+    let matches = move |row: &MessageSummary| {
+        if let Some(sender) = sender {
+            row.account == account
+                && row.thread != thread
+                && !row.flags.draft
+                && row.from.as_ref().is_some_and(|from| {
+                    sender.with(|address| from.address.eq_ignore_ascii_case(address))
+                })
+        } else {
+            row.thread == thread && row.id != id
         }
-        let Some((thread_id, _)) = summary.get() else {
-            return;
-        };
-        busy.set(true);
-        spawn(async move {
-            match store.fetch_conversation(thread_id).await {
-                Ok(()) => thread.refetch(),
-                Err(error) => store.report("mail.thread.fetch_failed", error),
+    };
+    let rows = signal(Vec::<MessageSummary>::new());
+    let count = computed(move || rows.with(Vec::len));
+    let after = signal(None::<CorrespondenceCursor>);
+    let page = resource(
+        move || Some(after.get()),
+        move |cursor, info| async move {
+            let page = if let Some(sender) = sender {
+                store
+                    .correspondence(Correspondence {
+                        addresses: vec![sender.with(|address| address.clone())],
+                        direction: CorrespondenceDirection::From,
+                        account: Some(account),
+                        exclude_thread: Some(thread),
+                        after: cursor,
+                        limit: 20,
+                    })
+                    .await?
+            } else {
+                store.conversation(thread, id, cursor).await?
+            };
+            rows.update(|rows| {
+                // A refresh replaces only the last page. Earlier pages have
+                // already received the deltas and keep their scroll position.
+                if info.refetching {
+                    let keep = cursor.map_or(0, |anchor| {
+                        rows.partition_point(|row| (row.date, row.id) >= (anchor.date, anchor.id))
+                    });
+                    rows.truncate(keep);
+                }
+                rows.extend(page.messages);
+            });
+            Ok::<_, crate::store::Message>(page.next)
+        },
+    );
+    let subscription = store.subscribe_events(move |event| {
+        match event {
+            Event::MessagesUpserted(changes) => {
+                if !changes.iter().any(matches)
+                    && !rows.with_untracked(|rows| {
+                        rows.iter()
+                            .any(|old| changes.iter().any(|row| row.id == old.id))
+                    })
+                {
+                    return;
+                }
+                if let Some(anchor) = after.get_untracked() {
+                    rows.update(|rows| {
+                        rows.retain(|old| !changes.iter().any(|row| row.id == old.id));
+                        rows.extend(
+                            changes
+                                .iter()
+                                .filter(|row| {
+                                    matches(row) && (row.date, row.id) >= (anchor.date, anchor.id)
+                                })
+                                .cloned(),
+                        );
+                        rows.sort_unstable_by_key(|row| Reverse((row.date, row.id)));
+                    });
+                }
             }
-            busy.set(false);
-        });
-    };
-    let select = move |node: &ThreadNode| {
-        let message = &node.message;
-        if message.id == id {
-            return;
+            Event::MessagesRemoved { ids } => {
+                if !page.loading()
+                    && !rows.with_untracked(|rows| rows.iter().any(|row| ids.contains(&row.id)))
+                {
+                    return;
+                }
+                rows.update(|rows| rows.retain(|row| !ids.contains(&row.id)));
+            }
+            Event::MailboxesChanged {
+                account: changed,
+                mailboxes,
+            } if *changed == account => {
+                rows.update(|rows| {
+                    rows.retain(|row| mailboxes.iter().any(|folder| folder.id == row.mailbox))
+                });
+            }
+            _ => return,
         }
+        page.refetch();
+    });
+    cleanup(move || store.unsubscribe_event(subscription));
+    let failed = move || page.with_error(|error| error.is_some());
+    let more = move || page.get().flatten().is_some();
+    let advance = move || {
+        if !page.loading()
+            && !failed()
+            && let Some(next) = page.get().flatten()
+        {
+            after.set(Some(next));
+        }
+    };
+    let select = move |message: &MessageSummary| {
         if nav.active() == Tab::Mail
             && let Some(ws) = workspace
         {
@@ -101,108 +201,182 @@ pub(in crate::pages) fn conversation(store: Store, nav: Nav, id: MessageId) -> A
         }
     };
     when(
-        move || count.get() > 1 || can_fetch.get() || retry(),
+        move || count.get() > 0 || failed() || more(),
         move || {
             view()
-                .test_id("mail-conversation")
-                .px_4()
-                .pb_2()
+                .test_id(test_id)
                 .gap_1()
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_1()
-                        .child(ui::caption(tr("mail.thread.title")).role(AccessibilityRole::Header))
-                        .child(when(can_fetch, move || {
-                            ui::sized_button(
-                                Variant::Ghost,
-                                ButtonSize::Sm,
-                                tr("mail.thread.fetch"),
-                            )
-                            .busy(busy)
-                            .disabled(move || busy.get() || summary.loading())
-                            .on_press(fetch)
-                        })),
-                )
-                .child(when(retry, move || {
-                    ui::retry_state("mail.thread.failed", move || {
-                        if summary.with_error(|error| error.is_some()) {
-                            summary.refetch();
-                        } else {
-                            thread.refetch();
-                        }
-                    })
-                }))
                 .child(when(
-                    move || count.get() > 1,
+                    move || count.get() > 0,
                     move || {
-                        list(
-                            move || count.get(),
-                            move |at| {
-                                let node = computed(move || {
-                                    thread.with(|nodes| {
-                                        nodes
-                                            .and_then(|nodes| nodes.get(at.index()))
-                                            .map(|node| node.message.id)
-                                    })
-                                });
-                                let data = computed(move || {
-                                    thread.with(|nodes| {
-                                        nodes.and_then(|nodes| nodes.get(at.index())).map_or_else(
-                                            ui::MessageRowData::default,
-                                            |node| {
-                                                let mut data = message_row_data(
-                                                    store,
-                                                    &node.message,
-                                                    node.message.from.as_ref(),
-                                                    false,
-                                                );
-                                                data.preview = None;
-                                                data
+                        view()
+                            .gap_1()
+                            .child(ui::caption(tr(title)).role(AccessibilityRole::Header))
+                            .child(
+                                list(
+                                    move || count.get(),
+                                    move |at| {
+                                        let data = computed(move || {
+                                            rows.with(|rows| {
+                                                rows.get(at.index()).map_or_else(
+                                                    ui::MessageRowData::default,
+                                                    |message| {
+                                                        let mut data = message_row_data(
+                                                            store,
+                                                            message,
+                                                            message.from.as_ref(),
+                                                            false,
+                                                        );
+                                                        data.preview = None;
+                                                        data
+                                                    },
+                                                )
+                                            })
+                                        });
+                                        ui::message_row(
+                                            data,
+                                            || false,
+                                            move || at.index() + 1 < count.get(),
+                                        )
+                                        .accessibility_label(move || {
+                                            data.with(|value| Some(value.subject.clone()))
+                                        })
+                                        .on_press(
+                                            move || {
+                                                rows.with_untracked(|rows| {
+                                                    if let Some(message) = rows.get(at.index()) {
+                                                        select(message);
+                                                    }
+                                                });
                                             },
                                         )
-                                    })
-                                });
-                                ui::message_row(
-                                    data,
-                                    move || node.get() == Some(id),
-                                    move || at.index() + 1 < count.get(),
+                                    },
                                 )
-                                .accessibility_label(move || {
-                                    data.with(|value| Some(value.subject.clone()))
+                                .keys(move || {
+                                    rows.with(|rows| {
+                                        rows.iter().map(|row| row.id.get()).collect::<Vec<_>>()
+                                    })
                                 })
-                                .on_press(move || {
-                                    if let Some(nodes) = thread.get()
-                                        && let Some(node) = nodes.get(at.index())
-                                    {
-                                        select(node);
-                                    }
-                                })
-                            },
-                        )
-                        .keys(move || {
-                            thread.with(|nodes| {
-                                nodes.map_or_else(Vec::new, |nodes| {
-                                    nodes
-                                        .iter()
-                                        .take(count.get())
-                                        .map(|node| node.message.id.get())
-                                        .collect()
-                                })
-                            })
-                        })
-                        .estimated_item_size(px(f32::from(ROW_HEIGHT)))
-                        .h(move || {
-                            px(f32::from(
-                                u16::try_from(count.get().min(3)).unwrap_or(3) * ROW_HEIGHT,
-                            ))
-                        })
+                                .estimated_item_size(px(64.0))
+                                .viewport(ListViewport::Parent)
+                                .load_more_threshold(0.5)
+                                .on_load_more(advance),
+                            )
+                    },
+                ))
+                .child(when(
+                    move || page.loading(),
+                    || ui::loading_banner("mail.thread.loading"),
+                ))
+                .child(when(failed, move || {
+                    ui::retry_state(failed_label, move || page.refetch())
+                }))
+                .child(when(
+                    move || !page.loading() && !failed() && more(),
+                    move || {
+                        ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("mail.load_more"))
+                            .on_press(advance)
                     },
                 ))
         },
     )
     .into_element()
+}
+
+fn server_actions(
+    store: Store,
+    account: AccountId,
+    thread: ThreadId,
+    sender: Option<Stored<String>>,
+) -> impl IntoElement {
+    let can_fetch = move || {
+        store.accounts().iter().any(|candidate| {
+            candidate.id == account
+                && candidate
+                    .settings
+                    .as_ref()
+                    .is_some_and(|settings| !matches!(settings, ServerSettings::Pop3(_)))
+        })
+    };
+    let next = signal(None::<SearchCursor>);
+    let busy = signal(None::<bool>);
+    let status = signal(None::<&'static str>);
+    let fetch = move |sender_search: bool| {
+        if busy.get_untracked().is_some() {
+            return;
+        }
+        busy.set(Some(sender_search));
+        status.set(None);
+        spawn(async move {
+            let result = if let Some(address) = sender.filter(|_| sender_search) {
+                store
+                    .fetch_sender_history(
+                        account,
+                        address.with(|s| s.clone()),
+                        next.get_untracked(),
+                    )
+                    .await
+                    .map(|cursor| {
+                        let more = cursor.is_some();
+                        next.set(cursor);
+                        if more {
+                            "mail.thread.sender_more"
+                        } else {
+                            "mail.thread.sender_done"
+                        }
+                    })
+            } else {
+                store
+                    .fetch_conversation(thread)
+                    .await
+                    .map(|()| "mail.thread.done")
+            };
+            match result {
+                Ok(label) => status.set(Some(label)),
+                Err(error) => {
+                    let label = if sender_search {
+                        "mail.thread.sender_fetch_failed"
+                    } else {
+                        "mail.thread.fetch_failed"
+                    };
+                    status.set(Some(label));
+                    store.report(label, error);
+                }
+            }
+            busy.set(None);
+        });
+    };
+    when(can_fetch, move || {
+        view()
+            .gap_1()
+            .items_center()
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap_1()
+                    .child(
+                        ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("mail.thread.fetch"))
+                            .busy(move || busy.get() == Some(false))
+                            .disabled(move || busy.get().is_some())
+                            .on_press(move || fetch(false)),
+                    )
+                    .child(sender.map(|_| {
+                        ui::sized_button(Variant::Ghost, ButtonSize::Sm, move || {
+                            nsh_core::t!(if next.with(Option::is_some) {
+                                "mail.thread.sender_continue"
+                            } else {
+                                "mail.thread.sender_fetch"
+                            })
+                        })
+                        .busy(move || busy.get() == Some(true))
+                        .disabled(move || busy.get().is_some())
+                        .on_press(move || fetch(true))
+                    })),
+            )
+            .child(dynamic(move || {
+                status.get().map(|label| ui::caption(tr(label)))
+            }))
+    })
 }

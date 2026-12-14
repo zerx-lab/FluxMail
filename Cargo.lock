@@ -4041,6 +4041,7 @@ dependencies = [
  "objc2-app-kit",
  "rcgen",
  "roxmltree 0.21.2",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",

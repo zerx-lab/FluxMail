@@ -125,15 +125,17 @@ pub(crate) fn delete_button(permanent: impl Fn() -> bool + Copy + 'static) -> Bu
 }
 
 /// One scroll owner holds the envelope, header-level security notices, hairline
-/// trust boundary, and body, centered as wide as reading stays comfortable.
-/// Both rise in as a message opens. The toolbar stays outside it.
+/// trust boundary, body and conversation, centered at a comfortable width.
+/// They rise in together. The toolbar stays outside the scroll view.
 pub(crate) fn message(
+    hovered: Signal<Option<SharedString>>,
     envelope: impl IntoElement,
     notices: impl IntoElement,
     body: impl IntoElement,
+    conversation: impl IntoElement,
 ) -> impl IntoElement {
     let entrance = motion().entering(rise_in(RISE_SM, FAST_MS, 0.0));
-    scroll().flex_1().child(
+    let reading = scroll().flex_1().child(
         view()
             .w_full()
             .flex_grow(1.0)
@@ -146,8 +148,20 @@ pub(crate) fn message(
             .bind_motion(&entrance)
             .child(view().gap_3().child(envelope).child(notices))
             .child(view().h(HAIRLINE).bg(move || theme().border))
-            .child(view().flex_grow(1.0).child(body)),
-    )
+            .child(
+                view()
+                    .flex_grow(1.0)
+                    .gap_4()
+                    .child(body)
+                    .child(conversation),
+            ),
+    );
+    view()
+        .relative()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(reading)
+        .child(link_hover_bar(hovered))
 }
 
 /// Keep the indicator in view even when a cached document spans many screens.
@@ -157,7 +171,7 @@ pub(crate) fn body_slot(
 ) -> impl IntoElement {
     view()
         .relative()
-        .flex_grow(1.0)
+        .style_when(loading, |s| s.flex_grow(1.0))
         .w_full()
         .child(content)
         .child(when(loading, || {
@@ -1197,12 +1211,15 @@ pub(crate) fn html_body(
 }
 
 /// Subtle floating URL preview pill shown while hovering a link in the reader.
-pub(crate) fn link_hover_bar(hovered: Signal<Option<SharedString>>) -> impl IntoElement {
+fn link_hover_bar(hovered: Signal<Option<SharedString>>) -> impl IntoElement {
     dynamic(move || {
         hovered.get().map(|url| {
             view()
-                .px(GUTTER)
-                .pb_1()
+                .absolute()
+                .pointer_events(PointerEvents::None)
+                .left(GUTTER)
+                .right(GUTTER)
+                .bottom(px(4.0))
                 .child(
                     view()
                         .w_full()
@@ -1212,7 +1229,11 @@ pub(crate) fn link_hover_bar(hovered: Signal<Option<SharedString>>) -> impl Into
                         .items_center()
                         .child(
                             view()
-                                .max_w(px(640.0))
+                                .test_id("link-destination")
+                                .max_w(px(420.0))
+                                .min_w(px(0.0))
+                                .flex_shrink(1.0)
+                                .overflow_hidden()
                                 .flex_row()
                                 .items_center()
                                 .gap_1p5()
@@ -1229,9 +1250,11 @@ pub(crate) fn link_hover_bar(hovered: Signal<Option<SharedString>>) -> impl Into
                                 )
                                 .child(
                                     text(url)
+                                        .min_w(px(0.0))
+                                        .flex_shrink(1.0)
                                         .truncate()
                                         .text_xs()
-                                        .text_color(move || theme().popover_foreground),
+                                        .text_color(move || theme().muted_foreground),
                                 ),
                         ),
                 )
@@ -1758,6 +1781,7 @@ mod tests {
     #[component]
     fn ReaderLoadingFixture() -> impl IntoElement {
         view().flex_1().child(message(
+            signal(None),
             envelope(
                 SharedString::from("Subject line"),
                 SharedString::from("Alice"),
@@ -1767,7 +1791,37 @@ mod tests {
             ),
             view(),
             dynamic(|| loading_state("mail.reader.loading").into_element()),
+            view(),
         ))
+    }
+
+    #[component]
+    fn NarrowLinkPreview() -> impl IntoElement {
+        let url = format!("https://{}example.org", "subdomain.".repeat(20));
+        view()
+            .relative()
+            .flex_1()
+            .child(super::link_hover_bar(signal(Some(url.into()))))
+    }
+
+    #[test]
+    fn long_link_destination_stays_on_one_line_inside_a_narrow_reader() {
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(px(260.0), px(400.0)),
+            ..EngineConfig::new(Root::of::<NarrowLinkPreview>())
+        })
+        .unwrap();
+        app.wait_for("id:link-destination").unwrap();
+        let screen = app.screen();
+        let pill = screen
+            .layout("id:link-destination")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let label = screen.layout("text:/subdomain/").unwrap().unwrap().bounds;
+        assert!(pill.origin.x.0 > 0.0 && pill.origin.x.0 + pill.size.width.0 < 260.0);
+        assert!(label.origin.x + label.size.width <= pill.origin.x + pill.size.width);
+        assert!(label.size.height.0 > 0.0 && label.size.height.0 < 24.0);
     }
 
     #[test]
