@@ -8,9 +8,8 @@ use fluxmail_proto::{
     RemoteContentRule, Response, Search, SearchCriteria, SearchScope, TranslationRequest,
     TranslationResult,
 };
-use nsh_core::prelude::spawn;
 
-use super::{Message, MoveReceipt, Store};
+use super::{BodyResult, Message, MoveReceipt, PendingBody, Store};
 
 const SEARCH_LIMIT: u32 = 100;
 
@@ -125,29 +124,94 @@ impl Store {
         self.body_cache.with(|cache| cache.get(id, revision))
     }
 
-    /// Reads a message body, returning the in-memory cached copy if fresh,
-    /// otherwise fetching it from the engine and caching the result.
-    pub(crate) async fn body(self, id: MessageId) -> Result<Rc<MessageBody>, Message> {
-        let revision = self.remote_rules_revision.get_untracked();
-        if let Some(cached) = self.body_cache.with(|cache| cache.get(id, revision)) {
-            return Ok(cached);
-        }
-        match self
-            .request(Query::MessageBody { id })
-            .await
-            .map_err(mail_failure)?
-        {
-            Response::MessageBody(body) => {
-                let body = Rc::new(body);
-                if body.id == id {
-                    let current_revision = self.remote_rules_revision.get_untracked();
-                    self.body_cache
-                        .with(|cache| cache.insert(id, current_revision, Rc::clone(&body)));
-                }
-                Ok(body)
+    /// The HTML view height last laid out for a cached body.
+    pub(crate) fn cached_body_height(self, id: MessageId) -> Option<f32> {
+        self.body_cache
+            .with(|cache| cache.heights.get(&id).copied())
+    }
+
+    /// Remembers the HTML view height of a cached body; ignored once the
+    /// body has left the cache, so the map stays bounded by it.
+    pub(crate) fn remember_body_height(self, id: MessageId, height: f32) {
+        self.body_cache.with(|cache| {
+            if cache.entries.contains_key(&id) {
+                cache.heights.insert(id, height);
             }
-            _ => Err(Message::MailOperation),
+        });
+    }
+
+    pub(crate) fn invalidate_body(self, id: MessageId) {
+        self.body_cache.with(|cache| cache.remove(id));
+    }
+
+    /// The store owns the request. A reader opening during prefetch shares
+    /// it, and switching messages cannot cancel the other readers' work.
+    pub(crate) async fn body(self, id: MessageId) -> Result<Rc<MessageBody>, Message> {
+        // A click may join a local-only lookup. Only that miss should
+        // promote the request to a download.
+        if let Some(body) = self.read_body(id, false).await? {
+            return Ok(body);
         }
+        self.read_body(id, false).await?.ok_or(Message::NotFound)
+    }
+
+    async fn read_body(self, id: MessageId, local_only: bool) -> BodyResult {
+        if let Some(cached) = self.cached_body(id) {
+            return Ok(Some(cached));
+        }
+        let revision = self.remote_rules_revision.get_untracked();
+        let (tx, rx) = async_channel::bounded(1);
+        let start = self.body_cache.with(|cache| {
+            if let Some(pending) = cache.pending.get_mut(&id) {
+                pending.readers.push(tx);
+                return None;
+            }
+            let token = Rc::new(());
+            cache.pending.insert(
+                id,
+                PendingBody {
+                    token: Rc::clone(&token),
+                    readers: vec![tx],
+                },
+            );
+            Some(token)
+        });
+        if let Some(token) = start {
+            self.run_operation(async move {
+                let result = match self.request(Query::ReaderBody { id, local_only }).await {
+                    Ok(Response::ReaderBody(Some(body))) if body.id == id => {
+                        Ok(Some(Rc::new(body)))
+                    }
+                    Ok(Response::ReaderBody(None)) if local_only => Ok(None),
+                    Ok(_) => Err(Message::MailOperation),
+                    Err(error) => Err(mail_failure(error)),
+                };
+                self.body_cache.with(|cache| {
+                    // Removal, a new invitation response or a privacy change
+                    // can invalidate the request while the backend is busy.
+                    if !cache
+                        .pending
+                        .get(&id)
+                        .is_some_and(|p| Rc::ptr_eq(&p.token, &token))
+                    {
+                        return;
+                    }
+                    if let Some(pending) = cache.pending.remove(&id) {
+                        if let Ok(Some(body)) = &result
+                            && body.invitation.is_none()
+                            && body.security.is_none()
+                        {
+                            cache.insert(id, revision, Rc::clone(body));
+                        }
+                        for reader in pending.readers {
+                            // A tab may already have closed its receiver.
+                            drop(reader.try_send(result.clone()));
+                        }
+                    }
+                });
+            });
+        }
+        rx.recv().await.map_err(|_| Message::NotFound)?
     }
 
     /// Queues message IDs to warm in the in-memory body cache using a single
@@ -171,7 +235,7 @@ impl Store {
         if !start_worker {
             return;
         }
-        spawn(async move {
+        self.run_operation(async move {
             loop {
                 let next = self
                     .body_cache
@@ -182,7 +246,7 @@ impl Store {
                     });
                     break;
                 };
-                if self.body(id).await.is_err() {
+                if self.read_body(id, true).await.is_err() {
                     log::debug!("prefetch body {id} skipped");
                 }
             }

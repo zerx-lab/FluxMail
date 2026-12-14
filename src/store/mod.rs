@@ -86,9 +86,20 @@ type EventListener = Rc<dyn Fn(&Event)>;
 
 const BODY_CACHE_CAPACITY: usize = 64;
 
+type BodyResult = Result<Option<Rc<MessageBody>>, Message>;
+
+struct PendingBody {
+    token: Rc<()>,
+    readers: Vec<Sender<BodyResult>>,
+}
+
 #[derive(Default)]
 struct BodyCache {
     entries: HashMap<MessageId, (u64, Rc<MessageBody>)>,
+    pending: HashMap<MessageId, PendingBody>,
+    /// The laid-out height of each cached body's HTML view, so a message
+    /// opened again reserves its final size before its web view is ready.
+    heights: HashMap<MessageId, f32>,
     order: VecDeque<MessageId>,
     prefetch_queue: VecDeque<MessageId>,
     prefetch_active: bool,
@@ -117,19 +128,26 @@ impl BodyCache {
         while self.order.len() > BODY_CACHE_CAPACITY {
             if let Some(evicted) = self.order.pop_front() {
                 self.entries.remove(&evicted);
+                self.heights.remove(&evicted);
             }
         }
     }
 
     fn remove(&mut self, id: MessageId) {
+        self.pending.remove(&id);
+        self.prefetch_queue.retain(|queued| *queued != id);
         self.entries.remove(&id);
+        self.heights.remove(&id);
         if let Some(pos) = self.order.iter().position(|known| *known == id) {
             self.order.remove(pos);
         }
     }
 
     fn clear(&mut self) {
+        self.pending.clear();
+        self.prefetch_queue.clear();
         self.entries.clear();
+        self.heights.clear();
         self.order.clear();
     }
 }
@@ -541,6 +559,7 @@ impl Store {
                 });
             }),
             Event::AccountRemoved { id } => batch(|| {
+                self.body_cache.with(BodyCache::clear);
                 if self.first_gmail.with(|pending| {
                     self.accounts.with(|accounts| {
                         accounts.iter().any(|account| {

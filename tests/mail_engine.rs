@@ -38,6 +38,10 @@ fn desktop_root(data_dir: &Path, root: nsh_core::element::Root) -> Headless {
 }
 
 fn desktop_on(data_dir: &Path, root: nsh_core::element::Root, os: Os) -> Headless {
+    Headless::start(desktop_config(data_dir, root, os)).unwrap()
+}
+
+fn desktop_config(data_dir: &Path, root: nsh_core::element::Root, os: Os) -> EngineConfig {
     let mut config = EngineConfig {
         viewport: Size::new(px(1200.0), px(800.0)),
         clock: Clock::manual(SystemTime::UNIX_EPOCH),
@@ -46,7 +50,7 @@ fn desktop_on(data_dir: &Path, root: nsh_core::element::Root, os: Os) -> Headles
     config.data_dir = Some(data_dir.to_owned());
     config.environment.os = os;
     config.environment.idiom = Idiom::Desktop;
-    Headless::start(config).unwrap()
+    config
 }
 
 fn account(storage: &mut SqliteStorage, name: &str, address: &str) -> AccountId {
@@ -269,6 +273,81 @@ fn replacing_reader_parts_keeps_the_message_and_reply_draft() -> Result<(), Stri
 }
 
 #[test]
+fn cached_html_is_visible_before_load_and_falls_back_only_without_webview() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let ada = account(&mut storage, "Ada", "ada@example.org");
+        let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
+        let html = NewMessage {
+            raw: Some(b"Subject: Sky map\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Find Jupiter in the south.</p>".to_vec()),
+            ..summary(2, "Sky map")
+        };
+        storage
+            .insert_messages(
+                inbox,
+                vec![html, cached_message(1, "Lens", "Clean the lens.")],
+            )
+            .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    let html = "id:pane-reader >> id:reader-html";
+    let fallback = "id:pane-reader >> text:/Find Jupiter in the south/";
+    let other_body = "id:pane-reader >> text:/Clean the lens/";
+    use nsh_core::{EventKind, EventPayload, PayloadValue};
+
+    // Headless leaves the WebView pending until we deliver its native events.
+    let check_html = |app: &mut Headless| -> Result<(), String> {
+        app.wait_for(html)?;
+        assert_eq!(app.screen().view_style(html)?.unwrap().opacity, 1.0);
+        assert!(!app.screen().matches(fallback)?);
+        assert!(!app.screen().matches(other_body)?);
+        Ok(())
+    };
+    check_html(&mut app)?;
+    let web = app.screen().id(html)?;
+    app.engine()
+        .control()
+        .dispatch_event(web, EventKind::Load, EventPayload::None);
+    app.run_for(Duration::from_millis(400))?;
+    assert!(!app.shows("Loading message…"));
+    app.engine()
+        .control()
+        .dispatch_event(web, EventKind::LoadStart, EventPayload::None);
+    app.run_for(Duration::from_millis(70))?;
+    assert!(!app.shows("Loading message…"));
+    app.press("Lens")?;
+    app.wait_for(other_body)?;
+    assert!(!app.screen().matches(html)?);
+    app.press("Sky map")?;
+    check_html(&mut app)?;
+    let web = app.screen().id(html)?;
+    app.run_for(Duration::from_millis(400))?;
+    assert!(app.shows("Loading message…"));
+    assert!(!app.screen().matches(fallback)?);
+    app.engine().control().dispatch_event(
+        web,
+        EventKind::Message,
+        EventPayload::Map(vec![(
+            "data",
+            PayloadValue::Str(r#"{"type":"height","height":630}"#.into()),
+        )]),
+    );
+    app.wait_for_gone("Loading message…", GONE)?;
+    assert_eq!(app.screen().id(html)?, web);
+    drop(app);
+
+    let mut config = desktop_config(dir.path(), nsh_app_fluxmail::test_root(), Os::MacOs);
+    config.environment.web_views = false;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for(fallback)?;
+    assert!(!app.screen().matches(html)?);
+    app.run_for(Duration::from_millis(400))?;
+    assert!(!app.shows("Loading message…"));
+    Ok(())
+}
+
+#[test]
 fn cached_mail_opens_and_selection_clears_on_folder_and_search_changes() -> Result<(), String> {
     const INBOX_SUBJECT: &str = "Observation schedule";
     const OTHER_INBOX_SUBJECT: &str = "Weather update";
@@ -452,6 +531,11 @@ fn html_message_shows_complete_source_without_changing_remote_content_policy() -
         "This message is marked as phishing. Avoid clicking links or opening attachments.",
     )?;
     app.wait_for("Blocked 2 remote items")?;
+    app.wait_for("id:reader-html")?;
+    assert!(
+        !app.screen()
+            .matches("id:pane-reader >> text:/Plain text fallback body/")?
+    );
     app.press("role:button[Inspect source]")?;
     app.wait_for("Blocked content and raw HTML")?;
     app.wait_for("text:https://cdn.example.org/banner.png")?;

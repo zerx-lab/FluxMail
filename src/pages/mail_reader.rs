@@ -10,8 +10,7 @@ use std::{
 use fluxmail_proto::{
     AccountId, Attachment, AttachmentAction, AttachmentLocation, AttachmentSecurityReport,
     Correspondent, FlagChange, Mailbox, MailboxId, MailboxRole, MessageBody, MessageId,
-    MessageSummary, PartId, ProtectedHeaders, RemoteContentRule, TranslationProvider,
-    TranslationRequest,
+    MessageSummary, PartId, RemoteContentRule, TranslationProvider, TranslationRequest,
 };
 use nsh_core::{
     cache_dir,
@@ -123,8 +122,7 @@ fn selected_message(
     let body = BodyHandle::new(store, id);
     let viewing_source = signal(false);
     let web_unavailable = signal(false);
-    let web_height = signal(260.0_f32);
-    let web_ready = signal(false);
+    let web_height = signal(store.cached_body_height(id).unwrap_or(260.0_f32));
     let once_remote_html = signal(None::<String>);
     let loading_remote = signal(false);
     let hovered_link = signal(None::<SharedString>);
@@ -171,30 +169,23 @@ fn selected_message(
                 .as_deref()
                 .or(once_html.as_deref())
                 .or(body_data.safe_html.as_deref())?;
-            Some(build_safe_html_document(
+            Some(Rc::new(build_safe_html_document(
                 active_html,
                 &body_data.attachments,
                 allow_remote_https,
                 colors,
-            ))
+            )))
         })
     });
+    // Use one delay across fetching and first layout, including cache hits.
+    // Readiness controls only the indicator, never the WebView's visibility.
+    let web_ready = signal(false);
     let body_loading = computed(move || {
-        if body.loading() {
-            return true;
-        }
-        if body.with_error(|error| error.is_some()) {
-            return false;
-        }
-        let showing_plain_translation = show_translated.get()
-            && translated.with(|t| {
-                t.as_ref()
-                    .is_some_and(|t| t.html.is_none() && t.plain.is_some())
-            });
-        let expects_html = !showing_plain_translation
-            && !web_unavailable.get()
-            && prepared_html.with(Option::is_some);
-        expects_html && !web_ready.get()
+        body.loading()
+            || (!web_unavailable.get()
+                && !web_ready.get()
+                && body.with_error(|error| error.is_none())
+                && prepared_html.with(Option::is_some))
     });
     let show_loading = signal(false);
     let loading_seq = signal(0u64);
@@ -290,7 +281,7 @@ fn selected_message(
     let sender_address = computed(move || {
         body.with(|body| {
             let protected_from = body
-                .and_then(|b| b.protected.as_deref())
+                .and_then(|b| b.protected_headers.as_deref())
                 .and_then(|h| h.from.as_ref())
                 .map(|c| c.address.clone());
             protected_from.or_else(|| {
@@ -961,7 +952,7 @@ fn selected_message(
             }
             let (raw_html, remote_allowed) = body.with(|body| {
                 body.and_then(|b| {
-                    let html = b.raw_html.clone().or_else(|| b.safe_html.clone())?;
+                    let html = b.html.clone().or_else(|| b.safe_html.clone())?;
                     Some((html, b.remote_allowed))
                 })
             })?;
@@ -1085,7 +1076,7 @@ struct ReaderContentCtx {
     store: Store,
     id: MessageId,
     body: BodyHandle,
-    prepared_html: Memo<Option<PreparedHtml>>,
+    prepared_html: Memo<Option<Rc<PreparedHtml>>>,
     nav: Nav,
     is_phishing: Memo<bool>,
     translated: Signal<Option<TranslatedMessage>>,
@@ -1111,7 +1102,7 @@ fn message_notices(
     store: Store,
     id: MessageId,
     body: BodyHandle,
-    prepared_html: Memo<Option<PreparedHtml>>,
+    prepared_html: Memo<Option<Rc<PreparedHtml>>>,
     is_phishing: Memo<bool>,
     sender_address: Memo<Option<String>>,
     web_unavailable: Signal<bool>,
@@ -1136,10 +1127,10 @@ fn message_notices(
         b.map(|data| {
             (
                 data.safe_html.is_some(),
-                data.raw_html.is_some() || data.safe_html.is_some(),
+                data.html.is_some() || data.safe_html.is_some(),
                 data.remote_allowed,
                 data.blocked_remote,
-                data.raw_html
+                data.html
                     .as_deref()
                     .map(count_raw_tracking_pixels)
                     .unwrap_or(0),
@@ -1291,13 +1282,11 @@ fn message_content(ctx: ReaderContentCtx) -> AnyElement {
 
     let show_plain = ctx.web_unavailable.get() || body_data.safe_html.is_none();
     let prepared = ctx.prepared_html.get();
-    let referenced_parts = prepared
-        .as_ref()
-        .map(|p| p.referenced_parts.clone())
-        .unwrap_or_default();
+    let no_parts = HashSet::new();
+    let referenced_parts = prepared.as_ref().map_or(&no_parts, |p| &p.referenced_parts);
 
     let visible: Vec<Attachment> =
-        visible_attachments(&body_data.attachments, &referenced_parts, show_plain)
+        visible_attachments(&body_data.attachments, referenced_parts, show_plain)
             .into_iter()
             .cloned()
             .collect();
@@ -1397,7 +1386,6 @@ fn message_content(ctx: ReaderContentCtx) -> AnyElement {
             column = column.child(styled::plain_text(translated_text.into()));
         }
     } else if !show_plain && let Some(prepared) = prepared {
-        let document = prepared.document;
         let web_height = ctx.web_height;
         let web_ready = ctx.web_ready;
         let hovered_link = ctx.hovered_link;
@@ -1405,10 +1393,11 @@ fn message_content(ctx: ReaderContentCtx) -> AnyElement {
         let nav = ctx.nav;
         let is_phishing = ctx.is_phishing;
         let store = ctx.store;
+        let id = ctx.id;
         let web_unavailable = ctx.web_unavailable;
         let cid_tx = ctx.cid_tx;
         column = column.child(styled::html_body(
-            move || document.clone(),
+            prepared.document.clone(),
             web_height,
             web_ready,
             move |raw: &str| {
@@ -1419,6 +1408,7 @@ fn message_content(ctx: ReaderContentCtx) -> AnyElement {
                     BridgeMessage::Height(height) => {
                         web_height.set(height);
                         web_ready.set(true);
+                        store.remember_body_height(id, height);
                     }
                     BridgeMessage::Hover(href) => hovered_link.set(href.map(SharedString::from)),
                     BridgeMessage::Link { href, text } => {
@@ -2204,49 +2194,34 @@ fn unique_path(dir: &Path, file_name: &str) -> PathBuf {
 #[derive(Clone)]
 struct Body {
     text: Option<SharedString>,
-    raw_html: Option<String>,
-    safe_html: Option<String>,
-    blocked_remote: u32,
-    remote_allowed: bool,
-    attachments: Vec<Attachment>,
-    cc: Vec<Correspondent>,
-    bcc: Vec<Correspondent>,
-    reply_to: Vec<Correspondent>,
-    protected: Option<Box<ProtectedHeaders>>,
+    message: Rc<MessageBody>,
+}
+
+impl std::ops::Deref for Body {
+    type Target = MessageBody;
+
+    fn deref(&self) -> &Self::Target {
+        &self.message
+    }
 }
 
 impl Body {
-    fn from_ref(body: &MessageBody) -> Self {
+    fn new(message: Rc<MessageBody>) -> Self {
         Self {
-            text: body
+            text: message
                 .text
                 .as_deref()
                 .map(clean_invisible_text)
                 .filter(|text| !text.trim().is_empty())
                 .map(SharedString::from),
-            raw_html: body
-                .html
-                .as_ref()
-                .filter(|html| !html.trim().is_empty())
-                .cloned(),
-            safe_html: body
-                .safe_html
-                .as_ref()
-                .filter(|html| !html.trim().is_empty())
-                .cloned(),
-            blocked_remote: body.blocked_remote,
-            remote_allowed: body.remote_allowed,
-            attachments: body.attachments.clone(),
-            cc: body.cc.clone(),
-            bcc: body.bcc.clone(),
-            reply_to: body.reply_to.clone(),
-            protected: body.protected_headers.clone(),
+            message,
         }
     }
 }
 
 #[derive(Clone, Copy)]
 struct BodyHandle {
+    id: MessageId,
     store: Store,
     initial_revision: u64,
     initial: Stored<Option<Body>>,
@@ -2257,10 +2232,7 @@ struct BodyHandle {
 impl BodyHandle {
     fn new(store: Store, id: MessageId) -> Self {
         let initial_revision = store.remote_rules_revision();
-        let initial_body = store
-            .cached_body(id)
-            .filter(|body| body.id == id)
-            .map(|body| Body::from_ref(&body));
+        let initial_body = store.cached_body(id).map(Body::new);
         let has_initial = initial_body.is_some();
         let initial = stored(initial_body);
         let force_fetch = signal(false);
@@ -2271,13 +2243,7 @@ impl BodyHandle {
                 needs_fetch.then_some((id, rev))
             },
             move |(id, _), _| async move {
-                let result = store.body(id).await.and_then(|body| {
-                    if body.id == id {
-                        Ok(Body::from_ref(&body))
-                    } else {
-                        Err(Message::MailOperation)
-                    }
-                });
+                let result = store.body(id).await.map(Body::new);
                 if let Err(error) = &result {
                     store.report("mail.reader.failed", error.clone());
                 }
@@ -2285,6 +2251,7 @@ impl BodyHandle {
             },
         );
         Self {
+            id,
             store,
             initial_revision,
             initial,
@@ -2321,8 +2288,12 @@ impl BodyHandle {
     }
 
     fn refetch(self) {
-        self.force_fetch.set(true);
-        self.remote.refetch();
+        self.store.invalidate_body(self.id);
+        if self.using_initial() {
+            self.force_fetch.set(true);
+        } else {
+            self.remote.refetch();
+        }
     }
 }
 
@@ -2339,7 +2310,7 @@ struct Envelope {
 
 impl Envelope {
     fn new(message: &MessageSummary, body: Option<&Body>) -> Self {
-        let protected = body.and_then(|body| body.protected.as_deref());
+        let protected = body.and_then(|body| body.protected_headers.as_deref());
         let subject = protected
             .and_then(|headers| headers.subject.as_deref())
             .unwrap_or(&message.subject);

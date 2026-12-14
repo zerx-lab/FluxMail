@@ -150,9 +150,7 @@ pub(crate) fn message(
     )
 }
 
-/// Wraps the message body with a single continuous loading overlay covering
-/// both body fetch and initial HTML WebView layout so the spinner never jumps
-/// or replays between the two phases.
+/// Keep the indicator in view even when a cached document spans many screens.
 pub(crate) fn body_slot(
     loading: impl Fn() -> bool + Copy + 'static,
     content: impl IntoElement,
@@ -166,7 +164,7 @@ pub(crate) fn body_slot(
             view()
                 .absolute()
                 .inset_0()
-                .bg(move || theme().card)
+                .max_h(px(320.0))
                 .items_center()
                 .justify_center()
                 .child(loading_state("mail.reader.loading"))
@@ -1172,19 +1170,17 @@ pub(crate) fn attachment_card(
 /// remote navigation, custom `fluxmail-cid://` scheme for inline parts, and
 /// auto-sizing height synchronized with the parent scroll container.
 pub(crate) fn html_body(
-    html_doc: impl Fn() -> String + 'static,
+    html_doc: String,
     height: Signal<f32>,
     ready: Signal<bool>,
     on_message: impl Fn(&str) + 'static,
     on_unavailable: impl Fn(&str) + 'static,
     cid_handler: impl Fn(WebResourceRequest) + Send + Sync + 'static,
 ) -> impl IntoElement {
-    let reduced = reduce_motion();
     web_view_html(html_doc, None)
+        .test_id("reader-html")
         .w_full()
         .h(move || px(height.get()))
-        .opacity(move || if ready.get() { 1.0_f32 } else { 0.0_f32 })
-        .when(!reduced, |wv| wv.transition().duration(FAST_MS).ease_out())
         .incognito(true)
         .scrollable(false)
         .allow_navigation::<&str>([])
@@ -1193,7 +1189,11 @@ pub(crate) fn html_body(
         .on_load_start(move |_: &WebNavigation| ready.set(false))
         .on_load(move |_: &WebNavigation| ready.set(true))
         .on_message(on_message)
-        .on_unavailable(on_unavailable)
+        .on_error(move |message: &str| {
+            if !ready.get_untracked() {
+                on_unavailable(message);
+            }
+        })
 }
 
 /// Subtle floating URL preview pill shown while hovering a link in the reader.
