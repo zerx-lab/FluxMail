@@ -1,0 +1,280 @@
+#![cfg(test)]
+
+//! Mail rules exercised through the settings UI with the real engine and SQLite.
+
+use std::{path::Path, time::Duration};
+
+use fluxmail_engine::{LocalRules, Storage};
+use fluxmail_proto::{
+    AccountId, Auth, EmailAddress, Endpoint, MatchKind, NewAccount, Pop3Retention, Pop3Settings,
+    Rule, RuleAction, RuleCondition, Security, ServerSettings, TextMatch, Vacation,
+};
+use fluxmail_store_sqlite::SqliteStorage;
+use nsh_core::{
+    Size,
+    platform::{Idiom, Os},
+    prelude::px,
+};
+use nsh_engine::EngineConfig;
+use nsh_testing::{DialogAnswer, Headless};
+use tempfile::tempdir;
+
+const ADA: &str = "ada-rules@example.org";
+const GRACE: &str = "grace-rules@example.org";
+const ADD: &str = "role:button[Add rule…]";
+const APPLY: &str = "role:button[Apply rule]";
+const SAVE: &str = "role:button[Save filter rules]";
+const SAVE_REPLY: &str = "role:button[Save automatic reply]";
+const FIRST_EDIT: &str = "role:button[Edit rule…] >> nth=0";
+const SECOND_EDIT: &str = "role:button[Edit rule…] >> nth=1";
+const NAME: &str = "label:Rule name";
+const MATCH_VALUE: &str = "label:Match value";
+const START: &str = "label:Start time";
+const END: &str = "label:End time";
+const MESSAGE: &str = "label:Reply message";
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+fn storage(dir: &Path) -> SqliteStorage {
+    SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap()
+}
+
+fn account(db: &mut SqliteStorage, address: &str) -> AccountId {
+    let (account, _) = db
+        .insert_account_with_identity(&NewAccount {
+            display_name: String::new(),
+            address: EmailAddress::parse(address).unwrap(),
+        })
+        .unwrap();
+    let endpoint = Endpoint {
+        host: "127.0.0.1".into(),
+        port: 1,
+        security: Security::Tls,
+    };
+    db.set_account_settings(
+        account.id,
+        &ServerSettings::Pop3(Pop3Settings {
+            incoming: endpoint.clone(),
+            outgoing: endpoint,
+            username: address.to_owned(),
+            auth: Auth::Password,
+            retention: Pop3Retention::Keep,
+            sieve: None,
+        }),
+    )
+    .unwrap();
+    account.id
+}
+
+fn open(dir: &Path) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1200.0), px(850.0)),
+        ..EngineConfig::new(nsh_app_fluxmail::test_root())
+    };
+    config.data_dir = Some(dir.to_owned());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("role:tab[Inbox]").unwrap();
+    app.press_key("Meta+,").unwrap();
+    app.wait_for("role:tab[Mail rules]").unwrap();
+    app.press("role:tab[Mail rules]").unwrap();
+    app.wait_for(ADD).unwrap();
+    app.wait_for(MESSAGE).unwrap();
+    app
+}
+
+fn choose(app: &mut Headless, address: &str) {
+    app.press("role:button[Rules account]").unwrap();
+    app.press(&format!("role:menuitemradio[{address}]"))
+        .unwrap();
+}
+
+fn add(app: &mut Headless, name: &str, text: &str, star: bool) {
+    app.press(ADD).unwrap();
+    app.type_text(NAME, name).unwrap();
+    app.type_text(MATCH_VALUE, text).unwrap();
+    if star {
+        app.press("role:button[Action type]").unwrap();
+        app.press("role:menuitemradio[Star message]").unwrap();
+    }
+    app.press(APPLY).unwrap();
+    app.wait_for_gone(APPLY, TIMEOUT).unwrap();
+    app.wait_for(name).unwrap();
+}
+
+fn saved(app: &mut Headless, selector: &str) {
+    app.wait_until("save button becomes disabled", TIMEOUT, |screen| {
+        screen.enabled(selector).is_ok_and(|enabled| !enabled) && !screen.shows("Saving changes")
+    })
+    .unwrap();
+}
+
+#[test]
+fn rules_are_edited_ordered_and_saved_for_the_selected_account() {
+    let dir = tempdir().unwrap();
+    let (ada, grace) = {
+        let mut db = storage(dir.path());
+        (account(&mut db, ADA), account(&mut db, GRACE))
+    };
+    let mut app = open(dir.path());
+    add(&mut app, "News", "newsletter", true);
+    add(&mut app, "Receipts", "invoice", false);
+    app.press(SECOND_EDIT).unwrap();
+    app.clear(NAME).unwrap();
+    app.type_text(NAME, "Bills").unwrap();
+    app.press(APPLY).unwrap();
+    app.wait_for("Bills").unwrap();
+    app.press("role:button[Disable rule] >> nth=0").unwrap();
+    app.press("role:button[Move up] >> nth=1").unwrap();
+    app.press(SAVE).unwrap();
+    saved(&mut app, SAVE);
+
+    choose(&mut app, GRACE);
+    app.wait_for("No filter rules yet").unwrap();
+    add(&mut app, "Grace only", "private", false);
+    app.on_dialog(|_| DialogAnswer::Press("Discard changes".to_owned()));
+    choose(&mut app, ADA);
+    app.wait_for("Bills").unwrap();
+    app.wait_for("News").unwrap();
+    app.press(FIRST_EDIT).unwrap();
+    assert_eq!(app.screen().input_text(NAME).unwrap(), Some("Bills"));
+    app.press("role:button[Cancel]").unwrap();
+    app.press("role:button[Remove rule] >> nth=0").unwrap();
+    app.press(SAVE).unwrap();
+    saved(&mut app, SAVE);
+    drop(app);
+
+    let db = storage(dir.path());
+    assert_eq!(db.local_rules(grace).unwrap().rules, Vec::<Rule>::new());
+    let rules = db.local_rules(ada).unwrap().rules;
+    let [rule] = rules.as_slice() else {
+        panic!("expected one saved rule, got {rules:?}");
+    };
+    assert_eq!(rule.name, "News");
+    assert!(!rule.enabled);
+    assert_eq!(rule.actions, vec![RuleAction::Flag]);
+    assert_eq!(
+        rule.conditions,
+        vec![RuleCondition::Subject(TextMatch {
+            how: MatchKind::Contains,
+            value: "newsletter".to_owned(),
+            negated: false,
+        })]
+    );
+}
+
+#[test]
+fn invalid_regex_keeps_the_rule_editable_and_saves_nothing() {
+    let dir = tempdir().unwrap();
+    let ada = account(&mut storage(dir.path()), ADA);
+    let mut app = open(dir.path());
+    app.press(ADD).unwrap();
+    app.type_text(NAME, "Bad regex").unwrap();
+    app.press("role:radio[Regular expression]").unwrap();
+    app.type_text(MATCH_VALUE, "[").unwrap();
+    app.press(APPLY).unwrap();
+    app.press(SAVE).unwrap();
+    app.wait_for("role:alert[/regex/]").unwrap();
+    app.press(FIRST_EDIT).unwrap();
+    assert_eq!(app.screen().input_text(MATCH_VALUE).unwrap(), Some("["));
+    drop(app);
+    assert!(
+        storage(dir.path())
+            .local_rules(ada)
+            .unwrap()
+            .rules
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_stale_filter_draft_does_not_replace_newly_saved_rules() {
+    let dir = tempdir().unwrap();
+    let ada = account(&mut storage(dir.path()), ADA);
+    let mut app = open(dir.path());
+    add(&mut app, "My unsaved rule", "receipt", false);
+    let changed = Rule {
+        id: None,
+        name: "New rule from another session".to_owned(),
+        enabled: true,
+        all: true,
+        conditions: Vec::new(),
+        actions: vec![RuleAction::Flag],
+        stop: false,
+    };
+    storage(dir.path())
+        .set_local_rules(
+            ada,
+            &LocalRules {
+                rules: vec![changed.clone()],
+                vacation: Vacation::default(),
+            },
+        )
+        .unwrap();
+
+    app.press(SAVE).unwrap();
+    app.wait_for("Settings changed since you opened them. Reload before saving.")
+        .unwrap();
+    app.wait_for("My unsaved rule").unwrap();
+    drop(app);
+    assert_eq!(
+        storage(dir.path()).local_rules(ada).unwrap().rules,
+        vec![changed]
+    );
+}
+
+#[test]
+fn automatic_reply_checks_its_period_and_keeps_unedited_fields() {
+    let dir = tempdir().unwrap();
+    let ada = {
+        let mut db = storage(dir.path());
+        let id = account(&mut db, ADA);
+        db.set_local_rules(
+            id,
+            &LocalRules {
+                rules: Vec::new(),
+                vacation: Vacation {
+                    days: Some(3),
+                    ..Vacation::default()
+                },
+            },
+        )
+        .unwrap();
+        id
+    };
+    let mut app = open(dir.path());
+    app.press("role:radio[On]").unwrap();
+    app.type_text(MESSAGE, "I am away this week.").unwrap();
+    app.type_text(START, "2027-01-02T09:00:00Z").unwrap();
+    app.type_text(END, "2027-01-01T09:00:00Z").unwrap();
+    app.press(SAVE_REPLY).unwrap();
+    app.wait_for("The end time must be after the start time.")
+        .unwrap();
+    app.clear(END).unwrap();
+    app.type_text(END, "2027-01-03T09:00:00Z").unwrap();
+    app.press(SAVE_REPLY).unwrap();
+    saved(&mut app, SAVE_REPLY);
+    assert!(app.screen().selected("role:radio[On]").unwrap());
+    drop(app);
+
+    let stored = storage(dir.path()).local_rules(ada).unwrap().vacation;
+    assert!(stored.enabled);
+    assert_eq!(stored.text, "I am away this week.");
+    assert_eq!(stored.from, Some(1_798_880_400));
+    assert_eq!(stored.until, Some(1_798_966_800));
+    assert_eq!(stored.days, Some(3));
+
+    let mut app = open(dir.path());
+    app.press("role:radio[Off]").unwrap();
+    app.press(SAVE_REPLY).unwrap();
+    saved(&mut app, SAVE_REPLY);
+    drop(app);
+    let disabled = storage(dir.path()).local_rules(ada).unwrap().vacation;
+    assert_eq!(
+        disabled,
+        Vacation {
+            enabled: false,
+            ..stored
+        }
+    );
+}

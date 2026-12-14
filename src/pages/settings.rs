@@ -5,6 +5,8 @@
 
 use nsh_core::prelude::*;
 
+mod rules;
+
 use super::{
     accounts::accounts_settings_surface, appearance::appearance_settings_surface,
     general::general_settings_surface, notifications::notifications_settings_surface,
@@ -26,6 +28,7 @@ fn sections(extensions: Extensions) -> Vec<TabItem<SettingsSection>> {
             let glyph = match section {
                 SettingsSection::Accounts => Icon::Account,
                 SettingsSection::General => Icon::Settings,
+                SettingsSection::Rules => Icon::ListOrdered,
                 SettingsSection::Appearance | SettingsSection::Extension(_) => Icon::Palette,
                 SettingsSection::Notifications => Icon::Bell,
                 SettingsSection::Translation => Icon::Languages,
@@ -167,6 +170,10 @@ fn section_body(nav: Nav, extensions: Extensions, titled: bool) -> impl IntoElem
                 SettingsSection::General => (
                     SharedString::from(nsh_core::t!("settings.general")),
                     general_settings_surface().into_element(),
+                ),
+                SettingsSection::Rules => (
+                    SharedString::from(nsh_core::t!("settings.rules")),
+                    rules::rules_settings_view().into_element(),
                 ),
                 SettingsSection::Appearance => (
                     SharedString::from(nsh_core::t!("settings.appearance")),

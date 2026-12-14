@@ -862,12 +862,13 @@ impl FluxMailNav {
         with_active_app(|app| app.nav.open_compose(req))
     }
 
-    /// Opens Settings at `"accounts"`, `"general"`, `"appearance"`, or a
-    /// registered custom settings section ID.
+    /// Opens Settings at a built-in section (such as `"accounts"` or
+    /// `"rules"`) or a registered custom settings section ID.
     pub async fn open_settings(section: Option<SharedString>) -> Result<(), String> {
         let target = match section.as_deref().map(str::trim) {
             None | Some("") | Some("accounts") => SettingsSection::Accounts,
             Some("general") => SettingsSection::General,
+            Some("rules") => SettingsSection::Rules,
             Some("appearance") => SettingsSection::Appearance,
             Some("notifications") => SettingsSection::Notifications,
             Some("translation") => SettingsSection::Translation,

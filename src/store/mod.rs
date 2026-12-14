@@ -21,6 +21,7 @@ mod notifications;
 mod preferences;
 mod reader_actions;
 mod residency;
+mod rules;
 mod server_settings;
 use std::{
     collections::{HashMap, VecDeque},

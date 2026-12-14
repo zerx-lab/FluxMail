@@ -232,15 +232,17 @@ pub(crate) enum SettingsSection {
     Appearance,
     Notifications,
     Translation,
+    Rules,
     /// Dynamically registered settings panel (`<SettingsExtension />` or Rust).
     Extension(ExtensionId),
 }
 
 impl SettingsSection {
     /// Built-in sections, in their default order.
-    pub(crate) const ALL: [SettingsSection; 5] = [
+    pub(crate) const ALL: [SettingsSection; 6] = [
         SettingsSection::Accounts,
         SettingsSection::General,
+        SettingsSection::Rules,
         SettingsSection::Appearance,
         SettingsSection::Notifications,
         SettingsSection::Translation,
@@ -260,6 +262,7 @@ impl SettingsSection {
         match self {
             SettingsSection::Accounts => Some("settings.accounts"),
             SettingsSection::General => Some("settings.general"),
+            SettingsSection::Rules => Some("settings.rules"),
             SettingsSection::Appearance => Some("settings.appearance"),
             SettingsSection::Notifications => Some("settings.notifications"),
             SettingsSection::Translation => Some("settings.translation"),
@@ -272,6 +275,7 @@ impl SettingsSection {
         match self {
             SettingsSection::Accounts => UiLabel::Key("settings.accounts"),
             SettingsSection::General => UiLabel::Key("settings.general"),
+            SettingsSection::Rules => UiLabel::Key("settings.rules"),
             SettingsSection::Appearance => UiLabel::Key("settings.appearance"),
             SettingsSection::Notifications => UiLabel::Key("settings.notifications"),
             SettingsSection::Translation => UiLabel::Key("settings.translation"),
