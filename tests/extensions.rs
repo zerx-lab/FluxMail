@@ -229,6 +229,76 @@ fn dynamic_workspaces_settings_and_commands_integrate_with_workbench_and_palette
 }
 
 #[test]
+fn tab_number_shortcuts_follow_the_open_tab_order() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let mut app = desktop_with(dir.path(), |ext| {
+        for number in 2..=10 {
+            ext.register_workspace(WorkspaceRegistration::new(
+                ExtensionId::new(format!("numbered-workspace.{number}")),
+                format!("Workspace {number}"),
+                Icon::Clock,
+                move || text(format!("Workspace {number} body")),
+            ))
+            .leak();
+        }
+    });
+    app.wait_for("Welcome to FluxMail")?;
+    app.press("role:tab[Workspace 2]")?;
+    app.wait_for("Workspace 2 body")?;
+
+    app.press_key("cmd+9")?;
+    app.press_key("alt+9")?;
+    assert!(app.shows("Workspace 2 body"));
+
+    for number in 3..=10 {
+        app.press(&format!("role:tab[Workspace {number}]"))?;
+        app.wait_for(&format!("Workspace {number} body"))?;
+    }
+    app.press_key("cmd+9")?;
+    app.wait_for("Workspace 9 body")?;
+    app.press_key("alt+1")?;
+    app.wait_for("Welcome to FluxMail")?;
+
+    app.press_key("cmd+2")?;
+    app.wait_for("Workspace 2 body")?;
+    app.press_key("cmd+w")?;
+    app.wait_for("Welcome to FluxMail")?;
+    app.press_key("alt+2")?;
+    app.wait_for("Workspace 3 body")?;
+    app.press_key("alt+9")?;
+    app.wait_for("Workspace 10 body")?;
+
+    // Reopening appends the closed tab. Positions 2 and 9 keep their new tabs.
+    app.press("role:tab[Workspace 2]")?;
+    app.wait_for("Workspace 2 body")?;
+    app.press_key("cmd+2")?;
+    app.wait_for("Workspace 3 body")?;
+    app.press_key("cmd+9")?;
+    app.wait_for("Workspace 10 body")?;
+    Ok(())
+}
+
+#[test]
+fn tab_number_shortcuts_leave_option_input_to_the_focused_field() -> Result<(), String> {
+    const SEARCH: &str = "label:Search contacts or recipients";
+    let dir = tempdir().unwrap();
+    let mut app = desktop_with(dir.path(), |_| {});
+    app.wait_for("Welcome to FluxMail")?;
+    app.press("role:tab[Contacts]")?;
+    app.type_text(SEARCH, "Ada")?;
+
+    app.press_key("alt+1")?;
+    app.press_key("7")?;
+    assert_eq!(app.screen().input_text(SEARCH)?, Some("Ada7"));
+
+    app.press_key("cmd+1")?;
+    app.wait_for("Welcome to FluxMail")?;
+    app.press_key("alt+2")?;
+    app.wait_for(SEARCH)?;
+    Ok(())
+}
+
+#[test]
 fn panicking_extension_is_isolated_by_error_boundary() {
     let dir = tempdir().unwrap();
 

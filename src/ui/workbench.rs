@@ -117,7 +117,7 @@ pub(crate) struct StripTab<T> {
 /// `name`. One Tab stop, the arrows move between tabs and show the one they
 /// reach; one selection fill slides to the tab shown. A closable tab has
 /// its close button inside its end (named "Close <tab>"); `on_close` gets
-/// its value. A tab that opens fades in.
+/// its value. A tab that opens fades in. Cmd/Alt+1–9 select by strip position.
 pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
     name: &'static str,
     items: impl Fn() -> Vec<StripTab<T>> + 'static,
@@ -126,6 +126,27 @@ pub(crate) fn tab_strip<T: Copy + Eq + Hash + 'static>(
     on_close: impl Fn(T) + Copy + 'static,
 ) -> impl IntoElement {
     let reduced = reduce_motion();
+    let items = computed(items);
+    let count = computed(move || items.with(Vec::len));
+    for (index, number) in (1..=9).enumerate() {
+        // Bind only occupied positions. Keep a binding when its tab changes.
+        let occupied = computed(move || index < count.get());
+        effect(move || {
+            if occupied.get() {
+                let select = move || {
+                    let value =
+                        items.with_untracked(|items| items.get(index).map(|item| item.value));
+                    if let Some(value) = value {
+                        on_select(value);
+                    }
+                };
+                // The default focus policy lets Cmd+digit switch from an input
+                // but leaves Alt/Option+digit to the editor.
+                on_key(&format!("cmd+{number}"), move |_| select());
+                on_key(&format!("alt+{number}"), move |_| select());
+            }
+        });
+    }
     let strip = each(
         items,
         |item: &StripTab<T>| item.value,
