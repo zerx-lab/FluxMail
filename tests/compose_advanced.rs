@@ -225,3 +225,33 @@ fn switching_reply_alias_replaces_the_signature_and_preserves_its_position() {
         assert!(entered < signature && signature < quote);
     }
 }
+
+#[test]
+fn protection_failure_names_the_missing_key_and_keeps_the_draft() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path(), "UTC");
+    app.type_text(TO, "grace@example.org").unwrap();
+    app.type_text(SUBJECT, "Private observation").unwrap();
+    let protection = "label:Message protection";
+    let send = "role:button[Send]";
+    app.press(protection).unwrap();
+    app.press("Sign with OpenPGP").unwrap();
+    app.press(send).unwrap();
+    app.wait_for("text:/no suitable key is available for ada@example.org/i")
+        .unwrap();
+    assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+
+    app.press(protection).unwrap();
+    app.press("Sign and encrypt with S/MIME").unwrap();
+    app.press(SEND_LATER).unwrap();
+    replace(&mut app, DATE, "2090-01-20 03:17");
+    app.press("role:button[Schedule]").unwrap();
+    app.wait_for("text:/no suitable key is available for ada@example.org/i")
+        .unwrap();
+    assert!(app.screen().shows("Sign and encrypt with S/MIME"));
+    assert_eq!(
+        app.screen().input_text(SUBJECT).unwrap(),
+        Some("Private observation")
+    );
+    assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+}

@@ -1,3 +1,6 @@
+//! The local schedule form and the per-message protection choice.
+
+use fluxmail_proto::{CryptoScheme, Protection};
 use jiff::{
     SignedDuration, Timestamp, civil::DateTime, fmt::temporal::DateTimeParser, tz::TimeZone,
 };
@@ -156,4 +159,59 @@ pub(super) fn schedule_dialog(
                 )),
         )
     })
+}
+
+fn protection_key(option: Option<Protection>) -> &'static str {
+    match option.map(|option| (option.scheme, option.sign, option.encrypt)) {
+        Some((CryptoScheme::OpenPgp, true, true)) => "compose.protection.pgp_both",
+        Some((CryptoScheme::OpenPgp, true, false)) => "compose.protection.pgp_sign",
+        Some((CryptoScheme::OpenPgp, false, true)) => "compose.protection.pgp_encrypt",
+        Some((CryptoScheme::Smime, true, true)) => "compose.protection.smime_both",
+        Some((CryptoScheme::Smime, true, false)) => "compose.protection.smime_sign",
+        Some((CryptoScheme::Smime, false, true)) => "compose.protection.smime_encrypt",
+        _ => "compose.protection.none",
+    }
+}
+
+pub(super) fn protection_menu(
+    protection: Signal<Option<Protection>>,
+    busy: Signal<bool>,
+    mark_dirty: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    let choose = move |option| {
+        if !busy.get_untracked() && option != protection.get_untracked() {
+            protection.set(option);
+            mark_dirty();
+        }
+    };
+    let item = move |option| {
+        ui::check_menu_item(
+            tr(protection_key(option)),
+            move || protection.get() == option,
+            move || choose(option),
+        )
+        .disabled(busy)
+    };
+    let choices = move |scheme| {
+        [(true, false), (false, true), (true, true)].map(|(sign, encrypt)| {
+            item(Some(Protection {
+                scheme,
+                sign,
+                encrypt,
+                inline: false,
+            }))
+        })
+    };
+    ui::trailing_menu(ui::menu_button(
+        move || match protection.get() {
+            None => nsh_core::t!("compose.protection.title"),
+            Some(option) => nsh_core::t!(protection_key(Some(option))),
+        },
+        tr("compose.protection.title"),
+    ))
+    .child(item(None))
+    .child(ui::menu_separator())
+    .children(choices(CryptoScheme::OpenPgp))
+    .child(ui::menu_separator())
+    .children(choices(CryptoScheme::Smime))
 }

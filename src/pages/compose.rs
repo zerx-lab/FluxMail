@@ -9,7 +9,7 @@ use std::{collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
 
 use fluxmail_proto::{
     AccountId, AttachmentContent, Bytes, ComposeId, Correspondent, Draft, NewAttachment, Priority,
-    QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
+    Protection, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
 };
 use nsh_core::{
     element::{blocking, pick_paths},
@@ -84,6 +84,7 @@ struct ComposeSnapshot {
     next_attachment_id: u64,
     priority: Option<Priority>,
     request_receipt: bool,
+    protection: Option<Protection>,
     dirty: bool,
 }
 
@@ -240,6 +241,7 @@ impl ComposeSession {
                 next_attachment_id: fields.next_attachment_id.try_with(|n| *n).unwrap_or(1),
                 priority: fields.priority.try_get()?,
                 request_receipt: fields.request_receipt.try_get()?,
+                protection: fields.protection.try_get()?,
                 dirty: self.dirty.try_get().unwrap_or(false),
             })
         })
@@ -479,6 +481,7 @@ enum Issue {
     AttachmentReadFailed(SharedString),
     AttachmentBlocked,
     SchedulePast,
+    Protection(SharedString),
 }
 
 impl Issue {
@@ -496,6 +499,7 @@ impl Issue {
             }
             Self::AttachmentBlocked => nsh_core::t!("compose.attachment_send_blocked"),
             Self::SchedulePast => nsh_core::t!("compose.schedule.future"),
+            Self::Protection(detail) => nsh_core::t!("compose.protection.failed", detail = detail),
         }
         .into()
     }
@@ -526,6 +530,7 @@ struct ComposeFields {
     next_attachment_id: Stored<u64>,
     priority: Signal<Option<Priority>>,
     request_receipt: Signal<bool>,
+    protection: Signal<Option<Protection>>,
 }
 
 impl PartialEq for ComposeFields {
@@ -604,6 +609,7 @@ impl ComposeFields {
             next_attachment_id: stored(next_id),
             priority: signal(None),
             request_receipt: signal(false),
+            protection: signal(original.and_then(|draft| draft.protection)),
             quote: signal(quote),
         }
     }
@@ -627,6 +633,7 @@ impl ComposeFields {
             next_attachment_id: stored(snap.next_attachment_id),
             priority: signal(snap.priority),
             request_receipt: signal(snap.request_receipt),
+            protection: signal(snap.protection),
         }
     }
 
@@ -670,6 +677,7 @@ impl ComposeFields {
         draft.subject = self.subject.get_untracked();
         draft.priority = self.priority.get_untracked();
         draft.request_receipt = self.request_receipt.get_untracked();
+        draft.protection = self.protection.get_untracked();
         draft.attachments = self
             .attachments
             .with_untracked(|files| files.iter().map(|f| f.attachment.clone()).collect());
@@ -836,6 +844,7 @@ fn compose_editor_body(
             busy.set(true);
             pending.set(Some(action));
         });
+        let protected = draft.protection.is_some();
         store.run_operation(async move {
             let blocked =
                 if action.sends() && check_outgoing_attachments_blocked(&draft, extensions).await {
@@ -872,6 +881,9 @@ fn compose_editor_body(
                             saved_notice.try_set(true);
                         }
                     },
+                    Err(error) if protected => {
+                        issue.try_set(Some(Issue::Protection(error.text().into())));
+                    }
                     Err(error) => {
                         let title = match action {
                             Action::Save => "notifications.save_draft",
@@ -1017,9 +1029,15 @@ fn compose_editor_body(
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(extensions.render_slot_with(SlotId::ComposeToolbar, compose_ctx))
+                .child(delivery::protection_menu(
+                    fields.protection,
+                    busy,
+                    mark_dirty,
+                ))
                 .child(ui::filter_bar(
                     vec![
                         FilterTab {
