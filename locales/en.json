@@ -1028,6 +1028,7 @@
   "compose.mode.rich_text": "Rich text",
   "compose.priority": "Priority & options",
   "compose.priority.high": "High priority",
+  "compose.sender_refresh_failed": "Couldn’t change the sender",
   "compose.priority.low": "Low priority",
   "compose.priority.normal": "Normal priority",
   "compose.request_receipt": "Request read receipt",

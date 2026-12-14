@@ -1028,6 +1028,7 @@
   "compose.mode.rich_text": "富文本",
   "compose.priority": "优先级与选项",
   "compose.priority.high": "高优先级",
+  "compose.sender_refresh_failed": "无法更换发件人",
   "compose.priority.low": "低优先级",
   "compose.priority.normal": "普通优先级",
   "compose.request_receipt": "请求已读回执",

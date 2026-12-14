@@ -3667,6 +3667,7 @@ mod tests {
                 kind: QuoteKind::ReplyAll,
                 compose: ComposeId(12),
                 identity: Some(IdentityId::new(2)),
+                signature_identity: Some(IdentityId::new(3)),
                 style: QuoteStyle {
                     attribution: "On {date}, {name} wrote:".to_owned(),
                     forward_banner: "---------- Forwarded message ----------".to_owned(),

@@ -21,7 +21,7 @@ impl Engine {
     /// A draft that answers or forwards the message as `request` asks.
     pub(super) fn quoted_draft(&self, request: &QuoteRequest) -> Result<Draft, Error> {
         let message = request.message;
-        let (summary, account, identity, own) = {
+        let (summary, account, identity, own, (text_signature, html_signature, position)) = {
             let mut storage = self.shared.lock()?;
             let summary = storage
                 .summaries(&[message])?
@@ -43,7 +43,18 @@ impl Engine {
                 .map(|identity| identity.address.as_str().to_lowercase())
                 .collect();
             own.push(account.address.as_str().to_lowercase());
-            (summary, account, identity, own)
+            let override_identity = request
+                .signature_identity
+                .filter(|id| *id != identity.id)
+                .map(|id| storage.identity(id)?.ok_or(Error::IdentityNotFound(id)))
+                .transpose()?;
+            let signer = override_identity.as_ref().unwrap_or(&identity);
+            let signature = (
+                text_signature(&signer.signature),
+                html_signature(&signer.signature, signer.signature_html.as_deref()),
+                signer.signature_position,
+            );
+            (summary, account, identity, own, signature)
         };
         let body = self.message_body(message)?;
 
@@ -60,10 +71,12 @@ impl Engine {
             .html
             .as_deref()
             .map(|html| sanitize::clean(html, Remote::Strip).html);
-        let text_signature = text_signature(&identity.signature);
-        let html_signature =
-            html_signature(&identity.signature, identity.signature_html.as_deref());
-        let position = identity.signature_position;
+        let html_source = || {
+            safe_html.as_deref().map_or_else(
+                || std::borrow::Cow::Owned(format!("<pre>{}</pre>", quote::escape(text))),
+                std::borrow::Cow::Borrowed,
+            )
+        };
 
         let (to, cc, subject, text, html, attachments, reply_of, forward_of) = match request.kind {
             QuoteKind::Reply | QuoteKind::ReplyAll => {
@@ -76,15 +89,13 @@ impl Engine {
                 let attribution =
                     quote::expand(&style.attribution, &original, style.utc_offset_minutes);
                 let quoted = format!("{attribution}\n{}", quote::quote_text(text));
-                let html = safe_html.as_deref().map(|safe| {
-                    quote::arrange_html(
-                        &quote::quote_html(&attribution, safe),
-                        html_signature.as_deref(),
-                        position,
-                    )
-                });
+                let html = quote::arrange_html(
+                    &quote::quote_html(&attribution, &html_source()),
+                    html_signature.as_deref(),
+                    position,
+                );
                 // The quote's inline images are the answer's too.
-                let attachments = if html.is_some() {
+                let attachments = if safe_html.is_some() {
                     carried(message, body.attachments.iter().filter(|file| file.inline))
                 } else {
                     Vec::new()
@@ -98,20 +109,18 @@ impl Engine {
                         text_signature.as_deref(),
                         position,
                     )),
-                    html,
+                    Some(html),
                     attachments,
                     Some(message),
                     None,
                 )
             }
             QuoteKind::ForwardInline => {
-                let html = safe_html.as_deref().map(|safe| {
-                    quote::arrange_html(
-                        &quote::forward_html(style, &original, safe),
-                        html_signature.as_deref(),
-                        position,
-                    )
-                });
+                let html = quote::arrange_html(
+                    &quote::forward_html(style, &original, &html_source()),
+                    html_signature.as_deref(),
+                    position,
+                );
                 (
                     Vec::new(),
                     Vec::new(),
@@ -121,7 +130,7 @@ impl Engine {
                         text_signature.as_deref(),
                         position,
                     )),
-                    html,
+                    Some(html),
                     carried(message, body.attachments.iter()),
                     None,
                     Some(message),

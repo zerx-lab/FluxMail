@@ -53,6 +53,7 @@ fn quote(rig: &Rig, message: MessageId, kind: QuoteKind) -> Draft {
                 kind,
                 compose: ComposeId(7),
                 identity: None,
+                signature_identity: None,
                 style: style(),
             },
         })
@@ -206,6 +207,7 @@ fn an_unknown_message_cannot_be_quoted() {
                 kind: QuoteKind::Reply,
                 compose: ComposeId(1),
                 identity: None,
+                signature_identity: None,
                 style: style(),
             },
         })

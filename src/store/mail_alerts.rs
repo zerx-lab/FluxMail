@@ -458,6 +458,7 @@ impl MailAlerts {
                         kind: QuoteKind::Reply,
                         compose: compose_id,
                         identity: None,
+                        signature_identity: None,
                         style: QuoteStyle {
                             attribution: nsh_core::t!("compose.quote.attribution"),
                             forward_banner: nsh_core::t!("compose.quote.banner"),

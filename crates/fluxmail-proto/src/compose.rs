@@ -240,6 +240,11 @@ pub struct QuoteRequest {
     /// message was addressed to, else its default.
     #[serde(default)]
     pub identity: Option<IdentityId>,
+    /// The signature to include instead, when the writer changes the sender.
+    /// It may belong to a different account. `None` uses `identity`'s signature
+    /// after resolving the identity as above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_identity: Option<IdentityId>,
     pub style: QuoteStyle,
 }
 

@@ -213,11 +213,12 @@ impl ComposeSession {
 
     fn capture_snapshot(&self) -> Option<ComposeSnapshot> {
         untracked(|| {
-            let prepared = match self.prepared.try_get().flatten() {
+            let mut prepared = match self.prepared.try_get().flatten() {
                 Some(Ok(data)) => data,
                 _ => return None,
             };
             let fields = self.active_fields.try_with(|slot| slot.clone()).flatten()?;
+            prepared.quote = fields.quote.try_get()?;
             Some(ComposeSnapshot {
                 prepared,
                 sender: fields.sender.try_get()?,
@@ -413,24 +414,7 @@ async fn prepare_request(
         ComposeRequest::Forward(message) => (message, QuoteKind::ForwardInline, None),
     };
     let (quote, sender) = store
-        .prepare_quote(QuoteRequest {
-            message,
-            kind,
-            compose,
-            identity: None,
-            style: QuoteStyle {
-                attribution: nsh_core::t!("compose.quote.attribution"),
-                forward_banner: nsh_core::t!("compose.quote.banner"),
-                labels: QuoteLabels {
-                    from: nsh_core::t!("compose.from"),
-                    date: nsh_core::t!("compose.quote.date"),
-                    subject: nsh_core::t!("compose.subject"),
-                    to: nsh_core::t!("compose.to"),
-                    cc: nsh_core::t!("compose.cc"),
-                },
-                utc_offset_minutes: 0,
-            },
-        })
+        .prepare_quote(quote_request(message, kind, compose))
         .await?;
     let mut senders = store.compose_senders().await.unwrap_or_default();
     if !senders.iter().any(|s| s.identity == sender.identity) {
@@ -445,6 +429,32 @@ async fn prepare_request(
         initial_body,
         initial_to: Vec::new(),
     })
+}
+
+fn quote_request(
+    message: fluxmail_proto::MessageId,
+    kind: QuoteKind,
+    compose: ComposeId,
+) -> QuoteRequest {
+    QuoteRequest {
+        message,
+        kind,
+        compose,
+        identity: None,
+        signature_identity: None,
+        style: QuoteStyle {
+            attribution: nsh_core::t!("compose.quote.attribution"),
+            forward_banner: nsh_core::t!("compose.quote.banner"),
+            labels: QuoteLabels {
+                from: nsh_core::t!("compose.from"),
+                date: nsh_core::t!("compose.quote.date"),
+                subject: nsh_core::t!("compose.subject"),
+                to: nsh_core::t!("compose.to"),
+                cc: nsh_core::t!("compose.cc"),
+            },
+            utc_offset_minutes: 0,
+        },
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -490,6 +500,7 @@ impl Issue {
 #[derive(Clone)]
 struct ComposeFields {
     sender: Signal<ComposeSender>,
+    quote: Signal<Option<Rc<Draft>>>,
     to_chips: Signal<Vec<Correspondent>>,
     to_input: Signal<String>,
     cc_chips: Signal<Vec<Correspondent>>,
@@ -516,17 +527,18 @@ impl PartialEq for ComposeFields {
 impl ComposeFields {
     fn new(
         sender: ComposeSender,
-        quote: Option<&Draft>,
+        quote: Option<Rc<Draft>>,
         initial_body: Option<&SharedString>,
         initial_to: &[Correspondent],
     ) -> Self {
+        let original = quote.as_deref();
         let mut recipients = RecipientLists {
-            to: quote
+            to: original
                 .map(|draft| draft.to.clone())
                 .filter(|list| !list.is_empty())
                 .unwrap_or_else(|| initial_to.to_vec()),
-            cc: quote.map(|draft| draft.cc.clone()).unwrap_or_default(),
-            bcc: quote.map(|draft| draft.bcc.clone()).unwrap_or_default(),
+            cc: original.map(|draft| draft.cc.clone()).unwrap_or_default(),
+            bcc: original.map(|draft| draft.bcc.clone()).unwrap_or_default(),
         };
         recipients.dedup();
         let show_cc = !recipients.cc.is_empty();
@@ -535,7 +547,7 @@ impl ComposeFields {
         let rich_doc = RichDocSession::new(initial_text);
         let md_text = initial_text.unwrap_or_default().to_owned();
         let mut next_id = 1_u64;
-        let attachments = quote
+        let attachments = original
             .map(|draft| {
                 draft
                     .attachments
@@ -571,19 +583,25 @@ impl ComposeFields {
             bcc_input: signal(String::new()),
             show_cc: signal(show_cc),
             show_bcc: signal(show_bcc),
-            subject: signal(quote.map(|draft| draft.subject.clone()).unwrap_or_default()),
+            subject: signal(
+                original
+                    .map(|draft| draft.subject.clone())
+                    .unwrap_or_default(),
+            ),
             rich_doc,
             markdown: signal(md_text),
             attachments: signal(attachments),
             next_attachment_id: stored(next_id),
             priority: signal(None),
             request_receipt: signal(false),
+            quote: signal(quote),
         }
     }
 
     fn from_snapshot(snap: &ComposeSnapshot) -> Self {
         Self {
             sender: signal(snap.sender.clone()),
+            quote: signal(snap.prepared.quote.clone()),
             to_chips: signal(snap.to_chips.clone()),
             to_input: signal(snap.to_input.clone()),
             cc_chips: signal(snap.cc_chips.clone()),
@@ -723,7 +741,7 @@ fn compose_surface(
                                 prepared.senders.first().map(|default_sender| {
                                     ComposeFields::new(
                                         default_sender.clone(),
-                                        prepared.quote.as_deref(),
+                                        prepared.quote.clone(),
                                         prepared.initial_body.as_ref(),
                                         &prepared.initial_to,
                                     )
@@ -777,7 +795,7 @@ fn compose_editor_body(
     let selection_rev = session.selection_rev;
     let tab_title = session.title;
     let compose = session.compose;
-    let quote = prepared.quote.clone();
+    let quote = fields.quote;
 
     let mark_dirty = move || {
         dirty.set(true);
@@ -787,21 +805,20 @@ fn compose_editor_body(
 
     let picker = signal(None);
     let fields_for_submit = fields.clone();
-    let quote_for_submit = quote.clone();
     let submit = move |action: Action| {
         if busy.get_untracked() || picker.get_untracked().is_some() {
             return;
         }
         let mode = editor_mode.get_untracked();
-        let draft =
-            match fields_for_submit.build_draft(compose, quote_for_submit.as_deref(), mode, action)
-            {
-                Ok(draft) => draft,
-                Err(err) => {
-                    issue.set(Some(err));
-                    return;
-                }
-            };
+        let draft = match quote.with_untracked(|quote| {
+            fields_for_submit.build_draft(compose, quote.as_deref(), mode, action)
+        }) {
+            Ok(draft) => draft,
+            Err(err) => {
+                issue.set(Some(err));
+                return;
+            }
+        };
         batch(|| {
             issue.set(None);
             saved_notice.set(false);
@@ -1040,7 +1057,37 @@ fn compose_editor_body(
                 ),
         );
 
-    let sender_row = sender_header_row(fields.sender, prepared.senders, busy, mark_dirty);
+    let requote = match session.request {
+        ComposeRequest::Reply(message, _) => Some((message, QuoteKind::Reply)),
+        ComposeRequest::Forward(message) => Some((message, QuoteKind::ForwardInline)),
+        _ => None,
+    };
+    let sender = fields.sender;
+    let select_sender = move |next: ComposeSender| {
+        let Some((message, kind)) = requote else {
+            sender.set(next);
+            mark_dirty();
+            return;
+        };
+        let mut request = quote_request(message, kind, compose);
+        request.signature_identity = Some(next.identity);
+        busy.set(true);
+        spawn(async move {
+            let result = store.quoted_draft(request).await;
+            batch(|| {
+                busy.set(false);
+                match result {
+                    Ok(refreshed) => {
+                        quote.set(Some(Rc::new(refreshed)));
+                        sender.set(next);
+                        mark_dirty();
+                    }
+                    Err(error) => store.report("compose.sender_refresh_failed", error),
+                }
+            });
+        });
+    };
+    let sender_row = sender_header_row(fields.sender, prepared.senders, busy, select_sender);
 
     let recipient_rows = fields.recipients().editor(
         store,
@@ -1258,7 +1305,10 @@ fn compose_editor_body(
         .child(attachment_security_bar)
         .child(issue_row(false))
         .child(editor_area)
-        .child(quote.map(quote_collapsible))
+        .child(when(
+            move || quote.with(Option::is_some),
+            move || quote_collapsible(quote),
+        ))
         .child(extensions.render_slot_with(SlotId::ComposeFooter, compose_ctx))
 }
 
@@ -1267,7 +1317,7 @@ fn sender_header_row(
     selected: Signal<ComposeSender>,
     senders: Vec<ComposeSender>,
     busy: Signal<bool>,
-    edit: impl Fn() + Copy + 'static,
+    select: impl Fn(ComposeSender) + Copy + 'static,
 ) -> impl IntoElement {
     let address = move || selected.with(|sender| sender.address.clone());
     let trigger =
@@ -1282,8 +1332,7 @@ fn sender_header_row(
                 if !busy.get_untracked()
                     && selected.with_untracked(|current| current.identity != identity)
                 {
-                    selected.set(sender.clone());
-                    edit();
+                    select(sender.clone());
                 }
             },
         )
@@ -1405,7 +1454,7 @@ async fn check_outgoing_attachments_blocked(
     false
 }
 
-fn quote_collapsible(quote: Rc<Draft>) -> impl IntoElement {
+fn quote_collapsible(quote: Signal<Option<Rc<Draft>>>) -> impl IntoElement {
     let show = signal(false);
     view()
         .px_5()
@@ -1425,14 +1474,16 @@ fn quote_collapsible(quote: Rc<Draft>) -> impl IntoElement {
             .on_press(move || show.update(|open| *open = !*open)),
         )
         .child(when(show, move || {
-            let preview = quote
-                .text
-                .as_deref()
-                .unwrap_or_default()
-                .trim_start_matches('\n');
-            scroll()
-                .max_h(px(160.0))
-                .child(ui::note(SharedString::from(Arc::<str>::from(preview))))
+            scroll().max_h(px(160.0)).child(ui::note(move || {
+                quote.with(|quote| {
+                    let preview = quote
+                        .as_ref()
+                        .and_then(|draft| draft.text.as_deref())
+                        .unwrap_or_default()
+                        .trim_start_matches('\n');
+                    SharedString::from(Arc::<str>::from(preview))
+                })
+            }))
         }))
 }
 
