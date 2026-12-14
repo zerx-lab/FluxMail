@@ -71,10 +71,14 @@ impl Authorizer for Provider {
         purpose: TokenPurpose,
         login_hint: Option<&str>,
     ) -> Result<Box<dyn PendingGrant>, AuthError> {
-        if (provider, purpose) != (&OAuthProvider::Microsoft, TokenPurpose::Graph) {
+        if !matches!(
+            (provider, purpose),
+            (OAuthProvider::Microsoft, TokenPurpose::Graph)
+                | (OAuthProvider::Google, TokenPurpose::Mail)
+        ) {
             return Err(AuthError::new(
                 AuthErrorKind::Invalid,
-                "expected a Microsoft Graph grant",
+                "expected a Microsoft Graph or Google mail grant",
             ));
         }
         let email = login_hint
@@ -203,59 +207,55 @@ fn oauth_grant_is_bound_to_resource_and_rotation_survives_restart() {
 }
 
 #[test]
-fn loopback_callback_cannot_authorize_a_different_email() {
-    let fx = Fixture::new();
-    let account = fx.account("ada@example.com").id;
-    let mut services = fx.services();
-    let (loopback, incoming) = mpsc::channel();
-    services.authorizer = Box::new(Provider {
-        browser: Mutex::new(Some(incoming)),
-    });
-    let engine = Engine::new(services, manual_sync(10));
-    let events = engine.subscribe();
-    engine
-        .execute(Command::Authorize {
-            account,
-            provider: OAuthProvider::Microsoft,
-        })
-        .unwrap();
-    events.try_recv().unwrap();
-    loopback.send(grant("someone-else@example.com")).unwrap();
-    assert!(
-        matches!(events.recv_blocking().unwrap(), Event::AuthorizationFailed {
-        account: failed, failure: Failure { kind: FailureKind::Unauthenticated, .. },
-    } if failed == account)
-    );
-    assert_eq!(
-        fx.secrets.get(SecretSlot::OAuthRefresh(account)).unwrap(),
-        None
-    );
-}
-
-#[test]
-fn google_oauth_recognizes_the_same_gmail_and_googlemail_address() {
-    use super::same_address;
-
-    assert!(same_address(
-        &OAuthProvider::Google,
-        "ADA@GMAIL.COM",
-        "ada@googlemail.com"
-    ));
-    assert!(!same_address(
-        &OAuthProvider::Google,
-        "else@gmail.com",
-        "ada@googlemail.com"
-    ));
-    assert!(!same_address(
-        &OAuthProvider::Google,
-        "ada@example.com",
-        "ada@googlemail.com"
-    ));
-    assert!(!same_address(
-        &OAuthProvider::Microsoft,
-        "ada@gmail.com",
-        "ada@googlemail.com"
-    ));
+fn a_loopback_grant_must_identify_the_account_before_the_engine_keeps_it() {
+    for (provider, email, accepted) in [
+        (OAuthProvider::Microsoft, Some("ADA@GOOGLEMAIL.COM"), true),
+        (OAuthProvider::Microsoft, Some("ada@gmail.com"), false),
+        (OAuthProvider::Microsoft, None, false),
+        (OAuthProvider::Google, Some("ADA@GMAIL.COM"), true),
+        (OAuthProvider::Google, Some("else@gmail.com"), false),
+        (OAuthProvider::Google, Some("ada@example.com"), false),
+        (OAuthProvider::Google, None, false),
+    ] {
+        let fx = Fixture::new();
+        let account = fx.account("ada@googlemail.com").id;
+        let mut services = fx.services();
+        let (loopback, incoming) = mpsc::channel();
+        services.authorizer = Box::new(Provider {
+            browser: Mutex::new(Some(incoming)),
+        });
+        let engine = Engine::new(services, manual_sync(10));
+        let events = engine.subscribe();
+        engine
+            .execute(Command::Authorize {
+                account,
+                provider: provider.clone(),
+            })
+            .unwrap();
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::AuthorizationRequested { account: requested, .. } if requested == account
+        ));
+        let mut returned = grant(email.unwrap_or_default());
+        if email.is_none() {
+            returned.email = None;
+        }
+        loopback.send(returned).unwrap();
+        let outcome = events.recv_blocking().unwrap();
+        let saved = fx.secrets.get(SecretSlot::OAuthRefresh(account)).unwrap();
+        if accepted {
+            assert_eq!(outcome, Event::AuthorizationCompleted { account, provider });
+            assert!(saved.is_some());
+        } else {
+            assert!(
+                matches!(outcome, Event::AuthorizationFailed {
+                    account: failed, failure: Failure { kind: FailureKind::Unauthenticated, .. },
+                } if failed == account),
+                "{provider:?}, {email:?}: {outcome:?}"
+            );
+            assert_eq!(saved, None);
+        }
+    }
 }
 
 #[test]

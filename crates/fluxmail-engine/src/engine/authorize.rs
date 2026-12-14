@@ -554,23 +554,7 @@ fn finish(
         .account(account)?
         .ok_or(Error::AccountNotFound(account))?;
     let result = result.map_err(Error::from).and_then(|grant| {
-        match grant.email.as_deref() {
-            Some(email) if same_address(provider, email, row.address.as_str()) => {}
-            Some(_) => {
-                return Err(AuthError::new(
-                    AuthErrorKind::Denied,
-                    "the provider signed in a different email address",
-                )
-                .into());
-            }
-            None => {
-                return Err(AuthError::new(
-                    AuthErrorKind::Denied,
-                    "the provider did not identify the authorized email address",
-                )
-                .into());
-            }
-        }
+        require_account_identity(provider, grant.email.as_deref(), row.address.as_str())?;
         keep_refresh(&shared, account, provider, &grant.refresh_token)?;
         tokens.tokens.clear();
         tokens.tokens.insert(
@@ -791,13 +775,54 @@ pub(super) fn revoke_grant(shared: &Shared, account: AccountId) {
     }
 }
 
-fn same_address(provider: &OAuthProvider, left: &str, right: &str) -> bool {
-    if left.eq_ignore_ascii_case(right) {
-        return true;
+enum GrantIdentityCheck {
+    Verified,
+    CheckGoogleMailAlias,
+    Different,
+    Unidentified,
+}
+
+/// A provider must identify the account before the engine can keep its grant.
+/// Only Google can establish identity by the gmail.com/googlemail.com alias.
+fn grant_identity_check(exact: Option<bool>, google: bool) -> GrantIdentityCheck {
+    match exact {
+        Some(true) => GrantIdentityCheck::Verified,
+        Some(false) => {
+            if google {
+                GrantIdentityCheck::CheckGoogleMailAlias
+            } else {
+                GrantIdentityCheck::Different
+            }
+        }
+        None => GrantIdentityCheck::Unidentified,
     }
-    if !matches!(provider, OAuthProvider::Google) {
-        return false;
-    }
+}
+
+fn require_account_identity(
+    provider: &OAuthProvider,
+    email: Option<&str>,
+    account_address: &str,
+) -> Result<(), AuthError> {
+    let exact = email.map(|email| email.eq_ignore_ascii_case(account_address));
+    let check = grant_identity_check(exact, matches!(provider, OAuthProvider::Google));
+    let message = match check {
+        GrantIdentityCheck::Verified => return Ok(()),
+        GrantIdentityCheck::CheckGoogleMailAlias
+            if email.is_some_and(|email| same_google_mail_alias(email, account_address)) =>
+        {
+            return Ok(());
+        }
+        GrantIdentityCheck::CheckGoogleMailAlias | GrantIdentityCheck::Different => {
+            "the provider signed in a different email address"
+        }
+        GrantIdentityCheck::Unidentified => {
+            "the provider did not identify the authorized email address"
+        }
+    };
+    Err(AuthError::new(AuthErrorKind::Denied, message))
+}
+
+fn same_google_mail_alias(left: &str, right: &str) -> bool {
     let (Some((left_name, left_domain)), Some((right_name, right_domain))) =
         (left.rsplit_once('@'), right.rsplit_once('@'))
     else {
