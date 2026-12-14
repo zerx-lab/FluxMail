@@ -100,15 +100,20 @@ impl Rig {
         prefetch::run(&ctx, self.session.as_mut(), between)
     }
 
-    /// What the storage recorded of the mailbox's status.
-    fn status_of(&self, name: &str) -> MailboxStatus {
+    fn stored_mailbox(&self, name: &str) -> StoredMailbox {
         self.fx
             .storage
             .mailboxes(Some(self.account))
             .unwrap()
             .into_iter()
             .find(|stored| stored.mailbox.name() == name)
-            .and_then(|stored| stored.status)
+            .unwrap_or_else(|| panic!("no stored mailbox {name}"))
+    }
+
+    /// What the storage recorded of the mailbox's status.
+    fn status_of(&self, name: &str) -> MailboxStatus {
+        self.stored_mailbox(name)
+            .status
             .unwrap_or_else(|| panic!("no stored status of {name}"))
     }
 
@@ -373,6 +378,41 @@ fn a_new_uid_validity_replaces_everything_stored() {
 }
 
 #[test]
+fn status_from_an_old_uid_epoch_cannot_seed_the_new_cursor() {
+    let mut rig = Rig::new(10);
+    rig.fx.server.set_list_status(false);
+    rig.fx.server.offer(|features| {
+        features.condstore = true;
+        features.qresync = true;
+    });
+    inbox_with(&rig, &["old1", "old2", "old3"]);
+    rig.sync().unwrap();
+    let before = rig.status_of("INBOX");
+
+    rig.fx.server.renumber("INBOX", 2);
+    rig.fx.server.deliver("INBOX", "new1", seen());
+    rig.fx.server.lag_next_status("INBOX", before);
+    rig.fx.server.lag_next_select("INBOX", 1, None);
+    rig.sync_forced().unwrap();
+
+    assert_eq!(rig.subjects("INBOX"), ["new1"]);
+    let stored = rig.stored_mailbox("INBOX");
+    assert_eq!(stored.uid_validity, Some(2));
+    assert_eq!(stored.status, None);
+
+    rig.sync().unwrap();
+    let recovered = rig.status_of("INBOX");
+    assert_eq!(recovered.uid_validity, 2);
+    assert_eq!(recovered.uid_next, Some(2));
+    assert_eq!((recovered.exists, recovered.unseen), (1, 0));
+
+    rig.fx.server.deliver("INBOX", "new2", unseen());
+    rig.sync().unwrap();
+    assert_eq!(rig.subjects("INBOX"), ["new2", "new1"]);
+    assert_eq!(rig.status_of("INBOX").uid_next, Some(3));
+}
+
+#[test]
 fn flags_changed_here_are_not_sent_to_a_mailbox_the_server_renumbered() {
     let mut rig = Rig::new(10);
     inbox_with(&rig, &["old1", "old2"]);
@@ -548,6 +588,32 @@ fn an_unreachable_server_ends_the_round_and_changes_nothing() {
     );
     assert!(rig.events().is_empty());
     assert_eq!(rig.subjects("INBOX"), ["m1"]);
+}
+
+#[test]
+fn a_failure_after_list_status_leaves_the_cursor_for_retry() {
+    let mut rig = Rig::new(10);
+    rig.fx.server.set_list_status(true);
+    inbox_with(&rig, &["m1"]);
+    rig.sync().unwrap();
+    let before = rig.status_of("INBOX");
+    rig.events();
+
+    rig.fx.server.deliver("INBOX", "m2", unseen());
+    rig.fx.server.break_after_listing();
+    let error = rig.sync().unwrap_err();
+
+    assert!(
+        matches!(&error, Error::Remote(remote) if remote.kind == RemoteErrorKind::Unreachable),
+        "{error:?}"
+    );
+    assert_eq!(rig.status_of("INBOX"), before);
+    assert_eq!(rig.subjects("INBOX"), ["m1"]);
+
+    rig.fx.server.set_unreachable(false);
+    rig.sync_only(&["INBOX"]).unwrap();
+    assert_eq!(rig.subjects("INBOX"), ["m2", "m1"]);
+    assert_eq!(rig.status_of("INBOX").uid_next, Some(3));
 }
 
 #[test]
@@ -1347,6 +1413,28 @@ fn an_expunged_arrival_still_advances_uid_next() {
         .filter(|call| matches!(call, Call::Select(_)))
         .count();
     assert_eq!(selects_after, selects_before);
+}
+
+#[test]
+fn lagging_same_epoch_snapshots_do_not_move_uid_next_backward() {
+    let mut rig = Rig::new(10);
+    rig.fx.server.set_list_status(false);
+    inbox_with(&rig, &["old"]);
+    rig.sync().unwrap();
+    let lagging = rig.status_of("INBOX");
+
+    let gone = rig.fx.server.deliver("INBOX", "transient", unseen());
+    rig.fx.server.expunge("INBOX", gone);
+    rig.sync().unwrap();
+    assert_eq!(rig.status_of("INBOX").uid_next, Some(gone + 1));
+
+    rig.fx.server.lag_next_status("INBOX", lagging);
+    rig.fx
+        .server
+        .lag_next_select("INBOX", lagging.exists, lagging.uid_next);
+    rig.sync_forced().unwrap();
+    assert_eq!(rig.subjects("INBOX"), ["old"]);
+    assert_eq!(rig.status_of("INBOX").uid_next, Some(gone + 1));
 }
 
 #[test]
