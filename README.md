@@ -36,7 +36,15 @@ The engine also exposes server filters through ManageSieve and supports OpenPGP 
 Filter rules and the automatic reply go through the same protocol on every account whose server runs them:
 a Sieve script that FluxMail writes (and never overwrites if somebody else wrote the active one), or the
 server's own rules API.
-The desktop and mobile screens currently expose a subset of the engine's operations.
+Open a message to see its conversation, respond to a meeting invitation or review a mailing list's
+unsubscribe method. The reader shows local message text while HTML is laid out. Switching back to a
+recent folder can show cached rows while the list refreshes. Use the selection controls to act on
+multiple messages, and the account menu to manage folders.
+
+Manage sender identities and signatures in Accounts. Use the rules settings for server filters and
+automatic replies on supported accounts. The composer offers templates, signing, encryption and
+scheduled sending. Keep FluxMail running for sends held on this device. Check the outbox for
+cancellation availability.
 
 OAuth uses an application registration for each provider. Set `FLUXMAIL_OAUTH_CLIENTS` to a JSON
 object containing the registrations available to your installation. A release build can carry the
@@ -78,7 +86,9 @@ working; only its contacts fail until the person signs in again. Graph has no co
 
 Discovery can send a domain to a DNS-over-HTTPS resolver and the full email address to Microsoft
 Autodiscover. Microsoft discovery runs after the domain-based lookups.
+The reader waits until you request an unsubscribe before looking up the list's DKIM key.
 One-click unsubscribe verifies the original message's DKIM signature over both unsubscribe headers.
+If verification changes the method you confirmed, FluxMail stops and asks you to review it again.
 The native verifier looks up the signing domain's public key using DNS-over-HTTPS. Ordinary list URLs
 and mailto options remain available when verification fails.
 
