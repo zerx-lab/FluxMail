@@ -16,6 +16,78 @@ def mutate (spec target replacement result : Lean.Name) : CommandElabM Unit := d
 const engine = `
 open fluxmail_engine
 
+open fluxmail_engine
+
+def acceptIntermediateSmtp {R E : Type}
+    (observed : CoreModels.core.result.Result (U16 × R) E) (mode : submit.SmtpTransfer) :
+    RustM (submit.SmtpFinalReply R E) :=
+  match observed with
+  | .Ok (code, _) =>
+    if code.val = 354 then .ok .Accepted else submit.smtp_final_reply observed mode
+  | .Err _ => submit.smtp_final_reply observed mode
+
+def fallbackOnDataSmtp {R E : Type}
+    (observed : CoreModels.core.result.Result (U16 × R) E) (mode : submit.SmtpTransfer) :
+    RustM (submit.SmtpFinalReply R E) :=
+  match observed with
+  | .Ok (code, reply) =>
+    if code.val = 554 then .ok (.UrlRefused reply) else submit.smtp_final_reply observed mode
+  | .Err _ => submit.smtp_final_reply observed mode
+
+def retryInterruptedSmtp {R E : Type}
+    (observed : CoreModels.core.result.Result (U16 × R) E) (mode : submit.SmtpTransfer) :
+    RustM (submit.SmtpFinalReply R E) :=
+  match observed with
+  | .Err failure => .ok (.Unconfirmed .Protocol (.Err failure))
+  | .Ok _ => submit.smtp_final_reply observed mode
+
+def retryUnconfirmedSmtp (_ : remote.RemoteErrorKind) : RustM Bool := .ok true
+
+def acceptNegativeIdentity {A : Type} (_ : oauth.EmailVerification)
+    (email username : core.option.Option A) : RustM (oauth.IdentityClaim A) :=
+  oauth.select_identity_claim .Unspecified email username
+
+def preferYandexDefault {A : Type} (owned defaultEmail listed : core.option.Option A) :
+    RustM (core.option.Option A) := oauth.select_yandex_identity defaultEmail owned listed
+
+def acceptDifferentOAuthGrant (exact : core.option.Option Bool) (google : Bool) :
+    RustM engine.authorize.GrantIdentityCheck :=
+  match exact with
+  | .Some false => .ok .Verified
+  | _ => engine.authorize.grant_identity_check exact google
+
+open fluxmail_engine
+
+def allowSheetImages (surface : sanitize.Surface) (target : sanitize.Target)
+    (remote : sanitize.Remote) : RustM sanitize.ResourceAction :=
+  match surface, target, remote with
+  | .Stylesheet, .RemoteHttps, .Allow => .ok .Keep
+  | _, _, _ => sanitize.resource_action surface target remote
+
+def cssUseLastTarget (_ incoming : sanitize.Target) : RustM sanitize.Target :=
+  .ok incoming
+
+def snapshotTrustStatus (_ status selected : Engine.Spec.ModSeqReport) :
+    RustM (CoreModels.core.option.Option Engine.Spec.ModSeqReport) :=
+  match selected with
+  | .None => .ok (.Some status)
+  | .Some _ => .ok (.Some selected)
+
+def snapshotTrustSelection (_ _ selected : Engine.Spec.ModSeqReport) :
+    RustM (CoreModels.core.option.Option Engine.Spec.ModSeqReport) := .ok (.Some selected)
+
+def snapshotAnyArrival (before selected fetched : U32) : RustM Bool :=
+  .ok (decide (selected.val ≤ before.val ∨ fetched.val > 0))
+
+def snapshotIgnoreUnseen (knownExists _ reportedExists reportedUnseen : U32) : RustM Bool :=
+  .ok (decide (knownExists = reportedExists ∧ reportedUnseen.val ≤ reportedExists.val))
+
+def prematureCancel (_ : storage.OutboxPhase) (_ : Bool) : RustM engine.outgoing.Cancellation := .ok .Undo
+def stalePoll (_ : store_remote.SubmissionStatus) (claimed : Bool)
+    (_ : core.option.Option Bool) : RustM Bool := .ok claimed
+def forgetCompensation {T K E : Type} (_ : core.option.Option T)
+    (_ : core.result.Result (core.option.Option K) E) (_ : E) : RustM (engine.keys.KeyWrite T E) := .ok .Commit
+
 def unbindMissingKey (_ _ _ : Bool) : RustM Bool := .ok true
 
 def reuseDeviceId {T : Type} (original : T) (_ : Bool) (_ : CoreModels.core.option.Option T) :
@@ -94,12 +166,17 @@ def offByOne (age : I64) : RustM U64 :=
 const storage = `
 open fluxmail_store_sqlite
 
+def commitOnFailure {E : Type} (_ : migrate.MigrationStep) (_ : Bool)
+    (_ : core.result.Result Unit E) : RustM (core.result.Result migrate.MigrationStep E) := .ok (.Ok .Commit)
+
 def ignoreOwner (_ _ : I64) (redundant : Bool) : RustM Bool := .ok (!redundant)
 def allowDowngrade (_ _ : I64) : RustM migrate.MigrationPlan := .ok .Open
 `;
 
 const protocol = `
 open fluxmail_proto.attachment_security
+
+def forceNetwork (_ _ : Bool) := fluxmail_proto.mail.reader_image_sources true false
 
 def allowTransfer (k : AttachmentThreatKind) (l : AttachmentRiskLevel) : RustM (Bool × Bool × Bool) := do
   let (preview, _, strip) ← finding_policy k l
@@ -128,6 +205,68 @@ run_cmd do
 const finding = "fluxmail_proto.attachment_security.finding_policy";
 const merge = "fluxmail_proto.attachment_security.merge_restrictions";
 const cases = [
+  { spec: "Engine.Spec.smtp_final_reply_spec", target: "fluxmail_engine.submit.smtp_final_reply",
+    replacement: "acceptIntermediateSmtp", proof: `have e := h (E := Unit) (.Ok (354#u16, ())) .Data
+  change RustM.ok (submit.SmtpFinalReply.Accepted : submit.SmtpFinalReply Unit Unit) = .ok (.Unconfirmed .Unreachable (.Ok ())) at e
+  simp at e` },
+  { spec: "Engine.Spec.smtp_final_reply_spec", target: "fluxmail_engine.submit.smtp_final_reply",
+    replacement: "fallbackOnDataSmtp", proof: `have e := h (E := Unit) (.Ok (554#u16, ())) .Data
+  change RustM.ok (submit.SmtpFinalReply.UrlRefused () : submit.SmtpFinalReply Unit Unit) = .ok (.Refused ()) at e
+  simp at e` },
+  { spec: "Engine.Spec.smtp_retry_spec", target: "fluxmail_engine.submit.smtp_final_reply",
+    replacement: "retryInterruptedSmtp", proof: `have e := h.2.2 (R := Unit) (.Err ()) .Bdat
+  simp [retryInterruptedSmtp, submit.smtp_retry_safe] at e` },
+  { spec: "Engine.Spec.smtp_retry_spec", target: "fluxmail_engine.submit.smtp_retry_safe",
+    replacement: "retryUnconfirmedSmtp", proof: `have e := h.2.2 (R := Unit) (.Err ()) .Burl
+  simp [retryUnconfirmedSmtp, submit.smtp_final_reply] at e` },
+  { spec: "Engine.Spec.identity_claim_spec", target: "fluxmail_engine.oauth.select_identity_claim",
+    replacement: "acceptNegativeIdentity", proof: `have e := @h Unit .Unverified (.Some ()) .None
+  simp [acceptNegativeIdentity, oauth.select_identity_claim] at e` },
+  { spec: "Engine.Spec.yandex_identity_spec", target: "fluxmail_engine.oauth.select_yandex_identity",
+    replacement: "preferYandexDefault", proof: `have e := @h Bool (.Some true) (.Some false) .None
+  simp [preferYandexDefault, oauth.select_yandex_identity] at e` },
+  { spec: "Engine.Spec.identity_grant_composition_spec", target: "fluxmail_engine.engine.authorize.grant_identity_check",
+    replacement: "acceptDifferentOAuthGrant", proof: `have e := @h Unit .Verified (.Some false) (.Some true) (.Ok (.Some true)) false
+  simp [oauth.select_identity_claim, acceptDifferentOAuthGrant] at e` },
+  { spec: "Engine.Spec.identity_grant_composition_spec", target: "fluxmail_engine.oauth.select_identity_claim",
+    replacement: "acceptNegativeIdentity", proof: `have e := @h Unit .Malformed (.Some true) (.Some true) (.Ok (.Some true)) false
+  simp [acceptNegativeIdentity, oauth.select_identity_claim, engine.authorize.grant_identity_check] at e` },
+  { spec: "Engine.Spec.resource_action_spec", target: "fluxmail_engine.sanitize.resource_action",
+    replacement: "allowSheetImages", proof: `have e := h .Stylesheet .RemoteHttps .Allow
+  simp [allowSheetImages, Engine.Spec.expectedResourceAction] at e` },
+  { spec: "Engine.Spec.css_resource_sequence_spec", target: "fluxmail_engine.sanitize.merge_css_targets",
+    replacement: "cssUseLastTarget", proof: `have e := h false .Allow .Inline [.RemoteInsecure, .Inline]
+  simp [cssUseLastTarget, List.foldlM_cons, List.foldlM_nil, pure_tc_eq, sanitize.resource_action, sanitize.load_image, Engine.Spec.retainsResource, Engine.Spec.allowsCssTarget] at e` },
+  { spec: "Engine.Spec.imap_snapshot_mod_seq_spec", target: "fluxmail_engine.driver.imap.sync.snapshot_mod_seq",
+    replacement: "snapshotTrustStatus", proof: `have e := (h.1 (.Some 1#u64) (.Some 2#u64) .None).2 (by simp [Engine.Spec.snapshot_mod_seq_admissible])
+  simp [snapshotTrustStatus, RustM.ok.injEq] at e` },
+  { spec: "Engine.Spec.imap_snapshot_mod_seq_spec", target: "fluxmail_engine.driver.imap.sync.snapshot_mod_seq",
+    replacement: "snapshotTrustSelection", proof: `have e := (h.1 (.Some 3#u64) (.Some 1#u64) (.Some 2#u64)).2 (by simp [Engine.Spec.snapshot_mod_seq_admissible, Engine.Spec.snapshot_mod_seq_rank])
+  simp [snapshotTrustSelection, RustM.ok.injEq] at e` },
+  { spec: "Engine.Spec.imap_arrival_coverage_spec", target: "fluxmail_engine.driver.imap.sync.arrivals_cover_growth",
+    replacement: "snapshotAnyArrival", proof: `have e := h 1#u32 3#u32 1#u32
+  simp [snapshotAnyArrival, RustM.ok.injEq] at e` },
+  { spec: "Engine.Spec.imap_snapshot_counts_spec", target: "fluxmail_engine.driver.imap.sync.reported_counts_match",
+    replacement: "snapshotIgnoreUnseen", proof: `have e := h 2#u32 0#u32 2#u32 1#u32
+  simp [snapshotIgnoreUnseen, RustM.ok.injEq] at e` },
+  { spec: "Protocol.Spec.reader_sources_spec", target: "fluxmail_proto.mail.reader_image_sources",
+    replacement: "forceNetwork", proof: `have e := h false false
+  simp [forceNetwork, fluxmail_proto.mail.reader_image_sources, Policy.image] at e
+  have lengths := congrArg (fun s : Str => s.leng) e
+  simp only [toStr, Slice.from, List.length_map, ByteArray.length_toList] at lengths
+  exact absurd lengths (by decide)` },
+  { spec: "Engine.Spec.cancel_spec", target: "fluxmail_engine.engine.outgoing.cancellation",
+    replacement: "prematureCancel", proof: `have e := h .Submitting true
+  simp [prematureCancel] at e` },
+  { spec: "Engine.Spec.poll_spec", target: "fluxmail_engine.engine.outgoing.deliver.cancel_after_poll",
+    replacement: "stalePoll", proof: `have e := h .Pending false (.Some true)
+  simp [stalePoll] at e` },
+  { spec: "Engine.Spec.key_write_spec", target: "fluxmail_engine.engine.keys.key_write",
+    replacement: "forgetCompensation", proof: `have e := h Bool Unit Bool (.Some true) (.Err true) false
+  simp [forgetCompensation] at e` },
+  { spec: "Storage.Spec.transaction_spec", target: "fluxmail_store_sqlite.migrate.after_step",
+    replacement: "commitOnFailure", proof: `have e := h Bool .Schema true (.Err false)
+  simp [commitOnFailure] at e` },
   { spec: "Engine.Spec.restored_scope_spec", target: "fluxmail_engine.engine.backup.restored_scope",
     replacement: "reuseDeviceId", proof: `have e := (h Bool true .None).1
   simp [reuseDeviceId] at e` },

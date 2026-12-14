@@ -8,10 +8,22 @@ include = [
     "fluxmail_engine::engine::outgoing::select_way_out",
     "fluxmail_engine::sanitize::remote_mode",
     "fluxmail_engine::sanitize::load_image",
+    "fluxmail_engine::submit::smtp_final_reply",
+    "fluxmail_engine::submit::smtp_retry_safe",
+    "fluxmail_engine::oauth::select_identity_claim",
+    "fluxmail_engine::oauth::select_yandex_identity",
+    "fluxmail_engine::sanitize::resource_action",
+    "fluxmail_engine::sanitize::merge_css_targets",
+    "fluxmail_engine::driver::imap::sync::snapshot_mod_seq",
+    "fluxmail_engine::driver::imap::sync::arrivals_cover_growth",
+    "fluxmail_engine::driver::imap::sync::reported_counts_match",
     "fluxmail_engine::engine::authorize::grant_identity_check",
     "fluxmail_engine::login::credential_origin_allowed",
     "fluxmail_engine::engine::outgoing::deliver::delivery_action",
     "fluxmail_engine::engine::outgoing::retry_plan",
+    "fluxmail_engine::engine::outgoing::cancellation",
+    "fluxmail_engine::engine::outgoing::deliver::cancel_after_poll",
+    "fluxmail_engine::engine::keys::key_write",
     "fluxmail_engine::engine::backup::backup_format_supported",
     "fluxmail_engine::engine::backup::backup_key_allowed",
     "fluxmail_engine::engine::backup::restored_scope",
@@ -27,6 +39,7 @@ package = "fluxmail-proto"
 include = [
     "fluxmail_proto::attachment_security::finding_policy",
     "fluxmail_proto::attachment_security::merge_restrictions",
+    "fluxmail_proto::mail::reader_image_sources",
 ]
 output-dir = "../../proofs/protocol"
 
@@ -36,6 +49,7 @@ package = "fluxmail-store-sqlite"
 include = [
     "fluxmail_store_sqlite::relocate::relocation_allowed",
     "fluxmail_store_sqlite::migrate::migration_plan",
+    "fluxmail_store_sqlite::migrate::after_step",
 ]
 output-dir = "../../proofs/storage"
 

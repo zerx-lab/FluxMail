@@ -30,4 +30,10 @@ def accumulate_spec : Prop := ∀ kind (old : Policy.Restrictions),
     merge_restrictions old (preview, transfer, transfer, strip)) =
     .ok (p, true, true, s)
 
+open Aeneas.Std in
+def reader_sources_spec : Prop := ∀ persistent once,
+  fluxmail_proto.mail.reader_image_sources persistent once =
+    .ok (if (Policy.image true persistent once).1 then
+      toStr "https: fluxmail-cid: data:" else toStr "fluxmail-cid: data:")
+
 end Protocol.Spec

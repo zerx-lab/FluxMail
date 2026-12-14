@@ -26,4 +26,8 @@ theorem accumulate_spec : Spec.accumulate_spec := by
   have merged := merge_spec old (p, true, true, s)
   simp [result, transfer, merged, Policy.restrict]
 
+theorem reader_sources_spec : Spec.reader_sources_spec := by
+  intro persistent once
+  cases persistent <;> cases once <;> rfl
+
 end Protocol

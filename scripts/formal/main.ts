@@ -29,8 +29,13 @@ function verify({ name, dir, mod, targets, specs }: Scenario, requested: string,
   auditExternals(dir, mod, targets[0].split(".")[0]);
   sourceRanges(read(`${dir}/${mod}/Extraction/Funs.lean`), targets);
   run(["lake", "build", mod, ...specs], dir);
+  const chains: Record<string, string[]> = {
+    Engine: ["pending_delivery_chain", "failed_key_write", "smtp_lost_handoff_exactly_once_impossible"],
+    Storage: ["recovery_cut", "version_tracks_schema"],
+  };
   lean(dir, ["import Lean", `import ${mod}`, ...specs.map(s => `import ${s}`), audit,
     `run_cmd auditScenario \`${mod} "${targets.join(" ")}" "${contracts.join(" ")}" "${requested}"`,
+    ...(chains[mod] ?? []).map(name => `run_cmd auditTheorem \`${mod}.${name}`),
     mutations(mod, targets, contracts)], true);
   console.log(`${name}: 契约验收与变异检查通过`);
 }

@@ -1,6 +1,11 @@
 import Engine.Extraction
 import Engine.Verification.ProofObligations
 import Engine.Verification.Privacy
+import Engine.Verification.Wire
+import Engine.Verification.Identity
+import Engine.Verification.Resources
+import Engine.Verification.Snapshot
+import Engine.Verification.Effects
 import Engine.Verification.Auth
 import Engine.Verification.Outbox
 import Engine.Verification.Backup
