@@ -49,6 +49,8 @@ pub(super) fn correspondence(
             let request = Correspondence {
                 addresses: request_addresses.to_vec(),
                 direction: CorrespondenceDirection::All,
+                account: None,
+                exclude_thread: None,
                 after: None,
                 limit: RECENT,
             };
@@ -224,6 +226,8 @@ fn results(store: Store, nav: Nav, addresses: Rc<[String]>) -> impl IntoElement 
                         .correspondence(Correspondence {
                             addresses: addresses.to_vec(),
                             direction,
+                            account: None,
+                            exclude_thread: None,
                             after: next,
                             limit: remaining,
                         })

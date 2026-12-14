@@ -155,7 +155,7 @@ pub(crate) fn page_query(
 ) -> Select<message::Entity> {
     use message::Column;
 
-    let mut query = match scope {
+    let query = match scope {
         MessageScope::Mailbox(mailbox) => {
             summary_select().filter(Column::MailboxId.eq(mailbox.get()))
         }
@@ -163,7 +163,34 @@ pub(crate) fn page_query(
             summary_select().filter(mailbox::Column::Role.eq(role_text(role)))
         }
     };
-    query = query.filter(Column::SnoozedUntil.is_null());
+    newest_first(query.filter(Column::SnoozedUntil.is_null()), cursor, limit)
+}
+
+pub(crate) fn thread_page(
+    db: &impl ConnectionTrait,
+    id: fluxmail_proto::ThreadId,
+    exclude: MessageId,
+    after: Option<(i64, MessageId)>,
+    limit: u32,
+) -> Result<Vec<MessageSummary>, StorageError> {
+    let query = summary_select()
+        .filter(message::Column::Thread.eq(id.get()))
+        .filter(message::Column::Id.ne(exclude.get()));
+    let cursor = after.map(|(date, id)| (date, id.get()));
+    let rows = newest_first(query, cursor, limit)
+        .into_model::<SummaryRow>()
+        .all(db)
+        .map_err(backend)?;
+    summaries(rows)
+}
+
+fn newest_first(
+    mut query: Select<message::Entity>,
+    cursor: Option<(i64, i64)>,
+    limit: u32,
+) -> Select<message::Entity> {
+    use message::Column;
+
     if let Some((date, id)) = cursor {
         query = query.filter(
             Expr::tuple([Column::Date.into_expr(), Column::Id.into_expr()])

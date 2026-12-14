@@ -70,6 +70,14 @@ pub enum Query {
     /// (JWZ threading); a message that names a parent never stored hangs
     /// from its nearest stored ancestor, or starts a branch.
     Thread { id: ThreadId },
+    /// Other stored messages in the reader's conversation, newest first.
+    /// Pass the returned date/id cursor unchanged to continue across folders.
+    ThreadPage {
+        id: ThreadId,
+        exclude: MessageId,
+        after: Option<crate::CorrespondenceCursor>,
+        limit: u32,
+    },
     /// How the message's list can be left, as [`Command::Unsubscribe`] would
     /// act on it now. Reads the source and, for a one-click offer, checks the
     /// message's DKIM signature (which asks DNS).
@@ -365,6 +373,7 @@ pub enum Response {
     Messages(Vec<MessageSummary>),
     Threads(Vec<ThreadSummary>),
     Thread(Vec<ThreadNode>),
+    ThreadPage(crate::CorrespondencePage),
     UnsubscribeMethod(UnsubscribeMethod),
     ExportMessages(Bytes),
     MessageBody(MessageBody),
@@ -2038,6 +2047,15 @@ mod tests {
         round_trip(&Query::Thread {
             id: ThreadId::new(4),
         });
+        round_trip(&Query::ThreadPage {
+            id: ThreadId::new(4),
+            exclude: id,
+            after: Some(crate::CorrespondenceCursor {
+                date: 123,
+                id: MessageId::new(8),
+            }),
+            limit: 20,
+        });
         round_trip(&Query::UnsubscribeMethod { message: id });
         round_trip(&Query::ExportMessages {
             messages: vec![id],
@@ -2244,6 +2262,10 @@ mod tests {
             parent: Some(MessageId::new(8)),
             depth: 1,
         }]));
+        round_trip(&Response::ThreadPage(crate::CorrespondencePage {
+            messages: vec![summary()],
+            next: None,
+        }));
         for method in [
             UnsubscribeMethod::OneClick,
             UnsubscribeMethod::Mailto {

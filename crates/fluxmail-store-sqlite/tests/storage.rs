@@ -3437,6 +3437,24 @@ fn a_reply_joins_the_thread_of_the_message_it_answers_in_any_mailbox() {
         [root.id, reply.added[0].id],
         "oldest first, across folders"
     );
+    let page = storage.thread_page(root.thread, root.id, None, 10).unwrap();
+    assert_eq!(ids(&page), [reply.added[0].id]);
+    let mut tied = linked("d@x", 201, &["a@x"], &[]);
+    tied.date = 200;
+    let newer = storage
+        .insert_messages(inbox, vec![tied])
+        .unwrap()
+        .added
+        .remove(0);
+    assert_eq!(
+        ids(&storage.thread_page(root.thread, root.id, None, 1).unwrap()),
+        [newer.id]
+    );
+    storage.delete_messages(&[newer.id]).unwrap();
+    let rest = storage
+        .thread_page(root.thread, root.id, Some((newer.date, newer.id)), 1)
+        .unwrap();
+    assert_eq!(ids(&rest), [reply.added[0].id]);
 }
 
 #[test]
@@ -7767,6 +7785,8 @@ fn correspondence_matches_only_complete_header_addresses_before_paging() {
     let mut request = Correspondence {
         addresses: vec![format!(" {exact} "), alias.into(), exact.into()],
         direction: CorrespondenceDirection::All,
+        account: None,
+        exclude_thread: None,
         after: None,
         limit: 1,
     };

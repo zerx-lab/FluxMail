@@ -194,8 +194,7 @@ pub(crate) fn correspondence(
     request: &Correspondence,
     limit: u32,
 ) -> Result<Vec<MessageSummary>, StorageError> {
-    const SENDER: &str =
-        "json_extract(m.sender, '$.address') COLLATE NOCASE IN (SELECT address FROM addresses)";
+    const SENDER: &str = "m.sender_address IN (SELECT address FROM addresses)";
     const TO: &str = "EXISTS (
         SELECT 1 FROM json_each(m.recipients) AS recipient
         WHERE json_extract(recipient.value, '$.address') COLLATE NOCASE IN (SELECT address FROM addresses)
@@ -220,6 +219,15 @@ pub(crate) fn correspondence(
         CorrespondenceDirection::To => format!("{TO} OR {CC}"),
     };
     let mut values = vec![encode(&addresses)?.into()];
+    let mut scope = String::new();
+    if let Some(account) = request.account {
+        scope.push_str(" AND m.mailbox_id IN (SELECT id FROM mailboxes WHERE account_id = ?)");
+        values.push(account.get().into());
+    }
+    if let Some(thread) = request.exclude_thread {
+        scope.push_str(" AND m.thread != ?");
+        values.push(thread.get().into());
+    }
     let cursor = if let Some(after) = request.after {
         values.push(after.date.into());
         values.push(after.id.get().into());
@@ -232,7 +240,7 @@ pub(crate) fn correspondence(
         db,
         &format!(
             "WITH addresses(address) AS MATERIALIZED (SELECT value FROM json_each(?))
-             SELECT m.id AS id FROM messages AS m WHERE m.draft = 0{cursor} AND ({matching})
+             SELECT m.id AS id FROM messages AS m WHERE m.draft = 0{scope}{cursor} AND ({matching})
              ORDER BY m.date DESC, m.id DESC LIMIT ?"
         ),
         values,

@@ -671,6 +671,17 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| threads::thread(db, id))
     }
 
+    fn thread_page(
+        &self,
+        id: ThreadId,
+        exclude: MessageId,
+        after: Option<(i64, MessageId)>,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        self.worker
+            .run(move |db| messages::thread_page(db, id, exclude, after, limit))
+    }
+
     // Search
 
     fn search(

@@ -58,7 +58,32 @@ impl Engine {
                 next: None,
             });
         }
-        let mut messages = self.shared.lock()?.correspondence(&request, limit + 1)?;
+        let messages = self.shared.lock()?.correspondence(&request, limit + 1)?;
+        Ok(Self::summary_page(messages, limit))
+    }
+
+    pub(super) fn thread_page(
+        &self,
+        id: ThreadId,
+        exclude: MessageId,
+        after: Option<CorrespondenceCursor>,
+        limit: u32,
+    ) -> Result<CorrespondencePage, Error> {
+        let limit = limit.min(Self::MAX_PAGE_SIZE);
+        let messages = if limit == 0 {
+            Vec::new()
+        } else {
+            self.shared.lock()?.thread_page(
+                id,
+                exclude,
+                after.map(|cursor| (cursor.date, cursor.id)),
+                limit + 1,
+            )?
+        };
+        Ok(Self::summary_page(messages, limit))
+    }
+
+    fn summary_page(mut messages: Vec<MessageSummary>, limit: u32) -> CorrespondencePage {
         let more = u32::try_from(messages.len()).is_ok_and(|count| count > limit);
         let next = if more {
             messages.pop();
@@ -69,7 +94,7 @@ impl Engine {
         } else {
             None
         };
-        Ok(CorrespondencePage { messages, next })
+        CorrespondencePage { messages, next }
     }
 
     /// Up to `limit` conversations of `scope`, the one with the newest

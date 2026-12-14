@@ -119,6 +119,14 @@ impl Engine {
                 limit,
             } => self.threads(scope, before, limit).map(Response::Threads),
             Query::Thread { id } => self.thread(id).map(Response::Thread),
+            Query::ThreadPage {
+                id,
+                exclude,
+                after,
+                limit,
+            } => self
+                .thread_page(id, exclude, after, limit)
+                .map(Response::ThreadPage),
             Query::MessageBody { id } => self.message_body(id).map(Response::MessageBody),
             Query::ReaderBody { id, local_only } => {
                 self.reader_body(id, local_only).map(Response::ReaderBody)

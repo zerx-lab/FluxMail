@@ -588,6 +588,12 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         id INTEGER PRIMARY KEY,
         remember_recipients INTEGER NOT NULL
     ) STRICT;",
+    "CREATE INDEX messages_by_thread_date ON messages (thread, date, id);",
+    // Schema discovery needs a named column for each indexed term. SQLite
+    // computes this one from the envelope, including on existing messages.
+    "ALTER TABLE messages ADD COLUMN sender_address TEXT COLLATE NOCASE
+        GENERATED ALWAYS AS (CASE WHEN json_valid(sender) THEN json_extract(sender, '$.address') END) VIRTUAL;
+     CREATE INDEX messages_by_sender_date ON messages (sender_address, date, id) WHERE draft = 0;",
 ];
 
 /// Schema step of the transfer slice (backup, export and new mail

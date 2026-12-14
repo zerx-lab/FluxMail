@@ -581,6 +581,60 @@ fn emptying_an_offline_mailbox_removes_unfetched_old_mail_but_keeps_new_arrivals
 }
 
 #[test]
+fn server_from_search_recovers_an_older_independent_notification() {
+    use fluxmail_proto::{Correspondence, CorrespondenceDirection, RemoteSearch};
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    for subject in ["Order 1", "Order 2"] {
+        let raw =
+            format!("From: Service <notify@example.org>\r\nSubject: {subject}\r\n\r\nNotification");
+        fx.server.deliver_raw("INBOX", raw.as_bytes(), seen());
+    }
+    let (engine, _events, account) = synced(&fx, manual_sync(1));
+    let newest = inbox_messages(&engine, 1).remove(0);
+    let related = || {
+        let Response::Correspondence(page) = engine
+            .query(Query::Correspondence(Correspondence {
+                addresses: vec!["notify@example.org".into()],
+                direction: CorrespondenceDirection::From,
+                account: Some(account),
+                exclude_thread: Some(newest.thread),
+                after: None,
+                limit: 20,
+            }))
+            .unwrap()
+        else {
+            panic!("expected sender history");
+        };
+        page.messages
+    };
+    assert!(related().is_empty());
+    let Response::Search(found) = engine
+        .query(Query::Search(Search {
+            scope: SearchScope::Account(account),
+            criteria: SearchCriteria {
+                from: Some("notify@example.org".into()),
+                ..SearchCriteria::default()
+            },
+            remote: true,
+            limit: 20,
+            cursor: None,
+        }))
+        .unwrap()
+    else {
+        panic!("expected search results");
+    };
+    assert_eq!(found.remote, RemoteSearch::Complete);
+    assert_eq!(
+        related()
+            .iter()
+            .map(|row| row.subject.as_str())
+            .collect::<Vec<_>>(),
+        ["Order 1"]
+    );
+}
+
+#[test]
 fn remote_search_fetches_only_missing_hits_and_threads_older_headers() {
     let fx = Fixture::new();
     fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));

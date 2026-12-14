@@ -214,6 +214,12 @@ pub struct Correspondence {
     pub addresses: Vec<String>,
     #[serde(default)]
     pub direction: CorrespondenceDirection,
+    /// Restrict results to the account of the open message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<AccountId>,
+    /// Skip messages already shown in the reader's conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_thread: Option<ThreadId>,
     #[serde(default)]
     pub after: Option<CorrespondenceCursor>,
     pub limit: u32,

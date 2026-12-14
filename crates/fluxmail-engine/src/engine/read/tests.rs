@@ -75,6 +75,59 @@ fn pages(rig: &Rig, first: Search) -> Vec<Vec<String>> {
 }
 
 #[test]
+fn thread_page_skips_the_reader_and_continues_after_a_deleted_tie() {
+    let fx = server();
+    for index in 0..5 {
+        let raw = format!(
+            "Date: Tue, 02 Dec 2025 09:00:00 +0000\r\n\
+             From: Bob <bob@example.org>\r\nSubject: Report {index}\r\n\
+             Message-ID: <{index}@example.org>\r\nReferences: <root@example.org>\r\n\r\nBody\r\n"
+        );
+        fx.server.deliver_raw("INBOX", raw.as_bytes(), seen());
+    }
+    let rig = Rig::new(fx);
+    let exclude = rig.id_of(rig.mailbox("INBOX").id, "Report 2");
+    let id = rig.stored(exclude).thread;
+    let page = |after, limit| {
+        let Response::ThreadPage(result) = rig
+            .engine
+            .query(Query::ThreadPage {
+                id,
+                exclude,
+                after,
+                limit,
+            })
+            .unwrap()
+        else {
+            panic!("expected a thread page");
+        };
+        result
+    };
+    let empty = page(None, 0);
+    assert!(empty.messages.is_empty() && empty.next.is_none());
+    let first = page(None, 2);
+    let cursor = first.next.unwrap();
+    assert_eq!(first.messages.len(), 2);
+    assert_eq!(first.messages.last().unwrap().id, cursor.id);
+    rig.fx
+        .storage
+        .clone()
+        .delete_messages(&[cursor.id])
+        .unwrap();
+    let last = page(Some(cursor), 2);
+    assert!(last.next.is_none());
+    let ids: Vec<_> = first
+        .messages
+        .iter()
+        .chain(&last.messages)
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(ids.len(), 4);
+    assert!(!ids.contains(&exclude));
+    assert!(ids.is_sorted_by(|a, b| a > b));
+}
+
+#[test]
 fn correspondence_page_cursor_is_stable_among_ties_and_after_a_deleted_anchor() {
     use fluxmail_proto::{Correspondence, CorrespondenceDirection};
 
@@ -91,6 +144,8 @@ fn correspondence_page_cursor_is_stable_among_ties_and_after_a_deleted_anchor() 
     let mut request = Correspondence {
         addresses: vec!["BOB@example.org".into()],
         direction: CorrespondenceDirection::From,
+        account: None,
+        exclude_thread: None,
         after: None,
         limit: 2,
     };

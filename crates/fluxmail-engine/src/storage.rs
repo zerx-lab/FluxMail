@@ -556,6 +556,16 @@ pub trait Storage: Send {
     /// account, oldest first (by date, then id).
     fn thread(&self, id: ThreadId) -> Result<Vec<MessageSummary>, StorageError>;
 
+    /// At most `limit` summaries across folders, excluding the open message.
+    /// Order by descending (date, id), strictly below `after` when supplied.
+    fn thread_page(
+        &self,
+        id: ThreadId,
+        exclude: MessageId,
+        after: Option<(i64, MessageId)>,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
     // Search
 
     /// Up to `limit` messages of `scope` that satisfy every criterion, newest

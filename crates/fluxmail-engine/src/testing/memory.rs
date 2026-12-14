@@ -2074,6 +2074,32 @@ impl Storage for MemoryStorage {
         Ok(found)
     }
 
+    fn thread_page(
+        &self,
+        id: ThreadId,
+        exclude: MessageId,
+        after: Option<(i64, MessageId)>,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let data = locked(&self.0);
+        let mut rows: Vec<_> = data
+            .messages
+            .iter()
+            .map(|message| &message.summary)
+            .filter(|row| {
+                row.thread == id
+                    && row.id != exclude
+                    && after.is_none_or(|cursor| (row.date, row.id) < cursor)
+            })
+            .collect();
+        rows.sort_unstable_by_key(|row| std::cmp::Reverse((row.date, row.id)));
+        Ok(rows
+            .into_iter()
+            .take(usize::try_from(limit).unwrap())
+            .cloned()
+            .collect())
+    }
+
     fn search(
         &self,
         scope: SearchScope,
@@ -2195,6 +2221,10 @@ impl Storage for MemoryStorage {
             .map(|message| &message.summary)
             .filter(|summary| {
                 !summary.flags.draft
+                    && request
+                        .account
+                        .is_none_or(|account| summary.account == account)
+                    && request.exclude_thread != Some(summary.thread)
                     && request
                         .after
                         .is_none_or(|after| (summary.date, summary.id) < (after.date, after.id))
