@@ -3,7 +3,7 @@ id: nsh-overlay-cancel-steals-escape
 kind: gotcha
 summary: NSH overlay 一旦监听 on_cancel,核心就注册最高优先级的 Escape 绑定(When::Always),抢在命令面板、对话框、搜索框之前吃掉第一次 Escape;不持焦点的浮层(错误通知)不要监听 on_cancel
 anchors: [src/ui/notifications.rs]
-verified: 2026-12-10
+verified: 2026-12-14
 ---
 
 ## 结论
