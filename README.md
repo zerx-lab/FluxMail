@@ -84,7 +84,9 @@ Filter rules and the automatic reply go through the same protocol on every accou
 a Sieve script that FluxMail writes (and never overwrites if somebody else wrote the active one), or the
 server's own rules API.
 Open a message to see its conversation, respond to a meeting invitation or review a mailing list's
-unsubscribe method. The reader shows local message text while HTML is laid out. Switching back to a
+unsubscribe method. The reader keeps the sender's HTML layout and typography without applying the
+app theme to the message. Scripts and tracking pixels stay blocked. Remote images require permission.
+Plain text is used when HTML is unavailable. Switching back to a
 recent folder can show cached rows while the list refreshes. Use the selection controls to act on
 multiple messages, and the account menu to manage folders.
 

@@ -52,7 +52,12 @@ pub(crate) fn clean(html: &str, remote: Remote) -> Clean {
     let seen = Arc::clone(&counter);
     let mut builder = Builder::default();
     builder
-        .add_tags(["font", "section", "main"])
+        .add_tags(["font", "section", "main", "center"])
+        .add_tag_attributes("div", ["align"])
+        .add_tag_attributes("p", ["align"])
+        .add_tag_attributes("img", ["align", "border", "hspace", "vspace"])
+        .add_tag_attributes("col", ["width", "span"])
+        .add_tag_attributes("colgroup", ["width", "span"])
         .add_tag_attributes("font", ["color", "face", "size"])
         .add_tag_attributes(
             "table",
@@ -90,7 +95,7 @@ pub(crate) fn clean(html: &str, remote: Remote) -> Clean {
                 "background",
             ],
         )
-        .add_generic_attributes(["style", "dir", "class", "id"])
+        .add_generic_attributes(["style", "dir", "lang", "class", "id"])
         .url_schemes(HashSet::from([
             "http", "https", "mailto", "tel", "cid", "data",
         ]))
@@ -102,16 +107,30 @@ pub(crate) fn clean(html: &str, remote: Remote) -> Clean {
         .attribute_filter(move |element, name, value| {
             attribute(element, name, value, remote, &seen)
         });
-    let sanitized_css = if remote == Remote::Strip {
-        String::new()
-    } else {
-        css::extract_and_sanitize_styles(html, remote, &counter)
-    };
     let cleaned_body = builder.clean(html).to_string();
-    let combined = if sanitized_css.is_empty() {
+    let combined = if remote == Remote::Strip {
         cleaned_body
     } else {
-        format!("<style>{sanitized_css}</style>{cleaned_body}")
+        let presentation = css::presentation(html, remote, &counter);
+        if presentation.html.is_none() && presentation.body.is_none() && presentation.css.is_empty()
+        {
+            cleaned_body
+        } else {
+            // Only the host creates these elements. The original fragment was
+            // already sanitized without them, including any forged closing tags.
+            builder.add_tags(["fluxmail-html", "fluxmail-body"]);
+            let mut out = String::with_capacity(cleaned_body.len() + presentation.css.len() + 96);
+            if !presentation.css.is_empty() {
+                out.push_str("<style>");
+                out.push_str(&presentation.css);
+                out.push_str("</style>");
+            }
+            document_box(&mut out, &builder, "fluxmail-html", presentation.html);
+            document_box(&mut out, &builder, "fluxmail-body", presentation.body);
+            out.push_str(&cleaned_body);
+            out.push_str("</fluxmail-body></fluxmail-html>");
+            out
+        }
     };
     // HTML entities can also introduce controls into parsed text nodes.
     let safe = match strip_dangerous_invisible(&combined) {
@@ -125,6 +144,64 @@ pub(crate) fn clean(html: &str, remote: Remote) -> Clean {
     Clean {
         html: safe,
         blocked,
+    }
+}
+
+/// Parse the sender's document attributes through the very same attribute and
+/// CSS policy as descendants. Never splice raw tag text into the safe fragment.
+fn document_box(
+    out: &mut String,
+    builder: &Builder<'_>,
+    name: &str,
+    attrs: Option<Vec<html5ever::Attribute>>,
+) {
+    let mut tag = format!("<{name}");
+    let mut legacy = String::new();
+    let mut inline = None;
+    for attr in attrs.into_iter().flatten() {
+        let key = attr.name.local.as_ref();
+        match key {
+            "style" => inline = Some(attr.value),
+            "class" | "dir" | "id" | "lang" => {
+                tag.push(' ');
+                tag.push_str(key);
+                tag.push_str("=\"");
+                tag.push_str(&ammonia::clean_text(&attr.value));
+                tag.push('"');
+            }
+            "bgcolor" | "text"
+                if attr
+                    .value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '#') =>
+            {
+                legacy.push_str(if key == "bgcolor" {
+                    "background-color:"
+                } else {
+                    "color:"
+                });
+                legacy.push_str(&attr.value);
+                legacy.push(';');
+            }
+            _ => {}
+        }
+    }
+    if let Some(style) = inline {
+        legacy.push_str(&style);
+    }
+    if !legacy.is_empty() {
+        tag.push_str(" style=\"");
+        tag.push_str(&ammonia::clean_text(&legacy));
+        tag.push('"');
+    }
+    tag.push('>');
+    if tag.len() == name.len() + 2 {
+        out.push_str(&tag);
+        return;
+    }
+    let clean = builder.clean(&tag).to_string();
+    if let Some((open, _)) = clean.rsplit_once("</") {
+        out.push_str(open);
     }
 }
 
@@ -366,7 +443,7 @@ const LOADING_FUNCTIONS: [&str; 8] = [
 /// A `style` attribute without the declarations that load remote content
 /// or cannot be read with certainty (CSS escapes can spell anything).
 fn style<'u>(value: Cow<'u, str>, remote: Remote, blocked: &AtomicU32) -> Option<Cow<'u, str>> {
-    let mut kept: Vec<&str> = Vec::new();
+    let mut kept = Vec::new();
     let mut changed = false;
     for declaration in declarations(&value) {
         if declaration.trim().is_empty() {
@@ -374,7 +451,17 @@ fn style<'u>(value: Cow<'u, str>, remote: Remote, blocked: &AtomicU32) -> Option
             continue;
         }
         if keep_declaration(declaration, Surface::StyleAttribute, remote, blocked) {
-            kept.push(declaration.trim());
+            // CSS property names are ASCII case-insensitive, but Ammonia's
+            // allowlist is case-sensitive. Values (notably URLs) are not.
+            let decl = declaration.trim();
+            if let Some((key, val)) = decl.split_once(':')
+                && key.bytes().any(|c| c.is_ascii_uppercase())
+            {
+                changed = true;
+                kept.push(Cow::Owned(format!("{}:{val}", key.to_ascii_lowercase())));
+            } else {
+                kept.push(Cow::Borrowed(decl));
+            }
         } else {
             changed = true;
         }
@@ -748,7 +835,7 @@ mod tests {
         );
         assert!(
             out.html
-                .contains("#fluxmail-root{background:#f2f2f2;font-size:12px}")
+                .contains("#fluxmail-root fluxmail-body,#fluxmail-root fluxmail-html{background:#f2f2f2;font-size:12px}")
         );
         assert!(!out.html.contains("height:100%"));
         assert!(!out.html.contains("overflow:hidden"));

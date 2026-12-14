@@ -176,7 +176,6 @@ fn selected_message(
         } else {
             None
         };
-        let colors = styled::reader_theme();
         body.with(|body| {
             let body_data = body?;
             let active_html = translated_html
@@ -188,7 +187,6 @@ fn selected_message(
                 &body_data.attachments,
                 body_data.remote_allowed,
                 once_html.is_some(),
-                colors,
             )))
         })
     });

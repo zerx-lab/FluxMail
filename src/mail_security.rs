@@ -18,7 +18,6 @@
 use std::collections::{HashMap, HashSet};
 
 use fluxmail_proto::Attachment;
-use nsh_core::prelude::Hsla;
 
 /// The custom WebView URL scheme serving inline `cid:` MIME parts from the
 /// store without exposing local files or encoding `data:` URIs.
@@ -26,19 +25,6 @@ pub(crate) const CID_SCHEME: &str = "fluxmail-cid";
 
 /// Maximum bytes shown in the in-app plain-text / code attachment preview.
 pub(crate) const MAX_TEXT_PREVIEW_BYTES: usize = 256 * 1024;
-
-/// Theme colors passed into the sandboxed HTML shell so the message matches
-/// the current light or dark appearance without hardcoded colors.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct ReaderTheme {
-    pub background: Hsla,
-    pub foreground: Hsla,
-    pub muted_foreground: Hsla,
-    pub border: Hsla,
-    pub link: Hsla,
-    pub quote_bg: Hsla,
-    pub dark: bool,
-}
 
 /// The prepared HTML document ready for `web_view_html`, together with
 /// security telemetry and the `cid:` lookup map for `fluxmail-cid://`.
@@ -210,40 +196,10 @@ pub(crate) const READER_BRIDGE_JS: &str = r#"(function () {
     } catch (_) {}
   }
   var lastHeight = 0;
-  var lastAvailWidth = 0;
-  var fitting = false;
-  function fitWidth() {
-    if (fitting) return;
+  function reportHeight() {
     var root = document.getElementById('fluxmail-root');
     if (!root) return;
-    var avail = document.documentElement.clientWidth;
-    if (!avail || avail <= 0) return;
-    fitting = true;
-    try {
-      root.style.zoom = '';
-      root.style.width = '';
-      root.style.maxWidth = '';
-      var natural = root.scrollWidth;
-      if (natural > avail + 2) {
-        var scale = Math.max(0.45, avail / natural);
-        root.style.maxWidth = 'none';
-        root.style.width = natural + 'px';
-        root.style.zoom = String(scale);
-      }
-      lastAvailWidth = avail;
-    } finally {
-      fitting = false;
-    }
-  }
-  function reportHeight() {
-    var root = document.getElementById('fluxmail-root') || document.body;
-    if (!root) return;
-    var avail = document.documentElement.clientWidth;
-    if (avail > 0 && Math.abs(avail - lastAvailWidth) >= 2) {
-      fitWidth();
-    }
-    var rootH = root.getBoundingClientRect ? root.getBoundingClientRect().height : root.scrollHeight;
-    var h = Math.ceil(Math.max(rootH, document.documentElement.scrollHeight));
+    var h = Math.ceil(root.getBoundingClientRect().height);
     if (h > 0 && Math.abs(h - lastHeight) >= 2) {
       lastHeight = h;
       post({ type: 'height', height: h });
@@ -287,18 +243,9 @@ pub(crate) const READER_BRIDGE_JS: &str = r#"(function () {
     ro.observe(document.documentElement);
     if (document.body) ro.observe(document.body);
   }
-  function syncLayout() {
-    fitWidth();
-    reportHeight();
-  }
-  window.addEventListener('load', syncLayout);
-  window.addEventListener('resize', syncLayout);
-  Array.prototype.forEach.call(document.images || [], function (img) {
-    img.addEventListener('load', syncLayout);
-    img.addEventListener('error', syncLayout);
-  });
-  syncLayout();
-  setTimeout(syncLayout, 120);
+  window.addEventListener('load', reportHeight);
+  window.addEventListener('resize', reportHeight);
+  reportHeight();
 })();"#;
 
 /// Parses a JSON payload emitted by [`READER_BRIDGE_JS`].
@@ -577,7 +524,6 @@ pub(crate) fn build_safe_html_document(
     attachments: &[Attachment],
     persistent: bool,
     one_view: bool,
-    colors: ReaderTheme,
 ) -> PreparedHtml {
     let cid_map: HashMap<String, String> = attachments
         .iter()
@@ -590,7 +536,6 @@ pub(crate) fn build_safe_html_document(
 
     let (processed_body, trackers_blocked, hidden_images_blocked, referenced_parts) =
         rewrite_html_images(safe_html, &cid_map);
-    let processed_body = clean_invisible_text(&processed_body);
     let img_src = fluxmail_proto::reader_image_sources(persistent, one_view);
     let csp = format!(
         "default-src 'none'; img-src {img_src}; style-src 'unsafe-inline'; \
@@ -598,13 +543,8 @@ pub(crate) fn build_safe_html_document(
          media-src 'none'; form-action 'none'; base-uri 'none'; script-src 'none';"
     );
 
-    let bg = hsla_css(colors.background);
-    let fg = hsla_css(colors.foreground);
-    let muted = hsla_css(colors.muted_foreground);
-    let border = hsla_css(colors.border);
-    let link = hsla_css(colors.link);
-    let quote_bg = hsla_css(colors.quote_bg);
-    let scheme = if colors.dark { "dark" } else { "light" };
+    // Wrap the sanitized fragment, not the raw message. Do not normalize its
+    // text or URLs again: joiners, soft hyphens and link targets are meaningful.
     let blocked = fluxmail_proto::BLOCKED_IMAGE_SRC;
 
     let document = format!(
@@ -615,70 +555,10 @@ pub(crate) fn build_safe_html_document(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="{csp}">
 <style>
-:root {{
-  color-scheme: {scheme};
-}}
-html, body {{
-  margin: 0;
-  padding: 0;
-  background: {bg};
-  color: {fg};
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  font-size: 14.5px;
-  line-height: 1.65;
-  -webkit-font-smoothing: antialiased;
-  overflow-wrap: break-word;
-}}
-#fluxmail-root {{
-  padding: 0;
-  max-width: 100%;
-  overflow-x: auto;
-}}
-a {{
-  color: {link};
-  text-decoration: underline;
-  text-underline-offset: 2px;
-  cursor: pointer;
-}}
-img {{
-  max-width: 100%;
-}}
-/* A blocked image is one transparent pixel stretched to the size its message
-   gave it. Given a height, it keeps that box, which the layout may count on.
-   Given none, it would be as tall as it is wide, a hole in the message: it
-   takes no room instead. Every other image scales with its width. */
-img:not([src="{blocked}"]) {{
-  height: auto;
-}}
-img[src="{blocked}"]:not([height]) {{
-  display: none;
-}}
-table {{
-  max-width: 100%;
-}}
-blockquote {{
-  margin: 12px 0;
-  padding: 8px 14px;
-  border-left: 3px solid {border};
-  background: {quote_bg};
-  border-radius: 0 6px 6px 0;
-  color: {muted};
-}}
-pre, code {{
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 13px;
-}}
-pre {{
-  padding: 12px 14px;
-  border-radius: 8px;
-  background: {quote_bg};
-  overflow-x: auto;
-}}
-hr {{
-  border: none;
-  border-top: 1px solid {border};
-  margin: 16px 0;
-}}
+body {{ margin: 0; }}
+#fluxmail-root {{ overflow-x: auto; }}
+fluxmail-html, fluxmail-body {{ display: block; }}
+img[src="{blocked}"]:not([height]) {{ display: none; }}
 </style>
 </head>
 <body>
@@ -1465,14 +1345,6 @@ fn strip_prefix_ignore_ascii_case<'a>(input: &'a str, prefix: &str) -> Option<&'
         .flatten()
 }
 
-fn hsla_css(color: Hsla) -> String {
-    let h = (color.h * 360.0).clamp(0.0, 360.0);
-    let s = (color.s * 100.0).clamp(0.0, 100.0);
-    let l = (color.l * 100.0).clamp(0.0, 100.0);
-    let a = color.a.clamp(0.0, 1.0);
-    format!("hsla({h:.1}, {s:.1}%, {l:.1}%, {a:.3})")
-}
-
 /// Which attachments to show in the attachment strip: every non-inline file,
 /// plus any inline part that was not embedded via `cid:` in the rendered HTML.
 pub(crate) fn visible_attachments<'a>(
@@ -1661,48 +1533,6 @@ mod tests {
 
     use super::*;
 
-    fn test_theme() -> ReaderTheme {
-        ReaderTheme {
-            background: Hsla {
-                h: 0.0,
-                s: 0.0,
-                l: 1.0,
-                a: 1.0,
-            },
-            foreground: Hsla {
-                h: 0.0,
-                s: 0.0,
-                l: 0.1,
-                a: 1.0,
-            },
-            muted_foreground: Hsla {
-                h: 0.0,
-                s: 0.0,
-                l: 0.45,
-                a: 1.0,
-            },
-            border: Hsla {
-                h: 0.0,
-                s: 0.0,
-                l: 0.9,
-                a: 1.0,
-            },
-            link: Hsla {
-                h: 0.6,
-                s: 0.8,
-                l: 0.5,
-                a: 1.0,
-            },
-            quote_bg: Hsla {
-                h: 0.0,
-                s: 0.0,
-                l: 0.96,
-                a: 1.0,
-            },
-            dark: false,
-        }
-    }
-
     #[test]
     fn link_inspector_catches_phishing_http_punycode_userinfo_and_ip() {
         assert_eq!(
@@ -1767,7 +1597,7 @@ mod tests {
             <img src="https://cdn.example/visible.png" width="200" height="40">"#
             .replace(r"\u{200B}", "\u{200B}");
 
-        let blocked = build_safe_html_document(&html, &attachments, false, false, test_theme());
+        let blocked = build_safe_html_document(&html, &attachments, false, false);
         assert_eq!(blocked.trackers_blocked, 2);
         assert_eq!(blocked.hidden_images_blocked, 1);
         assert!(blocked.referenced_parts.contains("1.2"));
@@ -1778,10 +1608,10 @@ mod tests {
         assert!(!blocked.document.contains("track.example"));
         assert!(!blocked.document.contains("dark-logo.png"));
         assert!(blocked.document.contains("visible.png"));
-        assert!(!blocked.document.contains('\u{200B}'));
+        assert!(blocked.document.contains("Hi\u{200B} there"));
 
-        let allowed = build_safe_html_document(&html, &attachments, true, false, test_theme());
-        let once = build_safe_html_document(&html, &attachments, false, true, test_theme());
+        let allowed = build_safe_html_document(&html, &attachments, true, false);
+        let once = build_safe_html_document(&html, &attachments, false, true);
         assert_eq!(once.document, allowed.document);
         assert_eq!(allowed.trackers_blocked, 2);
         assert_eq!(allowed.hidden_images_blocked, 1);

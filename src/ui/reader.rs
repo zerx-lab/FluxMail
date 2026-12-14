@@ -37,7 +37,7 @@ use crate::{
     i18n::tr,
     mail_security::{
         AttachmentKind, BlockedResource, BlockedResourceKind, CID_SCHEME, LinkWarning,
-        READER_BRIDGE_JS, ReaderTheme, RemoteResourcePolicy, format_file_size,
+        READER_BRIDGE_JS, RemoteResourcePolicy, format_file_size,
     },
 };
 /// Keep each capsule intact as the reading column narrows.
@@ -584,21 +584,6 @@ pub(crate) fn quick_reply_bar(
             )
             .child(submit_btn),
     )
-}
-
-/// Resolves the current theme colors for the sandboxed HTML email shell.
-pub(crate) fn reader_theme() -> ReaderTheme {
-    let current = theme();
-    let background = color(current.card);
-    ReaderTheme {
-        background,
-        foreground: color(current.card_foreground),
-        muted_foreground: color(current.muted_foreground),
-        border: color(current.border),
-        link: color(current.primary),
-        quote_bg: color(current.muted),
-        dark: background.l < 0.5,
-    }
 }
 
 /// High-visibility warning bar shown when a message is flagged `$Phishing`.

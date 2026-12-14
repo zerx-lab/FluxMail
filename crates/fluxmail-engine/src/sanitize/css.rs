@@ -9,7 +9,7 @@
 //!   `@font-face`, `@keyframes`, etc. are dropped (with remote references
 //!   counted when blocking).
 //! - Every selector is validated and scoped under `#fluxmail-root`, with
-//!   leading `html` / `body` / `:root` rewritten to `#fluxmail-root`.
+//!   leading `html` / `body` / `:root` mapped to the sender's document boxes.
 //! - Every declaration must pass the same property whitelist (`STYLE_PROPERTIES`)
 //!   and value checks as inline `style` attributes, and remote `url(...)` inside
 //!   `<style>` is never loaded (matching the reader's `AlwaysBlocked` policy for
@@ -18,6 +18,14 @@
 //!   escape smuggling.
 
 use std::sync::atomic::{AtomicU32, Ordering};
+
+use html5ever::{
+    Attribute,
+    tokenizer::{
+        BufferQueue, EndTag, StartTag, Token, TokenSink, TokenSinkResult, Tokenizer,
+        states::RawKind,
+    },
+};
 
 use super::{Remote, STYLE_PROPERTIES, Surface, declarations, keep_declaration, remote_references};
 
@@ -38,148 +46,114 @@ const ROOT_FORBIDDEN_PROPS: &[&str] = &[
     "overflow-y",
 ];
 
-/// Extracts all active `<style>` blocks from raw `html` (skipping HTML
-/// comments and inert containers like `<script>` / `<template>` / `<noscript>`
-/// / `<textarea>`), sanitizes and scopes their CSS rules, and returns the
-/// combined stylesheet text (empty if no safe rules remain).
-pub(super) fn extract_and_sanitize_styles(
-    html: &str,
+/// Ammonia parses a fragment, so its tree has neither document attributes
+/// nor stylesheets. Collect only those tokens, without building a second DOM.
+#[derive(Default)]
+pub(super) struct Presentation {
+    pub html: Option<Vec<Attribute>>,
+    pub body: Option<Vec<Attribute>>,
+    pub css: String,
+}
+
+struct Collector<'a> {
+    presentation: Presentation,
     remote: Remote,
-    blocked: &AtomicU32,
-) -> String {
-    let mut out = String::new();
-    let mut rest = html;
+    blocked: &'a AtomicU32,
+    template_depth: usize,
+    sheet: Option<(String, String)>,
+}
 
-    while let Some(lt) = rest.find('<') {
-        let after_lt = rest.get(lt + 1..).unwrap_or_default();
-        if after_lt.starts_with("!--") {
-            if let Some(end) = after_lt.find("-->") {
-                rest = after_lt.get(end + 3..).unwrap_or_default();
-                continue;
-            }
-            break;
-        }
-        let Some(gt) = after_lt.find('>') else {
-            break;
-        };
-        let tag_inner = after_lt.get(..gt).unwrap_or_default().trim();
-        let after_tag = after_lt.get(gt + 1..).unwrap_or_default();
+pub(super) fn presentation(html: &str, remote: Remote, blocked: &AtomicU32) -> Presentation {
+    let mut input = BufferQueue::default();
+    input.push_back(html.into());
+    let mut tokenizer = Tokenizer::new(
+        Collector {
+            presentation: Presentation::default(),
+            remote,
+            blocked,
+            template_depth: 0,
+            sheet: None,
+        },
+        Default::default(),
+    );
+    // The collector treats scripts as raw text and never suspends parsing.
+    let result = tokenizer.feed(&mut input);
+    debug_assert!(matches!(
+        result,
+        html5ever::tokenizer::TokenizerResult::Done
+    ));
+    tokenizer.end();
+    tokenizer.sink.presentation
+}
 
-        if tag_inner.starts_with('/') || tag_inner.starts_with('!') || tag_inner.starts_with('?') {
-            rest = after_tag;
-            continue;
-        }
+impl TokenSink for Collector<'_> {
+    type Handle = ();
 
-        let tag_name = tag_inner
-            .split(|ch: char| ch.is_ascii_whitespace() || ch == '/')
-            .next()
-            .unwrap_or_default();
-
-        if tag_name.eq_ignore_ascii_case("script")
-            || tag_name.eq_ignore_ascii_case("textarea")
-            || tag_name.eq_ignore_ascii_case("noscript")
-            || tag_name.eq_ignore_ascii_case("template")
-        {
-            let close_needle = format!("</{}", tag_name.to_ascii_lowercase());
-            if let Some(close_pos) = find_ascii_case_insensitive(after_tag, &close_needle) {
-                let after_close = after_tag.get(close_pos..).unwrap_or_default();
-                if let Some(close_gt) = after_close.find('>') {
-                    rest = after_close.get(close_gt + 1..).unwrap_or_default();
-                    continue;
+    fn process_token(&mut self, token: Token, _: u64) -> TokenSinkResult<()> {
+        use TokenSinkResult::{Continue, RawData};
+        match token {
+            Token::TagToken(tag) => match (tag.kind, tag.name.as_ref()) {
+                (StartTag, "script") => return RawData(RawKind::ScriptData),
+                (StartTag, "title" | "textarea") => return RawData(RawKind::Rcdata),
+                (StartTag, "noscript" | "iframe" | "xmp" | "noembed" | "noframes") => {
+                    return RawData(RawKind::Rawtext);
+                }
+                (StartTag, "template") => self.template_depth += 1,
+                (EndTag, "template") => self.template_depth = self.template_depth.saturating_sub(1),
+                (StartTag, "style") => {
+                    if self.template_depth == 0 {
+                        let media = tag
+                            .attrs
+                            .iter()
+                            .find(|a| a.name.local.as_ref() == "media")
+                            .map_or("", |a| a.value.trim());
+                        if media.is_empty()
+                            || (is_safe_media_query(media) && !media.eq_ignore_ascii_case("print"))
+                        {
+                            self.sheet = Some((media.to_owned(), String::new()));
+                        }
+                    }
+                    return RawData(RawKind::Rawtext);
+                }
+                (EndTag, "style") => {
+                    if let Some((media, raw)) = self.sheet.take() {
+                        let css = strip_comments(&raw);
+                        let out = &mut self.presentation.css;
+                        if media.is_empty()
+                            || media.eq_ignore_ascii_case("all")
+                            || media.eq_ignore_ascii_case("screen")
+                        {
+                            sanitize_rules(&css, self.remote, self.blocked, 0, out);
+                        } else {
+                            let mut inner = String::new();
+                            sanitize_rules(&css, self.remote, self.blocked, 1, &mut inner);
+                            if !inner.is_empty() {
+                                out.push_str(&format!("@media {media}{{{inner}}}"));
+                            }
+                        }
+                    }
+                }
+                (StartTag, "html")
+                    if self.template_depth == 0 && self.presentation.html.is_none() =>
+                {
+                    self.presentation.html = Some(tag.attrs);
+                }
+                (StartTag, "body")
+                    if self.template_depth == 0 && self.presentation.body.is_none() =>
+                {
+                    self.presentation.body = Some(tag.attrs);
+                }
+                _ => {}
+            },
+            Token::CharacterTokens(text) => {
+                if let Some((_, css)) = &mut self.sheet {
+                    css.push_str(&text);
                 }
             }
-            break;
+            _ => {}
         }
-
-        if tag_name.eq_ignore_ascii_case("style") {
-            if tag_inner.ends_with('/') {
-                rest = after_tag;
-                continue;
-            }
-            let Some(close_pos) = find_ascii_case_insensitive(after_tag, "</style") else {
-                break;
-            };
-            let css_raw = after_tag.get(..close_pos).unwrap_or_default();
-            if style_tag_applies_to_screen(tag_inner) {
-                let cleaned = strip_comments(css_raw);
-                sanitize_rules(&cleaned, remote, blocked, 0, &mut out);
-            }
-            let after_close = after_tag.get(close_pos..).unwrap_or_default();
-            if let Some(close_gt) = after_close.find('>') {
-                rest = after_close.get(close_gt + 1..).unwrap_or_default();
-                continue;
-            }
-            break;
-        }
-
-        rest = after_tag;
+        Continue
     }
-
-    out
-}
-
-/// Returns `true` unless the `<style>` tag declares a non-screen `media`
-/// attribute (such as `media="print"`).
-fn style_tag_applies_to_screen(tag_inner: &str) -> bool {
-    let lower = tag_inner.to_ascii_lowercase();
-    let Some(pos) = find_attr_value_start(&lower, "media") else {
-        return true;
-    };
-    let after = lower.get(pos..).unwrap_or_default().trim_start();
-    let val = match after.chars().next() {
-        Some(q @ ('"' | '\'')) => after
-            .get(1..)
-            .unwrap_or_default()
-            .split(q)
-            .next()
-            .unwrap_or_default(),
-        _ => after
-            .split(|ch: char| ch.is_ascii_whitespace() || ch == '/')
-            .next()
-            .unwrap_or_default(),
-    };
-    let val = val.trim();
-    val.is_empty() || val.contains("screen") || val.contains("all")
-}
-
-fn find_attr_value_start(lower_tag: &str, attr_name: &str) -> Option<usize> {
-    let mut offset = 0usize;
-    while let Some(rel) = lower_tag.get(offset..)?.find(attr_name) {
-        let abs = offset + rel;
-        let before_ok = abs == 0
-            || lower_tag
-                .get(..abs)
-                .and_then(|s| s.chars().next_back())
-                .is_some_and(|ch| ch.is_ascii_whitespace());
-        let after = lower_tag.get(abs + attr_name.len()..)?;
-        if before_ok {
-            let trimmed = after.trim_start();
-            if let Some(eq_rest) = trimmed.strip_prefix('=') {
-                let consumed = after.len() - eq_rest.len();
-                return Some(abs + attr_name.len() + consumed);
-            }
-        }
-        offset = abs + attr_name.len();
-    }
-    None
-}
-
-fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
-    let needle_len = needle_lower.len();
-    if needle_len == 0 || haystack.len() < needle_len {
-        return None;
-    }
-    let bytes = haystack.as_bytes();
-    let needle = needle_lower.as_bytes();
-    let last = bytes.len() - needle_len;
-    for i in 0..=last {
-        if let Some(window) = bytes.get(i..i + needle_len)
-            && window.eq_ignore_ascii_case(needle)
-        {
-            return Some(i);
-        }
-    }
-    None
 }
 
 /// Removes `/* ... */` comments and legacy HTML `<!--` / `-->` wrappers
@@ -585,57 +559,41 @@ fn scope_selector(raw: &str) -> Option<(String, bool)> {
         return None;
     }
 
-    // Rewrite leading `html`, `body`, `:root` (including `html body`, `html > body`).
+    // Keep the two boxes distinct. Body classes, direct children and inherited
+    // styles must resolve on the sender's boxes, never on the scroll container.
+    let mut scoped = format!("{SCOPE_ROOT} ");
     let mut rest = sel;
-    let mut matched_root = false;
-    loop {
-        if let Some(after) = strip_leading_root_token(rest) {
-            matched_root = true;
-            let trimmed = after.trim_start();
-            if trimmed.is_empty() {
-                return Some((SCOPE_ROOT.to_owned(), true));
-            }
-            if let Some(after_child) = trimmed.strip_prefix('>') {
-                let next = after_child.trim_start();
-                if strip_leading_root_token(next).is_some() {
-                    rest = next;
-                    continue;
-                }
-                return Some((format!("{SCOPE_ROOT} > {next}"), false));
-            }
-            if strip_leading_root_token(trimmed).is_some() {
-                rest = trimmed;
-                continue;
-            }
-            return Some((format!("{SCOPE_ROOT} {trimmed}"), false));
+    let mut targets_root = false;
+    while let Some((name, tail)) = document_element(rest) {
+        scoped.push_str(name);
+        rest = tail;
+        targets_root = true;
+        let next = tail.trim_start();
+        let next = next.strip_prefix('>').map_or(next, str::trim_start);
+        if next == tail || document_element(next).is_none() {
+            break;
         }
-        break;
+        scoped.push_str(tail.get(..tail.len() - next.len())?);
+        rest = next;
     }
-
-    if matched_root {
-        return Some((SCOPE_ROOT.to_owned(), true));
-    }
-    Some((format!("{SCOPE_ROOT} {sel}"), false))
+    scoped.push_str(rest);
+    Some((scoped, targets_root && rest.is_empty()))
 }
 
-/// If `sel` begins with a standalone `html`, `body`, or `:root` token (followed
-/// by end-of-string, ASCII whitespace, or a combinator), returns the remainder.
-fn strip_leading_root_token(sel: &str) -> Option<&str> {
-    for token in [":root", "html", "body"] {
-        let Some(head) = sel.get(..token.len()) else {
-            continue;
-        };
-        if !head.eq_ignore_ascii_case(token) {
-            continue;
-        }
-        let tail = sel.get(token.len()..).unwrap_or_default();
-        let boundary = tail.is_empty()
-            || tail
-                .chars()
-                .next()
-                .is_some_and(|ch| ch.is_ascii_whitespace() || matches!(ch, '>' | '+' | '~'));
-        if boundary {
-            return Some(tail);
+fn document_element(sel: &str) -> Option<(&'static str, &str)> {
+    for (token, name) in [
+        (":root", "fluxmail-html"),
+        ("html", "fluxmail-html"),
+        ("body", "fluxmail-body"),
+    ] {
+        if let Some(head) = sel.get(..token.len())
+            && head.eq_ignore_ascii_case(token)
+            && let Some(tail) = sel.get(token.len()..)
+            && tail.chars().next().is_none_or(|ch| {
+                ch.is_ascii_whitespace() || matches!(ch, '>' | '+' | '~' | '.' | '#' | '[' | ':')
+            })
+        {
+            return Some((name, tail));
         }
     }
     None

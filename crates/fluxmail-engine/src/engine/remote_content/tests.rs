@@ -145,6 +145,58 @@ fn reader_html_only_exposes_consented_https_resource_surfaces() {
 }
 
 #[test]
+fn reader_preserves_sender_layout_and_text_without_changing_the_source() {
+    let source = r#"<html lang="en" dir="ltr"><head>
+<style>html > body.report {margin:0} body.report > table {width:100%}
+.action {display:block;text-align:center;padding:12px;text-decoration:none}</style>
+<style media="(max-width: 480px)">.action {padding:8px}</style>
+</head><body class="report" bgcolor="ivory" onload="evil()"
+style="FONT-FAMILY:Arial; font-size:13px; background-image:url(https://img.example/Tile);position:fixed">
+<center><table width="600" cellpadding="12" align="center"><tr><td align="center" width="50%">
+<a class="action" style="BACKGROUND-COLOR:navy;COLOR:white" href="https://example.org/Case">Read &amp; reply</a>
+</td></tr></table></center><p>می‌روم</p></body></html>"#;
+    let (rig, id) = start_with_html(source);
+    let shown = body(&rig, id);
+    assert_eq!(shown.html.as_deref().map(str::trim), Some(source));
+    let safe = shown.safe_html.as_deref().unwrap();
+    let Response::RemoteHtml(Some(once)) = rig.engine.query(Query::RemoteHtml { id }).unwrap()
+    else {
+        panic!("missing one-view HTML");
+    };
+    assert_eq!(shown.blocked_remote, 1);
+    assert!(!safe.contains("img.example"));
+    assert!(once.contains("https://img.example/Tile"));
+    for html in [safe, once.as_str()] {
+        for expected in [
+            "lang=\"en\"",
+            "dir=\"ltr\"",
+            "class=\"report\"",
+            "background-color:ivory",
+            "font-family:Arial",
+            "font-size:13px",
+            "fluxmail-html > fluxmail-body.report{margin:0}",
+            "fluxmail-body.report > table{width:100%}",
+            "text-align:center;padding:12px",
+            "@media (max-width: 480px){#fluxmail-root .action{padding:8px}}",
+            "<center><table",
+            "cellpadding=\"12\"",
+            "width=\"50%\"",
+            "align=\"center\"",
+            "background-color:navy",
+            "color:white",
+            "https://example.org/Case",
+            "Read &amp; reply",
+            "می‌روم",
+        ] {
+            assert!(html.contains(expected), "{expected} missing in {html}");
+        }
+        assert!(!html.contains("onload"));
+        assert!(!html.contains("position:fixed"));
+    }
+    assert_eq!(body(&rig, id).html, shown.html);
+}
+
+#[test]
 fn one_view_does_not_grant_the_next_view_or_persist_a_sender_rule() {
     let (rig, id) = start();
     let Response::RemoteHtml(Some(html)) = rig.engine.query(Query::RemoteHtml { id }).unwrap()
