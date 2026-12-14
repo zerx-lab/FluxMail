@@ -31,9 +31,8 @@ jobs:
       - run: task formal:setup
       - run: task formal
         env:
-          FORMAL_BASE: ${{ github.event.pull_request.base.sha }}
+          FORMAL_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           GH_TOKEN: ${{ github.token }}
-          FORMAL_REQUIRE_APPROVAL: ${{ vars.FORMAL_REQUIRE_APPROVAL }}

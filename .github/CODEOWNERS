@@ -1,0 +1,9 @@
+/.github/CODEOWNERS @zerx-lab
+/.github/workflows/formal*.yml @zerx-lab
+/AGENTS.md @zerx-lab
+/.omp/RULES.md @zerx-lab
+/.omp/skills/lean-verify/ @zerx-lab
+/Taskfile.yml @zerx-lab
+/hax.toml @zerx-lab
+/proofs/ @zerx-lab
+/scripts/formal/ @zerx-lab
