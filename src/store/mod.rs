@@ -536,14 +536,18 @@ impl Store {
     }
 
     fn apply(self, event: Event) {
+        // An earlier listener can replace the open reader, disposing its
+        // signals and unsubscribing it before its turn in this same event.
         let callbacks = self.event_listeners.with(|listeners| {
             listeners
                 .iter()
-                .map(|(_, cb)| Rc::clone(cb))
+                .map(|(_, cb)| Rc::downgrade(cb))
                 .collect::<Vec<_>>()
         });
-        for callback in &callbacks {
-            callback(&event);
+        for callback in callbacks {
+            if let Some(callback) = callback.upgrade() {
+                callback(&event);
+            }
         }
         match event {
             // An update replaces the account like a re-announced add does; an
