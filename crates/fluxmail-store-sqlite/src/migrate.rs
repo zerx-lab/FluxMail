@@ -824,15 +824,44 @@ pub(crate) fn prepare(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum MigrationStep {
+    Schema,
+    Backfill,
+    Version,
+    Commit,
+}
+
+// The transaction stays owned by apply until the only committing transition.
+// Any failed action (including SQLite auto-rollback on disk full) stops the chain.
+fn after_step<E>(
+    step: MigrationStep,
+    contacts: bool,
+    result: Result<(), E>,
+) -> Result<MigrationStep, E> {
+    if let Err(error) = result {
+        return Err(error);
+    }
+    Ok(match step {
+        MigrationStep::Schema if contacts => MigrationStep::Backfill,
+        MigrationStep::Schema | MigrationStep::Backfill => MigrationStep::Version,
+        MigrationStep::Version | MigrationStep::Commit => MigrationStep::Commit,
+    })
+}
+
 /// One step and its version bump, or neither.
 fn apply(connection: &mut Connection, version: i64, step: &str) -> rusqlite::Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    transaction.execute_batch(step)?;
-    if step == CONTACT_FIELDS_STEP {
-        backfill_contact_vcards(&transaction)?;
+    let mut action = MigrationStep::Schema;
+    loop {
+        let result = match action {
+            MigrationStep::Schema => transaction.execute_batch(step),
+            MigrationStep::Backfill => backfill_contact_vcards(&transaction),
+            MigrationStep::Version => transaction.pragma_update(None, "user_version", version),
+            MigrationStep::Commit => return transaction.commit(),
+        };
+        action = after_step(action, step == CONTACT_FIELDS_STEP, result)?;
     }
-    transaction.pragma_update(None, "user_version", version)?;
-    transaction.commit()
 }
 
 /// Older releases stored the full card even when its fields were hidden.

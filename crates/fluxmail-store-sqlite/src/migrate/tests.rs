@@ -1167,6 +1167,29 @@ fn a_failing_step_rolls_back_with_its_version_and_leaves_the_backup() {
 }
 
 #[test]
+fn disk_full_before_commit_preserves_the_previous_schema_and_version_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("full.sqlite");
+    version_one(&path);
+    let mut db = Connection::open(&path).unwrap();
+    let pages: i64 = db
+        .pragma_query_value(None, "page_count", |row| row.get(0))
+        .unwrap();
+    db.pragma_update(None, "max_page_count", pages + 2).unwrap();
+    let error = apply(
+        &mut db,
+        2,
+        "CREATE TABLE oversized (data BLOB);
+         INSERT INTO oversized VALUES (zeroblob(1048576));",
+    )
+    .unwrap_err();
+    assert_eq!(error.sqlite_error_code(), Some(ErrorCode::DiskFull));
+    drop(db);
+    assert_eq!(user_version_of(&path), 1);
+    assert!(!object_exists(&path, "oversized"));
+}
+
+#[test]
 fn a_damaged_database_is_refused_before_it_is_migrated() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fluxmail.sqlite");
