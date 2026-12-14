@@ -1,18 +1,21 @@
 //! Headless regression coverage over the workbench and its real window notifications.
 
 use std::{
+    cell::RefCell,
     future::ready,
     rc::Rc,
     time::{Duration, SystemTime},
 };
 
-use fluxmail_proto::{FlagChange, GmailSettings, ServerSettings};
+use fluxmail_proto::{
+    FlagChange, GmailSettings, MailboxId, MessageSummary, ServerSettings, ThreadId,
+};
 use nsh_core::{
     element::desktop::{current_window, window as app_window},
     platform::{Idiom, Languages, Locale, Os},
 };
 use nsh_engine::{Clock, EngineConfig, Root};
-use nsh_testing::Headless;
+use nsh_testing::{DragOptions, Headless};
 
 use super::*;
 use crate::{backend::Backend, nav::Nav, pages, ui};
@@ -25,7 +28,8 @@ const WINDOW_GONE: Duration = Duration::from_secs(2);
 
 struct ScriptedBackend {
     events: Receiver<Event>,
-    _sender: Sender<Event>,
+    sender: Sender<Event>,
+    inbox: Option<RefCell<Vec<MessageSummary>>>,
 }
 
 impl Backend for ScriptedBackend {
@@ -45,7 +49,12 @@ impl Backend for ScriptedBackend {
                 retry_at: None,
             }]),
             Query::Outbox => Response::Outbox(Vec::new()),
-            Query::Messages { .. } => Response::Messages(Vec::new()),
+            Query::Messages { .. } => Response::Messages(
+                self.inbox
+                    .as_ref()
+                    .map(|rows| rows.borrow().clone())
+                    .unwrap_or_default(),
+            ),
             _ => panic!("unexpected query {query:?}"),
         })))
     }
@@ -77,6 +86,38 @@ impl Backend for ScriptedBackend {
             });
         }
         assert!(matches!(command, Command::Sync { .. }));
+        if let Some(inbox) = &self.inbox {
+            assert!(matches!(command, Command::Sync { account: None }));
+            let mut rows = inbox.borrow_mut();
+            let id = i64::try_from(rows.len()).unwrap() + 1;
+            let row = MessageSummary {
+                id: MessageId::new(id),
+                account: ACCOUNT,
+                mailbox: MailboxId::new(1),
+                thread: ThreadId::new(id),
+                subject: format!("Delivery {id}"),
+                from: None,
+                to: Vec::new(),
+                cc: Vec::new(),
+                date: id,
+                flags: Default::default(),
+                keywords: Vec::new(),
+                size: 0,
+                has_attachments: None,
+                preview: None,
+                snoozed_until: None,
+                focused: None,
+                priority: None,
+                sensitivity: None,
+                list_id: None,
+                follow_up: None,
+            };
+            rows.insert(0, row.clone());
+            self.sender
+                .try_send(Event::MessagesUpserted(vec![row]))
+                .unwrap();
+            return Box::pin(ready(Ok(())));
+        }
         Box::pin(async {
             timer(Duration::from_millis(300)).await;
             Err(Failure::new(
@@ -91,18 +132,27 @@ impl Backend for ScriptedBackend {
     }
 }
 
-fn open() -> BoxFuture<Result<SharedBackend, Failure>> {
+fn open(inbox: Option<RefCell<Vec<MessageSummary>>>) -> BoxFuture<Result<SharedBackend, Failure>> {
     let (sender, events) = async_channel::unbounded();
     let backend: SharedBackend = Rc::new(ScriptedBackend {
         events,
-        _sender: sender,
+        sender,
+        inbox,
     });
     Box::pin(ready(Ok(backend)))
 }
 
 #[component]
 fn Fixture() -> impl IntoElement {
-    let store = Store::start(open);
+    workbench(Store::start(|| open(None)))
+}
+
+#[component]
+fn PullFixture() -> impl IntoElement {
+    workbench(Store::start(|| open(Some(RefCell::default()))))
+}
+
+fn workbench(store: Store) -> impl IntoElement {
     let prefs = Preferences::load();
     let nav = Nav::new();
     provide_context(store);
@@ -210,14 +260,45 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
 }
 
 fn start() -> Headless {
-    let mut config = EngineConfig {
-        viewport: Size::new(px(1200.0), px(800.0)),
-        clock: Clock::manual(SystemTime::UNIX_EPOCH),
-        ..EngineConfig::new(Root::of::<Fixture>().translations(crate::i18n::translations()))
-    };
+    let mut config = fixture_config(Root::of::<Fixture>());
     config.environment.os = Os::MacOs;
     config.environment.idiom = Idiom::Desktop;
     Headless::start(config).unwrap()
+}
+
+fn fixture_config(root: Root) -> EngineConfig {
+    EngineConfig {
+        viewport: Size::new(px(1200.0), px(800.0)),
+        clock: Clock::manual(SystemTime::UNIX_EPOCH),
+        ..EngineConfig::new(root.translations(crate::i18n::translations()))
+    }
+}
+
+#[test]
+fn pulling_to_refresh_shows_new_mail_only_after_a_full_pull_while_idle() -> Result<(), String> {
+    let mut config = fixture_config(Root::of::<PullFixture>());
+    config.environment.os = Os::Android;
+    let mut app = Headless::start(config).unwrap();
+    let pull = |app: &mut Headless, label, distance| {
+        app.drag(label, point(px(0.0), px(distance)), DragOptions::default())?;
+        app.run_for(Duration::from_millis(400))
+    };
+    app.wait_for("Checking the mail server…")?;
+    pull(&mut app, "Checking the mail server…", 300.0)?;
+    assert!(!app.shows("Delivery 1"));
+    app.press("Finish sync")?;
+    app.wait_for("No messages")?;
+    pull(&mut app, "No messages", 30.0)?;
+    assert!(app.shows("No messages"));
+    pull(&mut app, "No messages", 300.0)?;
+    app.wait_for("Delivery 1")?;
+    pull(&mut app, "Delivery 1", 300.0)?;
+    app.wait_for("Delivery 2")?;
+    let first = app.screen().layout("Delivery 1")?.unwrap();
+    let latest = app.screen().layout("Delivery 2")?.unwrap();
+    assert!(latest.bounds.top() < first.bounds.top());
+    assert!(!app.shows("Delivery 3"));
+    Ok(())
 }
 
 #[test]
