@@ -1,6 +1,6 @@
 //! Reader actions that verify or send only after a user acts on a message.
 
-use fluxmail_proto::{Command, MessageId, Query, Response, UnsubscribeMethod};
+use fluxmail_proto::{Command, InvitationResponse, MessageId, Query, Response, UnsubscribeMethod};
 
 use super::{Message, Store};
 
@@ -25,5 +25,20 @@ impl Store {
     ) -> Result<(), Message> {
         self.send(Command::UnsubscribeConfirmed { id, method })
             .await
+    }
+
+    pub(crate) async fn respond_to_invitation(
+        self,
+        id: MessageId,
+        response: InvitationResponse,
+    ) -> Result<(), Message> {
+        let account = self.message_summary(id).await?.account;
+        self.send(Command::RespondToInvitation {
+            account,
+            message: id,
+            response,
+            comment: None,
+        })
+        .await
     }
 }

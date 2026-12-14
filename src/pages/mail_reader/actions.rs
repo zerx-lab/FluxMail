@@ -1,6 +1,8 @@
 use fluxmail_proto::{
-    MessageId, UnsubscribeMethod,
+    EventStatus, EventTime, EventZone, Invitation, InvitationMethod, InvitationResponse, MessageId,
+    UnsubscribeMethod,
 };
+use jiff::{Timestamp, tz::TimeZone};
 use nsh_core::{element::open_url, prelude::*};
 
 use super::BodyHandle;
@@ -14,6 +16,7 @@ use crate::{
 pub(super) fn notices(store: Store, id: MessageId, body: BodyHandle) -> impl IntoElement {
     view()
         .gap_2()
+        .child(invitation_notice(store, id, body))
         .child(unsubscribe_notice(store, id, body))
 }
 
@@ -246,6 +249,209 @@ fn unsubscribe_dialog(
             )),
     )
     .into_element()
+}
+
+fn invitation_notice(store: Store, id: MessageId, body: BodyHandle) -> impl IntoElement {
+    let owner = Owner::current();
+    let sending = signal(false);
+    let failure = signal(None::<Message>);
+    let respond = move |response| {
+        batch(|| {
+            failure.set(None);
+            sending.set(true);
+        });
+        store.run_operation(async move {
+            let outcome = store.respond_to_invitation(id, response).await;
+            if sending.try_get().is_some() {
+                batch(|| {
+                    owner.run(move || body.refetch());
+                    sending.set(false);
+                    failure.set(outcome.err());
+                });
+            } else if let Err(error) = outcome {
+                store.report("mail.reader.invitation.reply_failed", error);
+            }
+        });
+    };
+    dynamic(move || {
+        body.with(|data| {
+            data.and_then(|b| b.invitation.as_deref()).map(|invite| {
+                invitation_card(
+                    invite,
+                    move || sending.get() || body.loading(),
+                    failure,
+                    respond,
+                )
+                .into_element()
+            })
+        })
+    })
+}
+
+fn invitation_card(
+    invite: &Invitation,
+    busy: impl Fn() -> bool + Copy + 'static,
+    failure: Signal<Option<Message>>,
+    respond: impl Fn(InvitationResponse) + Copy + 'static,
+) -> impl IntoElement {
+    let status = invitation_status(invite);
+    let response = invite.state.response;
+    let can_respond = invite.method == InvitationMethod::Request
+        && !invite.state.cancelled
+        && !invite.state.superseded
+        && invite.status != Some(EventStatus::Cancelled)
+        && invite.organizer.is_some();
+    let title: Option<SharedString> = invite
+        .summary
+        .as_deref()
+        .map(clean_invisible_text)
+        .map(Into::into);
+    let time = calendar_times(invite);
+    let organizer = invite.organizer.as_ref().map(|organizer| {
+        let address = organizer.address.as_str();
+        match organizer
+            .name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+        {
+            Some(name) => detail(
+                "mail.reader.invitation.organizer",
+                &format!("{name} <{address}>"),
+            ),
+            None => detail("mail.reader.invitation.organizer", address),
+        }
+    });
+    ui::card(
+        view()
+            .gap_2()
+            .child(
+                text(move || match &title {
+                    Some(title) if !title.trim().is_empty() => title.clone(),
+                    _ => nsh_core::t!("mail.reader.invitation.title").into(),
+                })
+                .role(AccessibilityRole::Header)
+                .font_weight(FontWeight::SEMIBOLD),
+            )
+            .child(ui::note(tr(status)))
+            .child(time.map(ui::note))
+            .child(
+                invite
+                    .location
+                    .as_deref()
+                    .map(|value| detail("mail.reader.invitation.location", value)),
+            )
+            .child(organizer)
+            .child(
+                (invite.recurrence_id.is_none() && invite.recurrence.is_some())
+                    .then(|| ui::note(tr("mail.reader.invitation.repeating"))),
+            )
+            .child(can_respond.then(|| {
+                view().flex_row().flex_wrap().gap_2().children(
+                    [
+                        (
+                            InvitationResponse::Accepted,
+                            "mail.reader.invitation.accept",
+                        ),
+                        (
+                            InvitationResponse::Tentative,
+                            "mail.reader.invitation.tentative",
+                        ),
+                        (
+                            InvitationResponse::Declined,
+                            "mail.reader.invitation.decline",
+                        ),
+                    ]
+                    .into_iter()
+                    .map(move |(choice, key)| {
+                        ui::sized_button(Variant::Outline, ButtonSize::Sm, tr(key))
+                            .disabled(move || busy() || response == Some(choice))
+                            .on_press(move || respond(choice))
+                    }),
+                )
+            }))
+            .child(when(busy, || {
+                ui::note(tr("mail.reader.invitation.replying"))
+            }))
+            .child(when(
+                move || failure.with(Option::is_some),
+                move || {
+                    ui::inline_error(move || {
+                        failure.with(|error| error.as_ref().map_or_else(String::new, Message::text))
+                    })
+                },
+            )),
+        false,
+    )
+}
+
+fn invitation_status(invite: &Invitation) -> &'static str {
+    if invite.state.cancelled
+        || invite.method == InvitationMethod::Cancel
+        || invite.status == Some(EventStatus::Cancelled)
+    {
+        return "mail.reader.invitation.cancelled";
+    }
+    if invite.state.superseded {
+        return "mail.reader.invitation.superseded";
+    }
+    match (invite.method, invite.state.response) {
+        (InvitationMethod::Request, Some(InvitationResponse::Accepted)) => {
+            "mail.reader.invitation.accepted"
+        }
+        (InvitationMethod::Request, Some(InvitationResponse::Tentative)) => {
+            "mail.reader.invitation.tentatively_accepted"
+        }
+        (InvitationMethod::Request, Some(InvitationResponse::Declined)) => {
+            "mail.reader.invitation.declined"
+        }
+        (InvitationMethod::Request, None) => "mail.reader.invitation.pending",
+        (InvitationMethod::Reply, _) => "mail.reader.invitation.reply",
+        _ => "mail.reader.invitation.event",
+    }
+}
+
+fn calendar_times(invite: &Invitation) -> Option<String> {
+    let start = invite.start.as_ref().or(invite.recurrence_id.as_ref());
+    let end = invite.end.as_ref();
+    let from = start.and_then(|time| calendar_time(time, false));
+    let to = end.and_then(|time| calendar_time(time, time.all_day));
+    match (from, to) {
+        (Some(from), Some(to)) if from != to => Some(nsh_core::t!(
+            "mail.reader.invitation.time_range",
+            start = from,
+            end = to
+        )),
+        (Some(from), _) => Some(from),
+        (None, Some(to)) => Some(nsh_core::t!("mail.reader.invitation.ends", time = to)),
+        _ => None,
+    }
+}
+
+fn calendar_time(time: &EventTime, inclusive_end: bool) -> Option<String> {
+    if !time.all_day && time.zone != EventZone::Floating {
+        return ui::message_date(time.seconds).map(|time| time.to_string());
+    }
+    // Floating times keep their wall clock. An all-day end is the day after the
+    // last date on the invitation, so display its preceding calendar day.
+    let at = Timestamp::from_second(time.seconds)
+        .ok()?
+        .to_zoned_datetime(TimeZone::UTC);
+    let date = if inclusive_end {
+        at.date().yesterday().ok()?
+    } else {
+        at.date()
+    };
+    let date = date.strftime(&nsh_core::t!("mail.date.full")).to_string();
+    if time.all_day {
+        Some(nsh_core::t!("mail.reader.invitation.all_day", date = date))
+    } else {
+        let pattern = if locale_settings().hour_cycle.twelve_hour() {
+            "%-I:%M %p"
+        } else {
+            "%H:%M"
+        };
+        Some(format!("{date} {}", at.strftime(pattern)))
+    }
 }
 
 fn detail(label: &'static str, value: &str) -> View {

@@ -98,6 +98,23 @@ fn message(uid: u32, subject: &str, mime: &str) -> NewMessage {
     }
 }
 
+fn invitation(uid: u32, subject: &str, method: &str, attendee: &str) -> NewMessage {
+    message(
+        uid,
+        subject,
+        &format!(
+            "Content-Type: multipart/alternative; boundary=meeting\r\n\r\n\
+         --meeting\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{subject} details\r\n\
+         --meeting\r\nContent-Type: text/calendar; charset=utf-8; method={method}\r\n\r\n\
+         BEGIN:VCALENDAR\r\nPRODID:-//FluxMail Integration Test//EN\r\nVERSION:2.0\r\nMETHOD:{method}\r\nBEGIN:VEVENT\r\n\
+         UID:meeting-reader@example.org\r\nSEQUENCE:0\r\nDTSTAMP:20261210T120000Z\r\n\
+         DTSTART;VALUE=DATE:20261216\r\nDTEND;VALUE=DATE:20261217\r\nSUMMARY:Planning session\r\nLOCATION:Room 3B\r\n\
+         ORGANIZER;CN=Grace Hopper:mailto:{ORGANIZER}\r\nATTENDEE;RSVP=TRUE:mailto:{attendee}\r\n\
+         END:VEVENT\r\nEND:VCALENDAR\r\n--meeting--\r\n"
+        ),
+    )
+}
+
 fn outbox(data_dir: &Path) -> Vec<OutboxEntry> {
     let storage = SqliteStorage::open(&data_dir.join("fluxmail.sqlite")).unwrap();
     storage.outbox(None).unwrap()
@@ -179,4 +196,85 @@ fn an_unsubscribe_page_opens_only_after_confirmation() {
     let urls = app.screen().opened_urls();
     assert_eq!(urls.len(), 1);
     assert_eq!(urls.first().map(ToString::to_string).as_deref(), Some(PAGE));
+}
+
+#[test]
+fn invitation_replies_are_queued_and_the_readers_status_follows_each_answer() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        true,
+        vec![invitation(1, "Invitation", "REQUEST", EDITOR_ADDRESS)],
+    );
+    let mut app = desktop(dir.path());
+    app.wait_for("Meeting invitation").unwrap();
+    app.wait_for("Planning session").unwrap();
+    app.wait_for("Room 3B").unwrap();
+    app.wait_for("Grace Hopper <grace@example.org>").unwrap();
+    app.wait_for("Dec 16, 2026 (all day)").unwrap();
+    assert!(outbox(dir.path()).is_empty());
+
+    for (action, status) in [
+        ("role:button[Accept]", "Accepted"),
+        ("role:button[Tentative]", "Tentatively accepted"),
+        ("role:button[Decline]", "Declined"),
+    ] {
+        app.press(action).unwrap();
+        app.wait_for(status).unwrap();
+        assert!(!app.screen().enabled(action).unwrap());
+    }
+    drop(app);
+    let queued = outbox(dir.path());
+    assert_eq!(queued.len(), 3);
+    for subject in [
+        "Accepted: Planning session",
+        "Tentative: Planning session",
+        "Declined: Planning session",
+    ] {
+        let reply = queued
+            .iter()
+            .find(|entry| entry.item.subject == subject)
+            .unwrap();
+        assert_eq!(reply.envelope.recipients, [ORGANIZER]);
+        assert!(reply.reply_of.is_some());
+    }
+
+    let mut reopened = desktop(dir.path());
+    reopened.wait_for("Declined").unwrap();
+}
+
+#[test]
+fn opening_a_cancellation_updates_the_previously_read_invitation() {
+    let dir = tempdir().unwrap();
+    let account = seed(
+        dir.path(),
+        false,
+        vec![invitation(
+            2,
+            "Original invitation",
+            "REQUEST",
+            EDITOR_ADDRESS,
+        )],
+    );
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        insert_folder(
+            &mut storage,
+            account,
+            "Archive",
+            MailboxRole::Archive,
+            vec![invitation(1, "Cancellation", "CANCEL", EDITOR_ADDRESS)],
+        );
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for("role:button[Accept]").unwrap();
+    // Keeping the cancellation in another folder prevents inbox prefetch
+    // from reading it before the original invitation has been shown.
+    app.press("role:tab[Archive]").unwrap();
+    app.wait_for("Cancellation details").unwrap();
+    app.wait_for("Meeting cancelled").unwrap();
+    app.press("role:tab[Inbox]").unwrap();
+    app.wait_for("Original invitation details").unwrap();
+    app.wait_for("Meeting cancelled").unwrap();
+    assert!(!app.screen().matches("role:button[Accept]").unwrap());
 }
