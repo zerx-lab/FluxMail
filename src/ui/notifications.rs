@@ -8,7 +8,7 @@ use nsh_core::prelude::*;
 
 use super::{
     button::{ButtonSize, Variant, sized_button, sized_icon_button},
-    icon::Icon,
+    icon::{Icon, IconSize, icon},
     motion::{FAST_MS, RISE_SM, rise_in},
     tokens::{GUTTER, HAIRLINE},
     tooltip::tip,
@@ -58,6 +58,9 @@ pub(crate) fn notification_layer(
                 .items_start()
                 .gap_3()
                 .p_3()
+                .child(notice.sync_account.map(|_| {
+                    icon(Icon::CircleAlert, IconSize::Nav).text_color(move || theme().destructive)
+                }))
                 .child(
                     scroll()
                         .flex_1()
@@ -77,7 +80,18 @@ pub(crate) fn notification_layer(
                                     text(move || detail.message.text())
                                         .text_sm()
                                         .text_color(move || theme().muted_foreground),
-                                ),
+                                )
+                                .child(notice.sync_account.and_then(|account| {
+                                    let store = use_store();
+                                    let paused =
+                                        notice.message == crate::store::Message::RateLimited;
+                                    let auth = notice.message
+                                        == crate::store::Message::Label("accounts.auth.required")
+                                        || notice.title == "accounts.auth.failed";
+                                    (!paused).then(move || {
+                                        super::accounts::recovery_actions(store, account, !auth)
+                                    })
+                                })),
                         ),
                 )
                 .child(

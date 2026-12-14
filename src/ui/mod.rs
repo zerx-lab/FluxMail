@@ -43,6 +43,7 @@ impl From<String> for UiLabel {
     }
 }
 
+pub(crate) mod accounts;
 pub(crate) mod appearance;
 pub(crate) mod attachment_viewer;
 mod avatar;

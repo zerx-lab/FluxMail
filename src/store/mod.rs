@@ -163,6 +163,7 @@ pub(crate) struct Store {
     owner: Owner,
     notifications: Notifications,
     sync_failures: Stored<HashMap<AccountId, Message>>,
+    authorizing: Signal<Vec<AccountId>>,
     outbox_failures: Stored<HashMap<OutboxId, Message>>,
     pending_failures: Stored<HashMap<AccountId, HashMap<OperationId, SharedString>>>,
     load: Signal<Load>,
@@ -216,6 +217,7 @@ impl Store {
             owner: Owner::current(),
             notifications: Notifications::new(),
             sync_failures: stored(HashMap::new()),
+            authorizing: signal(Vec::new()),
             outbox_failures: stored(HashMap::new()),
             pending_failures: stored(HashMap::new()),
             load: signal(Load::Loading),
@@ -585,6 +587,7 @@ impl Store {
                 self.sync
                     .update(|states| states.retain(|sync| sync.account != id));
                 self.sync_failures.with(|known| known.remove(&id));
+                self.notifications.clear_sync(id);
                 self.pending_failures.with(|known| known.remove(&id));
                 self.contacts_revision
                     .update(|rev| *rev = rev.wrapping_add(1));
@@ -639,6 +642,14 @@ impl Store {
                 self.contacts_revision
                     .update(|rev| *rev = rev.wrapping_add(1));
             }
+            // Process completion in the ordered event stream, before a new
+            // worker failure can arrive and replace the old notice.
+            Event::AuthorizationCompleted { account, .. } => {
+                if self.authorizing(account) || self.uses_oauth(account) {
+                    self.notifications.clear_sync(account);
+                    self.sync_failures.with(|known| known.remove(&account));
+                }
+            }
             Event::NewMail { .. }
             | Event::IdentitiesChanged { .. }
             | Event::KeysChanged(_)
@@ -647,7 +658,6 @@ impl Store {
             | Event::CardDavChanged { .. }
             | Event::NetworkSettingsChanged(_)
             | Event::AuthorizationRequested { .. }
-            | Event::AuthorizationCompleted { .. }
             | Event::AuthorizationFailed { .. }
             | Event::DeviceCodeIssued { .. }
             | Event::SieveScriptsChanged { .. }
@@ -676,7 +686,7 @@ impl Store {
     fn report_sync_failure(self, state: &AccountSync) {
         match &state.state {
             SyncState::Failed(failure) => {
-                let message = describe(failure);
+                let message = self.sync_message(state.account, failure);
                 if self
                     .sync_failures
                     .with(|known| known.get(&state.account) != Some(&message))
@@ -688,13 +698,18 @@ impl Store {
                     } else {
                         "notifications.sync"
                     };
-                    self.notifications
-                        .push(title, self.account_address(state.account), message);
+                    self.notifications.push_sync(
+                        state.account,
+                        title,
+                        self.account_address(state.account),
+                        message,
+                    );
                 }
             }
             SyncState::Idle | SyncState::NotConfigured => {
                 self.sync_failures
                     .with(|known| known.remove(&state.account));
+                self.notifications.clear_sync(state.account);
             }
             // A retry does not resolve a failure. Only a successful sync does.
             SyncState::Syncing => {}

@@ -69,7 +69,7 @@ fn settings_tab_view() -> impl IntoElement {
                 move || nav.settings_section(),
                 move |section| nav.select_settings_section(section),
             )),
-        ui::reading_column(section_body(nav, extensions, true)),
+        section_body(nav, extensions, true),
     )
 }
 
@@ -199,8 +199,10 @@ fn section_body(nav: Nav, extensions: Extensions, titled: bool) -> impl IntoElem
                 .gap_6()
                 .child(titled.then(|| ui::page_title(heading)))
                 .child(body);
-            if titled {
-                content.into_element()
+            if titled && shown == SettingsSection::Accounts {
+                content.flex_1().min_h(px(0.0)).p_4().into_element()
+            } else if titled {
+                ui::reading_column(content).into_element()
             } else {
                 ui::cross_fade(content).into_element()
             }

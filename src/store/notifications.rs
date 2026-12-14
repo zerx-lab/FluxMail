@@ -3,7 +3,7 @@
 
 use std::{collections::VecDeque, rc::Rc};
 
-use fluxmail_proto::{MailboxId, MessageId};
+use fluxmail_proto::{AccountId, MailboxId, MessageId};
 use nsh_core::prelude::*;
 
 use super::Message;
@@ -14,6 +14,7 @@ pub(crate) struct Notice {
     pub(crate) title: &'static str,
     pub(crate) subject: Option<SharedString>,
     pub(crate) message: Message,
+    pub(crate) sync_account: Option<AccountId>,
 }
 
 #[derive(PartialEq)]
@@ -27,8 +28,8 @@ pub(crate) struct MoveReceipt {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Notifications {
-    queue: Stored<VecDeque<Rc<Notice>>>,
-    visible: Signal<Option<Rc<Notice>>>,
+    queue: Signal<VecDeque<Rc<Notice>>>,
+    sync_deferrals: Signal<usize>,
     movement: Signal<Option<Rc<MoveReceipt>>>,
     next_id: Stored<u64>,
     dialogs: Signal<Vec<u64>>,
@@ -38,8 +39,8 @@ pub(crate) struct Notifications {
 impl Notifications {
     pub(super) fn new() -> Self {
         Self {
-            queue: stored(VecDeque::new()),
-            visible: signal(None),
+            queue: signal(VecDeque::new()),
+            sync_deferrals: signal(0),
             movement: signal(None),
             next_id: stored(0),
             dialogs: signal(Vec::new()),
@@ -55,27 +56,66 @@ impl Notifications {
     }
 
     pub(super) fn push(self, title: &'static str, subject: Option<SharedString>, message: Message) {
-        let notice = Rc::new(Notice {
+        self.enqueue(Notice {
             id: self.next_id(),
             title,
             subject,
             message,
+            sync_account: None,
         });
-        let first = self.queue.with(|queue| {
-            queue.push_back(Rc::clone(&notice));
-            queue.len() == 1
+    }
+
+    pub(super) fn push_sync(
+        self,
+        account: AccountId,
+        title: &'static str,
+        subject: Option<SharedString>,
+        message: Message,
+    ) {
+        self.clear_sync(account);
+        self.enqueue(Notice {
+            id: self.next_id(),
+            title,
+            subject,
+            message,
+            sync_account: Some(account),
         });
-        if first {
-            self.visible.set(Some(notice));
+    }
+
+    pub(super) fn clear_sync(self, account: AccountId) {
+        if self
+            .queue
+            .with_untracked(|q| q.iter().any(|n| n.sync_account == Some(account)))
+        {
+            self.queue
+                .update(|q| q.retain(|n| n.sync_account != Some(account)));
         }
     }
 
+    fn enqueue(self, notice: Notice) {
+        self.queue.update(|q| q.push_back(Rc::new(notice)));
+    }
+
+    /// Keep a draft's actions clear, without delaying errors from saving it.
+    pub(crate) fn defer_sync(self) {
+        self.sync_deferrals.update(|depth| *depth += 1);
+        cleanup(move || {
+            if let Some(depth) = self.sync_deferrals.try_get() {
+                self.sync_deferrals.try_set(depth - 1);
+            }
+        });
+    }
+
     pub(crate) fn visible(self, dialog: Option<u64>) -> Option<Rc<Notice>> {
-        if self.dialogs.with(|dialogs| dialogs.last().copied()) == dialog {
-            self.visible.get()
-        } else {
-            None
+        if self.dialogs.with(|dialogs| dialogs.last().copied()) != dialog {
+            return None;
         }
+        let defer = self.sync_deferrals.get() > 0;
+        self.queue.with(|q| {
+            q.iter()
+                .find(|n| !defer || n.sync_account.is_none())
+                .cloned()
+        })
     }
 
     pub(crate) fn moved(self, receipt: MoveReceipt) {
@@ -112,17 +152,7 @@ impl Notifications {
     }
 
     pub(crate) fn dismiss(self, id: u64) {
-        let next = self.queue.with(|queue| {
-            if queue.front().is_some_and(|notice| notice.id == id) {
-                queue.pop_front();
-                Some(queue.front().cloned())
-            } else {
-                None
-            }
-        });
-        if let Some(next) = next {
-            self.visible.set(next);
-        }
+        self.queue.update(|q| q.retain(|notice| notice.id != id));
     }
 
     /// NSH draws native dialogs above their window's overlays. Move the one

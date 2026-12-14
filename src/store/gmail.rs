@@ -1,6 +1,6 @@
 use async_channel::{Receiver, Sender};
 use fluxmail_proto::{
-    AccountId, Command, EmailAddress, Event, Failure, FailureKind, GmailSettings, NewAccount,
+    AccountId, Auth, Command, EmailAddress, Event, Failure, FailureKind, GmailSettings, NewAccount,
     OAuthProvider, ServerSettings,
 };
 use nsh_core::prelude::open_url;
@@ -32,6 +32,77 @@ pub(super) struct Request {
 }
 
 impl Store {
+    fn oauth_provider(self, id: AccountId) -> Option<OAuthProvider> {
+        self.accounts.with(|accounts| {
+            let settings = accounts.iter().find(|a| a.id == id)?.settings.as_ref()?;
+            match settings.auth() {
+                Auth::OAuth2(provider) => Some(provider),
+                _ => None,
+            }
+        })
+    }
+
+    pub(crate) fn uses_oauth(self, id: AccountId) -> bool {
+        self.oauth_provider(id).is_some()
+    }
+
+    pub(crate) fn sync_message(self, id: AccountId, failure: &Failure) -> Message {
+        if failure.kind == FailureKind::Unauthenticated && self.uses_oauth(id) {
+            Message::Label("accounts.auth.required")
+        } else {
+            describe(failure)
+        }
+    }
+
+    pub(crate) fn authorizing(self, id: AccountId) -> bool {
+        self.authorizing.with(|pending| pending.contains(&id))
+    }
+
+    /// The engine checks the returned address and reconnects the configured
+    /// worker. Reconfiguring here would overwrite protocol-specific settings.
+    pub(crate) fn reauthorize(self, id: AccountId) {
+        if self.authorizing(id) {
+            return;
+        }
+        let Some(provider) = self.oauth_provider(id) else {
+            return;
+        };
+        self.authorizing.update(|pending| pending.push(id));
+        self.run_operation(async move {
+            let result = if let Some(backend) = self.backend.get() {
+                let events = backend.subscribe();
+                authorize(&*backend, &events, id, provider, open_url).await
+            } else {
+                Err(Message::NotReady)
+            };
+            self.authorizing
+                .update(|pending| pending.retain(|entry| *entry != id));
+            if let Err(message) = result
+                && self.uses_oauth(id)
+            {
+                self.notifications.push_sync(
+                    id,
+                    "accounts.auth.failed",
+                    self.account_address(id),
+                    message,
+                );
+            }
+        });
+    }
+
+    pub(crate) fn retry_sync(self, id: AccountId) {
+        self.notifications.clear_sync(id);
+        self.sync_failures.with(|known| known.remove(&id));
+        self.run_operation(async move {
+            if let Err(message) = self.sync_mail(Some(id)).await
+                && let Some(address) = self.account_address(id)
+            {
+                self.notifications
+                    .push_sync(id, "notifications.sync", Some(address), message);
+            }
+        });
+    }
+
     // A sign-in survives closing the settings page while the browser is open.
     pub(super) async fn run_gmail(self, jobs: Receiver<Request>) {
         while let Ok(Request { account, reply }) = jobs.recv().await {
@@ -84,49 +155,89 @@ async fn sign_in<F: Future<Output = bool>>(
     account: AccountId,
     open_browser: impl Fn(String) -> F,
 ) -> Result<(), Message> {
-    let provider = OAuthProvider::Google;
+    authorize(
+        backend,
+        events,
+        account,
+        OAuthProvider::Google,
+        open_browser,
+    )
+    .await?;
+    backend
+        .send(Command::ConfigureAccount {
+            id: account,
+            settings: ServerSettings::Gmail(GmailSettings::default()),
+            secret: None,
+        })
+        .await
+        .map_err(google_failure)
+}
+
+async fn authorize<F: Future<Output = bool>>(
+    backend: &dyn Backend,
+    events: &Receiver<Event>,
+    account: AccountId,
+    provider: OAuthProvider,
+    open_browser: impl Fn(String) -> F,
+) -> Result<(), Message> {
+    let failure_message = |failure: Failure| {
+        if provider == OAuthProvider::Google {
+            google_failure(failure)
+        } else if failure.kind == FailureKind::Unauthenticated {
+            Message::Label("accounts.auth.denied")
+        } else {
+            describe(&failure)
+        }
+    };
     backend
         .send(Command::Authorize {
             account,
             provider: provider.clone(),
         })
         .await
-        .map_err(google_failure)?;
+        .map_err(failure_message)?;
     while let Ok(event) = events.recv().await {
         match event {
             Event::AuthorizationRequested {
                 account: id,
                 provider: source,
                 url,
-            } if id == account && source == provider => {
+            } if id == account && same_provider(&provider, &source) => {
                 if !open_browser(url).await {
-                    return Err(Message::GoogleBrowser);
+                    return Err(if provider == OAuthProvider::Google {
+                        Message::GoogleBrowser
+                    } else {
+                        Message::Label("accounts.auth.browser")
+                    });
                 }
             }
             Event::AuthorizationCompleted {
                 account: id,
                 provider: source,
-            } if id == account && source == provider => {
-                return backend
-                    .send(Command::ConfigureAccount {
-                        id: account,
-                        settings: ServerSettings::Gmail(GmailSettings::default()),
-                        secret: None,
-                    })
-                    .await
-                    .map_err(google_failure);
-            }
+            } if id == account && same_provider(&provider, &source) => return Ok(()),
             Event::AuthorizationFailed {
                 account: id,
                 failure,
             } if id == account => {
-                return Err(google_failure(failure));
+                return Err(failure_message(failure));
             }
             Event::AccountRemoved { id } if id == account => return Err(Message::NotFound),
             _ => {}
         }
     }
     Err(Message::NotReady)
+}
+
+// Dynamic client registration can change the client ID during authorization.
+fn same_provider(expected: &OAuthProvider, actual: &OAuthProvider) -> bool {
+    match (expected, actual) {
+        (OAuthProvider::Custom(a), OAuthProvider::Custom(b)) => {
+            a.issuer == b.issuer
+                && a.token_endpoint == b.token_endpoint
+                && a.authorization_endpoint == b.authorization_endpoint
+        }
+        _ => expected == actual,
+    }
 }
 
 fn google_failure(failure: Failure) -> Message {
@@ -211,6 +322,57 @@ mod tests {
 
         fn subscribe(&self) -> Receiver<Event> {
             self.incoming.clone()
+        }
+    }
+
+    #[test]
+    fn existing_grant_never_reconfigures_or_removes_the_mailbox() {
+        for outcome in ["approved", "denied", "browser", "removed"] {
+            let (events, incoming) = async_channel::unbounded();
+            let backend = SignIn {
+                events,
+                incoming,
+                account: AccountId::new(19),
+                configured: RefCell::default(),
+            };
+            let account = backend.account;
+            let open = |url| {
+                assert_eq!(url, AUTH_URL);
+                let event = match outcome {
+                    "browser" => return ready(false),
+                    "denied" => Event::AuthorizationFailed {
+                        account,
+                        failure: Failure::new(FailureKind::Unauthenticated, "wrong email"),
+                    },
+                    "removed" => Event::AccountRemoved { id: account },
+                    _ => Event::AuthorizationCompleted {
+                        account,
+                        provider: OAuthProvider::Google,
+                    },
+                };
+                backend.events.try_send(event).unwrap();
+                ready(true)
+            };
+            let mut request = pin!(authorize(
+                &backend,
+                &backend.incoming,
+                account,
+                OAuthProvider::Google,
+                open
+            ));
+            let expected = match outcome {
+                "browser" => Err(Message::GoogleBrowser),
+                "denied" => Err(Message::GoogleSignIn("wrong email".into())),
+                "removed" => Err(Message::NotFound),
+                _ => Ok(()),
+            };
+            assert_eq!(
+                request
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(expected)
+            );
+            assert!(backend.configured.borrow().is_empty());
         }
     }
 

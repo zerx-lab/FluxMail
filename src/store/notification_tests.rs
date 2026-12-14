@@ -65,6 +65,17 @@ impl Backend for ScriptedBackend {
                 Err(Failure::new(FailureKind::Unavailable, "flag update failed"))
             });
         }
+        if let Command::Authorize { account, provider } = command {
+            assert_eq!(account, ACCOUNT);
+            assert_eq!(provider, fluxmail_proto::OAuthProvider::Google);
+            return Box::pin(async {
+                timer(Duration::from_millis(300)).await;
+                Err(Failure::new(
+                    FailureKind::Unauthenticated,
+                    "sign-in declined",
+                ))
+            });
+        }
         assert!(matches!(command, Command::Sync { .. }));
         Box::pin(async {
             timer(Duration::from_millis(300)).await;
@@ -103,7 +114,9 @@ fn Fixture() -> impl IntoElement {
     provide_context(residency);
     let alerts = MailAlerts::start(store, prefs, nav);
     // Headless can't target the overlay by selector while the root is hidden.
-    on_host_event("open-island-message", move |_| alerts.open_current_message());
+    on_host_event("open-island-message", move |_| {
+        alerts.open_current_message()
+    });
     app_window()
         .id("main")
         .attributes(ui::appearance::window_attributes(prefs))
@@ -123,6 +136,12 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
             retry_at,
         }))
     };
+    on_host_event("expire-grant", move |_| {
+        state(
+            SyncState::Failed(Failure::new(FailureKind::Unauthenticated, "invalid_grant")),
+            None,
+        );
+    });
     let modal = signal(false);
     view()
         .flex_1()
@@ -233,6 +252,40 @@ fn island_read_failure_survives_retraction_without_affecting_the_next_message() 
 }
 
 #[test]
+fn expired_grant_can_be_repaired_from_notice_and_account_without_a_password_prompt()
+-> Result<(), String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.send_host_event("expire-grant", nsh_core::JsonValue::Null)?;
+    app.wait_for("Sign in again to let FluxMail sync this account.")?;
+    assert!(!app.screen().shows("The account needs its password again."));
+    app.press("role:button[Reauthorize]")?;
+    app.wait_for("Waiting for browser…")?;
+    app.run_for(Duration::from_millis(400))?;
+    app.wait_for("Couldn’t reauthorize account")?;
+    app.press(DISMISS)?;
+    app.press_key("Meta+,")?;
+    app.wait_for("Sign-in required")?;
+    app.press("role:button[Reauthorize]")?;
+    app.run_for(Duration::from_millis(400))?;
+    app.wait_for("Couldn’t reauthorize account")?;
+    app.press("Finish sync")?;
+    app.wait_for_gone(DISMISS, WINDOW_GONE)?;
+    app.wait_for("Up to date")
+}
+
+#[test]
+fn ordinary_oauth_sync_failure_offers_retry_and_browser_sign_in() -> Result<(), String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.press("Fail sync")?;
+    app.wait_for("role:button[Reauthorize]")?;
+    app.press("role:button[Retry sync]")?;
+    app.run_for(Duration::from_millis(400))?;
+    app.wait_for("FluxMail couldn’t finish this right now: the sync request was refused.")
+}
+
+#[test]
 fn repeated_rate_limit_waits_for_recovery_before_notifying_again() -> Result<(), String> {
     let mut app = start();
     app.wait_for("Checking the mail server…")?;
@@ -270,7 +323,7 @@ fn a_command_failure_survives_navigation_and_waits_behind_the_previous_error() -
     app.press("Fail sync")?;
     app.wait_for(BATCH_DETAIL)?;
     app.press_key("Meta+,")?;
-    app.wait_for("Your accounts")?;
+    app.wait_for("role:tab[Account info]")?;
     app.run_for(Duration::from_millis(400))?;
     app.press(DISMISS)?;
     app.wait_for("FluxMail couldn’t finish this right now: the sync request was refused.")?;

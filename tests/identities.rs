@@ -55,9 +55,10 @@ fn start(data_dir: &Path) -> Headless {
 }
 
 fn open_identities(app: &mut Headless, account: &str) {
-    let trigger = format!("role:button[Identities and signatures for {account}]");
+    let trigger = format!("role:button[{account}]");
     app.wait_for(&trigger).unwrap();
     app.press(&trigger).unwrap();
+    app.press("role:tab[Signatures]").unwrap();
     app.wait_for(ADD).unwrap();
     app.wait_for(&edit(account)).unwrap();
 }
@@ -96,7 +97,6 @@ fn identity_fields_round_trip_and_removal_is_confirmed_for_the_selected_account(
     app.type_text(ADDRESS, ALIAS).unwrap();
     app.type_text(REPLY_TO, "replies@example.org").unwrap();
     app.type_text(SIGNATURE, "Regards,\nNews Desk").unwrap();
-    app.scroll("id:identity-form", px(400.0)).unwrap();
     app.press("role:radio[Above quote]").unwrap();
     app.press(SAVE).unwrap();
     app.wait_for(&edit(ALIAS)).unwrap();
@@ -137,7 +137,6 @@ fn identity_fields_round_trip_and_removal_is_confirmed_for_the_selected_account(
     settings(&mut app);
     open_identities(&mut app, OTHER_ACCOUNT);
     assert!(!app.screen().matches(&edit(ALIAS)).unwrap());
-    app.press("role:button[Close]").unwrap();
     open_identities(&mut app, ACCOUNT);
     app.press(&edit(ALIAS)).unwrap();
     assert_eq!(
@@ -162,6 +161,59 @@ fn identity_fields_round_trip_and_removal_is_confirmed_for_the_selected_account(
 }
 
 #[test]
+fn recycled_account_rows_open_the_right_mailbox_and_keep_the_selected_tab() {
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = open_storage(dir.path());
+        for id in 0..50 {
+            add_account(&mut storage, "Team", &format!("team{id:02}@example.org"));
+        }
+    }
+    let mut app = start(dir.path());
+    settings(&mut app);
+    let first = "role:button[team00@example.org]";
+    let last = "role:button[team49@example.org]";
+    app.wait_for(first).unwrap();
+    app.scroll(first, px(5000.0)).unwrap();
+    app.press(last).unwrap();
+    app.press("role:tab[Signatures]").unwrap();
+    app.wait_for(&edit("team49@example.org")).unwrap();
+    app.scroll(last, px(-5000.0)).unwrap();
+    app.press(first).unwrap();
+    app.wait_for(&edit("team00@example.org")).unwrap();
+    assert!(!app.screen().matches(&edit("team49@example.org")).unwrap());
+}
+
+#[test]
+fn business_signature_previews_sender_and_preserves_the_custom_draft() {
+    let dir = tempdir().unwrap();
+    let account = add_account(&mut open_storage(dir.path()), "Ada", ACCOUNT);
+    let mut app = start(dir.path());
+    settings(&mut app);
+    open_identities(&mut app, ACCOUNT);
+    app.press(&edit(ACCOUNT)).unwrap();
+    app.type_text(SIGNATURE, "Custom sign-off").unwrap();
+    app.press("role:radio[Name and email]").unwrap();
+    app.wait_for("Ada\nada@example.org").unwrap();
+    app.press("role:radio[Business card]").unwrap();
+    app.type_text("label:Company", "Example Corp").unwrap();
+    app.press("role:radio[Custom]").unwrap();
+    assert_eq!(
+        app.screen().input_text(SIGNATURE).unwrap(),
+        Some("Custom sign-off")
+    );
+    app.press("role:radio[Business card]").unwrap();
+    app.press(SAVE).unwrap();
+    app.wait_for_gone(SAVE, GONE).unwrap();
+    drop(app);
+    let identities = open_storage(dir.path()).identities(Some(account)).unwrap();
+    assert_eq!(
+        identities.first().unwrap().signature,
+        "Ada\nExample Corp\nada@example.org"
+    );
+}
+
+#[test]
 fn a_new_message_starts_with_the_saved_default_and_can_switch_to_an_alias() {
     let dir = tempdir().unwrap();
     {
@@ -176,11 +228,11 @@ fn a_new_message_starts_with_the_saved_default_and_can_switch_to_an_alias() {
     open_identities(&mut app, ACCOUNT);
     app.press(ADD).unwrap();
     app.type_text(ADDRESS, ALIAS).unwrap();
-    app.scroll("id:identity-form", px(400.0)).unwrap();
     app.press("role:radio[Use as default]").unwrap();
+    assert!(!app.screen().matches("role:button[Reauthorize]").unwrap());
     app.press(SAVE).unwrap();
     app.wait_for(&edit(ALIAS)).unwrap();
-    app.press("role:button[Close]").unwrap();
+    app.wait_for("role:button[Reauthorize]").unwrap();
     app.press("role:tab[Mail] >> nth=0").unwrap();
     app.press("role:button[New message…]").unwrap();
     let sender = "role:button[Choose sending account]";

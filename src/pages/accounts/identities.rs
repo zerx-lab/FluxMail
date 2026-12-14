@@ -38,6 +38,46 @@ impl EditIdentity {
     }
 }
 
+/// On desktop the list stays in the selected mailbox's Signatures tab.
+/// Only a draft needs a modal and a separate focus scope.
+pub(super) fn signature_panel(store: Store, account: ReadSignal<Account>) -> impl IntoElement {
+    let id = account.with_untracked(|a| a.id);
+    let identities = IdentityList::watch(store, id);
+    let editing = signal(None::<EditIdentity>);
+    let busy = signal(false);
+    let dismiss = move || {
+        if !busy.get_untracked() {
+            editing.set(None);
+        }
+    };
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(identity_list(store, account, identities, editing, busy))
+        .child(each(
+            move || editing.get().into_iter().collect::<Vec<_>>(),
+            EditIdentity::id,
+            move |target, _| {
+                let target = target.get_untracked();
+                let title = tr(if target.id().is_some() {
+                    "accounts.identities.edit_title"
+                } else {
+                    "accounts.identities.add_title"
+                });
+                ui::modal(
+                    title,
+                    px(820.0),
+                    ModalPlacement::Center,
+                    dismiss,
+                    view()
+                        .h(move || px((window().height.0 - 48.0).clamp(0.0, 574.0)))
+                        .child(ui::dialog_header(title, dismiss))
+                        .child(identity_form(store, id, target, editing, busy)),
+                )
+            },
+        ))
+}
+
 pub(super) fn identities_dialog(
     store: Store,
     account: ReadSignal<Account>,
@@ -155,7 +195,7 @@ fn identity_list(
                             _ => Vec::new(),
                         })
                     })
-                    .estimated_item_size(px(92.0))
+                    .estimated_item_size(px(170.0))
                     .empty(ui::empty_state(
                         "accounts.identities.empty",
                         "accounts.identities.empty_hint",
@@ -197,16 +237,44 @@ fn identity_row(
     view()
         .gap_2()
         .py_2()
-        .child(ui::caption(address))
-        .child(ui::note(move || {
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(ui::provider_badge(address, px(22.0)))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(when(
+                            move || {
+                                identity
+                                    .with(|item| item.as_ref().is_some_and(|i| !i.name.is_empty()))
+                            },
+                            move || {
+                                ui::caption(move || {
+                                    identity.with(|item| {
+                                        item.as_ref().map(|i| i.name.clone()).unwrap_or_default()
+                                    })
+                                })
+                            },
+                        ))
+                        .child(ui::note(address)),
+                )
+                .child(when(is_default, || {
+                    ui::note(tr("accounts.identities.default"))
+                })),
+        )
+        .child(ui::accounts::signature_preview(move || {
             identity.with(|item| {
                 item.as_ref()
-                    .map(|identity| identity.name.clone())
+                    .map(|i| match &i.signature_html {
+                        Some(html) => (html.clone(), true),
+                        None => (i.signature.clone(), false),
+                    })
                     .unwrap_or_default()
             })
-        }))
-        .child(when(is_default, || {
-            ui::note(tr("accounts.identities.default"))
         }))
         .child(
             view()
@@ -214,34 +282,44 @@ fn identity_row(
                 .flex_wrap()
                 .gap_2()
                 .child(
-                    ui::button(Variant::Outline, tr("accounts.identities.edit"))
-                        .accessibility_label(move || {
-                            Some(SharedString::from(nsh_core::t!(
-                                "accounts.identities.edit_label",
-                                address = address()
-                            )))
-                        })
-                        .disabled(move || busy.get())
-                        .on_press(move || {
-                            if let Some(identity) = identity.get_untracked() {
-                                editing.set(Some(EditIdentity::Edit(identity)));
-                            }
-                        }),
+                    ui::sized_icon_label_button(
+                        Variant::Outline,
+                        ui::ButtonSize::Sm,
+                        ui::Icon::Compose,
+                        tr("accounts.identities.edit"),
+                    )
+                    .accessibility_label(move || {
+                        Some(SharedString::from(nsh_core::t!(
+                            "accounts.identities.edit_label",
+                            address = address()
+                        )))
+                    })
+                    .disabled(move || busy.get())
+                    .on_press(move || {
+                        if let Some(identity) = identity.get_untracked() {
+                            editing.set(Some(EditIdentity::Edit(identity)));
+                        }
+                    }),
                 )
                 .child(
-                    ui::button(Variant::Danger, tr("accounts.identities.remove"))
-                        .accessibility_label(move || {
-                            Some(SharedString::from(nsh_core::t!(
-                                "accounts.identities.remove_label",
-                                address = address()
-                            )))
-                        })
-                        .disabled(move || busy.get() || count() <= 1)
-                        .on_press(move || {
-                            if let Some(identity) = identity.get_untracked() {
-                                remove_identity(store, identity, busy);
-                            }
-                        }),
+                    ui::sized_icon_label_button(
+                        Variant::Ghost,
+                        ui::ButtonSize::Sm,
+                        ui::Icon::Trash,
+                        tr("accounts.identities.remove"),
+                    )
+                    .accessibility_label(move || {
+                        Some(SharedString::from(nsh_core::t!(
+                            "accounts.identities.remove_label",
+                            address = address()
+                        )))
+                    })
+                    .disabled(move || busy.get() || count() <= 1)
+                    .on_press(move || {
+                        if let Some(identity) = identity.get_untracked() {
+                            remove_identity(store, identity, busy);
+                        }
+                    }),
                 ),
         )
 }
@@ -280,6 +358,13 @@ enum SignatureFormat {
     Html,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SignatureStyle {
+    Custom,
+    Simple,
+    Business,
+}
+
 #[derive(Clone, Copy)]
 struct Fields {
     name: Signal<String>,
@@ -288,6 +373,10 @@ struct Fields {
     plain: Signal<String>,
     html: Signal<String>,
     format: Signal<SignatureFormat>,
+    style: Signal<SignatureStyle>,
+    company: Signal<String>,
+    job: Signal<String>,
+    phone: Signal<String>,
     position: Signal<SignaturePosition>,
     make_default: Signal<bool>,
 }
@@ -318,6 +407,10 @@ impl Fields {
                     .unwrap_or_default(),
             ),
             html: signal(html.cloned().unwrap_or_default()),
+            style: signal(SignatureStyle::Custom),
+            company: signal(String::new()),
+            job: signal(String::new()),
+            phone: signal(String::new()),
             format: signal(if html.is_some() {
                 SignatureFormat::Html
             } else {
@@ -330,6 +423,30 @@ impl Fields {
             ),
             make_default: signal(false),
         }
+    }
+
+    /// Presets produce ordinary editable plain text, including for clients
+    /// that know nothing about the signature editor.
+    fn signature(self) -> (String, bool) {
+        let style = self.style.get();
+        if style == SignatureStyle::Custom {
+            return match self.format.get() {
+                SignatureFormat::Plain => (self.plain.get(), false),
+                SignatureFormat::Html => (self.html.get(), true),
+            };
+        }
+        let mut lines = vec![self.name.get()];
+        if style == SignatureStyle::Business {
+            lines.extend([self.job.get(), self.company.get(), self.phone.get()]);
+        }
+        lines.push(self.address.get());
+        let text = lines
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (text, false)
     }
 
     fn read(&self) -> Result<IdentityFields, Message> {
@@ -345,9 +462,11 @@ impl Fields {
                     .transpose()
             })
             .map_err(Message::Address)?;
-        let (signature, signature_html) = match self.format.get_untracked() {
-            SignatureFormat::Plain => (self.plain.get_untracked(), None),
-            SignatureFormat::Html => (String::new(), Some(self.html.get_untracked())),
+        let (source, html) = untracked(|| self.signature());
+        let (signature, signature_html) = if html {
+            (String::new(), Some(source))
+        } else {
+            (source, None)
         };
         Ok(IdentityFields {
             name: self.name.get_untracked(),
@@ -368,6 +487,7 @@ fn identity_form(
     editing: Signal<Option<EditIdentity>>,
     busy: Signal<bool>,
 ) -> impl IntoElement {
+    store.notifications().defer_sync();
     let fields = Fields::new(target.original());
     let address_locked = target
         .original()
@@ -415,8 +535,10 @@ fn identity_form(
             }
         });
     };
-    let form = ui::dialog_body()
+    let desktop = is_desktop();
+    let sender = view()
         .gap_3()
+        .child(desktop.then(|| ui::caption(tr("accounts.identities.sender"))))
         .child(
             ui::text_field("accounts.identities.name", fields.name)
                 .optional()
@@ -437,42 +559,105 @@ fn identity_form(
                 .optional()
                 .disabled(disabled)
                 .on_edit(edited),
-        )
-        .child(ui::section(
-            tr("accounts.identities.format"),
-            ui::choice(
-                "accounts.identities.format",
-                vec![
-                    ui::option(SignatureFormat::Plain, "accounts.identities.plain"),
-                    ui::option(SignatureFormat::Html, "accounts.identities.html"),
-                ],
-                move || format.get(),
-                move |value| {
-                    format.set(value);
-                    edited();
-                },
-            )
-            .disabled(disabled),
-        ))
-        .child(
-            when(
-                move || format.get() == SignatureFormat::Html,
-                move || {
-                    ui::text_field("accounts.identities.html_source", fields.html)
+        );
+    let custom = move || {
+        view()
+            .gap_3()
+            .child(ui::section(
+                tr("accounts.identities.format"),
+                ui::choice(
+                    "accounts.identities.format",
+                    vec![
+                        ui::option(SignatureFormat::Plain, "accounts.identities.plain"),
+                        ui::option(SignatureFormat::Html, "accounts.identities.html"),
+                    ],
+                    move || format.get(),
+                    move |value| {
+                        format.set(value);
+                        edited();
+                    },
+                )
+                .disabled(disabled),
+            ))
+            .child(
+                when(
+                    move || format.get() == SignatureFormat::Html,
+                    move || {
+                        ui::text_field("accounts.identities.html_source", fields.html)
+                            .multiline()
+                            .optional()
+                            .disabled(disabled)
+                            .on_edit(edited)
+                    },
+                )
+                .otherwise(move || {
+                    ui::text_field("accounts.identities.signature", fields.plain)
                         .multiline()
                         .optional()
                         .disabled(disabled)
                         .on_edit(edited)
-                },
+                }),
             )
-            .otherwise(move || {
-                ui::text_field("accounts.identities.signature", fields.plain)
-                    .multiline()
-                    .optional()
-                    .disabled(disabled)
-                    .on_edit(edited)
-            }),
-        )
+    };
+    let signature = view()
+        .gap_3()
+        .child(desktop.then(|| {
+            ui::section(
+                tr("accounts.identities.style"),
+                ui::choice(
+                    "accounts.identities.style",
+                    vec![
+                        ui::option(SignatureStyle::Custom, "accounts.identities.custom"),
+                        ui::option(SignatureStyle::Simple, "accounts.identities.simple"),
+                        ui::option(SignatureStyle::Business, "accounts.identities.business"),
+                    ],
+                    move || fields.style.get(),
+                    move |value| {
+                        fields.style.set(value);
+                        edited();
+                    },
+                )
+                .disabled(disabled),
+            )
+        }))
+        .child(when(
+            move || fields.style.get() == SignatureStyle::Custom,
+            custom,
+        ))
+        .child(when(
+            move || fields.style.get() == SignatureStyle::Business,
+            move || {
+                view()
+                    .gap_2()
+                    .child(
+                        ui::text_field("accounts.identities.job", fields.job)
+                            .optional()
+                            .disabled(disabled)
+                            .on_edit(edited),
+                    )
+                    .child(
+                        ui::text_field("accounts.identities.company", fields.company)
+                            .optional()
+                            .disabled(disabled)
+                            .on_edit(edited),
+                    )
+                    .child(
+                        ui::text_field("accounts.identities.phone", fields.phone)
+                            .phone()
+                            .optional()
+                            .disabled(disabled)
+                            .on_edit(edited),
+                    )
+            },
+        ))
+        .child(desktop.then(|| {
+            ui::section(
+                tr("accounts.identities.preview"),
+                ui::accounts::signature_preview(move || fields.signature()),
+            )
+        }));
+    let options = view()
+        .gap_3()
         .child(ui::section(
             tr("accounts.identities.position"),
             ui::choice(
@@ -515,6 +700,26 @@ fn identity_form(
             )
             .into_element()
         });
+    let form = if desktop {
+        ui::dialog_body()
+            .flex_row()
+            .gap_6()
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap_4()
+                    .child(sender)
+                    .child(options),
+            )
+            .child(view().flex_1().min_w(px(0.0)).child(signature))
+    } else {
+        ui::dialog_body()
+            .gap_3()
+            .child(sender)
+            .child(signature)
+            .child(options)
+    };
     view()
         .flex_1()
         .min_h(px(0.0))

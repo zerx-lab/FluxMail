@@ -6,7 +6,7 @@
 
 mod identities;
 
-use fluxmail_proto::{Account, AccountId, FailureKind, SyncState};
+use fluxmail_proto::{Account, AccountId, FailureKind, ServerSettings, SyncState};
 use nsh_core::prelude::*;
 
 use super::{confirm_remove_account, server_settings::server_settings_dialog};
@@ -40,6 +40,12 @@ fn accounts_settings_view() -> impl IntoElement {
             )
             .into_element()
         }
+        Load::Ready if is_desktop() => view()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(desktop_accounts(store, nav))
+            .child(extensions.render_slot(SlotId::SettingsAccountsAfter))
+            .into_element(),
         Load::Ready => view()
             .gap_6()
             .child(ui::section(
@@ -111,6 +117,210 @@ fn sync_interval_picker(store: Store, account: ReadSignal<Account>) -> impl Into
             move || set_sync_interval(store, account.get_untracked(), choice),
         )
     }))
+}
+
+fn desktop_accounts(store: Store, nav: Nav) -> impl IntoElement {
+    let accounts = computed(move || store.accounts());
+    let selection = signal(None::<AccountId>);
+    let selected = computed(move || {
+        accounts.with(|items| {
+            selection
+                .get()
+                .filter(|id| items.iter().any(|a| a.id == *id))
+                .or_else(|| items.first().map(|a| a.id))
+        })
+    });
+    let signatures = signal(false);
+    let sidebar = list(move || accounts.with(Vec::len), move |at| {
+        let id = move || accounts.with(|items| items.get(at.index()).map(|a| a.id));
+        let address = move || accounts.with(|items| {
+            items.get(at.index()).map(|a| a.address.to_string()).unwrap_or_default()
+        });
+        ui::sidebar_row_with_leading(
+            ui::provider_badge(address, px(18.0)),
+            address,
+            move || id() == selected.get(),
+        )
+        .accessibility_label(move || Some(address().into()))
+        .child(when(move || id().is_some_and(|id| {
+            matches!(store.account_sync(id).map(|s| s.state), Some(SyncState::Failed(f)) if f.kind != FailureKind::RateLimited)
+        }), ui::accounts::error_mark))
+        .on_press(move || selection.set(id()))
+    })
+    .keys(move || accounts.with(|items| items.iter().map(|a| a.id.get()).collect::<Vec<_>>()))
+    .estimated_item_size(px(28.0))
+    .flex_1();
+    let details = view()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(when(
+            move || selected.get().is_none(),
+            || ui::empty_state("accounts.list.empty_title", "accounts.list.empty_hint"),
+        ))
+        .child(when(
+            move || selected.get().is_some(),
+            move || {
+                view().py_3().child(ui::tab_list(
+                    ui::TabsVariant::Segmented,
+                    "settings.accounts",
+                    || {
+                        vec![
+                            ui::tab_item(false, Icon::Account, "accounts.info"),
+                            ui::tab_item(true, Icon::Compose, "accounts.signatures"),
+                        ]
+                    },
+                    move || signatures.get(),
+                    move |value| signatures.set(value),
+                ))
+            },
+        ))
+        .child(each(
+            move || {
+                selected
+                    .get()
+                    .and_then(|id| store.server_settings_account(id))
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            },
+            |account: &Account| account.id,
+            move |account, _| {
+                view().flex_1().min_h(px(0.0)).child(
+                    when(signatures, move || {
+                        identities::signature_panel(store, account)
+                    })
+                    .otherwise(move || account_info(store, account)),
+                )
+            },
+        ));
+    ui::accounts::inspector(
+        sidebar,
+        ui::icon_label_button(Variant::Ghost, Icon::Plus, tr("accounts.add"))
+            .on_press(move || nav.open_add_account(AddStep::Choose)),
+        details,
+    )
+}
+
+fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement {
+    let id = account.with_untracked(|a| a.id);
+    let servers = signal(false);
+    let service = move || {
+        account.with(|a| match a.settings {
+            Some(ServerSettings::Imap(_)) => nsh_core::t!("accounts.service.imap"),
+            Some(ServerSettings::Pop3(_)) => nsh_core::t!("accounts.service.pop3"),
+            Some(ServerSettings::Graph(_)) => nsh_core::t!("accounts.service.graph"),
+            Some(ServerSettings::Gmail(_)) => nsh_core::t!("accounts.service.gmail"),
+            Some(ServerSettings::Jmap(_)) => nsh_core::t!("accounts.service.jmap"),
+            None => nsh_core::t!("accounts.sync.setup"),
+        })
+    };
+    scroll().flex_1().child(
+        view()
+            .px_5()
+            .pb_5()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .py_4()
+                    .child(ui::provider_badge(
+                        move || account.with(|a| a.address.to_string()),
+                        px(32.0),
+                    ))
+                    .child(
+                        view()
+                            .flex_1()
+                            .gap_1()
+                            .child(ui::caption(move || account.with(|a| a.label().to_owned())))
+                            .child(when(
+                                move || account.with(|a| !a.display_name.is_empty()),
+                                move || ui::note(move || account.with(|a| a.address.to_string())),
+                            )),
+                    ),
+            )
+            .child(ui::accounts::property(
+                "accounts.service",
+                ui::caption(service),
+            ))
+            .child(ui::accounts::property(
+                "accounts.status",
+                view()
+                    .gap_1()
+                    .child(ui::list_status(
+                        move || account.with(|a| sync_status(store, a)),
+                        move || account.with(|a| sync_failed(store, a)),
+                    ))
+                    .child(dynamic(move || {
+                        let failure = match store.account_sync(id).map(|s| s.state) {
+                            Some(SyncState::Failed(failure)) => failure,
+                            _ => return None,
+                        };
+                        let message = store.sync_message(id, &failure);
+                        Some(ui::note(move || message.text()))
+                    }))
+                    .child(recovery(store, id)),
+            ))
+            .child(ui::accounts::property(
+                "accounts.interval",
+                sync_interval_picker(store, account),
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap_2()
+                    .pt_4()
+                    .child(when(
+                        move || !store.uses_oauth(id),
+                        move || {
+                            ui::icon_label_button(Variant::Outline, Icon::Settings, move || {
+                                if account.with(|a| a.settings.is_some()) {
+                                    nsh_core::t!("accounts.server.title")
+                                } else {
+                                    nsh_core::t!("accounts.server.setup")
+                                }
+                            })
+                            .on_press(move || servers.set(true))
+                        },
+                    ))
+                    .child(remove_button(store, account)),
+            )
+            .child(when(servers, move || {
+                server_settings_dialog(store, account, move || servers.set(false))
+            })),
+    )
+}
+
+fn recovery(store: Store, id: AccountId) -> impl IntoElement {
+    dynamic(move || {
+        let oauth = store.uses_oauth(id);
+        let retry = match store.account_sync(id).map(|s| s.state) {
+            Some(SyncState::Failed(f)) => !matches!(
+                f.kind,
+                FailureKind::RateLimited | FailureKind::Unauthenticated
+            ),
+            _ => false,
+        };
+        (oauth || retry).then(move || ui::accounts::recovery_actions(store, id, retry))
+    })
+}
+
+fn remove_button(store: Store, account: ReadSignal<Account>) -> impl IntoElement {
+    ui::sized_icon_label_button(
+        Variant::Ghost,
+        ui::ButtonSize::Sm,
+        Icon::Trash,
+        tr("accounts.list.remove"),
+    )
+    .accessibility_label(move || {
+        Some(SharedString::from(nsh_core::t!(
+            "accounts.list.remove_label",
+            address = account.with(|account| account.address.to_string())
+        )))
+    })
+    .on_press(move || confirm_remove_account(store, account.get_untracked()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -205,22 +415,26 @@ fn account_row(
                     .flex_wrap()
                     .items_center()
                     .gap_2()
+                    .child(recovery(store, account.with_untracked(|a| a.id)))
                     .child(sync_interval_picker(store, account))
-                    .child(
-                        ui::button(Variant::Outline, move || {
-                            if account.with(|account| account.settings.is_some()) {
-                                nsh_core::t!("accounts.server.title")
-                            } else {
-                                nsh_core::t!("accounts.server.setup")
-                            }
-                        })
-                        .on_press(move || {
-                            selected.set(Some((
-                                account.with_untracked(|account| account.id),
-                                AccountDialog::Servers,
-                            )))
-                        }),
-                    )
+                    .child(when(
+                        move || !store.uses_oauth(account.with(|a| a.id)),
+                        move || {
+                            ui::button(Variant::Outline, move || {
+                                if account.with(|account| account.settings.is_some()) {
+                                    nsh_core::t!("accounts.server.title")
+                                } else {
+                                    nsh_core::t!("accounts.server.setup")
+                                }
+                            })
+                            .on_press(move || {
+                                selected.set(Some((
+                                    account.with_untracked(|account| account.id),
+                                    AccountDialog::Servers,
+                                )))
+                            })
+                        },
+                    ))
                     .child(
                         ui::button(Variant::Outline, tr("accounts.identities.open"))
                             .accessibility_label(move || {
@@ -237,16 +451,7 @@ fn account_row(
                             }),
                     ),
             )
-            .child(
-                ui::button(Variant::Danger, tr("accounts.list.remove"))
-                    .accessibility_label(move || {
-                        Some(SharedString::from(nsh_core::t!(
-                            "accounts.list.remove_label",
-                            address = account.with(|account| account.address.to_string())
-                        )))
-                    })
-                    .on_press(move || confirm_remove_account(store, account.get_untracked())),
-            ),
+            .child(remove_button(store, account)),
     )
 }
 
@@ -259,6 +464,11 @@ fn sync_status(store: Store, account: &Account) -> String {
         Some(SyncState::Idle) => nsh_core::t!("accounts.sync.idle"),
         Some(SyncState::Failed(failure)) if failure.kind == FailureKind::RateLimited => {
             nsh_core::t!("accounts.sync.paused")
+        }
+        Some(SyncState::Failed(failure))
+            if failure.kind == FailureKind::Unauthenticated && store.uses_oauth(account.id) =>
+        {
+            nsh_core::t!("accounts.auth.expired")
         }
         Some(SyncState::Failed(_)) => nsh_core::t!("accounts.sync.failed"),
         Some(SyncState::NotConfigured) | None => nsh_core::t!("accounts.sync.pending"),
