@@ -5,7 +5,7 @@ use fluxmail_proto::{EmailAddress, Event, MessageBody, MessageId, RemoteContentR
 
 use super::Engine;
 use crate::Error;
-use crate::sanitize::{self, Remote};
+use crate::sanitize;
 
 impl Engine {
     /// The senders and domains that may load remote content.
@@ -54,14 +54,7 @@ impl Engine {
                 .next()
                 .and_then(|summary| summary.from)
                 .is_some_and(|from| sanitize::allows(&rules, &from.address));
-        let clean = sanitize::clean(
-            html,
-            if allowed {
-                Remote::Allow
-            } else {
-                Remote::Block
-            },
-        );
+        let clean = sanitize::clean(html, sanitize::remote_mode(allowed, false));
         body.safe_html = Some(clean.html);
         body.blocked_remote = clean.blocked;
         body.remote_allowed = allowed;
@@ -72,10 +65,9 @@ impl Engine {
     /// single view, without changing the persistent allow list.
     pub(super) fn remote_html(&self, message: MessageId) -> Result<Option<String>, Error> {
         let body = self.message_body(message)?;
-        Ok(body
-            .html
-            .as_deref()
-            .map(|html| sanitize::clean(html, Remote::Allow).html))
+        Ok(body.html.as_deref().map(|html| {
+            sanitize::clean(html, sanitize::remote_mode(body.remote_allowed, true)).html
+        }))
     }
 }
 

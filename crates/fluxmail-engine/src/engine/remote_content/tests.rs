@@ -83,6 +83,22 @@ fn a_body_is_safe_and_its_remote_content_blocked_until_the_sender_is_allowed() {
 }
 
 #[test]
+fn one_view_does_not_grant_the_next_view_or_persist_a_sender_rule() {
+    let (rig, id) = start();
+    let Response::RemoteHtml(Some(html)) = rig.engine.query(Query::RemoteHtml { id }).unwrap()
+    else {
+        panic!("missing sanitized HTML for one view");
+    };
+    assert!(html.contains("https://tracker.example.net/p.gif"));
+    assert!(!html.contains("<script"));
+    assert!(rules(&rig).is_empty());
+    let next = body(&rig, id);
+    assert!(!next.remote_allowed);
+    assert_eq!(next.blocked_remote, 1);
+    assert!(!next.safe_html.unwrap().contains("tracker.example.net"));
+}
+
+#[test]
 fn a_domain_rule_covers_its_subdomains_and_rules_are_kept_once() {
     let (rig, id) = start();
     let domain = || RemoteContentRule::Domain("Shop.Example.".to_owned());

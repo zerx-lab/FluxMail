@@ -169,6 +169,19 @@ fn is_dangerous_invisible(ch: char) -> bool {
     )
 }
 
+/// One-view consent affects rendering only, never the persistent sender rule.
+pub(crate) fn remote_mode(allowed: bool, once: bool) -> Remote {
+    if allowed || once {
+        Remote::Allow
+    } else {
+        Remote::Block
+    }
+}
+
+fn load_image(https: bool, remote: Remote) -> bool {
+    https && matches!(remote, Remote::Allow)
+}
+
 /// What a URL in HTML or CSS points at.
 enum Target {
     /// Part of the message: a `cid:` reference or a small embedded image.
@@ -224,22 +237,15 @@ fn attribute<'u>(
     match (element, name) {
         ("img", "src") => match target(value) {
             Target::Inline => Some(Cow::Borrowed(value)),
-            Target::RemoteHttps => match remote {
-                Remote::Allow => Some(Cow::Borrowed(value)),
-                Remote::Block => {
-                    blocked.fetch_add(1, Ordering::Relaxed);
-                    Some(Cow::Borrowed(PLACEHOLDER))
+            kind @ (Target::RemoteHttps | Target::RemoteInsecure) => {
+                if load_image(matches!(kind, Target::RemoteHttps), remote) {
+                    return Some(Cow::Borrowed(value));
                 }
-                Remote::Strip => None,
-            },
-            Target::RemoteInsecure => match remote {
-                Remote::Block => {
+                if remote == Remote::Block {
                     blocked.fetch_add(1, Ordering::Relaxed);
-                    Some(Cow::Borrowed(PLACEHOLDER))
                 }
-                Remote::Allow => Some(Cow::Borrowed(PLACEHOLDER)),
-                Remote::Strip => None,
-            },
+                (remote != Remote::Strip).then_some(Cow::Borrowed(PLACEHOLDER))
+            }
             Target::Other => None,
         },
         ("a" | "area", "href") => {
