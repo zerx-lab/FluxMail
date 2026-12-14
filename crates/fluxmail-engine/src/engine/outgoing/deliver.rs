@@ -85,6 +85,64 @@ fn claim(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Delivery>, Error> {
     Ok(Some(Delivery { entry, account }))
 }
 
+/// The next step after claiming an entry. `File` and `Complete` never submit
+/// a message. The claim has already checked the timing of an established hold.
+enum DeliveryAction<'a> {
+    Hold(i64),
+    Reconcile(&'a String, i64, bool),
+    Complete,
+    File,
+    Submit(Option<&'a OutboxCopy>),
+    Cache(&'a OutboxCopy),
+    FindCopy(&'a OutboxCopy),
+    UnconfirmedCopy,
+    UnconfirmedSend,
+}
+
+fn delivery_action(phase: &OutboxPhase, sending: bool, smtp: bool) -> DeliveryAction<'_> {
+    match phase {
+        OutboxPhase::Ready | OutboxPhase::LocalHold { .. } => {
+            if sending {
+                DeliveryAction::Submit(None)
+            } else {
+                DeliveryAction::File
+            }
+        }
+        OutboxPhase::UndoWindow { until } => DeliveryAction::Hold(*until),
+        OutboxPhase::ServerPending {
+            submission,
+            until,
+            cancel,
+        } => DeliveryAction::Reconcile(submission, *until, *cancel),
+        OutboxPhase::ServerHeld { .. } => {
+            if smtp {
+                DeliveryAction::File
+            } else {
+                DeliveryAction::Complete
+            }
+        }
+        OutboxPhase::Submitted => DeliveryAction::File,
+        OutboxPhase::Filed(None) | OutboxPhase::FiledReplacing(None) => DeliveryAction::Complete,
+        OutboxPhase::Filed(Some(copy)) | OutboxPhase::FiledReplacing(Some(copy)) => {
+            DeliveryAction::Cache(copy)
+        }
+        OutboxPhase::Appending(Some(copy @ OutboxCopy::Imap { .. })) => {
+            DeliveryAction::FindCopy(copy)
+        }
+        OutboxPhase::Appending(_) => DeliveryAction::UnconfirmedCopy,
+        OutboxPhase::Submitting => DeliveryAction::UnconfirmedSend,
+        OutboxPhase::Staged { copy, submitting } => {
+            if *submitting {
+                DeliveryAction::UnconfirmedSend
+            } else if sending {
+                DeliveryAction::Submit(Some(copy))
+            } else {
+                DeliveryAction::File
+            }
+        }
+    }
+}
+
 fn deliver(
     ctx: &Ctx<'_>,
     account: &Account,
@@ -103,81 +161,51 @@ fn deliver(
         draft: !sending,
         ..MessageFlags::default()
     };
-    let (raw, copy) = match &entry.phase {
-        OutboxPhase::UndoWindow { until } => {
-            return start_hold(ctx, account, entry, settings, *until, relay);
+    let file_copy = |raw: &[u8]| {
+        let role = if sending {
+            MailboxRole::Sent
+        } else {
+            MailboxRole::Drafts
+        };
+        let mailbox = destination(ctx, account, settings, role)?;
+        append(ctx, account, entry, raw, settings, &mailbox, flags)
+    };
+    let (raw, copy) = match delivery_action(&entry.phase, sending, settings.smtp().is_some()) {
+        DeliveryAction::Hold(until) => {
+            return start_hold(ctx, account, entry, settings, until, relay);
         }
-        OutboxPhase::ServerPending {
-            submission,
-            until,
-            cancel,
-        } => {
-            return reconcile_submission(
-                ctx, account, entry, settings, submission, *until, *cancel,
-            );
+        DeliveryAction::Reconcile(submission, until, cancel) => {
+            return reconcile_submission(ctx, account, entry, settings, submission, until, cancel);
         }
-        OutboxPhase::ServerHeld { .. } if settings.smtp().is_none() => {
-            // The server holds and sends it, and keeps its own copy.
+        DeliveryAction::Complete => {
             complete(ctx, account, entry, settings, None)?;
             return Ok(true);
         }
-        OutboxPhase::Ready
-        | OutboxPhase::LocalHold { .. }
-        | OutboxPhase::Submitted
-        | OutboxPhase::ServerHeld { .. }
-        | OutboxPhase::Staged {
-            submitting: false, ..
-        } => {
+        DeliveryAction::File => {
             let raw = read_raw()?;
-            let staged = match &entry.phase {
-                OutboxPhase::Staged { copy, .. } => Some(copy),
-                _ => None,
-            };
-            let sent = if !sending
-                || matches!(
-                    entry.phase,
-                    OutboxPhase::Submitted | OutboxPhase::ServerHeld { .. }
-                ) {
-                Submit::File
-            } else {
-                submit(ctx, account, entry, &raw, settings, relay, staged)?
-            };
-            let copy = match sent {
-                Submit::File => {
-                    let role = if sending {
-                        MailboxRole::Sent
-                    } else {
-                        MailboxRole::Drafts
-                    };
-                    let mailbox = destination(ctx, account, settings, role)?;
-                    let copy = append(ctx, account, entry, &raw, settings, &mailbox, flags)?;
-                    Some(copy)
-                }
+            let copy = file_copy(&raw)?;
+            (raw, Some(copy))
+        }
+        DeliveryAction::Submit(staged) => {
+            let raw = read_raw()?;
+            let copy = match submit(ctx, account, entry, &raw, settings, relay, staged)? {
+                Submit::File => Some(file_copy(&raw)?),
                 Submit::Done => None,
                 Submit::Filed(copy) => Some(copy),
             };
             (raw, copy)
         }
-        OutboxPhase::Filed(None) | OutboxPhase::FiledReplacing(None) => {
-            complete(ctx, account, entry, settings, None)?;
-            return Ok(true);
-        }
-        OutboxPhase::Filed(Some(copy)) | OutboxPhase::FiledReplacing(Some(copy)) => {
-            (read_raw()?, Some(copy.clone()))
-        }
-        OutboxPhase::Appending(Some(copy @ OutboxCopy::Imap { .. })) => {
+        DeliveryAction::Cache(copy) => (read_raw()?, Some(copy.clone())),
+        DeliveryAction::FindCopy(copy) => {
             let raw = read_raw()?;
             let copy = resolve_imap(ctx, account, &raw, settings, copy.clone())?;
             set_phase(ctx, id, &OutboxPhase::Filed(Some(copy.clone())))?;
             (raw, Some(copy))
         }
-        OutboxPhase::Appending(_) => {
+        DeliveryAction::UnconfirmedCopy => {
             return Err(protocol("the previous append may have succeeded"));
         }
-        OutboxPhase::Submitting
-        | OutboxPhase::Staged {
-            submitting: true, ..
-        } => {
+        DeliveryAction::UnconfirmedSend => {
             return Err(protocol("the previous submission may have succeeded"));
         }
     };

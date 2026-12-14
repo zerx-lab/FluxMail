@@ -423,9 +423,35 @@ fn restart_resumes_an_accepted_copy_and_quarantines_an_interrupted_submission() 
     let remaining = outbox(&engine);
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining.first().unwrap().id, uncertain);
+    assert_eq!(failure_of(&engine, uncertain).kind, FailureKind::Conflict);
     engine
         .execute(Command::CancelOutgoing { id: uncertain })
         .unwrap();
+    assert!(outbox(&engine).is_empty());
+}
+
+#[test]
+fn retry_after_a_failed_sent_copy_does_not_submit_again() {
+    let (fixture, account, smtp) = setup();
+    fixture.server.set_append_limit(Some(1));
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    queue(&engine, draft(account));
+    let id = failed(&events, FailureKind::Conflict);
+    assert!(matches!(
+        fixture.storage.outbox_entry(id).unwrap().unwrap().phase,
+        OutboxPhase::Appending(Some(crate::OutboxCopy::Imap { .. }))
+    ));
+    assert_eq!(smtp.0.lock().unwrap().sends.len(), 1);
+    assert!(fixture.server.uids_of("Sent").is_empty());
+
+    fixture.server.set_append_limit(None);
+    engine.execute(Command::RetryOutgoing { id }).unwrap();
+    until(
+        &events,
+        |event| matches!(event, Event::MessageSent { id: sent, .. } if *sent == id),
+    );
+    assert_eq!(smtp.0.lock().unwrap().sends.len(), 1);
+    assert_eq!(fixture.server.uids_of("Sent"), [1]);
     assert!(outbox(&engine).is_empty());
 }
 

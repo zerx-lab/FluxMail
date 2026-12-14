@@ -32,17 +32,37 @@ pub(crate) use deliver::drain;
 const MDN_SENT: &str = "$MDNSent";
 
 /// What a message's list header lets the engine do to leave the list.
-enum WayOut {
+enum WayOut<U = String, M = parse::Mailto> {
     /// A one-click request (RFC 8058) to the URL, which the message's DKIM
     /// signature covers.
-    OneClick(String),
+    OneClick(U),
     /// Mail the list.
-    Mail(parse::Mailto),
+    Mail(M),
     /// The list's page, for a person to open. `unsigned`: the list offered
     /// one-click, but the message's signature does not cover it.
-    Page { url: String, unsigned: bool },
+    Page { url: U, unsigned: bool },
     /// The message names no way out.
     Nothing,
+}
+
+// Keep the payloads opaque: selecting a route must not change a URL, recipient
+// or verifier error. An available mail route takes precedence over a DNS error.
+fn select_way_out<U, M, E>(
+    one_click: bool,
+    url: Option<U>,
+    mail: Option<M>,
+    verified: Result<bool, E>,
+) -> Result<WayOut<U, M>, E> {
+    match (url, mail, verified) {
+        (Some(url), _, Ok(true)) if one_click => Ok(WayOut::OneClick(url)),
+        (_, Some(mail), _) => Ok(WayOut::Mail(mail)),
+        (Some(_), None, Err(error)) if one_click => Err(error),
+        (Some(url), None, _) => Ok(WayOut::Page {
+            url,
+            unsigned: one_click,
+        }),
+        (None, None, _) => Ok(WayOut::Nothing),
+    }
 }
 
 /// How a send waits before it goes out.
@@ -52,6 +72,48 @@ enum Hold {
     Undo(u32),
     /// A time the person chose.
     Until(Schedule),
+}
+
+enum RetryPlan {
+    Reject,
+    Requeue,
+    Reset(OutboxPhase),
+}
+
+/// Reopens only the work that lacked a checkpoint. A confirmed submission
+/// whose append was interrupted goes back to filing, and a staged Sent copy
+/// survives a retry of the submission itself.
+fn retry_plan(
+    phase: OutboxPhase,
+    scheduled_at: Option<i64>,
+    sending: bool,
+    failed: bool,
+) -> RetryPlan {
+    if !failed {
+        return RetryPlan::Reject;
+    }
+    let phase = match phase {
+        OutboxPhase::Submitting => match scheduled_at {
+            Some(until) => OutboxPhase::UndoWindow { until },
+            None => OutboxPhase::Ready,
+        },
+        OutboxPhase::Staged {
+            copy,
+            submitting: true,
+        } => OutboxPhase::Staged {
+            copy,
+            submitting: false,
+        },
+        OutboxPhase::Appending(_) => {
+            if sending {
+                OutboxPhase::Submitted
+            } else {
+                OutboxPhase::Ready
+            }
+        }
+        _ => return RetryPlan::Requeue,
+    };
+    RetryPlan::Reset(phase)
 }
 
 impl Engine {
@@ -554,31 +616,19 @@ impl Engine {
     pub(super) fn retry_outgoing(&self, id: OutboxId) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let entry = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
-        if !matches!(entry.item.state, OutboxState::Failed(_)) {
-            return Err(invalid("only a failed outbox entry can be retried"));
-        }
-        let previous = match entry.phase {
-            // A scheduled send that may have reached its server goes back to
-            // its hold, not out at once.
-            OutboxPhase::Submitting => Some(match entry.schedule {
-                Some(schedule) => OutboxPhase::UndoWindow { until: schedule.at },
-                None => OutboxPhase::Ready,
-            }),
-            // The copy stored for the submission stays the one copy.
-            OutboxPhase::Staged {
-                copy,
-                submitting: true,
-            } => Some(OutboxPhase::Staged {
-                copy,
-                submitting: false,
-            }),
-            OutboxPhase::Appending(_) if entry.item.kind == OutboxKind::Send => {
-                Some(OutboxPhase::Submitted)
+        let phase = match retry_plan(
+            entry.phase,
+            entry.schedule.map(|schedule| schedule.at),
+            entry.item.kind == OutboxKind::Send,
+            matches!(entry.item.state, OutboxState::Failed(_)),
+        ) {
+            RetryPlan::Reject => {
+                return Err(invalid("only a failed outbox entry can be retried"));
             }
-            OutboxPhase::Appending(_) => Some(OutboxPhase::Ready),
-            _ => None,
+            RetryPlan::Requeue => None,
+            RetryPlan::Reset(phase) => Some(phase),
         };
-        storage.set_outbox_progress(id, Some(&OutboxState::Queued), previous.as_ref())?;
+        storage.set_outbox_progress(id, Some(&OutboxState::Queued), phase.as_ref())?;
         announce_outbox(&storage)?;
         self.shared.wake(entry.item.account);
         Ok(())
@@ -654,27 +704,22 @@ impl Engine {
         let Some(unsub) = parse::list_unsubscribe(raw) else {
             return Ok(WayOut::Nothing);
         };
-        let verification = if unsub.one_click
-            && let Some(url) = unsub.url.as_deref()
-        {
-            match self.shared.list_verifier.permits_one_click(raw) {
-                Ok(true) => return Ok(WayOut::OneClick(url.to_owned())),
-                result => result,
-            }
+        let verification = if unsub.one_click && unsub.url.is_some() {
+            self.shared.list_verifier.permits_one_click(raw)
         } else {
             Ok(false)
         };
-        if let Some(mail) = unsub.mailto.as_deref().and_then(parse::mailto) {
-            return Ok(WayOut::Mail(mail));
-        }
-        verification?;
-        Ok(match unsub.url {
-            Some(url) => WayOut::Page {
-                url,
-                unsigned: unsub.one_click,
-            },
-            None => WayOut::Nothing,
-        })
+        let mail = if matches!(verification, Ok(true)) {
+            None
+        } else {
+            unsub.mailto.as_deref().and_then(parse::mailto)
+        };
+        Ok(select_way_out(
+            unsub.one_click,
+            unsub.url,
+            mail,
+            verification,
+        )?)
     }
 
     /// Queues the mail that leaves a list, from the identity that received

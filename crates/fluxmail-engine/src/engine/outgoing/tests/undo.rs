@@ -795,6 +795,49 @@ fn an_smtp_server_with_future_release_holds_the_message_and_it_cannot_be_cancele
 }
 
 #[test]
+fn retry_of_an_unconfirmed_scheduled_send_preserves_its_release_time() {
+    let (fixture, account, smtp) = setup();
+    smtp_hold(&smtp, 86_400);
+    smtp.0
+        .lock()
+        .unwrap()
+        .send_errors
+        .push_back(RemoteErrorKind::Unreachable);
+    fixture.clock.set(START);
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let id = queue_later(&engine, account, AT, true);
+    assert_eq!(failed(&events, FailureKind::Conflict), id);
+    assert_eq!(phase(&fixture, id), OutboxPhase::Submitting);
+
+    smtp.0.lock().unwrap().future_release = None;
+    engine.execute(Command::RetryOutgoing { id }).unwrap();
+    sync(&engine, &events, account);
+    assert_eq!(phase(&fixture, id), OutboxPhase::LocalHold { until: AT });
+    assert_eq!(smtp.0.lock().unwrap().sends.len(), 1);
+    assert!(matches!(
+        engine.execute(Command::RetryOutgoing { id }),
+        Err(Error::OutgoingInvalid(_))
+    ));
+
+    fixture.clock.set(AT);
+    engine
+        .execute(Command::Sync {
+            account: Some(account),
+        })
+        .unwrap();
+    until(
+        &events,
+        |event| matches!(event, Event::MessageSent { id: sent, .. } if *sent == id),
+    );
+    let state = smtp.0.lock().unwrap();
+    assert_eq!(state.sends.len(), 2);
+    assert_eq!(state.sends.first().unwrap().0.hold_until, Some(AT));
+    assert_eq!(state.sends.last().unwrap().0.hold_until, None);
+    drop(state);
+    assert!(outbox(&engine).is_empty());
+}
+
+#[test]
 fn a_time_beyond_what_the_smtp_server_holds_is_held_on_this_device() {
     for limit in [None, Some(3600)] {
         let (fixture, account, smtp) = setup();
