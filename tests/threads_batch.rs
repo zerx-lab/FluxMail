@@ -1,0 +1,226 @@
+#![cfg(test)]
+
+use std::{path::Path, time::Duration};
+
+use fluxmail_engine::{MailboxRecord, NewMessage, Storage};
+use fluxmail_proto::{
+    AccountId, Auth, Correspondent, EmailAddress, Endpoint, MailboxId, MailboxRole, MessageFlags,
+    NewAccount, Pop3Retention, Pop3Settings, Security, ServerSettings,
+};
+use fluxmail_store_sqlite::SqliteStorage;
+use nsh_core::{
+    Size,
+    platform::{Idiom, Os},
+    prelude::px,
+};
+use nsh_engine::EngineConfig;
+use nsh_testing::{DialogAnswer, Headless};
+use tempfile::tempdir;
+
+const INBOX: &str = "role:tab[Inbox]";
+const SENT: &str = "role:tab[Sent]";
+const ARCHIVE: &str = "role:tab[Archive]";
+const TRASH: &str = "role:tab[Trash]";
+const SPAM: &str = "role:tab[Spam]";
+const SELECT: &str = "role:button[Select messages]";
+const SELECT_ALL: &str = "role:button[Select all shown]";
+const ACTIONS: &str = "label:Actions for selected messages";
+const FIRST: &str = "First survey";
+const SECOND: &str = "Second survey";
+
+fn desktop(data: &Path) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1280.0), px(820.0)),
+        ..EngineConfig::new(nsh_app_fluxmail::test_root())
+    };
+    config.data_dir = Some(data.to_owned());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    Headless::start(config).unwrap()
+}
+
+fn account(db: &mut SqliteStorage, address: &str) -> AccountId {
+    db.insert_account_with_identity(&NewAccount {
+        display_name: String::new(),
+        address: EmailAddress::parse(address).unwrap(),
+    })
+    .unwrap()
+    .0
+    .id
+}
+
+fn folder(db: &mut SqliteStorage, account: AccountId, role: MailboxRole, name: &str) -> MailboxId {
+    db.insert_mailbox(
+        account,
+        &MailboxRecord {
+            remote: name.to_owned(),
+            path: vec![name.to_owned()],
+            role,
+            subscribed: true,
+            selectable: true,
+            parent_remote: None,
+        },
+    )
+    .unwrap()
+    .mailbox
+    .id
+}
+
+fn message(uid: u32, subject: &str, body: &str, seen: bool) -> NewMessage {
+    NewMessage {
+        uid,
+        subject: subject.to_owned(),
+        date: 1_710_000_000 + i64::from(uid),
+        from: Some(Correspondent {
+            name: Some("Observatory".to_owned()),
+            address: "sky@example.org".to_owned(),
+        }),
+        flags: MessageFlags {
+            seen,
+            ..MessageFlags::default()
+        },
+        has_attachments: Some(false),
+        raw: Some(
+            format!("From: Observatory <sky@example.org>\r\nSubject: {subject}\r\n\r\n{body}")
+                .into_bytes(),
+        ),
+        ..NewMessage::default()
+    }
+}
+
+fn seed_batch(data: &Path) {
+    let mut db = SqliteStorage::open(&data.join("fluxmail.sqlite")).unwrap();
+    let address = "owner@example.org";
+    let owner = account(&mut db, address);
+    // POP3 keeps folders on the device and exercises the real filing path
+    // without contacting a mail server.
+    let endpoint = |port| Endpoint {
+        host: "127.0.0.1".to_owned(),
+        port,
+        security: Security::Tls,
+    };
+    db.set_account_settings(
+        owner,
+        &ServerSettings::Pop3(Pop3Settings {
+            incoming: endpoint(995),
+            outgoing: endpoint(465),
+            username: address.to_owned(),
+            auth: Auth::Password,
+            retention: Pop3Retention::Keep,
+            sieve: None,
+        }),
+    )
+    .unwrap();
+    let mut local = |role, name: &str| {
+        db.create_local_mailbox(owner, vec![name.to_owned()], role)
+            .unwrap()
+            .mailbox
+            .id
+    };
+    let inbox = local(MailboxRole::Inbox, "Inbox");
+    let sent = local(MailboxRole::Sent, "Sent");
+    local(MailboxRole::Archive, "Archive");
+    local(MailboxRole::Junk, "Spam");
+    local(MailboxRole::Trash, "Trash");
+    local(MailboxRole::Other, "Research");
+    db.insert_messages(
+        inbox,
+        vec![
+            message(1, FIRST, "Results from night one.", true),
+            message(2, SECOND, "Results from night two.", true),
+        ],
+    )
+    .unwrap();
+    db.insert_messages(
+        sent,
+        vec![message(9, "Unrelated delivery", "Already sent.", true)],
+    )
+    .unwrap();
+}
+
+fn choose(app: &mut Headless, label: &str) {
+    app.press(ACTIONS).unwrap();
+    app.press(&format!("role:menuitem[{label}]")).unwrap();
+}
+
+fn select_both(app: &mut Headless) {
+    app.press(SELECT).unwrap();
+    app.press(SELECT_ALL).unwrap();
+    app.wait_for("text:2 selected").unwrap();
+}
+
+fn wait_for_inbox(app: &mut Headless) {
+    app.wait_for(FIRST).unwrap();
+    app.wait_for(SECOND).unwrap();
+}
+
+fn wait_for_empty(app: &mut Headless) {
+    app.wait_for("id:pane-mailbox >> text:Mail sync is incomplete")
+        .unwrap();
+    app.wait_for("No message selected").unwrap();
+    assert!(!app.shows(FIRST));
+    assert!(!app.shows(SECOND));
+    assert!(!app.shows("Unrelated delivery"));
+}
+
+#[test]
+fn batch_checkbox_and_keyboard_select_only_shown_messages() {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    app.press(SELECT).unwrap();
+    app.press("role:checkbox[/First survey/]").unwrap();
+    app.wait_for("text:1 selected").unwrap();
+    app.press_key("Meta+a").unwrap();
+    app.wait_for("text:2 selected").unwrap();
+    choose(&mut app, "Mark as unread");
+    app.wait_for(SELECT).unwrap();
+    app.wait_for("role:button[Unread 2]").unwrap();
+    app.press("role:button[Unread 2]").unwrap();
+    wait_for_inbox(&mut app);
+    select_both(&mut app);
+    choose(&mut app, "Star");
+    app.wait_for(SELECT).unwrap();
+    app.wait_for("role:button[Starred 2]").unwrap();
+    app.press("role:button[Starred 2]").unwrap();
+    wait_for_inbox(&mut app);
+    select_both(&mut app);
+    app.press(SENT).unwrap();
+    app.wait_for("Unrelated delivery").unwrap();
+    app.wait_for(SELECT).unwrap();
+    assert!(!app.screen().matches(ACTIONS).unwrap());
+}
+
+#[test]
+fn copying_leaves_originals_and_batch_filing_uses_the_chosen_folders() {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    select_both(&mut app);
+    choose(&mut app, "Copy to…");
+    app.press("role:option[Research]").unwrap();
+    app.wait_for(SELECT).unwrap();
+    wait_for_inbox(&mut app);
+    app.press("role:button[Research]").unwrap();
+    wait_for_inbox(&mut app);
+    select_both(&mut app);
+    choose(&mut app, "Move to…");
+    app.press("role:option[Sent]").unwrap();
+    wait_for_empty(&mut app);
+    app.press(SENT).unwrap();
+    wait_for_inbox(&mut app);
+    app.press(INBOX).unwrap();
+    wait_for_inbox(&mut app);
+    select_both(&mut app);
+    choose(&mut app, "Archive");
+    wait_for_empty(&mut app);
+    app.press(ARCHIVE).unwrap();
+    wait_for_inbox(&mut app);
+    select_both(&mut app);
+    choose(&mut app, "Mark as spam");
+    wait_for_empty(&mut app);
+    app.press(SPAM).unwrap();
+    wait_for_inbox(&mut app);
+}

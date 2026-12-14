@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use nsh_base::{ButtonElement, button, theme};
+use nsh_base::{ButtonElement, button, checkbox, theme};
 use nsh_core::{AccessibilityValue, prelude::*};
 
 use super::{
@@ -145,6 +145,52 @@ pub(crate) fn message_row(
                 )),
         )
         .child(mail_row_divider(separated))
+}
+
+/// Adds a semantic checkbox beside the row during batch selection.
+pub(crate) fn mail_row_selection(
+    row: ButtonElement,
+    data: Memo<MessageRowData>,
+    active: Signal<bool>,
+    checked: impl Fn() -> bool + Copy + 'static,
+    disabled: Signal<bool>,
+    toggle: impl Fn() + Copy + 'static,
+) -> View {
+    view()
+        .flex_row()
+        .items_stretch()
+        .child(when(active, move || {
+            checkbox()
+                .checked(checked)
+                .disabled(disabled)
+                .accessibility_label(move || data.with(column_row_label))
+                .on_change(move |_: &bool| toggle())
+                .items_center()
+                .justify_center()
+                .w(if is_desktop() { px(32.0) } else { px(48.0) })
+                .flex_shrink(0.0)
+                .hover(|style| style.bg(move || theme().accent))
+                .active(|style| style.bg(move || theme().accent.opacity(0.7)))
+                .focus_visible(|style| style.ring(RING_WIDTH).ring_color(move || theme().ring))
+                .indicator_style(|style| {
+                    style
+                        .size(px(16.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(move || theme().input)
+                        .checked(|style| {
+                            style
+                                .bg(move || theme().primary)
+                                .border_color(move || theme().primary)
+                        })
+                })
+                .indicator(when(checked, || {
+                    icon(Icon::Check, IconSize::Sm).text_color(move || theme().primary_foreground)
+                }))
+        }))
+        .child(row)
 }
 
 const COLUMN_GAP: Points = px(8.0);

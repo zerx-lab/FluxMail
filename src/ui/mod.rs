@@ -102,7 +102,8 @@ pub use icon::Icon;
 pub(crate) use icon::{IconSize, icon};
 pub(crate) use list::{list, list_row, list_status};
 pub(crate) use mail_row::{
-    MessageRowData, compact_message_row, message_row, search_message_row, star_color,
+    MessageRowData, compact_message_row, mail_row_selection, message_row, search_message_row,
+    star_color,
 };
 pub(crate) use menu::{
     check_menu_item, danger_menu_item, dropdown_field_trigger, menu, menu_button, menu_item,

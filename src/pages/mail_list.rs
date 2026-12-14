@@ -2,6 +2,8 @@
 
 use std::rc::Rc;
 
+mod batch;
+
 use fluxmail_proto::{
     Correspondent, FailureKind, Mailbox as Folder, MessageId, MessageScope, MessageSummary,
     SyncState,
@@ -63,6 +65,7 @@ pub(super) struct MailList {
     scroll_target: Signal<Option<MessageId>>,
     page: Resource<Rc<Page>, Message>,
     visible: Memo<Vec<Rc<MessageSummary>>>,
+    batch: batch::Selection,
 }
 
 /// Shared reactive coordination handle for the 3-column mail workspace
@@ -141,6 +144,7 @@ impl MailList {
         let auto_selected = signal(false);
         let revealed = signal(None);
         let scroll_target = signal(None);
+        let selection_batch = batch::Selection::new();
         // Switching folders must not retain selection, search or page depth.
         effect(move || {
             let _scope = mailbox_scope.get();
@@ -148,6 +152,7 @@ impl MailList {
                 draft.set(String::new());
                 search.set(None);
                 filter.set(Filter::All);
+                selection_batch.clear();
                 selection.set(None);
                 auto_selected.set(false);
                 revealed.set(None);
@@ -286,6 +291,7 @@ impl MailList {
             scroll_target,
             page,
             visible,
+            batch: selection_batch,
         };
         // Auto-select the first loaded message on desktop so the reader pane
         // shows content immediately without requiring an extra click. Mark it
@@ -323,6 +329,7 @@ impl MailList {
                 return;
             };
             batch(|| {
+                list.batch.clear();
                 if search.get_untracked().is_some() {
                     list.set_search(None);
                 }
@@ -389,6 +396,7 @@ impl MailList {
     fn set_search(self, term: Option<SharedString>) {
         batch(|| {
             self.set_selection(None);
+            self.batch.clear();
             self.limit.set(PAGE_SIZE);
             self.search.set(term);
         });
@@ -417,6 +425,7 @@ impl MailList {
             if !keep_selection {
                 self.set_selection(None);
             }
+            self.batch.clear();
             self.filter.set(kind);
         });
     }
@@ -524,6 +533,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
             };
             ui::header_button(glyph, label, || false).on_press(move || {
                 batch(|| {
+                    list.batch.clear();
                     list.set_selection(None);
                     layout.set_mail_list_only(!compact);
                 });
@@ -596,7 +606,10 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         }),
     })
     .actions(actions)
-    .back("nav.back", move || nav.show_mailboxes())
+    .back("nav.back", move || {
+        list.batch.clear();
+        nav.show_mailboxes();
+    })
     .content(
         view()
             .flex_1()
@@ -610,6 +623,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                     account_id: list.folder.with(|f| f.as_ref().map(|m| m.account.get())),
                 }),
             )
+            .child(batch::controls(store, nav, list))
             .child(results(store, nav, list, compact))
             .child(when(
                 move || list.with_page(|page| page.is_some_and(|page| page.more)),
@@ -874,13 +888,16 @@ fn rows(store: Store, nav: Nav, list: MailList, compact: bool) -> impl IntoEleme
             list.scroll_target.set(None);
         }
     });
-    // Only the split view has an in-place selection.
     let selected_at = move |index: usize| {
-        !compact
-            && list.selection.get().is_some_and(|id| {
-                list.visible
-                    .with(|rows| rows.get(index).is_some_and(|row| row.id == id))
+        list.visible.with(|rows| {
+            rows.get(index).is_some_and(|row| {
+                if list.batch.active.get() {
+                    list.batch.contains(row.id)
+                } else {
+                    !compact && list.selection.get() == Some(row.id)
+                }
             })
+        })
     };
     nsh_core::element::list(
         move || list.visible.with(Vec::len),
@@ -903,29 +920,34 @@ fn rows(store: Store, nav: Nav, list: MailList, compact: bool) -> impl IntoEleme
                     && !selected_at(index)
                     && !selected_at(next)
             };
-            if compact {
-                ui::compact_message_row(data, selected, separated).on_press(move || {
-                    if let Some((id, subject)) = row.with_untracked(|value| {
-                        value
-                            .as_ref()
-                            .map(|message| (message.id, message_subject(message)))
-                    }) {
-                        nav.open_reader(id, subject);
-                    }
-                })
+            let multi = list.batch.active;
+            let opened = if compact {
+                ui::compact_message_row(data, selected, separated)
             } else {
-                ui::message_row(data, selected, separated).on_press(move || {
-                    if let Some(id) =
-                        row.with_untracked(|value| value.as_ref().map(|message| message.id))
-                    {
-                        batch(|| {
-                            nav.clear_pending_message();
-                            list.set_selection(Some(id));
-                            nav.show_message();
-                        });
-                    }
-                })
-            }
+                ui::message_row(data, selected, separated)
+            };
+            let opened = opened.flex_1().min_w(px(0.0)).on_press(move || {
+                let Some(message) = row.get_untracked() else {
+                    return;
+                };
+                if multi.get_untracked() {
+                    list.batch.toggle(message.id);
+                } else if compact {
+                    nav.open_reader(message.id, message_subject(&message));
+                } else {
+                    batch(|| {
+                        nav.clear_pending_message();
+                        list.set_selection(Some(message.id));
+                        nav.show_message();
+                    });
+                }
+            });
+            ui::mail_row_selection(opened, data, multi, selected, list.batch.busy, move || {
+                let id = row.with_untracked(|row| row.as_ref().map(|message| message.id));
+                if let Some(id) = id {
+                    list.batch.toggle(id);
+                }
+            })
         },
     )
     .estimated_item_size(px(if compact { 36.0 } else { 104.0 }))
