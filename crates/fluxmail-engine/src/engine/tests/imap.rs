@@ -949,6 +949,30 @@ fn partial_body_verifies_original_list_headers_and_preserves_ordinary_options_on
     wait_for(&events, is_idle);
     let id = inbox_messages(&engine, 10).first().unwrap().id;
 
+    assert_eq!(
+        engine
+            .query(Query::ReaderBody {
+                id,
+                local_only: true
+            })
+            .unwrap(),
+        Response::ReaderBody(None)
+    );
+    let Response::ReaderBody(Some(display)) = engine
+        .query(Query::ReaderBody {
+            id,
+            local_only: false,
+        })
+        .unwrap()
+    else {
+        panic!("no reader body");
+    };
+    assert!(
+        display
+            .unsubscribe
+            .is_some_and(|list| !list.one_click && list.mailto.is_some())
+    );
+    assert_eq!(fx.server.raw_fetches(), 0);
     let body = body_of(&engine, id).unwrap();
     assert!(
         fx.server

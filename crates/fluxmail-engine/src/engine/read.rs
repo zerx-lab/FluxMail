@@ -124,6 +124,24 @@ impl Engine {
     /// The message's content: from storage when its raw bytes are kept,
     /// else from the server through the account's worker.
     pub(super) fn message_body(&self, id: MessageId) -> Result<MessageBody, Error> {
+        self.load_body(id, false, true)?
+            .ok_or(Error::MessageNotFound(id))
+    }
+
+    pub(super) fn reader_body(
+        &self,
+        id: MessageId,
+        local_only: bool,
+    ) -> Result<Option<MessageBody>, Error> {
+        self.load_body(id, local_only, false)
+    }
+
+    fn load_body(
+        &self,
+        id: MessageId,
+        local_only: bool,
+        verify_list: bool,
+    ) -> Result<Option<MessageBody>, Error> {
         let (location, cached) = {
             let storage = self.shared.lock()?;
             let location = storage
@@ -141,27 +159,30 @@ impl Engine {
                     storage.publish(Event::MessagesUpserted(vec![summary]));
                 }
             }
-            self.received_body(account, &raw, body)?
+            self.received_body(account, &raw, body, verify_list)?
+        } else if local_only {
+            return Ok(None);
         } else {
             let mut body = self
                 .ask_message(id, |id, location| Request::Body { id, location })?
                 .body()?;
             let raw = self.shared.lock()?.message_body(id)?;
             if let Some(raw) = raw {
-                self.received_body(account, &raw, body)?
+                self.received_body(account, &raw, body, verify_list)?
             } else {
                 let inline = parse::inline_openpgp(&body);
                 if inline
-                    || body
-                        .unsubscribe
-                        .as_ref()
-                        .is_some_and(|options| options.one_click)
+                    || (verify_list
+                        && body
+                            .unsubscribe
+                            .as_ref()
+                            .is_some_and(|options| options.one_click))
                 {
                     match self.message_source(id) {
                         Ok(source) => {
                             // Use the exact list headers from the verified source.
                             body.unsubscribe = parse::list_unsubscribe(&source.raw);
-                            self.received_body(account, &source.raw, body)?
+                            self.received_body(account, &source.raw, body, verify_list)?
                         }
                         Err(error) if inline => return Err(error),
                         Err(_) => {
@@ -176,6 +197,10 @@ impl Engine {
                 }
             }
         };
+        if !verify_list && let Some(options) = &mut body.unsubscribe {
+            // An advertised endpoint is not permission to POST.
+            options.one_click = false;
+        }
         if body.receipt_to.is_some() && !outgoing::receipt_pending(&*self.shared.lock()?, id)? {
             body.receipt_to = None;
         }
@@ -194,7 +219,7 @@ impl Engine {
                 };
             }
         }
-        Ok(body)
+        Ok(Some(body))
     }
 
     fn received_body(
@@ -202,8 +227,10 @@ impl Engine {
         account: AccountId,
         raw: &[u8],
         mut body: MessageBody,
+        verify_list: bool,
     ) -> Result<MessageBody, Error> {
-        if let Some(options) = &mut body.unsubscribe
+        if verify_list
+            && let Some(options) = &mut body.unsubscribe
             && options.one_click
         {
             options.one_click = self

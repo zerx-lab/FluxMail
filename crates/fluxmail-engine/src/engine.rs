@@ -120,6 +120,9 @@ impl Engine {
             } => self.threads(scope, before, limit).map(Response::Threads),
             Query::Thread { id } => self.thread(id).map(Response::Thread),
             Query::MessageBody { id } => self.message_body(id).map(Response::MessageBody),
+            Query::ReaderBody { id, local_only } => {
+                self.reader_body(id, local_only).map(Response::ReaderBody)
+            }
             Query::RemoteHtml { id } => self.remote_html(id).map(Response::RemoteHtml),
             Query::MessageSource { id } => self.message_source(id).map(Response::MessageSource),
             Query::UnsubscribeMethod { message } => self

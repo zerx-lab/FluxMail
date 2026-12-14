@@ -85,6 +85,11 @@ pub enum Query {
     },
     /// A message's content, fetched from the server the first time.
     MessageBody { id: MessageId },
+    /// Content for display. Leaves one-click verification to
+    /// `UnsubscribeMethod` so opening a list message needs no DNS lookup
+    /// for its unsubscribe headers. `local_only` returns `None` rather
+    /// than requesting a missing body from the mail server.
+    ReaderBody { id: MessageId, local_only: bool },
     /// A message's sanitized HTML with remote HTTPS resources allowed for this
     /// single view, without adding the sender to the allow list.
     RemoteHtml { id: MessageId },
@@ -363,6 +368,7 @@ pub enum Response {
     UnsubscribeMethod(UnsubscribeMethod),
     ExportMessages(Bytes),
     MessageBody(MessageBody),
+    ReaderBody(Option<MessageBody>),
     RemoteHtml(Option<String>),
     MessageSource(MessageSource),
     MessageAuthentication(MessageAuthentication),
@@ -2032,6 +2038,11 @@ mod tests {
             format: MessageFormat::Mbox,
         });
         round_trip(&Query::MessageBody { id });
+        round_trip(&Query::ReaderBody {
+            id,
+            local_only: true,
+        });
+        round_trip(&Response::ReaderBody(None));
         round_trip(&Query::RemoteHtml { id });
         round_trip(&Query::Translate(TranslationRequest {
             provider: crate::TranslationProvider::GoogleFree,
