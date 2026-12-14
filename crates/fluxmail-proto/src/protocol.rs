@@ -4,18 +4,17 @@ use crate::{
     AbuseKind, Account, AccountId, AccountSync, AclEntry, AclRights, AutocryptPreference, Bytes,
     CardDavSettings, CertificateInfo, Contact, ContactFields, ContactGroup, ContactId, ContactPage,
     ContactPageRequest, CustomOAuth, Directory, DirectoryEntry, DirectoryId, DiscoveredKey,
-    DkimKeyConfig, DkimKeySource, Draft, EmailAddress, EncryptionRecommendation, Endpoint,
-    Failure, FlagChange, Identity,
-    IdentityFields, IdentityId, InvitationResponse, JmapAccount, JunkFilter, KeyGeneration, KeyId,
-    KeyImport, KeyInfo, KeyPublication, KeyPublishTarget, KeyRevocationReason, Keyserver, Mailbox,
-    MailboxId, MailboxRole, MessageAuthentication, MessageBody, MessageFormat, MessageId,
-    MessageScope, MessageSource, MessageSummary, NetworkSettings, NewAccount, NewDirectory,
-    NewProxy, NewProxyRoute, OAuthProvider, OperationId, OutboxId, OutboxItem, PartId,
-    PendingOperation, ProxyMode, Quota, QuotaLimit, QuoteRequest, ReceiptPolicy, RemoteContentRule,
-    Report, RevocationPolicy, Rule, RuleSet, SavedSearch, SavedSearchId, Search, SearchResult,
-    SecretKeyExport, SenderLogo, ServerProtocol, ServerSettings, SharingPrincipal, SieveScript,
-    SmimeTrust, SubmissionCapabilities, SyncState, ThreadId, ThreadNode, ThreadSummary,
-    UnsubscribeMethod, Vacation,
+    DkimKeyConfig, DkimKeySource, Draft, EmailAddress, EncryptionRecommendation, Endpoint, Failure,
+    FlagChange, Identity, IdentityFields, IdentityId, InvitationResponse, JmapAccount, JunkFilter,
+    KeyGeneration, KeyId, KeyImport, KeyInfo, KeyPublication, KeyPublishTarget,
+    KeyRevocationReason, Keyserver, Mailbox, MailboxId, MailboxRole, MessageAuthentication,
+    MessageBody, MessageFormat, MessageId, MessageScope, MessageSource, MessageSummary,
+    NetworkSettings, NewAccount, NewDirectory, NewProxy, NewProxyRoute, OAuthProvider, OperationId,
+    OutboxId, OutboxItem, PartId, PendingOperation, ProxyMode, Quota, QuotaLimit, QuoteRequest,
+    ReceiptPolicy, RemoteContentRule, Report, RevocationPolicy, Rule, RuleSet, SavedSearch,
+    SavedSearchId, Search, SearchResult, SecretKeyExport, SenderLogo, ServerProtocol,
+    ServerSettings, SharingPrincipal, SieveScript, SmimeTrust, SubmissionCapabilities, SyncState,
+    ThreadId, ThreadNode, ThreadSummary, UnsubscribeMethod, Vacation,
 };
 
 use crate::{
@@ -1021,7 +1020,9 @@ pub enum Command {
         id: ContactId,
     },
     /// Enable or disable recipient history for future sends. Retains existing records.
-    SetRememberRecipients { enabled: bool },
+    SetRememberRecipients {
+        enabled: bool,
+    },
     /// Imports the contacts of vCard text (versions 2.1, 3.0 and 4.0, one
     /// card or many). A matching `UID` updates a local card only, never
     /// an account's synced contact. A card with `KIND:group` (or Apple's

@@ -329,7 +329,10 @@ fn undo_a_phishing_report_in_place_keeps_existing_junk_and_other_keywords() {
     assert_eq!(restored.id, message);
     assert_eq!(restored.keywords, ["$Junk", "work"]);
     assert_eq!(fx.server.uids_of("Junk"), [uid]);
-    assert_eq!(fx.server.keywords_of("Junk", uid).unwrap(), ["$Junk", "work"]);
+    assert_eq!(
+        fx.server.keywords_of("Junk", uid).unwrap(),
+        ["$Junk", "work"]
+    );
 }
 
 #[test]
@@ -1194,7 +1197,12 @@ fn undo_an_unsent_imap_move_restores_the_original_uid_without_sending_the_move()
     wait_for(&events, is_idle);
     assert_eq!(fx.server.uids_of("INBOX"), [original.uid]);
     assert!(fx.server.uids_of("Archive").is_empty());
-    assert!(!fx.server.calls().iter().any(|call| matches!(call, Call::Move { .. })));
+    assert!(
+        !fx.server
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Move { .. }))
+    );
 }
 
 #[test]

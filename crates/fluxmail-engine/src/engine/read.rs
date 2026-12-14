@@ -3,11 +3,10 @@
 use std::collections::BTreeMap;
 
 use fluxmail_proto::{
-    AccountId, AttachmentLocation, Bytes, Correspondence, CorrespondenceCursor,
-    CorrespondencePage, Event, MailboxId, MessageBody, MessageId, MessageScope, MessageSource,
-    MessageSummary, PartId, Quota, QuotaLimit, RemoteSearch, Report, ReportKind, Search,
-    SearchCriteria, SearchCursor, SearchResult, SearchScope, SearchSnippet, ServerSettings,
-    ThreadId, ThreadNode, ThreadSummary,
+    AccountId, AttachmentLocation, Bytes, Correspondence, CorrespondenceCursor, CorrespondencePage,
+    Event, MailboxId, MessageBody, MessageId, MessageScope, MessageSource, MessageSummary, PartId,
+    Quota, QuotaLimit, RemoteSearch, Report, ReportKind, Search, SearchCriteria, SearchCursor,
+    SearchResult, SearchScope, SearchSnippet, ServerSettings, ThreadId, ThreadNode, ThreadSummary,
 };
 
 use super::{Engine, keys, outgoing};
@@ -43,9 +42,17 @@ impl Engine {
             .ok_or(Error::MessageNotFound(id))
     }
 
-    pub(super) fn correspondence(&self, request: Correspondence) -> Result<CorrespondencePage, Error> {
+    pub(super) fn correspondence(
+        &self,
+        request: Correspondence,
+    ) -> Result<CorrespondencePage, Error> {
         let limit = request.limit.min(Self::MAX_PAGE_SIZE);
-        if limit == 0 || request.addresses.iter().all(|address| address.trim().is_empty()) {
+        if limit == 0
+            || request
+                .addresses
+                .iter()
+                .all(|address| address.trim().is_empty())
+        {
             return Ok(CorrespondencePage {
                 messages: Vec::new(),
                 next: None,
