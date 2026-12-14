@@ -330,8 +330,14 @@ impl FutureRelease {
     /// when it is submitted at `now`.
     #[must_use]
     pub fn allows(&self, now: i64, at: i64) -> bool {
-        at > now && at.saturating_sub(now) <= i64::from(self.max_interval) && at <= self.max_until
+        release_allowed(now, at, self.max_interval, self.max_until)
     }
+}
+
+// Both RFC 4865 limits are inclusive. Keep the decision independent of the
+// submission session so the extracted contract covers the entire time range.
+fn release_allowed(now: i64, at: i64, max_interval: u32, max_until: i64) -> bool {
+    at > now && at.saturating_sub(now) <= i64::from(max_interval) && at <= max_until
 }
 
 #[cfg(test)]

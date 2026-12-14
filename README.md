@@ -28,6 +28,28 @@ Windows. Install the backend's development libraries before building.
 The `nsh` commands build the app's runners from the NSH crates `Cargo.toml` depends on: crates.io's at the version of
 the `nsh` you run (keep the `nsh-*` dependencies at that version when you upgrade `nsh`), or an NSH checkout's by path.
 
+## Formal verification
+
+Install Task, Bun, Rust with rustup and Lean with elan. Run `task formal:setup` once to prepare cargo-hax
+and the shared Lake packages. Run `task formal` to check the memory index, policy models, extracted Rust
+contracts, proof dependencies and mutation counterexamples. Regular app builds need none of the proof tools.
+
+`hax.toml` lists the functions covered. `task formal:rust -- engine` checks scheduled release limits and
+contact recency weights. `task formal:rust -- protocol` checks the restrictions from one attachment finding.
+`task formal:memory` reads `.omp/memory/` directly in Lean. It checks metadata and anchor paths and proves
+that IDs, kinds and summaries match the index one-to-one. Review factual claims against their sources.
+There are no session hooks or Git-based expiry prompts.
+The same task checks separate models for one-click unsubscribe and remote images. These models
+assume classified inputs. They do not verify the parser, DNS, transport, or the callers that act on a decision.
+
+Each scenario keeps independent propositions in `Spec/` and their proofs in `Verification/`.
+Re-extract with `task formal:rust` after Rust changes. Never edit `Extraction/` or commit its generated files.
+`task formal:coverage BASE=HEAD` flags changes outside extracted functions in the engine and protocol.
+`task formal:guard -- BASE HEAD` compares protected files and project decisions between commits.
+Both commands exit nonzero locally when review is needed. GitHub reports these gaps by default.
+Set the repository variable `FORMAL_REQUIRE_APPROVAL=true` to require another maintainer's approval of
+the current PR revision, then rerun the checks. Contract failures always fail verification.
+
 ## Mail protocols and sign-in
 
 The native engine provides IMAP, POP3, JMAP, Gmail REST and Microsoft Graph through `fluxmail-proto`.

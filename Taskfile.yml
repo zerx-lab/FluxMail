@@ -1,6 +1,59 @@
 version: "3"
 
 tasks:
+  formal:
+    desc: "验证记忆、邮件策略、Rust 契约与变异反例"
+    cmds:
+      - task: formal:test
+      - bun scripts/formal/main.ts all
+
+  formal:setup:
+    desc: "准备 cargo-hax 和锁定的 Lean 依赖"
+    cmds:
+      - bun scripts/formal/main.ts setup
+
+  formal:memory:
+    desc: "检查记忆索引、验证场景与邮件策略模型"
+    cmds:
+      - bun scripts/formal/main.ts memory
+
+  formal:rust:
+    desc: "重新提取并验证 Rust，可指定 -- 场景 [模块 定理]"
+    cmds:
+      - bun scripts/formal/main.ts rust {{.CLI_ARGS}}
+
+  formal:mutate:
+    desc: "验证 Rust 契约并检查错误实现的反例"
+    cmds:
+      - bun scripts/formal/main.ts mutate
+
+  formal:guard:
+    desc: "审查受保护的规格和决定，参数 -- BASE HEAD"
+    cmds:
+      - bun scripts/formal/guard.ts {{.CLI_ARGS}}
+
+  formal:coverage:
+    desc: "检查引擎与协议的改动是否在提取范围内，默认 BASE=HEAD"
+    cmds:
+      - bun scripts/formal/main.ts coverage {{.BASE | default "HEAD" | shellQuote}}
+
+  formal:test:
+    desc: "离线测试基线审查和提取范围判定"
+    cmds:
+      - bun test scripts/formal
+
+  formal:core:
+    desc: "从 stdin 核验 Lean 定理 answer"
+    silent: true
+    cmds:
+      - bun scripts/formal/main.ts core
+
+  formal:math:
+    desc: "从 stdin 核验依赖 Mathlib 的定理 answer"
+    silent: true
+    cmds:
+      - bun scripts/formal/main.ts math
+
   run:
     desc: Build, code-sign (macOS), and run FluxMail without hot reload
     cmds:

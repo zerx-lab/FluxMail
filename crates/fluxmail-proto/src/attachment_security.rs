@@ -123,46 +123,35 @@ pub struct AttachmentSecurityReport {
     pub strip_recommended: bool,
 }
 
+/// Restrictions contributed by one finding. Opening externally and forwarding
+/// have the same threshold, while only confirmed malware blocks preview.
+fn finding_policy(kind: &AttachmentThreatKind, level: AttachmentRiskLevel) -> (bool, bool, bool) {
+    use AttachmentRiskLevel::{Blocked, HighRisk};
+    use AttachmentThreatKind::*;
+
+    let malware = matches!(kind, MalwareDetected);
+    let block_transfer = malware || matches!(level, Blocked);
+    let strip = match kind {
+        MalwareDetected | ActiveMacro | ExecutableOrScript | SpoofedFilename => true,
+        SteganographySuspicion | TypeMismatch | ArchiveHazard => {
+            matches!(level, HighRisk | Blocked)
+        }
+        ExternalReference | Custom(_) => false,
+    };
+    (malware, block_transfer, strip)
+}
+
 impl AttachmentSecurityReport {
     /// Merges one finding and updates aggregate risk level and policy flags.
     pub fn push(&mut self, finding: AttachmentFinding) {
         if finding.level > self.level {
             self.level = finding.level;
         }
-        match finding.kind {
-            AttachmentThreatKind::MalwareDetected => {
-                self.block_preview = true;
-                self.block_external_open = true;
-                self.block_forward = true;
-                self.strip_recommended = true;
-            }
-            AttachmentThreatKind::ActiveMacro
-            | AttachmentThreatKind::ExecutableOrScript
-            | AttachmentThreatKind::SpoofedFilename => {
-                self.strip_recommended = true;
-                if finding.level >= AttachmentRiskLevel::Blocked {
-                    self.block_external_open = true;
-                    self.block_forward = true;
-                }
-            }
-            AttachmentThreatKind::SteganographySuspicion
-            | AttachmentThreatKind::TypeMismatch
-            | AttachmentThreatKind::ArchiveHazard => {
-                if finding.level >= AttachmentRiskLevel::HighRisk {
-                    self.strip_recommended = true;
-                }
-                if finding.level >= AttachmentRiskLevel::Blocked {
-                    self.block_external_open = true;
-                    self.block_forward = true;
-                }
-            }
-            AttachmentThreatKind::ExternalReference | AttachmentThreatKind::Custom(_) => {
-                if finding.level >= AttachmentRiskLevel::Blocked {
-                    self.block_external_open = true;
-                    self.block_forward = true;
-                }
-            }
-        }
+        let (preview, transfer, strip) = finding_policy(&finding.kind, finding.level);
+        self.block_preview |= preview;
+        self.block_external_open |= transfer;
+        self.block_forward |= transfer;
+        self.strip_recommended |= strip;
         self.findings.push(finding);
     }
 

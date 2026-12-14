@@ -1,0 +1,23 @@
+# Cargo 包名保留连字符，提取符号采用 Rust crate 名。
+[scenario.engine]
+backend = "lean"
+package = "fluxmail-engine"
+include = [
+    "fluxmail_engine::submit::release_allowed",
+    "fluxmail_engine::engine::contacts::recency_weight",
+]
+output-dir = "../../proofs/engine"
+
+[scenario.protocol]
+backend = "lean"
+package = "fluxmail-proto"
+include = ["fluxmail_proto::attachment_security::finding_policy"]
+output-dir = "../../proofs/protocol"
+
+[tools]
+aeneas = "build-2b9e3ea"
+charon = "nightly-2026.10.31"
+
+[versions]
+lean = "leanprover/lean4:v4.35.0"
+hax-lean-lib = "v0.3.41"

@@ -73,6 +73,8 @@ nsh test                     # cargo test,再跑 *.test.tsx(headless)
 nsh run                      # 本机后端;--target android | macos | linux | windows | ios
 cargo run                    # 直接跑桌面原生后端
 cargo fmt
+task formal:setup            # 首次安装 cargo-hax 并准备 Lean 依赖，需要 Task、Bun、rustup、elan
+task formal                  # 记忆配对、策略模型、Rust 提取、契约审计及变异反例
 ```
 
 ## Code Conventions & Common Patterns
@@ -109,6 +111,8 @@ cargo fmt
 - 不要为适配本 app 修改 NSH 本身。
 
 ## Testing & QA
+
+- 形式化验证见 `.omp/skills/lean-verify/SKILL.md`。改动 `hax.toml` 的目标、相关契约或验证工具时运行 `task formal`。新增核心逻辑时评估可证明的性质，说明调用方和外部服务的验证边界。
 
 - 引擎与存储:`cargo nextest run -p fluxmail-engine -p fluxmail-store-sqlite -p fluxmail-imap -p fluxmail-autoconfig`;引擎单测用 `testing.rs` 的内存存储、假钥匙串与脚本化假 IMAP,IMAP crate 用本机回环上的脚本化假服务器(含自签 TLS),autoconfig 用假 fetcher,都不依赖真实邮箱或外网。找竞态用 `cargo nextest run -p fluxmail-engine --stress-count 30`。
 - UI(Rust):`tests/*.rs` 用 `nsh_testing::Headless`,每个测试独立临时数据目录。
