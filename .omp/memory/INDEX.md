@@ -39,3 +39,4 @@
 - [nsh-dynamic-spawn-cancelled](entries/nsh-dynamic-spawn-cancelled.md) · gotcha · NSH 0.9.0 中 dynamic 重建会取消旧 Owner 下的 spawn；跨重建任务用稳定父 Owner::run，条件显隐用 when
 - [logo-paper-color](entries/logo-paper-color.md) · preference · FluxMail 标志的白色折面不要过渡到薄荷绿，用户认为两侧会显得变色
 - [reader-direct-actions](entries/reader-direct-actions.md) · preference · 阅读栏操作优先直接放在左侧图标组，删除用红色；查看邮件原文不等同于切换正文格式
+- [reader-html-first](entries/reader-html-first.md) · preference · HTML 邮件首屏直接显示安全 HTML，不以纯文本过渡，也不等图片全部加载才显示正文
